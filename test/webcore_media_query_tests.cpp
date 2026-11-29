@@ -124,7 +124,9 @@ TEST_F(MediaQueryTest, InvalidQueriesMatchNothingButKeepTheList) {
     EXPECT_FALSE(matches("and (min-width: 1px)", e));
     EXPECT_FALSE(matches("(min-orientation: landscape)", e));
     EXPECT_TRUE(matches("(foo-bar: 1), (min-width: 10px)", e));  // one bad query does not spoil the list
-    EXPECT_TRUE(matches("not (foo-bar)", e));
+    // Unknown stays unknown under `not` (MQ4 §3, three-valued logic): neither matches
+    EXPECT_FALSE(matches("not (foo-bar)", e));
+    EXPECT_FALSE(matches("(foo-bar)", e));
     EXPECT_EQ(MediaQueryList::parse("Screen  AND (MIN-WIDTH:600px) ,print")->mediaText(),
               "screen and (min-width:600px), print");
 }
@@ -164,6 +166,135 @@ TEST_F(MediaQueryTest, AspectRatioAndResolution) {
     e.devicePixelRatio = 2;
     EXPECT_TRUE(matches("(min-resolution: 2x)", e));
     EXPECT_TRUE(matches("(-webkit-min-device-pixel-ratio: 1.5)", e));
+}
+
+TEST_F(MediaQueryTest, MediaTypesAndPrint) {
+    MediaEnvironment e = env(1000, 700);
+    EXPECT_TRUE(matches("screen", e));
+    EXPECT_TRUE(matches("only screen", e));
+    EXPECT_TRUE(matches("all", e));
+    EXPECT_FALSE(matches("print", e));
+    EXPECT_TRUE(matches("not print", e));
+    EXPECT_FALSE(matches("not screen", e));
+    EXPECT_FALSE(matches("tv", e));            // unknown and deprecated types never match
+    EXPECT_FALSE(matches("handheld, speech", e));
+    EXPECT_TRUE(matches("not tv", e));
+    EXPECT_TRUE(matches("print, screen", e));
+    EXPECT_FALSE(matches("only (min-width: 10px)", e));
+    EXPECT_FALSE(matches("only", e));
+    EXPECT_FALSE(matches("not", e));
+    EXPECT_FALSE(matches("screen and (min-width: 10px) or (color)", e));  // `or` needs parentheses here
+    EXPECT_TRUE(matches("screen and ((min-width: 10px) or (foo))", e));
+    e.mediaType = "print";
+    EXPECT_TRUE(matches("print", e));
+    EXPECT_FALSE(matches("screen", e));
+    EXPECT_TRUE(matches("(hover: none) and (pointer: none) and (update: none)", e));
+    EXPECT_TRUE(matches("(overflow-block: paged)", e));
+}
+
+TEST_F(MediaQueryTest, ThreeValuedLogic) {
+    MediaEnvironment e = env(1000, 700);
+    // An unknown feature, a bad value or <general-enclosed> is unknown
+    EXPECT_FALSE(matches("(width: 10)", e));
+    EXPECT_FALSE(matches("not (width: 10)", e));
+    EXPECT_FALSE(matches("not (hover: maybe)", e));
+    EXPECT_FALSE(matches("not (min-hover: hover)", e));
+    EXPECT_FALSE(matches("not (min-width)", e));
+    EXPECT_FALSE(matches("not (whatever stuff here)", e));
+    EXPECT_TRUE(matches("not (width < 10px)", e));  // a known feature: plain negation
+    // unknown or true = true; unknown and false = false; unknown and true = unknown
+    EXPECT_TRUE(matches("(foo) or (min-width: 10px)", e));
+    EXPECT_TRUE(matches("not ((foo) and (max-width: 10px))", e));
+    EXPECT_FALSE(matches("(foo) and (min-width: 10px)", e));
+    EXPECT_FALSE(matches("not ((foo) and (min-width: 10px))", e));
+    EXPECT_FALSE(matches("not ((foo) or (max-width: 10px))", e));
+}
+
+TEST_F(MediaQueryTest, CalcAndUnitsInQueries) {
+    MediaEnvironment e = env(1000, 700);
+    EXPECT_TRUE(matches("(min-width: calc(500px + 400px))", e));
+    EXPECT_FALSE(matches("(min-width: calc(500px + 600px))", e));
+    EXPECT_TRUE(matches("(min-width: calc(60em - 2px))", e));       // 958px
+    EXPECT_TRUE(matches("(width > calc(100vw - 1px))", e));
+    EXPECT_TRUE(matches("(width <= calc(50vh * 2 + 300px))", e));   // 1000px
+    EXPECT_TRUE(matches("(max-width: min(2000px, 70em))", e));       // 1120px
+    EXPECT_TRUE(matches("(min-width: clamp(100px, 50vw, 900px))", e));
+    EXPECT_TRUE(matches("(min-width: calc((100px + 100px) * 2))", e));
+    EXPECT_TRUE(matches("(min-resolution: calc(0.5dppx * 2))", e));
+    EXPECT_FALSE(matches("(min-width: calc(100px + 2))", e));        // length + number: invalid
+    EXPECT_FALSE(matches("not (min-width: calc(100px + 2))", e));
+    EXPECT_FALSE(matches("(min-width: calc(100px / 0))", e));
+    EXPECT_TRUE(matches("(min-width: 62.5em)", e));                  // 1000px exactly
+    EXPECT_FALSE(matches("(min-width: 62.6em)", e));
+    EXPECT_TRUE(matches("(width >= 62.5em)", e));
+    EXPECT_TRUE(matches("(width > 50em)", e));
+    EXPECT_TRUE(matches("(400px <= width < 1001px)", e));
+    EXPECT_FALSE(matches("(400px <= width < 1000px)", e));
+    EXPECT_TRUE(matches("(width = 1000px)", e));
+    EXPECT_TRUE(matches("(1000px = width)", e));
+    EXPECT_TRUE(matches("(min-width: 0)", e));
+    e.fontSize = 20;   // em in queries follow the initial font size
+    EXPECT_TRUE(matches("(width = 50em)", e));
+    EXPECT_TRUE(matches("(width = 50rem)", e));
+}
+
+TEST_F(MediaQueryTest, DeviceSizeAndMoreFeatures) {
+    MediaEnvironment e = env(1000, 700);
+    e.screenWidth = 1920;
+    e.screenHeight = 1080;
+    EXPECT_TRUE(matches("(device-width: 1920px)", e));
+    EXPECT_TRUE(matches("(min-device-aspect-ratio: 16/9)", e));
+    EXPECT_TRUE(matches("(aspect-ratio > 1)", e));
+    EXPECT_TRUE(matches("(aspect-ratio: 10 / 7)", e));
+    EXPECT_TRUE(matches("(scripting: enabled)", e));
+    EXPECT_TRUE(matches("(scripting)", e));
+    EXPECT_TRUE(matches("(update: fast)", e));
+    EXPECT_TRUE(matches("(update)", e));
+    EXPECT_TRUE(matches("(overflow-block: scroll)", e));
+    EXPECT_TRUE(matches("(color-gamut: srgb)", e));
+    EXPECT_FALSE(matches("(color-gamut: p3)", e));
+    EXPECT_TRUE(matches("(dynamic-range: standard)", e));
+    EXPECT_FALSE(matches("(dynamic-range: high)", e));
+    EXPECT_TRUE(matches("(inverted-colors: none)", e));
+    EXPECT_FALSE(matches("(inverted-colors)", e));
+    EXPECT_TRUE(matches("(prefers-contrast: no-preference)", e));
+    EXPECT_FALSE(matches("(prefers-contrast)", e));
+    EXPECT_TRUE(matches("(prefers-reduced-transparency: no-preference)", e));
+    EXPECT_TRUE(matches("(forced-colors: none)", e));
+    EXPECT_TRUE(matches("(any-pointer: fine) and (any-hover: hover)", e));
+    EXPECT_TRUE(matches("(prefers-color-scheme)", e));
+    EXPECT_TRUE(matches("(max-color-index: 0)", e));
+    EXPECT_TRUE(matches("(resolution < infinite)", e));
+    e.colorGamut = MediaEnvironment::Gamut::P3;
+    e.highDynamicRange = true;
+    e.prefersContrast = MediaEnvironment::Contrast::More;
+    e.forcedColors = true;
+    e.prefersReducedMotion = true;
+    e.pointer = MediaEnvironment::Pointer::Coarse;
+    e.hover = false;
+    e.displayMode = "standalone";
+    EXPECT_TRUE(matches("(color-gamut: p3)", e));
+    EXPECT_FALSE(matches("(color-gamut: rec2020)", e));
+    EXPECT_TRUE(matches("(dynamic-range: high)", e));
+    EXPECT_TRUE(matches("(prefers-contrast: more)", e));
+    EXPECT_TRUE(matches("(prefers-contrast)", e));
+    EXPECT_TRUE(matches("(forced-colors: active)", e));
+    EXPECT_TRUE(matches("(prefers-reduced-motion)", e));
+    EXPECT_TRUE(matches("(pointer: coarse) and (hover: none)", e));
+    EXPECT_FALSE(matches("(hover)", e));
+    EXPECT_TRUE(matches("(display-mode: standalone)", e));
+}
+
+TEST_F(MediaQueryTest, SourceSizes) {
+    MediaEnvironment e = env(1000, 700);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("(max-width: 600px) 100vw, 50vw", e), 500);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("(max-width: 600px) 100vw, 50vw", env(400, 700)), 400);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("(min-width: 1200px) 33vw, (min-width: 800px) calc(50vw - 20px), 100vw", e), 480);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("300px", e), 300);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("bogus, (foo) 10px, 20em", e), 320);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("(max-width: 600px) 100vw", e), -1);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("", e), -1);
+    EXPECT_DOUBLE_EQ(evaluateSourceSizes("50%", e), -1);
 }
 
 TEST_F(MediaQueryTest, EnvironmentChangeReportsOnlyResultChanges) {
@@ -223,6 +354,34 @@ TEST_F(MediaCascadeTest, RulesApplyOnlyWhileTheirQueryMatches) {
     EXPECT_EQ(color("d"), kRed);
     setMediaEnvironment(env(500, 700));
     EXPECT_EQ(color("p"), kRed);
+}
+
+TEST_F(MediaCascadeTest, PrintRulesNeverApplyOnScreen) {
+    load("p { color: green } @media print { p { color: red } } @media tv { p { color: red } }"
+         "@media only screen and (min-width: 1px) { #d { color: blue } } @media not print { #d { color: green } }"
+         "@media print { #d { color: blue } }");
+    EXPECT_EQ(color("p"), kGreen);
+    EXPECT_EQ(color("d"), kGreen);
+    MediaEnvironment printing = env(1280, 800);
+    printing.mediaType = "print";
+    setMediaEnvironment(printing);
+    EXPECT_EQ(color("p"), kRed);
+    EXPECT_EQ(color("d"), kBlue);
+}
+
+TEST_F(MediaCascadeTest, StyleSheetMediaAttributeAndImportMedia) {
+    HTMLParser parser;
+    doc = parser.parse("<!DOCTYPE html><html><body><p id='p'>x</p><div id='d'>y</div></body></html>");
+    css = std::make_unique<CSSEngine>();
+    css->initialize(doc.get());
+    css->addStyleSheet(ZepraUAStylesheet::getStylesheet(), StyleOrigin::UserAgent);
+    css->addStyleSheet("p { color: green }", StyleOrigin::Author);
+    css->addStyleSheet("p { color: red }", StyleOrigin::Author, "", "print");
+    css->addStyleSheet("#d { color: blue }", StyleOrigin::Author, "", "screen and (max-width: 700px)");
+    EXPECT_EQ(color("p"), kGreen);
+    EXPECT_NE(color("d"), kBlue);
+    setMediaEnvironment(env(600, 800));
+    EXPECT_EQ(color("d"), kBlue);
 }
 
 TEST_F(MediaCascadeTest, SourceOrderAndSpecificityStillDecide) {

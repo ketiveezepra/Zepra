@@ -24,17 +24,49 @@
 
 namespace Zepra::WebCore {
 
-/// What media queries are matched against (CSS pixels)
+/// What media queries are matched against (lengths in CSS pixels)
 struct MediaEnvironment {
+    enum class Pointer { None, Coarse, Fine };
+    enum class Contrast { NoPreference, More, Less, Custom };
+    enum class Gamut { SRGB, P3, Rec2020 };
+
     double width = 1280;    ///< viewport width
     double height = 800;    ///< viewport height
+    double screenWidth = 0;   ///< device-width; 0 = the viewport's
+    double screenHeight = 0;  ///< device-height; 0 = the viewport's
     double devicePixelRatio = 1;
+    double fontSize = 16;   ///< the initial font size, for em/rem in queries
+    std::string mediaType = "screen";  ///< "screen" or "print"
     bool prefersDark = false;
     bool prefersReducedMotion = false;
+    bool prefersReducedTransparency = false;
+    bool prefersReducedData = false;
+    Contrast prefersContrast = Contrast::NoPreference;
+    bool forcedColors = false;
+    bool invertedColors = false;
+    bool hover = true;      ///< the primary pointer can hover (a mouse)
+    bool anyHover = true;
+    Pointer pointer = Pointer::Fine;
+    Pointer anyPointer = Pointer::Fine;
+    bool scripting = true;
+    std::string displayMode = "browser";
+    Gamut colorGamut = Gamut::SRGB;
+    bool highDynamicRange = false;
+
+    double deviceWidth() const { return screenWidth > 0 ? screenWidth : width; }
+    double deviceHeight() const { return screenHeight > 0 ? screenHeight : height; }
 
     bool operator==(const MediaEnvironment& o) const {
-        return width == o.width && height == o.height && devicePixelRatio == o.devicePixelRatio &&
-               prefersDark == o.prefersDark && prefersReducedMotion == o.prefersReducedMotion;
+        return width == o.width && height == o.height && screenWidth == o.screenWidth &&
+               screenHeight == o.screenHeight && devicePixelRatio == o.devicePixelRatio &&
+               fontSize == o.fontSize && mediaType == o.mediaType && prefersDark == o.prefersDark &&
+               prefersReducedMotion == o.prefersReducedMotion &&
+               prefersReducedTransparency == o.prefersReducedTransparency &&
+               prefersReducedData == o.prefersReducedData && prefersContrast == o.prefersContrast &&
+               forcedColors == o.forcedColors && invertedColors == o.invertedColors && hover == o.hover &&
+               anyHover == o.anyHover && pointer == o.pointer && anyPointer == o.anyPointer &&
+               scripting == o.scripting && displayMode == o.displayMode && colorGamut == o.colorGamut &&
+               highDynamicRange == o.highDynamicRange;
     }
     bool operator!=(const MediaEnvironment& o) const { return !(*this == o); }
 };
@@ -76,6 +108,15 @@ private:
     mutable int lastResult_ = -1;                        // for change detection
     friend bool setMediaEnvironment(const MediaEnvironment&);
 };
+
+/**
+ * @brief The width an image takes, from an `<img sizes>` / `<source sizes>`
+ *        value such as "(max-width: 600px) 100vw, 50vw" (HTML §4.8.4.2.2):
+ *        the length of the first entry whose condition matches. Returns a
+ *        negative value when no entry is valid (the caller uses 100vw).
+ */
+double evaluateSourceSizes(const std::string& sizes, const MediaEnvironment& env);
+inline double evaluateSourceSizes(const std::string& sizes) { return evaluateSourceSizes(sizes, mediaEnvironment()); }
 
 /// True when every list matches (an empty vector matches)
 bool allMediaMatch(const std::vector<std::shared_ptr<const MediaQueryList>>& lists);
