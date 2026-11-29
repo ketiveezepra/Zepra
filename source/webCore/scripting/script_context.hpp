@@ -670,6 +670,9 @@ private:
     void endDrag();
     /// The connected element behind a wrapper kept during the drag, else null
     DOMElement* dragElement(const Zepra::Runtime::Value& wrapper) const;
+
+    // new Worker() (worker_bindings.cpp); last, so it goes before everything it uses
+    std::shared_ptr<class WorkerHost> workerHost_;
 };
 
 // ... DevTools classes ...

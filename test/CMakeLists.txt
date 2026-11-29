@@ -202,6 +202,14 @@ if(TARGET webcore)
     endif()
     add_test(NAME WebCoreDomBindingsTests COMMAND webcore_dom_bindings_tests)
 
+    # Dedicated workers: messages, structured clone, errors, terminate, importScripts
+    add_executable(webcore_worker_tests webcore_worker_tests.cpp)
+    target_link_libraries(webcore_worker_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_worker_tests pthread)
+    endif()
+    add_test(NAME WebCoreWorkerTests COMMAND webcore_worker_tests)
+
     # Media queries: parsing and matching, @media rules as the viewport changes, matchMedia()
     add_executable(webcore_media_query_tests webcore_media_query_tests.cpp)
     target_link_libraries(webcore_media_query_tests webcore GTest::gtest GTest::gtest_main)

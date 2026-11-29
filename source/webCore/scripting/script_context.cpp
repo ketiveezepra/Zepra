@@ -15,6 +15,7 @@
 #include "scripting/web_animations.hpp"
 #include "scripting/web_api_scripts.hpp"
 #include "scripting/web_storage.hpp"
+#include "scripting/worker_bindings.hpp"
 #include <iostream>
 #include <algorithm>
 #include <cstdlib>
@@ -1096,6 +1097,11 @@ void ScriptContext::setupWindowGlobals() {
     setupDragAndDrop(windowObj);
 
     installWebTaskApis(windowObj);
+
+    // new Worker(url) (worker_bindings.cpp)
+    workerHost_ = installWorkers(*this, {[this] { return scriptFetcher_; }, [this] { return fetchHandler_; },
+                                         [this](const std::function<void()>& task, const char* what) { runTask(task, what); },
+                                         [this](ConsoleMessage message) { emitConsole(std::move(message)); }});
 
     std::cout << "[ScriptContext] Window globals registered (alert, console, setTimeout, navigator, location, JSON, localStorage, history)" << std::endl;
 }
