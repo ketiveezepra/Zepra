@@ -108,7 +108,14 @@ struct LayoutBox {
     float marginTop = 0, marginRight = 0, marginBottom = 0, marginLeft = 0;
     float paddingTop = 0, paddingRight = 0, paddingBottom = 0, paddingLeft = 0;
     float borderTop = 0, borderRight = 0, borderBottom = 0, borderLeft = 0;
-    
+
+    /// Padding and margins that need the containing block: percentages
+    /// (of its width, on every side, CSS 2.1 §8.3/§8.4) and viewport units.
+    /// Indexed top, right, bottom, left; unset for plain lengths. Layout
+    /// writes the resolved values into the padding and margin fields above.
+    LayoutLength cssPadding[4];
+    LayoutLength cssMargin[4];
+
     // Box sizing context
     int boxSizing = 0; // 0=ContentBox, 1=BorderBox
     
