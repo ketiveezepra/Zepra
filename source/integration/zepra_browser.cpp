@@ -39,6 +39,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "browser/data_url.hpp"
 #include "platform/platform_compat.h"
 #include <csignal>
 
@@ -714,6 +715,23 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         return response;
     };
     
+    // data: URLs carry their body (Reddit loads a module from one)
+    if (url.compare(0, 5, "data:") == 0) {
+        std::vector<uint8_t> bytes;
+        std::string type;
+        if (Zepra::WebCore::decodeDataUrl(url, bytes, type)) {
+            response.data.assign(bytes.begin(), bytes.end());
+            response.success = true;
+            response.statusCode = 200;
+            response.statusText = "OK";
+            response.contentType = type.empty() ? "text/plain" : type;
+            response.finalUrl = url;
+        } else {
+            response.error = "Malformed data: URL";
+        }
+        return finish();
+    }
+
     // Handle file:// protocol
     if (url.substr(0, 7) == "file://") {
         std::string path = Zepra::Platform::fileUrlToPath(url);
