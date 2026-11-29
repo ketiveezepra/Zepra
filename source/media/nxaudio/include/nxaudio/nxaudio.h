@@ -376,7 +376,10 @@ nxaudio_error_t nxaudio_reverb_enable(nxaudio_context_t ctx, int enabled);
  * =========================================================================*/
 
 /**
- * Create audio stream for real-time input
+ * Create a live output stream: the caller pushes interleaved samples (in
+ * the stream's own rate and channel count; the context resamples) and the
+ * context plays them. Starts paused; call nxaudio_stream_play.
+ * Only NXAUDIO_FORMAT_F32 is accepted.
  */
 nxaudio_stream_t nxaudio_stream_create(nxaudio_context_t ctx,
                                         uint32_t sample_rate,
@@ -384,11 +387,46 @@ nxaudio_stream_t nxaudio_stream_create(nxaudio_context_t ctx,
                                         nxaudio_format_t format);
 
 /**
- * Write samples to stream
+ * Queue samples. Writes all `frames` or nothing: NXAUDIO_ERROR_BUSY when
+ * there isn't room for them (see nxaudio_stream_space).
  */
 nxaudio_error_t nxaudio_stream_write(nxaudio_stream_t stream,
                                       const void *data,
                                       size_t frames);
+
+/** Frames that fit in the stream's queue right now */
+size_t nxaudio_stream_space(nxaudio_stream_t stream);
+
+/** Frames queued and not yet taken by the mixer */
+size_t nxaudio_stream_queued(nxaudio_stream_t stream);
+
+nxaudio_error_t nxaudio_stream_play(nxaudio_stream_t stream);
+nxaudio_error_t nxaudio_stream_pause(nxaudio_stream_t stream);
+
+/** Stream gain (0 = silent, 1 = unchanged) */
+nxaudio_error_t nxaudio_stream_set_gain(nxaudio_stream_t stream, float gain);
+
+/**
+ * Drop everything queued (a seek) and restart the play position at
+ * `position_sec`
+ */
+nxaudio_error_t nxaudio_stream_flush(nxaudio_stream_t stream, double position_sec);
+
+/** No more data will come: play out what is queued, then finish */
+nxaudio_error_t nxaudio_stream_end(nxaudio_stream_t stream);
+
+/** 1 once an ended stream has played everything */
+int nxaudio_stream_finished(nxaudio_stream_t stream);
+
+/**
+ * Play position in seconds of the sample being heard now: frames taken by
+ * the mixer, minus what it still holds, minus the device latency. This is
+ * the clock media playback syncs video to.
+ */
+double nxaudio_stream_position(nxaudio_stream_t stream);
+
+/** Reads that found the queue empty (the producer was late) */
+size_t nxaudio_stream_underruns(nxaudio_stream_t stream);
 
 /**
  * Destroy stream

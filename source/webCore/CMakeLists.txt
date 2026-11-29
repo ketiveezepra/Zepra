@@ -116,6 +116,8 @@ else()
 
         # NXRender: the Canvas 2D context behind <canvas> (scripting/canvas_bindings.cpp)
         target_link_libraries(webcore PUBLIC nxrender)
+        # NXMedia: playback behind <video>/<audio> (scripting/media_bindings.cpp)
+        target_link_libraries(webcore PUBLIC nxmedia)
         
         if(OpenGL_FOUND)
             target_link_libraries(webcore PUBLIC OpenGL::GL)

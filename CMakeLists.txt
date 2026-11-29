@@ -177,6 +177,9 @@ set(NXAUDIO_BUILD_TESTS ON)
 add_subdirectory(source/media/nxaudio)
 include_directories(${CMAKE_SOURCE_DIR}/source/media/nxaudio/include)
 
+# NXMedia: demuxers, decoders and the media player behind <video>/<audio>
+add_subdirectory(source/media/nxmedia)
+
 # ============================================================================
 # Custom Zepra Stack (optional - replace system libs)
 # ============================================================================
@@ -205,8 +208,10 @@ if(USE_NXRENDER)
         source/integration/devtools/dom_edit.cpp
         source/integration/devtools/network_details.cpp
         source/integration/devtools/console_input.cpp
+        source/integration/devtools/media_panel.cpp
         source/integration/page_keys.cpp
         source/integration/select_popup.cpp
+        UI/browser/media_controls.cpp
         source/integration/load_trace.cpp
         source/integration/fetch_pool.cpp
         source/integration/page_styles.cpp
@@ -295,8 +300,10 @@ else()
         source/integration/devtools/dom_edit.cpp
         source/integration/devtools/network_details.cpp
         source/integration/devtools/console_input.cpp
+        source/integration/devtools/media_panel.cpp
         source/integration/page_keys.cpp
         source/integration/select_popup.cpp
+        UI/browser/media_controls.cpp
         source/integration/load_trace.cpp
         source/integration/fetch_pool.cpp
         source/integration/page_styles.cpp

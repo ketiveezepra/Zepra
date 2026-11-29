@@ -12,6 +12,8 @@
 #include "css/media_query.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/canvas_bindings.hpp"
+#include "scripting/media_bindings.hpp"
+#include "nxmedia/media_element.h"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/web_animations.hpp"
 #include "scripting/web_api_scripts.hpp"
@@ -572,6 +574,7 @@ void ScriptContext::processTimers() {
         if (callback) callback();
     }
     runMessageTasks();
+    if (mediaRegistry_) mediaRegistry_->pump();
 }
 
 void ScriptContext::runAnimationFrames() {
@@ -760,6 +763,8 @@ void ScriptContext::setupGlobals() {
     if (!shims.success) {
         std::cerr << "[ScriptContext] platform shims failed to install: " << shims.error << std::endl;
     }
+    ScriptResult media = evaluate(MediaRegistry::shimSource(), "<zepra-media>");
+    if (!media.success) std::cerr << "[ScriptContext] media API failed to install: " << media.error << std::endl;
 }
 
 void ScriptContext::setupWindowGlobals() {
@@ -2385,68 +2390,8 @@ const char* const kPlatformShims = R"JS(
     Object.defineProperty(HP, Symbol.toStringTag, { value: 'Headers', configurable: true });
   }
 
-  // HTMLMediaElement's API with no playback behind it: canPlayType says
-  // no, play() rejects, the state reads as an empty element (Spotify,
-  // Reddit's video player called canPlayType and load)
-  if (typeof HTMLMediaElement !== 'undefined') {
-    var MP = HTMLMediaElement.prototype;
-    var mediaState = function (el) {
-      if (!el.__zepraMedia) Object.defineProperty(el, '__zepraMedia', { value: { currentTime: 0, volume: 1, muted: null, playbackRate: 1, defaultPlaybackRate: 1 } });
-      return el.__zepraMedia;
-    };
-    var emptyRanges = function () {
-      return { length: 0, start: function () { throw new DOMException('Index out of range', 'IndexSizeError'); },
-               end: function () { throw new DOMException('Index out of range', 'IndexSizeError'); } };
-    };
-    ['NETWORK_EMPTY', 'NETWORK_IDLE', 'NETWORK_LOADING', 'NETWORK_NO_SOURCE'].forEach(function (k, i) {
-      if (!(k in MP)) { Object.defineProperty(MP, k, { value: i }); Object.defineProperty(HTMLMediaElement, k, { value: i }); }
-    });
-    ['HAVE_NOTHING', 'HAVE_METADATA', 'HAVE_CURRENT_DATA', 'HAVE_FUTURE_DATA', 'HAVE_ENOUGH_DATA'].forEach(function (k, i) {
-      if (!(k in MP)) { Object.defineProperty(MP, k, { value: i }); Object.defineProperty(HTMLMediaElement, k, { value: i }); }
-    });
-    method(MP, 'canPlayType', function () { return ''; });
-    method(MP, 'load', function () {
-      var st = mediaState(this); st.currentTime = 0;
-      this.dispatchEvent(new Event('emptied'));
-    });
-    method(MP, 'play', function () {
-      return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError'));
-    });
-    method(MP, 'pause', function () {});
-    method(MP, 'fastSeek', function (t) { mediaState(this).currentTime = Number(t) || 0; });
-    method(MP, 'addTextTrack', function (kind, label, language) {
-      return { kind: kind, label: label || '', language: language || '', mode: 'hidden', cues: [], activeCues: [],
-               addCue: function (c) { this.cues.push(c); }, removeCue: function () {},
-               addEventListener: function () {}, removeEventListener: function () {} };
-    });
-    method(MP, 'captureStream', function () { throw new DOMException('Not supported', 'NotSupportedError'); });
-    var mediaGetters = {
-      paused: function () { return true; }, ended: function () { return false; }, seeking: function () { return false; },
-      duration: function () { return NaN; }, readyState: function () { return 0; }, networkState: function () { return 0; },
-      error: function () { return null; }, currentSrc: function () { return this.getAttribute('src') || ''; },
-      buffered: emptyRanges, played: emptyRanges, seekable: emptyRanges,
-      textTracks: function () { return []; }, audioTracks: function () { return []; }, videoTracks: function () { return []; },
-      preservesPitch: function () { return true; }, srcObject: function () { return null; }
-    };
-    for (var mg in mediaGetters) {
-      if (!(mg in MP)) Object.defineProperty(MP, mg, { get: mediaGetters[mg], set: function () {}, configurable: true, enumerable: true });
-    }
-    ['currentTime', 'volume', 'playbackRate', 'defaultPlaybackRate'].forEach(function (k) {
-      if (k in MP) return;
-      Object.defineProperty(MP, k, { configurable: true, enumerable: true,
-        get: function () { return mediaState(this)[k]; },
-        set: function (v) {
-          v = Number(v);
-          if (k === 'volume' && !(v >= 0 && v <= 1)) throw new DOMException('The volume provided is outside the range [0, 1].', 'IndexSizeError');
-          mediaState(this)[k] = v;
-        } });
-    });
-    if (!('muted' in MP)) {
-      Object.defineProperty(MP, 'muted', { configurable: true, enumerable: true,
-        get: function () { var m = mediaState(this).muted; return m === null ? this.hasAttribute('muted') : m; },
-        set: function (v) { mediaState(this).muted = !!v; } });
-    }
-  }
+  // HTMLMediaElement itself comes from MediaRegistry::shimSource()
+  // (media_bindings.cpp), evaluated after these shims
 
   // Constraint validation (HTML 4.10.20): validity, setCustomValidity,
   // checkValidity and reportValidity on form controls and forms (Reddit's
@@ -2767,6 +2712,12 @@ void ScriptContext::setupDocumentGlobals() {
     // document and every node reached from it are live wrappers of the C++
     // DOM (scripting/dom_bindings.cpp); <canvas> wrappers get getContext()
     domBindings_->setCanvases(canvasRegistry_.get());
+    // <video>/<audio>: playback through NXMedia, fetched like fetch()
+    mediaRegistry_ = std::make_unique<MediaRegistry>(vm_, domBindings_.get(),
+        [this](const std::function<void()>& task, const char* what) { runTask(task, what); });
+    mediaRegistry_->setFetcher([this](const std::string& url, std::function<void(nxmedia::FetchResult)> done) {
+        fetchMedia(url, std::move(done));
+    });
     // on<event>="..." attributes compile to functions on first dispatch
     domBindings_->setFunctionCompiler([this](const std::string& source, Value& out) {
         return run(source, "<event handler>", &out).success;

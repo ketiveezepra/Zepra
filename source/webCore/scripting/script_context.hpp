@@ -17,6 +17,8 @@
 #include <memory>
 #include <chrono>
 
+namespace nxmedia { struct FetchResult; }
+
 // Forward declarations for ZepraScript internals
 namespace Zepra::Runtime { 
     class VM; 
@@ -54,6 +56,7 @@ struct TimerCallback {
  * @brief Alert dialog handler callback
  */
 class CanvasRegistry;
+class MediaRegistry;
 class CSSComputedStyle;
 class DOMBindings;
 class PageGeometry;
@@ -315,6 +318,8 @@ public:
 
     /// The page's <canvas> bitmaps (for painting them)
     CanvasRegistry* canvases() { return canvasRegistry_.get(); }
+    /// <video>/<audio> playback (media_bindings.hpp)
+    MediaRegistry* media() { return mediaRegistry_.get(); }
     
     // ====== NEW: Lifecycle Events ======
     
@@ -658,6 +663,9 @@ private:
     std::string storageOrigin_;
     std::unique_ptr<StorageArea> opaqueStorage_;
     std::unique_ptr<CanvasRegistry> canvasRegistry_;
+    std::unique_ptr<MediaRegistry> mediaRegistry_;
+    /// A media resource through fetchHandler_ (defined in media_bindings.cpp)
+    void fetchMedia(const std::string& url, std::function<void(nxmedia::FetchResult)> done);
 
     // Drag and drop (drag_drop.cpp): the press that may start a drag, then the drag
     std::shared_ptr<DragState> drag_;

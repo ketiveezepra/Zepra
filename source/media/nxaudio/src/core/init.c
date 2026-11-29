@@ -20,6 +20,7 @@
 #define MAX_CONTEXTS    16
 #define MAX_BUFFERS     256
 #define MAX_OBJECTS     512
+#define MAX_STREAMS     64
 
 #define DEFAULT_SAMPLE_RATE   48000
 #define DEFAULT_PERIOD_FRAMES 512     /* ~10.7 ms at 48 kHz */
@@ -43,6 +44,14 @@ typedef struct {
     nx_sound_t          sound;          /* the context engine's sound */
     int                 in_use;
 } audio_object_t;
+
+typedef struct {
+    int32_t             id;
+    int32_t             ctx_id;
+    nx_sound_t          sound;          /* a ring sound in the context engine */
+    uint32_t            sample_rate;
+    int                 in_use;
+} audio_stream_slot_t;
 
 typedef struct {
     int32_t             id;
@@ -71,6 +80,8 @@ static struct {
     audio_context_t contexts[MAX_CONTEXTS];
     audio_buffer_t  buffers[MAX_BUFFERS];
     audio_object_t  objects[MAX_OBJECTS];
+    audio_stream_slot_t streams[MAX_STREAMS];
+    int32_t         next_stream_id;
     int32_t         next_ctx_id;
     int32_t         next_buf_id;
     int32_t         next_obj_id;
@@ -312,6 +323,12 @@ void nxaudio_context_destroy(nxaudio_context_t ctx) {
     for (int i = 0; i < MAX_OBJECTS; i++) {
         if (g_nxaudio.objects[i].in_use && g_nxaudio.objects[i].ctx_id == ctx) {
             object_free(c, &g_nxaudio.objects[i]);
+        }
+    }
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        if (g_nxaudio.streams[i].in_use && g_nxaudio.streams[i].ctx_id == ctx) {
+            nx_engine_unload(&c->engine, g_nxaudio.streams[i].sound);
+            memset(&g_nxaudio.streams[i], 0, sizeof(g_nxaudio.streams[i]));
         }
     }
     
@@ -718,3 +735,178 @@ nxaudio_error_t nxaudio_reverb_enable(nxaudio_context_t ctx, int enabled) {
     c->reverb_enabled = enabled ? 1 : 0;
     return NXAUDIO_SUCCESS;
 }
+
+/* ============ Streaming API ============ */
+
+static audio_stream_slot_t* find_stream(nxaudio_stream_t id, audio_context_t **ctx) {
+    if (id == NXAUDIO_INVALID_HANDLE) return NULL;
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        audio_stream_slot_t *s = &g_nxaudio.streams[i];
+        if (s->in_use && s->id == id) {
+            audio_context_t *c = find_context(s->ctx_id);
+            if (!c) return NULL;
+            if (ctx) *ctx = c;
+            return s;
+        }
+    }
+    return NULL;
+}
+
+nxaudio_stream_t nxaudio_stream_create(nxaudio_context_t ctx, uint32_t sample_rate,
+                                        uint32_t channels, nxaudio_format_t format) {
+    if (!g_nxaudio.initialized || format != NXAUDIO_FORMAT_F32) return NXAUDIO_INVALID_HANDLE;
+    if (sample_rate == 0 || channels == 0 || channels > 8) return NXAUDIO_INVALID_HANDLE;
+    audio_context_t *c = find_context(ctx);
+    if (!c) return NXAUDIO_INVALID_HANDLE;
+    int slot = -1;
+    for (int i = 0; i < MAX_STREAMS; i++) if (!g_nxaudio.streams[i].in_use) { slot = i; break; }
+    if (slot < 0) return NXAUDIO_INVALID_HANDLE;
+
+    /* half a second of queue: enough to ride out a slow decode */
+    size_t capacity = sample_rate / 2;
+    nx_mutex_lock(&c->lock);
+    nx_sound_t sound = nx_engine_load_ring(&c->engine, sample_rate, (uint16_t)channels, capacity);
+    nx_mutex_unlock(&c->lock);
+    if (sound == NX_SOUND_INVALID) return NXAUDIO_INVALID_HANDLE;
+
+    audio_stream_slot_t *s = &g_nxaudio.streams[slot];
+    s->id = g_nxaudio.next_stream_id++;
+    s->ctx_id = ctx;
+    s->sound = sound;
+    s->sample_rate = sample_rate;
+    s->in_use = 1;
+    return s->id;
+}
+
+nxaudio_error_t nxaudio_stream_write(nxaudio_stream_t stream, const void *data, size_t frames) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s || !data) return NXAUDIO_ERROR_INVALID;
+    nxaudio_error_t err = NXAUDIO_SUCCESS;
+    nx_mutex_lock(&c->lock);
+    nx_audio_stream_t *st = nx_engine_sound_stream(&c->engine, s->sound);
+    if (!st) err = NXAUDIO_ERROR_INVALID;
+    else if (nx_stream_ring_space(st) < frames) err = NXAUDIO_ERROR_BUSY;
+    else nx_stream_ring_write(st, (const float*)data, frames);
+    nx_mutex_unlock(&c->lock);
+    return err;
+}
+
+size_t nxaudio_stream_space(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return 0;
+    nx_mutex_lock(&c->lock);
+    size_t n = nx_stream_ring_space(nx_engine_sound_stream(&c->engine, s->sound));
+    nx_mutex_unlock(&c->lock);
+    return n;
+}
+
+size_t nxaudio_stream_queued(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return 0;
+    nx_mutex_lock(&c->lock);
+    size_t n = nx_stream_ring_queued(nx_engine_sound_stream(&c->engine, s->sound));
+    nx_mutex_unlock(&c->lock);
+    return n;
+}
+
+nxaudio_error_t nxaudio_stream_play(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return NXAUDIO_ERROR_INVALID;
+    nx_mutex_lock(&c->lock);
+    nx_engine_play(&c->engine, s->sound);
+    nx_mutex_unlock(&c->lock);
+    return NXAUDIO_SUCCESS;
+}
+
+nxaudio_error_t nxaudio_stream_pause(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return NXAUDIO_ERROR_INVALID;
+    nx_mutex_lock(&c->lock);
+    nx_engine_pause(&c->engine, s->sound);
+    nx_mutex_unlock(&c->lock);
+    return NXAUDIO_SUCCESS;
+}
+
+nxaudio_error_t nxaudio_stream_set_gain(nxaudio_stream_t stream, float gain) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return NXAUDIO_ERROR_INVALID;
+    nx_mutex_lock(&c->lock);
+    nx_engine_set_volume(&c->engine, s->sound, gain < 0.0f ? 0.0f : gain);
+    nx_mutex_unlock(&c->lock);
+    return NXAUDIO_SUCCESS;
+}
+
+nxaudio_error_t nxaudio_stream_flush(nxaudio_stream_t stream, double position_sec) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return NXAUDIO_ERROR_INVALID;
+    double frame = position_sec > 0.0 ? position_sec * s->sample_rate : 0.0;
+    nx_mutex_lock(&c->lock);
+    nx_engine_flush(&c->engine, s->sound, (size_t)(frame + 0.5));
+    nx_mutex_unlock(&c->lock);
+    return NXAUDIO_SUCCESS;
+}
+
+nxaudio_error_t nxaudio_stream_end(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return NXAUDIO_ERROR_INVALID;
+    nx_mutex_lock(&c->lock);
+    nx_stream_ring_end(nx_engine_sound_stream(&c->engine, s->sound));
+    nx_mutex_unlock(&c->lock);
+    return NXAUDIO_SUCCESS;
+}
+
+int nxaudio_stream_finished(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return 0;
+    nx_mutex_lock(&c->lock);
+    int done = nx_engine_is_finished(&c->engine, s->sound);
+    nx_mutex_unlock(&c->lock);
+    return done;
+}
+
+double nxaudio_stream_position(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s || !s->sample_rate) return 0.0;
+    nx_mutex_lock(&c->lock);
+    nx_audio_stream_t *st = nx_engine_sound_stream(&c->engine, s->sound);
+    double frames = st ? (double)st->current_frame : 0.0;
+    frames -= nx_engine_backlog(&c->engine, s->sound);
+    int playing = nx_engine_is_playing(&c->engine, s->sound);
+    nx_mutex_unlock(&c->lock);
+    double t = frames / s->sample_rate;
+    /* what the device has been handed but not yet played */
+    if (playing && c->device && c->device->sample_rate)
+        t -= 2.0 * c->device->period_frames / c->device->sample_rate;
+    return t > 0.0 ? t : 0.0;
+}
+
+size_t nxaudio_stream_underruns(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return 0;
+    nx_mutex_lock(&c->lock);
+    size_t n = nx_stream_ring_underruns(nx_engine_sound_stream(&c->engine, s->sound));
+    nx_mutex_unlock(&c->lock);
+    return n;
+}
+
+void nxaudio_stream_destroy(nxaudio_stream_t stream) {
+    audio_context_t *c;
+    audio_stream_slot_t *s = find_stream(stream, &c);
+    if (!s) return;
+    nx_mutex_lock(&c->lock);
+    nx_engine_unload(&c->engine, s->sound);
+    nx_mutex_unlock(&c->lock);
+    memset(s, 0, sizeof(*s));
+}
+
