@@ -2385,8 +2385,7 @@ void DOMBindings::installForms() {
         resetForm(&f);
         return Value::undefined();
     }));
-    method(form, "checkValidity", 0, on<DOMElement>("checkValidity", [](DOMElement&, const Info&) { return Value::boolean(true); }));
-    method(form, "reportValidity", 0, on<DOMElement>("reportValidity", [](DOMElement&, const Info&) { return Value::boolean(true); }));
+    // checkValidity/reportValidity: the platform shims' constraint validation
     accessor(form, "elements", on<DOMElement>("elements", [this](DOMElement& f, const Info&) {
         return elementList(formControls(&f));
     }));
@@ -3500,6 +3499,19 @@ void DOMBindings::installTraversal() {
             title->appendChild(doc->createTextNode(argString(info, 0)));
         }
         htmlEl->appendChild(doc->createElement("body"));
+        DOMDocument* raw = doc.get();
+        extraDocuments_.push_back(std::move(doc));
+        return wrap(raw);
+    });
+    // DOMParser's text/html parsing (platform shims): a whole document from
+    // markup, built by the page parser; its scripts never run
+    method(implProto, "__zepraParseHTML", 1, [this](const Info& info) -> Value {
+        HTMLParser parser;
+        std::unique_ptr<DOMDocument> doc = parser.parse(argString(info, 0));
+        if (!doc) return Value::null();
+        std::vector<DOMElement*> scripts;
+        collectScripts(doc.get(), scripts);
+        for (DOMElement* script : scripts) script->setScriptAlreadyStarted(true);
         DOMDocument* raw = doc.get();
         extraDocuments_.push_back(std::move(doc));
         return wrap(raw);

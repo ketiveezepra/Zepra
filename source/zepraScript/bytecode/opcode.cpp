@@ -21,6 +21,7 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_PICK: return "PICK";
         case Opcode::OP_TO_NUMBER: return "TO_NUMBER";
         case Opcode::OP_TO_NUMERIC: return "TO_NUMERIC";
+        case Opcode::OP_SUPER_SET: return "SUPER_SET";
         case Opcode::OP_DELETE_ELEMENT: return "DELETE_ELEMENT";
         case Opcode::OP_CALL_WITH_THIS: return "CALL_WITH_THIS";
         case Opcode::OP_CALL_SPREAD: return "CALL_SPREAD";
@@ -282,6 +283,8 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_CALL_SPREAD:
         case Opcode::OP_SUPER_APPLY:
             return -2;
+        case Opcode::OP_SUPER_SET:
+            return -3;
         // SET_LOCAL/SET_GLOBAL/SET_UPVALUE store and keep the value: net 0.
         // ITERATOR_NEXT replaces the iterator with a value, or drops it and
         // jumps when done.

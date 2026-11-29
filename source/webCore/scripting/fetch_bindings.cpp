@@ -80,6 +80,10 @@ void defineHiddenProperty(Object* target, const std::string& name, const Value& 
 std::vector<std::pair<std::string, std::string>> headersFromObject(Object* obj) {
     std::vector<std::pair<std::string, std::string>> out;
     if (!obj) return out;
+    // A Headers object keeps its fields in a hidden map
+    if (auto map = obj->getOwnPropertyDescriptor("__zepraHeaders"); map && map->value.isObject()) {
+        obj = map->value.asObject();
+    }
     for (const std::string& name : obj->getOwnPropertyNames()) {
         Value v = obj->get(name);
         if (isFunction(v) || name.rfind("__", 0) == 0) continue;
@@ -88,8 +92,8 @@ std::vector<std::pair<std::string, std::string>> headersFromObject(Object* obj) 
     return out;
 }
 
-/// A Headers-like object: header names are its own properties (lower-cased),
-/// with get/has/set/append/delete/forEach
+/// A Headers object: header names are its own properties (lower-cased); its
+/// methods come from Headers.prototype
 Object* makeHeadersObject(VM* vm, const std::vector<std::pair<std::string, std::string>>& headers) {
     auto* obj = new Object();
     // Headers.prototype when there is one (what `x instanceof Headers`
@@ -107,51 +111,20 @@ Object* makeHeadersObject(VM* vm, const std::vector<std::pair<std::string, std::
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
         return s;
     };
+    // The fields live in a hidden map (lower-cased name -> value) and the
+    // methods on Headers.prototype (platform shims), so Headers.prototype.set
+    // can be wrapped (Reddit) and a header named "get" shadows nothing
+    auto* map = new Object();
+    map->setPrototype(nullptr);
     for (const auto& [name, value] : headers) {
         std::string key = lower(name);
-        if (obj->has(key) && !isFunction(obj->get(key))) {
-            obj->set(key, str(obj->get(key).toString() + ", " + value));
+        if (auto existing = map->getOwnPropertyDescriptor(key)) {
+            map->set(key, str(map->get(key).toString() + ", " + value));
         } else {
-            obj->set(key, str(value));
+            map->set(key, str(value));
         }
     }
-    auto method = [obj](const char* name, size_t arity, NativeFn fn) {
-        obj->set(name, Value::object(createNativeFunction(name, std::move(fn), arity)));
-    };
-    method("get", 1, [obj, lower](Context*, const std::vector<Value>& args) -> Value {
-        if (args.empty()) return Value::null();
-        std::string key = lower(args[0].toString());
-        Value v = obj->get(key);
-        return (v.isUndefined() || isFunction(v)) ? Value::null() : str(v.toString());
-    });
-    method("has", 1, [obj, lower](Context*, const std::vector<Value>& args) -> Value {
-        if (args.empty()) return Value::boolean(false);
-        Value v = obj->get(lower(args[0].toString()));
-        return Value::boolean(!v.isUndefined() && !isFunction(v));
-    });
-    method("set", 2, [obj, lower](Context*, const std::vector<Value>& args) -> Value {
-        if (args.size() >= 2) obj->set(lower(args[0].toString()), str(args[1].toString()));
-        return Value::undefined();
-    });
-    method("append", 2, [obj, lower](Context*, const std::vector<Value>& args) -> Value {
-        if (args.size() < 2) return Value::undefined();
-        std::string key = lower(args[0].toString());
-        Value v = obj->get(key);
-        if (v.isUndefined() || isFunction(v)) obj->set(key, str(args[1].toString()));
-        else obj->set(key, str(v.toString() + ", " + args[1].toString()));
-        return Value::undefined();
-    });
-    method("delete", 1, [obj, lower](Context*, const std::vector<Value>& args) -> Value {
-        if (!args.empty()) obj->deleteProperty(lower(args[0].toString()));
-        return Value::undefined();
-    });
-    method("forEach", 1, [obj, vm](Context*, const std::vector<Value>& args) -> Value {
-        if (args.empty() || !isFunction(args[0])) return Value::undefined();
-        for (const auto& [name, value] : headersFromObject(obj)) {
-            callValue(vm, args[0], Value::undefined(), {str(value), str(name), Value::object(obj)});
-        }
-        return Value::undefined();
-    });
+    defineHiddenProperty(obj, "__zepraHeaders", Value::object(map));
     return obj;
 }
 

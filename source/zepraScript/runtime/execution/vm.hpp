@@ -496,6 +496,7 @@ private:
     // A getter found on target runs with receiver as `this` (super.x)
     Value getProperty(const Value& target, const std::string& name, const Value& receiver);
     Value getElement(const Value& target, const Value& key);
+    void superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
     void setProperty(const Value& target, const std::string& name, const Value& value);
     void setElement(const Value& target, const Value& key, const Value& value);
     bool deleteProperty(const Value& target, const Value& key);
@@ -546,6 +547,8 @@ private:
     size_t nativeDepth_ = 0;
     size_t nestedRuns_ = 0;                  // runCompiled re-entries on the C++ stack
     static constexpr size_t kMaxNestedRuns = 1000;
+    uintptr_t nativeStackBase_ = 0;          // the outermost runCompiled's frame
+    static constexpr uintptr_t kMaxNestedNativeStack = 4u << 20;  // of an 8 MB main-thread stack
     
     // Heap stack (SLOW PATH - for deep recursion)
     std::vector<VMCallFrame> heapStack_;

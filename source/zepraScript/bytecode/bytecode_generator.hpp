@@ -135,6 +135,7 @@ struct JumpContext {
  */
 struct CompilerState {
     CompilerState* enclosing = nullptr;
+    bool usesAwait = false;   // an await in this function's own body
     BytecodeChunk chunk;
     // Locals in slot order. Push and pop them only through pushLocal() and
     // popLocal(), which keep localSlots in step.
@@ -294,6 +295,9 @@ private:
         // with staticFields, static) fields on `this`
         const Frontend::ClassDecl* fieldClass = nullptr;
         bool staticFields = false;
+        // The scope of a named class expression: binds the class's name to
+        // the class, which the body returns
+        const Frontend::ClassDecl* namedClass = nullptr;
         // An ES module's top-level statements (compileModule)
         const std::vector<Frontend::StmtPtr>* moduleBody = nullptr;
     };
@@ -322,6 +326,7 @@ private:
     // super: the running method, found through " method"
     void emitActiveMethod(const Frontend::Expression* at);
     void emitSuperCall(const Frontend::CallExpr* expr);
+    void compileSuperPropertyRead(const Frontend::MemberExpr* expr);
     void emitSuperProperty(const Frontend::MemberExpr* expr);  // [this, base, key?]
     void emitFieldInitialization(bool inConstructorPrologue);
     void emitParameterPrologue(const std::vector<Frontend::FunctionParam>& params);

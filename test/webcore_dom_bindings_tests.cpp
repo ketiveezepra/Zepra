@@ -1464,6 +1464,23 @@ TEST(Modules, DynamicImportAndErrors) {
     EXPECT_FALSE(page.script->evaluateModuleScript("import './throws.js';", "").success);
 }
 
+// Top-level await (Cloudflare's entry module destructures an awaited
+// Promise.all): the module body is async, and import() waits for it
+TEST(Modules, TopLevelAwait) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/tla.js"] = "export let v = 'before'; const [a, b] = await Promise.all([1, Promise.resolve(2)]);"
+                           " v = a + b; export const after = await 'done';";
+    net.files["/bad.js"] = "await null; throw new Error('late');";
+    page.script->setScriptFetcher(net.fetcher());
+    ASSERT_TRUE(page.script->evaluateModuleScript(
+        "const m = await import('./tla.js'); window.log = [m.v, m.after];"
+        "try { await import('./bad.js'); } catch (e) { log.push('bad:' + e.message); }", "").success);
+    for (int i = 0; i < 5; i++) page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "3,done,bad:late");
+}
+
 TEST(Modules, ImportedBindingsAreReadOnlyAndShadowable) {
     Page page("<html><body></body></html>");
     page.script->setPageUrl("https://example.test/");
@@ -1656,4 +1673,139 @@ TEST(DomObjects, ToStringTags) {
         [t(document.getElementById('d')), t(document), t(document.body.firstChild), t(window), t(document.querySelectorAll('div')),
          t(document.getElementById('s')), t(new Event('x')), t(localStorage)].join('|'))JS"),
               "[object HTMLDivElement]|[object HTMLDocument]|[object HTMLDivElement]|[object Window]|[object NodeList]|[object SVGSVGElement]|[object Event]|[object Storage]");
+}
+
+// Concert ads (The Verge), BBC and Microsoft read the tag of interface
+// prototypes: the Node.prototype getter threw "Illegal invocation"
+TEST(DomObjects, ToStringTagOnPrototypes) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var t = x => Object.prototype.toString.call(x);
+        [t(HTMLElement.prototype), t(Node.prototype), t(Object.create(Element.prototype))].join('|'))JS"),
+              "[object HTMLElement]|[object Node]|[object Element]");
+}
+
+// Twitch's polyfills patch Path2D.prototype.roundRect and
+// CanvasRenderingContext2D.prototype: both need real prototypes
+TEST(Canvas, InterfacePrototypes) {
+    Page page("<html><body><canvas id=c></canvas></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var ctx = document.getElementById('c').getContext('2d');
+        Path2D.prototype.extra = function () { return 7; };
+        CanvasRenderingContext2D.prototype.extra2 = function () { return 8; };
+        [typeof Path2D.prototype.roundRect, new Path2D() instanceof Path2D, new Path2D().extra(),
+         ctx instanceof CanvasRenderingContext2D, ctx.extra2(), typeof ctx.fillRect].join())JS"),
+              "undefined,true,7,true,8,function");
+}
+
+// BBC's consent stub arrives as markup: a "<" inside script text (r<t) is
+// not a tag, so the script must keep its whole text
+TEST(ScriptElements, LessThanInsideScriptMarkup) {
+    Page page("<html><body><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d');
+        d.innerHTML = '<script>for(var r=0;r<t;r++){}<\/script><p>x</p>';
+        var t1 = d.querySelector('script').textContent;
+        var tpl = document.createElement('template'); tpl.innerHTML = '<script>if(a<b&&c</d)x()<\/script>';
+        var r = document.createRange().createContextualFragment('<script>1<t2<\/script>');
+        var s = document.createElement('script'); s.innerHTML = 'for(;r<t;){}<b>';
+        var st = document.createElement('style'); st.innerHTML = 'a>b<c{}';
+        [t1, tpl.content.firstChild.textContent, r.firstChild.textContent, d.children.length,
+         s.textContent, s.children.length, st.textContent].join('|'))JS"),
+              "for(var r=0;r<t;r++){}|if(a<b&&c</d)x()|1<t2|2|for(;r<t;){}<b>|0|a>b<c{}");
+}
+
+
+
+
+// APIs the site survey found missing: on<event> handler properties (React's
+// 'oninput' in document test, DuckDuckGo), Attr node methods, Audio and
+// MediaError, DOMParser/XMLSerializer, ElementInternals, javaEnabled
+TEST(PlatformShims, SurveyedDomApis) {
+    Page page("<html><body><div id=d a=1></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d'), r = [];
+        var probe = document.createElement('div'); probe.setAttribute('oninput', 'return;');
+        r.push('oninput' in document, typeof probe.oninput, 'ontouchstart' in document, 'onpointerdown' in d, d.onclick);
+        var hits = 0; d.onclick = function () { hits++; }; d.click(); d.onclick = null; d.click();
+        r.push(hits);
+        var attr = d.getAttributeNode('a'); r.push(attr.name + '=' + attr.value, d.removeAttributeNode(attr) === attr, d.hasAttribute('a'));
+        var au = new Audio('x.mp3'); r.push(au instanceof HTMLAudioElement, au.getAttribute('src'), MediaError.MEDIA_ERR_DECODE);
+        var doc = new DOMParser().parseFromString('<p id=q>hi <b>x</b></p>', 'text/html');
+        r.push(doc.getElementById('q').textContent, new XMLSerializer().serializeToString(doc.getElementById('q')));
+        var full = new DOMParser().parseFromString('<!doctype html><html><head><title>T</title></head><body><i>b</i></body></html>', 'text/html');
+        r.push(full.title, full.body.innerHTML);
+        class FormThing extends HTMLElement { static formAssociated = true; constructor() { super(); this.i = this.attachInternals(); } }
+        customElements.define('form-thing', FormThing);
+        var ft = new FormThing(); ft.i.setCustomValidity('bad');
+        r.push(ft.i.validity.valid, ft.i.validity.customError, ft.i.validationMessage);
+        ft.i.setCustomValidity(''); r.push(ft.i.validity.valid, navigator.javaEnabled());
+        r.join('|'))JS"),
+              "true|function|false|false||1|a=1|true|false|true|x.mp3|3|hi x|<p id=\"q\">hi <b>x</b></p>|T|<i>b</i>|false|true|bad|true|false");
+}
+
+// Streams, DataView BigInt accessors, blob: URLs and FinalizationRegistry
+TEST(PlatformShims, SurveyedScriptApis) {
+    Page page("<html><body></body></html>");
+    page.eval(R"JS(
+        var out = [];
+        var dv = new DataView(new ArrayBuffer(8));
+        dv.setBigUint64(0, 0x0102030405060708n); out.push(dv.getUint8(0), dv.getUint8(7), dv.getBigUint64(0) === 0x0102030405060708n);
+        dv.setBigInt64(0, -2n, true); out.push(dv.getBigInt64(0, true) === -2n, dv.getUint8(0));
+        var reg = new FinalizationRegistry(function () {}); out.push(typeof reg.register, typeof new WeakRef({}).deref);
+        var url = URL.createObjectURL(new Blob(['x'])); out.push(url.slice(0, 5));
+        var chunks = [];
+        var rs = new ReadableStream({ start: function (c) { c.enqueue('hé'); c.enqueue('llo'); c.close(); } });
+        rs.pipeThrough(new TextEncoderStream()).pipeThrough(new TextDecoderStream()).pipeTo(new WritableStream({
+          write: function (c) { chunks.push(c); },
+          close: function () { out.push(chunks.join('')); }
+        }));
+        var ts = new TransformStream({ transform: function (c, ctl) { ctl.enqueue(c * 2); } });
+        var w = ts.writable.getWriter(); w.write(21); w.close();
+        ts.readable.getReader().read().then(function (r) { out.push(r.value); });
+    )JS");
+    for (int i = 0; i < 20; i++) page.script->processTimers();
+    // The two pipelines finish in either order
+    EXPECT_EQ(page.eval("out.slice(0, 8).join('|') + '|' + out.slice(8).sort().join('|')"),
+              "1|8|true|true|254|function|function|blob:|42|h\u00e9llo");
+}
+
+
+// Media elements without playback, constraint validation, FileList
+// (Spotify, Reddit, Stripe)
+TEST(PlatformShims, MediaValidationAndFiles) {
+    Page page("<html><body><form id=f><input id=i required><input id=e type=email value=x>"
+              "<input id=n type=number min=2 value=1><input id=h type=hidden required><input id=file type=file></form></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var v = document.createElement('video'), r = [];
+        r.push(v.canPlayType('video/mp4'), v.paused, isNaN(v.duration), v.buffered.length, typeof v.load(), v.play() instanceof Promise);
+        v.currentTime = 3; v.muted = true; r.push(v.currentTime, v.muted, HTMLMediaElement.HAVE_ENOUGH_DATA);
+        var i = document.getElementById('i'), invalids = 0;
+        i.addEventListener('invalid', function () { invalids++; });
+        r.push(i.validity.valueMissing, i.validity.valid, i.validationMessage, i.checkValidity(), invalids);
+        i.value = 'ok'; r.push(i.validity.valid);
+        i.setCustomValidity('nope'); r.push(i.validity.customError, i.validationMessage, i.checkValidity());
+        i.setCustomValidity(''); r.push(i.checkValidity());
+        r.push(document.getElementById('e').validity.typeMismatch, document.getElementById('n').validity.rangeUnderflow,
+               document.getElementById('h').willValidate, document.getElementById('f').checkValidity());
+        var files = document.getElementById('file').files;
+        r.push(files instanceof FileList, files.length, i.files);
+        r.join('|'))JS"),
+              "|true|true|0|undefined|true|3|true|4|true|false|Please fill out this field.|false|1|true|true|nope|false|true|true|true|false|false|true|0|");
+}
+
+
+// Headers' methods are on its prototype: Reddit wraps
+// Headers.prototype.set in a Proxy
+TEST(Fetch, HeadersPrototypeMethods) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var calls = 0;
+        Headers.prototype.set = new Proxy(Headers.prototype.set, { apply: function (t, self, args) { calls++; return Reflect.apply(t, self, args); } });
+        var h = new Headers({ 'Content-Type': 'text/html', Get: 'x' });
+        h.set('X-A', ' 1 '); h.append('x-a', '2'); h.delete('nope');
+        [h.get('content-type'), h.get('GET'), h.get('x-a'), h.has('X-A'), h.get('missing'), calls,
+         [...h].map(e => e.join('=')).join(';'), [...h.keys()].join(), typeof h.forEach, h instanceof Headers,
+         Object.prototype.toString.call(h), new Response('x', { headers: { A: 'b' } }).headers.get('a')].join('|'))JS"),
+              "text/html|x|1, 2|true||1|content-type=text/html;get=x;x-a=1, 2|content-type,get,x-a|function|true|[object Headers]|b");
 }

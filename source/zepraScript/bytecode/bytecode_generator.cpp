@@ -1457,7 +1457,13 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         }
     }
 
-    if (source.expressionBody) {
+    if (source.namedClass) {
+        const int slot = reserveLexicalSlot(source.namedClass->name());
+        compileClass(source.namedClass);
+        emitLocal(Opcode::OP_SET_LOCAL, slot);
+        emitStaticFields(source.namedClass);
+        emit(Opcode::OP_RETURN);
+    } else if (source.expressionBody) {
         compileExpression(source.expressionBody);
         emit(Opcode::OP_RETURN);
     } else if (source.moduleBody) {
@@ -1471,6 +1477,10 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         emitConstant(Runtime::Value::undefined());
         emit(Opcode::OP_RETURN);
     }
+
+    // Top-level await: the module function is async, and its promise is
+    // the module's evaluation (the loader waits on it)
+    if (source.moduleBody && fnState.usesAwait) fn->setAsync(true);
 
     Runtime::Function::FrameLayout layout;
     layout.parameterSlots = static_cast<uint16_t>(source.moduleBody ? 3 : params.size());
@@ -2185,6 +2195,27 @@ void BytecodeGenerator::compileAssignmentExpression(const Frontend::AssignmentEx
         return;
     }
 
+    if (left->type() == Frontend::NodeType::MemberExpression &&
+        static_cast<const Frontend::MemberExpr*>(left)->object()->type() == Frontend::NodeType::SuperExpression) {
+        // super.x = v, super[k] op= v: [this, base, key] then the value
+        const auto* member = static_cast<const Frontend::MemberExpr*>(left);
+        compileThisExpression(nullptr);
+        emitActiveMethod(member);
+        emit(Opcode::OP_GET_SUPER_BASE);
+        emit(static_cast<uint8_t>(SUPER_PROPERTY));    // [this, base]
+        emitPropertyKey(member->property(), member->isComputed());  // [this, base, key]
+        if (logical != Opcode::OP_NOP) {
+            error(expr, "Logical assignment to a super property is not supported");
+        }
+        if (arithmetic != Opcode::OP_NOP) {
+            compileSuperPropertyRead(member);          // [this, base, key, current]
+        }
+        compileExpression(expr->right());
+        if (arithmetic != Opcode::OP_NOP) emit(arithmetic);
+        emit(Opcode::OP_SUPER_SET);                    // [value]
+        return;
+    }
+
     if (left->type() == Frontend::NodeType::MemberExpression) {
         const auto* member = static_cast<const Frontend::MemberExpr*>(left);
         const bool computed = member->isComputed();
@@ -2758,6 +2789,7 @@ void BytecodeGenerator::compileArrowFunction(const Frontend::ArrowFunctionExpr* 
 
 void BytecodeGenerator::compileAwaitExpression(const Frontend::AwaitExpr* expr) {
     compileExpression(expr->argument());
+    current_->usesAwait = true;
     emit(Opcode::OP_AWAIT);  // Leaves the settled value
 }
 
@@ -3085,8 +3117,23 @@ void BytecodeGenerator::compileClassDeclaration(const Frontend::ClassDecl* decl)
 }
 
 void BytecodeGenerator::compileClassExpression(const Frontend::ClassExpr* expr) {
-    compileClass(expr->decl());
-    emitStaticFields(expr->decl());
+    const Frontend::ClassDecl* decl = expr->decl();
+    if (!decl->name().empty()) {
+        // `class e { m() { return e; } }`: the name is bound to the class in
+        // a scope of its own (ECMA-262 ClassDefinitionEvaluation), shadowing
+        // an outer `e` such as webpack's module parameter. The scope is an
+        // arrow called at once, so this, arguments and super are unchanged.
+        auto* scope = new Runtime::Function("", 0, true, false, false);
+        FunctionSource source;
+        source.isArrow = true;
+        source.namedClass = decl;
+        compileFunction(source, scope);
+        emit(Opcode::OP_CALL);
+        emitArgCount(0);
+        return;
+    }
+    compileClass(decl);
+    emitStaticFields(decl);
 }
 
 // Builds the class and leaves its constructor on the stack
@@ -3250,6 +3297,12 @@ void BytecodeGenerator::emitSuperCall(const Frontend::CallExpr* expr) {
 
 // super.x / super[x]: leaves the value (the property of the home object's
 // prototype; a getter on it runs with this)
+// The current value of super.x for a compound assignment (the key is
+// evaluated again: a computed key with side effects runs twice)
+void BytecodeGenerator::compileSuperPropertyRead(const Frontend::MemberExpr* expr) {
+    emitSuperProperty(expr);
+}
+
 void BytecodeGenerator::emitSuperProperty(const Frontend::MemberExpr* expr) {
     compileThisExpression(nullptr);
     emitActiveMethod(expr);

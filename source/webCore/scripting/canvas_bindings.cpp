@@ -403,9 +403,17 @@ CanvasRegistry::CanvasRegistry(VM* vm, Object* window) : vm_(vm) {
     root_ = new Object();
     if (vm_) vm_->setGlobal("__zepraCanvases__", Value::object(root_));
 
+    // Interface objects with prototypes: polyfills patch
+    // Path2D.prototype.roundRect (Twitch read it from an undefined prototype)
+    auto* path2dProto = new Object();
+    root_->set("path2dPrototype", Value::object(path2dProto));
+    context2dPrototype_ = new Object();
+    root_->set("context2dPrototype", Value::object(context2dPrototype_));
+
     // new Path2D(), new Path2D(path), new Path2D(svgPathData)
-    auto* path2dCtor = createNativeFunction("Path2D", [](Context*, const Args& a) -> Value {
+    auto* path2dCtor = createNativeFunction("Path2D", [path2dProto](Context*, const Args& a) -> Value {
         auto* obj = new Path2DObject();
+        obj->setPrototype(path2dProto);
         if (!a.empty()) {
             if (auto* other = objectAs<Path2DObject>(a[0])) *obj->path = *other->path;
             else if (a[0].isString()) *obj->path = NX::Path2D(a[0].toString());
@@ -418,8 +426,19 @@ CanvasRegistry::CanvasRegistry(VM* vm, Object* window) : vm_(vm) {
         });
         return Value::object(obj);
     }, 1);
+    path2dCtor->set("prototype", Value::object(path2dProto));
+    defineHidden(path2dProto, "constructor", Value::object(path2dCtor));
     if (vm_) vm_->setGlobal("Path2D", Value::object(path2dCtor));
     if (window) window->set("Path2D", Value::object(path2dCtor));
+
+    // CanvasRenderingContext2D: not constructible; for instanceof and patching
+    auto* context2dCtor = createNativeFunction("CanvasRenderingContext2D", [](Context*, const Args&) -> Value {
+        throw JSError("TypeError", "Illegal constructor");
+    }, 0);
+    context2dCtor->set("prototype", Value::object(context2dPrototype_));
+    defineHidden(context2dPrototype_, "constructor", Value::object(context2dCtor));
+    if (vm_) vm_->setGlobal("CanvasRenderingContext2D", Value::object(context2dCtor));
+    if (window) window->set("CanvasRenderingContext2D", Value::object(context2dCtor));
     installWebGL(window);
 }
 
@@ -555,6 +574,7 @@ void CanvasRegistry::decorate(Object* wrapper, DOMElement* canvas) {
 
 Object* CanvasRegistry::createContext2D(CanvasSurface& surface, Object* canvasWrapper) {
     auto* obj = new Object();
+    obj->setPrototype(context2dPrototype_);
     NX::CanvasRenderingContext2D* ctx = surface.context2d.get();
     // The JS values of fillStyle/strokeStyle (strings or gradient/pattern
     // objects) and their save() stack, kept on the object so the collector sees them

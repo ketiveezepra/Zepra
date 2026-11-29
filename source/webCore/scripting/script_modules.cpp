@@ -49,6 +49,9 @@ struct ScriptContext::ModuleRecord {
     enum class State { Evaluating, Evaluated, Errored };
     State state = State::Evaluating;
     Object* ns = nullptr;   // kept alive by moduleStore_
+    /// A module with top-level await: its body's promise (kept alive by
+    /// moduleStore_); import() settles once it does
+    Promise* evaluation = nullptr;
 };
 
 namespace {
@@ -331,17 +334,62 @@ Value ScriptContext::loadModule(const std::string& key, const std::string& baseU
             return stringValue(resolveModuleSpecifier(args.empty() ? std::string() : args[0].toString(), baseUrl));
         }, 1)));
 
-    Value thrown;
+    Value thrown, completion;
     bool ok = catchAsValue(vm_, [&] {
-        callValue(vm_, compiled.value, Value::undefined(),
-                  {Value::object(importFn), Value::object(exportFn), Value::object(meta)});
+        completion = callValue(vm_, compiled.value, Value::undefined(),
+                               {Value::object(importFn), Value::object(exportFn), Value::object(meta)});
     }, thrown);
     if (!ok) {
         fail(thrown);
         throw ThrownException(thrown);
     }
     record->state = ModuleRecord::State::Evaluated;
+    if (auto* evaluation = completion.isObject() ? dynamic_cast<Promise*>(completion.asObject()) : nullptr) {
+        // Top-level await: the rest of the body runs as its awaits settle
+        record->evaluation = evaluation;
+        moduleStore_->set("evaluation " + key, completion);
+        std::weak_ptr<ModuleRecord> weak = record;
+        evaluation->addNativeReactions([](const Value&) {}, [this, weak, key](const Value& reason) {
+            if (auto r = weak.lock()) r->state = ModuleRecord::State::Errored;
+            if (moduleStore_) moduleStore_->set("error " + key, reason);
+            std::string text = reason.toString();
+            if (reason.isObject() && !reason.isBigInt()) {
+                Value message = reason.asObject()->get("message");
+                Value name = reason.asObject()->get("name");
+                if (message.isString()) text = (name.isString() ? name.toString() + ": " : std::string()) + message.toString();
+            }
+            reportThrown(text + " (in module " + key + ")", reason);
+        });
+    }
     return Value::object(ns);
+}
+
+// import() fulfills with the namespace once the module has evaluated:
+// after its top-level awaits, if it has any
+void ScriptContext::settleWithModule(Object* promiseObject, const std::string& url, const Value& ns) {
+    auto* promise = static_cast<Promise*>(promiseObject);
+    auto it = modules_.find(url);
+    Promise* evaluation = it != modules_.end() ? it->second->evaluation : nullptr;
+    if (!evaluation || evaluation->state() == PromiseState::Fulfilled) {
+        promise->resolve(ns);
+        return;
+    }
+    if (evaluation->state() == PromiseState::Rejected) {
+        promise->reject(evaluation->result());
+        return;
+    }
+    // Kept alive (with the namespace) until the evaluation settles
+    std::string keep = "awaiting " + std::to_string(nextDynamicImport_++);
+    if (moduleStore_) moduleStore_->set(keep, Value::object(promise));
+    evaluation->addNativeReactions(
+        [this, promise, ns, keep](const Value&) {
+            promise->resolve(ns);
+            if (moduleStore_) moduleStore_->deleteProperty(keep);
+        },
+        [this, promise, keep](const Value& reason) {
+            promise->reject(reason);
+            if (moduleStore_) moduleStore_->deleteProperty(keep);
+        });
 }
 
 void ScriptContext::installModuleLoader() {
@@ -366,7 +414,10 @@ void ScriptContext::installModuleLoader() {
         if (modules_.count(url) || !scriptFetcher_) {
             Value ns;
             bool ok = catchAsValue(vm_, [&] { ns = importModule(url, url); }, thrown);
-            return Value::object(ok ? Promise::resolved(ns) : Promise::rejected(thrown));
+            if (!ok) return Value::object(Promise::rejected(thrown));
+            auto* settled = new Promise();
+            settleWithModule(settled, url, ns);
+            return Value::object(settled);
         }
         prefetchModule(url);
         auto* promise = new Promise();
@@ -402,7 +453,7 @@ void ScriptContext::settleDynamicImports() {
         runTask([&] {
             Value ns, thrown;
             bool ok = catchAsValue(vm_, [&] { ns = importModule(pending.url, pending.url); }, thrown);
-            if (ok) promise->resolve(ns);
+            if (ok) settleWithModule(promise, pending.url, ns);
             else promise->reject(thrown);
         }, "dynamic import");
         moduleStore_->deleteProperty("pending " + std::to_string(pending.id));

@@ -829,3 +829,16 @@ TEST(ComputedStyle, ResolvedValues) {
     EXPECT_EQ(cs("i", "flex"), "2 1 48px");
     EXPECT_EQ(cs("a", "flex"), "0 1 20px");
 }
+
+// Tailwind's `*, ::before, ::after { --tw-…: … }`: custom properties of a
+// pseudo-element resolve together, and one with no `content` stays none
+TEST(ComputedStyle, PseudoElementCustomProperties) {
+    Page page(R"HTML(<!DOCTYPE html><html><head><style>
+*, ::before, ::after { --a: 4px; --b: var(--a); --c: rgb(1, 2, 3) }
+#x::before { content: "x"; padding-left: var(--b); color: var(--c); --c: rgb(9, 9, 9) }
+</style></head><body><div id="x">t</div><div id="y">u</div></body></html>)HTML");
+    EXPECT_EQ(page.eval("var s = getComputedStyle(document.getElementById('x'), '::before');"
+                        "[s.content, s.paddingLeft, s.color, s.getPropertyValue('--b').trim(),"
+                        " getComputedStyle(document.getElementById('y'), '::after').content].join('|')"),
+              "\"x\"|4px|rgb(9, 9, 9)|4px|none");
+}
