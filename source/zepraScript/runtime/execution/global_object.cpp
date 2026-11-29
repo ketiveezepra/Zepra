@@ -16,6 +16,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <algorithm>
+#include "builtins/bigint.hpp"
 #include "builtins/promise_builtin.hpp"
 #include "builtins/console.hpp"
 #include "builtins/math.hpp"
@@ -473,6 +474,10 @@ void GlobalObject::initializeGlobalFunctions() {
     Builtins::defineHidden(this, "btoa", Value::object(Builtins::GlobalFunctions::createBtoa()));
     Builtins::defineHidden(this, "structuredClone",
                            Value::object(Builtins::StructuredClone::createFunction()));
+
+    // BigInt: BigInt primitives inherit from the VM's BigInt.prototype
+    set("BigInt", Value::object(Builtins::BigIntBuiltin::createBigIntConstructor(
+        vmOf(context_).intrinsic(VM::Intrinsic::BigInt))));
 
     // Symbol: the VM's Symbol.prototype is what symbol primitives inherit from
     set("Symbol", Value::object(Builtins::SymbolBuiltin::createSymbolConstructor(

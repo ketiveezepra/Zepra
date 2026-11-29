@@ -84,7 +84,10 @@ TEST_F(LanguageGaps, NumericSeparators) {
     EXPECT_EQ(run("r=1_0.5_0e1_0;"), "105000000000");
     EXPECT_FALSE(parses("1__0"));
     EXPECT_FALSE(parses("1_"));
-    EXPECT_FALSE(parses("10n"));  // BigInt is not supported: a SyntaxError, not 10
+    EXPECT_TRUE(parses("10n"));    // a BigInt literal
+    EXPECT_EQ(run("r=String(1_000n + 0x1_0n);"), "1016");
+    EXPECT_FALSE(parses("1.5n"));  // BigInts have no fraction or exponent
+    EXPECT_FALSE(parses("1e3n"));
 }
 
 TEST_F(LanguageGaps, LegacyOctalAndHex) {

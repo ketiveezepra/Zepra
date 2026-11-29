@@ -185,6 +185,12 @@ public:
      * @brief Compile a program to bytecode
      */
     std::unique_ptr<BytecodeChunk> compile(const Frontend::Program* program);
+    /// An ES module: the chunk returns the module function, which takes
+    /// (import, export, meta). import(specifier) returns the namespace of
+    /// another module, evaluated; export(name, getter) defines an export
+    /// (export("*", namespace) re-exports a namespace's names); meta is
+    /// import.meta. The function's body is the module's code, strict.
+    std::unique_ptr<BytecodeChunk> compileModule(const Frontend::Program* program);
     
     /**
      * @brief Get compilation errors
@@ -277,8 +283,22 @@ private:
         // with staticFields, static) fields on `this`
         const Frontend::ClassDecl* fieldClass = nullptr;
         bool staticFields = false;
+        // An ES module's top-level statements (compileModule)
+        const std::vector<Frontend::StmtPtr>* moduleBody = nullptr;
     };
     void compileFunction(const FunctionSource& source, Runtime::Function* fn);
+    // ES modules: the module function's state while its body compiles, and
+    // each imported name's namespace local (a hidden local of the module
+    // function) and export name ("*" for the namespace itself). Re-exports
+    // add hidden names of the same kind for their getters.
+    struct ModuleImport { std::string nsLocal; std::string imported; };
+    CompilerState* moduleState_ = nullptr;
+    std::unordered_map<std::string, ModuleImport> moduleImports_;
+    void compileModuleBody(const std::vector<Frontend::StmtPtr>& body);
+    /// Loads a module import binding's current value; false if `name` is none
+    bool emitModuleImport(const std::string& name);
+    /// Loads a hidden local of the module function (or undefined outside one)
+    void emitHiddenLoad(const std::string& name);
     int classDepth_ = 0;  // > 0 while compiling a class: its code is strict
     void compileClass(const Frontend::ClassDecl* decl);  // Leaves the constructor
     void compileClassExpression(const Frontend::ClassExpr* expr);

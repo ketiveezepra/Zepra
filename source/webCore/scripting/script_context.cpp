@@ -27,6 +27,7 @@
 #include <random>
 
 // ZepraScript internal headers
+#include "runtime/async/promise.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/execution/Sandbox.h"
@@ -191,6 +192,33 @@ void ScriptContext::initialize(DOMDocument* document) {
 
 ScriptResult ScriptContext::evaluate(const std::string& code, const std::string& filename, uint32_t firstLine) {
     return run(code, filename, nullptr, nullptr, firstLine);
+}
+
+ScriptResult ScriptContext::evaluateModuleScript(const std::string& code, const std::string& url, uint32_t firstLine) {
+    ScriptResult result;
+    if (!vm_ || !vmReady_) {
+        result.error = "script engine not ready";
+        return result;
+    }
+    std::string key = url.empty() ? pageUrl_ + "#inline-module-" + std::to_string(nextInlineModule_++) : url;
+    std::string base = url.empty() ? pageUrl_ : url;
+    auto t0 = std::chrono::steady_clock::now();
+    Zepra::Runtime::Value thrown;
+    bool ok;
+    {
+        ScriptRunGuard guard(vm_);
+        ok = Zepra::Runtime::catchAsValue(vm_, [&] { loadModule(key, base, code, firstLine); }, thrown);
+    }
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "[JS] module " << key << " (" << code.size() << "B, with its imports) total:" << us << "µs" << std::endl;
+    result.success = ok;
+    if (ok) {
+        result.value = "undefined";
+    } else {
+        result.error = thrown.toString();
+        reportThrown(result.error, thrown);
+    }
+    return result;
 }
 
 namespace {
@@ -698,6 +726,7 @@ void ScriptContext::setupGlobals() {
     }
     setupWindowGlobals();
     setupDocumentGlobals();
+    installModuleLoader();
     // Needs both window and document (kPlatformShims)
     ScriptResult shims = evaluate(kPlatformShims, "<zepra-platform-shims>");
     if (!shims.success) {

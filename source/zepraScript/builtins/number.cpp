@@ -8,6 +8,8 @@
 #include "builtins/number.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "runtime/objects/number_conversion.hpp"
+#include "runtime/builtins_api/bigint_object.hpp"
+#include "runtime/execution/vm.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -196,7 +198,13 @@ Function* NumberBuiltin::createIsFinite() {
 
 Function* NumberBuiltin::createNumberConstructor(Object* prototype, Function* parseFloat, Function* parseInt) {
     auto* constructor = new Function("Number", [prototype](const FunctionCallInfo& info) -> Value {
-        const double number = info.argumentCount() == 0 ? 0.0 : info.argument(0).toNumber();
+        // Number(1n) is 1: the one conversion of a BigInt to a number (ToNumeric)
+        Value argument = info.argument(0);
+        if (argument.isObject() && !argument.isBigInt()) {
+            if (Runtime::VM* vm = Runtime::VM::current()) argument = vm->toPrimitiveValue(argument, false);
+        }
+        const double number = info.argumentCount() == 0 ? 0.0
+                            : argument.isBigInt() ? argument.asBigInt()->toNumber() : argument.toNumber();
         // `new Number(x)` arrives with a fresh object that inherits from Number.prototype
         const Value self = info.thisValue();
         if (self.isObject() && self.asObject()->prototype() == prototype &&

@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <stdexcept>
 #include <cmath>
+#include <cstdlib>
+#include <cctype>
 #include <sstream>
 #include <iomanip>
 
@@ -37,21 +39,73 @@ public:
     BigInt() : negative_(false) { digits_.push_back(0); }
     
     explicit BigInt(int64_t value) {
-        if (value < 0) {
-            negative_ = true;
-            value = -value;
-        } else {
-            negative_ = false;
+        negative_ = value < 0;
+        // The magnitude as unsigned: -INT64_MIN does not fit an int64_t
+        uint64_t magnitude = negative_ ? ~static_cast<uint64_t>(value) + 1 : static_cast<uint64_t>(value);
+        if (magnitude == 0) digits_.push_back(0);
+        while (magnitude > 0) {
+            digits_.push_back(static_cast<Digit>(magnitude & DigitMax));
+            magnitude >>= DigitBits;
         }
-        
-        if (value == 0) {
-            digits_.push_back(0);
-        } else {
-            while (value > 0) {
-                digits_.push_back(static_cast<Digit>(value & DigitMax));
-                value >>= DigitBits;
-            }
+    }
+
+    static BigInt fromUint64(uint64_t magnitude) {
+        BigInt result;
+        result.digits_.clear();
+        if (magnitude == 0) result.digits_.push_back(0);
+        while (magnitude > 0) {
+            result.digits_.push_back(static_cast<Digit>(magnitude & DigitMax));
+            magnitude >>= DigitBits;
         }
+        return result;
+    }
+
+    /// The integer a finite, integral double holds exactly
+    static BigInt fromDouble(double value) {
+        BigInt result;
+        if (!(value == value) || value == 0 || std::isinf(value)) return result;
+        bool negative = value < 0;
+        double magnitude = std::fabs(value);
+        int exponent = 0;
+        double mantissa = std::frexp(magnitude, &exponent);   // magnitude = mantissa * 2^exponent
+        uint64_t bits = static_cast<uint64_t>(std::ldexp(mantissa, 53));
+        exponent -= 53;
+        result = fromUint64(bits);
+        result = exponent >= 0 ? result << exponent : result >> -exponent;
+        if (negative) result = result.negate();
+        return result;
+    }
+
+    /**
+     * StringToBigInt (ECMA-262 7.1.14): optional surrounding whitespace, then
+     * a decimal integer with an optional sign, or 0x/0o/0b digits; empty
+     * text is 0n. False when the text is anything else.
+     */
+    static bool parse(const std::string& text, BigInt& out) {
+        size_t begin = text.find_first_not_of(" \t\n\r\f\v");
+        if (begin == std::string::npos) { out = BigInt(); return true; }
+        size_t end = text.find_last_not_of(" \t\n\r\f\v") + 1;
+        std::string body = text.substr(begin, end - begin);
+        int radix = 10;
+        bool negative = false;
+        if (body.size() > 2 && body[0] == '0' && std::string("xXoObB").find(body[1]) != std::string::npos) {
+            char p = static_cast<char>(std::tolower(static_cast<unsigned char>(body[1])));
+            radix = p == 'x' ? 16 : p == 'o' ? 8 : 2;
+            body = body.substr(2);
+        } else if (!body.empty() && (body[0] == '+' || body[0] == '-')) {
+            negative = body[0] == '-';
+            body = body.substr(1);
+        }
+        if (body.empty()) return false;
+        for (char c : body) {
+            int digit = c >= '0' && c <= '9' ? c - '0'
+                      : c >= 'a' && c <= 'z' ? c - 'a' + 10
+                      : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 99;
+            if (digit >= radix) return false;
+        }
+        out = BigInt(body, radix);
+        if (negative) out = out.negate();
+        return true;
     }
     
     explicit BigInt(const std::string& str, int radix = 10) {
@@ -181,7 +235,7 @@ public:
     }
     
     BigInt operator~() const {
-        return ((*this) + BigInt(1)).negate();
+        return ((*this) + BigInt(1)).negate();   // -x - 1
     }
     
     BigInt operator<<(int shift) const {
@@ -213,6 +267,8 @@ public:
     BigInt operator>>(int shift) const {
         if (shift < 0) return *this << (-shift);
         if (shift == 0 || isZero()) return *this;
+        // Arithmetic shift rounds toward -infinity: -5n >> 1n is -3n
+        if (negative_) return ((abs() - BigInt(1)) >> shift).negate() - BigInt(1);
         
         int digitShift = shift / DigitBits;
         int bitShift = shift % DigitBits;
@@ -311,16 +367,35 @@ public:
     
     double toNumber() const {
         if (isZero()) return 0.0;
-        
-        double result = 0.0;
-        double multiplier = 1.0;
-        
-        for (size_t i = 0; i < digits_.size() && i < 3; ++i) {
-            result += digits_[i] * multiplier;
-            multiplier *= 4294967296.0;
+        if (bitLength() <= 53) {
+            double result = 0.0;
+            for (size_t i = digits_.size(); i-- > 0;) result = result * 4294967296.0 + digits_[i];
+            return negative_ ? -result : result;
         }
-        
-        return negative_ ? -result : result;
+        // Correctly rounded (strtod rounds to nearest, ties to even)
+        return std::strtod(toString(10).c_str(), nullptr);
+    }
+
+    /// The low 64 bits in two's complement (BigInt.asUintN(64, x))
+    uint64_t toUint64() const {
+        uint64_t magnitude = digits_[0];
+        if (digits_.size() > 1) magnitude |= static_cast<uint64_t>(digits_[1]) << 32;
+        return negative_ ? ~magnitude + 1 : magnitude;
+    }
+
+    /// x modulo 2^bits, as a non-negative value (BigInt.asUintN)
+    BigInt asUintN(uint64_t bits) const {
+        if (bits == 0) return BigInt();
+        BigInt mask = (BigInt(1) << static_cast<int>(bits)) - BigInt(1);
+        return *this & mask;
+    }
+
+    /// x modulo 2^bits, as a signed value (BigInt.asIntN)
+    BigInt asIntN(uint64_t bits) const {
+        if (bits == 0) return BigInt();
+        BigInt low = asUintN(bits);
+        BigInt half = BigInt(1) << static_cast<int>(bits - 1);
+        return low >= half ? low - (BigInt(1) << static_cast<int>(bits)) : low;
     }
     
     int64_t toInt64() const {
@@ -459,57 +534,88 @@ private:
         return result;
     }
     
+    // Magnitudes only: quotient and remainder of |dividend| / |divisor|
     static std::pair<BigInt, BigInt> divmod(const BigInt& dividend, const BigInt& divisor) {
         if (divisor.isZero()) {
             throw std::domain_error("Division by zero");
         }
-        
         if (compareMagnitudes(dividend, divisor) < 0) {
-            return {BigInt(0), dividend};
+            BigInt remainder = dividend;
+            remainder.negative_ = false;
+            return {BigInt(0), remainder};
         }
-        
-        BigInt quotient;
-        BigInt remainder = dividend;
-        remainder.negative_ = false;
-        
+
+        // One-digit divisor: short division
+        if (divisor.digits_.size() == 1) {
+            BigInt quotient;
+            quotient.digits_.assign(dividend.digits_.size(), 0);
+            DoubleDigit rem = 0;
+            const DoubleDigit d = divisor.digits_[0];
+            for (size_t i = dividend.digits_.size(); i-- > 0;) {
+                DoubleDigit cur = (rem << DigitBits) | dividend.digits_[i];
+                quotient.digits_[i] = static_cast<Digit>(cur / d);
+                rem = cur % d;
+            }
+            quotient.normalize();
+            return {quotient, fromUint64(rem)};
+        }
+
+        // Binary long division, one bit of the dividend at a time
         BigInt d = divisor;
         d.negative_ = false;
-        
-        int shift = 0;
-        while (compareMagnitudes(d << 1, remainder) <= 0) {
-            ++shift;
-        }
-        
-        while (shift >= 0) {
-            BigInt shifted = d << shift;
-            if (compareMagnitudes(remainder, shifted) >= 0) {
-                remainder = remainder - shifted;
-                quotient = quotient + (BigInt(1) << shift);
+        BigInt quotient;
+        quotient.digits_.assign(dividend.digits_.size(), 0);
+        BigInt remainder;
+        for (size_t bit = dividend.bitLength(); bit-- > 0;) {
+            remainder = remainder << 1;
+            if ((dividend.digits_[bit / DigitBits] >> (bit % DigitBits)) & 1) remainder.digits_[0] |= 1;
+            if (compareMagnitudes(remainder, d) >= 0) {
+                remainder = subtractMagnitudes(remainder, d);
+                quotient.digits_[bit / DigitBits] |= Digit(1) << (bit % DigitBits);
             }
-            --shift;
         }
-        
         quotient.normalize();
         remainder.normalize();
         return {quotient, remainder};
     }
-    
+
+    // Two's complement digits, sign-extended to `length` digits
+    std::vector<Digit> twosComplement(size_t length) const {
+        std::vector<Digit> out(length, 0);
+        for (size_t i = 0; i < digits_.size() && i < length; ++i) out[i] = digits_[i];
+        if (negative_ && !isZero()) {
+            DoubleDigit carry = 1;
+            for (size_t i = 0; i < length; ++i) {
+                DoubleDigit v = static_cast<DoubleDigit>(static_cast<Digit>(~out[i])) + carry;
+                out[i] = static_cast<Digit>(v);
+                carry = v >> DigitBits;
+            }
+        }
+        return out;
+    }
+
+    // &, | and ^ on the infinite two's complement forms (ECMA-262 6.1.6.2)
     template<typename Op>
     BigInt bitwiseOp(const BigInt& other, Op op) const {
-        size_t maxLen = std::max(digits_.size(), other.digits_.size());
+        size_t length = std::max(digits_.size(), other.digits_.size()) + 1;
+        std::vector<Digit> a = twosComplement(length), b = other.twosComplement(length);
         BigInt result;
-        result.digits_.resize(maxLen, 0);
-        
-        for (size_t i = 0; i < maxLen; ++i) {
-            Digit a = i < digits_.size() ? digits_[i] : 0;
-            Digit b = i < other.digits_.size() ? other.digits_[i] : 0;
-            result.digits_[i] = op(a, b);
+        result.digits_.assign(length, 0);
+        for (size_t i = 0; i < length; ++i) result.digits_[i] = op(a[i], b[i]);
+        if (result.digits_.back() & (Digit(1) << (DigitBits - 1))) {
+            // Negative: the magnitude is the two's complement of the bits
+            DoubleDigit carry = 1;
+            for (size_t i = 0; i < length; ++i) {
+                DoubleDigit v = static_cast<DoubleDigit>(static_cast<Digit>(~result.digits_[i])) + carry;
+                result.digits_[i] = static_cast<Digit>(v);
+                carry = v >> DigitBits;
+            }
+            result.negative_ = true;
         }
-        
         result.normalize();
         return result;
     }
-    
+
     bool negative_;
     std::vector<Digit> digits_;
 };

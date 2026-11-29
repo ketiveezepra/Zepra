@@ -93,3 +93,14 @@ generator_instanceof_function | (function(){ function* g(){ yield 1; } var it = 
 generator_prototype_shape | (function(){ function* g(){} var P = Object.getPrototypeOf(g.prototype); return !Object.prototype.hasOwnProperty.call(g.prototype, "constructor") && typeof P.next === "function" && P === Object.getPrototypeOf((function*(){}).prototype); })()
 generator_prototype_methods_inherited | (function(){ function* g(){ yield 2; } g.prototype.twice = function(){ return this.next().value * 2; }; return g().twice() === 4; })()
 generator_non_object_prototype_falls_back | (function(){ function* g(){ yield 3; } g.prototype = null; var it = g(); return it.next().value === 3 && it instanceof Object; })()
+bigint_literals | typeof 1n === "bigint" && 0xffn === 255n && 0o17n === 15n && 0b101n === 5n && 1_000n === 1000n && String(123456789012345678901234567890n + 1n) === "123456789012345678901234567891"
+bigint_arithmetic | 2n ** 64n === 18446744073709551616n && -7n / 2n === -3n && -7n % 2n === -1n && 10n - 3n * 2n === 4n && -(5n) === -5n
+bigint_bitwise | (-6n & 3n) === 2n && (-6n | 3n) === -5n && (-6n ^ 3n) === -7n && ~5n === -6n && (-5n >> 1n) === -3n && (1n << 70n) === 1180591620717411303424n
+bigint_update | (function(){ let x = 1n; x++; ++x; let o = { v: 5n }; const old = o.v--; return x === 3n && old === 5n && o.v === 4n; })()
+bigint_mixing_throws | (function(){ var e = []; try { 1n + 1; } catch (x) { e.push(x.name); } try { +1n; } catch (x) { e.push(x.name); } try { 1n >>> 1n; } catch (x) { e.push(x.name); } try { 1n / 0n; } catch (x) { e.push(x.name); } return e.join() === "TypeError,TypeError,TypeError,RangeError"; })()
+bigint_comparison | 10n == 10 && 10n == "10" && !(10n == 10.5) && 1n < 2 && !(2n < 1.5) && 1n < 1.5 && 3n > "2" && !0n && !!1n && 10n !== 10
+bigint_constructor | BigInt(9007199254740993) === 9007199254740992n && BigInt("  0x1F ") === 31n && BigInt(true) === 1n && (function(){ try { BigInt(1.5); } catch (e) { return e.name === "RangeError"; } })() && (function(){ try { new BigInt(1); } catch (e) { return e.name === "TypeError"; } })()
+bigint_methods | (255n).toString(16) === "ff" && (-255n).toString(2) === "-11111111" && Number(2n ** 64n) === 18446744073709552000 && BigInt.asUintN(64, -1n) === 18446744073709551615n && BigInt.asIntN(8, 255n) === -1n && Object.getPrototypeOf(1n) === BigInt.prototype && Object.prototype.toString.call(1n) === "[object BigInt]"
+bigint_strings | "x" + 10n === "x10" && `${2n ** 10n}` === "1024" && (function(){ try { JSON.stringify({ a: 1n }); } catch (e) { return e.name === "TypeError"; } })()
+bigint_fnv1a_hash | (function(){ let h = 0xcbf29ce484222325n; for (const c of "abc") { h ^= BigInt(c.charCodeAt(0)); h = BigInt.asUintN(64, h * 0x100000001b3n); } return h.toString(16) === "e71fa2190541574b"; })()
+primitive_get_prototype | Object.getPrototypeOf(1) === Number.prototype && Object.getPrototypeOf("") === String.prototype
