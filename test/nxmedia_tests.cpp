@@ -14,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <thread>
 
 using namespace nxmedia;
@@ -487,8 +488,7 @@ TEST_F(NxMediaPlayer, PauseFreezesTheClockAndSeekMovesIt) {
     EXPECT_DOUBLE_EQ(p.currentTime(), t);
 
     std::vector<MediaPlayer::Event> ev;
-    p.seek(1.5);
-    EXPECT_TRUE(p.seeking());
+    p.seek(1.5);   // the worker may finish it before we look
     ASSERT_TRUE(pumpUntil(p, [&] { return !p.seeking(); }, 2, &ev));
     EXPECT_TRUE(has(ev, MediaPlayer::Event::SeekDone));
     EXPECT_NEAR(p.currentTime(), 1.5, 1e-6);
@@ -607,4 +607,201 @@ TEST(NxAudioStream, QueuePlayFlushEnd) {
     nxaudio_stream_destroy(s);
     EXPECT_EQ(nxaudio_stream_queued(s), 0u);   // stale handle is harmless
     nxaudio_context_destroy(ctx);
+}
+
+// ------------------------------------------------------------- the HTML media element state machine
+
+#include "nxmedia/media_element.h"
+
+class NxMediaElement : public ::testing::Test {
+protected:
+    static void SetUpTestSuite() { MediaPlayer::setAudioOutputEnabled(false); }
+    static void TearDownTestSuite() { MediaPlayer::setAudioOutputEnabled(true); }
+
+    std::map<std::string, Bytes> files;
+    std::vector<std::string> fetched;
+    MediaFetcher fetcher() {
+        return [this](const std::string& url, std::function<void(FetchResult)> done) {
+            fetched.push_back(url);
+            FetchResult r;
+            auto it = files.find(url);
+            if (it == files.end()) { r.status = 404; }
+            else { r.ok = true; r.status = 200; r.data = it->second; r.url = url; }
+            std::thread([done, r] { done(r); }).detach();   // like the network: another thread
+        };
+    }
+    // Tick until `want` was dispatched (or timeout); returns all events.
+    std::vector<std::string> tickUntil(MediaElement& e, const std::string& want, double seconds = 3) {
+        std::vector<std::string> all;
+        auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+        while (std::chrono::steady_clock::now() < end) {
+            auto ev = e.tick();
+            all.insert(all.end(), ev.begin(), ev.end());
+            if (std::find(ev.begin(), ev.end(), want) != ev.end()) return all;
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        ADD_FAILURE() << "no '" << want << "' event";
+        return all;
+    }
+    static std::string join(const std::vector<std::string>& v) {
+        std::string s;
+        for (auto& x : v) s += (s.empty() ? "" : " ") + x;
+        return s;
+    }
+    static int indexOf(const std::vector<std::string>& v, const std::string& x) {
+        auto it = std::find(v.begin(), v.end(), x);
+        return it == v.end() ? -1 : int(it - v.begin());
+    }
+};
+
+TEST_F(NxMediaElement, LoadEventsInSpecOrder) {
+    files["a.wav"] = makeWav(8000, 1, std::vector<int16_t>(4000, 0));
+    MediaElement e(false, fetcher());
+    EXPECT_EQ(e.networkState(), MediaElement::NETWORK_EMPTY);
+    EXPECT_TRUE(std::isnan(e.duration()));
+    e.setSources({{"a.wav", ""}}, true);
+    EXPECT_EQ(e.networkState(), MediaElement::NETWORK_LOADING);
+    auto ev = tickUntil(e, "canplaythrough");
+    EXPECT_EQ(join(ev), "loadstart durationchange loadedmetadata loadeddata canplay canplaythrough progress suspend");
+    EXPECT_EQ(e.readyState(), MediaElement::HAVE_ENOUGH_DATA);
+    EXPECT_EQ(e.networkState(), MediaElement::NETWORK_IDLE);
+    EXPECT_NEAR(e.duration(), 0.5, 1e-9);
+    EXPECT_NEAR(e.bufferedEnd(), 0.5, 1e-9);
+    EXPECT_EQ(e.currentSrc(), "a.wav");
+    EXPECT_TRUE(e.paused());
+}
+
+TEST_F(NxMediaElement, PlayBeforeReadyWaitsThenPlaysToTheEnd) {
+    files["a.wav"] = makeWav(8000, 1, std::vector<int16_t>(2400, 0));   // 0.3 s
+    MediaElement e(false, fetcher());
+    e.setSources({{"a.wav", ""}}, true);
+    EXPECT_EQ(e.play(), "");
+    EXPECT_FALSE(e.paused());
+    auto ev = tickUntil(e, "ended");
+    // play and waiting right away, playing once ready, timeupdates, then the end
+    EXPECT_EQ(ev[1], "play");
+    EXPECT_EQ(ev[2], "waiting");
+    int playing = indexOf(ev, "playing"), canplay = indexOf(ev, "canplay");
+    EXPECT_GT(playing, canplay);
+    EXPECT_GT(std::count(ev.begin(), ev.end(), "timeupdate"), 1);
+    int ended = indexOf(ev, "ended");
+    EXPECT_EQ(ev[size_t(ended - 1)], "pause");
+    EXPECT_EQ(ev[size_t(ended - 2)], "timeupdate");
+    EXPECT_TRUE(e.paused());
+    EXPECT_TRUE(e.ended());
+    EXPECT_NEAR(e.currentTime(), 0.3, 1e-6);
+    auto played = e.played();
+    ASSERT_EQ(played.size(), 1u);
+    EXPECT_NEAR(played[0].second, 0.3, 0.02);
+}
+
+TEST_F(NxMediaElement, AutoplayAndPause) {
+    files["a.wav"] = makeWav(8000, 1, std::vector<int16_t>(16000, 0));
+    MediaElement e(false, fetcher());
+    e.setAutoplay(true);
+    e.setSources({{"a.wav", ""}}, true);
+    auto ev = tickUntil(e, "playing");
+    EXPECT_GT(indexOf(ev, "play"), indexOf(ev, "canplaythrough"));
+    EXPECT_FALSE(e.paused());
+    e.pause();
+    auto after = e.tick();
+    EXPECT_EQ(join(after), "timeupdate pause");
+    EXPECT_TRUE(e.paused());
+    EXPECT_TRUE(e.tick().empty());   // no timeupdates while paused
+}
+
+TEST_F(NxMediaElement, SeekingAndSeeked) {
+    files["a.wav"] = makeWav(8000, 1, std::vector<int16_t>(16000, 0));
+    MediaElement e(false, fetcher());
+    e.setCurrentTime(0.5);   // before metadata: becomes the start position
+    e.setSources({{"a.wav", ""}}, true);
+    auto ev = tickUntil(e, "seeked");
+    EXPECT_GT(indexOf(ev, "seeking"), indexOf(ev, "loadedmetadata"));
+    EXPECT_NEAR(e.currentTime(), 0.5, 1e-6);
+    e.setCurrentTime(1.25);
+    EXPECT_TRUE(e.seeking());
+    ev = tickUntil(e, "seeked");
+    EXPECT_EQ(join(ev), "seeking timeupdate seeked");
+    EXPECT_FALSE(e.seeking());
+    EXPECT_NEAR(e.currentTime(), 1.25, 1e-6);
+}
+
+TEST_F(NxMediaElement, VolumeMutedRateEvents) {
+    MediaElement e(false, fetcher());
+    e.setDefaultMuted(true);
+    EXPECT_TRUE(e.muted());
+    e.setVolume(0.5);
+    e.setVolume(0.5);   // unchanged: no event
+    e.setMuted(false);
+    e.setPlaybackRate(1.5);
+    EXPECT_EQ(join(e.tick()), "volumechange volumechange ratechange");
+    EXPECT_DOUBLE_EQ(e.volume(), 0.5);
+    EXPECT_DOUBLE_EQ(e.playbackRate(), 1.5);
+}
+
+TEST_F(NxMediaElement, MissingFileIsSrcNotSupported) {
+    MediaElement e(false, fetcher());
+    e.setSources({{"missing.mp3", ""}}, true);
+    auto ev = tickUntil(e, "error");
+    EXPECT_EQ(join(ev), "loadstart error");
+    EXPECT_EQ(e.errorCode(), MediaElement::MEDIA_ERR_SRC_NOT_SUPPORTED);
+    EXPECT_EQ(e.networkState(), MediaElement::NETWORK_NO_SOURCE);
+    EXPECT_NE(e.errorMessage().find("404"), std::string::npos);
+    EXPECT_EQ(e.play(), "NotSupportedError");
+}
+
+TEST_F(NxMediaElement, UndecodableFileIsAnError) {
+    files["junk.wav"] = std::make_shared<std::vector<uint8_t>>(500, uint8_t(1));
+    MediaElement e(false, fetcher());
+    e.setSources({{"junk.wav", ""}}, true);
+    tickUntil(e, "error");
+    EXPECT_EQ(e.errorCode(), MediaElement::MEDIA_ERR_SRC_NOT_SUPPORTED);
+}
+
+TEST_F(NxMediaElement, SourceChildrenSkipUnsupportedTypesAndFailures) {
+    files["b.wav"] = makeWav(8000, 1, std::vector<int16_t>(800, 0));
+    MediaElement e(false, fetcher());
+    e.setSources({{"a.xyz", "video/x-nope"}, {"gone.wav", "audio/wav"}, {"b.wav", "audio/wav"}}, false);
+    tickUntil(e, "loadedmetadata");
+    EXPECT_EQ(fetched, (std::vector<std::string>{"gone.wav", "b.wav"}));
+    EXPECT_EQ(e.currentSrc(), "b.wav");
+}
+
+TEST_F(NxMediaElement, ChangingSrcReloads) {
+    files["a.wav"] = makeWav(8000, 1, std::vector<int16_t>(800, 0));
+    files["b.wav"] = makeWav(8000, 1, std::vector<int16_t>(1600, 0));
+    MediaElement e(false, fetcher());
+    e.setSources({{"a.wav", ""}}, true);
+    tickUntil(e, "canplaythrough");
+    e.setSources({{"a.wav", ""}}, true);   // same: nothing happens
+    EXPECT_TRUE(e.tick().empty());
+    e.setSources({{"b.wav", ""}}, true);
+    auto ev = tickUntil(e, "loadedmetadata");
+    EXPECT_EQ(ev[0], "abort");
+    EXPECT_EQ(ev[1], "emptied");
+    EXPECT_EQ(ev[2], "loadstart");
+    EXPECT_NEAR(e.duration(), 0.2, 1e-9);
+}
+
+TEST_F(NxMediaElement, PreloadNoneWaitsForPlay) {
+    files["a.wav"] = makeWav(8000, 1, std::vector<int16_t>(800, 0));
+    MediaElement e(false, fetcher());
+    e.setPreloadNone(true);
+    e.setSources({{"a.wav", ""}}, true);
+    EXPECT_EQ(join(e.tick()), "loadstart suspend");
+    EXPECT_TRUE(fetched.empty());
+    e.play();
+    tickUntil(e, "playing");
+    EXPECT_EQ(fetched.size(), 1u);
+}
+
+TEST_F(NxMediaElement, RemovedFromDocumentPauses) {
+    files["a.wav"] = makeWav(8000, 1, std::vector<int16_t>(16000, 0));
+    MediaElement e(false, fetcher());
+    e.setSources({{"a.wav", ""}}, true);
+    e.play();
+    tickUntil(e, "playing");
+    e.setInDocument(false);
+    EXPECT_TRUE(e.paused());
+    EXPECT_EQ(join(e.tick()), "timeupdate pause");
 }

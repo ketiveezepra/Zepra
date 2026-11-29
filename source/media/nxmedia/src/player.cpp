@@ -358,6 +358,13 @@ struct MediaPlayer::Impl {
         }
         if (stream != NXAUDIO_INVALID_HANDLE) stats.audioUnderruns = nxaudio_stream_underruns(stream);
 
+        // Nobody is taking frames (a background tab doesn't call update()):
+        // drop the late ones so audio keeps flowing.
+        if (vq.size() >= kVideoQueueMax) {
+            double now = clockLocked();
+            while (vq.size() > 1 && vq[1].pts < now) { vq.pop_front(); ++stats.videoFramesDropped; }
+        }
+
         // 2. demux more?
         double pendingSec = streamRate ? double(pendingPcm.size() / 2) / streamRate : 0;
         bool audioHungry = audioTrack >= 0 && pendingSec < kAudioPendingLow;

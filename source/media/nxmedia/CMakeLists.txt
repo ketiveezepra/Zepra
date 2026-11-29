@@ -14,6 +14,7 @@ add_library(nxmedia STATIC
     src/codec/avcodec_backend.cpp
     src/codec/decoder_factory.cpp
     src/player.cpp
+    src/media_element.cpp
 )
 target_include_directories(nxmedia PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
