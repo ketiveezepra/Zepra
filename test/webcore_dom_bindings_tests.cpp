@@ -1771,14 +1771,14 @@ TEST(PlatformShims, SurveyedScriptApis) {
 }
 
 
-// Media elements without playback, constraint validation, FileList
-// (Spotify, Reddit, Stripe)
+// Media elements (NXMedia answers canPlayType), constraint validation,
+// FileList (Spotify, Reddit, Stripe)
 TEST(PlatformShims, MediaValidationAndFiles) {
     Page page("<html><body><form id=f><input id=i required><input id=e type=email value=x>"
               "<input id=n type=number min=2 value=1><input id=h type=hidden required><input id=file type=file></form></body></html>");
     EXPECT_EQ(page.eval(R"JS(
         var v = document.createElement('video'), r = [];
-        r.push(v.canPlayType('video/mp4'), v.paused, isNaN(v.duration), v.buffered.length, typeof v.load(), v.play() instanceof Promise);
+        r.push(v.canPlayType('audio/wav'), v.paused, isNaN(v.duration), v.buffered.length, typeof v.load(), v.play() instanceof Promise);
         v.currentTime = 3; v.muted = true; r.push(v.currentTime, v.muted, HTMLMediaElement.HAVE_ENOUGH_DATA);
         var i = document.getElementById('i'), invalids = 0;
         i.addEventListener('invalid', function () { invalids++; });
@@ -1791,7 +1791,7 @@ TEST(PlatformShims, MediaValidationAndFiles) {
         var files = document.getElementById('file').files;
         r.push(files instanceof FileList, files.length, i.files);
         r.join('|'))JS"),
-              "|true|true|0|undefined|true|3|true|4|true|false|Please fill out this field.|false|1|true|true|nope|false|true|true|true|false|false|true|0|");
+              "probably|true|true|0|undefined|true|3|true|4|true|false|Please fill out this field.|false|1|true|true|nope|false|true|true|true|false|false|true|0|");
 }
 
 
