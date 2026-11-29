@@ -2728,6 +2728,63 @@ TEST(PercentHeight, ResolvesThroughAnInlineBox) {
     EXPECT_FLOAT_EQ(inner.height, 100);
 }
 
+TEST(PercentBoxModel, PaddingAndMarginResolveAgainstContainingWidth) {
+    // <div style="width: 400px; padding: 10px"><div style="padding: 5% 10%; margin-top: 25%">
+    LayoutBox root;
+    LayoutBox& outer = addBox(root, LayoutType::Block);
+    outer.cssWidth = ZepraBrowser::LayoutLength::px(400);
+    outer.paddingLeft = outer.paddingRight = 10;
+    LayoutBox& inner = addBox(outer, LayoutType::Block);
+    inner.cssPadding[0] = inner.cssPadding[2] = ZepraBrowser::LayoutLength::pct(5);
+    inner.cssPadding[1] = inner.cssPadding[3] = ZepraBrowser::LayoutLength::pct(10);
+    inner.cssMargin[0] = ZepraBrowser::LayoutLength::pct(25);
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    // Every side takes the containing block's width (400), even top/bottom
+    EXPECT_FLOAT_EQ(inner.paddingTop, 20);
+    EXPECT_FLOAT_EQ(inner.paddingBottom, 20);
+    EXPECT_FLOAT_EQ(inner.paddingLeft, 40);
+    EXPECT_FLOAT_EQ(inner.paddingRight, 40);
+    EXPECT_FLOAT_EQ(inner.marginTop, 100);
+    EXPECT_FLOAT_EQ(inner.width, 400);
+    EXPECT_FLOAT_EQ(inner.height, 40);  // no content: just the padding
+
+    // A second pass (a relayout) gives the same values
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(inner.marginTop, 100);
+    EXPECT_FLOAT_EQ(inner.paddingLeft, 40);
+}
+
+TEST(InlineBlock, SpecifiedWidthDoesNotShrinkToContent) {
+    // <div style="width: 600px"><span style="display: inline-block; width: 40%">short</span>
+    //   <span style="display: inline-block">short</span>
+    LayoutBox root;
+    LayoutBox& outer = addBox(root, LayoutType::Block);
+    outer.cssWidth = ZepraBrowser::LayoutLength::px(600);
+    LayoutBox& sized = addBox(outer, LayoutType::InlineBlock);
+    sized.cssWidth = ZepraBrowser::LayoutLength::pct(40);
+    LayoutBox& sizedText = addBox(sized, LayoutType::Text);
+    sizedText.text = "short";
+    LayoutBox& autoBox = addBox(outer, LayoutType::InlineBlock);
+    LayoutBox& autoText = addBox(autoBox, LayoutType::Text);
+    autoText.text = "short";
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(sized.width, 240);
+    EXPECT_LT(autoBox.width, 240);
+    EXPECT_GT(autoBox.width, 0);
+}
+
+TEST(PercentBoxModel, PaddingTopRatioBoxThroughAnInlineBox) {
+    // The aspect-ratio trick: <div style="width: 300px"><a><div style="padding-top: 50%">
+    LayoutBox root;
+    LayoutBox& outer = addBox(root, LayoutType::Block);
+    outer.cssWidth = ZepraBrowser::LayoutLength::px(300);
+    LayoutBox& link = addBox(outer, LayoutType::Inline);
+    LayoutBox& ratio = addBox(link, LayoutType::Block);
+    ratio.cssPadding[0] = ZepraBrowser::LayoutLength::pct(50);
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(ratio.paddingTop, 150);
+}
+
 TEST(Cascade, ClearIsParsed) {
     StyledDoc d("<!doctype html><p id=a></p><p id=b></p><p id=c></p><p id=d></p><p id=e></p>",
                 "#a { clear: both } #b { clear: left } #c { clear: right } #d { clear: none } #e { clear: inline-end }");

@@ -928,6 +928,36 @@ struct PercentHeightBaseScope {
     explicit PercentHeightBaseScope(float base) : saved(s_percentHeightBase) { s_percentHeightBase = base; }
     ~PercentHeightBaseScope() { s_percentHeightBase = saved; }
 };
+
+// What percentage padding and margins of an inline box's children resolve
+// against: the content width of the block around them (an inline box is no
+// containing block). -1 outside any block.
+static thread_local float s_percentWidthBase = -1;
+
+struct PercentWidthBaseScope {
+    float saved;
+    explicit PercentWidthBaseScope(float base) : saved(s_percentWidthBase) { s_percentWidthBase = base; }
+    ~PercentWidthBaseScope() { s_percentWidthBase = saved; }
+};
+
+// Resolves a box's percentage and viewport-unit padding and margins against
+// its containing block width. Margins also become the box's specified ones,
+// so a later reset of the layout state keeps them.
+void resolveBoxModelLengths(LayoutBox& box, float containingWidth) {
+    float vpW = layoutViewportWidth(), vpH = layoutViewportHeight();
+    float* padding[4] = {&box.paddingTop, &box.paddingRight, &box.paddingBottom, &box.paddingLeft};
+    float* margin[4] = {&box.marginTop, &box.marginRight, &box.marginBottom, &box.marginLeft};
+    float* specMargin[4] = {&box.specMarginTop, &box.specMarginRight, &box.specMarginBottom, &box.specMarginLeft};
+    float base = std::max(0.0f, containingWidth);
+    for (int side = 0; side < 4; ++side) {
+        if (box.cssPadding[side].isSet())
+            *padding[side] = std::max(0.0f, box.cssPadding[side].resolve(base, box.fontSize, vpW, vpH));
+        if (box.cssMargin[side].isSet()) {
+            *margin[side] = box.cssMargin[side].resolve(base, box.fontSize, vpW, vpH);
+            *specMargin[side] = *margin[side];
+        }
+    }
+}
 }  // namespace
 
 void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
@@ -936,8 +966,13 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     if (++s_depth > 64) { --s_depth; return; }
     struct DepthGuard { ~DepthGuard() { --s_depth; } } guard;
 
-    // A pass over the whole tree starts from the boxes as built
-    if (s_depth == 1) resetLayoutState(box);
+    // A pass over the whole tree starts from the boxes as built; the root's
+    // own percentage padding and margins resolve against the viewport width
+    // it is given (everyone else's are resolved by their parent)
+    if (s_depth == 1) {
+        resetLayoutState(box);
+        resolveBoxModelLengths(box, containingWidth);
+    }
 
     // A percentage height becomes a length against a definite containing
     // block height, or auto without one; restored when this layout ends, as
@@ -967,6 +1002,10 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     PercentHeightBaseScope percentBase(childBase);
 
     if (box.type == LayoutType::Table) {
+        // Rows and cells: the table's width is not known yet, so their
+        // percentages take the table's containing block width
+        for (auto& child : box.children) resolveBoxModelLengths(child, containingWidth);
+        PercentWidthBaseScope widthBase(containingWidth);
         layoutTable(box, containingWidth, startY);
         return;
     }
@@ -1041,6 +1080,14 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     float lineWidth = 0;
     float contentWidth = box.width - box.paddingLeft - box.paddingRight - box.borderLeft - box.borderRight;
     if (contentWidth < 0) contentWidth = 0;
+
+    // Children's percentage padding and margins: against this box's content
+    // width, or, inside an inline box, against the block around it
+    float childWidthBase = contentWidth;
+    if (box.type == LayoutType::Inline && !box.isImage && !box.isInput && !box.isSelect && s_percentWidthBase >= 0)
+        childWidthBase = s_percentWidthBase;
+    for (auto& child : box.children) resolveBoxModelLengths(child, childWidthBase);
+    PercentWidthBaseScope widthBase(childWidthBase);
     
     // Flex containers: pre-loop pass handles all children at once
     // Pre-resolve min-height for flex justify-content centering
@@ -1741,8 +1788,10 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
                     float right = gc.x + gc.width + gc.marginRight;
                     maxChildRight = std::max(maxChildRight, right);
                 }
+                // (only an auto width shrinks: a specified one stays, CSS 2.1 §10.3.9)
                 float contentW = maxChildRight + child.paddingRight + child.borderRight;
-                if (contentW > 0 && contentW < availWidth)
+                bool definiteWidth = child.cssWidth.isSet() && !child.cssWidth.isAuto();
+                if (contentW > 0 && contentW < availWidth && !definiteWidth)
                     child.width = contentW;
             } else if (child.type == LayoutType::Inline && !wrappedRun && run.text.empty() &&
                        child.children.empty() && child.paddingLeft == 0 && child.paddingRight == 0 &&
@@ -1834,7 +1883,10 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     } // end else (block/inline flow)
     
     // Shrink-to-fit for InlineBlock wrappers (MUST be before text-align so we don't include huge X shifts)
-    if (box.type == LayoutType::InlineBlock || box.type == LayoutType::Inline) {
+    // (an inline-block with a specified width keeps it, CSS 2.1 §10.3.9)
+    bool shrinkable = box.type == LayoutType::Inline ||
+                      (box.type == LayoutType::InlineBlock && !(box.cssWidth.isSet() && !box.cssWidth.isAuto()));
+    if (shrinkable) {
         float maxRight = 0;
         for (const auto& child : box.children) {
             maxRight = std::max(maxRight, child.x + child.width + child.marginRight);

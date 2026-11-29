@@ -477,6 +477,7 @@ private:
     Function* functionOrThrow(const Value& callee, const std::string& what);
     Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, bool isConstruct);
     Value makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args);
+    Object* defaultGeneratorPrototype();
 
     // Async functions: the body runs as a resumable frame, the call returns its promise
     struct AsyncFunctionState;

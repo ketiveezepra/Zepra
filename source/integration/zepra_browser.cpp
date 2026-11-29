@@ -502,6 +502,12 @@ static LayoutBox* addChild(LayoutBox* parent) {
 }
 
 static std::unique_ptr<LayoutBox> g_layoutRoot;
+// The canvas background (CSS Backgrounds 3 §2.11.2): the root element's
+// background, or the body's when the root's is transparent. Set with the
+// layout tree; white when neither has one.
+static bool g_hasCanvasBg = false;
+static uint32_t g_canvasBgColor = 0xFFFFFF;
+static uint8_t g_canvasBgAlpha = 255;
 // Box screen positions are set while painting; hit-testing waits for a paint
 static bool g_layoutPainted = false;
 
@@ -1131,6 +1137,37 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
     }
 }
 
+// Percentage and viewport-unit padding and margins need the containing
+// block's width, so layout resolves them (resolveBoxModelLengths); until then
+// the box holds 0 for them. Plain lengths stay as copied. An inline box's
+// vertical margins do nothing, so it leaves those out.
+static void deferBoxModelLengths(ZepraBrowser::LayoutBox* box, const Zepra::WebCore::CSSComputedStyle& style,
+                                 bool margins = true, bool verticalMargins = true) {
+    using CU = Zepra::WebCore::CSSLength::Unit;
+    auto deferred = [](const Zepra::WebCore::CSSLength& len) {
+        return len.unit == CU::Percent || len.unit == CU::Vw || len.unit == CU::Vh;
+    };
+    const Zepra::WebCore::CSSLength* padding[4] = {&style.paddingTop, &style.paddingRight, &style.paddingBottom,
+                                                   &style.paddingLeft};
+    const Zepra::WebCore::CSSLength* margin[4] = {&style.marginTop, &style.marginRight, &style.marginBottom,
+                                                  &style.marginLeft};
+    float* paddingField[4] = {&box->paddingTop, &box->paddingRight, &box->paddingBottom, &box->paddingLeft};
+    float* marginField[4] = {&box->marginTop, &box->marginRight, &box->marginBottom, &box->marginLeft};
+    for (int side = 0; side < 4; ++side) {
+        box->cssPadding[side] = ZepraBrowser::LayoutLength::none();
+        box->cssMargin[side] = ZepraBrowser::LayoutLength::none();
+        if (deferred(*padding[side])) {
+            box->cssPadding[side] = cssToLayout(*padding[side]);
+            *paddingField[side] = 0;
+        }
+        bool vertical = side == 0 || side == 2;
+        if (margins && (verticalMargins || !vertical) && deferred(*margin[side])) {
+            box->cssMargin[side] = cssToLayout(*margin[side]);
+            *marginField[side] = 0;
+        }
+    }
+}
+
 // URL resolution helper - resolve relative URLs against base URL
 std::string resolveUrl(const std::string& base, const std::string& href) {
     if (href.empty()) return "";
@@ -1351,6 +1388,23 @@ static void rebuildLayoutTreeOnce() {
     g_layoutRoot->paddingBottom = 8;
     g_layoutRoot->width = (float)g_width;
     
+    // The canvas takes <html>'s background, else <body>'s
+    g_hasCanvasBg = false;
+    {
+        DOMElement* html = g_document->documentElement();
+        const CSSComputedStyle* htmlStyle = html && g_cssEngine ? g_cssEngine->getComputedStyle(html) : nullptr;
+        const CSSComputedStyle* bodyBgStyle =
+            g_document->body() && g_cssEngine ? g_cssEngine->getComputedStyle(g_document->body()) : nullptr;
+        const CSSComputedStyle* source = htmlStyle && !htmlStyle->backgroundColor.isTransparent() ? htmlStyle
+                                       : bodyBgStyle && !bodyBgStyle->backgroundColor.isTransparent() ? bodyBgStyle
+                                       : nullptr;
+        if (source) {
+            g_hasCanvasBg = true;
+            g_canvasBgColor = cssColorToRGB(source->backgroundColor);
+            g_canvasBgAlpha = static_cast<uint8_t>(source->backgroundColor.a);
+        }
+    }
+
     // Apply body CSS styles to layout root
     if (g_document->body()) {
         const CSSComputedStyle* bodyStyle = g_cssEngine->getComputedStyle(g_document->body());
@@ -1380,6 +1434,7 @@ static void rebuildLayoutTreeOnce() {
             g_layoutRoot->paddingBottom = bodyStyle->paddingBottom.value;
             g_layoutRoot->paddingLeft = bodyStyle->paddingLeft.value;
             g_layoutRoot->paddingRight = bodyStyle->paddingRight.value;
+            deferBoxModelLengths(g_layoutRoot.get(), *bodyStyle);
             
             // Dimensions
             g_layoutRoot->cssWidth = cssToLayout(bodyStyle->width);
@@ -2507,6 +2562,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     box->paddingBottom = ps->paddingBottom.value;
     box->paddingLeft = ps->paddingLeft.value;
     box->paddingRight = ps->paddingRight.value;
+    deferBoxModelLengths(box, *ps);
     box->borderTop = ps->borderTopWidth;
     box->borderRight = ps->borderRightWidth;
     box->borderBottom = ps->borderBottomWidth;
@@ -3241,6 +3297,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         imgBox->paddingRight = imgStyle->paddingRight.value;
                         imgBox->paddingBottom = imgStyle->paddingBottom.value;
                         imgBox->paddingLeft = imgStyle->paddingLeft.value;
+                        deferBoxModelLengths(imgBox, *imgStyle);
                         imgBox->borderTop = imgStyle->borderTopWidth;
                         imgBox->borderRight = imgStyle->borderRightWidth;
                         imgBox->borderBottom = imgStyle->borderBottomWidth;
@@ -3279,6 +3336,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     canvasBox->paddingBottom = cs->paddingBottom.value;
                     canvasBox->paddingLeft = cs->paddingLeft.value;
                     canvasBox->paddingRight = cs->paddingRight.value;
+                    deferBoxModelLengths(canvasBox, *cs);
                     canvasBox->borderTop = cs->borderTopWidth;
                     canvasBox->borderRight = cs->borderRightWidth;
                     canvasBox->borderBottom = cs->borderBottomWidth;
@@ -3420,6 +3478,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     blockBox->paddingBottom = childStyle->paddingBottom.value;
                     blockBox->paddingLeft = childStyle->paddingLeft.value;
                     blockBox->paddingRight = childStyle->paddingRight.value;
+                    deferBoxModelLengths(blockBox, *childStyle);
                     
                     // Dimensions — store raw CSSLength for deferred resolution in layoutBlock
                     blockBox->cssWidth = cssToLayout(childStyle->width);
@@ -3675,6 +3734,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     };
                     inlineBox->marginLeft = inlineMargin(childStyle->marginLeft);
                     inlineBox->marginRight = inlineMargin(childStyle->marginRight);
+                    deferBoxModelLengths(inlineBox, *childStyle, true, false);
                     inlineBox->noWrap = childStyle->whiteSpace == "nowrap" || childStyle->whiteSpace == "pre";
                     
                     inlineBox->borderTop = childStyle->borderTopWidth;
@@ -5473,13 +5533,13 @@ void render() {
             }
         }
     } else {
-        // Render loaded web content. The body's background propagates to the
-        // canvas (CSS Backgrounds 3 §2.11.2): it covers the whole viewport,
-        // not just the body box, so a dark page has no white gutter or tail.
+        // Render loaded web content. The root's (else the body's) background
+        // propagates to the canvas (CSS Backgrounds 3 §2.11.2): it covers the
+        // whole viewport, so a dark page has no white gutter or tail.
         uint32_t canvasColor = 0xFFFFFF;
-        if (g_layoutRoot && g_layoutRoot->hasBgColor && !g_isLoading && g_loadError.empty()) {
-            uint32_t c = g_layoutRoot->bgColor & 0xFFFFFF;
-            unsigned a = g_layoutRoot->bgAlpha;
+        if (g_layoutRoot && g_hasCanvasBg && !g_isLoading && g_loadError.empty()) {
+            uint32_t c = g_canvasBgColor & 0xFFFFFF;
+            unsigned a = g_canvasBgAlpha;
             auto blend = [&](unsigned ch) { return (ch * a + 255 * (255 - a)) / 255; };
             canvasColor = (blend((c >> 16) & 0xFF) << 16) | (blend((c >> 8) & 0xFF) << 8) | blend(c & 0xFF);
         }

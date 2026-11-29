@@ -2271,16 +2271,27 @@ Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
     throw std::runtime_error(what + " is not a function");
 }
 
+// %GeneratorPrototype%: where next/return/throw live. It inherits from
+// Object.prototype (through %IteratorPrototype%, which is not modelled), so
+// generator objects are objects: toString, hasOwnProperty, instanceof Object
+Object* VM::defaultGeneratorPrototype() {
+    Value ctor = getGlobal("Generator");
+    Value value = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
+    static Object* fallback = nullptr;
+    Object* proto = value.isObject() ? value.asObject()
+                  : (fallback ? fallback : (fallback = Builtins::GeneratorBuiltin::createGeneratorPrototype()));
+    if (!proto->prototype() && proto != intrinsic(Intrinsic::Object)) proto->setPrototype(intrinsic(Intrinsic::Object));
+    return proto;
+}
+
+// A generator object inherits from its function's current `prototype`
+// (so `g() instanceof g`), or %GeneratorPrototype% when that is not an
+// object (ECMA-262 OrdinaryCreateFromConstructor in EvaluateBody)
 Value VM::makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args) {
     auto* generator = new Builtins::GeneratorObject(fn, thisValue, args);
-    Value ctor = getGlobal("Generator");
-    Value proto = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
-    if (proto.isObject()) {
-        generator->setPrototype(proto.asObject());
-    } else {
-        static Object* generatorProto = Builtins::GeneratorBuiltin::createGeneratorPrototype();
-        generator->setPrototype(generatorProto);
-    }
+    ensurePrototypeObject(fn);
+    Value proto = fn->get("prototype");
+    generator->setPrototype(proto.isObject() ? proto.asObject() : defaultGeneratorPrototype());
     return Value::object(generator);
 }
 
@@ -2409,6 +2420,17 @@ Object* VM::ensurePrototypeObject(Function* fn) {
     if (fn->getOwnPropertyDescriptor("prototype")) {
         Value existing = fn->get("prototype");
         return existing.isObject() ? existing.asObject() : nullptr;
+    }
+    if (fn->isGenerator()) {
+        // A generator function's prototype inherits from %GeneratorPrototype%
+        // and has no constructor (ECMA-262 15.5.3 InstantiateGeneratorFunctionObject)
+        Object* proto = new Object();
+        proto->setPrototype(defaultGeneratorPrototype());
+        PropertyDescriptor protoDesc;
+        protoDesc.value = Value::object(proto);
+        protoDesc.attributes = PropertyAttribute::Writable;
+        fn->defineProperty("prototype", protoDesc);
+        return proto;
     }
     if (!fn->isCompiled() || !fn->isConstructor()) return nullptr;
     Object* proto = new Object();

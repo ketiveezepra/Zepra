@@ -89,3 +89,7 @@ trailing_comma_methods | (function(){ class A { m(a,) { return a; } } return new
 instanceof_primitive_no_prototype | ("x" instanceof (() => 1)) === false && (1 instanceof Object) === false
 instanceof_has_instance | (function(){ var Even = { [Symbol.hasInstance](n) { return n % 2 === 0; } }; class C { static [Symbol.hasInstance](v) { return v === 7; } } return (2 instanceof Even) && !(3 instanceof Even) && (7 instanceof C); })()
 instanceof_bound | (function(){ function A(){} var B = A.bind(null); return new A() instanceof B; })()
+generator_instanceof_function | (function(){ function* g(){ yield 1; } var it = g(); class A { *m(){} } var a = new A(); return it instanceof g && it instanceof Object && a.m() instanceof a.m && it.next().value === 1; })()
+generator_prototype_shape | (function(){ function* g(){} var P = Object.getPrototypeOf(g.prototype); return !Object.prototype.hasOwnProperty.call(g.prototype, "constructor") && typeof P.next === "function" && P === Object.getPrototypeOf((function*(){}).prototype); })()
+generator_prototype_methods_inherited | (function(){ function* g(){ yield 2; } g.prototype.twice = function(){ return this.next().value * 2; }; return g().twice() === 4; })()
+generator_non_object_prototype_falls_back | (function(){ function* g(){ yield 3; } g.prototype = null; var it = g(); return it.next().value === 3 && it instanceof Object; })()
