@@ -69,6 +69,8 @@
 #include "css/css_engine.hpp"
 #include "css/css_animations.hpp"
 #include "rendering/web_font_loader.hpp"
+#include "core/inflate.hpp"
+#include "core/brotli.hpp"
 #include "rendering/web_font_decoder.hpp"
 #include "css/ua_stylesheet.h"
 #include "css/media_query.hpp"
@@ -645,6 +647,38 @@ static Zepra::Networking::HttpMethod httpMethodFromString(const std::string& met
 
 // One HTTP(S) or file:// request, recorded in the tab's Network panel from
 // start to finish. Safe to call from any thread.
+// A body sent with Content-Encoding gzip, deflate or br, decoded. We ask
+// for identity, but CDNs compress anyway (Spotify's scripts arrived as
+// gzip bytes and failed to parse). A stream that does not decode is kept
+// as it came. Bodies are capped at 256 MB decoded.
+static void decodeContentEncoding(std::string& data, std::string encoding) {
+    std::transform(encoding.begin(), encoding.end(), encoding.begin(), ::tolower);
+    while (!encoding.empty() && std::isspace(static_cast<unsigned char>(encoding.back()))) encoding.pop_back();
+    while (!encoding.empty() && std::isspace(static_cast<unsigned char>(encoding.front()))) encoding.erase(encoding.begin());
+    if (encoding.empty() || encoding == "identity" || data.empty()) return;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+    constexpr size_t kMaxDecoded = size_t(256) << 20;
+    std::vector<uint8_t> out;
+    bool ok = false;
+    if (encoding == "gzip" || encoding == "x-gzip") {
+        ok = Zepra::Compress::inflateGzip(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
+    } else if (encoding == "deflate") {
+        // "deflate" is a zlib stream, but some servers send raw DEFLATE
+        ok = Zepra::Compress::inflateZlib(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
+        if (!ok) {
+            out.clear();
+            ok = Zepra::Compress::inflateRaw(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
+        }
+    } else if (encoding == "br") {
+        ok = Zepra::Compress::brotliDecode(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::BrotliStatus::Ok;
+    }
+    if (ok) {
+        data.assign(out.begin(), out.end());
+    } else {
+        std::cerr << "[Browser] could not decode a " << encoding << " response body; keeping it as sent" << std::endl;
+    }
+}
+
 HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& options) {
     HttpResponse response;
     
@@ -756,6 +790,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         } else {
             const auto& body = netResponse.body();
             response.data = std::string(body.begin(), body.end());
+            decodeContentEncoding(response.data, netResponse.header("Content-Encoding"));
         }
         
     } catch (const std::exception& e) {
@@ -1507,9 +1542,12 @@ static void rebuildLayoutTreeOnce() {
         ZepraBrowser::setRootPercentageBase(rootBase);
     }
 
+    const auto buildStart = std::chrono::steady_clock::now();
     if (g_document->body()) {
         buildLayoutFromDOM(g_document->body(), g_layoutRoot.get(), false, "", "");
     }
+    const auto buildMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - buildStart).count();
     
     // Count all boxes recursively
     std::function<int(const LayoutBox&)> countBoxes = [&](const LayoutBox& b) -> int {
@@ -1519,7 +1557,7 @@ static void rebuildLayoutTreeOnce() {
     };
     int totalBoxes = countBoxes(*g_layoutRoot);
     std::cout << "[Layout] Built layout tree: " << totalBoxes << " total boxes, "
-              << g_layoutRoot->children.size() << " direct children" << std::endl;
+              << g_layoutRoot->children.size() << " direct children (" << buildMs << " ms)" << std::endl;
     // ZEPRA_STYLE_STATS=1: what the style pass of this rebuild cost
     if (CSSEngine::styleStatsEnabled()) {
         const auto& st = g_cssEngine->styleStats();
@@ -1876,11 +1914,21 @@ static void pumpPageLoad() {
         return;
     }
     // A slice of script work, then the frame goes on (a single script can
-    // still take longer: scripts are not interrupted)
-    constexpr auto kScriptSlice = std::chrono::milliseconds(8);
+    // still take longer: scripts are not interrupted). The slice is as long
+    // as the rest of the last frame took (8..250 ms): on a big page whose
+    // restyle, layout and paint take a long time, a fixed 8 ms ran one
+    // script per frame and MDN took half a minute to start its scripts; this
+    // way the loading page splits its time about evenly with rendering.
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point lastSliceEnd;
+    const Clock::time_point sliceStart = Clock::now();
+    auto rest = lastSliceEnd == Clock::time_point{} ? std::chrono::milliseconds(0)
+              : std::chrono::duration_cast<std::chrono::milliseconds>(sliceStart - lastSliceEnd);
+    const auto scriptSlice = std::clamp(rest, std::chrono::milliseconds(8), std::chrono::milliseconds(250));
     load.scriptsStarted = true;
     const uint64_t versionBefore = Zepra::WebCore::domMutationVersion();
-    const bool parsed = g_scriptContext->advanceParsing(std::chrono::steady_clock::now() + kScriptSlice);
+    const bool parsed = g_scriptContext->advanceParsing(sliceStart + scriptSlice);
+    lastSliceEnd = Clock::now();
     // The parser added text: the web fonts it needs may be new
     if (Zepra::WebCore::domMutationVersion() != versionBefore) {
         if (PageResources* res = activePageResources()) res->fontsDirty = true;
@@ -2656,7 +2704,30 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
     // Process child nodes, as rendered: a shadow host's shadow tree, with
     // each <slot> replaced by the host children assigned to it
     addGeneratedContentBox(element, parentBox, "before");
-    const std::vector<DOMNode*> flatChildren = Zepra::WebCore::flatTreeChildren(element);
+    std::vector<DOMNode*> flatChildren = Zepra::WebCore::flatTreeChildren(element);
+    // A <slot> that is display: none (hidden, or styled so) renders nothing:
+    // the host children assigned to it (and its fallback) are left out
+    {
+        const DOMNode* source = element->shadowRoot() ? static_cast<const DOMNode*>(element->shadowRoot()) : element;
+        std::unordered_set<const DOMNode*> hiddenSlotted;
+        for (const auto& child : source->childNodes()) {
+            auto* slot = dynamic_cast<DOMElement*>(child.get());
+            if (!slot) continue;
+            std::string tag = slot->tagName();
+            if (tag != "SLOT" && tag != "slot") continue;
+            const CSSComputedStyle* slotStyle = g_cssEngine ? g_cssEngine->getComputedStyle(slot) : nullptr;
+#pragma push_macro("None")
+#undef None
+            if (!slotStyle || slotStyle->display != DisplayValue::None) continue;
+#pragma pop_macro("None")
+            for (DOMNode* assigned : Zepra::WebCore::assignedNodes(slot, true)) hiddenSlotted.insert(assigned);
+        }
+        if (!hiddenSlotted.empty()) {
+            flatChildren.erase(std::remove_if(flatChildren.begin(), flatChildren.end(),
+                                              [&](DOMNode* n) { return hiddenSlotted.count(n) > 0; }),
+                               flatChildren.end());
+        }
+    }
     for (size_t i = 0; i < flatChildren.size(); i++) {
         DOMNode* child = flatChildren[i];
         // Text boxes belong to this element; element children own their boxes

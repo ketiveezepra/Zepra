@@ -18,6 +18,26 @@
 namespace Zepra::Builtins {
 
 namespace {
+// Calls a callback the way script calls do: through the VM for script
+// functions (builtinFunction() is empty for them: calling it threw
+// std::bad_function_call, which reached pages as "TypeError: bad_function_call")
+Runtime::Value invokeCallback(Runtime::Function* fn, const Runtime::FunctionCallInfo& call) {
+    if (Runtime::VM* vm = Runtime::VM::current()) return vm->executeCallback(fn, call.thisValue(), call.arguments());
+    if (fn->builtinFunction()) return fn->builtinFunction()(call);
+    return Runtime::Value::undefined();
+}
+}  // namespace
+
+
+namespace {
+// ToPropertyKey as objects store keys: a symbol under its reserved name
+std::string objectKey(const Runtime::Value& key) {
+    return key.isSymbol() ? Runtime::symbolPropertyKey(key.asSymbol()) : key.toString();
+}
+}  // namespace
+
+
+namespace {
 
 // hasOwnProperty: stored on the object itself, plus the properties arrays
 // and functions provide without storing them
@@ -318,6 +338,17 @@ Runtime::Value ObjectBuiltin::getOwnPropertyNames(const Runtime::FunctionCallInf
     return Runtime::Value::object(new Runtime::Array(std::move(result)));
 }
 
+// Object.getOwnPropertySymbols(obj): Lit reads it for every element class
+Runtime::Value ObjectBuiltin::getOwnPropertySymbols(const Runtime::FunctionCallInfo& info) {
+    const Runtime::Value target = info.argument(0);
+    if (target.isNullOrUndefined()) throw Runtime::JSError("TypeError", "Cannot convert undefined or null to object");
+    std::vector<Runtime::Value> result;
+    if (target.isObject()) {
+        for (uint32_t id : target.asObject()->ownSymbolKeys()) result.push_back(Runtime::Value::symbol(id));
+    }
+    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+}
+
 // Object.getOwnPropertyDescriptor(obj, prop)
 Runtime::Value ObjectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionCallInfo& info) {
     if (info.argumentCount() < 2 || !info.argument(0).isObject()) {
@@ -325,7 +356,9 @@ Runtime::Value ObjectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionCa
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
-    std::string key = info.argument(1).toString();
+    // A symbol key is stored under its reserved name, not its description
+    std::string key = info.argument(1).isSymbol() ? Runtime::symbolPropertyKey(info.argument(1).asSymbol())
+                                                  : info.argument(1).toString();
     
     auto desc = obj->getOwnPropertyDescriptor(key);
     if (!desc) {
@@ -353,7 +386,9 @@ Runtime::Value ObjectBuiltin::defineProperty(const Runtime::FunctionCallInfo& in
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
-    std::string key = info.argument(1).toString();
+    // A symbol key is stored under its reserved name, not its description
+    std::string key = info.argument(1).isSymbol() ? Runtime::symbolPropertyKey(info.argument(1).asSymbol())
+                                                  : info.argument(1).toString();
     
     if (!info.argument(2).isObject()) {
         throw Runtime::JSError("TypeError", "Property description must be an object: " + info.argument(2).toString());
@@ -503,7 +538,7 @@ Runtime::Value ObjectBuiltin::hasOwn(const Runtime::FunctionCallInfo& info) {
         return Runtime::Value::boolean(false);
     }
     
-    return Runtime::Value::boolean(hasOwnKey(objVal.asObject(), keyVal.toString()));
+    return Runtime::Value::boolean(hasOwnKey(objVal.asObject(), objectKey(keyVal)));
 }
 
 // Object.groupBy(items, callback) - ES2024
@@ -537,7 +572,7 @@ Runtime::Value ObjectBuiltin::groupBy(const Runtime::FunctionCallInfo& info) {
             // Call callback(item, index)
             std::vector<Runtime::Value> args = {item, Runtime::Value::number(static_cast<double>(i))};
             Runtime::FunctionCallInfo callInfo(info.context(), Runtime::Value::undefined(), args);
-            Runtime::Value keyVal = callback->builtinFunction()(callInfo);
+            Runtime::Value keyVal = invokeCallback(callback, callInfo);
             std::string key = keyVal.toString();
             
             // Get or create group array
@@ -566,7 +601,7 @@ Runtime::Value ObjectBuiltin::hasOwnProperty(const Runtime::FunctionCallInfo& in
         return Runtime::Value::boolean(false);
     }
     
-    return Runtime::Value::boolean(hasOwnKey(thisVal.asObject(), info.argument(0).toString()));
+    return Runtime::Value::boolean(hasOwnKey(thisVal.asObject(), objectKey(info.argument(0))));
 }
 
 // Object.prototype.isPrototypeOf(obj)
@@ -594,7 +629,7 @@ Runtime::Value ObjectBuiltin::propertyIsEnumerable(const Runtime::FunctionCallIn
     }
     
     Runtime::Object* obj = thisVal.asObject();
-    std::string key = info.argument(0).toString();
+    std::string key = objectKey(info.argument(0));
     
     auto desc = obj->getOwnPropertyDescriptor(key);
     if (!desc) {
@@ -664,11 +699,25 @@ Runtime::Object* ObjectBuiltin::createObjectConstructor(Runtime::Context*) {
     objConstructor->set("freeze", Runtime::Value::object(new Runtime::Function("freeze", freeze, 1)));
     objConstructor->set("seal", Runtime::Value::object(new Runtime::Function("seal", seal, 1)));
     objConstructor->set("isFrozen", Runtime::Value::object(new Runtime::Function("isFrozen", isFrozen, 1)));
+    // Object.isExtensible / preventExtensions: a primitive is not extensible
+    // and is returned as it is (Vue's reactivity checks every object it wraps)
+    objConstructor->set("isExtensible", Runtime::Value::object(new Runtime::Function("isExtensible",
+        [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
+            const Runtime::Value target = info.argument(0);
+            return Runtime::Value::boolean(target.isObject() && !target.isBigInt() && target.asObject()->isExtensible());
+        }, 1)));
+    objConstructor->set("preventExtensions", Runtime::Value::object(new Runtime::Function("preventExtensions",
+        [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
+            const Runtime::Value target = info.argument(0);
+            if (target.isObject() && !target.isBigInt()) target.asObject()->preventExtensions();
+            return target;
+        }, 1)));
     objConstructor->set("isSealed", Runtime::Value::object(new Runtime::Function("isSealed", isSealed, 1)));
     objConstructor->set("create", Runtime::Value::object(new Runtime::Function("create", create, 2)));
     objConstructor->set("getPrototypeOf", Runtime::Value::object(new Runtime::Function("getPrototypeOf", getPrototypeOf, 1)));
     objConstructor->set("setPrototypeOf", Runtime::Value::object(new Runtime::Function("setPrototypeOf", setPrototypeOf, 2)));
     objConstructor->set("getOwnPropertyNames", Runtime::Value::object(new Runtime::Function("getOwnPropertyNames", getOwnPropertyNames, 1)));
+    objConstructor->set("getOwnPropertySymbols", Runtime::Value::object(new Runtime::Function("getOwnPropertySymbols", getOwnPropertySymbols, 1)));
     objConstructor->set("getOwnPropertyDescriptor", Runtime::Value::object(new Runtime::Function("getOwnPropertyDescriptor", getOwnPropertyDescriptor, 2)));
     objConstructor->set("defineProperty", Runtime::Value::object(new Runtime::Function("defineProperty", defineProperty, 3)));
     objConstructor->set("defineProperties", Runtime::Value::object(new Runtime::Function("defineProperties", defineProperties, 2)));

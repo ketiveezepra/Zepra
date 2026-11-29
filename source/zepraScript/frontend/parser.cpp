@@ -763,7 +763,11 @@ StmtPtr Parser::parseForStatement() {
         if (check(TokenType::LeftBrace) || check(TokenType::LeftBracket)) {
             loopVarId = parseBindingPattern();
         } else {
-            Token varName = consume(TokenType::Identifier, "Expected variable name or pattern");
+            if (!check(TokenType::Identifier) && !isContextualKeyword(currentToken_.type)) {
+                error(currentToken_, "Expected variable name or pattern");
+                throw ParseError("Expected variable name or pattern");
+            }
+            Token varName = advance();
             loopVarId = std::make_unique<IdentifierExpr>(varName.value, varName.start);
         }
         
@@ -808,8 +812,18 @@ StmtPtr Parser::parseForStatement() {
         
         // Handle multiple declarators
         while (match(TokenType::Comma)) {
-            Token name = consume(TokenType::Identifier, "Expected variable name");
-            ExprPtr varId = std::make_unique<IdentifierExpr>(name.value, name.start);
+            // A name or a pattern: `for (let i = 0, {length: n} = a; ...)`
+            ExprPtr varId;
+            if (check(TokenType::LeftBrace) || check(TokenType::LeftBracket)) {
+                varId = parseBindingPattern();
+            } else {
+                if (!check(TokenType::Identifier) && !isContextualKeyword(currentToken_.type)) {
+                    error(currentToken_, "Expected variable name");
+                    throw ParseError("Expected variable name");
+                }
+                Token name = advance();
+                varId = std::make_unique<IdentifierExpr>(name.value, name.start);
+            }
             ExprPtr varInit = nullptr;
             if (match(TokenType::Assign)) {
                 varInit = parseAssignmentExpression();
@@ -1495,6 +1509,10 @@ ExprPtr Parser::parseNewExpression() {
 }
 
 ExprPtr Parser::parsePrimaryExpression() {
+    // A `/` where an operand starts is a regex the lexer took for division
+    if (check(TokenType::Slash) || check(TokenType::SlashAssign)) {
+        currentToken_ = lexer_.rescanAsRegExp(currentToken_);
+    }
     // `#x in obj` (ergonomic brand check)
     if (check(TokenType::PrivateName)) {
         Token name = advance();
@@ -1778,10 +1796,26 @@ bool Parser::parseTemplateParts(std::vector<std::string>& cooked, std::vector<Ex
         auto exprSource = SourceCode::fromString(exprCode, "<template expression>");
         Parser exprParser(exprSource.get());
         exprParser.superFlag_ = superFlag_;  // `${super.x}` inside a method
-        ExprPtr expr = exprParser.parseExpression();
+        exprParser.inFunction_ = inFunction_;
+        exprParser.nestingDepth_ = nestingDepth_;
+        // `${this.#x}` inside a class: the sub-parser collects its private
+        // name references, which the enclosing class body resolves
+        if (!privateScopes_.empty()) exprParser.privateScopes_.push_back(PrivateScope{privateScopes_.back().id, {}, {}, {}});
+        ExprPtr expr;
+        try {
+            expr = exprParser.parseExpression();
+        } catch (const ParseError&) {
+            expr = nullptr;
+        }
         if (!expr || exprParser.hasErrors()) {
-            error("Invalid expression in template literal");
+            error("Invalid expression in template literal" +
+                  (exprParser.hasErrors() ? ": " + exprParser.errors().front() : std::string()));
             return false;
+        }
+        if (!privateScopes_.empty() && !exprParser.privateScopes_.empty()) {
+            PrivateScope& collected = exprParser.privateScopes_.front();
+            for (auto& ref : collected.identRefs) privateScopes_.back().identRefs.push_back(ref);
+            for (auto& ref : collected.literalRefs) privateScopes_.back().literalRefs.push_back(ref);
         }
         expressions.push_back(std::move(expr));
         pos = exprEnd + 1;

@@ -34,6 +34,7 @@ public:
     static Runtime::Value getPrototypeOf(const Runtime::FunctionCallInfo& info);
     static Runtime::Value setPrototypeOf(const Runtime::FunctionCallInfo& info);
     static Runtime::Value getOwnPropertyNames(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value getOwnPropertySymbols(const Runtime::FunctionCallInfo& info);
     static Runtime::Value getOwnPropertyDescriptor(const Runtime::FunctionCallInfo& info);
     static Runtime::Value defineProperty(const Runtime::FunctionCallInfo& info);
     static Runtime::Value defineProperties(const Runtime::FunctionCallInfo& info);

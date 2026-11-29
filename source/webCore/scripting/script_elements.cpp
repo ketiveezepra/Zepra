@@ -149,6 +149,12 @@ void ScriptContext::prepareScript(DOMElement* element, bool parserInserted, uint
     // An empty script waits for its text or src (it is prepared again then)
     if (!hasSrc && text.empty()) return;
     if (!domBindings_->isConnected(element)) return;
+    // An import map: its specifier mappings apply to the modules after it
+    if (element->hasAttribute("type") && trimmedLower(element->getAttribute("type")) == "importmap") {
+        element->setScriptAlreadyStarted(true);
+        if (!hasSrc) registerImportMap(text);
+        return;
+    }
     const ScriptKind kind = scriptKind(element);
     if (kind == ScriptKind::None) return;
     if (parserInserted) element->setScriptForceAsync(false);

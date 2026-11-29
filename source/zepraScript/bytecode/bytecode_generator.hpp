@@ -60,6 +60,15 @@ public:
     // every string constant) and spare vector capacity
     void finish();
 
+    /// What a call instruction calls, as source text ("e.define", "this.#x"):
+    /// the VM names it when the callee is not a function
+    void setCalleeName(size_t offset, std::string name) { calleeNames_.emplace_back(static_cast<uint32_t>(offset), std::move(name)); }
+    const std::string* calleeNameAt(size_t offset) const {
+        auto it = std::lower_bound(calleeNames_.begin(), calleeNames_.end(), offset,
+                                   [](const auto& entry, size_t at) { return entry.first < at; });
+        return it != calleeNames_.end() && it->first == offset ? &it->second : nullptr;
+    }
+
     // Debug
     void disassemble(const std::string& name) const;
     size_t disassembleInstruction(size_t offset) const;
@@ -76,6 +85,7 @@ private:
     };
     std::vector<LineRun> lineRuns_;
     std::shared_ptr<const std::string> sourceName_;
+    std::vector<std::pair<uint32_t, std::string>> calleeNames_;   // by code offset, ascending
 
     // Constant de-duplication
     std::unordered_map<std::string, size_t> stringConstants_;
@@ -167,6 +177,7 @@ struct CompilerState {
     struct Finally {
         const Frontend::BlockStmt* block = nullptr;
         size_t outerTryDepth = 0;    // tryDepth outside the try statement
+        size_t visibleLocals = 0;    // locals in scope at the try statement: the finally block sees only these
     };
     std::vector<Finally> finallies;
     std::string pendingLabel;        // Label for the loop being compiled next
@@ -287,6 +298,7 @@ private:
         const std::vector<Frontend::StmtPtr>* moduleBody = nullptr;
     };
     void compileFunction(const FunctionSource& source, Runtime::Function* fn);
+    void compileFinalizerOutside(const Frontend::BlockStmt* block, size_t visibleLocals);
     // ES modules: the module function's state while its body compiles, and
     // each imported name's namespace local (a hidden local of the module
     // function) and export name ("*" for the namespace itself). Re-exports
@@ -396,6 +408,7 @@ private:
     uint32_t lineOffset_ = 0;                        // firstLine - 1
     std::shared_ptr<const std::string> sourceName_;
 
+    uint32_t currentColumn_ = 0;   // of the statement or expression being compiled (errors)
     uint32_t recordedLine() const { return currentLine_ ? currentLine_ + lineOffset_ : 0; }
     void stampSource(BytecodeChunk& chunk) const { if (sourceName_) chunk.setSourceName(sourceName_); }
 };

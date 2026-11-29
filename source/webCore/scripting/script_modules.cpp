@@ -36,6 +36,7 @@
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -84,17 +85,108 @@ std::vector<std::string> requestedModules(const Frontend::Program* program) {
 
 }  // namespace
 
-// HTML's "resolve a module specifier", without import maps: a URL, or a
-// path starting with /, ./ or ../, against the referrer
-std::string ScriptContext::resolveModuleSpecifier(const std::string& specifier, const std::string& referrer) {
+namespace {
+
+// The URL a specifier names by itself ("/x", "./x", "../x" or an absolute
+// URL), resolved against `base`; "" for a bare specifier ("react")
+std::string urlLikeSpecifier(const std::string& specifier, const std::string& base) {
     bool relative = specifier.rfind("/", 0) == 0 || specifier.rfind("./", 0) == 0 || specifier.rfind("../", 0) == 0;
-    if (!relative && !hasScheme(specifier)) {
-        throw JSError("TypeError", "Failed to resolve module specifier \"" + specifier +
-                                   "\". Relative references must start with either \"/\", \"./\", or \"../\".");
+    if (!relative && !hasScheme(specifier)) return "";
+    PageUrl url = PageUrl::resolve(base, specifier);
+    return url.valid ? url.href() : "";
+}
+
+// An import map entry that applies to `specifier`: the exact key, else the
+// longest key ending in "/" that prefixes it (HTML 8.1.5.3 "resolve an
+// imports match"). The map is sorted longest key first.
+bool importsMatch(const std::string& specifier, const std::vector<std::pair<std::string, std::string>>& map, std::string& out) {
+    for (const auto& [key, address] : map) {
+        if (key == specifier) { out = address; return true; }
+        if (!key.empty() && key.back() == '/' && specifier.size() > key.size() &&
+            specifier.compare(0, key.size(), key) == 0) {
+            PageUrl url = PageUrl::resolve(address, specifier.substr(key.size()));
+            if (!url.valid) return false;
+            out = url.href();
+            return true;
+        }
     }
-    PageUrl url = PageUrl::resolve(referrer, specifier);
-    if (!url.valid) throw JSError("TypeError", "Invalid module URL \"" + specifier + "\"");
-    return url.withoutFragment();
+    return false;
+}
+
+}  // namespace
+
+// HTML's "resolve a module specifier": the import maps' scopes for the
+// referrer (most specific first), then their top-level imports, then the
+// specifier as a URL; a bare specifier nothing maps is a TypeError
+std::string ScriptContext::resolveModuleSpecifier(const std::string& specifier, const std::string& referrer) {
+    std::string asUrl = urlLikeSpecifier(specifier, referrer);
+    const std::string& normalized = asUrl.empty() ? specifier : asUrl;
+    std::string mapped;
+    for (const auto& [scope, map] : importMapScopes_) {
+        if (referrer.compare(0, scope.size(), scope) == 0 && importsMatch(normalized, map, mapped)) {
+            return PageUrl::parse(mapped).withoutFragment();
+        }
+    }
+    if (importsMatch(normalized, importMapImports_, mapped)) return PageUrl::parse(mapped).withoutFragment();
+    if (!asUrl.empty()) return PageUrl::parse(asUrl).withoutFragment();
+    throw JSError("TypeError", "Failed to resolve module specifier \"" + specifier +
+                               "\". Relative references must start with either \"/\", \"./\", or \"../\".");
+}
+
+// Reads an import map's JSON ({ "imports": {...}, "scopes": { prefix: {...} } }).
+// Keys that look like URLs and every address resolve against the page;
+// an address that is not a URL is ignored. A later map does not override
+// an entry an earlier one made.
+void ScriptContext::registerImportMap(const std::string& json) {
+    if (!vm_) return;
+    Value parsed, thrown;
+    bool ok = catchAsValue(vm_, [&] {
+        Value jsonObject = vm_->getGlobal("JSON");
+        Value parse = jsonObject.isObject() ? jsonObject.asObject()->get("parse") : Value::undefined();
+        parsed = callValue(vm_, parse, jsonObject, {stringValue(json)});
+    }, thrown);
+    if (!ok || !parsed.isObject()) {
+        std::cerr << "[JS] Ignored an import map that is not valid JSON" << std::endl;
+        return;
+    }
+    auto readMap = [&](const Value& value, ModuleSpecifierMap& into) {
+        if (!value.isObject()) return;
+        Object* object = value.asObject();
+        for (const std::string& key : object->getOwnPropertyNames()) {
+            Value address = object->get(key);
+            if (!address.isString() || key.empty()) continue;
+            std::string normalizedKey = urlLikeSpecifier(key, pageUrl_);
+            if (normalizedKey.empty()) normalizedKey = key;
+            std::string url = urlLikeSpecifier(address.toString(), pageUrl_);
+            if (url.empty()) continue;
+            if (normalizedKey.back() == '/' && url.back() != '/') continue;   // a prefix needs a prefix
+            bool known = false;
+            for (const auto& entry : into) known = known || entry.first == normalizedKey;
+            if (!known) into.emplace_back(normalizedKey, url);
+        }
+        std::stable_sort(into.begin(), into.end(), [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    };
+    Object* root = parsed.asObject();
+    readMap(root->get("imports"), importMapImports_);
+    Value scopes = root->get("scopes");
+    if (scopes.isObject()) {
+        for (const std::string& prefix : scopes.asObject()->getOwnPropertyNames()) {
+            PageUrl scopeUrl = PageUrl::resolve(pageUrl_, prefix);
+            if (!scopeUrl.valid) continue;
+            std::string scope = scopeUrl.href();
+            auto it = std::find_if(importMapScopes_.begin(), importMapScopes_.end(),
+                                   [&](const auto& entry) { return entry.first == scope; });
+            if (it == importMapScopes_.end()) {
+                importMapScopes_.emplace_back(scope, ModuleSpecifierMap{});
+                it = std::prev(importMapScopes_.end());
+            }
+            readMap(scopes.asObject()->get(prefix), it->second);
+        }
+        std::stable_sort(importMapScopes_.begin(), importMapScopes_.end(),
+                         [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    }
+    std::cout << "[JS] Import map: " << importMapImports_.size() << " import(s), "
+              << importMapScopes_.size() << " scope(s)" << std::endl;
 }
 
 void ScriptContext::prefetchModule(const std::string& url) {
@@ -256,19 +348,65 @@ void ScriptContext::installModuleLoader() {
     if (!vm_) return;
     // import(specifier) in any script: the compiled call passes the calling
     // module's import.meta (undefined in a classic script, whose specifiers
-    // resolve against the page)
+    // resolve against the page). A module not loaded yet is fetched in the
+    // background: the promise settles once it arrives (processTimers), so
+    // a page's chunks load side by side instead of each one blocking.
     auto* dynamicImport = createNativeFunction("import", [this](Context*, const std::vector<Value>& args) -> Value {
         std::string referrer = pageUrl_;
         if (args.size() > 1 && args[1].isObject()) {
             Value url = args[1].asObject()->get("url");
             if (url.isString()) referrer = url.toString();
         }
-        Value ns, thrown;
         std::string specifier = args.empty() ? std::string("undefined") : args[0].toString();
-        bool ok = catchAsValue(vm_, [&] { ns = importModule(specifier, referrer); }, thrown);
-        return Value::object(ok ? Promise::resolved(ns) : Promise::rejected(thrown));
+        std::string url;
+        Value thrown;
+        if (!catchAsValue(vm_, [&] { url = resolveModuleSpecifier(specifier, referrer); }, thrown)) {
+            return Value::object(Promise::rejected(thrown));
+        }
+        if (modules_.count(url) || !scriptFetcher_) {
+            Value ns;
+            bool ok = catchAsValue(vm_, [&] { ns = importModule(url, url); }, thrown);
+            return Value::object(ok ? Promise::resolved(ns) : Promise::rejected(thrown));
+        }
+        prefetchModule(url);
+        auto* promise = new Promise();
+        if (!moduleStore_) {
+            moduleStore_ = new Object();
+            vm_->setGlobal(" modules", Value::object(moduleStore_));
+        }
+        int id = nextDynamicImport_++;
+        moduleStore_->set("pending " + std::to_string(id), Value::object(promise));   // kept alive
+        pendingDynamicImports_.push_back({id, url, promise});
+        return Value::object(promise);
     }, 1);
     vm_->setGlobal(" import()", Value::object(dynamicImport));
+}
+
+void ScriptContext::settleDynamicImports() {
+    if (pendingDynamicImports_.empty() || !vm_) return;
+    // The ones whose source arrived (or whose module another import loaded)
+    std::vector<PendingDynamicImport> ready;
+    for (auto it = pendingDynamicImports_.begin(); it != pendingDynamicImports_.end();) {
+        auto fetch = modulePrefetch_.find(it->url);
+        bool arrived = modules_.count(it->url) || fetch == modulePrefetch_.end() ||
+                       fetch->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        if (arrived) {
+            ready.push_back(*it);
+            it = pendingDynamicImports_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const PendingDynamicImport& pending : ready) {
+        auto* promise = static_cast<Promise*>(pending.promise);
+        runTask([&] {
+            Value ns, thrown;
+            bool ok = catchAsValue(vm_, [&] { ns = importModule(pending.url, pending.url); }, thrown);
+            if (ok) promise->resolve(ns);
+            else promise->reject(thrown);
+        }, "dynamic import");
+        moduleStore_->deleteProperty("pending " + std::to_string(pending.id));
+    }
 }
 
 }  // namespace Zepra::WebCore

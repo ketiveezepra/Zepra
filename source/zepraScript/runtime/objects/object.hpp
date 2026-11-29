@@ -182,6 +182,8 @@ public:
 
     // Property enumeration
     std::vector<std::string> getOwnPropertyNames() const;
+    /// The ids of the symbols keying own properties, in insertion order
+    std::vector<uint32_t> ownSymbolKeys() const;
     std::vector<std::string> keys() const;  // Enumerable only
     std::vector<std::string> orderedNamedKeys() const;  // Named keys, insertion order
     

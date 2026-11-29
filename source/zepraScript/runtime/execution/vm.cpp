@@ -353,6 +353,7 @@ void VM::run() {
             }
         }
         
+        instructionStart_ = ip_;
         Opcode op = static_cast<Opcode>(readByte());
         try {
             dispatch(op);
@@ -945,7 +946,7 @@ void VM::dispatch(Opcode op) {
             uint8_t argCount = readByte();
             std::vector<Value> args = takeArguments(argCount);
             Value callee = pop();
-            invoke(functionOrThrow(callee, describeForError(callee)), Value::undefined(), std::move(args));
+            invoke(functionOrThrow(callee, describeCallee(callee)), Value::undefined(), std::move(args));
             break;
         }
 
@@ -996,7 +997,8 @@ void VM::dispatch(Opcode op) {
 
             Value method = getProperty(receiver, methodName);
             if (!method.isObject() || !method.asObject()->isFunction()) {
-                throw std::runtime_error(describeForError(receiver) + "." + methodName +
+                const std::string* name = chunk_->calleeNameAt(instructionStart_);
+                throw std::runtime_error((name ? *name : describeForError(receiver) + "." + methodName) +
                                          " is not a function");
             }
             invoke(static_cast<Function*>(method.asObject()), receiver, std::move(args));
@@ -1489,7 +1491,7 @@ void VM::dispatch(Opcode op) {
             std::vector<Value> args = takeArguments(argCount);
             Value callee = pop();
             Value thisValue = pop();
-            invoke(functionOrThrow(callee, describeForError(callee)), thisValue, std::move(args));
+            invoke(functionOrThrow(callee, describeCallee(callee)), thisValue, std::move(args));
             break;
         }
 
@@ -1498,7 +1500,7 @@ void VM::dispatch(Opcode op) {
             Value argsArray = pop();
             Value callee = pop();
             Value thisValue = pop();
-            invoke(functionOrThrow(callee, describeForError(callee)), thisValue, arrayElements(argsArray));
+            invoke(functionOrThrow(callee, describeCallee(callee)), thisValue, arrayElements(argsArray));
             break;
         }
 
@@ -2278,6 +2280,15 @@ std::vector<Value> VM::arrayElements(const Value& array) {
         }
     }
     return {};
+}
+
+// The callee of the call being run as its source text when the compiler
+// recorded it ("e.define"), else a description of the value
+std::string VM::describeCallee(const Value& callee) const {
+    if (chunk_) {
+        if (const std::string* name = chunk_->calleeNameAt(instructionStart_)) return *name;
+    }
+    return describeForError(callee);
 }
 
 Function* VM::functionOrThrow(const Value& callee, const std::string& what) {

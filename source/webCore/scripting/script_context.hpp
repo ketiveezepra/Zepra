@@ -524,6 +524,17 @@ private:
     /// Module fetches started ahead of the imports that need them
     std::unordered_map<std::string, std::shared_future<ScriptFetchResult>> modulePrefetch_;
     void installModuleLoader();
+    /// Import maps (<script type="importmap">): specifier -> URL, the
+    /// top-level ones and those of each scope (a URL prefix of the referrer)
+    using ModuleSpecifierMap = std::vector<std::pair<std::string, std::string>>;   // longest key first
+    ModuleSpecifierMap importMapImports_;
+    std::vector<std::pair<std::string, ModuleSpecifierMap>> importMapScopes_;      // longest scope first
+    void registerImportMap(const std::string& json);
+    /// import() calls waiting for their module's source (settled by processTimers)
+    struct PendingDynamicImport { int id; std::string url; Zepra::Runtime::Object* promise; };
+    std::vector<PendingDynamicImport> pendingDynamicImports_;
+    int nextDynamicImport_ = 1;
+    void settleDynamicImports();
     std::string resolveModuleSpecifier(const std::string& specifier, const std::string& referrer);
     void prefetchModule(const std::string& url);
     ScriptFetchResult fetchModuleSource(const std::string& url);

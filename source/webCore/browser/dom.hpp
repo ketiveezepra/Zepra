@@ -270,6 +270,13 @@ public:
     void removeAttribute(const std::string& name);
     bool hasAttribute(const std::string& name) const;
     const std::unordered_map<std::string, std::string>& attributes() const { return attributes_; }
+    /// An attribute's value without copying it ("" when absent); valid until
+    /// the attribute changes. Selector matching reads class and id this way.
+    const std::string& attributeRef(const std::string& name) const {
+        static const std::string empty;
+        auto it = attributes_.find(name);
+        return it != attributes_.end() ? it->second : empty;
+    }
     
     // ID/Class shortcuts
     std::string id() const { return getAttribute("id"); }

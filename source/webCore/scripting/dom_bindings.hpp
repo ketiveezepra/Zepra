@@ -271,6 +271,7 @@ private:
     Zepra::Runtime::Object* focusEventProto_ = nullptr;
     Zepra::Runtime::Object* submitEventProto_ = nullptr;
     Zepra::Runtime::Object* listItemFn_ = nullptr;  // item(i) on the arrays standing in for NodeLists
+    Zepra::Runtime::Object* listNamedItemFn_ = nullptr;  // namedItem(name) on element lists (HTMLCollection)
     Zepra::Runtime::Object* attrNamedItemFn_ = nullptr;  // getNamedItem(name) on element.attributes
     Zepra::Runtime::Object* allCollection_ = nullptr;    // document.all (one falsy HTMLAllCollection)
     /// Per-tag interfaces (HTMLDivElement, HTMLCanvasElement, ...) by lowercase tag

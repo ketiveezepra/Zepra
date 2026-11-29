@@ -92,6 +92,11 @@ bool Object::set(const std::string& key, Value value) {
     
     // Shape transition on new property (not on update)
     bool isNew = properties_.find(key) == properties_.end();
+    // A non-extensible object takes no new properties (private fields are
+    // still added: they are not properties)
+    if (isNew && !extensible_ && descIt == descriptors_.end() && key.compare(0, 10, "@@private:") != 0) {
+        return false;
+    }
     properties_[key] = value;
     if (isNew) {
         // Assign slot index for IC offset access
@@ -110,6 +115,7 @@ bool Object::set(const std::string& key, Value value) {
 static constexpr size_t kMaxDenseGap = size_t(1) << 16;
 
 bool Object::set(uint32_t index, Value value) {
+    if (!extensible_ && (index >= elements_.size() || elements_[index].isUndefined())) return false;
     if (index >= elements_.size()) {
         if (index - elements_.size() > kMaxDenseGap) {
             return set(std::to_string(index), value);
@@ -302,6 +308,19 @@ std::vector<std::string> Object::getOwnPropertyNames() const {
     }
 
     return names;
+}
+
+std::vector<uint32_t> Object::ownSymbolKeys() const {
+    std::vector<uint32_t> symbols;
+    if (objectType_ == ObjectType::Proxy) return symbols;
+    static const std::string prefix = "@@symbol:";
+    for (const std::string& key : orderedNamedKeys()) {
+        if (key.compare(0, prefix.size(), prefix) != 0) continue;
+        char* end = nullptr;
+        unsigned long id = std::strtoul(key.c_str() + prefix.size(), &end, 10);
+        if (end && *end == '\0') symbols.push_back(static_cast<uint32_t>(id));
+    }
+    return symbols;
 }
 
 void Object::makeOwnPropertiesNonEnumerable() {
