@@ -2060,12 +2060,38 @@ void BytecodeGenerator::compileUnaryExpression(const Frontend::UnaryExpr* expr) 
         if (target->type() == Frontend::NodeType::MemberExpression) {
             const auto* member = static_cast<const Frontend::MemberExpr*>(target);
             compileExpression(member->object());
+            // delete a?.b: a null or undefined `a` short-circuits to true
+            // (Nuxt's `delete i.props?.ref` threw "Cannot convert null to object")
+            // (an optional link earlier in the chain, `delete a?.b.c`, is
+            // treated alike when the object comes out null or undefined)
+            bool optionalChain = member->isOptional();
+            for (const Frontend::Expression* link = member->object(); link && !optionalChain;) {
+                if (link->type() == Frontend::NodeType::MemberExpression) {
+                    const auto* m = static_cast<const Frontend::MemberExpr*>(link);
+                    optionalChain = m->isOptional();
+                    link = m->object();
+                } else if (link->type() == Frontend::NodeType::CallExpression) {
+                    const auto* c = static_cast<const Frontend::CallExpr*>(link);
+                    optionalChain = c->isOptional();
+                    link = c->callee();
+                } else {
+                    break;
+                }
+            }
+            size_t nilJump = optionalChain ? emitJump(Opcode::OP_JUMP_IF_NIL) : SIZE_MAX;
             if (member->isComputed()) {
                 compileExpression(member->property());
                 emit(Opcode::OP_DELETE_ELEMENT);
             } else {
                 emitNameOperand(Opcode::OP_DELETE_PROPERTY,
                     static_cast<const Frontend::IdentifierExpr*>(member->property())->name());
+            }
+            if (nilJump != SIZE_MAX) {
+                size_t doneJump = emitJump(Opcode::OP_JUMP);
+                patchJump(nilJump);
+                emit(Opcode::OP_POP);
+                emit(Opcode::OP_TRUE);
+                patchJump(doneJump);
             }
         } else if (target->type() == Frontend::NodeType::Identifier) {
             emit(Opcode::OP_FALSE);  // Declared bindings cannot be deleted
