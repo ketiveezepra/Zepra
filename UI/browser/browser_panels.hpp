@@ -11,10 +11,14 @@
 // apart.
 
 #include <cerrno>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <spawn.h>
 #include <sys/wait.h>
 
 extern char** environ;
+#endif
 
 namespace UD = ZepraBrowser::UserData;
 namespace DL = ZepraBrowser::Downloads;
@@ -110,14 +114,27 @@ static void recordHistoryVisit(const std::string& url, const std::string& title)
 /// Opens a file or folder with the desktop's default application
 static void openExternally(const std::string& path) {
     std::thread([path]() {
+#ifdef _WIN32
+        // Explorer opens a folder, or a file with its default application.
+        // The spawn functions join arguments with spaces, so quote the path.
+        std::string quoted = "\"" + path + "\"";
+        if (_spawnlp(_P_WAIT, "explorer.exe", "explorer.exe", quoted.c_str(), nullptr) == -1)
+            std::cerr << "[Browser] explorer failed for " << path << std::endl;
+#else
+#ifdef __APPLE__
+        const char* opener = "open";
+#else
+        const char* opener = "xdg-open";
+#endif
         pid_t pid;
-        const char* argv[] = {"xdg-open", path.c_str(), nullptr};
-        if (posix_spawnp(&pid, "xdg-open", nullptr, nullptr, const_cast<char* const*>(argv), environ) == 0) {
+        const char* argv[] = {opener, path.c_str(), nullptr};
+        if (posix_spawnp(&pid, opener, nullptr, nullptr, const_cast<char* const*>(argv), environ) == 0) {
             int status;
             waitpid(pid, &status, 0);
         } else {
-            std::cerr << "[Browser] xdg-open failed for " << path << std::endl;
+            std::cerr << "[Browser] " << opener << " failed for " << path << std::endl;
         }
+#endif
     }).detach();
 }
 
