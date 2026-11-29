@@ -1817,7 +1817,17 @@ const char* const kPlatformShims = R"JS(
       return 'Node';
     };
     if (typeof Node !== 'undefined' && !Object.getOwnPropertyDescriptor(Node.prototype, Symbol.toStringTag)) {
-      Object.defineProperty(Node.prototype, Symbol.toStringTag, { get: function () { return tagOf(this); }, configurable: true });
+      // Interface prototypes themselves (HTMLElement.prototype, or objects made
+      // with Object.create(Node.prototype)) are not nodes: name them by their
+      // constructor, as each interface's own tag would
+      Object.defineProperty(Node.prototype, Symbol.toStringTag, { get: function () {
+        try { return tagOf(this); } catch (e) {}
+        for (var o = this; o; o = Object.getPrototypeOf(o)) {
+          var c = Object.prototype.hasOwnProperty.call(o, 'constructor') && o.constructor;
+          if (typeof c === 'function' && c.name) return c.name;
+        }
+        return 'Node';
+      }, configurable: true });
     }
     var tag = function (target, name) {
       try { if (target && !Object.getOwnPropertyDescriptor(target, Symbol.toStringTag)) Object.defineProperty(target, Symbol.toStringTag, { value: name, configurable: true }); } catch (e) {}

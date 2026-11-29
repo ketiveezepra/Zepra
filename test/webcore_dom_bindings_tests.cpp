@@ -1657,3 +1657,26 @@ TEST(DomObjects, ToStringTags) {
          t(document.getElementById('s')), t(new Event('x')), t(localStorage)].join('|'))JS"),
               "[object HTMLDivElement]|[object HTMLDocument]|[object HTMLDivElement]|[object Window]|[object NodeList]|[object SVGSVGElement]|[object Event]|[object Storage]");
 }
+
+// Concert ads (The Verge), BBC and Microsoft read the tag of interface
+// prototypes: the Node.prototype getter threw "Illegal invocation"
+TEST(DomObjects, ToStringTagOnPrototypes) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var t = x => Object.prototype.toString.call(x);
+        [t(HTMLElement.prototype), t(Node.prototype), t(Object.create(Element.prototype))].join('|'))JS"),
+              "[object HTMLElement]|[object Node]|[object Element]");
+}
+
+// Twitch's polyfills patch Path2D.prototype.roundRect and
+// CanvasRenderingContext2D.prototype: both need real prototypes
+TEST(Canvas, InterfacePrototypes) {
+    Page page("<html><body><canvas id=c></canvas></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var ctx = document.getElementById('c').getContext('2d');
+        Path2D.prototype.extra = function () { return 7; };
+        CanvasRenderingContext2D.prototype.extra2 = function () { return 8; };
+        [typeof Path2D.prototype.roundRect, new Path2D() instanceof Path2D, new Path2D().extra(),
+         ctx instanceof CanvasRenderingContext2D, ctx.extra2(), typeof ctx.fillRect].join())JS"),
+              "undefined,true,7,true,8,function");
+}
