@@ -184,6 +184,17 @@ endif()
 add_test(NAME ZepraEngineTests COMMAND zepra_engine_tests)
 
 # =============================================================================
+# NXMedia: demuxers, decoders, canPlayType, the player (fixtures in test/media)
+# =============================================================================
+if(TARGET nxmedia)
+    add_executable(nxmedia_tests nxmedia_tests.cpp)
+    target_link_libraries(nxmedia_tests nxmedia GTest::gtest GTest::gtest_main)
+    target_compile_definitions(nxmedia_tests PRIVATE NXMEDIA_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/media")
+    add_test(NAME NxMediaTests COMMAND nxmedia_tests)
+    set_tests_properties(NxMediaTests PROPERTIES ENVIRONMENT "NXAUDIO_BACKEND=null")
+endif()
+
+# =============================================================================
 # WebCore layout tests (default styles, presentational hints, tables)
 # =============================================================================
 if(TARGET webcore)

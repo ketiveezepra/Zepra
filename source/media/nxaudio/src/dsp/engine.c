@@ -288,6 +288,44 @@ nx_sound_t nx_engine_load_pcm(nx_engine_t *engine, const float *samples, size_t 
     return setup_sound(engine, slot);
 }
 
+nx_sound_t nx_engine_load_ring(nx_engine_t *engine, uint32_t sample_rate, uint16_t channels,
+                               size_t capacity_frames) {
+    if (!engine) return NX_SOUND_INVALID;
+
+    int slot = find_free_slot(engine);
+    if (slot < 0) return NX_SOUND_INVALID;
+
+    nx_sound_state_t *sound = &engine->sounds[slot];
+    memset(sound, 0, sizeof(*sound));
+
+    if (nx_stream_open_ring(&sound->stream, sample_rate, channels, capacity_frames) != NX_OK) {
+        return NX_SOUND_INVALID;
+    }
+    nx_sound_t id = setup_sound(engine, slot);
+    if (id != NX_SOUND_INVALID) engine->sounds[id].paused = 1;
+    return id;
+}
+
+nx_audio_stream_t* nx_engine_sound_stream(nx_engine_t *engine, nx_sound_t id) {
+    nx_sound_state_t *sound = get_sound(engine, id);
+    return sound ? &sound->stream : NULL;
+}
+
+void nx_engine_flush(nx_engine_t *engine, nx_sound_t id, size_t frame) {
+    nx_sound_state_t *sound = get_sound(engine, id);
+    if (!sound) return;
+    reset_playback(sound, frame);
+}
+
+double nx_engine_backlog(nx_engine_t *engine, nx_sound_t id) {
+    nx_sound_state_t *sound = get_sound(engine, id);
+    if (!sound || !engine->config.output_sample_rate) return 0.0;
+    double held = (double)sound->pending_frames * sound->stream.sample_rate
+                  / engine->config.output_sample_rate;
+    if (sound->needs_resample) held += (double)nx_resample_latency(&sound->resampler);
+    return held;
+}
+
 void nx_engine_unload(nx_engine_t *engine, nx_sound_t id) {
     nx_sound_state_t *sound = get_sound(engine, id);
     if (!sound) return;

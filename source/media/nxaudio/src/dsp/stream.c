@@ -240,6 +240,131 @@ static const nx_codec_ops_t pcm_codec_ops = {
     .close = NULL,
 };
 
+/* ============ Live ring buffer ============ */
+
+typedef struct {
+    float  *buf;
+    size_t  capacity;      /* frames */
+    size_t  read;          /* frame index into buf */
+    size_t  queued;        /* frames waiting */
+    int     ended;         /* producer finished */
+    size_t  underruns;     /* reads that found the ring empty */
+} ring_stream_state_t;
+
+static nx_error_t ring_stream_read(nx_audio_stream_t *stream, float *out, size_t *frames) {
+    ring_stream_state_t *r = (ring_stream_state_t*)stream->decoder_state;
+    uint16_t ch = stream->channels;
+    size_t want = *frames;
+    size_t n = want < r->queued ? want : r->queued;
+
+    for (size_t done = 0; done < n;) {
+        size_t run = r->capacity - r->read;
+        if (run > n - done) run = n - done;
+        memcpy(out + done * ch, r->buf + r->read * ch, run * ch * sizeof(float));
+        r->read = (r->read + run) % r->capacity;
+        done += run;
+    }
+    r->queued -= n;
+    stream->current_frame += n;
+
+    if (n < want) {
+        if (r->ended) {
+            *frames = n;
+            if (n == 0) { stream->state = NX_STREAM_FINISHED; return NX_ERR_EOF; }
+            return NX_OK;
+        }
+        /* producer is late: play silence rather than stopping */
+        memset(out + n * ch, 0, (want - n) * ch * sizeof(float));
+        r->underruns++;
+    }
+    *frames = want;
+    return NX_OK;
+}
+
+static nx_error_t ring_stream_seek(nx_audio_stream_t *stream, size_t frame) {
+    /* A seek on a live stream drops what is queued; the producer refills */
+    ring_stream_state_t *r = (ring_stream_state_t*)stream->decoder_state;
+    r->read = 0;
+    r->queued = 0;
+    r->ended = 0;
+    stream->current_frame = frame;
+    if (stream->state == NX_STREAM_FINISHED) stream->state = NX_STREAM_PAUSED;
+    return NX_OK;
+}
+
+static void ring_stream_close(nx_audio_stream_t *stream) {
+    ring_stream_state_t *r = (ring_stream_state_t*)stream->decoder_state;
+    if (r) free(r->buf);
+}
+
+static const nx_codec_ops_t ring_codec_ops = {
+    .open = NULL,
+    .read = ring_stream_read,
+    .seek = ring_stream_seek,
+    .close = ring_stream_close,
+};
+
+nx_error_t nx_stream_open_ring(nx_audio_stream_t *stream, uint32_t sample_rate,
+                               uint16_t channels, size_t capacity_frames) {
+    if (!stream || sample_rate == 0 || channels == 0 || capacity_frames == 0) return NX_ERR_INVALID;
+    memset(stream, 0, sizeof(*stream));
+    ring_stream_state_t *r = (ring_stream_state_t*)calloc(1, sizeof(*r));
+    if (!r) return NX_ERR_MEMORY;
+    r->buf = (float*)malloc(capacity_frames * channels * sizeof(float));
+    if (!r->buf) { free(r); return NX_ERR_MEMORY; }
+    r->capacity = capacity_frames;
+
+    stream->codec = NX_CODEC_RING;
+    stream->codec_ops = &ring_codec_ops;
+    stream->decoder_state = r;
+    stream->decoder_state_size = sizeof(*r);
+    stream->sample_rate = sample_rate;
+    stream->channels = channels;
+    stream->bits_per_sample = 32;
+    stream->total_frames = 0;          /* unknown: live */
+    stream->state = NX_STREAM_STOPPED;
+    return NX_OK;
+}
+
+size_t nx_stream_ring_write(nx_audio_stream_t *stream, const float *samples, size_t frames) {
+    if (!stream || stream->codec != NX_CODEC_RING || !samples) return 0;
+    ring_stream_state_t *r = (ring_stream_state_t*)stream->decoder_state;
+    uint16_t ch = stream->channels;
+    size_t space = r->capacity - r->queued;
+    size_t n = frames < space ? frames : space;
+    size_t wpos = (r->read + r->queued) % r->capacity;
+    for (size_t done = 0; done < n;) {
+        size_t run = r->capacity - wpos;
+        if (run > n - done) run = n - done;
+        memcpy(r->buf + wpos * ch, samples + done * ch, run * ch * sizeof(float));
+        wpos = (wpos + run) % r->capacity;
+        done += run;
+    }
+    r->queued += n;
+    return n;
+}
+
+size_t nx_stream_ring_space(const nx_audio_stream_t *stream) {
+    if (!stream || stream->codec != NX_CODEC_RING) return 0;
+    const ring_stream_state_t *r = (const ring_stream_state_t*)stream->decoder_state;
+    return r->capacity - r->queued;
+}
+
+size_t nx_stream_ring_queued(const nx_audio_stream_t *stream) {
+    if (!stream || stream->codec != NX_CODEC_RING) return 0;
+    return ((const ring_stream_state_t*)stream->decoder_state)->queued;
+}
+
+void nx_stream_ring_end(nx_audio_stream_t *stream) {
+    if (!stream || stream->codec != NX_CODEC_RING) return;
+    ((ring_stream_state_t*)stream->decoder_state)->ended = 1;
+}
+
+size_t nx_stream_ring_underruns(const nx_audio_stream_t *stream) {
+    if (!stream || stream->codec != NX_CODEC_RING) return 0;
+    return ((const ring_stream_state_t*)stream->decoder_state)->underruns;
+}
+
 /* ============ Public API ============ */
 
 nx_error_t nx_stream_open(nx_audio_stream_t *stream, const char *filepath) {

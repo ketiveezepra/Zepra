@@ -113,6 +113,30 @@ nx_sound_t nx_engine_load_pcm(nx_engine_t *engine, const float *samples, size_t 
                               uint32_t sample_rate, uint16_t channels);
 
 /**
+ * Live sound fed through nx_stream_ring_write on its stream (see
+ * nx_engine_sound_stream). Paused until nx_engine_play.
+ */
+nx_sound_t nx_engine_load_ring(nx_engine_t *engine, uint32_t sample_rate, uint16_t channels,
+                               size_t capacity_frames);
+
+/**
+ * The stream behind a sound (to feed a ring sound); NULL if invalid
+ */
+nx_audio_stream_t* nx_engine_sound_stream(nx_engine_t *engine, nx_sound_t sound);
+
+/**
+ * Drop a ring sound's queued audio and its mixer backlog; its position
+ * becomes `frame`
+ */
+void nx_engine_flush(nx_engine_t *engine, nx_sound_t sound, size_t frame);
+
+/**
+ * Output frames held between the decoder and the mixer for a sound
+ * (resampler + pending FIFO), in source-rate frames
+ */
+double nx_engine_backlog(nx_engine_t *engine, nx_sound_t sound);
+
+/**
  * Unload sound
  */
 void nx_engine_unload(nx_engine_t *engine, nx_sound_t sound);

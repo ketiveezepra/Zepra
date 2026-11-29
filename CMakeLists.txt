@@ -177,6 +177,9 @@ set(NXAUDIO_BUILD_TESTS ON)
 add_subdirectory(source/media/nxaudio)
 include_directories(${CMAKE_SOURCE_DIR}/source/media/nxaudio/include)
 
+# NXMedia: demuxers, decoders and the media player behind <video>/<audio>
+add_subdirectory(source/media/nxmedia)
+
 # ============================================================================
 # Custom Zepra Stack (optional - replace system libs)
 # ============================================================================
