@@ -202,6 +202,8 @@ public:
     /// Annex B [[IsHTMLDDA]] (document.all): an object that ToBoolean makes
     /// false, typeof reports as "undefined" and == treats like undefined
     bool isHTMLDDA() const { return htmlDDA_; }
+    /// A Proxy whose target is a function: callable, with property traps
+    bool isCallableProxy() const { return callableProxy_; }
     void markHTMLDDA() { htmlDDA_ = true; }
     bool isConstructor() const;
     
@@ -272,6 +274,7 @@ protected:
     bool gcManaged_ = false;            // True when allocated via GCHeap
     bool htmlDDA_ = false;              // Annex B [[IsHTMLDDA]]
     bool hasKeyedIndices_ = false;      // Some index key is in properties_
+    bool callableProxy_ = false;        // A Proxy of a function (CallableProxy)
     void adoptKeyedIndices(size_t from);
     uint32_t shapeId_ = 0;          // Shape identifier for IC
     static uint32_t nextShapeId_;   // Global shape counter

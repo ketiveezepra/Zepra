@@ -342,6 +342,7 @@ static void orderIndexKeysFirst(std::vector<std::string>& keys) {
 
 std::vector<std::string> Object::getOwnPropertyNames() const {
     if (objectType_ == ObjectType::Proxy) return static_cast<const Proxy*>(this)->proxyOwnKeys();
+    if (callableProxy_) return static_cast<const CallableProxy*>(this)->inner()->proxyOwnKeys();
     std::vector<std::string> names;
     names.reserve(properties_.size() + elements_.size());
     
@@ -393,6 +394,7 @@ void Object::makeOwnPropertiesNonEnumerable() {
 
 std::vector<std::string> Object::keys() const {
     if (objectType_ == ObjectType::Proxy) return static_cast<const Proxy*>(this)->proxyEnumerableKeys();
+    if (callableProxy_) return static_cast<const CallableProxy*>(this)->inner()->proxyEnumerableKeys();
     std::vector<std::string> result;
     
     // Add indexed properties
