@@ -780,9 +780,13 @@ void CSSEngine::applyStyleInvalidations() {
     styledVersion_ = version;
     styledDescribed_ = described;
     const MediaEnvironment& env = mediaEnvironment();
-    // Viewport units and media queries follow the viewport
-    const bool viewportChanged = !styledOnce_ || env != styledEnvironment_;
+    // Viewport units follow the viewport's size, and every rule follows its
+    // media queries: a change of DPR or color scheme that flips no query
+    // (mediaMatchVersion) restyles nothing
+    const bool viewportChanged = !styledOnce_ || env.width != styledEnvironment_.width ||
+                                 env.height != styledEnvironment_.height || mediaMatchVersion() != styledMatchVersion_;
     styledEnvironment_ = env;
+    styledMatchVersion_ = mediaMatchVersion();
     styledOnce_ = true;
     StyleResolver::SheetChange sheets = resolver_.takeSheetChange();
 

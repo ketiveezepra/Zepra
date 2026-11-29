@@ -23,9 +23,9 @@
  * inbox, so an external script a script inserts never runs inside the
  * appendChild that inserted it, but after that script is over.
  *
- * Module scripts run as classic scripts (the engine has no module loader
- * yet); they keep the module timing (deferred, or async) and
- * document.currentScript is null while they run, as for real modules.
+ * Module scripts keep the module timing (deferred, or async) and run as ES
+ * modules with their imports (script_modules.cpp); document.currentScript
+ * is null while they run.
  */
 
 #include "scripting/script_context.hpp"
@@ -149,6 +149,12 @@ void ScriptContext::prepareScript(DOMElement* element, bool parserInserted, uint
     // An empty script waits for its text or src (it is prepared again then)
     if (!hasSrc && text.empty()) return;
     if (!domBindings_->isConnected(element)) return;
+    // An import map: its specifier mappings apply to the modules after it
+    if (element->hasAttribute("type") && trimmedLower(element->getAttribute("type")) == "importmap") {
+        element->setScriptAlreadyStarted(true);
+        if (!hasSrc) registerImportMap(text);
+        return;
+    }
     const ScriptKind kind = scriptKind(element);
     if (kind == ScriptKind::None) return;
     if (parserInserted) element->setScriptForceAsync(false);
@@ -533,7 +539,10 @@ void ScriptContext::executeScriptElement(PendingScript& script) {
         parser->defineInsertionPoint();
     }
     if (script.external) ignoreDestructiveWrites_++;
-    ScriptResult result = evaluate(script.source, script.url, script.external ? 1 : script.firstLine);
+    ScriptResult result = script.module
+        ? evaluateModuleScript(script.source, script.external ? script.url : std::string(),
+                               script.external ? 1 : script.firstLine)
+        : evaluate(script.source, script.url, script.external ? 1 : script.firstLine);
     if (script.external) ignoreDestructiveWrites_--;
     if (parser && parser == parser_.get() && !parser->done()) {
         if (hadInsertionPoint) parser->restoreInsertionPoint(oldInsertionPoint + (parser->inputSize() - inputBefore));

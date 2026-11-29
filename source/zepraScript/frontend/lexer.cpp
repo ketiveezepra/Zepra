@@ -55,7 +55,6 @@ const std::unordered_map<std::string_view, TokenType> keywords = {
     {"await", TokenType::Await},
     {"yield", TokenType::Yield},
     {"null", TokenType::Null},
-    {"undefined", TokenType::Undefined},
     {"true", TokenType::True},
     {"false", TokenType::False},
     {"void", TokenType::Void},
@@ -390,7 +389,13 @@ Token Lexer::scanNumber() {
             else scanDigits([](char c) { return c == '0' || c == '1'; });
             std::string digits = stripNumericSeparators(src_ + digitsStart, offset_ - digitsStart);
             if (digits.empty()) return errorToken("Invalid number literal");
-            if (current() == 'n') return errorToken("BigInt literals are not supported");
+            if (current() == 'n') {
+                advance();
+                if (isIdentifierStart(current()) || dec(current())) return errorToken("Invalid number literal");
+                Token token = makeToken(TokenType::Number, std::string(src_ + start, 2) + digits);
+                token.isBigInt = true;
+                return token;
+            }
             if (isIdentifierStart(current()) || dec(current())) return errorToken("Invalid number literal");
             Token token = makeToken(TokenType::Number, std::string(src_ + start, offset_ - start));
             token.numericValue = radixValue(digits, radix);
@@ -430,7 +435,18 @@ Token Lexer::scanNumber() {
         scanDigits(dec);
     }
 
-    if (current() == 'n') return errorToken("BigInt literals are not supported");
+    if (current() == 'n') {
+        // 123n: an integer, no fraction or exponent
+        std::string digits = stripNumericSeparators(src_ + start, offset_ - start);
+        if (digits.find_first_not_of("0123456789") != std::string::npos) {
+            return errorToken("Invalid BigInt literal");
+        }
+        advance();
+        if (isIdentifierStart(current())) return errorToken("Invalid or unexpected token after number");
+        Token token = makeToken(TokenType::Number, digits);
+        token.isBigInt = true;
+        return token;
+    }
     if (isIdentifierStart(current())) return errorToken("Invalid or unexpected token after number");
 
     std::string value(src_ + start, offset_ - start);
@@ -710,7 +726,8 @@ Token Lexer::scanIdentifierOrKeyword() {
             else if (memcmp(s, "debugger", 8) == 0) kwType = TokenType::Debugger;
             break;
         case 9:
-            if (memcmp(s, "undefined", 9) == 0) kwType = TokenType::Undefined;
+            // `undefined` is an ordinary name (a parameter, `var undefined`),
+            // not a keyword: no token type for it here
             break;
         case 10:
             if (memcmp(s, "instanceof", 10) == 0) kwType = TokenType::Instanceof;

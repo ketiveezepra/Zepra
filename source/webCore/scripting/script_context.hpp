@@ -13,8 +13,11 @@
 #include <vector>
 #include <deque>
 #include <unordered_map>
+#include <future>
 #include <memory>
 #include <chrono>
+
+namespace nxmedia { struct FetchResult; }
 
 // Forward declarations for ZepraScript internals
 namespace Zepra::Runtime { 
@@ -53,6 +56,7 @@ struct TimerCallback {
  * @brief Alert dialog handler callback
  */
 class CanvasRegistry;
+class MediaRegistry;
 class CSSComputedStyle;
 class DOMBindings;
 class PageGeometry;
@@ -156,6 +160,9 @@ public:
     // source links; `firstLine` is where the code starts in it (an inline
     // script's line in its document).
     ScriptResult evaluate(const std::string& code, const std::string& filename = "<script>", uint32_t firstLine = 1);
+    /// Runs a module script (<script type="module">): `url` is an external
+    /// module's URL, empty for an inline one (which resolves against the page)
+    ScriptResult evaluateModuleScript(const std::string& code, const std::string& url, uint32_t firstLine = 1);
 
     /**
      * @brief Keeps the text of a script or document, for the DevTools source
@@ -311,6 +318,8 @@ public:
 
     /// The page's <canvas> bitmaps (for painting them)
     CanvasRegistry* canvases() { return canvasRegistry_.get(); }
+    /// <video>/<audio> playback (media_bindings.hpp)
+    MediaRegistry* media() { return mediaRegistry_.get(); }
     
     // ====== NEW: Lifecycle Events ======
     
@@ -454,6 +463,8 @@ public:
     std::string prompt(const std::string& message, const std::string& defaultValue = "");
     
 private:
+    /// The viewport size the last `resize` event step saw (-1: none yet)
+    double resizeWidth_ = -1, resizeHeight_ = -1;
     void setupGlobals();
     void setupWindowGlobals();
     void setupDocumentGlobals();
@@ -511,6 +522,37 @@ private:
     std::deque<int> messageTasks_;
     int nextMessageTaskId_ = 1;
     void installWebTaskApis(Zepra::Runtime::Object* windowObj);
+
+    // ES modules (script_modules.cpp): one record per module URL
+    struct ModuleRecord;
+    std::unordered_map<std::string, std::shared_ptr<ModuleRecord>> modules_;
+    /// Module namespaces and errors, in a hidden global so the collector keeps them
+    Zepra::Runtime::Object* moduleStore_ = nullptr;
+    /// Module fetches started ahead of the imports that need them
+    std::unordered_map<std::string, std::shared_future<ScriptFetchResult>> modulePrefetch_;
+    void installModuleLoader();
+    void settleWithModule(Zepra::Runtime::Object* promise, const std::string& url, const Zepra::Runtime::Value& ns);
+    /// Import maps (<script type="importmap">): specifier -> URL, the
+    /// top-level ones and those of each scope (a URL prefix of the referrer)
+    using ModuleSpecifierMap = std::vector<std::pair<std::string, std::string>>;   // longest key first
+    ModuleSpecifierMap importMapImports_;
+    std::vector<std::pair<std::string, ModuleSpecifierMap>> importMapScopes_;      // longest scope first
+    void registerImportMap(const std::string& json);
+    /// import() calls waiting for their module's source (settled by processTimers)
+    struct PendingDynamicImport { int id; std::string url; Zepra::Runtime::Object* promise; };
+    std::vector<PendingDynamicImport> pendingDynamicImports_;
+    int nextDynamicImport_ = 1;
+    void settleDynamicImports();
+    std::string resolveModuleSpecifier(const std::string& specifier, const std::string& referrer);
+    void prefetchModule(const std::string& url);
+    ScriptFetchResult fetchModuleSource(const std::string& url);
+    /// The namespace of the module `specifier` names, evaluated (throws its error)
+    Zepra::Runtime::Value importModule(const std::string& specifier, const std::string& referrer);
+    /// Compiles and evaluates a module's source under `key` (its URL, or an
+    /// inline module's own name); its specifiers resolve against baseUrl
+    Zepra::Runtime::Value loadModule(const std::string& key, const std::string& baseUrl, const std::string& source,
+                                     uint32_t firstLine);
+    int nextInlineModule_ = 1;
     void runMessageTasks();
     void deliverObservations();
     double timeOriginMs_ = 0;   // performance.now() origin
@@ -621,6 +663,9 @@ private:
     std::string storageOrigin_;
     std::unique_ptr<StorageArea> opaqueStorage_;
     std::unique_ptr<CanvasRegistry> canvasRegistry_;
+    std::unique_ptr<MediaRegistry> mediaRegistry_;
+    /// A media resource through fetchHandler_ (defined in media_bindings.cpp)
+    void fetchMedia(const std::string& url, std::function<void(nxmedia::FetchResult)> done);
 
     // Drag and drop (drag_drop.cpp): the press that may start a drag, then the drag
     std::shared_ptr<DragState> drag_;
@@ -635,6 +680,9 @@ private:
     void endDrag();
     /// The connected element behind a wrapper kept during the drag, else null
     DOMElement* dragElement(const Zepra::Runtime::Value& wrapper) const;
+
+    // new Worker() (worker_bindings.cpp); last, so it goes before everything it uses
+    std::shared_ptr<class WorkerHost> workerHost_;
 };
 
 // ... DevTools classes ...

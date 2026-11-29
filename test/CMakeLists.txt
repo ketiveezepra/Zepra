@@ -184,6 +184,20 @@ endif()
 add_test(NAME ZepraEngineTests COMMAND zepra_engine_tests)
 
 # =============================================================================
+# NXMedia: demuxers, decoders, canPlayType, the player (fixtures in test/media)
+# =============================================================================
+if(TARGET nxmedia)
+    add_executable(nxmedia_tests nxmedia_tests.cpp)
+    target_link_libraries(nxmedia_tests nxmedia GTest::gtest GTest::gtest_main)
+    target_compile_definitions(nxmedia_tests PRIVATE NXMEDIA_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/media")
+    add_test(NAME NxMediaTests COMMAND nxmedia_tests)
+    set_tests_properties(NxMediaTests PROPERTIES ENVIRONMENT "NXAUDIO_BACKEND=null")
+    # the same tests as if FFmpeg weren't installed
+    add_test(NAME NxMediaTestsWithoutFfmpeg COMMAND nxmedia_tests)
+    set_tests_properties(NxMediaTestsWithoutFfmpeg PROPERTIES ENVIRONMENT "NXAUDIO_BACKEND=null;NXMEDIA_NO_AVCODEC=1")
+endif()
+
+# =============================================================================
 # WebCore layout tests (default styles, presentational hints, tables)
 # =============================================================================
 if(TARGET webcore)
@@ -194,6 +208,14 @@ if(TARGET webcore)
     endif()
     add_test(NAME WebCoreLayoutTests COMMAND webcore_layout_tests)
 
+    # <audio>/<video> for page scripts (NXMedia behind HTMLMediaElement)
+    add_executable(webcore_media_tests webcore_media_tests.cpp)
+    target_link_libraries(webcore_media_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_media_tests pthread)
+    endif()
+    add_test(NAME WebCoreMediaTests COMMAND webcore_media_tests)
+
     # Page scripts and the DOM: live wrappers, mutations, events
     add_executable(webcore_dom_bindings_tests webcore_dom_bindings_tests.cpp)
     target_link_libraries(webcore_dom_bindings_tests webcore GTest::gtest GTest::gtest_main)
@@ -201,6 +223,14 @@ if(TARGET webcore)
         target_link_libraries(webcore_dom_bindings_tests pthread)
     endif()
     add_test(NAME WebCoreDomBindingsTests COMMAND webcore_dom_bindings_tests)
+
+    # Dedicated workers: messages, structured clone, errors, terminate, importScripts
+    add_executable(webcore_worker_tests webcore_worker_tests.cpp)
+    target_link_libraries(webcore_worker_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_worker_tests pthread)
+    endif()
+    add_test(NAME WebCoreWorkerTests COMMAND webcore_worker_tests)
 
     # Media queries: parsing and matching, @media rules as the viewport changes, matchMedia()
     add_executable(webcore_media_query_tests webcore_media_query_tests.cpp)

@@ -309,7 +309,7 @@ public:
      * `prototype`, so `Array.prototype.x = ...` is seen by every array, and
      * methods on primitives resolve here without a global lookup.
      */
-    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, Count };
+    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, BigInt, Count };
     Object* intrinsic(Intrinsic kind);
 
     /**
@@ -327,6 +327,10 @@ public:
      * user-defined properties (an Error subclass's `name`, a custom `length`).
      */
     Value getMember(const Value& target, const std::string& name) { return getProperty(target, name); }
+    /// With an explicit receiver for getters (Reflect.get(target, key, receiver))
+    Value getMember(const Value& target, const std::string& name, const Value& receiver) {
+        return getProperty(target, name, receiver);
+    }
     void setMember(const Value& target, const std::string& name, const Value& value) { setProperty(target, name, value); }
 
     /** ToPrimitive: objects run valueOf()/toString() (toString first when `preferString`). */
@@ -368,6 +372,7 @@ public:
      * innermost first. Error objects store it as `stack`.
      */
     std::string captureStackTrace() const;
+    void reportLimitStack() const;
 
     /**
      * @brief Execute a callback function (for array methods like map/filter/reduce)
@@ -477,6 +482,7 @@ private:
     Function* functionOrThrow(const Value& callee, const std::string& what);
     Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, bool isConstruct);
     Value makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args);
+    Object* defaultGeneratorPrototype();
 
     // Async functions: the body runs as a resumable frame, the call returns its promise
     struct AsyncFunctionState;
@@ -491,6 +497,7 @@ private:
     // A getter found on target runs with receiver as `this` (super.x)
     Value getProperty(const Value& target, const std::string& name, const Value& receiver);
     Value getElement(const Value& target, const Value& key);
+    void superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
     void setProperty(const Value& target, const std::string& name, const Value& value);
     void setElement(const Value& target, const Value& key, const Value& value);
     bool deleteProperty(const Value& target, const Value& key);
@@ -517,6 +524,8 @@ private:
     // Current bytecode chunk
     const Bytecode::BytecodeChunk* chunk_ = nullptr;
     size_t ip_ = 0;
+    size_t instructionStart_ = 0;   // offset of the instruction being run
+    std::string describeCallee(const Value& callee) const;
     uint16_t currentLine_ = 0;
     
     // Operand stack
@@ -539,6 +548,8 @@ private:
     size_t nativeDepth_ = 0;
     size_t nestedRuns_ = 0;                  // runCompiled re-entries on the C++ stack
     static constexpr size_t kMaxNestedRuns = 1000;
+    uintptr_t nativeStackBase_ = 0;          // the outermost runCompiled's frame
+    static constexpr uintptr_t kMaxNestedNativeStack = 4u << 20;  // of an 8 MB main-thread stack
     
     // Heap stack (SLOW PATH - for deep recursion)
     std::vector<VMCallFrame> heapStack_;

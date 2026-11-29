@@ -175,6 +175,7 @@ struct Token {
     
     // For numeric literals
     double numericValue = 0.0;
+    bool isBigInt = false;   ///< a Number token with the n suffix: `value` is its digits ("0x1f", "12")
     
     // For string literals
     bool hasEscapes = false;

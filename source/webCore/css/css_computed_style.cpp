@@ -6,6 +6,7 @@
  */
 
 #include "css/css_computed_style.hpp"
+#include "css/media_query.hpp"
 #include <cctype>
 #include <cstdlib>
 #include <algorithm>
@@ -246,10 +247,17 @@ bool lengthUnit(const std::string& u, CSSLength::Unit& out) {
         // Small/large/dynamic viewport units: the one viewport we have
         {"svw", Unit::Vw},   {"lvw", Unit::Vw},    {"dvw", Unit::Vw},
         {"svh", Unit::Vh},   {"lvh", Unit::Vh},    {"dvh", Unit::Vh},
+        {"svmin", Unit::Vmin}, {"lvmin", Unit::Vmin}, {"dvmin", Unit::Vmin},
+        {"svmax", Unit::Vmax}, {"lvmax", Unit::Vmax}, {"dvmax", Unit::Vmax},
+        // Container query units resolve as the small viewport units, what
+        // they are without an eligible container (CSS Conditional 5 §6.1)
+        {"cqw", Unit::Vw},   {"cqi", Unit::Vw},    {"cqh", Unit::Vh},    {"cqb", Unit::Vh},
+        {"cqmin", Unit::Vmin}, {"cqmax", Unit::Vmax},
     };
     auto it = units.find(u);
     if (it == units.end()) return false;
     out = it->second;
+    if (out == Unit::Vw || out == Unit::Vh || out == Unit::Vmin || out == Unit::Vmax) noteViewportUnitUse();
     return true;
 }
 
@@ -571,6 +579,196 @@ CSSLength CSSLength::parse(const std::string& str, const CSSLengthContext& ctx) 
 // CSSColor
 // ============================================================================
 
+// The modern color functions (CSS Color 4/5), lower case and trimmed:
+// rgb()/rgba() and hsl()/hsla() in either syntax with an optional
+// "/ alpha", hwb(), lab(), lch(), oklab(), oklch(), color(<space> ...) and
+// light-dark() (the light value: pages are rendered in the light scheme).
+// `none` reads as 0. False when `text` is none of them.
+static bool parseColorFunction(const std::string& text, CSSColor& out) {
+    size_t open = text.find('(');
+    if (open == std::string::npos || text.back() != ')') return false;
+    std::string name = text.substr(0, open);
+    std::string inner = text.substr(open + 1, text.size() - open - 2);
+
+    if (name == "light-dark") {
+        auto args = splitArguments(inner);
+        if (args.size() != 2) return false;
+        out = CSSColor::parse(args[0]);
+        return true;
+    }
+
+    static const char* kNames[] = {"rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color"};
+    if (std::find(std::begin(kNames), std::end(kNames), name) == std::end(kNames)) return false;
+
+    // Components: commas and spaces separate them; "/" starts the alpha
+    std::vector<std::string> parts;
+    std::string alphaText;
+    {
+        std::string current;
+        bool inAlpha = false;
+        int depth = 0;
+        auto flush = [&] {
+            if (current.empty()) return;
+            if (inAlpha) alphaText = current; else parts.push_back(current);
+            current.clear();
+        };
+        for (char c : inner) {
+            if (c == '(') depth++;
+            if (c == ')') depth--;
+            if (depth == 0 && (c == ',' || std::isspace(static_cast<unsigned char>(c)))) { flush(); continue; }
+            if (depth == 0 && c == '/') { flush(); inAlpha = true; continue; }
+            current += c;
+        }
+        flush();
+    }
+    // The legacy comma forms carry alpha as a fourth component
+    if (alphaText.empty() && parts.size() == 4 && name != "color") {
+        alphaText = parts[3];
+        parts.pop_back();
+    }
+
+    // A number, or a percentage of `percentScale`; `none` is 0
+    auto number = [](const std::string& token, float percentScale, float& value) {
+        if (token == "none") { value = 0; return true; }
+        size_t used = 0;
+        if (!readNumber(token, 0, value, used)) return false;
+        std::string unit = token.substr(used);
+        if (unit == "%") value = value / 100.0f * percentScale;
+        else if (!unit.empty()) return false;
+        return true;
+    };
+    // A hue in degrees: deg (default), grad, rad, turn
+    auto hue = [](const std::string& token, float& value) {
+        if (token == "none") { value = 0; return true; }
+        size_t used = 0;
+        if (!readNumber(token, 0, value, used)) return false;
+        std::string unit = token.substr(used);
+        if (unit == "rad") value = value * 180.0f / 3.14159265f;
+        else if (unit == "grad") value = value * 0.9f;
+        else if (unit == "turn") value = value * 360.0f;
+        else if (!unit.empty() && unit != "deg") return false;
+        value = std::fmod(value, 360.0f);
+        if (value < 0) value += 360.0f;
+        return true;
+    };
+    float alpha = 1;
+    if (!alphaText.empty() && !number(alphaText, 1.0f, alpha)) return false;
+    alpha = std::clamp(alpha, 0.0f, 1.0f);
+
+    float rgb[3];  // gamma-encoded sRGB, 0..1
+    auto clampOut = [&] {
+        out = {channel(std::round(std::clamp(rgb[0], 0.0f, 1.0f) * 255.0f)),
+               channel(std::round(std::clamp(rgb[1], 0.0f, 1.0f) * 255.0f)),
+               channel(std::round(std::clamp(rgb[2], 0.0f, 1.0f) * 255.0f)),
+               channel(std::round(alpha * 255.0f))};
+    };
+    // Linear-light sRGB from CIE XYZ (D65)
+    auto fromXyzD65 = [&](float x, float y, float z) {
+        rgb[0] = fromLinear(3.2409699f * x - 1.5373832f * y - 0.4986108f * z);
+        rgb[1] = fromLinear(-0.9692436f * x + 1.8759675f * y + 0.0415551f * z);
+        rgb[2] = fromLinear(0.0556301f * x - 0.2039770f * y + 1.0569715f * z);
+    };
+    auto fromXyzD50 = [&](float x, float y, float z) {
+        // Bradford adaptation D50 -> D65
+        fromXyzD65(0.9554735f * x - 0.0230985f * y + 0.0632593f * z,
+                   -0.0283697f * x + 1.0099955f * y + 0.0210414f * z,
+                   0.0123140f * x - 0.0205077f * y + 1.3303659f * z);
+    };
+    auto fromLab = [&](float L, float a, float b) {
+        const float e = 216.0f / 24389.0f, k = 24389.0f / 27.0f;
+        float fy = (L + 16.0f) / 116.0f, fx = a / 500.0f + fy, fz = fy - b / 200.0f;
+        float x = fx * fx * fx > e ? fx * fx * fx : (116.0f * fx - 16.0f) / k;
+        float y = L > k * e ? fy * fy * fy : L / k;
+        float z = fz * fz * fz > e ? fz * fz * fz : (116.0f * fz - 16.0f) / k;
+        fromXyzD50(x * 0.96422f, y, z * 0.82521f);
+    };
+    auto hslToRgb = [&](float h, float sat, float light) {
+        auto f = [&](float n) {
+            float k = std::fmod(n + h / 30.0f, 12.0f);
+            float a = sat * std::min(light, 1.0f - light);
+            return light - a * std::max(-1.0f, std::min({k - 3.0f, 9.0f - k, 1.0f}));
+        };
+        rgb[0] = f(0); rgb[1] = f(8); rgb[2] = f(4);
+    };
+
+    if (name == "rgb" || name == "rgba") {
+        if (parts.size() != 3) return false;
+        for (int i = 0; i < 3; i++) {
+            float v;
+            if (!number(parts[i], 255.0f, v)) return false;
+            rgb[i] = v / 255.0f;
+        }
+    } else if (name == "hsl" || name == "hsla") {
+        float h, sat, light;
+        if (parts.size() != 3 || !hue(parts[0], h) || !number(parts[1], 100.0f, sat) || !number(parts[2], 100.0f, light))
+            return false;
+        hslToRgb(h, std::clamp(sat / 100.0f, 0.0f, 1.0f), std::clamp(light / 100.0f, 0.0f, 1.0f));
+    } else if (name == "hwb") {
+        float h, w, b;
+        if (parts.size() != 3 || !hue(parts[0], h) || !number(parts[1], 100.0f, w) || !number(parts[2], 100.0f, b))
+            return false;
+        w = std::clamp(w / 100.0f, 0.0f, 1.0f);
+        b = std::clamp(b / 100.0f, 0.0f, 1.0f);
+        if (w + b >= 1) {
+            rgb[0] = rgb[1] = rgb[2] = w / (w + b);
+        } else {
+            hslToRgb(h, 1.0f, 0.5f);
+            for (float& c : rgb) c = c * (1 - w - b) + w;
+        }
+    } else if (name == "lab" || name == "lch") {
+        float L, x, y;
+        if (parts.size() != 3 || !number(parts[0], 100.0f, L)) return false;
+        if (name == "lab") {
+            if (!number(parts[1], 125.0f, x) || !number(parts[2], 125.0f, y)) return false;
+        } else {
+            float c, h;
+            if (!number(parts[1], 150.0f, c) || !hue(parts[2], h)) return false;
+            x = c * std::cos(h * 3.14159265f / 180.0f);
+            y = c * std::sin(h * 3.14159265f / 180.0f);
+        }
+        fromLab(std::clamp(L, 0.0f, 100.0f), x, y);
+    } else if (name == "oklab" || name == "oklch") {
+        float lab[3];
+        if (parts.size() != 3 || !number(parts[0], 1.0f, lab[0])) return false;
+        if (name == "oklab") {
+            if (!number(parts[1], 0.4f, lab[1]) || !number(parts[2], 0.4f, lab[2])) return false;
+        } else {
+            float c, h;
+            if (!number(parts[1], 0.4f, c) || !hue(parts[2], h)) return false;
+            lab[1] = c * std::cos(h * 3.14159265f / 180.0f);
+            lab[2] = c * std::sin(h * 3.14159265f / 180.0f);
+        }
+        lab[0] = std::clamp(lab[0], 0.0f, 1.0f);
+        oklabToSrgb(lab, rgb);
+    } else {  // color(<space> c1 c2 c3)
+        if (parts.size() != 4) return false;
+        const std::string& space = parts[0];
+        float c[3];
+        for (int i = 0; i < 3; i++) {
+            if (!number(parts[i + 1], 1.0f, c[i])) return false;
+        }
+        if (space == "srgb") {
+            for (int i = 0; i < 3; i++) rgb[i] = c[i];
+        } else if (space == "srgb-linear") {
+            for (int i = 0; i < 3; i++) rgb[i] = fromLinear(c[i]);
+        } else if (space == "display-p3") {
+            float r = toLinear(c[0]), g = toLinear(c[1]), b = toLinear(c[2]);
+            fromXyzD65(0.4865709f * r + 0.2656677f * g + 0.1982173f * b,
+                       0.2289746f * r + 0.6917385f * g + 0.0792869f * b,
+                       0.0451134f * g + 1.0439444f * b);
+        } else if (space == "xyz" || space == "xyz-d65") {
+            fromXyzD65(c[0], c[1], c[2]);
+        } else if (space == "xyz-d50") {
+            fromXyzD50(c[0], c[1], c[2]);
+        } else {
+            // a98-rgb, prophoto-rgb, rec2020: close enough read as sRGB
+            for (int i = 0; i < 3; i++) rgb[i] = c[i];
+        }
+    }
+    clampOut();
+    return true;
+}
+
 static uint8_t hexCharVal(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return 10 + c - 'a';
@@ -631,6 +829,16 @@ CSSColor CSSColor::parse(const std::string& str) {
 
     // Hex colors
     if (str[0] == '#') return fromHex(str);
+
+    {
+        std::string lower = trimmed(str);
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        CSSColor color;
+        if (lower.find('(') != std::string::npos && lower.rfind("color-mix(", 0) != 0 &&
+            parseColorFunction(lower, color)) {
+            return color;
+        }
+    }
 
     // rgb()/rgba()
     if (str.substr(0, 4) == "rgb(" || str.substr(0, 5) == "rgba(") {

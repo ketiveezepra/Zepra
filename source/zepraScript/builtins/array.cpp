@@ -12,6 +12,7 @@
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/value.hpp"
 #include "runtime/execution/vm.hpp"
+#include "runtime/objects/proxy.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include <algorithm>
@@ -20,6 +21,18 @@
 #include <stdexcept>
 
 namespace Zepra::Builtins {
+
+namespace {
+// Calls a callback the way script calls do: through the VM for script
+// functions (builtinFunction() is empty for them: calling it threw
+// std::bad_function_call, which reached pages as "TypeError: bad_function_call")
+Runtime::Value invokeCallback(Runtime::Function* fn, const Runtime::FunctionCallInfo& call) {
+    if (Runtime::VM* vm = Runtime::VM::current()) return vm->executeCallback(fn, call.thisValue(), call.arguments());
+    if (fn->builtinFunction()) return fn->builtinFunction()(call);
+    return Runtime::Value::undefined();
+}
+}  // namespace
+
 
 namespace {
 
@@ -76,9 +89,13 @@ Runtime::Value ArrayBuiltin::isArray(const Runtime::FunctionCallInfo& info) {
         return Runtime::Value::boolean(false);
     }
     
-    return Runtime::Value::boolean(
-        dynamic_cast<Runtime::Array*>(arg.asObject()) != nullptr
-    );
+    // A Proxy is an array when its target is (Vue's reactive arrays)
+    Runtime::Object* object = arg.asObject();
+    for (int depth = 0; object && object->objectType() == Runtime::ObjectType::Proxy && depth < 100; depth++) {
+        object = static_cast<Runtime::Proxy*>(object)->target();
+        if (!object) throw Runtime::JSError("TypeError", "Cannot perform 'IsArray' on a proxy that has been revoked");
+    }
+    return Runtime::Value::boolean(object && dynamic_cast<Runtime::Array*>(object) != nullptr);
 }
 
 // Array.from(arrayLike, mapFn?, thisArg?)
@@ -1056,7 +1073,7 @@ Runtime::Value ArrayBuiltin::flatMap(const Runtime::FunctionCallInfo& info) {
         Runtime::Value element = arr->at(i);
         std::vector<Runtime::Value> args = {element, Runtime::Value::number(static_cast<double>(i)), thisVal};
         Runtime::FunctionCallInfo callInfo(info.context(), callThisArg, args);
-        Runtime::Value mapped = fn->builtinFunction()(callInfo);
+        Runtime::Value mapped = invokeCallback(fn, callInfo);
         
         // Flatten one level
         if (mapped.isObject()) {
@@ -1113,7 +1130,7 @@ Runtime::Value ArrayBuiltin::reduceRight(const Runtime::FunctionCallInfo& info) 
             thisVal
         };
         Runtime::FunctionCallInfo callInfo(info.context(), Runtime::Value::undefined(), args);
-        accumulator = fn->builtinFunction()(callInfo);
+        accumulator = invokeCallback(fn, callInfo);
     }
     
     return accumulator;
@@ -1143,7 +1160,7 @@ Runtime::Value ArrayBuiltin::findLastIndex(const Runtime::FunctionCallInfo& info
         Runtime::Value element = arr->at(static_cast<size_t>(i));
         std::vector<Runtime::Value> args = {element, Runtime::Value::number(static_cast<double>(i)), thisVal};
         Runtime::FunctionCallInfo callInfo(info.context(), callThisArg, args);
-        Runtime::Value result = fn->builtinFunction()(callInfo);
+        Runtime::Value result = invokeCallback(fn, callInfo);
         if (result.toBoolean()) {
             return Runtime::Value::number(static_cast<double>(i));
         }
@@ -1240,6 +1257,57 @@ Runtime::Object* ArrayBuiltin::createArrayPrototype(Runtime::Context*) {
         }
         return IteratorBuiltin::makeListIterator(std::move(pairs));
     }, 0);
+
+    // The methods that only read their receiver are generic (ECMA-262 23.1.3):
+    // on an array-like that is not an engine Array (a Proxy, `arguments`, a
+    // NodeList, a string, { length: 2, 0: a, 1: b }) they run on a copy of
+    // its elements, read through ordinary property access (proxy traps run).
+    // [].forEach.call(document.querySelectorAll(...), f) and Vue's reactive
+    // arrays depend on it; these returned empty results before.
+    static const char* const kGeneric[] = {
+        "at", "concat", "entries", "every", "filter", "find", "findIndex", "findLast", "findLastIndex",
+        "flat", "flatMap", "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "map",
+        "reduce", "reduceRight", "slice", "some", "toLocaleString", "toReversed", "toSorted",
+        "toSpliced", "values", "with",
+    };
+    for (const char* name : kGeneric) {
+        Runtime::Value existing = prototype->get(name);
+        if (!existing.isObject() || !existing.asObject()->isFunction()) continue;
+        auto* original = static_cast<Runtime::Function*>(existing.asObject());
+        auto* wrapper = new Runtime::Function(name, [original, name](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
+            Runtime::Value self = info.thisValue();
+            bool engineArray = self.isObject() && dynamic_cast<Runtime::Array*>(self.asObject()) != nullptr;
+            if (engineArray || (!self.isObject() && !self.isString())) {
+                return original->call(info.context(), self, info.arguments());
+            }
+            if (self.isNullOrUndefined()) {
+                throw Runtime::JSError("TypeError", std::string("Array.prototype.") + name + " called on null or undefined");
+            }
+            Runtime::VM* vm = Runtime::VM::current();
+            std::vector<Runtime::Value> elements;
+            if (self.isString()) {
+                const std::string& text = self.asString()->value();
+                for (uint32_t i = 0; i < self.asString()->length(); i++) elements.push_back(self.asString()->charAt(i));
+                (void)text;
+            } else if (vm) {
+                double length = vm->getMember(self, "length").toNumber();
+                if (!(length > 0)) length = 0;
+                length = std::min(length, 1e7);   // a runaway { length: 1e15 } must not exhaust memory
+                for (size_t i = 0; i < static_cast<size_t>(length); i++) {
+                    elements.push_back(vm->getMember(self, std::to_string(i)));
+                }
+            }
+            auto* copy = new Runtime::Array(std::move(elements));
+            return original->call(info.context(), Runtime::Value::object(copy), info.arguments());
+        }, original->arity());
+        Runtime::PropertyDescriptor desc;
+        desc.value = Runtime::Value::object(wrapper);
+        desc.attributes = Runtime::PropertyAttribute::Writable | Runtime::PropertyAttribute::Configurable;
+        prototype->defineProperty(name, desc);
+        if (std::string(name) == "values") {
+            defineHidden(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Runtime::Value::object(wrapper));
+        }
+    }
 
     return prototype;
 }

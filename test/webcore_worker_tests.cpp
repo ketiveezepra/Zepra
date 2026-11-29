@@ -1,0 +1,432 @@
+// Copyright (c) 2026 KetiveeAI. All rights reserved.
+// Licensed under KPL-2.0. See LICENSE file for details.
+/**
+ * webcore_worker_tests.cpp - Dedicated workers (scripting/worker_bindings.cpp):
+ * message round trips, structured clone, errors, terminate() and close(),
+ * blob: and data: workers, importScripts, module workers, the worker scope.
+ */
+
+#include <gtest/gtest.h>
+
+#include "browser/dom.hpp"
+#include "html/html_parser.hpp"
+#include "scripting/script_context.hpp"
+
+#include <chrono>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+// Viewport size the layout engine reads (zepra_browser.cpp defines these)
+int g_width = 1280;
+int g_height = 800;
+
+using namespace Zepra::WebCore;
+
+namespace {
+
+struct Page {
+    std::unique_ptr<DOMDocument> doc;
+    std::unique_ptr<ScriptContext> script;
+    std::vector<std::string> console;
+    std::map<std::string, std::string> files;   // path -> script body (missing: 404)
+    std::vector<std::string> fetched;
+
+    Page() {
+        HTMLParser parser;
+        doc = parser.parse("<html><head></head><body></body></html>");
+        script = std::make_unique<ScriptContext>();
+        script->setConsoleHandler([this](const std::string& level, const std::string& message) {
+            console.push_back(level + ": " + message);
+        });
+        script->initialize(doc.get());
+        script->setPageUrl("https://example.test/app/index.html");
+        // Answers at once, on the calling thread
+        script->setScriptFetcher([this](const std::string& url, ScriptFetchDone done) {
+            fetched.push_back(url);
+            const std::string prefix = "https://example.test";
+            ScriptFetchResult result;
+            auto file = url.compare(0, prefix.size(), prefix) == 0 ? files.find(url.substr(prefix.size())) : files.end();
+            result.ok = file != files.end();
+            if (result.ok) result.body = file->second;
+            else result.error = "HTTP 404";
+            done(std::move(result));
+        });
+    }
+
+    std::string eval(const std::string& code) {
+        ScriptResult r = script->evaluate(code, "test.js");
+        EXPECT_TRUE(r.success) << r.error << "\n  in: " << code;
+        return r.success ? r.value : "<error: " + r.error + ">";
+    }
+
+    /// Runs the event loop until `condition` (a script expression) is true
+    bool pumpUntil(const std::string& condition, int timeoutMs = 3000) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < end) {
+            script->processTimers();
+            ScriptResult r = script->evaluate(condition, "cond.js");
+            if (r.success && r.value == "true") return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    }
+
+    /// Runs the event loop for `ms` milliseconds
+    void pumpFor(int ms) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < end) {
+            script->processTimers();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+
+    bool consoleHas(const std::string& text) const {
+        for (const auto& line : console) {
+            if (line.find(text) != std::string::npos) return true;
+        }
+        return false;
+    }
+};
+
+const char* kEcho = "onmessage = function (e) { postMessage(e.data); };";
+
+}  // namespace
+
+TEST(Workers, PostMessageRoundTripIsAsynchronous) {
+    Page page;
+    page.files["/app/echo.js"] =
+        "self.onmessage = function (e) {"
+        "  postMessage({ got: e.data, name: self.name, href: location.href, self: self === globalThis });"
+        "};";
+    EXPECT_EQ(page.eval(R"JS(
+        var log = [];
+        var w = new Worker('echo.js', { name: 'echo' });
+        w.onmessage = function (e) { log.push(JSON.stringify(e.data) + ' ' + (e instanceof Event) + ' ' + (e.target === w)); };
+        w.postMessage([1, 'two', { three: true }]);
+        log.length)JS"), "0");
+    ASSERT_TRUE(page.pumpUntil("log.length === 1")) << page.eval("log.join('|')");
+    EXPECT_EQ(page.eval("log[0]"),
+              "{\"got\":[1,\"two\",{\"three\":true}],\"name\":\"echo\","
+              "\"href\":\"https://example.test/app/echo.js\",\"self\":true} true true");
+    EXPECT_EQ(page.fetched.size(), 1u);
+}
+
+TEST(Workers, MessagesKeepTheirOrderAndListenersWork) {
+    Page page;
+    page.files["/app/echo.js"] =
+        "var n = 0; addEventListener('message', function (e) { postMessage(++n + ':' + e.data); });";
+    page.eval(R"JS(
+        var log = [];
+        var w = new Worker('/app/echo.js');
+        w.addEventListener('message', function (e) { log.push(e.data); });
+        for (var i = 0; i < 5; i++) w.postMessage('m' + i);
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("log.length === 5"));
+    EXPECT_EQ(page.eval("log.join()"), "1:m0,2:m1,3:m2,4:m3,5:m4");
+}
+
+TEST(Workers, StructuredCloneKeepsTypesSharingAndCycles) {
+    Page page;
+    page.files["/app/echo.js"] = kEcho;
+    page.eval(R"JS(
+        var reply = null;
+        var w = new Worker('echo.js');
+        w.onmessage = function (e) { reply = e.data; };
+        var buffer = new ArrayBuffer(8);
+        var bytes = new Uint8Array(buffer); bytes[0] = 7; bytes[7] = 9;
+        var floats = new Float32Array([1.5, -2]);
+        var shared = { tag: 'shared' };
+        var o = {
+          n: -0.5, s: 'text', b: false, u: undefined, nul: null,
+          date: new Date(86400000), re: /a+b/gi,
+          map: new Map([['k', 1], [2, shared]]), set: new Set([1, 'x', shared]),
+          bytes: bytes, view: new DataView(buffer, 4, 4), floats: floats, buffer: buffer,
+          arr: [1, , 3], shared1: shared, shared2: shared,
+          err: new TypeError('bad thing'), boxed: new Number(5),
+          blob: new Blob(['hello'], { type: 'text/plain' })
+        };
+        o.self = o;
+        w.postMessage(o);
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("reply !== null"));
+    EXPECT_EQ(page.eval("[reply.n, reply.s, reply.b, 'u' in reply, reply.u, reply.nul].join()"), "-0.5,text,false,true,,");
+    EXPECT_EQ(page.eval("reply.self === reply && reply !== o"), "true");
+    EXPECT_EQ(page.eval("reply.date instanceof Date && reply.date.getTime()"), "86400000");
+    EXPECT_EQ(page.eval("reply.re instanceof RegExp && reply.re.source + '/' + reply.re.flags"), "a+b/gi");
+    EXPECT_EQ(page.eval("reply.map instanceof Map && reply.map.get('k') + ' ' + (reply.map.get(2) === reply.shared1)"), "1 true");
+    EXPECT_EQ(page.eval("reply.set instanceof Set && reply.set.size + ' ' + reply.set.has('x')"), "3 true");
+    EXPECT_EQ(page.eval("reply.shared1 === reply.shared2 && reply.shared1.tag"), "shared");
+    EXPECT_EQ(page.eval("reply.bytes instanceof Uint8Array && reply.bytes.length + ':' + reply.bytes[0] + ':' + reply.bytes[7]"), "8:7:9");
+    // Views of one buffer still share it after the trip
+    EXPECT_EQ(page.eval("reply.bytes.buffer === reply.buffer && reply.view.buffer === reply.buffer"), "true");
+    EXPECT_EQ(page.eval("reply.view instanceof DataView && reply.view.byteOffset + ':' + reply.view.getUint8(3)"), "4:9");
+    EXPECT_EQ(page.eval("reply.floats instanceof Float32Array && Array.from(reply.floats).join()"), "1.5,-2");
+    EXPECT_EQ(page.eval("reply.arr.length + ':' + reply.arr[2]"), "3:3");
+    EXPECT_EQ(page.eval("reply.err instanceof TypeError && reply.err.message"), "bad thing");
+    EXPECT_EQ(page.eval("reply.boxed instanceof Number && reply.boxed + 1"), "6");
+    EXPECT_EQ(page.eval("reply.blob instanceof Blob && reply.blob.type + ':' + reply.blob.size"), "text/plain:5");
+    page.eval("var text = null; reply.blob.text().then(function (t) { text = t; }); 0");
+    ASSERT_TRUE(page.pumpUntil("text !== null"));
+    EXPECT_EQ(page.eval("text"), "hello");
+}
+
+TEST(Workers, FunctionsAndSymbolsThrowDataCloneError) {
+    Page page;
+    page.files["/app/w.js"] =
+        "onmessage = function () {"
+        "  try { postMessage({ f: function () {} }); } catch (e) { postMessage(e.name + '|' + (e instanceof DOMException)); }"
+        "};";
+    EXPECT_EQ(page.eval(R"JS(
+        var w = new Worker('w.js'), out = [], reply = null;
+        w.onmessage = function (e) { reply = e.data; };
+        try { w.postMessage(function named() {}); } catch (e) { out.push(e.name + ':' + /could not be cloned/.test(e.message)); }
+        try { w.postMessage({ s: Symbol('x') }); } catch (e) { out.push(e.name); }
+        w.postMessage('go');
+        out.join())JS"), "DataCloneError:true,DataCloneError");
+    ASSERT_TRUE(page.pumpUntil("reply !== null"));
+    EXPECT_EQ(page.eval("reply"), "DataCloneError|true");
+}
+
+TEST(Workers, UncaughtErrorsReachWorkerOnerror) {
+    Page page;
+    page.files["/app/bad.js"] = "postMessage('before');\nthrow new Error('boom');";
+    page.eval(R"JS(
+        var events = [], messages = [];
+        var w = new Worker('bad.js');
+        w.onmessage = function (e) { messages.push(e.data); };
+        w.onerror = function (e) {
+          events.push(e.type + '|' + e.message + '|' + /bad\.js$/.test(e.filename) + '|' + (e instanceof ErrorEvent));
+          e.preventDefault();
+        };
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("events.length === 1"));
+    EXPECT_EQ(page.eval("messages.join()"), "before");
+    EXPECT_EQ(page.eval("events[0]"), "error|Uncaught Error: boom|true|true");
+    // preventDefault() kept it out of the console
+    EXPECT_FALSE(page.consoleHas("Uncaught Error: boom"));
+}
+
+TEST(Workers, UnhandledErrorsGoToTheConsoleAndSelfOnerrorCanHandleThem) {
+    Page page;
+    page.files["/app/bad.js"] = "setTimeout(function () { null.x; }, 0);";
+    page.files["/app/handled.js"] =
+        "self.onerror = function (message) { postMessage('handled: ' + message); return true; };"
+        "throw new RangeError('quiet');";
+    page.eval(R"JS(
+        var got = [];
+        var a = new Worker('bad.js');
+        var b = new Worker('handled.js');
+        b.onmessage = function (e) { got.push(e.data); };
+        b.onerror = function () { got.push('page saw it'); };
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got.length > 0"));
+    page.pumpFor(30);
+    EXPECT_EQ(page.eval("got.join()"), "handled: Uncaught RangeError: quiet");
+    EXPECT_TRUE(page.consoleHas("Uncaught TypeError")) << (page.console.empty() ? "" : page.console.back());
+}
+
+TEST(Workers, TerminateStopsTheWorker) {
+    Page page;
+    page.files["/app/ticker.js"] = "var n = 0; setInterval(function () { postMessage(++n); }, 1);";
+    page.eval(R"JS(
+        var ticks = [];
+        var w = new Worker('ticker.js');
+        w.onmessage = function (e) { ticks.push(e.data); if (ticks.length === 2) w.terminate(); };
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("ticks.length >= 2"));
+    page.pumpFor(50);
+    EXPECT_EQ(page.eval("ticks.join()"), "1,2");
+    // Posting to a terminated worker is a no-op
+    EXPECT_EQ(page.eval("w.postMessage('x'); w.terminate(); 'ok'"), "ok");
+}
+
+TEST(Workers, CloseDropsLaterWork) {
+    Page page;
+    page.files["/app/once.js"] =
+        "onmessage = function (e) { postMessage('got ' + e.data); close(); setTimeout(function () { postMessage('late'); }, 0); };";
+    page.eval(R"JS(
+        var got = [];
+        var w = new Worker('once.js');
+        w.onmessage = function (e) { got.push(e.data); };
+        w.postMessage(1);
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got.length === 1"));
+    page.eval("w.postMessage(2); 0");
+    page.pumpFor(40);
+    EXPECT_EQ(page.eval("got.join()"), "got 1");
+}
+
+TEST(Workers, BlobAndDataUrlWorkers) {
+    Page page;
+    page.eval(R"JS(
+        var got = [];
+        var url = URL.createObjectURL(new Blob(['onmessage = function (e) { postMessage(e.data * 2 + " " + location.protocol); };'],
+                                               { type: 'text/javascript' }));
+        var a = new Worker(url);
+        a.onmessage = function (e) { got.push(e.data); };
+        a.postMessage(21);
+        var b = new Worker('data:text/javascript,postMessage(%22from%20data%22)');
+        b.onmessage = function (e) { got.push(e.data); };
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got.length === 2"));
+    EXPECT_EQ(page.eval("got.sort().join('|')"), "42 blob:|from data");
+    EXPECT_TRUE(page.fetched.empty());
+}
+
+TEST(Workers, ImportScriptsRunsScriptsInOrderAndReportsFailures) {
+    Page page;
+    page.files["/app/lib/a.js"] = "var order = ['a']; function twice(x) { return 2 * x; }";
+    page.files["/app/lib/b.js"] = "order.push('b');";
+    page.files["/app/main.js"] =
+        "importScripts('lib/a.js', '/app/lib/b.js');"
+        "var r = [order.join(''), twice(4), typeof importScripts];"
+        "try { importScripts('missing.js'); } catch (e) { r.push(e.name); }"
+        "postMessage(r.join());";
+    // A blob worker resolves relative URLs against the page
+    page.eval(R"JS(
+        var got = [];
+        var w = new Worker('main.js');
+        w.onmessage = function (e) { got.push(e.data); };
+        var blob = new Worker(URL.createObjectURL(new Blob(["importScripts('lib/a.js'); postMessage('blob ' + twice(5));"])));
+        blob.onmessage = function (e) { got.push(e.data); };
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got.length === 2"));
+    EXPECT_EQ(page.eval("got.sort().join('|')"), "ab,8,function,NetworkError|blob 10");
+}
+
+TEST(Workers, ModuleWorkersImport) {
+    Page page;
+    page.files["/app/dep.js"] = "export const answer = 42; export default function hi(n) { return 'hi ' + n; }";
+    page.files["/app/mod.js"] =
+        "import hi, { answer } from './dep.js';"
+        "let blocked = 'no';"
+        "try { importScripts('dep.js'); } catch (e) { blocked = e.name; }"
+        "self.onmessage = (e) => postMessage(hi(e.data) + ' ' + answer + ' ' + blocked + ' ' + import.meta.url);";
+    page.eval(R"JS(
+        var got = [];
+        var w = new Worker('mod.js', { type: 'module' });
+        w.onmessage = function (e) { got.push(e.data); };
+        w.postMessage('there');
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got.length === 1"));
+    EXPECT_EQ(page.eval("got[0]"), "hi there 42 TypeError https://example.test/app/mod.js");
+}
+
+TEST(Workers, WorkerScopeHasTheWorkerApisAndNoDocument) {
+    Page page;
+    page.files["/app/scope.js"] = R"JS(
+        var checks = {
+          scope: self instanceof WorkerGlobalScope && self instanceof DedicatedWorkerGlobalScope,
+          noDom: typeof document === 'undefined' && typeof window === 'undefined',
+          text: new TextDecoder().decode(new TextEncoder().encode('héllo')),
+          url: new URL('../x?y=1', location.href).href,
+          usp: new URLSearchParams('a=1&b=2').get('b'),
+          blob: typeof Blob === 'function' && new Blob(['ab']).size,
+          apis: [typeof fetch, typeof XMLHttpRequest, typeof setTimeout, typeof clearInterval, typeof queueMicrotask,
+                 typeof structuredClone, typeof AbortController, typeof MessageChannel, typeof crypto.getRandomValues,
+                 typeof performance.now, typeof atob, typeof Promise].join(),
+          nav: typeof navigator.userAgent === 'string' && navigator.hardwareConcurrency > 0,
+          loc: location.pathname + ' ' + location.origin + ' ' + location
+        };
+        queueMicrotask(function () {
+          var mc = new MessageChannel();
+          mc.port2.onmessage = function (e) { checks.channel = e.data; postMessage(JSON.stringify(checks)); };
+          mc.port1.postMessage('via channel');
+        });
+    )JS";
+    page.eval(R"JS(
+        var got = null;
+        var w = new Worker('scope.js');
+        w.onmessage = function (e) { got = JSON.parse(e.data); };
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got !== null"));
+    EXPECT_EQ(page.eval("got.scope + ' ' + got.noDom"), "true true");
+    EXPECT_EQ(page.eval("got.text"), "héllo");
+    EXPECT_EQ(page.eval("got.url"), "https://example.test/x?y=1");
+    EXPECT_EQ(page.eval("got.usp + ' ' + got.blob"), "2 2");
+    EXPECT_EQ(page.eval("got.apis"),
+              "function,function,function,function,function,function,function,function,function,function,function,function");
+    EXPECT_EQ(page.eval("got.nav"), "true");
+    EXPECT_EQ(page.eval("got.loc"), "/app/scope.js https://example.test https://example.test/app/scope.js");
+    EXPECT_EQ(page.eval("got.channel"), "via channel");
+}
+
+TEST(Workers, FetchAndXhrInWorkers) {
+    Page page;
+    std::vector<std::string> requests;
+    page.script->setFetchHandler([&requests](const FetchRequest& request, FetchDone done) {
+        requests.push_back(request.method + " " + request.url + " " + request.body);
+        FetchResponse response;
+        response.status = 200;
+        response.statusText = "OK";
+        response.url = request.url;
+        response.headers = {{"Content-Type", "application/json"}};
+        response.body = "{\"ok\":true,\"n\":3}";
+        done(std::move(response));
+    });
+    page.files["/app/net.js"] = R"JS(
+        var out = [];
+        fetch('data.json', { method: 'POST', body: 'payload' })
+          .then(function (r) { out.push(r.status + ' ' + r.headers.get('content-type')); return r.json(); })
+          .then(function (j) {
+            out.push(j.n);
+            return fetch('more.json').then(function (r) { return r.arrayBuffer(); });
+          })
+          .then(function (buf) {
+            out.push(buf instanceof ArrayBuffer && buf.byteLength);
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', 'sync.json', false);
+            xhr.send();
+            out.push('sync ' + xhr.status + ' ' + JSON.parse(xhr.responseText).ok);
+            var async = new XMLHttpRequest();
+            async.responseType = 'json';
+            async.onload = function () { out.push('async ' + async.response.n); postMessage(out.join('|')); };
+            async.open('GET', '/x/async.json');
+            async.send();
+          })
+          .catch(function (e) { postMessage('failed ' + e); });
+    )JS";
+    page.eval(R"JS(
+        var got = null;
+        var w = new Worker('net.js');
+        w.onmessage = function (e) { got = e.data; };
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("got !== null"));
+    EXPECT_EQ(page.eval("got"), "200 application/json|3|17|sync 200 true|async 3");
+    ASSERT_EQ(requests.size(), 4u);
+    EXPECT_EQ(requests[0], "POST https://example.test/app/data.json payload");
+    EXPECT_EQ(requests[3], "GET https://example.test/x/async.json ");
+}
+
+TEST(Workers, LoadFailuresAndBadUrls) {
+    Page page;
+    EXPECT_EQ(page.eval(R"JS(
+        var events = [];
+        var w = new Worker('missing.js');
+        w.onerror = function (e) { events.push(e.type + ' ' + (e instanceof ErrorEvent)); e.preventDefault(); };
+        var errors = [];
+        try { new Worker('https://other.test/w.js'); } catch (e) { errors.push(e.name); }
+        try { Worker('x.js'); } catch (e) { errors.push(e.name); }
+        try { new Worker('x.js', { type: 'wasm' }); } catch (e) { errors.push(e.name); }
+        try { new Worker(URL.createObjectURL(new Blob(['1'])) + 'nope').onerror = function (e) { events.push('blob ' + e.type); }; } catch (e) { errors.push(e.name); }
+        errors.join())JS"), "SecurityError,TypeError,TypeError");
+    ASSERT_TRUE(page.pumpUntil("events.length === 2"));
+    EXPECT_EQ(page.eval("events.sort().join('|')"), "blob error|error false");
+}
+
+TEST(Workers, NestedPageAndWorkerTimersInterleave) {
+    Page page;
+    page.files["/app/ping.js"] =
+        "onmessage = function (e) { if (e.data < 5) postMessage(e.data + 1); else postMessage('done'); };";
+    page.eval(R"JS(
+        var trail = [];
+        var w = new Worker('ping.js');
+        w.onmessage = function (e) { trail.push(e.data); if (e.data !== 'done') w.postMessage(e.data + 1); };
+        w.postMessage(0);
+        0)JS");
+    ASSERT_TRUE(page.pumpUntil("trail[trail.length - 1] === 'done'"));
+    EXPECT_EQ(page.eval("trail.join()"), "1,3,5,done");
+}

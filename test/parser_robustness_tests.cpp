@@ -113,6 +113,47 @@ TEST(CssParserRobustness, MalformedColorsDoNotThrowOrHang) {
     EXPECT_EQ(red.b, 0);
 }
 
+namespace {
+::testing::AssertionResult isColor(const char* text, int r, int g, int b, int a = 255) {
+    CSSColor c = CSSColor::parse(text);
+    auto near = [](int x, int y) { return std::abs(x - y) <= 1; };
+    if (near(c.r, r) && near(c.g, g) && near(c.b, b) && near(c.a, a)) return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure() << text << " -> rgba(" << int(c.r) << ", " << int(c.g) << ", "
+                                         << int(c.b) << ", " << int(c.a) << "), expected rgba(" << r << ", "
+                                         << g << ", " << b << ", " << a << ")";
+}
+}  // namespace
+
+TEST(CssColors, SpaceSeparatedSyntaxKeepsItsAlpha) {
+    // Tailwind's form: before, the alpha after "/" was dropped (opaque)
+    EXPECT_TRUE(isColor("rgb(0 0 0 / 0.5)", 0, 0, 0, 128));
+    EXPECT_TRUE(isColor("rgb(255 255 255 / 25%)", 255, 255, 255, 64));
+    EXPECT_TRUE(isColor("rgba(10, 20, 30, 0.2)", 10, 20, 30, 51));
+    EXPECT_TRUE(isColor("rgb(100% 0% 50%)", 255, 0, 128));
+    EXPECT_TRUE(isColor("hsl(120deg 100% 25% / 0.5)", 0, 128, 0, 128));
+    EXPECT_TRUE(isColor("hsl(0.5turn 100% 50%)", 0, 255, 255));
+    EXPECT_TRUE(isColor("RGB(1 2 3)", 1, 2, 3));
+}
+
+TEST(CssColors, ModernColorFunctions) {
+    EXPECT_TRUE(isColor("hwb(0 0% 0%)", 255, 0, 0));
+    EXPECT_TRUE(isColor("hwb(0 50% 50%)", 128, 128, 128));
+    EXPECT_TRUE(isColor("oklch(62.8% 0.2577 29.23)", 255, 0, 0));   // red
+    EXPECT_TRUE(isColor("oklab(1 0 0)", 255, 255, 255));
+    EXPECT_TRUE(isColor("oklch(0 0 0 / 50%)", 0, 0, 0, 128));
+    EXPECT_TRUE(isColor("lab(54.29 80.82 69.91)", 255, 0, 0));        // red (CSS Lab is D50)
+    EXPECT_TRUE(isColor("lch(100 0 0)", 255, 255, 255));
+    EXPECT_TRUE(isColor("color(srgb 0 0.5 1)", 0, 128, 255));
+    EXPECT_TRUE(isColor("color(display-p3 1 1 1)", 255, 255, 255));
+    EXPECT_TRUE(isColor("oklch(none none none)", 0, 0, 0));
+}
+
+TEST(CssColors, LightDarkTakesTheLightValue) {
+    // MDN colors everything with light-dark(): it was black before
+    EXPECT_TRUE(isColor("light-dark(#fff, #000)", 255, 255, 255));
+    EXPECT_TRUE(isColor("light-dark(rgb(1 2 3), red)", 1, 2, 3));
+}
+
 // ---------------------------------------------------------------------------
 // HTML
 // ---------------------------------------------------------------------------

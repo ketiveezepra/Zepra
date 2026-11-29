@@ -311,6 +311,12 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     add("color", colorStr(s.color));
     add("background-color", colorStr(s.backgroundColor));
     if (everything || !s.backgroundImage.empty()) add("background-image", s.backgroundImage);
+    add("mask-image", s.maskImage.empty() ? "none" : s.maskImage);
+    if (everything || !s.maskImage.empty()) {
+        add("mask-size", s.maskSize.empty() ? "auto" : s.maskSize);
+        add("mask-position", s.maskPosition.empty() ? "0% 0%" : s.maskPosition);
+        add("mask-repeat", s.maskRepeat);
+    }
     add("font-family", s.fontFamily);
     add("font-size", formatComputedNumber(s.fontSize) + "px");
     add("font-weight", std::to_string((int)s.fontWeight));

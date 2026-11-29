@@ -122,7 +122,8 @@ Object* Proxy::create(Object* target, Object* handler) {
     auto* targetFn = static_cast<Function*>(target);
     struct State { Object* handler; Function* target; Object* self = nullptr; bool revoked = false; };
     auto state = std::make_shared<State>(State{handler, targetFn});
-    auto* wrapper = new Function(targetFn->name(), [state](const FunctionCallInfo& info) -> Value {
+    auto* inner = new Proxy(target, handler);
+    auto* wrapper = new CallableProxy(targetFn->name(), [state](const FunctionCallInfo& info) -> Value {
         if (state->revoked) throw std::runtime_error("Cannot perform 'apply' on a proxy that has been revoked");
         VM* vm = VM::current();
         if (!vm) return Value::undefined();
@@ -130,7 +131,7 @@ Object* Proxy::create(Object* target, Object* handler) {
         Value self = info.thisValue();
         // `new proxy(...)`: the VM made a fresh instance of proxy.prototype
         const bool construct = self.isObject() && state->self &&
-            self.asObject()->prototype() == vm->getMember(Value::object(state->self), "prototype").asObject() &&
+            self.asObject()->prototype() == vm->getMember(Value::object(state->target), "prototype").asObject() &&
             self.asObject()->getOwnPropertyNames().empty();
         Value trapFn = vm->getMember(Value::object(state->handler), construct ? "construct" : "apply");
         auto* argArray = new Array(args);
@@ -148,19 +149,25 @@ Object* Proxy::create(Object* target, Object* handler) {
                                        {Value::object(state->target), self, Value::object(argArray)});
         }
         return vm->executeCallback(state->target, self, args);
-    }, targetFn->arity());
+    }, targetFn->arity(), inner);
     state->self = wrapper;
-    wrapper->setPrototype(target);
-    if (VM* vm = VM::current()) {
-        Value proto = vm->getMember(Value::object(target), "prototype");
-        if (proto.isObject()) wrapper->set("prototype", proto);
-    }
+    // Reads without a trap reach the target through the inner proxy; the
+    // prototype chain is the target's for instanceof
+    wrapper->setPrototype(target->prototype());
     return wrapper;
+}
+
+CallableProxy::CallableProxy(std::string name, BuiltinFn call, size_t arity, Proxy* inner)
+    : Function(std::move(name), std::move(call), arity), inner_(inner) {
+    callableProxy_ = true;
+    // Kept alive with the wrapper
+    setInternalSlot("ProxyInner", Value::object(inner));
 }
 
 std::pair<Object*, std::function<void()>> Proxy::createRevocable(Object* target, Object* handler) {
     Object* proxy = create(target, handler);
     auto* plain = dynamic_cast<Proxy*>(proxy);
+    if (auto* callable = dynamic_cast<CallableProxy*>(proxy)) plain = callable->inner();
     return {proxy, [plain]() { if (plain) plain->revoke(); }};
 }
 

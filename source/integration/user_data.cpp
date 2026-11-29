@@ -421,10 +421,19 @@ void HistoryStore::parse(const std::string& text) {
                      [](const HistoryEntry& a, const HistoryEntry& b) { return a.lastVisit > b.lastVisit; });
 }
 
+// Thread-safe localtime: localtime_s on Windows takes its arguments the other way round
+static void localTime(std::time_t t, std::tm& out) {
+#ifdef _WIN32
+    localtime_s(&out, &t);
+#else
+    localtime_r(&t, &out);
+#endif
+}
+
 std::string HistoryStore::dayLabel(std::time_t when, std::time_t now) {
     std::tm whenTm{}, nowTm{};
-    localtime_r(&when, &whenTm);
-    localtime_r(&now, &nowTm);
+    localTime(when, whenTm);
+    localTime(now, nowTm);
     // Midnight of each day, so "yesterday" is the calendar day before
     std::tm a = whenTm, b = nowTm;
     a.tm_hour = a.tm_min = a.tm_sec = 0;

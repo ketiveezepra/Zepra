@@ -8,6 +8,7 @@
 #include "html/html_audio_element.hpp"
 #include <algorithm>
 #include "html/html_source_element.hpp"
+#include "css/media_query.hpp"
 #include "html/html_picture_element.hpp"
 #include "html/html_details_element.hpp"
 #include "html/html_template_element.hpp"
@@ -129,9 +130,8 @@ bool HTMLSourceElement::isInMedia() const {
 }
 
 bool HTMLSourceElement::mediaMatches() const {
-    if (impl_->media_.empty()) return true;
-    // Media query matching would be done by CSS engine
-    return true;
+    if (impl_->media_.find_first_not_of(" \t\n\r\f") == std::string::npos) return true;
+    return MediaQueryList::parse(impl_->media_)->matches();
 }
 
 bool HTMLSourceElement::typeSupported() const {

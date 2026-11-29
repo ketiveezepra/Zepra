@@ -15,10 +15,19 @@
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/value.hpp"
+#include "runtime/objects/well_known_symbols.hpp"
 #include <vector>
 #include <stdexcept>
 
 namespace Zepra::Builtins {
+
+namespace {
+// A property key as objects store it: symbols under their reserved key
+std::string reflectKey(const Runtime::Value& key) {
+    return key.isSymbol() ? Runtime::symbolPropertyKey(key.asSymbol()) : key.toString();
+}
+}  // namespace
+
 
 // ES2024 §26.1.1 Reflect.apply(target, thisArgument, argumentsList)
 Runtime::Value ReflectBuiltin::apply(const Runtime::FunctionCallInfo& info) {
@@ -86,7 +95,7 @@ Runtime::Value ReflectBuiltin::defineProperty(const Runtime::FunctionCallInfo& i
     }
 
     Runtime::Object* obj = info.argument(0).asObject();
-    std::string key = info.argument(1).toString();
+    std::string key = reflectKey(info.argument(1));
 
     if (!info.argument(2).isObject()) {
         throw std::runtime_error("Reflect.defineProperty: descriptor must be an object");
@@ -126,7 +135,7 @@ Runtime::Value ReflectBuiltin::deleteProperty(const Runtime::FunctionCallInfo& i
     }
 
     return Runtime::Value::boolean(
-        info.argument(0).asObject()->deleteProperty(info.argument(1).toString()));
+        info.argument(0).asObject()->deleteProperty(reflectKey(info.argument(1))));
 }
 
 // ES2024 §26.1.5 Reflect.get(target, propertyKey[, receiver])
@@ -135,7 +144,15 @@ Runtime::Value ReflectBuiltin::get(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Reflect.get: target must be an object");
     }
 
-    return info.argument(0).asObject()->get(info.argument(1).toString());
+    // Through the VM: arrays and functions inherit their built-in prototype
+    // without storing it (Reflect.get(array, "map") was undefined, which broke
+    // every Proxy handler forwarding with Reflect.get, Vue's included), and
+    // a getter runs with the receiver as `this`
+    const Runtime::Value key = info.argument(1);
+    std::string name = key.isSymbol() ? Runtime::symbolPropertyKey(key.asSymbol()) : key.toString();
+    Runtime::Value receiver = info.argumentCount() > 2 ? info.argument(2) : info.argument(0);
+    if (Runtime::VM* vm = Runtime::VM::current()) return vm->getMember(info.argument(0), name, receiver);
+    return info.argument(0).asObject()->get(name);
 }
 
 // ES2024 §26.1.6 Reflect.getOwnPropertyDescriptor(target, propertyKey)
@@ -145,7 +162,7 @@ Runtime::Value ReflectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionC
     }
 
     Runtime::Object* obj = info.argument(0).asObject();
-    std::string key = info.argument(1).toString();
+    std::string key = reflectKey(info.argument(1));
 
     auto desc = obj->getOwnPropertyDescriptor(key);
     if (!desc.has_value()) {
@@ -177,7 +194,7 @@ Runtime::Value ReflectBuiltin::has(const Runtime::FunctionCallInfo& info) {
     }
 
     return Runtime::Value::boolean(
-        info.argument(0).asObject()->has(info.argument(1).toString()));
+        info.argument(0).asObject()->has(reflectKey(info.argument(1))));
 }
 
 // ES2024 §26.1.10 Reflect.isExtensible(target)
@@ -201,6 +218,8 @@ Runtime::Value ReflectBuiltin::ownKeys(const Runtime::FunctionCallInfo& info) {
     for (const auto& key : obj->getOwnPropertyNames()) {
         keys.push_back(Runtime::Value::string(new Runtime::String(key)));
     }
+    // Then the symbol keys (OrdinaryOwnPropertyKeys)
+    for (uint32_t id : obj->ownSymbolKeys()) keys.push_back(Runtime::Value::symbol(id));
 
     return Runtime::Value::object(new Runtime::Array(std::move(keys)));
 }
@@ -221,7 +240,7 @@ Runtime::Value ReflectBuiltin::set(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Reflect.set: target must be an object");
     }
 
-    bool result = info.argument(0).asObject()->set(info.argument(1).toString(), info.argument(2));
+    bool result = info.argument(0).asObject()->set(reflectKey(info.argument(1)), info.argument(2));
     return Runtime::Value::boolean(result);
 }
 

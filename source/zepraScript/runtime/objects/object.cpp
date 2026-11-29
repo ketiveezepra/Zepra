@@ -65,6 +65,11 @@ Value Object::get(const std::string& key) const {
 Value Object::get(uint32_t index) const {
     if (index < elements_.size()) {
         if (!elements_[index].isUndefined()) return elements_[index];
+        // A hole may still be an index property kept by key (an accessor)
+        if (hasKeyedIndices_) {
+            auto it = properties_.find(std::to_string(index));
+            if (it != properties_.end()) return it->second;
+        }
     } else {
         // Keyed storage (own, then the prototypes' named properties)
         Value named = get(std::to_string(index));
@@ -92,7 +97,13 @@ bool Object::set(const std::string& key, Value value) {
     
     // Shape transition on new property (not on update)
     bool isNew = properties_.find(key) == properties_.end();
+    // A non-extensible object takes no new properties (private fields are
+    // still added: they are not properties)
+    if (isNew && !extensible_ && descIt == descriptors_.end() && key.compare(0, 10, "@@private:") != 0) {
+        return false;
+    }
     properties_[key] = value;
+    if (isNew && !hasKeyedIndices_ && canonicalIndexOf(key) != SIZE_MAX) hasKeyedIndices_ = true;
     if (isNew) {
         // Assign slot index for IC offset access
         uint32_t slot = static_cast<uint32_t>(propertySlots_.size());
@@ -110,14 +121,40 @@ bool Object::set(const std::string& key, Value value) {
 static constexpr size_t kMaxDenseGap = size_t(1) << 16;
 
 bool Object::set(uint32_t index, Value value) {
+    if (!extensible_ && (index >= elements_.size() || elements_[index].isUndefined())) return false;
     if (index >= elements_.size()) {
         if (index - elements_.size() > kMaxDenseGap) {
             return set(std::to_string(index), value);
         }
+        size_t oldSize = elements_.size();
         elements_.resize(index + 1, Value::undefined());
+        if (hasKeyedIndices_) adoptKeyedIndices(oldSize);
     }
     elements_[index] = value;
     return true;
+}
+
+// Index keys stored by name (set beyond kMaxDenseGap, or as strings) that the
+// dense storage now covers move into it: reads by index look there first, so
+// webpack's module table (ids such as 92310 and 138480 added out of order)
+// lost entries once a smaller id grew the array past them
+void Object::adoptKeyedIndices(size_t from) {
+    bool remaining = false;
+    for (auto it = properties_.begin(); it != properties_.end();) {
+        size_t index = canonicalIndexOf(it->first);
+        if (index == SIZE_MAX) { ++it; continue; }
+        if (index < from || index >= elements_.size() || descriptors_.count(it->first) ||
+            it->second.isUndefined()) {
+            remaining = true;
+            ++it;
+            continue;
+        }
+        elements_[index] = it->second;
+        slotIndex_.erase(it->first);
+        it = properties_.erase(it);
+        shapeId_ = nextShapeId_++;
+    }
+    hasKeyedIndices_ = remaining;
 }
 
 bool Object::has(const std::string& key) const {
@@ -283,8 +320,29 @@ static bool isInternalPropertyKey(const std::string& key) {
            (key.compare(2, 7, "symbol:") == 0 || key.compare(2, 8, "private:") == 0);
 }
 
+// Integer keys come first, ascending (ECMA-262 OrdinaryOwnPropertyKeys),
+// including the ones kept by name rather than in the dense storage
+static void orderIndexKeysFirst(std::vector<std::string>& keys) {
+    std::vector<std::pair<size_t, std::string>> indices;
+    std::vector<std::string> named;
+    for (auto& key : keys) {
+        size_t index = canonicalIndexOf(key);
+        if (index != SIZE_MAX) indices.emplace_back(index, std::move(key));
+        else named.push_back(std::move(key));
+    }
+    std::stable_sort(indices.begin(), indices.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    keys.clear();
+    for (size_t i = 0; i < indices.size(); i++) {
+        if (i > 0 && indices[i].first == indices[i - 1].first) continue;
+        keys.push_back(std::move(indices[i].second));
+    }
+    for (auto& key : named) keys.push_back(std::move(key));
+}
+
 std::vector<std::string> Object::getOwnPropertyNames() const {
     if (objectType_ == ObjectType::Proxy) return static_cast<const Proxy*>(this)->proxyOwnKeys();
+    if (callableProxy_) return static_cast<const CallableProxy*>(this)->inner()->proxyOwnKeys();
     std::vector<std::string> names;
     names.reserve(properties_.size() + elements_.size());
     
@@ -300,8 +358,21 @@ std::vector<std::string> Object::getOwnPropertyNames() const {
         if (isInternalPropertyKey(key)) continue;
         names.push_back(std::move(key));
     }
-
+    if (hasKeyedIndices_) orderIndexKeysFirst(names);
     return names;
+}
+
+std::vector<uint32_t> Object::ownSymbolKeys() const {
+    std::vector<uint32_t> symbols;
+    if (objectType_ == ObjectType::Proxy) return symbols;
+    static const std::string prefix = "@@symbol:";
+    for (const std::string& key : orderedNamedKeys()) {
+        if (key.compare(0, prefix.size(), prefix) != 0) continue;
+        char* end = nullptr;
+        unsigned long id = std::strtoul(key.c_str() + prefix.size(), &end, 10);
+        if (end && *end == '\0') symbols.push_back(static_cast<uint32_t>(id));
+    }
+    return symbols;
 }
 
 void Object::makeOwnPropertiesNonEnumerable() {
@@ -323,6 +394,7 @@ void Object::makeOwnPropertiesNonEnumerable() {
 
 std::vector<std::string> Object::keys() const {
     if (objectType_ == ObjectType::Proxy) return static_cast<const Proxy*>(this)->proxyEnumerableKeys();
+    if (callableProxy_) return static_cast<const CallableProxy*>(this)->inner()->proxyEnumerableKeys();
     std::vector<std::string> result;
     
     // Add indexed properties
@@ -340,7 +412,7 @@ std::vector<std::string> Object::keys() const {
             result.push_back(std::move(key));
         }
     }
-    
+    if (hasKeyedIndices_) orderIndexKeysFirst(result);
     return result;
 }
 

@@ -39,6 +39,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "browser/data_url.hpp"
 #include "platform/platform_compat.h"
 #include <csignal>
 
@@ -69,11 +70,16 @@
 #include "css/css_engine.hpp"
 #include "css/css_animations.hpp"
 #include "rendering/web_font_loader.hpp"
+#include "core/inflate.hpp"
+#include "core/brotli.hpp"
 #include "rendering/web_font_decoder.hpp"
 #include "css/ua_stylesheet.h"
 #include "css/media_query.hpp"
+#include "html/responsive_image.hpp"
 #include "scripting/script_context.hpp"
 #include "scripting/canvas_bindings.hpp"
+#include "scripting/media_bindings.hpp"
+#include "../UI/browser/media_controls.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/web_storage.hpp"
 #include "networking/cookie_manager.hpp"
@@ -83,6 +89,7 @@
 #include "load_trace.hpp"
 #include "fetch_pool.hpp"
 #include "page_styles.hpp"
+#include "media_environment.hpp"
 #include "user_data.hpp"
 #include "downloads.hpp"
 #include "updater.hpp"
@@ -502,6 +509,12 @@ static LayoutBox* addChild(LayoutBox* parent) {
 }
 
 static std::unique_ptr<LayoutBox> g_layoutRoot;
+// The canvas background (CSS Backgrounds 3 §2.11.2): the root element's
+// background, or the body's when the root's is transparent. Set with the
+// layout tree; white when neither has one.
+static bool g_hasCanvasBg = false;
+static uint32_t g_canvasBgColor = 0xFFFFFF;
+static uint8_t g_canvasBgAlpha = 255;
 // Box screen positions are set while painting; hit-testing waits for a paint
 static bool g_layoutPainted = false;
 
@@ -646,6 +659,38 @@ static Zepra::Networking::HttpMethod httpMethodFromString(const std::string& met
 
 // One HTTP(S) or file:// request, recorded in the tab's Network panel from
 // start to finish. Safe to call from any thread.
+// A body sent with Content-Encoding gzip, deflate or br, decoded. We ask
+// for identity, but CDNs compress anyway (Spotify's scripts arrived as
+// gzip bytes and failed to parse). A stream that does not decode is kept
+// as it came. Bodies are capped at 256 MB decoded.
+static void decodeContentEncoding(std::string& data, std::string encoding) {
+    std::transform(encoding.begin(), encoding.end(), encoding.begin(), ::tolower);
+    while (!encoding.empty() && std::isspace(static_cast<unsigned char>(encoding.back()))) encoding.pop_back();
+    while (!encoding.empty() && std::isspace(static_cast<unsigned char>(encoding.front()))) encoding.erase(encoding.begin());
+    if (encoding.empty() || encoding == "identity" || data.empty()) return;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+    constexpr size_t kMaxDecoded = size_t(256) << 20;
+    std::vector<uint8_t> out;
+    bool ok = false;
+    if (encoding == "gzip" || encoding == "x-gzip") {
+        ok = Zepra::Compress::inflateGzip(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
+    } else if (encoding == "deflate") {
+        // "deflate" is a zlib stream, but some servers send raw DEFLATE
+        ok = Zepra::Compress::inflateZlib(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
+        if (!ok) {
+            out.clear();
+            ok = Zepra::Compress::inflateRaw(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::InflateStatus::Ok;
+        }
+    } else if (encoding == "br") {
+        ok = Zepra::Compress::brotliDecode(bytes, data.size(), out, kMaxDecoded) == Zepra::Compress::BrotliStatus::Ok;
+    }
+    if (ok) {
+        data.assign(out.begin(), out.end());
+    } else {
+        std::cerr << "[Browser] could not decode a " << encoding << " response body; keeping it as sent" << std::endl;
+    }
+}
+
 HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& options) {
     HttpResponse response;
     
@@ -681,6 +726,47 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         return response;
     };
     
+    // ZEPRA_LOCAL_OVERRIDES="<url substring>=<file>;..." (debugging, like
+    // DevTools local overrides): a matching request is answered from the file,
+    // e.g. an instrumented copy of a site's script
+    if (const char* overrides = std::getenv("ZEPRA_LOCAL_OVERRIDES")) {
+        std::stringstream list(overrides);
+        std::string entry;
+        while (std::getline(list, entry, ';')) {
+            size_t eq = entry.find('=');
+            if (eq == std::string::npos || eq == 0 || url.find(entry.substr(0, eq)) == std::string::npos) continue;
+            std::ifstream file(entry.substr(eq + 1), std::ios::binary);
+            if (!file.is_open()) break;
+            std::stringstream buffer;
+            buffer << file.rdbuf();
+            response.data = buffer.str();
+            response.success = true;
+            response.statusCode = 200;
+            response.statusText = "OK";
+            response.contentType = getContentType(entry.substr(eq + 1));
+            response.finalUrl = url;
+            std::cout << "[Browser] local override for " << url << ": " << entry.substr(eq + 1) << std::endl;
+            return finish();
+        }
+    }
+
+    // data: URLs carry their body (Reddit loads a module from one)
+    if (url.compare(0, 5, "data:") == 0) {
+        std::vector<uint8_t> bytes;
+        std::string type;
+        if (Zepra::WebCore::decodeDataUrl(url, bytes, type)) {
+            response.data.assign(bytes.begin(), bytes.end());
+            response.success = true;
+            response.statusCode = 200;
+            response.statusText = "OK";
+            response.contentType = type.empty() ? "text/plain" : type;
+            response.finalUrl = url;
+        } else {
+            response.error = "Malformed data: URL";
+        }
+        return finish();
+    }
+
     // Handle file:// protocol
     if (url.substr(0, 7) == "file://") {
         std::string path = Zepra::Platform::fileUrlToPath(url);
@@ -757,6 +843,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         } else {
             const auto& body = netResponse.body();
             response.data = std::string(body.begin(), body.end());
+            decodeContentEncoding(response.data, netResponse.header("Content-Encoding"));
         }
         
     } catch (const std::exception& e) {
@@ -1131,6 +1218,76 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
     }
 }
 
+// Percentage and viewport-unit padding and margins need the containing
+// block's width, so layout resolves them (resolveBoxModelLengths); until then
+// the box holds 0 for them. Plain lengths stay as copied. An inline box's
+// vertical margins do nothing, so it leaves those out.
+static void deferBoxModelLengths(ZepraBrowser::LayoutBox* box, const Zepra::WebCore::CSSComputedStyle& style,
+                                 bool margins = true, bool verticalMargins = true) {
+    using CU = Zepra::WebCore::CSSLength::Unit;
+    auto deferred = [](const Zepra::WebCore::CSSLength& len) {
+        return len.unit == CU::Percent || len.unit == CU::Vw || len.unit == CU::Vh;
+    };
+    const Zepra::WebCore::CSSLength* padding[4] = {&style.paddingTop, &style.paddingRight, &style.paddingBottom,
+                                                   &style.paddingLeft};
+    const Zepra::WebCore::CSSLength* margin[4] = {&style.marginTop, &style.marginRight, &style.marginBottom,
+                                                  &style.marginLeft};
+    float* paddingField[4] = {&box->paddingTop, &box->paddingRight, &box->paddingBottom, &box->paddingLeft};
+    float* marginField[4] = {&box->marginTop, &box->marginRight, &box->marginBottom, &box->marginLeft};
+    for (int side = 0; side < 4; ++side) {
+        box->cssPadding[side] = ZepraBrowser::LayoutLength::none();
+        box->cssMargin[side] = ZepraBrowser::LayoutLength::none();
+        if (deferred(*padding[side])) {
+            box->cssPadding[side] = cssToLayout(*padding[side]);
+            *paddingField[side] = 0;
+        }
+        bool vertical = side == 0 || side == 2;
+        if (margins && (verticalMargins || !vertical) && deferred(*margin[side])) {
+            box->cssMargin[side] = cssToLayout(*margin[side]);
+            *marginField[side] = 0;
+        }
+    }
+}
+
+// RFC 3986 5.2.4 remove_dot_segments on the path of `url` (origin + path
+// [+ ?query][#fragment]): "chunks/../media/x.woff2" names "media/x.woff2"
+// (Vercel's fonts 404ed with the dots left in)
+static std::string removeDotSegments(const std::string& origin, const std::string& rest) {
+    size_t pathEnd = rest.find_first_of("?#");
+    std::string path = rest.substr(0, pathEnd);
+    std::string tail = pathEnd == std::string::npos ? "" : rest.substr(pathEnd);
+    if (path.find("/.") == std::string::npos) return origin + rest;
+    std::vector<std::string> out;
+    size_t i = 0;
+    bool trailingSlash = false;
+    while (i <= path.size()) {
+        size_t next = path.find('/', i);
+        if (next == std::string::npos) next = path.size();
+        std::string seg = path.substr(i, next - i);
+        bool last = next >= path.size();
+        if (seg == "..") {
+            if (out.size() > 1) out.pop_back();
+            trailingSlash = last;
+        } else if (seg == ".") {
+            trailingSlash = last;
+        } else if (!(i == 0 && seg.empty())) {
+            out.push_back(seg);
+            trailingSlash = false;
+        } else {
+            out.push_back("");  // the leading "/"
+        }
+        i = next + 1;
+    }
+    std::string result;
+    for (size_t k = 0; k < out.size(); k++) {
+        if (k > 0) result += '/';
+        result += out[k];
+    }
+    if (result.empty() || result[0] != '/') result = "/" + result;
+    if (trailingSlash && result.back() != '/') result += '/';
+    return origin + result + tail;
+}
+
 // URL resolution helper - resolve relative URLs against base URL
 std::string resolveUrl(const std::string& base, const std::string& href) {
     if (href.empty()) return "";
@@ -1178,19 +1335,28 @@ std::string resolveUrl(const std::string& base, const std::string& href) {
     
     // Root-relative ("/path")
     if (href[0] == '/') {
-        return origin + href;
+        return removeDotSegments(origin, href);
     }
-    
+
+    // "#frag" and "?query" keep the base's path
+    std::string baseRest = base.substr(hostEnd);
+    if (href[0] == '#') {
+        return origin + baseRest.substr(0, baseRest.find('#')) + href;
+    }
+    if (href[0] == '?') {
+        return origin + baseRest.substr(0, baseRest.find_first_of("?#")) + href;
+    }
+
     // Relative path - resolve against base directory
-    std::string basePath = base.substr(hostEnd);
+    std::string basePath = baseRest.substr(0, baseRest.find_first_of("?#"));
     size_t lastSlash = basePath.rfind('/');
     if (lastSlash != std::string::npos) {
         basePath = basePath.substr(0, lastSlash + 1);
     } else {
         basePath = "/";
     }
-    
-    return origin + basePath + href;
+
+    return removeDotSegments(origin, basePath + href);
 }
 
 // The page's @font-face fonts, downloaded in parallel before the first
@@ -1278,6 +1444,65 @@ static void setBackgroundImage(LayoutBox* box, const CSSComputedStyle& style) {
     ZepraBrowser::g_lazyImageLoader.queueBackground(box, resolveUrl(g_currentUrl, url), g_activeTabId);
 }
 
+// The natural size an SVG states (width/height, else its viewBox), or 0
+static void svgNaturalSize(const std::string& svg, float& w, float& h) {
+    w = h = 0;
+    size_t open = svg.find("<svg");
+    if (open == std::string::npos) return;
+    size_t close = svg.find('>', open);
+    std::string tag = svg.substr(open, close == std::string::npos ? std::string::npos : close - open);
+    auto attr = [&tag](const char* name) -> std::string {
+        std::string key = std::string(" ") + name + "=";
+        size_t at = tag.find(key);
+        if (at == std::string::npos) return "";
+        at += key.size();
+        if (at >= tag.size()) return "";
+        char quote = tag[at];
+        if (quote != '"' && quote != '\'') return "";
+        size_t end = tag.find(quote, at + 1);
+        return end == std::string::npos ? "" : tag.substr(at + 1, end - at - 1);
+    };
+    auto number = [](const std::string& v) -> float {
+        if (v.empty() || v.back() == '%') return 0;
+        return std::strtof(v.c_str(), nullptr);
+    };
+    w = number(attr("width"));
+    h = number(attr("height"));
+    if (w > 0 && h > 0) return;
+    std::istringstream box(attr("viewBox"));
+    float vx, vy, vw, vh;
+    if (box >> vx >> vy >> vw >> vh && vw > 0 && vh > 0) {
+        if (w > 0) { h = w * vh / vw; return; }
+        if (h > 0) { w = h * vw / vh; return; }
+        w = vw;
+        h = vh;
+    }
+}
+
+// mask-image on a box (CSS Masking 1): a data: SVG is decoded here, a url()
+// loaded like a background image; only SVG masks are drawn
+static void setMaskImage(LayoutBox* box, const CSSComputedStyle& style) {
+    if (style.maskImage.empty() || style.maskImage == "none") return;
+    std::string url = ZepraBrowser::cssUrl(style.maskImage);
+    if (url.empty()) return;   // gradients as masks: not drawn (the box paints as before)
+    box->hasMask = true;
+    box->maskRepeat = style.maskRepeat;
+    box->maskSize = style.maskSize;
+    box->maskPosition = style.maskPosition;
+    if (url.compare(0, 5, "data:") == 0) {
+        std::vector<uint8_t> bytes;
+        std::string type;
+        if (Zepra::WebCore::decodeDataUrl(url, bytes, type) && type.find("svg") != std::string::npos) {
+            box->maskSvgData.assign(bytes.begin(), bytes.end());
+            svgNaturalSize(box->maskSvgData, box->maskNaturalWidth, box->maskNaturalHeight);
+        } else {
+            box->hasMask = false;   // a raster mask: not drawn
+        }
+        return;
+    }
+    ZepraBrowser::g_lazyImageLoader.queueMask(box, resolveUrl(g_currentUrl, url), g_activeTabId);
+}
+
 // Helper: Polyfill CSS shorthands (background -> background-color, etc.)
 // Helper: Polyfill CSS shorthands (background -> background-color, etc.)
 // Moved to css_utils.cpp
@@ -1351,6 +1576,23 @@ static void rebuildLayoutTreeOnce() {
     g_layoutRoot->paddingBottom = 8;
     g_layoutRoot->width = (float)g_width;
     
+    // The canvas takes <html>'s background, else <body>'s
+    g_hasCanvasBg = false;
+    {
+        DOMElement* html = g_document->documentElement();
+        const CSSComputedStyle* htmlStyle = html && g_cssEngine ? g_cssEngine->getComputedStyle(html) : nullptr;
+        const CSSComputedStyle* bodyBgStyle =
+            g_document->body() && g_cssEngine ? g_cssEngine->getComputedStyle(g_document->body()) : nullptr;
+        const CSSComputedStyle* source = htmlStyle && !htmlStyle->backgroundColor.isTransparent() ? htmlStyle
+                                       : bodyBgStyle && !bodyBgStyle->backgroundColor.isTransparent() ? bodyBgStyle
+                                       : nullptr;
+        if (source) {
+            g_hasCanvasBg = true;
+            g_canvasBgColor = cssColorToRGB(source->backgroundColor);
+            g_canvasBgAlpha = static_cast<uint8_t>(source->backgroundColor.a);
+        }
+    }
+
     // Apply body CSS styles to layout root
     if (g_document->body()) {
         const CSSComputedStyle* bodyStyle = g_cssEngine->getComputedStyle(g_document->body());
@@ -1380,6 +1622,7 @@ static void rebuildLayoutTreeOnce() {
             g_layoutRoot->paddingBottom = bodyStyle->paddingBottom.value;
             g_layoutRoot->paddingLeft = bodyStyle->paddingLeft.value;
             g_layoutRoot->paddingRight = bodyStyle->paddingRight.value;
+            deferBoxModelLengths(g_layoutRoot.get(), *bodyStyle);
             
             // Dimensions
             g_layoutRoot->cssWidth = cssToLayout(bodyStyle->width);
@@ -1459,9 +1702,12 @@ static void rebuildLayoutTreeOnce() {
         ZepraBrowser::setRootPercentageBase(rootBase);
     }
 
+    const auto buildStart = std::chrono::steady_clock::now();
     if (g_document->body()) {
         buildLayoutFromDOM(g_document->body(), g_layoutRoot.get(), false, "", "");
     }
+    const auto buildMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - buildStart).count();
     
     // Count all boxes recursively
     std::function<int(const LayoutBox&)> countBoxes = [&](const LayoutBox& b) -> int {
@@ -1471,7 +1717,7 @@ static void rebuildLayoutTreeOnce() {
     };
     int totalBoxes = countBoxes(*g_layoutRoot);
     std::cout << "[Layout] Built layout tree: " << totalBoxes << " total boxes, "
-              << g_layoutRoot->children.size() << " direct children" << std::endl;
+              << g_layoutRoot->children.size() << " direct children (" << buildMs << " ms)" << std::endl;
     // ZEPRA_STYLE_STATS=1: what the style pass of this rebuild cost
     if (CSSEngine::styleStatsEnabled()) {
         const auto& st = g_cssEngine->styleStats();
@@ -1828,11 +2074,21 @@ static void pumpPageLoad() {
         return;
     }
     // A slice of script work, then the frame goes on (a single script can
-    // still take longer: scripts are not interrupted)
-    constexpr auto kScriptSlice = std::chrono::milliseconds(8);
+    // still take longer: scripts are not interrupted). The slice is as long
+    // as the rest of the last frame took (8..250 ms): on a big page whose
+    // restyle, layout and paint take a long time, a fixed 8 ms ran one
+    // script per frame and MDN took half a minute to start its scripts; this
+    // way the loading page splits its time about evenly with rendering.
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point lastSliceEnd;
+    const Clock::time_point sliceStart = Clock::now();
+    auto rest = lastSliceEnd == Clock::time_point{} ? std::chrono::milliseconds(0)
+              : std::chrono::duration_cast<std::chrono::milliseconds>(sliceStart - lastSliceEnd);
+    const auto scriptSlice = std::clamp(rest, std::chrono::milliseconds(8), std::chrono::milliseconds(250));
     load.scriptsStarted = true;
     const uint64_t versionBefore = Zepra::WebCore::domMutationVersion();
-    const bool parsed = g_scriptContext->advanceParsing(std::chrono::steady_clock::now() + kScriptSlice);
+    const bool parsed = g_scriptContext->advanceParsing(sliceStart + scriptSlice);
+    lastSliceEnd = Clock::now();
     // The parser added text: the web fonts it needs may be new
     if (Zepra::WebCore::domMutationVersion() != versionBefore) {
         if (PageResources* res = activePageResources()) res->fontsDirty = true;
@@ -1963,6 +2219,7 @@ void parseWithWebCore(const std::string& html) {
 static void commitPageLoad(int tabId, PageLoad& load) {
     PageResources& res = g_pageResources[tabId];
     updateMediaViewport();
+    Zepra::WebCore::clearContainers();  // the old page's elements are going
     // CRITICAL: Cancel this tab's pending image loads before clearing its layout boxes
     // Prevents use-after-free when worker threads hold stale pointers; other
     // tabs keep their boxes (and their loads) in Tab::layoutRoot
@@ -2494,6 +2751,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
         box->hasBgColor = true;
     }
     if (!ps->backgroundImage.empty() && ps->backgroundImage != "none") setBackgroundImage(box, *ps);
+    setMaskImage(box, *ps);
 
     // Box geometry (margins, padding and borders: an inline run takes its
     // horizontal ones, a block or inline-block all of them)
@@ -2507,6 +2765,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     box->paddingBottom = ps->paddingBottom.value;
     box->paddingLeft = ps->paddingLeft.value;
     box->paddingRight = ps->paddingRight.value;
+    deferBoxModelLengths(box, *ps);
     box->borderTop = ps->borderTopWidth;
     box->borderRight = ps->borderRightWidth;
     box->borderBottom = ps->borderBottomWidth;
@@ -2607,7 +2866,30 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
     // Process child nodes, as rendered: a shadow host's shadow tree, with
     // each <slot> replaced by the host children assigned to it
     addGeneratedContentBox(element, parentBox, "before");
-    const std::vector<DOMNode*> flatChildren = Zepra::WebCore::flatTreeChildren(element);
+    std::vector<DOMNode*> flatChildren = Zepra::WebCore::flatTreeChildren(element);
+    // A <slot> that is display: none (hidden, or styled so) renders nothing:
+    // the host children assigned to it (and its fallback) are left out
+    {
+        const DOMNode* source = element->shadowRoot() ? static_cast<const DOMNode*>(element->shadowRoot()) : element;
+        std::unordered_set<const DOMNode*> hiddenSlotted;
+        for (const auto& child : source->childNodes()) {
+            auto* slot = dynamic_cast<DOMElement*>(child.get());
+            if (!slot) continue;
+            std::string tag = slot->tagName();
+            if (tag != "SLOT" && tag != "slot") continue;
+            const CSSComputedStyle* slotStyle = g_cssEngine ? g_cssEngine->getComputedStyle(slot) : nullptr;
+#pragma push_macro("None")
+#undef None
+            if (!slotStyle || slotStyle->display != DisplayValue::None) continue;
+#pragma pop_macro("None")
+            for (DOMNode* assigned : Zepra::WebCore::assignedNodes(slot, true)) hiddenSlotted.insert(assigned);
+        }
+        if (!hiddenSlotted.empty()) {
+            flatChildren.erase(std::remove_if(flatChildren.begin(), flatChildren.end(),
+                                              [&](DOMNode* n) { return hiddenSlotted.count(n) > 0; }),
+                               flatChildren.end());
+        }
+    }
     for (size_t i = 0; i < flatChildren.size(); i++) {
         DOMNode* child = flatChildren[i];
         // Text boxes belong to this element; element children own their boxes
@@ -3207,7 +3489,8 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 continue;
             }
             if (childTag == "img") {
-                std::string src = childElement->getAttribute("src");
+                // <picture> sources, srcset and sizes pick it for the viewport and DPR
+                std::string src = Zepra::WebCore::selectImageSource(childElement);
                 // std::cout << "[Layout] processing img src=" << src << std::endl;
                 if (!src.empty()) {
                     src = resolveUrl(g_currentUrl, src);
@@ -3241,6 +3524,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         imgBox->paddingRight = imgStyle->paddingRight.value;
                         imgBox->paddingBottom = imgStyle->paddingBottom.value;
                         imgBox->paddingLeft = imgStyle->paddingLeft.value;
+                        deferBoxModelLengths(imgBox, *imgStyle);
                         imgBox->borderTop = imgStyle->borderTopWidth;
                         imgBox->borderRight = imgStyle->borderRightWidth;
                         imgBox->borderBottom = imgStyle->borderBottomWidth;
@@ -3256,13 +3540,25 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 continue;
             }
             // <canvas>: a replaced box the size of its bitmap; scripts draw into it
-            if (childTag == "canvas") {
+            // <video> and <audio controls> are replaced boxes painted like a
+            // canvas (layout_gfx_canvas hands them to the media controls);
+            // <audio> without controls isn't rendered
+            const bool mediaBox = childTag == "video" || childTag == "audio";
+            if (mediaBox && !ZepraBrowser::Media::Controls::rendered(childElement)) continue;
+            if (childTag == "canvas" || mediaBox) {
                 LayoutBox* canvasBox = addChild(parentBox);
                 canvasBox->type = LayoutType::InlineBlock;
                 canvasBox->isImage = true;
                 canvasBox->isCanvas = true;
+                if (mediaBox) {
+                    auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
+                    if (media) media->ensure(childElement);
+                    ZepraBrowser::Media::Controls::naturalSize(media, childElement, canvasBox->naturalWidth,
+                                                               canvasBox->naturalHeight);
+                } else {
                 canvasBox->naturalWidth = Zepra::WebCore::CanvasRegistry::attributeSize(childElement, "width");
                 canvasBox->naturalHeight = Zepra::WebCore::CanvasRegistry::attributeSize(childElement, "height");
+                }
                 if (const CSSComputedStyle* cs = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                     canvasBox->cssWidth = cssToLayout(cs->width);
                     canvasBox->cssHeight = cssToLayout(cs->height);
@@ -3279,6 +3575,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     canvasBox->paddingBottom = cs->paddingBottom.value;
                     canvasBox->paddingLeft = cs->paddingLeft.value;
                     canvasBox->paddingRight = cs->paddingRight.value;
+                    deferBoxModelLengths(canvasBox, *cs);
                     canvasBox->borderTop = cs->borderTopWidth;
                     canvasBox->borderRight = cs->borderRightWidth;
                     canvasBox->borderBottom = cs->borderBottomWidth;
@@ -3402,6 +3699,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (!childStyle->backgroundImage.empty() && childStyle->backgroundImage != "none") {
                         setBackgroundImage(blockBox, *childStyle);
                     }
+                    setMaskImage(blockBox, *childStyle);
                     
                     // Margins — transfer values and detect auto for centering
                     blockBox->marginTop = childStyle->marginTop.isAuto() ? 0 : childStyle->marginTop.value;
@@ -3420,6 +3718,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     blockBox->paddingBottom = childStyle->paddingBottom.value;
                     blockBox->paddingLeft = childStyle->paddingLeft.value;
                     blockBox->paddingRight = childStyle->paddingRight.value;
+                    deferBoxModelLengths(blockBox, *childStyle);
                     
                     // Dimensions — store raw CSSLength for deferred resolution in layoutBlock
                     blockBox->cssWidth = cssToLayout(childStyle->width);
@@ -3663,6 +3962,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         inlineBox->bgAlpha = childStyle->backgroundColor.a;
                         inlineBox->hasBgColor = true;
                     }
+                    setMaskImage(inlineBox, *childStyle);
                     
                     inlineBox->paddingTop = childStyle->paddingTop.value;
                     inlineBox->paddingBottom = childStyle->paddingBottom.value;
@@ -3675,6 +3975,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     };
                     inlineBox->marginLeft = inlineMargin(childStyle->marginLeft);
                     inlineBox->marginRight = inlineMargin(childStyle->marginRight);
+                    deferBoxModelLengths(inlineBox, *childStyle, true, false);
                     inlineBox->noWrap = childStyle->whiteSpace == "nowrap" || childStyle->whiteSpace == "pre";
                     
                     inlineBox->borderTop = childStyle->borderTopWidth;
@@ -3868,6 +4169,40 @@ void svgImage(const std::string& key, const std::string& svgText, float x, float
     }
     it->second.lastUse = ++g_svgUseClock;
     if (it->second.id) g_nxGpu.drawTexture(it->second.id, NXRender::Rect((float)px, (float)py, (float)pw, (float)ph));
+}
+
+// mask-image over a background colour: the SVG's alpha, filled with `color`
+// at `alpha`, rasterized per size and cached with the other SVG textures
+void svgMaskImage(const std::string& key, const std::string& svgText, float x, float y, float w, float h,
+                  uint32_t color, uint8_t alpha) {
+    int pw = (int)std::lround(w), ph = (int)std::lround(h);
+    if (pw <= 0 || ph <= 0 || svgText.empty() || alpha == 0) return;
+    std::string cacheKey = key + "|" + std::to_string(pw) + "x" + std::to_string(ph) + "|m" +
+                           std::to_string(color & 0xFFFFFF) + "/" + std::to_string(alpha);
+    auto it = g_svgTextures.find(cacheKey);
+    if (it == g_svgTextures.end()) {
+        SvgTexture tex;
+        std::vector<uint8_t> rgba;
+        ZepraBrowser::SvgRaster::Options options;
+        options.currentColor = color & 0xFFFFFF;
+        if (ZepraBrowser::SvgRaster::rasterize(svgText, pw, ph, options, rgba)) {
+            const uint8_t r = (color >> 16) & 0xFF, g = (color >> 8) & 0xFF, b = color & 0xFF;
+            for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = (uint8_t)((rgba[i + 3] * alpha + 127) / 255);
+            }
+            tex.id = g_nxGpu.createTexture(pw, ph, rgba.data());
+            tex.bytes = rgba.size();
+        }
+        g_svgTextureBytes += tex.bytes;
+        it = g_svgTextures.emplace(cacheKey, tex).first;
+    }
+    it->second.lastUse = ++g_svgUseClock;
+    if (it->second.id) {
+        g_nxGpu.drawTexture(it->second.id, NXRender::Rect((float)std::lround(x), (float)std::lround(y), (float)pw, (float)ph));
+    }
 }
 
 // A gradient background, drawn on the CPU once per size and kept as a
@@ -4159,6 +4494,40 @@ static ZepraBrowser::DevTools::Painter devToolsPainter() {
 
 
 
+// The media player draws with the same helpers
+static ZepraBrowser::Media::Controls g_mediaControls;
+static ZepraBrowser::Media::Painter mediaPainter() {
+    static ZepraBrowser::Media::Painter p = [] {
+        ZepraBrowser::Media::Painter m;
+        m.rect = [](float x, float y, float w, float h, uint32_t c, uint8_t a) { gfx::rect(x, y, w, h, c, a); };
+        m.rrect = [](float x, float y, float w, float h, float r, uint32_t c, uint8_t a) { gfx::rrect(x, y, w, h, r, c, a); };
+        m.circle = [](float cx, float cy, float r, uint32_t c, uint8_t a) { gfx::circle(cx, cy, r, c, a); };
+        m.text = [](const std::string& s, float x, float y, uint32_t c, float size) { text(s, x, y, c, size); };
+        m.textWidth = [](const std::string& s, float size) { return textWidth(s, size); };
+        m.icon = [](const std::string& key, const std::string& svg, float x, float y, float size, uint32_t c) {
+            gfx::svgImage(key, svg, x, y, size, size, c, false);
+        };
+        m.upload = [](uint32_t id, int w, int h, const uint8_t* rgba) -> uint32_t {
+            NXRender::GpuContext* gpu = NXRender::gpu();
+            if (!gpu) return 0;
+            if (!id) id = gpu->createTexture(w, h, nullptr);
+            if (id) gpu->updateTexture(id, w, h, rgba);
+            return id;
+        };
+        m.texture = [](float x, float y, float w, float h, uint32_t id) { gfx::texture(x, y, w, h, id); };
+        m.pushClip = [](float x, float y, float w, float h) { g_nxGpu.pushClip(NXRender::Rect(x, y, w, h)); };
+        m.popClip = []() { g_nxGpu.popClip(); };
+        return m;
+    }();
+    return p;
+}
+
+static void mediaFrameStart() {
+    auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
+    if (media) media->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
+    g_mediaControls.beginFrame(media, steadyMs() / 1000.0);
+}
+
 static ZepraBrowser::DevTools::Page devToolsPage() {
     ZepraBrowser::DevTools::Page page;
     page.document = g_document.get();
@@ -4247,6 +4616,11 @@ static void layout_gfx_hgradient(float x, float y, float w, float h, uint32_t c1
 // Paints a <canvas> of the active page. Its bitmap is uploaded to a texture
 // again only when the page has drawn into it since the last upload.
 static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* canvas) {
+    if (canvas && (canvas->tagName() == "video" || canvas->tagName() == "VIDEO" ||
+                   canvas->tagName() == "audio" || canvas->tagName() == "AUDIO")) {
+        g_mediaControls.paintElement(mediaPainter(), canvas, x, y, w, h);
+        return;
+    }
     auto* canvases = g_scriptContext ? g_scriptContext->canvases() : nullptr;
     Zepra::WebCore::CanvasSurface* surface = canvases ? canvases->find(canvas) : nullptr;
     NXRender::GpuContext* gpu = NXRender::gpu();
@@ -4304,6 +4678,10 @@ static void initLayoutEngine() {
         },
         layout_gfx_hgradient
     );
+    ZepraBrowser::setLayoutMaskCallback([](float x, float y, float w, float h, const std::string& svgData,
+                                           const std::string& svgKey, uint32_t color, uint8_t alpha) {
+        gfx::svgMaskImage(svgKey, svgData, x, y, w, h, color, alpha);
+    });
     ZepraBrowser::setLayoutClipCallbacks(
         [](float x, float y, float w, float h) { g_nxGpu.pushClip(NXRender::Rect(x, y, w, h)); },
         [] { g_nxGpu.popClip(); });
@@ -4417,10 +4795,15 @@ static PageFrame pageFrame() {
 // report). When a query of the page now matches differently, the DOM version is
 // bumped and the next frame restyles the page.
 static void updateMediaViewport() {
-    Zepra::WebCore::MediaEnvironment env = Zepra::WebCore::mediaEnvironment();
-    env.width = std::max(0.0f, (float)g_width - getSidebarOffset());
-    env.height = std::max(0.0f, pageViewportHeight());
-    Zepra::WebCore::setMediaEnvironment(env);
+    // Device pixels per CSS pixel: the GL framebuffer's scale over the window
+    double dpr = g_width > 0 && g_nxGpu.width() > 0 ? (double)g_nxGpu.width() / (double)g_width : 1.0;
+    static std::pair<double, double> screen = [] {
+        NXRender::DisplayInfo& info = NXRender::DisplayInfo::instance();
+        if (info.screenWidth() <= 0) info.queryFromOS();
+        return std::make_pair((double)std::max(0, (int)info.screenWidth()), (double)std::max(0, (int)info.screenHeight()));
+    }();
+    ZepraBrowser::updatePageMediaEnvironment(std::max(0.0f, (float)g_width - getSidebarOffset()),
+                                             std::max(0.0f, pageViewportHeight()), dpr, screen.first, screen.second);
 }
 
 static void layoutPage() {
@@ -4430,6 +4813,8 @@ static void layoutPage() {
     ZepraBrowser::layoutBlock(*g_layoutRoot, frame.layoutWidth, 0);
     g_layoutPending = false;
     g_layoutPass++;
+    // Container queries see the containers' new sizes (restyling next frame)
+    ZepraBrowser::reportPageContainers(*g_layoutRoot, [](DOMElement* e) { return g_cssEngine ? g_cssEngine->getComputedStyle(e) : nullptr; });
 }
 
 static Tab* activeTab() {
@@ -4988,6 +5373,7 @@ void renderSidebar() {
 void render() {
   try {
     ZepraBrowser::LoadTrace::frameStart();
+    mediaFrameStart();
     // Track last URL for crash context
     g_crash_url = g_currentUrl.c_str();
 
@@ -5093,7 +5479,20 @@ void render() {
                     }
                 }
             
-                if (isImage) {
+                bool mediaIsVideo = false;
+                if (ZepraBrowser::Media::isPlayableMedia(loadedUrl, result.mimeType, &mediaIsVideo)) {
+                    // A video or audio file: a page with Zepra's player; the
+                    // player reads the bytes already fetched
+                    std::string name = loadedUrl.substr(loadedUrl.find_last_of('/') + 1);
+                    name = name.substr(0, name.find_first_of("?#"));
+                    Zepra::WebCore::MediaRegistry::stashResource(loadedUrl, loadedContent, result.mimeType);
+                    g_pageTitle = name.empty() ? loadedTitle : name;
+                    std::string html = ZepraBrowser::Media::viewerPage(loadedUrl, mediaIsVideo, g_pageTitle);
+                    g_pageContent = html;
+#ifdef USE_WEBCORE
+                    parseWithWebCore(html);
+#endif
+                } else if (isImage) {
                     std::string imgHtml = ZepraBrowser::UI::getImageViewerHTML(loadedTitle, loadedUrl);
                     g_pageContent = imgHtml;
 #ifdef USE_WEBCORE
@@ -5283,13 +5682,13 @@ void render() {
             }
         }
     } else {
-        // Render loaded web content. The body's background propagates to the
-        // canvas (CSS Backgrounds 3 §2.11.2): it covers the whole viewport,
-        // not just the body box, so a dark page has no white gutter or tail.
+        // Render loaded web content. The root's (else the body's) background
+        // propagates to the canvas (CSS Backgrounds 3 §2.11.2): it covers the
+        // whole viewport, so a dark page has no white gutter or tail.
         uint32_t canvasColor = 0xFFFFFF;
-        if (g_layoutRoot && g_layoutRoot->hasBgColor && !g_isLoading && g_loadError.empty()) {
-            uint32_t c = g_layoutRoot->bgColor & 0xFFFFFF;
-            unsigned a = g_layoutRoot->bgAlpha;
+        if (g_layoutRoot && g_hasCanvasBg && !g_isLoading && g_loadError.empty()) {
+            uint32_t c = g_canvasBgColor & 0xFFFFFF;
+            unsigned a = g_canvasBgAlpha;
             auto blend = [&](unsigned ch) { return (ch * a + 255 * (255 - a)) / 255; };
             canvasColor = (blend((c >> 16) & 0xFF) << 16) | (blend((c >> 8) & 0xFF) << 8) | blend(c & 0xFF);
         }
@@ -5413,6 +5812,9 @@ void render() {
     renderRailTooltip();
     renderNotice();
     endChromeFrame();
+
+    // Full-window and picture-in-picture players over everything
+    g_mediaControls.paintOverlays(mediaPainter(), (float)g_width, (float)g_height, (float)TOPBAR_HEIGHT);
 
     // Render context menu (if visible)
     auto& ctxMenu = g_mouseHandler.getContextMenu();
@@ -5903,8 +6305,9 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
         }
     }
     // A link to a file (.zip, .iso, ...) is downloaded, not loaded as a page
+    // (media Zepra can play opens in its player instead)
     if (!post && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
-        ZepraBrowser::Downloads::hasDownloadExtension(url)) {
+        ZepraBrowser::Downloads::hasDownloadExtension(url) && !ZepraBrowser::Media::isPlayableMedia(url, "")) {
         startDownload(url);
         return;
     }
@@ -6027,7 +6430,10 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
                     for (const auto& [name, value] : resp.headers) {
                         if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
                     }
-                    if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {
+                    bool attachment = strcasestr(disposition.c_str(), "attachment") != nullptr;
+                    if (!attachment && ZepraBrowser::Media::isPlayableMedia(url, resp.contentType)) {
+                        result.mimeType = resp.contentType;   // a video or audio file: Zepra's player shows it
+                    } else if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {
                         result.download = true;
                         result.mimeType = resp.contentType;
                         result.contentDisposition = disposition;
@@ -6783,7 +7189,12 @@ void handleNXEvent(const NXRender::Event& event) {
         g_nxGpu.setViewport(0, 0, g_width, g_height);
     } else if (event.isKeyboard()) {
         bool down = (event.type == NXRender::EventType::KeyDown);
-        if (down) {
+        if (down && !g_addressFocused && !g_searchFocused && !g_devTools.textInputFocused() &&
+            (g_mediaControls.fullscreenActive() || !pageFocusedElement()) &&
+            g_mediaControls.key(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, event.textInput, event.key.modifiers).key,
+                                event.key.modifiers.ctrl || event.key.modifiers.meta)) {
+            // the player took it
+        } else if (down) {
             std::string text = event.textInput;
             handleKeyPress((NXRender::KeyCode)event.key.key, text, 
                           event.key.modifiers.ctrl, event.key.modifiers.shift,
@@ -6806,6 +7217,21 @@ void handleNXEvent(const NXRender::Event& event) {
     } else if (event.isMouse()) {
         float x = event.mouse.x;
         float y = event.mouse.y;
+
+        // The media players' controls come first
+        {
+            using ZepraBrowser::Media::MouseAction;
+            bool left = event.mouse.button == NXRender::MouseButton::Left;
+            bool used = false;
+            if (event.type == NXRender::EventType::MouseMove) used = g_mediaControls.mouse(MouseAction::Move, x, y);
+            else if (event.type == NXRender::EventType::MouseDown && left) used = g_mediaControls.mouse(MouseAction::Down, x, y);
+            else if (event.type == NXRender::EventType::MouseUp && left) used = g_mediaControls.mouse(MouseAction::Up, x, y);
+            if (used || (g_mediaControls.fullscreenActive() && event.type != NXRender::EventType::MouseMove)) {
+                g_mouseX = x;
+                g_mouseY = y;
+                return;
+            }
+        }
         
         if (event.type == NXRender::EventType::MouseMove) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);

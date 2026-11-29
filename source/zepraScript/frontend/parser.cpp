@@ -229,7 +229,9 @@ StmtPtr Parser::parseDeclaration() {
     if (match(TokenType::Class)) {
         return parseClassDeclaration();
     }
-    if (match(TokenType::Import)) {
+    // import(...) and import.meta start expression statements
+    if (check(TokenType::Import) && peek().type != TokenType::LeftParen && peek().type != TokenType::Dot) {
+        advance();
         return parseImportDeclaration();
     }
     if (match(TokenType::Export)) {
@@ -397,6 +399,9 @@ ExprPtr Parser::parsePropertyKey(bool& computed) {
         return std::make_unique<LiteralExpr>(previousToken_.value, previousToken_.start);
     }
     if (match(TokenType::Number)) {
+        if (previousToken_.isBigInt) {
+            return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
+        }
         return std::make_unique<LiteralExpr>(previousToken_.numericValue, previousToken_.start);
     }
     if (isPropertyName(currentToken_.type)) {
@@ -758,7 +763,11 @@ StmtPtr Parser::parseForStatement() {
         if (check(TokenType::LeftBrace) || check(TokenType::LeftBracket)) {
             loopVarId = parseBindingPattern();
         } else {
-            Token varName = consume(TokenType::Identifier, "Expected variable name or pattern");
+            if (!check(TokenType::Identifier) && !isContextualKeyword(currentToken_.type)) {
+                error(currentToken_, "Expected variable name or pattern");
+                throw ParseError("Expected variable name or pattern");
+            }
+            Token varName = advance();
             loopVarId = std::make_unique<IdentifierExpr>(varName.value, varName.start);
         }
         
@@ -803,8 +812,18 @@ StmtPtr Parser::parseForStatement() {
         
         // Handle multiple declarators
         while (match(TokenType::Comma)) {
-            Token name = consume(TokenType::Identifier, "Expected variable name");
-            ExprPtr varId = std::make_unique<IdentifierExpr>(name.value, name.start);
+            // A name or a pattern: `for (let i = 0, {length: n} = a; ...)`
+            ExprPtr varId;
+            if (check(TokenType::LeftBrace) || check(TokenType::LeftBracket)) {
+                varId = parseBindingPattern();
+            } else {
+                if (!check(TokenType::Identifier) && !isContextualKeyword(currentToken_.type)) {
+                    error(currentToken_, "Expected variable name");
+                    throw ParseError("Expected variable name");
+                }
+                Token name = advance();
+                varId = std::make_unique<IdentifierExpr>(name.value, name.start);
+            }
             ExprPtr varInit = nullptr;
             if (match(TokenType::Assign)) {
                 varInit = parseAssignmentExpression();
@@ -1490,6 +1509,10 @@ ExprPtr Parser::parseNewExpression() {
 }
 
 ExprPtr Parser::parsePrimaryExpression() {
+    // A `/` where an operand starts is a regex the lexer took for division
+    if (check(TokenType::Slash) || check(TokenType::SlashAssign)) {
+        currentToken_ = lexer_.rescanAsRegExp(currentToken_);
+    }
     // `#x in obj` (ergonomic brand check)
     if (check(TokenType::PrivateName)) {
         Token name = advance();
@@ -1497,6 +1520,9 @@ ExprPtr Parser::parsePrimaryExpression() {
     }
     // Literals
     if (match(TokenType::Number)) {
+        if (previousToken_.isBigInt) {
+            return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
+        }
         return std::make_unique<LiteralExpr>(previousToken_.numericValue, previousToken_.start);
     }
     if (match(TokenType::String)) {
@@ -1564,6 +1590,25 @@ ExprPtr Parser::parsePrimaryExpression() {
     // Class expression
     if (match(TokenType::Class)) {
         return parseClassExpression();
+    }
+
+    // import.meta and import(specifier): the callee "import()" is called by
+    // the call that follows (the generator turns it into a dynamic import)
+    if (match(TokenType::Import)) {
+        SourceLocation loc = previousToken_.start;
+        if (match(TokenType::Dot)) {
+            Token name = advance();
+            if (name.value != "meta") {
+                error(name, "Unexpected token after import.");
+                throw ParseError("Expected import.meta");
+            }
+            return std::make_unique<IdentifierExpr>("import.meta", loc);
+        }
+        if (!check(TokenType::LeftParen)) {
+            error(currentToken_, "Expected '(' or '.' after import");
+            throw ParseError("Expected import call");
+        }
+        return std::make_unique<IdentifierExpr>("import()", loc);
     }
 
     // Identifier, including contextual keywords used as names
@@ -1751,10 +1796,26 @@ bool Parser::parseTemplateParts(std::vector<std::string>& cooked, std::vector<Ex
         auto exprSource = SourceCode::fromString(exprCode, "<template expression>");
         Parser exprParser(exprSource.get());
         exprParser.superFlag_ = superFlag_;  // `${super.x}` inside a method
-        ExprPtr expr = exprParser.parseExpression();
+        exprParser.inFunction_ = inFunction_;
+        exprParser.nestingDepth_ = nestingDepth_;
+        // `${this.#x}` inside a class: the sub-parser collects its private
+        // name references, which the enclosing class body resolves
+        if (!privateScopes_.empty()) exprParser.privateScopes_.push_back(PrivateScope{privateScopes_.back().id, {}, {}, {}});
+        ExprPtr expr;
+        try {
+            expr = exprParser.parseExpression();
+        } catch (const ParseError&) {
+            expr = nullptr;
+        }
         if (!expr || exprParser.hasErrors()) {
-            error("Invalid expression in template literal");
+            error("Invalid expression in template literal" +
+                  (exprParser.hasErrors() ? ": " + exprParser.errors().front() : std::string()));
             return false;
+        }
+        if (!privateScopes_.empty() && !exprParser.privateScopes_.empty()) {
+            PrivateScope& collected = exprParser.privateScopes_.front();
+            for (auto& ref : collected.identRefs) privateScopes_.back().identRefs.push_back(ref);
+            for (auto& ref : collected.literalRefs) privateScopes_.back().literalRefs.push_back(ref);
         }
         expressions.push_back(std::move(expr));
         pos = exprEnd + 1;
@@ -1792,112 +1853,156 @@ std::unique_ptr<Program> parse(std::string_view code, std::string_view filename)
 }
 
 // Module import/export parsing
+// An import/export name: an identifier, a reserved word (`default`,
+// `{ x as if }`) or a string ("a-b")
+std::string Parser::parseModuleExportName() {
+    if (check(TokenType::String)) return advance().value;
+    if (!isPropertyName(currentToken_.type)) {
+        error(currentToken_, "Expected a name");
+        throw ParseError("Expected a name");
+    }
+    return advance().value;
+}
+
+// `from "m"`, then any import attributes (`with { type: "json" }`) and ;
+std::string Parser::parseModuleSource() {
+    std::string source = consume(TokenType::String, "Expected module specifier string").value;
+    if (check(TokenType::With) || (check(TokenType::Identifier) && currentToken_.value == "assert")) {
+        advance();
+        consume(TokenType::LeftBrace, "Expected '{' after 'with'");
+        while (!check(TokenType::RightBrace) && !isAtEnd()) advance();
+        consume(TokenType::RightBrace, "Expected '}' after import attributes");
+    }
+    match(TokenType::Semicolon);
+    return source;
+}
+
 StmtPtr Parser::parseImportDeclaration() {
     SourceLocation loc = currentToken_.start;
     std::vector<ImportSpecifier> specifiers;
-    
-    // import foo from 'module' (default import)
-    if (check(TokenType::Identifier)) {
+
+    // import "m" (for its effects)
+    if (check(TokenType::String)) {
+        std::string source = parseModuleSource();
+        return std::make_unique<ImportDecl>(std::move(specifiers), std::move(source), loc);
+    }
+
+    // import d from "m" / import d, { a } from "m" / import d, * as ns from "m"
+    bool needsMore = true;
+    if (check(TokenType::Identifier) || isContextualKeyword(currentToken_.type)) {
         ImportSpecifier spec;
         spec.local = advance().value;
         spec.imported = "default";
         spec.isDefault = true;
         specifiers.push_back(spec);
-        
-        // Can have: import foo, { bar } from 'module'
-        if (match(TokenType::Comma)) {
-            if (!check(TokenType::LeftBrace)) {
-                error("Expected '{' after ','");
+        needsMore = match(TokenType::Comma);
+    }
+
+    if (needsMore) {
+        if (match(TokenType::Star)) {
+            // import * as ns from "m"
+            consume(TokenType::As, "Expected 'as' after '*'");
+            ImportSpecifier spec;
+            spec.imported = "*";
+            spec.local = advance().value;
+            specifiers.push_back(spec);
+        } else if (match(TokenType::LeftBrace)) {
+            // import { a, b as c, default as d, "x-y" as e } from "m"
+            while (!check(TokenType::RightBrace)) {
+                ImportSpecifier spec;
+                bool quoted = check(TokenType::String);
+                spec.imported = parseModuleExportName();
+                if (match(TokenType::As)) {
+                    spec.local = advance().value;
+                } else {
+                    if (quoted) error(currentToken_, "A string import name needs 'as'");
+                    spec.local = spec.imported;
+                }
+                spec.isDefault = spec.imported == "default";
+                specifiers.push_back(spec);
+                if (!match(TokenType::Comma)) break;
             }
+            consume(TokenType::RightBrace, "Expected '}' after import specifiers");
+        } else {
+            error(currentToken_, "Expected import specifiers");
+            throw ParseError("Expected import specifiers");
         }
     }
-    
-    // import { foo, bar as baz } from 'module'
-    if (match(TokenType::LeftBrace)) {
-        do {
-            if (check(TokenType::RightBrace)) break;
-            
-            ImportSpecifier spec;
-            spec.imported = consume(TokenType::Identifier, "Expected import specifier").value;
-            
-            if (match(TokenType::As)) {
-                spec.local = consume(TokenType::Identifier, "Expected local name after 'as'").value;
-            } else {
-                spec.local = spec.imported;
-            }
-            specifiers.push_back(spec);
-        } while (match(TokenType::Comma));
-        
-        consume(TokenType::RightBrace, "Expected '}' after import specifiers");
-    }
-    
+
     consume(TokenType::From, "Expected 'from' after import specifiers");
-    std::string source = consume(TokenType::String, "Expected module path string").value;
-    
-    // Remove quotes from source
-    if (source.size() >= 2) {
-        source = source.substr(1, source.size() - 2);
-    }
-    
-    // Optional semicolon
-    match(TokenType::Semicolon);
-    
+    std::string source = parseModuleSource();
     return std::make_unique<ImportDecl>(std::move(specifiers), std::move(source), loc);
 }
 
 StmtPtr Parser::parseExportDeclaration() {
     SourceLocation loc = currentToken_.start;
-    
+
     // export default ...
     if (match(TokenType::Default)) {
-        if (match(TokenType::Function)) {
-            auto decl = parseFunctionDeclaration();
-            return std::make_unique<ExportDecl>(std::move(decl), true, loc);
+        // A named function or class declaration binds its name in the module
+        // (`export default function App() {}`); anything else is an
+        // expression whose value is the default export
+        if (check(TokenType::Function) && peek().type == TokenType::Identifier) {
+            advance();
+            return std::make_unique<ExportDecl>(parseFunctionDeclaration(false, false), true, loc);
         }
-        // export default expression
-        auto expr = parseExpression();
+        if (check(TokenType::Class) && peek().type == TokenType::Identifier) {
+            advance();
+            return std::make_unique<ExportDecl>(parseClassDeclaration(), true, loc);
+        }
+        auto expr = parseAssignmentExpression();
         match(TokenType::Semicolon);
         auto exprStmt = std::make_unique<ExprStmt>(std::move(expr));
         return std::make_unique<ExportDecl>(std::move(exprStmt), true, loc);
     }
-    
-    // export function foo() {}
-    if (match(TokenType::Function)) {
-        auto decl = parseFunctionDeclaration();
-        return std::make_unique<ExportDecl>(std::move(decl), false, loc);
+
+    // export * from "m" / export * as ns from "m"
+    if (match(TokenType::Star)) {
+        std::vector<ExportSpecifier> specifiers;
+        bool all = true;
+        if (match(TokenType::As)) {
+            ExportSpecifier spec;
+            spec.local = "*";
+            spec.exported = parseModuleExportName();
+            specifiers.push_back(spec);
+            all = false;
+        }
+        consume(TokenType::From, "Expected 'from' after 'export *'");
+        auto decl = std::make_unique<ExportDecl>(std::move(specifiers), loc);
+        decl->setSource(parseModuleSource());
+        decl->setExportAll(all);
+        return decl;
     }
-    
-    // export const/let/var ...
-    if (match(TokenType::Const) || match(TokenType::Let) || match(TokenType::Var)) {
-        auto decl = parseVariableDeclaration();
-        return std::make_unique<ExportDecl>(std::move(decl), false, loc);
-    }
-    
-    // export { foo, bar }
+
+    // export { a, b as c, d as default } [from "m"]
     if (match(TokenType::LeftBrace)) {
         std::vector<ExportSpecifier> specifiers;
-        do {
-            if (check(TokenType::RightBrace)) break;
-            
+        while (!check(TokenType::RightBrace)) {
             ExportSpecifier spec;
-            spec.local = consume(TokenType::Identifier, "Expected export specifier").value;
-            
-            if (match(TokenType::As)) {
-                spec.exported = consume(TokenType::Identifier, "Expected exported name after 'as'").value;
-            } else {
-                spec.exported = spec.local;
-            }
+            spec.local = parseModuleExportName();
+            spec.exported = match(TokenType::As) ? parseModuleExportName() : spec.local;
             specifiers.push_back(spec);
-        } while (match(TokenType::Comma));
-        
+            if (!match(TokenType::Comma)) break;
+        }
         consume(TokenType::RightBrace, "Expected '}' after export specifiers");
-        match(TokenType::Semicolon);
-        
-        return std::make_unique<ExportDecl>(std::move(specifiers), loc);
+        auto decl = std::make_unique<ExportDecl>(std::move(specifiers), loc);
+        if (match(TokenType::From)) {
+            decl->setSource(parseModuleSource());
+        } else {
+            match(TokenType::Semicolon);
+        }
+        return decl;
     }
-    
-    error("Expected export declaration");
-    return nullptr;
+
+    // export var/let/const, function, function*, async function, class
+    if (check(TokenType::Var) || check(TokenType::Let) || check(TokenType::Const) ||
+        check(TokenType::Function) || check(TokenType::Class) ||
+        (check(TokenType::Async) && peek().type == TokenType::Function)) {
+        return std::make_unique<ExportDecl>(parseDeclaration(), false, loc);
+    }
+
+    error(currentToken_, "Expected export declaration");
+    throw ParseError("Expected export declaration");
 }
 
 } // namespace Zepra::Frontend

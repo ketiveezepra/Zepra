@@ -829,3 +829,30 @@ TEST(ComputedStyle, ResolvedValues) {
     EXPECT_EQ(cs("i", "flex"), "2 1 48px");
     EXPECT_EQ(cs("a", "flex"), "0 1 20px");
 }
+
+// Tailwind's `*, ::before, ::after { --tw-…: … }`: custom properties of a
+// pseudo-element resolve together, and one with no `content` stays none
+TEST(ComputedStyle, PseudoElementCustomProperties) {
+    Page page(R"HTML(<!DOCTYPE html><html><head><style>
+*, ::before, ::after { --a: 4px; --b: var(--a); --c: rgb(1, 2, 3) }
+#x::before { content: "x"; padding-left: var(--b); color: var(--c); --c: rgb(9, 9, 9) }
+</style></head><body><div id="x">t</div><div id="y">u</div></body></html>)HTML");
+    EXPECT_EQ(page.eval("var s = getComputedStyle(document.getElementById('x'), '::before');"
+                        "[s.content, s.paddingLeft, s.color, s.getPropertyValue('--b').trim(),"
+                        " getComputedStyle(document.getElementById('y'), '::after').content].join('|')"),
+              "\"x\"|4px|rgb(9, 9, 9)|4px|none");
+}
+
+// mask-image and the mask shorthand (Iconify icons: a currentColor box
+// masked by an SVG), also through their -webkit- names
+TEST(ComputedStyle, MaskProperties) {
+    Page page(R"HTML(<!DOCTYPE html><html><head><style>
+.i { mask: url("data:image/svg+xml,%3Csvg/%3E") no-repeat center / 100% 100%; background-color: currentColor }
+.w { -webkit-mask-image: url(a.svg); -webkit-mask-size: contain }
+</style></head><body><span id=i class=i></span><span id=w class=w></span><span id=n></span></body></html>)HTML");
+    EXPECT_EQ(page.eval("var a = getComputedStyle(document.getElementById('i')), b = getComputedStyle(document.getElementById('w'));"
+                        "[a.getPropertyValue('mask-image').slice(0, 9), a.getPropertyValue('mask-repeat'), a.getPropertyValue('mask-position'),"
+                        " a.getPropertyValue('mask-size'), b.getPropertyValue('mask-image'), b.getPropertyValue('mask-size'),"
+                        " getComputedStyle(document.getElementById('n')).getPropertyValue('mask-image')].join('|')"),
+              "url(\"data|no-repeat|center|100% 100%|url(a.svg)|contain|none");
+}

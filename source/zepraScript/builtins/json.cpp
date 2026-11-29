@@ -362,6 +362,7 @@ private:
             else if (auto* b = dynamic_cast<BooleanObject*>(obj)) value = Runtime::Value::boolean(b->valueOf());
             else if (auto* str = dynamic_cast<Runtime::String*>(obj)) value = Runtime::Value::string(new Runtime::String(str->value()));
         }
+        if (value.isBigInt()) throw Runtime::JSError("TypeError", "Do not know how to serialize a BigInt");
         if (value.isNull()) { out += "null"; return true; }
         if (value.isBoolean()) { out += value.asBoolean() ? "true" : "false"; return true; }
         if (value.isString()) { quote(value.asString()->value(), out); return true; }

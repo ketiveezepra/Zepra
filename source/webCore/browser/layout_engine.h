@@ -108,7 +108,14 @@ struct LayoutBox {
     float marginTop = 0, marginRight = 0, marginBottom = 0, marginLeft = 0;
     float paddingTop = 0, paddingRight = 0, paddingBottom = 0, paddingLeft = 0;
     float borderTop = 0, borderRight = 0, borderBottom = 0, borderLeft = 0;
-    
+
+    /// Padding and margins that need the containing block: percentages
+    /// (of its width, on every side, CSS 2.1 §8.3/§8.4) and viewport units.
+    /// Indexed top, right, bottom, left; unset for plain lengths. Layout
+    /// writes the resolved values into the padding and margin fields above.
+    LayoutLength cssPadding[4];
+    LayoutLength cssMargin[4];
+
     // Box sizing context
     int boxSizing = 0; // 0=ContentBox, 1=BorderBox
     
@@ -223,6 +230,17 @@ struct LayoutBox {
     std::string bgRepeat = "repeat";
     std::string bgSize;      // "", auto, cover, contain, or one/two lengths
     std::string bgPosition;  // "" = 0% 0%
+    // mask-image: url(...) of an SVG (data: or loaded): the box's background
+    // is painted only where the mask is opaque (icon fonts' replacement:
+    // a currentColor box masked by an SVG)
+    bool hasMask = false;
+    std::string maskSvgData;
+    mutable std::string maskSvgKey;
+    float maskNaturalWidth = 0;
+    float maskNaturalHeight = 0;
+    std::string maskRepeat = "repeat";
+    std::string maskSize;
+    std::string maskPosition;
     
     // Overflow clipping
     bool overflowHidden = false;
@@ -475,6 +493,10 @@ void setLayoutCallbacks2(
 
 /// Clip callbacks: painting between push and pop stays inside the rectangle
 /// (intersected with any enclosing clip). Used for background-image tiles.
+/// mask-image: draws an SVG's alpha filled with one colour (and alpha)
+void setLayoutMaskCallback(void (*gfx_svg_mask)(float x, float y, float w, float h, const std::string& svgData,
+                                                const std::string& svgKey, uint32_t color, uint8_t alpha));
+
 void setLayoutClipCallbacks(void (*push_clip)(float x, float y, float w, float h), void (*pop_clip)());
 
 /// Fills a convex polygon of `count` points (x, y pairs in `xy`): the pieces

@@ -266,9 +266,11 @@ jobs:
   # ============================================================================
   # macOS — Apple Silicon, AppleClang, Cocoa/NSOpenGL backend
   # ============================================================================
+  # macos-14 is retired: jobs asking for it are cancelled before they start
+  # ("The configuration 'macos-14-arm64-us-default' is not supported")
   macos:
     name: macOS (arm64, NXRender)
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout

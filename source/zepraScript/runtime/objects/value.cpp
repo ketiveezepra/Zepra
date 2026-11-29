@@ -13,6 +13,7 @@
 #include "runtime/objects/symbol.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/builtins_api/bigint_object.hpp"
+#include "runtime/execution/js_error.hpp"
 #include <sstream>
 #include <cmath>
 #include <limits>
@@ -33,6 +34,7 @@ ValueType Value::type() const {
 
 bool Value::isFalsy() const {
     if (isUndefined() || isNull()) return true;
+    if (isBigInt()) return asBigInt()->isZero();
     if (isBoolean()) return !asBoolean();
     if (isNumber()) {
         double n = asNumber();
@@ -92,7 +94,7 @@ double Value::toNumber() const {
         case ValueType::String:
             return NumberConversion::stringToNumber(asString()->value());
         case ValueType::BigInt:
-            throw std::runtime_error("TypeError: Cannot convert a BigInt value to a number");
+            throw JSError("TypeError", "Cannot convert a BigInt value to a number");
         case ValueType::Object: {
             // ToPrimitive → valueOf → toString coercion chain
             Object* obj = asObject();
@@ -133,6 +135,8 @@ std::string Value::toString() const {
             return NumberConversion::toString(asNumber());
         case ValueType::String:
             return asString()->value();
+        case ValueType::BigInt:
+            return asBigInt()->toString(10);
         case ValueType::Object: {
             // ToString of an object runs its toString()/valueOf(): "1,2" for
             // [1, 2], "Error: x" for an error
@@ -178,6 +182,59 @@ Object* Value::toObject() const {
     return nullptr;
 }
 
+namespace {
+
+[[noreturn]] void throwMixedTypes() {
+    throw JSError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
+}
+
+Value makeBigInt(BigInt value) { return Value::bigint(new BigIntObject(std::move(value))); }
+
+// Both operands BigInts: true; one of them: a TypeError; neither: false
+bool bigIntOperands(const Value& left, const Value& right) {
+    bool a = left.isBigInt(), b = right.isBigInt();
+    if (a && b) return true;
+    if (a || b) throwMixedTypes();
+    return false;
+}
+
+// A BigInt against a number: -1, 0 or 1, or 2 when the number is NaN
+int compareBigIntNumber(const BigInt& big, double number) {
+    if (std::isnan(number)) return 2;
+    if (std::isinf(number)) return number > 0 ? -1 : 1;
+    double floor = std::floor(number);
+    int cmp = big.compare(BigInt::fromDouble(floor));
+    if (cmp != 0) return cmp;
+    return floor < number ? -1 : 0;   // big == floor(number) < number
+}
+
+// IsLessThan for a BigInt on one side (ECMA-262 7.2.13 steps 3-4): the
+// other side, a string, is read as a BigInt (undefined if it is not one)
+// and anything else as a number. -1/0/1, or 2 for undefined.
+int compareWithBigInt(const Value& left, const Value& right) {
+    if (left.isBigInt() && right.isBigInt()) return left.asBigInt()->value().compare(right.asBigInt()->value());
+    bool leftBig = left.isBigInt();
+    const BigInt& big = (leftBig ? left : right).asBigInt()->value();
+    const Value& other = leftBig ? right : left;
+    int cmp;
+    if (other.isString()) {
+        BigInt parsed;
+        if (!BigInt::parse(other.asString()->value(), parsed)) return 2;
+        cmp = big.compare(parsed);
+    } else {
+        cmp = compareBigIntNumber(big, other.toNumber());
+        if (cmp == 2) return 2;
+    }
+    return leftBig ? cmp : -cmp;
+}
+
+int32_t shiftCount(const BigInt& count) {
+    if (count.bitLength() > 30) throw JSError("RangeError", "Maximum BigInt size exceeded");
+    return static_cast<int32_t>(count.toInt64());
+}
+
+} // namespace
+
 bool Value::equals(const Value& other) const {
     // Same type, use strict equality
     if (type() == other.type()) {
@@ -200,6 +257,12 @@ bool Value::equals(const Value& other) const {
     // Number comparisons
     if (isNumber() && other.isNumber()) {
         return asNumber() == other.asNumber();
+    }
+
+    // BigInt == number / string (booleans become numbers below)
+    if (isBigInt() || other.isBigInt()) {
+        const Value& other2 = isBigInt() ? other : *this;
+        if (other2.isNumber() || other2.isString()) return compareWithBigInt(*this, other) == 0;
     }
     
     // String to number
@@ -276,18 +339,25 @@ Value Value::add(const Value& left, const Value& right) {
     }
     
     // Numeric addition
+    if (bigIntOperands(left, right)) return makeBigInt(left.asBigInt()->value() + right.asBigInt()->value());
     return Value::number(left.toNumber() + right.toNumber());
 }
 
 Value Value::subtract(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) return makeBigInt(left.asBigInt()->value() - right.asBigInt()->value());
     return Value::number(left.toNumber() - right.toNumber());
 }
 
 Value Value::multiply(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) return makeBigInt(left.asBigInt()->value() * right.asBigInt()->value());
     return Value::number(left.toNumber() * right.toNumber());
 }
 
 Value Value::divide(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) {
+        if (right.asBigInt()->isZero()) throw JSError("RangeError", "Division by zero");
+        return makeBigInt(left.asBigInt()->value() / right.asBigInt()->value());
+    }
     double a = left.toNumber();
     double b = right.toNumber();
     
@@ -296,12 +366,24 @@ Value Value::divide(const Value& left, const Value& right) {
 }
 
 Value Value::modulo(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) {
+        if (right.asBigInt()->isZero()) throw JSError("RangeError", "Division by zero");
+        return makeBigInt(left.asBigInt()->value() % right.asBigInt()->value());
+    }
     double a = left.toNumber();
     double b = right.toNumber();
     return Value::number(std::fmod(a, b));
 }
 
 Value Value::power(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) {
+        const BigInt& exponent = right.asBigInt()->value();
+        if (exponent.isNegative()) throw JSError("RangeError", "Exponent must be non-negative");
+        const BigInt& base = left.asBigInt()->value();
+        if (exponent.bitLength() > 32 && !(base.isZero() || base.abs() == BigInt(1)))
+            throw JSError("RangeError", "Maximum BigInt size exceeded");
+        return makeBigInt(base.pow(exponent));
+    }
     return Value::number(std::pow(left.toNumber(), right.toNumber()));
 }
 
@@ -323,40 +405,52 @@ int32_t toInt32Bits(double d) { return static_cast<int32_t>(toUint32Bits(d)); }
 } // namespace
 
 Value Value::bitwiseAnd(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) return makeBigInt(left.asBigInt()->value() & right.asBigInt()->value());
     return Value::number(static_cast<double>(toInt32Bits(left.toNumber()) & toInt32Bits(right.toNumber())));
 }
 
 Value Value::bitwiseOr(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) return makeBigInt(left.asBigInt()->value() | right.asBigInt()->value());
     return Value::number(static_cast<double>(toInt32Bits(left.toNumber()) | toInt32Bits(right.toNumber())));
 }
 
 Value Value::bitwiseXor(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) return makeBigInt(left.asBigInt()->value() ^ right.asBigInt()->value());
     return Value::number(static_cast<double>(toInt32Bits(left.toNumber()) ^ toInt32Bits(right.toNumber())));
 }
 
 Value Value::bitwiseNot(const Value& val) {
+    if (val.isBigInt()) return makeBigInt(~val.asBigInt()->value());
     return Value::number(static_cast<double>(~toInt32Bits(val.toNumber())));
 }
 
 Value Value::leftShift(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) {
+        return makeBigInt(left.asBigInt()->value() << shiftCount(right.asBigInt()->value()));
+    }
     uint32_t a = toUint32Bits(left.toNumber());
     uint32_t b = toUint32Bits(right.toNumber()) & 0x1F;
     return Value::number(static_cast<double>(static_cast<int32_t>(a << b)));
 }
 
 Value Value::rightShift(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) {
+        return makeBigInt(left.asBigInt()->value() >> shiftCount(right.asBigInt()->value()));
+    }
     int32_t a = toInt32Bits(left.toNumber());
     uint32_t b = toUint32Bits(right.toNumber()) & 0x1F;
     return Value::number(static_cast<double>(a >> b));
 }
 
 Value Value::unsignedRightShift(const Value& left, const Value& right) {
+    if (bigIntOperands(left, right)) throw JSError("TypeError", "BigInts have no unsigned right shift, use >> instead");
     uint32_t a = toUint32Bits(left.toNumber());
     uint32_t b = toUint32Bits(right.toNumber()) & 0x1F;
     return Value::number(static_cast<double>(a >> b));
 }
 
 Value Value::negate(const Value& val) {
+    if (val.isBigInt()) return makeBigInt(val.asBigInt()->value().negate());
     return Value::number(-val.toNumber());
 }
 
@@ -365,6 +459,10 @@ Value Value::logicalNot(const Value& val) {
 }
 
 Value Value::lessThan(const Value& left, const Value& right) {
+    if (left.isBigInt() || right.isBigInt()) {
+        int c = compareWithBigInt(left, right);
+        return Value::boolean(c != 2 && c < 0);
+    }
     if (left.isString() && right.isString()) {
         return Value::boolean(left.asString()->value() < right.asString()->value());
     }
@@ -372,6 +470,10 @@ Value Value::lessThan(const Value& left, const Value& right) {
 }
 
 Value Value::lessEqual(const Value& left, const Value& right) {
+    if (left.isBigInt() || right.isBigInt()) {
+        int c = compareWithBigInt(left, right);
+        return Value::boolean(c != 2 && c <= 0);
+    }
     if (left.isString() && right.isString()) {
         return Value::boolean(left.asString()->value() <= right.asString()->value());
     }
@@ -379,6 +481,10 @@ Value Value::lessEqual(const Value& left, const Value& right) {
 }
 
 Value Value::greaterThan(const Value& left, const Value& right) {
+    if (left.isBigInt() || right.isBigInt()) {
+        int c = compareWithBigInt(left, right);
+        return Value::boolean(c != 2 && c > 0);
+    }
     if (left.isString() && right.isString()) {
         return Value::boolean(left.asString()->value() > right.asString()->value());
     }
@@ -386,6 +492,10 @@ Value Value::greaterThan(const Value& left, const Value& right) {
 }
 
 Value Value::greaterEqual(const Value& left, const Value& right) {
+    if (left.isBigInt() || right.isBigInt()) {
+        int c = compareWithBigInt(left, right);
+        return Value::boolean(c != 2 && c >= 0);
+    }
     if (left.isString() && right.isString()) {
         return Value::boolean(left.asString()->value() >= right.asString()->value());
     }

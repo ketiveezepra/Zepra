@@ -62,7 +62,7 @@ struct Page {
     uint64_t domVersion = 0;                           ///< Zepra::WebCore::domMutationVersion()
 };
 
-enum class PanelTab { Inspector, Console, Network, Sources };
+enum class PanelTab { Inspector, Console, Network, Sources, Media };
 
 class DevToolsPanel {
 public:
@@ -347,6 +347,13 @@ private:
                             float mouseX, float mouseY);
     void selectNetworkRequest(uint64_t id);
     void drawSources(const Painter& p, const Page& page, const Rect& area, float mouseX, float mouseY);
+    // Media (media_panel.cpp): the page's <video>/<audio> elements and their state
+    void drawMedia(const Painter& p, const Page& page, const Rect& area, float mouseX, float mouseY);
+    void onMediaClick(float x, float y, const Page& page);
+    std::vector<std::pair<Rect, const void*>> mediaRows_;
+    const void* mediaSelected_ = nullptr;
+    Rect mediaList_, mediaDetail_;
+    float mediaDetailScroll_ = 0, mediaDetailMax_ = 0;
     void evaluateConsoleInput(const Page& page);
     void buildConsoleRows(const Page& page);
     bool onConsoleInputKey(NXRender::KeyCode key, const std::string& text, bool ctrl, bool shift, const Page& page);

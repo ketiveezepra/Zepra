@@ -255,6 +255,7 @@ set(ZEPRA_CORE_SOURCES
     builtins/string.cpp
     builtins/number.cpp
     builtins/boolean.cpp
+    builtins/bigint.cpp
     builtins/error.cpp
     builtins/global_functions.cpp
     builtins/structured_clone.cpp

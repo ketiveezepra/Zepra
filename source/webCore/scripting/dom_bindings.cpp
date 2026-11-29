@@ -21,6 +21,7 @@
 #include "css/css_supports.hpp"
 #include "html/html_parser.hpp"
 
+#include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/objects/function.hpp"
@@ -893,6 +894,25 @@ void DOMBindings::installNode() {
         double i = info.argument(0).toNumber();
         if (!(i >= 0) || i >= static_cast<double>(t.asObject()->length())) return Value::null();
         return t.asObject()->get(static_cast<uint32_t>(i));
+    }, 1);
+    // HTMLCollection.namedItem(name): the first element whose id, else
+    // name, is `name` (form.elements.namedItem("email"))
+    listNamedItemFn_ = new Function("namedItem", [this](const FunctionCallInfo& info) -> Value {
+        Value t = info.thisValue();
+        if (!t.isObject()) return Value::null();
+        std::string name = info.argument(0).toString();
+        if (name.empty()) return Value::null();
+        Object* list = t.asObject();
+        Value byName = Value::null();
+        for (uint32_t i = 0; i < list->length(); i++) {
+            Value item = list->get(i);
+            if (!item.isObject()) continue;
+            auto* element = dynamic_cast<DOMElement*>(DOMBindings::nodeOf(item.asObject()));
+            if (!element) continue;
+            if (element->attributeRef("id") == name) return item;
+            if (byName.isNull() && element->attributeRef("name") == name) byName = item;
+        }
+        return byName;
     }, 1);
     // NamedNodeMap.getNamedItem / getNamedItemNS over the attributes
     // snapshot: the Attr whose qualified name matches, else null
@@ -2365,8 +2385,7 @@ void DOMBindings::installForms() {
         resetForm(&f);
         return Value::undefined();
     }));
-    method(form, "checkValidity", 0, on<DOMElement>("checkValidity", [](DOMElement&, const Info&) { return Value::boolean(true); }));
-    method(form, "reportValidity", 0, on<DOMElement>("reportValidity", [](DOMElement&, const Info&) { return Value::boolean(true); }));
+    // checkValidity/reportValidity: the platform shims' constraint validation
     accessor(form, "elements", on<DOMElement>("elements", [this](DOMElement& f, const Info&) {
         return elementList(formControls(&f));
     }));
@@ -3484,6 +3503,19 @@ void DOMBindings::installTraversal() {
         extraDocuments_.push_back(std::move(doc));
         return wrap(raw);
     });
+    // DOMParser's text/html parsing (platform shims): a whole document from
+    // markup, built by the page parser; its scripts never run
+    method(implProto, "__zepraParseHTML", 1, [this](const Info& info) -> Value {
+        HTMLParser parser;
+        std::unique_ptr<DOMDocument> doc = parser.parse(argString(info, 0));
+        if (!doc) return Value::null();
+        std::vector<DOMElement*> scripts;
+        collectScripts(doc.get(), scripts);
+        for (DOMElement* script : scripts) script->setScriptAlreadyStarted(true);
+        DOMDocument* raw = doc.get();
+        extraDocuments_.push_back(std::move(doc));
+        return wrap(raw);
+    });
     method(implProto, "hasFeature", 0, [](const Info&) -> Value { return Value::boolean(true); });
     accessor(documentProto_, "implementation", [implementation](const Info&) -> Value {
         return Value::object(implementation);
@@ -3811,6 +3843,7 @@ Value DOMBindings::nodeList(const std::vector<DOMNode*>& nodes) {
     auto* list = new Array();
     for (DOMNode* n : nodes) list->push(wrap(n));
     defineHidden(list, "item", Value::object(listItemFn_));
+    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), Value::string(new Zepra::Runtime::String("NodeList")));
     return Value::object(list);
 }
 
@@ -3818,6 +3851,8 @@ Value DOMBindings::elementList(const std::vector<DOMElement*>& elements) {
     auto* list = new Array();
     for (DOMElement* e : elements) list->push(wrap(e));
     defineHidden(list, "item", Value::object(listItemFn_));
+    defineHidden(list, "namedItem", Value::object(listNamedItemFn_));
+    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), Value::string(new Zepra::Runtime::String("NodeList")));
     return Value::object(list);
 }
 

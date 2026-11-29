@@ -145,9 +145,12 @@ public:
 /**
  * @brief Literal value (number, string, boolean, null)
  */
+/// A BigInt literal's digits as written, without the n: "123", "0xff"
+struct BigIntLiteral { std::string digits; };
+
 class LiteralExpr : public Expression {
 public:
-    using LiteralValue = std::variant<double, std::string, bool, std::nullptr_t>;
+    using LiteralValue = std::variant<double, std::string, bool, std::nullptr_t, BigIntLiteral>;
     
     LiteralExpr(LiteralValue value, SourceLocation loc = {})
         : Expression(NodeType::Literal, loc), value_(std::move(value)) {}
@@ -158,6 +161,7 @@ public:
     bool isString() const { return std::holds_alternative<std::string>(value_); }
     bool isBoolean() const { return std::holds_alternative<bool>(value_); }
     bool isNull() const { return std::holds_alternative<std::nullptr_t>(value_); }
+    bool isBigInt() const { return std::holds_alternative<BigIntLiteral>(value_); }
     
     double asNumber() const { return std::get<double>(value_); }
     const std::string& asString() const { return std::get<std::string>(value_); }
@@ -1211,11 +1215,21 @@ public:
     Statement* declaration() const { return declaration_.get(); }
     bool isDefault() const { return isDefault_; }
     bool hasDeclaration() const { return declaration_ != nullptr; }
+
+    /// Re-exports: `export { a as b } from "m"` (specifiers name m's exports;
+    /// local "*" is `export * as ns from "m"`) and `export * from "m"`
+    const std::string& source() const { return source_; }
+    bool hasSource() const { return !source_.empty(); }
+    bool exportAll() const { return exportAll_; }
+    void setSource(std::string source) { source_ = std::move(source); }
+    void setExportAll(bool all) { exportAll_ = all; }
     
 private:
     std::vector<ExportSpecifier> specifiers_;
     StmtPtr declaration_;
     bool isDefault_;
+    std::string source_;
+    bool exportAll_ = false;
 };
 
 /**

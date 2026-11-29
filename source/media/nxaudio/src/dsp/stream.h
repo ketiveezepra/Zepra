@@ -45,6 +45,7 @@ typedef enum {
     NX_CODEC_AIFF,
     NX_CODEC_OPUS,
     NX_CODEC_PCM,       /* decoded float samples in memory */
+    NX_CODEC_RING,      /* live samples pushed by a producer (media playback) */
 } nx_codec_t;
 
 /* ============ Forward Declaration ============ */
@@ -114,6 +115,21 @@ nx_error_t nx_stream_open_pcm(nx_audio_stream_t *stream,
  * Read decoded audio frames
  * @param frames: In/Out - requested frames / actual frames read
  */
+/*
+ * Live stream: a ring buffer of interleaved float samples that a producer
+ * fills with nx_stream_ring_write while the mixer reads it. When the ring
+ * runs dry before nx_stream_ring_end the reader gets silence (an underrun)
+ * and the stream keeps playing. current_frame counts real frames read.
+ * The caller serialises access (nxaudio does it under the context lock).
+ */
+nx_error_t nx_stream_open_ring(nx_audio_stream_t *stream, uint32_t sample_rate,
+                               uint16_t channels, size_t capacity_frames);
+size_t nx_stream_ring_write(nx_audio_stream_t *stream, const float *samples, size_t frames);
+size_t nx_stream_ring_space(const nx_audio_stream_t *stream);
+size_t nx_stream_ring_queued(const nx_audio_stream_t *stream);
+void   nx_stream_ring_end(nx_audio_stream_t *stream);
+size_t nx_stream_ring_underruns(const nx_audio_stream_t *stream);
+
 nx_error_t nx_stream_read(nx_audio_stream_t *stream, float *buffer, size_t *frames);
 
 /**

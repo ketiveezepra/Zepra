@@ -477,6 +477,7 @@ std::unique_ptr<CSSStyleSheet> CSSParser::parse(const std::string& css) {
     pos_ = 0;
     
     mediaStack_.clear();
+    containerStack_.clear();
     sawRule_ = false;
     layerPath_.clear();
     anonymousLayers_ = 0;
@@ -519,6 +520,23 @@ void CSSParser::parseRulesInto(CSSStyleSheet* sheet, int depth) {
                     continue;
                 }
                 continue;  // end of input
+            }
+
+            // @container: its rules are kept with the container query, which
+            // the cascade matches against the element's containers
+            if (atWord == "container") {
+                std::string prelude;
+                while (!eof() && peek() != '{' && peek() != ';') prelude += consume();
+                if (peek() == ';') { consume(); continue; }
+                if (peek() == '{') {
+                    consume();
+                    sawRule_ = true;
+                    containerStack_.push_back(ContainerQuery::parse(prelude));  // null: never applies
+                    parseRulesInto(sheet, depth + 1);
+                    containerStack_.pop_back();
+                    continue;
+                }
+                continue;
             }
 
             if (atWord == "property") {
@@ -589,6 +607,9 @@ void CSSParser::parseRulesInto(CSSStyleSheet* sheet, int depth) {
         if (rule && depth == 0 && rule->type() != CSSRuleType::Import) sawRule_ = true;
         if (rule && !layerPath_.empty()) {
             if (auto* styleRule = dynamic_cast<CSSStyleRule*>(rule.get())) styleRule->setLayer(layerPath_);
+        }
+        if (rule && !containerStack_.empty()) {
+            if (auto* styleRule = dynamic_cast<CSSStyleRule*>(rule.get())) styleRule->setContainers(containerStack_);
         }
         if (rule && !mediaStack_.empty()) {
             if (auto* styleRule = dynamic_cast<CSSStyleRule*>(rule.get())) styleRule->setMedia(mediaStack_);

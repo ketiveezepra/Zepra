@@ -1368,3 +1368,491 @@ TEST(IncrementalParser, ADeadlineAfterABlockingScriptDoesNotEndTheParse) {
     while (!page.script->advanceParsing(past) && calls < 20) calls++;
     EXPECT_EQ(page.eval("log.join()"), "b,late:true");
 }
+
+// ============================================================================
+// ES modules (script_modules.cpp)
+// ============================================================================
+
+namespace {
+
+/// A ScriptFetcher that answers at once from `files` (url suffix -> body)
+struct ModuleFiles {
+    std::map<std::string, std::string> files;
+    std::vector<std::string> fetched;
+    ScriptFetcher fetcher() {
+        return [this](const std::string& url, ScriptFetchDone done) {
+            fetched.push_back(url);
+            ScriptFetchResult result;
+            for (const auto& [suffix, body] : files) {
+                if (url.size() >= suffix.size() && url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                    result.ok = true;
+                    result.body = body;
+                }
+            }
+            if (!result.ok) result.error = "HTTP 404";
+            done(std::move(result));
+        };
+    }
+};
+
+}  // namespace
+
+TEST(Modules, ImportsExportsAndLiveBindings) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/app/index.html");
+    ModuleFiles net;
+    net.files["/app/lib.js"] = R"JS(
+        export let count = 0;
+        export function inc() { count++; }
+        export default class Greeter { hi() { return "hi"; } }
+        const hidden = 1;
+        export { hidden as shown };
+    )JS";
+    net.files["/app/re.js"] = R"JS(
+        export { inc as plusOne, default as G } from "./lib.js";
+        export * from "./star.js";
+        export * as star from "./star.js";
+    )JS";
+    net.files["/app/star.js"] = "export const s = 's'; export default 'no';";
+    page.script->setScriptFetcher(net.fetcher());
+    ScriptResult r = page.script->evaluateModuleScript(R"JS(
+        import Greeter, { count, inc, shown } from "./lib.js";
+        import * as lib from "./lib.js";
+        import { plusOne, G, s, star } from "./re.js";
+        import * as re from "./re.js";
+        const before = count;
+        inc();
+        plusOne();
+        window.result = [new Greeter().hi(), shown, count - before, lib.count === count, G === Greeter,
+                         s, star.default, "default" in re, typeof import.meta.url, this === undefined].join();
+    )JS", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("result"), "hi,1,2,true,true,s,no,false,string,true");
+    // Each module is fetched once, its dependencies as soon as it is compiled
+    EXPECT_EQ(net.fetched.size(), 3u);
+}
+
+TEST(Modules, CyclesSeeHoistedFunctions) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/a.js"] = "import { b } from './b.js'; export function a() { return 'a'; } export const ab = b();";
+    net.files["/b.js"] = "import { a } from './a.js'; export function b() { return 'b' + a(); }";
+    page.script->setScriptFetcher(net.fetcher());
+    ScriptResult r = page.script->evaluateModuleScript("import { ab } from '/a.js'; window.ab = ab;", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("ab"), "ba");
+}
+
+TEST(Modules, DynamicImportAndErrors) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/lazy.js"] = "export const v = 7; export default () => 'dflt';";
+    net.files["/throws.js"] = "throw new Error('boom');";
+    page.script->setScriptFetcher(net.fetcher());
+    page.eval(R"JS(
+        window.log = [];
+        import('./lazy.js').then(m => log.push('lazy:' + m.v + m.default()));
+        import('./missing.js').catch(e => log.push('missing:' + e.name));
+        import('./throws.js').catch(e => log.push('throws:' + e.message));
+        import('bare-name').catch(e => log.push('bare:' + e.name));
+    )JS");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.sort().join()"), "bare:TypeError,lazy:7dflt,missing:TypeError,throws:boom");
+    // A module that threw throws the same error when imported again
+    EXPECT_FALSE(page.script->evaluateModuleScript("import './throws.js';", "").success);
+}
+
+// Top-level await (Cloudflare's entry module destructures an awaited
+// Promise.all): the module body is async, and import() waits for it
+TEST(Modules, TopLevelAwait) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/tla.js"] = "export let v = 'before'; const [a, b] = await Promise.all([1, Promise.resolve(2)]);"
+                           " v = a + b; export const after = await 'done';";
+    net.files["/bad.js"] = "await null; throw new Error('late');";
+    page.script->setScriptFetcher(net.fetcher());
+    ASSERT_TRUE(page.script->evaluateModuleScript(
+        "const m = await import('./tla.js'); window.log = [m.v, m.after];"
+        "try { await import('./bad.js'); } catch (e) { log.push('bad:' + e.message); }", "").success);
+    for (int i = 0; i < 5; i++) page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "3,done,bad:late");
+}
+
+TEST(Modules, ImportedBindingsAreReadOnlyAndShadowable) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/m.js"] = "export let x = 1;";
+    page.script->setScriptFetcher(net.fetcher());
+    EXPECT_FALSE(page.script->evaluateModuleScript("import { x } from './m.js'; x = 2;", "").success);
+    ScriptResult r = page.script->evaluateModuleScript(
+        "import { x } from './m.js'; function f(x) { return x; } window.shadow = [f(5), x].join();", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("shadow"), "5,1");
+}
+
+TEST(Modules, DynamicImportDoesNotBlockAndFetchesInParallel) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    HeldFetches net;
+    net.files["/a.js"] = "export const v = 'a';";
+    net.files["/b.js"] = "export const v = 'b';";
+    page.script->setScriptFetcher(net.fetcher());
+    page.eval(R"JS(
+        window.log = [];
+        import('./a.js').then(m => log.push(m.v));
+        import('./b.js').then(m => log.push(m.v));
+        log.push('sync');
+    )JS");
+    // Both fetches are under way; neither import waited for its network
+    EXPECT_EQ(page.eval("log.join()"), "sync");
+    ASSERT_EQ(net.pending.size(), 2u);
+    net.answer("/b.js");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "sync,b");
+    net.answer("/a.js");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "sync,b,a");
+    // Already loaded: a second import() settles from the cache
+    page.eval("import('./a.js').then(m => log.push('again:' + m.v))");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "sync,b,a,again:a");
+}
+
+TEST(ConstructableStyleSheets, ReplaceInsertAndAdopt) {
+    Page page("<html><head></head><body><div id=host></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var s = new CSSStyleSheet();
+        s.replaceSync("a { color: red } /* note */ @media (min-width: 1px) { b { color: blue } } @import 'x.css';");
+        var out = [s.cssRules.length, s.cssRules[0].selectorText, s.cssRules[1].type];
+        s.insertRule("i { color: green }", 1);
+        out.push(s.cssRules[1].cssText);
+        s.deleteRule(0);
+        out.push(s.cssRules.length);
+        document.adoptedStyleSheets = [s];
+        var mirror = document.head.lastChild;
+        out.push(mirror.tagName, mirror.textContent.indexOf('i { color: green }') >= 0);
+        s.replaceSync("p { margin: 0 }");
+        out.push(mirror.textContent, document.adoptedStyleSheets.length);
+        var root = document.getElementById('host').attachShadow({ mode: 'open' });
+        root.adoptedStyleSheets = [s];
+        out.push(root.lastChild.textContent);
+        document.adoptedStyleSheets = [];
+        out.push(document.querySelectorAll('style[data-zepra-adopted]').length);
+        out.push('replace' in CSSStyleSheet.prototype, s instanceof CSSStyleSheet);
+        out.join('|'))JS"),
+              "2|a|4|i { color: green }|2|STYLE|true|p { margin: 0 }|1|p { margin: 0 }|0|true|true");
+    EXPECT_EQ(page.eval(R"JS(
+        var errs = [];
+        try { new CSSStyleSheet().deleteRule(0); } catch (e) { errs.push(e.name); }
+        try { document.adoptedStyleSheets = [{}]; } catch (e) { errs.push(e.name); }
+        try { CSSStyleSheet(); } catch (e) { errs.push(e.name); }
+        errs.join())JS"), "IndexSizeError,TypeError,TypeError");
+}
+
+TEST(Modules, InnerVarShadowsModuleVar) {
+    // rspack's runtime: a module-level `f` (a Symbol) and a function whose own
+    // `var f` must shadow it
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ScriptResult r = page.script->evaluateModuleScript(R"JS(
+        var s, f, m;
+        f = Symbol("outer");
+        m = s => { var a, f = s.rt, b = 0; for (f && f(1); b < 1; b++); return typeof f; };
+        function g() { var f = 5; return typeof f; }
+        const h = () => { let f = "x"; return typeof f; };
+        window.shadow = [m({}), g(), h(), typeof f].join();
+    )JS", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("shadow"), "undefined,number,string,symbol");
+}
+
+TEST(Modules, ImportMapsResolveBareSpecifiers) {
+    Page page("<html><head></head><body></body></html>");
+    page.script->setPageUrl("https://example.test/app/");
+    ModuleFiles net;
+    net.files["/vendor/react.js"] = "export default 'react';";
+    net.files["/vendor/react-dom/client.js"] = "export const createRoot = () => 'root';";
+    net.files["/legacy/react.js"] = "export default 'legacy react';";
+    net.files["/legacy/widget.js"] = "import r from 'react'; export const w = r;";
+    page.script->setScriptFetcher(net.fetcher());
+    // As the parser would meet it: a script element in the document
+    page.eval(R"JS(
+        var map = document.createElement('script');
+        map.type = 'importmap';
+        map.textContent = JSON.stringify({
+            imports: { "react": "/vendor/react.js", "react-dom/": "/vendor/react-dom/", "./old.js": "/legacy/widget.js" },
+            scopes: { "/legacy/": { "react": "/legacy/react.js" } }
+        });
+        document.head.appendChild(map);
+    )JS");
+    ScriptResult r = page.script->evaluateModuleScript(R"JS(
+        import react from "react";
+        import { createRoot } from "react-dom/client.js";
+        import { w } from "./old.js";
+        window.mapped = [react, createRoot(), w].join("|");
+    )JS", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("mapped"), "react|root|legacy react");
+    // Unmapped bare names still fail, with a TypeError
+    ScriptResult bad = page.script->evaluateModuleScript("import x from 'vue';", "");
+    EXPECT_FALSE(bad.success);
+    EXPECT_NE(bad.error.find("TypeError"), std::string::npos) << bad.error;
+}
+
+TEST(PlatformShims, IteratorHelpersAndMissingBuiltins) {
+    Page page("<html><body><p class=a>1</p><p class=b>2</p><p class=a>3</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var out = [];
+        out.push([1, 2, 3, 4].values().map(x => x * 2).filter(x => x > 2).take(2).toArray().join());
+        out.push(document.querySelectorAll('p').values().find(p => p.className === 'b').textContent);
+        out.push(new Map([[1, 'a'], [2, 'b']]).keys().reduce((s, k) => s + k, 0));
+        out.push([[1, 2], [3]].values().flatMap(x => x).drop(1).toArray().join());
+        out.push(typeof Iterator, Iterator.from({ next() { return { done: true }; } }).toArray().length);
+        var o = {}; out.push(Object.isExtensible(o)); Object.preventExtensions(o); o.x = 1;
+        out.push(Object.isExtensible(o), 'x' in o, Object.isExtensible(1));
+        out.push([1, 2].toLocaleString(), ({}).toLocaleString());
+        var g = {}; g.__defineGetter__('v', function () { return 7; }); out.push(g.v, typeof g.__lookupGetter__('v'));
+        out.push(typeof Symbol.dispose, 'a\uD800b'.toWellFormed() === 'a�b');
+        out.join('|'))JS"),
+              "4,6|2|3|2,3|function|0|true|false|false|false|1,2|[object Object]|7|function|symbol|true");
+}
+
+TEST(Selectors, AttributeSubstringOnScripts) {
+    Page page("<html><head><script src=\"https://cdn.cookielaw.org/scripttemplates/otSDKStub.js\" data-domain-script=\"x\"></script></head><body><a href=\"/a/b.pdf\" id=l>x</a></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        [!!document.querySelector("script[src*='otSDKStub']"),
+         !!document.querySelector('script[src*="otSDKStub.js"]'),
+         !!document.querySelector("script[src*=otSDKStub]"),
+         !!document.querySelector("a[href$='.pdf']"),
+         !!document.querySelector("a[href^='/a/']"),
+         !!document.querySelector("[data-domain-script]")].join())JS"),
+              "true,true,true,true,true,true");
+}
+
+TEST(Selectors, AttributeOperators) {
+    Page page("<html><body><p id=a lang=en-US class=\"x  card-big y\" data-v=Hello title=\"a]b\">1</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var q = s => document.querySelector(s) ? 1 : 0;
+        [q('[class~=card-big]'), q('[class~=card]'), q('[lang|=en]'), q('[lang|=e]'), q('[data-v=hello i]'),
+         q('[data-v=hello]'), q('[data-v^=""]'), q('[ data-v $= "llo" ]'), q('[title="a]b"]'), q('p[id=a][lang]')].join(''))JS"),
+              "1010100111");
+}
+
+TEST(DomLists, NodeListGlobalsAndNamedItem) {
+    Page page("<html><body><form id=f><input name=email id=e1><input name=pw></form><p>a</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var ps = document.querySelectorAll('p'), form = document.getElementById('f');
+        [ps instanceof NodeList, typeof NodeList.prototype.forEach, document.getElementsByTagName('p') instanceof HTMLCollection,
+         form.querySelectorAll('input').namedItem('pw').name, form.querySelectorAll('input').namedItem('e1').name,
+         form.querySelectorAll('input').namedItem('nope'), [] instanceof NodeList].join())JS"),
+              "true,function,true,pw,email,,false");
+}
+
+TEST(GenericArrayMethods, ProxiesArrayLikesAndReflect) {
+    Page page("<html><body><p>1</p><p>2</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var out = [];
+        var p = new Proxy([1, 2], { get(t, k, r) { return Reflect.get(t, k, r); } });
+        out.push(Array.isArray(p), [...p].join(), p.map(x => x * 2).join(), p.indexOf(2));
+        var texts = []; [].forEach.call(document.querySelectorAll('p'), el => texts.push(el.textContent));
+        out.push(texts.join(), (function () { return Array.prototype.slice.call(arguments, 1).join(); })(1, 2, 3));
+        out.push(Array.prototype.map.call({ length: 2, 0: 'a', 1: 'b' }, x => x.toUpperCase()).join(''));
+        var s = Symbol('k'), o = { [s]: 5 }; out.push(Reflect.get(o, s), Reflect.has(o, s));
+        out.join('|'))JS"),
+              "true|1,2|2,4|1|1,2|2,3|AB|5|true");
+}
+
+TEST(DomObjects, ToStringTags) {
+    Page page("<html><body><div id=d></div><svg id=s></svg></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var t = x => Object.prototype.toString.call(x);
+        [t(document.getElementById('d')), t(document), t(document.body.firstChild), t(window), t(document.querySelectorAll('div')),
+         t(document.getElementById('s')), t(new Event('x')), t(localStorage)].join('|'))JS"),
+              "[object HTMLDivElement]|[object HTMLDocument]|[object HTMLDivElement]|[object Window]|[object NodeList]|[object SVGSVGElement]|[object Event]|[object Storage]");
+}
+
+// Concert ads (The Verge), BBC and Microsoft read the tag of interface
+// prototypes: the Node.prototype getter threw "Illegal invocation"
+TEST(DomObjects, ToStringTagOnPrototypes) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var t = x => Object.prototype.toString.call(x);
+        [t(HTMLElement.prototype), t(Node.prototype), t(Object.create(Element.prototype))].join('|'))JS"),
+              "[object HTMLElement]|[object Node]|[object Element]");
+}
+
+// Twitch's polyfills patch Path2D.prototype.roundRect and
+// CanvasRenderingContext2D.prototype: both need real prototypes
+TEST(Canvas, InterfacePrototypes) {
+    Page page("<html><body><canvas id=c></canvas></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var ctx = document.getElementById('c').getContext('2d');
+        Path2D.prototype.extra = function () { return 7; };
+        CanvasRenderingContext2D.prototype.extra2 = function () { return 8; };
+        [typeof Path2D.prototype.roundRect, new Path2D() instanceof Path2D, new Path2D().extra(),
+         ctx instanceof CanvasRenderingContext2D, ctx.extra2(), typeof ctx.fillRect].join())JS"),
+              "undefined,true,7,true,8,function");
+}
+
+// BBC's consent stub arrives as markup: a "<" inside script text (r<t) is
+// not a tag, so the script must keep its whole text
+TEST(ScriptElements, LessThanInsideScriptMarkup) {
+    Page page("<html><body><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d');
+        d.innerHTML = '<script>for(var r=0;r<t;r++){}<\/script><p>x</p>';
+        var t1 = d.querySelector('script').textContent;
+        var tpl = document.createElement('template'); tpl.innerHTML = '<script>if(a<b&&c</d)x()<\/script>';
+        var r = document.createRange().createContextualFragment('<script>1<t2<\/script>');
+        var s = document.createElement('script'); s.innerHTML = 'for(;r<t;){}<b>';
+        var st = document.createElement('style'); st.innerHTML = 'a>b<c{}';
+        [t1, tpl.content.firstChild.textContent, r.firstChild.textContent, d.children.length,
+         s.textContent, s.children.length, st.textContent].join('|'))JS"),
+              "for(var r=0;r<t;r++){}|if(a<b&&c</d)x()|1<t2|2|for(;r<t;){}<b>|0|a>b<c{}");
+}
+
+
+
+
+// APIs the site survey found missing: on<event> handler properties (React's
+// 'oninput' in document test, DuckDuckGo), Attr node methods, Audio and
+// MediaError, DOMParser/XMLSerializer, ElementInternals, javaEnabled
+TEST(PlatformShims, SurveyedDomApis) {
+    Page page("<html><body><div id=d a=1></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d'), r = [];
+        var probe = document.createElement('div'); probe.setAttribute('oninput', 'return;');
+        r.push('oninput' in document, typeof probe.oninput, 'ontouchstart' in document, 'onpointerdown' in d, d.onclick);
+        var hits = 0; d.onclick = function () { hits++; }; d.click(); d.onclick = null; d.click();
+        r.push(hits);
+        var attr = d.getAttributeNode('a'); r.push(attr.name + '=' + attr.value, d.removeAttributeNode(attr) === attr, d.hasAttribute('a'));
+        var au = new Audio('x.mp3'); r.push(au instanceof HTMLAudioElement, au.getAttribute('src'), MediaError.MEDIA_ERR_DECODE);
+        var doc = new DOMParser().parseFromString('<p id=q>hi <b>x</b></p>', 'text/html');
+        r.push(doc.getElementById('q').textContent, new XMLSerializer().serializeToString(doc.getElementById('q')));
+        var full = new DOMParser().parseFromString('<!doctype html><html><head><title>T</title></head><body><i>b</i></body></html>', 'text/html');
+        r.push(full.title, full.body.innerHTML);
+        class FormThing extends HTMLElement { static formAssociated = true; constructor() { super(); this.i = this.attachInternals(); } }
+        customElements.define('form-thing', FormThing);
+        var ft = new FormThing(); ft.i.setCustomValidity('bad');
+        r.push(ft.i.validity.valid, ft.i.validity.customError, ft.i.validationMessage);
+        ft.i.setCustomValidity(''); r.push(ft.i.validity.valid, navigator.javaEnabled());
+        r.join('|'))JS"),
+              "true|function|false|false||1|a=1|true|false|true|x.mp3|3|hi x|<p id=\"q\">hi <b>x</b></p>|T|<i>b</i>|false|true|bad|true|false");
+}
+
+// Streams, DataView BigInt accessors, blob: URLs and FinalizationRegistry
+TEST(PlatformShims, SurveyedScriptApis) {
+    Page page("<html><body></body></html>");
+    page.eval(R"JS(
+        var out = [];
+        var dv = new DataView(new ArrayBuffer(8));
+        dv.setBigUint64(0, 0x0102030405060708n); out.push(dv.getUint8(0), dv.getUint8(7), dv.getBigUint64(0) === 0x0102030405060708n);
+        dv.setBigInt64(0, -2n, true); out.push(dv.getBigInt64(0, true) === -2n, dv.getUint8(0));
+        var reg = new FinalizationRegistry(function () {}); out.push(typeof reg.register, typeof new WeakRef({}).deref);
+        var url = URL.createObjectURL(new Blob(['x'])); out.push(url.slice(0, 5));
+        var chunks = [];
+        var rs = new ReadableStream({ start: function (c) { c.enqueue('hé'); c.enqueue('llo'); c.close(); } });
+        rs.pipeThrough(new TextEncoderStream()).pipeThrough(new TextDecoderStream()).pipeTo(new WritableStream({
+          write: function (c) { chunks.push(c); },
+          close: function () { out.push(chunks.join('')); }
+        }));
+        var ts = new TransformStream({ transform: function (c, ctl) { ctl.enqueue(c * 2); } });
+        var w = ts.writable.getWriter(); w.write(21); w.close();
+        ts.readable.getReader().read().then(function (r) { out.push(r.value); });
+    )JS");
+    for (int i = 0; i < 20; i++) page.script->processTimers();
+    // The two pipelines finish in either order
+    EXPECT_EQ(page.eval("out.slice(0, 8).join('|') + '|' + out.slice(8).sort().join('|')"),
+              "1|8|true|true|254|function|function|blob:|42|h\u00e9llo");
+}
+
+
+// Media elements (NXMedia answers canPlayType), constraint validation,
+// FileList (Spotify, Reddit, Stripe)
+TEST(PlatformShims, MediaValidationAndFiles) {
+    Page page("<html><body><form id=f><input id=i required><input id=e type=email value=x>"
+              "<input id=n type=number min=2 value=1><input id=h type=hidden required><input id=file type=file></form></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var v = document.createElement('video'), r = [];
+        r.push(v.canPlayType('audio/wav'), v.paused, isNaN(v.duration), v.buffered.length, typeof v.load(), v.play() instanceof Promise);
+        v.currentTime = 3; v.muted = true; r.push(v.currentTime, v.muted, HTMLMediaElement.HAVE_ENOUGH_DATA);
+        var i = document.getElementById('i'), invalids = 0;
+        i.addEventListener('invalid', function () { invalids++; });
+        r.push(i.validity.valueMissing, i.validity.valid, i.validationMessage, i.checkValidity(), invalids);
+        i.value = 'ok'; r.push(i.validity.valid);
+        i.setCustomValidity('nope'); r.push(i.validity.customError, i.validationMessage, i.checkValidity());
+        i.setCustomValidity(''); r.push(i.checkValidity());
+        r.push(document.getElementById('e').validity.typeMismatch, document.getElementById('n').validity.rangeUnderflow,
+               document.getElementById('h').willValidate, document.getElementById('f').checkValidity());
+        var files = document.getElementById('file').files;
+        r.push(files instanceof FileList, files.length, i.files);
+        r.join('|'))JS"),
+              "probably|true|true|0|undefined|true|3|true|4|true|false|Please fill out this field.|false|1|true|true|nope|false|true|true|true|false|false|true|0|");
+}
+
+
+// Headers' methods are on its prototype: Reddit wraps
+// Headers.prototype.set in a Proxy
+TEST(Fetch, HeadersPrototypeMethods) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var calls = 0;
+        Headers.prototype.set = new Proxy(Headers.prototype.set, { apply: function (t, self, args) { calls++; return Reflect.apply(t, self, args); } });
+        var h = new Headers({ 'Content-Type': 'text/html', Get: 'x' });
+        h.set('X-A', ' 1 '); h.append('x-a', '2'); h.delete('nope');
+        [h.get('content-type'), h.get('GET'), h.get('x-a'), h.has('X-A'), h.get('missing'), calls,
+         [...h].map(e => e.join('=')).join(';'), [...h.keys()].join(), typeof h.forEach, h instanceof Headers,
+         Object.prototype.toString.call(h), new Response('x', { headers: { A: 'b' } }).headers.get('a')].join('|'))JS"),
+              "text/html|x|1, 2|true||1|content-type=text/html;get=x;x-a=1, 2|content-type,get,x-a|function|true|[object Headers]|b");
+}
+
+
+
+// element.attributes is live and the same object (React empties <html>
+// with `for (var a = el.attributes; a.length;) el.removeAttributeNode(a[0])`;
+// on a snapshot that never ended: nextjs.org froze)
+TEST(DomBindings, AttributesIsLiveNamedNodeMap) {
+    Page page("<html style='color: red' lang=en><body><div id=d a=1 b=2></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d'), attrs = d.attributes, r = [];
+        r.push(attrs === d.attributes, attrs.length, attrs[0] === attrs[0], attrs.getNamedItem('a') === attrs[0], attrs.a && attrs.a.value);
+        d.setAttribute('c', '3'); r.push(attrs.length, attrs.getNamedItem('c').value, [...attrs].map(x => x.name).join(''));
+        var h = document.documentElement, n = 0;
+        for (var a = h.attributes; a.length && n < 10; n++) h.removeAttributeNode(a[0]);
+        r.push(n, h.attributes.length, 0 in attrs, Object.keys(attrs).length, attrs.item(99));
+        r.join('|'))JS"),
+              "true|3|true|true|1|4|3|abcid|2|0|true|4|");
+}
+
+// A <template> in <head> (Nuxt's prefetch list): after </template> the
+// parser returns to "in head", so </head><body> still makes the body
+TEST(HtmlParser, TemplateInHeadKeepsBody) {
+    Page page("<!DOCTYPE html><html><head><template data-p><link rel=prefetch href=x></template>"
+              "<style></style></head><body><div id=a></div></body></html>");
+    EXPECT_EQ(page.eval("[document.head.children.length, !!document.body, document.body.firstElementChild.id,"
+                        " document.head.querySelector('template').content.childNodes.length].join()"),
+              "2,true,a,1");
+}
+
+
+// CSSOM: document.styleSheets / shadowRoot.styleSheets and style.sheet,
+// with insertRule writing to the <style> (Nuxt UI walks styleSheets;
+// CSS-in-JS injects rules with insertRule)
+TEST(Cssom, StyleSheetsAndInsertRule) {
+    Page page("<html><head><style>.a { color: red } @media (min-width: 1px) { .b { color: blue } }</style>"
+              "<link rel=stylesheet href='x.css'></head><body><div id=h></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var r = [], sheets = document.styleSheets, s = sheets[0];
+        r.push(sheets.length, s.ownerNode.localName, s.cssRules.length, s.cssRules[0].selectorText, s.cssRules[1].type,
+               sheets[1].href.slice(-5), sheets[1].cssRules.length, s === document.querySelector('style').sheet);
+        s.insertRule('.c { margin: 0 }', 2); r.push(s.cssRules.length, document.querySelector('style').textContent.indexOf('.c') >= 0);
+        s.deleteRule(0); r.push(s.cssRules[0].type);
+        var root = document.getElementById('h').attachShadow({ mode: 'open' }); root.innerHTML = '<style>.z{}</style>';
+        r.push(root.styleSheets.length, root.styleSheets[0].cssRules[0].selectorText, typeof sheets.item);
+        r.join('|'))JS"),
+              "2|style|2|.a|4|x.css|0|true|3|true|4|1|.z|function");
+}

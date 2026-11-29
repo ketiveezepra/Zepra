@@ -189,12 +189,25 @@ public:
 
 private:
     /// Per-rule entry for the selector index
+    /// One selector of a rule's list, split once when the index is built:
+    /// its text without the trailing pseudo-element, and that pseudo-element
+    /// ("" for an element selector)
+    struct SelectorGroup {
+        std::string selector;
+        std::string pseudoElement;
+        Selector::Specificity specificity;   // of the whole group
+    };
     struct IndexedRule {
         const CSSStyleRule* rule;
         StyleOrigin origin;
         size_t order;
         unsigned layer = MatchedRule::kUnlayered;
+        std::vector<SelectorGroup> groups;
     };
+    /// selectorMatches on a pre-split rule: no trimming or splitting per
+    /// element, and a pseudo-element lookup skips rules without one
+    /// `specificity` receives the highest of the matching groups' ones
+    bool ruleMatches(DOMElement* element, const IndexedRule& rule, Selector::Specificity& specificity);
     
     /// Selector index — maps class/tag/id tokens to candidate rule indices
     struct SelectorIndex {
@@ -211,6 +224,32 @@ private:
     void indexSelector(const std::string& selector, size_t ruleIdx);
 
     bool compoundMatches(DOMElement* element, const std::string& compound);
+
+    // Parse caches, keyed by selector text (selectors are matched against
+    // every element on each restyle; parsing them each time dominated it).
+    // A group's compound parts and combinators:
+    struct GroupTokens {
+        bool valid = true;
+        std::vector<std::string> parts;
+        std::vector<char> combinators;
+    };
+    const GroupTokens& groupTokens(const std::string& selector);
+    std::unordered_map<std::string, GroupTokens> groupTokenCache_;
+    // What a compound requires of the element's tag, id and classes: a
+    // cheap test that rules most elements out before compoundMatches
+    struct CompoundKey {
+        std::string tag;                    // lower case; "" for any
+        std::string id;                     // "" for any
+        std::vector<std::string> classes;
+        bool usable = true;                 // false: escapes etc., test nothing
+    };
+    const CompoundKey& compoundKey(const std::string& compound);
+    std::unordered_map<std::string, CompoundKey> compoundKeyCache_;
+    // A selector list's trimmed groups (the arguments of :is()/:not() are
+    // matched through selectorMatches): group text, pseudo-element, rest
+    struct ListGroup { std::string group; std::string pseudoElement; std::string rest; };
+    const std::vector<ListGroup>& selectorListGroups(const std::string& selector);
+    std::unordered_map<std::string, std::vector<ListGroup>> selectorListCache_;
 
     bool indexed_ = false;
     const DOMShadowRoot* shadowScope_ = nullptr;
@@ -389,6 +428,7 @@ private:
     std::string input_;
     /// Query lists of the `@media` blocks being parsed, outermost first
     std::vector<std::shared_ptr<const MediaQueryList>> mediaStack_;
+    std::vector<std::shared_ptr<const ContainerQuery>> containerStack_;
     /// A rule other than @import was seen (later @import rules are ignored)
     bool sawRule_ = false;
     /// Path of the @layer block being parsed ("" outside any layer) and the
@@ -553,6 +593,7 @@ private:
     uint64_t styledVersion_ = 0;
     uint64_t styledDescribed_ = 0;
     MediaEnvironment styledEnvironment_;
+    uint64_t styledMatchVersion_ = 0;
     bool styledOnce_ = false;
     bool lastPassFull_ = false;
     size_t lastPassDropped_ = 0;

@@ -79,6 +79,7 @@ private:
 
     // WebGL (webgl_bindings.cpp): one WebGLRenderingContext.prototype per page
     Zepra::Runtime::Object* webglPrototype_ = nullptr;
+    Zepra::Runtime::Object* context2dPrototype_ = nullptr;
     void installWebGL(Zepra::Runtime::Object* window);
     Zepra::Runtime::Object* createWebGLContext(CanvasSurface& surface, Zepra::Runtime::Object* canvasWrapper,
                                                const Zepra::Runtime::Value& attributes);

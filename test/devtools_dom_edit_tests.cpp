@@ -369,7 +369,15 @@ TEST(DomEditStructure, DuplicateGoesRightAfterTheNode) {
     EXPECT_NE(clone, p1);
     EXPECT_EQ(p1->nextSibling(), clone);
     EXPECT_EQ(clone->nextSibling(), second);
-    EXPECT_EQ(outerHTMLOf(clone), outerHTMLOf(p1));
+    // Same tag, attributes and content. Attributes are compared as a set: they
+    // live in an unordered_map, so a copy may list them in another order
+    // (it does with libc++ on macOS)
+    auto* cloneEl = static_cast<DOMElement*>(clone);
+    EXPECT_EQ(cloneEl->tagName(), p1->tagName());
+    EXPECT_EQ(cloneEl->attributes(), p1->attributes());
+    EXPECT_EQ(cloneEl->getAttribute("id"), "p1");
+    EXPECT_EQ(cloneEl->getAttribute("class"), "note");
+    EXPECT_EQ(outerHTMLOf(clone->firstChild()), outerHTMLOf(p1->firstChild()));
     EXPECT_EQ(clone->firstChild()->nodeValue(), "Hello World");   // deep
     EXPECT_EQ(clone->ownerDocument(), doc.get());
 

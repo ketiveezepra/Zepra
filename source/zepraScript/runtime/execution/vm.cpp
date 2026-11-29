@@ -17,6 +17,8 @@
 #include "builtins/console.hpp"
 #include "builtins/math.hpp"
 #include "builtins/generator.hpp"
+#include "builtins/bigint.hpp"
+#include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/handles/module_loader.hpp"
 #include "bytecode/bytecode_generator.hpp"
 #include "frontend/source_code.hpp"
@@ -341,6 +343,7 @@ void VM::run() {
                 resourceMonitor_->addInstructions(LIMIT_CHECK_INTERVAL);
                 if (!resourceMonitor_->checkLimits()) {
                     terminationRequested_ = true;
+                    reportLimitStack();
                     throw SecurityError(SecurityError::Type::Timeout,
                         "Execution limit exceeded");
                 }
@@ -351,6 +354,7 @@ void VM::run() {
             }
         }
         
+        instructionStart_ = ip_;
         Opcode op = static_cast<Opcode>(readByte());
         try {
             dispatch(op);
@@ -417,7 +421,7 @@ Value VM::toPrimitive(const Value& value, bool preferString) {
 // last for `+` and `==`): an object's [Symbol.toPrimitive](hint) when it has
 // one; otherwise valueOf/toString, where a Date treats "default" as "string"
 Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
-    if (!value.isObject()) return value;
+    if (!value.isObject() || value.isBigInt()) return value;   // a BigInt is a primitive
     Value exotic = getProperty(value, symbolPropertyKey(WellKnownSymbols::ToPrimitive));
     if (exotic.isObject() && exotic.asObject()->isFunction()) {
         Value result = executeCallback(static_cast<Function*>(exotic.asObject()), value,
@@ -453,8 +457,8 @@ Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
 }
 
 void VM::toPrimitiveOperands(Value& a, Value& b) {
-    if (a.isObject()) a = toPrimitive(a, false);
-    if (b.isObject()) b = toPrimitive(b, false);
+    if (a.isObject() && !a.isBigInt()) a = toPrimitive(a, false);
+    if (b.isObject() && !b.isBigInt()) b = toPrimitive(b, false);
 }
 
 void VM::setGlobalObject(Object* object) {
@@ -764,7 +768,7 @@ void VM::dispatch(Opcode op) {
             Value b = pop();
             Value a = pop();
             toPrimitiveOperands(a, b);
-            push(Value::number(std::pow(a.toNumber(), b.toNumber())));
+            push(Value::power(a, b));
             break;
         }
 
@@ -943,7 +947,7 @@ void VM::dispatch(Opcode op) {
             uint8_t argCount = readByte();
             std::vector<Value> args = takeArguments(argCount);
             Value callee = pop();
-            invoke(functionOrThrow(callee, describeForError(callee)), Value::undefined(), std::move(args));
+            invoke(functionOrThrow(callee, describeCallee(callee)), Value::undefined(), std::move(args));
             break;
         }
 
@@ -994,7 +998,8 @@ void VM::dispatch(Opcode op) {
 
             Value method = getProperty(receiver, methodName);
             if (!method.isObject() || !method.asObject()->isFunction()) {
-                throw std::runtime_error(describeForError(receiver) + "." + methodName +
+                const std::string* name = chunk_->calleeNameAt(instructionStart_);
+                throw std::runtime_error((name ? *name : describeForError(receiver) + "." + methodName) +
                                          " is not a function");
             }
             invoke(static_cast<Function*>(method.asObject()), receiver, std::move(args));
@@ -1468,6 +1473,12 @@ void VM::dispatch(Opcode op) {
             push(Value::number(toPrimitive(pop(), false).toNumber()));
             break;
 
+        case Opcode::OP_TO_NUMERIC: {
+            Value primitive = toPrimitive(pop(), false);
+            push(primitive.isBigInt() ? primitive : Value::number(primitive.toNumber()));
+            break;
+        }
+
         case Opcode::OP_DELETE_ELEMENT: {
             Value key = pop();
             Value target = pop();
@@ -1481,7 +1492,7 @@ void VM::dispatch(Opcode op) {
             std::vector<Value> args = takeArguments(argCount);
             Value callee = pop();
             Value thisValue = pop();
-            invoke(functionOrThrow(callee, describeForError(callee)), thisValue, std::move(args));
+            invoke(functionOrThrow(callee, describeCallee(callee)), thisValue, std::move(args));
             break;
         }
 
@@ -1490,7 +1501,7 @@ void VM::dispatch(Opcode op) {
             Value argsArray = pop();
             Value callee = pop();
             Value thisValue = pop();
-            invoke(functionOrThrow(callee, describeForError(callee)), thisValue, arrayElements(argsArray));
+            invoke(functionOrThrow(callee, describeCallee(callee)), thisValue, arrayElements(argsArray));
             break;
         }
 
@@ -1610,6 +1621,18 @@ void VM::dispatch(Opcode op) {
             break;
         }
 
+        case Opcode::OP_SUPER_SET: {
+            // super[key] = value; the work is out of line so dispatch()'s
+            // frame, which every nested call repeats, stays small
+            Value value = pop();
+            Value key = pop();
+            Value base = pop();
+            Value thisValue = pop();
+            superSet(thisValue, base, key, value);
+            push(value);
+            break;
+        }
+
         case Opcode::OP_SUPER_GET: {
             // [this, base] -> [base.name], getters running on this
             const std::string& name = constantString(readShort());
@@ -1676,6 +1699,10 @@ void VM::dispatch(Opcode op) {
         // Arithmetic increment/decrement
         case Opcode::OP_INCREMENT: {
             Value val = pop();
+            if (val.isBigInt()) {
+                push(Value::add(val, Value::bigint(new BigIntObject(int64_t(1)))));
+                break;
+            }
             if (!val.isNumber()) {
                 throw std::runtime_error("Cannot increment non-number value");
             }
@@ -1684,6 +1711,10 @@ void VM::dispatch(Opcode op) {
         }
         case Opcode::OP_DECREMENT: {
             Value val = pop();
+            if (val.isBigInt()) {
+                push(Value::subtract(val, Value::bigint(new BigIntObject(int64_t(1)))));
+                break;
+            }
             if (!val.isNumber()) {
                 throw std::runtime_error("Cannot decrement non-number value");
             }
@@ -2008,7 +2039,12 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
     // Each nested run (a getter, a callback from a builtin or the DOM) is a
     // C++ re-entry of the interpreter; unbounded JS recursion through them
     // would overflow the native stack. Throw a catchable RangeError instead.
-    if (nestedRuns_ >= kMaxNestedRuns) {
+    // The count alone assumes small frames: a sanitizer build's frames are
+    // several times larger, so the native stack used is bounded too
+    const auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    if (nestedRuns_ == 0) nativeStackBase_ = here;
+    const bool deepStack = nativeStackBase_ > here && nativeStackBase_ - here > kMaxNestedNativeStack;
+    if (nestedRuns_ >= kMaxNestedRuns || deepStack) {
         throw std::runtime_error("Maximum call stack size exceeded");
     }
     struct NestedRun {
@@ -2264,6 +2300,15 @@ std::vector<Value> VM::arrayElements(const Value& array) {
     return {};
 }
 
+// The callee of the call being run as its source text when the compiler
+// recorded it ("e.define"), else a description of the value
+std::string VM::describeCallee(const Value& callee) const {
+    if (chunk_) {
+        if (const std::string* name = chunk_->calleeNameAt(instructionStart_)) return *name;
+    }
+    return describeForError(callee);
+}
+
 Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
     if (callee.isObject() && callee.asObject()->isFunction()) {
         return static_cast<Function*>(callee.asObject());
@@ -2271,16 +2316,27 @@ Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
     throw std::runtime_error(what + " is not a function");
 }
 
+// %GeneratorPrototype%: where next/return/throw live. It inherits from
+// Object.prototype (through %IteratorPrototype%, which is not modelled), so
+// generator objects are objects: toString, hasOwnProperty, instanceof Object
+Object* VM::defaultGeneratorPrototype() {
+    Value ctor = getGlobal("Generator");
+    Value value = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
+    static Object* fallback = nullptr;
+    Object* proto = value.isObject() ? value.asObject()
+                  : (fallback ? fallback : (fallback = Builtins::GeneratorBuiltin::createGeneratorPrototype()));
+    if (!proto->prototype() && proto != intrinsic(Intrinsic::Object)) proto->setPrototype(intrinsic(Intrinsic::Object));
+    return proto;
+}
+
+// A generator object inherits from its function's current `prototype`
+// (so `g() instanceof g`), or %GeneratorPrototype% when that is not an
+// object (ECMA-262 OrdinaryCreateFromConstructor in EvaluateBody)
 Value VM::makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args) {
     auto* generator = new Builtins::GeneratorObject(fn, thisValue, args);
-    Value ctor = getGlobal("Generator");
-    Value proto = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
-    if (proto.isObject()) {
-        generator->setPrototype(proto.asObject());
-    } else {
-        static Object* generatorProto = Builtins::GeneratorBuiltin::createGeneratorPrototype();
-        generator->setPrototype(generatorProto);
-    }
+    ensurePrototypeObject(fn);
+    Value proto = fn->get("prototype");
+    generator->setPrototype(proto.isObject() ? proto.asObject() : defaultGeneratorPrototype());
     return Value::object(generator);
 }
 
@@ -2299,6 +2355,7 @@ Object* VM::primitivePrototype(const Value& value) {
     if (value.isNumber()) return intrinsic(Intrinsic::Number);
     if (value.isBoolean()) return intrinsic(Intrinsic::Boolean);
     if (value.isSymbol()) return intrinsic(Intrinsic::Symbol);
+    if (value.isBigInt()) return intrinsic(Intrinsic::BigInt);
     return nullptr;
 }
 
@@ -2335,6 +2392,9 @@ Object* VM::intrinsic(Intrinsic kind) {
             break;
         case Intrinsic::Iterator:
             slot = Builtins::IteratorBuiltin::createIteratorPrototype();
+            break;
+        case Intrinsic::BigInt:
+            slot = Builtins::BigIntBuiltin::createBigIntPrototype();
             break;
         case Intrinsic::Promise:
             slot = Builtins::PromiseBuiltin::createPromisePrototype();
@@ -2387,6 +2447,12 @@ std::vector<VM::SourcePosition> VM::callStack(size_t maxFrames) const {
     return frames;
 }
 
+// ZEPRA_JS_STACKS=1: where a run was when the execution limits stopped it
+void VM::reportLimitStack() const {
+    static const bool enabled = std::getenv("ZEPRA_JS_STACKS") != nullptr;
+    if (enabled) std::fprintf(stderr, "[JS limit] stopped at:\n%s\n", captureStackTrace().c_str());
+}
+
 std::string VM::captureStackTrace() const {
     std::string trace;
     for (const SourcePosition& pos : callStack()) {
@@ -2409,6 +2475,17 @@ Object* VM::ensurePrototypeObject(Function* fn) {
     if (fn->getOwnPropertyDescriptor("prototype")) {
         Value existing = fn->get("prototype");
         return existing.isObject() ? existing.asObject() : nullptr;
+    }
+    if (fn->isGenerator()) {
+        // A generator function's prototype inherits from %GeneratorPrototype%
+        // and has no constructor (ECMA-262 15.5.3 InstantiateGeneratorFunctionObject)
+        Object* proto = new Object();
+        proto->setPrototype(defaultGeneratorPrototype());
+        PropertyDescriptor protoDesc;
+        protoDesc.value = Value::object(proto);
+        protoDesc.attributes = PropertyAttribute::Writable;
+        fn->defineProperty("prototype", protoDesc);
+        return proto;
     }
     if (!fn->isCompiled() || !fn->isConstructor()) return nullptr;
     Object* proto = new Object();
@@ -2445,9 +2522,14 @@ Value VM::getProperty(const Value& target, const std::string& name) {
 }
 
 Value VM::getProperty(const Value& target, const std::string& name, const Value& receiver) {
+    if (target.isBigInt()) {
+        // A primitive: its methods come from BigInt.prototype
+        Value value;
+        return readProperty(intrinsic(Intrinsic::BigInt), receiver, name, value) ? value : Value::undefined();
+    }
     if (target.isObject()) {
         Object* obj = target.asObject();
-        if (obj->objectType() == ObjectType::Proxy) {
+        if (obj->objectType() == ObjectType::Proxy || obj->isCallableProxy()) {
             return obj->get(name);
         }
         if (obj->isArray() && name == "length") {
@@ -2527,8 +2609,24 @@ Value VM::getElement(const Value& target, const Value& key) {
 
 // obj.name = value: a setter on the object or its prototype chain takes the
 // assignment; assigning to a primitive's property does nothing.
+// super[key] = value: OrdinarySet on the home object's prototype with this
+// as the receiver (a setter there runs on this; otherwise this gets the property)
+[[gnu::noinline]] void VM::superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value) {
+    std::string name = propertyKeyName(key);
+    Value existing;
+    const PropertyDescriptor* accessor = nullptr;
+    if (base.isObject() && base.asObject()->objectType() != ObjectType::Proxy &&
+        base.asObject()->lookupProperty(name, existing, accessor) && accessor) {
+        if (accessor->setter.isObject() && accessor->setter.asObject()->isFunction()) {
+            executeCallback(static_cast<Function*>(accessor->setter.asObject()), thisValue, {value});
+        }
+        return;
+    }
+    setElement(thisValue, Value::string(new String(name)), value);
+}
+
 void VM::setProperty(const Value& target, const std::string& name, const Value& value) {
-    if (!target.isObject()) {
+    if (!target.isObject() || target.isBigInt()) {
         if (target.isNull() || target.isUndefined()) {
             throw std::runtime_error("Cannot set properties of " + describeForError(target) +
                                      " (setting '" + name + "')");
@@ -2536,7 +2634,7 @@ void VM::setProperty(const Value& target, const std::string& name, const Value& 
         return;
     }
     Object* obj = target.asObject();
-    if (obj->objectType() != ObjectType::Proxy) {
+    if (obj->objectType() != ObjectType::Proxy && !obj->isCallableProxy()) {
         Value existing;
         const PropertyDescriptor* accessor = nullptr;
         if (obj->lookupProperty(name, existing, accessor) && accessor) {
@@ -3007,6 +3105,7 @@ void VM::runMicrotasks() {
             jobs_.pop_front();
             if (++ran % LIMIT_CHECK_JOBS == 0 && resourceMonitor_ && !resourceMonitor_->checkLimits()) {
                 terminationRequested_ = true;
+                std::fprintf(stderr, "[JS limit] stopped after %zu microtasks in one drain\n", ran);
                 throw SecurityError(SecurityError::Type::Timeout, "Execution limit exceeded");
             }
             try {

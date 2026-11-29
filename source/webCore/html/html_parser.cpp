@@ -162,6 +162,19 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
     // allows: table rows need a table around them, options a select
     std::string tag = contextTag;
     std::transform(tag.begin(), tag.end(), tag.begin(), ::tolower);
+
+    // Raw-text and RCDATA contexts take the markup as text (HTML fragment
+    // parsing algorithm, step 4): script.innerHTML = "for(;r<t;)" is all
+    // script, not a <t> tag (BBC's consent stub lost its tail)
+    if (tag == "script" || tag == "style" || tag == "xmp" || tag == "iframe" || tag == "noembed" ||
+        tag == "noframes" || tag == "plaintext" || tag == "textarea" || tag == "title") {
+        std::vector<std::unique_ptr<DOMNode>> text;
+        if (html.empty()) return text;
+        bool rcdata = tag == "textarea" || tag == "title";
+        text.push_back(std::make_unique<DOMText>(rcdata ? HTMLTokenizer::decodeEntities(html) : html));
+        return text;
+    }
+
     std::string open = "<div data-zepra-fragment>", close = "</div>", inner;
     if (tag == "table") {
         open = "<table data-zepra-fragment>"; close = "</table>";

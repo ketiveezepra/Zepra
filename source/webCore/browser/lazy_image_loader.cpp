@@ -84,7 +84,13 @@ void LazyImageLoader::stop() {
 
 // The loaded image on its box: the <img> itself, or the box's background
 static void applyImage(LayoutBox* box, bool background, uint32_t textureId, const std::string& svgData,
-                       int width, int height) {
+                       int width, int height, bool mask = false) {
+    if (mask) {
+        box->maskSvgData = svgData;   // a raster mask is not drawn: the box paints as before
+        box->maskNaturalWidth = (float)width;
+        box->maskNaturalHeight = (float)height;
+        return;
+    }
     if (background) {
         box->bgTextureId = textureId;
         box->bgSvgData = svgData;
@@ -130,6 +136,29 @@ void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, in
     pending.generation = generation_.load();
     pending.tabGeneration = tabGeneration(tabId);
     pending.background = true;
+    std::lock_guard<std::mutex> lock(pendingMutex_);
+    pending.sequence = nextSequence_++;
+    pendingQueue_.push(pending);
+    pendingCount_++;
+}
+
+void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabId) {
+    if (!box || url.empty()) return;
+    CachedTexture cached;
+    bool refetch = false;
+    if (findCached(url, cached, refetch)) {
+        applyImage(box, true, cached.textureId, cached.svgData, cached.width, cached.height, true);
+        if (!refetch) return;
+    }
+    PendingImage pending;
+    pending.box = box;
+    pending.url = url;
+    pending.priority = 0;
+    pending.tabId = tabId;
+    pending.generation = generation_.load();
+    pending.tabGeneration = tabGeneration(tabId);
+    pending.background = true;
+    pending.mask = true;
     std::lock_guard<std::mutex> lock(pendingMutex_);
     pending.sequence = nextSequence_++;
     pendingQueue_.push(pending);
@@ -224,7 +253,7 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
             bool boxAlive = raw.box && raw.generation == currentGeneration &&
                             raw.tabGeneration == tabGeneration(raw.tabId);
             if (!raw.errorText.empty()) {
-                if (!boxAlive || raw.background) continue;
+                if (!boxAlive || raw.background || raw.mask) continue;
                 invalidateIntrinsicWidths();  // table columns measured the placeholder
                 raw.box->text = raw.errorText;
                 raw.box->color = raw.errorColor;
@@ -277,7 +306,7 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
                     }
                 }
                 if (!entry.textureId) {
-                    if (boxAlive && !raw.background) {
+                    if (boxAlive && !raw.background && !raw.mask) {
                         raw.box->text = "[IMG: GPU Error]";
                         raw.box->color = 0xFF0000;
                     }
@@ -291,8 +320,8 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
                 textureCache_[raw.url] = entry;
             }
             if (!boxAlive) continue;
-            if (!raw.background) invalidateIntrinsicWidths();  // sizes change; table columns measured the placeholder
-            applyImage(raw.box, raw.background, entry.textureId, entry.svgData, entry.width, entry.height);
+            if (!raw.background && !raw.mask) invalidateIntrinsicWidths();  // sizes change; table columns measured the placeholder
+            applyImage(raw.box, raw.background, entry.textureId, entry.svgData, entry.width, entry.height, raw.mask);
         }
 
         rawImages_.clear();
@@ -367,6 +396,7 @@ void LazyImageLoader::queueError(const PendingImage& pending, const char* text, 
     raw.tabId = pending.tabId;
     raw.tabGeneration = pending.tabGeneration;
     raw.background = pending.background;
+    raw.mask = pending.mask;
     raw.errorText = text;
 
     raw.errorColor = color;
@@ -553,6 +583,7 @@ ImageResult LazyImageLoader::loadImage(const PendingImage& pending) {
                 raw.tabId = pending.tabId;
                 raw.tabGeneration = pending.tabGeneration;
                 raw.background = pending.background;
+    raw.mask = pending.mask;
                 raw.url = pending.url;
                 // Store SVG XML as pixel data marker; negative width = SVG flag
                 raw.pixels.assign(data.begin(), data.end());
@@ -626,6 +657,7 @@ ImageResult LazyImageLoader::loadImage(const PendingImage& pending) {
             raw.tabId = pending.tabId;
             raw.tabGeneration = pending.tabGeneration;
             raw.background = pending.background;
+    raw.mask = pending.mask;
             raw.url = pending.url;
             raw.width = w;
             raw.height = h;
