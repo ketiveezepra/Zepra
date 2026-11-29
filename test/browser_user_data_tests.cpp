@@ -17,6 +17,16 @@
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+
+// setenv/unsetenv are POSIX; Windows has _putenv_s (an empty value removes the variable)
+static void setEnv(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
 using namespace ZepraBrowser;
 
 namespace {
@@ -626,7 +636,7 @@ TEST(Updates, Sha256File) {
 }
 
 TEST(Updates, DownloadsAndVerifiesANewerRelease) {
-    unsetenv("ZEPRA_UPDATES");
+    setEnv("ZEPRA_UPDATES", nullptr);
     if (Updates::isNeolyxOS()) GTEST_SKIP() << "the App Store updates the browser here";
     TempDir dir;
     auto server = std::make_shared<UpdateServer>();
@@ -657,7 +667,7 @@ TEST(Updates, DownloadsAndVerifiesANewerRelease) {
 }
 
 TEST(Updates, UpToDateAndBadChecksum) {
-    unsetenv("ZEPRA_UPDATES");
+    setEnv("ZEPRA_UPDATES", nullptr);
     if (Updates::isNeolyxOS()) GTEST_SKIP();
     TempDir dir;
     auto server = std::make_shared<UpdateServer>();
@@ -688,7 +698,7 @@ TEST(Updates, UpToDateAndBadChecksum) {
 }
 
 TEST(Updates, NeolyxOSLeavesUpdatesToTheAppStore) {
-    setenv("ZEPRA_UPDATES", "store", 1);
+    setEnv("ZEPRA_UPDATES", "store");
     TempDir dir;
     std::atomic<int> calls{0};
     Updates::Updater u("0.1.0-beta", "beta", "https://u.example.com/m.json", dir.file("u"),
@@ -699,7 +709,7 @@ TEST(Updates, NeolyxOSLeavesUpdatesToTheAppStore) {
     u.checkAsync();
     EXPECT_EQ(u.state().status, Updates::Phase::ManagedByStore);
     EXPECT_EQ(calls.load(), 0);
-    unsetenv("ZEPRA_UPDATES");
+    setEnv("ZEPRA_UPDATES", nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -829,6 +839,9 @@ TEST(SiteInfo, PortOf) {
 }
 
 TEST(SiteInfo, ReadsASelfSignedCertificate) {
+#ifdef _WIN32
+    GTEST_SKIP() << "uses a POSIX shell";
+#endif
     if (std::system("command -v openssl >/dev/null 2>&1") != 0) GTEST_SKIP() << "no openssl tool";
     TempDir dir;
     std::string key = dir.file("k.pem"), crt = dir.file("c.pem");

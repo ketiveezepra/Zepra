@@ -17,7 +17,7 @@ namespace ZepraBrowser::SiteInfo {
 
 namespace {
 
-std::string nameToString(X509_NAME* name) {
+std::string nameToString(const X509_NAME* name) {
     if (!name) return "";
     BIO* bio = BIO_new(BIO_s_mem());
     X509_NAME_print_ex(bio, name, 0, XN_FLAG_RFC2253 & ~ASN1_STRFLGS_ESC_MSB);
@@ -28,11 +28,11 @@ std::string nameToString(X509_NAME* name) {
     return out;
 }
 
-std::string nameEntry(X509_NAME* name, int nid) {
+std::string nameEntry(const X509_NAME* name, int nid) {
     if (!name) return "";
     int at = X509_NAME_get_index_by_NID(name, nid, -1);
     if (at < 0) return "";
-    ASN1_STRING* s = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at));
+    const ASN1_STRING* s = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at));
     unsigned char* utf8 = nullptr;
     int n = ASN1_STRING_to_UTF8(&utf8, s);
     if (n < 0) return "";
@@ -51,8 +51,8 @@ std::string timeToDate(const ASN1_TIME* t) {
 
 Certificate describe(X509* cert) {
     Certificate c;
-    X509_NAME* subject = X509_get_subject_name(cert);
-    X509_NAME* issuer = X509_get_issuer_name(cert);
+    const X509_NAME* subject = X509_get_subject_name(cert);
+    const X509_NAME* issuer = X509_get_issuer_name(cert);
     c.subject = nameToString(subject);
     c.commonName = nameEntry(subject, NID_commonName);
     c.issuer = nameToString(issuer);
