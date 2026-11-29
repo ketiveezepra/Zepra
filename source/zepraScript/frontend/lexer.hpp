@@ -78,6 +78,23 @@ public:
     /**
      * @brief Restore lexer to a previous state
      */
+    /**
+     * @brief Re-reads a `/` or `/=` token as a regex literal: the parser found
+     * it where an operand starts, which the previous token alone cannot tell
+     * (`if (x) /re/.test(s)`, `}/re/.test(s)` after a block)
+     */
+    Token rescanAsRegExp(const Token& slash) {
+        offset_ = slash.start.offset + 1;
+        location_ = slash.start;
+        location_.offset = static_cast<uint32_t>(offset_);
+        location_.column += 1;
+        hasPeeked_ = false;
+        tokenStart_ = slash.start;
+        Token token = scanRegExp();
+        canFollowDivision_ = true;
+        return token;
+    }
+
     void restore(const LexerState& state) {
         offset_ = state.offset;
         location_ = state.location;

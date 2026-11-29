@@ -1585,3 +1585,66 @@ TEST(Modules, ImportMapsResolveBareSpecifiers) {
     EXPECT_FALSE(bad.success);
     EXPECT_NE(bad.error.find("TypeError"), std::string::npos) << bad.error;
 }
+
+TEST(PlatformShims, IteratorHelpersAndMissingBuiltins) {
+    Page page("<html><body><p class=a>1</p><p class=b>2</p><p class=a>3</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var out = [];
+        out.push([1, 2, 3, 4].values().map(x => x * 2).filter(x => x > 2).take(2).toArray().join());
+        out.push(document.querySelectorAll('p').values().find(p => p.className === 'b').textContent);
+        out.push(new Map([[1, 'a'], [2, 'b']]).keys().reduce((s, k) => s + k, 0));
+        out.push([[1, 2], [3]].values().flatMap(x => x).drop(1).toArray().join());
+        out.push(typeof Iterator, Iterator.from({ next() { return { done: true }; } }).toArray().length);
+        var o = {}; out.push(Object.isExtensible(o)); Object.preventExtensions(o); o.x = 1;
+        out.push(Object.isExtensible(o), 'x' in o, Object.isExtensible(1));
+        out.push([1, 2].toLocaleString(), ({}).toLocaleString());
+        var g = {}; g.__defineGetter__('v', function () { return 7; }); out.push(g.v, typeof g.__lookupGetter__('v'));
+        out.push(typeof Symbol.dispose, 'a\uD800b'.toWellFormed() === 'a�b');
+        out.join('|'))JS"),
+              "4,6|2|3|2,3|function|0|true|false|false|false|1,2|[object Object]|7|function|symbol|true");
+}
+
+TEST(Selectors, AttributeSubstringOnScripts) {
+    Page page("<html><head><script src=\"https://cdn.cookielaw.org/scripttemplates/otSDKStub.js\" data-domain-script=\"x\"></script></head><body><a href=\"/a/b.pdf\" id=l>x</a></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        [!!document.querySelector("script[src*='otSDKStub']"),
+         !!document.querySelector('script[src*="otSDKStub.js"]'),
+         !!document.querySelector("script[src*=otSDKStub]"),
+         !!document.querySelector("a[href$='.pdf']"),
+         !!document.querySelector("a[href^='/a/']"),
+         !!document.querySelector("[data-domain-script]")].join())JS"),
+              "true,true,true,true,true,true");
+}
+
+TEST(Selectors, AttributeOperators) {
+    Page page("<html><body><p id=a lang=en-US class=\"x  card-big y\" data-v=Hello title=\"a]b\">1</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var q = s => document.querySelector(s) ? 1 : 0;
+        [q('[class~=card-big]'), q('[class~=card]'), q('[lang|=en]'), q('[lang|=e]'), q('[data-v=hello i]'),
+         q('[data-v=hello]'), q('[data-v^=""]'), q('[ data-v $= "llo" ]'), q('[title="a]b"]'), q('p[id=a][lang]')].join(''))JS"),
+              "1010100111");
+}
+
+TEST(DomLists, NodeListGlobalsAndNamedItem) {
+    Page page("<html><body><form id=f><input name=email id=e1><input name=pw></form><p>a</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var ps = document.querySelectorAll('p'), form = document.getElementById('f');
+        [ps instanceof NodeList, typeof NodeList.prototype.forEach, document.getElementsByTagName('p') instanceof HTMLCollection,
+         form.querySelectorAll('input').namedItem('pw').name, form.querySelectorAll('input').namedItem('e1').name,
+         form.querySelectorAll('input').namedItem('nope'), [] instanceof NodeList].join())JS"),
+              "true,function,true,pw,email,,false");
+}
+
+TEST(GenericArrayMethods, ProxiesArrayLikesAndReflect) {
+    Page page("<html><body><p>1</p><p>2</p></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var out = [];
+        var p = new Proxy([1, 2], { get(t, k, r) { return Reflect.get(t, k, r); } });
+        out.push(Array.isArray(p), [...p].join(), p.map(x => x * 2).join(), p.indexOf(2));
+        var texts = []; [].forEach.call(document.querySelectorAll('p'), el => texts.push(el.textContent));
+        out.push(texts.join(), (function () { return Array.prototype.slice.call(arguments, 1).join(); })(1, 2, 3));
+        out.push(Array.prototype.map.call({ length: 2, 0: 'a', 1: 'b' }, x => x.toUpperCase()).join(''));
+        var s = Symbol('k'), o = { [s]: 5 }; out.push(Reflect.get(o, s), Reflect.has(o, s));
+        out.join('|'))JS"),
+              "true|1,2|2,4|1|1,2|2,3|AB|5|true");
+}

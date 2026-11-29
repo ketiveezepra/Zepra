@@ -922,38 +922,80 @@ bool CSSCascade::compoundMatches(DOMElement* element, const std::string& compoun
             if (!found) return false;
         }
         else if (compound[i] == '[') {
-            // Attribute selector
+            // Attribute selector (Selectors 4 §6): [a], [a=v], [a~=v], [a|=v],
+            // [a^=v], [a$=v], [a*=v]; v quoted or bare; " i" / " s" flags
             i++;
-            size_t s = i;
-            while (i < len && compound[i] != '=' && compound[i] != ']' && compound[i] != '~' && compound[i] != '|') i++;
-            std::string attrName = compound.substr(s, i - s);
-            
-            if (i < len && compound[i] == ']') {
-                // [attr] — has attribute
+            auto skipSpace = [&] { while (i < len && std::isspace(static_cast<unsigned char>(compound[i]))) i++; };
+            skipSpace();
+            size_t nameStart = i;
+            while (i < len && compound[i] != ']' && compound[i] != '=' && !std::isspace(static_cast<unsigned char>(compound[i])) &&
+                   !((compound[i] == '~' || compound[i] == '|' || compound[i] == '^' || compound[i] == '$' || compound[i] == '*') &&
+                     i + 1 < len && compound[i + 1] == '=')) {
                 i++;
-                if (element->getAttribute(attrName).empty() && !element->hasAttribute(attrName)) return false;
-            } else if (i < len && compound[i] == '=') {
-                // [attr=value]
-                i++;
-                std::string attrVal;
-                if (i < len && (compound[i] == '"' || compound[i] == '\'')) {
-                    char q = compound[i++];
-                    size_t vs = i;
-                    while (i < len && compound[i] != q) i++;
-                    attrVal = compound.substr(vs, i - vs);
-                    if (i < len) i++;
-                } else {
-                    size_t vs = i;
-                    while (i < len && compound[i] != ']') i++;
-                    attrVal = compound.substr(vs, i - vs);
-                }
-                if (i < len && compound[i] == ']') i++;
-                if (element->getAttribute(attrName) != attrVal) return false;
-            } else {
-                // Skip to end of attribute selector
-                while (i < len && compound[i] != ']') i++;
-                if (i < len) i++;
             }
+            std::string attrName = compound.substr(nameStart, i - nameStart);
+            if (attrName.size() > 1 && attrName[0] == '|') attrName = attrName.substr(1);   // [|a]: no namespace
+            for (char& c : attrName) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            skipSpace();
+            if (i < len && compound[i] == ']') {
+                i++;
+                if (!element->hasAttribute(attrName)) return false;
+                continue;
+            }
+            char op = '=';
+            if (i < len && compound[i] != '=') op = compound[i++];
+            if (i < len && compound[i] == '=') i++;
+            skipSpace();
+            std::string attrVal;
+            if (i < len && (compound[i] == '"' || compound[i] == '\'')) {
+                char q = compound[i++];
+                while (i < len && compound[i] != q) {
+                    if (compound[i] == '\\' && i + 1 < len) i++;
+                    attrVal += compound[i++];
+                }
+                if (i < len) i++;
+            } else {
+                while (i < len && compound[i] != ']' && !std::isspace(static_cast<unsigned char>(compound[i]))) {
+                    if (compound[i] == '\\' && i + 1 < len) i++;
+                    attrVal += compound[i++];
+                }
+            }
+            skipSpace();
+            bool ignoreCase = false;
+            if (i < len && (compound[i] == 'i' || compound[i] == 'I')) { ignoreCase = true; i++; }
+            else if (i < len && (compound[i] == 's' || compound[i] == 'S')) i++;
+            skipSpace();
+            if (i < len && compound[i] == ']') i++;
+
+            if (!element->hasAttribute(attrName)) return false;
+            std::string actual = element->attributeRef(attrName);
+            if (ignoreCase) {
+                for (char& c : actual) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                for (char& c : attrVal) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            bool ok = false;
+            switch (op) {
+                case '=': ok = actual == attrVal; break;
+                case '~': {   // one of its whitespace-separated words
+                    if (attrVal.empty() || attrVal.find_first_of(" \t\n\r\f") != std::string::npos) break;
+                    size_t p = 0;
+                    while (p < actual.size() && !ok) {
+                        while (p < actual.size() && std::isspace(static_cast<unsigned char>(actual[p]))) p++;
+                        size_t e = p;
+                        while (e < actual.size() && !std::isspace(static_cast<unsigned char>(actual[e]))) e++;
+                        ok = e > p && actual.compare(p, e - p, attrVal) == 0;
+                        p = e;
+                    }
+                    break;
+                }
+                case '|': ok = actual == attrVal || actual.compare(0, attrVal.size() + 1, attrVal + "-") == 0; break;
+                case '^': ok = !attrVal.empty() && actual.compare(0, attrVal.size(), attrVal) == 0; break;
+                case '$': ok = !attrVal.empty() && actual.size() >= attrVal.size() &&
+                               actual.compare(actual.size() - attrVal.size(), attrVal.size(), attrVal) == 0; break;
+                case '*': ok = !attrVal.empty() && actual.find(attrVal) != std::string::npos; break;
+                default: ok = false;
+            }
+            if (!ok) return false;
         }
         else if (compound[i] == ':') {
             i++;

@@ -763,7 +763,11 @@ StmtPtr Parser::parseForStatement() {
         if (check(TokenType::LeftBrace) || check(TokenType::LeftBracket)) {
             loopVarId = parseBindingPattern();
         } else {
-            Token varName = consume(TokenType::Identifier, "Expected variable name or pattern");
+            if (!check(TokenType::Identifier) && !isContextualKeyword(currentToken_.type)) {
+                error(currentToken_, "Expected variable name or pattern");
+                throw ParseError("Expected variable name or pattern");
+            }
+            Token varName = advance();
             loopVarId = std::make_unique<IdentifierExpr>(varName.value, varName.start);
         }
         
@@ -808,8 +812,18 @@ StmtPtr Parser::parseForStatement() {
         
         // Handle multiple declarators
         while (match(TokenType::Comma)) {
-            Token name = consume(TokenType::Identifier, "Expected variable name");
-            ExprPtr varId = std::make_unique<IdentifierExpr>(name.value, name.start);
+            // A name or a pattern: `for (let i = 0, {length: n} = a; ...)`
+            ExprPtr varId;
+            if (check(TokenType::LeftBrace) || check(TokenType::LeftBracket)) {
+                varId = parseBindingPattern();
+            } else {
+                if (!check(TokenType::Identifier) && !isContextualKeyword(currentToken_.type)) {
+                    error(currentToken_, "Expected variable name");
+                    throw ParseError("Expected variable name");
+                }
+                Token name = advance();
+                varId = std::make_unique<IdentifierExpr>(name.value, name.start);
+            }
             ExprPtr varInit = nullptr;
             if (match(TokenType::Assign)) {
                 varInit = parseAssignmentExpression();
@@ -1495,6 +1509,10 @@ ExprPtr Parser::parseNewExpression() {
 }
 
 ExprPtr Parser::parsePrimaryExpression() {
+    // A `/` where an operand starts is a regex the lexer took for division
+    if (check(TokenType::Slash) || check(TokenType::SlashAssign)) {
+        currentToken_ = lexer_.rescanAsRegExp(currentToken_);
+    }
     // `#x in obj` (ergonomic brand check)
     if (check(TokenType::PrivateName)) {
         Token name = advance();

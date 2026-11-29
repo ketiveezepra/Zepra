@@ -397,6 +397,16 @@ ScriptResult ScriptContext::run(const std::string& code, const std::string& file
         }
         
         if (parser.hasErrors()) {
+            // ZEPRA_DUMP_FAILED_SCRIPTS=<dir>: keep the source of each script
+            // that does not parse, for reproducing parser bugs
+            if (const char* dumpDir = std::getenv("ZEPRA_DUMP_FAILED_SCRIPTS")) {
+                std::string path = std::string(dumpDir) + "/failed-" + std::to_string(std::hash<std::string>{}(code)) + ".js";
+                if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(code.data(), 1, code.size(), f);
+                    std::fclose(f);
+                    std::cerr << "[JS] saved unparsable script (" << parser.errors().front() << ") to " << path << std::endl;
+                }
+            }
             result.success = false;
             result.error = "SyntaxError: " + parser.errors().front();
             uint32_t line = 0, column = 0;
@@ -1765,6 +1775,145 @@ const char* const kPlatformShims = R"JS(
     accessor(H, 'role', function () { return this.getAttribute('role'); }, function (v) { this.setAttribute('role', String(v)); });
     accessor(H, 'ariaLabel', function () { return this.getAttribute('aria-label'); }, function (v) { this.setAttribute('aria-label', String(v)); });
   }
+
+  // ---- NodeList and HTMLCollection ----
+  // DOM lists are arrays with item() (HTMLCollections also namedItem());
+  // these constructors make `x instanceof NodeList` true for them and give
+  // polyfills (`NodeList.prototype.forEach || ...`) the methods they look for
+  [['NodeList', function (x) { return typeof x.item === 'function'; }],
+   ['HTMLCollection', function (x) { return typeof x.namedItem === 'function'; }],
+   ['HTMLFormControlsCollection', function (x) { return typeof x.namedItem === 'function'; }],
+   ['RadioNodeList', function () { return false; }]].forEach(function (entry) {
+    var name = entry[0], test = entry[1];
+    if (has(name)) return;
+    var C = function () { throw new TypeError('Illegal constructor'); };
+    Object.defineProperty(C, 'name', { value: name });
+    var P = C.prototype;
+    ['forEach', 'entries', 'keys', 'values'].forEach(function (m) {
+      Object.defineProperty(P, m, { value: Array.prototype[m], writable: true, configurable: true });
+    });
+    Object.defineProperty(P, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+    Object.defineProperty(P, 'item', { value: function (i) { return this[i] === undefined ? null : this[i]; }, writable: true, configurable: true });
+    Object.defineProperty(P, Symbol.toStringTag, { value: name, configurable: true });
+    Object.defineProperty(C, Symbol.hasInstance, { value: function (x) {
+      return Array.isArray(x) && test(x) || (x != null && typeof x === 'object' && P.isPrototypeOf(x));
+    } });
+    def(name, C);
+  });
+
+  // ---- ECMAScript built-ins the engine lacks (defined only when missing) ----
+  var defineMethods = function (target, methods) {
+    for (var k in methods) {
+      if (!(k in target)) Object.defineProperty(target, k, { value: methods[k], writable: true, configurable: true });
+    }
+  };
+  // Iterator helpers (ES2025): Iterator, Iterator.from and map/filter/take/
+  // drop/flatMap/reduce/toArray/forEach/some/every/find on every built-in
+  // iterator (NodeList.prototype.values().find(...), Map.prototype.keys()...)
+  (function () {
+    // %IteratorPrototype%: the built-in iterators' shared prototype. The
+    // engine's iterators inherit from Object.prototype directly, so one is
+    // made and put between them and Object.prototype.
+    var IteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+    if (IteratorPrototype && typeof IteratorPrototype.map === 'function') return;
+    if (!IteratorPrototype || IteratorPrototype === Object.prototype) {
+      IteratorPrototype = Object.create(Object.prototype);
+      Object.defineProperty(IteratorPrototype, Symbol.iterator, { value: function () { return this; }, writable: true, configurable: true });
+      var samples = [
+        function () { return [][Symbol.iterator](); }, function () { return [].entries(); },
+        function () { return ''[Symbol.iterator](); }, function () { return new Map().keys(); },
+        function () { return new Map().entries(); }, function () { return new Set().values(); },
+        function () { return 'a'.matchAll(/a/g); },
+        function () { return document.querySelectorAll('x').values(); },
+        function () { return Object.getPrototypeOf((function* () {})()); }
+      ];
+      samples.forEach(function (make) {
+        try {
+          var proto = Object.getPrototypeOf(make());
+          while (proto && Object.getPrototypeOf(proto) && Object.getPrototypeOf(proto) !== Object.prototype) proto = Object.getPrototypeOf(proto);
+          if (proto && proto !== Object.prototype && proto !== IteratorPrototype && Object.getPrototypeOf(proto) === Object.prototype) {
+            Object.setPrototypeOf(proto, IteratorPrototype);
+          }
+        } catch (e) {}
+      });
+    }
+    var Iterator = function Iterator() {
+      if (new.target === undefined || new.target === Iterator) throw new TypeError('Iterator cannot be constructed directly');
+    };
+    Iterator.prototype = IteratorPrototype;
+    Object.defineProperty(IteratorPrototype, 'constructor', { value: Iterator, writable: true, configurable: true });
+    var HelperPrototype = Object.create(IteratorPrototype);
+    var helper = function (source, next) {
+      var it = Object.create(HelperPrototype);
+      it.next = next;
+      it['return'] = function () { if (typeof source['return'] === 'function') source['return'](); return { value: undefined, done: true }; };
+      return it;
+    };
+    var callable = function (f, name) { if (typeof f !== 'function') throw new TypeError(name + ': ' + f + ' is not a function'); };
+    var count = function (n, name) {
+      n = Number(n);
+      if (n !== n || n < 0) throw new RangeError(name + ': ' + n + ' must be positive');
+      return Math.floor(n);
+    };
+    defineMethods(IteratorPrototype, {
+      map: function (f) { callable(f, 'map'); var src = this, i = 0;
+        return helper(src, function () { var r = src.next(); return r.done ? r : { value: f(r.value, i++), done: false }; }); },
+      filter: function (f) { callable(f, 'filter'); var src = this, i = 0;
+        return helper(src, function () { for (;;) { var r = src.next(); if (r.done || f(r.value, i++)) return r; } }); },
+      take: function (n) { var limit = count(n, 'take'), src = this;
+        return helper(src, function () { if (limit-- <= 0) { if (typeof src['return'] === 'function') src['return'](); return { value: undefined, done: true }; } return src.next(); }); },
+      drop: function (n) { var skip = count(n, 'drop'), src = this;
+        return helper(src, function () { while (skip > 0) { skip--; var r = src.next(); if (r.done) return r; } return src.next(); }); },
+      flatMap: function (f) { callable(f, 'flatMap'); var src = this, i = 0, inner = null;
+        return helper(src, function () { for (;;) {
+          if (inner) { var x = inner.next(); if (!x.done) return x; inner = null; }
+          var r = src.next(); if (r.done) return r;
+          inner = f(r.value, i++)[Symbol.iterator]();
+        } }); },
+      reduce: function (f, initial) { callable(f, 'reduce'); var acc, i = 0, r;
+        if (arguments.length > 1) acc = initial; else { r = this.next(); if (r.done) throw new TypeError('Reduce of empty iterator with no initial value'); acc = r.value; i = 1; }
+        while (!(r = this.next()).done) acc = f(acc, r.value, i++);
+        return acc; },
+      toArray: function () { var out = [], r; while (!(r = this.next()).done) out.push(r.value); return out; },
+      forEach: function (f) { callable(f, 'forEach'); var r, i = 0; while (!(r = this.next()).done) f(r.value, i++); },
+      some: function (f) { callable(f, 'some'); var r, i = 0; while (!(r = this.next()).done) if (f(r.value, i++)) { if (typeof this['return'] === 'function') this['return'](); return true; } return false; },
+      every: function (f) { callable(f, 'every'); var r, i = 0; while (!(r = this.next()).done) if (!f(r.value, i++)) { if (typeof this['return'] === 'function') this['return'](); return false; } return true; },
+      find: function (f) { callable(f, 'find'); var r, i = 0; while (!(r = this.next()).done) if (f(r.value, i++)) { if (typeof this['return'] === 'function') this['return'](); return r.value; } return undefined; }
+    });
+    Iterator.from = function (o) {
+      var it = o != null && typeof o[Symbol.iterator] === 'function' ? o[Symbol.iterator]() : o;
+      if (it instanceof Iterator) return it;
+      return helper(it, function () { return it.next(); });
+    };
+    def('Iterator', Iterator);
+  })();
+  defineMethods(Object.prototype, {
+    toLocaleString: function () { return this.toString(); },
+    __defineGetter__: function (k, f) { Object.defineProperty(this, k, { get: f, enumerable: true, configurable: true }); },
+    __defineSetter__: function (k, f) { Object.defineProperty(this, k, { set: f, enumerable: true, configurable: true }); },
+    __lookupGetter__: function (k) { for (var o = this; o; o = Object.getPrototypeOf(o)) { var d = Object.getOwnPropertyDescriptor(o, k); if (d) return d.get; } },
+    __lookupSetter__: function (k) { for (var o = this; o; o = Object.getPrototypeOf(o)) { var d = Object.getOwnPropertyDescriptor(o, k); if (d) return d.set; } }
+  });
+  defineMethods(Array.prototype, {
+    toLocaleString: function () { return this.map(function (x) { return x == null ? '' : x.toLocaleString(); }).join(','); }
+  });
+  defineMethods(Array, {
+    fromAsync: async function (items, mapFn, thisArg) {
+      var out = [], i = 0;
+      if (items != null && typeof items[Symbol.asyncIterator] === 'function') {
+        for await (var v of items) out.push(mapFn ? await mapFn.call(thisArg, v, i++) : v);
+      } else {
+        for (var w of Array.from(items)) { w = await w; out.push(mapFn ? await mapFn.call(thisArg, w, i++) : w); }
+      }
+      return out;
+    }
+  });
+  defineMethods(String.prototype, {
+    toWellFormed: function () { return String(this).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/g, function (m, p) { return (p || '') + '�'; }); }
+  });
+  ['dispose', 'asyncDispose', 'matchAll'].forEach(function (name) {
+    if (!(name in Symbol)) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
+  });
 
   // ---- Constructable style sheets: CSSStyleSheet and adoptedStyleSheets ----
   // A sheet keeps its rules as text; a document or shadow root that adopts

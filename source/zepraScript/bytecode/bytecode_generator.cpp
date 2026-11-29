@@ -542,7 +542,10 @@ int BytecodeGenerator::reserveLexicalSlot(const std::string& name) {
 
 // Error handling
 void BytecodeGenerator::error(const std::string& message) {
-    errors_.push_back(message);
+    // The line of the code being compiled, when there is one
+    uint32_t line = current_ ? recordedLine() : 0;
+    errors_.push_back(line ? std::to_string(line) + ":" + std::to_string(currentColumn_ ? currentColumn_ : 1) + ": " + message
+                           : message);
 }
 
 void BytecodeGenerator::error(const Frontend::ASTNode* node, const std::string& message) {
@@ -558,6 +561,7 @@ void BytecodeGenerator::compileStatement(const Frontend::Statement* stmt) {
     if (!stmt) return;
 
     currentLine_ = stmt->location().line;
+    currentColumn_ = stmt->location().column;
 
     // These statements complete with undefined when their body leaves no
     // value (`1; if (x) {}` is undefined, not 1), so they start from it
@@ -920,11 +924,35 @@ void BytecodeGenerator::emitFinallyBlocks(size_t targetTryDepth) {
         current_->finallies.pop_back();
         for (; depth > f.outerTryDepth; --depth) emit(Opcode::OP_TRY_END);
         current_->tryDepth = f.outerTryDepth;
-        compileFinalizer(f.block);
+        compileFinalizerOutside(f.block, f.visibleLocals);
     }
     current_->finallies = saved;
     current_->tryDepth = savedTryDepth;
     for (; depth > targetTryDepth; --depth) emit(Opcode::OP_TRY_END);
+}
+
+// A finally block compiled where a return, break or continue leaves the
+// try or catch block: the names those blocks declared (`try { const n }`,
+// the catch parameter) are not in its scope, so they are hidden while it
+// compiles; their slots stay as they are
+void BytecodeGenerator::compileFinalizerOutside(const Frontend::BlockStmt* block, size_t visibleLocals) {
+    // Out of the name index (findLocal), not out of the slot list
+    std::vector<uint32_t> hidden;
+    for (size_t i = visibleLocals; i < current_->locals.size(); i++) {
+        auto it = current_->localSlots.find(current_->locals[i].name);
+        if (it == current_->localSlots.end()) continue;
+        auto& slots = it->second;
+        auto at = std::find(slots.begin(), slots.end(), static_cast<uint32_t>(i));
+        if (at == slots.end()) continue;
+        slots.erase(at);
+        if (slots.empty()) current_->localSlots.erase(it);
+        hidden.push_back(static_cast<uint32_t>(i));
+    }
+    compileFinalizer(block);
+    for (uint32_t index : hidden) {
+        auto& slots = current_->localSlots[current_->locals[index].name];
+        slots.insert(std::upper_bound(slots.begin(), slots.end(), index), index);
+    }
 }
 
 void BytecodeGenerator::emitExitScopes(int targetDepth, size_t targetTryDepth) {
@@ -1182,7 +1210,8 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
     const Frontend::BlockStmt* finalizer = stmt->finalizer();
     // While the try block (and catch block) compile, a return/break/continue
     // that leaves them runs the finally block first (emitFinallyBlocks)
-    if (finalizer) current_->finallies.push_back({finalizer, current_->tryDepth});
+    const size_t visibleLocals = current_->locals.size();
+    if (finalizer) current_->finallies.push_back({finalizer, current_->tryDepth, visibleLocals});
 
     // TRY_BEGIN's operand is the handler offset, patched like a jump
     size_t handlerJump = emitJump(Opcode::OP_TRY_BEGIN);
@@ -1220,7 +1249,7 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
             current_->finallies.pop_back();
             beginScope();
             int exceptionSlot = addTemporary("exception");
-            compileFinalizer(finalizer);
+            compileFinalizerOutside(finalizer, visibleLocals);   // not the catch parameter
             emitLocal(Opcode::OP_GET_LOCAL, exceptionSlot);
             emit(Opcode::OP_THROW);
             // unreachable: drop the scope without pops
@@ -1228,7 +1257,7 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
                 current_->popLocal();
             }
             current_->scopeDepth--;
-            current_->finallies.push_back({finalizer, current_->tryDepth});
+            current_->finallies.push_back({finalizer, current_->tryDepth, visibleLocals});
             patchJump(skipRethrow);
         } else {
             compileStatementList(handler->body->body());
@@ -1240,7 +1269,7 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
         if (finalizer) compileFinalizer(finalizer);
         emitLocal(Opcode::OP_GET_LOCAL, exceptionSlot);
         emit(Opcode::OP_THROW);
-        if (finalizer) current_->finallies.push_back({finalizer, current_->tryDepth});
+        if (finalizer) current_->finallies.push_back({finalizer, current_->tryDepth, visibleLocals});
     }
     endScope();
     if (finalizer) current_->finallies.pop_back();
@@ -1812,6 +1841,7 @@ void BytecodeGenerator::compileExpression(const Frontend::Expression* expr) {
     }
 
     currentLine_ = expr->location().line;
+    if (expr->location().line) currentColumn_ = expr->location().column;
     // Set by a member or call compiling its object/callee: this expression
     // continues that optional chain (only the very next expression does)
     const bool chainContinuation = chainContinuation_;

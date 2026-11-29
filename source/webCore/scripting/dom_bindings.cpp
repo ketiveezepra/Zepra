@@ -894,6 +894,25 @@ void DOMBindings::installNode() {
         if (!(i >= 0) || i >= static_cast<double>(t.asObject()->length())) return Value::null();
         return t.asObject()->get(static_cast<uint32_t>(i));
     }, 1);
+    // HTMLCollection.namedItem(name): the first element whose id, else
+    // name, is `name` (form.elements.namedItem("email"))
+    listNamedItemFn_ = new Function("namedItem", [this](const FunctionCallInfo& info) -> Value {
+        Value t = info.thisValue();
+        if (!t.isObject()) return Value::null();
+        std::string name = info.argument(0).toString();
+        if (name.empty()) return Value::null();
+        Object* list = t.asObject();
+        Value byName = Value::null();
+        for (uint32_t i = 0; i < list->length(); i++) {
+            Value item = list->get(i);
+            if (!item.isObject()) continue;
+            auto* element = dynamic_cast<DOMElement*>(DOMBindings::nodeOf(item.asObject()));
+            if (!element) continue;
+            if (element->attributeRef("id") == name) return item;
+            if (byName.isNull() && element->attributeRef("name") == name) byName = item;
+        }
+        return byName;
+    }, 1);
     // NamedNodeMap.getNamedItem / getNamedItemNS over the attributes
     // snapshot: the Attr whose qualified name matches, else null
     attrNamedItemFn_ = new Function("getNamedItem", [](const FunctionCallInfo& info) -> Value {
@@ -3818,6 +3837,7 @@ Value DOMBindings::elementList(const std::vector<DOMElement*>& elements) {
     auto* list = new Array();
     for (DOMElement* e : elements) list->push(wrap(e));
     defineHidden(list, "item", Value::object(listItemFn_));
+    defineHidden(list, "namedItem", Value::object(listNamedItemFn_));
     return Value::object(list);
 }
 

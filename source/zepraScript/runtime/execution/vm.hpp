@@ -327,6 +327,10 @@ public:
      * user-defined properties (an Error subclass's `name`, a custom `length`).
      */
     Value getMember(const Value& target, const std::string& name) { return getProperty(target, name); }
+    /// With an explicit receiver for getters (Reflect.get(target, key, receiver))
+    Value getMember(const Value& target, const std::string& name, const Value& receiver) {
+        return getProperty(target, name, receiver);
+    }
     void setMember(const Value& target, const std::string& name, const Value& value) { setProperty(target, name, value); }
 
     /** ToPrimitive: objects run valueOf()/toString() (toString first when `preferString`). */

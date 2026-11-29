@@ -92,6 +92,11 @@ bool Object::set(const std::string& key, Value value) {
     
     // Shape transition on new property (not on update)
     bool isNew = properties_.find(key) == properties_.end();
+    // A non-extensible object takes no new properties (private fields are
+    // still added: they are not properties)
+    if (isNew && !extensible_ && descIt == descriptors_.end() && key.compare(0, 10, "@@private:") != 0) {
+        return false;
+    }
     properties_[key] = value;
     if (isNew) {
         // Assign slot index for IC offset access
@@ -110,6 +115,7 @@ bool Object::set(const std::string& key, Value value) {
 static constexpr size_t kMaxDenseGap = size_t(1) << 16;
 
 bool Object::set(uint32_t index, Value value) {
+    if (!extensible_ && (index >= elements_.size() || elements_[index].isUndefined())) return false;
     if (index >= elements_.size()) {
         if (index - elements_.size() > kMaxDenseGap) {
             return set(std::to_string(index), value);

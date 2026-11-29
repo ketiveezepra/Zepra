@@ -55,7 +55,6 @@ const std::unordered_map<std::string_view, TokenType> keywords = {
     {"await", TokenType::Await},
     {"yield", TokenType::Yield},
     {"null", TokenType::Null},
-    {"undefined", TokenType::Undefined},
     {"true", TokenType::True},
     {"false", TokenType::False},
     {"void", TokenType::Void},
@@ -727,7 +726,8 @@ Token Lexer::scanIdentifierOrKeyword() {
             else if (memcmp(s, "debugger", 8) == 0) kwType = TokenType::Debugger;
             break;
         case 9:
-            if (memcmp(s, "undefined", 9) == 0) kwType = TokenType::Undefined;
+            // `undefined` is an ordinary name (a parameter, `var undefined`),
+            // not a keyword: no token type for it here
             break;
         case 10:
             if (memcmp(s, "instanceof", 10) == 0) kwType = TokenType::Instanceof;
