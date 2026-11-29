@@ -198,7 +198,11 @@ static std::string displayTitle(const std::string& rawTitle, const std::string& 
 
 static std::string timeOfDay(std::time_t t) {
     std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
     localtime_r(&t, &tm);
+#endif
     char buf[16];
     std::strftime(buf, sizeof buf, "%H:%M", &tm);
     return buf;
