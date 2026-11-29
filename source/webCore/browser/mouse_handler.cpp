@@ -186,7 +186,7 @@ void MouseHandler::handleRightClickOnSelection(float x, float y, const std::stri
         displayText = displayText.substr(0, 22) + "...";
     }
     
-    contextMenu.items.push_back({"Search Ketivee for \"" + displayText + "\"", ContextMenuAction::SearchKetivee, true, ""});
+    contextMenu.items.push_back({"Search the web for \"" + displayText + "\"", ContextMenuAction::SearchKetivee, true, ""});
     contextMenu.items.push_back({"", ContextMenuAction::None, false, ""});  // Separator
     contextMenu.items.push_back({"Cut", ContextMenuAction::Cut, true, "Ctrl+X"});
     contextMenu.items.push_back({"Copy", ContextMenuAction::Copy, true, "Ctrl+C"});

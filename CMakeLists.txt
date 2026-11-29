@@ -46,6 +46,15 @@ string(TIMESTAMP ZEPRA_BUILD_YEAR "%Y" UTC)
 set(ZEPRA_VERSION_STRING "${PROJECT_VERSION}-${ZEPRA_VERSION_SUFFIX}")
 set(ZEPRA_IS_BETA TRUE)
 
+# Updates (docs/UPDATES.md). On NeolyxOS the App Store updates the browser and
+# these are not used. Elsewhere the browser reads the manifest at this address
+# ({channel} is replaced); empty turns update checks off.
+set(ZEPRA_UPDATE_URL "https://zepra.ketivee.com/updates/{channel}.json" CACHE STRING
+    "Update manifest address ({channel} is replaced), empty for none")
+# Packaged builds swap in a verified update on the next start; developer
+# builds only download and verify it
+option(ZEPRA_SELF_UPDATE "Install downloaded updates on the next start" OFF)
+
 # Generate version header
 configure_file(
     "${CMAKE_SOURCE_DIR}/source/version.h.in"
@@ -218,6 +227,9 @@ if(USE_NXRENDER)
         source/integration/media_environment.cpp
         source/integration/user_data.cpp
         source/integration/downloads.cpp
+        source/integration/updater.cpp
+        source/integration/page_selection.cpp
+        source/integration/site_info.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
         source/zepraEngine/media/audio_equalizer.cpp
@@ -310,6 +322,9 @@ else()
         source/integration/media_environment.cpp
         source/integration/user_data.cpp
         source/integration/downloads.cpp
+        source/integration/updater.cpp
+        source/integration/page_selection.cpp
+        source/integration/site_info.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp
         source/zepraEngine/media/browser_audio.cpp

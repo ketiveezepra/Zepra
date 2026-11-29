@@ -15,6 +15,8 @@
 #define ZEPRA_BUILD_CHANNEL  "@ZEPRA_BUILD_CHANNEL@"
 #define ZEPRA_BUILD_DATE     "@ZEPRA_BUILD_DATE@"
 #define ZEPRA_IS_BETA        1
+#define ZEPRA_UPDATE_URL     "@ZEPRA_UPDATE_URL@"
+#cmakedefine ZEPRA_SELF_UPDATE
 
 // Human-readable product strings
 #define ZEPRA_PRODUCT_NAME   "Zepra Browser"

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -287,6 +288,7 @@ struct Manager::Impl {
     std::string historyPath;
     std::string dir;
     int nextId = 1;
+    int connections = 1;
     std::atomic<uint64_t> version{1};
     int running = 0;
 
@@ -359,8 +361,66 @@ struct Manager::Impl {
     }
 };
 
+// Fetches the pieces of [from, total) on `connections` threads; each piece is
+// written at its own offset of the (already full-size) part file. Returns ""
+// or the first error.
+static std::string fetchPiecesInParallel(const std::string& url, const std::string& partPath, int64_t from,
+                                         int64_t total, int connections, const std::atomic<bool>& cancelled,
+                                         const RangeFetcher& fetch, const std::function<void(int64_t)>& onBytes) {
+    std::atomic<int64_t> next{from};
+    std::atomic<bool> stop{false};
+    std::mutex errorMutex;
+    std::string error;
+    auto setError = [&](const std::string& e) {
+        std::lock_guard<std::mutex> lock(errorMutex);
+        if (error.empty()) error = e;
+        stop = true;
+    };
+
+    auto worker = [&]() {
+        std::fstream file(partPath, std::ios::binary | std::ios::in | std::ios::out);
+        if (!file) return setError("Cannot write to " + partPath);
+        while (!stop.load() && !cancelled.load()) {
+            int64_t at = next.fetch_add(Manager::kChunkSize);
+            if (at >= total) return;
+            int64_t to = std::min(at + Manager::kChunkSize, total) - 1;
+            std::string pieceError;
+            bool done = false;
+            // A dropped connection is retried: with many at once one fails now and then
+            for (int attempt = 0; attempt < 3 && !done && !stop.load() && !cancelled.load(); attempt++) {
+                RangeResponse part = fetch(url, at, to);
+                int64_t a, b, t;
+                if (part.status != 206) {
+                    pieceError = part.status == 0 ? (part.error.empty() ? "Network error" : part.error)
+                                                  : "Server answered " + std::to_string(part.status);
+                    if (part.status >= 400 && part.status < 500) break;   // asking again will not help
+                    continue;
+                }
+                if (!parseContentRange(part.contentRange, a, b, t) || a != at || b != to ||
+                    (int64_t)part.body.size() != to - at + 1) {
+                    pieceError = "Server sent the wrong part of the file";
+                    continue;
+                }
+                file.seekp(at);
+                file.write(part.body.data(), (std::streamsize)part.body.size());
+                if (!file) return setError("Disk write failed");
+                onBytes((int64_t)part.body.size());
+                done = true;
+            }
+            if (!done && !cancelled.load()) return setError(pieceError.empty() ? "Download stopped" : pieceError);
+        }
+    };
+
+    int64_t pieces = (total - from + Manager::kChunkSize - 1) / Manager::kChunkSize;
+    int threads = (int)std::max<int64_t>(1, std::min<int64_t>(connections, pieces));
+    std::vector<std::thread> pool;
+    for (int i = 0; i < threads; i++) pool.emplace_back(worker);
+    for (auto& t : pool) t.join();
+    return error;
+}
+
 static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string url, std::string fixedName,
-                        std::shared_ptr<std::atomic<bool>> cancelled, RangeFetcher fetch) {
+                        std::shared_ptr<std::atomic<bool>> cancelled, RangeFetcher fetch, int connections) {
     using Clock = std::chrono::steady_clock;
     std::string dir;
     {
@@ -417,6 +477,9 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
             info->mimeType = essence(first.contentType);
             info->state = State::InProgress;
             info->total = total;
+            // As many as there are pieces left after the first, at most
+            int64_t rest = ranged ? (total - (int64_t)first.body.size() + Manager::kChunkSize - 1) / Manager::kChunkSize : 0;
+            info->connections = (int)std::max<int64_t>(1, std::min<int64_t>(connections, rest));
         }
         impl->bump();
     }
@@ -437,6 +500,29 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
     };
 
     if (!write(first.body)) return fail(State::Failed, "Disk write failed");
+
+    // Fast downloads: the rest of the file over several connections at once
+    if (ranged && connections > 1 && total > received) {
+        out.close();
+        std::error_code sizeEc;
+        fs::resize_file(partPath, (uintmax_t)total, sizeEc);
+        if (sizeEc) return fail(State::Failed, "Cannot write to " + dir);
+        std::mutex progressMutex;
+        std::string error = fetchPiecesInParallel(url, partPath, received, total, connections, *cancelled, fetch,
+                                                  [&](int64_t bytes) {
+            std::lock_guard<std::mutex> lock(progressMutex);
+            received += bytes;
+            double secs = std::chrono::duration<double>(Clock::now() - started).count();
+            std::lock_guard<std::mutex> infoLock(impl->mutex);
+            if (Info* info = impl->find(id)) {
+                info->received = received;
+                info->bytesPerSecond = secs > 0.05 ? received / secs : 0;
+            }
+            impl->bump();
+        });
+        if (cancelled->load()) return fail(State::Cancelled, "");
+        if (!error.empty()) return fail(State::Failed, error);
+    }
 
     while (ranged && (total < 0 || received < total)) {
         if (cancelled->load()) return fail(State::Cancelled, "");
@@ -493,6 +579,16 @@ void Manager::setDownloadDir(const std::string& dir) {
     impl_->dir = dir;
 }
 
+void Manager::setConnections(int connections) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->connections = std::clamp(connections, 1, 32);
+}
+
+int Manager::connections() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->connections;
+}
+
 std::string Manager::downloadDir() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->dir;
@@ -502,9 +598,11 @@ int Manager::start(const std::string& url, const std::string& filename) {
     auto flag = std::make_shared<std::atomic<bool>>(false);
     int id;
     RangeFetcher fetch;
+    int connections;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         fetch = impl_->fetcher;
+        connections = impl_->connections;
         id = impl_->nextId++;
         Info info;
         info.id = id;
@@ -516,7 +614,7 @@ int Manager::start(const std::string& url, const std::string& filename) {
         impl_->running++;
         impl_->bump();
     }
-    std::thread(runDownload, impl_, id, url, filename, flag, std::move(fetch)).detach();
+    std::thread(runDownload, impl_, id, url, filename, flag, std::move(fetch), connections).detach();
     return id;
 }
 
@@ -549,7 +647,7 @@ int Manager::saveResponse(const std::string& url, const std::string& mimeType,
         impl_->bump();
     }
     // Same path as a network download, with this response as its only answer
-    std::thread(runDownload, impl_, id, url, std::string(), flag, std::move(once)).detach();
+    std::thread(runDownload, impl_, id, url, std::string(), flag, std::move(once), 1).detach();
     return id;
 }
 

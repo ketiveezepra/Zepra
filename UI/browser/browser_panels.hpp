@@ -22,9 +22,16 @@ extern char** environ;
 
 namespace UD = ZepraBrowser::UserData;
 namespace DL = ZepraBrowser::Downloads;
+namespace UP = ZepraBrowser::Updates;
 
 void onNewTab();
 void onSelectTab(int tabId);
+// site_panel.hpp
+static std::string currentSite();
+static bool siteAllowsDownloads(const std::string& pageUrl);
+static void showNotice(const std::string& message);
+static float drawSiteInfoPanel(float x, float y, float w);
+static float drawSiteSettingsSection(float x, float y, float w);
 
 // ---------------------------------------------------------------------------
 // Stores
@@ -36,6 +43,9 @@ static std::string g_settingsPath;
 static bool g_historyDirty = false;
 static uint64_t g_seenDownloadsVersion = 0;   // the downloads list as last seen in its panel
 static auto g_historySavedAt = std::chrono::steady_clock::now();
+static std::unique_ptr<UP::Updater> g_updater;   // null until initUserData
+static std::string g_updatesDir;
+static auto g_updateCheckedAt = std::chrono::steady_clock::now();
 
 static void saveSettings() {
     if (!g_settings.save(g_settingsPath)) std::cerr << "[Settings] could not save " << g_settingsPath << std::endl;
@@ -52,6 +62,12 @@ static void saveHistoryNow() {
 static void userDataTick() {
     if (g_historyDirty && std::chrono::steady_clock::now() - g_historySavedAt > std::chrono::seconds(3)) {
         saveHistoryNow();
+    }
+    // A browser left open checks again once a day
+    if (g_updater && g_settings.autoUpdate &&
+        std::chrono::steady_clock::now() - g_updateCheckedAt > std::chrono::hours(24)) {
+        g_updateCheckedAt = std::chrono::steady_clock::now();
+        g_updater->checkAsync();
     }
 }
 
@@ -98,11 +114,79 @@ static void initUserData() {
     g_history.load();
     g_downloads.setFetcher(fetchDownloadRange);
     g_downloads.setDownloadDir(g_settings.effectiveDownloadDir());
+    g_downloads.setConnections(g_settings.effectiveConnections());
     g_downloads.setHistoryPath(dir + "/downloads.tsv");
     g_seenDownloadsVersion = g_downloads.version();   // the saved list is not news
     std::cout << "[Profile] " << dir << ": " << g_bookmarks.all().size() << " bookmarks, "
               << g_history.all().size() << " history entries, search with "
               << UD::searchEngineById(g_settings.searchEngine).name << std::endl;
+
+    // Updates: the App Store on NeolyxOS, the update manifest elsewhere
+    // (ZEPRA_UPDATE_URL in the environment overrides the built-in address)
+    g_updatesDir = dir + "/updates";
+    const char* urlOverride = std::getenv("ZEPRA_UPDATE_URL");
+    g_updater = std::make_unique<UP::Updater>(ZEPRA_VERSION_STRING, ZEPRA_BUILD_CHANNEL,
+                                              urlOverride ? urlOverride : ZEPRA_UPDATE_URL, g_updatesDir,
+                                              fetchDownloadRange);
+    if (g_settings.autoUpdate) g_updater->checkAsync();
+    g_updateCheckedAt = std::chrono::steady_clock::now();
+    std::cout << "[Updates] " << ZEPRA_VERSION_STRING << " (" << ZEPRA_BUILD_CHANNEL << "): "
+              << (UP::isNeolyxOS() ? "updated by the NeolyxOS App Store"
+                                   : g_settings.autoUpdate ? "checking " + UP::manifestUrl(
+                                         urlOverride ? urlOverride : ZEPRA_UPDATE_URL, ZEPRA_BUILD_CHANNEL)
+                                                           : std::string("automatic updates are off"))
+              << std::endl;
+}
+
+// -- What's New ---------------------------------------------------------------
+
+static constexpr const char* kWhatsNewUrl = "zepra://whatsnew";
+
+// The page itself: <resources>/whatsnew/index.html
+static std::string whatsNewFileUrl() {
+    std::error_code ec;
+    std::string path = std::filesystem::absolute(std::filesystem::path(RESOURCE_PATH) / "whatsnew" / "index.html", ec)
+                           .lexically_normal()
+                           .generic_string();
+    return (path.front() == '/' ? "file://" : "file:///") + path;
+}
+
+// True once per version: after the first install and after every update
+// (by the App Store or by the browser itself)
+static bool takeWhatsNewDue() {
+    if (g_settings.lastSeenVersion == ZEPRA_VERSION_STRING) return false;
+    std::error_code ec;
+    std::string page = (std::filesystem::path(RESOURCE_PATH) / "whatsnew" / "index.html").string();
+    if (!std::filesystem::is_regular_file(page, ec)) return false;
+    g_settings.lastSeenVersion = ZEPRA_VERSION_STRING;
+    saveSettings();
+    return true;
+}
+
+static void setFastDownloads(bool on) {
+    g_settings.fastDownloads = on;
+    g_downloads.setConnections(g_settings.effectiveConnections());
+    saveSettings();
+}
+
+// zepra://settings/<action> links, which the browser's own pages (What's New)
+// use to change a setting. Returns true when url was one; pages from the web
+// cannot use them.
+static bool handleSettingsLink(const std::string& url, const std::string& fromUrl) {
+    static const std::string prefix = "zepra://settings/";
+    if (url.rfind(prefix, 0) != 0) return false;
+    bool trusted = fromUrl.rfind("zepra://", 0) == 0 || fromUrl == whatsNewFileUrl();
+    if (!trusted) {
+        std::cout << "[Settings] Ignored " << url << " from " << fromUrl << std::endl;
+        return true;
+    }
+    std::string action = url.substr(prefix.size());
+    if (action == "fast-downloads/on") setFastDownloads(true);
+    else if (action == "fast-downloads/off") setFastDownloads(false);
+    else if (action == "auto-update/on") { g_settings.autoUpdate = true; saveSettings(); }
+    else if (action == "auto-update/off") { g_settings.autoUpdate = false; saveSettings(); }
+    std::cout << "[Settings] " << action << std::endl;
+    return true;
 }
 
 static void recordHistoryVisit(const std::string& url, const std::string& title) {
@@ -305,6 +389,12 @@ static float panelX() { return getSidebarOffset(); }
 
 /// Starts a download and shows the downloads panel
 static void startDownload(const std::string& url) {
+    // The page's site decides (a link on it), else the file's own site
+    std::string from = (g_currentUrl.rfind("http", 0) == 0) ? g_currentUrl : url;
+    if (!siteAllowsDownloads(from)) {
+        showNotice("Download blocked: " + UD::hostOf(from) + " may not download files");
+        return;
+    }
     std::cout << "[Downloads] " << url << std::endl;
     g_downloads.start(url);
     openPanel(SidebarPanel::Downloads);
@@ -471,6 +561,7 @@ static float drawDownloadsPanel(float x, float y, float w) {
             case DL::State::InProgress:
                 status = DL::formatBytes(d.received) + (d.total > 0 ? " of " + DL::formatBytes(d.total) : "");
                 if (d.bytesPerSecond > 0) status += "  -  " + DL::formatBytes((int64_t)d.bytesPerSecond) + "/s";
+                if (d.connections > 1) status += "  -  " + std::to_string(d.connections) + " at once";
                 break;
             case DL::State::Completed: status = DL::formatBytes(d.received) + "  -  " + UD::hostOf(d.url); break;
             case DL::State::Failed: status = "Failed: " + d.error; break;
@@ -609,6 +700,75 @@ static float drawSettingsPanel(float x, float y, float w) {
         openExternally(dir);
     });
     y += 40;
+    y += drawToggleRow(x, y, w, "Fast downloads", g_settings.fastDownloads, []() {
+        setFastDownloads(!g_settings.fastDownloads);
+    });
+    text(fitText(g_settings.fastDownloads ? "Big files download over several connections at once."
+                                          : "Off: each download uses one connection.", w, 11.0f),
+         x, y + 6, PanelColor::faint, 11.0f);
+    y += 18;
+    if (g_settings.fastDownloads) {
+        text("Connections", x, y + 18, PanelColor::text, 12.0f);
+        float cx = x + w;
+        for (int n : {16, 8, 4, 2}) {
+            std::string label = std::to_string(n);
+            float cw = textWidth(label, 12.0f) + 20;
+            cx -= cw;
+            bool selected = g_settings.downloadConnections == n;
+            bool over = chromeButton(cx, y + 2, cw, 24, [n]() {
+                g_settings.downloadConnections = n;
+                g_downloads.setConnections(g_settings.effectiveConnections());
+                saveSettings();
+            });
+            gfx::rrect(cx, y + 2, cw, 24, 6, selected ? PanelColor::accent : over ? PanelColor::hover : 0xFFFFFF);
+            if (!selected) gfx::border(cx, y + 2, cw, 24, 1, PanelColor::border);
+            text(label, cx + 10, y + 18, selected ? 0xFFFFFF : PanelColor::text, 12.0f);
+            cx -= 6;
+        }
+        y += 32;
+    }
+
+    y += 14;
+    panelSectionLabel(x, y, "UPDATES");
+    y += 22;
+    text(std::string("Zepra ") + ZEPRA_VERSION_STRING + "  (" + ZEPRA_BUILD_CHANNEL + ")", x, y + 14,
+         PanelColor::text, 13.0f);
+    y += 22;
+    UP::State us = g_updater ? g_updater->state() : UP::State{};
+    if (us.status == UP::Phase::Idle && !g_settings.autoUpdate && !UP::isNeolyxOS()) us.status = UP::Phase::Disabled;
+    uint32_t statusColor = us.status == UP::Phase::Failed ? PanelColor::danger
+                         : us.status == UP::Phase::Ready  ? PanelColor::accent
+                                                           : PanelColor::sub;
+    text(fitText(UP::describe(us), w, 12.0f), x, y + 12, statusColor, 12.0f);
+    y += 20;
+    if (us.status == UP::Phase::Downloading && us.progress >= 0) {
+        gfx::rrect(x, y + 2, w, 4, 2, 0xE7DDF0);
+        gfx::rrect(x, y + 2, std::max(4.0f, (float)(w * us.progress)), 4, 2, PanelColor::accent);
+        y += 12;
+    }
+    if (!UP::isNeolyxOS()) {
+        y += drawToggleRow(x, y, w, "Update automatically", g_settings.autoUpdate, []() {
+            g_settings.autoUpdate = !g_settings.autoUpdate;
+            saveSettings();
+            if (g_settings.autoUpdate && g_updater) g_updater->checkAsync();
+        });
+    }
+    y += 4;
+    bx = x;
+    if (!UP::isNeolyxOS() && us.status != UP::Phase::Checking && us.status != UP::Phase::Downloading) {
+        bx += panelTextButton(bx, y, "Check now", []() {
+            if (g_updater) g_updater->checkAsync();
+        }, true) + 8;
+    }
+    bx += panelTextButton(bx, y, "What's new", []() { onNavigate(kWhatsNewUrl); }) + 8;
+    if (us.status == UP::Phase::Ready && !us.packagePath.empty()) {
+        std::string folder = std::filesystem::path(us.packagePath).parent_path().string();
+        panelTextButton(bx, y, "Show package", [folder]() { openExternally(folder); });
+    }
+    y += 40;
+
+    y += 10;
+    y += drawSiteSettingsSection(x, y, w);
 
     y += 10;
     panelSectionLabel(x, y, "CLEAR BROWSING DATA");
@@ -636,9 +796,12 @@ static float drawHelpPanel(float x, float y, float w) {
         {"Ctrl+Shift+B", "Bookmarks bar"}, {"Ctrl+H", "History"},
         {"Ctrl+J", "Downloads"},          {"Ctrl+B", "Show / hide sidebar"},
         {"F12", "Developer tools"},       {"Ctrl+ + / - / 0", "Zoom"},
-        {"Esc", "Close this panel"},
+        {"Esc", "Close this panel"},      {"Ctrl+C / Ctrl+V", "Copy / paste"},
+        {"Double click", "Select a word"}, {"Click the lock", "Site info and permissions"},
     };
     float y0 = y;
+    panelTextButton(x, y, "What's new in Zepra", []() { onNavigate(kWhatsNewUrl); }, true);
+    y += 40;
     panelSectionLabel(x, y, "KEYBOARD SHORTCUTS");
     y += 24;
     for (const auto& [k, what] : keys) {
@@ -677,7 +840,11 @@ static void renderPanel() {
     gfx::rect(x + w - 1, y, 1, h, PanelColor::border);
 
     // Header
-    text(panelTitle(g_activeSidebarPanel), x + 20, y + 36, PanelColor::text, 18.0f);
+    std::string title = panelTitle(g_activeSidebarPanel);
+    if (g_activeSidebarPanel == SidebarPanel::SiteInfo) {
+        title = currentSite().empty() ? "Site information" : currentSite();
+    }
+    text(fitText(title, w - 80, 18.0f), x + 20, y + 36, PanelColor::text, 18.0f);
     bool overClose = chromeButton(x + w - 44, y + 16, 28, 28, []() { closePanel(); });
     if (overClose) gfx::circle(x + w - 30, y + 30, 14, PanelColor::hover);
     svg("close.svg", x + w - 39, y + 21, 18, PanelColor::sub);
@@ -717,6 +884,7 @@ static void renderPanel() {
         case SidebarPanel::Downloads: g_panelContentHeight = drawDownloadsPanel(cx - 6, top, cw + 12); break;
         case SidebarPanel::Settings: g_panelContentHeight = drawSettingsPanel(cx, top, cw); break;
         case SidebarPanel::Help: g_panelContentHeight = drawHelpPanel(cx, top, cw); break;
+        case SidebarPanel::SiteInfo: g_panelContentHeight = drawSiteInfoPanel(cx, top, cw); break;
         default: g_panelContentHeight = 0; break;
     }
     g_nxGpu.popClip();

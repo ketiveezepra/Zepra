@@ -73,8 +73,21 @@ struct Settings {
     std::string downloadDir;          // empty: defaultDownloadDir()
     bool showBookmarksBar = true;
     bool recordHistory = true;
+    /// Fast downloads: a file is fetched over several connections at once
+    /// (like a download accelerator). Off by default: one connection.
+    bool fastDownloads = false;
+    int downloadConnections = 8;      // used when fastDownloads is on (2..16)
+    /// Check for browser updates (on NeolyxOS the App Store does this instead)
+    bool autoUpdate = true;
+    /// The version whose What's New page was last shown ("" before the first run)
+    std::string lastSeenVersion;
+
+    static constexpr int kMinConnections = 2;
+    static constexpr int kMaxConnections = 16;
 
     std::string effectiveDownloadDir() const;
+    /// How many connections a download uses: 1 unless fast downloads are on
+    int effectiveConnections() const;
 
     /// Reads key=value lines; unknown keys are ignored, missing ones keep defaults
     static Settings parse(const std::string& text);
@@ -164,6 +177,59 @@ public:
 private:
     std::string path_;
     std::vector<HistoryEntry> items_;
+};
+
+// ---------------------------------------------------------------------------
+// Site permissions
+// ---------------------------------------------------------------------------
+
+enum class SitePermission { Cookies, Downloads, Location, Camera, Microphone, Notifications };
+enum class PermissionSetting { Ask, Allow, Block };
+
+/// Every permission, in the order the site panel lists them
+const std::vector<SitePermission>& allSitePermissions();
+const char* permissionId(SitePermission p);      // "cookies"
+const char* permissionLabel(SitePermission p);   // "Cookies and site data"
+const char* settingLabel(PermissionSetting s);   // "Allow"
+/// What a site gets until the user chooses: cookies and downloads are
+/// allowed, the rest ask
+PermissionSetting defaultSetting(SitePermission p);
+/// Whether the browser itself applies this permission today (cookies and
+/// downloads); the others are kept for when pages can ask for them
+bool permissionEnforced(SitePermission p);
+/// The settings a permission offers: Allow/Block, or Ask/Allow/Block
+std::vector<PermissionSetting> settingChoices(SitePermission p);
+
+/// Per-site choices, kept in site_permissions.tsv (site, permission, setting).
+/// A site is a URL's host ("www.example.com").
+class SitePermissionStore {
+public:
+    explicit SitePermissionStore(std::string path = "") : path_(std::move(path)) {}
+
+    void load();
+    bool save() const;
+
+    PermissionSetting get(const std::string& site, SitePermission p) const;
+    /// Setting a permission to its default forgets the choice
+    void set(const std::string& site, SitePermission p, PermissionSetting s);
+    /// Forgets every choice for a site
+    void reset(const std::string& site);
+    /// Whether the user changed anything for this site
+    bool customized(const std::string& site) const;
+    /// Sites with choices, sorted
+    std::vector<std::string> sites() const;
+
+    std::string serialize() const;
+    void parse(const std::string& text);
+
+private:
+    struct Entry {
+        std::string site;
+        SitePermission permission;
+        PermissionSetting setting;
+    };
+    std::string path_;
+    std::vector<Entry> items_;
 };
 
 }  // namespace ZepraBrowser::UserData

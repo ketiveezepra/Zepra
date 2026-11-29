@@ -4,7 +4,10 @@
 // The browser's download engine. A download runs on its own thread and asks
 // the server for the file in ranges (2 MiB at a time) so it can show
 // progress and stop between ranges; a server that ignores Range sends the
-// whole file in one answer. The file is written as "<name>.part" and renamed
+// whole file in one answer. With more than one connection (the "fast
+// downloads" setting) the ranges after the first are fetched by several
+// threads at once, each writing its pieces at their place in the file, the
+// way download accelerators work; a server without ranges still gets one. The file is written as "<name>.part" and renamed
 // when it is complete. The fetch itself is a function the browser supplies
 // (its HTTP client), so the engine can be tested without a network.
 #pragma once
@@ -90,6 +93,7 @@ struct Info {
     int64_t received = 0;
     int64_t total = -1;             // -1: unknown
     double bytesPerSecond = 0;
+    int connections = 1;            // how many fetch the file at once
     std::string error;
     std::time_t started = 0;
     std::time_t finished = 0;
@@ -114,6 +118,9 @@ public:
     void setHistoryPath(const std::string& path);
     void setDownloadDir(const std::string& dir);
     std::string downloadDir() const;
+    /// Connections each new download may use (1: one after another, the default)
+    void setConnections(int connections);
+    int connections() const;
 
     /// Starts downloading url into the download folder; filename "" picks one
     /// from the server's answer. Returns the download's id.
