@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include "downloads.hpp"
+#include "page_selection.hpp"
+#include "site_info.hpp"
 #include "updater.hpp"
 #include "user_data.hpp"
 
@@ -698,4 +700,158 @@ TEST(Updates, NeolyxOSLeavesUpdatesToTheAppStore) {
     EXPECT_EQ(u.state().status, Updates::Phase::ManagedByStore);
     EXPECT_EQ(calls.load(), 0);
     unsetenv("ZEPRA_UPDATES");
+}
+
+// ---------------------------------------------------------------------------
+// Site permissions
+// ---------------------------------------------------------------------------
+
+TEST(SitePermissions, DefaultsChoicesAndPersistence) {
+    using UserData::PermissionSetting;
+    using UserData::SitePermission;
+    TempDir dir;
+    UserData::SitePermissionStore s(dir.file("perms.tsv"));
+    EXPECT_EQ(s.get("a.com", SitePermission::Cookies), PermissionSetting::Allow);
+    EXPECT_EQ(s.get("a.com", SitePermission::Location), PermissionSetting::Ask);
+    EXPECT_FALSE(s.customized("a.com"));
+
+    s.set("a.com", SitePermission::Cookies, PermissionSetting::Block);
+    s.set("b.org", SitePermission::Camera, PermissionSetting::Allow);
+    s.set("b.org", SitePermission::Downloads, PermissionSetting::Allow);   // the default: not stored
+    EXPECT_TRUE(s.customized("a.com"));
+    EXPECT_EQ(s.sites(), (std::vector<std::string>{"a.com", "b.org"}));
+    ASSERT_TRUE(s.save());
+
+    UserData::SitePermissionStore t(dir.file("perms.tsv"));
+    t.load();
+    EXPECT_EQ(t.get("a.com", SitePermission::Cookies), PermissionSetting::Block);
+    EXPECT_EQ(t.get("b.org", SitePermission::Camera), PermissionSetting::Allow);
+    EXPECT_EQ(t.get("a.com", SitePermission::Camera), PermissionSetting::Ask);
+    t.set("a.com", SitePermission::Cookies, PermissionSetting::Allow);   // back to the default
+    EXPECT_FALSE(t.customized("a.com"));
+    t.reset("b.org");
+    EXPECT_TRUE(t.sites().empty());
+
+    t.parse("x.com\tcookies\tblock\nbad line\ny.com\tnope\tallow\nz.com\tcamera\tmaybe\n");
+    EXPECT_EQ(t.sites(), std::vector<std::string>{"x.com"});
+    EXPECT_EQ(UserData::settingChoices(SitePermission::Cookies).size(), 2u);
+    EXPECT_EQ(UserData::settingChoices(SitePermission::Microphone).size(), 3u);
+}
+
+// ---------------------------------------------------------------------------
+// Page text selection
+// ---------------------------------------------------------------------------
+
+namespace {
+// 10 px per byte keeps the arithmetic readable
+const Selection::WidthFn kTenPx = [](const std::string& t, float, const LayoutBox*) { return 10.0f * t.size(); };
+
+LayoutBox textBox(const std::string& text, float x, float y) {
+    LayoutBox b;
+    b.type = LayoutType::Text;
+    b.text = text;
+    b.screenX = x;
+    b.screenY = y;
+    b.fontSize = 16;
+    b.lineHeight = 20;
+    return b;
+}
+}  // namespace
+
+TEST(PageSelection, CollectsRunsAndHitTests) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox p1;
+    p1.type = LayoutType::Block;
+    p1.children.push_back(textBox("Hello world", 100, 50));
+    LayoutBox p2;
+    p2.type = LayoutType::Block;
+    // A wrapped box: two lines of one text
+    LayoutBox wrapped = textBox("second para here", 100, 100);
+    wrapped.textLines.push_back({0, 11, 0, 0, 110});    // "second para"
+    wrapped.textLines.push_back({12, 4, 0, 20, 40});    // "here"
+    p2.children.push_back(wrapped);
+    LayoutBox field = textBox("typed", 100, 200);
+    field.isInput = true;   // fields keep their own selection
+    p2.children.push_back(field);
+    root.children.push_back(p1);
+    root.children.push_back(p2);
+
+    auto runs = Selection::collectRuns(root, kTenPx);
+    ASSERT_EQ(runs.size(), 3u);
+    EXPECT_EQ(runs[0].text, "Hello world");
+    EXPECT_EQ(runs[1].text, "second para");
+    EXPECT_EQ(runs[2].text, "here");
+    EXPECT_FLOAT_EQ(runs[2].y, 120);
+
+    // On a line: the nearest character boundary
+    auto p = Selection::hitTest(runs, 134, 60, kTenPx);
+    EXPECT_EQ(p.run, 0);
+    EXPECT_EQ(p.offset, 3u);
+    // Past a line's end: its end; above everything: the first start
+    EXPECT_EQ(Selection::hitTest(runs, 900, 60, kTenPx).offset, 11u);
+    EXPECT_EQ(Selection::hitTest(runs, 0, 0, kTenPx), (Selection::Point{0, 0}));
+    // Between lines: the end of the line above
+    auto gap = Selection::hitTest(runs, 120, 85, kTenPx);
+    EXPECT_EQ(gap.run, 0);
+    EXPECT_EQ(gap.offset, 11u);
+
+    // Blocks join with a newline, wrapped lines with a space
+    std::string all = Selection::textBetween(runs, Selection::endOf(runs), Selection::startOf(runs));
+    EXPECT_EQ(all, "Hello world\nsecond para here");
+    EXPECT_EQ(Selection::textBetween(runs, {0, 6}, {1, 6}), "world\nsecond");
+
+    auto rects = Selection::highlightRects(runs, {0, 6}, {2, 2}, kTenPx);
+    ASSERT_EQ(rects.size(), 3u);
+    EXPECT_FLOAT_EQ(rects[0].x, 160);
+    EXPECT_FLOAT_EQ(rects[0].w, 50);
+    EXPECT_FLOAT_EQ(rects[2].w, 20);
+    EXPECT_TRUE(Selection::highlightRects(runs, {0, 3}, {0, 3}, kTenPx).empty());
+}
+
+TEST(PageSelection, WordAt) {
+    std::string t = "Hello, wide_world 42!";
+    EXPECT_EQ(Selection::wordAt(t, 2), (std::pair<size_t, size_t>{0, 5}));
+    EXPECT_EQ(Selection::wordAt(t, 5), (std::pair<size_t, size_t>{0, 5}));     // right after a word
+    EXPECT_EQ(Selection::wordAt(t, 9), (std::pair<size_t, size_t>{7, 17}));
+    EXPECT_EQ(Selection::wordAt(t, 6), (std::pair<size_t, size_t>{6, 7}));     // the space alone
+    EXPECT_EQ(Selection::wordAt("naïve café", 2), (std::pair<size_t, size_t>{0, 6}));
+}
+
+// ---------------------------------------------------------------------------
+// Site certificate
+// ---------------------------------------------------------------------------
+
+TEST(SiteInfo, PortOf) {
+    EXPECT_EQ(SiteInfo::portOf("https://a.com/x"), 443);
+    EXPECT_EQ(SiteInfo::portOf("https://a.com:8443/x"), 8443);
+    EXPECT_EQ(SiteInfo::portOf("http://a.com/"), 80);
+}
+
+TEST(SiteInfo, ReadsASelfSignedCertificate) {
+    if (std::system("command -v openssl >/dev/null 2>&1") != 0) GTEST_SKIP() << "no openssl tool";
+    TempDir dir;
+    std::string key = dir.file("k.pem"), crt = dir.file("c.pem");
+    std::string gen = "openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost/O=Zepra\\ Test "
+                      "-addext subjectAltName=DNS:localhost -keyout " + key + " -out " + crt + " >/dev/null 2>&1";
+    ASSERT_EQ(std::system(gen.c_str()), 0);
+    int port = 20000 + (::getpid() % 20000);
+    std::string serve = "openssl s_server -quiet -accept " + std::to_string(port) + " -key " + key + " -cert " +
+                        crt + " >/dev/null 2>&1 & echo $! > " + dir.file("pid");
+    ASSERT_EQ(std::system(serve.c_str()), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+
+    SiteInfo::Report r = SiteInfo::fetchCertificate("localhost", port, 5000);
+    std::system(("kill $(cat " + dir.file("pid") + ") 2>/dev/null").c_str());
+    ASSERT_TRUE(r.connected) << r.problem;
+    EXPECT_FALSE(r.trusted);   // self-signed: no trusted root
+    EXPECT_FALSE(r.problem.empty());
+    ASSERT_FALSE(r.chain.empty());
+    EXPECT_EQ(r.chain[0].commonName, "localhost");
+    EXPECT_EQ(r.chain[0].issuerName, "Zepra Test");
+    EXPECT_GE(r.chain[0].daysLeft, 28);
+    EXPECT_EQ(r.chain[0].altNames, std::vector<std::string>{"localhost"});
+    EXPECT_EQ(r.chain[0].keyType, "RSA 2048");
+    EXPECT_EQ(r.chain[0].sha256.size(), 95u);   // 32 bytes as AA:BB:…
+    EXPECT_FALSE(r.protocol.empty());
 }

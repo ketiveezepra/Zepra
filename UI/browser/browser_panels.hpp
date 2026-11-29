@@ -22,6 +22,12 @@ namespace UP = ZepraBrowser::Updates;
 
 void onNewTab();
 void onSelectTab(int tabId);
+// site_panel.hpp
+static std::string currentSite();
+static bool siteAllowsDownloads(const std::string& pageUrl);
+static void showNotice(const std::string& message);
+static float drawSiteInfoPanel(float x, float y, float w);
+static float drawSiteSettingsSection(float x, float y, float w);
 
 // ---------------------------------------------------------------------------
 // Stores
@@ -362,6 +368,12 @@ static float panelX() { return getSidebarOffset(); }
 
 /// Starts a download and shows the downloads panel
 static void startDownload(const std::string& url) {
+    // The page's site decides (a link on it), else the file's own site
+    std::string from = (g_currentUrl.rfind("http", 0) == 0) ? g_currentUrl : url;
+    if (!siteAllowsDownloads(from)) {
+        showNotice("Download blocked: " + UD::hostOf(from) + " may not download files");
+        return;
+    }
     std::cout << "[Downloads] " << url << std::endl;
     g_downloads.start(url);
     openPanel(SidebarPanel::Downloads);
@@ -735,6 +747,9 @@ static float drawSettingsPanel(float x, float y, float w) {
     y += 40;
 
     y += 10;
+    y += drawSiteSettingsSection(x, y, w);
+
+    y += 10;
     panelSectionLabel(x, y, "CLEAR BROWSING DATA");
     y += 22;
     bx = x;
@@ -760,7 +775,8 @@ static float drawHelpPanel(float x, float y, float w) {
         {"Ctrl+Shift+B", "Bookmarks bar"}, {"Ctrl+H", "History"},
         {"Ctrl+J", "Downloads"},          {"Ctrl+B", "Show / hide sidebar"},
         {"F12", "Developer tools"},       {"Ctrl+ + / - / 0", "Zoom"},
-        {"Esc", "Close this panel"},
+        {"Esc", "Close this panel"},      {"Ctrl+C / Ctrl+V", "Copy / paste"},
+        {"Double click", "Select a word"}, {"Click the lock", "Site info and permissions"},
     };
     float y0 = y;
     panelTextButton(x, y, "What's new in Zepra", []() { onNavigate(kWhatsNewUrl); }, true);
@@ -803,7 +819,11 @@ static void renderPanel() {
     gfx::rect(x + w - 1, y, 1, h, PanelColor::border);
 
     // Header
-    text(panelTitle(g_activeSidebarPanel), x + 20, y + 36, PanelColor::text, 18.0f);
+    std::string title = panelTitle(g_activeSidebarPanel);
+    if (g_activeSidebarPanel == SidebarPanel::SiteInfo) {
+        title = currentSite().empty() ? "Site information" : currentSite();
+    }
+    text(fitText(title, w - 80, 18.0f), x + 20, y + 36, PanelColor::text, 18.0f);
     bool overClose = chromeButton(x + w - 44, y + 16, 28, 28, []() { closePanel(); });
     if (overClose) gfx::circle(x + w - 30, y + 30, 14, PanelColor::hover);
     svg("close.svg", x + w - 39, y + 21, 18, PanelColor::sub);
@@ -843,6 +863,7 @@ static void renderPanel() {
         case SidebarPanel::Downloads: g_panelContentHeight = drawDownloadsPanel(cx - 6, top, cw + 12); break;
         case SidebarPanel::Settings: g_panelContentHeight = drawSettingsPanel(cx, top, cw); break;
         case SidebarPanel::Help: g_panelContentHeight = drawHelpPanel(cx, top, cw); break;
+        case SidebarPanel::SiteInfo: g_panelContentHeight = drawSiteInfoPanel(cx, top, cw); break;
         default: g_panelContentHeight = 0; break;
     }
     g_nxGpu.popClip();

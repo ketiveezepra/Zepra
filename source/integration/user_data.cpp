@@ -438,4 +438,144 @@ std::string HistoryStore::dayLabel(std::time_t when, std::time_t now) {
     return buf;
 }
 
+// ---------------------------------------------------------------------------
+// Site permissions
+// ---------------------------------------------------------------------------
+
+const std::vector<SitePermission>& allSitePermissions() {
+    static const std::vector<SitePermission> all = {
+        SitePermission::Cookies,  SitePermission::Downloads,  SitePermission::Location,
+        SitePermission::Camera,   SitePermission::Microphone, SitePermission::Notifications,
+    };
+    return all;
+}
+
+const char* permissionId(SitePermission p) {
+    switch (p) {
+        case SitePermission::Cookies: return "cookies";
+        case SitePermission::Downloads: return "downloads";
+        case SitePermission::Location: return "location";
+        case SitePermission::Camera: return "camera";
+        case SitePermission::Microphone: return "microphone";
+        case SitePermission::Notifications: return "notifications";
+    }
+    return "";
+}
+
+const char* permissionLabel(SitePermission p) {
+    switch (p) {
+        case SitePermission::Cookies: return "Cookies";
+        case SitePermission::Downloads: return "Downloads";
+        case SitePermission::Location: return "Location";
+        case SitePermission::Camera: return "Camera";
+        case SitePermission::Microphone: return "Microphone";
+        case SitePermission::Notifications: return "Notifications";
+    }
+    return "";
+}
+
+const char* settingLabel(PermissionSetting s) {
+    switch (s) {
+        case PermissionSetting::Ask: return "Ask";
+        case PermissionSetting::Allow: return "Allow";
+        case PermissionSetting::Block: return "Block";
+    }
+    return "";
+}
+
+PermissionSetting defaultSetting(SitePermission p) {
+    return (p == SitePermission::Cookies || p == SitePermission::Downloads) ? PermissionSetting::Allow
+                                                                           : PermissionSetting::Ask;
+}
+
+bool permissionEnforced(SitePermission p) {
+    return p == SitePermission::Cookies || p == SitePermission::Downloads;
+}
+
+std::vector<PermissionSetting> settingChoices(SitePermission p) {
+    if (permissionEnforced(p)) return {PermissionSetting::Allow, PermissionSetting::Block};
+    return {PermissionSetting::Ask, PermissionSetting::Allow, PermissionSetting::Block};
+}
+
+static bool permissionFromId(const std::string& id, SitePermission& out) {
+    for (SitePermission p : allSitePermissions()) {
+        if (id == permissionId(p)) {
+            out = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool settingFromId(const std::string& id, PermissionSetting& out) {
+    if (id == "ask") out = PermissionSetting::Ask;
+    else if (id == "allow") out = PermissionSetting::Allow;
+    else if (id == "block") out = PermissionSetting::Block;
+    else return false;
+    return true;
+}
+
+void SitePermissionStore::load() { parse(readFile(path_)); }
+
+bool SitePermissionStore::save() const { return writeFileAtomic(path_, serialize()); }
+
+PermissionSetting SitePermissionStore::get(const std::string& site, SitePermission p) const {
+    for (const Entry& e : items_) {
+        if (e.site == site && e.permission == p) return e.setting;
+    }
+    return defaultSetting(p);
+}
+
+void SitePermissionStore::set(const std::string& site, SitePermission p, PermissionSetting s) {
+    if (site.empty()) return;
+    items_.erase(std::remove_if(items_.begin(), items_.end(),
+                                [&](const Entry& e) { return e.site == site && e.permission == p; }),
+                 items_.end());
+    if (s != defaultSetting(p)) items_.push_back({site, p, s});
+}
+
+void SitePermissionStore::reset(const std::string& site) {
+    items_.erase(std::remove_if(items_.begin(), items_.end(), [&](const Entry& e) { return e.site == site; }),
+                 items_.end());
+}
+
+bool SitePermissionStore::customized(const std::string& site) const {
+    return std::any_of(items_.begin(), items_.end(), [&](const Entry& e) { return e.site == site; });
+}
+
+std::vector<std::string> SitePermissionStore::sites() const {
+    std::vector<std::string> out;
+    for (const Entry& e : items_) {
+        if (std::find(out.begin(), out.end(), e.site) == out.end()) out.push_back(e.site);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::string SitePermissionStore::serialize() const {
+    std::string out;
+    for (const Entry& e : items_) {
+        std::string setting = e.setting == PermissionSetting::Ask ? "ask"
+                            : e.setting == PermissionSetting::Allow ? "allow" : "block";
+        out += escapeField(e.site) + "\t" + permissionId(e.permission) + "\t" + setting + "\n";
+    }
+    return out;
+}
+
+void SitePermissionStore::parse(const std::string& text) {
+    items_.clear();
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto f = splitFields(line);
+        if (f.size() < 3) continue;
+        SitePermission p;
+        PermissionSetting s;
+        std::string site = unescapeField(f[0]);
+        if (site.empty() || !permissionFromId(f[1], p) || !settingFromId(f[2], s)) continue;
+        set(site, p, s);
+    }
+}
+
 }  // namespace ZepraBrowser::UserData

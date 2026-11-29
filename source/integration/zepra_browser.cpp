@@ -76,6 +76,7 @@
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/web_storage.hpp"
+#include "networking/cookie_manager.hpp"
 #include "dom/form_controls.hpp"
 #include "page_keys.hpp"
 #include "select_popup.hpp"
@@ -85,6 +86,8 @@
 #include "user_data.hpp"
 #include "downloads.hpp"
 #include "updater.hpp"
+#include "page_selection.hpp"
+#include "site_info.hpp"
 #include "version.h"
 #include "nxgfx/canvas2d/canvas_context.h"
 #include "nxgfx/webgl/webgl_context.h"
@@ -4587,7 +4590,8 @@ enum class SidebarPanel {
     Shortcuts,      // Pin pages, add shortcuts
     Settings,       // Browser settings
     WebView,        // Developer WebView tools
-    Help            // Help & support
+    Help,           // Help & support
+    SiteInfo        // The open site: connection, certificate, cookies, permissions
 };
 static SidebarPanel g_activeSidebarPanel = SidebarPanel::NoPanel;
 
@@ -4610,6 +4614,9 @@ static std::vector<std::string> g_recentPages;  // Last 10 visited URLs
 
 std::string parseSmartUrl(const std::string& input);
 #include "../UI/browser/browser_panels.hpp"
+#include "../UI/browser/page_text_selection.hpp"
+#include "../UI/browser/site_panel.hpp"
+static DOMElement* pageFocusedElement();
 #include "../UI/browser/top_navigation.hpp"
 
 #if 0 // Old UI implementation extracted to UI/browser/top_navigation.hpp
@@ -5019,9 +5026,15 @@ void render() {
             }
             loadTab->isLoading = false;
             if (result.download) {
-                // A file, not a page: save it, and the tab stays on the page it showed
-                g_downloads.saveResponse(result.url, result.mimeType, result.contentDisposition,
-                                         std::move(result.content));
+                // A file, not a page: save it (unless the site may not
+                // download), and the tab stays on the page it showed
+                bool allowed = siteAllowsDownloads(result.url);
+                if (allowed) {
+                    g_downloads.saveResponse(result.url, result.mimeType, result.contentDisposition,
+                                             std::move(result.content));
+                } else {
+                    showNotice("Download blocked: " + siteOfUrl(result.url) + " may not download files");
+                }
                 if (loadTab->pushedBack && !loadTab->backStack.empty()) loadTab->backStack.pop_back();
                 loadTab->pushedBack = false;
                 loadTab->url = loadTab->previousUrl;
@@ -5029,8 +5042,10 @@ void render() {
                 if (loadTab->id == g_activeTabId) {
                     g_isLoading = false;
                     g_asyncLoadPending = false;
-                    g_leftSidebarVisible = true;
-                    openPanel(SidebarPanel::Downloads);
+                    if (allowed) {
+                        g_leftSidebarVisible = true;
+                        openPanel(SidebarPanel::Downloads);
+                    }
                 }
                 continue;
             }
@@ -5259,6 +5274,7 @@ void render() {
         markFocusedTextField();
         ZepraBrowser::paintBox(*g_layoutRoot, contentX, contentY, contentY + contentH, scrollY);
         g_layoutPainted = true;
+        paintPageSelection(contentY, contentY + contentH);
         for (const auto& hitBox : g_linkHitBoxes) {
             if (g_mouseX >= hitBox.x && g_mouseX < hitBox.x + hitBox.w &&
                 g_mouseY >= hitBox.y && g_mouseY < hitBox.y + hitBox.h) {
@@ -5312,6 +5328,7 @@ void render() {
                 markFocusedTextField();
                 ZepraBrowser::paintBox(*g_layoutRoot, contentX + frame.originX, contentY + frame.originY, maxY, scrollY);
                 g_layoutPainted = true;
+                paintPageSelection(contentY, maxY);
                 
                 // Check if mouse is over any link hit box for pointer cursor
                 for (const auto& hitBox : g_linkHitBoxes) {
@@ -5378,6 +5395,7 @@ void render() {
 
     // Browser UI: the top bar and the left rail register their click regions as they draw
     userDataTick();
+    sitePermissionsTick();
     beginChromeFrame();
     renderTopBar();          // Tabs, toolbar buttons, bookmarks bar
     renderRail();            // Left rail: home, bookmarks, history, downloads, apps, settings
@@ -5393,6 +5411,7 @@ void render() {
     // The rail's panel slides over the page (and DevTools)
     renderPanel();
     renderRailTooltip();
+    renderNotice();
     endChromeFrame();
 
     // Render context menu (if visible)
@@ -5755,6 +5774,7 @@ void onCloseTab(int tabId) {
 
 void onSelectTab(int tabId) {
     if (tabId == g_activeTabId) return;  // Already on this tab
+    clearPageSelection();
 
     // Save current tab's DOM/CSS/Layout/script state and styled lines
     saveActiveTabState();
@@ -5856,6 +5876,7 @@ void onSelectTab(int tabId) {
 void onNavigate(const std::string& input, const NavigationPost* post) {
     // Parse the input intelligently
     std::string url = parseSmartUrl(input);
+    clearPageSelection();
 
     // Links on the browser's own pages that change a setting (What's New)
     if (handleSettingsLink(url, g_currentUrl)) {
@@ -6275,12 +6296,29 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
 
     // Keyboard shortcuts (Ctrl+...)
     if (ctrl) {
-        if (key == NXRender::KeyCode::C) {
-            // Ctrl+C - Copy selected text to clipboard (native)
-            if (g_mouseHandler.getSelection().active && !g_mouseHandler.getSelection().selectedText.empty()) {
-                std::string text = g_mouseHandler.getSelection().selectedText;
+        if (key == NXRender::KeyCode::C || key == NXRender::KeyCode::X) {
+            // Ctrl+C copies (Ctrl+X cuts in the address bar): the address
+            // bar's text, a page field's selection, or the page's selection
+            bool cut = key == NXRender::KeyCode::X;
+            std::string text;
+            DOMElement* field = (g_addressFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
+            if (g_addressFocused) {
+                text = g_addressInput;
+                if (cut) {
+                    g_addressInput.clear();
+                    g_addressAllSelected = false;
+                }
+            } else if (field && Zepra::WebCore::isTextControl(field)) {
+                Zepra::WebCore::TextSelection sel = Zepra::WebCore::formControlSelection(field);
+                std::string value = Zepra::WebCore::formControlValue(field);
+                if (sel.end > sel.start && sel.end <= value.size()) text = value.substr(sel.start, sel.end - sel.start);
+                if (cut && !text.empty() && g_scriptContext) g_scriptContext->insertText("", "deleteByCut");
+            } else if (!cut) {
+                text = pageSelectionText();
+            }
+            if (!text.empty()) {
                 ZepraBrowser::Clipboard::instance().copy(text);
-                std::cout << "[Clipboard] Copied: " << text.substr(0, 50) << "..." << std::endl;
+                std::cout << "[Clipboard] Copied " << text.size() << " bytes" << std::endl;
             }
             return;
         } else if (key == NXRender::KeyCode::V) {
@@ -6346,7 +6384,11 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     
     if (activeInput) {
         // A selected address: editing keys replace it, moving keys just deselect
-        if (g_addressFocused && g_addressAllSelected && key != NXRender::KeyCode::Enter &&
+        bool modifierOnly = key == NXRender::KeyCode::Shift || key == NXRender::KeyCode::Ctrl ||
+                            key == NXRender::KeyCode::Alt || key == NXRender::KeyCode::Meta ||
+                            key == NXRender::KeyCode::CapsLock || key == NXRender::KeyCode::NumLock ||
+                            (key == NXRender::KeyCode::Unknown && text.empty());
+        if (g_addressFocused && g_addressAllSelected && !modifierOnly && key != NXRender::KeyCode::Enter &&
             key != NXRender::KeyCode::Escape) {
             g_addressAllSelected = false;
             if (key == NXRender::KeyCode::Backspace || key == NXRender::KeyCode::Delete || !text.empty() ||
@@ -6491,16 +6533,12 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         // F11 - Toggle fullscreen (TODO: implement with NXRender)
         std::cout << "[Browser] F11: Fullscreen toggle (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::A) {
-        // Select all
-        if (g_layoutRoot) {
-            std::string text = ZepraBrowser::getAllText(*g_layoutRoot);
-            g_mouseHandler.getSelection().active = true;
-            g_mouseHandler.getSelection().startX = 0;
-            g_mouseHandler.getSelection().startY = 0;
-            g_mouseHandler.getSelection().endX = (float)g_width;
-            g_mouseHandler.getSelection().endY = (float)g_height;
-            g_mouseHandler.getSelection().selectedText = text;
-            std::cout << "[Browser] Ctrl+A: Selected " << text.length() << " chars" << std::endl;
+        // Select all: the address bar's text while it has focus, else the page's text
+        if (g_addressFocused) {
+            g_addressAllSelected = !g_addressInput.empty();
+        } else if (g_layoutRoot) {
+            selectAllPageText();
+            std::cout << "[Browser] Ctrl+A: selected " << pageSelectionText().size() << " bytes" << std::endl;
         }
     } else if (key == KeyCode::Space && !g_addressFocused && !g_searchFocused) {
         // Space - Scroll down (when not in input)
@@ -6772,6 +6810,7 @@ void handleNXEvent(const NXRender::Event& event) {
         if (event.type == NXRender::EventType::MouseMove) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);
              ::g_mouseHandler.handleMouseMove(x, y, g_mouseDown); 
+             if (g_mouseDown) pageSelectionMove(x, y);
              g_mouseX = x; 
              g_mouseY = y;
              
@@ -6839,6 +6878,12 @@ void handleNXEvent(const NXRender::Event& event) {
                  
                  ::g_mouseHandler.handleLeftClick(x, y); 
                  g_mouseDown = true;
+                 // Text selection starts on the page, not on a field or a panel over it
+                 bool onPage = y > TOPBAR_HEIGHT && x > getSidebarOffset() + (panelOpen() ? kPanelWidth : 0) &&
+                               !g_devTools.contains(x, y) && !g_addressFocused &&
+                               !(g_focusedBox && g_focusedBox->isInput && hit(g_focusedBox->screenX, g_focusedBox->screenY, g_focusedBox->width, g_focusedBox->height));
+                 if (onPage) pageSelectionPress(x, y);
+                 else if (y > TOPBAR_HEIGHT) g_selPressed = false;
 
                  // :active on the pressed element; :focus follows the focused input
                  if (g_layoutRoot && g_layoutPainted) {
@@ -6853,6 +6898,10 @@ void handleNXEvent(const NXRender::Event& event) {
                      // The Inspector tree's own context menu
                  } else if (ctxMenu.visible) {
                      ctxMenu.hide();
+                 } else if (hasPageSelection() && y > TOPBAR_HEIGHT) {
+                     // Copy the page's selection from the menu
+                     g_mouseHandler.getSelection().selectedText = pageSelectionText();
+                     g_mouseHandler.handleRightClickOnSelection(x, y, pageSelectionText());
                  } else {
                      g_mouseHandler.handleRightClick(x, y);
                  }
@@ -6862,6 +6911,7 @@ void handleNXEvent(const NXRender::Event& event) {
                  g_devTools.onMouseUp(x, y);
                  ::g_mouseHandler.handleLeftRelease(x, y); 
                  g_mouseDown = false;
+                 bool selectedByDrag = pageSelectionRelease();
                  g_fieldDrag = {};
                  // The page press ends: mouseup, then the click where press and
                  // release meet, then the link it was on unless a listener
@@ -6879,7 +6929,7 @@ void handleNXEvent(const NXRender::Event& event) {
                          syncPageFocus();
                      }
 #ifdef USE_WEBCORE
-                     if (overPage && up.clicked && !up.canceled) followLinkAt(x, y, press.x, press.y);
+                     if (overPage && up.clicked && !up.canceled && !selectedByDrag) followLinkAt(x, y, press.x, press.y);
 #endif
                  }
                  if (g_layoutRoot) {
@@ -7013,8 +7063,9 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     }
 #endif
 
-    // The profile: settings, bookmarks, history, downloads list
+    // The profile: settings, bookmarks, history, downloads list, site permissions
     initUserData();
+    initSitePermissions();
 
     // Initialize NXRender (creates Window & GL Context)
     std::cout << "[Init] Creating NXRender window..." << std::flush;
@@ -7094,8 +7145,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         openNewTab(url.empty() ? ZepraBrowser::UI::kStartPageUrl : url);
     });
     ::g_mouseHandler.onSearch([](const std::string& query) {
-        std::string searchUrl = getSearchUrl(query);
-        g_currentUrl = searchUrl; g_addressInput = searchUrl;
+        onNavigate(getSearchUrl(query));   // with the chosen search engine
     });
     ::g_mouseHandler.onDownload([](const std::string& url) {
         startDownload(url);

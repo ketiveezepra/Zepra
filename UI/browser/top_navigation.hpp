@@ -127,9 +127,29 @@ inline void renderTopBar() {
         if (drawW > 30) {
             uint32_t textColor = showPlaceholder ? 0x888888 : 0xFFFFFF; // Ghost text if placeholder
             
-            // Draw Favicon
-            std::string iconName = (tab.url.empty() || tab.url == "zepra://start") ? "zepra.svg" : "globe.svg";
-            svg(iconName, drawX + 12, y + 6, 16, 0xEEEEEE);
+            // The site icon: a lock on https, a warning on http. On the
+            // active tab it opens the site panel (connection, cookies, permissions).
+            bool web = tab.url.rfind("http://", 0) == 0 || tab.url.rfind("https://", 0) == 0;
+            if (tActive && web && !(g_addressFocused && !g_addressInput.empty() && g_addressInput != tab.url)) {
+                bool over = chromeButton(drawX + 4, y - 2, 32, 32, []() {
+                    g_leftSidebarVisible = true;
+                    togglePanel(SidebarPanel::SiteInfo);
+                });
+                if (over || g_activeSidebarPanel == SidebarPanel::SiteInfo) gfx::circle(drawX + 20, y + 14, 13, 0xFFFFFF, 70);
+                if (tab.url.rfind("https://", 0) == 0 && certStateOf(tab.url) != 0) {
+                    // lock: shackle and body
+                    gfx::rrect(drawX + 15, y + 6, 10, 10, 5, 0xFFFFFF);
+                    gfx::rrect(drawX + 17, y + 8, 6, 8, 3, 0x9B6FC9);
+                    gfx::rrect(drawX + 13, y + 12, 14, 10, 2, 0xFFFFFF);
+                } else {
+                    gfx::circle(drawX + 20, y + 14, 8, 0xE11D48);
+                    gfx::rect(drawX + 19, y + 9, 2, 6, 0xFFFFFF);
+                    gfx::rect(drawX + 19, y + 17, 2, 2, 0xFFFFFF);
+                }
+            } else {
+                std::string iconName = (tab.url.empty() || tab.url == "zepra://start") ? "zepra.svg" : "globe.svg";
+                svg(iconName, drawX + 12, y + 6, 16, 0xEEEEEE);
+            }
             
             float textX = drawX + 36;
             bool selectedAll = tActive && g_addressFocused && g_addressAllSelected && !showPlaceholder;
