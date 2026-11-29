@@ -135,6 +135,7 @@ struct JumpContext {
  */
 struct CompilerState {
     CompilerState* enclosing = nullptr;
+    bool usesAwait = false;   // an await in this function's own body
     BytecodeChunk chunk;
     // Locals in slot order. Push and pop them only through pushLocal() and
     // popLocal(), which keep localSlots in step.

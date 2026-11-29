@@ -524,6 +524,7 @@ private:
     /// Module fetches started ahead of the imports that need them
     std::unordered_map<std::string, std::shared_future<ScriptFetchResult>> modulePrefetch_;
     void installModuleLoader();
+    void settleWithModule(Zepra::Runtime::Object* promise, const std::string& url, const Zepra::Runtime::Value& ns);
     /// Import maps (<script type="importmap">): specifier -> URL, the
     /// top-level ones and those of each scope (a URL prefix of the referrer)
     using ModuleSpecifierMap = std::vector<std::pair<std::string, std::string>>;   // longest key first

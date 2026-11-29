@@ -1478,6 +1478,10 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         emit(Opcode::OP_RETURN);
     }
 
+    // Top-level await: the module function is async, and its promise is
+    // the module's evaluation (the loader waits on it)
+    if (source.moduleBody && fnState.usesAwait) fn->setAsync(true);
+
     Runtime::Function::FrameLayout layout;
     layout.parameterSlots = static_cast<uint16_t>(source.moduleBody ? 3 : params.size());
     layout.hasRest = hasRest;
@@ -2785,6 +2789,7 @@ void BytecodeGenerator::compileArrowFunction(const Frontend::ArrowFunctionExpr* 
 
 void BytecodeGenerator::compileAwaitExpression(const Frontend::AwaitExpr* expr) {
     compileExpression(expr->argument());
+    current_->usesAwait = true;
     emit(Opcode::OP_AWAIT);  // Leaves the settled value
 }
 

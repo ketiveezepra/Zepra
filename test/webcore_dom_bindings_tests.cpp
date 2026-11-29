@@ -1464,6 +1464,23 @@ TEST(Modules, DynamicImportAndErrors) {
     EXPECT_FALSE(page.script->evaluateModuleScript("import './throws.js';", "").success);
 }
 
+// Top-level await (Cloudflare's entry module destructures an awaited
+// Promise.all): the module body is async, and import() waits for it
+TEST(Modules, TopLevelAwait) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/tla.js"] = "export let v = 'before'; const [a, b] = await Promise.all([1, Promise.resolve(2)]);"
+                           " v = a + b; export const after = await 'done';";
+    net.files["/bad.js"] = "await null; throw new Error('late');";
+    page.script->setScriptFetcher(net.fetcher());
+    ASSERT_TRUE(page.script->evaluateModuleScript(
+        "const m = await import('./tla.js'); window.log = [m.v, m.after];"
+        "try { await import('./bad.js'); } catch (e) { log.push('bad:' + e.message); }", "").success);
+    for (int i = 0; i < 5; i++) page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "3,done,bad:late");
+}
+
 TEST(Modules, ImportedBindingsAreReadOnlyAndShadowable) {
     Page page("<html><body></body></html>");
     page.script->setPageUrl("https://example.test/");

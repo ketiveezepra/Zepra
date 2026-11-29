@@ -187,6 +187,8 @@ public:
     bool isBound() const { return objectType_ == ObjectType::BoundFunction; }
     bool isArrow() const { return isArrow_; }
     bool isAsync() const { return isAsync_; }
+    /// A module with top-level await is compiled as an async function
+    void setAsync(bool async) { isAsync_ = async; }
     bool isGenerator() const { return isGenerator_; }
     bool isConstructor() const { return !isArrow_ && !isBound(); }
     
