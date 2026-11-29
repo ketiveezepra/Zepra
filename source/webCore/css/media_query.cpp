@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
+#include <unordered_map>
 
 namespace Zepra::WebCore {
 
@@ -280,6 +281,12 @@ public:
         return result;
     }
 
+    /// <container-condition>; null when it cannot be parsed
+    NodePtr parseContainerCondition() {
+        NodePtr condition = parseCondition(true);
+        return condition && peek().kind == Token::End ? condition : nullptr;
+    }
+
     /// <source-size>: [<media-condition>] <length>; false when invalid.
     /// `condition` stays null for an entry without one.
     bool parseSourceSize(NodePtr& condition, Node::Value& length) {
@@ -340,6 +347,11 @@ private:
 
     /// <media-in-parens>: a nested condition, a feature, or <general-enclosed> (unknown)
     NodePtr parseInParens() {
+        // <general-enclosed> as a function: style(--x: y), scroll-state(...)
+        if (peek().kind == Token::Ident && peek(1).kind == Token::LParen && !isReserved(peek().text)) {
+            next();
+            return skipEnclosed() ? unknownNode() : nullptr;
+        }
         if (peek().kind != Token::LParen) return nullptr;
         size_t start = pos_;
         next();
@@ -926,6 +938,152 @@ double evaluateSourceSizes(const std::string& sizes, const MediaEnvironment& env
         return px;
     }
     return -1;
+}
+
+// ----------------------------------------------------------------------------
+// Container queries
+// ----------------------------------------------------------------------------
+
+namespace {
+
+struct ContainerInfo {
+    bool inlineSize = false, block = false;
+    std::vector<std::string> names;
+    double width = 0, height = 0;
+    bool operator==(const ContainerInfo& o) const {
+        return inlineSize == o.inlineSize && block == o.block && names == o.names &&
+               std::fabs(width - o.width) < 0.01 && std::fabs(height - o.height) < 0.01;
+    }
+};
+
+std::unordered_map<const DOMElement*, ContainerInfo> s_containers, s_reporting;
+bool s_containerQueriesUsed = false;
+int s_containerChanges = 0;  // reports in a row that changed the sizes
+
+/// Replaces a whole word (letters, digits, '-') in `text`
+std::string replaceWord(const std::string& text, const std::string& word, const std::string& with) {
+    std::string out;
+    size_t i = 0;
+    auto wordChar = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_'; };
+    while (i < text.size()) {
+        size_t at = text.find(word, i);
+        if (at == std::string::npos) { out += text.substr(i); break; }
+        size_t end = at + word.size();
+        // "min-inline-size" is a word too: allow a "min-"/"max-" before it
+        bool startOk = at == 0 || !wordChar(text[at - 1]) ||
+                       (at >= 4 && (text.compare(at - 4, 4, "min-") == 0 || text.compare(at - 4, 4, "max-") == 0) &&
+                        (at == 4 || !wordChar(text[at - 5])));
+        bool endOk = end >= text.size() || !wordChar(text[end]);
+        out += text.substr(i, at - i);
+        out += startOk && endOk ? with : word;
+        i = end;
+    }
+    return out;
+}
+
+}  // namespace
+
+ContainerQuery::~ContainerQuery() = default;
+
+std::shared_ptr<ContainerQuery> ContainerQuery::parse(const std::string& prelude) {
+    s_containerQueriesUsed = true;
+    std::string text = normalize(prelude);
+    std::shared_ptr<ContainerQuery> q(new ContainerQuery());
+    // An optional <container-name> first: an identifier that is not a keyword
+    // and not a function
+    size_t n = 0;
+    while (n < text.size() && (std::isalnum(static_cast<unsigned char>(text[n])) || text[n] == '-' || text[n] == '_' ||
+                               static_cast<unsigned char>(text[n]) >= 0x80))
+        n++;
+    if (n > 0 && (n == text.size() || text[n] != '(')) {
+        std::string word = text.substr(0, n);
+        if (word != "not" && word != "and" && word != "or" && word != "none" && word != "only") {
+            q->name_ = word;
+            text = trim(text.substr(n));
+        }
+    }
+    if (text.empty()) return nullptr;
+    q->text_ = text;
+    // Logical sizes are physical in horizontal writing
+    std::string condition = replaceWord(replaceWord(text, "inline-size", "width"), "block-size", "height");
+    q->condition_ = QueryParser(condition).parseContainerCondition();
+    if (!q->condition_) return nullptr;
+    auto uses = [&](const char* w) { return replaceWord(condition, w, "\x01") != condition; };
+    q->needsWidth_ = uses("width") || uses("aspect-ratio") || uses("orientation");
+    q->needsHeight_ = uses("height") || uses("aspect-ratio") || uses("orientation");
+    return q;
+}
+
+bool ContainerQuery::matches(const DOMElement* element) const {
+    if (!element || !condition_ || s_containers.empty()) return false;
+    for (DOMNode* node = element->parentNode(); node; node = node->parentNode()) {
+        if (node->nodeType() != NodeType::Element) continue;
+        auto it = s_containers.find(static_cast<const DOMElement*>(node));
+        if (it == s_containers.end()) continue;
+        const ContainerInfo& c = it->second;
+        if (!name_.empty() && std::find(c.names.begin(), c.names.end(), name_) == c.names.end()) continue;
+        if (needsWidth_ && !c.inlineSize) continue;
+        if (needsHeight_ && !c.block) continue;
+        MediaEnvironment env = mediaEnvironment();
+        env.width = c.width;
+        env.height = c.block ? c.height : 0;
+        return matchNode(*condition_, env) == True;
+    }
+    return false;  // no eligible container: unknown
+}
+
+bool allContainersMatch(const std::vector<std::shared_ptr<const ContainerQuery>>& queries, const DOMElement* element) {
+    for (const auto& q : queries) {
+        if (!q || !q->matches(element)) return false;
+    }
+    return true;
+}
+
+bool containerQueriesUsed() { return s_containerQueriesUsed; }
+
+void beginContainerReport() { s_reporting.clear(); }
+
+void reportContainer(const DOMElement* element, const std::string& containerType, const std::string& containerName,
+                     double contentWidth, double contentHeight) {
+    std::string type = normalize(containerType);
+    if (!element || (type != "size" && type != "inline-size")) return;
+    ContainerInfo info;
+    info.inlineSize = true;
+    info.block = type == "size";
+    info.width = std::max(0.0, contentWidth);
+    info.height = std::max(0.0, contentHeight);
+    std::string names = normalize(containerName);
+    size_t i = 0;
+    while (i < names.size()) {
+        size_t end = names.find(' ', i);
+        if (end == std::string::npos) end = names.size();
+        std::string name = names.substr(i, end - i);
+        if (!name.empty() && name != "none") info.names.push_back(name);
+        i = end + 1;
+    }
+    s_reporting[element] = std::move(info);
+}
+
+bool endContainerReport() {
+    if (s_reporting == s_containers) {
+        s_containerChanges = 0;
+        return false;
+    }
+    // A query that resizes its own container could flip back and forth:
+    // after a few restyles in a row keep what the last one gave
+    if (++s_containerChanges > 4) {
+        s_containers.swap(s_reporting);
+        return false;
+    }
+    s_containers.swap(s_reporting);
+    noteDomMutation();
+    return true;
+}
+
+void clearContainers() {
+    s_containers.clear();
+    s_reporting.clear();
+    s_containerChanges = 0;
 }
 
 MediaQueryList::~MediaQueryList() = default;

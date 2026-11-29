@@ -2127,6 +2127,7 @@ void parseWithWebCore(const std::string& html) {
 static void commitPageLoad(int tabId, PageLoad& load) {
     PageResources& res = g_pageResources[tabId];
     updateMediaViewport();
+    Zepra::WebCore::clearContainers();  // the old page's elements are going
     // CRITICAL: Cancel this tab's pending image loads before clearing its layout boxes
     // Prevents use-after-free when worker threads hold stale pointers; other
     // tabs keep their boxes (and their loads) in Tab::layoutRoot
@@ -4628,6 +4629,8 @@ static void layoutPage() {
     ZepraBrowser::layoutBlock(*g_layoutRoot, frame.layoutWidth, 0);
     g_layoutPending = false;
     g_layoutPass++;
+    // Container queries see the containers' new sizes (restyling next frame)
+    ZepraBrowser::reportPageContainers(*g_layoutRoot, [](DOMElement* e) { return g_cssEngine ? g_cssEngine->getComputedStyle(e) : nullptr; });
 }
 
 static Tab* activeTab() {

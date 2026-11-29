@@ -490,6 +490,8 @@ public:
     std::string placeItems;         // center, stretch, etc.
     std::string placeContent;       // center, space-between, etc.
     std::string isolation;          // auto, isolate
+    std::string containerType;      // normal, size, inline-size (container queries)
+    std::string containerName;      // none or names
     std::string mixBlendMode;       // normal, multiply, ... ("" = normal)
     std::string willChange;         // auto, transform, opacity
     std::string content;            // for ::before/::after

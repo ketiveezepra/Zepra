@@ -14,11 +14,27 @@
 
 #pragma once
 
+#include <functional>
+
+namespace Zepra::WebCore {
+class DOMElement;
+class CSSComputedStyle;
+}
+
 namespace ZepraBrowser {
+
+struct LayoutBox;
 
 /// Updates the media environment; when a query of the page now matches
 /// differently the DOM version is bumped and the next frame restyles
 void updatePageMediaEnvironment(double viewportWidth, double viewportHeight, double devicePixelRatio,
                                 double screenWidth, double screenHeight);
+
+/// After a layout: reports the page's size containers (container-type size
+/// or inline-size) and their content boxes to container queries. When their
+/// sizes changed since the last report the DOM version is bumped, so the next
+/// frame restyles. Does nothing on pages without @container rules.
+void reportPageContainers(const LayoutBox& root,
+                          const std::function<const Zepra::WebCore::CSSComputedStyle*(Zepra::WebCore::DOMElement*)>& styleOf);
 
 }  // namespace ZepraBrowser

@@ -1708,6 +1708,16 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "isolation") { style.isolation = value; }
+    else if (property == "container-type") { style.containerType = value; }
+    else if (property == "container-name") { style.containerName = value; }
+    else if (property == "container") {  // <name> [/ <type>]
+        size_t slash = value.find('/');
+        auto parts = splitValues(value.substr(0, slash));
+        auto type = slash == std::string::npos ? std::vector<std::string>{} : splitValues(value.substr(slash + 1));
+        style.containerType = type.empty() ? "normal" : type[0];
+        style.containerName = parts.empty() ? "none" : parts[0];
+        for (size_t i = 1; i < parts.size(); i++) style.containerName += " " + parts[i];
+    }
     else if (property == "mix-blend-mode") { style.mixBlendMode = value; }
     else if (property == "will-change") { style.willChange = value; }
     else if (property == "content") { style.content = value; }

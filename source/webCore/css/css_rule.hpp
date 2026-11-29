@@ -93,6 +93,14 @@ public:
     void setMedia(std::vector<std::shared_ptr<const MediaQueryList>> media) { media_ = std::move(media); }
     bool mediaMatches() const { return allMediaMatch(media_); }
 
+    /// The `@container` queries this rule sits inside; the cascade uses the
+    /// rule for an element only while all of them hold for its containers
+    const std::vector<std::shared_ptr<const ContainerQuery>>& containers() const { return containers_; }
+    void setContainers(std::vector<std::shared_ptr<const ContainerQuery>> c) { containers_ = std::move(c); }
+    bool containerMatches(const DOMElement* element) const {
+        return containers_.empty() || allContainersMatch(containers_, element);
+    }
+
     /// The cascade layer the rule sits in, as a dotted path ("base",
     /// "framework.utilities"); empty when it is not in a layer
     const std::string& layer() const { return layer_; }
@@ -103,6 +111,7 @@ private:
     std::string layer_;
     std::unique_ptr<CSSStyleDeclaration> style_;
     std::vector<std::shared_ptr<const MediaQueryList>> media_;
+    std::vector<std::shared_ptr<const ContainerQuery>> containers_;
 };
 
 /**

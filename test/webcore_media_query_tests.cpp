@@ -588,3 +588,67 @@ TEST_F(MediaQueryTest, WindowResizeEventFiresWhenTheViewportSizeChanges) {
     page.script->evaluateMediaQueries();      // once per change
     EXPECT_EQ(page.eval("sizes.join('|')"), "resize true");
 }
+
+// ---------------------------------------------------------------------------
+// Container queries
+// ---------------------------------------------------------------------------
+
+TEST(ContainerQueryTest, ParsesNamesAndConditions) {
+    auto q = ContainerQuery::parse("card (min-width: 400px)");
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(q->name(), "card");
+    EXPECT_EQ(q->conditionText(), "(min-width: 400px)");
+    q = ContainerQuery::parse("(inline-size > 30em) and (orientation: landscape)");
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(q->name(), "");
+    EXPECT_NE(ContainerQuery::parse("sidebar style(--compact: true)"), nullptr);  // parses; unknown
+    EXPECT_NE(ContainerQuery::parse("not (width < 10px)"), nullptr);
+    EXPECT_EQ(ContainerQuery::parse(""), nullptr);
+    EXPECT_EQ(ContainerQuery::parse("card"), nullptr);
+    EXPECT_EQ(ContainerQuery::parse("(width > 10px) or"), nullptr);
+    EXPECT_TRUE(containerQueriesUsed());
+}
+
+TEST_F(MediaCascadeTest, ContainerQueriesFollowTheReportedContainer) {
+    clearContainers();
+    HTMLParser parser;
+    doc = parser.parse("<!DOCTYPE html><html><body><main id='m'><section id='c'><p id='p'>x</p></section></main>"
+                       "<p id='o'>outside</p></body></html>");
+    css = std::make_unique<CSSEngine>();
+    css->initialize(doc.get());
+    css->addStyleSheet(ZepraUAStylesheet::getStylesheet(), StyleOrigin::UserAgent);
+    css->addStyleSheet("#m { container: page / size } #c { container-type: inline-size; container-name: card }"
+                       "p { color: green }"
+                       "@container card (min-width: 400px) { p { color: blue } }"
+                       "@container (min-height: 10px) { #p { background-color: red } }"
+                       "@container page (min-height: 100px) { #p { border-left-color: blue } }"
+                       "@container card style(--x: 1) { p { color: red } }",
+                       StyleOrigin::Author);
+    css->computeStyles();
+    DOMElement* m = doc->getElementById("m");
+    DOMElement* c = doc->getElementById("c");
+    const CSSComputedStyle* cs = css->getComputedStyle(c);
+    ASSERT_NE(cs, nullptr);
+    EXPECT_EQ(cs->containerType, "inline-size");
+    EXPECT_EQ(cs->containerName, "card");
+    EXPECT_EQ(css->getComputedStyle(m)->containerType, "size");
+    EXPECT_EQ(css->getComputedStyle(m)->containerName, "page");
+    EXPECT_EQ(color("p"), kGreen);   // no layout yet: no container
+    auto report = [&](double cw) {
+        beginContainerReport();
+        reportContainer(m, "size", "page", 800, 600);
+        reportContainer(c, "inline-size", "card", cw, 50);
+        return endContainerReport();
+    };
+    EXPECT_TRUE(report(500));
+    EXPECT_EQ(color("p"), kBlue);
+    EXPECT_EQ(color("o"), kGreen);   // not inside the container
+    const CSSComputedStyle* ps = css->getComputedStyle(doc->getElementById("p"));
+    // (min-height) skips the inline-size card and finds the size container
+    EXPECT_EQ(ps->backgroundColor.r, 255);
+    EXPECT_EQ(ps->borderLeftColor.b, 255);
+    EXPECT_FALSE(report(500));       // unchanged: no restyle
+    EXPECT_TRUE(report(300));
+    EXPECT_EQ(color("p"), kGreen);
+    clearContainers();
+}

@@ -7,8 +7,14 @@
 
 #include "media_environment.hpp"
 #include "css/media_query.hpp"
+#include "css/css_computed_style.hpp"
+#include "browser/layout_engine.h"
+#include "browser/dom.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <unordered_set>
+#include <vector>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -121,6 +127,39 @@ void updatePageMediaEnvironment(double viewportWidth, double viewportHeight, dou
         env.prefersContrast = static_cast<MediaEnvironment::Contrast>(p.contrast.load());
     }
     Zepra::WebCore::setMediaEnvironment(env);
+}
+
+void reportPageContainers(const LayoutBox& root,
+                          const std::function<const Zepra::WebCore::CSSComputedStyle*(Zepra::WebCore::DOMElement*)>& styleOf) {
+    if (!Zepra::WebCore::containerQueriesUsed()) return;
+    // Only when the layout may have moved something: a new tree or a new size
+    static const LayoutBox* lastRoot = nullptr;
+    static float lastWidth = -1, lastHeight = -1;
+    static uint64_t lastDom = 0;
+    uint64_t dom = Zepra::WebCore::domMutationVersion();
+    if (&root == lastRoot && root.width == lastWidth && root.height == lastHeight && dom == lastDom) return;
+    lastRoot = &root;
+    lastWidth = root.width;
+    lastHeight = root.height;
+    lastDom = dom;
+
+    Zepra::WebCore::beginContainerReport();
+    std::unordered_set<const Zepra::WebCore::DOMElement*> seen;
+    std::function<void(const LayoutBox&)> visit = [&](const LayoutBox& box) {
+        Zepra::WebCore::DOMElement* element = box.domElement;
+        // An element's first box is its principal box
+        if (element && seen.insert(element).second) {
+            const Zepra::WebCore::CSSComputedStyle* style = styleOf(element);
+            if (style && (style->containerType == "size" || style->containerType == "inline-size")) {
+                double w = box.width - box.paddingLeft - box.paddingRight - box.borderLeft - box.borderRight;
+                double h = box.height - box.paddingTop - box.paddingBottom - box.borderTop - box.borderBottom;
+                Zepra::WebCore::reportContainer(element, style->containerType, style->containerName, w, h);
+            }
+        }
+        for (const LayoutBox& child : box.children) visit(child);
+    };
+    visit(root);
+    if (Zepra::WebCore::endContainerReport()) lastDom = Zepra::WebCore::domMutationVersion();
 }
 
 }  // namespace ZepraBrowser
