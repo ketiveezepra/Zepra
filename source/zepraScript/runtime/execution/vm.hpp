@@ -309,7 +309,7 @@ public:
      * `prototype`, so `Array.prototype.x = ...` is seen by every array, and
      * methods on primitives resolve here without a global lookup.
      */
-    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, Count };
+    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, BigInt, Count };
     Object* intrinsic(Intrinsic kind);
 
     /**

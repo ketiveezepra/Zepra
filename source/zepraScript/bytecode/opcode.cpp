@@ -20,6 +20,7 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_DUP_X2: return "DUP_X2";
         case Opcode::OP_PICK: return "PICK";
         case Opcode::OP_TO_NUMBER: return "TO_NUMBER";
+        case Opcode::OP_TO_NUMERIC: return "TO_NUMERIC";
         case Opcode::OP_DELETE_ELEMENT: return "DELETE_ELEMENT";
         case Opcode::OP_CALL_WITH_THIS: return "CALL_WITH_THIS";
         case Opcode::OP_CALL_SPREAD: return "CALL_SPREAD";

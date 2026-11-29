@@ -266,8 +266,15 @@ Runtime::Value ObjectBuiltin::create(const Runtime::FunctionCallInfo& info) {
 
 // Object.getPrototypeOf(obj)
 Runtime::Value ObjectBuiltin::getPrototypeOf(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::null();
+    const Runtime::Value target = info.argument(0);
+    if (target.isNullOrUndefined()) {
+        throw Runtime::JSError("TypeError", "Cannot convert undefined or null to object");
+    }
+    // A primitive (BigInts included) answers with its wrapper's prototype
+    if (!target.isObject() || target.isBigInt()) {
+        Runtime::VM* vm = Runtime::VM::current();
+        Runtime::Object* proto = vm ? vm->primitivePrototypeOf(target) : nullptr;
+        return proto ? Runtime::Value::object(proto) : Runtime::Value::null();
     }
     
     Runtime::Object* proto = prototypeOf(info.argument(0).asObject());

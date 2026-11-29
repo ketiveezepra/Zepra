@@ -14,6 +14,7 @@
  * globals; its blocks get locals like any function.
  */
 
+#include "runtime/builtins_api/bigint_object.hpp"
 #include "bytecode/bytecode_generator.hpp"
 #include <algorithm>
 #include <cstring>
@@ -206,6 +207,12 @@ bool staticPropertyKey(const Frontend::Expression* key, std::string& out) {
         }
         if (std::holds_alternative<double>(value)) {
             out = Runtime::Value::number(std::get<double>(value)).toString();
+            return true;
+        }
+        if (std::holds_alternative<Frontend::BigIntLiteral>(value)) {   // { 1n: x } is "1"
+            Runtime::BigInt big;
+            Runtime::BigInt::parse(std::get<Frontend::BigIntLiteral>(value).digits, big);
+            out = big.toString(10);
             return true;
         }
     }
@@ -1915,6 +1922,10 @@ void BytecodeGenerator::compileLiteral(const Frontend::LiteralExpr* expr) {
 
     if (std::holds_alternative<double>(value)) {
         emitConstant(Runtime::Value::number(std::get<double>(value)));
+    } else if (std::holds_alternative<Frontend::BigIntLiteral>(value)) {
+        Runtime::BigInt big;
+        Runtime::BigInt::parse(std::get<Frontend::BigIntLiteral>(value).digits, big);
+        emitConstant(Runtime::Value::bigint(new Runtime::BigIntObject(std::move(big))));
     } else if (std::holds_alternative<std::string>(value)) {
         size_t index = nameConstant(std::get<std::string>(value));
         if (index <= 255) {
@@ -2230,7 +2241,7 @@ void BytecodeGenerator::compileUpdateExpression(const Frontend::UpdateExpr* expr
 
     if (const std::string* name = identifierName(arg)) {
         compileIdentifier(static_cast<const Frontend::IdentifierExpr*>(arg));
-        emit(Opcode::OP_TO_NUMBER);
+        emit(Opcode::OP_TO_NUMERIC);
         if (!isPrefix) emit(Opcode::OP_DUP);   // [old, old]
         emit(step);                             // [(old), new]
         emitStoreVariable(*name);
@@ -2251,7 +2262,7 @@ void BytecodeGenerator::compileUpdateExpression(const Frontend::UpdateExpr* expr
         compileExpression(member->property());
         emit(Opcode::OP_DUP2);                      // [obj, key, obj, key]
         emit(Opcode::OP_GET_ELEMENT);               // [obj, key, old]
-        emit(Opcode::OP_TO_NUMBER);
+        emit(Opcode::OP_TO_NUMERIC);
         if (!isPrefix) emit(Opcode::OP_DUP_X2);     // [old, obj, key, old]
         emit(step);
         emit(Opcode::OP_SET_ELEMENT);
@@ -2259,7 +2270,7 @@ void BytecodeGenerator::compileUpdateExpression(const Frontend::UpdateExpr* expr
         const std::string& name = static_cast<const Frontend::IdentifierExpr*>(member->property())->name();
         emit(Opcode::OP_DUP);                       // [obj, obj]
         emitNameOperand(Opcode::OP_GET_PROPERTY, name);  // [obj, old]
-        emit(Opcode::OP_TO_NUMBER);
+        emit(Opcode::OP_TO_NUMERIC);
         if (!isPrefix) emit(Opcode::OP_DUP_X1);     // [old, obj, old]
         emit(step);
         emitNameOperand(Opcode::OP_SET_PROPERTY, name);

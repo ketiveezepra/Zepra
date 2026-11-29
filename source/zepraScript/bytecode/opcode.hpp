@@ -179,6 +179,8 @@ enum class Opcode : uint8 {
     OP_WIDE,              // prefix: the next instruction's first u16 operand (a constant
                           // index) is a u32 instead; only emitted past 65535 constants
 
+    OP_TO_NUMERIC,        // [x] -> [ToNumeric(x)]: a number, or a BigInt as it is (x++ / x--)
+
     // End marker
     OP_END
 };

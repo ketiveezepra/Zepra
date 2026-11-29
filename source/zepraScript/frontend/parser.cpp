@@ -399,6 +399,9 @@ ExprPtr Parser::parsePropertyKey(bool& computed) {
         return std::make_unique<LiteralExpr>(previousToken_.value, previousToken_.start);
     }
     if (match(TokenType::Number)) {
+        if (previousToken_.isBigInt) {
+            return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
+        }
         return std::make_unique<LiteralExpr>(previousToken_.numericValue, previousToken_.start);
     }
     if (isPropertyName(currentToken_.type)) {
@@ -1499,6 +1502,9 @@ ExprPtr Parser::parsePrimaryExpression() {
     }
     // Literals
     if (match(TokenType::Number)) {
+        if (previousToken_.isBigInt) {
+            return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
+        }
         return std::make_unique<LiteralExpr>(previousToken_.numericValue, previousToken_.start);
     }
     if (match(TokenType::String)) {

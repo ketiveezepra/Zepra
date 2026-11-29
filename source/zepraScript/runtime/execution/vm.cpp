@@ -17,6 +17,8 @@
 #include "builtins/console.hpp"
 #include "builtins/math.hpp"
 #include "builtins/generator.hpp"
+#include "builtins/bigint.hpp"
+#include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/handles/module_loader.hpp"
 #include "bytecode/bytecode_generator.hpp"
 #include "frontend/source_code.hpp"
@@ -417,7 +419,7 @@ Value VM::toPrimitive(const Value& value, bool preferString) {
 // last for `+` and `==`): an object's [Symbol.toPrimitive](hint) when it has
 // one; otherwise valueOf/toString, where a Date treats "default" as "string"
 Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
-    if (!value.isObject()) return value;
+    if (!value.isObject() || value.isBigInt()) return value;   // a BigInt is a primitive
     Value exotic = getProperty(value, symbolPropertyKey(WellKnownSymbols::ToPrimitive));
     if (exotic.isObject() && exotic.asObject()->isFunction()) {
         Value result = executeCallback(static_cast<Function*>(exotic.asObject()), value,
@@ -453,8 +455,8 @@ Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
 }
 
 void VM::toPrimitiveOperands(Value& a, Value& b) {
-    if (a.isObject()) a = toPrimitive(a, false);
-    if (b.isObject()) b = toPrimitive(b, false);
+    if (a.isObject() && !a.isBigInt()) a = toPrimitive(a, false);
+    if (b.isObject() && !b.isBigInt()) b = toPrimitive(b, false);
 }
 
 void VM::setGlobalObject(Object* object) {
@@ -764,7 +766,7 @@ void VM::dispatch(Opcode op) {
             Value b = pop();
             Value a = pop();
             toPrimitiveOperands(a, b);
-            push(Value::number(std::pow(a.toNumber(), b.toNumber())));
+            push(Value::power(a, b));
             break;
         }
 
@@ -1468,6 +1470,12 @@ void VM::dispatch(Opcode op) {
             push(Value::number(toPrimitive(pop(), false).toNumber()));
             break;
 
+        case Opcode::OP_TO_NUMERIC: {
+            Value primitive = toPrimitive(pop(), false);
+            push(primitive.isBigInt() ? primitive : Value::number(primitive.toNumber()));
+            break;
+        }
+
         case Opcode::OP_DELETE_ELEMENT: {
             Value key = pop();
             Value target = pop();
@@ -1676,6 +1684,10 @@ void VM::dispatch(Opcode op) {
         // Arithmetic increment/decrement
         case Opcode::OP_INCREMENT: {
             Value val = pop();
+            if (val.isBigInt()) {
+                push(Value::add(val, Value::bigint(new BigIntObject(int64_t(1)))));
+                break;
+            }
             if (!val.isNumber()) {
                 throw std::runtime_error("Cannot increment non-number value");
             }
@@ -1684,6 +1696,10 @@ void VM::dispatch(Opcode op) {
         }
         case Opcode::OP_DECREMENT: {
             Value val = pop();
+            if (val.isBigInt()) {
+                push(Value::subtract(val, Value::bigint(new BigIntObject(int64_t(1)))));
+                break;
+            }
             if (!val.isNumber()) {
                 throw std::runtime_error("Cannot decrement non-number value");
             }
@@ -2310,6 +2326,7 @@ Object* VM::primitivePrototype(const Value& value) {
     if (value.isNumber()) return intrinsic(Intrinsic::Number);
     if (value.isBoolean()) return intrinsic(Intrinsic::Boolean);
     if (value.isSymbol()) return intrinsic(Intrinsic::Symbol);
+    if (value.isBigInt()) return intrinsic(Intrinsic::BigInt);
     return nullptr;
 }
 
@@ -2346,6 +2363,9 @@ Object* VM::intrinsic(Intrinsic kind) {
             break;
         case Intrinsic::Iterator:
             slot = Builtins::IteratorBuiltin::createIteratorPrototype();
+            break;
+        case Intrinsic::BigInt:
+            slot = Builtins::BigIntBuiltin::createBigIntPrototype();
             break;
         case Intrinsic::Promise:
             slot = Builtins::PromiseBuiltin::createPromisePrototype();
@@ -2467,6 +2487,11 @@ Value VM::getProperty(const Value& target, const std::string& name) {
 }
 
 Value VM::getProperty(const Value& target, const std::string& name, const Value& receiver) {
+    if (target.isBigInt()) {
+        // A primitive: its methods come from BigInt.prototype
+        Value value;
+        return readProperty(intrinsic(Intrinsic::BigInt), receiver, name, value) ? value : Value::undefined();
+    }
     if (target.isObject()) {
         Object* obj = target.asObject();
         if (obj->objectType() == ObjectType::Proxy) {
@@ -2550,7 +2575,7 @@ Value VM::getElement(const Value& target, const Value& key) {
 // obj.name = value: a setter on the object or its prototype chain takes the
 // assignment; assigning to a primitive's property does nothing.
 void VM::setProperty(const Value& target, const std::string& name, const Value& value) {
-    if (!target.isObject()) {
+    if (!target.isObject() || target.isBigInt()) {
         if (target.isNull() || target.isUndefined()) {
             throw std::runtime_error("Cannot set properties of " + describeForError(target) +
                                      " (setting '" + name + "')");
