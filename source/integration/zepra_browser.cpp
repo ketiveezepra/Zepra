@@ -82,6 +82,8 @@
 #include "load_trace.hpp"
 #include "fetch_pool.hpp"
 #include "page_styles.hpp"
+#include "user_data.hpp"
+#include "downloads.hpp"
 #include "nxgfx/canvas2d/canvas_context.h"
 #include "nxgfx/webgl/webgl_context.h"
 using namespace Zepra::WebCore;
@@ -277,6 +279,14 @@ struct Tab {
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
     std::string pendingUrl;         // URL to load when tab becomes active
+
+    // Session history: the pages Back and Forward go to
+    std::vector<std::string> backStack;
+    std::vector<std::string> forwardStack;
+    // The page shown before the navigation under way (restored when it turns out to be a download)
+    std::string previousUrl;
+    std::string previousTitle;
+    bool pushedBack = false;        // the navigation under way pushed previousUrl on backStack
     
     // Per-tab console log: entries with their formatted values (DevTools expands them)
     std::vector<Zepra::WebCore::ConsoleMessage> consoleLog;
@@ -325,34 +335,13 @@ static int g_nextTabId = 2;
 std::string urlEncode(const std::string& str);
 std::string getContentType(const std::string& path);
 
-// Search engine selection
-enum class SearchEngine {
-    Ketivee = 0,  // Default
-    Google,
-    Bing,
-    DuckDuckGo,
-    Yahoo
-};
+// The user's settings (search engine, home page, ...), saved in the profile folder
+static ZepraBrowser::UserData::Settings g_settings;
 
-static SearchEngine g_searchEngine = SearchEngine::Ketivee;
-
-// Get search URL for query based on selected engine
+// Search URL for a query on the chosen search engine
 std::string getSearchUrl(const std::string& query) {
-    std::string encoded = urlEncode(query);
-    
-    switch (g_searchEngine) {
-        case SearchEngine::Google:
-            return "https://www.google.com/search?q=" + encoded;
-        case SearchEngine::Bing:
-            return "https://www.bing.com/search?q=" + encoded;
-        case SearchEngine::DuckDuckGo:
-            return "https://duckduckgo.com/?q=" + encoded;
-        case SearchEngine::Yahoo:
-            return "https://search.yahoo.com/search?p=" + encoded;
-        case SearchEngine::Ketivee:
-        default:
-            return "https://ketivee.com/search?q=" + encoded;
-    }
+    using namespace ZepraBrowser::UserData;
+    return buildSearchUrl(searchEngineById(g_settings.searchEngine), query);
 }
 
 // ============================================================================
@@ -389,8 +378,8 @@ ZepraBrowser::MouseHandler g_mouseHandler;
 // Tab suspender (multi-level: ACTIVE → SLEEP → LIGHT_SLEEP → DEEP_SLEEP)
 ZepraBrowser::TabSuspender g_tabSuspender;
 
-// Download manager
-zepra::DownloadManager g_downloadManager;
+// Downloads (source/integration/downloads.cpp)
+static ZepraBrowser::Downloads::Manager g_downloads;
 
 // Focus state
 using ZepraBrowser::LayoutBox;
@@ -475,6 +464,10 @@ struct PageLoadResult {
     std::string title;
     std::string content;
     std::string error;
+    // The answer is a file to save (attachment, or a type the browser does not show)
+    bool download = false;
+    std::string mimeType;
+    std::string contentDisposition;
 };
 static std::vector<PageLoadResult> g_loadResults;
 
@@ -4586,6 +4579,7 @@ enum class SidebarPanel {
     Dashboard,      // User profile + quick access
     Bookmarks,      // Saved bookmarks
     History,        // Browsing history
+    Downloads,      // Downloads
     Shortcuts,      // Pin pages, add shortcuts
     Settings,       // Browser settings
     WebView,        // Developer WebView tools
@@ -4610,6 +4604,8 @@ static std::vector<PinnedPage> g_pinnedPages;
 static std::vector<Shortcut> g_shortcuts;
 static std::vector<std::string> g_recentPages;  // Last 10 visited URLs
 
+std::string parseSmartUrl(const std::string& input);
+#include "../UI/browser/browser_panels.hpp"
 #include "../UI/browser/top_navigation.hpp"
 
 #if 0 // Old UI implementation extracted to UI/browser/top_navigation.hpp
@@ -4940,229 +4936,6 @@ void renderTopBar() {
 // LEFT FLOATING SIDEBAR (per reference design)
 // ============================================================================
 
-void renderLeftSidebar() {
-    if (!g_leftSidebarVisible) return;
-    
-    float sidebarW = g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
-    float sidebarX = 0;
-    float sidebarY = TOPBAR_HEIGHT;
-    float sidebarH = g_height - sidebarY;
-    
-    // Floating sidebar background - rose/beige gradient like reference
-    gfx::gradient(sidebarX, sidebarY, sidebarW + 4, sidebarH, 0xD4A5A5, 0xC8A8A8);
-    gfx::rect(sidebarX + sidebarW, sidebarY, 1, sidebarH, 0xB89898);
-    
-    float iconX = 12;
-    float iconY = sidebarY + 16;
-    float iconSize = 36;
-    
-    // ===== DASHBOARD / PROFILE SECTION =====
-    // User avatar (circle with gradient background)
-    bool dashHover = hit(iconX, iconY, iconSize, iconSize);
-    gfx::circle(iconX + iconSize/2, iconY + iconSize/2, iconSize/2, 
-                dashHover ? g_theme.accent : 0xE8B4D8);
-    // Profile icon
-    svg("avtar.svg", iconX + 6, iconY + 6, 24, 0xFFFFFF);
-    
-    if (g_leftSidebarExpanded) {
-        text("Dashboard", iconX + 50, iconY + 24, g_theme.text_primary, 13.0f);
-    }
-    iconY += 48;
-    
-    // ===== MAIN PANELS (Bookmarks, History) =====
-    struct SidebarItem {
-        const char* icon;
-        SidebarPanel panel;
-        const char* label;
-    };
-    
-    SidebarItem mainItems[] = {
-        {"bookmark.svg", SidebarPanel::Bookmarks, "Bookmarks"},
-        {"history.svg", SidebarPanel::History, "History"},
-    };
-    
-    for (const auto& item : mainItems) {
-        bool active = (g_activeSidebarPanel == item.panel);
-        bool hover = hit(iconX, iconY, sidebarW - 16, 32);
-        
-        // Background
-        if (active) {
-            gfx::rrect(iconX - 4, iconY - 2, sidebarW - 8, 36, 8, 0xFFFFFF, 40);
-        } else if (hover) {
-            gfx::rrect(iconX - 4, iconY - 2, sidebarW - 8, 36, 8, 0xFFFFFF, 20);
-        }
-        
-        // SVG Icon
-        svg(item.icon, iconX + 4, iconY + 4, 24, active ? 0xFFFFFF : 0x4A3030);
-        
-        // Label
-        if (g_leftSidebarExpanded) {
-            text(item.label, iconX + 40, iconY + 22, 
-                 active ? 0xFFFFFF : 0x4A3030, 12.0f);
-        }
-        
-        iconY += 40;
-    }
-    
-    // ===== WEB APPS SECTION =====
-    iconY += 8;
-    if (g_leftSidebarExpanded) {
-        gfx::rect(iconX, iconY, sidebarW - 24, 1, 0xB89898);
-        iconY += 16;
-        text("Web Apps", iconX, iconY + 6, 0x7A5A5A, 10.0f);
-        iconY += 20;
-        
-        // Ketivee ecosystem web apps
-        struct WebApp { const char* icon; const char* label; const char* url; uint32_t color; };
-        WebApp apps[] = {
-            {"Calendar.svg", "Calendar", "https://calendar.ketivee.com", 0x4285F4},
-            {"MialInbox.svg", "Mail", "https://mail.ketivee.com", 0xEA4335},
-            {"creative.svg", "Workspace", "https://app.ketivee.com", 0x34A853},
-            {"docs.svg", "Docs", "https://docs.ketivee.com", 0x4285F4},
-            {"DebitCard.svg", "Pay", "https://pay.ketivee.com", 0xFBBC05},
-            {"KetiveeStudio.svg", "Studio", "https://studio.ketivee.com", 0x9B8BBB},
-        };
-        
-        for (int i = 0; i < 6; i++) {
-            bool appHover = hit(iconX, iconY, sidebarW - 16, 28);
-            
-            if (appHover) {
-                gfx::rrect(iconX - 4, iconY - 2, sidebarW - 8, 32, 6, 0xFFFFFF, 30);
-            }
-            
-            // Small colored circle + icon
-            gfx::circle(iconX + 12, iconY + 12, 10, apps[i].color);
-            svg(apps[i].icon, iconX + 4, iconY + 4, 16, 0xFFFFFF);
-            
-            // Label
-            text(apps[i].label, iconX + 30, iconY + 18, 0x4A3030, 11.0f);
-            
-            iconY += 32;
-        }
-    } else {
-        // Collapsed - show small app icons grid
-        iconY += 4;
-        gfx::rect(iconX, iconY, sidebarW - 24, 1, 0xB89898);
-        iconY += 12;
-        
-        uint32_t colors[] = {0x4285F4, 0xEA4335, 0x34A853, 0x4285F4, 0xFBBC05, 0x9B8BBB};
-        for (int i = 0; i < 6; i++) {
-            float row = i / 2;
-            float col = i % 2;
-            float appX = iconX + col * 20;
-            float appY = iconY + row * 24;
-            gfx::circle(appX + 8, appY + 8, 8, colors[i]);
-        }
-        iconY += 80;
-    }
-    
-    // ===== EXPANDED PANEL CONTENT =====
-    if (g_leftSidebarExpanded && g_activeSidebarPanel != SidebarPanel::NoPanel) {
-        iconY += 8;
-        gfx::rect(iconX, iconY, sidebarW - 24, 1, g_theme.border);
-        iconY += 12;
-        
-        float contentX = iconX + 4;
-        float contentW = sidebarW - 32;
-        
-        switch (g_activeSidebarPanel) {
-            case SidebarPanel::Bookmarks:
-                // Pinned pages section
-                svg("star.svg", contentX - 2, iconY - 2, 16, g_theme.text_secondary);
-                text("Pinned", contentX + 18, iconY + 14, g_theme.text_secondary, 11.0f);
-                iconY += 24;
-                
-                if (g_pinnedPages.empty()) {
-                    text("No pinned pages", contentX + 8, iconY + 14, g_theme.text_placeholder, 11.0f);
-                    iconY += 24;
-                } else {
-                    for (const auto& pin : g_pinnedPages) {
-                        gfx::rrect(contentX, iconY, contentW, 28, 6, g_theme.bg_tertiary);
-                        text(pin.title, contentX + 8, iconY + 18, g_theme.text_primary, 11.0f);
-                        iconY += 32;
-                        if (iconY > g_height - 200) break;
-                    }
-                }
-                
-                // Shortcuts
-                iconY += 8;
-                svg("star.svg", contentX - 2, iconY - 2, 16, g_theme.accent);
-                text("Shortcuts", contentX + 18, iconY + 14, g_theme.text_secondary, 11.0f);
-                iconY += 24;
-                
-                if (g_shortcuts.empty()) {
-                    gfx::rrect(contentX, iconY, contentW, 28, 6, g_theme.bg_tertiary);
-                    text("+ Add from Settings", contentX + 8, iconY + 18, g_theme.accent, 11.0f);
-                    iconY += 32;
-                } else {
-                    for (const auto& sc : g_shortcuts) {
-                        gfx::rrect(contentX, iconY, contentW, 28, 6, g_theme.bg_tertiary);
-                        text(sc.name, contentX + 8, iconY + 18, g_theme.text_primary, 11.0f);
-                        iconY += 32;
-                        if (iconY > g_height - 200) break;
-                    }
-                }
-                break;
-                
-            case SidebarPanel::History:
-                text("Recent Pages", contentX, iconY + 14, g_theme.text_secondary, 11.0f);
-                iconY += 24;
-                
-                if (g_recentPages.empty()) {
-                    text("No recent pages", contentX + 8, iconY + 14, g_theme.text_placeholder, 11.0f);
-                } else {
-                    for (const auto& url : g_recentPages) {
-                        gfx::rrect(contentX, iconY, contentW, 28, 6, g_theme.bg_tertiary);
-                        // Show just domain
-                        std::string display = url;
-                        if (url.find("://") != std::string::npos) {
-                            size_t start = url.find("://") + 3;
-                            size_t end = url.find("/", start);
-                            display = url.substr(start, end - start);
-                        }
-                        if (display.length() > 20) display = display.substr(0, 18) + "..";
-                        text(display, contentX + 8, iconY + 18, g_theme.text_primary, 11.0f);
-                        iconY += 32;
-                        if (iconY > g_height - 200) break;
-                    }
-                }
-                break;
-                
-            default:
-                break;
-        }
-    }
-    
-    // ===== BOTTOM TOOL ICONS =====
-    float bottomY = g_height - 180;
-    gfx::rect(iconX, bottomY, sidebarW - 24, 1, g_theme.border);
-    bottomY += 16;
-    
-    SidebarItem bottomItems[] = {
-        {"globe.svg", SidebarPanel::Shortcuts, "URL"},
-        {"settings.svg", SidebarPanel::Settings, "Settings"},
-        {"devtool.svg", SidebarPanel::WebView, "WebView"},
-        {"help.svg", SidebarPanel::Help, "Help"},
-    };
-    
-    for (const auto& item : bottomItems) {
-        bool hover = hit(iconX, bottomY, sidebarW - 16, 28);
-        
-        if (hover) {
-            gfx::rrect(iconX - 4, bottomY - 2, sidebarW - 8, 32, 6, g_theme.bg_elevated);
-        }
-        
-        // SVG Icon
-        svg(item.icon, iconX + 4, bottomY + 2, 20, g_theme.text_secondary);
-        
-        if (g_leftSidebarExpanded) {
-            text(item.label, iconX + 32, bottomY + 18, g_theme.text_secondary, 11.0f);
-        }
-        
-        bottomY += 36;
-    }
-}
-
 // Sidebar
 void renderSidebar() {
     if (!g_sidebarVisible) return;
@@ -5241,6 +5014,23 @@ void render() {
                 loadTab->url = result.url;
             }
             loadTab->isLoading = false;
+            if (result.download) {
+                // A file, not a page: save it, and the tab stays on the page it showed
+                g_downloads.saveResponse(result.url, result.mimeType, result.contentDisposition,
+                                         std::move(result.content));
+                if (loadTab->pushedBack && !loadTab->backStack.empty()) loadTab->backStack.pop_back();
+                loadTab->pushedBack = false;
+                loadTab->url = loadTab->previousUrl;
+                loadTab->title = loadTab->previousTitle;
+                if (loadTab->id == g_activeTabId) {
+                    g_isLoading = false;
+                    g_asyncLoadPending = false;
+                    g_leftSidebarVisible = true;
+                    openPanel(SidebarPanel::Downloads);
+                }
+                continue;
+            }
+            if (result.error.empty()) recordHistoryVisit(result.url, result.title);
             if (loadTab->id != g_activeTabId) {
                 // The page globals belong to the active tab; load this one when it is selected
                 loadTab->pendingLoad = true;
@@ -5582,9 +5372,11 @@ void render() {
     // DevTools element highlight over the page (clipped to the content area)
     g_devTools.drawPageOverlay(devToolsPainter(), devToolsPage(), contentX, contentY, contentW, contentH);
 
-    // UI overlays - Reference design layout
-    renderTopBar();          // Top bar with centered search, left/right controls
-    renderLeftSidebar();     // Floating sidebar on LEFT with dashboard, bookmarks, history
+    // Browser UI: the top bar and the left rail register their click regions as they draw
+    userDataTick();
+    beginChromeFrame();
+    renderTopBar();          // Tabs, toolbar buttons, bookmarks bar
+    renderRail();            // Left rail: home, bookmarks, history, downloads, apps, settings
     
     // Docked DevTools panel (F12)
     if (g_devTools.visible()) {
@@ -5593,6 +5385,11 @@ void render() {
         g_devTools.draw(devToolsPainter(), devToolsPage(), panelX, panelY, g_width - panelX, g_devTools.height(),
                         g_mouseX, g_mouseY, g_mouseDown);
     }
+
+    // The rail's panel slides over the page (and DevTools)
+    renderPanel();
+    renderRailTooltip();
+    endChromeFrame();
 
     // Render context menu (if visible)
     auto& ctxMenu = g_mouseHandler.getContextMenu();
@@ -5918,6 +5715,11 @@ void openNewTab(const std::string& url, const NavigationPost* post) {
 
 void onNewTab() {
     openNewTab(ZepraBrowser::UI::kStartPageUrl);
+    // A new tab is for going somewhere: type the address right away
+    closePanel();
+    g_addressFocused = true;
+    g_searchFocused = false;
+    g_addressInput.clear();
 }
 
 void onCloseTab(int tabId) {
@@ -6051,10 +5853,33 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
     // Parse the input intelligently
     std::string url = parseSmartUrl(input);
     
+    // The browser's own pages open as panels
+    {
+        static const std::pair<const char*, SidebarPanel> panelUrls[] = {
+            {"zepra://settings", SidebarPanel::Settings}, {"zepra://history", SidebarPanel::History},
+            {"zepra://bookmarks", SidebarPanel::Bookmarks}, {"zepra://downloads", SidebarPanel::Downloads},
+            {"zepra://help", SidebarPanel::Help},
+        };
+        for (const auto& [panelUrl, panel] : panelUrls) {
+            if (url == panelUrl) {
+                g_leftSidebarVisible = true;
+                openPanel(panel);
+                return;
+            }
+        }
+    }
+    // A link to a file (.zip, .iso, ...) is downloaded, not loaded as a page
+    if (!post && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
+        ZepraBrowser::Downloads::hasDownloadExtension(url)) {
+        startDownload(url);
+        return;
+    }
+
     // Handle internal URLs
     bool isInternal = (url.find("zepra://") == 0);
     
     if (isInternal) {
+        if (Tab* t = activeTab()) noteNavigation(*t, url);
         g_currentUrl = url;
         g_displayUrl = "";
         g_pageContent = "";
@@ -6084,6 +5909,7 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
         // Async load for external URLs
         // Normalize (auto-add index.html for directories) synchronously
         url = normalizeUrl(url);
+        if (Tab* t = activeTab()) noteNavigation(*t, url);
         
         g_isLoading = true;
         g_loadError = "";
@@ -6162,6 +5988,18 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
                 result.title = std::move(pendingTitle);
                 result.content = std::move(pendingContent);
                 result.error = std::move(pendingError);
+                if (success && !postData) {
+                    std::string disposition;
+                    for (const auto& [name, value] : resp.headers) {
+                        if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
+                    }
+                    if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {
+                        result.download = true;
+                        result.mimeType = resp.contentType;
+                        result.contentDisposition = disposition;
+                        result.content = std::move(resp.data);
+                    }
+                }
                 g_loadResults.push_back(std::move(result));
             }
             
@@ -6289,81 +6127,15 @@ void handleClick(float mx, float my) {
         return;
     }
     
-    // ====== LEFT SIDEBAR CLICK HANDLING ======
-    if (g_leftSidebarVisible) {
-        float sidebarW = g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
-        float sidebarX = 0;
-        float sidebarY = TOPBAR_HEIGHT;
-        
-        // Check if click is in sidebar area
-        if (mx < sidebarW) {
-            float iconY = sidebarY + 16;
-            
-            // Dashboard click (avatar area)
-            if (hit(12, iconY, 36, 36)) {
-                if (g_activeSidebarPanel == SidebarPanel::Dashboard) {
-                    g_activeSidebarPanel = SidebarPanel::NoPanel;
-                    g_leftSidebarExpanded = false;
-                } else {
-                    g_activeSidebarPanel = SidebarPanel::Dashboard;
-                    g_leftSidebarExpanded = true;
-                }
-                return;
-            }
-            iconY += 48;
-            
-            // Main panels (Bookmarks, History)
-            SidebarPanel mainPanels[] = {
-                SidebarPanel::Bookmarks,
-                SidebarPanel::History
-            };
-            
-            for (SidebarPanel panel : mainPanels) {
-                if (hit(8, iconY - 2, sidebarW - 8, 36)) {
-                    if (g_activeSidebarPanel == panel) {
-                        g_activeSidebarPanel = SidebarPanel::NoPanel;
-                        g_leftSidebarExpanded = false;
-                    } else {
-                        g_activeSidebarPanel = panel;
-                        g_leftSidebarExpanded = true;
-                    }
-                    return;
-                }
-                iconY += 40;
-            }
-            
-            // Bottom tool icons (URL, Settings, WebView, Help)
-            float bottomY = g_height - 180 + 16;
-            SidebarPanel bottomPanels[] = {
-                SidebarPanel::Shortcuts,
-                SidebarPanel::Settings,
-                SidebarPanel::WebView,
-                SidebarPanel::Help
-            };
-            
-            for (SidebarPanel panel : bottomPanels) {
-                if (hit(8, bottomY - 2, sidebarW - 8, 32)) {
-                    g_activeSidebarPanel = panel;
-                    return;
-                }
-                bottomY += 36;
-            }
-            
-            // Clicked inside sidebar but not on a button - consume click
-            return;
-        }
+    // ====== BROWSER UI: rail, panels, toolbar buttons, bookmarks bar ======
+    g_panelField = PanelField::NoField;   // a field's own region focuses it again
+    if (handleChromeClick(mx, my)) return;
+    if (panelOpen()) {
+        // A click outside the panel closes it; on the page that is all it does
+        closePanel();
+        if (my > TOPBAR_HEIGHT) return;
     }
-    
-    // Top bar - sidebar toggle (left side)
-    float sidebarOffset = g_leftSidebarVisible ? 
-        (g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH) : 0;
-    float toggleX = sidebarOffset + 12;
-    float toggleY = (TOPBAR_HEIGHT - 28) / 2;
-    if (hit(toggleX, toggleY, 24, 24)) {
-        g_leftSidebarVisible = !g_leftSidebarVisible;
-        return;
-    }
-    
+
     // === UNIFIED TOP BAR CLICK HANDLING ===
     if (handleTopBarClick(mx, my)) {
         return;
@@ -6456,11 +6228,21 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     // DevTools text fields (console input, Network filter) take the keys while focused
     if (g_devTools.onKey(key, text, ctrl, shift, devToolsPage())) return;
 
+    // The open panel: its search/home page field, Escape to close
+    if (!g_addressFocused && handlePanelKey(key, text, ctrl)) return;
+
+    // Back / forward
+    if (alt && !ctrl && (key == NXRender::KeyCode::Left || key == NXRender::KeyCode::Right) &&
+        !g_addressFocused && !g_searchFocused) {
+        if (key == NXRender::KeyCode::Left) goBack(); else goForward();
+        return;
+    }
+
     // Then the page, while nothing in the browser's own UI has focus:
     // keydown/keypress, then typing into its focused field. A key the page
     // canceled or its field used goes no further, except the shortcuts the
     // browser keeps (new/close/switch tab, DevTools).
-    if (!g_addressFocused && !g_searchFocused && g_scriptContext && g_layoutRoot) {
+    if (!g_addressFocused && !g_searchFocused && g_panelField == PanelField::NoField && g_scriptContext && g_layoutRoot) {
         Zepra::WebCore::KeyResult result;
         if (key == NXRender::KeyCode::Unknown) {
             // Text without a key (IME, characters outside ASCII)
@@ -6611,12 +6393,14 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         g_addressFocused = true;
         g_searchFocused = false;
         g_addressInput = (g_currentUrl == "zepra://start") ? "" : g_currentUrl;
-    } else if (ctrl && key == KeyCode::B) {
-        // Toggle sidebar
-        g_sidebarVisible = !g_sidebarVisible;
-    } else if (key == KeyCode::F2) {
-        // Toggle sidebar with F2
-        g_sidebarVisible = !g_sidebarVisible;
+    } else if (ctrl && shift && key == KeyCode::B) {
+        // Ctrl+Shift+B - Show / hide the bookmarks bar
+        g_settings.showBookmarksBar = !g_settings.showBookmarksBar;
+        saveSettings();
+    } else if ((ctrl && key == KeyCode::B) || key == KeyCode::F2) {
+        // Ctrl+B / F2 - Show / hide the left rail
+        g_leftSidebarVisible = !g_leftSidebarVisible;
+        if (!g_leftSidebarVisible) closePanel();
     } else if (key == KeyCode::F5 || (ctrl && key == KeyCode::R)) {
         // F5 / Ctrl+R - Refresh page (on the start page this re-reads its files)
         if (!g_currentUrl.empty()) {
@@ -6640,16 +6424,16 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         // Ctrl+F - Find on page (TODO: implement find bar)
         std::cout << "[Browser] Ctrl+F: Find on page (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::H) {
-        // Ctrl+H - Open history (TODO: implement history page)
-        std::cout << "[Browser] Ctrl+H: History (TODO)" << std::endl;
-        onNavigate("zepra://history");
+        // Ctrl+H - History panel
+        g_leftSidebarVisible = true;
+        togglePanel(SidebarPanel::History);
     } else if (ctrl && key == KeyCode::J) {
-        // Ctrl+J - Open downloads
-        std::cout << "[Browser] Ctrl+J: Downloads" << std::endl;
-        onNavigate("zepra://downloads");
+        // Ctrl+J - Downloads panel
+        g_leftSidebarVisible = true;
+        togglePanel(SidebarPanel::Downloads);
     } else if (ctrl && key == KeyCode::D) {
-        // Ctrl+D - Bookmark current page (TODO: implement bookmarks)
-        std::cout << "[Browser] Ctrl+D: Bookmark page (TODO)" << std::endl;
+        // Ctrl+D - Bookmark the current page (again: remove it)
+        toggleBookmarkForCurrentPage();
     } else if (ctrl && (key == KeyCode::Plus || key == KeyCode::Equals)) {
         // Ctrl+Plus - Zoom in
         for (Tab& tab : g_tabs) {
@@ -7082,6 +6866,7 @@ void handleNXEvent(const NXRender::Event& event) {
                  g_selectPopup.wheel(-event.mouse.wheelDelta);
                  return;
              }
+             if (handlePanelWheel(x, y, event.mouse.wheelDelta)) return;
              if (g_devTools.onMouseWheel(x, y, event.mouse.wheelDelta)) return;
              // The innermost scroll container under the pointer that can
              // still move that way scrolls; otherwise the page does
@@ -7185,6 +6970,9 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << "Starting ZepraBrowser (NXRender Edition)..." << std::endl;
 
 
+    // The profile: settings, bookmarks, history, downloads list
+    initUserData();
+
     // Initialize NXRender (creates Window & GL Context)
     std::cout << "[Init] Creating NXRender window..." << std::flush;
     if (!NXRender::init(g_width, g_height)) {
@@ -7267,9 +7055,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         g_currentUrl = searchUrl; g_addressInput = searchUrl;
     });
     ::g_mouseHandler.onDownload([](const std::string& url) {
-        std::string filename = url.substr(url.find_last_of('/') + 1);
-        if (filename.empty()) filename = "download";
-        g_downloadManager.startDownload(url, filename);
+        startDownload(url);
     });
     ::g_tabSuspender.setVideoDetector([](int) -> bool { return false; });
     ::g_tabSuspender.setAudioDetector([](int) -> bool { return false; });
@@ -7371,6 +7157,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // Start Main Loop via NXRender
     std::cout << "Entering main loop..." << std::endl;
     NXRender::run();
+    saveHistoryNow();
     Zepra::WebCore::flushLocalStorage(true);
 
     // Cleanup

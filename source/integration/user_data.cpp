@@ -1,0 +1,424 @@
+// Copyright (c) 2025 KetiveeAI. All rights reserved.
+// Licensed under KPL-2.0. See LICENSE file for details.
+#include "user_data.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+namespace fs = std::filesystem;
+
+namespace ZepraBrowser::UserData {
+
+// ---------------------------------------------------------------------------
+// Profile folder and files
+// ---------------------------------------------------------------------------
+
+static std::string homeDir() {
+    if (const char* home = std::getenv("HOME"); home && *home) return home;
+    if (const char* profile = std::getenv("USERPROFILE"); profile && *profile) return profile;
+    return ".";
+}
+
+std::string profileDir() {
+    std::string dir;
+    if (const char* env = std::getenv("ZEPRA_PROFILE_DIR"); env && *env) {
+        dir = env;
+    } else if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        dir = std::string(xdg) + "/zepra";
+    } else {
+        dir = homeDir() + "/.config/zepra";
+    }
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return dir;
+}
+
+std::string defaultDownloadDir() {
+    if (const char* env = std::getenv("XDG_DOWNLOAD_DIR"); env && *env) return env;
+    return homeDir() + "/Downloads";
+}
+
+std::string escapeField(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (char c : value) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '\t': out += "\\t"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            default: out += c;
+        }
+    }
+    return out;
+}
+
+std::string unescapeField(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        char c = value[i];
+        if (c == '\\' && i + 1 < value.size()) {
+            char n = value[++i];
+            out += n == 't' ? '\t' : n == 'n' ? '\n' : n == 'r' ? '\r' : n;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> splitFields(const std::string& line) {
+    std::vector<std::string> fields;
+    size_t start = 0;
+    while (true) {
+        size_t tab = line.find('\t', start);
+        fields.push_back(unescapeField(line.substr(start, tab == std::string::npos ? std::string::npos : tab - start)));
+        if (tab == std::string::npos) break;
+        start = tab + 1;
+    }
+    return fields;
+}
+
+bool writeFileAtomic(const std::string& path, const std::string& text) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    fs::path target(path);
+    if (target.has_parent_path()) fs::create_directories(target.parent_path(), ec);
+    std::string temp = path + ".tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out << text;
+        if (!out.flush()) return false;
+    }
+    fs::rename(temp, target, ec);
+    if (ec) {
+        fs::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
+static std::string readFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "";
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+std::string percentEncode(const std::string& text) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : text) {
+        if (std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+std::string hostOf(const std::string& url) {
+    size_t start = url.find("://");
+    start = start == std::string::npos ? 0 : start + 3;
+    size_t end = url.find_first_of("/?#", start);
+    std::string host = url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    if (size_t at = host.rfind('@'); at != std::string::npos) host = host.substr(at + 1);
+    if (!host.empty() && host[0] != '[') {
+        if (size_t colon = host.find(':'); colon != std::string::npos) host = host.substr(0, colon);
+    }
+    return host;
+}
+
+std::string cleanTitle(const std::string& title) {
+    std::string out;
+    bool space = false;
+    for (unsigned char c : title) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+            space = !out.empty();
+            continue;
+        }
+        if (space) out += ' ';
+        space = false;
+        out += (char)c;
+    }
+    return out;
+}
+
+static std::string toLower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Search engines
+// ---------------------------------------------------------------------------
+
+const std::vector<SearchEngine>& searchEngines() {
+    static const std::vector<SearchEngine> engines = {
+        // Bing first: it is the default, and it answers this browser with results today
+        {"bing", "Bing", "https://www.bing.com/search?q={query}"},
+        {"google", "Google", "https://www.google.com/search?q={query}"},
+        {"duckduckgo", "DuckDuckGo", "https://html.duckduckgo.com/html/?q={query}"},
+        {"brave", "Brave Search", "https://search.brave.com/search?q={query}"},
+        {"startpage", "Startpage", "https://www.startpage.com/do/search?q={query}"},
+        {"ecosia", "Ecosia", "https://www.ecosia.org/search?q={query}"},
+        {"yahoo", "Yahoo", "https://search.yahoo.com/search?p={query}"},
+        {"qwant", "Qwant", "https://www.qwant.com/?q={query}"},
+        {"wikipedia", "Wikipedia", "https://en.wikipedia.org/w/index.php?search={query}"},
+        {"ketivee", "Ketivee", "https://ketivee.com/search?q={query}"},
+    };
+    return engines;
+}
+
+const SearchEngine& searchEngineById(const std::string& id) {
+    for (const SearchEngine& engine : searchEngines()) {
+        if (engine.id == id) return engine;
+    }
+    return searchEngines().front();
+}
+
+std::string buildSearchUrl(const SearchEngine& engine, const std::string& query) {
+    std::string url = engine.queryUrl;
+    std::string encoded = percentEncode(query);
+    size_t at = url.find("{query}");
+    if (at == std::string::npos) return url + encoded;
+    return url.replace(at, 7, encoded);
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+std::string Settings::effectiveDownloadDir() const {
+    return downloadDir.empty() ? defaultDownloadDir() : downloadDir;
+}
+
+static bool parseBool(const std::string& value, bool fallback) {
+    std::string v = toLower(value);
+    if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
+    if (v == "0" || v == "false" || v == "no" || v == "off") return false;
+    return fallback;
+}
+
+Settings Settings::parse(const std::string& text) {
+    Settings settings;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        std::string value = unescapeField(line.substr(eq + 1));
+        if (key == "search_engine") settings.searchEngine = searchEngineById(value).id;
+        else if (key == "home_page") settings.homePage = value.empty() ? "zepra://start" : value;
+        else if (key == "download_dir") settings.downloadDir = value;
+        else if (key == "show_bookmarks_bar") settings.showBookmarksBar = parseBool(value, settings.showBookmarksBar);
+        else if (key == "record_history") settings.recordHistory = parseBool(value, settings.recordHistory);
+    }
+    return settings;
+}
+
+std::string Settings::serialize() const {
+    std::ostringstream out;
+    out << "# Zepra browser settings\n";
+    out << "search_engine=" << escapeField(searchEngine) << "\n";
+    out << "home_page=" << escapeField(homePage) << "\n";
+    out << "download_dir=" << escapeField(downloadDir) << "\n";
+    out << "show_bookmarks_bar=" << (showBookmarksBar ? "true" : "false") << "\n";
+    out << "record_history=" << (recordHistory ? "true" : "false") << "\n";
+    return out.str();
+}
+
+Settings Settings::load(const std::string& path) { return parse(readFile(path)); }
+
+bool Settings::save(const std::string& path) const { return writeFileAtomic(path, serialize()); }
+
+// ---------------------------------------------------------------------------
+// Bookmarks
+// ---------------------------------------------------------------------------
+
+void BookmarkStore::load() { parse(readFile(path_)); }
+
+bool BookmarkStore::save() const { return writeFileAtomic(path_, serialize()); }
+
+bool BookmarkStore::contains(const std::string& url) const {
+    return std::any_of(items_.begin(), items_.end(), [&](const Bookmark& b) { return b.url == url; });
+}
+
+bool BookmarkStore::add(const std::string& url, const std::string& rawTitle, std::time_t when) {
+    if (url.empty()) return false;
+    std::string title = cleanTitle(rawTitle);
+    for (Bookmark& b : items_) {
+        if (b.url == url) {
+            if (!title.empty()) b.title = title;
+            return false;
+        }
+    }
+    items_.push_back({title.empty() ? url : title, url, when});
+    return true;
+}
+
+bool BookmarkStore::remove(const std::string& url) {
+    auto it = std::remove_if(items_.begin(), items_.end(), [&](const Bookmark& b) { return b.url == url; });
+    if (it == items_.end()) return false;
+    items_.erase(it, items_.end());
+    return true;
+}
+
+bool BookmarkStore::toggle(const std::string& url, const std::string& title) {
+    if (remove(url)) return false;
+    add(url, title);
+    return true;
+}
+
+std::string BookmarkStore::serialize() const {
+    std::string out;
+    for (const Bookmark& b : items_) {
+        out += escapeField(b.url) + "\t" + escapeField(b.title) + "\t" + std::to_string((long long)b.added) + "\n";
+    }
+    return out;
+}
+
+void BookmarkStore::parse(const std::string& text) {
+    items_.clear();
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        auto f = splitFields(line);
+        if (f[0].empty()) continue;
+        Bookmark b;
+        b.url = f[0];
+        b.title = f.size() > 1 && !f[1].empty() ? f[1] : f[0];
+        b.added = f.size() > 2 ? (std::time_t)std::atoll(f[2].c_str()) : 0;
+        if (!contains(b.url)) items_.push_back(std::move(b));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+void HistoryStore::load() { parse(readFile(path_)); }
+
+bool HistoryStore::save() const { return writeFileAtomic(path_, serialize()); }
+
+bool HistoryStore::isRecordable(const std::string& url) {
+    return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0 || url.rfind("file://", 0) == 0;
+}
+
+void HistoryStore::recordVisit(const std::string& url, const std::string& rawTitle, std::time_t when) {
+    if (!isRecordable(url)) return;
+    std::string title = cleanTitle(rawTitle);
+    HistoryEntry entry;
+    entry.url = url;
+    auto it = std::find_if(items_.begin(), items_.end(), [&](const HistoryEntry& e) { return e.url == url; });
+    if (it != items_.end()) {
+        entry = std::move(*it);
+        items_.erase(it);
+    }
+    if (!title.empty()) entry.title = title;
+    entry.lastVisit = when;
+    entry.visitCount++;
+    items_.insert(items_.begin(), std::move(entry));
+    if (items_.size() > kMaxEntries) items_.resize(kMaxEntries);
+}
+
+void HistoryStore::updateTitle(const std::string& url, const std::string& rawTitle) {
+    std::string title = cleanTitle(rawTitle);
+    if (title.empty()) return;
+    for (HistoryEntry& e : items_) {
+        if (e.url == url) {
+            e.title = title;
+            return;
+        }
+    }
+}
+
+bool HistoryStore::remove(const std::string& url) {
+    auto it = std::remove_if(items_.begin(), items_.end(), [&](const HistoryEntry& e) { return e.url == url; });
+    if (it == items_.end()) return false;
+    items_.erase(it, items_.end());
+    return true;
+}
+
+std::vector<HistoryEntry> HistoryStore::search(const std::string& query, size_t limit) const {
+    std::vector<std::string> words;
+    {
+        std::istringstream in(toLower(query));
+        std::string word;
+        while (in >> word) words.push_back(word);
+    }
+    std::vector<HistoryEntry> out;
+    for (const HistoryEntry& e : items_) {
+        if (out.size() >= limit) break;
+        if (!words.empty()) {
+            std::string hay = toLower(e.url) + " " + toLower(e.title);
+            bool all = std::all_of(words.begin(), words.end(),
+                                   [&](const std::string& w) { return hay.find(w) != std::string::npos; });
+            if (!all) continue;
+        }
+        out.push_back(e);
+    }
+    return out;
+}
+
+std::string HistoryStore::serialize() const {
+    std::string out;
+    for (const HistoryEntry& e : items_) {
+        out += escapeField(e.url) + "\t" + escapeField(e.title) + "\t" + std::to_string((long long)e.lastVisit) +
+               "\t" + std::to_string(e.visitCount) + "\n";
+    }
+    return out;
+}
+
+void HistoryStore::parse(const std::string& text) {
+    items_.clear();
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line) && items_.size() < kMaxEntries) {
+        if (line.empty()) continue;
+        auto f = splitFields(line);
+        if (f[0].empty()) continue;
+        HistoryEntry e;
+        e.url = f[0];
+        e.title = f.size() > 1 ? f[1] : "";
+        e.lastVisit = f.size() > 2 ? (std::time_t)std::atoll(f[2].c_str()) : 0;
+        e.visitCount = f.size() > 3 ? std::max(1, std::atoi(f[3].c_str())) : 1;
+        items_.push_back(std::move(e));
+    }
+    std::stable_sort(items_.begin(), items_.end(),
+                     [](const HistoryEntry& a, const HistoryEntry& b) { return a.lastVisit > b.lastVisit; });
+}
+
+std::string HistoryStore::dayLabel(std::time_t when, std::time_t now) {
+    std::tm whenTm{}, nowTm{};
+    localtime_r(&when, &whenTm);
+    localtime_r(&now, &nowTm);
+    // Midnight of each day, so "yesterday" is the calendar day before
+    std::tm a = whenTm, b = nowTm;
+    a.tm_hour = a.tm_min = a.tm_sec = 0;
+    b.tm_hour = b.tm_min = b.tm_sec = 0;
+    a.tm_isdst = b.tm_isdst = -1;
+    double days = std::difftime(std::mktime(&b), std::mktime(&a)) / 86400.0;
+    if (days < 0.5 && days > -0.5) return "Today";
+    if (days >= 0.5 && days < 1.5) return "Yesterday";
+    char buf[64];
+    std::strftime(buf, sizeof buf, "%a %d %b %Y", &whenTm);
+    return buf;
+}
+
+}  // namespace ZepraBrowser::UserData

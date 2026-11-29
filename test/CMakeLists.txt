@@ -399,3 +399,14 @@ if(TARGET webcore)
     endif()
     add_test(NAME IntegrationLoaderTests COMMAND integration_loader_tests)
 endif()
+
+# The browser's own data: settings, search engines, bookmarks, history, downloads
+add_executable(browser_user_data_tests browser_user_data_tests.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/downloads.cpp)
+target_include_directories(browser_user_data_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(browser_user_data_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(browser_user_data_tests pthread)
+endif()
+add_test(NAME BrowserUserDataTests COMMAND browser_user_data_tests)
