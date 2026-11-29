@@ -6430,7 +6430,9 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
                     for (const auto& [name, value] : resp.headers) {
                         if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
                     }
-                    bool attachment = strcasestr(disposition.c_str(), "attachment") != nullptr;
+                    std::string dispLower = disposition;
+                    for (auto& ch : dispLower) ch = (char)std::tolower((unsigned char)ch);
+                    bool attachment = dispLower.find("attachment") != std::string::npos;
                     if (!attachment && ZepraBrowser::Media::isPlayableMedia(url, resp.contentType)) {
                         result.mimeType = resp.contentType;   // a video or audio file: Zepra's player shows it
                     } else if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {

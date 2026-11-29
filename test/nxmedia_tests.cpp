@@ -562,7 +562,11 @@ TEST_F(NxMediaPlayer, VideoFramesFollowTheClock) {
 #include <nxaudio/nxaudio.h>
 
 TEST(NxAudioStream, QueuePlayFlushEnd) {
-    setenv("NXAUDIO_BACKEND", "null", 1);   // paced like a real device, no sound
+#ifdef _WIN32
+    _putenv_s("NXAUDIO_BACKEND", "null");
+#else
+    setenv("NXAUDIO_BACKEND", "null", 1);
+#endif   // paced like a real device, no sound
     ASSERT_EQ(nxaudio_init(), NXAUDIO_SUCCESS);
     nxaudio_context_t ctx = nxaudio_context_create();
     ASSERT_NE(ctx, NXAUDIO_INVALID_HANDLE);
