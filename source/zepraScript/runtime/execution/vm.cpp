@@ -1620,6 +1620,28 @@ void VM::dispatch(Opcode op) {
             break;
         }
 
+        case Opcode::OP_SUPER_SET: {
+            // super[key] = value: OrdinarySet on the home object's
+            // prototype with this as the receiver
+            Value value = pop();
+            Value key = pop();
+            Value base = pop();
+            Value thisValue = pop();
+            std::string name = propertyKeyName(key);
+            Value existing;
+            const PropertyDescriptor* accessor = nullptr;
+            if (base.isObject() && base.asObject()->objectType() != ObjectType::Proxy &&
+                base.asObject()->lookupProperty(name, existing, accessor) && accessor) {
+                if (accessor->setter.isObject() && accessor->setter.asObject()->isFunction()) {
+                    executeCallback(static_cast<Function*>(accessor->setter.asObject()), thisValue, {value});
+                }
+            } else {
+                setElement(thisValue, Value::string(new String(name)), value);
+            }
+            push(value);
+            break;
+        }
+
         case Opcode::OP_SUPER_GET: {
             // [this, base] -> [base.name], getters running on this
             const std::string& name = constantString(readShort());

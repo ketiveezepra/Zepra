@@ -2191,6 +2191,27 @@ void BytecodeGenerator::compileAssignmentExpression(const Frontend::AssignmentEx
         return;
     }
 
+    if (left->type() == Frontend::NodeType::MemberExpression &&
+        static_cast<const Frontend::MemberExpr*>(left)->object()->type() == Frontend::NodeType::SuperExpression) {
+        // super.x = v, super[k] op= v: [this, base, key] then the value
+        const auto* member = static_cast<const Frontend::MemberExpr*>(left);
+        compileThisExpression(nullptr);
+        emitActiveMethod(member);
+        emit(Opcode::OP_GET_SUPER_BASE);
+        emit(static_cast<uint8_t>(SUPER_PROPERTY));    // [this, base]
+        emitPropertyKey(member->property(), member->isComputed());  // [this, base, key]
+        if (logical != Opcode::OP_NOP) {
+            error(expr, "Logical assignment to a super property is not supported");
+        }
+        if (arithmetic != Opcode::OP_NOP) {
+            compileSuperPropertyRead(member);          // [this, base, key, current]
+        }
+        compileExpression(expr->right());
+        if (arithmetic != Opcode::OP_NOP) emit(arithmetic);
+        emit(Opcode::OP_SUPER_SET);                    // [value]
+        return;
+    }
+
     if (left->type() == Frontend::NodeType::MemberExpression) {
         const auto* member = static_cast<const Frontend::MemberExpr*>(left);
         const bool computed = member->isComputed();
@@ -3271,6 +3292,12 @@ void BytecodeGenerator::emitSuperCall(const Frontend::CallExpr* expr) {
 
 // super.x / super[x]: leaves the value (the property of the home object's
 // prototype; a getter on it runs with this)
+// The current value of super.x for a compound assignment (the key is
+// evaluated again: a computed key with side effects runs twice)
+void BytecodeGenerator::compileSuperPropertyRead(const Frontend::MemberExpr* expr) {
+    emitSuperProperty(expr);
+}
+
 void BytecodeGenerator::emitSuperProperty(const Frontend::MemberExpr* expr) {
     compileThisExpression(nullptr);
     emitActiveMethod(expr);

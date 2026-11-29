@@ -325,6 +325,7 @@ private:
     // super: the running method, found through " method"
     void emitActiveMethod(const Frontend::Expression* at);
     void emitSuperCall(const Frontend::CallExpr* expr);
+    void compileSuperPropertyRead(const Frontend::MemberExpr* expr);
     void emitSuperProperty(const Frontend::MemberExpr* expr);  // [this, base, key?]
     void emitFieldInitialization(bool inConstructorPrologue);
     void emitParameterPrologue(const std::vector<Frontend::FunctionParam>& params);
