@@ -1752,3 +1752,43 @@ TEST(PlatformShims, SurveyedScriptApis) {
     EXPECT_EQ(page.eval("out.slice(0, 8).join('|') + '|' + out.slice(8).sort().join('|')"),
               "1|8|true|true|254|function|function|blob:|42|h\u00e9llo");
 }
+
+
+// Media elements without playback, constraint validation, FileList
+// (Spotify, Reddit, Stripe)
+TEST(PlatformShims, MediaValidationAndFiles) {
+    Page page("<html><body><form id=f><input id=i required><input id=e type=email value=x>"
+              "<input id=n type=number min=2 value=1><input id=h type=hidden required><input id=file type=file></form></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var v = document.createElement('video'), r = [];
+        r.push(v.canPlayType('video/mp4'), v.paused, isNaN(v.duration), v.buffered.length, typeof v.load(), v.play() instanceof Promise);
+        v.currentTime = 3; v.muted = true; r.push(v.currentTime, v.muted, HTMLMediaElement.HAVE_ENOUGH_DATA);
+        var i = document.getElementById('i'), invalids = 0;
+        i.addEventListener('invalid', function () { invalids++; });
+        r.push(i.validity.valueMissing, i.validity.valid, i.validationMessage, i.checkValidity(), invalids);
+        i.value = 'ok'; r.push(i.validity.valid);
+        i.setCustomValidity('nope'); r.push(i.validity.customError, i.validationMessage, i.checkValidity());
+        i.setCustomValidity(''); r.push(i.checkValidity());
+        r.push(document.getElementById('e').validity.typeMismatch, document.getElementById('n').validity.rangeUnderflow,
+               document.getElementById('h').willValidate, document.getElementById('f').checkValidity());
+        var files = document.getElementById('file').files;
+        r.push(files instanceof FileList, files.length, i.files);
+        r.join('|'))JS"),
+              "|true|true|0|undefined|true|3|true|4|true|false|Please fill out this field.|false|1|true|true|nope|false|true|true|true|false|false|true|0|");
+}
+
+
+// Headers' methods are on its prototype: Reddit wraps
+// Headers.prototype.set in a Proxy
+TEST(Fetch, HeadersPrototypeMethods) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var calls = 0;
+        Headers.prototype.set = new Proxy(Headers.prototype.set, { apply: function (t, self, args) { calls++; return Reflect.apply(t, self, args); } });
+        var h = new Headers({ 'Content-Type': 'text/html', Get: 'x' });
+        h.set('X-A', ' 1 '); h.append('x-a', '2'); h.delete('nope');
+        [h.get('content-type'), h.get('GET'), h.get('x-a'), h.has('X-A'), h.get('missing'), calls,
+         [...h].map(e => e.join('=')).join(';'), [...h.keys()].join(), typeof h.forEach, h instanceof Headers,
+         Object.prototype.toString.call(h), new Response('x', { headers: { A: 'b' } }).headers.get('a')].join('|'))JS"),
+              "text/html|x|1, 2|true||1|content-type=text/html;get=x;x-a=1, 2|content-type,get,x-a|function|true|[object Headers]|b");
+}

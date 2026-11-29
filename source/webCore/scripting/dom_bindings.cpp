@@ -2385,8 +2385,7 @@ void DOMBindings::installForms() {
         resetForm(&f);
         return Value::undefined();
     }));
-    method(form, "checkValidity", 0, on<DOMElement>("checkValidity", [](DOMElement&, const Info&) { return Value::boolean(true); }));
-    method(form, "reportValidity", 0, on<DOMElement>("reportValidity", [](DOMElement&, const Info&) { return Value::boolean(true); }));
+    // checkValidity/reportValidity: the platform shims' constraint validation
     accessor(form, "elements", on<DOMElement>("elements", [this](DOMElement& f, const Info&) {
         return elementList(formControls(&f));
     }));

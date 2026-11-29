@@ -2166,9 +2166,10 @@ const char* const kPlatformShims = R"JS(
       return this.attributes && this.attributes.getNamedItemNS ? this.attributes.getNamedItemNS(ns, name) : this.getAttributeNode(name);
     });
     method(EP, 'removeAttributeNode', function (attr) {
-      if (!attr || !this.hasAttribute(attr.name)) {
-        throw new DOMException("Failed to execute 'removeAttributeNode' on 'Element': The node provided is owned by another element.", 'NotFoundError');
+      if (!attr || typeof attr.name !== 'string') {
+        throw new TypeError("Failed to execute 'removeAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
       }
+      if (!this.hasAttribute(attr.name)) return attr;
       var value = attr.value;
       this.removeAttribute(attr.name);
       try { if (attr.value !== value) Object.defineProperty(attr, 'value', { value: value, writable: true, configurable: true }); } catch (e) {}
@@ -2180,6 +2181,244 @@ const char* const kPlatformShims = R"JS(
       return old;
     });
     method(EP, 'setAttributeNodeNS', EP.setAttributeNode);
+  }
+
+  // Headers' methods, on its prototype; a Headers object keeps each header
+  // as an own property under its lower-cased name
+  if (typeof Headers === 'function' && !Object.prototype.hasOwnProperty.call(Headers.prototype, 'get')) {
+    var HP = Headers.prototype;
+    var headerName = function (name) {
+      name = String(name);
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) throw new TypeError("Failed to execute on 'Headers': Invalid name");
+      return name.toLowerCase();
+    };
+    var headerValue = function (v) { return String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, ''); };
+    var fields = function (h) {
+      if (!h || typeof h !== 'object') throw new TypeError("Illegal invocation");
+      if (!Object.prototype.hasOwnProperty.call(h, '__zepraHeaders')) {
+        Object.defineProperty(h, '__zepraHeaders', { value: Object.create(null) });
+      }
+      return h.__zepraHeaders;
+    };
+    var has = function (map, key) { return Object.prototype.hasOwnProperty.call(map, key); };
+    var headerMethods = {
+      get: function (name) { var m = fields(this), k = headerName(name); return has(m, k) ? String(m[k]) : null; },
+      has: function (name) { return has(fields(this), headerName(name)); },
+      set: function (name, value) { fields(this)[headerName(name)] = headerValue(value); },
+      append: function (name, value) {
+        var m = fields(this), k = headerName(name), v = headerValue(value);
+        m[k] = has(m, k) ? m[k] + ', ' + v : v;
+      },
+      'delete': function (name) { delete fields(this)[headerName(name)]; },
+      getSetCookie: function () { var m = fields(this); return has(m, 'set-cookie') ? [String(m['set-cookie'])] : []; },
+      forEach: function (callback, thisArg) {
+        var m = fields(this), self = this;
+        Object.keys(m).sort().forEach(function (k) { callback.call(thisArg, String(m[k]), k, self); });
+      },
+      entries: function () { var m = fields(this); return Object.keys(m).sort().map(function (k) { return [k, String(m[k])]; })[Symbol.iterator](); },
+      keys: function () { return Object.keys(fields(this)).sort()[Symbol.iterator](); },
+      values: function () { var m = fields(this); return Object.keys(m).sort().map(function (k) { return String(m[k]); })[Symbol.iterator](); }
+    };
+    for (var hm in headerMethods) Object.defineProperty(HP, hm, { value: headerMethods[hm], writable: true, configurable: true });
+    Object.defineProperty(HP, Symbol.iterator, { value: headerMethods.entries, writable: true, configurable: true });
+    Object.defineProperty(HP, Symbol.toStringTag, { value: 'Headers', configurable: true });
+  }
+
+  // HTMLMediaElement's API with no playback behind it: canPlayType says
+  // no, play() rejects, the state reads as an empty element (Spotify,
+  // Reddit's video player called canPlayType and load)
+  if (typeof HTMLMediaElement !== 'undefined') {
+    var MP = HTMLMediaElement.prototype;
+    var mediaState = function (el) {
+      if (!el.__zepraMedia) Object.defineProperty(el, '__zepraMedia', { value: { currentTime: 0, volume: 1, muted: null, playbackRate: 1, defaultPlaybackRate: 1 } });
+      return el.__zepraMedia;
+    };
+    var emptyRanges = function () {
+      return { length: 0, start: function () { throw new DOMException('Index out of range', 'IndexSizeError'); },
+               end: function () { throw new DOMException('Index out of range', 'IndexSizeError'); } };
+    };
+    ['NETWORK_EMPTY', 'NETWORK_IDLE', 'NETWORK_LOADING', 'NETWORK_NO_SOURCE'].forEach(function (k, i) {
+      if (!(k in MP)) { Object.defineProperty(MP, k, { value: i }); Object.defineProperty(HTMLMediaElement, k, { value: i }); }
+    });
+    ['HAVE_NOTHING', 'HAVE_METADATA', 'HAVE_CURRENT_DATA', 'HAVE_FUTURE_DATA', 'HAVE_ENOUGH_DATA'].forEach(function (k, i) {
+      if (!(k in MP)) { Object.defineProperty(MP, k, { value: i }); Object.defineProperty(HTMLMediaElement, k, { value: i }); }
+    });
+    method(MP, 'canPlayType', function () { return ''; });
+    method(MP, 'load', function () {
+      var st = mediaState(this); st.currentTime = 0;
+      this.dispatchEvent(new Event('emptied'));
+    });
+    method(MP, 'play', function () {
+      return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError'));
+    });
+    method(MP, 'pause', function () {});
+    method(MP, 'fastSeek', function (t) { mediaState(this).currentTime = Number(t) || 0; });
+    method(MP, 'addTextTrack', function (kind, label, language) {
+      return { kind: kind, label: label || '', language: language || '', mode: 'hidden', cues: [], activeCues: [],
+               addCue: function (c) { this.cues.push(c); }, removeCue: function () {},
+               addEventListener: function () {}, removeEventListener: function () {} };
+    });
+    method(MP, 'captureStream', function () { throw new DOMException('Not supported', 'NotSupportedError'); });
+    var mediaGetters = {
+      paused: function () { return true; }, ended: function () { return false; }, seeking: function () { return false; },
+      duration: function () { return NaN; }, readyState: function () { return 0; }, networkState: function () { return 0; },
+      error: function () { return null; }, currentSrc: function () { return this.getAttribute('src') || ''; },
+      buffered: emptyRanges, played: emptyRanges, seekable: emptyRanges,
+      textTracks: function () { return []; }, audioTracks: function () { return []; }, videoTracks: function () { return []; },
+      preservesPitch: function () { return true; }, srcObject: function () { return null; }
+    };
+    for (var mg in mediaGetters) {
+      if (!(mg in MP)) Object.defineProperty(MP, mg, { get: mediaGetters[mg], set: function () {}, configurable: true, enumerable: true });
+    }
+    ['currentTime', 'volume', 'playbackRate', 'defaultPlaybackRate'].forEach(function (k) {
+      if (k in MP) return;
+      Object.defineProperty(MP, k, { configurable: true, enumerable: true,
+        get: function () { return mediaState(this)[k]; },
+        set: function (v) {
+          v = Number(v);
+          if (k === 'volume' && !(v >= 0 && v <= 1)) throw new DOMException('The volume provided is outside the range [0, 1].', 'IndexSizeError');
+          mediaState(this)[k] = v;
+        } });
+    });
+    if (!('muted' in MP)) {
+      Object.defineProperty(MP, 'muted', { configurable: true, enumerable: true,
+        get: function () { var m = mediaState(this).muted; return m === null ? this.hasAttribute('muted') : m; },
+        set: function (v) { mediaState(this).muted = !!v; } });
+    }
+  }
+
+  // Constraint validation (HTML 4.10.20): validity, setCustomValidity,
+  // checkValidity and reportValidity on form controls and forms (Reddit's
+  // inputs called setCustomValidity)
+  var ValidityState = function ValidityState() { throw new TypeError('Illegal constructor'); };
+  var validityFlags = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow',
+                       'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+  var barredTypes = { hidden: 1, button: 1, reset: 1, submit: 0, image: 0 };
+  var willValidate = function (el) {
+    var tag = el.localName;
+    if (tag === 'fieldset' || tag === 'output' || tag === 'object') return false;
+    if (el.disabled || (el.closest && el.closest('datalist'))) return false;
+    if (tag === 'input' && barredTypes[(el.type || 'text').toLowerCase()] === 1) return false;
+    if (tag === 'button' && (el.type || 'submit').toLowerCase() !== 'submit') return false;
+    if ((tag === 'input' || tag === 'textarea') && el.readOnly) return false;
+    return true;
+  };
+  var computeValidity = function (el) {
+    var f = {};
+    validityFlags.forEach(function (k) { f[k] = false; });
+    f.customError = !!el.__zepraCustomValidity;
+    if (willValidate(el)) {
+      var tag = el.localName, type = tag === 'input' ? (el.type || 'text').toLowerCase() : tag;
+      var value = 'value' in el ? String(el.value == null ? '' : el.value) : '';
+      if (el.hasAttribute('required')) {
+        if (type === 'checkbox' || type === 'radio') {
+          if (type === 'checkbox') f.valueMissing = !el.checked;
+          else {
+            var group = el.form && el.name ? el.form.querySelectorAll('input[type=radio][name="' + el.name.replace(/"/g, '\\"') + '"]') : [el];
+            f.valueMissing = !Array.prototype.some.call(group, function (r) { return r.checked; });
+          }
+        } else if (type === 'file') {
+          f.valueMissing = !(el.files && el.files.length);
+        } else {
+          f.valueMissing = value === '';
+        }
+      }
+      if (value !== '' && tag === 'input') {
+        if (type === 'email') {
+          var emails = el.hasAttribute('multiple') ? value.split(',') : [value];
+          f.typeMismatch = emails.some(function (e) { return !/^[a-zA-Z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(e.trim()); });
+        } else if (type === 'url') {
+          f.typeMismatch = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value);
+        }
+        var pattern = el.getAttribute('pattern');
+        if (pattern !== null && ['text', 'search', 'url', 'tel', 'email', 'password'].indexOf(type) >= 0) {
+          try { f.patternMismatch = !new RegExp('^(?:' + pattern + ')$', 'v').test(value); }
+          catch (e) { try { f.patternMismatch = !new RegExp('^(?:' + pattern + ')$').test(value); } catch (e2) {} }
+        }
+        if (type === 'number' || type === 'range') {
+          var n = Number(value);
+          if (isNaN(n)) f.badInput = true;
+          else {
+            var min = el.getAttribute('min'), max = el.getAttribute('max');
+            if (min !== null && min !== '' && n < Number(min)) f.rangeUnderflow = true;
+            if (max !== null && max !== '' && n > Number(max)) f.rangeOverflow = true;
+          }
+        }
+      }
+    }
+    var v = Object.create(ValidityState.prototype);
+    var valid = true;
+    validityFlags.forEach(function (k) { if (f[k]) valid = false; Object.defineProperty(v, k, { value: f[k], enumerable: true }); });
+    Object.defineProperty(v, 'valid', { value: valid, enumerable: true });
+    return v;
+  };
+  var defaultMessage = function (el, v) {
+    if (v.customError) return el.__zepraCustomValidity;
+    if (v.valueMissing) return el.type === 'checkbox' ? 'Please check this box if you want to proceed.' :
+                               el.localName === 'select' ? 'Please select an item in the list.' : 'Please fill out this field.';
+    if (v.typeMismatch) return el.type === 'email' ? "Please include an '@' in the email address." : 'Please enter a URL.';
+    if (v.patternMismatch) return 'Please match the requested format.';
+    if (v.rangeUnderflow) return 'Value must be greater than or equal to ' + el.getAttribute('min') + '.';
+    if (v.rangeOverflow) return 'Value must be less than or equal to ' + el.getAttribute('max') + '.';
+    if (v.badInput) return 'Please enter a number.';
+    return '';
+  };
+  var checkOne = function (el) {
+    if (!willValidate(el)) return true;
+    if (computeValidity(el).valid) return true;
+    el.dispatchEvent(new Event('invalid', { cancelable: true }));
+    return false;
+  };
+  ['HTMLInputElement', 'HTMLSelectElement', 'HTMLTextAreaElement', 'HTMLButtonElement', 'HTMLFieldSetElement',
+   'HTMLOutputElement', 'HTMLObjectElement'].forEach(function (name) {
+    var C = window[name];
+    if (!C || !C.prototype || 'setCustomValidity' in C.prototype) return;
+    var P = C.prototype;
+    method(P, 'setCustomValidity', function (message) {
+      Object.defineProperty(this, '__zepraCustomValidity', { value: message === undefined ? 'undefined' : String(message), writable: true, configurable: true });
+    });
+    method(P, 'checkValidity', function () { return checkOne(this); });
+    method(P, 'reportValidity', function () { return checkOne(this); });
+    Object.defineProperty(P, 'validity', { get: function () { return computeValidity(this); }, configurable: true, enumerable: true });
+    Object.defineProperty(P, 'validationMessage', { get: function () {
+      return willValidate(this) ? defaultMessage(this, computeValidity(this)) : '';
+    }, configurable: true, enumerable: true });
+    Object.defineProperty(P, 'willValidate', { get: function () { return willValidate(this); }, configurable: true, enumerable: true });
+  });
+  if (typeof HTMLFormElement !== 'undefined') {
+    var formCheck = function () {
+      var ok = true;
+      Array.prototype.forEach.call(this.elements || this.querySelectorAll('input,select,textarea,button'), function (el) {
+        if (typeof el.checkValidity === 'function' && !el.checkValidity()) ok = false;
+      });
+      return ok;
+    };
+    method(HTMLFormElement.prototype, 'checkValidity', formCheck);
+    method(HTMLFormElement.prototype, 'reportValidity', formCheck);
+  }
+  def('ValidityState', ValidityState);
+
+  // FileList and input.files: nothing chosen yet (Stripe)
+  if (!has('FileList')) {
+    var FileList = function FileList() { throw new TypeError('Illegal constructor'); };
+    FileList.prototype.item = function (i) { return this[i] || null; };
+    if (typeof Symbol !== 'undefined' && Symbol.iterator) {
+      FileList.prototype[Symbol.iterator] = function () { return Array.prototype.slice.call(this)[Symbol.iterator](); };
+    }
+    def('FileList', FileList);
+    if (typeof HTMLInputElement !== 'undefined' && !('files' in HTMLInputElement.prototype)) {
+      Object.defineProperty(HTMLInputElement.prototype, 'files', { configurable: true, enumerable: true,
+        get: function () {
+          if ((this.type || '').toLowerCase() !== 'file') return null;
+          if (!this.__zepraFiles) {
+            var list = Object.create(FileList.prototype);
+            Object.defineProperty(list, 'length', { value: 0 });
+            Object.defineProperty(this, '__zepraFiles', { value: list, writable: true });
+          }
+          return this.__zepraFiles;
+        },
+        set: function (v) { if (v instanceof FileList) Object.defineProperty(this, '__zepraFiles', { value: v, writable: true }); } });
+    }
   }
 
   // navigator.javaEnabled() (Apple's analytics)
