@@ -18,6 +18,18 @@
 namespace Zepra::Builtins {
 
 namespace {
+// Calls a callback the way script calls do: through the VM for script
+// functions (builtinFunction() is empty for them: calling it threw
+// std::bad_function_call, which reached pages as "TypeError: bad_function_call")
+Runtime::Value invokeCallback(Runtime::Function* fn, const Runtime::FunctionCallInfo& call) {
+    if (Runtime::VM* vm = Runtime::VM::current()) return vm->executeCallback(fn, call.thisValue(), call.arguments());
+    if (fn->builtinFunction()) return fn->builtinFunction()(call);
+    return Runtime::Value::undefined();
+}
+}  // namespace
+
+
+namespace {
 // ToPropertyKey as objects store keys: a symbol under its reserved name
 std::string objectKey(const Runtime::Value& key) {
     return key.isSymbol() ? Runtime::symbolPropertyKey(key.asSymbol()) : key.toString();
@@ -560,7 +572,7 @@ Runtime::Value ObjectBuiltin::groupBy(const Runtime::FunctionCallInfo& info) {
             // Call callback(item, index)
             std::vector<Runtime::Value> args = {item, Runtime::Value::number(static_cast<double>(i))};
             Runtime::FunctionCallInfo callInfo(info.context(), Runtime::Value::undefined(), args);
-            Runtime::Value keyVal = callback->builtinFunction()(callInfo);
+            Runtime::Value keyVal = invokeCallback(callback, callInfo);
             std::string key = keyVal.toString();
             
             // Get or create group array

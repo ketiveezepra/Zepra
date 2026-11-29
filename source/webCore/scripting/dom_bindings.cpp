@@ -21,6 +21,7 @@
 #include "css/css_supports.hpp"
 #include "html/html_parser.hpp"
 
+#include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/objects/function.hpp"
@@ -3830,6 +3831,7 @@ Value DOMBindings::nodeList(const std::vector<DOMNode*>& nodes) {
     auto* list = new Array();
     for (DOMNode* n : nodes) list->push(wrap(n));
     defineHidden(list, "item", Value::object(listItemFn_));
+    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), Value::string(new Zepra::Runtime::String("NodeList")));
     return Value::object(list);
 }
 
@@ -3838,6 +3840,7 @@ Value DOMBindings::elementList(const std::vector<DOMElement*>& elements) {
     for (DOMElement* e : elements) list->push(wrap(e));
     defineHidden(list, "item", Value::object(listItemFn_));
     defineHidden(list, "namedItem", Value::object(listNamedItemFn_));
+    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), Value::string(new Zepra::Runtime::String("NodeList")));
     return Value::object(list);
 }
 

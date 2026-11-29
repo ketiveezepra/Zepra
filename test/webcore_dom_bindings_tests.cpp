@@ -1648,3 +1648,12 @@ TEST(GenericArrayMethods, ProxiesArrayLikesAndReflect) {
         out.join('|'))JS"),
               "true|1,2|2,4|1|1,2|2,3|AB|5|true");
 }
+
+TEST(DomObjects, ToStringTags) {
+    Page page("<html><body><div id=d></div><svg id=s></svg></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var t = x => Object.prototype.toString.call(x);
+        [t(document.getElementById('d')), t(document), t(document.body.firstChild), t(window), t(document.querySelectorAll('div')),
+         t(document.getElementById('s')), t(new Event('x')), t(localStorage)].join('|'))JS"),
+              "[object HTMLDivElement]|[object HTMLDocument]|[object HTMLDivElement]|[object Window]|[object NodeList]|[object SVGSVGElement]|[object Event]|[object Storage]");
+}

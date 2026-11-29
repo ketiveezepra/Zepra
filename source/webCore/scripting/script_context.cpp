@@ -1776,6 +1776,76 @@ const char* const kPlatformShims = R"JS(
     accessor(H, 'ariaLabel', function () { return this.getAttribute('aria-label'); }, function (v) { this.setAttribute('aria-label', String(v)); });
   }
 
+  // ---- Object.prototype.toString tags for DOM objects ----
+  // "[object HTMLDivElement]", not "[object Object]": Vue makes only plain
+  // objects reactive and decides by this tag (it wrapped elements in
+  // Proxies, whose native getters then threw), as do lodash and jQuery
+  (function () {
+    var html = { a: 'Anchor', area: 'Area', audio: 'Audio', br: 'BR', base: 'Base', body: 'Body', button: 'Button',
+      canvas: 'Canvas', data: 'Data', datalist: 'DataList', details: 'Details', dialog: 'Dialog', div: 'Div',
+      dl: 'DList', embed: 'Embed', fieldset: 'FieldSet', form: 'Form', h1: 'Heading', h2: 'Heading', h3: 'Heading',
+      h4: 'Heading', h5: 'Heading', h6: 'Heading', head: 'Head', hr: 'HR', html: 'Html', iframe: 'IFrame', img: 'Image',
+      input: 'Input', label: 'Label', legend: 'Legend', li: 'LI', link: 'Link', map: 'Map', menu: 'Menu', meta: 'Meta',
+      meter: 'Meter', ins: 'Mod', del: 'Mod', object: 'Object', ol: 'OList', optgroup: 'OptGroup', option: 'Option',
+      output: 'Output', p: 'Paragraph', picture: 'Picture', pre: 'Pre', progress: 'Progress', q: 'Quote',
+      blockquote: 'Quote', script: 'Script', select: 'Select', slot: 'Slot', source: 'Source', span: 'Span',
+      style: 'Style', caption: 'TableCaption', td: 'TableCell', th: 'TableCell', col: 'TableCol', colgroup: 'TableCol',
+      table: 'Table', tr: 'TableRow', thead: 'TableSection', tbody: 'TableSection', tfoot: 'TableSection',
+      template: 'Template', textarea: 'TextArea', time: 'Time', title: 'Title', track: 'Track', ul: 'UList', video: 'Video' };
+    var plain = 'abbr address article aside b bdi bdo cite code dd dfn dt em figcaption figure footer header hgroup i kbd main mark nav noscript rp rt ruby s samp search section small strong sub summary sup u var wbr'.split(' ');
+    var svg = { svg: 'SVG', path: 'Path', g: 'G', circle: 'Circle', rect: 'Rect', line: 'Line', polygon: 'Polygon',
+      polyline: 'Polyline', ellipse: 'Ellipse', text: 'Text', tspan: 'TSpan', use: 'Use', defs: 'Defs', symbol: 'Symbol',
+      image: 'Image', clippath: 'ClipPath', mask: 'Mask', lineargradient: 'LinearGradient', radialgradient: 'RadialGradient',
+      stop: 'Stop', pattern: 'Pattern', title: 'Title', foreignobject: 'ForeignObject', filter: 'Filter' };
+    var tagOf = function (node) {
+      switch (node.nodeType) {
+        case 1: {
+          var name = String(node.localName || node.tagName || '').toLowerCase();
+          if (node.namespaceURI === 'http://www.w3.org/2000/svg') return 'SVG' + (svg[name] || '') + 'Element';
+          if (html[name]) return 'HTML' + html[name] + 'Element';
+          if (plain.indexOf(name) >= 0 || name.indexOf('-') > 0) return 'HTMLElement';
+          return 'HTMLUnknownElement';
+        }
+        case 3: return 'Text';
+        case 4: return 'CDATASection';
+        case 7: return 'ProcessingInstruction';
+        case 8: return 'Comment';
+        case 9: return 'HTMLDocument';
+        case 10: return 'DocumentType';
+        case 11: return node.host ? 'ShadowRoot' : 'DocumentFragment';
+      }
+      return 'Node';
+    };
+    if (typeof Node !== 'undefined' && !Object.getOwnPropertyDescriptor(Node.prototype, Symbol.toStringTag)) {
+      Object.defineProperty(Node.prototype, Symbol.toStringTag, { get: function () { return tagOf(this); }, configurable: true });
+    }
+    var tag = function (target, name) {
+      try { if (target && !Object.getOwnPropertyDescriptor(target, Symbol.toStringTag)) Object.defineProperty(target, Symbol.toStringTag, { value: name, configurable: true }); } catch (e) {}
+    };
+    tag(window, 'Window');
+    if (typeof Window !== 'undefined') tag(Window.prototype, 'Window');
+    if (typeof Event !== 'undefined') Object.defineProperty(Event.prototype, Symbol.toStringTag, { get: function () { return this.constructor && this.constructor.name || 'Event'; }, configurable: true });
+    try { tag(window.localStorage, 'Storage'); tag(window.sessionStorage, 'Storage'); } catch (e) {}
+    if (typeof DOMTokenList !== 'undefined') tag(DOMTokenList.prototype, 'DOMTokenList');
+    if (typeof CSSStyleDeclaration !== 'undefined') tag(CSSStyleDeclaration.prototype, 'CSSStyleDeclaration');
+    if (!has('SVGAnimatedString')) {
+      var SAS = function SVGAnimatedString() { throw new TypeError('Illegal constructor'); };
+      def('SVGAnimatedString', SAS);
+    }
+  })();
+
+  // ---- Storage: the interface of localStorage and sessionStorage ----
+  if (!has('Storage')) {
+    var Storage = function Storage() { throw new TypeError('Illegal constructor'); };
+    Object.defineProperty(Storage, Symbol.hasInstance, { value: function (x) {
+      try { return x != null && (x === window.localStorage || x === window.sessionStorage); } catch (e) { return false; }
+    } });
+    ['getItem', 'setItem', 'removeItem', 'clear', 'key'].forEach(function (m) {
+      Object.defineProperty(Storage.prototype, m, { value: function () { return window.localStorage[m].apply(this, arguments); }, writable: true, configurable: true });
+    });
+    def('Storage', Storage);
+  }
+
   // ---- NodeList and HTMLCollection ----
   // DOM lists are arrays with item() (HTMLCollections also namedItem());
   // these constructors make `x instanceof NodeList` true for them and give

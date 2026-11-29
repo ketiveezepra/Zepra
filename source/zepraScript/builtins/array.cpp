@@ -23,6 +23,18 @@
 namespace Zepra::Builtins {
 
 namespace {
+// Calls a callback the way script calls do: through the VM for script
+// functions (builtinFunction() is empty for them: calling it threw
+// std::bad_function_call, which reached pages as "TypeError: bad_function_call")
+Runtime::Value invokeCallback(Runtime::Function* fn, const Runtime::FunctionCallInfo& call) {
+    if (Runtime::VM* vm = Runtime::VM::current()) return vm->executeCallback(fn, call.thisValue(), call.arguments());
+    if (fn->builtinFunction()) return fn->builtinFunction()(call);
+    return Runtime::Value::undefined();
+}
+}  // namespace
+
+
+namespace {
 
 // A relative index argument: negative counts back from the end. Clamped to
 // [0, length]; `fallback` when the argument is undefined.
@@ -1061,7 +1073,7 @@ Runtime::Value ArrayBuiltin::flatMap(const Runtime::FunctionCallInfo& info) {
         Runtime::Value element = arr->at(i);
         std::vector<Runtime::Value> args = {element, Runtime::Value::number(static_cast<double>(i)), thisVal};
         Runtime::FunctionCallInfo callInfo(info.context(), callThisArg, args);
-        Runtime::Value mapped = fn->builtinFunction()(callInfo);
+        Runtime::Value mapped = invokeCallback(fn, callInfo);
         
         // Flatten one level
         if (mapped.isObject()) {
@@ -1118,7 +1130,7 @@ Runtime::Value ArrayBuiltin::reduceRight(const Runtime::FunctionCallInfo& info) 
             thisVal
         };
         Runtime::FunctionCallInfo callInfo(info.context(), Runtime::Value::undefined(), args);
-        accumulator = fn->builtinFunction()(callInfo);
+        accumulator = invokeCallback(fn, callInfo);
     }
     
     return accumulator;
@@ -1148,7 +1160,7 @@ Runtime::Value ArrayBuiltin::findLastIndex(const Runtime::FunctionCallInfo& info
         Runtime::Value element = arr->at(static_cast<size_t>(i));
         std::vector<Runtime::Value> args = {element, Runtime::Value::number(static_cast<double>(i)), thisVal};
         Runtime::FunctionCallInfo callInfo(info.context(), callThisArg, args);
-        Runtime::Value result = fn->builtinFunction()(callInfo);
+        Runtime::Value result = invokeCallback(fn, callInfo);
         if (result.toBoolean()) {
             return Runtime::Value::number(static_cast<double>(i));
         }
