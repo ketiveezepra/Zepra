@@ -12,6 +12,7 @@
 #include "nxmedia/player.h"
 
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -90,6 +91,10 @@ public:
     // Seconds of the played ranges, merged: for the 'played' TimeRanges.
     std::vector<std::pair<double, double>> played() const;
 
+    // The last events dispatched (time from `clock`, name), for DevTools.
+    struct LoggedEvent { double time; std::string name; };
+    const std::deque<LoggedEvent>& recentEvents() const { return recent_; }
+
     MediaPlayer& player() { return *player_; }
     const MediaPlayer& player() const { return *player_; }
 
@@ -153,6 +158,7 @@ private:
     uint64_t loadGeneration_ = 0;
 
     std::vector<std::string> events_;
+    std::deque<LoggedEvent> recent_;
 };
 
 } // namespace nxmedia

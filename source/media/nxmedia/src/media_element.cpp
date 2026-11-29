@@ -415,6 +415,15 @@ std::vector<std::string> MediaElement::tick() {
 
     std::vector<std::string> out;
     out.swap(events_);
+    if (!out.empty()) {
+        double now = clock();
+        for (const auto& e : out) {
+            // timeupdate would push everything else out
+            if (e == "timeupdate" && !recent_.empty() && recent_.back().name == "timeupdate") recent_.back().time = now;
+            else recent_.push_back({now, e});
+        }
+        while (recent_.size() > 40) recent_.pop_front();
+    }
     return out;
 }
 

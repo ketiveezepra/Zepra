@@ -208,6 +208,7 @@ if(USE_NXRENDER)
         source/integration/devtools/dom_edit.cpp
         source/integration/devtools/network_details.cpp
         source/integration/devtools/console_input.cpp
+        source/integration/devtools/media_panel.cpp
         source/integration/page_keys.cpp
         source/integration/select_popup.cpp
         UI/browser/media_controls.cpp
@@ -298,6 +299,7 @@ else()
         source/integration/devtools/dom_edit.cpp
         source/integration/devtools/network_details.cpp
         source/integration/devtools/console_input.cpp
+        source/integration/devtools/media_panel.cpp
         source/integration/page_keys.cpp
         source/integration/select_popup.cpp
         UI/browser/media_controls.cpp

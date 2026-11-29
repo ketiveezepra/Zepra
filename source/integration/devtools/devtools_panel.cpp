@@ -319,6 +319,7 @@ void DevToolsPanel::draw(const Painter& p, const Page& page, float x, float y, f
         case PanelTab::Console: drawConsole(p, page, content, mouseX, mouseY); break;
         case PanelTab::Network: drawNetwork(p, page, content, mouseX, mouseY); break;
         case PanelTab::Sources: drawSources(p, page, content, mouseX, mouseY); break;
+        case PanelTab::Media: drawMedia(p, page, content, mouseX, mouseY); break;
     }
     if (tab_ == PanelTab::Inspector) drawMenu(p, mouseX, mouseY);
     p.popClip();
@@ -349,10 +350,10 @@ void DevToolsPanel::drawToolbar(const Painter& p, const Page& page, float mouseX
     if (page.consoleLog) {
         for (const auto& e : *page.consoleLog) if (e.level == "error") errorCount++;
     }
-    const char* names[] = {"Inspector", "Console", "Network", "Sources"};
+    const char* names[] = {"Inspector", "Console", "Network", "Sources", "Media"};
     tabButtons_.clear();
     float tx = pickerButton_.x + pickerButton_.w + 14;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         bool active = (int)tab_ == i;
         float labelW = p.textWidth(names[i], kFont);
         std::string badge;
@@ -2112,6 +2113,9 @@ bool DevToolsPanel::onMouseDown(float x, float y, const Page& page) {
                 setFilterText(filter_.text);
             }
             break;
+        case PanelTab::Media:
+            onMediaClick(x, y, page);
+            break;
         case PanelTab::Sources:
             for (const auto& [r, name] : sourceListHits_) {
                 if (sourceList_.contains(x, y) && r.contains(x, y)) {
@@ -2192,6 +2196,9 @@ bool DevToolsPanel::onMouseWheel(float x, float y, float delta) {
         case PanelTab::Sources:
             if (sourceList_.contains(x, y)) sourceListScroll_ = std::max(0.0f, sourceListScroll_ + step);
             else sourceScroll_ = clampScroll(sourceScroll_ + step, sourceMax_);
+            break;
+        case PanelTab::Media:
+            mediaDetailScroll_ = clampScroll(mediaDetailScroll_ + step, mediaDetailMax_);
             break;
     }
     return true;
