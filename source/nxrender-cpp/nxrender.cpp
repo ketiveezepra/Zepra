@@ -7,6 +7,7 @@
 
 #include "nxrender_cpp.h"
 #include "platform/platform.h"
+#include "platform/display_info.h"
 #include <memory>
 #include <chrono>
 #include <thread>
@@ -146,10 +147,17 @@ bool init(int width, int height) {
     return initWithOptions(opts);
 }
 
-bool initWithOptions(const InitOptions& options) {
+bool initWithOptions(const InitOptions& requested) {
     if (g_initialized) {
         shutdown();
     }
+    // No larger than the screen: a window manager would shrink it, and
+    // without one (a bare X server) the window would hang off the screen
+    InitOptions options = requested;
+    DisplayInfo& display = DisplayInfo::instance();
+    if (display.screenWidth() <= 0) display.queryFromOS();
+    if (display.screenWidth() > 0 && options.width > display.screenWidth()) options.width = display.screenWidth();
+    if (display.screenHeight() > 0 && options.height > display.screenHeight()) options.height = display.screenHeight();
 
     g_width = options.width;
     g_height = options.height;
