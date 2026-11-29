@@ -715,6 +715,30 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         return response;
     };
     
+    // ZEPRA_LOCAL_OVERRIDES="<url substring>=<file>;..." (debugging, like
+    // DevTools local overrides): a matching request is answered from the file,
+    // e.g. an instrumented copy of a site's script
+    if (const char* overrides = std::getenv("ZEPRA_LOCAL_OVERRIDES")) {
+        std::stringstream list(overrides);
+        std::string entry;
+        while (std::getline(list, entry, ';')) {
+            size_t eq = entry.find('=');
+            if (eq == std::string::npos || eq == 0 || url.find(entry.substr(0, eq)) == std::string::npos) continue;
+            std::ifstream file(entry.substr(eq + 1), std::ios::binary);
+            if (!file.is_open()) break;
+            std::stringstream buffer;
+            buffer << file.rdbuf();
+            response.data = buffer.str();
+            response.success = true;
+            response.statusCode = 200;
+            response.statusText = "OK";
+            response.contentType = getContentType(entry.substr(eq + 1));
+            response.finalUrl = url;
+            std::cout << "[Browser] local override for " << url << ": " << entry.substr(eq + 1) << std::endl;
+            return finish();
+        }
+    }
+
     // data: URLs carry their body (Reddit loads a module from one)
     if (url.compare(0, 5, "data:") == 0) {
         std::vector<uint8_t> bytes;
