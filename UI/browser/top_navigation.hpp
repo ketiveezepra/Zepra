@@ -14,22 +14,16 @@ inline void renderTopBar() {
     // Draw a subtle bottom separator (or maybe not, Figma looks very clean without it)
     // gfx::rect(barX, topBarHeight - 1, barWidth, 1, 0xFFFFFF, 40);
     
-    float y = (topBarHeight - 28) / 2;
+    float y = topBarRowY();
     // Left edge of the content starts after the vertical sidebar
-    float leftX = g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH + 20 : 20;
+    float leftX = g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH + 16 : 16;
     
-    // === LEFT: Shield Logo ===
-    bool shieldHover = hit(leftX, y, 24, 24);
-    if (shieldHover) {
-        gfx::circle(leftX + 12, y + 12, 16, 0xFFFFFF, 60);
-        g_uiHoverHand = true;
-    }
-    svg("shield.svg", leftX, y, 24, 0xFFFFFF);
-    leftX += 40;
+    // === LEFT: Back, forward, reload, home ===
+    leftX = renderToolbarLeft(leftX, y);
     
     // === TABS START ===
     float tabStartX = leftX;
-    float maxAvailableW = barWidth - 250 - tabStartX - 48; // Reserve space for + button
+    float maxAvailableW = barWidth - (kToolbarRightWidth + 24) - tabStartX - 48; // Reserve space for + button
     
     int totalTabs = g_tabs.size();
     float inactiveTabW = 140.0f;
@@ -97,14 +91,14 @@ inline void renderTopBar() {
         bool showPlaceholder = false;
         if (tActive && g_addressFocused) {
             if (g_addressInput.empty()) {
-                tTitle = "Search with Ketivee or enter web destination";
+                tTitle = "Search with " + UD::searchEngineById(g_settings.searchEngine).name + " or enter address";
                 showPlaceholder = true;
             } else {
                 tTitle = g_addressInput;
             }
         } else if (tActive) {
             if (tab.url.empty() || tab.url == "zepra://start") {
-                tTitle = "Search with Ketivee or enter web destination";
+                tTitle = "Search with " + UD::searchEngineById(g_settings.searchEngine).name + " or enter address";
                 showPlaceholder = true;
             } else {
                 tTitle = tab.url;
@@ -181,23 +175,11 @@ inline void renderTopBar() {
         svg("plus.svg", leftX + 8, y + 2, 24, 0xFFFFFF);
     }
     
-    // === FAR RIGHT: Tools ===
-    float rightX = barWidth - 180;
-    
-    const char* rightIcons[] = {"refresh.svg", "MialInbox.svg", "ringingBell.svg", "tablet.svg"}; // Matching Figma as closely as possible
-    
-    for (int i = 0; i < 4; i++) {
-        bool hover = hit(rightX, y, 32, 32);
-        if (hover) {
-            gfx::rrect(rightX + 2, y + 2, 27, 27, 6, 0xFFFFFF, 120);
-            g_uiHoverHand = true;
-        } else {
-            gfx::rrect(rightX + 2, y + 2, 27, 27, 6, 0xFFFFFF, 60);
-        }
-        // Offset icons slightly to center them in the rrect
-        svg(rightIcons[i], rightX + 3, y + 3, 24, 0x333333);
-        rightX += 40;
-    }
+    // === FAR RIGHT: bookmark star, downloads, settings ===
+    renderToolbarRight(y);
+
+    // === LOWER ROW: bookmarks bar ===
+    renderBookmarksBar();
 }
 
 // Forward declarations for actions called by the click handler
@@ -208,19 +190,13 @@ extern void onNewTab();
 inline bool handleTopBarClick(float mx, float my) {
     if (my >= TOPBAR_HEIGHT) return false; // Not in top bar
 
-    float y = (TOPBAR_HEIGHT - 28) / 2;
-    float leftX = g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH + 20 : 20;
-
-    // 1. Shield Logo
-    if (mx >= leftX && mx <= leftX + 24 && my >= y && my <= y + 24) {
-        onNavigate("zepra://start");
-        return true;
-    }
-    leftX += 40;
+    float y = topBarRowY();
+    // The toolbar buttons are chrome regions (browser_panels.hpp); the tabs start after them
+    float leftX = (g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH + 16 : 16) + 3 * 32 + 40;
 
     // 2. Tabs Hit Handling
     float tabStartX = leftX;
-    float maxAvailableW = g_width - 250 - tabStartX - 48; // Reserve space for + button
+    float maxAvailableW = g_width - (kToolbarRightWidth + 24) - tabStartX - 48; // Reserve space for + button
     
     int totalTabs = g_tabs.size();
     float inactiveTabW = 140.0f;
