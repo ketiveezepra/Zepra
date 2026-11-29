@@ -75,6 +75,7 @@
 #include "rendering/web_font_decoder.hpp"
 #include "css/ua_stylesheet.h"
 #include "css/media_query.hpp"
+#include "html/responsive_image.hpp"
 #include "scripting/script_context.hpp"
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/dom_bindings.hpp"
@@ -85,6 +86,7 @@
 #include "load_trace.hpp"
 #include "fetch_pool.hpp"
 #include "page_styles.hpp"
+#include "media_environment.hpp"
 #include "user_data.hpp"
 #include "downloads.hpp"
 #include "nxgfx/canvas2d/canvas_context.h"
@@ -3393,7 +3395,8 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 continue;
             }
             if (childTag == "img") {
-                std::string src = childElement->getAttribute("src");
+                // <picture> sources, srcset and sizes pick it for the viewport and DPR
+                std::string src = Zepra::WebCore::selectImageSource(childElement);
                 // std::cout << "[Layout] processing img src=" << src << std::endl;
                 if (!src.empty()) {
                     src = resolveUrl(g_currentUrl, src);
@@ -4607,10 +4610,15 @@ static PageFrame pageFrame() {
 // report). When a query of the page now matches differently, the DOM version is
 // bumped and the next frame restyles the page.
 static void updateMediaViewport() {
-    Zepra::WebCore::MediaEnvironment env = Zepra::WebCore::mediaEnvironment();
-    env.width = std::max(0.0f, (float)g_width - getSidebarOffset());
-    env.height = std::max(0.0f, pageViewportHeight());
-    Zepra::WebCore::setMediaEnvironment(env);
+    // Device pixels per CSS pixel: the GL framebuffer's scale over the window
+    double dpr = g_width > 0 && g_nxGpu.width() > 0 ? (double)g_nxGpu.width() / (double)g_width : 1.0;
+    static std::pair<double, double> screen = [] {
+        NXRender::DisplayInfo& info = NXRender::DisplayInfo::instance();
+        if (info.screenWidth() <= 0) info.queryFromOS();
+        return std::make_pair((double)std::max(0, (int)info.screenWidth()), (double)std::max(0, (int)info.screenHeight()));
+    }();
+    ZepraBrowser::updatePageMediaEnvironment(std::max(0.0f, (float)g_width - getSidebarOffset()),
+                                             std::max(0.0f, pageViewportHeight()), dpr, screen.first, screen.second);
 }
 
 static void layoutPage() {

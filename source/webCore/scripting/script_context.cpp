@@ -9,6 +9,7 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "css/media_query.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/dom_bindings.hpp"
@@ -973,9 +974,9 @@ void ScriptContext::setupWindowGlobals() {
         vm_->setGlobal("crypto", Value::object(cryptoObj));
     }
 
-    // window.devicePixelRatio: the page is rendered 1:1
-    windowObj->set("devicePixelRatio", Value::number(1));
-    vm_->setGlobal("devicePixelRatio", Value::number(1));
+    // window.devicePixelRatio: what (resolution) media queries match
+    windowObj->set("devicePixelRatio", Value::number(mediaEnvironment().devicePixelRatio));
+    vm_->setGlobal("devicePixelRatio", Value::number(mediaEnvironment().devicePixelRatio));
     vm_->setGlobal("requestAnimationFrame", Value::object(rafFn));
     
     // window.cancelAnimationFrame (no-op)

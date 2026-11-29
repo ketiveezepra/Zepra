@@ -6,6 +6,7 @@
  */
 
 #include "html/html_style_element.hpp"
+#include "css/media_query.hpp"
 
 namespace Zepra::WebCore {
 
@@ -127,12 +128,8 @@ bool HTMLStyleElement::isApplicable() const {
 }
 
 bool HTMLStyleElement::mediaMatches() const {
-    // Media query matching would be handled by the CSS engine
-    // For now, return true for common values
-    if (impl_->media_.empty() || impl_->media_ == "all" || impl_->media_ == "screen") {
-        return true;
-    }
-    return false;
+    if (impl_->media_.find_first_not_of(" \t\n\r\f") == std::string::npos) return true;
+    return MediaQueryList::parse(impl_->media_)->matches();
 }
 
 // =============================================================================

@@ -210,6 +210,7 @@ if(USE_NXRENDER)
         source/integration/load_trace.cpp
         source/integration/fetch_pool.cpp
         source/integration/page_styles.cpp
+        source/integration/media_environment.cpp
         source/integration/user_data.cpp
         source/integration/downloads.cpp
         source/zepraEngine/engine/dev_tools.cpp
@@ -299,6 +300,7 @@ else()
         source/integration/load_trace.cpp
         source/integration/fetch_pool.cpp
         source/integration/page_styles.cpp
+        source/integration/media_environment.cpp
         source/integration/user_data.cpp
         source/integration/downloads.cpp
         source/zepraEngine/engine/dev_tools.cpp

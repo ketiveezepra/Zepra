@@ -14,6 +14,7 @@
 #include "css/media_query.hpp"
 #include "css/ua_stylesheet.h"
 #include "html/html_parser.hpp"
+#include "html/responsive_image.hpp"
 #include "scripting/script_context.hpp"
 
 #include <memory>
@@ -471,4 +472,71 @@ TEST_F(MediaQueryTest, MatchMediaFiresChangeWhenTheResultFlips) {
     setMediaEnvironment(env(700, 700));
     page.script->evaluateMediaQueries();
     EXPECT_EQ(page.eval("log.join('|')"), "listener false (max-width: 600px) true|onchange false");
+}
+
+// ---------------------------------------------------------------------------
+// srcset, sizes and <picture>
+// ---------------------------------------------------------------------------
+
+TEST(ResponsiveImageTest, ParsesSrcset) {
+    auto c = parseSrcset(" a.jpg 1x,b.jpg 2x , c.jpg 640w,data:image/png;base64,AA== 3x, d.jpg 1.5x 2x, e.jpg foo, f.jpg,, g.jpg");
+    ASSERT_EQ(c.size(), 6u);
+    EXPECT_EQ(c[0].url, "a.jpg");
+    EXPECT_EQ(c[0].density, 1);
+    EXPECT_EQ(c[1].url, "b.jpg");
+    EXPECT_EQ(c[1].density, 2);
+    EXPECT_EQ(c[2].url, "c.jpg");
+    EXPECT_EQ(c[2].width, 640);
+    EXPECT_EQ(c[3].url, "data:image/png;base64,AA==");
+    EXPECT_EQ(c[3].density, 3);
+    EXPECT_EQ(c[4].url, "f.jpg");   // "d.jpg 1.5x 2x" and "e.jpg foo" are invalid
+    EXPECT_EQ(c[5].url, "g.jpg");
+}
+
+TEST(ResponsiveImageTest, ChoosesForThePixelRatio) {
+    auto x = parseSrcset("a.jpg 1x, b.jpg 2x, c.jpg 3x");
+    EXPECT_EQ(chooseImageCandidate(x, 100, 1), "a.jpg");
+    EXPECT_EQ(chooseImageCandidate(x, 100, 1.5), "b.jpg");
+    EXPECT_EQ(chooseImageCandidate(x, 100, 4), "c.jpg");   // none dense enough: the densest
+    auto w = parseSrcset("s.jpg 400w, m.jpg 800w, l.jpg 1600w");
+    EXPECT_EQ(chooseImageCandidate(w, 375, 1), "s.jpg");
+    EXPECT_EQ(chooseImageCandidate(w, 375, 2), "m.jpg");
+    EXPECT_EQ(chooseImageCandidate(w, 1000, 1), "l.jpg");
+    EXPECT_EQ(chooseImageCandidate(w, 2000, 1), "l.jpg");
+    EXPECT_TRUE(imageTypeSupported("image/webp"));
+    EXPECT_TRUE(imageTypeSupported("IMAGE/PNG"));
+    EXPECT_FALSE(imageTypeSupported("image/avif"));
+    EXPECT_FALSE(imageTypeSupported("image/jxl"));
+}
+
+TEST_F(MediaQueryTest, SelectsPictureSourcesAndSrcset) {
+    HTMLParser parser;
+    auto doc = parser.parse(
+        "<!DOCTYPE html><html><body>"
+        "<picture id='p'>"
+        "<source media='(min-width: 1200px)' srcset='wide.avif' type='image/avif'>"
+        "<source media='(min-width: 1200px)' srcset='wide.jpg 1x, wide2.jpg 2x'>"
+        "<source media='print' srcset='print.jpg'>"
+        "<source srcset='mid-400.jpg 400w, mid-800.jpg 800w' sizes='(max-width: 600px) 100vw, 50vw'>"
+        "<img id='pi' src='fallback.jpg'></picture>"
+        "<img id='a' src='plain.jpg'>"
+        "<img id='b' src='one.jpg' srcset='two.jpg 2x'>"
+        "<img id='c' srcset='only.jpg'>"
+        "<img id='d' src='x.jpg' srcset='w300.jpg 300w, w900.jpg 900w' sizes='(min-width: 800px) 300px, 100vw'>"
+        "</body></html>");
+    ASSERT_NE(doc, nullptr);
+    auto pick = [&](const char* id, const MediaEnvironment& e) { return selectImageSource(doc->getElementById(id), e); };
+    MediaEnvironment wide = env(1400, 800), mid = env(1000, 800), narrow = env(375, 700);
+    EXPECT_EQ(pick("pi", wide), "wide.jpg");
+    EXPECT_EQ(pick("pi", mid), "mid-800.jpg");       // 50vw = 500px: 400w is 0.8x, 800w is 1.6x
+    EXPECT_EQ(pick("pi", narrow), "mid-400.jpg");    // 100vw = 375px
+    wide.devicePixelRatio = 2;
+    EXPECT_EQ(pick("pi", wide), "wide2.jpg");
+    EXPECT_EQ(pick("a", mid), "plain.jpg");
+    EXPECT_EQ(pick("b", mid), "one.jpg");
+    EXPECT_EQ(pick("b", wide), "two.jpg");
+    EXPECT_EQ(pick("c", mid), "only.jpg");
+    EXPECT_EQ(pick("d", mid), "w300.jpg");            // 300px at 1x
+    EXPECT_EQ(pick("d", wide), "w900.jpg");           // 300px at 2x: 600 device px
+    EXPECT_EQ(pick("d", narrow), "w900.jpg");         // 100vw = 375px > 300w
 }
