@@ -271,6 +271,8 @@ protected:
     bool gcMarked_ = false;
     bool gcManaged_ = false;            // True when allocated via GCHeap
     bool htmlDDA_ = false;              // Annex B [[IsHTMLDDA]]
+    bool hasKeyedIndices_ = false;      // Some index key is in properties_
+    void adoptKeyedIndices(size_t from);
     uint32_t shapeId_ = 0;          // Shape identifier for IC
     static uint32_t nextShapeId_;   // Global shape counter
     
