@@ -1196,6 +1196,45 @@ static void deferBoxModelLengths(ZepraBrowser::LayoutBox* box, const Zepra::WebC
     }
 }
 
+// RFC 3986 5.2.4 remove_dot_segments on the path of `url` (origin + path
+// [+ ?query][#fragment]): "chunks/../media/x.woff2" names "media/x.woff2"
+// (Vercel's fonts 404ed with the dots left in)
+static std::string removeDotSegments(const std::string& origin, const std::string& rest) {
+    size_t pathEnd = rest.find_first_of("?#");
+    std::string path = rest.substr(0, pathEnd);
+    std::string tail = pathEnd == std::string::npos ? "" : rest.substr(pathEnd);
+    if (path.find("/.") == std::string::npos) return origin + rest;
+    std::vector<std::string> out;
+    size_t i = 0;
+    bool trailingSlash = false;
+    while (i <= path.size()) {
+        size_t next = path.find('/', i);
+        if (next == std::string::npos) next = path.size();
+        std::string seg = path.substr(i, next - i);
+        bool last = next >= path.size();
+        if (seg == "..") {
+            if (out.size() > 1) out.pop_back();
+            trailingSlash = last;
+        } else if (seg == ".") {
+            trailingSlash = last;
+        } else if (!(i == 0 && seg.empty())) {
+            out.push_back(seg);
+            trailingSlash = false;
+        } else {
+            out.push_back("");  // the leading "/"
+        }
+        i = next + 1;
+    }
+    std::string result;
+    for (size_t k = 0; k < out.size(); k++) {
+        if (k > 0) result += '/';
+        result += out[k];
+    }
+    if (result.empty() || result[0] != '/') result = "/" + result;
+    if (trailingSlash && result.back() != '/') result += '/';
+    return origin + result + tail;
+}
+
 // URL resolution helper - resolve relative URLs against base URL
 std::string resolveUrl(const std::string& base, const std::string& href) {
     if (href.empty()) return "";
@@ -1243,19 +1282,28 @@ std::string resolveUrl(const std::string& base, const std::string& href) {
     
     // Root-relative ("/path")
     if (href[0] == '/') {
-        return origin + href;
+        return removeDotSegments(origin, href);
     }
-    
+
+    // "#frag" and "?query" keep the base's path
+    std::string baseRest = base.substr(hostEnd);
+    if (href[0] == '#') {
+        return origin + baseRest.substr(0, baseRest.find('#')) + href;
+    }
+    if (href[0] == '?') {
+        return origin + baseRest.substr(0, baseRest.find_first_of("?#")) + href;
+    }
+
     // Relative path - resolve against base directory
-    std::string basePath = base.substr(hostEnd);
+    std::string basePath = baseRest.substr(0, baseRest.find_first_of("?#"));
     size_t lastSlash = basePath.rfind('/');
     if (lastSlash != std::string::npos) {
         basePath = basePath.substr(0, lastSlash + 1);
     } else {
         basePath = "/";
     }
-    
-    return origin + basePath + href;
+
+    return removeDotSegments(origin, basePath + href);
 }
 
 // The page's @font-face fonts, downloaded in parallel before the first
