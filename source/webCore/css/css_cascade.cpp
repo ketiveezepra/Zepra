@@ -135,7 +135,8 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRules(
             if (!styleRule) continue;
             
             // Check if selector matches this element
-            if (styleRule->mediaMatches() && selectorMatches(element, styleRule->selectorText())) {
+            if (styleRule->mediaMatches() && styleRule->containerMatches(element) &&
+                selectorMatches(element, styleRule->selectorText())) {
                 MatchedRule match;
                 match.rule = styleRule;
                 match.origin = origin;
@@ -170,7 +171,7 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
         checked[idx] = true;
         const auto& ir = indexedRules_[idx];
         Selector::Specificity specificity{0, 0, 0};
-        if (ir.rule->mediaMatches() && ruleMatches(element, ir, specificity)) {
+        if (ir.rule->mediaMatches() && ir.rule->containerMatches(element) && ruleMatches(element, ir, specificity)) {
             MatchedRule match;
             match.rule = ir.rule;
             match.origin = ir.origin;

@@ -6,6 +6,7 @@
  */
 
 #include "css/css_computed_style.hpp"
+#include "css/media_query.hpp"
 #include <cctype>
 #include <cstdlib>
 #include <algorithm>
@@ -246,10 +247,17 @@ bool lengthUnit(const std::string& u, CSSLength::Unit& out) {
         // Small/large/dynamic viewport units: the one viewport we have
         {"svw", Unit::Vw},   {"lvw", Unit::Vw},    {"dvw", Unit::Vw},
         {"svh", Unit::Vh},   {"lvh", Unit::Vh},    {"dvh", Unit::Vh},
+        {"svmin", Unit::Vmin}, {"lvmin", Unit::Vmin}, {"dvmin", Unit::Vmin},
+        {"svmax", Unit::Vmax}, {"lvmax", Unit::Vmax}, {"dvmax", Unit::Vmax},
+        // Container query units resolve as the small viewport units, what
+        // they are without an eligible container (CSS Conditional 5 §6.1)
+        {"cqw", Unit::Vw},   {"cqi", Unit::Vw},    {"cqh", Unit::Vh},    {"cqb", Unit::Vh},
+        {"cqmin", Unit::Vmin}, {"cqmax", Unit::Vmax},
     };
     auto it = units.find(u);
     if (it == units.end()) return false;
     out = it->second;
+    if (out == Unit::Vw || out == Unit::Vh || out == Unit::Vmin || out == Unit::Vmax) noteViewportUnitUse();
     return true;
 }
 

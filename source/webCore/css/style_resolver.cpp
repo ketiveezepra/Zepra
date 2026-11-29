@@ -976,7 +976,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         CSSLength len = parseLength(value);
         if (!len.isAuto()) {
             float parentFontSize = parentStyle ? parentStyle->fontSize : 16.0f;
-            style.fontSize = len.toPx(parentFontSize, rootFontSize_, 1920, 1080, 0);
+            style.fontSize = len.toPx(parentFontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
         }
     }
     else if (property == "font-family") { style.fontFamily = value; }
@@ -1020,7 +1020,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         if (value == "normal") style.letterSpacing = 0;
         else {
             CSSLength len = parseLength(value);
-            if (!len.isAuto()) style.letterSpacing = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+            if (!len.isAuto()) style.letterSpacing = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
         }
     }
     else if (property == "word-spacing") {
@@ -1028,7 +1028,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         if (value == "normal") style.wordSpacing = 0;
         else {
             CSSLength len = parseLength(value);
-            if (!len.isAuto()) style.wordSpacing = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+            if (!len.isAuto()) style.wordSpacing = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
         }
     }
     else if (property == "white-space") { style.whiteSpace = value; }
@@ -1039,8 +1039,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "border-spacing") {
         auto parts = splitValues(value);
         if (!parts.empty()) {
-            float h = parseLength(parts[0]).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
-            float v = parts.size() > 1 ? parseLength(parts[1]).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0) : h;
+            float h = parseLength(parts[0]).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
+            float v = parts.size() > 1 ? parseLength(parts[1]).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0) : h;
             style.borderSpacingH = std::max(0.0f, h);
             style.borderSpacingV = std::max(0.0f, v);
         }
@@ -1168,21 +1168,21 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // =====================================================================
     else if (property == "border-width") {
         CSSLength len = parseLength(value);
-        float px = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        float px = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
         style.borderTopWidth = px; style.borderRightWidth = px;
         style.borderBottomWidth = px; style.borderLeftWidth = px;
     }
     else if (property == "border-top-width") {
-        style.borderTopWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderTopWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "border-right-width") {
-        style.borderRightWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderRightWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "border-bottom-width") {
-        style.borderBottomWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderBottomWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "border-left-width") {
-        style.borderLeftWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderLeftWidth = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "border-color") {
         CSSColor c = parseColor(value);
@@ -1204,7 +1204,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         // The first value (a percentage of the box is resolved when painting)
         auto parts = splitValues(value);
         CSSLength len = parseLength(parts.empty() ? value : parts[0]);
-        float px = len.unit == CSSLength::Unit::Percent ? 0 : len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        float px = len.unit == CSSLength::Unit::Percent ? 0 : len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
         style.borderTopLeftRadius = px; style.borderTopRightRadius = px;
         style.borderBottomRightRadius = px; style.borderBottomLeftRadius = px;
         style.borderTopLeftRadiusPercent = len.unit == CSSLength::Unit::Percent ? len.value : 0;
@@ -1212,17 +1212,17 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "border-top-left-radius") {
         CSSLength len = parseLength(value);
         bool percent = len.unit == CSSLength::Unit::Percent;
-        style.borderTopLeftRadius = percent ? 0 : len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderTopLeftRadius = percent ? 0 : len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
         style.borderTopLeftRadiusPercent = percent ? len.value : 0;
     }
     else if (property == "border-top-right-radius") {
-        style.borderTopRightRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderTopRightRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "border-bottom-right-radius") {
-        style.borderBottomRightRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderBottomRightRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "border-bottom-left-radius") {
-        style.borderBottomLeftRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        style.borderBottomLeftRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "border" || property == "border-top" || 
              property == "border-right" || property == "border-bottom" || 
@@ -1246,7 +1246,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             // words parse as black, so "1px" would otherwise count as a colour
             if (std::isdigit((unsigned char)token[0]) || token[0] == '.') {
                 CSSLength len = parseLength(token);
-                if (!len.isAuto()) bw = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+                if (!len.isAuto()) bw = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
                 continue;
             }
             if (token[0] == '#' || token.substr(0,3) == "rgb" || 
@@ -1256,7 +1256,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                 continue;
             }
             CSSLength len = parseLength(token);
-            if (!len.isAuto()) bw = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+            if (!len.isAuto()) bw = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
         }
         auto markColor = [&](int side) {
             if (colorGiven) style.borderColorSet |= (1u << side);
@@ -1708,6 +1708,16 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "isolation") { style.isolation = value; }
+    else if (property == "container-type") { style.containerType = value; }
+    else if (property == "container-name") { style.containerName = value; }
+    else if (property == "container") {  // <name> [/ <type>]
+        size_t slash = value.find('/');
+        auto parts = splitValues(value.substr(0, slash));
+        auto type = slash == std::string::npos ? std::vector<std::string>{} : splitValues(value.substr(slash + 1));
+        style.containerType = type.empty() ? "normal" : type[0];
+        style.containerName = parts.empty() ? "none" : parts[0];
+        for (size_t i = 1; i < parts.size(); i++) style.containerName += " " + parts[i];
+    }
     else if (property == "mix-blend-mode") { style.mixBlendMode = value; }
     else if (property == "will-change") { style.willChange = value; }
     else if (property == "content") { style.content = value; }
@@ -1735,7 +1745,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             if (t == "thick") { width = 5; continue; }
             if (std::isdigit((unsigned char)t[0]) || t[0] == '.') {
                 CSSLength len = parseLength(t);
-                if (!len.isAuto()) width = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+                if (!len.isAuto()) width = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
                 continue;
             }
             color = parseColor(token);
@@ -1746,7 +1756,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     }
     else if (property == "outline-width") {
         CSSLength len = parseLength(value);
-        if (!len.isAuto()) style.outlineWidth = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        if (!len.isAuto()) style.outlineWidth = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
     else if (property == "outline-color") { style.outlineColor = parseColor(value); }
     else if (property == "outline-style") {
@@ -1756,7 +1766,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     }
     else if (property == "outline-offset") {
         CSSLength len = parseLength(value);
-        if (!len.isAuto()) style.outlineOffset = len.toPx(style.fontSize, rootFontSize_, 1920, 1080, 0);
+        if (!len.isAuto()) style.outlineOffset = len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
     }
 }
 

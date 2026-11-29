@@ -428,6 +428,7 @@ private:
     std::string input_;
     /// Query lists of the `@media` blocks being parsed, outermost first
     std::vector<std::shared_ptr<const MediaQueryList>> mediaStack_;
+    std::vector<std::shared_ptr<const ContainerQuery>> containerStack_;
     /// A rule other than @import was seen (later @import rules are ignored)
     bool sawRule_ = false;
     /// Path of the @layer block being parsed ("" outside any layer) and the
@@ -592,6 +593,7 @@ private:
     uint64_t styledVersion_ = 0;
     uint64_t styledDescribed_ = 0;
     MediaEnvironment styledEnvironment_;
+    uint64_t styledMatchVersion_ = 0;
     bool styledOnce_ = false;
     bool lastPassFull_ = false;
     size_t lastPassDropped_ = 0;
