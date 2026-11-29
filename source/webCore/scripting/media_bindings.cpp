@@ -19,6 +19,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 namespace Zepra::WebCore {
 
@@ -235,6 +236,7 @@ void MediaRegistry::pump() {
         std::vector<std::string> events = item->media->tick();
         for (const auto& ev : events) {
             if (items_.find(key) == items_.end()) break;   // a listener removed it
+            if (ev == "resize") noteDomMutation();          // a video's intrinsic size changed: lay out again
             dispatch(item->element, ev);
         }
     }
@@ -327,7 +329,38 @@ void MediaRegistry::installNatives() {
 
 // ------------------------------------------------------------------ fetching
 
+namespace {
+std::mutex g_stashMutex;
+std::string g_stashUrl, g_stashBody, g_stashMime;
+}
+
+void MediaRegistry::stashResource(const std::string& url, const std::string& body, const std::string& mimeType) {
+    std::lock_guard<std::mutex> g(g_stashMutex);
+    g_stashUrl = url;
+    g_stashBody = body;
+    g_stashMime = mimeType;
+}
+
+bool MediaRegistry::takeStashed(const std::string& url, std::string& body, std::string& mimeType) {
+    std::lock_guard<std::mutex> g(g_stashMutex);
+    if (url.empty() || url != g_stashUrl) return false;
+    body = g_stashBody;   // kept: the page may load the element again
+    mimeType = g_stashMime;
+    return true;
+}
+
 void ScriptContext::fetchMedia(const std::string& url, std::function<void(nxmedia::FetchResult)> done) {
+    std::string stashed, stashedType;
+    if (MediaRegistry::takeStashed(url, stashed, stashedType)) {
+        nxmedia::FetchResult r;
+        r.ok = true;
+        r.status = 200;
+        r.url = url;
+        r.mimeType = stashedType;
+        r.data = std::make_shared<std::vector<uint8_t>>(stashed.begin(), stashed.end());
+        done(std::move(r));
+        return;
+    }
     if (!fetchHandler_) {
         nxmedia::FetchResult r;
         r.error = "no network in this page";

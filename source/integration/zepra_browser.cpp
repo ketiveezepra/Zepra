@@ -77,6 +77,8 @@
 #include "css/media_query.hpp"
 #include "scripting/script_context.hpp"
 #include "scripting/canvas_bindings.hpp"
+#include "scripting/media_bindings.hpp"
+#include "../UI/browser/media_controls.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/web_storage.hpp"
 #include "dom/form_controls.hpp"
@@ -3443,13 +3445,25 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 continue;
             }
             // <canvas>: a replaced box the size of its bitmap; scripts draw into it
-            if (childTag == "canvas") {
+            // <video> and <audio controls> are replaced boxes painted like a
+            // canvas (layout_gfx_canvas hands them to the media controls);
+            // <audio> without controls isn't rendered
+            const bool mediaBox = childTag == "video" || childTag == "audio";
+            if (mediaBox && !ZepraBrowser::Media::Controls::rendered(childElement)) continue;
+            if (childTag == "canvas" || mediaBox) {
                 LayoutBox* canvasBox = addChild(parentBox);
                 canvasBox->type = LayoutType::InlineBlock;
                 canvasBox->isImage = true;
                 canvasBox->isCanvas = true;
+                if (mediaBox) {
+                    auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
+                    if (media) media->ensure(childElement);
+                    ZepraBrowser::Media::Controls::naturalSize(media, childElement, canvasBox->naturalWidth,
+                                                               canvasBox->naturalHeight);
+                } else {
                 canvasBox->naturalWidth = Zepra::WebCore::CanvasRegistry::attributeSize(childElement, "width");
                 canvasBox->naturalHeight = Zepra::WebCore::CanvasRegistry::attributeSize(childElement, "height");
+                }
                 if (const CSSComputedStyle* cs = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                     canvasBox->cssWidth = cssToLayout(cs->width);
                     canvasBox->cssHeight = cssToLayout(cs->height);
@@ -4349,6 +4363,40 @@ static ZepraBrowser::DevTools::Painter devToolsPainter() {
 
 
 
+// The media player draws with the same helpers
+static ZepraBrowser::Media::Controls g_mediaControls;
+static ZepraBrowser::Media::Painter mediaPainter() {
+    static ZepraBrowser::Media::Painter p = [] {
+        ZepraBrowser::Media::Painter m;
+        m.rect = [](float x, float y, float w, float h, uint32_t c, uint8_t a) { gfx::rect(x, y, w, h, c, a); };
+        m.rrect = [](float x, float y, float w, float h, float r, uint32_t c, uint8_t a) { gfx::rrect(x, y, w, h, r, c, a); };
+        m.circle = [](float cx, float cy, float r, uint32_t c, uint8_t a) { gfx::circle(cx, cy, r, c, a); };
+        m.text = [](const std::string& s, float x, float y, uint32_t c, float size) { text(s, x, y, c, size); };
+        m.textWidth = [](const std::string& s, float size) { return textWidth(s, size); };
+        m.icon = [](const std::string& key, const std::string& svg, float x, float y, float size, uint32_t c) {
+            gfx::svgImage(key, svg, x, y, size, size, c, false);
+        };
+        m.upload = [](uint32_t id, int w, int h, const uint8_t* rgba) -> uint32_t {
+            NXRender::GpuContext* gpu = NXRender::gpu();
+            if (!gpu) return 0;
+            if (!id) id = gpu->createTexture(w, h, nullptr);
+            if (id) gpu->updateTexture(id, w, h, rgba);
+            return id;
+        };
+        m.texture = [](float x, float y, float w, float h, uint32_t id) { gfx::texture(x, y, w, h, id); };
+        m.pushClip = [](float x, float y, float w, float h) { g_nxGpu.pushClip(NXRender::Rect(x, y, w, h)); };
+        m.popClip = []() { g_nxGpu.popClip(); };
+        return m;
+    }();
+    return p;
+}
+
+static void mediaFrameStart() {
+    auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
+    if (media) media->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
+    g_mediaControls.beginFrame(media, steadyMs() / 1000.0);
+}
+
 static ZepraBrowser::DevTools::Page devToolsPage() {
     ZepraBrowser::DevTools::Page page;
     page.document = g_document.get();
@@ -4437,6 +4485,11 @@ static void layout_gfx_hgradient(float x, float y, float w, float h, uint32_t c1
 // Paints a <canvas> of the active page. Its bitmap is uploaded to a texture
 // again only when the page has drawn into it since the last upload.
 static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* canvas) {
+    if (canvas && (canvas->tagName() == "video" || canvas->tagName() == "VIDEO" ||
+                   canvas->tagName() == "audio" || canvas->tagName() == "AUDIO")) {
+        g_mediaControls.paintElement(mediaPainter(), canvas, x, y, w, h);
+        return;
+    }
     auto* canvases = g_scriptContext ? g_scriptContext->canvases() : nullptr;
     Zepra::WebCore::CanvasSurface* surface = canvases ? canvases->find(canvas) : nullptr;
     NXRender::GpuContext* gpu = NXRender::gpu();
@@ -5174,6 +5227,7 @@ void renderSidebar() {
 void render() {
   try {
     ZepraBrowser::LoadTrace::frameStart();
+    mediaFrameStart();
     // Track last URL for crash context
     g_crash_url = g_currentUrl.c_str();
 
@@ -5271,7 +5325,20 @@ void render() {
                     }
                 }
             
-                if (isImage) {
+                bool mediaIsVideo = false;
+                if (ZepraBrowser::Media::isPlayableMedia(loadedUrl, result.mimeType, &mediaIsVideo)) {
+                    // A video or audio file: a page with Zepra's player; the
+                    // player reads the bytes already fetched
+                    std::string name = loadedUrl.substr(loadedUrl.find_last_of('/') + 1);
+                    name = name.substr(0, name.find_first_of("?#"));
+                    Zepra::WebCore::MediaRegistry::stashResource(loadedUrl, loadedContent, result.mimeType);
+                    g_pageTitle = name.empty() ? loadedTitle : name;
+                    std::string html = ZepraBrowser::Media::viewerPage(loadedUrl, mediaIsVideo, g_pageTitle);
+                    g_pageContent = html;
+#ifdef USE_WEBCORE
+                    parseWithWebCore(html);
+#endif
+                } else if (isImage) {
                     std::string imgHtml = ZepraBrowser::UI::getImageViewerHTML(loadedTitle, loadedUrl);
                     g_pageContent = imgHtml;
 #ifdef USE_WEBCORE
@@ -5587,6 +5654,9 @@ void render() {
     renderPanel();
     renderRailTooltip();
     endChromeFrame();
+
+    // Full-window and picture-in-picture players over everything
+    g_mediaControls.paintOverlays(mediaPainter(), (float)g_width, (float)g_height, (float)TOPBAR_HEIGHT);
 
     // Render context menu (if visible)
     auto& ctxMenu = g_mouseHandler.getContextMenu();
@@ -6066,8 +6136,9 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
         }
     }
     // A link to a file (.zip, .iso, ...) is downloaded, not loaded as a page
+    // (media Zepra can play opens in its player instead)
     if (!post && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
-        ZepraBrowser::Downloads::hasDownloadExtension(url)) {
+        ZepraBrowser::Downloads::hasDownloadExtension(url) && !ZepraBrowser::Media::isPlayableMedia(url, "")) {
         startDownload(url);
         return;
     }
@@ -6190,7 +6261,10 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
                     for (const auto& [name, value] : resp.headers) {
                         if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
                     }
-                    if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {
+                    bool attachment = strcasestr(disposition.c_str(), "attachment") != nullptr;
+                    if (!attachment && ZepraBrowser::Media::isPlayableMedia(url, resp.contentType)) {
+                        result.mimeType = resp.contentType;   // a video or audio file: Zepra's player shows it
+                    } else if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {
                         result.download = true;
                         result.mimeType = resp.contentType;
                         result.contentDisposition = disposition;
@@ -6916,7 +6990,12 @@ void handleNXEvent(const NXRender::Event& event) {
         g_nxGpu.setViewport(0, 0, g_width, g_height);
     } else if (event.isKeyboard()) {
         bool down = (event.type == NXRender::EventType::KeyDown);
-        if (down) {
+        if (down && !g_addressFocused && !g_searchFocused && !g_devTools.textInputFocused() &&
+            (g_mediaControls.fullscreenActive() || !pageFocusedElement()) &&
+            g_mediaControls.key(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, event.textInput, event.key.modifiers).key,
+                                event.key.modifiers.ctrl || event.key.modifiers.meta)) {
+            // the player took it
+        } else if (down) {
             std::string text = event.textInput;
             handleKeyPress((NXRender::KeyCode)event.key.key, text, 
                           event.key.modifiers.ctrl, event.key.modifiers.shift,
@@ -6939,6 +7018,21 @@ void handleNXEvent(const NXRender::Event& event) {
     } else if (event.isMouse()) {
         float x = event.mouse.x;
         float y = event.mouse.y;
+
+        // The media players' controls come first
+        {
+            using ZepraBrowser::Media::MouseAction;
+            bool left = event.mouse.button == NXRender::MouseButton::Left;
+            bool used = false;
+            if (event.type == NXRender::EventType::MouseMove) used = g_mediaControls.mouse(MouseAction::Move, x, y);
+            else if (event.type == NXRender::EventType::MouseDown && left) used = g_mediaControls.mouse(MouseAction::Down, x, y);
+            else if (event.type == NXRender::EventType::MouseUp && left) used = g_mediaControls.mouse(MouseAction::Up, x, y);
+            if (used || (g_mediaControls.fullscreenActive() && event.type != NXRender::EventType::MouseMove)) {
+                g_mouseX = x;
+                g_mouseY = y;
+                return;
+            }
+        }
         
         if (event.type == NXRender::EventType::MouseMove) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);

@@ -63,6 +63,12 @@ public:
     PaintState* paintState(const DOMElement* element);
     void setTextureReleaser(std::function<void(uint32_t)> releaser) { releaseTexture_ = std::move(releaser); }
 
+    /// A media file the browser already fetched (a video opened directly):
+    /// the next fetch of that URL is served from it
+    static void stashResource(const std::string& url, const std::string& body, const std::string& mimeType);
+    /// The stashed bytes of `url`, if any
+    static bool takeStashed(const std::string& url, std::string& body, std::string& mimeType);
+
     /// Dispatch an event to a media element's page listeners now (the
     /// player controls use it for user actions such as fullscreen)
     void dispatch(DOMElement* element, const std::string& type);
