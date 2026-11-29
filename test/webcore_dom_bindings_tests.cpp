@@ -1827,3 +1827,13 @@ TEST(DomBindings, AttributesIsLiveNamedNodeMap) {
         r.join('|'))JS"),
               "true|3|true|true|1|4|3|abcid|2|0|true|4|");
 }
+
+// A <template> in <head> (Nuxt's prefetch list): after </template> the
+// parser returns to "in head", so </head><body> still makes the body
+TEST(HtmlParser, TemplateInHeadKeepsBody) {
+    Page page("<!DOCTYPE html><html><head><template data-p><link rel=prefetch href=x></template>"
+              "<style></style></head><body><div id=a></div></body></html>");
+    EXPECT_EQ(page.eval("[document.head.children.length, !!document.body, document.body.firstElementChild.id,"
+                        " document.head.querySelector('template').content.childNodes.length].join()"),
+              "2,true,a,1");
+}

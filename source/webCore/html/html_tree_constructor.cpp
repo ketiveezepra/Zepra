@@ -627,7 +627,11 @@ void HTML5TreeConstructor::closePElement() {
 void HTML5TreeConstructor::resetInsertionModeAppropriately() {
     for (auto it = openElements_.rbegin(); it != openElements_.rend(); ++it) {
         std::string tag = (*it)->tagName();
-        bool last = (it == openElements_.rbegin());
+        // "last": the node is the bottom of the stack (html), not the current
+        // node. With the current node, <head><template></template></head>
+        // skipped the head and jumped to "after head" with <head> still open,
+        // and the <body> start tag was lost (nuxt.com laid out one box)
+        bool last = (std::next(it) == openElements_.rend());
 
         if (tag == "select")    { mode_ = InsertionMode::InSelect; return; }
         if (tag == "td" || tag == "th") { mode_ = InsertionMode::InCell; return; }
