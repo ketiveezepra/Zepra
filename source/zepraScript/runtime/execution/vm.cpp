@@ -1621,23 +1621,13 @@ void VM::dispatch(Opcode op) {
         }
 
         case Opcode::OP_SUPER_SET: {
-            // super[key] = value: OrdinarySet on the home object's
-            // prototype with this as the receiver
+            // super[key] = value; the work is out of line so dispatch()'s
+            // frame, which every nested call repeats, stays small
             Value value = pop();
             Value key = pop();
             Value base = pop();
             Value thisValue = pop();
-            std::string name = propertyKeyName(key);
-            Value existing;
-            const PropertyDescriptor* accessor = nullptr;
-            if (base.isObject() && base.asObject()->objectType() != ObjectType::Proxy &&
-                base.asObject()->lookupProperty(name, existing, accessor) && accessor) {
-                if (accessor->setter.isObject() && accessor->setter.asObject()->isFunction()) {
-                    executeCallback(static_cast<Function*>(accessor->setter.asObject()), thisValue, {value});
-                }
-            } else {
-                setElement(thisValue, Value::string(new String(name)), value);
-            }
+            superSet(thisValue, base, key, value);
             push(value);
             break;
         }
@@ -2048,7 +2038,12 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
     // Each nested run (a getter, a callback from a builtin or the DOM) is a
     // C++ re-entry of the interpreter; unbounded JS recursion through them
     // would overflow the native stack. Throw a catchable RangeError instead.
-    if (nestedRuns_ >= kMaxNestedRuns) {
+    // The count alone assumes small frames: a sanitizer build's frames are
+    // several times larger, so the native stack used is bounded too
+    const auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    if (nestedRuns_ == 0) nativeStackBase_ = here;
+    const bool deepStack = nativeStackBase_ > here && nativeStackBase_ - here > kMaxNestedNativeStack;
+    if (nestedRuns_ >= kMaxNestedRuns || deepStack) {
         throw std::runtime_error("Maximum call stack size exceeded");
     }
     struct NestedRun {
@@ -2607,6 +2602,22 @@ Value VM::getElement(const Value& target, const Value& key) {
 
 // obj.name = value: a setter on the object or its prototype chain takes the
 // assignment; assigning to a primitive's property does nothing.
+// super[key] = value: OrdinarySet on the home object's prototype with this
+// as the receiver (a setter there runs on this; otherwise this gets the property)
+[[gnu::noinline]] void VM::superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value) {
+    std::string name = propertyKeyName(key);
+    Value existing;
+    const PropertyDescriptor* accessor = nullptr;
+    if (base.isObject() && base.asObject()->objectType() != ObjectType::Proxy &&
+        base.asObject()->lookupProperty(name, existing, accessor) && accessor) {
+        if (accessor->setter.isObject() && accessor->setter.asObject()->isFunction()) {
+            executeCallback(static_cast<Function*>(accessor->setter.asObject()), thisValue, {value});
+        }
+        return;
+    }
+    setElement(thisValue, Value::string(new String(name)), value);
+}
+
 void VM::setProperty(const Value& target, const std::string& name, const Value& value) {
     if (!target.isObject() || target.isBigInt()) {
         if (target.isNull() || target.isUndefined()) {
