@@ -1211,11 +1211,21 @@ public:
     Statement* declaration() const { return declaration_.get(); }
     bool isDefault() const { return isDefault_; }
     bool hasDeclaration() const { return declaration_ != nullptr; }
+
+    /// Re-exports: `export { a as b } from "m"` (specifiers name m's exports;
+    /// local "*" is `export * as ns from "m"`) and `export * from "m"`
+    const std::string& source() const { return source_; }
+    bool hasSource() const { return !source_.empty(); }
+    bool exportAll() const { return exportAll_; }
+    void setSource(std::string source) { source_ = std::move(source); }
+    void setExportAll(bool all) { exportAll_ = all; }
     
 private:
     std::vector<ExportSpecifier> specifiers_;
     StmtPtr declaration_;
     bool isDefault_;
+    std::string source_;
+    bool exportAll_ = false;
 };
 
 /**

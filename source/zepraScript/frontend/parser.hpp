@@ -95,6 +95,8 @@ private:
     StmtPtr parseContinueStatement();
     StmtPtr parseExpressionStatement();
     StmtPtr parseImportDeclaration();
+    std::string parseModuleExportName();
+    std::string parseModuleSource();
     StmtPtr parseExportDeclaration();
     
     // Expression parsing (precedence climbing)

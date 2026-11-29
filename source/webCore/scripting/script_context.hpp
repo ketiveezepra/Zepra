@@ -13,6 +13,7 @@
 #include <vector>
 #include <deque>
 #include <unordered_map>
+#include <future>
 #include <memory>
 #include <chrono>
 
@@ -156,6 +157,9 @@ public:
     // source links; `firstLine` is where the code starts in it (an inline
     // script's line in its document).
     ScriptResult evaluate(const std::string& code, const std::string& filename = "<script>", uint32_t firstLine = 1);
+    /// Runs a module script (<script type="module">): `url` is an external
+    /// module's URL, empty for an inline one (which resolves against the page)
+    ScriptResult evaluateModuleScript(const std::string& code, const std::string& url, uint32_t firstLine = 1);
 
     /**
      * @brief Keeps the text of a script or document, for the DevTools source
@@ -511,6 +515,25 @@ private:
     std::deque<int> messageTasks_;
     int nextMessageTaskId_ = 1;
     void installWebTaskApis(Zepra::Runtime::Object* windowObj);
+
+    // ES modules (script_modules.cpp): one record per module URL
+    struct ModuleRecord;
+    std::unordered_map<std::string, std::shared_ptr<ModuleRecord>> modules_;
+    /// Module namespaces and errors, in a hidden global so the collector keeps them
+    Zepra::Runtime::Object* moduleStore_ = nullptr;
+    /// Module fetches started ahead of the imports that need them
+    std::unordered_map<std::string, std::shared_future<ScriptFetchResult>> modulePrefetch_;
+    void installModuleLoader();
+    std::string resolveModuleSpecifier(const std::string& specifier, const std::string& referrer);
+    void prefetchModule(const std::string& url);
+    ScriptFetchResult fetchModuleSource(const std::string& url);
+    /// The namespace of the module `specifier` names, evaluated (throws its error)
+    Zepra::Runtime::Value importModule(const std::string& specifier, const std::string& referrer);
+    /// Compiles and evaluates a module's source under `key` (its URL, or an
+    /// inline module's own name); its specifiers resolve against baseUrl
+    Zepra::Runtime::Value loadModule(const std::string& key, const std::string& baseUrl, const std::string& source,
+                                     uint32_t firstLine);
+    int nextInlineModule_ = 1;
     void runMessageTasks();
     void deliverObservations();
     double timeOriginMs_ = 0;   // performance.now() origin

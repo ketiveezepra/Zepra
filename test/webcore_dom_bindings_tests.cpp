@@ -1368,3 +1368,111 @@ TEST(IncrementalParser, ADeadlineAfterABlockingScriptDoesNotEndTheParse) {
     while (!page.script->advanceParsing(past) && calls < 20) calls++;
     EXPECT_EQ(page.eval("log.join()"), "b,late:true");
 }
+
+// ============================================================================
+// ES modules (script_modules.cpp)
+// ============================================================================
+
+namespace {
+
+/// A ScriptFetcher that answers at once from `files` (url suffix -> body)
+struct ModuleFiles {
+    std::map<std::string, std::string> files;
+    std::vector<std::string> fetched;
+    ScriptFetcher fetcher() {
+        return [this](const std::string& url, ScriptFetchDone done) {
+            fetched.push_back(url);
+            ScriptFetchResult result;
+            for (const auto& [suffix, body] : files) {
+                if (url.size() >= suffix.size() && url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                    result.ok = true;
+                    result.body = body;
+                }
+            }
+            if (!result.ok) result.error = "HTTP 404";
+            done(std::move(result));
+        };
+    }
+};
+
+}  // namespace
+
+TEST(Modules, ImportsExportsAndLiveBindings) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/app/index.html");
+    ModuleFiles net;
+    net.files["/app/lib.js"] = R"JS(
+        export let count = 0;
+        export function inc() { count++; }
+        export default class Greeter { hi() { return "hi"; } }
+        const hidden = 1;
+        export { hidden as shown };
+    )JS";
+    net.files["/app/re.js"] = R"JS(
+        export { inc as plusOne, default as G } from "./lib.js";
+        export * from "./star.js";
+        export * as star from "./star.js";
+    )JS";
+    net.files["/app/star.js"] = "export const s = 's'; export default 'no';";
+    page.script->setScriptFetcher(net.fetcher());
+    ScriptResult r = page.script->evaluateModuleScript(R"JS(
+        import Greeter, { count, inc, shown } from "./lib.js";
+        import * as lib from "./lib.js";
+        import { plusOne, G, s, star } from "./re.js";
+        import * as re from "./re.js";
+        const before = count;
+        inc();
+        plusOne();
+        window.result = [new Greeter().hi(), shown, count - before, lib.count === count, G === Greeter,
+                         s, star.default, "default" in re, typeof import.meta.url, this === undefined].join();
+    )JS", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("result"), "hi,1,2,true,true,s,no,false,string,true");
+    // Each module is fetched once, its dependencies as soon as it is compiled
+    EXPECT_EQ(net.fetched.size(), 3u);
+}
+
+TEST(Modules, CyclesSeeHoistedFunctions) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/a.js"] = "import { b } from './b.js'; export function a() { return 'a'; } export const ab = b();";
+    net.files["/b.js"] = "import { a } from './a.js'; export function b() { return 'b' + a(); }";
+    page.script->setScriptFetcher(net.fetcher());
+    ScriptResult r = page.script->evaluateModuleScript("import { ab } from '/a.js'; window.ab = ab;", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("ab"), "ba");
+}
+
+TEST(Modules, DynamicImportAndErrors) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/lazy.js"] = "export const v = 7; export default () => 'dflt';";
+    net.files["/throws.js"] = "throw new Error('boom');";
+    page.script->setScriptFetcher(net.fetcher());
+    page.eval(R"JS(
+        window.log = [];
+        import('./lazy.js').then(m => log.push('lazy:' + m.v + m.default()));
+        import('./missing.js').catch(e => log.push('missing:' + e.name));
+        import('./throws.js').catch(e => log.push('throws:' + e.message));
+        import('bare-name').catch(e => log.push('bare:' + e.name));
+    )JS");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "lazy:7dflt,missing:TypeError,throws:boom,bare:TypeError");
+    // A module that threw throws the same error when imported again
+    EXPECT_FALSE(page.script->evaluateModuleScript("import './throws.js';", "").success);
+}
+
+TEST(Modules, ImportedBindingsAreReadOnlyAndShadowable) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles net;
+    net.files["/m.js"] = "export let x = 1;";
+    page.script->setScriptFetcher(net.fetcher());
+    EXPECT_FALSE(page.script->evaluateModuleScript("import { x } from './m.js'; x = 2;", "").success);
+    ScriptResult r = page.script->evaluateModuleScript(
+        "import { x } from './m.js'; function f(x) { return x; } window.shadow = [f(5), x].join();", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("shadow"), "5,1");
+}
