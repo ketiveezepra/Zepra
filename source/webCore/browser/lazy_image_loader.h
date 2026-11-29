@@ -37,6 +37,7 @@ struct PendingImage {
     uint64_t generation = 0;  // Loader generation when queued (see cancelAll)
     uint64_t tabGeneration = 0;  // The tab's generation when queued (see cancelTab)
     bool background = false;  // background-image: fills box->bg*, no placeholder
+    bool mask = false;        // mask-image: fills box->mask* (SVG only)
     uint64_t sequence = 0;    // queue order: equal priorities load first come, first served
     
     bool operator<(const PendingImage& other) const {
@@ -83,6 +84,8 @@ public:
      * no placeholder text, and a failed load leaves the box as it is
      */
     void queueBackground(LayoutBox* box, const std::string& url, int tabId = -1);
+    /// mask-image: url(...) for a box (maskSvgData; raster masks are not used)
+    void queueMask(LayoutBox* box, const std::string& url, int tabId = -1);
     
     /**
      * @brief Queue image with viewport priority
@@ -182,6 +185,7 @@ private:
         std::string url;           // key for textureCache_
         std::vector<int> delaysMs; // animated GIF: one per frame; pixels holds the frames back to back
         bool background = false;   // see PendingImage::background
+        bool mask = false;         // see PendingImage::mask
         std::string errorText;     // non-empty: show this placeholder instead
         uint32_t errorColor = 0;
     };

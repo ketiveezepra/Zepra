@@ -443,6 +443,13 @@ public:
     std::string backgroundRepeat = "repeat";
     bool backgroundClipText = false;   // background-clip: text (only under the glyphs)
 
+    // mask-image and its layout (CSS Masking 1, one layer; -webkit-mask-*
+    // too): the element shows only where the mask image is opaque
+    std::string maskImage;
+    std::string maskPosition;
+    std::string maskSize;
+    std::string maskRepeat = "repeat";
+
     // =========================================================================
     // Effects
     // =========================================================================
