@@ -1680,3 +1680,20 @@ TEST(Canvas, InterfacePrototypes) {
          ctx instanceof CanvasRenderingContext2D, ctx.extra2(), typeof ctx.fillRect].join())JS"),
               "undefined,true,7,true,8,function");
 }
+
+// BBC's consent stub arrives as markup: a "<" inside script text (r<t) is
+// not a tag, so the script must keep its whole text
+TEST(ScriptElements, LessThanInsideScriptMarkup) {
+    Page page("<html><body><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d');
+        d.innerHTML = '<script>for(var r=0;r<t;r++){}<\/script><p>x</p>';
+        var t1 = d.querySelector('script').textContent;
+        var tpl = document.createElement('template'); tpl.innerHTML = '<script>if(a<b&&c</d)x()<\/script>';
+        var r = document.createRange().createContextualFragment('<script>1<t2<\/script>');
+        var s = document.createElement('script'); s.innerHTML = 'for(;r<t;){}<b>';
+        var st = document.createElement('style'); st.innerHTML = 'a>b<c{}';
+        [t1, tpl.content.firstChild.textContent, r.firstChild.textContent, d.children.length,
+         s.textContent, s.children.length, st.textContent].join('|'))JS"),
+              "for(var r=0;r<t;r++){}|if(a<b&&c</d)x()|1<t2|2|for(;r<t;){}<b>|0|a>b<c{}");
+}

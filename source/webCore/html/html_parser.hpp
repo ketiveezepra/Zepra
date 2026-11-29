@@ -41,6 +41,8 @@ struct HTMLToken {
  */
 class HTMLTokenizer {
 public:
+    /// Character references in text decoded ("&amp;" -> "&")
+    static std::string decodeEntities(const std::string& text);
     explicit HTMLTokenizer(const std::string& html);
     
     HTMLToken nextToken();
@@ -55,7 +57,6 @@ private:
     std::string consumeComment();
     std::string consumeDoctype();
     std::string consumeRawText(const std::string& endTag);
-    static std::string decodeEntities(const std::string& text);
     
     char current() const;
     char peek(size_t offset = 1) const;
