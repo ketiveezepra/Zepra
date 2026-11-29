@@ -9,6 +9,7 @@
 #include "browser/dom.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -24,6 +25,7 @@ namespace {
 
 MediaEnvironment s_env;
 uint64_t s_matchVersion = 0;
+std::atomic<bool> s_viewportUnits{false};
 std::mutex s_registryMutex;
 std::vector<std::weak_ptr<MediaQueryList>>& registry() {
     static std::vector<std::weak_ptr<MediaQueryList>> lists;
@@ -34,9 +36,11 @@ std::vector<std::weak_ptr<MediaQueryList>>& registry() {
 
 const MediaEnvironment& mediaEnvironment() { return s_env; }
 uint64_t mediaMatchVersion() { return s_matchVersion; }
+void noteViewportUnitUse() { s_viewportUnits.store(true, std::memory_order_relaxed); }
 
 bool setMediaEnvironment(const MediaEnvironment& env) {
     if (env == s_env) return false;
+    const bool resized = env.width != s_env.width || env.height != s_env.height;
     s_env = env;
     bool changed = false;
     std::vector<std::shared_ptr<MediaQueryList>> live;
@@ -60,6 +64,8 @@ bool setMediaEnvironment(const MediaEnvironment& env) {
     if (changed) {
         ++s_matchVersion;
         noteDomMutation();
+    } else if (resized && s_viewportUnits.load(std::memory_order_relaxed)) {
+        noteDomMutation();  // lengths in vw/vh are computed again
     }
     return changed;
 }

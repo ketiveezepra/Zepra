@@ -458,6 +458,8 @@ public:
     std::string prompt(const std::string& message, const std::string& defaultValue = "");
     
 private:
+    /// The viewport size the last `resize` event step saw (-1: none yet)
+    double resizeWidth_ = -1, resizeHeight_ = -1;
     void setupGlobals();
     void setupWindowGlobals();
     void setupDocumentGlobals();

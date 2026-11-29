@@ -6,6 +6,7 @@
  */
 
 #include "css/css_computed_style.hpp"
+#include "css/media_query.hpp"
 #include <cctype>
 #include <cstdlib>
 #include <algorithm>
@@ -250,6 +251,7 @@ bool lengthUnit(const std::string& u, CSSLength::Unit& out) {
     auto it = units.find(u);
     if (it == units.end()) return false;
     out = it->second;
+    if (out == Unit::Vw || out == Unit::Vh || out == Unit::Vmin || out == Unit::Vmax) noteViewportUnitUse();
     return true;
 }
 

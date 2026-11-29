@@ -82,6 +82,10 @@ bool setMediaEnvironment(const MediaEnvironment& env);
 /// Bumped each time setMediaEnvironment() changes some list's result
 uint64_t mediaMatchVersion();
 
+/// Notes that a style used a viewport unit (vw, vh, vmin, vmax): from then
+/// on a change of the viewport's size also restyles (noteDomMutation())
+void noteViewportUnitUse();
+
 /**
  * @brief A parsed media query list. An empty list matches everything; a
  *        query that cannot be parsed matches nothing ("not all"), as the

@@ -591,6 +591,13 @@ void ScriptContext::runAnimationFrames() {
 
 void ScriptContext::evaluateMediaQueries() {
     if (!vm_ || !domBindings_) return;
+    // HTML "update the rendering": the resize steps (a `resize` event at the
+    // window when the viewport's size changed), then the media queries
+    const MediaEnvironment& env = mediaEnvironment();
+    bool resized = resizeWidth_ >= 0 && (env.width != resizeWidth_ || env.height != resizeHeight_);
+    resizeWidth_ = env.width;
+    resizeHeight_ = env.height;
+    if (resized) runTask([this] { domBindings_->fireEvent(nullptr, "resize", false, false); }, "resize listener");
     runTask([this] { domBindings_->evaluateMediaQueries(); }, "media query listener");
 }
 

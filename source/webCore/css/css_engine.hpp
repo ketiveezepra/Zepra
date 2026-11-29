@@ -592,6 +592,7 @@ private:
     uint64_t styledVersion_ = 0;
     uint64_t styledDescribed_ = 0;
     MediaEnvironment styledEnvironment_;
+    uint64_t styledMatchVersion_ = 0;
     bool styledOnce_ = false;
     bool lastPassFull_ = false;
     size_t lastPassDropped_ = 0;

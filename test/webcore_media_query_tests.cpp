@@ -413,6 +413,37 @@ TEST_F(MediaCascadeTest, RulesAfterMediaBlocksAreUnaffected) {
     EXPECT_EQ(color("d"), kGreen);
 }
 
+TEST_F(MediaCascadeTest, RestylesOnlyWhenAQueryFlipsOrViewportUnitsChange) {
+    load("p { color: green } @media (min-resolution: 2dppx) { p { color: blue } }");
+    EXPECT_EQ(color("p"), kGreen);
+    // A color-scheme change no rule depends on restyles nothing
+    MediaEnvironment e = env(1280, 800);
+    e.prefersDark = true;
+    uint64_t dom = domMutationVersion();
+    EXPECT_FALSE(setMediaEnvironment(e));
+    EXPECT_EQ(domMutationVersion(), dom);
+    css->computeStyles();
+    EXPECT_STREQ(css->lastPassReason(), "");
+    // A DPR change that flips the query restyles
+    e.devicePixelRatio = 2;
+    EXPECT_TRUE(setMediaEnvironment(e));
+    EXPECT_EQ(color("p"), kBlue);
+}
+
+TEST_F(MediaCascadeTest, ViewportUnitsFollowAResize) {
+    load("#d { font-size: 2vw }");
+    css->computeStyles();
+    const CSSComputedStyle* s = css->getComputedStyle(doc->getElementById("d"));
+    ASSERT_NE(s, nullptr);
+    EXPECT_FLOAT_EQ(s->fontSize, 25.6f);
+    uint64_t dom = domMutationVersion();
+    setMediaEnvironment(env(1000, 800));   // no query flips, but 2vw is now 20px
+    EXPECT_NE(domMutationVersion(), dom);
+    css->computeStyles();
+    s = css->getComputedStyle(doc->getElementById("d"));
+    EXPECT_FLOAT_EQ(s->fontSize, 20.0f);
+}
+
 // ---------------------------------------------------------------------------
 // window.matchMedia()
 // ---------------------------------------------------------------------------
@@ -539,4 +570,21 @@ TEST_F(MediaQueryTest, SelectsPictureSourcesAndSrcset) {
     EXPECT_EQ(pick("d", mid), "w300.jpg");            // 300px at 1x
     EXPECT_EQ(pick("d", wide), "w900.jpg");           // 300px at 2x: 600 device px
     EXPECT_EQ(pick("d", narrow), "w900.jpg");         // 100vw = 375px > 300w
+}
+
+TEST_F(MediaQueryTest, WindowResizeEventFiresWhenTheViewportSizeChanges) {
+    setMediaEnvironment(env(1000, 700));
+    Page page;
+    page.eval("var sizes = []; addEventListener('resize', function (e) { sizes.push(e.type + ' ' + e.isTrusted); });");
+    page.script->evaluateMediaQueries();      // the first frame only records the size
+    MediaEnvironment e = env(1000, 700);
+    e.devicePixelRatio = 2;                   // not a resize
+    setMediaEnvironment(e);
+    page.script->evaluateMediaQueries();
+    EXPECT_EQ(page.eval("sizes.length"), "0");
+    e.width = 800;
+    setMediaEnvironment(e);
+    page.script->evaluateMediaQueries();
+    page.script->evaluateMediaQueries();      // once per change
+    EXPECT_EQ(page.eval("sizes.join('|')"), "resize true");
 }
