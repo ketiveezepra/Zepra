@@ -230,6 +230,17 @@ struct LayoutBox {
     std::string bgRepeat = "repeat";
     std::string bgSize;      // "", auto, cover, contain, or one/two lengths
     std::string bgPosition;  // "" = 0% 0%
+    // mask-image: url(...) of an SVG (data: or loaded): the box's background
+    // is painted only where the mask is opaque (icon fonts' replacement:
+    // a currentColor box masked by an SVG)
+    bool hasMask = false;
+    std::string maskSvgData;
+    mutable std::string maskSvgKey;
+    float maskNaturalWidth = 0;
+    float maskNaturalHeight = 0;
+    std::string maskRepeat = "repeat";
+    std::string maskSize;
+    std::string maskPosition;
     
     // Overflow clipping
     bool overflowHidden = false;
@@ -482,6 +493,10 @@ void setLayoutCallbacks2(
 
 /// Clip callbacks: painting between push and pop stays inside the rectangle
 /// (intersected with any enclosing clip). Used for background-image tiles.
+/// mask-image: draws an SVG's alpha filled with one colour (and alpha)
+void setLayoutMaskCallback(void (*gfx_svg_mask)(float x, float y, float w, float h, const std::string& svgData,
+                                                const std::string& svgKey, uint32_t color, uint8_t alpha));
+
 void setLayoutClipCallbacks(void (*push_clip)(float x, float y, float w, float h), void (*pop_clip)());
 
 /// Fills a convex polygon of `count` points (x, y pairs in `xy`): the pieces

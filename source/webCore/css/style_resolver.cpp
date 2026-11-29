@@ -1520,6 +1520,53 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "background-size") { style.backgroundSize = value; }
     else if (property == "background-position") { style.backgroundPosition = value; }
     else if (property == "background-repeat") { style.backgroundRepeat = value; }
+    else if (property == "mask-image" || property == "-webkit-mask-image") { style.maskImage = value; }
+    else if (property == "mask-size" || property == "-webkit-mask-size") { style.maskSize = value; }
+    else if (property == "mask-position" || property == "-webkit-mask-position") { style.maskPosition = value; }
+    else if (property == "mask-repeat" || property == "-webkit-mask-repeat") { style.maskRepeat = value; }
+    else if ((property == "mask" || property == "-webkit-mask") && value != "inherit" && value != "initial" &&
+             value != "unset") {
+        // One layer: image, repeat, position [/ size]; the rest (mode,
+        // origin, clip, composite) is not used
+        style.maskImage.clear();
+        style.maskRepeat = "repeat";
+        style.maskPosition.clear();
+        style.maskSize.clear();
+        std::vector<std::string> tokens;
+        std::string cur;
+        int depth = 0;
+        for (char c : value) {
+            if (c == '(') depth++;
+            if (c == ')') depth--;
+            if (depth == 0 && (c == ' ' || c == '/')) {
+                if (!cur.empty()) tokens.push_back(cur);
+                cur.clear();
+                if (c == '/') tokens.push_back("/");
+                continue;
+            }
+            cur += c;
+        }
+        if (!cur.empty()) tokens.push_back(cur);
+        bool afterSlash = false;
+        static const std::unordered_set<std::string> kRepeat = {"repeat", "no-repeat", "repeat-x", "repeat-y", "space", "round"};
+        static const std::unordered_set<std::string> kIgnored = {"alpha", "luminance", "match-source", "add", "subtract",
+            "intersect", "exclude", "border-box", "padding-box", "content-box", "margin-box", "fill-box",
+            "stroke-box", "view-box", "no-clip"};
+        for (const std::string& t : tokens) {
+            if (t == "/") { afterSlash = true; continue; }
+            if (t.find("url(") == 0 || t.find("gradient(") != std::string::npos || t == "none") {
+                style.maskImage = t;
+            } else if (kRepeat.count(t)) {
+                style.maskRepeat = style.maskRepeat == "repeat" ? t : style.maskRepeat + " " + t;
+            } else if (kIgnored.count(t)) {
+                continue;
+            } else if (afterSlash) {
+                style.maskSize += (style.maskSize.empty() ? "" : " ") + t;
+            } else {
+                style.maskPosition += (style.maskPosition.empty() ? "" : " ") + t;
+            }
+        }
+    }
     else if (property == "background" && value != "inherit" && value != "initial" && value != "unset") {
         // Shorthand (CSS Backgrounds 3 §3.10), one layer: image, repeat,
         // position [/ size] and colour, in any order; unset parts reset

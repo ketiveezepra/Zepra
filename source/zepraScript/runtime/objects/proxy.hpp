@@ -8,6 +8,7 @@
 #include "config.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
+#include "runtime/objects/function.hpp"
 #include <functional>
 
 namespace Zepra::Runtime {
@@ -85,6 +86,32 @@ private:
     Object* target_;
     Object* handler_;
     bool revoked_ = false;
+};
+
+/**
+ * @brief A Proxy whose target is a function
+ *
+ * Calls run the apply/construct traps; property reads, writes, `in`,
+ * delete and key listing go through `inner`, a Proxy of the same target
+ * and handler, so get/set/has/ownKeys traps apply too (Framer Motion's
+ * `motion.div` is a get trap on a function proxy).
+ */
+class CallableProxy : public Function {
+public:
+    CallableProxy(std::string name, BuiltinFn call, size_t arity, Proxy* inner);
+    Proxy* inner() const { return inner_; }
+
+    Value get(const std::string& key) const override { return inner_->get(key); }
+    Value get(uint32_t index) const override { return inner_->get(std::to_string(index)); }
+    bool set(const std::string& key, Value value) override { return inner_->set(key, value); }
+    bool set(uint32_t index, Value value) override { return inner_->set(std::to_string(index), value); }
+    bool has(const std::string& key) const override { return inner_->has(key); }
+    bool has(uint32_t index) const override { return inner_->has(std::to_string(index)); }
+    bool deleteProperty(const std::string& key) override { return inner_->deleteProperty(key); }
+    bool deleteProperty(uint32_t index) override { return inner_->deleteProperty(std::to_string(index)); }
+
+private:
+    Proxy* inner_;
 };
 
 /**

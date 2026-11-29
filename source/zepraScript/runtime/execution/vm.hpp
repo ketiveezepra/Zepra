@@ -372,6 +372,7 @@ public:
      * innermost first. Error objects store it as `stack`.
      */
     std::string captureStackTrace() const;
+    void reportLimitStack() const;
 
     /**
      * @brief Execute a callback function (for array methods like map/filter/reduce)

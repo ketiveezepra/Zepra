@@ -842,3 +842,17 @@ TEST(ComputedStyle, PseudoElementCustomProperties) {
                         " getComputedStyle(document.getElementById('y'), '::after').content].join('|')"),
               "\"x\"|4px|rgb(9, 9, 9)|4px|none");
 }
+
+// mask-image and the mask shorthand (Iconify icons: a currentColor box
+// masked by an SVG), also through their -webkit- names
+TEST(ComputedStyle, MaskProperties) {
+    Page page(R"HTML(<!DOCTYPE html><html><head><style>
+.i { mask: url("data:image/svg+xml,%3Csvg/%3E") no-repeat center / 100% 100%; background-color: currentColor }
+.w { -webkit-mask-image: url(a.svg); -webkit-mask-size: contain }
+</style></head><body><span id=i class=i></span><span id=w class=w></span><span id=n></span></body></html>)HTML");
+    EXPECT_EQ(page.eval("var a = getComputedStyle(document.getElementById('i')), b = getComputedStyle(document.getElementById('w'));"
+                        "[a.getPropertyValue('mask-image').slice(0, 9), a.getPropertyValue('mask-repeat'), a.getPropertyValue('mask-position'),"
+                        " a.getPropertyValue('mask-size'), b.getPropertyValue('mask-image'), b.getPropertyValue('mask-size'),"
+                        " getComputedStyle(document.getElementById('n')).getPropertyValue('mask-image')].join('|')"),
+              "url(\"data|no-repeat|center|100% 100%|url(a.svg)|contain|none");
+}

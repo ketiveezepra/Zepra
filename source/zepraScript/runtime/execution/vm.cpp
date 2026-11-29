@@ -343,6 +343,7 @@ void VM::run() {
                 resourceMonitor_->addInstructions(LIMIT_CHECK_INTERVAL);
                 if (!resourceMonitor_->checkLimits()) {
                     terminationRequested_ = true;
+                    reportLimitStack();
                     throw SecurityError(SecurityError::Type::Timeout,
                         "Execution limit exceeded");
                 }
@@ -2446,6 +2447,12 @@ std::vector<VM::SourcePosition> VM::callStack(size_t maxFrames) const {
     return frames;
 }
 
+// ZEPRA_JS_STACKS=1: where a run was when the execution limits stopped it
+void VM::reportLimitStack() const {
+    static const bool enabled = std::getenv("ZEPRA_JS_STACKS") != nullptr;
+    if (enabled) std::fprintf(stderr, "[JS limit] stopped at:\n%s\n", captureStackTrace().c_str());
+}
+
 std::string VM::captureStackTrace() const {
     std::string trace;
     for (const SourcePosition& pos : callStack()) {
@@ -2522,7 +2529,7 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
     }
     if (target.isObject()) {
         Object* obj = target.asObject();
-        if (obj->objectType() == ObjectType::Proxy) {
+        if (obj->objectType() == ObjectType::Proxy || obj->isCallableProxy()) {
             return obj->get(name);
         }
         if (obj->isArray() && name == "length") {
@@ -2627,7 +2634,7 @@ void VM::setProperty(const Value& target, const std::string& name, const Value& 
         return;
     }
     Object* obj = target.asObject();
-    if (obj->objectType() != ObjectType::Proxy) {
+    if (obj->objectType() != ObjectType::Proxy && !obj->isCallableProxy()) {
         Value existing;
         const PropertyDescriptor* accessor = nullptr;
         if (obj->lookupProperty(name, existing, accessor) && accessor) {
@@ -3098,6 +3105,7 @@ void VM::runMicrotasks() {
             jobs_.pop_front();
             if (++ran % LIMIT_CHECK_JOBS == 0 && resourceMonitor_ && !resourceMonitor_->checkLimits()) {
                 terminationRequested_ = true;
+                std::fprintf(stderr, "[JS limit] stopped after %zu microtasks in one drain\n", ran);
                 throw SecurityError(SecurityError::Type::Timeout, "Execution limit exceeded");
             }
             try {

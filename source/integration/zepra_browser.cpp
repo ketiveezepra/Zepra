@@ -717,6 +717,30 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         return response;
     };
     
+    // ZEPRA_LOCAL_OVERRIDES="<url substring>=<file>;..." (debugging, like
+    // DevTools local overrides): a matching request is answered from the file,
+    // e.g. an instrumented copy of a site's script
+    if (const char* overrides = std::getenv("ZEPRA_LOCAL_OVERRIDES")) {
+        std::stringstream list(overrides);
+        std::string entry;
+        while (std::getline(list, entry, ';')) {
+            size_t eq = entry.find('=');
+            if (eq == std::string::npos || eq == 0 || url.find(entry.substr(0, eq)) == std::string::npos) continue;
+            std::ifstream file(entry.substr(eq + 1), std::ios::binary);
+            if (!file.is_open()) break;
+            std::stringstream buffer;
+            buffer << file.rdbuf();
+            response.data = buffer.str();
+            response.success = true;
+            response.statusCode = 200;
+            response.statusText = "OK";
+            response.contentType = getContentType(entry.substr(eq + 1));
+            response.finalUrl = url;
+            std::cout << "[Browser] local override for " << url << ": " << entry.substr(eq + 1) << std::endl;
+            return finish();
+        }
+    }
+
     // data: URLs carry their body (Reddit loads a module from one)
     if (url.compare(0, 5, "data:") == 0) {
         std::vector<uint8_t> bytes;
@@ -1409,6 +1433,65 @@ static void setBackgroundImage(LayoutBox* box, const CSSComputedStyle& style) {
     std::string url = ZepraBrowser::cssUrl(style.backgroundImage);
     if (url.empty()) return;
     ZepraBrowser::g_lazyImageLoader.queueBackground(box, resolveUrl(g_currentUrl, url), g_activeTabId);
+}
+
+// The natural size an SVG states (width/height, else its viewBox), or 0
+static void svgNaturalSize(const std::string& svg, float& w, float& h) {
+    w = h = 0;
+    size_t open = svg.find("<svg");
+    if (open == std::string::npos) return;
+    size_t close = svg.find('>', open);
+    std::string tag = svg.substr(open, close == std::string::npos ? std::string::npos : close - open);
+    auto attr = [&tag](const char* name) -> std::string {
+        std::string key = std::string(" ") + name + "=";
+        size_t at = tag.find(key);
+        if (at == std::string::npos) return "";
+        at += key.size();
+        if (at >= tag.size()) return "";
+        char quote = tag[at];
+        if (quote != '"' && quote != '\'') return "";
+        size_t end = tag.find(quote, at + 1);
+        return end == std::string::npos ? "" : tag.substr(at + 1, end - at - 1);
+    };
+    auto number = [](const std::string& v) -> float {
+        if (v.empty() || v.back() == '%') return 0;
+        return std::strtof(v.c_str(), nullptr);
+    };
+    w = number(attr("width"));
+    h = number(attr("height"));
+    if (w > 0 && h > 0) return;
+    std::istringstream box(attr("viewBox"));
+    float vx, vy, vw, vh;
+    if (box >> vx >> vy >> vw >> vh && vw > 0 && vh > 0) {
+        if (w > 0) { h = w * vh / vw; return; }
+        if (h > 0) { w = h * vw / vh; return; }
+        w = vw;
+        h = vh;
+    }
+}
+
+// mask-image on a box (CSS Masking 1): a data: SVG is decoded here, a url()
+// loaded like a background image; only SVG masks are drawn
+static void setMaskImage(LayoutBox* box, const CSSComputedStyle& style) {
+    if (style.maskImage.empty() || style.maskImage == "none") return;
+    std::string url = ZepraBrowser::cssUrl(style.maskImage);
+    if (url.empty()) return;   // gradients as masks: not drawn (the box paints as before)
+    box->hasMask = true;
+    box->maskRepeat = style.maskRepeat;
+    box->maskSize = style.maskSize;
+    box->maskPosition = style.maskPosition;
+    if (url.compare(0, 5, "data:") == 0) {
+        std::vector<uint8_t> bytes;
+        std::string type;
+        if (Zepra::WebCore::decodeDataUrl(url, bytes, type) && type.find("svg") != std::string::npos) {
+            box->maskSvgData.assign(bytes.begin(), bytes.end());
+            svgNaturalSize(box->maskSvgData, box->maskNaturalWidth, box->maskNaturalHeight);
+        } else {
+            box->hasMask = false;   // a raster mask: not drawn
+        }
+        return;
+    }
+    ZepraBrowser::g_lazyImageLoader.queueMask(box, resolveUrl(g_currentUrl, url), g_activeTabId);
 }
 
 // Helper: Polyfill CSS shorthands (background -> background-color, etc.)
@@ -2659,6 +2742,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
         box->hasBgColor = true;
     }
     if (!ps->backgroundImage.empty() && ps->backgroundImage != "none") setBackgroundImage(box, *ps);
+    setMaskImage(box, *ps);
 
     // Box geometry (margins, padding and borders: an inline run takes its
     // horizontal ones, a block or inline-block all of them)
@@ -3594,6 +3678,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (!childStyle->backgroundImage.empty() && childStyle->backgroundImage != "none") {
                         setBackgroundImage(blockBox, *childStyle);
                     }
+                    setMaskImage(blockBox, *childStyle);
                     
                     // Margins — transfer values and detect auto for centering
                     blockBox->marginTop = childStyle->marginTop.isAuto() ? 0 : childStyle->marginTop.value;
@@ -3856,6 +3941,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         inlineBox->bgAlpha = childStyle->backgroundColor.a;
                         inlineBox->hasBgColor = true;
                     }
+                    setMaskImage(inlineBox, *childStyle);
                     
                     inlineBox->paddingTop = childStyle->paddingTop.value;
                     inlineBox->paddingBottom = childStyle->paddingBottom.value;
@@ -4062,6 +4148,40 @@ void svgImage(const std::string& key, const std::string& svgText, float x, float
     }
     it->second.lastUse = ++g_svgUseClock;
     if (it->second.id) g_nxGpu.drawTexture(it->second.id, NXRender::Rect((float)px, (float)py, (float)pw, (float)ph));
+}
+
+// mask-image over a background colour: the SVG's alpha, filled with `color`
+// at `alpha`, rasterized per size and cached with the other SVG textures
+void svgMaskImage(const std::string& key, const std::string& svgText, float x, float y, float w, float h,
+                  uint32_t color, uint8_t alpha) {
+    int pw = (int)std::lround(w), ph = (int)std::lround(h);
+    if (pw <= 0 || ph <= 0 || svgText.empty() || alpha == 0) return;
+    std::string cacheKey = key + "|" + std::to_string(pw) + "x" + std::to_string(ph) + "|m" +
+                           std::to_string(color & 0xFFFFFF) + "/" + std::to_string(alpha);
+    auto it = g_svgTextures.find(cacheKey);
+    if (it == g_svgTextures.end()) {
+        SvgTexture tex;
+        std::vector<uint8_t> rgba;
+        ZepraBrowser::SvgRaster::Options options;
+        options.currentColor = color & 0xFFFFFF;
+        if (ZepraBrowser::SvgRaster::rasterize(svgText, pw, ph, options, rgba)) {
+            const uint8_t r = (color >> 16) & 0xFF, g = (color >> 8) & 0xFF, b = color & 0xFF;
+            for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = (uint8_t)((rgba[i + 3] * alpha + 127) / 255);
+            }
+            tex.id = g_nxGpu.createTexture(pw, ph, rgba.data());
+            tex.bytes = rgba.size();
+        }
+        g_svgTextureBytes += tex.bytes;
+        it = g_svgTextures.emplace(cacheKey, tex).first;
+    }
+    it->second.lastUse = ++g_svgUseClock;
+    if (it->second.id) {
+        g_nxGpu.drawTexture(it->second.id, NXRender::Rect((float)std::lround(x), (float)std::lround(y), (float)pw, (float)ph));
+    }
 }
 
 // A gradient background, drawn on the CPU once per size and kept as a
@@ -4498,6 +4618,10 @@ static void initLayoutEngine() {
         },
         layout_gfx_hgradient
     );
+    ZepraBrowser::setLayoutMaskCallback([](float x, float y, float w, float h, const std::string& svgData,
+                                           const std::string& svgKey, uint32_t color, uint8_t alpha) {
+        gfx::svgMaskImage(svgKey, svgData, x, y, w, h, color, alpha);
+    });
     ZepraBrowser::setLayoutClipCallbacks(
         [](float x, float y, float w, float h) { g_nxGpu.pushClip(NXRender::Rect(x, y, w, h)); },
         [] { g_nxGpu.popClip(); });

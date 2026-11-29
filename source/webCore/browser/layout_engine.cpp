@@ -41,6 +41,9 @@ static void (*s_gfx_line)(float, float, float, float, uint32_t, float) = nullptr
 static void (*s_gfx_rrect)(float, float, float, float, float, uint32_t, uint8_t) = nullptr;
 static void (*s_gfx_gradient)(float, float, float, float, uint32_t, uint32_t) = nullptr;
 static void (*s_gfx_svg)(float, float, float, float, const std::string&, const std::string&, uint32_t) = nullptr;
+// An SVG's alpha filled with one colour (mask-image over a background colour)
+static void (*s_gfx_svg_mask)(float, float, float, float, const std::string&, const std::string&, uint32_t,
+                              uint8_t) = nullptr;
 static void (*s_gfx_canvas)(float, float, float, float, Zepra::WebCore::DOMElement*) = nullptr;
 static void (*s_gfx_hgradient)(float, float, float, float, uint32_t, uint32_t) = nullptr;
 static void (*s_gfx_gradient_bg)(float, float, const GradientBackground&) = nullptr;
@@ -115,6 +118,11 @@ void setBackdropBlurCallback(void (*backdrop_blur)(float, float, float, float, f
 void setTransformCallbacks(void (*push_transform)(const float matrix[6]), void (*pop_transform)()) {
     s_push_transform = push_transform && pop_transform ? push_transform : nullptr;
     s_pop_transform = push_transform && pop_transform ? pop_transform : nullptr;
+}
+
+void setLayoutMaskCallback(void (*gfx_svg_mask)(float, float, float, float, const std::string&, const std::string&,
+                                                uint32_t, uint8_t)) {
+    s_gfx_svg_mask = gfx_svg_mask;
 }
 
 void setLayoutClipCallbacks(void (*push_clip)(float, float, float, float), void (*pop_clip)()) {
@@ -2158,8 +2166,12 @@ static float backgroundOffset(const std::string& token, float area, float tile) 
 // background-image: url() — CSS Backgrounds 3 §3.6-3.9: size (auto, cover,
 // contain, lengths, percentages), position (keywords, %, px), repeat. The tile
 // is positioned in the padding box and the painting clipped to the border box.
-static void paintBackgroundImage(const LayoutBox& box, float x, float y) {
-    float nw = box.bgNaturalWidth, nh = box.bgNaturalHeight;
+// One image layer laid out by size/position/repeat in the padding box
+// (background-image, mask-image); drawTile paints one tile
+static void paintImageLayer(const LayoutBox& box, float x, float y, float nw, float nh,
+                            const std::string& sizeCss, const std::string& positionCss,
+                            const std::string& repeatCss,
+                            const std::function<void(float, float, float, float)>& drawTile) {
     if (nw <= 0 || nh <= 0 || box.width <= 0 || box.height <= 0) return;
     float ax = x + box.borderLeft, ay = y + box.borderTop;
     float aw = box.width - box.borderLeft - box.borderRight;
@@ -2177,7 +2189,7 @@ static void paintBackgroundImage(const LayoutBox& box, float x, float y) {
     };
 
     float tw = nw, th = nh;
-    std::vector<std::string> size = words(box.bgSize);
+    std::vector<std::string> size = words(sizeCss);
     if (!size.empty() && (size[0] == "cover" || size[0] == "contain")) {
         float s = size[0] == "cover" ? std::max(aw / nw, ah / nh) : std::min(aw / nw, ah / nh);
         tw = nw * s;
@@ -2198,7 +2210,7 @@ static void paintBackgroundImage(const LayoutBox& box, float x, float y) {
     if (tw < 0.5f || th < 0.5f) return;
 
     // Position: one or two values; a single vertical keyword is the y value
-    std::vector<std::string> pos = words(box.bgPosition);
+    std::vector<std::string> pos = words(positionCss);
     std::string px = "0%", py = "0%";
     if (pos.size() == 1) {
         if (pos[0] == "top" || pos[0] == "bottom") { px = "center"; py = pos[0]; }
@@ -2210,7 +2222,7 @@ static void paintBackgroundImage(const LayoutBox& box, float x, float y) {
     }
     float ox = backgroundOffset(px, aw, tw), oy = backgroundOffset(py, ah, th);
 
-    std::vector<std::string> rep = words(box.bgRepeat);
+    std::vector<std::string> rep = words(repeatCss);
     bool repeatX = true, repeatY = true;
     if (rep.size() == 1) {
         if (rep[0] == "no-repeat") repeatX = repeatY = false;
@@ -2228,21 +2240,49 @@ static void paintBackgroundImage(const LayoutBox& box, float x, float y) {
     if ((x1 - x0) / tw * (y1 - y0) / th > 10000) return;  // a 1px tile over a page
 
     if (s_push_clip) s_push_clip(x, y, box.width, box.height);
-    if (box.bgSvgKey.empty() && !box.bgSvgData.empty())
-        box.bgSvgKey = "bg_svg_" + std::to_string(std::hash<std::string>()(box.bgSvgData));
     for (float ty = y0; ty < y1 - 0.01f; ty += th) {
         for (float tx = x0; tx < x1 - 0.01f; tx += tw) {
-            if (!box.bgSvgData.empty()) {
-                // Its own document: currentColor is black, not the box's color
-                if (s_gfx_svg) s_gfx_svg(tx, ty, tw, th, box.bgSvgData, box.bgSvgKey, 0x000000);
-            } else if (s_gfx_texture) {
-                s_gfx_texture(tx, ty, tw, th, box.bgTextureId);
-            }
+            drawTile(tx, ty, tw, th);
             if (!repeatX) break;
         }
         if (!repeatY) break;
     }
     if (s_pop_clip) s_pop_clip();
+}
+
+static void paintBackgroundImage(const LayoutBox& box, float x, float y) {
+    if (box.bgSvgKey.empty() && !box.bgSvgData.empty())
+        box.bgSvgKey = "bg_svg_" + std::to_string(std::hash<std::string>()(box.bgSvgData));
+    paintImageLayer(box, x, y, box.bgNaturalWidth, box.bgNaturalHeight, box.bgSize, box.bgPosition, box.bgRepeat,
+                    [&box](float tx, float ty, float tw, float th) {
+        if (!box.bgSvgData.empty()) {
+            // Its own document: currentColor is black, not the box's color
+            if (s_gfx_svg) s_gfx_svg(tx, ty, tw, th, box.bgSvgData, box.bgSvgKey, 0x000000);
+        } else if (s_gfx_texture) {
+            s_gfx_texture(tx, ty, tw, th, box.bgTextureId);
+        }
+    });
+}
+
+// A box with an SVG mask-image: its background colour shows through the
+// mask's alpha (mask-mode: alpha), tile by tile. Without a natural size the
+// mask covers the padding box. Returns false when there is nothing to draw
+// it with (the caller then paints the background as usual).
+static bool paintMaskedBackground(const LayoutBox& box, float x, float y, uint8_t alpha) {
+    if (!s_gfx_svg_mask || box.maskSvgData.empty()) return false;
+    if (box.maskSvgKey.empty())
+        box.maskSvgKey = "mask_svg_" + std::to_string(std::hash<std::string>()(box.maskSvgData));
+    float aw = box.width - box.borderLeft - box.borderRight;
+    float ah = box.height - box.borderTop - box.borderBottom;
+    float nw = box.maskNaturalWidth > 0 ? box.maskNaturalWidth : aw;
+    float nh = box.maskNaturalHeight > 0 ? box.maskNaturalHeight : ah;
+    if (box.hasBgColor) {
+        paintImageLayer(box, x, y, nw, nh, box.maskSize, box.maskPosition, box.maskRepeat,
+                        [&box, alpha](float tx, float ty, float tw, float th) {
+            s_gfx_svg_mask(tx, ty, tw, th, box.maskSvgData, box.maskSvgKey, box.bgColor, alpha);
+        });
+    }
+    return true;
 }
 
 static void paintGradient(const std::string& css, float x, float y, float w, float h, uint32_t fallback) {
@@ -3053,7 +3093,13 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
 
     // Row and row-group backgrounds show through their cells only, not the
     // border-spacing between them (CSS 2.1 §17.5.1)
-    if (box.bgClipText) {
+    // mask-image: the background shows through the mask's alpha; while an
+    // SVG mask is loading (or a raster one, not drawn) the box paints no
+    // background rather than a solid block where an icon belongs
+    const bool masked = box.hasMask;
+    if (masked) {
+        paintMaskedBackground(box, screenX, screenY, alpha);
+    } else if (box.bgClipText) {
         // background-clip: text: the background is painted through the
         // glyphs of the box's text (drawTextRun), not here
     } else if (box.hasBgColor && (box.type == LayoutType::TableRow || box.type == LayoutType::TableRowGroup)) {
@@ -3111,7 +3157,7 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
             s_gfx_gradient_bg(screenX, screenY, bg);
         }
     }
-    if (!box.bgClipText && (box.bgTextureId > 0 || !box.bgSvgData.empty())) paintBackgroundImage(box, screenX, screenY);
+    if (!masked && !box.bgClipText && (box.bgTextureId > 0 || !box.bgSvgData.empty())) paintBackgroundImage(box, screenX, screenY);
     // Text inside a background-clip: text box shows its background
     ClipTextScope clipText(box, screenX, screenY);
     // Inset shadows over the background, under the border and content

@@ -1809,3 +1809,50 @@ TEST(Fetch, HeadersPrototypeMethods) {
          Object.prototype.toString.call(h), new Response('x', { headers: { A: 'b' } }).headers.get('a')].join('|'))JS"),
               "text/html|x|1, 2|true||1|content-type=text/html;get=x;x-a=1, 2|content-type,get,x-a|function|true|[object Headers]|b");
 }
+
+
+
+// element.attributes is live and the same object (React empties <html>
+// with `for (var a = el.attributes; a.length;) el.removeAttributeNode(a[0])`;
+// on a snapshot that never ended: nextjs.org froze)
+TEST(DomBindings, AttributesIsLiveNamedNodeMap) {
+    Page page("<html style='color: red' lang=en><body><div id=d a=1 b=2></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d'), attrs = d.attributes, r = [];
+        r.push(attrs === d.attributes, attrs.length, attrs[0] === attrs[0], attrs.getNamedItem('a') === attrs[0], attrs.a && attrs.a.value);
+        d.setAttribute('c', '3'); r.push(attrs.length, attrs.getNamedItem('c').value, [...attrs].map(x => x.name).join(''));
+        var h = document.documentElement, n = 0;
+        for (var a = h.attributes; a.length && n < 10; n++) h.removeAttributeNode(a[0]);
+        r.push(n, h.attributes.length, 0 in attrs, Object.keys(attrs).length, attrs.item(99));
+        r.join('|'))JS"),
+              "true|3|true|true|1|4|3|abcid|2|0|true|4|");
+}
+
+// A <template> in <head> (Nuxt's prefetch list): after </template> the
+// parser returns to "in head", so </head><body> still makes the body
+TEST(HtmlParser, TemplateInHeadKeepsBody) {
+    Page page("<!DOCTYPE html><html><head><template data-p><link rel=prefetch href=x></template>"
+              "<style></style></head><body><div id=a></div></body></html>");
+    EXPECT_EQ(page.eval("[document.head.children.length, !!document.body, document.body.firstElementChild.id,"
+                        " document.head.querySelector('template').content.childNodes.length].join()"),
+              "2,true,a,1");
+}
+
+
+// CSSOM: document.styleSheets / shadowRoot.styleSheets and style.sheet,
+// with insertRule writing to the <style> (Nuxt UI walks styleSheets;
+// CSS-in-JS injects rules with insertRule)
+TEST(Cssom, StyleSheetsAndInsertRule) {
+    Page page("<html><head><style>.a { color: red } @media (min-width: 1px) { .b { color: blue } }</style>"
+              "<link rel=stylesheet href='x.css'></head><body><div id=h></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var r = [], sheets = document.styleSheets, s = sheets[0];
+        r.push(sheets.length, s.ownerNode.localName, s.cssRules.length, s.cssRules[0].selectorText, s.cssRules[1].type,
+               sheets[1].href.slice(-5), sheets[1].cssRules.length, s === document.querySelector('style').sheet);
+        s.insertRule('.c { margin: 0 }', 2); r.push(s.cssRules.length, document.querySelector('style').textContent.indexOf('.c') >= 0);
+        s.deleteRule(0); r.push(s.cssRules[0].type);
+        var root = document.getElementById('h').attachShadow({ mode: 'open' }); root.innerHTML = '<style>.z{}</style>';
+        r.push(root.styleSheets.length, root.styleSheets[0].cssRules[0].selectorText, typeof sheets.item);
+        r.join('|'))JS"),
+              "2|style|2|.a|4|x.css|0|true|3|true|4|1|.z|function");
+}
