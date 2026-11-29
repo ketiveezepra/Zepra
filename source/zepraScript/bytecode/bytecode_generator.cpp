@@ -1457,7 +1457,13 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         }
     }
 
-    if (source.expressionBody) {
+    if (source.namedClass) {
+        const int slot = reserveLexicalSlot(source.namedClass->name());
+        compileClass(source.namedClass);
+        emitLocal(Opcode::OP_SET_LOCAL, slot);
+        emitStaticFields(source.namedClass);
+        emit(Opcode::OP_RETURN);
+    } else if (source.expressionBody) {
         compileExpression(source.expressionBody);
         emit(Opcode::OP_RETURN);
     } else if (source.moduleBody) {
@@ -3085,8 +3091,23 @@ void BytecodeGenerator::compileClassDeclaration(const Frontend::ClassDecl* decl)
 }
 
 void BytecodeGenerator::compileClassExpression(const Frontend::ClassExpr* expr) {
-    compileClass(expr->decl());
-    emitStaticFields(expr->decl());
+    const Frontend::ClassDecl* decl = expr->decl();
+    if (!decl->name().empty()) {
+        // `class e { m() { return e; } }`: the name is bound to the class in
+        // a scope of its own (ECMA-262 ClassDefinitionEvaluation), shadowing
+        // an outer `e` such as webpack's module parameter. The scope is an
+        // arrow called at once, so this, arguments and super are unchanged.
+        auto* scope = new Runtime::Function("", 0, true, false, false);
+        FunctionSource source;
+        source.isArrow = true;
+        source.namedClass = decl;
+        compileFunction(source, scope);
+        emit(Opcode::OP_CALL);
+        emitArgCount(0);
+        return;
+    }
+    compileClass(decl);
+    emitStaticFields(decl);
 }
 
 // Builds the class and leaves its constructor on the stack

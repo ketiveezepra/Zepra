@@ -294,6 +294,9 @@ private:
         // with staticFields, static) fields on `this`
         const Frontend::ClassDecl* fieldClass = nullptr;
         bool staticFields = false;
+        // The scope of a named class expression: binds the class's name to
+        // the class, which the body returns
+        const Frontend::ClassDecl* namedClass = nullptr;
         // An ES module's top-level statements (compileModule)
         const std::vector<Frontend::StmtPtr>* moduleBody = nullptr;
     };
