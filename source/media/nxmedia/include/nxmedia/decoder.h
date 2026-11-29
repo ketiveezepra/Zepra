@@ -41,6 +41,9 @@ protected:
 // Our own decoders.
 std::unique_ptr<AudioDecoder> createPcmDecoder();
 std::unique_ptr<AudioDecoder> createFlacDecoder();
+// Vendored public-domain decoders (source/media/thirdparty).
+std::unique_ptr<AudioDecoder> createMp3Decoder();      // minimp3
+std::unique_ptr<AudioDecoder> createVorbisDecoder();   // stb_vorbis
 
 // The system's FFmpeg libavcodec, loaded on first use with dlopen. Nothing
 // links against it: without it these return nullptr and the codecs it would

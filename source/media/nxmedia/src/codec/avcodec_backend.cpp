@@ -162,7 +162,8 @@ Api& api() {
     static Api a;
     static std::once_flag once;
     std::call_once(once, [] {
-        if (getenv("NXMEDIA_NO_AVCODEC")) return;   // tests and users: own decoders only
+        const char* off = getenv("NXMEDIA_NO_AVCODEC");   // tests and users: no FFmpeg
+        if (off && *off && *off != '0') return;
         // libavcodec major -> the libavutil it ships with
         const int pairs[][2] = {{62, 60}, {61, 59}, {60, 58}};
         for (auto& pr : pairs) {

@@ -16,6 +16,7 @@ $F -f lavfi -i "$SINE" -c:a aac -b:a 24k -f adts sine.aac
 $F -f lavfi -i "$SINE" -c:a libvorbis -q:a 0 sine.ogg 2>/dev/null || $F -f lavfi -i "$SINE" -c:a vorbis -strict -2 -ac 2 sine.ogg
 $F -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -c:a libopus -b:a 16k sine.opus
 $F -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=1" -c:a libopus -b:a 16k sine_opus.webm
+$F -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=1" -c:a libvorbis -q:a 0 sine_vorbis.webm
 VID="color=c=red:s=64x48:r=10:d=0.5[a];color=c=blue:s=64x48:r=10:d=0.5[b];[a][b]concat=n=2:v=1:a=0"
 $F -f lavfi -i "sine=frequency=440:sample_rate=8000:duration=1" -filter_complex "$VID" \
    -c:v libx264 -profile:v high -pix_fmt yuv420p -g 5 -bf 2 -c:a aac -b:a 16k -shortest -movflags +faststart video_h264.mp4

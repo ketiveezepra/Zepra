@@ -1,6 +1,8 @@
 # NXMedia: Zepra's media engine (demuxers, decoders, player)
 # Copyright (c) 2026 KetiveeAI
 
+enable_language(C)   # the vendored stb_vorbis
+
 add_library(nxmedia STATIC
     src/demux/demuxer.cpp
     src/demux/wav_demuxer.cpp
@@ -13,6 +15,9 @@ add_library(nxmedia STATIC
     src/codec/flac_decoder.cpp
     src/codec/avcodec_backend.cpp
     src/codec/decoder_factory.cpp
+    src/codec/mp3_decoder.cpp
+    src/codec/vorbis_decoder.cpp
+    src/codec/stb_vorbis_impl.c
     src/player.cpp
     src/media_element.cpp
 )
@@ -20,6 +25,9 @@ target_include_directories(nxmedia PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/source/media/nxaudio/include)
 target_compile_features(nxmedia PUBLIC cxx_std_17)
+# the vendored decoders are upstream code: don't drown the build in their warnings
+set_source_files_properties(src/codec/stb_vorbis_impl.c src/codec/mp3_decoder.cpp PROPERTIES
+    COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>")
 set_target_properties(nxmedia PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 find_package(Threads REQUIRED)

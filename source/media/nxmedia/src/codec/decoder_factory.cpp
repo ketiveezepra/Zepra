@@ -25,6 +25,8 @@ std::unique_ptr<AudioDecoder> createAudioDecoder(const TrackInfo& t, std::string
     std::unique_ptr<AudioDecoder> d;
     if (isPcm(t.codec)) d = createPcmDecoder();
     else if (t.codec == Codec::FLAC) d = createFlacDecoder();
+    else if (t.codec == Codec::MP3) d = createMp3Decoder();
+    else if (t.codec == Codec::Vorbis) d = createVorbisDecoder();
     else d = createAvcodecAudioDecoder();
     if (!d) {
         if (error) *error = std::string(codecName(t.codec)) + " audio needs FFmpeg (libavcodec), which isn't installed";
@@ -51,7 +53,7 @@ std::unique_ptr<VideoDecoder> createVideoDecoder(const TrackInfo& t, std::string
 }
 
 bool canDecode(Codec c) {
-    if (isPcm(c) || c == Codec::FLAC) return true;
+    if (isPcm(c) || c == Codec::FLAC || c == Codec::MP3 || c == Codec::Vorbis) return true;
     return avcodecSupports(c);
 }
 

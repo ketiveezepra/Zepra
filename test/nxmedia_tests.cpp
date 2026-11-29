@@ -825,3 +825,42 @@ TEST(NxMediaWithoutFfmpeg, ClearReasons) {
     EXPECT_NE(p.error().find("needs FFmpeg"), std::string::npos) << p.error();
     MediaPlayer::setAudioOutputEnabled(true);
 }
+
+// The vendored decoders (minimp3, stb_vorbis) play MP3 and Vorbis with or
+// without FFmpeg, from every container they come in.
+TEST(NxMediaVendored, Mp3AndVorbisWithoutFfmpeg) {
+    for (const char* name : {"sine.mp3", "sine.ogg", "sine_vorbis.webm"}) {
+        SCOPED_TRACE(name);
+        auto d = createDemuxer(readFixture(name), "", name);
+        ASSERT_TRUE(d);
+        const TrackInfo& t = d->tracks()[0];
+        std::string err;
+        auto dec = createAudioDecoder(t, &err);
+        ASSERT_TRUE(dec) << err;
+        EXPECT_STREQ(dec->implementation(), t.codec == Codec::MP3 ? "minimp3" : "stb_vorbis");
+        std::vector<float> out;
+        uint32_t rate = 0;
+        uint16_t ch = 0;
+        Packet p;
+        std::vector<AudioFrame> frames;
+        while (d->readPacket(p)) {
+            frames.clear();
+            ASSERT_TRUE(dec->decode(p, frames)) << dec->error();
+            for (auto& f : frames) { rate = f.sampleRate; ch = f.channels; out.insert(out.end(), f.samples.begin(), f.samples.end()); }
+        }
+        ASSERT_GT(ch, 0);
+        EXPECT_EQ(rate, 8000u);
+        EXPECT_GT(out.size(), size_t(rate / 2) * ch);
+        EXPECT_NEAR(estimateFrequency(out, ch, 0, rate, rate / 10), 440, 12);
+        EXPECT_GT(rms(out), 0.05);
+        // after a seek the decoder picks up again
+        d->seek(0.5);
+        dec->flush();
+        frames.clear();
+        size_t got = 0;
+        for (int i = 0; i < 12 && d->readPacket(p); ++i) { frames.clear(); dec->decode(p, frames); for (auto& f : frames) got += f.frames(); }
+        EXPECT_GT(got, 0u);
+    }
+    EXPECT_EQ(canPlayType("audio/mpeg"), "probably");
+    EXPECT_EQ(canPlayType("audio/ogg; codecs=vorbis"), "probably");
+}
