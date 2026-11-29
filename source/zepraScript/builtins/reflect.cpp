@@ -201,6 +201,8 @@ Runtime::Value ReflectBuiltin::ownKeys(const Runtime::FunctionCallInfo& info) {
     for (const auto& key : obj->getOwnPropertyNames()) {
         keys.push_back(Runtime::Value::string(new Runtime::String(key)));
     }
+    // Then the symbol keys (OrdinaryOwnPropertyKeys)
+    for (uint32_t id : obj->ownSymbolKeys()) keys.push_back(Runtime::Value::symbol(id));
 
     return Runtime::Value::object(new Runtime::Array(std::move(keys)));
 }

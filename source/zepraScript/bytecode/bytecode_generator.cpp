@@ -2352,6 +2352,30 @@ void BytecodeGenerator::compileChainExpression(const Frontend::Expression* expr,
     patchJump(done);
 }
 
+// A callee as source text for "x is not a function": a.b.c, a[...], this.#x
+static std::string calleeText(const Frontend::Expression* expr, int depth = 0) {
+    if (!expr || depth > 6) return "(intermediate value)";
+    switch (expr->type()) {
+        case Frontend::NodeType::Identifier: {
+            const std::string& name = static_cast<const Frontend::IdentifierExpr*>(expr)->name();
+            if (name.rfind("@@private:", 0) == 0) return "#" + name.substr(name.rfind(':') + 1);
+            return name;
+        }
+        case Frontend::NodeType::ThisExpression: return "this";
+        case Frontend::NodeType::SuperExpression: return "super";
+        case Frontend::NodeType::MemberExpression: {
+            const auto* member = static_cast<const Frontend::MemberExpr*>(expr);
+            std::string object = calleeText(member->object(), depth + 1);
+            if (member->isComputed()) return object + "[...]";
+            return object + (member->isOptional() ? "?." : ".") + calleeText(member->property(), depth + 1);
+        }
+        case Frontend::NodeType::CallExpression:
+            return calleeText(static_cast<const Frontend::CallExpr*>(expr)->callee(), depth + 1) + "(...)";
+        default:
+            return "(intermediate value)";
+    }
+}
+
 void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
     const Frontend::Expression* callee = expr->callee();
     const auto& args = expr->arguments();
@@ -2371,7 +2395,8 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         if (args.empty()) emitConstant(Runtime::Value::undefined());
         else compileExpression(args[0].get());
         emitHiddenLoad(" meta");
-        emit(Opcode::OP_CALL);
+        currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            emit(Opcode::OP_CALL);
         emitArgCount(2);
         return;
     }
@@ -2384,9 +2409,11 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         emitSuperProperty(static_cast<const Frontend::MemberExpr*>(callee));  // [this, fn]
         if (spread) {
             emitArgumentArray(args);
+            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
             emit(Opcode::OP_CALL_SPREAD);
         } else {
             for (const auto& arg : args) compileExpression(arg.get());
+            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
             emit(Opcode::OP_CALL_WITH_THIS);
             emitArgCount(args.size());
         }
@@ -2400,6 +2427,7 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
             chainContinuation_ = chainNilJumps_ != nullptr;
             compileExpression(member->object());
             for (const auto& arg : args) compileExpression(arg.get());
+            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
             emitIndexed(Opcode::OP_CALL_METHOD, nameConstant(
                 static_cast<const Frontend::IdentifierExpr*>(member->property())->name()));
             emitArgCount(args.size());
@@ -2440,9 +2468,11 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         }
         if (spread) {
             emitArgumentArray(args);
+            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
             emit(Opcode::OP_CALL_SPREAD);
         } else {
             for (const auto& arg : args) compileExpression(arg.get());
+            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
             emit(Opcode::OP_CALL_WITH_THIS);
             emitArgCount(args.size());
         }
@@ -2484,7 +2514,8 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
             emit(Opcode::OP_POP);
         }
         emitArgumentArray(args);
-        emit(Opcode::OP_CALL_SPREAD);
+        currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            emit(Opcode::OP_CALL_SPREAD);
         if (functionNil != SIZE_MAX) {
             size_t done = emitJump(Opcode::OP_JUMP);
             patchJump(functionNil);
@@ -2510,7 +2541,8 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         emit(Opcode::OP_POP);
     }
     for (const auto& arg : args) compileExpression(arg.get());
-    emit(Opcode::OP_CALL);
+    currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            emit(Opcode::OP_CALL);
     emitArgCount(args.size());
     if (functionNil != SIZE_MAX) {
         size_t done = emitJump(Opcode::OP_JUMP);

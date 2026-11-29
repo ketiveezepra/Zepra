@@ -169,11 +169,12 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
         if (idx >= indexedRules_.size() || checked[idx]) return;
         checked[idx] = true;
         const auto& ir = indexedRules_[idx];
-        if (ir.rule->mediaMatches() && selectorMatches(element, ir.rule->selectorText())) {
+        Selector::Specificity specificity{0, 0, 0};
+        if (ir.rule->mediaMatches() && ruleMatches(element, ir, specificity)) {
             MatchedRule match;
             match.rule = ir.rule;
             match.origin = ir.origin;
-            match.specificity = matchingSpecificity(element, ir.rule->selectorText());
+            match.specificity = specificity;
             match.order = ir.order;
             match.layer = ir.layer;
             matched.push_back(match);
@@ -181,7 +182,7 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
     };
     
     // Lookup by element's classes
-    std::string classes = element->getAttribute("class");
+    const std::string& classes = element->attributeRef("class");
     if (!classes.empty()) {
         std::istringstream ss(classes);
         std::string cls;
@@ -204,7 +205,7 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
     }
     
     // Lookup by ID
-    std::string id = element->getAttribute("id");
+    const std::string& id = element->attributeRef("id");
     if (!id.empty()) {
         auto it = index_.byId.find(id);
         if (it != index_.byId.end()) {
@@ -247,7 +248,7 @@ void CSSCascade::buildIndex(
                 auto rank = ranks.find(styleRule->layer());
                 if (rank != ranks.end()) layer = rank->second;
             }
-            indexedRules_.push_back({styleRule, origin, ruleOrder++, layer});
+            indexedRules_.push_back({styleRule, origin, ruleOrder++, layer, {}});
             // Index every selector of a list ("td, th"), not just the last
             const std::string& text = styleRule->selectorText();
             size_t partStart = 0;
@@ -259,7 +260,15 @@ void CSSCascade::buildIndex(
                 else if (ch == ',' && depth == 0) {
                     std::string part = text.substr(partStart, c - partStart);
                     size_t b = part.find_first_not_of(" \t\n\r");
-                    if (b != std::string::npos) indexSelector(part.substr(b), ruleIdx);
+                    if (b != std::string::npos) {
+                        size_t e = part.find_last_not_of(" \t\n\r");
+                        std::string group = part.substr(b, e - b + 1);
+                        indexSelector(group, ruleIdx);
+                        SelectorGroup split;
+                        split.pseudoElement = splitPseudoElement(group, split.selector);
+                        split.specificity = calculateSpecificity(group);
+                        indexedRules_[ruleIdx].groups.push_back(std::move(split));
+                    }
                     partStart = c + 1;
                 }
             }
@@ -481,53 +490,79 @@ std::optional<std::string> CSSCascade::cascadedValue(
 // Helper: Selector Matching (simplified)
 // ============================================================================
 
+const std::vector<CSSCascade::ListGroup>& CSSCascade::selectorListGroups(const std::string& selector) {
+    auto cached = selectorListCache_.find(selector);
+    if (cached != selectorListCache_.end()) return cached->second;
+    if (selectorListCache_.size() > 50000) selectorListCache_.clear();
+    std::vector<ListGroup>& groups = selectorListCache_[selector];
+    size_t start = selector.find_first_not_of(" \t\n\r");
+    if (start == std::string::npos) return groups;
+    size_t end = selector.find_last_not_of(" \t\n\r");
+    const std::string sel = selector.substr(start, end - start + 1);
+    size_t depth = 0, groupStart = 0;
+    for (size_t i = 0; i <= sel.size(); i++) {
+        if (i < sel.size() && sel[i] == '(') depth++;
+        else if (i < sel.size() && sel[i] == ')' && depth > 0) depth--;
+        else if ((i == sel.size() || sel[i] == ',') && depth == 0) {
+            std::string group = sel.substr(groupStart, i - groupStart);
+            size_t gs = group.find_first_not_of(" \t\n\r");
+            size_t ge = group.find_last_not_of(" \t\n\r");
+            if (gs != std::string::npos) {
+                ListGroup entry;
+                entry.group = group.substr(gs, ge - gs + 1);
+                entry.pseudoElement = splitPseudoElement(entry.group, entry.rest);
+                groups.push_back(std::move(entry));
+            }
+            groupStart = i + 1;
+        }
+    }
+    return groups;
+}
+
 bool CSSCascade::selectorMatches(DOMElement* element, const std::string& selector) {
     if (!element) return false;
-    
-    std::string sel = selector;
-    
-    // Trim whitespace
-    size_t start = sel.find_first_not_of(" \t\n\r");
-    size_t end = sel.find_last_not_of(" \t\n\r");
-    if (start == std::string::npos) return false;
-    sel = sel.substr(start, end - start + 1);
-    
-    // Handle comma-separated selector groups: "div, .class, #id"
-    // Each group is tested independently — if any matches, the selector matches
-    {
-        size_t depth = 0;
-        size_t groupStart = 0;
-        for (size_t i = 0; i <= sel.size(); i++) {
-            if (i < sel.size() && sel[i] == '(') depth++;
-            else if (i < sel.size() && sel[i] == ')' && depth > 0) depth--;
-            else if ((i == sel.size() || sel[i] == ',') && depth == 0) {
-                std::string group = sel.substr(groupStart, i - groupStart);
-                // Trim the group
-                size_t gs = group.find_first_not_of(" \t\n\r");
-                size_t ge = group.find_last_not_of(" \t\n\r");
-                if (gs != std::string::npos) {
-                    group = group.substr(gs, ge - gs + 1);
-                    if (pseudoElement_.empty()) {
-                        if (selectorGroupMatches(element, group)) return true;
-                    } else {
-                        // For a pseudo-element: the group must end in it, and
-                        // the rest (with :is()/:not() inside it) is matched
-                        // against the element as usual
-                        std::string rest;
-                        if (splitPseudoElement(group, rest) == pseudoElement_) {
-                            std::string saved;
-                            saved.swap(pseudoElement_);
-                            bool matched = rest.empty() || selectorGroupMatches(element, rest);
-                            pseudoElement_.swap(saved);
-                            if (matched) return true;
-                        }
-                    }
-                }
-                groupStart = i + 1;
-            }
+    // Each group of "div, .class, #id" is tested on its own: any one matching is a match
+    for (const ListGroup& entry : selectorListGroups(selector)) {
+        if (pseudoElement_.empty()) {
+            if (selectorGroupMatches(element, entry.group)) return true;
+            continue;
         }
-        return false;
+        // For a pseudo-element: the group must end in it, and the rest (with
+        // :is()/:not() inside it) is matched against the element as usual
+        if (entry.pseudoElement != pseudoElement_) continue;
+        std::string saved;
+        saved.swap(pseudoElement_);
+        bool matched = entry.rest.empty() || selectorGroupMatches(element, entry.rest);
+        pseudoElement_.swap(saved);
+        if (matched) return true;
     }
+    return false;
+}
+
+bool CSSCascade::ruleMatches(DOMElement* element, const IndexedRule& rule, Selector::Specificity& specificity) {
+    if (!element) return false;
+    bool any = false;
+    for (const SelectorGroup& group : rule.groups) {
+        // The specificity is the highest of the groups that match: a later
+        // group can only change the result when it is more specific
+        if (any && !(specificity < group.specificity)) continue;
+        bool matched;
+        if (pseudoElement_.empty()) {
+            // A group ending in a pseudo-element styles that, not the element
+            matched = group.pseudoElement.empty() && selectorGroupMatches(element, group.selector);
+        } else {
+            if (group.pseudoElement != pseudoElement_) continue;
+            std::string saved;
+            saved.swap(pseudoElement_);
+            matched = group.selector.empty() || selectorGroupMatches(element, group.selector);
+            pseudoElement_.swap(saved);
+        }
+        if (matched) {
+            specificity = group.specificity;
+            any = true;
+        }
+    }
+    return any;
 }
 
 std::string CSSCascade::splitPseudoElement(const std::string& group, std::string& rest) {
@@ -560,14 +595,16 @@ std::string CSSCascade::splitPseudoElement(const std::string& group, std::string
     return name;
 }
 
-// Match a single selector group (no commas) — handles combinators
-bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& selector) {
-    if (!element || selector.empty()) return false;
-    
+// A selector group split into compound parts and combinators, parsed once
+const CSSCascade::GroupTokens& CSSCascade::groupTokens(const std::string& selector) {
+    auto cached = groupTokenCache_.find(selector);
+    if (cached != groupTokenCache_.end()) return cached->second;
+    if (groupTokenCache_.size() > 50000) groupTokenCache_.clear();
+    GroupTokens& tokens = groupTokenCache_[selector];
     // Tokenize selector into parts separated by combinators
     // "div > .class p.item" → ["div", ">", ".class", " ", "p.item"]
-    std::vector<std::string> parts;
-    std::vector<char> combinators; // ' ' = descendant, '>' = child
+    std::vector<std::string>& parts = tokens.parts;
+    std::vector<char>& combinators = tokens.combinators; // ' ' = descendant, '>' = child
     
     size_t i = 0;
     size_t len = selector.size();
@@ -581,7 +618,8 @@ bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& se
         // loop never ended: one such selector froze the page.
         if ((selector[i] == '>' || selector[i] == '+' || selector[i] == '~') &&
             (parts.empty() || combinators.size() >= parts.size())) {
-            return false;
+            tokens.valid = false;
+            return tokens;
         }
 
         // Check for combinator
@@ -622,6 +660,59 @@ bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& se
         }
     }
     
+    return tokens;
+}
+
+// The tag, id and classes a compound selector names, parsed once
+const CSSCascade::CompoundKey& CSSCascade::compoundKey(const std::string& compound) {
+    auto cached = compoundKeyCache_.find(compound);
+    if (cached != compoundKeyCache_.end()) return cached->second;
+    if (compoundKeyCache_.size() > 50000) compoundKeyCache_.clear();
+    CompoundKey& key = compoundKeyCache_[compound];
+    auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_'; };
+    size_t i = 0, len = compound.size();
+    while (i < len) {
+        char c = compound[i];
+        if (c == '\\') { key.usable = false; break; }
+        if (c == '[') {
+            while (i < len && compound[i] != ']') i++;
+            i++;
+        } else if (c == '(') {
+            int depth = 0;
+            for (; i < len; i++) {
+                if (compound[i] == '(') depth++;
+                else if (compound[i] == ')' && --depth == 0) { i++; break; }
+            }
+        } else if (c == '#' || c == '.') {
+            size_t s0 = ++i;
+            while (i < len && word(compound[i])) i++;
+            if (i < len && compound[i] == '\\') { key.usable = false; break; }
+            std::string name = compound.substr(s0, i - s0);
+            if (c == '#') key.id = name; else key.classes.push_back(name);
+        } else if (c == ':') {
+            while (i < len && compound[i] == ':') i++;
+            while (i < len && word(compound[i])) i++;   // its argument: the '(' branch
+        } else if (i == 0 && word(c)) {
+            size_t s0 = i;
+            while (i < len && word(compound[i])) i++;
+            key.tag = compound.substr(s0, i - s0);
+            for (char& ch : key.tag) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        } else {
+            i++;
+        }
+    }
+    return key;
+}
+
+// Match a single selector group (no commas) — handles combinators
+bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& selector) {
+    if (!element || selector.empty()) return false;
+    
+    const GroupTokens& tokens = groupTokens(selector);
+    if (!tokens.valid) return false;
+    const std::vector<std::string>& parts = tokens.parts;
+    const std::vector<char>& combinators = tokens.combinators;
+
     if (parts.empty()) return false;
     
     // Single compound selector — no combinators
@@ -754,6 +845,32 @@ bool CSSCascade::compoundSelectorMatches(DOMElement* element, const std::string&
         compound.find(":host") == std::string::npos) {
         return false;
     }
+    if (!element) return false;
+    // The tag, id and classes it names rule most elements out without parsing
+    const CompoundKey& key = compoundKey(compound);
+    if (key.usable) {
+        if (!key.id.empty() && element->attributeRef("id") != key.id) return false;
+        if (!key.classes.empty()) {
+            const std::string& classes = element->attributeRef("class");
+            for (const std::string& name : key.classes) {
+                bool found = false;
+                for (size_t pos = classes.find(name); pos != std::string::npos; pos = classes.find(name, pos + 1)) {
+                    bool startOK = pos == 0 || std::isspace(static_cast<unsigned char>(classes[pos - 1]));
+                    size_t after = pos + name.size();
+                    bool endOK = after >= classes.size() || std::isspace(static_cast<unsigned char>(classes[after]));
+                    if (startOK && endOK) { found = true; break; }
+                }
+                if (!found) return false;
+            }
+        }
+        if (!key.tag.empty()) {
+            const std::string tag = element->tagName();
+            if (tag.size() != key.tag.size()) return false;
+            for (size_t k = 0; k < tag.size(); k++) {
+                if (std::tolower(static_cast<unsigned char>(tag[k])) != key.tag[k]) return false;
+            }
+        }
+    }
     return compoundMatches(element, compound);
 }
 
@@ -774,7 +891,7 @@ bool CSSCascade::compoundMatches(DOMElement* element, const std::string& compoun
             size_t s = i;
             while (i < len && (std::isalnum(compound[i]) || compound[i] == '-' || compound[i] == '_')) i++;
             std::string id = compound.substr(s, i - s);
-            if (element->getAttribute("id") != id) return false;
+            if (element->attributeRef("id") != id) return false;
         }
         else if (compound[i] == '.') {
             // Class selector — handle CSS escapes (e.g. Tailwind .hover\:bg-blue-500)
@@ -791,7 +908,7 @@ bool CSSCascade::compoundMatches(DOMElement* element, const std::string& compoun
                     break;
                 }
             }
-            std::string classes = element->getAttribute("class");
+            const std::string& classes = element->attributeRef("class");
             // Word boundary match
             size_t pos = 0;
             bool found = false;

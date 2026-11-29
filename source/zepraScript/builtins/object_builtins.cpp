@@ -318,6 +318,17 @@ Runtime::Value ObjectBuiltin::getOwnPropertyNames(const Runtime::FunctionCallInf
     return Runtime::Value::object(new Runtime::Array(std::move(result)));
 }
 
+// Object.getOwnPropertySymbols(obj): Lit reads it for every element class
+Runtime::Value ObjectBuiltin::getOwnPropertySymbols(const Runtime::FunctionCallInfo& info) {
+    const Runtime::Value target = info.argument(0);
+    if (target.isNullOrUndefined()) throw Runtime::JSError("TypeError", "Cannot convert undefined or null to object");
+    std::vector<Runtime::Value> result;
+    if (target.isObject()) {
+        for (uint32_t id : target.asObject()->ownSymbolKeys()) result.push_back(Runtime::Value::symbol(id));
+    }
+    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+}
+
 // Object.getOwnPropertyDescriptor(obj, prop)
 Runtime::Value ObjectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionCallInfo& info) {
     if (info.argumentCount() < 2 || !info.argument(0).isObject()) {
@@ -669,6 +680,7 @@ Runtime::Object* ObjectBuiltin::createObjectConstructor(Runtime::Context*) {
     objConstructor->set("getPrototypeOf", Runtime::Value::object(new Runtime::Function("getPrototypeOf", getPrototypeOf, 1)));
     objConstructor->set("setPrototypeOf", Runtime::Value::object(new Runtime::Function("setPrototypeOf", setPrototypeOf, 2)));
     objConstructor->set("getOwnPropertyNames", Runtime::Value::object(new Runtime::Function("getOwnPropertyNames", getOwnPropertyNames, 1)));
+    objConstructor->set("getOwnPropertySymbols", Runtime::Value::object(new Runtime::Function("getOwnPropertySymbols", getOwnPropertySymbols, 1)));
     objConstructor->set("getOwnPropertyDescriptor", Runtime::Value::object(new Runtime::Function("getOwnPropertyDescriptor", getOwnPropertyDescriptor, 2)));
     objConstructor->set("defineProperty", Runtime::Value::object(new Runtime::Function("defineProperty", defineProperty, 3)));
     objConstructor->set("defineProperties", Runtime::Value::object(new Runtime::Function("defineProperties", defineProperties, 2)));

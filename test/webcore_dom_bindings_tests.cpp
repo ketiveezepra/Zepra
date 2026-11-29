@@ -1459,7 +1459,7 @@ TEST(Modules, DynamicImportAndErrors) {
         import('bare-name').catch(e => log.push('bare:' + e.name));
     )JS");
     page.script->processTimers();
-    EXPECT_EQ(page.eval("log.join()"), "lazy:7dflt,missing:TypeError,throws:boom,bare:TypeError");
+    EXPECT_EQ(page.eval("log.sort().join()"), "bare:TypeError,lazy:7dflt,missing:TypeError,throws:boom");
     // A module that threw throws the same error when imported again
     EXPECT_FALSE(page.script->evaluateModuleScript("import './throws.js';", "").success);
 }
@@ -1475,4 +1475,113 @@ TEST(Modules, ImportedBindingsAreReadOnlyAndShadowable) {
         "import { x } from './m.js'; function f(x) { return x; } window.shadow = [f(5), x].join();", "");
     ASSERT_TRUE(r.success) << r.error;
     EXPECT_EQ(page.eval("shadow"), "5,1");
+}
+
+TEST(Modules, DynamicImportDoesNotBlockAndFetchesInParallel) {
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    HeldFetches net;
+    net.files["/a.js"] = "export const v = 'a';";
+    net.files["/b.js"] = "export const v = 'b';";
+    page.script->setScriptFetcher(net.fetcher());
+    page.eval(R"JS(
+        window.log = [];
+        import('./a.js').then(m => log.push(m.v));
+        import('./b.js').then(m => log.push(m.v));
+        log.push('sync');
+    )JS");
+    // Both fetches are under way; neither import waited for its network
+    EXPECT_EQ(page.eval("log.join()"), "sync");
+    ASSERT_EQ(net.pending.size(), 2u);
+    net.answer("/b.js");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "sync,b");
+    net.answer("/a.js");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "sync,b,a");
+    // Already loaded: a second import() settles from the cache
+    page.eval("import('./a.js').then(m => log.push('again:' + m.v))");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "sync,b,a,again:a");
+}
+
+TEST(ConstructableStyleSheets, ReplaceInsertAndAdopt) {
+    Page page("<html><head></head><body><div id=host></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var s = new CSSStyleSheet();
+        s.replaceSync("a { color: red } /* note */ @media (min-width: 1px) { b { color: blue } } @import 'x.css';");
+        var out = [s.cssRules.length, s.cssRules[0].selectorText, s.cssRules[1].type];
+        s.insertRule("i { color: green }", 1);
+        out.push(s.cssRules[1].cssText);
+        s.deleteRule(0);
+        out.push(s.cssRules.length);
+        document.adoptedStyleSheets = [s];
+        var mirror = document.head.lastChild;
+        out.push(mirror.tagName, mirror.textContent.indexOf('i { color: green }') >= 0);
+        s.replaceSync("p { margin: 0 }");
+        out.push(mirror.textContent, document.adoptedStyleSheets.length);
+        var root = document.getElementById('host').attachShadow({ mode: 'open' });
+        root.adoptedStyleSheets = [s];
+        out.push(root.lastChild.textContent);
+        document.adoptedStyleSheets = [];
+        out.push(document.querySelectorAll('style[data-zepra-adopted]').length);
+        out.push('replace' in CSSStyleSheet.prototype, s instanceof CSSStyleSheet);
+        out.join('|'))JS"),
+              "2|a|4|i { color: green }|2|STYLE|true|p { margin: 0 }|1|p { margin: 0 }|0|true|true");
+    EXPECT_EQ(page.eval(R"JS(
+        var errs = [];
+        try { new CSSStyleSheet().deleteRule(0); } catch (e) { errs.push(e.name); }
+        try { document.adoptedStyleSheets = [{}]; } catch (e) { errs.push(e.name); }
+        try { CSSStyleSheet(); } catch (e) { errs.push(e.name); }
+        errs.join())JS"), "IndexSizeError,TypeError,TypeError");
+}
+
+TEST(Modules, InnerVarShadowsModuleVar) {
+    // rspack's runtime: a module-level `f` (a Symbol) and a function whose own
+    // `var f` must shadow it
+    Page page("<html><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ScriptResult r = page.script->evaluateModuleScript(R"JS(
+        var s, f, m;
+        f = Symbol("outer");
+        m = s => { var a, f = s.rt, b = 0; for (f && f(1); b < 1; b++); return typeof f; };
+        function g() { var f = 5; return typeof f; }
+        const h = () => { let f = "x"; return typeof f; };
+        window.shadow = [m({}), g(), h(), typeof f].join();
+    )JS", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("shadow"), "undefined,number,string,symbol");
+}
+
+TEST(Modules, ImportMapsResolveBareSpecifiers) {
+    Page page("<html><head></head><body></body></html>");
+    page.script->setPageUrl("https://example.test/app/");
+    ModuleFiles net;
+    net.files["/vendor/react.js"] = "export default 'react';";
+    net.files["/vendor/react-dom/client.js"] = "export const createRoot = () => 'root';";
+    net.files["/legacy/react.js"] = "export default 'legacy react';";
+    net.files["/legacy/widget.js"] = "import r from 'react'; export const w = r;";
+    page.script->setScriptFetcher(net.fetcher());
+    // As the parser would meet it: a script element in the document
+    page.eval(R"JS(
+        var map = document.createElement('script');
+        map.type = 'importmap';
+        map.textContent = JSON.stringify({
+            imports: { "react": "/vendor/react.js", "react-dom/": "/vendor/react-dom/", "./old.js": "/legacy/widget.js" },
+            scopes: { "/legacy/": { "react": "/legacy/react.js" } }
+        });
+        document.head.appendChild(map);
+    )JS");
+    ScriptResult r = page.script->evaluateModuleScript(R"JS(
+        import react from "react";
+        import { createRoot } from "react-dom/client.js";
+        import { w } from "./old.js";
+        window.mapped = [react, createRoot(), w].join("|");
+    )JS", "");
+    ASSERT_TRUE(r.success) << r.error;
+    EXPECT_EQ(page.eval("mapped"), "react|root|legacy react");
+    // Unmapped bare names still fail, with a TypeError
+    ScriptResult bad = page.script->evaluateModuleScript("import x from 'vue';", "");
+    EXPECT_FALSE(bad.success);
+    EXPECT_NE(bad.error.find("TypeError"), std::string::npos) << bad.error;
 }

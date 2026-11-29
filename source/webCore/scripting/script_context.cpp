@@ -215,7 +215,15 @@ ScriptResult ScriptContext::evaluateModuleScript(const std::string& code, const 
     if (ok) {
         result.value = "undefined";
     } else {
+        // "TypeError: message" for an error object, its text otherwise
         result.error = thrown.toString();
+        if (thrown.isObject() && !thrown.isBigInt()) {
+            Zepra::Runtime::Value name = thrown.asObject()->get("name");
+            Zepra::Runtime::Value message = thrown.asObject()->get("message");
+            if (message.isString()) {
+                result.error = (name.isString() ? name.toString() + ": " : std::string()) + message.toString();
+            }
+        }
         reportThrown(result.error, thrown);
     }
     return result;
@@ -527,6 +535,7 @@ void ScriptContext::clearInterval(int id) {
 
 void ScriptContext::processTimers() {
     processNetworkResponses();
+    settleDynamicImports();
     // Scripts whose source arrived run before the timers that came due
     runReadyScripts();
     double now = std::chrono::duration<double, std::milli>(
@@ -1755,6 +1764,122 @@ const char* const kPlatformShims = R"JS(
     accessor(H, 'outerText', function () { return this.innerText; });
     accessor(H, 'role', function () { return this.getAttribute('role'); }, function (v) { this.setAttribute('role', String(v)); });
     accessor(H, 'ariaLabel', function () { return this.getAttribute('aria-label'); }, function (v) { this.setAttribute('aria-label', String(v)); });
+  }
+
+  // ---- Constructable style sheets: CSSStyleSheet and adoptedStyleSheets ----
+  // A sheet keeps its rules as text; a document or shadow root that adopts
+  // it gets a <style> element mirroring it (in the head, or at the end of
+  // the shadow root), which the style engine applies like any other, and
+  // which follows the sheet's later replace()/insertRule() calls. Lit, FAST
+  // and Shoelace read CSSStyleSheet.prototype when they start.
+  if (!has('CSSStyleSheet')) {
+    // The top-level rules of a style sheet's text
+    var splitRules = function (text) {
+      var rules = [], depth = 0, start = 0, quote = null;
+      for (var i = 0; i < text.length; i++) {
+        var c = text[i];
+        if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
+        if (c === '"' || c === "'") { quote = c; continue; }
+        if (c === '/' && text[i + 1] === '*') { var end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 1; continue; }
+        if (c === '{') depth++;
+        else if (c === '}') { if (--depth === 0) { rules.push(text.slice(start, i + 1).trim()); start = i + 1; } }
+        else if (c === ';' && depth === 0) { var r = text.slice(start, i + 1).trim(); if (r) rules.push(r); start = i + 1; }
+      }
+      var rest = text.slice(start).trim();
+      if (rest) rules.push(rest);
+      // Comments between rules are not part of them
+      return rules.map(function (r) { return r.replace(/^(\s*\/\*[\s\S]*?\*\/)+\s*/, ''); })
+                  .filter(function (r) { return r && r !== ';'; });
+    };
+    var CSSStyleSheet = function CSSStyleSheet(options) {
+      if (!(this instanceof CSSStyleSheet)) throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator");
+      Object.defineProperty(this, '_rules', { value: [], writable: true });
+      Object.defineProperty(this, '_mirrors', { value: [], writable: true });
+      this.disabled = !!(options && options.disabled);
+      this.media = { mediaText: options && options.media ? String(options.media) : '' };
+    };
+    proto(CSSStyleSheet, {
+      _text: function () {
+        if (this.disabled) return '';
+        var css = this._rules.join('\n');
+        return this.media.mediaText ? '@media ' + this.media.mediaText + ' {\n' + css + '\n}' : css;
+      },
+      _update: function () { var css = this._text(); this._mirrors.forEach(function (el) { el.textContent = css; }); },
+      replaceSync: function (text) {
+        // @import is not allowed in constructed sheets: such rules are dropped
+        this._rules = splitRules(String(text)).filter(function (r) { return !/^@import\b/i.test(r); });
+        this._update();
+      },
+      replace: function (text) {
+        try { this.replaceSync(text); return Promise.resolve(this); } catch (e) { return Promise.reject(e); }
+      },
+      insertRule: function (rule, index) {
+        index = index === undefined ? 0 : Number(index) >>> 0;
+        if (index > this._rules.length) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + this._rules.length + ").", 'IndexSizeError');
+        var parsed = splitRules(String(rule));
+        if (parsed.length !== 1) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + rule + "'.", 'SyntaxError');
+        this._rules.splice(index, 0, parsed[0]);
+        this._update();
+        return index;
+      },
+      deleteRule: function (index) {
+        index = Number(index) >>> 0;
+        if (index >= this._rules.length) throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + (this._rules.length - 1) + ").", 'IndexSizeError');
+        this._rules.splice(index, 1);
+        this._update();
+      },
+      addRule: function (selector, style, index) {
+        return this.insertRule(selector + ' { ' + style + ' }', index === undefined ? this._rules.length : index), -1;
+      },
+      removeRule: function (index) { this.deleteRule(index === undefined ? 0 : index); }
+    });
+    var ruleList = function () {
+      var sheet = this;
+      var list = this._rules.map(function (text) {
+        return { cssText: text, type: /^@media/i.test(text) ? 4 : /^@/.test(text) ? 0 : 1, parentStyleSheet: sheet,
+                 selectorText: /^[^@]/.test(text) ? text.slice(0, text.indexOf('{')).trim() : undefined };
+      });
+      list.item = function (i) { return list[i] || null; };
+      return list;
+    };
+    accessor(CSSStyleSheet.prototype, 'cssRules', ruleList);
+    accessor(CSSStyleSheet.prototype, 'rules', ruleList);
+    def('CSSStyleSheet', CSSStyleSheet);
+
+    var adoptedGetter = function () { return (this.__zepraAdopted || []).slice(); };
+    var adoptedSetter = function (container) {
+      return function (sheets) {
+        var list = Array.prototype.slice.call(sheets || []);
+        list.forEach(function (sheet) {
+          if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("Failed to set the 'adoptedStyleSheets' property: Failed to convert value to 'CSSStyleSheet'.");
+        });
+        var root = this;
+        (root.__zepraAdoptedMirrors || []).forEach(function (pair) {
+          var at = pair.sheet._mirrors.indexOf(pair.el);
+          if (at >= 0) pair.sheet._mirrors.splice(at, 1);
+          if (pair.el.parentNode) pair.el.parentNode.removeChild(pair.el);
+        });
+        var mirrors = [];
+        var parent = container(root);
+        list.forEach(function (sheet) {
+          var el = document.createElement('style');
+          el.setAttribute('data-zepra-adopted', '');
+          el.textContent = sheet._text();
+          sheet._mirrors.push(el);
+          if (parent) parent.appendChild(el);
+          mirrors.push({ sheet: sheet, el: el });
+        });
+        Object.defineProperty(root, '__zepraAdopted', { value: list, writable: true, configurable: true });
+        Object.defineProperty(root, '__zepraAdoptedMirrors', { value: mirrors, writable: true, configurable: true });
+      };
+    };
+    if (typeof Document !== 'undefined') {
+      accessor(Document.prototype, 'adoptedStyleSheets', adoptedGetter,
+               adoptedSetter(function (doc) { return doc.head || doc.documentElement; }));
+    }
+    if (typeof ShadowRoot !== 'undefined') {
+      accessor(ShadowRoot.prototype, 'adoptedStyleSheets', adoptedGetter, adoptedSetter(function (root) { return root; }));
+    }
   }
 })();
 )JS";

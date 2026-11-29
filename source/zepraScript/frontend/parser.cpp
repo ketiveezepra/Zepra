@@ -1778,10 +1778,26 @@ bool Parser::parseTemplateParts(std::vector<std::string>& cooked, std::vector<Ex
         auto exprSource = SourceCode::fromString(exprCode, "<template expression>");
         Parser exprParser(exprSource.get());
         exprParser.superFlag_ = superFlag_;  // `${super.x}` inside a method
-        ExprPtr expr = exprParser.parseExpression();
+        exprParser.inFunction_ = inFunction_;
+        exprParser.nestingDepth_ = nestingDepth_;
+        // `${this.#x}` inside a class: the sub-parser collects its private
+        // name references, which the enclosing class body resolves
+        if (!privateScopes_.empty()) exprParser.privateScopes_.push_back(PrivateScope{privateScopes_.back().id, {}, {}, {}});
+        ExprPtr expr;
+        try {
+            expr = exprParser.parseExpression();
+        } catch (const ParseError&) {
+            expr = nullptr;
+        }
         if (!expr || exprParser.hasErrors()) {
-            error("Invalid expression in template literal");
+            error("Invalid expression in template literal" +
+                  (exprParser.hasErrors() ? ": " + exprParser.errors().front() : std::string()));
             return false;
+        }
+        if (!privateScopes_.empty() && !exprParser.privateScopes_.empty()) {
+            PrivateScope& collected = exprParser.privateScopes_.front();
+            for (auto& ref : collected.identRefs) privateScopes_.back().identRefs.push_back(ref);
+            for (auto& ref : collected.literalRefs) privateScopes_.back().literalRefs.push_back(ref);
         }
         expressions.push_back(std::move(expr));
         pos = exprEnd + 1;

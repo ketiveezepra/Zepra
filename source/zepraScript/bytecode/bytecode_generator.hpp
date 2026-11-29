@@ -60,6 +60,15 @@ public:
     // every string constant) and spare vector capacity
     void finish();
 
+    /// What a call instruction calls, as source text ("e.define", "this.#x"):
+    /// the VM names it when the callee is not a function
+    void setCalleeName(size_t offset, std::string name) { calleeNames_.emplace_back(static_cast<uint32_t>(offset), std::move(name)); }
+    const std::string* calleeNameAt(size_t offset) const {
+        auto it = std::lower_bound(calleeNames_.begin(), calleeNames_.end(), offset,
+                                   [](const auto& entry, size_t at) { return entry.first < at; });
+        return it != calleeNames_.end() && it->first == offset ? &it->second : nullptr;
+    }
+
     // Debug
     void disassemble(const std::string& name) const;
     size_t disassembleInstruction(size_t offset) const;
@@ -76,6 +85,7 @@ private:
     };
     std::vector<LineRun> lineRuns_;
     std::shared_ptr<const std::string> sourceName_;
+    std::vector<std::pair<uint32_t, std::string>> calleeNames_;   // by code offset, ascending
 
     // Constant de-duplication
     std::unordered_map<std::string, size_t> stringConstants_;

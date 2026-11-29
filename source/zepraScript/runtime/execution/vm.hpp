@@ -518,6 +518,8 @@ private:
     // Current bytecode chunk
     const Bytecode::BytecodeChunk* chunk_ = nullptr;
     size_t ip_ = 0;
+    size_t instructionStart_ = 0;   // offset of the instruction being run
+    std::string describeCallee(const Value& callee) const;
     uint16_t currentLine_ = 0;
     
     // Operand stack

@@ -304,6 +304,19 @@ std::vector<std::string> Object::getOwnPropertyNames() const {
     return names;
 }
 
+std::vector<uint32_t> Object::ownSymbolKeys() const {
+    std::vector<uint32_t> symbols;
+    if (objectType_ == ObjectType::Proxy) return symbols;
+    static const std::string prefix = "@@symbol:";
+    for (const std::string& key : orderedNamedKeys()) {
+        if (key.compare(0, prefix.size(), prefix) != 0) continue;
+        char* end = nullptr;
+        unsigned long id = std::strtoul(key.c_str() + prefix.size(), &end, 10);
+        if (end && *end == '\0') symbols.push_back(static_cast<uint32_t>(id));
+    }
+    return symbols;
+}
+
 void Object::makeOwnPropertiesNonEnumerable() {
     for (const std::string& key : orderedNamedKeys()) {
         if (isInternalPropertyKey(key)) continue;
