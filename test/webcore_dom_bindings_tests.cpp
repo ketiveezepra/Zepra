@@ -1809,3 +1809,21 @@ TEST(Fetch, HeadersPrototypeMethods) {
          Object.prototype.toString.call(h), new Response('x', { headers: { A: 'b' } }).headers.get('a')].join('|'))JS"),
               "text/html|x|1, 2|true||1|content-type=text/html;get=x;x-a=1, 2|content-type,get,x-a|function|true|[object Headers]|b");
 }
+
+
+
+// element.attributes is live and the same object (React empties <html>
+// with `for (var a = el.attributes; a.length;) el.removeAttributeNode(a[0])`;
+// on a snapshot that never ended: nextjs.org froze)
+TEST(DomBindings, AttributesIsLiveNamedNodeMap) {
+    Page page("<html style='color: red' lang=en><body><div id=d a=1 b=2></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d'), attrs = d.attributes, r = [];
+        r.push(attrs === d.attributes, attrs.length, attrs[0] === attrs[0], attrs.getNamedItem('a') === attrs[0], attrs.a && attrs.a.value);
+        d.setAttribute('c', '3'); r.push(attrs.length, attrs.getNamedItem('c').value, [...attrs].map(x => x.name).join(''));
+        var h = document.documentElement, n = 0;
+        for (var a = h.attributes; a.length && n < 10; n++) h.removeAttributeNode(a[0]);
+        r.push(n, h.attributes.length, 0 in attrs, Object.keys(attrs).length, attrs.item(99));
+        r.join('|'))JS"),
+              "true|3|true|true|1|4|3|abcid|2|0|true|4|");
+}

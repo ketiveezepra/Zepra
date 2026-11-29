@@ -2156,6 +2156,92 @@ const char* const kPlatformShims = R"JS(
   if (typeof SVGElement !== 'undefined' && SVGElement.prototype !== HTMLElement.prototype) installHandlers(SVGElement.prototype);
   if (typeof Document !== 'undefined') installHandlers(Document.prototype);
 
+  // element.attributes is a live NamedNodeMap, the same object every time:
+  // React empties <html> with `for (var a = el.attributes; a.length;)
+  // el.removeAttributeNode(a[0])`, which never ended on a snapshot
+  // (nextjs.org froze, then showed its error page). Each read sees the
+  // current attributes; an attribute keeps one Attr object while it exists.
+  if (typeof Element !== 'undefined' && typeof Proxy === 'function') {
+    var attrsDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'attributes');
+    if (attrsDesc && attrsDesc.get) {
+      var snapshotAttributes = attrsDesc.get;
+      var NamedNodeMap = typeof window.NamedNodeMap === 'function' ? window.NamedNodeMap : function NamedNodeMap() { throw new TypeError('Illegal constructor'); };
+      var liveAttributes = function (el) {
+        var cache = Object.create(null);
+        var current = function () {
+          var list = snapshotAttributes.call(el), out = [];
+          var seen = Object.create(null);
+          for (var i = 0; i < list.length; i++) {
+            var fresh = list[i], name = fresh.name, attr = cache[name];
+            if (!attr) attr = cache[name] = fresh;
+            else if (attr.value !== fresh.value) { try { attr.value = fresh.value; } catch (e) {} }
+            seen[name] = true;
+            out.push(attr);
+          }
+          for (var k in cache) if (!seen[k]) delete cache[k];
+          return out;
+        };
+        var methods = {
+          item: function (i) { return current()[i >>> 0] || null; },
+          getNamedItem: function (name) {
+            name = String(name);
+            var lowered = el.namespaceURI === 'http://www.w3.org/1999/xhtml' || !el.namespaceURI ? name.toLowerCase() : name;
+            var list = current();
+            for (var i = 0; i < list.length; i++) if (list[i].name === name || list[i].name === lowered) return list[i];
+            return null;
+          },
+          getNamedItemNS: function (ns, local) { return methods.getNamedItem(local); },
+          removeNamedItem: function (name) {
+            var attr = methods.getNamedItem(name);
+            if (!attr) throw new DOMException("Failed to execute 'removeNamedItem' on 'NamedNodeMap': No item with name '" + name + "' was found.", 'NotFoundError');
+            el.removeAttribute(attr.name);
+            return attr;
+          },
+          removeNamedItemNS: function (ns, local) { return methods.removeNamedItem(local); },
+          setNamedItem: function (attr) { var old = methods.getNamedItem(attr.name); el.setAttribute(attr.name, attr.value); return old; },
+          setNamedItemNS: function (attr) { return methods.setNamedItem(attr); }
+        };
+        var target = Object.create(NamedNodeMap.prototype);
+        return new Proxy(target, {
+          get: function (t, key) {
+            if (key === 'length') return current().length;
+            if (typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key)) return current()[+key];
+            if (key === Symbol.iterator) return function () { return current()[Symbol.iterator](); };
+            if (Object.prototype.hasOwnProperty.call(methods, key)) return methods[key];
+            if (typeof key === 'string' && key in t === false) {
+              var named = methods.getNamedItem(key);
+              if (named) return named;
+            }
+            return t[key];
+          },
+          has: function (t, key) {
+            if (key === 'length' || Object.prototype.hasOwnProperty.call(methods, key)) return true;
+            if (typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key)) return +key < current().length;
+            return key in t;
+          },
+          ownKeys: function () { return current().map(function (a, i) { return String(i); }); },
+          getOwnPropertyDescriptor: function (t, key) {
+            if (typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key)) {
+              var a = current()[+key];
+              return a ? { value: a, enumerable: true, configurable: true, writable: false } : undefined;
+            }
+            return undefined;
+          }
+        });
+      };
+      Object.defineProperty(Element.prototype, 'attributes', {
+        configurable: true, enumerable: true,
+        get: function () {
+          if (!Object.prototype.hasOwnProperty.call(this, '__zepraAttributes')) {
+            Object.defineProperty(this, '__zepraAttributes', { value: liveAttributes(this) });
+          }
+          return this.__zepraAttributes;
+        }
+      });
+      if (typeof window.NamedNodeMap !== 'function') def('NamedNodeMap', NamedNodeMap);
+    }
+  }
+
   // Attr nodes by name (Next.js and nodejs.org's React removeAttributeNode)
   if (typeof Element !== 'undefined') {
     var EP = Element.prototype;
