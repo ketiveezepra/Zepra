@@ -239,15 +239,27 @@ void Controls::paintStatus(const Painter& p, MediaElement& m, float x, float y, 
         p.rect(x, y, w, h, 0x0B0910, 235);
         float icon = std::min(40.0f, h * 0.3f);
         p.icon("m-alert", kIconAlert, cx - icon / 2, cy - icon - 6, icon, 0xF0A3B5);
-        std::string msg = m.errorCode() == MediaElement::MEDIA_ERR_DECODE ? "This video can't be decoded"
+        bool ffmpeg = m.player().info().needsFfmpeg;
+        std::string msg = ffmpeg ? "This format needs FFmpeg"
+                        : m.errorCode() == MediaElement::MEDIA_ERR_DECODE ? "This video can't be decoded"
                                                                           : "Zepra can't play this file";
         float tw = p.textWidth(msg, 14);
         if (w > 120) p.text(msg, cx - tw / 2, cy + 16, kWhite, 14);
-        std::string detail = m.errorMessage();
+        std::string detail = ffmpeg ? "Install FFmpeg (libavcodec) on this computer to play it" : m.errorMessage();
         if (detail.size() > 70) detail = detail.substr(0, 67) + "...";
         float dw = p.textWidth(detail, 11);
         if (w > 200 && h > 110 && dw < w - 16) p.text(detail, cx - dw / 2, cy + 34, kSoft, 11);
         return;
+    }
+    // the file has a video track we can't decode, but the sound plays
+    if (m.readyState() >= MediaElement::HAVE_METADATA && !m.player().info().videoError.empty() && h >= 60) {
+        bool ffmpeg = m.player().info().needsFfmpeg;
+        std::string msg = ffmpeg ? "Video needs FFmpeg - playing the sound only" : "Can't decode this video - playing the sound only";
+        float tw = p.textWidth(msg, 13);
+        if (tw < w - 24) {
+            p.rrect(cx - tw / 2 - 14, y + 14, tw + 28, 30, 15, kGlass, 210);
+            p.text(msg, cx - tw / 2, y + 34, kWhite, 13);
+        }
     }
     bool busy = m.seeking() || (!m.paused() && m.readyState() < MediaElement::HAVE_FUTURE_DATA) ||
                 (m.networkState() == MediaElement::NETWORK_LOADING && m.readyState() == MediaElement::HAVE_NOTHING);
@@ -445,7 +457,8 @@ void Controls::paintAudioControls(const Painter& p, DOMElement* el, MediaElement
 
     if (m.errorCode() != MediaElement::MEDIA_ERR_NONE) {
         p.icon("m-alert-a", kIconAlert, px, midY - 9, 18, 0xD9485F);
-        p.text("Can't play this audio", px + 24, midY + 4.5f, kCardText, 12);
+        p.text(m.player().info().needsFfmpeg ? "This format needs FFmpeg" : "Can't play this audio", px + 24, midY + 4.5f,
+               kCardText, 12);
         return;
     }
     float rx = x + w - 8;

@@ -192,6 +192,9 @@ if(TARGET nxmedia)
     target_compile_definitions(nxmedia_tests PRIVATE NXMEDIA_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/media")
     add_test(NAME NxMediaTests COMMAND nxmedia_tests)
     set_tests_properties(NxMediaTests PROPERTIES ENVIRONMENT "NXAUDIO_BACKEND=null")
+    # the same tests as if FFmpeg weren't installed
+    add_test(NAME NxMediaTestsWithoutFfmpeg COMMAND nxmedia_tests)
+    set_tests_properties(NxMediaTestsWithoutFfmpeg PROPERTIES ENVIRONMENT "NXAUDIO_BACKEND=null;NXMEDIA_NO_AVCODEC=1")
 endif()
 
 # =============================================================================

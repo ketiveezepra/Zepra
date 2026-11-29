@@ -235,6 +235,14 @@ struct MediaPlayer::Impl {
                 }
             }
             if (at < 0 && vt < 0) error = !verr.empty() ? verr : !aerr.empty() ? aerr : "no playable track";
+            mi.audioError = at < 0 ? aerr : "";
+            mi.videoError = vt < 0 ? verr : "";
+            if (!avcodecAvailable()) {
+                for (const auto& t : d->tracks()) {
+                    bool unplayed = (t.type == TrackType::Audio && at < 0) || (t.type == TrackType::Video && vt < 0);
+                    if (unplayed && !canDecode(t.codec)) mi.needsFfmpeg = true;
+                }
+            }
             // keep info about a track we can't decode, for DevTools
             if (at < 0) for (const auto& t : d->tracks()) if (t.type == TrackType::Audio) { mi.audio = t; break; }
             if (vt < 0) for (const auto& t : d->tracks()) if (t.type == TrackType::Video) { mi.video = t; break; }

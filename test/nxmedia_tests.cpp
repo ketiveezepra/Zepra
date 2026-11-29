@@ -805,3 +805,23 @@ TEST_F(NxMediaElement, RemovedFromDocumentPauses) {
     EXPECT_TRUE(e.paused());
     EXPECT_EQ(join(e.tick()), "timeupdate pause");
 }
+
+// Without FFmpeg (NXMEDIA_NO_AVCODEC=1 or not installed): the formats it
+// would decode say '' to canPlayType and fail with a clear reason.
+TEST(NxMediaWithoutFfmpeg, ClearReasons) {
+    if (avcodecAvailable()) GTEST_SKIP() << "run with NXMEDIA_NO_AVCODEC=1 to test the no-FFmpeg path";
+    EXPECT_EQ(canPlayType("video/mp4; codecs=\"avc1.42E01E\""), "");
+    EXPECT_EQ(canPlayType("video/webm; codecs=vp9"), "");
+    EXPECT_EQ(canPlayType("audio/flac"), "probably");   // ours
+    MediaPlayer::setAudioOutputEnabled(false);
+    MediaPlayer p;
+    p.load(readFixture("video_h264.mp4"), "video/mp4");
+    for (int i = 0; i < 200 && p.state() != MediaPlayer::State::Error; ++i) {
+        p.update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_EQ(p.state(), MediaPlayer::State::Error);
+    EXPECT_TRUE(p.info().needsFfmpeg);
+    EXPECT_NE(p.error().find("needs FFmpeg"), std::string::npos) << p.error();
+    MediaPlayer::setAudioOutputEnabled(true);
+}

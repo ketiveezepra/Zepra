@@ -27,8 +27,7 @@ std::unique_ptr<AudioDecoder> createAudioDecoder(const TrackInfo& t, std::string
     else if (t.codec == Codec::FLAC) d = createFlacDecoder();
     else d = createAvcodecAudioDecoder();
     if (!d) {
-        if (error) *error = std::string("no decoder for ") + codecName(t.codec) +
-                            " (install FFmpeg's libavcodec to play it)";
+        if (error) *error = std::string(codecName(t.codec)) + " audio needs FFmpeg (libavcodec), which isn't installed";
         return nullptr;
     }
     if (!d->open(t)) {
@@ -41,8 +40,7 @@ std::unique_ptr<AudioDecoder> createAudioDecoder(const TrackInfo& t, std::string
 std::unique_ptr<VideoDecoder> createVideoDecoder(const TrackInfo& t, std::string* error) {
     auto d = createAvcodecVideoDecoder();
     if (!d) {
-        if (error) *error = std::string("no decoder for ") + codecName(t.codec) +
-                            " video (install FFmpeg's libavcodec to play it)";
+        if (error) *error = std::string(codecName(t.codec)) + " video needs FFmpeg (libavcodec), which isn't installed";
         return nullptr;
     }
     if (!d->open(t)) {

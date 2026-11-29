@@ -24,6 +24,10 @@ struct MediaInfo {
     bool hasAudio = false, hasVideo = false;
     TrackInfo audio, video;
     std::string audioDecoder, videoDecoder;   // implementation names
+    // Why a track present in the file can't be played ("" if it can)
+    std::string audioError, videoError;
+    // A track needs FFmpeg's libavcodec, which isn't installed
+    bool needsFfmpeg = false;
 };
 
 struct PlayerStats {

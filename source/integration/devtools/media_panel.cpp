@@ -183,7 +183,7 @@ void DevToolsPanel::drawMedia(const Painter& p, const Page& page, const Rect& ar
         section("VIDEO");
         row("codec", info.video.codecString.empty() ? nxmedia::codecName(info.video.codec)
                                                     : info.video.codecString + "  (" + nxmedia::codecName(info.video.codec) + ")");
-        row("decoder", info.hasVideo ? info.videoDecoder : "none (unsupported)", info.hasVideo ? kText : kErrorText);
+        row("decoder", info.hasVideo ? info.videoDecoder : "none: " + info.videoError, info.hasVideo ? kText : kErrorText);
         row("resolution", std::to_string(info.video.width) + " x " + std::to_string(info.video.height));
         if (info.video.frameRate > 0) {
             char buf[32];
@@ -198,7 +198,7 @@ void DevToolsPanel::drawMedia(const Painter& p, const Page& page, const Rect& ar
         section("AUDIO");
         row("codec", info.audio.codecString.empty() ? nxmedia::codecName(info.audio.codec)
                                                     : info.audio.codecString + "  (" + nxmedia::codecName(info.audio.codec) + ")");
-        row("decoder", info.hasAudio ? info.audioDecoder : "none (unsupported)", info.hasAudio ? kText : kErrorText);
+        row("decoder", info.hasAudio ? info.audioDecoder : "none: " + info.audioError, info.hasAudio ? kText : kErrorText);
         row("format", std::to_string(info.audio.sampleRate) + " Hz, " + std::to_string(info.audio.channels) + " ch");
         row("output", stats.audioOutput.empty() ? "(not started)" : "NXAudio / " + stats.audioOutput);
         row("underruns", std::to_string(stats.audioUnderruns), stats.audioUnderruns > 5 ? kWarnText : kText);

@@ -3,138 +3,235 @@
 //
 // Decoders backed by the system's FFmpeg libavcodec, loaded at run time.
 //
-// Nothing links against FFmpeg. When its headers are present at build time
-// we compile against them (for the struct layouts) and, on first use, dlopen
-// the libavcodec/libavutil with the same major version. Without the headers,
-// or without the libraries at run time, the backend reports unavailable and
-// those codecs are simply unsupported. Colour conversion (YUV to RGBA) and
-// sample-format conversion are our own code, so libswscale/libswresample
-// are not needed.
+// No FFmpeg headers or libraries are needed to build Zepra. On first use we
+// look for libavcodec/libavutil of FFmpeg 6, 7 or 8 (Linux .so, macOS
+// .dylib, Windows .dll) and resolve the functions we call. We only touch
+// the parts of FFmpeg's structs that have kept their layout since FFmpeg 4
+// (the start of AVFrame, AVPacket, AVCodec and AVCodecParameters); everything
+// else goes through functions and AVOptions. Decoders are found by name,
+// pixel and sample formats are compared by name. Presentation times come
+// from our own packets (a decoder outputs frames in presentation order, so
+// each frame takes the smallest pending packet time). YUV to RGBA and the
+// sample-format conversion are our own code.
+//
+// Without FFmpeg, these codecs report unsupported and the player says the
+// format needs FFmpeg.
 
 #include "nxmedia/decoder.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
+#include <queue>
+#include <string>
 
-#if defined(NXMEDIA_HAVE_AVCODEC_HEADERS) && !defined(_WIN32)
-#define NXMEDIA_AVCODEC 1
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavutil/channel_layout.h>
-#include <libavutil/frame.h>
-#include <libavutil/mem.h>
-#include <libavutil/pixfmt.h>
-#include <libavutil/samplefmt.h>
-}
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #endif
 
 namespace nxmedia {
-
-#ifdef NXMEDIA_AVCODEC
 namespace {
+
+// ---- the stable beginnings of FFmpeg's structs (FFmpeg 4 through 8)
+
+struct AVFramePrefix {
+    uint8_t* data[8];
+    int linesize[8];
+    uint8_t** extended_data;
+    int width, height;
+    int nb_samples;
+    int format;
+};
+
+struct AVPacketPrefix {
+    void* buf;
+    int64_t pts;
+    int64_t dts;
+    uint8_t* data;
+    int size;
+    int stream_index;
+    int flags;
+};
+
+struct AVCodecPrefix {
+    const char* name;
+    const char* long_name;
+    int type;   // AVMediaType
+    int id;     // AVCodecID
+};
+
+struct AVCodecParametersPrefix {
+    int codec_type;
+    int codec_id;
+    uint32_t codec_tag;
+    uint8_t* extradata;
+    int extradata_size;
+};
+
+struct AVChannelLayoutPrefix {   // FFmpeg 5.1+
+    int order;
+    int nb_channels;
+    uint64_t mask;
+    void* opaque;
+};
+
+constexpr int kAvPktFlagKey = 1;
+constexpr int kAvInputBufferPadding = 64;
+constexpr int kAvOptSearchChildren = 1;
+constexpr int kAvMediaVideo = 0, kAvMediaAudio = 1;
+constexpr int kAvColRangeJpeg = 2;
+constexpr int kAvColSpcBt709 = 1, kAvColSpcUnspecified = 2;
+
+using Ctx = void;   // AVCodecContext
+using Pkt = AVPacketPrefix;
+using Frm = AVFramePrefix;
 
 struct Api {
     bool ok = false;
-    void* hCodec = nullptr;
-    void* hUtil = nullptr;
     unsigned version = 0;
-    decltype(&::avcodec_version) avcodec_version = nullptr;
-    decltype(&::avcodec_find_decoder) avcodec_find_decoder = nullptr;
-    decltype(&::avcodec_alloc_context3) avcodec_alloc_context3 = nullptr;
-    decltype(&::avcodec_open2) avcodec_open2 = nullptr;
-    decltype(&::avcodec_free_context) avcodec_free_context = nullptr;
-    decltype(&::avcodec_send_packet) avcodec_send_packet = nullptr;
-    decltype(&::avcodec_receive_frame) avcodec_receive_frame = nullptr;
-    decltype(&::avcodec_flush_buffers) avcodec_flush_buffers = nullptr;
-    decltype(&::av_packet_alloc) av_packet_alloc = nullptr;
-    decltype(&::av_packet_free) av_packet_free = nullptr;
-    decltype(&::av_new_packet) av_new_packet = nullptr;
-    decltype(&::av_packet_unref) av_packet_unref = nullptr;
-    decltype(&::av_frame_alloc) av_frame_alloc = nullptr;
-    decltype(&::av_frame_free) av_frame_free = nullptr;
-    decltype(&::av_frame_unref) av_frame_unref = nullptr;
-    decltype(&::av_mallocz) av_mallocz = nullptr;
-    decltype(&::av_channel_layout_default) av_channel_layout_default = nullptr;
+    std::string libraryName;
+    unsigned (*avcodec_version)() = nullptr;
+    const AVCodecPrefix* (*avcodec_find_decoder_by_name)(const char*) = nullptr;
+    Ctx* (*avcodec_alloc_context3)(const AVCodecPrefix*) = nullptr;
+    AVCodecParametersPrefix* (*avcodec_parameters_alloc)() = nullptr;
+    void (*avcodec_parameters_free)(AVCodecParametersPrefix**) = nullptr;
+    int (*avcodec_parameters_to_context)(Ctx*, const AVCodecParametersPrefix*) = nullptr;
+    int (*avcodec_open2)(Ctx*, const AVCodecPrefix*, void**) = nullptr;
+    void (*avcodec_free_context)(Ctx**) = nullptr;
+    int (*avcodec_send_packet)(Ctx*, const Pkt*) = nullptr;
+    int (*avcodec_receive_frame)(Ctx*, Frm*) = nullptr;
+    void (*avcodec_flush_buffers)(Ctx*) = nullptr;
+    Pkt* (*av_packet_alloc)() = nullptr;
+    void (*av_packet_free)(Pkt**) = nullptr;
+    int (*av_new_packet)(Pkt*, int) = nullptr;
+    void (*av_packet_unref)(Pkt*) = nullptr;
+    Frm* (*av_frame_alloc)() = nullptr;
+    void (*av_frame_free)(Frm**) = nullptr;
+    void (*av_frame_unref)(Frm*) = nullptr;
+    void* (*av_mallocz)(size_t) = nullptr;
+    int (*av_opt_set)(void*, const char*, const char*, int) = nullptr;
+    int (*av_opt_get_int)(void*, const char*, int, int64_t*) = nullptr;
+    int (*av_opt_get_chlayout)(void*, const char*, int, AVChannelLayoutPrefix*) = nullptr;
+    void (*av_channel_layout_uninit)(AVChannelLayoutPrefix*) = nullptr;
+    const char* (*av_get_pix_fmt_name)(int) = nullptr;
+    const char* (*av_get_sample_fmt_name)(int) = nullptr;
 };
 
-#define NXM_STR2(x) #x
-#define NXM_STR(x) NXM_STR2(x)
+void* openLibrary(const std::string& name) {
+#ifdef _WIN32
+    return reinterpret_cast<void*>(LoadLibraryA(name.c_str()));
+#else
+    return dlopen(name.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void* symbol(void* lib, const char* name) {
+#ifdef _WIN32
+    return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
+#else
+    return dlsym(lib, name);
+#endif
+}
+
+std::string codecLibName(int major) {
+#if defined(_WIN32)
+    return "avcodec-" + std::to_string(major) + ".dll";
+#elif defined(__APPLE__)
+    return "libavcodec." + std::to_string(major) + ".dylib";
+#else
+    return "libavcodec.so." + std::to_string(major);
+#endif
+}
+
+std::string utilLibName(int major) {
+#if defined(_WIN32)
+    return "avutil-" + std::to_string(major) + ".dll";
+#elif defined(__APPLE__)
+    return "libavutil." + std::to_string(major) + ".dylib";
+#else
+    return "libavutil.so." + std::to_string(major);
+#endif
+}
 
 Api& api() {
     static Api a;
     static std::once_flag once;
     std::call_once(once, [] {
-#ifdef __APPLE__
-        const char* codecLib = "libavcodec." NXM_STR(LIBAVCODEC_VERSION_MAJOR) ".dylib";
-        const char* utilLib = "libavutil." NXM_STR(LIBAVUTIL_VERSION_MAJOR) ".dylib";
-#else
-        const char* codecLib = "libavcodec.so." NXM_STR(LIBAVCODEC_VERSION_MAJOR);
-        const char* utilLib = "libavutil.so." NXM_STR(LIBAVUTIL_VERSION_MAJOR);
-#endif
-        if (getenv("NXMEDIA_NO_AVCODEC")) return;   // tests: our own decoders only
-        a.hUtil = dlopen(utilLib, RTLD_NOW | RTLD_LOCAL);
-        a.hCodec = a.hUtil ? dlopen(codecLib, RTLD_NOW | RTLD_LOCAL) : nullptr;
-        if (!a.hCodec) return;
-        bool all = true;
-        auto sym = [&](void* h, const char* name) {
-            void* s = dlsym(h, name);
-            if (!s) all = false;
-            return s;
-        };
-#define LOAD(h, name) a.name = reinterpret_cast<decltype(a.name)>(sym(h, #name))
-        LOAD(a.hCodec, avcodec_version);
-        LOAD(a.hCodec, avcodec_find_decoder);
-        LOAD(a.hCodec, avcodec_alloc_context3);
-        LOAD(a.hCodec, avcodec_open2);
-        LOAD(a.hCodec, avcodec_free_context);
-        LOAD(a.hCodec, avcodec_send_packet);
-        LOAD(a.hCodec, avcodec_receive_frame);
-        LOAD(a.hCodec, avcodec_flush_buffers);
-        LOAD(a.hCodec, av_packet_alloc);
-        LOAD(a.hCodec, av_packet_free);
-        LOAD(a.hCodec, av_new_packet);
-        LOAD(a.hCodec, av_packet_unref);
-        LOAD(a.hUtil, av_frame_alloc);
-        LOAD(a.hUtil, av_frame_free);
-        LOAD(a.hUtil, av_frame_unref);
-        LOAD(a.hUtil, av_mallocz);
-        LOAD(a.hUtil, av_channel_layout_default);
-#undef LOAD
-        if (!all) return;
-        a.version = a.avcodec_version();
-        // the run-time library must be the major version we compiled for
-        a.ok = (a.version >> 16) == LIBAVCODEC_VERSION_MAJOR;
+        if (getenv("NXMEDIA_NO_AVCODEC")) return;   // tests and users: own decoders only
+        // libavcodec major -> the libavutil it ships with
+        const int pairs[][2] = {{62, 60}, {61, 59}, {60, 58}};
+        for (auto& pr : pairs) {
+            void* util = openLibrary(utilLibName(pr[1]));
+            if (!util) continue;
+            void* codec = openLibrary(codecLibName(pr[0]));
+            if (!codec) continue;
+            bool all = true;
+            auto load = [&](auto& fn, void* lib, const char* name) {
+                void* s = symbol(lib, name);
+                if (!s) all = false;
+                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(s);
+            };
+#define C(name) load(a.name, codec, #name)
+#define U(name) load(a.name, util, #name)
+            C(avcodec_version); C(avcodec_find_decoder_by_name); C(avcodec_alloc_context3);
+            C(avcodec_parameters_alloc); C(avcodec_parameters_free); C(avcodec_parameters_to_context);
+            C(avcodec_open2); C(avcodec_free_context); C(avcodec_send_packet); C(avcodec_receive_frame);
+            C(avcodec_flush_buffers); C(av_packet_alloc); C(av_packet_free); C(av_new_packet); C(av_packet_unref);
+            U(av_frame_alloc); U(av_frame_free); U(av_frame_unref); U(av_mallocz); U(av_opt_set);
+            U(av_opt_get_int); U(av_opt_get_chlayout); U(av_channel_layout_uninit);
+            U(av_get_pix_fmt_name); U(av_get_sample_fmt_name);
+#undef C
+#undef U
+            if (!all) continue;
+            a.version = a.avcodec_version();
+            if (int(a.version >> 16) != pr[0]) continue;
+            a.ok = true;
+            a.libraryName = codecLibName(pr[0]);
+            return;
+        }
     });
     return a;
 }
 
-AVCodecID toAv(Codec c) {
+// Decoder names to try for each codec, best first.
+std::vector<const char*> decoderNames(Codec c) {
     switch (c) {
-    case Codec::MP3: return AV_CODEC_ID_MP3;
-    case Codec::AAC: return AV_CODEC_ID_AAC;
-    case Codec::FLAC: return AV_CODEC_ID_FLAC;
-    case Codec::Vorbis: return AV_CODEC_ID_VORBIS;
-    case Codec::Opus: return AV_CODEC_ID_OPUS;
-    case Codec::H264: return AV_CODEC_ID_H264;
-    case Codec::H265: return AV_CODEC_ID_HEVC;
-    case Codec::VP8: return AV_CODEC_ID_VP8;
-    case Codec::VP9: return AV_CODEC_ID_VP9;
-    case Codec::AV1: return AV_CODEC_ID_AV1;
-    default: return AV_CODEC_ID_NONE;
+    case Codec::MP3: return {"mp3float", "mp3"};
+    case Codec::AAC: return {"aac", "aac_fixed"};
+    case Codec::FLAC: return {"flac"};
+    case Codec::Vorbis: return {"vorbis", "libvorbis"};
+    case Codec::Opus: return {"opus", "libopus"};
+    case Codec::H264: return {"h264"};
+    case Codec::H265: return {"hevc"};
+    case Codec::VP8: return {"vp8", "libvpx"};
+    case Codec::VP9: return {"vp9", "libvpx-vp9"};
+    case Codec::AV1: return {"libdav1d", "av1", "libaom-av1"};
+    default: return {};
     }
 }
 
-constexpr AVRational kMicro{1, 1000000};
+const AVCodecPrefix* findDecoder(Codec c) {
+    Api& a = api();
+    if (!a.ok) return nullptr;
+    for (const char* n : decoderNames(c))
+        if (const AVCodecPrefix* d = a.avcodec_find_decoder_by_name(n)) return d;
+    return nullptr;
+}
 
-// Shared context setup for audio and video.
-struct Ctx {
-    AVCodecContext* ctx = nullptr;
-    AVPacket* pkt = nullptr;
-    AVFrame* frame = nullptr;
+// One libavcodec decoding context, and the packet times waiting for frames.
+struct Session {
+    Ctx* ctx = nullptr;
+    Pkt* pkt = nullptr;
+    Frm* frame = nullptr;
+    std::priority_queue<double, std::vector<double>, std::greater<double>> pending;   // packet times
+    double lastPts = 0;
 
-    ~Ctx() {
+    ~Session() {
         Api& a = api();
         if (frame) a.av_frame_free(&frame);
         if (pkt) a.av_packet_free(&pkt);
@@ -143,138 +240,155 @@ struct Ctx {
 
     bool open(const TrackInfo& t, std::string& error) {
         Api& a = api();
-        if (!a.ok) { error = "libavcodec is not available"; return false; }
-        const AVCodec* codec = a.avcodec_find_decoder(toAv(t.codec));
-        if (!codec) { error = std::string("libavcodec has no decoder for ") + codecName(t.codec); return false; }
+        if (!a.ok) { error = std::string(codecName(t.codec)) + " needs FFmpeg (libavcodec), which isn't installed"; return false; }
+        const AVCodecPrefix* codec = findDecoder(t.codec);
+        if (!codec) { error = std::string("this FFmpeg has no ") + codecName(t.codec) + " decoder"; return false; }
         ctx = a.avcodec_alloc_context3(codec);
         pkt = a.av_packet_alloc();
         frame = a.av_frame_alloc();
         if (!ctx || !pkt || !frame) { error = "out of memory"; return false; }
+        AVCodecParametersPrefix* par = a.avcodec_parameters_alloc();
+        if (!par) { error = "out of memory"; return false; }
+        par->codec_type = t.type == TrackType::Video ? kAvMediaVideo : kAvMediaAudio;
+        par->codec_id = codec->id;
         if (!t.extradata.empty()) {
-            ctx->extradata = static_cast<uint8_t*>(a.av_mallocz(t.extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
-            if (!ctx->extradata) { error = "out of memory"; return false; }
-            memcpy(ctx->extradata, t.extradata.data(), t.extradata.size());
-            ctx->extradata_size = int(t.extradata.size());
+            par->extradata = static_cast<uint8_t*>(a.av_mallocz(t.extradata.size() + kAvInputBufferPadding));
+            if (par->extradata) {
+                memcpy(par->extradata, t.extradata.data(), t.extradata.size());
+                par->extradata_size = int(t.extradata.size());
+            }
         }
-        ctx->pkt_timebase = kMicro;
+        int r = a.avcodec_parameters_to_context(ctx, par);
+        a.avcodec_parameters_free(&par);
+        if (r < 0) { error = "libavcodec rejected the stream parameters"; return false; }
         if (t.type == TrackType::Audio) {
-            ctx->sample_rate = int(t.sampleRate);
-            if (t.channels) a.av_channel_layout_default(&ctx->ch_layout, t.channels);
+            if (t.sampleRate) a.av_opt_set(ctx, "ar", std::to_string(t.sampleRate).c_str(), kAvOptSearchChildren);
+            if (t.channels) {
+                std::string layout = t.channels == 1 ? "mono" : t.channels == 2 ? "stereo" : std::to_string(t.channels) + "c";
+                a.av_opt_set(ctx, "ch_layout", layout.c_str(), kAvOptSearchChildren);
+            }
         } else {
-            ctx->width = int(t.width);
-            ctx->height = int(t.height);
-            ctx->thread_count = 0;   // as many as there are cores
-            ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+            a.av_opt_set(ctx, "threads", "auto", kAvOptSearchChildren);
+            a.av_opt_set(ctx, "thread_type", "frame+slice", kAvOptSearchChildren);
         }
         if (a.avcodec_open2(ctx, codec, nullptr) < 0) { error = std::string("libavcodec could not open ") + codecName(t.codec); return false; }
         return true;
     }
 
-    // Send one packet (nullptr = end of stream). False on a hard error.
+    // Send a packet (nullptr = end of stream). Damaged packets are skipped.
     bool send(const Packet* p) {
         Api& a = api();
-        if (!p) return a.avcodec_send_packet(ctx, nullptr) >= 0;
+        if (!p) { a.avcodec_send_packet(ctx, nullptr); return true; }
         if (a.av_new_packet(pkt, int(p->data.size())) < 0) return false;
         memcpy(pkt->data, p->data.data(), p->data.size());
-        pkt->pts = int64_t(p->pts * 1e6 + (p->pts >= 0 ? 0.5 : -0.5));
-        pkt->dts = int64_t(p->dts * 1e6 + (p->dts >= 0 ? 0.5 : -0.5));
-        pkt->duration = int64_t(p->duration * 1e6);
-        if (p->keyframe) pkt->flags |= AV_PKT_FLAG_KEY;
-        int r = a.avcodec_send_packet(ctx, pkt);
+        pkt->pts = int64_t(p->pts * 1e6 + 0.5);
+        pkt->dts = int64_t(p->dts * 1e6 + 0.5);
+        if (p->keyframe) pkt->flags |= kAvPktFlagKey;
+        a.avcodec_send_packet(ctx, pkt);
         a.av_packet_unref(pkt);
-        // Damaged packets are skipped, not fatal: keep playing.
-        return r >= 0 || r == AVERROR_INVALIDDATA || r == AVERROR(EAGAIN);
+        pending.push(p->pts);
+        return true;
+    }
+
+    // The time of the next frame out.
+    double takeTime() {
+        if (pending.empty()) return lastPts;
+        lastPts = pending.top();
+        pending.pop();
+        return lastPts;
+    }
+
+    void flush() {
+        api().avcodec_flush_buffers(ctx);
+        while (!pending.empty()) pending.pop();
     }
 };
 
-float sampleAt(const AVFrame* f, int fmt, int ch, int channels, int i) {
-    bool planar = fmt == AV_SAMPLE_FMT_U8P || fmt == AV_SAMPLE_FMT_S16P || fmt == AV_SAMPLE_FMT_S32P ||
-                  fmt == AV_SAMPLE_FMT_FLTP || fmt == AV_SAMPLE_FMT_DBLP;
+float sampleAt(const Frm* f, const std::string& fmt, int ch, int channels, int i) {
+    bool planar = !fmt.empty() && fmt.back() == 'p';
     const uint8_t* base = planar ? f->extended_data[ch] : f->extended_data[0];
     int idx = planar ? i : i * channels + ch;
-    switch (fmt) {
-    case AV_SAMPLE_FMT_U8: case AV_SAMPLE_FMT_U8P: return (int(base[idx]) - 128) / 128.0f;
-    case AV_SAMPLE_FMT_S16: case AV_SAMPLE_FMT_S16P: return reinterpret_cast<const int16_t*>(base)[idx] / 32768.0f;
-    case AV_SAMPLE_FMT_S32: case AV_SAMPLE_FMT_S32P: return float(reinterpret_cast<const int32_t*>(base)[idx] / 2147483648.0);
-    case AV_SAMPLE_FMT_FLT: case AV_SAMPLE_FMT_FLTP: return reinterpret_cast<const float*>(base)[idx];
-    case AV_SAMPLE_FMT_DBL: case AV_SAMPLE_FMT_DBLP: return float(reinterpret_cast<const double*>(base)[idx]);
-    default: return 0;
-    }
+    if (fmt.rfind("flt", 0) == 0) return reinterpret_cast<const float*>(base)[idx];
+    if (fmt.rfind("s16", 0) == 0) return reinterpret_cast<const int16_t*>(base)[idx] / 32768.0f;
+    if (fmt.rfind("s32", 0) == 0) return float(reinterpret_cast<const int32_t*>(base)[idx] / 2147483648.0);
+    if (fmt.rfind("dbl", 0) == 0) return float(reinterpret_cast<const double*>(base)[idx]);
+    if (fmt.rfind("u8", 0) == 0) return (int(base[idx]) - 128) / 128.0f;
+    return 0;
 }
 
 class AvAudioDecoder : public AudioDecoder {
 public:
     const char* implementation() const override { return "libavcodec"; }
-    bool open(const TrackInfo& t) override { track_ = t; return c_.open(t, error_); }
+    bool open(const TrackInfo& t) override { track_ = t; return s_.open(t, error_); }
 
     bool decode(const Packet& p, std::vector<AudioFrame>& out) override {
-        if (!c_.send(&p)) { error_ = "libavcodec rejected a packet"; return false; }
+        if (!s_.send(&p)) { error_ = "libavcodec rejected a packet"; return false; }
         Api& a = api();
-        while (a.avcodec_receive_frame(c_.ctx, c_.frame) >= 0) {
-            AVFrame* f = c_.frame;
-            int ch = f->ch_layout.nb_channels;
-            if (ch <= 0 || f->nb_samples <= 0) { a.av_frame_unref(f); continue; }
+        while (a.avcodec_receive_frame(s_.ctx, s_.frame) >= 0) {
+            Frm* f = s_.frame;
+            AVChannelLayoutPrefix layout{};
+            int ch = 0;
+            if (a.av_opt_get_chlayout(s_.ctx, "ch_layout", kAvOptSearchChildren, &layout) >= 0) {
+                ch = layout.nb_channels;
+                a.av_channel_layout_uninit(&layout);
+            }
+            int64_t rate = 0;
+            a.av_opt_get_int(s_.ctx, "ar", kAvOptSearchChildren, &rate);
+            const char* fmtName = a.av_get_sample_fmt_name(f->format);
+            std::string fmt = fmtName ? fmtName : "";
+            double pts = s_.takeTime();
+            if (ch <= 0 || f->nb_samples <= 0 || fmt.empty()) { a.av_frame_unref(f); continue; }
             AudioFrame af;
-            af.pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp / 1e6 : p.pts;
-            af.sampleRate = uint32_t(f->sample_rate ? f->sample_rate : int(track_.sampleRate));
+            af.pts = pts;
+            af.sampleRate = uint32_t(rate > 0 ? rate : track_.sampleRate);
             af.channels = uint16_t(ch);
             af.samples.resize(size_t(f->nb_samples) * ch);
             for (int i = 0; i < f->nb_samples; ++i)
                 for (int c = 0; c < ch; ++c)
-                    af.samples[size_t(i) * ch + c] = sampleAt(f, f->format, c, ch, i);
+                    af.samples[size_t(i) * ch + c] = sampleAt(f, fmt, c, ch, i);
             a.av_frame_unref(f);
+            // a packet can carry several frames (or none): keep times moving
+            if (!out.empty() && af.pts <= out.back().pts && out.back().sampleRate)
+                af.pts = out.back().pts + double(out.back().frames()) / out.back().sampleRate;
             out.push_back(std::move(af));
         }
+        // audio packets map one to one to frames most of the time; don't let
+        // the queue of times grow if they don't
+        while (s_.pending.size() > 4) s_.pending.pop();
         return true;
     }
 
-    void flush() override { api().avcodec_flush_buffers(c_.ctx); }
+    void flush() override { s_.flush(); }
 
 private:
     TrackInfo track_;
-    Ctx c_;
+    Session s_;
 };
 
-// ---- YUV to RGBA (BT.601 / BT.709, limited or full range), our own code.
+// ---- YUV to RGBA (BT.601 / BT.709, limited or full range)
 
-struct YuvCoef { int ry, rv, gu, gv, bu; int yOff; bool full; };
-
-YuvCoef coefFor(const AVFrame* f) {
-    bool full = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P ||
-                f->format == AV_PIX_FMT_YUVJ422P || f->format == AV_PIX_FMT_YUVJ444P;
-    bool bt709 = f->colorspace == AVCOL_SPC_BT709 ||
-                 (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 720);
-    // 16.16 fixed point
-    if (bt709) {
-        return full ? YuvCoef{65536, 103206, 12277, 30679, 121609, 0, true}
-                    : YuvCoef{76309, 117489, 13975, 34925, 138438, 16, false};
-    }
-    return full ? YuvCoef{65536, 91881, 22554, 46802, 116130, 0, true}
-                : YuvCoef{76309, 104597, 25675, 53279, 132201, 16, false};
-}
+struct YuvCoef { int ry, rv, gu, gv, bu; int yOff; };
 
 inline uint8_t clamp8(int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); }
 
-bool convertToRgba(const AVFrame* f, VideoFrame& vf) {
+bool convertToRgba(const Frm* f, const std::string& fmt, bool full, bool bt709, VideoFrame& vf) {
     int w = f->width, h = f->height;
-    int fmt = f->format;
-    int shiftX = 1, shiftY = 1;
-    int depth = 8;
+    int shiftX = 1, shiftY = 1, depth = 8;
     bool nv12 = false;
-    switch (fmt) {
-    case AV_PIX_FMT_YUV420P: case AV_PIX_FMT_YUVJ420P: break;
-    case AV_PIX_FMT_YUV422P: case AV_PIX_FMT_YUVJ422P: shiftY = 0; break;
-    case AV_PIX_FMT_YUV444P: case AV_PIX_FMT_YUVJ444P: shiftX = shiftY = 0; break;
-    case AV_PIX_FMT_YUV420P10LE: depth = 10; break;
-    case AV_PIX_FMT_YUV422P10LE: depth = 10; shiftY = 0; break;
-    case AV_PIX_FMT_YUV444P10LE: depth = 10; shiftX = shiftY = 0; break;
-    case AV_PIX_FMT_NV12: nv12 = true; break;
-    default: return false;
-    }
+    if (fmt == "yuv420p" || fmt == "yuvj420p") {}
+    else if (fmt == "yuv422p" || fmt == "yuvj422p") shiftY = 0;
+    else if (fmt == "yuv444p" || fmt == "yuvj444p") shiftX = shiftY = 0;
+    else if (fmt == "yuv420p10le") depth = 10;
+    else if (fmt == "yuv422p10le") { depth = 10; shiftY = 0; }
+    else if (fmt == "yuv444p10le") { depth = 10; shiftX = shiftY = 0; }
+    else if (fmt == "nv12") nv12 = true;
+    else return false;
+    if (fmt.rfind("yuvj", 0) == 0) full = true;
+    YuvCoef k = bt709 ? (full ? YuvCoef{65536, 103206, 12277, 30679, 121609, 0} : YuvCoef{76309, 117489, 13975, 34925, 138438, 16})
+                      : (full ? YuvCoef{65536, 91881, 22554, 46802, 116130, 0} : YuvCoef{76309, 104597, 25675, 53279, 132201, 16});
     vf.width = uint32_t(w);
     vf.height = uint32_t(h);
     vf.rgba.resize(size_t(w) * h * 4);
-    YuvCoef k = coefFor(f);
     int down = depth - 8;
     for (int y = 0; y < h; ++y) {
         uint8_t* dst = vf.rgba.data() + size_t(y) * w * 4;
@@ -312,37 +426,41 @@ bool convertToRgba(const AVFrame* f, VideoFrame& vf) {
 class AvVideoDecoder : public VideoDecoder {
 public:
     const char* implementation() const override { return "libavcodec"; }
-    bool open(const TrackInfo& t) override { return c_.open(t, error_); }
+    bool open(const TrackInfo& t) override { return s_.open(t, error_); }
 
     bool decode(const Packet& p, std::vector<VideoFrame>& out) override {
-        if (!c_.send(&p)) { error_ = "libavcodec rejected a packet"; return false; }
+        if (!s_.send(&p)) { error_ = "libavcodec rejected a packet"; return false; }
         receive(out);
         return true;
     }
 
     void drain(std::vector<VideoFrame>& out) override {
-        c_.send(nullptr);
+        s_.send(nullptr);
         receive(out);
-        api().avcodec_flush_buffers(c_.ctx);
+        s_.flush();
     }
 
-    void flush() override { api().avcodec_flush_buffers(c_.ctx); }
+    void flush() override { s_.flush(); }
 
 private:
     void receive(std::vector<VideoFrame>& out) {
         Api& a = api();
-        while (a.avcodec_receive_frame(c_.ctx, c_.frame) >= 0) {
-            AVFrame* f = c_.frame;
+        while (a.avcodec_receive_frame(s_.ctx, s_.frame) >= 0) {
+            Frm* f = s_.frame;
             VideoFrame vf;
-            vf.pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp / 1e6 : 0;
-            vf.duration = f->duration > 0 ? f->duration / 1e6 : 0;
-            if (convertToRgba(f, vf)) out.push_back(std::move(vf));
-            else if (error_.empty()) error_ = "unsupported pixel format";
+            vf.pts = s_.takeTime();
+            const char* name = a.av_get_pix_fmt_name(f->format);
+            int64_t range = 0, space = kAvColSpcUnspecified;
+            a.av_opt_get_int(s_.ctx, "color_range", kAvOptSearchChildren, &range);
+            a.av_opt_get_int(s_.ctx, "colorspace", kAvOptSearchChildren, &space);
+            bool bt709 = space == kAvColSpcBt709 || (space == kAvColSpcUnspecified && f->height >= 720);
+            if (name && convertToRgba(f, name, range == kAvColRangeJpeg, bt709, vf)) out.push_back(std::move(vf));
+            else if (error_.empty()) error_ = std::string("unsupported pixel format ") + (name ? name : "?");
             a.av_frame_unref(f);
         }
     }
 
-    Ctx c_;
+    Session s_;
 };
 
 } // namespace
@@ -355,12 +473,7 @@ std::string avcodecVersion() {
     return std::to_string(v >> 16) + "." + std::to_string((v >> 8) & 0xFF) + "." + std::to_string(v & 0xFF);
 }
 
-bool avcodecSupports(Codec c) {
-    Api& a = api();
-    if (!a.ok) return false;
-    AVCodecID id = toAv(c);
-    return id != AV_CODEC_ID_NONE && a.avcodec_find_decoder(id) != nullptr;
-}
+bool avcodecSupports(Codec c) { return findDecoder(c) != nullptr; }
 
 std::unique_ptr<AudioDecoder> createAvcodecAudioDecoder() {
     if (!api().ok) return nullptr;
@@ -371,15 +484,5 @@ std::unique_ptr<VideoDecoder> createAvcodecVideoDecoder() {
     if (!api().ok) return nullptr;
     return std::make_unique<AvVideoDecoder>();
 }
-
-#else  // no FFmpeg headers at build time
-
-bool avcodecAvailable() { return false; }
-std::string avcodecVersion() { return {}; }
-bool avcodecSupports(Codec) { return false; }
-std::unique_ptr<AudioDecoder> createAvcodecAudioDecoder() { return nullptr; }
-std::unique_ptr<VideoDecoder> createAvcodecVideoDecoder() { return nullptr; }
-
-#endif
 
 } // namespace nxmedia

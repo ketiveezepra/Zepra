@@ -25,16 +25,5 @@ set_target_properties(nxmedia PROPERTIES POSITION_INDEPENDENT_CODE ON)
 find_package(Threads REQUIRED)
 target_link_libraries(nxmedia PUBLIC nxaudio_static Threads::Threads ${CMAKE_DL_LIBS})
 
-# FFmpeg headers are used only for struct layouts; the libraries are loaded
-# at run time with dlopen, so they are never a link or install dependency.
-find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
-    pkg_check_modules(NXMEDIA_AVCODEC QUIET libavcodec libavutil)
-endif()
-if(NXMEDIA_AVCODEC_FOUND AND NOT WIN32)
-    target_include_directories(nxmedia PRIVATE ${NXMEDIA_AVCODEC_INCLUDE_DIRS})
-    target_compile_definitions(nxmedia PRIVATE NXMEDIA_HAVE_AVCODEC_HEADERS=1)
-    message(STATUS "NXMedia: libavcodec ${NXMEDIA_AVCODEC_libavcodec_VERSION} headers found; loaded at run time")
-else()
-    message(STATUS "NXMedia: no libavcodec headers; only built-in decoders (PCM, FLAC)")
-endif()
+# The system's FFmpeg libavcodec (if installed) is found at run time with
+# dlopen/LoadLibrary: no FFmpeg headers or libraries are needed to build.
