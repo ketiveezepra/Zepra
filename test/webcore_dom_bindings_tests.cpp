@@ -1837,3 +1837,22 @@ TEST(HtmlParser, TemplateInHeadKeepsBody) {
                         " document.head.querySelector('template').content.childNodes.length].join()"),
               "2,true,a,1");
 }
+
+
+// CSSOM: document.styleSheets / shadowRoot.styleSheets and style.sheet,
+// with insertRule writing to the <style> (Nuxt UI walks styleSheets;
+// CSS-in-JS injects rules with insertRule)
+TEST(Cssom, StyleSheetsAndInsertRule) {
+    Page page("<html><head><style>.a { color: red } @media (min-width: 1px) { .b { color: blue } }</style>"
+              "<link rel=stylesheet href='x.css'></head><body><div id=h></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var r = [], sheets = document.styleSheets, s = sheets[0];
+        r.push(sheets.length, s.ownerNode.localName, s.cssRules.length, s.cssRules[0].selectorText, s.cssRules[1].type,
+               sheets[1].href.slice(-5), sheets[1].cssRules.length, s === document.querySelector('style').sheet);
+        s.insertRule('.c { margin: 0 }', 2); r.push(s.cssRules.length, document.querySelector('style').textContent.indexOf('.c') >= 0);
+        s.deleteRule(0); r.push(s.cssRules[0].type);
+        var root = document.getElementById('h').attachShadow({ mode: 'open' }); root.innerHTML = '<style>.z{}</style>';
+        r.push(root.styleSheets.length, root.styleSheets[0].cssRules[0].selectorText, typeof sheets.item);
+        r.join('|'))JS"),
+              "2|style|2|.a|4|x.css|0|true|3|true|4|1|.z|function");
+}

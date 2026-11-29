@@ -2075,6 +2075,67 @@ const char* const kPlatformShims = R"JS(
     accessor(CSSStyleSheet.prototype, 'rules', ruleList);
     def('CSSStyleSheet', CSSStyleSheet);
 
+    // The page's own sheets (CSSOM): style.sheet / link.sheet, and
+    // document.styleSheets and shadowRoot.styleSheets listing them. A
+    // <style> sheet reads its rules from the element's text and writes
+    // insertRule/deleteRule back to it, so CSS-in-JS that injects rules with
+    // insertRule (emotion, styled-components) styles the page. A linked
+    // sheet's rules are not readable from script here (as for a
+    // cross-origin sheet). Nuxt UI walked document.styleSheets.
+    var ownedSheet = function (el) {
+      if (el.__zepraSheet) return el.__zepraSheet;
+      var sheet = Object.create(CSSStyleSheet.prototype);
+      var isStyle = el.localName === 'style';
+      var parsedText = null, parsed = [];
+      Object.defineProperty(sheet, '_mirrors', { value: isStyle ? [el] : [], writable: true });
+      Object.defineProperty(sheet, '_rules', {
+        get: function () {
+          if (!isStyle) return [];
+          var text = el.textContent;
+          if (text !== parsedText) { parsedText = text; parsed = splitRules(text); }
+          return parsed;
+        },
+        set: function (rules) {
+          parsed = rules;
+          parsedText = null;
+        }
+      });
+      // _update writes the rules back to the element; keep what was written
+      Object.defineProperty(sheet, '_update', { value: function () {
+        if (!isStyle) return;
+        var css = parsed.join('\n');
+        el.textContent = css;
+        parsedText = css;
+      } });
+      sheet.disabled = false;
+      sheet.media = { mediaText: el.getAttribute('media') || '' };
+      Object.defineProperty(sheet, 'ownerNode', { value: el });
+      Object.defineProperty(sheet, 'href', { get: function () { return isStyle ? null : el.href || null; } });
+      Object.defineProperty(sheet, 'title', { get: function () { return el.getAttribute('title'); } });
+      Object.defineProperty(sheet, 'type', { value: 'text/css' });
+      Object.defineProperty(sheet, 'parentStyleSheet', { value: null });
+      Object.defineProperty(sheet, 'ownerRule', { value: null });
+      Object.defineProperty(el, '__zepraSheet', { value: sheet });
+      return sheet;
+    };
+    var isSheetElement = function (el) {
+      if (el.localName === 'style') return true;
+      return el.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(el.getAttribute('rel') || '') && !!el.getAttribute('href');
+    };
+    if (typeof HTMLStyleElement !== 'undefined') {
+      accessor(HTMLStyleElement.prototype, 'sheet', function () { return this.isConnected === false ? null : ownedSheet(this); });
+    }
+    if (typeof HTMLLinkElement !== 'undefined') {
+      accessor(HTMLLinkElement.prototype, 'sheet', function () { return isSheetElement(this) ? ownedSheet(this) : null; });
+    }
+    var sheetList = function (root) {
+      var list = Array.prototype.filter.call(root.querySelectorAll('style, link'), isSheetElement).map(ownedSheet);
+      list.item = function (i) { return list[i] || null; };
+      return list;
+    };
+    if (typeof Document !== 'undefined') accessor(Document.prototype, 'styleSheets', function () { return sheetList(this); });
+    if (typeof ShadowRoot !== 'undefined') accessor(ShadowRoot.prototype, 'styleSheets', function () { return sheetList(this); });
+
     var adoptedGetter = function () { return (this.__zepraAdopted || []).slice(); };
     var adoptedSetter = function (container) {
       return function (sheets) {
