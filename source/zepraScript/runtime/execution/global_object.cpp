@@ -546,11 +546,13 @@ void GlobalObject::initializeGlobalFunctions() {
         }, 0)));
 
     Object* weakRefCtor = createNativeFunction("WeakRef",
-        [](Context*, const std::vector<Value>& args) -> Value {
+        [weakRefProto](Context*, const std::vector<Value>& args) -> Value {
             if (args.empty() || !args[0].isObject()) {
                 throw std::runtime_error("TypeError: WeakRef target must be an object");
             }
-            return Value::object(new WeakReference(args[0].asObject()));
+            auto* ref = new WeakReference(args[0].asObject());
+            ref->setPrototype(weakRefProto);
+            return Value::object(ref);
         }, 1);
     weakRefCtor->set("prototype", Value::object(weakRefProto));
     set("WeakRef", Value::object(weakRefCtor));
@@ -578,7 +580,7 @@ void GlobalObject::initializeGlobalFunctions() {
         }, 1)));
 
     Object* frCtor = createNativeFunction("FinalizationRegistry",
-        [](Context*, const std::vector<Value>& args) -> Value {
+        [frProto](Context*, const std::vector<Value>& args) -> Value {
             if (args.empty() || !args[0].isObject() || !args[0].asObject()->isFunction()) {
                 throw std::runtime_error("TypeError: FinalizationRegistry requires a callback function");
             }
@@ -587,7 +589,11 @@ void GlobalObject::initializeGlobalFunctions() {
                 std::vector<Value> cbArgs = { heldValue };
                 callback->call(nullptr, Value::undefined(), cbArgs);
             };
-            return Value::object(new FinalizationRegistry(cleanupFn));
+            // Instances get the prototype (DuckDuckGo's React called
+            // registry.register: "t.register is not a function")
+            auto* registry = new FinalizationRegistry(cleanupFn);
+            registry->setPrototype(frProto);
+            return Value::object(registry);
         }, 1);
     frCtor->set("prototype", Value::object(frProto));
     set("FinalizationRegistry", Value::object(frCtor));

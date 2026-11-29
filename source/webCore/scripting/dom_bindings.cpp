@@ -3504,6 +3504,19 @@ void DOMBindings::installTraversal() {
         extraDocuments_.push_back(std::move(doc));
         return wrap(raw);
     });
+    // DOMParser's text/html parsing (platform shims): a whole document from
+    // markup, built by the page parser; its scripts never run
+    method(implProto, "__zepraParseHTML", 1, [this](const Info& info) -> Value {
+        HTMLParser parser;
+        std::unique_ptr<DOMDocument> doc = parser.parse(argString(info, 0));
+        if (!doc) return Value::null();
+        std::vector<DOMElement*> scripts;
+        collectScripts(doc.get(), scripts);
+        for (DOMElement* script : scripts) script->setScriptAlreadyStarted(true);
+        DOMDocument* raw = doc.get();
+        extraDocuments_.push_back(std::move(doc));
+        return wrap(raw);
+    });
     method(implProto, "hasFeature", 0, [](const Info&) -> Value { return Value::boolean(true); });
     accessor(documentProto_, "implementation", [implementation](const Info&) -> Value {
         return Value::object(implementation);

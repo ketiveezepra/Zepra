@@ -2111,6 +2111,190 @@ const char* const kPlatformShims = R"JS(
     }
   }
 })();
+// ---- More platform pieces sites test for (survey of 46 sites) ----
+(function () {
+  var def = __zepraDefineGlobal;
+  var has = function (name) { return typeof window[name] !== 'undefined'; };
+  var method = function (target, name, fn) {
+    if (target && !Object.prototype.hasOwnProperty.call(target, name))
+      Object.defineProperty(target, name, { value: fn, writable: true, configurable: true });
+  };
+
+  // on<event> handler properties (GlobalEventHandlers). React tests
+  // 'oninput' in document and falls back to IE's attachEvent without it
+  // (DuckDuckGo). Only events the browser dispatches: 'ontouchstart' or
+  // 'onpointerdown' would tell sites to wait for events that never come.
+  var handlerEvents = ('abort blur cancel change click close contextmenu dblclick drag dragend dragenter dragleave ' +
+    'dragover dragstart drop error focus focusin focusout input beforeinput invalid keydown keypress keyup load ' +
+    'mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup reset resize scroll select submit toggle ' +
+    'animationstart animationend animationiteration transitionrun transitionstart transitionend transitioncancel ' +
+    'copy cut paste').split(' ');
+  var installHandlers = function (target) {
+    if (!target) return;
+    handlerEvents.forEach(function (type) {
+      var name = 'on' + type;
+      if (Object.prototype.hasOwnProperty.call(target, name)) return;
+      Object.defineProperty(target, name, {
+        configurable: true, enumerable: true,
+        get: function () {
+          // The attribute's code, as a function (the event dispatch compiles
+          // and caches its own copy)
+          if (this && typeof this.getAttribute === 'function' && this.hasAttribute(name)) {
+            try { return new Function('event', this.getAttribute(name)); } catch (e) { return null; }
+          }
+          return null;
+        },
+        set: function (v) {
+          // An own data property, which the event dispatch calls
+          Object.defineProperty(this, name, { value: typeof v === 'function' || (v && typeof v === 'object') ? v : null,
+                                              writable: true, configurable: true, enumerable: true });
+        }
+      });
+    });
+  };
+  if (typeof HTMLElement !== 'undefined') installHandlers(HTMLElement.prototype);
+  if (typeof SVGElement !== 'undefined' && SVGElement.prototype !== HTMLElement.prototype) installHandlers(SVGElement.prototype);
+  if (typeof Document !== 'undefined') installHandlers(Document.prototype);
+
+  // Attr nodes by name (Next.js and nodejs.org's React removeAttributeNode)
+  if (typeof Element !== 'undefined') {
+    var EP = Element.prototype;
+    method(EP, 'getAttributeNode', function (name) {
+      return this.attributes && this.attributes.getNamedItem ? this.attributes.getNamedItem(name) : null;
+    });
+    method(EP, 'getAttributeNodeNS', function (ns, name) {
+      return this.attributes && this.attributes.getNamedItemNS ? this.attributes.getNamedItemNS(ns, name) : this.getAttributeNode(name);
+    });
+    method(EP, 'removeAttributeNode', function (attr) {
+      if (!attr || !this.hasAttribute(attr.name)) {
+        throw new DOMException("Failed to execute 'removeAttributeNode' on 'Element': The node provided is owned by another element.", 'NotFoundError');
+      }
+      var value = attr.value;
+      this.removeAttribute(attr.name);
+      try { if (attr.value !== value) Object.defineProperty(attr, 'value', { value: value, writable: true, configurable: true }); } catch (e) {}
+      return attr;
+    });
+    method(EP, 'setAttributeNode', function (attr) {
+      var old = this.getAttributeNode(attr.name);
+      this.setAttribute(attr.name, attr.value);
+      return old;
+    });
+    method(EP, 'setAttributeNodeNS', EP.setAttributeNode);
+  }
+
+  // navigator.javaEnabled() (Apple's analytics)
+  if (typeof navigator !== 'undefined') method(navigator, 'javaEnabled', function () { return false; });
+
+  // MediaError and new Audio(src) (Reddit, YouTube)
+  if (!has('MediaError')) {
+    var MediaError = function MediaError() { throw new TypeError('Illegal constructor'); };
+    ['MEDIA_ERR_ABORTED', 'MEDIA_ERR_NETWORK', 'MEDIA_ERR_DECODE', 'MEDIA_ERR_SRC_NOT_SUPPORTED'].forEach(function (k, i) {
+      Object.defineProperty(MediaError, k, { value: i + 1 });
+      Object.defineProperty(MediaError.prototype, k, { value: i + 1 });
+    });
+    def('MediaError', MediaError);
+  }
+  if (!has('Audio') && typeof HTMLAudioElement !== 'undefined') {
+    var Audio = function Audio(src) {
+      var el = document.createElement('audio');
+      el.setAttribute('preload', 'auto');
+      if (src !== undefined) el.setAttribute('src', String(src));
+      return el;
+    };
+    Audio.prototype = HTMLAudioElement.prototype;
+    def('Audio', Audio);
+  }
+
+  // DOMParser and XMLSerializer (Reddit). XML types are parsed as HTML.
+  if (!has('DOMParser') && document.implementation && document.implementation.__zepraParseHTML) {
+    var DOMParser = function DOMParser() {};
+    DOMParser.prototype.parseFromString = function (text, type) {
+      var supported = ['text/html', 'text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
+      if (supported.indexOf(String(type)) < 0) {
+        throw new TypeError("Failed to execute 'parseFromString' on 'DOMParser': The provided value '" + type +
+                            "' is not a valid enum value of type DOMParserSupportedType.");
+      }
+      var markup = String(text);
+      if (type !== 'text/html') markup = markup.replace(/^\s*<\?xml[^>]*\?>/i, '');
+      return document.implementation.__zepraParseHTML(markup);
+    };
+    def('DOMParser', DOMParser);
+  }
+  if (!has('XMLSerializer')) {
+    var XMLSerializer = function XMLSerializer() {};
+    var escapeText = function (s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
+    XMLSerializer.prototype.serializeToString = function (node) {
+      if (!node) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+      switch (node.nodeType) {
+        case 1: return node.outerHTML;
+        case 3: return escapeText(node.data);
+        case 8: return '<!--' + node.data + '-->';
+        case 9: return (node.doctype ? '<!DOCTYPE ' + node.doctype.name + '>' : '') + (node.documentElement ? node.documentElement.outerHTML : '');
+        case 10: return '<!DOCTYPE ' + node.name + '>';
+        case 11: var out = ''; for (var c = node.firstChild; c; c = c.nextSibling) out += this.serializeToString(c); return out;
+      }
+      return '';
+    };
+    def('XMLSerializer', XMLSerializer);
+  }
+
+  // ElementInternals for form-associated custom elements (Reddit's
+  // faceplate inputs call setCustomValidity/setFormValue on them)
+  if (typeof HTMLElement !== 'undefined' && !HTMLElement.prototype.attachInternals) {
+    var ElementInternals = function ElementInternals() { throw new TypeError('Illegal constructor'); };
+    var CustomStateSet = typeof Set === 'function' ? function CustomStateSet() {} : null;
+    if (CustomStateSet) {
+      CustomStateSet.prototype = Object.create(Set.prototype);
+      CustomStateSet.prototype.constructor = CustomStateSet;
+    }
+    var validityOf = function (internals) {
+      var flags = internals.__flags || {};
+      var v = { valueMissing: false, typeMismatch: false, patternMismatch: false, tooLong: false, tooShort: false,
+                rangeUnderflow: false, rangeOverflow: false, stepMismatch: false, badInput: false, customError: false };
+      var any = false;
+      for (var k in flags) if (flags[k] && k in v) { v[k] = true; any = true; }
+      v.valid = !any;
+      return v;
+    };
+    var props = {
+      setFormValue: function (value, state) { this.__value = value; this.__state = state; },
+      setValidity: function (flags, message) {
+        this.__flags = flags || {};
+        var invalid = false;
+        for (var k in this.__flags) if (this.__flags[k]) invalid = true;
+        this.__message = invalid ? String(message === undefined ? '' : message) : '';
+      },
+      setCustomValidity: function (message) { this.setValidity({ customError: !!message }, message); },
+      checkValidity: function () {
+        var ok = validityOf(this).valid;
+        if (!ok && this.__host) this.__host.dispatchEvent(new Event('invalid', { cancelable: true }));
+        return ok;
+      },
+      reportValidity: function () { return this.checkValidity(); }
+    };
+    for (var key in props) Object.defineProperty(ElementInternals.prototype, key, { value: props[key], writable: true, configurable: true });
+    Object.defineProperty(ElementInternals.prototype, 'validity', { get: function () { return validityOf(this); }, configurable: true });
+    Object.defineProperty(ElementInternals.prototype, 'validationMessage', { get: function () { return this.__message || ''; }, configurable: true });
+    Object.defineProperty(ElementInternals.prototype, 'willValidate', { get: function () { return true; }, configurable: true });
+    Object.defineProperty(ElementInternals.prototype, 'form', { get: function () { return this.__host && this.__host.closest ? this.__host.closest('form') : null; }, configurable: true });
+    Object.defineProperty(ElementInternals.prototype, 'labels', { get: function () { return []; }, configurable: true });
+    Object.defineProperty(ElementInternals.prototype, 'shadowRoot', { get: function () { return this.__host ? this.__host.shadowRoot : null; }, configurable: true });
+    Object.defineProperty(HTMLElement.prototype, 'attachInternals', {
+      value: function () {
+        if (this.__zepraInternals) {
+          throw new DOMException("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", 'NotSupportedError');
+        }
+        var internals = Object.create(ElementInternals.prototype);
+        Object.defineProperty(internals, '__host', { value: this });
+        Object.defineProperty(internals, 'states', { value: CustomStateSet ? new Set() : [], enumerable: true });
+        Object.defineProperty(this, '__zepraInternals', { value: internals });
+        return internals;
+      }, writable: true, configurable: true
+    });
+    def('ElementInternals', ElementInternals);
+    if (CustomStateSet) def('CustomStateSet', CustomStateSet);
+  }
+})();
 )JS";
 
 void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {

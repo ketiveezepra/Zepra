@@ -495,10 +495,217 @@ const char* webApiScripts() {
     g.__zepraScriptURL = URLImpl;
     g.__zepraScriptUSP = USP;
   })();
+
+  // WritableStream and TransformStream (Streams Standard, default
+  // controllers), and the encoding streams built on them: Shopify's
+  // storefront pipes responses through TextEncoderStream
+  if (typeof g.WritableStream === 'undefined') {
+    var WritableStreamDefaultController = function WritableStreamDefaultController() {
+      throw new TypeError('Illegal constructor');
+    };
+    WritableStreamDefaultController.prototype.error = function (e) { failWritable(this.__stream, e); };
+    function failWritable(ws, e) {
+      if (ws.__state !== 'writable') return;
+      ws.__state = 'errored';
+      ws.__storedError = e;
+      ws.__closedReject(e);
+    }
+    var WritableStream = function WritableStream(sink, strategy) {
+      var ws = this;
+      this.__sink = sink || {};
+      this.__state = 'writable';
+      this.__writer = null;
+      this.__closed = new Promise(function (res, rej) { ws.__closedResolve = res; ws.__closedReject = rej; });
+      this.__closed.catch(function () {});
+      this.__controller = Object.create(WritableStreamDefaultController.prototype);
+      this.__controller.__stream = this;
+      this.__controller.signal = typeof AbortController === 'function' ? new AbortController().signal : undefined;
+      var started = typeof this.__sink.start === 'function' ? this.__sink.start(this.__controller) : undefined;
+      // Writes wait for start, then run one at a time
+      this.__chain = Promise.resolve(started).catch(function (e) { failWritable(ws, e); });
+    };
+    Object.defineProperty(WritableStream.prototype, 'locked', { get: function () { return !!this.__writer; } });
+    WritableStream.prototype.getWriter = function () { return new WritableStreamDefaultWriter(this); };
+    WritableStream.prototype.close = function () {
+      if (this.__writer) return Promise.reject(new TypeError('Cannot close a locked stream'));
+      return closeWritable(this);
+    };
+    WritableStream.prototype.abort = function (reason) {
+      if (this.__writer) return Promise.reject(new TypeError('Cannot abort a locked stream'));
+      return abortWritable(this, reason);
+    };
+    function writeTo(ws, chunk) {
+      if (ws.__state !== 'writable') {
+        return Promise.reject(ws.__storedError || new TypeError('Cannot write to a closed stream'));
+      }
+      var sink = ws.__sink;
+      var p = ws.__chain.then(function () {
+        if (ws.__state === 'errored') throw ws.__storedError;
+        return typeof sink.write === 'function' ? sink.write(chunk, ws.__controller) : undefined;
+      });
+      ws.__chain = p.catch(function (e) { failWritable(ws, e); });
+      return p.then(function () {});
+    }
+    function closeWritable(ws) {
+      if (ws.__state !== 'writable') return Promise.reject(new TypeError('Cannot close a closed stream'));
+      ws.__state = 'closing';
+      var sink = ws.__sink;
+      return ws.__chain.then(function () {
+        if (ws.__storedError) throw ws.__storedError;
+        return typeof sink.close === 'function' ? sink.close() : undefined;
+      }).then(function () { ws.__state = 'closed'; ws.__closedResolve(); },
+              function (e) { ws.__state = 'writable'; failWritable(ws, e); throw e; });
+    }
+    function abortWritable(ws, reason) {
+      if (ws.__state === 'closed' || ws.__state === 'errored') return Promise.resolve();
+      var sink = ws.__sink;
+      failWritable(ws, reason);
+      return Promise.resolve(typeof sink.abort === 'function' ? sink.abort(reason) : undefined).then(function () {});
+    }
+    var WritableStreamDefaultWriter = function WritableStreamDefaultWriter(stream) {
+      if (stream.__writer) throw new TypeError('WritableStream is already locked to a writer');
+      this.__stream = stream;
+      stream.__writer = this;
+    };
+    Object.defineProperty(WritableStreamDefaultWriter.prototype, 'closed', { get: function () { return this.__stream ? this.__stream.__closed : Promise.reject(new TypeError('released')); } });
+    Object.defineProperty(WritableStreamDefaultWriter.prototype, 'ready', { get: function () { return this.__stream ? this.__stream.__chain.then(function () {}) : Promise.reject(new TypeError('released')); } });
+    Object.defineProperty(WritableStreamDefaultWriter.prototype, 'desiredSize', { get: function () { return this.__stream && this.__stream.__state === 'writable' ? 1 : 0; } });
+    WritableStreamDefaultWriter.prototype.write = function (chunk) { return this.__stream ? writeTo(this.__stream, chunk) : Promise.reject(new TypeError('released')); };
+    WritableStreamDefaultWriter.prototype.close = function () { return this.__stream ? closeWritable(this.__stream) : Promise.reject(new TypeError('released')); };
+    WritableStreamDefaultWriter.prototype.abort = function (reason) { return this.__stream ? abortWritable(this.__stream, reason) : Promise.reject(new TypeError('released')); };
+    WritableStreamDefaultWriter.prototype.releaseLock = function () { if (this.__stream) { this.__stream.__writer = null; this.__stream = null; } };
+    g.WritableStream = WritableStream;
+    g.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
+    g.WritableStreamDefaultController = WritableStreamDefaultController;
+  }
+
+  if (typeof g.TransformStream === 'undefined' && g.ReadableStream && g.WritableStream) {
+    var TransformStreamDefaultController = function TransformStreamDefaultController() {
+      throw new TypeError('Illegal constructor');
+    };
+    var TransformStream = function TransformStream(transformer) {
+      transformer = transformer || {};
+      var readableController;
+      var readable = new g.ReadableStream({ start: function (c) { readableController = c; } });
+      var controller = Object.create(TransformStreamDefaultController.prototype);
+      controller.enqueue = function (chunk) { readableController.enqueue(chunk); };
+      controller.error = function (e) { readableController.error(e); };
+      controller.terminate = function () { try { readableController.close(); } catch (e) {} };
+      Object.defineProperty(controller, 'desiredSize', { get: function () { return readableController.desiredSize; } });
+      var started = typeof transformer.start === 'function' ? transformer.start(controller) : undefined;
+      var ready = Promise.resolve(started);
+      var writable = new g.WritableStream({
+        write: function (chunk) {
+          return ready.then(function () {
+            if (typeof transformer.transform === 'function') return transformer.transform(chunk, controller);
+            controller.enqueue(chunk);
+          });
+        },
+        close: function () {
+          return ready.then(function () {
+            return typeof transformer.flush === 'function' ? transformer.flush(controller) : undefined;
+          }).then(function () { try { readableController.close(); } catch (e) {} });
+        },
+        abort: function (reason) { readableController.error(reason); }
+      });
+      this.readable = readable;
+      this.writable = writable;
+    };
+    g.TransformStream = TransformStream;
+    g.TransformStreamDefaultController = TransformStreamDefaultController;
+  }
+
+  if (typeof g.TextEncoderStream === 'undefined' && g.TransformStream) {
+    // TextEncoder/TextDecoder come from the platform shims, installed later
+    var TextEncoderStream = function TextEncoderStream() {
+      var encoder = new g.TextEncoder();
+      var t = new g.TransformStream({
+        transform: function (chunk, c) { var bytes = encoder.encode(String(chunk)); if (bytes.length) c.enqueue(bytes); }
+      });
+      this.readable = t.readable;
+      this.writable = t.writable;
+    };
+    Object.defineProperty(TextEncoderStream.prototype, 'encoding', { get: function () { return 'utf-8'; } });
+    g.TextEncoderStream = TextEncoderStream;
+  }
+  if (typeof g.TextDecoderStream === 'undefined' && g.TransformStream) {
+    var TextDecoderStream = function TextDecoderStream(label, options) {
+      var decoder = new g.TextDecoder(label, options);
+      this.__decoder = decoder;
+      var t = new g.TransformStream({
+        transform: function (chunk, c) { var s = decoder.decode(toBytes(chunk), { stream: true }); if (s) c.enqueue(s); },
+        flush: function (c) { var s = decoder.decode(); if (s) c.enqueue(s); }
+      });
+      this.readable = t.readable;
+      this.writable = t.writable;
+    };
+    Object.defineProperty(TextDecoderStream.prototype, 'encoding', { get: function () { return this.__decoder.encoding; } });
+    Object.defineProperty(TextDecoderStream.prototype, 'fatal', { get: function () { return this.__decoder.fatal; } });
+    Object.defineProperty(TextDecoderStream.prototype, 'ignoreBOM', { get: function () { return this.__decoder.ignoreBOM; } });
+    g.TextDecoderStream = TextDecoderStream;
+  }
+
+  // DataView's 64-bit BigInt accessors (Spotify's protobuf reader)
+  if (typeof g.DataView === 'function' && typeof g.BigInt === 'function' && !g.DataView.prototype.getBigUint64) {
+    var two32 = g.BigInt(4294967296);
+    var readU64 = function (dv, offset, little) {
+      var a = dv.getUint32(offset, little), b = dv.getUint32(offset + 4, little);
+      return little ? g.BigInt(b) * two32 + g.BigInt(a) : g.BigInt(a) * two32 + g.BigInt(b);
+    };
+    var writeU64 = function (dv, offset, value, little, name) {
+      if (typeof value !== 'bigint') throw new TypeError("Cannot convert " + value + " to a BigInt");
+      var v = g.BigInt.asUintN(64, value);
+      var hi = Number(v / two32), lo = Number(v % two32);
+      if (little) { dv.setUint32(offset, lo, true); dv.setUint32(offset + 4, hi, true); }
+      else { dv.setUint32(offset, hi, false); dv.setUint32(offset + 4, lo, false); }
+    };
+    var dvMethods = {
+      getBigUint64: function (offset, little) { return readU64(this, offset, !!little); },
+      getBigInt64: function (offset, little) { return g.BigInt.asIntN(64, readU64(this, offset, !!little)); },
+      setBigUint64: function (offset, value, little) { writeU64(this, offset, value, !!little); },
+      setBigInt64: function (offset, value, little) { writeU64(this, offset, value, !!little); }
+    };
+    for (var dk in dvMethods) Object.defineProperty(g.DataView.prototype, dk, { value: dvMethods[dk], writable: true, configurable: true });
+  }
+
+  // URL.createObjectURL / revokeObjectURL: blob: URLs for Blobs, kept in a
+  // registry that fetch reads (Reddit builds worker and media URLs this way)
+  if (g.URL && typeof g.URL.createObjectURL !== 'function') {
+    var blobRegistry = {};
+    var blobCounter = 0;
+    var origin = (g.location && g.location.origin && g.location.origin !== 'null') ? g.location.origin : 'null';
+    g.URL.createObjectURL = function (obj) {
+      var hex = '';
+      for (var i = 0; i < 32; i++) hex += Math.floor(Math.random() * 16).toString(16);
+      var id = hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-4' + hex.slice(13, 16) + '-a' + hex.slice(17, 20) + '-' + hex.slice(20, 32);
+      var url = 'blob:' + origin + '/' + id;
+      blobRegistry[url] = obj;
+      blobCounter++;
+      return url;
+    };
+    g.URL.revokeObjectURL = function (url) { delete blobRegistry[String(url)]; };
+    g.__zepraBlobRegistry = blobRegistry;
+    if (typeof g.fetch === 'function' && typeof g.Response === 'function') {
+      var nativeFetch = g.fetch;
+      g.fetch = function (input, init) {
+        var url = typeof input === 'string' ? input : (input && input.url) || String(input);
+        if (url.slice(0, 5) === 'blob:') {
+          var blob = blobRegistry[url.split('#')[0]];
+          if (!blob) return Promise.reject(new TypeError('Failed to fetch'));
+          return Promise.resolve(new g.Response(blob, { status: 200, headers: { 'Content-Type': blob.type || '' } }));
+        }
+        return nativeFetch.apply(this, arguments);
+      };
+    }
+  }
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 // The engine's own globals are separate from window's properties
 __zepraDefineGlobal('URL', globalThis.__zepraScriptURL);
 __zepraDefineGlobal('URLSearchParams', globalThis.__zepraScriptUSP);
+['WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream',
+ 'TransformStreamDefaultController', 'TextEncoderStream', 'TextDecoderStream', 'fetch'].forEach(function (name) {
+  if (globalThis[name]) __zepraDefineGlobal(name, globalThis[name]);
+});
 if (typeof ReadableStream === 'undefined' && globalThis.ReadableStream) {
   __zepraDefineGlobal('ReadableStream', globalThis.ReadableStream);
   __zepraDefineGlobal('ReadableStreamDefaultReader', globalThis.ReadableStreamDefaultReader);

@@ -1697,3 +1697,58 @@ TEST(ScriptElements, LessThanInsideScriptMarkup) {
          s.textContent, s.children.length, st.textContent].join('|'))JS"),
               "for(var r=0;r<t;r++){}|if(a<b&&c</d)x()|1<t2|2|for(;r<t;){}<b>|0|a>b<c{}");
 }
+
+
+
+
+// APIs the site survey found missing: on<event> handler properties (React's
+// 'oninput' in document test, DuckDuckGo), Attr node methods, Audio and
+// MediaError, DOMParser/XMLSerializer, ElementInternals, javaEnabled
+TEST(PlatformShims, SurveyedDomApis) {
+    Page page("<html><body><div id=d a=1></div></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        var d = document.getElementById('d'), r = [];
+        var probe = document.createElement('div'); probe.setAttribute('oninput', 'return;');
+        r.push('oninput' in document, typeof probe.oninput, 'ontouchstart' in document, 'onpointerdown' in d, d.onclick);
+        var hits = 0; d.onclick = function () { hits++; }; d.click(); d.onclick = null; d.click();
+        r.push(hits);
+        var attr = d.getAttributeNode('a'); r.push(attr.name + '=' + attr.value, d.removeAttributeNode(attr) === attr, d.hasAttribute('a'));
+        var au = new Audio('x.mp3'); r.push(au instanceof HTMLAudioElement, au.getAttribute('src'), MediaError.MEDIA_ERR_DECODE);
+        var doc = new DOMParser().parseFromString('<p id=q>hi <b>x</b></p>', 'text/html');
+        r.push(doc.getElementById('q').textContent, new XMLSerializer().serializeToString(doc.getElementById('q')));
+        var full = new DOMParser().parseFromString('<!doctype html><html><head><title>T</title></head><body><i>b</i></body></html>', 'text/html');
+        r.push(full.title, full.body.innerHTML);
+        class FormThing extends HTMLElement { static formAssociated = true; constructor() { super(); this.i = this.attachInternals(); } }
+        customElements.define('form-thing', FormThing);
+        var ft = new FormThing(); ft.i.setCustomValidity('bad');
+        r.push(ft.i.validity.valid, ft.i.validity.customError, ft.i.validationMessage);
+        ft.i.setCustomValidity(''); r.push(ft.i.validity.valid, navigator.javaEnabled());
+        r.join('|'))JS"),
+              "true|function|false|false||1|a=1|true|false|true|x.mp3|3|hi x|<p id=\"q\">hi <b>x</b></p>|T|<i>b</i>|false|true|bad|true|false");
+}
+
+// Streams, DataView BigInt accessors, blob: URLs and FinalizationRegistry
+TEST(PlatformShims, SurveyedScriptApis) {
+    Page page("<html><body></body></html>");
+    page.eval(R"JS(
+        var out = [];
+        var dv = new DataView(new ArrayBuffer(8));
+        dv.setBigUint64(0, 0x0102030405060708n); out.push(dv.getUint8(0), dv.getUint8(7), dv.getBigUint64(0) === 0x0102030405060708n);
+        dv.setBigInt64(0, -2n, true); out.push(dv.getBigInt64(0, true) === -2n, dv.getUint8(0));
+        var reg = new FinalizationRegistry(function () {}); out.push(typeof reg.register, typeof new WeakRef({}).deref);
+        var url = URL.createObjectURL(new Blob(['x'])); out.push(url.slice(0, 5));
+        var chunks = [];
+        var rs = new ReadableStream({ start: function (c) { c.enqueue('hé'); c.enqueue('llo'); c.close(); } });
+        rs.pipeThrough(new TextEncoderStream()).pipeThrough(new TextDecoderStream()).pipeTo(new WritableStream({
+          write: function (c) { chunks.push(c); },
+          close: function () { out.push(chunks.join('')); }
+        }));
+        var ts = new TransformStream({ transform: function (c, ctl) { ctl.enqueue(c * 2); } });
+        var w = ts.writable.getWriter(); w.write(21); w.close();
+        ts.readable.getReader().read().then(function (r) { out.push(r.value); });
+    )JS");
+    for (int i = 0; i < 20; i++) page.script->processTimers();
+    // The two pipelines finish in either order
+    EXPECT_EQ(page.eval("out.slice(0, 8).join('|') + '|' + out.slice(8).sort().join('|')"),
+              "1|8|true|true|254|function|function|blob:|42|h\u00e9llo");
+}
