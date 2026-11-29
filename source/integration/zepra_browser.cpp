@@ -84,6 +84,8 @@
 #include "page_styles.hpp"
 #include "user_data.hpp"
 #include "downloads.hpp"
+#include "updater.hpp"
+#include "version.h"
 #include "nxgfx/canvas2d/canvas_context.h"
 #include "nxgfx/webgl/webgl_context.h"
 using namespace Zepra::WebCore;
@@ -354,6 +356,8 @@ static std::string g_searchQuery = "";           // Search box input buffer
 static std::string g_addressInput = "";          // Address bar input buffer
 static bool g_sidebarVisible = false;
 static bool g_addressFocused = false;
+// The whole address is selected (just focused): typing or pasting replaces it
+static bool g_addressAllSelected = false;
 static bool g_searchFocused = false;
 
 // Page content state
@@ -5852,6 +5856,15 @@ void onSelectTab(int tabId) {
 void onNavigate(const std::string& input, const NavigationPost* post) {
     // Parse the input intelligently
     std::string url = parseSmartUrl(input);
+
+    // Links on the browser's own pages that change a setting (What's New)
+    if (handleSettingsLink(url, g_currentUrl)) {
+        g_leftSidebarVisible = true;
+        openPanel(SidebarPanel::Settings);
+        return;
+    }
+    // What's New is a local HTML page
+    if (url == kWhatsNewUrl) url = whatsNewFileUrl();
     
     // The browser's own pages open as panels
     {
@@ -6284,6 +6297,8 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
                 
                 // Insert into active input field
                 if (g_addressFocused) {
+                    if (g_addressAllSelected) g_addressInput.clear();
+                    g_addressAllSelected = false;
                     g_addressInput += clipboardText;
                 } else if (g_searchFocused) {
                     (g_focusedBox ? g_focusedBox->text : g_searchQuery) += clipboardText;
@@ -6311,6 +6326,8 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
             g_addressFocused = true;
             g_searchFocused = false;
             g_addressInput = g_displayUrl.empty() ? g_currentUrl : g_displayUrl;
+            if (g_addressInput == "zepra://start") g_addressInput.clear();
+            g_addressAllSelected = !g_addressInput.empty();
             return;
         }
     }
@@ -6328,6 +6345,14 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     }
     
     if (activeInput) {
+        // A selected address: editing keys replace it, moving keys just deselect
+        if (g_addressFocused && g_addressAllSelected && key != NXRender::KeyCode::Enter &&
+            key != NXRender::KeyCode::Escape) {
+            g_addressAllSelected = false;
+            if (key == NXRender::KeyCode::Backspace || key == NXRender::KeyCode::Delete || !text.empty() ||
+                key == NXRender::KeyCode::Space)
+                activeInput->clear();
+        }
         if (key == NXRender::KeyCode::Enter) {
             {
                 // Handle Enter key for specific inputs
@@ -6393,6 +6418,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         g_addressFocused = true;
         g_searchFocused = false;
         g_addressInput = (g_currentUrl == "zepra://start") ? "" : g_currentUrl;
+        g_addressAllSelected = !g_addressInput.empty();
     } else if (ctrl && shift && key == KeyCode::B) {
         // Ctrl+Shift+B - Show / hide the bookmarks bar
         g_settings.showBookmarksBar = !g_settings.showBookmarksBar;
@@ -6969,6 +6995,23 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
 
     std::cout << "Starting ZepraBrowser (NXRender Edition)..." << std::endl;
 
+#if defined(__linux__)
+    // An update downloaded and verified by the last run is swapped in now
+    // (only in builds made with ZEPRA_SELF_UPDATE), then the new build starts
+    {
+        std::error_code ec;
+        std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+        std::string error;
+        if (!ec && ZepraBrowser::Updates::applyPendingUpdate(
+                       ZepraBrowser::UserData::profileDir() + "/updates", exe.string(), &error)) {
+            std::cout << "[Updates] Installed the downloaded update, restarting" << std::endl;
+            execv(exe.c_str(), argv);
+            std::cerr << "[Updates] Restart failed: " << std::strerror(errno) << std::endl;
+        } else if (!error.empty()) {
+            std::cerr << "[Updates] " << error << std::endl;
+        }
+    }
+#endif
 
     // The profile: settings, bookmarks, history, downloads list
     initUserData();
@@ -7105,6 +7148,9 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
             startArg = (path.front() == '/' ? "file://" : "file:///") + path;
         }
         g_currentUrl = startArg;
+    } else if (takeWhatsNewDue()) {
+        // First run of this version (a new install or an update): What's New
+        g_currentUrl = whatsNewFileUrl();
     }
 
     // localStorage is kept per origin under the user's config directory

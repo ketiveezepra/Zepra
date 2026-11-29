@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "downloads.hpp"
+#include "updater.hpp"
 #include "user_data.hpp"
 
 #include <atomic>
@@ -433,4 +434,268 @@ TEST(DownloadEngine, SaveResponseAndPersistedList) {
     Downloads::Manager third;
     third.setHistoryPath(dir.file("downloads.tsv"));
     EXPECT_TRUE(third.list().empty());
+}
+
+// ---------------------------------------------------------------------------
+// Fast downloads (several connections)
+// ---------------------------------------------------------------------------
+
+TEST(UserDataSettings, FastDownloadSettings) {
+    UserData::Settings d;
+    EXPECT_FALSE(d.fastDownloads);   // off unless the user turns it on
+    EXPECT_EQ(d.effectiveConnections(), 1);
+    EXPECT_TRUE(d.autoUpdate);
+    EXPECT_EQ(d.lastSeenVersion, "");
+
+    auto s = UserData::Settings::parse(
+        "fast_downloads=true\ndownload_connections=99\nauto_update=false\nlast_seen_version=0.1.0-beta\n");
+    EXPECT_TRUE(s.fastDownloads);
+    EXPECT_EQ(s.downloadConnections, UserData::Settings::kMaxConnections);   // clamped
+    EXPECT_EQ(s.effectiveConnections(), 16);
+    EXPECT_FALSE(s.autoUpdate);
+    EXPECT_EQ(s.lastSeenVersion, "0.1.0-beta");
+    auto back = UserData::Settings::parse(s.serialize());
+    EXPECT_TRUE(back.fastDownloads);
+    EXPECT_EQ(back.downloadConnections, 16);
+    EXPECT_FALSE(back.autoUpdate);
+    EXPECT_EQ(back.lastSeenVersion, "0.1.0-beta");
+    EXPECT_EQ(UserData::Settings::parse("download_connections=junk\n").downloadConnections, 8);
+}
+
+TEST(DownloadEngine, FastDownloadUsesSeveralConnectionsAtOnce) {
+    TempDir dir;
+    auto server = std::make_shared<FakeServer>();
+    server->file = bigFile((size_t)(Downloads::Manager::kChunkSize * 9 + 777));
+    std::atomic<int> inFlight{0}, maxInFlight{0};
+    Downloads::Manager m;
+    m.setDownloadDir(dir.path.string());
+    m.setConnections(4);
+    m.setFetcher([&, server](const std::string& u, int64_t f, int64_t t) {
+        int now = ++inFlight;
+        int seen = maxInFlight.load();
+        while (now > seen && !maxInFlight.compare_exchange_weak(seen, now)) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // a slow network
+        auto r = (*server)(u, f, t);
+        --inFlight;
+        return r;
+    });
+    m.start("https://files.example.com/big.bin");
+    ASSERT_TRUE(m.waitIdle(20000));
+    auto info = m.list()[0];
+    EXPECT_EQ(info.state, Downloads::State::Completed) << info.error;
+    EXPECT_EQ(info.connections, 4);
+    EXPECT_EQ(info.received, (int64_t)server->file.size());
+    EXPECT_EQ(readAll(dir.file("big.bin")), server->file);   // every piece at its place
+    EXPECT_GT(maxInFlight.load(), 1);
+    EXPECT_LE(maxInFlight.load(), 4);
+}
+
+TEST(DownloadEngine, FastDownloadRetriesADroppedPiece) {
+    TempDir dir;
+    auto server = std::make_shared<FakeServer>();
+    server->file = bigFile((size_t)(Downloads::Manager::kChunkSize * 5 + 3));
+    server->failAtRequest = 2;   // one 500 in the middle
+    Downloads::Manager m;
+    m.setDownloadDir(dir.path.string());
+    m.setConnections(3);
+    m.setFetcher([server](const std::string& u, int64_t f, int64_t t) { return (*server)(u, f, t); });
+    m.start("https://files.example.com/r.bin");
+    ASSERT_TRUE(m.waitIdle(10000));
+    auto info = m.list()[0];
+    EXPECT_EQ(info.state, Downloads::State::Completed) << info.error;
+    EXPECT_EQ(readAll(dir.file("r.bin")), server->file);
+}
+
+TEST(DownloadEngine, FastDownloadFallsBackToOneConnectionWithoutRanges) {
+    TempDir dir;
+    auto server = std::make_shared<FakeServer>();
+    server->file = bigFile((size_t)(Downloads::Manager::kChunkSize * 3));
+    server->ranges = false;
+    Downloads::Manager m;
+    m.setDownloadDir(dir.path.string());
+    m.setConnections(8);
+    m.setFetcher([server](const std::string& u, int64_t f, int64_t t) { return (*server)(u, f, t); });
+    m.start("https://files.example.com/plain.bin");
+    ASSERT_TRUE(m.waitIdle(10000));
+    auto info = m.list()[0];
+    EXPECT_EQ(info.state, Downloads::State::Completed) << info.error;
+    EXPECT_EQ(info.connections, 1);
+    EXPECT_EQ(server->requests.load(), 1);
+    EXPECT_EQ(readAll(dir.file("plain.bin")), server->file);
+}
+
+TEST(DownloadEngine, FastDownloadCancelRemovesThePartFile) {
+    TempDir dir;
+    auto server = std::make_shared<FakeServer>();
+    server->file = bigFile((size_t)(Downloads::Manager::kChunkSize * 6));
+    std::atomic<bool> gate{false};
+    server->gate = &gate;
+    Downloads::Manager m;
+    m.setDownloadDir(dir.path.string());
+    m.setConnections(4);
+    m.setFetcher([server](const std::string& u, int64_t f, int64_t t) { return (*server)(u, f, t); });
+    int id = m.start("https://files.example.com/c.bin");
+    for (int i = 0; i < 500 && m.list()[0].state != Downloads::State::InProgress; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    m.cancel(id);
+    gate = true;
+    ASSERT_TRUE(m.waitIdle(10000));
+    EXPECT_EQ(m.list()[0].state, Downloads::State::Cancelled);
+    EXPECT_FALSE(fs::exists(dir.file("c.bin")));
+    EXPECT_FALSE(fs::exists(dir.file("c.bin.part")));
+}
+
+// ---------------------------------------------------------------------------
+// Updates
+// ---------------------------------------------------------------------------
+
+TEST(Updates, CompareVersions) {
+    using Updates::compareVersions;
+    EXPECT_EQ(compareVersions("0.1.0-beta", "0.1.0-beta"), 0);
+    EXPECT_LT(compareVersions("0.1.0-beta", "0.2.0-beta"), 0);
+    EXPECT_GT(compareVersions("0.10.0", "0.9.9"), 0);
+    EXPECT_GT(compareVersions("0.2.0", "0.2.0-rc1"), 0);
+    EXPECT_GT(compareVersions("0.2.0-rc1", "0.2.0-beta"), 0);
+    EXPECT_GT(compareVersions("0.2.0-beta2", "0.2.0-beta1"), 0);
+    EXPECT_GT(compareVersions("0.2.0-beta", "0.2.0-alpha"), 0);
+    EXPECT_EQ(compareVersions("v1.2", "1.2.0"), 0);
+}
+
+static std::string manifestJson(const std::string& version, const std::string& sha, const std::string& url) {
+    return "{\"version\":\"" + version + "\",\"channel\":\"beta\",\"summary\":\"Faster pages\","
+           "\"notes_url\":\"https://zepra.ketivee.com/releases/" + version + "\",\"security\":true,"
+           "\"packages\":{\"" + Updates::platformKey() + "\":{\"url\":\"" + url + "\",\"sha256\":\"" + sha +
+           "\",\"size\":1234}}}";
+}
+
+TEST(Updates, ParseManifest) {
+    std::string sha(64, 'a');
+    Updates::Release r;
+    std::string error;
+    ASSERT_TRUE(Updates::parseManifest(manifestJson("0.2.0-beta", sha, "https://dl.example.com/z"),
+                                       Updates::platformKey(), r, &error)) << error;
+    EXPECT_EQ(r.version, "0.2.0-beta");
+    EXPECT_EQ(r.summary, "Faster pages");
+    EXPECT_EQ(r.sha256, sha);
+    EXPECT_EQ(r.size, 1234);
+    EXPECT_TRUE(r.security);
+    EXPECT_FALSE(Updates::parseManifest(manifestJson("0.2.0", sha, "http://dl.example.com/z"),
+                                        Updates::platformKey(), r, &error));   // must be https
+    EXPECT_FALSE(Updates::parseManifest(manifestJson("0.2.0", "abc", "https://dl.example.com/z"),
+                                        Updates::platformKey(), r, &error));   // bad checksum
+    EXPECT_FALSE(Updates::parseManifest(manifestJson("0.2.0", sha, "https://dl.example.com/z"), "plan9-mips", r,
+                                        &error));
+    EXPECT_NE(error.find("No package"), std::string::npos);
+    EXPECT_FALSE(Updates::parseManifest("not json", Updates::platformKey(), r, &error));
+    EXPECT_EQ(Updates::manifestUrl("https://u.example.com/{channel}.json", "nightly"),
+              "https://u.example.com/nightly.json");
+}
+
+namespace {
+// Serves a manifest and a package; the package's checksum is computed from a file
+struct UpdateServer {
+    std::string manifest;
+    std::string package;
+    int manifestStatus = 200;
+    Downloads::RangeResponse operator()(const std::string& url, int64_t from, int64_t to) {
+        Downloads::RangeResponse r;
+        r.finalUrl = url;
+        if (url.find("manifest") != std::string::npos) {
+            r.status = manifestStatus;
+            r.body = manifest;
+            return r;
+        }
+        FakeServer files;
+        files.file = package;
+        return files(url, from, to);
+    }
+};
+
+std::string shaOf(const TempDir& dir, const std::string& data) {
+    std::ofstream(dir.file("sha.tmp"), std::ios::binary) << data;
+    return Updates::sha256File(dir.file("sha.tmp"));
+}
+}  // namespace
+
+TEST(Updates, Sha256File) {
+    TempDir dir;
+    EXPECT_EQ(shaOf(dir, "abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(Updates::sha256File(dir.file("missing")), "");
+}
+
+TEST(Updates, DownloadsAndVerifiesANewerRelease) {
+    unsetenv("ZEPRA_UPDATES");
+    if (Updates::isNeolyxOS()) GTEST_SKIP() << "the App Store updates the browser here";
+    TempDir dir;
+    auto server = std::make_shared<UpdateServer>();
+    server->package = bigFile(Downloads::Manager::kChunkSize * 2 + 99);
+    server->manifest = manifestJson("0.2.0-beta", shaOf(dir, server->package), "https://dl.example.com/zepra-0.2.0");
+    auto fetch = [server](const std::string& u, int64_t f, int64_t t) { return (*server)(u, f, t); };
+    std::string updates = dir.file("updates");
+    {
+        Updates::Updater u("0.1.0-beta", "beta", "https://u.example.com/manifest-{channel}.json", updates, fetch);
+        u.checkAsync();
+        ASSERT_TRUE(u.waitIdle(10000));
+        auto s = u.state();
+        ASSERT_EQ(s.status, Updates::Phase::Ready) << s.error;
+        EXPECT_EQ(s.release.version, "0.2.0-beta");
+        EXPECT_EQ(readAll(s.packagePath), server->package);
+        EXPECT_NE(Updates::describe(s).find("restart"), std::string::npos);
+    }
+    std::string version;
+    EXPECT_FALSE(Updates::Updater::pendingPackage(updates, &version).empty());
+    EXPECT_EQ(version, "0.2.0-beta");
+
+    // The same version is not downloaded twice
+    server->package = "changed";   // would fail its checksum if fetched again
+    Updates::Updater again("0.1.0-beta", "beta", "https://u.example.com/manifest-{channel}.json", updates, fetch);
+    again.checkAsync();
+    ASSERT_TRUE(again.waitIdle(10000));
+    EXPECT_EQ(again.state().status, Updates::Phase::Ready);
+}
+
+TEST(Updates, UpToDateAndBadChecksum) {
+    unsetenv("ZEPRA_UPDATES");
+    if (Updates::isNeolyxOS()) GTEST_SKIP();
+    TempDir dir;
+    auto server = std::make_shared<UpdateServer>();
+    server->package = "package bytes";
+    auto fetch = [server](const std::string& u, int64_t f, int64_t t) { return (*server)(u, f, t); };
+    const std::string url = "https://u.example.com/manifest.json";
+
+    server->manifest = manifestJson("0.1.0-beta", shaOf(dir, server->package), "https://dl.example.com/p");
+    Updates::Updater same("0.1.0-beta", "beta", url, dir.file("u1"), fetch);
+    same.checkAsync();
+    ASSERT_TRUE(same.waitIdle(5000));
+    EXPECT_EQ(same.state().status, Updates::Phase::UpToDate);
+
+    server->manifestStatus = 404;   // nothing published yet: not an error
+    Updates::Updater none("0.1.0-beta", "beta", url, dir.file("u2"), fetch);
+    none.checkAsync();
+    ASSERT_TRUE(none.waitIdle(5000));
+    EXPECT_EQ(none.state().status, Updates::Phase::UpToDate);
+
+    server->manifestStatus = 200;
+    server->manifest = manifestJson("9.0.0", std::string(64, '0'), "https://dl.example.com/p");
+    Updates::Updater bad("0.1.0-beta", "beta", url, dir.file("u3"), fetch);
+    bad.checkAsync();
+    ASSERT_TRUE(bad.waitIdle(5000));
+    EXPECT_EQ(bad.state().status, Updates::Phase::Failed);
+    EXPECT_NE(bad.state().error.find("checksum"), std::string::npos);
+    EXPECT_TRUE(Updates::Updater::pendingPackage(dir.file("u3")).empty());
+}
+
+TEST(Updates, NeolyxOSLeavesUpdatesToTheAppStore) {
+    setenv("ZEPRA_UPDATES", "store", 1);
+    TempDir dir;
+    std::atomic<int> calls{0};
+    Updates::Updater u("0.1.0-beta", "beta", "https://u.example.com/m.json", dir.file("u"),
+                       [&](const std::string&, int64_t, int64_t) {
+                           calls++;
+                           return Downloads::RangeResponse{};
+                       });
+    u.checkAsync();
+    EXPECT_EQ(u.state().status, Updates::Phase::ManagedByStore);
+    EXPECT_EQ(calls.load(), 0);
+    unsetenv("ZEPRA_UPDATES");
 }

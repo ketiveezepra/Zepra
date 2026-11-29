@@ -403,9 +403,10 @@ endif()
 # The browser's own data: settings, search engines, bookmarks, history, downloads
 add_executable(browser_user_data_tests browser_user_data_tests.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp
-               ${PROJECT_SOURCE_DIR}/source/integration/downloads.cpp)
+               ${PROJECT_SOURCE_DIR}/source/integration/downloads.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/updater.cpp)
 target_include_directories(browser_user_data_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
-target_link_libraries(browser_user_data_tests GTest::gtest GTest::gtest_main)
+target_link_libraries(browser_user_data_tests GTest::gtest GTest::gtest_main nxjson nxcrypto)
 if(NOT WIN32)
     target_link_libraries(browser_user_data_tests pthread)
 endif()

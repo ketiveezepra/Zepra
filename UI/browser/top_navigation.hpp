@@ -132,10 +132,12 @@ inline void renderTopBar() {
             svg(iconName, drawX + 12, y + 6, 16, 0xEEEEEE);
             
             float textX = drawX + 36;
+            bool selectedAll = tActive && g_addressFocused && g_addressAllSelected && !showPlaceholder;
+            if (selectedAll) gfx::rrect(textX - 3, y + 3, textWidth(tTitle, 13.0f) + 6, 22, 4, 0x8B5CF6);
             text(tTitle, textX, y + 15, textColor, 13.0f);
             
             // Draw blinking cursor if active and focused
-            if (tActive && g_addressFocused) {
+            if (tActive && g_addressFocused && !selectedAll) {
                 extern int g_cursorBlink;
                 g_cursorBlink++;
                 if ((g_cursorBlink / 30) % 2 == 0) {
@@ -254,12 +256,12 @@ inline bool handleTopBarClick(float mx, float my) {
             // Tab select / URL focus
             if (mx >= std::max(tabStartX, leftX) && mx <= std::min(tabStartX + maxAvailableW, leftX + tabW) && my >= y - 4 && my <= y + 36) {
                 if (tActive) {
-                    g_addressFocused = true;
-                    if (g_currentUrl != "zepra://start") {
-                        g_addressInput = g_currentUrl;
-                    } else {
-                        g_addressInput = "";
+                    // The first click selects the whole address; later clicks keep editing
+                    if (!g_addressFocused) {
+                        g_addressInput = g_currentUrl != "zepra://start" ? g_currentUrl : "";
+                        g_addressAllSelected = !g_addressInput.empty();
                     }
+                    g_addressFocused = true;
                 } else {
                     onSelectTab(tab.id);
                 }

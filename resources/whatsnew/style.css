@@ -1,0 +1,83 @@
+/* zepra://whatsnew: shown once after an install or an update.
+ * Kept to what the Zepra renderer lays out well today: block flow, centred
+ * with margin: 0 auto, plain colours (no var()), no grid. */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+body {
+  background: linear-gradient(to bottom, #F3B4FF, #8A54DE);
+  font-family: sans-serif;
+  color: #1B1B1F;
+  min-height: 100vh;
+}
+
+.page {
+  width: 760px;
+  margin: 0 auto;
+  padding: 56px 0 64px 0;
+}
+
+.hero { margin-bottom: 28px; }
+
+.eyebrow {
+  font-size: 14px;
+  font-weight: 700;
+  color: #5B2A9E;
+  margin-bottom: 8px;
+}
+
+h1 {
+  font-size: 40px;
+  font-weight: 700;
+  margin-bottom: 12px;
+}
+
+.lead {
+  font-size: 17px;
+  line-height: 26px;
+  color: #3A3550;
+}
+
+.card {
+  background: #FFFFFF;
+  border-radius: 20px;
+  padding: 24px 28px;
+  margin-bottom: 16px;
+}
+
+.card.highlight { background: #F7E6FA; border: 2px solid #8A54DE; }
+
+h2 {
+  font-size: 21px;
+  font-weight: 700;
+  margin-bottom: 8px;
+}
+
+.card p {
+  font-size: 15px;
+  line-height: 23px;
+  color: #3A3550;
+}
+
+.actions { margin-top: 16px; }
+
+.button {
+  display: inline-block;
+  background: #6A35C8;
+  color: #FFFFFF;
+  font-weight: 700;
+  text-decoration: none;
+  border-radius: 12px;
+  padding: 10px 18px;
+  margin-right: 16px;
+}
+
+.link {
+  color: #5B2A9E;
+  font-weight: 700;
+}
+
+.footer {
+  margin-top: 24px;
+  font-size: 16px;
+}

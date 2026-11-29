@@ -227,6 +227,15 @@ Settings Settings::parse(const std::string& text) {
         else if (key == "download_dir") settings.downloadDir = value;
         else if (key == "show_bookmarks_bar") settings.showBookmarksBar = parseBool(value, settings.showBookmarksBar);
         else if (key == "record_history") settings.recordHistory = parseBool(value, settings.recordHistory);
+        else if (key == "fast_downloads") settings.fastDownloads = parseBool(value, settings.fastDownloads);
+        else if (key == "download_connections") {
+            try {
+                settings.downloadConnections = std::clamp(std::stoi(value), kMinConnections, kMaxConnections);
+            } catch (...) {
+            }
+        }
+        else if (key == "auto_update") settings.autoUpdate = parseBool(value, settings.autoUpdate);
+        else if (key == "last_seen_version") settings.lastSeenVersion = value;
     }
     return settings;
 }
@@ -239,7 +248,15 @@ std::string Settings::serialize() const {
     out << "download_dir=" << escapeField(downloadDir) << "\n";
     out << "show_bookmarks_bar=" << (showBookmarksBar ? "true" : "false") << "\n";
     out << "record_history=" << (recordHistory ? "true" : "false") << "\n";
+    out << "fast_downloads=" << (fastDownloads ? "true" : "false") << "\n";
+    out << "download_connections=" << downloadConnections << "\n";
+    out << "auto_update=" << (autoUpdate ? "true" : "false") << "\n";
+    out << "last_seen_version=" << escapeField(lastSeenVersion) << "\n";
     return out.str();
+}
+
+int Settings::effectiveConnections() const {
+    return fastDownloads ? std::clamp(downloadConnections, kMinConnections, kMaxConnections) : 1;
 }
 
 Settings Settings::load(const std::string& path) { return parse(readFile(path)); }

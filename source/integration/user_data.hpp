@@ -73,8 +73,21 @@ struct Settings {
     std::string downloadDir;          // empty: defaultDownloadDir()
     bool showBookmarksBar = true;
     bool recordHistory = true;
+    /// Fast downloads: a file is fetched over several connections at once
+    /// (like a download accelerator). Off by default: one connection.
+    bool fastDownloads = false;
+    int downloadConnections = 8;      // used when fastDownloads is on (2..16)
+    /// Check for browser updates (on NeolyxOS the App Store does this instead)
+    bool autoUpdate = true;
+    /// The version whose What's New page was last shown ("" before the first run)
+    std::string lastSeenVersion;
+
+    static constexpr int kMinConnections = 2;
+    static constexpr int kMaxConnections = 16;
 
     std::string effectiveDownloadDir() const;
+    /// How many connections a download uses: 1 unless fast downloads are on
+    int effectiveConnections() const;
 
     /// Reads key=value lines; unknown keys are ignored, missing ones keep defaults
     static Settings parse(const std::string& text);
