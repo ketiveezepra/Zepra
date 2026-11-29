@@ -565,18 +565,55 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
     computed.display = DisplayValue::Inline;
 
     auto matched = collectRules(element, pseudo);
+
+    // ::before and ::after generate no box without a `content` declaration;
+    // Tailwind's `*, ::before, ::after { --tw-…: … }` matches them on every
+    // element, and cascading those for nothing dominated Vercel's layout
+    bool generated = pseudo == "before" || pseudo == "after";
+    if (generated) {
+        bool declaresContent = false;
+        for (const auto& match : matched) {
+            if (match.rule && match.rule->style() &&
+                !match.rule->style()->getPropertyValue("content").empty()) {
+                declaresContent = true;
+                break;
+            }
+        }
+        if (!declaresContent) {
+            computed.content = "none";
+            auto [it, inserted] = perElement.emplace(pseudo, std::move(computed));
+            return &it->second;
+        }
+    }
     cascade_.sortByCascade(matched);
 
     // Normal declarations, then !important ones in reverse origin order (no
-    // style attribute or presentational hints reach a pseudo-element)
-    for (const auto& match : matched) {
-        if (match.rule && match.rule->style()) {
-            applyDeclarations(computed, match.rule->style(), elementStyle, Importance::Normal);
+    // style attribute or presentational hints reach a pseudo-element).
+    // Custom properties first, resolved together once (each one copied the
+    // whole inherited set when resolved as it came)
+    auto runCascade = [&]() {
+        for (const auto& match : matched) {
+            if (match.rule && match.rule->style()) {
+                applyDeclarations(computed, match.rule->style(), elementStyle, Importance::Normal);
+            }
         }
-    }
-    for (StyleOrigin origin : {StyleOrigin::Author, StyleOrigin::User, StyleOrigin::UserAgent}) {
-        for (const MatchedRule* match : CSSCascade::importantOrder(matched, origin))
-            applyDeclarations(computed, match->rule->style(), elementStyle, Importance::Important);
+        for (StyleOrigin origin : {StyleOrigin::Author, StyleOrigin::User, StyleOrigin::UserAgent}) {
+            for (const MatchedRule* match : CSSCascade::importantOrder(matched, origin))
+                applyDeclarations(computed, match->rule->style(), elementStyle, Importance::Important);
+        }
+    };
+    {
+        CustomPropertyMap declared;
+        auto savedPass = pass_;
+        auto* savedDeclared = declaredCustom_;
+        pass_ = Pass::CustomOnly;
+        declaredCustom_ = &declared;
+        runCascade();
+        declaredCustom_ = savedDeclared;
+        computed.customProperties = resolveCustomProperties(computed.customProperties, declared, &registered_);
+        pass_ = Pass::SkipCustom;
+        runCascade();
+        pass_ = savedPass;
     }
 
     for (CSSLength* len : {&computed.marginTop, &computed.marginRight, &computed.marginBottom,
