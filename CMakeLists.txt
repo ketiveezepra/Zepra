@@ -85,6 +85,28 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
+# ============================================================================
+# NeolyxOS port (docs/neolyxos/PORTING.md)
+# ============================================================================
+# ZEPRA_TARGET_NEOLYXOS is set by cmake/toolchains/neolyxos-x86_64.cmake.
+# The feature switches below are declared for every build and default to the
+# current behaviour (ON); a NeolyxOS build turns them OFF. An OFF switch is
+# passed to the code as ZEPRA_<NAME>=0 so subsystems can be compiled out one by one
+# (see PORTING.md for which ones already honour them).
+option(ZEPRA_TARGET_NEOLYXOS "Build for NeolyxOS (set by the NeolyxOS toolchain file)" OFF)
+option(ZEPRA_SINGLE_THREAD "No threads: locks are no-ops, background work runs on the main loop" ${ZEPRA_TARGET_NEOLYXOS})
+include(${CMAKE_SOURCE_DIR}/cmake/neolyx/ZepraFeatures.cmake)
+
+if(ZEPRA_TARGET_NEOLYXOS)
+    # Only the parts already ported build for NeolyxOS: the OS layer, the
+    # software renderer, the window backend and the smoke program. The full
+    # browser needs the C++ runtime (NeolyxOS phase 2) and the GpuContext
+    # interface split first.
+    add_compile_definitions(ZEPRA_TARGET_NEOLYXOS=1)
+    add_subdirectory(source/neolyx)
+    return()
+endif()
+
 # Platform-specific settings
 if(WIN32)
     # Windows-specific settings
@@ -203,6 +225,12 @@ add_subdirectory(source/media/nxmedia)
 
 # The encrypted password vault
 add_subdirectory(source/vault)
+
+# NeolyxOS port: OS layer, software renderer, window backend and smoke
+# program, built and tested on Linux as well (docs/neolyxos/PORTING.md)
+if(UNIX AND NOT APPLE)
+    add_subdirectory(source/neolyx)
+endif()
 
 # ============================================================================
 # Custom Zepra Stack (optional - replace system libs)
