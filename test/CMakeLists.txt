@@ -582,3 +582,48 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endforeach()
 endif()
+
+# =============================================================================
+# NeolyxOS port, phase 1 (docs/neolyxos/PORTING.md): the OS layer, DNS
+# packets, the software renderer, the headless platform and the NeolyxOS
+# window backend against a fake libnxwindow; then the smoke program, the
+# packaging script and the linker script / ELF checker
+# =============================================================================
+if(TARGET nxsoft_neolyx)
+    add_executable(neolyx_port_tests
+        neolyx/neolyx_port_tests.cpp
+        neolyx/nxwindow_mock.cpp
+        neolyx/fake_neolyx_os.cpp)
+    set_source_files_properties(neolyx/fake_neolyx_os.cpp PROPERTIES COMPILE_DEFINITIONS ZEPRA_FAKE_OS_NEOLYX=1)
+    target_include_directories(neolyx_port_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/neolyx)
+    target_compile_definitions(neolyx_port_tests PRIVATE ZEPRA_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(neolyx_port_tests nxsoft_neolyx zepra_start_scene GTest::gtest GTest::gtest_main pthread)
+    add_test(NAME NeolyxPortTests COMMAND neolyx_port_tests)
+
+    # The smoke program, headless: draws the start scene, checks its pixels,
+    # writes the frame and prints the line NeolyxOS's qemu_run.sh looks for
+    add_test(NAME NeolyxSoftSmoke
+             COMMAND zepra-soft-smoke --backend=headless --frames-dir=${CMAKE_CURRENT_BINARY_DIR}/neolyx-smoke --smoke)
+    set_tests_properties(NeolyxSoftSmoke PROPERTIES PASS_REGULAR_EXPRESSION "RESULT: PASS")
+    # The same with a scripted resize and close: the event loop path
+    add_test(NAME NeolyxSoftSmokeEvents
+             COMMAND zepra-soft-smoke --backend=headless --frames-dir=${CMAKE_CURRENT_BINARY_DIR}/neolyx-events
+                     --events=${CMAKE_CURRENT_SOURCE_DIR}/neolyx/resize_close.events)
+    set_tests_properties(NeolyxSoftSmokeEvents PROPERTIES PASS_REGULAR_EXPRESSION "RESULT: PASS" TIMEOUT 30)
+
+    add_test(NAME NeolyxPackageScript
+             COMMAND bash ${PROJECT_SOURCE_DIR}/tools/neolyx/test_package_app.sh ${CMAKE_CURRENT_BINARY_DIR}/neolyx-package-test)
+    # No new direct OS calls outside zepra::os (allowlist only shrinks)
+    add_test(NAME NeolyxOsIsolationLint COMMAND bash ${PROJECT_SOURCE_DIR}/tools/neolyx/check_os_isolation.sh)
+    add_test(NAME NeolyxLinkerScript
+             COMMAND bash ${PROJECT_SOURCE_DIR}/tools/neolyx/test_linker_script.sh ${CMAKE_CURRENT_BINARY_DIR}/neolyx-ld-test)
+
+    # Our copy of the libnxwindow declarations against the SDK's, when the
+    # NeolyxOS tree is available (-DNEOLYXOS_ROOT=...)
+    set(NEOLYXOS_ROOT "" CACHE PATH "NeolyxOS source tree, for the ABI check (optional)")
+    if(NEOLYXOS_ROOT AND EXISTS "${NEOLYXOS_ROOT}/sdk/nxwindow/nxwindow.h")
+        add_test(NAME NeolyxNxwindowAbiCheck
+                 COMMAND bash ${PROJECT_SOURCE_DIR}/tools/neolyx/nxwindow_abi_check.sh ${NEOLYXOS_ROOT}
+                         ${CMAKE_CURRENT_BINARY_DIR}/neolyx-abi)
+    endif()
+endif()
