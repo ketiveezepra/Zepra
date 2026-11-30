@@ -22,23 +22,15 @@
 // ============================================================================
 // Platform Detection (compile-time)
 // ============================================================================
+// ZEPRA_OS_WINDOWS / _MACOS / _LINUX / _NEOLYX come from zepra/os/os.h, the
+// one place that knows the systems. An unknown system is an error there
+// (this header used to assume Linux). NeolyxOS has none of the POSIX
+// headers below: code built for it uses zepra/os/*.h instead.
 
-#if defined(_WIN32) || defined(_WIN64)
-#  define ZEPRA_OS_WINDOWS 1
-#  define ZEPRA_OS_LINUX   0
-#  define ZEPRA_OS_MACOS   0
-#elif defined(__APPLE__) && defined(__MACH__)
-#  define ZEPRA_OS_WINDOWS 0
-#  define ZEPRA_OS_LINUX   0
-#  define ZEPRA_OS_MACOS   1
-#elif defined(__linux__)
-#  define ZEPRA_OS_WINDOWS 0
-#  define ZEPRA_OS_LINUX   1
-#  define ZEPRA_OS_MACOS   0
-#else
-#  define ZEPRA_OS_WINDOWS 0
-#  define ZEPRA_OS_LINUX   1   // Default to POSIX
-#  define ZEPRA_OS_MACOS   0
+#include "../zepra/os/os.h"
+
+#if ZEPRA_OS_NEOLYX
+#  error "platform_compat.h is POSIX/Win32 only; NeolyxOS code uses zepra/os/*.h"
 #endif
 
 // ============================================================================
