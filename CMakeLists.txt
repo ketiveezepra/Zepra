@@ -1,6 +1,18 @@
 cmake_minimum_required(VERSION 3.16)
 project(Zepra VERSION 0.1.0 LANGUAGES CXX)
 
+# Register tests from the top so `ctest --test-dir <build>` (and ./build.sh --test)
+# finds every suite, not only when run from <build>/test
+enable_testing()
+
+# source/NXNet is a git submodule; a clone without --recursive leaves it empty
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/source/NXNet/CMakeLists.txt")
+    message(FATAL_ERROR
+        "source/NXNet is empty (it is a git submodule). Run:\n"
+        "  git submodule update --init --recursive\n"
+        "or build with ./build.sh, which fetches it for you.")
+endif()
+
 # ============================================================================
 # Build System - Prefer Ninja for faster, lighter builds
 # ============================================================================
@@ -665,7 +677,6 @@ message(STATUS "Zepra Browser Configuration:")
 message(STATUS "  Version: ${PROJECT_VERSION}")
 message(STATUS "  Build type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++ standard: ${CMAKE_CXX_STANDARD}")
-message(STATUS "  SDL2 found: ${SDL2_FOUND}")
 message(STATUS "  OpenGL found: ${OPENGL_FOUND}")
 message(STATUS "  HTTP Client: nxhttp (libcurl removed)")
 message(STATUS "  Platform: ${CMAKE_SYSTEM_NAME}")
