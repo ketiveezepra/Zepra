@@ -16,6 +16,23 @@ ZepraBrowser is part of a larger ecosystem of independent tools and technologies
 - **NeolyxOS**: The core operating system architecture these secure, highly-optimized tools are built upon.
 - **HiiFie**: Associated KetiveeAI technology.
 
+## Building (Linux)
+
+```bash
+git clone --recursive https://github.com/ketiveezepra/Zepra.git
+cd Zepra
+./build.sh            # Debug build into build_ninja/
+./build.sh release    # Release build (use this to try or demo the browser)
+./build.sh --test     # build, then run the test suite
+./build_ninja/bin/zepra_browser https://en.wikipedia.org
+```
+
+Needs CMake, Ninja, a C++20 compiler and pkg-config, plus the development packages the CI workflow installs
+(on Ubuntu: `libx11-dev libxrandr-dev libgl-dev libglu1-mesa-dev libfreetype-dev libharfbuzz-dev libwebp-dev
+libssl-dev libcurl4-openssl-dev zlib1g-dev`). `./build.sh` fetches the NXNet submodule when the clone was made
+without `--recursive`, and works from any folder. `./build.sh rebuild` starts from an empty build folder;
+`./build.sh --help` lists every option.
+
 ## Documentation
 
 For architectural details, development guides, and deeper dives into the engine's subsystems, please refer to the files in the [`docs/`](docs/) directory. We highly recommend reviewing the architecture overview for details on the engine's multi-tier JIT, GC, and memory layouts.
