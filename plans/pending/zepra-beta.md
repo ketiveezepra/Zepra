@@ -106,10 +106,30 @@ even when a tab closes. JS objects are 72–88 % of the live heap. Owner's choic
 beta, and exit criterion 3 stays as written.
 
 Design (see the decision log):
-- Non-moving mark-and-sweep. Every `Object` registers with its thread's heap when constructed, so no allocation
-  site has to change to be found. One heap per thread: all tabs on the main thread share it, and a worker has its own.
-- Collection runs only at task boundaries, when no VM on the thread is running (after a script, a timer, an event
-  callback or a microtask drain). The C++ stack then holds no JS values, so it isn't scanned.
+- Non-moving mark-and-sweep. Only heap allocations register, through `operator new` on the GC cell base class, so
+  no allocation site has to change. An object that lives by value (on the stack, as a member, in a static) is never
+  registered or swept. One heap per thread: all tabs on the main thread share it, and a worker has its own.
+- Cell kinds (all traced and swept):
+  - `Object` and every subclass. That includes `Runtime::String` (about 300 `new String` sites), Array,
+    Function, Promise, errors, Map/Set, Proxy, `IteratorState`, BigInt, Date, Temporal and Intl objects, and the
+    webCore host objects (wrappers, events, Headers, Blob, streams).
+  - `RuntimeUpvalue` cells (closures' captured variables).
+  - Non-cell holders, traced as roots for as long as they live: `AsyncFunctionState` and generator frames
+    (stack values, args), and `BytecodeChunk` constants (strings and functions of compiled scripts, freed with
+    their script's context).
+  - Zepra has no shapes or environment objects: properties are per-object maps, and closures hold upvalues.
+    1.4a confirms that this list is complete by checking every `new` of a type that holds a `Value`.
+- Trigger by allocation: collect when the bytes allocated since the last collection pass a threshold that scales
+  with the live heap (start at 8 MB, then 1.5× the live size after each collection), so a big heap isn't marked
+  every frame. The sweep report records each pause; the 99th percentile must stay under 50 ms on Wikipedia,
+  Release build.
+- Where collection runs:
+  - At task boundaries, when no VM on the thread is running.
+  - At safepoints inside a long task (1.4e2): loop back-edges and calls, only when every frame on the thread
+    is an interpreter frame (no native frame holds JS values in C++ locals).
+  - The C++ stack is never scanned.
+- Sweep order: mark, then run all finalizers (destructors) of the dead cells, then free them all. A destructor
+  never sees a freed cell (wrappers that own a detached node, canvases, media).
 - Roots: the VMs (stacks, frames, upvalues, suspended generator and async frames, queued jobs, globals,
   intrinsics, registries) and every C++ place that keeps a JS value between tasks. Those places hold a
   `GCRoot<T>` handle or are traced members. About 550 fields and 109 capturing native lambdas hold JS values today.
@@ -119,10 +139,11 @@ Design (see the decision log):
 
 Each step below is one PR, green on its own, with a test that frees objects and checks memory:
 
-- **1.4a Tracing and dry run (M).** Object registry, an iterative marker (a worklist, not recursion), and
-  `trace()` for every object kind: properties, elements, accessors, internal slots, prototype, upvalues, bound
-  functions, Map/Set, Promise, Proxy, generators. A dry run reports "would free N of M". Nothing is freed.
-  Test: unit graphs with known reachable and unreachable counts.
+- **1.4a Tracing and dry run (M).** A registry fed by the cell base's `operator new`, and an iterative marker
+  (a worklist, not recursion). `trace()` for every cell kind in the list above: properties, elements, accessors,
+  internal slots, prototype, upvalues, bound functions, Map/Set, Promise, Proxy, generators. A dry run reports
+  "would free N of M" by cell kind; nothing is freed. Test: unit graphs with known reachable and unreachable
+  counts, including a by-value `Object` that is never registered.
 - **1.4b Roots: VM and zepraScript (M, riskiest; first).** Root the VM stacks and frames, suspended generator and
   async frames, open and closed upvalues, the microtask queue (jobs carry traced values instead of opaque
   captures), native promise reactions, globals, intrinsics, and the symbol and module registries. Convert
@@ -130,19 +151,27 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   JS corpus (async/await, generators, closures, promises), with no use of a swept object.
 - **1.4c Roots: DOM wrappers (M, riskiest; first).** A wrapper stays alive while JS holds it or its node is
   alive, so expandos survive. Covers the node↔wrapper cache, `dataset`, `style` and `classList` objects, and
-  event listeners. Test: verify mode over `webcore_dom_bindings_tests`, plus a test that drops a wrapper, collects,
-  and reads an expando on a fresh lookup.
+  event listeners. Test: verify mode over `webcore_dom_bindings_tests`; a test that drops a wrapper, collects,
+  and reads an expando on a fresh lookup; and one that drops a detached wrapper owning its node (finalizers run
+  before anything is freed).
 - **1.4d Roots: webCore callbacks (M).** Timers, rAF, idle callbacks, observers, fetch, XHR, WebSocket, workers'
   message ports, media and devtools hooks. Test: verify mode over the webcore tests, then the 25-site sweep under
   `ZEPRA_GC_VERIFY=1 ZEPRA_GC_STRESS=1` and under ASan, with no reports.
-- **1.4e Collector on: bytecode objects (S–M).** Freeing turns on by default for objects created by bytecode:
-  literals, closures, arguments, string concatenation. Everything else stays pinned. Test: the zepra-repl
-  probe (3M short-lived objects, 3.7 GB today) stays under 100 MB; verify sweep clean.
-- **1.4f Migrate: builtins (S).** Results of Array, String, JSON, RegExp, Map/Set and Object builtins. Test:
-  a probe per family frees what it makes; verify sweep clean.
-- **1.4g Migrate: promises, async and generators (S).** Test: an await-heavy probe frees its promises; verify sweep clean.
-- **1.4h Migrate: webCore objects (S–M).** Events, observer entries, fetch Responses, DOM lists, and wrappers
-  last. Test: the idle Wikipedia soak grows < 5 % in an hour.
+- **1.4e Collector on: bytecode objects (S–M).** Freeing turns on by default, at task boundaries, for cells
+  made by bytecode: literals, closures, arguments, upvalue cells, and strings from concatenation and templates.
+  Everything else stays pinned. The allocation trigger and the pause log come with it. Test: the zepra-repl probe
+  makes 3M short-lived objects in 30 batches, one task each, and stays under 100 MB (3.7 GB today). Verify sweep
+  is clean, and pause p99 is under 50 ms on Wikipedia.
+- **1.4e2 Safepoints inside a task (S–M).** Collect at loop back-edges and calls when the trigger fires and only
+  interpreter frames are on the thread; otherwise wait for the next safepoint or task boundary. Test: the same
+  3M objects in a single script stay under 100 MB; verify and stress sweep clean.
+- **1.4f Migrate: builtins (S).** Results of Array, String (`new String` in builtins), JSON, RegExp, Map/Set,
+  Object, Date, BigInt, Temporal and Intl builtins, and `IteratorState`. Test: a probe per family frees what it
+  makes; verify sweep clean.
+- **1.4g Migrate: promises, async and generators (S).** Promises, reactions, generator objects, and the
+  frames of finished async functions. Test: an await-heavy probe frees its promises; verify sweep clean.
+- **1.4h Migrate: webCore objects (S–M).** Events, observer entries, fetch Request and Response, Headers,
+  Blob, streams, DOM lists, strings made by bindings, and wrappers last. Test: the idle Wikipedia soak grows < 5 % in an hour.
 - **1.4i Tab close and navigation (S).** A closed context drops its roots, and the next collection frees its
   objects. Test: the sweep's memory mode, 10 sites < 300 MB and < 100 MB after closing.
 - **1.4j Contract (S–M).** Remove pinning (every object collectable), make WeakMap, WeakRef and
@@ -252,6 +281,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Bug reports | Prefilled GitHub issue, opened by the tester | Owner's choice 2026-12-13; no server, nothing sent without a click |
 | JS memory (Step 1.4) | Full tracing GC in the beta (option B); exit criterion 3 unchanged | Owner's choice 2026-12-13. Per-context ownership (A) and idle cuts (C) alone could not reach the memory targets |
 | GC design | Non-moving mark-sweep; objects register at construction; one heap per thread; collect only at task boundaries | No allocation site has to change, no pointers move, and the C++ stack holds no JS values when the GC runs |
+| GC details (peer review, 2026-12-13) | Register through `operator new`, never by-value objects; trace every cell kind (strings, upvalue cells); allocation-scaled trigger with pause p99 < 50 ms; safepoints inside long tasks (1.4e2); finalize all, then free | One heavy script must not grow without bound; finalizers must not see freed cells |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
@@ -270,7 +300,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Phase | Status |
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
-| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 in progress (#123: BBC News, host objects taken for Proxy); 1.4 GC: decided (full GC in the beta), steps 1.4a–j planned |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 in progress (#123: BBC News, host objects taken for Proxy); 1.4 GC: decided (full GC in the beta), steps 1.4a–j planned (with 1.4e2); after 1.2 and 1.3 |
 | 2. Site blockers | not started |
 | 3. Speed | not started |
 | 4. Product polish | not started |
