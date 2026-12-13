@@ -42,6 +42,7 @@ struct FetchInbox {
         int id;
         bool xhr;
         FetchResponse response;
+        bool page = false;   // ScriptContext::fetchForPage: answered in C++
     };
     std::mutex mutex;
     std::condition_variable arrived;
@@ -779,6 +780,38 @@ void ScriptContext::startFetch(int id, bool xhr, const FetchRequest& request) {
     fetchHandler_(request, std::move(done));
 }
 
+void ScriptContext::fetchForPage(const FetchRequest& request, std::function<void(const FetchResponse&)> callback,
+                                 const FetchResponse* answer) {
+    const int id = nextPageFetch_++;
+    pageFetches_[id] = std::move(callback);
+    std::weak_ptr<FetchInbox> inbox = fetchInbox_;
+    {
+        std::lock_guard<std::mutex> lock(fetchInbox_->mutex);
+        fetchInbox_->inFlight++;
+    }
+    FetchDone done = [inbox, id](FetchResponse response) {
+        std::shared_ptr<FetchInbox> box = inbox.lock();
+        if (!box) return;
+        std::lock_guard<std::mutex> lock(box->mutex);
+        FetchInbox::Done d{id, false, std::move(response)};
+        d.page = true;
+        box->done.push_back(std::move(d));
+        box->inFlight--;
+        box->arrived.notify_all();
+    };
+    if (answer) {
+        done(*answer);
+        return;
+    }
+    if (!fetchHandler_) {
+        FetchResponse response;
+        response.error = "No network available to scripts";
+        done(std::move(response));
+        return;
+    }
+    fetchHandler_(request, std::move(done));
+}
+
 bool ScriptContext::waitForFetch(int id, FetchResponse& response, int timeoutMs) {
     std::unique_lock<std::mutex> lock(fetchInbox_->mutex);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -811,8 +844,17 @@ void ScriptContext::processNetworkResponses() {
         ready.swap(fetchInbox_->done);
     }
     for (auto& d : ready) {
-        if (d.xhr) settleXhr(d.id, d.response);
-        else settleFetch(d.id, d.response);
+        if (d.page) {
+            auto it = pageFetches_.find(d.id);
+            if (it == pageFetches_.end()) continue;
+            auto done = std::move(it->second);
+            pageFetches_.erase(it);
+            done(d.response);
+        } else if (d.xhr) {
+            settleXhr(d.id, d.response);
+        } else {
+            settleFetch(d.id, d.response);
+        }
     }
 }
 

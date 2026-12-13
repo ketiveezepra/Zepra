@@ -212,6 +212,22 @@ TEST(Cascade, EmptyFunctionalPseudoClassesMatchNothing) {
     EXPECT_EQ(d.style("a")->color.g, 0xff);
 }
 
+// clip: rect() (CSS 2.1 §11.1.2): Bing hides its skip links with
+// clip: rect(1px, 1px, 1px, 1px) until they have focus
+TEST(Cascade, ClipRectParses) {
+    StyledDoc d("<!doctype html><a id=a>x</a><a id=b>y</a><a id=c>z</a>",
+                "#a { position: absolute; clip: rect(1px, 1px, 1px, 1px); }"
+                "#b { position: absolute; clip: rect(0 10px auto 2px); } #c { clip: auto; }");
+    ASSERT_TRUE(d.style("a")->hasClipRect);
+    EXPECT_FLOAT_EQ(d.style("a")->clipTop.value, 1.0f);
+    EXPECT_FLOAT_EQ(d.style("a")->clipLeft.value, 1.0f);
+    ASSERT_TRUE(d.style("b")->hasClipRect);
+    EXPECT_FLOAT_EQ(d.style("b")->clipRight.value, 10.0f);
+    EXPECT_TRUE(d.style("b")->clipBottom.isAuto());
+    EXPECT_FLOAT_EQ(d.style("b")->clipLeft.value, 2.0f);
+    EXPECT_FALSE(d.style("c")->hasClipRect);
+}
+
 TEST(Cascade, BorderShorthandReadsTheWidth) {
     StyledDoc d("<!doctype html><div id=a>x</div>", "#a { border: 2px solid #888; }");
     EXPECT_FLOAT_EQ(d.style("a")->borderTopWidth, 2.0f);

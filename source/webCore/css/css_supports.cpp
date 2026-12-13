@@ -41,7 +41,7 @@ const std::unordered_set<std::string>& knownProperties() {
         "outline-offset", "outline-style", "outline-width", "overflow", "overflow-x", "overflow-y",
         "padding", "padding-bottom", "padding-left", "padding-right", "padding-top", "place-content",
         "place-items", "place-self", "pointer-events", "position", "right", "row-gap", "table-layout", "text-align",
-        "text-decoration", "text-decoration-line", "text-overflow", "text-transform", "top",
+        "text-decoration", "text-decoration-line", "clip", "text-overflow", "text-transform", "top",
         "transform", "transition", "user-select", "vertical-align", "visibility",
         "-webkit-appearance", "-webkit-backdrop-filter", "-webkit-user-select", "white-space",
         "width", "will-change", "word-spacing", "z-index",

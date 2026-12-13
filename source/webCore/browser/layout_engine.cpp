@@ -3052,6 +3052,31 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
     TransformScope transformed(box, screenX, screenY);
     if (transformed.flat) return;
 
+    // clip: rect(): the box and everything in it are drawn only inside the
+    // rectangle; an empty one hides them (a skip link until it has focus)
+    struct ClipRectScope {
+        bool pushed = false;
+        ~ClipRectScope() {
+            if (!pushed) return;
+            if (s_pop_clip) s_pop_clip();
+            t_clipStack.pop_back();
+        }
+    } clipRectScope;
+    if (box.hasClipRect) {
+        auto edge = [](float v, float fallback) { return std::isnan(v) ? fallback : v; };
+        ClipRect clip{screenX + edge(box.clipLeft, 0), screenY + edge(box.clipTop, 0),
+                      screenX + edge(box.clipRight, box.width), screenY + edge(box.clipBottom, box.height)};
+        if (!t_clipStack.empty()) {
+            const ClipRect& outer = t_clipStack.back();
+            clip = {std::max(clip.x0, outer.x0), std::max(clip.y0, outer.y0),
+                    std::min(clip.x1, outer.x1), std::min(clip.y1, outer.y1)};
+        }
+        if (clip.x1 - clip.x0 < 0.5f || clip.y1 - clip.y0 < 0.5f) return;
+        t_clipStack.push_back(clip);
+        if (s_push_clip) s_push_clip(clip.x0, clip.y0, clip.x1 - clip.x0, clip.y1 - clip.y0);
+        clipRectScope.pushed = true;
+    }
+
     if (box.visibilityHidden) {
         // visibility:hidden — skip painting this box but still paint children
         // (children inherit visibility but can override to visible)

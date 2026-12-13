@@ -271,6 +271,10 @@ struct LayoutBox {
     
     // Visibility: hidden (takes space in layout but not painted)
     bool visibilityHidden = false;
+    /// clip: rect() of an absolutely positioned box: px from its border box's
+    /// top left corner; NaN is an auto edge (that side of the border box)
+    bool hasClipRect = false;
+    float clipTop = 0, clipRight = 0, clipBottom = 0, clipLeft = 0;
     
     // Flex container properties
     int justifyContent = 0; // 0=start, 1=end, 2=center, 3=space-between, 4=space-around, 5=space-evenly

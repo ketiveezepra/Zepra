@@ -278,6 +278,10 @@ public:
     DisplayValue display = DisplayValue::Inline;
     PositionValue position = PositionValue::Static;
     Visibility visibility = Visibility::Visible;
+    /// clip: rect(top, right, bottom, left) on an absolutely positioned box
+    /// (CSS 2.1 §11.1.2); an Auto edge is the border box's own
+    bool hasClipRect = false;
+    CSSLength clipTop, clipRight, clipBottom, clipLeft;
     BoxSizing boxSizing = BoxSizing::ContentBox;
     float opacity = 1.0f;
 

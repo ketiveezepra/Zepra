@@ -58,6 +58,16 @@ TEST_F(LanguageGaps, PrivateNamesAreHidden) {
     EXPECT_EQ(run("class A{#x=1; y=2} var a=new A; r=JSON.stringify(a)+Object.keys(a).length;"), "{\"y\":2}1");
 }
 
+// A function declared in a block can call one declared after it in the same
+// block (Bing's inline script: "st is not defined")
+TEST_F(LanguageGaps, BlockFunctionsSeeLaterBlockFunctions) {
+    EXPECT_EQ(run("{ function a() { return b(); } function b() { return 2; } r = String(a()); }"), "2");
+    EXPECT_EQ(run("r = String((function () { 'use strict'; { function a() { return b() + 1; }"
+                  " function b() { return 3; } var keep = a; } return keep(); })());"), "4");
+    EXPECT_EQ(run("var out = []; for (var i = 0; i < 2; i++) { function f() { return g(); } function g() { return i; }"
+                  " out.push(f()); } r = out.join();"), "0,1");
+}
+
 TEST_F(LanguageGaps, PrivateIn) {
     EXPECT_EQ(run("class A{#x; static has(o){return #x in o}} r=A.has(new A)+','+A.has({});"), "true,false");
 }

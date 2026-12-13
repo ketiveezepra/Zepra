@@ -608,6 +608,52 @@ TEST(FetchBindings, AbortedXhrAndClosedPageDropResponses) {
     done(std::move(response));   // must not touch the destroyed context
 }
 
+// img.src set from a script loads the image: complete, naturalWidth/Height
+// and load/error, also for an image outside the document (Bing shows its
+// result favicons once their load event fires)
+TEST(FetchBindings, ScriptImagesLoadAndFireEvents) {
+    Page page(kPage);
+    FakeNetwork net;
+    net.install(*page.script);
+    page.eval("var a = new Image(); a.onload = function () { console.log('load ' + a.naturalWidth + 'x' + a.naturalHeight"
+              " + ' ' + a.width + ' ' + a.complete); }; a.src = '/a.png';"
+              "var b = document.createElement('img'); b.addEventListener('error', function () { console.log('error ' + b.complete); });"
+              "b.src = '/missing.png'; console.log('loading ' + a.complete);");
+    ASSERT_EQ(net.requests.size(), 2u);
+    EXPECT_EQ(net.requests[0].url, "/a.png");
+    ASSERT_EQ(page.console.size(), 1u);
+    EXPECT_EQ(page.console[0], "log: loading false");
+
+    // A PNG's signature and IHDR: 4 x 3
+    std::string png("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x04\0\0\0\x03", 24);
+    net.answer(0, 200, png, "image/png");
+    net.answer(1, 404, "not found", "text/html");
+    page.script->processTimers();
+    ASSERT_EQ(page.console.size(), 3u);
+    EXPECT_EQ(page.console[1], "log: load 4x3 4 true");
+    EXPECT_EQ(page.console[2], "log: error true");
+}
+
+TEST(FetchBindings, ScriptImageDataUrlsAndReplacedSources) {
+    Page page(kPage);
+    FakeNetwork net;
+    net.install(*page.script);
+    // A data: URL needs no network; a src set again drops the older load
+    page.eval("var g = new Image(); g.onload = function () { console.log('gif ' + g.naturalWidth + 'x' + g.naturalHeight); };"
+              "g.src = '/first.png'; g.src = 'data:image/gif;base64,R0lGODlhAgADAAAAACw=';"
+              "var s = new Image(); s.onload = function () { console.log('svg ' + s.naturalWidth + 'x' + s.naturalHeight); };"
+              "s.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 16\"></svg>');"
+              "var e = new Image(); e.onerror = function () { console.log('empty error'); }; e.src = '';");
+    ASSERT_EQ(net.requests.size(), 1u) << "only /first.png goes to the network";
+    EXPECT_TRUE(page.console.empty()) << "events fire as tasks, never during src=";
+    net.answer(0, 200, std::string("GIF89a\x09\0\x09\0", 10), "image/gif");
+    page.script->processTimers();
+    ASSERT_EQ(page.console.size(), 3u);
+    EXPECT_EQ(page.console[0], "log: gif 2x3");
+    EXPECT_EQ(page.console[1], "log: svg 32x16");
+    EXPECT_EQ(page.console[2], "log: empty error");
+}
+
 TEST(FetchBindings, WithoutAHandlerFetchRejects) {
     Page page(kPage);
     page.eval("fetch('/x').catch(function(e) { console.log('no net: ' + e.message); });");
