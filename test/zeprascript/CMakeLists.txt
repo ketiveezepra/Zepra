@@ -27,6 +27,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/parser_tests.cpp
     unit/vm_tests.cpp
     unit/gc_tests.cpp
+    unit/gc_cell_tests.cpp
     unit/builtin_tests.cpp
     unit/typed_array_tests.cpp
     unit/url_tests.cpp

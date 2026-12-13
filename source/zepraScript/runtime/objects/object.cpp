@@ -433,6 +433,18 @@ void Object::setLength(size_t len) {
     elements_.resize(len, Value::undefined());
 }
 
+void Object::trace(Tracer& tracer) const {
+    tracer.cell(prototype_);
+    tracer.mapValues(properties_);
+    for (const auto& [_, desc] : descriptors_) {
+        tracer.value(desc.value);
+        tracer.value(desc.getter);
+        tracer.value(desc.setter);
+    }
+    tracer.values(elements_);
+    tracer.mapValues(internalSlots_);
+}
+
 void Object::markGC() {
     if (gcMarked_) return;
     gcMarked_ = true;

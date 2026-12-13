@@ -32,7 +32,7 @@ class Context;
  * An upvalue is either "open" (pointing to a stack slot) or 
  * "closed" (containing the captured value directly).
  */
-class RuntimeUpvalue {
+class RuntimeUpvalue : public GCCell {
 public:
     explicit RuntimeUpvalue(Value* location) 
         : location_(location), closed_(Value::undefined()), isClosed_(false) {}
@@ -70,6 +70,11 @@ public:
     
     // Linked list for open upvalues
     RuntimeUpvalue* next = nullptr;
+
+    // An open upvalue's slot is on a VM stack, which is traced as a root
+    void trace(Tracer& tracer) const override {
+        if (isClosed_) tracer.value(closed_);
+    }
     
 private:
     Value* location_;   // Points to stack slot when open
@@ -309,6 +314,10 @@ private:
     uint32_t sourceLine_ = 0;
     FrameLayout layout_;
     bool hasLayout_ = false;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override;  // in function.cpp (needs the bytecode chunk)
 };
 
 /**

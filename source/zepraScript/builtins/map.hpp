@@ -62,6 +62,16 @@ private:
     std::unordered_map<CollectionKey, size_t, CollectionKeyHash> index_;
     size_t live_ = 0;
     int walking_ = 0;  // forEach calls in progress; entries_ must not move meanwhile
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        for (const auto& e : entries_) {
+            tracer.value(e.key);
+            tracer.value(e.value);
+        }
+    }
 };
 
 /**

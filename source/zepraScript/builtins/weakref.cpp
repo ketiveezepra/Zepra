@@ -99,6 +99,15 @@ public:
 private:
     Function* callback_;
     std::vector<Registration> registrations_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    // Targets and tokens are weak; held values are strong
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(callback_);
+        for (const auto& r : registrations_) tracer.value(r.heldValue);
+    }
 };
 
 // =============================================================================

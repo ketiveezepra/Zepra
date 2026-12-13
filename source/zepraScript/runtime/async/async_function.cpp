@@ -222,4 +222,9 @@ Promise* AwaitHandler::toPromise(const Value& value) {
     return Promise::resolved(value);
 }
 
+void AsyncFunction::trace(Tracer& tracer) const {
+    Function::trace(tracer);
+    if (currentContext_) currentContext_->trace(tracer);
+}
+
 } // namespace Zepra::Runtime

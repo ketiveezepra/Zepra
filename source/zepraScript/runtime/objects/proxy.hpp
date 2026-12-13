@@ -86,6 +86,14 @@ private:
     Object* target_;
     Object* handler_;
     bool revoked_ = false;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(target_);
+        tracer.cell(handler_);
+    }
 };
 
 /**
@@ -112,6 +120,13 @@ public:
 
 private:
     Proxy* inner_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override {
+        Function::trace(tracer);
+        tracer.cell(inner_);
+    }
 };
 
 /**

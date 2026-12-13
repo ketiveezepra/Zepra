@@ -16,6 +16,7 @@
 #include <functional>
 
 #include "value.hpp"
+#include "runtime/objects/gc_cell.hpp"
 
 namespace Zepra::Runtime {
 
@@ -137,10 +138,14 @@ enum class ObjectType : uint8 {
  * 
  * Uses hidden classes for property access optimization.
  */
-class Object {
+class Object : public GCCell {
 public:
     explicit Object(ObjectType type = ObjectType::Ordinary);
     virtual ~Object() = default;
+
+    /// Prototype, properties, accessors, elements and internal slots.
+    /// A subclass that holds more cells or values overrides this and calls it.
+    void trace(Tracer& tracer) const override;
     
     ObjectType objectType() const { return objectType_; }
     
@@ -358,6 +363,13 @@ public:
     bool includes(const std::string& search, size_t start = 0) const;
     bool startsWith(const std::string& prefix, size_t start = 0) const;
     bool endsWith(const std::string& suffix) const;
+
+    // An unflattened rope holds its two halves
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(left_);
+        tracer.cell(right_);
+    }
     
 private:
     static bool asciiText(const std::string& text);
@@ -471,6 +483,13 @@ private:
     std::string name_;
     Value cause_;
     std::string stack_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(cause_);
+    }
 };
 
 /**
@@ -526,6 +545,14 @@ private:
     
     CleanupCallback callback_;
     std::vector<Registration> registrations_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    // Targets are weak; held values are strong
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        for (const auto& r : registrations_) tracer.value(r.heldValue);
+    }
 };
 
 /**

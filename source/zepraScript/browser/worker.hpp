@@ -100,6 +100,13 @@ private:
     std::string scriptUrl_;
     std::string name_;
     Object* port_ = nullptr;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(port_);
+    }
 };
 
 /**

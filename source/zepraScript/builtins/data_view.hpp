@@ -65,6 +65,13 @@ private:
     
     template<typename T>
     void writeValue(size_t offset, T value, bool littleEndian);
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(buffer_);
+    }
 };
 
 /**

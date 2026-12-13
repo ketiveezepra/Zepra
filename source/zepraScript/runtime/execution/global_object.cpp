@@ -809,4 +809,15 @@ void GlobalObject::initializeGlobalFunctions() {
     set("WebAssembly", Value::object(wasmNS));
 }
 
+void GlobalObject::trace(Tracer& tracer) const {
+    Object::trace(tracer);
+    tracer.cells(std::initializer_list<const GCCell*>{
+        objectConstructor_, arrayConstructor_, stringConstructor_, numberConstructor_,
+        booleanConstructor_, functionConstructor_, errorConstructor_, typeErrorConstructor_,
+        syntaxErrorConstructor_, referenceErrorConstructor_, rangeErrorConstructor_,
+        objectPrototype_, arrayPrototype_, stringPrototype_, numberPrototype_,
+        booleanPrototype_, functionPrototype_, errorPrototype_, mathObject_, jsonObject_,
+        consoleObject_});
+}
+
 } // namespace Zepra::Runtime

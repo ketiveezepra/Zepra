@@ -38,6 +38,14 @@ public:
 private:
     // Using raw pointer as key - GC will need to clean up dead entries
     std::unordered_map<Object*, Value> entries_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    // An entry lives while its key does
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        for (const auto& [key, value] : entries_) tracer.ephemeron(key, value);
+    }
 };
 
 /**

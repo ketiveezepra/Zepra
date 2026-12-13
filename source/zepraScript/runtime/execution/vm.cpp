@@ -223,6 +223,14 @@ public:
     Array* snapshot_ = nullptr;
     size_t position_ = 0;
     bool done_ = false;
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(source_);
+        tracer.value(nextMethod_);
+        tracer.cell(snapshot_);
+    }
 };
 
 } // namespace

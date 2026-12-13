@@ -406,6 +406,15 @@ private:
     void resolveImports(const ImportObject& imports);
     void buildExports();
     void executeStartFunction();
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(exports_);
+        tracer.values(importedFuncs_);
+        tracer.values(functions_);
+    }
 };
 
 // =============================================================================
