@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Crash recovery, end to end (plan Step 1.3):
-#   1. open three tabs, kill -9 the browser
-#   2. the next start offers to restore them; zepra://restore-session reopens all three
+#   1. open ten tabs (exit criterion 4), kill -9 the browser
+#   2. the next start offers to restore them; zepra://restore-session reopens all ten
 #   3. Ctrl+Q quits cleanly, and the start after that offers nothing
 #
 # Usage: tools/beta-sweep/crash-recovery.sh [--bin PATH]
@@ -45,9 +45,10 @@ for n in $(seq 160 220); do
 done
 [ -n "$display" ] || { echo "FAIL: no X display"; exit 1; }
 
-# Three local pages (no network)
+# Local pages (no network)
+tabs=10
 mkdir -p "$work/pages" "$work/home" "$work/config" "$work/data" "$work/cache"
-for p in one two three; do
+for p in $(seq 1 "$tabs"); do
     printf '<!DOCTYPE html><title>Page %s</title><h1>Page %s</h1>\n' "$p" "$p" > "$work/pages/$p.html"
 done
 page() { echo "file://$work/pages/$1.html"; }
@@ -85,23 +86,22 @@ open_tab() { keys key ctrl+t; sleep 0.5; keys type "$1"; keys key Return; sleep 
 session_has() { grep -aqF "$1" "$profile/session.tsv"; }
 
 # --- 1. Three tabs, then kill -9 ---------------------------------------------
-start_browser "$work/run1.log" "$(page one)"
-open_tab "$(page two)"
-open_tab "$(page three)"
+start_browser "$work/run1.log" "$(page 1)"
+for p in $(seq 2 "$tabs"); do open_tab "$(page "$p")"; done
 sleep 2   # the session is saved about once a second
-check "session saved while browsing (3 tabs, not clean)" \
-    bash -c "grep -ac '^tab' '$profile/session.tsv' | grep -qx 3 && grep -aqx 'clean	0' '$profile/session.tsv'"
+check "session saved while browsing ($tabs tabs, not clean)" \
+    bash -c "grep -ac '^tab' '$profile/session.tsv' | grep -qx $tabs && grep -aqx 'clean	0' '$profile/session.tsv'"
 kill -9 "$browser_pid"; wait "$browser_pid" 2>/dev/null; browser_pid=""
 
 # --- 2. The next start offers them; restoring reopens all three ---------------
 start_browser "$work/run2.log" zepra://start
-check "offer after kill -9" grep -aq "offering to restore 3 tabs" "$work/run2.log"
+check "offer after kill -9" grep -aq "offering to restore $tabs tabs" "$work/run2.log"
 keys key ctrl+l; sleep 0.3
 keys type zepra://restore-session; keys key Return; sleep 3
-check "restored 3 tabs" grep -aq "\[Session\] Restored 3 tabs" "$work/run2.log"
-check "restored tabs saved again" bash -c "grep -aqF '$(page one)' '$profile/session.tsv' && \
-    grep -aqF '$(page two)' '$profile/session.tsv' && grep -aqF '$(page three)' '$profile/session.tsv'"
-check "page three loaded again" grep -aqF "$(page three)" "$work/run2.log"
+check "restored $tabs tabs" grep -aq "\[Session\] Restored $tabs tabs" "$work/run2.log"
+all_saved() { for p in $(seq 1 "$tabs"); do grep -aqF "$(page "$p")" "$profile/session.tsv" || return 1; done; }
+check "all $tabs restored tabs saved again" all_saved
+check "the active tab ($tabs) loaded again" grep -aqF "$(page "$tabs")" "$work/run2.log"
 
 # --- 3. Ctrl+Q is a clean exit; the next start offers nothing ---------------
 keys key ctrl+q
