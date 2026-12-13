@@ -21,6 +21,13 @@
 
 namespace Zepra::WebCore {
 
+// A character of a CSS name: ASCII letters, digits, - and _, and any
+// non-ASCII character (each byte of its UTF-8 form): ".café", "#über"
+static bool identChar(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) || c == '-' || c == '_' || u >= 0x80;
+}
+
 InteractionState& interactionState() {
     static InteractionState state;
     return state;
@@ -164,33 +171,66 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
         buildIndex(sheets);
     }
     
-    // Collect candidate rule indices from the index
-    std::vector<bool> checked(indexedRules_.size(), false);
-    auto tryMatch = [&](size_t idx) {
-        if (idx >= indexedRules_.size() || checked[idx]) return;
-        checked[idx] = true;
-        const auto& ir = indexedRules_[idx];
-        Selector::Specificity specificity{0, 0, 0};
-        if (ir.rule->mediaMatches() && ir.rule->containerMatches(element) && ruleMatches(element, ir, specificity)) {
-            MatchedRule match;
-            match.rule = ir.rule;
-            match.origin = ir.origin;
-            match.specificity = specificity;
-            match.order = ir.order;
-            match.layer = ir.layer;
-            matched.push_back(match);
+    // The rules for the element, or for the pseudo-element being matched
+    const SelectorIndex* index = &index_;
+    if (!pseudoElement_.empty()) {
+        auto found = pseudoIndex_.find(pseudoElement_);
+        if (found == pseudoIndex_.end()) return matched;
+        index = &found->second;
+    }
+
+    // Each candidate is one group of a rule: a rule is matched when any of
+    // its groups is, with the highest specificity among those
+    std::vector<int> ownSlots;
+    std::vector<uint32_t> ownTouched;
+    const bool nested = matchingRules_;
+    std::vector<int>& ruleSlots = nested ? ownSlots : ruleSlots_;
+    std::vector<uint32_t>& touched = nested ? ownTouched : touchedSlots_;
+    if (ruleSlots.size() != indexedRules_.size()) ruleSlots.assign(indexedRules_.size(), -1);
+    touched.clear();
+    matchingRules_ = true;
+    auto tryMatch = [&](GroupRef ref) {
+        if (ref.rule >= indexedRules_.size()) return;
+        int at = ruleSlots[ref.rule];
+        if (at == -2) return;
+        const auto& ir = indexedRules_[ref.rule];
+        const SelectorGroup& group = ir.groups[ref.group];
+        if (at >= 0 && !(matched[at].specificity < group.specificity)) return;
+        if (!groupMatches(element, group)) return;
+        if (at >= 0) {
+            matched[at].specificity = group.specificity;
+            return;
         }
+        touched.push_back(ref.rule);
+        // The selector first: it rules out most candidates, and media
+        // queries are evaluated anew on each call
+        if (!ir.rule->mediaMatches() || !ir.rule->containerMatches(element)) {
+            ruleSlots[ref.rule] = -2;
+            return;
+        }
+        MatchedRule match;
+        match.rule = ir.rule;
+        match.origin = ir.origin;
+        match.specificity = group.specificity;
+        match.order = ir.order;
+        match.layer = ir.layer;
+        ruleSlots[ref.rule] = static_cast<int>(matched.size());
+        matched.push_back(match);
     };
     
     // Lookup by element's classes
     const std::string& classes = element->attributeRef("class");
-    if (!classes.empty()) {
-        std::istringstream ss(classes);
+    if (!classes.empty() && !index->byClass.empty()) {
         std::string cls;
-        while (ss >> cls) {
-            auto it = index_.byClass.find(cls);
-            if (it != index_.byClass.end()) {
-                for (size_t idx : it->second) tryMatch(idx);
+        for (size_t i = 0, n = classes.size(); i < n;) {
+            while (i < n && std::isspace(static_cast<unsigned char>(classes[i]))) i++;
+            size_t start = i;
+            while (i < n && !std::isspace(static_cast<unsigned char>(classes[i]))) i++;
+            if (i == start) break;
+            cls.assign(classes, start, i - start);
+            auto it = index->byClass.find(cls);
+            if (it != index->byClass.end()) {
+                for (GroupRef ref : it->second) tryMatch(ref);
             }
         }
     }
@@ -199,24 +239,25 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
     std::string tag = element->tagName();
     std::transform(tag.begin(), tag.end(), tag.begin(), ::tolower);
     {
-        auto it = index_.byTag.find(tag);
-        if (it != index_.byTag.end()) {
-            for (size_t idx : it->second) tryMatch(idx);
+        auto it = index->byTag.find(tag);
+        if (it != index->byTag.end()) {
+            for (GroupRef ref : it->second) tryMatch(ref);
         }
     }
     
     // Lookup by ID
     const std::string& id = element->attributeRef("id");
     if (!id.empty()) {
-        auto it = index_.byId.find(id);
-        if (it != index_.byId.end()) {
-            for (size_t idx : it->second) tryMatch(idx);
+        auto it = index->byId.find(id);
+        if (it != index->byId.end()) {
+            for (GroupRef ref : it->second) tryMatch(ref);
         }
     }
     
     // Always check universal/complex selectors
-    for (size_t idx : index_.universal) tryMatch(idx);
-    
+    for (GroupRef ref : index->universal) tryMatch(ref);
+    for (uint32_t rule : touched) ruleSlots[rule] = -1;
+    matchingRules_ = nested;
     return matched;
 }
 
@@ -227,6 +268,7 @@ void CSSCascade::buildIndex(
     index_.byTag.clear();
     index_.byId.clear();
     index_.universal.clear();
+    pseudoIndex_.clear();
     indexedRules_.clear();
     
     size_t ruleOrder = 0;
@@ -264,10 +306,17 @@ void CSSCascade::buildIndex(
                     if (b != std::string::npos) {
                         size_t e = part.find_last_not_of(" \t\n\r");
                         std::string group = part.substr(b, e - b + 1);
-                        indexSelector(group, ruleIdx);
                         SelectorGroup split;
                         split.pseudoElement = splitPseudoElement(group, split.selector);
+                        // A group ending in a pseudo-element styles only that:
+                        // it is looked up when that pseudo-element is matched
+                        GroupRef ref{static_cast<uint32_t>(ruleIdx),
+                                     static_cast<uint32_t>(indexedRules_[ruleIdx].groups.size())};
+                        indexSelector(group, ref,
+                                      split.pseudoElement.empty() ? index_ : pseudoIndex_[split.pseudoElement]);
                         split.specificity = calculateSpecificity(group);
+                        if (!split.selector.empty())
+                            split.tokens = std::make_shared<const GroupTokens>(parseGroupTokens(split.selector));
                         indexedRules_[ruleIdx].groups.push_back(std::move(split));
                     }
                     partStart = c + 1;
@@ -279,7 +328,7 @@ void CSSCascade::buildIndex(
     indexed_ = true;
 }
 
-void CSSCascade::indexSelector(const std::string& selector, size_t ruleIdx) {
+void CSSCascade::indexSelector(const std::string& selector, GroupRef ruleIdx, SelectorIndex& into) {
     // Extract the rightmost (key) compound selector for indexing.
     // For "div > .foo .bar" the key selector is ".bar".
     // We extract class, id, and tag tokens from the rightmost part.
@@ -303,7 +352,7 @@ void CSSCascade::indexSelector(const std::string& selector, size_t ruleIdx) {
     key = selector.substr(start, last - start);
     
     // Now extract tokens from key selector
-    bool indexed = false;
+    std::string id, klass, tag;
     size_t k = 0;
     size_t klen = key.size();
     
@@ -316,28 +365,23 @@ void CSSCascade::indexSelector(const std::string& selector, size_t ruleIdx) {
                 if (key[k] == '\\' && k + 1 < klen) {
                     className += key[k + 1];
                     k += 2;
-                } else if (std::isalnum(key[k]) || key[k] == '-' || key[k] == '_') {
+                } else if (identChar(key[k])) {
                     className += key[k];
                     k++;
                 } else {
                     break;
                 }
             }
-            if (!className.empty()) {
-                index_.byClass[className].push_back(ruleIdx);
-                indexed = true;
-            }
+            if (!className.empty() && klass.empty()) klass = className;
         } else if (key[k] == '#') {
             // ID selector
             k++;
             std::string idVal;
-            while (k < klen && (std::isalnum(key[k]) || key[k] == '-' || key[k] == '_')) {
+            while (k < klen && identChar(key[k])) {
                 idVal += key[k++];
             }
-            if (!idVal.empty()) {
-                index_.byId[idVal].push_back(ruleIdx);
-                indexed = true;
-            }
+            // An escaped id ("#a\\:b") is not read whole here: not a key
+            if (!idVal.empty() && !(k < klen && key[k] == '\\')) id = idVal;
         } else if (key[k] == '[' || key[k] == ':') {
             // Attribute or pseudo selector — skip over
             if (key[k] == '[') {
@@ -358,24 +402,26 @@ void CSSCascade::indexSelector(const std::string& selector, size_t ruleIdx) {
             }
         } else if (key[k] == '*') {
             k++;
-        } else if (std::isalnum(key[k]) || key[k] == '-' || key[k] == '_') {
+        } else if (identChar(key[k])) {
             // Tag selector
             std::string tagName;
-            while (k < klen && (std::isalnum(key[k]) || key[k] == '-' || key[k] == '_')) {
+            while (k < klen && identChar(key[k])) {
                 tagName += key[k++];
             }
             std::transform(tagName.begin(), tagName.end(), tagName.begin(), ::tolower);
-            index_.byTag[tagName].push_back(ruleIdx);
-            indexed = true;
+            tag = tagName;
         } else {
             k++;
         }
     }
     
-    // If we couldn't extract any indexable token, add to universal list
-    if (!indexed) {
-        index_.universal.push_back(ruleIdx);
-    }
+    // The element must have every one of them, so one list is enough: the
+    // most selective. Filed under each, a rule like "a.external" was tested
+    // against every link on the page.
+    if (!id.empty()) into.byId[id].push_back(ruleIdx);
+    else if (!klass.empty()) into.byClass[klass].push_back(ruleIdx);
+    else if (!tag.empty()) into.byTag[tag].push_back(ruleIdx);
+    else into.universal.push_back(ruleIdx);
 }
 
 std::unordered_map<std::string, unsigned> CSSCascade::layerRanks(
@@ -540,30 +586,21 @@ bool CSSCascade::selectorMatches(DOMElement* element, const std::string& selecto
     return false;
 }
 
-bool CSSCascade::ruleMatches(DOMElement* element, const IndexedRule& rule, Selector::Specificity& specificity) {
+bool CSSCascade::groupMatches(DOMElement* element, const SelectorGroup& group) {
     if (!element) return false;
-    bool any = false;
-    for (const SelectorGroup& group : rule.groups) {
-        // The specificity is the highest of the groups that match: a later
-        // group can only change the result when it is more specific
-        if (any && !(specificity < group.specificity)) continue;
-        bool matched;
-        if (pseudoElement_.empty()) {
-            // A group ending in a pseudo-element styles that, not the element
-            matched = group.pseudoElement.empty() && selectorGroupMatches(element, group.selector);
-        } else {
-            if (group.pseudoElement != pseudoElement_) continue;
-            std::string saved;
-            saved.swap(pseudoElement_);
-            matched = group.selector.empty() || selectorGroupMatches(element, group.selector);
-            pseudoElement_.swap(saved);
-        }
-        if (matched) {
-            specificity = group.specificity;
-            any = true;
-        }
+    auto groupMatch = [&] {
+        return group.tokens ? selectorGroupMatches(element, *group.tokens) : selectorGroupMatches(element, group.selector);
+    };
+    if (pseudoElement_.empty()) {
+        // A group ending in a pseudo-element styles that, not the element
+        return group.pseudoElement.empty() && !group.selector.empty() && groupMatch();
     }
-    return any;
+    if (group.pseudoElement != pseudoElement_) return false;
+    std::string saved;
+    saved.swap(pseudoElement_);
+    bool matched = group.selector.empty() || groupMatch();
+    pseudoElement_.swap(saved);
+    return matched;
 }
 
 std::string CSSCascade::splitPseudoElement(const std::string& group, std::string& rest) {
@@ -601,7 +638,11 @@ const CSSCascade::GroupTokens& CSSCascade::groupTokens(const std::string& select
     auto cached = groupTokenCache_.find(selector);
     if (cached != groupTokenCache_.end()) return cached->second;
     if (groupTokenCache_.size() > 50000) groupTokenCache_.clear();
-    GroupTokens& tokens = groupTokenCache_[selector];
+    return groupTokenCache_[selector] = parseGroupTokens(selector);
+}
+
+CSSCascade::GroupTokens CSSCascade::parseGroupTokens(const std::string& selector) {
+    GroupTokens tokens;
     // Tokenize selector into parts separated by combinators
     // "div > .class p.item" → ["div", ">", ".class", " ", "p.item"]
     std::vector<std::string>& parts = tokens.parts;
@@ -660,8 +701,55 @@ const CSSCascade::GroupTokens& CSSCascade::groupTokens(const std::string& select
             parts.push_back(part);
         }
     }
-    
+    tokens.keys.reserve(parts.size());
+    for (const std::string& part : parts) tokens.keys.push_back(parseCompoundKey(part));
+    // A part followed by a descendant or child combinator is matched on an
+    // ancestor of the element (a sibling's ancestors are the element's too)
+    for (size_t p = 0; p + 1 < parts.size() && p < combinators.size(); p++) {
+        if (combinators[p] != ' ' && combinators[p] != '>') continue;
+        const CompoundKey& key = tokens.keys[p];
+        if (!key.usable) continue;
+        if (!key.tag.empty()) tokens.ancestorHashes.push_back(AncestorFilter::hash('t', key.tag.data(), key.tag.size()));
+        if (!key.id.empty()) tokens.ancestorHashes.push_back(AncestorFilter::hash('#', key.id.data(), key.id.size()));
+        for (const std::string& name : key.classes) {
+            if (!name.empty()) tokens.ancestorHashes.push_back(AncestorFilter::hash('.', name.data(), name.size()));
+        }
+    }
     return tokens;
+}
+
+uint64_t CSSCascade::AncestorFilter::hash(char kind, const char* text, size_t length) {
+    // FNV-1a over the kind and the text
+    uint64_t h = 1469598103934665603ull;
+    h = (h ^ static_cast<unsigned char>(kind)) * 1099511628211ull;
+    for (size_t i = 0; i < length; i++) h = (h ^ static_cast<unsigned char>(text[i])) * 1099511628211ull;
+    return h ^ (h >> 29);
+}
+
+const CSSCascade::AncestorFilter& CSSCascade::ancestorFilterFor(const DOMElement* element) {
+    const uint64_t version = domMutationVersion();
+    if (ancestorFilter_.element == element && ancestorFilter_.domVersion == version) return ancestorFilter_;
+    ancestorFilter_ = AncestorFilter();
+    ancestorFilter_.element = element;
+    ancestorFilter_.domVersion = version;
+    // The ancestors the matcher walks: parent elements up to the root
+    for (DOMNode* n = element ? element->parentNode() : nullptr; n && n->nodeType() == NodeType::Element;
+         n = n->parentNode()) {
+        const auto* a = static_cast<const DOMElement*>(n);
+        std::string tag = a->tagName();
+        for (char& c : tag) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        ancestorFilter_.add(AncestorFilter::hash('t', tag.data(), tag.size()));
+        const std::string& id = a->attributeRef("id");
+        if (!id.empty()) ancestorFilter_.add(AncestorFilter::hash('#', id.data(), id.size()));
+        const std::string& classes = a->attributeRef("class");
+        for (size_t i = 0, len = classes.size(); i < len;) {
+            while (i < len && std::isspace(static_cast<unsigned char>(classes[i]))) i++;
+            size_t start = i;
+            while (i < len && !std::isspace(static_cast<unsigned char>(classes[i]))) i++;
+            if (i > start) ancestorFilter_.add(AncestorFilter::hash('.', classes.data() + start, i - start));
+        }
+    }
+    return ancestorFilter_;
 }
 
 // The tag, id and classes a compound selector names, parsed once
@@ -669,16 +757,25 @@ const CSSCascade::CompoundKey& CSSCascade::compoundKey(const std::string& compou
     auto cached = compoundKeyCache_.find(compound);
     if (cached != compoundKeyCache_.end()) return cached->second;
     if (compoundKeyCache_.size() > 50000) compoundKeyCache_.clear();
-    CompoundKey& key = compoundKeyCache_[compound];
-    auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_'; };
+    return compoundKeyCache_[compound] = parseCompoundKey(compound);
+}
+
+CSSCascade::CompoundKey CSSCascade::parseCompoundKey(const std::string& compound) {
+    CompoundKey key;
+    // Anything but a tag, #id and .classes (attributes, pseudo-classes, *,
+    // escapes, characters outside [A-Za-z0-9_-]) needs compoundMatches
+    if (compound.empty()) key.complete = false;
+    auto word = identChar;
     size_t i = 0, len = compound.size();
     while (i < len) {
         char c = compound[i];
-        if (c == '\\') { key.usable = false; break; }
+        if (c == '\\') { key.usable = false; key.complete = false; break; }
         if (c == '[') {
+            key.complete = false;
             while (i < len && compound[i] != ']') i++;
             i++;
         } else if (c == '(') {
+            key.complete = false;
             int depth = 0;
             for (; i < len; i++) {
                 if (compound[i] == '(') depth++;
@@ -687,10 +784,12 @@ const CSSCascade::CompoundKey& CSSCascade::compoundKey(const std::string& compou
         } else if (c == '#' || c == '.') {
             size_t s0 = ++i;
             while (i < len && word(compound[i])) i++;
-            if (i < len && compound[i] == '\\') { key.usable = false; break; }
+            if (i < len && compound[i] == '\\') { key.usable = false; key.complete = false; break; }
             std::string name = compound.substr(s0, i - s0);
+            if (name.empty()) key.complete = false;
             if (c == '#') key.id = name; else key.classes.push_back(name);
         } else if (c == ':') {
+            key.complete = false;
             while (i < len && compound[i] == ':') i++;
             while (i < len && word(compound[i])) i++;   // its argument: the '(' branch
         } else if (i == 0 && word(c)) {
@@ -699,6 +798,7 @@ const CSSCascade::CompoundKey& CSSCascade::compoundKey(const std::string& compou
             key.tag = compound.substr(s0, i - s0);
             for (char& ch : key.tag) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         } else {
+            key.complete = false;
             i++;
         }
     }
@@ -708,8 +808,11 @@ const CSSCascade::CompoundKey& CSSCascade::compoundKey(const std::string& compou
 // Match a single selector group (no commas) — handles combinators
 bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& selector) {
     if (!element || selector.empty()) return false;
-    
-    const GroupTokens& tokens = groupTokens(selector);
+    return selectorGroupMatches(element, groupTokens(selector));
+}
+
+bool CSSCascade::selectorGroupMatches(DOMElement* element, const GroupTokens& tokens) {
+    if (!element) return false;
     if (!tokens.valid) return false;
     const std::vector<std::string>& parts = tokens.parts;
     const std::vector<char>& combinators = tokens.combinators;
@@ -718,11 +821,20 @@ bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& se
     
     // Single compound selector — no combinators
     if (parts.size() == 1) {
-        return compoundSelectorMatches(element, parts[0]);
+        return compoundSelectorMatches(element, parts[0], tokens.keys[0]);
     }
     
+    // An ancestor the selector needs is missing: no walk up the tree. (In
+    // a shadow tree the walk goes on to the host; it is not filtered.)
+    if (!tokens.ancestorHashes.empty() && !shadowScope_) {
+        const AncestorFilter& filter = ancestorFilterFor(element);
+        for (uint64_t h : tokens.ancestorHashes) {
+            if (!filter.mayContain(h)) return false;
+        }
+    }
+
     // Match rightmost part against element, then walk up for combinators
-    if (!compoundSelectorMatches(element, parts.back())) return false;
+    if (!compoundSelectorMatches(element, parts.back(), tokens.keys.back())) return false;
     
     DOMElement* current = element;
     for (int p = (int)parts.size() - 2; p >= 0; p--) {
@@ -734,20 +846,20 @@ bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& se
             current = parentNode ? dynamic_cast<DOMElement*>(parentNode) : nullptr;
             // From the top of a shadow tree its rules reach the host (:host > x)
             if (!current && shadowScope_ && parentNode == shadowScope_) current = shadowScope_->host();
-            if (!current || !compoundSelectorMatches(current, parts[p])) return false;
+            if (!current || !compoundSelectorMatches(current, parts[p], tokens.keys[p])) return false;
         } else if (comb == '+') {
             // Adjacent sibling combinator — previous element sibling must match
             DOMNode* prev = current->previousSibling();
             while (prev && !dynamic_cast<DOMElement*>(prev)) prev = prev->previousSibling();
             current = prev ? dynamic_cast<DOMElement*>(prev) : nullptr;
-            if (!current || !compoundSelectorMatches(current, parts[p])) return false;
+            if (!current || !compoundSelectorMatches(current, parts[p], tokens.keys[p])) return false;
         } else if (comb == '~') {
             // General sibling combinator — any preceding element sibling must match
             DOMNode* sib = current->previousSibling();
             bool found = false;
             while (sib) {
                 auto* sibEl = dynamic_cast<DOMElement*>(sib);
-                if (sibEl && compoundSelectorMatches(sibEl, parts[p])) {
+                if (sibEl && compoundSelectorMatches(sibEl, parts[p], tokens.keys[p])) {
                     current = sibEl;
                     found = true;
                     break;
@@ -762,7 +874,7 @@ bool CSSCascade::selectorGroupMatches(DOMElement* element, const std::string& se
             if (!ancestor && shadowScope_ && parentNode == shadowScope_) ancestor = shadowScope_->host();
             bool found = false;
             while (ancestor) {
-                if (compoundSelectorMatches(ancestor, parts[p])) {
+                if (compoundSelectorMatches(ancestor, parts[p], tokens.keys[p])) {
                     current = ancestor;
                     found = true;
                     break;
@@ -842,13 +954,16 @@ static bool knownPseudoClass(const std::string& name) {
 // Seen from its shadow tree, the host is featureless: only :host,
 // :host() and :host-context() match it (CSS Scoping §3.1)
 bool CSSCascade::compoundSelectorMatches(DOMElement* element, const std::string& compound) {
+    return compoundSelectorMatches(element, compound, compoundKey(compound));
+}
+
+bool CSSCascade::compoundSelectorMatches(DOMElement* element, const std::string& compound, const CompoundKey& key) {
     if (shadowScope_ && !inHostArgument_ && element && element == shadowScope_->host() &&
         compound.find(":host") == std::string::npos) {
         return false;
     }
     if (!element) return false;
     // The tag, id and classes it names rule most elements out without parsing
-    const CompoundKey& key = compoundKey(compound);
     if (key.usable) {
         if (!key.id.empty() && element->attributeRef("id") != key.id) return false;
         if (!key.classes.empty()) {
@@ -865,12 +980,13 @@ bool CSSCascade::compoundSelectorMatches(DOMElement* element, const std::string&
             }
         }
         if (!key.tag.empty()) {
-            const std::string tag = element->tagName();
+            const std::string& tag = element->tagName();
             if (tag.size() != key.tag.size()) return false;
             for (size_t k = 0; k < tag.size(); k++) {
                 if (std::tolower(static_cast<unsigned char>(tag[k])) != key.tag[k]) return false;
             }
         }
+        if (key.complete) return true;
     }
     return compoundMatches(element, compound);
 }
@@ -890,7 +1006,7 @@ bool CSSCascade::compoundMatches(DOMElement* element, const std::string& compoun
             // ID selector
             i++;
             size_t s = i;
-            while (i < len && (std::isalnum(compound[i]) || compound[i] == '-' || compound[i] == '_')) i++;
+            while (i < len && identChar(compound[i])) i++;
             std::string id = compound.substr(s, i - s);
             if (element->attributeRef("id") != id) return false;
         }
@@ -902,7 +1018,7 @@ bool CSSCascade::compoundMatches(DOMElement* element, const std::string& compoun
                 if (compound[i] == '\\' && i + 1 < len) {
                     className += compound[i + 1]; // Escaped character is literal
                     i += 2;
-                } else if (std::isalnum(compound[i]) || compound[i] == '-' || compound[i] == '_') {
+                } else if (identChar(compound[i])) {
                     className += compound[i];
                     i++;
                 } else {
@@ -1225,10 +1341,10 @@ bool CSSCascade::compoundMatches(DOMElement* element, const std::string& compoun
                 return false;
             }
         }
-        else if (std::isalnum(compound[i]) || compound[i] == '-' || compound[i] == '_') {
+        else if (identChar(compound[i])) {
             // Tag selector
             size_t s = i;
-            while (i < len && (std::isalnum(compound[i]) || compound[i] == '-' || compound[i] == '_')) i++;
+            while (i < len && identChar(compound[i])) i++;
             std::string tag = compound.substr(s, i - s);
             std::string elemTag = element->tagName();
             // Case-insensitive comparison

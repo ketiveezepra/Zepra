@@ -4768,6 +4768,21 @@ static float pageViewportHeight() {
     return (float)g_height - TOPBAR_HEIGHT - (g_devTools.visible() ? g_devTools.height() : 0.0f);
 }
 
+// How tall the page is for scrolling (pageContentHeight walks every box, so
+// once per layout pass, not on each of the frame's several reads)
+static float pageHeight() {
+    static const LayoutBox* root = nullptr;
+    static uint64_t pass = ~0ull;
+    static float height = 0;
+    if (!g_layoutRoot) return 0;
+    if (root != g_layoutRoot.get() || pass != g_layoutPass) {
+        root = g_layoutRoot.get();
+        pass = g_layoutPass;
+        height = ZepraBrowser::pageContentHeight(*g_layoutRoot);
+    }
+    return height;
+}
+
 // The page's vertical scrollbar: shown while the page is taller than the
 // viewport, over the right edge of the content area. Like a classic
 // scrollbar it takes its width from the page's layout width (and from the
@@ -4777,7 +4792,7 @@ static constexpr float kPageScrollbarWidth = 15;
 static float pageScrollbarWidth() {
     bool isStart = g_currentUrl == "zepra://start" || g_currentUrl.empty();
     if (isStart || !g_layoutRoot) return 0;
-    return ZepraBrowser::pageContentHeight(*g_layoutRoot) > pageViewportHeight() + 0.5f ? kPageScrollbarWidth : 0;
+    return pageHeight() > pageViewportHeight() + 0.5f ? kPageScrollbarWidth : 0;
 }
 
 // Where the root box goes in the content area and the width it is laid out
@@ -4846,7 +4861,7 @@ public:
     void scrollTo(double, double y) override {
         Tab* tab = activeTab();
         if (!tab || std::isnan(y)) return;
-        float maxScroll = updateLayout() ? std::max(0.0f, ZepraBrowser::pageContentHeight(*g_layoutRoot) - pageViewportHeight()) : 0.0f;
+        float maxScroll = updateLayout() ? std::max(0.0f, pageHeight() - pageViewportHeight()) : 0.0f;
         tab->scrollY = std::clamp((float)y, 0.0f, maxScroll);
     }
     void scrollElementTo(const DOMElement* element, double x, double y) override {
@@ -5767,7 +5782,7 @@ void render() {
     for (const auto& t : g_tabs) { if (t.id == g_activeTabId) { activeTabPtr = &t; break; } }
     if (g_layoutRoot && activeTabPtr && activeTabPtr->url != "zepra://start") {
         float viewportHeight = contentH;
-        float pageHeight = ZepraBrowser::pageContentHeight(*g_layoutRoot);
+        float pageHeight = ::pageHeight();
         if (pageScrollbarWidth() > 0 && pageHeight > viewportHeight) {
             float scrollY = 0;
             for (const auto& tab : g_tabs) {
@@ -6955,7 +6970,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
                 tab.scrollY += shift ? -100 : 100;
                 if (tab.scrollY < 0) tab.scrollY = 0;
                 if (g_layoutRoot) {
-                    float maxS = std::max(0.0f, ZepraBrowser::pageContentHeight(*g_layoutRoot) - (pageViewportHeight()));
+                    float maxS = std::max(0.0f, pageHeight() - (pageViewportHeight()));
                     if (tab.scrollY > maxS) tab.scrollY = maxS;
                 }
                 break;
@@ -6967,7 +6982,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
             if (tab.id == g_activeTabId) {
                 tab.scrollY += g_height - 100;
                 if (g_layoutRoot) {
-                    float maxS = std::max(0.0f, ZepraBrowser::pageContentHeight(*g_layoutRoot) - (pageViewportHeight()));
+                    float maxS = std::max(0.0f, pageHeight() - (pageViewportHeight()));
                     if (tab.scrollY > maxS) tab.scrollY = maxS;
                 }
                 break;
@@ -6987,7 +7002,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         // Ctrl+End - Scroll to bottom
         for (Tab& tab : g_tabs) {
             if (tab.id == g_activeTabId) {
-                if (g_layoutRoot) tab.scrollY = std::max(0.0f, ZepraBrowser::pageContentHeight(*g_layoutRoot) - (pageViewportHeight()));
+                if (g_layoutRoot) tab.scrollY = std::max(0.0f, pageHeight() - (pageViewportHeight()));
                 break;
             }
         }
@@ -7389,7 +7404,7 @@ void handleNXEvent(const NXRender::Event& event) {
                      // Clamp to max scroll (page height - viewport height)
                      if (g_layoutRoot) {
                          float viewH = pageViewportHeight();
-                         float maxScroll = std::max(0.0f, ZepraBrowser::pageContentHeight(*g_layoutRoot) - viewH);
+                         float maxScroll = std::max(0.0f, pageHeight() - viewH);
                          if (tab.scrollY > maxScroll) tab.scrollY = maxScroll;
                      }
                      break;

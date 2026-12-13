@@ -10,7 +10,8 @@
 
 namespace SEL = ZepraBrowser::Selection;
 
-static std::vector<SEL::Run> g_selRuns;        // the last painted page's text
+static std::vector<SEL::Run> g_selRunsCache;   // the last painted page's text (see selRuns)
+static bool g_selRunsStale = true;             // a paint happened since it was collected
 static SEL::Point g_selAnchor, g_selFocus;     // the selection, anchor first
 static bool g_selPressed = false;              // the left button went down on page text
 static bool g_selDragged = false;              // …and moved: it selects, it doesn't click
@@ -25,6 +26,17 @@ static const SEL::WidthFn& selWidth() {
     return width;
 }
 
+// The page's text runs where they were last painted. Collecting them walks
+// every box and measures every run, so it happens when a press, a selection
+// or a copy needs them, not on every frame.
+static const std::vector<SEL::Run>& selRuns() {
+    if (g_selRunsStale && g_layoutRoot) {
+        g_selRunsCache = SEL::collectRuns(*g_layoutRoot, selWidth());
+        g_selRunsStale = false;
+    }
+    return g_selRunsCache;
+}
+
 static bool hasPageSelection() { return g_selAnchor.valid() && g_selFocus.valid() && !(g_selAnchor == g_selFocus); }
 
 static void clearPageSelection() {
@@ -33,25 +45,28 @@ static void clearPageSelection() {
 }
 
 static std::string pageSelectionText() {
-    return hasPageSelection() ? SEL::textBetween(g_selRuns, g_selAnchor, g_selFocus) : "";
+    return hasPageSelection() ? SEL::textBetween(selRuns(), g_selAnchor, g_selFocus) : "";
 }
 
 static void selectAllPageText() {
-    g_selAnchor = SEL::startOf(g_selRuns);
-    g_selFocus = SEL::endOf(g_selRuns);
+    g_selAnchor = SEL::startOf(selRuns());
+    g_selFocus = SEL::endOf(selRuns());
 }
 
 // After the page paints: its text where it was drawn, and the highlight over it
 static void paintPageSelection(float top, float bottom) {
     if (!g_layoutRoot) return;
-    g_selRuns = SEL::collectRuns(*g_layoutRoot, selWidth());
-    if ((g_selAnchor.valid() && g_selAnchor.run >= (int)g_selRuns.size()) ||
-        (g_selFocus.valid() && g_selFocus.run >= (int)g_selRuns.size())) {
+    g_selRunsStale = true;
+    // Nothing selected and no drag selecting: nothing to collect or paint
+    if (!hasPageSelection() && !g_selPressed) return;
+    const auto& runs = selRuns();
+    if ((g_selAnchor.valid() && g_selAnchor.run >= (int)runs.size()) ||
+        (g_selFocus.valid() && g_selFocus.run >= (int)runs.size())) {
         clearPageSelection();   // the page changed under it
         return;
     }
     if (!hasPageSelection()) return;
-    for (const auto& r : SEL::highlightRects(g_selRuns, g_selAnchor, g_selFocus, selWidth())) {
+    for (const auto& r : SEL::highlightRects(runs, g_selAnchor, g_selFocus, selWidth())) {
         float y1 = std::max(r.y, top), y2 = std::min(r.y + r.h, bottom);
         if (y2 > y1 && r.w > 0) gfx::rect(r.x, y1, r.w, y2 - y1, 0x3B82F6, 80);
     }
@@ -69,18 +84,18 @@ static void pageSelectionPress(float x, float y) {
     g_selPressed = true;
     g_selDragged = false;
 
-    SEL::Point p = SEL::hitTest(g_selRuns, x, y, selWidth());
+    SEL::Point p = SEL::hitTest(selRuns(), x, y, selWidth());
     if (!p.valid()) {
         clearPageSelection();
         return;
     }
     if (g_selClicks == 2) {
-        auto [a, b] = SEL::wordAt(g_selRuns[p.run].text, p.offset);
+        auto [a, b] = SEL::wordAt(selRuns()[p.run].text, p.offset);
         g_selAnchor = {p.run, a};
         g_selFocus = {p.run, b};
     } else if (g_selClicks == 3) {
         g_selAnchor = {p.run, 0};
-        g_selFocus = {p.run, g_selRuns[p.run].text.size()};
+        g_selFocus = {p.run, selRuns()[p.run].text.size()};
     } else {
         g_selAnchor = g_selFocus = p;   // a plain click clears the old selection
     }
@@ -90,7 +105,7 @@ static void pageSelectionMove(float x, float y) {
     if (!g_selPressed || g_selClicks != 1) return;
     if (!g_selDragged && std::fabs(x - g_selPressX) < 3 && std::fabs(y - g_selPressY) < 3) return;
     g_selDragged = true;
-    SEL::Point p = SEL::hitTest(g_selRuns, x, y, selWidth());
+    SEL::Point p = SEL::hitTest(selRuns(), x, y, selWidth());
     if (p.valid()) g_selFocus = p;
 }
 
