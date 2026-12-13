@@ -201,6 +201,17 @@ TEST(Cascade, EverySelectorOfAListMatches) {
     EXPECT_EQ(d.style("b")->color.g, 0xff);
 }
 
+// An empty :is() or :where() matches nothing, and an empty :not() is
+// invalid (GitHub's Primer CSS has ":is(){...position:absolute;width:100%}")
+TEST(Cascade, EmptyFunctionalPseudoClassesMatchNothing) {
+    StyledDoc d("<!doctype html><p id=a class=k>x</p>",
+                ":is() { font-size: 40px; } :where( ) { color: #ff0000; } p:not() { font-size: 30px; }"
+                ":is(.k, ) { color: #00ff00; } :where(p) { font-style: italic; }");
+    EXPECT_FLOAT_EQ(d.style("a")->fontSize, 16.0f);
+    EXPECT_EQ(d.style("a")->color.r, 0x00);
+    EXPECT_EQ(d.style("a")->color.g, 0xff);
+}
+
 TEST(Cascade, BorderShorthandReadsTheWidth) {
     StyledDoc d("<!doctype html><div id=a>x</div>", "#a { border: 2px solid #888; }");
     EXPECT_FLOAT_EQ(d.style("a")->borderTopWidth, 2.0f);
