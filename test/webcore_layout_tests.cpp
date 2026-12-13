@@ -212,6 +212,67 @@ TEST(Cascade, PseudoElementRulesSkipTheElement) {
     EXPECT_FLOAT_EQ(d.style("a")->fontSize, 16.0f);
 }
 
+// The rule index and the ancestor filter (a restyle of Wikipedia took 400 ms)
+
+TEST(Cascade, DescendantAndChildSelectorsNeedTheirAncestors) {
+    StyledDoc d("<!doctype html><nav class='menu x'><ul><li><a id=in>x</a></li></ul></nav>"
+                "<div><ul><li><a id=out>y</a></li></ul></div>",
+                ".menu a { color: #00ff00; } nav > ul a { font-size: 20px; }");
+    EXPECT_EQ(d.style("in")->color.g, 0xff);
+    EXPECT_FLOAT_EQ(d.style("in")->fontSize, 20.0f);
+    EXPECT_NE(d.style("out")->color.g, 0xff);
+    EXPECT_FLOAT_EQ(d.style("out")->fontSize, 16.0f);
+}
+
+TEST(Cascade, SiblingThenDescendantSelectors) {
+    // .a is the sibling of an ancestor, not an ancestor itself
+    StyledDoc d("<!doctype html><div class=a></div><div class=b><span id=s class=c>x</span></div>"
+                "<div class=b><span id=t class=c>y</span></div>",
+                ".a + .b .c { color: #00ff00; }");
+    EXPECT_EQ(d.style("s")->color.g, 0xff);
+    EXPECT_NE(d.style("t")->color.g, 0xff);
+}
+
+TEST(Cascade, AncestorChecksFollowDomChanges) {
+    StyledDoc d("<!doctype html><div id=p><span id=s>x</span></div>", ".on span { color: #00ff00; }");
+    EXPECT_NE(d.style("s")->color.g, 0xff);
+    d.doc->getElementById("p")->setAttribute("class", "on");
+    d.css->invalidate();
+    EXPECT_EQ(d.style("s")->color.g, 0xff);
+}
+
+TEST(Cascade, ARuleTakesItsMostSpecificMatchingGroup) {
+    // "span, #s" is found through span; #s is the group that counts, and
+    // it beats the later .k
+    StyledDoc d("<!doctype html><span id=s class=k>x</span>",
+                "span, #s { color: #00ff00; } .k { color: #ff0000; }");
+    EXPECT_EQ(d.style("s")->color.g, 0xff);
+    EXPECT_EQ(d.style("s")->color.r, 0x00);
+}
+
+TEST(Cascade, ARuleFoundThroughItsClassStillNeedsItsTag) {
+    StyledDoc d("<!doctype html><a id=a class=ext>x</a><span id=b class=ext>y</span>", "a.ext { color: #00ff00; }");
+    EXPECT_EQ(d.style("a")->color.g, 0xff);
+    EXPECT_NE(d.style("b")->color.g, 0xff);
+}
+
+TEST(Cascade, NonAsciiNamesMatch) {
+    StyledDoc d("<!doctype html><p id=a class='café'>x</p><div id='über'><b id=b>y</b></div>",
+                ".café { color: #00ff00; } #über b { font-size: 20px; }");
+    EXPECT_EQ(d.style("a")->color.g, 0xff);
+    EXPECT_FLOAT_EQ(d.style("b")->fontSize, 20.0f);
+}
+
+TEST(Cascade, PseudoElementRulesStyleThePseudoElement) {
+    StyledDoc d("<!doctype html><p id=a class=x>x</p><p id=b>y</p>",
+                ".x::before { content: 'a'; color: #00ff00; } ::after { content: 'b'; font-size: 20px; }");
+    DOMElement* a = d.doc->getElementById("a");
+    EXPECT_EQ(d.css->getPseudoElementStyle(a, "before")->color.g, 0xff);
+    EXPECT_NE(d.style("a")->color.g, 0xff);
+    EXPECT_EQ(d.css->getPseudoElementStyle(d.doc->getElementById("b"), "before")->content, "none");
+    EXPECT_FLOAT_EQ(d.css->getPseudoElementStyle(a, "after")->fontSize, 20.0f);
+}
+
 // ---------------------------------------------------------------------------
 // Math functions and logical properties (Tailwind v4 output)
 // ---------------------------------------------------------------------------

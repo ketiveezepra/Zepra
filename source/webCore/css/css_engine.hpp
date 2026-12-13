@@ -192,10 +192,12 @@ private:
     /// One selector of a rule's list, split once when the index is built:
     /// its text without the trailing pseudo-element, and that pseudo-element
     /// ("" for an element selector)
+    struct GroupTokens;
     struct SelectorGroup {
         std::string selector;
         std::string pseudoElement;
         Selector::Specificity specificity;   // of the whole group
+        std::shared_ptr<const GroupTokens> tokens;   // `selector` parsed, when not empty
     };
     struct IndexedRule {
         const CSSStyleRule* rule;
@@ -204,37 +206,34 @@ private:
         unsigned layer = MatchedRule::kUnlayered;
         std::vector<SelectorGroup> groups;
     };
-    /// selectorMatches on a pre-split rule: no trimming or splitting per
-    /// element, and a pseudo-element lookup skips rules without one
-    /// `specificity` receives the highest of the matching groups' ones
-    bool ruleMatches(DOMElement* element, const IndexedRule& rule, Selector::Specificity& specificity);
     
-    /// Selector index — maps class/tag/id tokens to candidate rule indices
+    /// Selector index: maps class/tag/id tokens to the selector groups
+    /// (of rules) whose key compound names them
+    struct GroupRef {
+        uint32_t rule;    // in indexedRules_
+        uint32_t group;   // in that rule's groups
+    };
     struct SelectorIndex {
-        std::unordered_map<std::string, std::vector<size_t>> byClass;
-        std::unordered_map<std::string, std::vector<size_t>> byTag;
-        std::unordered_map<std::string, std::vector<size_t>> byId;
-        std::vector<size_t> universal; // complex selectors needing full match
+        std::unordered_map<std::string, std::vector<GroupRef>> byClass;
+        std::unordered_map<std::string, std::vector<GroupRef>> byTag;
+        std::unordered_map<std::string, std::vector<GroupRef>> byId;
+        std::vector<GroupRef> universal; // complex selectors needing full match
     };
 
     /// Build the selector index from all stylesheets
     void buildIndex(const std::vector<std::pair<CSSStyleSheet*, StyleOrigin>>& sheets);
     
     /// Extract the rightmost key selector tokens for indexing
-    void indexSelector(const std::string& selector, size_t ruleIdx);
+    void indexSelector(const std::string& selector, GroupRef ref, SelectorIndex& into);
+    /// Whether one group of a rule matches (the element, or the
+    /// pseudo-element being matched)
+    bool groupMatches(DOMElement* element, const SelectorGroup& group);
 
     bool compoundMatches(DOMElement* element, const std::string& compound);
 
     // Parse caches, keyed by selector text (selectors are matched against
     // every element on each restyle; parsing them each time dominated it).
     // A group's compound parts and combinators:
-    struct GroupTokens {
-        bool valid = true;
-        std::vector<std::string> parts;
-        std::vector<char> combinators;
-    };
-    const GroupTokens& groupTokens(const std::string& selector);
-    std::unordered_map<std::string, GroupTokens> groupTokenCache_;
     // What a compound requires of the element's tag, id and classes: a
     // cheap test that rules most elements out before compoundMatches
     struct CompoundKey {
@@ -242,9 +241,47 @@ private:
         std::string id;                     // "" for any
         std::vector<std::string> classes;
         bool usable = true;                 // false: escapes etc., test nothing
+        bool complete = true;               // nothing but these: the test is the whole match
     };
+    static CompoundKey parseCompoundKey(const std::string& compound);
     const CompoundKey& compoundKey(const std::string& compound);
     std::unordered_map<std::string, CompoundKey> compoundKeyCache_;
+    struct GroupTokens {
+        bool valid = true;
+        std::vector<std::string> parts;
+        std::vector<CompoundKey> keys;      // each part's, parsed with it
+        std::vector<char> combinators;
+        // The tags, ids and classes the parts left of a descendant or child
+        // combinator need on some ancestor (AncestorFilter hashes)
+        std::vector<uint64_t> ancestorHashes;
+    };
+    // Which tags, ids and classes the element's ancestors have, as a Bloom
+    // filter: a selector needing one they lack ("nav .x" on an element with
+    // no nav above it) fails without walking up the tree. Built once per
+    // element and DOM version.
+    struct AncestorFilter {
+        uint64_t bits[32] = {};
+        const DOMElement* element = nullptr;
+        uint64_t domVersion = 0;
+        static uint64_t hash(char kind, const char* text, size_t length);
+        void add(uint64_t h) { bits[(h & 2047) >> 6] |= 1ull << (h & 63); bits[((h >> 11) & 2047) >> 6] |= 1ull << ((h >> 11) & 63); }
+        bool mayContain(uint64_t h) const {
+            return (bits[(h & 2047) >> 6] >> (h & 63) & 1) && (bits[((h >> 11) & 2047) >> 6] >> ((h >> 11) & 63) & 1);
+        }
+    };
+    AncestorFilter ancestorFilter_;
+    // Per rule, while one element is matched: its entry in the result (-1
+    // none yet; -2 its media or container query fails). Kept between calls
+    // and reset entry by entry, not reallocated for every element.
+    std::vector<int> ruleSlots_;
+    std::vector<uint32_t> touchedSlots_;
+    bool matchingRules_ = false;   // a nested call (a container query's style) uses its own
+    const AncestorFilter& ancestorFilterFor(const DOMElement* element);
+    const GroupTokens& groupTokens(const std::string& selector);
+    static GroupTokens parseGroupTokens(const std::string& selector);
+    std::unordered_map<std::string, GroupTokens> groupTokenCache_;
+    bool selectorGroupMatches(DOMElement* element, const GroupTokens& tokens);
+    bool compoundSelectorMatches(DOMElement* element, const std::string& compound, const CompoundKey& key);
     // A selector list's trimmed groups (the arguments of :is()/:not() are
     // matched through selectorMatches): group text, pseudo-element, rest
     struct ListGroup { std::string group; std::string pseudoElement; std::string rest; };
@@ -255,7 +292,8 @@ private:
     const DOMShadowRoot* shadowScope_ = nullptr;
     bool inHostArgument_ = false;
     std::string pseudoElement_;
-    SelectorIndex index_;
+    SelectorIndex index_;                                          // groups that style elements
+    std::unordered_map<std::string, SelectorIndex> pseudoIndex_;   // groups ending in each pseudo-element
     std::vector<IndexedRule> indexedRules_;
 };
 
