@@ -120,6 +120,38 @@ bool LazyImageLoader::findCached(const std::string& url, CachedTexture& out, boo
     return true;
 }
 
+void LazyImageLoader::rememberFailure(const std::string& url, const std::string& text, uint32_t color) {
+    if (url.empty()) return;
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    failed_[url] = FailedImage{text, color, loadEpoch_.load()};
+}
+
+bool LazyImageLoader::findFailed(const std::string& url, FailedImage& out) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    auto it = failed_.find(url);
+    if (it == failed_.end()) return false;
+    // A new page load tries again (the server may have it now)
+    if (it->second.loadEpoch != loadEpoch_.load()) {
+        failed_.erase(it);
+        return false;
+    }
+    out = it->second;
+    return true;
+}
+
+bool LazyImageLoader::boxAlive(const PendingImage& pending) {
+    return pending.box && pending.generation == generation_.load() &&
+           pending.tabGeneration == tabGeneration(pending.tabId);
+}
+
+void LazyImageLoader::showFailure(LayoutBox* box, bool background, bool mask, const std::string& text,
+                                  uint32_t color) {
+    if (background || mask) return;   // a background or mask that failed paints nothing
+    invalidateIntrinsicWidths();      // table columns measured the placeholder
+    box->text = text;
+    box->color = color;
+}
+
 void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, int tabId) {
     if (!box || url.empty()) return;
     CachedTexture cached;
@@ -128,6 +160,7 @@ void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, in
         applyImage(box, true, cached.textureId, cached.svgData, cached.width, cached.height);
         if (!refetch) return;
     }
+    if (FailedImage failed; findFailed(url, failed)) return;   // a background shows nothing
     PendingImage pending;
     pending.box = box;
     pending.url = url;
@@ -150,6 +183,7 @@ void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabI
         applyImage(box, true, cached.textureId, cached.svgData, cached.width, cached.height, true);
         if (!refetch) return;
     }
+    if (FailedImage failed; findFailed(url, failed)) return;   // the box paints unmasked
     PendingImage pending;
     pending.box = box;
     pending.url = url;
@@ -177,6 +211,10 @@ void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url,
         applyImage(box, false, cached.textureId, cached.svgData, cached.width, cached.height);
         invalidateIntrinsicWidths();
         if (!refetch) return;
+    }
+    if (FailedImage failed; findFailed(url, failed)) {
+        showFailure(box, false, false, failed.text, failed.color);
+        return;
     }
     
     PendingImage pending;
@@ -253,10 +291,7 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
             bool boxAlive = raw.box && raw.generation == currentGeneration &&
                             raw.tabGeneration == tabGeneration(raw.tabId);
             if (!raw.errorText.empty()) {
-                if (!boxAlive || raw.background || raw.mask) continue;
-                invalidateIntrinsicWidths();  // table columns measured the placeholder
-                raw.box->text = raw.errorText;
-                raw.box->color = raw.errorColor;
+                if (boxAlive) showFailure(raw.box, raw.background, raw.mask, raw.errorText, raw.errorColor);
                 continue;
             }
 
@@ -306,13 +341,12 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
                     }
                 }
                 if (!entry.textureId) {
-                    if (boxAlive && !raw.background && !raw.mask) {
-                        raw.box->text = "[IMG: GPU Error]";
-                        raw.box->color = 0xFF0000;
-                    }
+                    rememberFailure(raw.url, "[IMG: GPU Error]", 0xFF0000);
+                    if (boxAlive) showFailure(raw.box, raw.background, raw.mask, "[IMG: GPU Error]", 0xFF0000);
                     continue;
                 }
             } else {
+                rememberFailure(raw.url, "[IMG: Decode Failed]", 0xFF0000);
                 continue;
             }
             if (!raw.url.empty()) {
@@ -326,7 +360,39 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
 
         rawImages_.clear();
     }
-    
+
+    // Requests that waited for another request's fetch of the same URL
+    std::vector<PendingImage> settled;
+    {
+        std::lock_guard<std::mutex> lock(flightMutex_);
+        settled.swap(settled_);
+    }
+    std::vector<PendingImage> notYet;
+    for (const PendingImage& pending : settled) {
+        if (!boxAlive(pending)) continue;
+        CachedTexture cached;
+        FailedImage failed;
+        bool cachedNow = false;
+        {
+            std::lock_guard<std::mutex> cacheLock(cacheMutex_);
+            auto it = textureCache_.find(pending.url);
+            if (it != textureCache_.end()) { cached = it->second; cachedNow = true; }
+        }
+        if (cachedNow) {
+            if (!pending.background && !pending.mask) invalidateIntrinsicWidths();
+            applyImage(pending.box, pending.background, cached.textureId, cached.svgData, cached.width,
+                       cached.height, pending.mask);
+        } else if (findFailed(pending.url, failed)) {
+            showFailure(pending.box, pending.background, pending.mask, failed.text, failed.color);
+        } else {
+            notYet.push_back(pending);   // its fetch's image is still on the way to rawImages_
+        }
+    }
+    if (!notYet.empty()) {
+        std::lock_guard<std::mutex> lock(flightMutex_);
+        settled_.insert(settled_.end(), notYet.begin(), notYet.end());
+    }
+
     // Then return completed results
     std::lock_guard<std::mutex> lock(completedMutex_);
     int count = maxResults > 0 ? std::min(maxResults, (int)completedQueue_.size()) 
@@ -368,8 +434,37 @@ void LazyImageLoader::workerThread() {
         }
         
         if (hasPending) {
+            // A URL already being fetched is not fetched twice: this request
+            // waits for that fetch (data: URLs are decoded in place)
+            const bool shared = pending.url.compare(0, 5, "data:") != 0;
+            if (shared) {
+                std::lock_guard<std::mutex> lock(flightMutex_);
+                if (inFlight_.count(pending.url)) {
+                    waiting_[pending.url].push_back(pending);
+                    continue;
+                }
+                auto done = fetched_.find(pending.url);
+                if (done != fetched_.end() && done->second == loadEpoch_.load()) {
+                    settled_.push_back(pending);
+                    continue;
+                }
+                inFlight_.insert(pending.url);
+                fetchCount_++;
+            }
+            const uint64_t epoch = loadEpoch_.load();
+
             // Load the image
             ImageResult result = loadImage(pending);
+            if (shared) {
+                std::lock_guard<std::mutex> lock(flightMutex_);
+                inFlight_.erase(pending.url);
+                fetched_[pending.url] = epoch;
+                auto waiters = waiting_.find(pending.url);
+                if (waiters != waiting_.end()) {
+                    settled_.insert(settled_.end(), waiters->second.begin(), waiters->second.end());
+                    waiting_.erase(waiters);
+                }
+            }
             
             // Add to completed queue
             {
@@ -401,6 +496,7 @@ void LazyImageLoader::queueError(const PendingImage& pending, const char* text, 
 
     raw.errorColor = color;
     rawImages_.push_back(std::move(raw));
+    rememberFailure(pending.url, text, color);
 }
 
 namespace {

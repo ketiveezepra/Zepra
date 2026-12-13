@@ -463,6 +463,21 @@ if(NOT WIN32)
 endif()
 add_test(NAME BrowserUserDataTests COMMAND browser_user_data_tests)
 
+# The browser's image loader: one fetch per URL, failures remembered, cancelled boxes left alone
+if(TARGET webcore AND TARGET nxrender AND TARGET networking)
+    add_executable(lazy_image_loader_tests lazy_image_loader_tests.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/lazy_image_loader.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/svg_raster.cpp)
+    target_include_directories(lazy_image_loader_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/source/webCore/browser
+        ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(lazy_image_loader_tests webcore nxrender networking GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(lazy_image_loader_tests pthread)
+    endif()
+    add_test(NAME LazyImageLoaderTests COMMAND lazy_image_loader_tests)
+endif()
+
 # =============================================================================
 # Browser crash tests: each page in crashtest/ is loaded in the real browser on
 # a private Xvfb display (skipped where Xvfb is not installed)
