@@ -646,6 +646,11 @@ void ScriptContext::removeStoredCallback(const std::string& key) {
     if (callbackStore_) callbackStore_->deleteProperty(key);
 }
 
+StorageArea* ScriptContext::localStorageArea() {
+    StorageArea* area = localStorageFor(storageOrigin_);
+    return area ? area : opaqueStorage_.get();
+}
+
 void ScriptContext::setPageUrl(const std::string& url) {
     storageOrigin_ = storageOriginOf(url);
     pageUrl_ = url.empty() ? "about:blank" : url;
@@ -1025,6 +1030,7 @@ void ScriptContext::setupWindowGlobals() {
         return area ? area : opaqueStorage_.get();
     });
     auto sessionArea = std::make_shared<StorageArea>();
+    sessionStorage_ = sessionArea;
     auto* sessionStorageObj = makeWebStorage(vm_, [sessionArea]() { return sessionArea.get(); });
     vm_->setGlobal("localStorage", Value::object(localStorageObj));
     vm_->setGlobal("sessionStorage", Value::object(sessionStorageObj));
