@@ -342,3 +342,35 @@ TEST_F(LanguageGaps, BuiltinMembersAreNotEnumerable) {
                   "r = k.join();"),
               "a,0,0,0,0,0,0");
 }
+
+// Function.prototype.toString is the function's source text (ECMA-262
+// §20.2.3.5). MediaWiki stores each module as "mw.loader.impl(" +
+// declarator.toString() + ")" in localStorage and evaluates it on the next
+// visit; with "[native code]" for every function, each stored module was a
+// SyntaxError and the loader re-requested its whole batch once per module.
+TEST_F(LanguageGaps, FunctionToStringIsTheSourceText) {
+    EXPECT_EQ(run("function decl(a, b) { return a + b; } r = decl.toString();"),
+              "function decl(a, b) { return a + b; }");
+    EXPECT_EQ(run("var f = function named(x) { return [x, '}']; }; r = f.toString();"),
+              "function named(x) { return [x, '}']; }");
+    EXPECT_EQ(run("var a = (x, y) => x * y; var b = async z => { await z; }; r = a + '|' + b;"),
+              "(x, y) => x * y|async z => { await z; }");
+    EXPECT_EQ(run("async function* g() { yield 1; } r = g.toString();"), "async function* g() { yield 1; }");
+    EXPECT_EQ(run("var o = { m(x) { return x; }, get g() { return 1; } };"
+                  "r = o.m + '|' + Object.getOwnPropertyDescriptor(o, 'g').get;"),
+              "m(x) { return x; }|get g() { return 1; }");
+    EXPECT_EQ(run("class A { constructor() { this.x = 1; } static s() { return 2; } } r = A + '|' + A.s;"),
+              "class A { constructor() { this.x = 1; } static s() { return 2; } }|s() { return 2; }");
+}
+
+TEST_F(LanguageGaps, BuiltinAndBoundFunctionsReadAsNativeCode) {
+    EXPECT_EQ(run("r = Math.max.toString();"), "function max() { [native code] }");
+    EXPECT_EQ(run("function f() { return 1; } r = f.bind(null).toString().indexOf('[native code]') > 0;"), "true");
+}
+
+TEST_F(LanguageGaps, StoredDeclaratorEvaluatesAgain) {
+    EXPECT_EQ(run("var got; var mw = { loader: { impl: function (d) { got = d()[0] + d()[2].css[0]; } } };"
+                  "var declarator = function () { return ['mod', function ($) { 'use strict'; }, {css: ['.a{}']}]; };"
+                  "(0, eval)('mw.loader.impl(' + declarator.toString() + ');'); r = got;"),
+              "mod.a{}");
+}

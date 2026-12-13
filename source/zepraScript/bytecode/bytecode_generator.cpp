@@ -840,6 +840,7 @@ void BytecodeGenerator::compileFunctionDeclaration(const Frontend::FunctionDecl*
                                      false, decl->isGenerator(), decl->isAsync());
     FunctionSource source;
     source.name = decl->name();
+    source.text = &decl->sourceText();
     source.params = &decl->params();
     source.body = decl->body();
     compileFunction(source, fn);
@@ -1357,6 +1358,7 @@ void BytecodeGenerator::compileSwitchStatement(const Frontend::SwitchStmt* stmt)
 // =============================================================================
 
 void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::Function* fn) {
+    if (source.text && source.text->valid()) fn->setSourceText(source.text->script, source.text->start, source.text->end);
     CompilerState fnState;
     fnState.enclosing = current_;
     fnState.strict = (current_ && current_->strict) || classDepth_ > 0 || source.fieldClass || source.moduleBody ||
@@ -2793,6 +2795,7 @@ void BytecodeGenerator::compileFunctionExpression(const Frontend::FunctionExpr* 
                                      false, expr->isGenerator(), expr->isAsync());
     FunctionSource source;
     source.name = expr->name();
+    source.text = &expr->sourceText();
     source.params = &expr->params();
     source.body = expr->body();
     source.bindsOwnName = true;
@@ -2803,6 +2806,7 @@ void BytecodeGenerator::compileArrowFunction(const Frontend::ArrowFunctionExpr* 
     auto* fn = new Runtime::Function("", expectedArgumentCount(expr->params()),
                                      true, false, expr->isAsync());
     FunctionSource source;
+    source.text = &expr->sourceText();
     source.params = &expr->params();
     source.isArrow = true;
     if (expr->hasExpressionBody()) {
@@ -3175,6 +3179,7 @@ void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
                                          false, false, false);
     FunctionSource ctorSource;
     ctorSource.name = className;
+    ctorSource.text = &decl->sourceText();   // a class's constructor reads as the class
     ctorSource.isMethod = true;
     ctorSource.params = &ctor->params();
     ctorSource.body = ctor->body();
@@ -3226,6 +3231,7 @@ void BytecodeGenerator::compileMethod(const Frontend::FunctionExpr* fnExpr, cons
                                      false, fnExpr->isGenerator(), fnExpr->isAsync());
     FunctionSource source;
     source.name = name;
+    source.text = &fnExpr->sourceText();
     source.params = &fnExpr->params();
     source.body = fnExpr->body();
     source.isMethod = true;

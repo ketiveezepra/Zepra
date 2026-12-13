@@ -95,6 +95,9 @@ Function* Function::instantiateClosure() const {
     closure->hasLayout_ = hasLayout_;
     closure->sourceFile_ = sourceFile_;
     closure->sourceLine_ = sourceLine_;
+    closure->sourceScript_ = sourceScript_;
+    closure->sourceStart_ = sourceStart_;
+    closure->sourceEnd_ = sourceEnd_;
     closure->debugNames_ = debugNames_;
     closure->setPrototype(prototype());
     return closure;

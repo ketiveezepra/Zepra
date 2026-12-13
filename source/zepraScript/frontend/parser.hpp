@@ -79,7 +79,7 @@ private:
     StmtPtr parseStatement();
     StmtPtr parseDeclaration();
     StmtPtr parseVariableDeclaration();
-    StmtPtr parseFunctionDeclaration(bool isAsync = false, bool isGenerator = false);
+    StmtPtr parseFunctionDeclaration(bool isAsync, bool isGenerator, uint32_t start);
     StmtPtr parseClassDeclaration();
     std::unique_ptr<ClassDecl> parseClass(bool requireName);
     StmtPtr parseBlockStatement();
@@ -124,7 +124,7 @@ private:
     // Literal/specific parsing
     ExprPtr parseArrayLiteral();
     ExprPtr parseObjectLiteral();
-    ExprPtr parseFunctionExpression(bool isAsync = false);
+    ExprPtr parseFunctionExpression(bool isAsync, uint32_t start);
     ExprPtr tryParseArrowFunction();
     ExprPtr parseClassExpression();
     ExprPtr parseTemplateLiteral();
@@ -133,7 +133,7 @@ private:
     // Property keys and methods shared by object literals and class bodies
     ExprPtr parsePropertyKey(bool& computed);
     bool startsPropertyKey(TokenType type) const;
-    std::unique_ptr<FunctionExpr> parseMethod(bool isAsync, bool isGenerator);
+    std::unique_ptr<FunctionExpr> parseMethod(bool isAsync, bool isGenerator, uint32_t start);
     std::unique_ptr<BlockStmt> parseFunctionBody(bool* superFlag);
 
     // Destructuring patterns
@@ -193,6 +193,10 @@ private:
     ExprPtr privateNameReference(const Token& token);  // obj.#x
     ExprPtr privateNameInOperand(const Token& token);  // #x in obj
     void resolvePrivateScope();
+    // The script's text, shared by its functions for toString; and the
+    // text from `start` to the end of the last token read
+    std::shared_ptr<const std::string> scriptText_;
+    SourceText textFrom(uint32_t start) const { return SourceText{scriptText_, start, previousToken_.end.offset}; }
     // True when a line terminator separates the previous and the current token
     bool newlineBeforeCurrent() const { return previousToken_.end.line < currentToken_.start.line; }
 
