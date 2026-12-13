@@ -1,6 +1,6 @@
 # Zepra 0.1.0 beta
 
-Status: **draft, waiting for the owner's answers and approval** (2026-12-13).
+Status: **draft; the owner answered the first questions, approval pending** (2026-12-13).
 Source: `docs/test-reports/2026-12-02-test-report.md` and a 12-site check on `main` at `2d147ced` (after PRs #113–#120).
 
 ## Where Zepra stands (2026-12-13)
@@ -45,6 +45,13 @@ Still missing: `{n,m}` quantifiers don't limit the count (`/^a{2,3}$/` matches `
 Order: measurement first, then crashes, then site blockers, then speed and polish, then packaging. Each phase
 ends with the Phase 0 sweep, so a regression shows up straight away.
 
+### The beta site list (owner's choice, 2026-12-13: 25 global and Indian sites)
+
+Wikipedia (English and Hindi), GitHub, Bing, Hacker News, YouTube, Google search, Stack Overflow, MDN, Amazon.in,
+Reddit, DuckDuckGo, BBC News, Flipkart, IRCTC, Hindustan Times, a Hindi news site (Dainik Bhaskar), Gmail's
+sign-in page (loads only; no sign-in), X, LinkedIn, Outlook's sign-in page, ChatGPT, Netflix's landing page, Zomato.
+That is 24; the 25th is Zepra's own new-tab page.
+
 ### Phase 0: The beta sweep (the yardstick for every later phase)
 Verified when: one command loads every site on the beta list and writes a report (crash, uncaught errors,
 screenshot, RSS, load time), and its first report is committed.
@@ -56,7 +63,7 @@ Files to touch: `tools/beta-sweep/` (new), `docs/test-reports/`
 - Verification command: `tools/beta-sweep/run.sh --runs 1`
 - Files likely touched: `tools/beta-sweep/run.sh`, `tools/beta-sweep/sites.txt`, `tools/beta-sweep/sheet.py`
 - Test seams: the script's own report, compared with this plan's 12-site table
-- Blocked by: none (the site list comes from question 3)
+- Blocked by: none
 
 #### Step 0.2: Memory and soak measurements (Size: S)
 - Acceptance criteria: the sweep records peak RSS per site. A `--memory` mode opens 10 sites in tabs, closes
@@ -94,7 +101,9 @@ Verified when: the sweep shows no crash in 3 runs, and the ASan build loads the 
 Verified when: every site on the beta list meets exit criterion 2.
 
 #### Step 2.1: User-Agent and bot checks (Size: S)
-- Acceptance criteria: one UA string (question 2) is used by HTTP requests, `navigator.userAgent`,
+- Acceptance criteria: one Chrome-compatible UA with Zepra's name (owner's choice), e.g.
+  `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Zepra/0.1`,
+  is used by HTTP requests, `navigator.userAgent`,
   `navigator.platform`/`appVersion` and image loads, from one place. Google search, DuckDuckGo and Stack Overflow are rechecked and the outcome recorded.
 - Verification command: the sweep; `webcore_dom_bindings_tests` for `navigator`
 - Files likely touched: `source/integration/zepra_browser.cpp`, `source/webCore/scripting/script_context.cpp`,
@@ -130,7 +139,7 @@ Verified when: every site on the beta list meets exit criterion 2.
 - Blocked by: 0.1
 
 ### Phase 3: Speed
-Verified when: the sweep's load times meet the targets set in question 5 on a Release build.
+Verified when: on a Release build, each site on the list paints its first content within 3 s and finishes loading within 10 s, measured on this machine's connection (median of 3 runs).
 
 #### Step 3.1: Measure, then fix the worst (Size: M)
 - Acceptance criteria: load time and time-to-first-paint per site in the sweep report. The slowest stage on the
@@ -152,8 +161,9 @@ Verified when: the checklist below is ticked on a Release build on each beta pla
 - Blocked by: none
 
 #### Step 4.2: Bug reporting (Size: S)
-- Acceptance criteria: Help → "Report a problem" opens the method chosen in question 4, with the version, OS and
-  the last crash log (`[FATAL]` output) filled in. Nothing leaves the machine without the tester's click.
+- Acceptance criteria: Help → "Report a problem" opens a new GitHub issue on `ketiveezepra/Zepra` in the
+  system browser (owner's choice), with the version, OS and the last crash log (`[FATAL]` output) filled in.
+  Long logs are put on the clipboard for pasting, because issue URLs have a length limit. Nothing leaves the machine without the tester's click.
 - Files likely touched: `source/integration/`, crash handler
 - Blocked by: none
 
@@ -170,25 +180,23 @@ Verified when: exit criterion 5 holds for each beta platform.
 - Verification command: install test on a clean VM or container with a display
 - Blocked by: Phase 1
 
-#### Step 5.2: Windows and macOS packages (Size: M each, only if question 1 includes them)
-- Blocked by: Phase 1; then signing (question 6)
-
 #### Step 5.3: Release workflow and tag (Size: S)
 - Acceptance criteria: pushing tag `v0.1.0-beta` runs `release.yml`, which attaches the packages and release notes to a GitHub prerelease. The owner pushes the tag.
-- Blocked by: 5.1 (and 5.2 if in scope), 4.3
+- Blocked by: 5.1, 4.3
 
 ## Decision log
 | Decision | Chosen option | Why |
 | --- | --- | --- |
 | Measure before fixing | Phase 0 sweep first | Every later phase is judged by it; the 12-site check already found a crash the report missed |
 | Media codecs | FFmpeg at run time, optional (2026-11-30) | Already decided by the owner; not reopened |
+| Beta platforms | Linux x64 only (.deb and AppImage) | Owner's choice 2026-12-13; Windows and macOS in a later beta |
+| User-Agent | Chrome-compatible string ending in `Zepra/0.1` | Owner's choice 2026-12-13; what Edge and Brave do |
+| Bug reports | Prefilled GitHub issue, opened by the tester | Owner's choice 2026-12-13; no server, nothing sent without a click |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
 ## Not yet specified
 - Phase 2: which sites fail beyond the 12 checked (fog until the first full sweep).
 - Phase 2: whether Cloudflare's check passes with a browser-like UA, or needs JS APIs or TLS changes (answered by Step 2.1).
-- Phase 3: the load-time target (question 5).
-- Phase 5: code signing for Windows and macOS (question 6).
 
 ## Always / Never
 - Always: one PR per step, tests with each fix, the sweep after each phase, ops tasks for each PR.
