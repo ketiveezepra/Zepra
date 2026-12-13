@@ -320,6 +320,11 @@ public:
     CanvasRegistry* canvases() { return canvasRegistry_.get(); }
     /// <video>/<audio> playback (media_bindings.hpp)
     MediaRegistry* media() { return mediaRegistry_.get(); }
+    /// localStorage's origin ("" for an opaque page) and the areas behind
+    /// localStorage and sessionStorage (the DevTools Storage tab)
+    const std::string& storageOrigin() const { return storageOrigin_; }
+    StorageArea* localStorageArea();
+    StorageArea* sessionStorageArea() { return sessionStorage_.get(); }
     
     // ====== NEW: Lifecycle Events ======
     
@@ -662,6 +667,7 @@ private:
     // localStorage's origin (empty: an opaque page, which gets opaqueStorage_)
     std::string storageOrigin_;
     std::unique_ptr<StorageArea> opaqueStorage_;
+    std::shared_ptr<StorageArea> sessionStorage_;   // this page's sessionStorage
     std::unique_ptr<CanvasRegistry> canvasRegistry_;
     std::unique_ptr<MediaRegistry> mediaRegistry_;
     /// A media resource through fetchHandler_ (defined in media_bindings.cpp)

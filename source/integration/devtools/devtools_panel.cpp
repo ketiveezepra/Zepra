@@ -320,6 +320,7 @@ void DevToolsPanel::draw(const Painter& p, const Page& page, float x, float y, f
         case PanelTab::Network: drawNetwork(p, page, content, mouseX, mouseY); break;
         case PanelTab::Sources: drawSources(p, page, content, mouseX, mouseY); break;
         case PanelTab::Media: drawMedia(p, page, content, mouseX, mouseY); break;
+        case PanelTab::Storage: drawStorage(p, page, content, mouseX, mouseY); break;
     }
     if (tab_ == PanelTab::Inspector) drawMenu(p, mouseX, mouseY);
     p.popClip();
@@ -350,10 +351,10 @@ void DevToolsPanel::drawToolbar(const Painter& p, const Page& page, float mouseX
     if (page.consoleLog) {
         for (const auto& e : *page.consoleLog) if (e.level == "error") errorCount++;
     }
-    const char* names[] = {"Inspector", "Console", "Network", "Sources", "Media"};
+    const char* names[] = {"Inspector", "Console", "Network", "Sources", "Media", "Storage"};
     tabButtons_.clear();
     float tx = pickerButton_.x + pickerButton_.w + 14;
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         bool active = (int)tab_ == i;
         float labelW = p.textWidth(names[i], kFont);
         std::string badge;
@@ -2116,6 +2117,9 @@ bool DevToolsPanel::onMouseDown(float x, float y, const Page& page) {
         case PanelTab::Media:
             onMediaClick(x, y, page);
             break;
+        case PanelTab::Storage:
+            onStorageClick(x, y, page);
+            break;
         case PanelTab::Sources:
             for (const auto& [r, name] : sourceListHits_) {
                 if (sourceList_.contains(x, y) && r.contains(x, y)) {
@@ -2200,6 +2204,9 @@ bool DevToolsPanel::onMouseWheel(float x, float y, float delta) {
         case PanelTab::Media:
             mediaDetailScroll_ = clampScroll(mediaDetailScroll_ + step, mediaDetailMax_);
             break;
+        case PanelTab::Storage:
+            if (storageTable_.contains(x, y)) storageScroll_ = clampScroll(storageScroll_ + step, storageMax_);
+            break;
     }
     return true;
 }
@@ -2207,9 +2214,13 @@ bool DevToolsPanel::onMouseWheel(float x, float y, float delta) {
 bool DevToolsPanel::onKey(NXRender::KeyCode key, const std::string& text, bool ctrl, bool shift, const Page& page) {
     using NXRender::KeyCode;
     if (!visible_) return false;
-    if (field_.kind != FieldKind::Closed && tab_ == PanelTab::Inspector) {
+    if (field_.kind != FieldKind::Closed && (tab_ == PanelTab::Inspector || tab_ == PanelTab::Storage)) {
         if (key == KeyCode::F12) return false;
         return onFieldKey(key, text, ctrl, shift, page);
+    }
+    if (tab_ == PanelTab::Storage) {
+        if (ctrl || key == KeyCode::F12) return false;
+        return onStorageKey(key, page);
     }
     if (treeFocused_ && tab_ == PanelTab::Inspector) {
         if (key == KeyCode::F12) return false;

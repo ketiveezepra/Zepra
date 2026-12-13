@@ -2,7 +2,8 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file devtools_panel.hpp
- * @brief The browser's docked developer tools: Inspector, Console, Network, Sources.
+ * @brief The browser's docked developer tools: Inspector, Console, Network, Sources,
+ *        Media and Storage.
  *
  * The panel owns its state (selection, expansion, scroll positions, console
  * input) and draws itself with primitives the browser lends it, reading the
@@ -25,6 +26,7 @@
 #include "input/events.h"
 #include "scripting/console_format.hpp"
 #include "network_details.hpp"
+#include "storage_view.hpp"
 #include "style_rules.hpp"
 #include "text_field.hpp"
 
@@ -62,7 +64,7 @@ struct Page {
     uint64_t domVersion = 0;                           ///< Zepra::WebCore::domMutationVersion()
 };
 
-enum class PanelTab { Inspector, Console, Network, Sources, Media };
+enum class PanelTab { Inspector, Console, Network, Sources, Media, Storage };
 
 class DevToolsPanel {
 public:
@@ -269,13 +271,15 @@ private:
 
     // Inspector editing (inspector_edit.cpp): one edit field at a time, tree keys,
     // the tree's context menu, markup search, forced pseudo-classes
-    enum class FieldKind { Closed, Search, Attribute, NewAttribute, Text, Html, RuleName, RuleValue, RuleNew };
+    enum class FieldKind { Closed, Search, Attribute, NewAttribute, Text, Html, RuleName, RuleValue, RuleNew,
+                           StorageName, StorageValue, StorageNew, StorageFilter };
     struct EditField {
         FieldKind kind = FieldKind::Closed;
         TextField text;
         Zepra::WebCore::DOMNode* node = nullptr;   ///< the node edited (tree fields)
         std::string attribute;                     ///< the attribute edited (Attribute)
         RuleHit rule;                              ///< the declaration or block edited (Rule*)
+        StorageEntry storage;                      ///< the item or cookie edited (StorageName/Value)
         Rect box;                                  ///< where it was last drawn
     };
     /// An attribute (or a text row) of the tree as last drawn: double-click edits it
@@ -354,6 +358,26 @@ private:
     const void* mediaSelected_ = nullptr;
     Rect mediaList_, mediaDetail_;
     float mediaDetailScroll_ = 0, mediaDetailMax_ = 0;
+    // Storage (storage_panel.cpp): the page's localStorage, sessionStorage and cookies
+    void drawStorage(const Painter& p, const Page& page, const Rect& area, float mouseX, float mouseY);
+    void onStorageClick(float x, float y, const Page& page);
+    bool onStorageKey(NXRender::KeyCode key, const Page& page);
+    void commitStorageField(const Page& page);
+    void beginStorageEdit(FieldKind kind, const StorageEntry& entry);
+    struct StorageHit {
+        Rect r;
+        StorageEntry entry;
+        float nameX1 = 0;    ///< the name column ends here (a double-click left of it renames)
+        Rect remove;         ///< the row's delete button
+    };
+    StorageSection storageSection_ = StorageSection::Local;
+    std::string storageFilter_;
+    std::string storageSelected_;     ///< id of the selected row (storageId)
+    bool storageFocused_ = false;     ///< the table takes Up/Down/Delete/Enter
+    float storageScroll_ = 0, storageMax_ = 0;
+    std::vector<StorageHit> storageRows_;
+    std::vector<std::pair<Rect, StorageSection>> storageSections_;
+    Rect storageFilterBox_, storageAddButton_, storageClearButton_, storageTable_, storageDetail_;
     void evaluateConsoleInput(const Page& page);
     void buildConsoleRows(const Page& page);
     bool onConsoleInputKey(NXRender::KeyCode key, const std::string& text, bool ctrl, bool shift, const Page& page);

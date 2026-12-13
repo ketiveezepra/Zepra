@@ -54,6 +54,7 @@ void DevToolsPanel::blurInputs() {
     consoleFocused_ = false;
     networkFilterFocused_ = false;
     treeFocused_ = false;
+    storageFocused_ = false;
     menuOpen_ = false;
     // A click on the page ends an edit, as in Firefox; the search keeps its text
     if (field_.kind != FieldKind::Closed && field_.kind != FieldKind::Search) closeField();
@@ -99,6 +100,16 @@ void DevToolsPanel::forgetNode(DOMNode* node) {
 // Applies the field's text. The DOM edits bump domMutationVersion(), so the
 // browser lays the page out again and the tree follows on the next draw.
 void DevToolsPanel::commitField(const Page& page) {
+    switch (field_.kind) {
+        case FieldKind::StorageName:
+        case FieldKind::StorageValue:
+        case FieldKind::StorageNew:
+        case FieldKind::StorageFilter:
+            commitStorageField(page);
+            return;
+        default:
+            break;
+    }
     std::string text = field_.text.text();
     FieldKind kind = field_.kind;
     DOMNode* node = field_.node;
@@ -128,7 +139,7 @@ void DevToolsPanel::commitField(const Page& page) {
         case FieldKind::RuleNew:
             commitRuleField(page, kind, field_.rule, text);
             break;
-        case FieldKind::Closed:
+        default:
             break;
     }
     rulesDirty_ = true;
@@ -159,6 +170,7 @@ bool DevToolsPanel::onFieldKey(KeyCode key, const std::string& text, bool ctrl, 
             return true;
         case TextField::Result::Cancel:
             if (field_.kind == FieldKind::Search) { field_.kind = FieldKind::Closed; treeFocused_ = true; }
+            else if (field_.kind == FieldKind::StorageFilter) { storageFilter_.clear(); closeField(); }
             else closeField();
             return true;
         case TextField::Result::Next:
