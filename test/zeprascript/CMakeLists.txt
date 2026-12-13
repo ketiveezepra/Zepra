@@ -125,3 +125,15 @@ target_compile_definitions(zeprascript-integration-tests
 )
 
 gtest_discover_tests(zeprascript-integration-tests)
+
+# GC verify corpus (beta plan step 1.4b): async/await, generators, closures
+# and promises with a verify collection at every task boundary; a swept cell
+# that is used or reached again aborts
+if(TARGET zepra-repl)
+    add_test(NAME GCVerifyCorpus
+             COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/gc/verify_corpus.js)
+    set_tests_properties(GCVerifyCorpus PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1"
+        PASS_REGULAR_EXPRESSION "gc corpus: [0-9]+ passed, 0 failed"
+        FAIL_REGULAR_EXPRESSION "GC verify\\]|FAIL ")
+endif()

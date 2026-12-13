@@ -9,6 +9,7 @@
 #include "../frontend/ast.hpp"
 #include "opcode.hpp"
 #include "runtime/objects/value.hpp"
+#include "runtime/objects/gc_cell.hpp"
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -23,10 +24,15 @@ namespace Zepra::Bytecode {
 
 /**
  * @brief A chunk of bytecode with constants pool
+ *
+ * A GC root for as long as it lives: its constants (strings, function
+ * templates) are used by the code that runs it.
  */
-class BytecodeChunk {
+class BytecodeChunk : public Runtime::RootSource {
 public:
     BytecodeChunk() = default;
+
+    void traceRoots(Runtime::Tracer& tracer) const override { tracer.values(constants_); }
     
     // Bytecode manipulation
     void write(uint8_t byte, uint32_t line = 0);

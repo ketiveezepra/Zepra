@@ -231,7 +231,7 @@ Object* MapBuiltin::createMapPrototype() {
 }
 
 Function* MapBuiltin::createMapConstructor(Object* prototype) {
-    auto* constructor = new Function("Map", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("Map", [prototype](const FunctionCallInfo& info) -> Value {
         // `new Map()` arrives with a fresh object inheriting from Map.prototype; a plain call does not
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
@@ -251,13 +251,13 @@ Function* MapBuiltin::createMapConstructor(Object* prototype) {
             });
         }
         return Value::object(map);
-    }, 0);
+    }, 0), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
 
     // Map.groupBy(items, callback): key -> array of the items that produced it
-    defineMethod(constructor, "groupBy", [prototype](const FunctionCallInfo& info) -> Value {
+    Zepra::Runtime::retaining(defineMethod(constructor, "groupBy", [prototype](const FunctionCallInfo& info) -> Value {
         Runtime::Function* callback = callbackArgument(info.argument(1), "groupBy");
         VM& vm = runningVM();
         auto* groups = new MapObject();
@@ -274,7 +274,7 @@ Function* MapBuiltin::createMapConstructor(Object* prototype) {
             return true;
         });
         return Value::object(groups);
-    }, 2);
+    }, 2), prototype);
     return constructor;
 }
 

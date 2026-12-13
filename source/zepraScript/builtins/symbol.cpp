@@ -56,14 +56,14 @@ Runtime::Object* SymbolBuiltin::createSymbolPrototype() {
 }
 
 Runtime::Function* SymbolBuiltin::createSymbolConstructor(Runtime::Object* prototype) {
-    auto* constructor = new Function("Symbol", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("Symbol", [prototype](const FunctionCallInfo& info) -> Value {
         const Value self = info.thisValue();
         if (self.isObject() && inheritsFrom(self.asObject(), prototype)) {
             throw JSError("TypeError", "Symbol is not a constructor");
         }
         const std::string text = info.argument(0).isUndefined() ? std::string() : info.argument(0).toString();
         return SymbolRegistry::instance().createSymbol(text);
-    }, 0);
+    }, 0), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));

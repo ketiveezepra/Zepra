@@ -91,7 +91,7 @@ Object* BigIntBuiltin::createBigIntPrototype() {
 }
 
 Function* BigIntBuiltin::createBigIntConstructor(Object* prototype) {
-    auto* constructor = new Function("BigInt", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("BigInt", [prototype](const FunctionCallInfo& info) -> Value {
         // `new BigInt(x)` arrives with a fresh object inheriting from BigInt.prototype
         const Value self = info.thisValue();
         if (self.isObject() && !self.isBigInt() && self.asObject()->prototype() == prototype) {
@@ -108,7 +108,7 @@ Function* BigIntBuiltin::createBigIntConstructor(Object* prototype) {
             return Value::bigint(new BigIntObject(BigInt::fromDouble(n)));
         }
         return toBigInt(value);
-    }, 1);
+    }, 1), prototype);
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
 

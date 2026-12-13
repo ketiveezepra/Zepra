@@ -86,11 +86,11 @@ Object* ErrorBuiltin::createErrorPrototype() {
 }
 
 Function* ErrorBuiltin::createConstructor(const std::string& name, Object* prototype, Function* parent) {
-    auto* constructor = new Function(name, [name, prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function(name, [name, prototype](const FunctionCallInfo& info) -> Value {
         Object* target = errorTarget(info.thisValue(), prototype, name);
         initialiseError(target, info.argument(0), info.argument(1));
         return Value::object(target);
-    }, 1);
+    }, 1), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
@@ -115,7 +115,7 @@ Function* ErrorBuiltin::createConstructor(const std::string& name, Object* proto
 }
 
 Function* ErrorBuiltin::createAggregateErrorConstructor(Object* prototype, Function* parent) {
-    auto* constructor = new Function("AggregateError", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("AggregateError", [prototype](const FunctionCallInfo& info) -> Value {
         Object* target = errorTarget(info.thisValue(), prototype, "AggregateError");
         initialiseError(target, info.argument(1), info.argument(2));
 
@@ -130,7 +130,7 @@ Function* ErrorBuiltin::createAggregateErrorConstructor(Object* prototype, Funct
         }
         defineHidden(target, "errors", Value::object(new Runtime::Array(std::move(errors))));
         return Value::object(target);
-    }, 2);
+    }, 2), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));

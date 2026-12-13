@@ -327,13 +327,13 @@ Object* RegExpBuiltin::createRegExpPrototype() {
     auto defineGetter = [proto](const std::string& name, std::function<Value(RegExpObject*)> read,
                                 Value onPrototype) {
         Runtime::PropertyDescriptor desc;
-        desc.getter = Value::object(new Runtime::Function("get " + name,
+        desc.getter = Value::object(Zepra::Runtime::retaining(new Runtime::Function("get " + name,
             [read, onPrototype](const Runtime::FunctionCallInfo& info) -> Value {
                 RegExpObject* re = info.thisValue().isObject()
                     ? dynamic_cast<RegExpObject*>(info.thisValue().asObject()) : nullptr;
                 if (!re) return onPrototype;
                 return read(re);
-            }, 0));
+            }, 0), onPrototype));
         desc.attributes = Runtime::PropertyAttribute::Configurable;
         proto->defineProperty(name, desc);
     };

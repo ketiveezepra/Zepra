@@ -89,7 +89,8 @@ public:
 
     /// PerformPromiseThen with C++ continuations (await, host code)
     void addNativeReactions(std::function<void(const Value&)> onFulfilled,
-                            std::function<void(const Value&)> onRejected);
+                            std::function<void(const Value&)> onRejected,
+                            std::vector<const GCCell*> retained = {});
 
     // C++ convenience API: each returns the derived promise
     Promise* then(PromiseCallback onFulfilled, PromiseCallback onRejected = nullptr);
@@ -118,13 +119,25 @@ private:
         PromiseCapability capability;
         std::function<void(const Value&)> nativeFulfilled;
         std::function<void(const Value&)> nativeRejected;
+        std::vector<const GCCell*> nativeRetained;  // cells the native continuations captured
         bool isNative = false;
+
+        void trace(Tracer& tracer) const {
+            tracer.value(onFulfilled);
+            tracer.value(onRejected);
+            tracer.value(capability.promise);
+            tracer.value(capability.resolve);
+            tracer.value(capability.reject);
+            tracer.cell(capability.intrinsic);
+            tracer.cells(nativeRetained);
+        }
+        std::vector<const GCCell*> cells() const;
     };
 
     void resolveUnchecked(const Value& resolution);
     void settle(PromiseState state, const Value& value);
     void enqueueReaction(const Reaction& reaction);
-    void enqueue(std::function<void()> job);
+    void enqueue(std::function<void()> job, std::vector<const GCCell*> retained);
 
     PromiseState state_;
     Value result_;
@@ -139,14 +152,7 @@ public:
     void trace(Tracer& tracer) const override {
         Object::trace(tracer);
         tracer.value(result_);
-        for (const auto& r : reactions_) {
-            tracer.value(r.onFulfilled);
-            tracer.value(r.onRejected);
-            tracer.value(r.capability.promise);
-            tracer.value(r.capability.resolve);
-            tracer.value(r.capability.reject);
-            tracer.cell(r.capability.intrinsic);
-        }
+        for (const auto& r : reactions_) r.trace(tracer);
     }
 };
 
