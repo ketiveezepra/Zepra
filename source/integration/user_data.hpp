@@ -232,4 +232,37 @@ private:
     std::vector<Entry> items_;
 };
 
+// ---------------------------------------------------------------------------
+// Session: the open tabs, saved while the browser runs so a crash loses none
+// ---------------------------------------------------------------------------
+
+struct SessionTab {
+    std::string url;
+    std::string title;
+};
+
+struct Session {
+    /// True only when the run that wrote it quit normally
+    bool cleanExit = false;
+    size_t activeIndex = 0;
+    std::vector<SessionTab> tabs;
+
+    /// The tabs worth reopening: not the start page or blank tabs. The active
+    /// index follows its tab (or falls back to the first one)
+    Session restorable() const;
+
+    std::string serialize() const;
+    /// A text without the header line is an empty, clean session
+    static Session parse(const std::string& text);
+    static Session load(const std::string& path);
+    bool save(const std::string& path) const;
+};
+
+/// At start-up: the tabs to offer after a run that did not quit normally.
+/// They are moved to restorePath, so this run's own saves can't overwrite
+/// them before the user decides; tabs offered after an earlier crash stay
+/// offered when the last run left nothing new. Empty when there is nothing
+/// to offer.
+Session takeCrashedSession(const std::string& sessionPath, const std::string& restorePath);
+
 }  // namespace ZepraBrowser::UserData
