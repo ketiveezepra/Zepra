@@ -1,0 +1,28 @@
+# The 0.1.0 beta site list (plans/pending/zepra-beta.md, "The beta site list").
+# One site per line: name<TAB>URL[<TAB>mem]
+# "mem" marks the 10 sites that `run.sh --memory` opens in tabs.
+Wikipedia (en)	https://en.wikipedia.org/wiki/Web_browser	mem
+Wikipedia (hi)	https://hi.wikipedia.org/wiki/%E0%A4%B5%E0%A5%87%E0%A4%AC_%E0%A4%AC%E0%A5%8D%E0%A4%B0%E0%A4%BE%E0%A4%89%E0%A4%9C%E0%A4%BC%E0%A4%B0	mem
+GitHub	https://github.com/ketiveezepra/Zepra	mem
+Bing	https://www.bing.com/search?q=web+browser	mem
+Hacker News	https://news.ycombinator.com/	mem
+YouTube	https://www.youtube.com/	mem
+Google search	https://www.google.com/search?q=web+browser
+Stack Overflow	https://stackoverflow.com/questions	mem
+MDN	https://developer.mozilla.org/en-US/docs/Web/HTML	mem
+Amazon.in	https://www.amazon.in/
+Reddit	https://www.reddit.com/r/programming/	mem
+DuckDuckGo	https://html.duckduckgo.com/html/?q=web+browser
+BBC News	https://www.bbc.com/news	mem
+Flipkart	https://www.flipkart.com/
+IRCTC	https://www.irctc.co.in/nget/train-search
+Hindustan Times	https://www.hindustantimes.com/
+Dainik Bhaskar	https://www.bhaskar.com/
+Gmail sign-in	https://accounts.google.com/ServiceLogin?service=mail
+X	https://x.com/
+LinkedIn	https://www.linkedin.com/
+Outlook sign-in	https://login.live.com/
+ChatGPT	https://chatgpt.com/
+Netflix	https://www.netflix.com/in/
+Zomato	https://www.zomato.com/
+New tab	zepra://start	mem
