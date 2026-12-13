@@ -962,8 +962,18 @@ struct FunctionParam {
 /**
  * @brief Function declaration/expression
  */
+/// Where a function or class is in its script, for
+/// Function.prototype.toString (ECMA-262 §20.2.3.5): the exact source text
+struct SourceText {
+    std::shared_ptr<const std::string> script;
+    uint32_t start = 0, end = 0;
+    bool valid() const { return script && end > start && end <= script->size(); }
+};
+
 class FunctionDecl : public Declaration {
 public:
+    void setSourceText(SourceText text) { sourceText_ = std::move(text); }
+    const SourceText& sourceText() const { return sourceText_; }
     FunctionDecl(std::string name, std::vector<FunctionParam> params,
                  std::unique_ptr<BlockStmt> body, bool async = false,
                  bool generator = false, SourceLocation loc = {})
@@ -981,6 +991,7 @@ public:
     bool isGenerator() const { return generator_; }
     
 private:
+    SourceText sourceText_;
     std::string name_;
     std::vector<FunctionParam> params_;
     std::unique_ptr<BlockStmt> body_;
@@ -993,6 +1004,8 @@ private:
  */
 class FunctionExpr : public Expression {
 public:
+    void setSourceText(SourceText text) { sourceText_ = std::move(text); }
+    const SourceText& sourceText() const { return sourceText_; }
     FunctionExpr(std::string name, std::vector<FunctionParam> params,
                  std::unique_ptr<BlockStmt> body, bool async = false,
                  bool generator = false, SourceLocation loc = {})
@@ -1014,6 +1027,7 @@ public:
     void setUsesSuper(bool usesSuper) { usesSuper_ = usesSuper; }
 
 private:
+    SourceText sourceText_;
     std::string name_;
     std::vector<FunctionParam> params_;
     std::unique_ptr<BlockStmt> body_;
@@ -1027,6 +1041,8 @@ private:
  */
 class ClassDecl : public Declaration {
 public:
+    void setSourceText(SourceText text) { sourceText_ = std::move(text); }
+    const SourceText& sourceText() const { return sourceText_; }
     struct MethodDef {
         std::string name;      // Static key as written (empty when computed)
         ExprPtr key;           // Identifier, literal, or the computed expression
@@ -1076,6 +1092,7 @@ public:
     bool fieldsUseSuper() const { return fieldsUseSuper_; }
 
 private:
+    SourceText sourceText_;
     std::string name_;
     ExprPtr superClass_;
     std::unique_ptr<FunctionExpr> constructor_;
@@ -1105,6 +1122,8 @@ private:
  */
 class ArrowFunctionExpr : public Expression {
 public:
+    void setSourceText(SourceText text) { sourceText_ = std::move(text); }
+    const SourceText& sourceText() const { return sourceText_; }
     ArrowFunctionExpr(std::vector<FunctionParam> params,
                       std::variant<std::unique_ptr<BlockStmt>, ExprPtr> body,
                       bool async = false, SourceLocation loc = {})
@@ -1126,6 +1145,7 @@ public:
     bool isAsync() const { return async_; }
     
 private:
+    SourceText sourceText_;
     std::vector<FunctionParam> params_;
     std::variant<std::unique_ptr<BlockStmt>, ExprPtr> body_;
     bool async_;

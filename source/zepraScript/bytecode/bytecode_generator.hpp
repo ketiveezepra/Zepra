@@ -275,6 +275,8 @@ private:
     // stack.
     struct FunctionSource {
         std::string name;
+        // Its text in the script, for Function.prototype.toString
+        const Frontend::SourceText* text = nullptr;
         const std::vector<Frontend::FunctionParam>* params = nullptr;
         const Frontend::BlockStmt* body = nullptr;            // Statement body
         const Frontend::Expression* expressionBody = nullptr; // Concise arrow body

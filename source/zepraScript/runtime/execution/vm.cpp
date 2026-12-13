@@ -185,6 +185,12 @@ void populateFunctionPrototype(Object* p) {
     });
     method("toString", 0, [](const FunctionCallInfo& info) -> Value {
         Function* fn = thisFunction(info, "toString");
+        // A function written in JavaScript is its source text (ECMA-262
+        // §20.2.3.5); MediaWiki stores modules as declarator.toString() and
+        // evaluates them on the next visit. Builtins and bound functions
+        // read as native code.
+        std::string text = fn->isBound() ? std::string() : fn->sourceText();
+        if (!text.empty()) return Value::string(new String(text));
         return Value::string(new String("function " + fn->name() + "() { [native code] }"));
     });
 }

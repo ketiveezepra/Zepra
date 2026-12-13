@@ -231,6 +231,18 @@ public:
     Function* fieldInitializer() const { return fieldInitializer_; }
     void setFieldInitializer(Function* initializer) { fieldInitializer_ = initializer; }
 
+    // Its text in the script it came from (Function.prototype.toString);
+    // empty for builtins, bound functions and functions compiled without it
+    void setSourceText(std::shared_ptr<const std::string> script, uint32_t start, uint32_t end) {
+        sourceScript_ = std::move(script);
+        sourceStart_ = start;
+        sourceEnd_ = end;
+    }
+    std::string sourceText() const {
+        if (!sourceScript_ || sourceEnd_ <= sourceStart_ || sourceEnd_ > sourceScript_->size()) return {};
+        return sourceScript_->substr(sourceStart_, sourceEnd_ - sourceStart_);
+    }
+
     // Source metadata for debugging
     const std::string& sourceFile() const { return sourceFile_; }
     uint32_t sourceLine() const { return sourceLine_; }
@@ -257,6 +269,8 @@ public:
 private:
     std::string name_;
     size_t arity_ = 0;
+    std::shared_ptr<const std::string> sourceScript_;   // shared by the script's functions
+    uint32_t sourceStart_ = 0, sourceEnd_ = 0;
     
     // For JavaScript functions
     Environment* closure_ = nullptr;

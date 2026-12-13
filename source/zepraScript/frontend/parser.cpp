@@ -13,7 +13,8 @@
 
 namespace Zepra::Frontend {
 
-Parser::Parser(const SourceCode* source) : lexer_(source) {
+Parser::Parser(const SourceCode* source)
+    : lexer_(source), scriptText_(std::make_shared<const std::string>(source ? source->content() : std::string())) {
     currentToken_ = lexer_.nextToken();
 }
 
@@ -215,16 +216,18 @@ StmtPtr Parser::parseDeclaration() {
     }
     // Handle function* generators
     if (match(TokenType::Function)) {
+        const uint32_t start = previousToken_.start.offset;
         bool isGenerator = match(TokenType::Star);
-        return parseFunctionDeclaration(false, isGenerator);
+        return parseFunctionDeclaration(false, isGenerator, start);
     }
     // 'async function' declarations. Any other `async` (an async arrow, or
     // an identifier) starts an expression statement.
     if (check(TokenType::Async) && peek().type == TokenType::Function) {
+        const uint32_t start = currentToken_.start.offset;
         advance();
         advance();
         bool isGenerator = match(TokenType::Star);  // async function*
-        return parseFunctionDeclaration(true, isGenerator);
+        return parseFunctionDeclaration(true, isGenerator, start);
     }
     if (match(TokenType::Class)) {
         return parseClassDeclaration();
@@ -277,7 +280,7 @@ StmtPtr Parser::parseVariableDeclaration() {
     return std::make_unique<VariableDecl>(kind, std::move(declarators));
 }
 
-StmtPtr Parser::parseFunctionDeclaration(bool isAsync, bool isGenerator) {
+StmtPtr Parser::parseFunctionDeclaration(bool isAsync, bool isGenerator, uint32_t start) {
     Token name = consume(TokenType::Identifier, "Expected function name");
     
     consume(TokenType::LeftParen, "Expected '(' after function name");
@@ -287,7 +290,9 @@ StmtPtr Parser::parseFunctionDeclaration(bool isAsync, bool isGenerator) {
     consume(TokenType::LeftBrace, "Expected '{' before function body");
     auto body = parseFunctionBody(nullptr);
 
-    return std::make_unique<FunctionDecl>(name.value, std::move(params), std::move(body), isAsync, isGenerator);
+    auto decl = std::make_unique<FunctionDecl>(name.value, std::move(params), std::move(body), isAsync, isGenerator);
+    decl->setSourceText(textFrom(start));
+    return decl;
 }
 
 // Body of a non-arrow function, after its '{'. superFlag is where a `super`
@@ -307,7 +312,7 @@ std::unique_ptr<BlockStmt> Parser::parseFunctionBody(bool* superFlag) {
 }
 
 // `(params) { body }` of a method, getter, setter or constructor
-std::unique_ptr<FunctionExpr> Parser::parseMethod(bool isAsync, bool isGenerator) {
+std::unique_ptr<FunctionExpr> Parser::parseMethod(bool isAsync, bool isGenerator, uint32_t start) {
     consume(TokenType::LeftParen, "Expected '(' after method name");
     std::vector<FunctionParam> params = parseParameters();
     consume(TokenType::RightParen, "Expected ')' after parameters");
@@ -317,6 +322,7 @@ std::unique_ptr<FunctionExpr> Parser::parseMethod(bool isAsync, bool isGenerator
     auto method = std::make_unique<FunctionExpr>("", std::move(params), std::move(body),
                                                  isAsync, isGenerator);
     method->setUsesSuper(usesSuper);
+    method->setSourceText(textFrom(start));
     return method;
 }
 
@@ -418,6 +424,7 @@ StmtPtr Parser::parseClassDeclaration() {
 
 // After `class`: [Name] [extends Expr] { members }
 std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
+    const uint32_t classStart = previousToken_.start.offset;   // `class`
     std::string className;
     if (requireName || check(TokenType::Identifier)) {
         className = consume(TokenType::Identifier, "Expected class name").value;
@@ -477,6 +484,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
             advance();
             isStatic = true;
         }
+        const uint32_t memberStart = currentToken_.start.offset;   // a method's text starts after `static`
         bool isGetter = false, isSetter = false, isAsync = false;
         if ((check(TokenType::Get) || check(TokenType::Set)) && startsPropertyKey(peek().type)) {
             isGetter = check(TokenType::Get);
@@ -529,7 +537,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
             continue;
         }
 
-        auto methodFunc = parseMethod(isAsync, isGenerator);
+        auto methodFunc = parseMethod(isAsync, isGenerator, memberStart);
 
         if (!isStatic && !computed && name == "constructor" && !isGetter && !isSetter) {
             constructor = std::move(methodFunc);
@@ -556,6 +564,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
     }
 
     auto decl = std::make_unique<ClassDecl>(className, std::move(superClass), std::move(constructor), std::move(methods));
+    decl->setSourceText(textFrom(classStart));   // after the closing '}'
     decl->setImplicitConstructor(implicitConstructor);
     decl->setFields(std::move(fields), fieldsUseSuper);
     return decl;
@@ -1112,7 +1121,9 @@ ExprPtr Parser::tryParseArrowFunction() {
     } else {
         body = parseAssignmentExpression();
     }
-    return std::make_unique<ArrowFunctionExpr>(std::move(params), std::move(body), isAsync, loc);
+    auto arrow = std::make_unique<ArrowFunctionExpr>(std::move(params), std::move(body), isAsync, loc);
+    arrow->setSourceText(textFrom(startOffset));
+    return arrow;
 }
 
 ExprPtr Parser::parseAssignmentExpression() {
@@ -1581,8 +1592,9 @@ ExprPtr Parser::parsePrimaryExpression() {
 
     // async function expression, or `async` used as a name
     if (match(TokenType::Async)) {
+        const uint32_t start = previousToken_.start.offset;
         if (match(TokenType::Function)) {
-            return parseFunctionExpression(true);
+            return parseFunctionExpression(true, start);
         }
         return std::make_unique<IdentifierExpr>("async", previousToken_.start);
     }
@@ -1642,7 +1654,7 @@ ExprPtr Parser::parsePrimaryExpression() {
     
     // Function expression
     if (match(TokenType::Function)) {
-        return parseFunctionExpression();
+        return parseFunctionExpression(false, previousToken_.start.offset);
     }
     
     // Nothing can start an expression here: abandon the statement, as
@@ -1702,6 +1714,7 @@ ExprPtr Parser::parseObjectLiteral() {
 
         // get/set/async are modifiers only when a property name follows:
         // { get: 1 }, { get() {} } and { get } are properties named get
+        const uint32_t memberStart = currentToken_.start.offset;
         bool isAsync = false;
         if ((check(TokenType::Get) || check(TokenType::Set)) && startsPropertyKey(peek().type)) {
             prop.kind = check(TokenType::Get) ? ObjectProperty::Kind::Get : ObjectProperty::Kind::Set;
@@ -1737,7 +1750,7 @@ ExprPtr Parser::parseObjectLiteral() {
         // Methods, getters and setters: { foo() {} }, { get x() {} }
         if (prop.kind != ObjectProperty::Kind::Init || isAsync || isGenerator ||
             check(TokenType::LeftParen)) {
-            prop.value = parseMethod(isAsync, isGenerator);
+            prop.value = parseMethod(isAsync, isGenerator, memberStart);
             prop.method = true;
         } else {
             consume(TokenType::Colon, "Expected ':' after property key");
@@ -1755,7 +1768,7 @@ ExprPtr Parser::parseObjectLiteral() {
     return std::make_unique<ObjectExpr>(std::move(properties));
 }
 
-ExprPtr Parser::parseFunctionExpression(bool isAsync) {
+ExprPtr Parser::parseFunctionExpression(bool isAsync, uint32_t start) {
     const bool isGenerator = match(TokenType::Star);  // function*
     std::string name;
     // A contextual keyword is an ordinary name here: function from(t) {}
@@ -1770,8 +1783,10 @@ ExprPtr Parser::parseFunctionExpression(bool isAsync) {
     consume(TokenType::LeftBrace, "Expected '{' before function body");
     auto body = parseFunctionBody(nullptr);
 
-    return std::make_unique<FunctionExpr>(std::move(name), std::move(params), std::move(body),
-                                          isAsync, isGenerator);
+    auto fn = std::make_unique<FunctionExpr>(std::move(name), std::move(params), std::move(body),
+                                             isAsync, isGenerator);
+    fn->setSourceText(textFrom(start));
+    return fn;
 }
 
 // Splits the template token just read into its cooked string parts and
@@ -1943,8 +1958,9 @@ StmtPtr Parser::parseExportDeclaration() {
         // (`export default function App() {}`); anything else is an
         // expression whose value is the default export
         if (check(TokenType::Function) && peek().type == TokenType::Identifier) {
+            const uint32_t start = currentToken_.start.offset;
             advance();
-            return std::make_unique<ExportDecl>(parseFunctionDeclaration(false, false), true, loc);
+            return std::make_unique<ExportDecl>(parseFunctionDeclaration(false, false, start), true, loc);
         }
         if (check(TokenType::Class) && peek().type == TokenType::Identifier) {
             advance();
