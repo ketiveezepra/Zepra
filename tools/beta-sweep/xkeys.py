@@ -3,6 +3,7 @@
     python3 -I xkeys.py --display :81 key ctrl+t
     python3 -I xkeys.py --display :81 type https://example.org/
     python3 -I xkeys.py --display :81 key Return
+    python3 -I xkeys.py --display :81 check      (exits 0 once the display takes connections)
 
 The display has no window manager: the largest mapped top-level window gets the focus first.
 """
@@ -131,10 +132,12 @@ class X:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--display", required=True)
-    parser.add_argument("action", choices=["key", "type"])
-    parser.add_argument("value")
+    parser.add_argument("action", choices=["key", "type", "check"])
+    parser.add_argument("value", nargs="?", default="")
     args = parser.parse_args()
     x = X(args.display)
+    if args.action == "check":
+        return
     x.focus_browser()
     if args.action == "key":
         x.combo(args.value)

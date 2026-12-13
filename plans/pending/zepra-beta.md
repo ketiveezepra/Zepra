@@ -210,8 +210,8 @@ Verified when: exit criterion 5 holds for each beta platform.
 ## Progress
 | Phase | Status |
 | --- | --- |
-| 0. Beta sweep | script and first report in review; 2 crashes (IRCTC, Netflix), memory far over targets |
-| 1. Crashes and stability | not started |
+| 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); memory cause found (JS objects never freed), step proposed |
 | 2. Site blockers | not started |
 | 3. Speed | not started |
 | 4. Product polish | not started |

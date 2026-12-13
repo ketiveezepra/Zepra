@@ -85,7 +85,9 @@ start_display() {
         xvfb_pid=$!
         local i
         for i in $(seq 1 50); do
-            [ -e "/tmp/.X11-unix/X${n}" ] && { display=":$n"; return 0; }
+            # The socket comes up before Xvfb takes connections: wait until one succeeds
+            [ -e "/tmp/.X11-unix/X${n}" ] && python3 -I "$here/xkeys.py" --display ":$n" check 2>/dev/null &&
+                { display=":$n"; return 0; }
             kill -0 "$xvfb_pid" 2>/dev/null || break
             sleep 0.1
         done
@@ -151,6 +153,7 @@ trace_ms() {
 start_display
 echo "Sweep output: $out (display $display)"
 any_crash=0
+any_fail=0
 
 # --- Sweep: each site, each run ----------------------------------------------------------
 sweep() {
@@ -177,7 +180,11 @@ sweep() {
             rm -rf "$profile"
 
             local crash=no fatal=""
-            if crashed "$log" "$browser_status"; then
+            if ! grep -aq 'Entering main loop' "$log" && ! grep -aq '\[FATAL\]' "$log"; then
+                # Not a crash: the browser never got going (no display, missing resources)
+                crash=no-start; any_fail=1
+                fatal="did not start: $(grep -a -m1 -i 'failed\|error' "$log" | cut -c1-80)"
+            elif crashed "$log" "$browser_status"; then
                 crash=yes; any_crash=1
                 fatal="$(grep -a '\[FATAL\] Signal' "$log" | head -n 1 | sed 's/.*Signal: //')"
                 [ -n "$fatal" ] || fatal="exit $browser_status"
@@ -280,4 +287,5 @@ esac
 
 echo "Report: $out/report.md"
 [ "$any_crash" = 0 ] || { echo "run.sh: the browser crashed (see the report)" >&2; exit 1; }
+[ "$any_fail" = 0 ] || { echo "run.sh: the browser did not start for some sites (see the report)" >&2; exit 1; }
 exit 0

@@ -20,7 +20,8 @@ back on close) is the finding.
   BBC News, Hindustan Times, Dainik Bhaskar, LinkedIn, Zomato and the new-tab page.
 - **Memory is far over every target:** the new-tab page alone is 159 MB, 10 sites in tabs reach 5.1 GB, and
   closing them all *raises* RSS to 5.7 GB: nothing is given back. BBC News (3.0 GB) and Hindustan Times (2.7 GB)
-  are the heaviest single pages.
+  are the heaviest single pages. An idle Wikipedia tab grows from 369 MB to 4.2 GB in an hour. The cause: JS
+  objects are never freed (see the end of this report).
 - **Load times:** every page that loads paints its first content within 3 s apart from Netflix; window `load`
   comes after 10 s on YouTube, Amazon.in, Reddit, Flipkart and Dainik Bhaskar, and never within 32 s on IRCTC,
   Hindustan Times and ChatGPT.
@@ -88,12 +89,46 @@ every tab closed (closing the last opens a fresh new-tab page).
 | After closing them | 5700 | < 100 | **not met** |
 
 
-## Idle soak
+## Idle soak (`run.sh --soak 60`)
 
-`run.sh --soak 60` on English Wikipedia: added to this report when the hour is up.
+English Wikipedia (`/wiki/Web_browser`) left idle in one tab for an hour, Debug build. RSS rose from 369 MB at
+minute 2 to **4,192 MB at minute 60 (+1,035 %; goal < 5 %)**, about 65–80 MB a minute from minute 7 on, while the
+idle tab used about 2 CPU cores.
+
+| Minute | RSS (MB) |
+| --: | --: |
+| 1 | 346 |
+| 2 | 369 |
+| 5 | 408 |
+| 10 | 712 |
+| 15 | 1098 |
+| 20 | 1479 |
+| 30 | 2248 |
+| 40 | 2798 |
+| 50 | 3459 |
+| 60 | 4192 |
+
+## Release build and the cause (added later the same day)
+
+The memory check repeated on a Release build (with the crash fix from #122): new-tab page 154 MB, 10 sites
+7,195 MB, after closing them all 7,243 MB. Release is no lower than Debug.
+
+A jemalloc heap profile shows why:
+
+- **JS objects are never freed.** The VM and the DOM bindings create objects with plain `new` (about 680 places)
+  instead of through the engine's `GCHeap`, and the browser's script contexts never attach a `GCHeap` to their VM.
+  So no JS object a page creates is ever collected, not even when its tab closes. A probe makes 3 million
+  short-lived objects and ends at 3.7 GB. JS objects are 72 % of the live heap on the idle Wikipedia tab and 88 % on
+  BBC News.
+- **The idle growth comes from per-frame script work.** `__zepraDeliverObservations` (IntersectionObserver and
+  ResizeObserver) runs every frame and allocates arrays, closures and entries each time. With nothing freed,
+  Wikipedia grows about 75 MB a minute.
+- Smaller: decoded images (`LazyImageLoader`'s texture cache) are never evicted.
+- BBC News crashed (SIGSEGV) on both runs under jemalloc, a memory bug the default allocator hides. It goes to
+  Step 1.2 (ASan sweep).
 
 ## What this changes in the plan
 
 - Step 1.1 becomes the IRCTC and Netflix crashes (Amazon.in kept on watch: it is in every sweep).
 - Phase 2 gains Flipkart, Gmail sign-in, Outlook sign-in, ChatGPT and X (Step 2.5).
-- Memory needs its own work before exit criterion 3 can be met: tabs keep everything after they close.
+- Memory needs its own work before exit criterion 3 can be met: JS objects are never freed (see above).

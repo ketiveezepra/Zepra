@@ -29,7 +29,7 @@ tools/beta-sweep/run.sh --soak 60
 - **`--soak N`**: one tab (the first site, or `--soak-url`) idle for N minutes, RSS every minute.
 
 Every mode writes `report.md` into its output folder (`--out DIR`, default a new folder under `/tmp`) and exits
-1 if the browser crashed. Other options: `--bin PATH`, `--sites FILE`, `--only NAME` (sites whose name contains
+1 if the browser crashed or did not start. Other options: `--bin PATH`, `--sites FILE`, `--only NAME` (sites whose name contains
 NAME), `--wait SECONDS`, `--capture-ms MS`.
 
 The script starts its own Xvfb on the first free display from `:81` and stops it when done. Dated reports are

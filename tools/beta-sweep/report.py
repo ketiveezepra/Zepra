@@ -115,7 +115,10 @@ def sweep(args):
     for index in sorted(by_site):
         site = by_site[index]
         n_crash = sum(r["crashed"] == "yes" for r in site)
+        n_nostart = sum(r["crashed"] == "no-start" for r in site)
         crashed = f"**yes ({n_crash}/{len(site)})**" if n_crash else "no"
+        if n_nostart:
+            crashed += f", did not start {n_nostart}/{len(site)}"
         uncaught = max(int(r["uncaught"] or 0) for r in site)
         peaks = [int(r["peak_kb"]) for r in site if r["peak_kb"]]
         notes = "; ".join(sorted({r["fatal"] for r in site if r["fatal"]}))
