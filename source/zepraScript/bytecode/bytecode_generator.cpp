@@ -672,6 +672,17 @@ void BytecodeGenerator::compileStatementList(const std::vector<Frontend::StmtPtr
             }
         }
         for (const auto& name : lexicalNames) reserveLexicalSlot(name);
+        // Function declarations of a block are hoisted to its start
+        // (ECMA-262 BlockDeclarationInstantiation): all their names exist
+        // before any of them is compiled, so one can call a later one.
+        // Bing's strict `if (...) { function ot() { st() } function st() {} }`
+        for (const auto& s : statements) {
+            if (s->type() != Frontend::NodeType::FunctionDeclaration) continue;
+            const std::string& name = static_cast<const Frontend::FunctionDecl*>(s.get())->name();
+            int slot = resolveLocal(name);
+            if (slot >= 0 && current_->locals[slot].depth == current_->scopeDepth) continue;
+            reserveLexicalSlot(name);
+        }
     }
     hoistFunctionDeclarations(statements);
     for (const auto& stmt : statements) {

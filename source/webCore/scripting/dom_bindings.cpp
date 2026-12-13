@@ -87,6 +87,10 @@ public:
     Object* dataset = nullptr;
     /// on* attribute source and the function compiled from it
     std::unordered_map<std::string, std::pair<std::string, Value>> inlineHandlers;
+    /// <img> loads a script asked for: none yet, loading, loaded or broken
+    enum class ImageState { None, Loading, Loaded, Broken } imageState = ImageState::None;
+    uint64_t imageRequest = 0;
+    int naturalWidth = 0, naturalHeight = 0;
 };
 
 class EventObject final : public Object {
@@ -2639,6 +2643,57 @@ void DOMBindings::installForms() {
                 return Value::undefined();
             }));
     }
+    // HTMLImageElement: src reads as an absolute URL and setting it loads
+    // the image for scripts; complete, naturalWidth/Height and width/height
+    // (the attribute, else the natural size). Bing's favicon loader waits
+    // for the load event of an image it never puts in the document
+    {
+        Object* img = tagInterfaces_["img"].second;
+        accessor(img, "src",
+            on<DOMElement>("src", [this](DOMElement& e, const Info&) {
+                if (!e.hasAttribute("src")) return str("");
+                std::string src = e.getAttribute("src");
+                PageUrl url = PageUrl::resolve(documentUrl(), src);
+                return str(url.valid ? url.href() : src);
+            }),
+            on<DOMElement>("src", [this](DOMElement& e, const Info& info) {
+                e.setAttribute("src", info.argument(0).toString());
+                scriptAttributeChanged(&e, "src");
+                return Value::undefined();
+            }));
+        auto imageOf = [this](DOMElement& e) { return wrapperOf(&e); };
+        accessor(img, "complete", on<DOMElement>("complete", [imageOf](DOMElement& e, const Info&) {
+            NodeWrapper* w = imageOf(e);
+            return Value::boolean(!w || w->imageState != NodeWrapper::ImageState::Loading);
+        }));
+        accessor(img, "naturalWidth", on<DOMElement>("naturalWidth", [imageOf](DOMElement& e, const Info&) {
+            NodeWrapper* w = imageOf(e);
+            return Value::number(w ? w->naturalWidth : 0);
+        }));
+        accessor(img, "naturalHeight", on<DOMElement>("naturalHeight", [imageOf](DOMElement& e, const Info&) {
+            NodeWrapper* w = imageOf(e);
+            return Value::number(w ? w->naturalHeight : 0);
+        }));
+        for (const char* dim : {"width", "height"}) {
+            const std::string name = dim;
+            const bool isWidth = name == "width";
+            accessor(img, dim,
+                on<DOMElement>(dim, [imageOf, name, isWidth](DOMElement& e, const Info&) {
+                    if (e.hasAttribute(name)) {
+                        const std::string v = e.getAttribute(name);
+                        char* end = nullptr;
+                        long n = std::strtol(v.c_str(), &end, 10);
+                        if (end != v.c_str() && n >= 0) return Value::number(static_cast<double>(n));
+                    }
+                    NodeWrapper* w = imageOf(e);
+                    return Value::number(w ? (isWidth ? w->naturalWidth : w->naturalHeight) : 0);
+                }),
+                on<DOMElement>(dim, [name](DOMElement& e, const Info& info) {
+                    e.setAttribute(name, std::to_string(unsignedLong(info.argument(0))));
+                    return Value::undefined();
+                }));
+        }
+    }
     // new Image(width, height): an <img> element (YouTube's ytcsi beacon
     // code threw "Image is not defined")
     {
@@ -3780,9 +3835,40 @@ void DOMBindings::scriptChildrenChanged(DOMNode* node) {
 // A src (or async) attribute set on a <script>: one that is connected and has
 // not run yet gets prepared, as setting src on an empty connected script does
 void DOMBindings::scriptAttributeChanged(DOMElement* element, const std::string& name) {
+    if (name == "src" && element && element->tagName() == "img") imageSourceChanged(element);
     if (!isScriptElement(element)) return;
     if (name == "async") element->setScriptForceAsync(false);
     if (name == "src") scriptChildrenChanged(element);
+}
+
+// A script set an <img>'s src: load it for the script's sake (the page's
+// own image loading is the layout's, and knows nothing of elements)
+void DOMBindings::imageSourceChanged(DOMElement* element) {
+    NodeWrapper* w = wrapperOf(element);
+    if (!w) return;
+    w->imageRequest++;
+    w->naturalWidth = w->naturalHeight = 0;
+    std::string src = element->getAttribute("src");
+    std::string url;
+    if (!src.empty()) {
+        PageUrl resolved = PageUrl::resolve(documentUrl(), src);
+        url = resolved.valid ? resolved.href() : src;
+    }
+    w->imageState = NodeWrapper::ImageState::Loading;
+    if (imageLoader_) {
+        imageLoader_(w, w->imageRequest, url);
+    } else {
+        w->imageState = NodeWrapper::ImageState::Broken;
+    }
+}
+
+void DOMBindings::imageLoaded(Object* wrapper, uint64_t request, bool ok, int width, int height) {
+    auto* w = wrapper ? dynamic_cast<NodeWrapper*>(wrapper) : nullptr;
+    if (!w || !w->node || w->imageRequest != request) return;
+    w->imageState = ok ? NodeWrapper::ImageState::Loaded : NodeWrapper::ImageState::Broken;
+    w->naturalWidth = ok ? width : 0;
+    w->naturalHeight = ok ? height : 0;
+    fireEvent(w->node, ok ? "load" : "error", false, false);
 }
 
 std::string DOMBindings::documentUrl() const {

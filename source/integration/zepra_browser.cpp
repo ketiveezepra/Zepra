@@ -1218,6 +1218,21 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
     }
 }
 
+// clip: rect() (CSS 2.1 §11.1.2): only on absolutely positioned boxes;
+// edges are px from the border box's top left, NaN for auto
+static void applyClipRect(ZepraBrowser::LayoutBox* box, const Zepra::WebCore::CSSComputedStyle& style) {
+    box->hasClipRect = style.hasClipRect && (box->positionType == 2 || box->positionType == 3);
+    if (!box->hasClipRect) return;
+    auto px = [&](const Zepra::WebCore::CSSLength& l) {
+        if (l.isAuto()) return std::numeric_limits<float>::quiet_NaN();
+        return l.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+    };
+    box->clipTop = px(style.clipTop);
+    box->clipRight = px(style.clipRight);
+    box->clipBottom = px(style.clipBottom);
+    box->clipLeft = px(style.clipLeft);
+}
+
 // Percentage and viewport-unit padding and margins need the containing
 // block's width, so layout resolves them (resolveBoxModelLengths); until then
 // the box holds 0 for them. Plain lengths stay as copied. An inline box's
@@ -2519,6 +2534,7 @@ static void applyControlStyle(LayoutBox* box, DOMElement* element) {
     if (!style->left.isAuto()) box->cssLeft = cssToLayout(style->left);
     box->zIndex = style->zIndex;
     box->zIndexAuto = style->zIndexAuto;
+    applyClipRect(box, *style);
     // Absolutely positioned boxes are blockified (CSS 2.1 sec. 9.7)
     if (box->positionType == 2 || box->positionType == 3) box->type = LayoutType::Block;
 
@@ -3844,6 +3860,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (!childStyle->left.isAuto()) blockBox->cssLeft = cssToLayout(childStyle->left);
                     blockBox->zIndex = childStyle->zIndex;
                     blockBox->zIndexAuto = childStyle->zIndexAuto;
+                    applyClipRect(blockBox, *childStyle);
                     
                     // Float
                     blockBox->floatType = childStyle->cssFloat;

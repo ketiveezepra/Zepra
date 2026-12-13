@@ -1718,6 +1718,26 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         if (value == "border-box") style.boxSizing = BoxSizing::BorderBox;
         else style.boxSizing = BoxSizing::ContentBox;
     }
+    else if (property == "clip") {
+        // rect(t, r, b, l), commas optional (CSS 2.1 §11.1.2); auto: none.
+        // The old way to hide a skip link: clip: rect(1px, 1px, 1px, 1px)
+        style.hasClipRect = false;
+        std::string v = value;
+        for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+        while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.pop_back();
+        if (v.rfind("rect(", 0) == 0 && v.back() == ')') {
+            std::string inner = v.substr(5, v.size() - 6);
+            for (char& c : inner) if (c == ',') c = ' ';
+            std::istringstream in(inner);
+            std::vector<std::string> parts;
+            for (std::string part; in >> part;) parts.push_back(part);
+            if (parts.size() == 4) {
+                CSSLength* edges[4] = {&style.clipTop, &style.clipRight, &style.clipBottom, &style.clipLeft};
+                for (int i = 0; i < 4; i++) *edges[i] = parts[i] == "auto" ? CSSLength::auto_() : parseLength(parts[i]);
+                style.hasClipRect = true;
+            }
+        }
+    }
     else if (property == "visibility") {
         if (value == "hidden") style.visibility = Visibility::Hidden;
         else if (value == "collapse") style.visibility = Visibility::Collapse;

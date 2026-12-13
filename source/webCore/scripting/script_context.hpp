@@ -672,6 +672,15 @@ private:
     std::unique_ptr<MediaRegistry> mediaRegistry_;
     /// A media resource through fetchHandler_ (defined in media_bindings.cpp)
     void fetchMedia(const std::string& url, std::function<void(nxmedia::FetchResult)> done);
+    /// A request whose answer goes to C++, on the main thread from
+    /// processNetworkResponses() (image_loading.cpp). With `answer`, that is
+    /// the response, delivered the same way without going to the network
+    void fetchForPage(const FetchRequest& request, std::function<void(const FetchResponse&)> done,
+                      const FetchResponse* answer = nullptr);
+    std::unordered_map<int, std::function<void(const FetchResponse&)>> pageFetches_;
+    int nextPageFetch_ = 1;
+    /// Loads an <img> a script set src on, for DOMBindings::imageLoaded
+    void startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url);
 
     // Drag and drop (drag_drop.cpp): the press that may start a drag, then the drag
     std::shared_ptr<DragState> drag_;

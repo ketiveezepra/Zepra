@@ -65,6 +65,14 @@ struct MouseEventInit {
 
 class DOMBindings {
 public:
+    /// Loads an <img>'s source for scripts (complete, naturalWidth, load and
+    /// error events): `request` names this load; the answer comes back
+    /// through imageLoaded(), on the main thread, as a task
+    using ImageLoader = std::function<void(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url)>;
+    void setImageLoader(ImageLoader loader) { imageLoader_ = std::move(loader); }
+    /// The image of load `request` arrived (ok, with its natural size) or
+    /// failed; an older load of the same element is ignored
+    void imageLoaded(Zepra::Runtime::Object* wrapper, uint64_t request, bool ok, int width, int height);
     using ErrorReporter = std::function<void(const std::string& message)>;
     /// Compiles `source` (a function expression) to a function value
     using FunctionCompiler = std::function<bool(const std::string& source, Zepra::Runtime::Value& out)>;
@@ -329,6 +337,8 @@ private:
     void nodesInserted(DOMNode* parent, const std::vector<DOMNode*>& nodes);
     void scriptChildrenChanged(DOMNode* node);
     void scriptAttributeChanged(DOMElement* element, const std::string& name);
+    void imageSourceChanged(DOMElement* element);
+    ImageLoader imageLoader_;
     std::string documentUrl() const;
     std::vector<std::unique_ptr<DOMNode>> parseFragment(const std::string& html, DOMNode* context);
     void setText(DOMNode* node, const std::string& text);

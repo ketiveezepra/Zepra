@@ -755,6 +755,9 @@ void ScriptContext::setupGlobals() {
         domBindings_->setSubmitHandler([this](const FormSubmission& submission) {
             if (submitHandler_) submitHandler_(submission);
         });
+        domBindings_->setImageLoader([this](Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url) {
+            startImageLoad(wrapper, request, url);
+        });
         // window is the global object: `var x` at script level is window.x,
         // and window.x = 1 makes a bare x readable (UMD bundles, jQuery's $,
         // dataLayer, ...)
