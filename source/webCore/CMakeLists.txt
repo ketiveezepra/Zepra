@@ -81,7 +81,7 @@ else()
         "dom/*.cpp"
         "core/*.cpp"
     )
-    if(APPLE)
+    if(APPLE OR WIN32)
         # X11-only key table, not used by the browser (input goes through NXRender)
         list(FILTER WEBCORE_SOURCES EXCLUDE REGEX "browser/keyboard_handler[.]cpp$")
     endif()

@@ -449,7 +449,15 @@ add_executable(browser_user_data_tests browser_user_data_tests.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/site_info.cpp)
 target_include_directories(browser_user_data_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
                            ${PROJECT_SOURCE_DIR}/source/webCore)
-target_link_libraries(browser_user_data_tests GTest::gtest GTest::gtest_main nxjson nxcrypto ${OPENSSL_LIBRARIES})
+target_link_libraries(browser_user_data_tests GTest::gtest GTest::gtest_main nxjson nxcrypto)
+# site_info.cpp uses OpenSSL directly. Homebrew's OpenSSL is not on the default
+# include path on macOS, so take the headers from the imported targets when they exist
+if(TARGET OpenSSL::SSL)
+    target_link_libraries(browser_user_data_tests OpenSSL::SSL OpenSSL::Crypto)
+else()
+    target_include_directories(browser_user_data_tests PRIVATE ${OPENSSL_INCLUDE_DIRS})
+    target_link_libraries(browser_user_data_tests ${OPENSSL_LIBRARIES})
+endif()
 if(NOT WIN32)
     target_link_libraries(browser_user_data_tests pthread)
 endif()
