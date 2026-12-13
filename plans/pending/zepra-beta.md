@@ -99,6 +99,62 @@ Verified when: the sweep shows no crash in 3 runs, and the ASan build loads the 
 - Test seams: a storage unit test for the session file; the scripted kill test
 - Blocked by: none
 
+#### Step 1.4: JS memory is reclaimed: a tracing garbage collector (Size: XL, as the S/M steps below)
+Cause (Phase 0, `docs/test-reports/2026-12-13-beta-sweep.md`): the browser's VMs have no GC heap; about 900
+`new Object/Array/Function/String/Promise` sites in zepraScript and webCore make objects that are never freed, not
+even when a tab closes. JS objects are 72–88 % of the live heap. Owner's choice (2026-12-13): a full GC in the
+beta, and exit criterion 3 stays as written.
+
+Design (see the decision log):
+- Non-moving mark-and-sweep. Every `Object` registers with its thread's heap when constructed, so no allocation
+  site has to change to be found. One heap per thread: all tabs on the main thread share it, and a worker has its own.
+- Collection runs only at task boundaries, when no VM on the thread is running (after a script, a timer, an event
+  callback or a microtask drain). The C++ stack then holds no JS values, so it isn't scanned.
+- Roots: the VMs (stacks, frames, upvalues, suspended generator and async frames, queued jobs, globals,
+  intrinsics, registries) and every C++ place that keeps a JS value between tasks. Those places hold a
+  `GCRoot<T>` handle or are traced members. About 550 fields and 109 capturing native lambdas hold JS values today.
+- Expand, migrate, contract. Objects start pinned: never freed, and traced as roots. Each migration batch makes
+  one category of objects collectable. `ZEPRA_GC_VERIFY=1` poisons swept objects instead of freeing them, and any
+  later use aborts and names the object's kind. `ZEPRA_GC_STRESS=N` collects at every Nth task boundary.
+
+Each step below is one PR, green on its own, with a test that frees objects and checks memory:
+
+- **1.4a Tracing and dry run (M).** Object registry, an iterative marker (a worklist, not recursion), and
+  `trace()` for every object kind: properties, elements, accessors, internal slots, prototype, upvalues, bound
+  functions, Map/Set, Promise, Proxy, generators. A dry run reports "would free N of M". Nothing is freed.
+  Test: unit graphs with known reachable and unreachable counts.
+- **1.4b Roots: VM and zepraScript (M, riskiest; first).** Root the VM stacks and frames, suspended generator and
+  async frames, open and closed upvalues, the microtask queue (jobs carry traced values instead of opaque
+  captures), native promise reactions, globals, intrinsics, and the symbol and module registries. Convert
+  zepraScript's C++ holders to `GCRoot`. Test: the verify-mode collector run on the zepraScript test suite and a
+  JS corpus (async/await, generators, closures, promises), with no use of a swept object.
+- **1.4c Roots: DOM wrappers (M, riskiest; first).** A wrapper stays alive while JS holds it or its node is
+  alive, so expandos survive. Covers the node↔wrapper cache, `dataset`, `style` and `classList` objects, and
+  event listeners. Test: verify mode over `webcore_dom_bindings_tests`, plus a test that drops a wrapper, collects,
+  and reads an expando on a fresh lookup.
+- **1.4d Roots: webCore callbacks (M).** Timers, rAF, idle callbacks, observers, fetch, XHR, WebSocket, workers'
+  message ports, media and devtools hooks. Test: verify mode over the webcore tests, then the 25-site sweep under
+  `ZEPRA_GC_VERIFY=1 ZEPRA_GC_STRESS=1` and under ASan, with no reports.
+- **1.4e Collector on: bytecode objects (S–M).** Freeing turns on by default for objects created by bytecode:
+  literals, closures, arguments, string concatenation. Everything else stays pinned. Test: the zepra-repl
+  probe (3M short-lived objects, 3.7 GB today) stays under 100 MB; verify sweep clean.
+- **1.4f Migrate: builtins (S).** Results of Array, String, JSON, RegExp, Map/Set and Object builtins. Test:
+  a probe per family frees what it makes; verify sweep clean.
+- **1.4g Migrate: promises, async and generators (S).** Test: an await-heavy probe frees its promises; verify sweep clean.
+- **1.4h Migrate: webCore objects (S–M).** Events, observer entries, fetch Responses, DOM lists, and wrappers
+  last. Test: the idle Wikipedia soak grows < 5 % in an hour.
+- **1.4i Tab close and navigation (S).** A closed context drops its roots, and the next collection frees its
+  objects. Test: the sweep's memory mode, 10 sites < 300 MB and < 100 MB after closing.
+- **1.4j Contract (S–M).** Remove pinning (every object collectable), make WeakMap, WeakRef and
+  FinalizationRegistry weak, remove the unused `GCHeap` young-generation and `addRoot` paths, and add verify
+  mode to ctest. Test: exit criterion 3 in the sweep's memory and soak modes, Release build.
+
+- Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
+- Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
+  `source/webCore/scripting/`
+- Blocked by: 1.2 for the ASan baseline. Step C from the proposal (idle observer delivery allocating every frame)
+  is folded into 1.4h if the soak still misses.
+
 ### Phase 2: Site blockers
 Verified when: every site on the beta list meets exit criterion 2.
 
@@ -194,6 +250,9 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Beta platforms | Linux x64 only (.deb and AppImage) | Owner's choice 2026-12-13; Windows and macOS in a later beta |
 | User-Agent | Chrome-compatible string ending in `Zepra/0.1` | Owner's choice 2026-12-13; what Edge and Brave do |
 | Bug reports | Prefilled GitHub issue, opened by the tester | Owner's choice 2026-12-13; no server, nothing sent without a click |
+| JS memory (Step 1.4) | Full tracing GC in the beta (option B); exit criterion 3 unchanged | Owner's choice 2026-12-13. Per-context ownership (A) and idle cuts (C) alone could not reach the memory targets |
+| GC design | Non-moving mark-sweep; objects register at construction; one heap per thread; collect only at task boundaries | No allocation site has to change, no pointers move, and the C++ stack holds no JS values when the GC runs |
+| GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
 ## Not yet specified
@@ -211,7 +270,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Phase | Status |
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
-| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); memory cause found (JS objects never freed), step proposed |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 in progress (#123: BBC News, host objects taken for Proxy); 1.4 GC: decided (full GC in the beta), steps 1.4a–j planned |
 | 2. Site blockers | not started |
 | 3. Speed | not started |
 | 4. Product polish | not started |
