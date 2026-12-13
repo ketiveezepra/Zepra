@@ -1,6 +1,6 @@
 # Zepra 0.1.0 beta
 
-Status: **draft; the owner answered the first questions, approval pending** (2026-12-13).
+Status: **approved by the owner** (2026-12-13); Phase 0 in progress.
 Source: `docs/test-reports/2026-12-02-test-report.md` and a 12-site check on `main` at `2d147ced` (after PRs #113–#120).
 
 ## Where Zepra stands (2026-12-13)
@@ -82,6 +82,8 @@ Verified when: the sweep shows no crash in 3 runs, and the ASan build loads the 
 - Files likely touched: unknown until reproduced (the log ends while running a `data:text/javascript` module)
 - Test seams: `zeprascript-unit-tests`, `webcore_dom_bindings_tests`
 - Blocked by: 0.1
+- Update (first sweep, 2026-12-13): Amazon.in did not crash in 6 runs; IRCTC and Netflix did (SIGSEGV). This step
+  covers all three, one PR per cause.
 
 #### Step 1.2: ASan sweep (Size: S)
 - Acceptance criteria: an ASan/UBSan build runs the sweep; each report becomes a fix or a tracked issue.
@@ -195,7 +197,8 @@ Verified when: exit criterion 5 holds for each beta platform.
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
 ## Not yet specified
-- Phase 2: which sites fail beyond the 12 checked (fog until the first full sweep).
+- Phase 2: answered by the first sweep (`docs/test-reports/2026-12-13-beta-sweep.md`): Flipkart, Gmail sign-in,
+  Outlook sign-in, ChatGPT and X are not usable yet; IRCTC and Netflix crash.
 - Phase 2: whether Cloudflare's check passes with a browser-like UA, or needs JS APIs or TLS changes (answered by Step 2.1).
 
 ## Always / Never
@@ -207,7 +210,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 ## Progress
 | Phase | Status |
 | --- | --- |
-| 0. Beta sweep | not started |
+| 0. Beta sweep | script and first report in review; 2 crashes (IRCTC, Netflix), memory far over targets |
 | 1. Crashes and stability | not started |
 | 2. Site blockers | not started |
 | 3. Speed | not started |
