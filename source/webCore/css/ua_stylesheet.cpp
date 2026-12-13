@@ -335,6 +335,14 @@ input {
     background-color: #fff;
 }
 
+/* The browser draws a checkbox or radio itself: no box of its own (Chrome's
+   UA sheet), so appearance: none leaves only what the page gives it */
+input[type="checkbox"], input[type="radio"] {
+    border: 0;
+    padding: 0;
+    background-color: transparent;
+}
+
 textarea {
     border: 1px solid #ccc;
     padding: 4px;

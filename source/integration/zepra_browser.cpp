@@ -2494,6 +2494,59 @@ static void setOutline(LayoutBox* box, const CSSComputedStyle& style) {
 }
 
 // Table display values → table box types (CSS 2.1 §17.2)
+// What a form control's box takes from the element's own style on top of
+// the browser's drawing of the control: opacity, visibility, positioning
+// and, for a checkbox or radio with appearance: none, no glyph (the page
+// draws it from its own size, background and border). Pages hide a real
+// control this way and paint a custom one (Wikipedia's menu toggles:
+// position: absolute; opacity: 0 over their label).
+static void applyControlStyle(LayoutBox* box, DOMElement* element) {
+    if (!box || !element || !g_cssEngine) return;
+    const CSSComputedStyle* style = g_cssEngine->getComputedStyle(element);
+    if (!style) return;
+    box->opacity = style->opacity;
+    box->visibilityHidden = style->visibility == Visibility::Hidden;
+    switch (style->position) {
+        case PositionValue::Static:   box->positionType = 0; break;
+        case PositionValue::Relative: box->positionType = 1; break;
+        case PositionValue::Absolute: box->positionType = 2; break;
+        case PositionValue::Fixed:    box->positionType = 3; break;
+        case PositionValue::Sticky:   box->positionType = 4; break;
+    }
+    if (!style->top.isAuto()) box->cssTop = cssToLayout(style->top);
+    if (!style->right.isAuto()) box->cssRight = cssToLayout(style->right);
+    if (!style->bottom.isAuto()) box->cssBottom = cssToLayout(style->bottom);
+    if (!style->left.isAuto()) box->cssLeft = cssToLayout(style->left);
+    box->zIndex = style->zIndex;
+    box->zIndexAuto = style->zIndexAuto;
+    // Absolutely positioned boxes are blockified (CSS 2.1 sec. 9.7)
+    if (box->positionType == 2 || box->positionType == 3) box->type = LayoutType::Block;
+
+    const bool toggle = box->inputType == "checkbox" || box->inputType == "radio";
+    if (!toggle) return;
+    // A checkbox or radio sized by the page (width: 100% over its label)
+    if (!style->width.isAuto() && style->width.value > 0) box->cssWidth = cssToLayout(style->width);
+    if (!style->height.isAuto() && style->height.value > 0) box->cssHeight = cssToLayout(style->height);
+    if (style->appearance == "none") {
+        // No native look: the element's own box (CSS UI 4 sec. 7.1)
+        box->text.clear();
+        box->paddingTop = box->paddingRight = box->paddingBottom = box->paddingLeft = 0;
+        box->width = style->width.isAuto() ? 0 : box->width;
+        box->height = style->height.isAuto() ? 0 : box->height;
+        box->hasBgColor = !style->backgroundColor.isTransparent();
+        if (box->hasBgColor) {
+            box->bgColor = cssColorToRGB(style->backgroundColor);
+            box->bgAlpha = style->backgroundColor.a;
+        }
+        box->borderTop = style->borderTopWidth;
+        box->borderRight = style->borderRightWidth;
+        box->borderBottom = style->borderBottomWidth;
+        box->borderLeft = style->borderLeftWidth;
+        if (style->borderTopWidth > 0) box->borderColor = cssColorToRGB(style->borderTopColor);
+        box->borderRadius = style->borderTopLeftRadius;
+    }
+}
+
 static void applyTableDisplay(LayoutBox* box, DOMElement* element, const std::string& tag,
                               const CSSComputedStyle* style) {
     switch (style->display) {
@@ -3077,16 +3130,15 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (style && !style->backgroundColor.isTransparent()) {
                         cbBox->bgColor = cssColorToRGB(style->backgroundColor);
                         cbBox->hasBgColor = true;
-                        cbBox->color = cssColorToRGB(style->color);
-                    } else {
-                        cbBox->color = 0xCCCCCC;
                     }
+                    cbBox->color = style ? cssColorToRGB(style->color) : 0x333333;
                     cbBox->fontSize = 16;
                     cbBox->width = 18; cbBox->height = 18;
                     cbBox->paddingLeft = 2; cbBox->paddingRight = 2;
                     cbBox->paddingTop = 1; cbBox->paddingBottom = 1;
                     cbBox->isInput = true;
                     cbBox->inputType = inputType;
+                    applyControlStyle(cbBox, childElement);
                     continue;
                 }
                 // Radio button rendering
@@ -3100,16 +3152,15 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (style && !style->backgroundColor.isTransparent()) {
                         rbBox->bgColor = cssColorToRGB(style->backgroundColor);
                         rbBox->hasBgColor = true;
-                        rbBox->color = cssColorToRGB(style->color);
-                    } else {
-                        rbBox->color = 0xCCCCCC;
                     }
+                    rbBox->color = style ? cssColorToRGB(style->color) : 0x333333;
                     rbBox->fontSize = 16;
                     rbBox->width = 18; rbBox->height = 18;
                     rbBox->paddingLeft = 2; rbBox->paddingRight = 2;
                     rbBox->paddingTop = 1; rbBox->paddingBottom = 1;
                     rbBox->isInput = true;
                     rbBox->inputType = inputType;
+                    applyControlStyle(rbBox, childElement);
                     continue;
                 }
                 // Range slider (simplified bar)
@@ -3124,6 +3175,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     rangeBox->borderTop = 1; rangeBox->borderColor = 0x666666;
                     rangeBox->isInput = true;
                     rangeBox->inputType = inputType;
+                    applyControlStyle(rangeBox, childElement);
                     continue;
                 }
                 // Color picker (swatch)
@@ -3145,6 +3197,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     colorBox->borderRadius = 3;
                     colorBox->isInput = true;
                     colorBox->inputType = inputType;
+                    applyControlStyle(colorBox, childElement);
                     continue;
                 }
                 // File upload
@@ -3164,6 +3217,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     fileBox->borderRadius = 3;
                     fileBox->isInput = true;
                     fileBox->inputType = inputType;
+                    applyControlStyle(fileBox, childElement);
                     continue;
                 }
                 // Text-like inputs: text, password, email, search, url, tel, number, date, datetime-local, month, week, time
@@ -3287,6 +3341,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     
                     inputBox->isInput = true;
                     inputBox->inputType = inputType;
+                    applyControlStyle(inputBox, childElement);
                     
                     StyledTextLine line;
                     line.text = inputBox->text.empty() ? inputBox->placeholder : inputBox->text;
@@ -3419,6 +3474,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 }
                 selBox->height = selBox->fontSize + 4 + selBox->paddingTop + selBox->paddingBottom + 2 * border;
                 selBox->isSelect = true;
+                applyControlStyle(selBox, childElement);
                 
                 StyledTextLine line;
                 line.text = selBox->text;
@@ -3438,6 +3494,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 taBox->inputType = "textarea";
                 taBox->text = Zepra::WebCore::formControlValue(childElement);
                 taBox->placeholder = childElement->getAttribute("placeholder");
+                applyControlStyle(taBox, childElement);
                 if (taBox->text.empty() && !taBox->placeholder.empty())
                     taBox->text = taBox->placeholder;
                 
