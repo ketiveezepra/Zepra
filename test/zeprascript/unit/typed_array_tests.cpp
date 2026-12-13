@@ -158,6 +158,18 @@ TEST_F(TypedArrayScript, ConstructFromIterableAndTypedArray) {
     EXPECT_TRUE(r.isBoolean() && r.asBoolean());
 }
 
+// Empty copies: slice() past the end, a reversed range, an empty array, and
+// a typed array made from an empty one. They copied 0 bytes from or to a
+// null pointer (undefined behaviour; UBSan reported it on the beta sweep)
+TEST_F(TypedArrayScript, EmptySliceAndCopy) {
+    Value r = run("var a = new Uint8Array([1, 2, 3]);"
+                  "var e = new Uint8Array(0);"
+                  "r = a.slice(3).length === 0 && a.slice(2, 1).length === 0 && e.slice().length === 0 &&"
+                  "    new Uint8Array(e).length === 0 && new Uint8Array(a.slice(5)).length === 0 &&"
+                  "    a.slice(1).join() === '2,3';");
+    EXPECT_TRUE(r.isBoolean() && r.asBoolean());
+}
+
 TEST_F(TypedArrayScript, ViewOfArrayBuffer) {
     TypedArrayObject* ta = typedArray(run("var buf = new ArrayBuffer(12); r = new Uint8ClampedArray(buf, 4);"
                                           "r[0] = 999;"));
