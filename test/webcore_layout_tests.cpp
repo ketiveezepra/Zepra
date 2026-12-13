@@ -739,6 +739,24 @@ TEST(RepeatableLayout, SecondPassMatchesTheFirst) {
     ZepraBrowser::setLayoutViewport(0, 0);
 }
 
+TEST(Cascade, CheckboxesAndRadiosHaveNoUABox) {
+    // The browser draws them itself; appearance: none leaves only the page's
+    // own border and background (as Chrome's UA sheet does)
+    StyledDoc d("<!doctype html><input id=t><input id=c type=checkbox><input id=r type=radio>"
+                "<input id=s type=checkbox>",
+                "#s { appearance: none; border: 2px solid red; background-color: #00f; }");
+    EXPECT_FLOAT_EQ(d.style("t")->borderTopWidth, 1.0f);
+    EXPECT_FALSE(d.style("t")->backgroundColor.isTransparent());
+    for (const char* id : {"c", "r"}) {
+        EXPECT_FLOAT_EQ(d.style(id)->borderTopWidth, 0.0f) << id;
+        EXPECT_TRUE(d.style(id)->backgroundColor.isTransparent()) << id;
+        EXPECT_FLOAT_EQ(d.style(id)->paddingLeft.value, 0.0f) << id;
+    }
+    EXPECT_EQ(d.style("s")->appearance, "none");
+    EXPECT_FLOAT_EQ(d.style("s")->borderTopWidth, 2.0f);
+    EXPECT_EQ(d.style("s")->backgroundColor.b, 0xff);
+}
+
 TEST(Cascade, AlignSelfDefaultsToAuto) {
     StyledDoc d("<!doctype html><div id=a></div><div id=b></div>", "#b { align-self: auto; }");
     EXPECT_EQ(d.style("a")->alignSelf, JustifyAlign::Auto);
