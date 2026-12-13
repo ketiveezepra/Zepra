@@ -302,7 +302,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Phase | Status |
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
-| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b next |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b in review (#128, stacked on #127: VM and zepraScript roots, native captures retained, verify-mode collector; unit and integration tests, JS scripts and the GC corpus clean under ASan verify; webCore `ScriptContext` holders still report, as expected before 1.4c/1.4d); 1.4c next |
 | 2. Site blockers | not started |
 | 3. Speed | not started |
 | 4. Product polish | not started |
