@@ -42,6 +42,9 @@
 #include "browser/data_url.hpp"
 #include "platform/platform_compat.h"
 #include <csignal>
+#if defined(__linux__)
+#include <execinfo.h>
+#endif
 
 // ===========================================================================
 // SECTION 2: NXRENDER - Platform Graphics Abstraction
@@ -7509,6 +7512,15 @@ static void crash_signal_handler(int sig) {
         write(STDERR_FILENO, g_crash_url, strlen(g_crash_url));
         write(STDERR_FILENO, "\n", 1);
     }
+#if defined(__linux__)
+    // The stack, for the crash log (backtrace_symbols_fd writes without malloc)
+    {
+        void* frames[64];
+        int n = backtrace(frames, 64);
+        write(STDERR_FILENO, "[FATAL] Stack:\n", 15);
+        backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    }
+#endif
     write(STDERR_FILENO, "[FATAL] Attempting graceful shutdown...\n", 39);
 
     // Try to shut down NXRender cleanly
@@ -7559,6 +7571,10 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     signal(SIGSEGV, crash_signal_handler);
     signal(SIGABRT, crash_signal_handler);
     signal(SIGFPE, crash_signal_handler);
+#if defined(__linux__)
+    // backtrace() loads libgcc on first use: do it now, not in the crash handler
+    { void* frame[1]; backtrace(frame, 1); }
+#endif
 
     std::cout << "Starting ZepraBrowser (NXRender Edition)..." << std::endl;
 
