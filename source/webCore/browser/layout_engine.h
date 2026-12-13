@@ -441,6 +441,14 @@ ElementScrollOffsets& elementScrollOffsets();
 /// clipping box counts with that box's size only.
 void scrollableSize(const LayoutBox& box, float& width, float& height);
 
+/// How tall the page is for scrolling: the root (body) box's height, grown
+/// to the bottom of its content (CSS Overflow 3: the viewport scrolls the
+/// root's scrollable overflow). A body held to the viewport by
+/// `html, body { height: 100% }` still scrolls to its last line. Fixed boxes
+/// do not count. (body's overflow is not carried to the root box yet, so
+/// `body { overflow: hidden }` does not stop the page scrolling.)
+float pageContentHeight(const LayoutBox& root);
+
 /// The furthest a scroll container can scroll (0 when its content fits)
 ScrollOffset maxScrollOffset(const LayoutBox& box);
 

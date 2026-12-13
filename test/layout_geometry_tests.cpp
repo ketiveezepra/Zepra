@@ -69,7 +69,7 @@ public:
     double scrollX() override { return page.scrollX; }
     double scrollY() override { return page.scrollY; }
     void scrollTo(double, double y) override {
-        double maxScroll = std::max(0.0f, page.root->height - page.viewportHeight);
+        double maxScroll = std::max(0.0f, ZepraBrowser::documentHeight(page) - page.viewportHeight);
         page.scrollY = (float)std::clamp(y, 0.0, maxScroll);
     }
     void scrollElementTo(const DOMElement* element, double x, double y) override {
@@ -284,6 +284,28 @@ TEST(LayoutGeometryIndex, DocumentSize) {
     EXPECT_FLOAT_EQ(ZepraBrowser::documentWidth(page.geometry.page), 1240);
     page.root.height = 100;
     EXPECT_FLOAT_EQ(ZepraBrowser::documentHeight(page.geometry.page), 700);
+}
+
+TEST(LayoutGeometryIndex, DocumentHeightReachesContentPastAFixedHeightBody) {
+    // html, body { height: 100% } (Wikipedia): body is as tall as the
+    // viewport, its content runs far below; the page scrolls to the content
+    Page page;
+    page.root.height = 680;
+    addBox(page.root, nullptr, 8, 30000, 300, 480);
+    EXPECT_FLOAT_EQ(ZepraBrowser::documentHeight(page.geometry.page), 30480);
+    // A fixed box belongs to the viewport: it does not make the page taller
+    addBox(page.root, nullptr, 0, 50000, 10, 10).positionType = 3;
+    EXPECT_FLOAT_EQ(ZepraBrowser::documentHeight(page.geometry.page), 30480);
+}
+
+TEST(ScriptGeometry, ScrollingReachesContentPastAFixedHeightBody) {
+    Page page;
+    page.root.height = 680;
+    addBox(page.root, nullptr, 8, 3000, 300, 400);
+    page.geometry.reindex();
+    EXPECT_EQ(page.eval("document.documentElement.scrollHeight"), "3400");
+    page.eval("window.scrollTo(0, 99999)");
+    EXPECT_EQ(page.eval("window.scrollY"), "2700");
 }
 
 // ---------------------------------------------------------------------------

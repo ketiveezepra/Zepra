@@ -21,7 +21,7 @@ float documentWidth(const PageLayout& page) {
 }
 
 float documentHeight(const PageLayout& page) {
-    float height = page.root ? page.root->height : 0;
+    float height = page.root ? pageContentHeight(*page.root) : 0;
     return std::max(page.viewportHeight, height);
 }
 

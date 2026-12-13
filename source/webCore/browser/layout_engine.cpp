@@ -480,6 +480,12 @@ void scrollableSize(const LayoutBox& box, float& width, float& height) {
     height = std::max(padH, bottom - padY + (bottom > padY ? box.paddingBottom : 0));
 }
 
+float pageContentHeight(const LayoutBox& root) {
+    float right = 0, bottom = 0;
+    contentExtent(root, 0, 0, right, bottom);
+    return std::max(root.height, bottom);
+}
+
 ScrollOffset maxScrollOffset(const LayoutBox& box) {
     if (!isScrollContainer(box)) return {};
     float w = 0, h = 0;
@@ -3069,8 +3075,10 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
     if (box.borderRadius > 0 && box.width > 0 && box.height > 0)
         box.borderRadius = std::min({box.borderRadius, box.width / 2.0f, box.height / 2.0f});
     
-    // Skip if off-screen (culling), where the box appears
-    {
+    // Skip if off-screen (culling), where the box appears. Not the root: its
+    // content is the page the viewport scrolls over, and it runs past the
+    // root's own height when html, body { height: 100% } (each child culls itself)
+    if (&box != t_frame.root) {
         float cullX = screenX, cullY = screenY, cullW = box.width, cullH = box.height;
         if (t_transform.active) t_transform.matrix.mapRect(cullX, cullY, cullW, cullH);
         if (cullY + cullH < 0 || cullY > viewportHeight) return;

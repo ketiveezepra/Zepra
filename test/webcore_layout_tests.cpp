@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include <array>
 
 #include "browser/css_utils.h"
@@ -773,6 +775,43 @@ std::vector<GradientPiece> paintGradientBox(const std::string& css, float w, flo
     ZepraBrowser::setLayoutCallbacks(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     ZepraBrowser::setLayoutCallbacks2(nullptr, nullptr, nullptr, nullptr);
     return g_pieces;
+}
+
+// ---------------------------------------------------------------------------
+// Painting content that overflows the root box
+// ---------------------------------------------------------------------------
+
+struct FilledRect { float x, y, w, h; uint32_t color; };
+std::vector<FilledRect> g_filled;
+
+TEST(PaintCulling, ContentPastAViewportHighRootPaintsWhenScrolledTo) {
+    // html, body { height: 100% }: body (the root box) is 680px tall, its
+    // content runs to 3400px. Scrolled to 3000 the root is off screen, but
+    // its content is the page the viewport shows
+    g_filled.clear();
+    ZepraBrowser::setLayoutCallbacks(
+        [](float x, float y, float w, float h, uint32_t c) { g_filled.push_back({x, y, w, h, c}); },
+        [](float, float, float, float, uint32_t, float) {}, nullptr, nullptr, nullptr, nullptr);
+    ZepraBrowser::setLayoutCallbacks2(
+        [](float x, float y, float w, float h, float, uint32_t c, uint8_t) { g_filled.push_back({x, y, w, h, c}); },
+        nullptr, nullptr, nullptr);
+    LayoutBox root;
+    root.width = 1000;
+    root.height = 680;
+    root.children.emplace_back();
+    LayoutBox& end = root.children.back();
+    end.y = 3000;
+    end.width = 1000;
+    end.height = 400;
+    end.hasBgColor = true;
+    end.bgColor = 0x22AA77;
+    end.bgAlpha = 255;
+    ZepraBrowser::paintBox(root, 0, 0, 700, 3000);
+    ZepraBrowser::setLayoutCallbacks(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    ZepraBrowser::setLayoutCallbacks2(nullptr, nullptr, nullptr, nullptr);
+    bool painted = std::any_of(g_filled.begin(), g_filled.end(),
+                               [](const FilledRect& r) { return r.color == 0x22AA77u && r.y == 0; });
+    EXPECT_TRUE(painted);
 }
 
 TEST(Gradients, ThreeStopsStackTopToBottom) {
