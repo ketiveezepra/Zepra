@@ -185,6 +185,16 @@ public:
     /// The ids of the symbols keying own properties, in insertion order
     std::vector<uint32_t> ownSymbolKeys() const;
     std::vector<std::string> keys() const;  // Enumerable only
+    /// Exotic objects (Proxy, element.dataset) list their own string keys
+    /// themselves: true with `out` filled, all of them or the enumerable
+    /// ones; false for ordinary objects
+    virtual bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const {
+        (void)out; (void)enumerableOnly;
+        return false;
+    }
+    /// The own string keys an ordinary object has (what keys() and
+    /// getOwnPropertyNames() return without exoticOwnKeys)
+    std::vector<std::string> ordinaryOwnKeys(bool enumerableOnly) const;
     std::vector<std::string> orderedNamedKeys() const;  // Named keys, insertion order
     
     // Prototype chain
