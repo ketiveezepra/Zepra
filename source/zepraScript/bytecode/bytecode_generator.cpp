@@ -826,7 +826,11 @@ void BytecodeGenerator::compileVariableDeclaration(const Frontend::VariableDecl*
             continue;
         }
         if (declarator.init) {
-            compileExpression(declarator.init.get());
+            if (target->type() == Frontend::NodeType::Identifier) {
+                compileNamedValue(declarator.init.get(), static_cast<const Frontend::IdentifierExpr*>(target)->name());
+            } else {
+                compileExpression(declarator.init.get());
+            }
         } else {
             emitConstant(Runtime::Value::undefined());
         }
@@ -2316,8 +2320,10 @@ void BytecodeGenerator::compileAssignmentExpression(const Frontend::AssignmentEx
     }
     if (arithmetic != Opcode::OP_NOP) {
         compileIdentifier(static_cast<const Frontend::IdentifierExpr*>(left));
+        compileExpression(expr->right());
+    } else {
+        compileNamedValue(expr->right(), *name);
     }
-    compileExpression(expr->right());
     if (arithmetic != Opcode::OP_NOP) emit(arithmetic);
     emitStoreVariable(*name);
 }
@@ -2763,7 +2769,12 @@ void BytecodeGenerator::compileObjectExpression(const Frontend::ObjectExpr* expr
             emit(flags);
             continue;
         }
-        compileExpression(prop.value.get());
+        std::string valueName;
+        if (!prop.computed && !prop.shorthand && staticPropertyKey(prop.key.get(), valueName)) {
+            compileNamedValue(prop.value.get(), valueName);
+        } else {
+            compileExpression(prop.value.get());
+        }
         emit(Opcode::OP_INIT_PROPERTY);
     }
 }
@@ -2790,8 +2801,32 @@ void BytecodeGenerator::compileThisExpression(const Frontend::ThisExpr*) {
     emitNameOperand(Opcode::OP_GET_GLOBAL, "globalThis");
 }
 
+void BytecodeGenerator::compileNamedValue(const Frontend::Expression* value, const std::string& name) {
+    bool anonymous = false;
+    switch (value->type()) {
+        case Frontend::NodeType::FunctionExpression:
+            anonymous = static_cast<const Frontend::FunctionExpr*>(value)->name().empty();
+            break;
+        case Frontend::NodeType::ArrowFunction:
+            anonymous = true;
+            break;
+        case Frontend::NodeType::ClassExpression:
+            anonymous = static_cast<const Frontend::ClassExpr*>(value)->decl()->name().empty();
+            break;
+        default:
+            break;
+    }
+    if (anonymous) inferredName_ = name;
+    compileExpression(value);
+    inferredName_.clear();
+}
+
 void BytecodeGenerator::compileFunctionExpression(const Frontend::FunctionExpr* expr) {
-    auto* fn = new Runtime::Function(expr->name(), expectedArgumentCount(expr->params()),
+    // The binding's name for an anonymous function; only its own name is
+    // bound inside it
+    std::string displayName = takeInferredName();
+    if (!expr->name().empty()) displayName = expr->name();
+    auto* fn = new Runtime::Function(displayName, expectedArgumentCount(expr->params()),
                                      false, expr->isGenerator(), expr->isAsync());
     FunctionSource source;
     source.name = expr->name();
@@ -2803,7 +2838,7 @@ void BytecodeGenerator::compileFunctionExpression(const Frontend::FunctionExpr* 
 }
 
 void BytecodeGenerator::compileArrowFunction(const Frontend::ArrowFunctionExpr* expr) {
-    auto* fn = new Runtime::Function("", expectedArgumentCount(expr->params()),
+    auto* fn = new Runtime::Function(takeInferredName(), expectedArgumentCount(expr->params()),
                                      true, false, expr->isAsync());
     FunctionSource source;
     source.text = &expr->sourceText();
@@ -3170,7 +3205,8 @@ void BytecodeGenerator::compileClassExpression(const Frontend::ClassExpr* expr) 
 void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
     ++classDepth_;
     struct ClassScope { int& d; ~ClassScope() { --d; } } classScope{classDepth_};
-    const std::string& className = decl->name();
+    const std::string inferred = takeInferredName();
+    const std::string& className = decl->name().empty() ? inferred : decl->name();
     bool hasInstanceFields = false;
     for (const auto& field : decl->fields()) hasInstanceFields |= !field.isStatic;
 
