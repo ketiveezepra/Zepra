@@ -371,6 +371,24 @@ TEST(DomBindings, EventsCaptureTargetBubble) {
     EXPECT_EQ(page.eval("log.join(' ')"), "window-capture target:first onclick:1 root:3:true document window");
 }
 
+// AbortSignal is an EventTarget (GitHub calls
+// EventTarget.prototype.addEventListener on one), and a listener added with
+// { signal } goes away when the signal aborts
+TEST(DomBindings, AbortSignalIsAnEventTarget) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var c = new AbortController(), s = c.signal, log = [];"
+                        "EventTarget.prototype.addEventListener.call(s, 'abort', function (e) { log.push(e.type + ':' + (e.target === s)) });"
+                        "s.onabort = function () { log.push('onabort') };"
+                        "c.abort(); c.abort();"
+                        "[s instanceof EventTarget, s instanceof AbortSignal, s.aborted, s.reason.name, log.join(' ')].join()"),
+              "true,true,true,AbortError,abort:true onabort");
+    EXPECT_EQ(page.eval("var c2 = new AbortController(), n = 0;"
+                        "document.addEventListener('ping', function () { n++ }, { signal: c2.signal });"
+                        "document.addEventListener('ping', function () { n += 10 }, { signal: AbortSignal.abort() });"
+                        "document.dispatchEvent(new Event('ping')); c2.abort(); document.dispatchEvent(new Event('ping')); n"),
+              "1");
+}
+
 TEST(DomBindings, SyntheticEventsAndClick) {
     Page page(kPage);
     EXPECT_EQ(page.eval("var got = []; var r = document.getElementById('root');"

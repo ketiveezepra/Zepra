@@ -1414,12 +1414,25 @@ const char* const kPlatformShims = R"JS(
   // ---- AbortController / AbortSignal ----
   if (!has('AbortController')) {
     var AbortSignal = function AbortSignal() { throw new TypeError('Illegal constructor'); };
+    // A real EventTarget where there is one (pages; workers have their
+    // own): EventTarget.prototype.addEventListener.call(signal, ...) and
+    // addEventListener(type, fn, { signal }) need one
+    var realTarget = typeof EventTarget === 'function' && typeof Event === 'function';
+    if (realTarget) {
+      AbortSignal.prototype = Object.create(EventTarget.prototype);
+      Object.defineProperty(AbortSignal.prototype, 'constructor', { value: AbortSignal, writable: true, configurable: true });
+    }
     var makeSignal = function () {
-      var s = Object.create(AbortSignal.prototype);
-      s.aborted = false; s.reason = undefined; s.onabort = null; s.__listeners = [];
+      var s;
+      if (realTarget) { s = new EventTarget(); Object.setPrototypeOf(s, AbortSignal.prototype); }
+      else { s = Object.create(AbortSignal.prototype); s.__listeners = []; }
+      s.aborted = false; s.reason = undefined; s.onabort = null;
       return s;
     };
-    proto(AbortSignal, {
+    if (realTarget) proto(AbortSignal, {
+      throwIfAborted: function () { if (this.aborted) throw this.reason; }
+    });
+    else proto(AbortSignal, {
       addEventListener: function (type, fn) { if (type === 'abort' && fn) this.__listeners.push(fn); },
       removeEventListener: function (type, fn) { var i = this.__listeners.indexOf(fn); if (i >= 0) this.__listeners.splice(i, 1); },
       dispatchEvent: function (ev) {
@@ -1434,7 +1447,7 @@ const char* const kPlatformShims = R"JS(
       if (s.aborted) return;
       s.aborted = true;
       s.reason = reason === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : reason;
-      s.dispatchEvent({ type: 'abort', target: s, currentTarget: s });
+      s.dispatchEvent(realTarget ? new Event('abort') : { type: 'abort', target: s, currentTarget: s });
     };
     AbortSignal.abort = function (reason) { var s = makeSignal(); abortSignal(s, reason); return s; };
     AbortSignal.timeout = function (ms) {

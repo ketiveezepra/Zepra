@@ -982,6 +982,13 @@ void VM::dispatch(Opcode op) {
             // 'new' and super(): a non-object result means the new object
             if (frame.isConstruct && !result.isObject()) {
                 result = frame.thisValue;
+            } else if (frame.isConstruct && frame.thisValue.isObject() &&
+                       result.asObject() != frame.thisValue.asObject()) {
+                // A parent constructor that returns an object makes it the
+                // derived constructor's this (ECMA-262 §13.3.7.1 super()):
+                // the custom elements ES5 adapter's HTMLElement returns
+                // Reflect.construct(HTMLElement, [], this.constructor)
+                rebindConstructedThis(frame.thisValue.asObject(), result.asObject());
             }
             push(result);
 
@@ -1752,7 +1759,20 @@ void VM::dispatch(Opcode op) {
                 found = target->has(index);
             } else {
                 std::string name = propertyKeyName(key);
-                found = target->has(name) || (target->isArray() && name == "length");
+                found = target->has(name);
+                // What arrays and functions on the chain hold without storing
+                // it: an array's length, then the built-in prototype past the
+                // last stored link ("slice" in [], "call" in Object.create(f))
+                Object* end = target;
+                for (Object* p = target; !found && p && p->objectType() != ObjectType::Proxy; p = p->prototype()) {
+                    found = name == "length" && p->isArray();
+                    end = p;
+                }
+                if (!found) {
+                    Object* builtin = end->isArray() ? intrinsic(Intrinsic::Array)
+                                    : end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
+                    found = builtin && builtin->has(name);
+                }
             }
             push(Value::boolean(found));
             break;
@@ -2557,8 +2577,17 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
             if (name == "length") return Value::number(static_cast<double>(fn->arity()));
             if (name == "name") return Value::string(new String(fn->name()));
         }
-        Object* builtin = obj->isArray() ? intrinsic(Intrinsic::Array)
-                        : obj->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
+        // An object whose chain passes through an array or function
+        // (Object.create([]): selector-set, used by GitHub, keeps its index
+        // list that way) inherits from it what the array itself has: its
+        // length and, past the end of the stored links, its built-in prototype
+        Object* end = obj;
+        for (Object* p = obj->prototype(); p && p->objectType() != ObjectType::Proxy; p = p->prototype()) {
+            if (name == "length" && p->isArray()) return Value::number(static_cast<double>(p->length()));
+            end = p;
+        }
+        Object* builtin = end->isArray() ? intrinsic(Intrinsic::Array)
+                        : end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
         if (builtin && readProperty(builtin, receiver, name, value)) return value;
         if (isPrivateKey(name)) throwPrivateBrandError(name);
         return Value::undefined();

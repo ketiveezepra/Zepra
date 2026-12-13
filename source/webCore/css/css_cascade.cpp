@@ -936,6 +936,10 @@ static bool anPlusBMatches(int a, int b, int index) {
     return diff % a == 0 && diff / a >= 0;
 }
 
+static bool isBlank(const std::string& text) {
+    return text.find_first_not_of(" \t\n\r\f") == std::string::npos;
+}
+
 static bool knownPseudoClass(const std::string& name) {
     static const char* const known[] = {
         "first-of-type", "last-of-type", "only-of-type", "nth-of-type", "nth-last-of-type", "nth-last-child",
@@ -1326,13 +1330,16 @@ bool CSSCascade::compoundMatches(DOMElement* element, const std::string& compoun
                 if (!element->isDefined()) return false;
             } else if (pseudoName == "empty") {
                 if (element->firstChild()) return false;
-            } else if (pseudoName == "not" && !pseudoArg.empty()) {
-                if (compoundSelectorMatches(element, pseudoArg)) return false;
-            } else if (pseudoName == "is" || pseudoName == "matches" || pseudoName == "any") {
-                if (!pseudoArg.empty() && !selectorMatches(element, pseudoArg)) return false;
-            } else if (pseudoName == "where") {
-                // :where(sel) — same as :is() but zero specificity
-                if (!pseudoArg.empty() && !selectorMatches(element, pseudoArg)) return false;
+            } else if (pseudoName == "not") {
+                // :not() with nothing in it is invalid: the selector matches nothing
+                if (isBlank(pseudoArg) || compoundSelectorMatches(element, pseudoArg)) return false;
+            } else if (pseudoName == "is" || pseudoName == "matches" || pseudoName == "any" ||
+                       pseudoName == "where") {
+                // :where(sel) is :is() with zero specificity. An empty list
+                // matches nothing (Selectors 4 §4.2): GitHub's Primer CSS has
+                // ":is(){width:100%;height:100%;position:absolute}", which
+                // otherwise made every element on the page absolute and full size
+                if (isBlank(pseudoArg) || !selectorMatches(element, pseudoArg)) return false;
             } else if (!knownPseudoClass(pseudoName)) {
                 // A pseudo-class this engine does not know (vendor ones like
                 // :-moz-focusring above all) makes the selector invalid, so it

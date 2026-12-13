@@ -261,6 +261,12 @@ private:
     void compileChainExpression(const Frontend::Expression* expr, bool continuation);
     void compileNewExpression(const Frontend::NewExpr* expr);
     void compileFunctionExpression(const Frontend::FunctionExpr* expr);
+    // NamedEvaluation (ECMA-262 §8.4.5): an anonymous function or class
+    // given straight to a binding, assignment or property takes its name
+    // (`var f = function () {}` is named f)
+    void compileNamedValue(const Frontend::Expression* value, const std::string& name);
+    std::string takeInferredName() { std::string n = std::move(inferredName_); inferredName_.clear(); return n; }
+    std::string inferredName_;
     void compileArrowFunction(const Frontend::ArrowFunctionExpr* expr);
     void compileThisExpression(const Frontend::ThisExpr* expr);
     void compileAwaitExpression(const Frontend::AwaitExpr* expr);

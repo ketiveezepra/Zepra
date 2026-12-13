@@ -374,3 +374,44 @@ TEST_F(LanguageGaps, StoredDeclaratorEvaluatesAgain) {
                   "(0, eval)('mw.loader.impl(' + declarator.toString() + ');'); r = got;"),
               "mod.a{}");
 }
+
+// An object whose prototype is an array inherits the array's length and,
+// past it, Array.prototype (selector-set keeps its index list as
+// Object.create(SelectorSet.prototype.indexes); GitHub's "e.slice is not a
+// function")
+TEST_F(LanguageGaps, ObjectCreateOfArrayInheritsArrayMembers) {
+    EXPECT_EQ(run("var base = [1, 2]; base.default = 3; var o = Object.create(base);"
+                  "r = [typeof o.slice, o.length, o.slice(0).concat(o.default).join('-'),"
+                  "     'slice' in o, 'length' in o, 'slice' in [], 'call' in function () {}, 'nope' in []].join();"),
+              "function,2,1-2-3,true,true,true,true,false");
+    EXPECT_EQ(run("var g = Object.create(function f() {}); r = typeof g.call + ('call' in g);"), "functiontrue");
+}
+
+// super() binds this to the object a parent constructor returns (ECMA-262
+// §13.3.7.1). The custom elements ES5 adapter replaces HTMLElement with a
+// function returning Reflect.construct(HTMLElement, [], this.constructor)
+TEST_F(LanguageGaps, SuperUsesTheObjectTheParentReturns) {
+    EXPECT_EQ(run("function P() { return {k: 1}; }"
+                  "class Q extends P { constructor() { super(); this.z = 2; } }"
+                  "class R extends Q { f = 3; constructor() { super(); var self = () => this; this.same = self() === this; } }"
+                  "var q = new Q(), x = new R();"
+                  "r = [q.k, q.z, Object.getPrototypeOf(q) === Object.prototype, x.k, x.z, x.f, x.same].join();"),
+              "1,2,true,1,2,3,true");
+    EXPECT_EQ(run("class A { constructor() { this.a = 1; } } class B extends A { constructor() { super(); this.b = 2; } }"
+                  "var b = new B(); r = [b.a, b.b, b instanceof B].join();"),
+              "1,2,true");
+}
+
+// NamedEvaluation (ECMA-262 §8.4.5): an anonymous function or class takes
+// the name of the binding, assignment target or property it is given to
+TEST_F(LanguageGaps, AnonymousFunctionsTakeTheirBindingName) {
+    EXPECT_EQ(run("var v = function () {}; let a = () => 1; const C = class {}; var w; w = function () {};"
+                  "var o = { HTMLElement: function () {}, k: () => 1, m() {}, 'q x': class {} };"
+                  "var named = function inner() {};"
+                  "r = [v.name, a.name, C.name, w.name, o.HTMLElement.name, o.k.name, o.m.name, o['q x'].name, named.name].join();"),
+              "v,a,C,w,HTMLElement,k,m,q x,inner");
+    // Only a function's own name is bound inside it
+    EXPECT_EQ(run("var f = function () { return typeof g; }; var g = 1; var h = function () { return typeof h; };"
+                  "r = f() + h();"),
+              "numberfunction");
+}
