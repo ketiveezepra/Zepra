@@ -52,7 +52,13 @@ struct Listener {
     bool once = false;
     bool passive = false;
     bool removed = false;
+    Value signal;   // { signal }: an AbortSignal whose abort removes the listener
 };
+
+/// The listener's { signal } has aborted: it is as good as removed
+static bool signalAborted(VM* vm, const Value& signal) {
+    return signal.isObject() && vm->getMember(signal, "aborted").toBoolean();
+}
 
 /// window, nodes and `new EventTarget()`: an object with event listeners
 class EventTargetObject : public Object {
@@ -816,6 +822,8 @@ void DOMBindings::installEventTarget() {
             l.capture = vm_->getMember(options, "capture").toBoolean();
             l.once = vm_->getMember(options, "once").toBoolean();
             l.passive = vm_->getMember(options, "passive").toBoolean();
+            Value signal = vm_->getMember(options, "signal");
+            if (signal.isObject()) l.signal = signal;
         } else {
             l.capture = options.toBoolean();
         }
@@ -824,7 +832,7 @@ void DOMBindings::installEventTarget() {
         return a.isObject() && b.isObject() && a.asObject() == b.asObject();
     };
 
-    method(eventTargetProto_, "addEventListener", 2, [thisTarget, readOptions, sameCallback](const FunctionCallInfo& info) -> Value {
+    method(eventTargetProto_, "addEventListener", 2, [this, thisTarget, readOptions, sameCallback](const FunctionCallInfo& info) -> Value {
         EventTargetObject* target = thisTarget(info, "addEventListener");
         Value callback = info.argument(1);
         if (!callback.isObject()) return Value::undefined();
@@ -832,6 +840,7 @@ void DOMBindings::installEventTarget() {
         l->type = argString(info, 0);
         l->callback = callback;
         readOptions(info.argument(2), *l);
+        if (signalAborted(vm_, l->signal)) return Value::undefined();
         for (const auto& existing : target->listeners) {
             if (existing->type == l->type && existing->capture == l->capture && sameCallback(existing->callback, callback)) {
                 return Value::undefined();
@@ -4222,6 +4231,11 @@ void DOMBindings::invokeListeners(Object* target, EventObject* e, bool capturePh
         for (const auto& l : listeners) {
             if (e->stoppedImmediately) return;
             if (l->removed || l->type != e->type || l->capture != capturePhase) continue;
+            if (signalAborted(vm_, l->signal)) {
+                l->removed = true;
+                et->listeners.erase(std::remove(et->listeners.begin(), et->listeners.end(), l), et->listeners.end());
+                continue;
+            }
             if (l->once) {
                 l->removed = true;
                 et->listeners.erase(std::remove(et->listeners.begin(), et->listeners.end(), l), et->listeners.end());
