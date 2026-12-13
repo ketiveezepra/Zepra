@@ -176,7 +176,9 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   objects. Test: the sweep's memory mode, 10 sites < 300 MB and < 100 MB after closing.
 - **1.4j Contract (S–M).** Remove pinning (every object collectable), make WeakMap, WeakRef and
   FinalizationRegistry weak, remove the unused `GCHeap` young-generation and `addRoot` paths, and add verify
-  mode to ctest. Test: exit criterion 3 in the sweep's memory and soak modes, Release build.
+  mode to ctest. Bring the per-cell overhead from 32 bytes (1.4a) down to 16 or less, for example a header in
+  the `operator new` block instead of fields in each object, or mark bits in a side table; measure BBC News's
+  peak again afterwards (1.4a: 3.47 GB on `main`, 3.57 GB with the registry, Debug). Test: exit criterion 3 in the sweep's memory and soak modes, Release build.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
