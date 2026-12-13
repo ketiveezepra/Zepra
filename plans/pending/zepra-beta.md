@@ -300,7 +300,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Phase | Status |
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
-| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 in progress (#123: BBC News, host objects taken for Proxy); 1.4 GC: decided (full GC in the beta), steps 1.4a–j planned (with 1.4e2); after 1.2 and 1.3 |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: decided (full GC in the beta), steps 1.4a–j planned (with 1.4e2); after 1.2 and 1.3 |
 | 2. Site blockers | not started |
 | 3. Speed | not started |
 | 4. Product polish | not started |
