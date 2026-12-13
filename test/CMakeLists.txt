@@ -462,3 +462,16 @@ if(NOT WIN32)
     target_link_libraries(browser_user_data_tests pthread)
 endif()
 add_test(NAME BrowserUserDataTests COMMAND browser_user_data_tests)
+
+# =============================================================================
+# Browser crash tests: each page in crashtest/ is loaded in the real browser on
+# a private Xvfb display (skipped where Xvfb is not installed)
+# =============================================================================
+if(TARGET zepra_browser AND UNIX AND NOT APPLE)
+    foreach(page image_loads_across_rebuild)
+        add_test(NAME BrowserCrash.${page}
+                 COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/crashtest/run_page.sh
+                         $<TARGET_FILE:zepra_browser> ${CMAKE_CURRENT_SOURCE_DIR}/crashtest/${page}.html 12)
+        set_tests_properties(BrowserCrash.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endforeach()
+endif()
