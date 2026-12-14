@@ -587,4 +587,73 @@ void SitePermissionStore::parse(const std::string& text) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+static constexpr const char* kSessionHeader = "zepra-session\t1";
+
+static bool worthRestoring(const std::string& url) {
+    return !url.empty() && url != "zepra://start" && url != "about:blank";
+}
+
+Session Session::restorable() const {
+    Session out;
+    out.cleanExit = cleanExit;
+    for (size_t i = 0; i < tabs.size(); ++i) {
+        if (!worthRestoring(tabs[i].url)) continue;
+        if (i == activeIndex) out.activeIndex = out.tabs.size();
+        out.tabs.push_back(tabs[i]);
+    }
+    return out;
+}
+
+std::string Session::serialize() const {
+    std::string out = std::string(kSessionHeader) + "\n";
+    out += std::string("clean\t") + (cleanExit ? "1" : "0") + "\n";
+    out += "active\t" + std::to_string(activeIndex) + "\n";
+    for (const SessionTab& tab : tabs) {
+        out += "tab\t" + escapeField(tab.url) + "\t" + escapeField(cleanTitle(tab.title)) + "\n";
+    }
+    return out;
+}
+
+Session Session::parse(const std::string& text) {
+    Session session;
+    session.cleanExit = true;
+    std::istringstream in(text);
+    std::string line;
+    if (!std::getline(in, line) || line != kSessionHeader) return session;
+    session.cleanExit = false;  // a session without its clean line did not finish
+    while (std::getline(in, line)) {
+        auto f = splitFields(line);
+        if (f.size() >= 2 && f[0] == "clean") {
+            session.cleanExit = f[1] == "1";
+        } else if (f.size() >= 2 && f[0] == "active") {
+            session.activeIndex = static_cast<size_t>(std::strtoull(f[1].c_str(), nullptr, 10));
+        } else if (f.size() >= 2 && f[0] == "tab" && !f[1].empty()) {
+            session.tabs.push_back({f[1], f.size() > 2 ? f[2] : ""});
+        }
+    }
+    if (session.activeIndex >= session.tabs.size()) session.activeIndex = 0;
+    return session;
+}
+
+Session Session::load(const std::string& path) { return parse(readFile(path)); }
+
+bool Session::save(const std::string& path) const { return writeFileAtomic(path, serialize()); }
+
+Session takeCrashedSession(const std::string& sessionPath, const std::string& restorePath) {
+    Session last = Session::load(sessionPath).restorable();
+    if (!last.cleanExit && !last.tabs.empty()) {
+        last.save(restorePath);
+        return last;
+    }
+    // An offer from an earlier crash that was neither taken nor ended by a clean quit
+    Session earlier = Session::load(restorePath).restorable();
+    if (!earlier.cleanExit && !earlier.tabs.empty()) return earlier;
+    return {};
+}
+
 }  // namespace ZepraBrowser::UserData
+

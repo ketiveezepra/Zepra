@@ -713,8 +713,40 @@ public:
         if (DOMElement* el = asElement(owner_->node)) el->removeAttribute("data-" + camelToKebab(key, false));
         return true;
     }
+    // Object.keys, for...in, Object.entries: the data-* attributes as
+    // DOMStringMap names (HTML: supported property names), then own properties
+    bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const override {
+        out = withDataNames(ordinaryOwnKeys(enumerableOnly));
+        return true;
+    }
 
 private:
+    std::vector<std::string> withDataNames(std::vector<std::string> own) const {
+        std::vector<std::string> names;
+        if (DOMElement* el = asElement(owner_->node)) {
+            for (const auto& kv : el->attributes()) {
+                const std::string& attr = kv.first;
+                if (attr.rfind("data-", 0) != 0) continue;
+                if (std::any_of(attr.begin(), attr.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) continue;
+                std::string name;
+                for (size_t i = 5; i < attr.size(); i++) {
+                    if (attr[i] == '-' && i + 1 < attr.size() && attr[i + 1] >= 'a' && attr[i + 1] <= 'z') {
+                        name += static_cast<char>(attr[++i] - 'a' + 'A');
+                    } else {
+                        name += attr[i];
+                    }
+                }
+                names.push_back(std::move(name));
+            }
+            // Attribute order is not kept: sorted, as getAttributeNames is
+            std::sort(names.begin(), names.end());
+        }
+        for (auto& key : own) {
+            if (std::find(names.begin(), names.end(), key) == names.end()) names.push_back(std::move(key));
+        }
+        return names;
+    }
+
     NodeWrapper* owner_;
 };
 

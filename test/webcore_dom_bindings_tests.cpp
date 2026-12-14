@@ -323,6 +323,27 @@ TEST(DomBindings, AttributesClassListAndDataset) {
     EXPECT_FALSE(root->hasAttribute("hidden"));
 }
 
+// element.dataset and element.style are host objects tagged like a Proxy
+// so property access reaches them; key listing and Array.isArray once took
+// them for real Proxy objects and read fields they don't have (BBC News
+// crashed in Object.keys(el.dataset) under jemalloc)
+TEST(DomBindings, HostObjectsAreNotProxies) {
+    Page page(kPage);
+    page.eval("var r = document.getElementById('root'); r.setAttribute('data-user-id', '7');"
+              "r.setAttribute('data-x', 'y'); r.dataset.fooBar = 'baz'");
+    EXPECT_EQ(page.eval("Object.keys(r.dataset).join()"), "fooBar,userId,x");
+    EXPECT_EQ(page.eval("Object.keys.call(null, r.dataset).length"), "3");
+    EXPECT_EQ(page.eval("var seen = []; for (var k in r.dataset) seen.push(k); seen.join()"), "fooBar,userId,x");
+    EXPECT_EQ(page.eval("Object.entries(r.dataset).map(function (e) { return e.join('='); }).join()"),
+              "fooBar=baz,userId=7,x=y");
+    EXPECT_EQ(page.eval("Object.getOwnPropertyNames(r.dataset).indexOf('userId') >= 0"), "true");
+    EXPECT_EQ(page.eval("delete r.dataset.x; Object.keys(r.dataset).join()"), "fooBar,userId");
+    EXPECT_EQ(page.eval("[Array.isArray(r.dataset), Array.isArray(r.style), Array.isArray(getComputedStyle(r))].join()"),
+              "false,false,false");
+    EXPECT_EQ(page.eval("Array.isArray(new Proxy([], {}))"), "true");
+    EXPECT_EQ(page.eval("Array.isArray(Object.keys(r.style)) && Array.isArray(Object.keys(getComputedStyle(r)))"), "true");
+}
+
 TEST(DomBindings, InlineStyle) {
     Page page(kPage);
     page.eval("var s = document.getElementById('root').style; s.backgroundColor = 'red'; s.setProperty('margin-top', '4px');"

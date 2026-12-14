@@ -1,0 +1,309 @@
+# Zepra 0.1.0 beta
+
+Status: **approved by the owner** (2026-12-13); Phase 0 in progress.
+Source: `docs/test-reports/2026-12-02-test-report.md` and a 12-site check on `main` at `2d147ced` (after PRs #113–#120).
+
+## Where Zepra stands (2026-12-13)
+
+From the test report, #2 (Wikipedia scroll), #3 (GitHub), #4 (Wikipedia scripts) and the hidden controls in #6 are fixed.
+PR #116 made restyles faster. The full suite passes (1,042 tests); CI on GitHub-hosted runners is green.
+
+The 12-site check: each site loaded with a clean profile, captured after 20 s.
+
+| Site | Result |
+| :-- | :-- |
+| Wikipedia, GitHub, Hacker News, BBC News | Good |
+| Bing results | Good apart from the header (no logo, oversized search box) |
+| YouTube home | Shell renders; the feed needs a search or sign-in, as in other browsers |
+| **Amazon.in** | **The browser crashes (SIGSEGV) while running the page's scripts** |
+| Reddit | Comments render, but Lit templates print `Symbol(lit-noChange)` as text |
+| MDN | The article is squeezed into a column a few words wide |
+| Google search | "Unusual traffic" page |
+| Stack Overflow | Cloudflare check never finishes |
+| DuckDuckGo (html) | Bot challenge; its image grid is one column |
+
+Google and DuckDuckGo likely react to the User-Agent: Zepra sends `ZepraBrowser/1.0 (NeolyxOS)` with no
+`Mozilla/5.0` token, and `navigator.userAgent` is `ZepraBrowser/1.0`. That is a guess until Step 2.1 tests it.
+
+The engine is further along than `TODO.md` (last updated 2026-10-25) says.
+A probe on `main` shows these now work: regex lookbehind, named groups and backreferences, UTF-16 string lengths,
+async generators and `for await`, `WeakRef`, `Intl.NumberFormat` and `structuredClone`.
+Still missing: `{n,m}` quantifiers don't limit the count (`/^a{2,3}$/` matches `aaaa`), and there is no
+`WebAssembly.Module`. Test report item #1 (Wasm `f32.abs`/`neg`/`copysign` emitted wrong on x86) is still open.
+
+## Beta exit criteria (proposed; the owner confirms them in the question round)
+
+1. **No crash on the beta site list** (Phase 0) across 3 runs each, Release build.
+2. **Every site on the list is usable.** It renders its main content and passes any bot check, which needs no more than an ordinary click.
+3. **Memory** (targets from `TODO.md`): 1 idle tab < 80 MB, 10 sites < 300 MB, < 100 MB after closing them, < 5 % growth over a 1-hour idle soak.
+4. **Crash recovery:** after `kill -9` with 10 tabs open, the next start offers to restore them.
+5. **Installers** for the beta platforms install, start and uninstall on a clean machine, from a `v0.1.0-beta` tag.
+6. **Bug reports:** testers have one documented way to report a problem, with the crash log attached.
+
+## Phases
+
+Order: measurement first, then crashes, then site blockers, then speed and polish, then packaging. Each phase
+ends with the Phase 0 sweep, so a regression shows up straight away.
+
+### The beta site list (owner's choice, 2026-12-13: 25 global and Indian sites)
+
+Wikipedia (English and Hindi), GitHub, Bing, Hacker News, YouTube, Google search, Stack Overflow, MDN, Amazon.in,
+Reddit, DuckDuckGo, BBC News, Flipkart, IRCTC, Hindustan Times, a Hindi news site (Dainik Bhaskar), Gmail's
+sign-in page (loads only; no sign-in), X, LinkedIn, Outlook's sign-in page, ChatGPT, Netflix's landing page, Zomato.
+That is 24; the 25th is Zepra's own new-tab page.
+
+### Phase 0: The beta sweep (the yardstick for every later phase)
+Verified when: one command loads every site on the beta list and writes a report (crash, uncaught errors,
+screenshot, RSS, load time), and its first report is committed.
+Files to touch: `tools/beta-sweep/` (new), `docs/test-reports/`
+
+#### Step 0.1: Sweep script (Size: S)
+- Acceptance criteria: `tools/beta-sweep/run.sh [--runs N]` starts a virtual display, loads each URL in
+  `sites.txt` with a fresh profile, and writes `report.md` plus a contact sheet. It exits non-zero on any crash.
+- Verification command: `tools/beta-sweep/run.sh --runs 1`
+- Files likely touched: `tools/beta-sweep/run.sh`, `tools/beta-sweep/sites.txt`, `tools/beta-sweep/sheet.py`
+- Test seams: the script's own report, compared with this plan's 12-site table
+- Blocked by: none
+
+#### Step 0.2: Memory and soak measurements (Size: S)
+- Acceptance criteria: the sweep records peak RSS per site. A `--memory` mode opens 10 sites in tabs, closes
+  them, and records RSS at each stage. `--soak 60` runs one tab idle for 60 minutes.
+- Verification command: `tools/beta-sweep/run.sh --memory`
+- Files likely touched: `tools/beta-sweep/run.sh`
+- Test seams: RSS read from `/proc/<pid>/status`
+- Blocked by: 0.1
+
+### Phase 1: Crashes and stability (highest risk first)
+Verified when: the sweep shows no crash in 3 runs, and the ASan build loads the whole list without reports.
+
+#### Step 1.1: Amazon.in crash (Size: S–M, until the cause is known)
+- Acceptance criteria: a reduced repro in the unit or integration tests; Amazon.in loads without crashing.
+- Verification command: `ctest --test-dir build_ninja -R <new test>` and the sweep
+- Files likely touched: unknown until reproduced (the log ends while running a `data:text/javascript` module)
+- Test seams: `zeprascript-unit-tests`, `webcore_dom_bindings_tests`
+- Blocked by: 0.1
+- Update (first sweep, 2026-12-13): Amazon.in did not crash in 6 runs; IRCTC and Netflix did (SIGSEGV). This step
+  covers all three, one PR per cause.
+
+#### Step 1.2: ASan sweep (Size: S)
+- Acceptance criteria: an ASan/UBSan build runs the sweep; each report becomes a fix or a tracked issue.
+- Verification command: the sweep against the `build_asan` binary
+- Files likely touched: whatever it finds
+- Test seams: a unit test per fix
+- Blocked by: 0.1
+
+#### Step 1.3: Crash recovery (Size: M)
+- Acceptance criteria: open tabs are saved while browsing; after an unclean exit the next start offers to restore them; a clean exit does not ask.
+- Verification command: a scripted `kill -9` test in `tools/beta-sweep/`
+- Files likely touched: `source/storage/`, `source/integration/zepra_browser.cpp`
+- Test seams: a storage unit test for the session file; the scripted kill test
+- Blocked by: none
+
+#### Step 1.4: JS memory is reclaimed: a tracing garbage collector (Size: XL, as the S/M steps below)
+Cause (Phase 0, `docs/test-reports/2026-12-13-beta-sweep.md`): the browser's VMs have no GC heap; about 900
+`new Object/Array/Function/String/Promise` sites in zepraScript and webCore make objects that are never freed, not
+even when a tab closes. JS objects are 72–88 % of the live heap. Owner's choice (2026-12-13): a full GC in the
+beta, and exit criterion 3 stays as written.
+
+Design (see the decision log):
+- Non-moving mark-and-sweep. Only heap allocations register, through `operator new` on the GC cell base class, so
+  no allocation site has to change. An object that lives by value (on the stack, as a member, in a static) is never
+  registered or swept. One heap per thread: all tabs on the main thread share it, and a worker has its own.
+- Cell kinds (all traced and swept):
+  - `Object` and every subclass. That includes `Runtime::String` (about 300 `new String` sites), Array,
+    Function, Promise, errors, Map/Set, Proxy, `IteratorState`, BigInt, Date, Temporal and Intl objects, and the
+    webCore host objects (wrappers, events, Headers, Blob, streams).
+  - `RuntimeUpvalue` cells (closures' captured variables).
+  - Non-cell holders, traced as roots for as long as they live: `AsyncFunctionState` and generator frames
+    (stack values, args), and `BytecodeChunk` constants (strings and functions of compiled scripts, freed with
+    their script's context).
+  - Zepra has no shapes or environment objects: properties are per-object maps, and closures hold upvalues.
+    1.4a confirms that this list is complete by checking every `new` of a type that holds a `Value`.
+- Trigger by allocation: collect when the bytes allocated since the last collection pass a threshold that scales
+  with the live heap (start at 8 MB, then 1.5× the live size after each collection), so a big heap isn't marked
+  every frame. The sweep report records each pause; the 99th percentile must stay under 50 ms on Wikipedia,
+  Release build.
+- Where collection runs:
+  - At task boundaries, when no VM on the thread is running.
+  - At safepoints inside a long task (1.4e2): loop back-edges and calls, only when every frame on the thread
+    is an interpreter frame (no native frame holds JS values in C++ locals).
+  - The C++ stack is never scanned.
+- Sweep order: mark, then run all finalizers (destructors) of the dead cells, then free them all. A destructor
+  never sees a freed cell (wrappers that own a detached node, canvases, media).
+- Roots: the VMs (stacks, frames, upvalues, suspended generator and async frames, queued jobs, globals,
+  intrinsics, registries) and every C++ place that keeps a JS value between tasks. Those places hold a
+  `GCRoot<T>` handle or are traced members. About 550 fields and 109 capturing native lambdas hold JS values today.
+- Expand, migrate, contract. Objects start pinned: never freed, and traced as roots. Each migration batch makes
+  one category of objects collectable. `ZEPRA_GC_VERIFY=1` poisons swept objects instead of freeing them, and any
+  later use aborts and names the object's kind. `ZEPRA_GC_STRESS=N` collects at every Nth task boundary.
+
+Each step below is one PR, green on its own, with a test that frees objects and checks memory:
+
+- **1.4a Tracing and dry run (M).** A registry fed by the cell base's `operator new`, and an iterative marker
+  (a worklist, not recursion). `trace()` for every cell kind in the list above: properties, elements, accessors,
+  internal slots, prototype, upvalues, bound functions, Map/Set, Promise, Proxy, generators. A dry run reports
+  "would free N of M" by cell kind; nothing is freed. Test: unit graphs with known reachable and unreachable
+  counts, including a by-value `Object` that is never registered.
+- **1.4b Roots: VM and zepraScript (M, riskiest; first).** Root the VM stacks and frames, suspended generator and
+  async frames, open and closed upvalues, the microtask queue (jobs carry traced values instead of opaque
+  captures), native promise reactions, globals, intrinsics, and the symbol and module registries. Convert
+  zepraScript's C++ holders to `GCRoot`. Test: the verify-mode collector run on the zepraScript test suite and a
+  JS corpus (async/await, generators, closures, promises), with no use of a swept object.
+- **1.4c Roots: DOM wrappers (M, riskiest; first).** A wrapper stays alive while JS holds it or its node is
+  alive, so expandos survive. Covers the node↔wrapper cache, `dataset`, `style` and `classList` objects, and
+  event listeners. Test: verify mode over `webcore_dom_bindings_tests`; a test that drops a wrapper, collects,
+  and reads an expando on a fresh lookup; and one that drops a detached wrapper owning its node (finalizers run
+  before anything is freed).
+- **1.4d Roots: webCore callbacks (M).** Timers, rAF, idle callbacks, observers, fetch, XHR, WebSocket, workers'
+  message ports, media and devtools hooks. Test: verify mode over the webcore tests, then the 25-site sweep under
+  `ZEPRA_GC_VERIFY=1 ZEPRA_GC_STRESS=1` and under ASan, with no reports.
+- **1.4e Collector on: bytecode objects (S–M).** Freeing turns on by default, at task boundaries, for cells
+  made by bytecode: literals, closures, arguments, upvalue cells, and strings from concatenation and templates.
+  Everything else stays pinned. The allocation trigger and the pause log come with it. Test: the zepra-repl probe
+  makes 3M short-lived objects in 30 batches, one task each, and stays under 100 MB (3.7 GB today). Verify sweep
+  is clean, and pause p99 is under 50 ms on Wikipedia.
+- **1.4e2 Safepoints inside a task (S–M).** Collect at loop back-edges and calls when the trigger fires and only
+  interpreter frames are on the thread; otherwise wait for the next safepoint or task boundary. Test: the same
+  3M objects in a single script stay under 100 MB; verify and stress sweep clean.
+- **1.4f Migrate: builtins (S).** Results of Array, String (`new String` in builtins), JSON, RegExp, Map/Set,
+  Object, Date, BigInt, Temporal and Intl builtins, and `IteratorState`. Test: a probe per family frees what it
+  makes; verify sweep clean.
+- **1.4g Migrate: promises, async and generators (S).** Promises, reactions, generator objects, and the
+  frames of finished async functions. Test: an await-heavy probe frees its promises; verify sweep clean.
+- **1.4h Migrate: webCore objects (S–M).** Events, observer entries, fetch Request and Response, Headers,
+  Blob, streams, DOM lists, strings made by bindings, and wrappers last. Test: the idle Wikipedia soak grows < 5 % in an hour.
+- **1.4i Tab close and navigation (S).** A closed context drops its roots, and the next collection frees its
+  objects. Test: the sweep's memory mode, 10 sites < 300 MB and < 100 MB after closing.
+- **1.4j Contract (S–M).** Remove pinning (every object collectable), make WeakMap, WeakRef and
+  FinalizationRegistry weak, remove the unused `GCHeap` young-generation and `addRoot` paths, and add verify
+  mode to ctest. Bring the per-cell overhead from 32 bytes (1.4a) down to 16 or less, for example a header in
+  the `operator new` block instead of fields in each object, or mark bits in a side table; measure BBC News's
+  peak again afterwards (1.4a: 3.47 GB on `main`, 3.57 GB with the registry, Debug). Test: exit criterion 3 in the sweep's memory and soak modes, Release build.
+
+- Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
+- Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
+  `source/webCore/scripting/`
+- Blocked by: 1.2 for the ASan baseline. Step C from the proposal (idle observer delivery allocating every frame)
+  is folded into 1.4h if the soak still misses.
+
+### Phase 2: Site blockers
+Verified when: every site on the beta list meets exit criterion 2.
+
+#### Step 2.1: User-Agent and bot checks (Size: S)
+- Acceptance criteria: one Chrome-compatible UA with Zepra's name (owner's choice), e.g.
+  `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Zepra/0.1`,
+  is used by HTTP requests, `navigator.userAgent`,
+  `navigator.platform`/`appVersion` and image loads, from one place. Google search, DuckDuckGo and Stack Overflow are rechecked and the outcome recorded.
+- Verification command: the sweep; `webcore_dom_bindings_tests` for `navigator`
+- Files likely touched: `source/integration/zepra_browser.cpp`, `source/webCore/scripting/script_context.cpp`,
+  `source/webCore/browser/lazy_image_loader.cpp`, a new `source/version` constant
+- Test seams: `navigator.userAgent` test; request header test in `nxhttp_tests`
+- Blocked by: 0.1
+- Note: if Cloudflare still fails with a browser-like UA, the next suspects are its JS challenge (needs the APIs it
+  probes) and the TLS fingerprint. That becomes its own step.
+
+#### Step 2.2: Reddit, `Symbol(lit-noChange)` printed (Size: S)
+- Acceptance criteria: Lit's `nothing`/`noChange` sentinels are never stringified into the page; Reddit's comment UI renders.
+- Verification command: a `LanguageGaps` or DOM test reproducing Lit's template part update; the sweep
+- Files likely touched: `source/zepraScript/` or `source/webCore/scripting/dom_bindings.cpp`
+- Test seams: unit test on the reduced case
+- Blocked by: 0.1
+
+#### Step 2.3: MDN's narrow article column (Size: S)
+- Acceptance criteria: MDN's article uses the grid column width; a layout test reproduces the reduced CSS.
+- Verification command: `webcore_layout_tests`; the sweep
+- Files likely touched: `source/webCore/browser/layout_engine.cpp` (grid)
+- Test seams: `webcore_layout_tests`
+- Blocked by: 0.1
+
+#### Step 2.4: Regex `{n,m}` and the Bing header (Size: S each, done as separate PRs)
+- Acceptance criteria: `{n}`, `{n,}` and `{n,m}` limit the count, both greedy and lazy. Bing's logo and search box are laid out at their real size.
+- Verification command: `zeprascript-unit-tests`; the sweep
+- Files likely touched: the regex engine in `source/zepraScript/`; layout or CSS for Bing
+- Test seams: regex unit tests; a layout test for Bing's reduced header
+- Blocked by: 0.1
+
+#### Step 2.5: The rest of the beta list (Size: unknown, fog)
+- Whatever the first full sweep finds on sites not checked yet. Each finding becomes a step of its own, S or M.
+- Blocked by: 0.1
+
+### Phase 3: Speed
+Verified when: on a Release build, each site on the list paints its first content within 3 s and finishes loading within 10 s, measured on this machine's connection (median of 3 runs).
+
+#### Step 3.1: Measure, then fix the worst (Size: M)
+- Acceptance criteria: load time and time-to-first-paint per site in the sweep report. The slowest stage on the
+  three slowest sites is profiled, and the top cause is fixed. `TODO.md` says the HTTP client waits on a 1 s `poll()` without keep-alive; check first whether that is still true.
+- Verification command: the sweep with `--runs 3`
+- Files likely touched: `source/NXNet/`, `source/webCore/browser/layout_engine.cpp`
+- Test seams: `nxhttp_tests`; the sweep's timing
+- Blocked by: 0.1
+
+### Phase 4: Product polish
+Verified when: the checklist below is ticked on a Release build on each beta platform.
+
+#### Step 4.1: Test report items #8–#10 (Size: S)
+- Acceptance criteria: browser shortcuts work while DevTools has focus, and Escape closes Settings. Version strings
+  all come from `ZEPRA_VERSION_STRING`. The 20 build-output files at the repo root (`build-win/`, `build_*.txt`,
+  `err*.txt`, `CTestTestfile.cmake`, `ZepraConfigVersion.cmake`) are removed and ignored. Re-verify each item first; some may already be fixed.
+- Verification command: manual checklist; `git ls-files` for the build files
+- Files likely touched: `source/integration/`, `.gitignore`
+- Blocked by: none
+
+#### Step 4.2: Bug reporting (Size: S)
+- Acceptance criteria: Help → "Report a problem" opens a new GitHub issue on `ketiveezepra/Zepra` in the
+  system browser (owner's choice), with the version, OS and the last crash log (`[FATAL]` output) filled in.
+  Long logs are put on the clipboard for pasting, because issue URLs have a length limit. Nothing leaves the machine without the tester's click.
+- Files likely touched: `source/integration/`, crash handler
+- Blocked by: none
+
+#### Step 4.3: Update `TODO.md` and the beta guide (Size: S)
+- Acceptance criteria: `TODO.md` lists what is true on `main`; `docs/beta-guide.html` gives the real install steps, known issues and how to report bugs.
+- Blocked by: Phases 1–3 (known issues come from them)
+
+### Phase 5: Packaging and release
+Verified when: exit criterion 5 holds for each beta platform.
+
+#### Step 5.1: Linux packages (Size: M)
+- Acceptance criteria: `installer/linux/build-deb.sh` and `build-appimage.sh` produce packages from a Release
+  build. They install, start and uninstall on a clean Ubuntu 24.04 VM. FFmpeg stays optional, as decided 2026-11-30.
+- Verification command: install test on a clean VM or container with a display
+- Blocked by: Phase 1
+
+#### Step 5.3: Release workflow and tag (Size: S)
+- Acceptance criteria: pushing tag `v0.1.0-beta` runs `release.yml`, which attaches the packages and release notes to a GitHub prerelease. The owner pushes the tag.
+- Blocked by: 5.1, 4.3
+
+## Decision log
+| Decision | Chosen option | Why |
+| --- | --- | --- |
+| Measure before fixing | Phase 0 sweep first | Every later phase is judged by it; the 12-site check already found a crash the report missed |
+| Media codecs | FFmpeg at run time, optional (2026-11-30) | Already decided by the owner; not reopened |
+| Beta platforms | Linux x64 only (.deb and AppImage) | Owner's choice 2026-12-13; Windows and macOS in a later beta |
+| User-Agent | Chrome-compatible string ending in `Zepra/0.1` | Owner's choice 2026-12-13; what Edge and Brave do |
+| Bug reports | Prefilled GitHub issue, opened by the tester | Owner's choice 2026-12-13; no server, nothing sent without a click |
+| JS memory (Step 1.4) | Full tracing GC in the beta (option B); exit criterion 3 unchanged | Owner's choice 2026-12-13. Per-context ownership (A) and idle cuts (C) alone could not reach the memory targets |
+| GC design | Non-moving mark-sweep; objects register at construction; one heap per thread; collect only at task boundaries | No allocation site has to change, no pointers move, and the C++ stack holds no JS values when the GC runs |
+| GC details (peer review, 2026-12-13) | Register through `operator new`, never by-value objects; trace every cell kind (strings, upvalue cells); allocation-scaled trigger with pause p99 < 50 ms; safepoints inside long tasks (1.4e2); finalize all, then free | One heavy script must not grow without bound; finalizers must not see freed cells |
+| GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
+| NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
+
+## Not yet specified
+- Phase 2: answered by the first sweep (`docs/test-reports/2026-12-13-beta-sweep.md`): Flipkart, Gmail sign-in,
+  Outlook sign-in, ChatGPT and X are not usable yet; IRCTC and Netflix crash.
+- Phase 2: whether Cloudflare's check passes with a browser-like UA, or needs JS APIs or TLS changes (answered by Step 2.1).
+
+## Always / Never
+- Always: one PR per step, tests with each fix, the sweep after each phase, ops tasks for each PR.
+- Always: fixes follow the web standards; no site-specific hacks keyed on a domain.
+- Never in the beta: extensions, sync or accounts, WebGL/WebGPU apps, sign-in to Google or Microsoft accounts, DRM video.
+- Never: push to `main`, merge, or push the release tag (the owner does those).
+
+## Progress
+| Phase | Status |
+| --- | --- |
+| 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b in review (#128, stacked on #127: VM and zepraScript roots, native captures retained, verify-mode collector; unit and integration tests, JS scripts and the GC corpus clean under ASan verify; webCore `ScriptContext` holders still report, as expected before 1.4c/1.4d); 1.4c next |
+| 2. Site blockers | not started |
+| 3. Speed | not started |
+| 4. Product polish | not started |
+| 5. Packaging and release | not started |

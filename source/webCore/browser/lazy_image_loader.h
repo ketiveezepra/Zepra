@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ZepraBrowser {
 
@@ -113,6 +114,11 @@ public:
      * the first time this load asks for them (the cached one shows meanwhile).
      */
     void newPageLoad() { ++loadEpoch_; }
+
+    /// Fetches started so far (http(s) and file:// URLs; data: URLs are decoded
+    /// in place and not counted). A URL already being fetched is not fetched
+    /// again: its later requests wait for that fetch.
+    uint64_t fetchCount() const { return fetchCount_.load(); }
     
     /**
      * @brief Get completed images (call from main/render thread)
@@ -203,6 +209,34 @@ private:
 
     // Hands a failure placeholder to the main thread (workers never touch boxes)
     void queueError(const PendingImage& pending, const char* text, uint32_t color);
+
+    // One fetch per URL at a time. A request for a URL in flight waits in
+    // waiting_; when the fetch ends its waiters move to settled_ and the main
+    // thread gives them the cached image (or the failure) in pollCompleted.
+    std::unordered_set<std::string> inFlight_;
+    std::unordered_map<std::string, std::vector<PendingImage>> waiting_;
+    std::vector<PendingImage> settled_;
+    // URLs fetched in a page load (loadEpoch_): a request that reaches a worker
+    // after the fetch ended, before its image is cached, waits for that image
+    std::unordered_map<std::string, uint64_t> fetched_;
+    std::mutex flightMutex_;
+    std::atomic<uint64_t> fetchCount_{0};
+
+    // URLs that failed in this page load (loadEpoch_): later requests get the
+    // placeholder at once instead of fetching again on every relayout
+    struct FailedImage {
+        std::string text;
+        uint32_t color = 0;
+        uint64_t loadEpoch = 0;
+    };
+    std::unordered_map<std::string, FailedImage> failed_;   // guarded by cacheMutex_
+    void rememberFailure(const std::string& url, const std::string& text, uint32_t color);
+    /// The placeholder for a URL that failed in this page load, if it did
+    bool findFailed(const std::string& url, FailedImage& out);
+    /// The box `pending` was queued for still exists (see cancelAll, cancelTab)
+    bool boxAlive(const PendingImage& pending);
+    /// Puts a finished image (or its failure) on a box queued for it
+    static void showFailure(LayoutBox* box, bool background, bool mask, const std::string& text, uint32_t color);
     
     // Worker threads
     std::vector<std::thread> workers_;
