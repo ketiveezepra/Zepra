@@ -426,31 +426,43 @@ if(USE_NXRENDER)
         # Windows: OpenGL + Win32 APIs (no X11, no SDL2)
         find_package(OpenGL REQUIRED)
         find_package(Freetype REQUIRED)
+        # HarfBuzz shapes complex scripts in browser text (nxfont.h)
+        find_library(ZEPRA_HARFBUZZ_LIB NAMES harfbuzz REQUIRED)
+        find_path(ZEPRA_HARFBUZZ_INCLUDE hb.h PATH_SUFFIXES harfbuzz REQUIRED)
+        target_include_directories(${EXECUTABLE_NAME} PRIVATE ${ZEPRA_HARFBUZZ_INCLUDE})
         target_link_libraries(${EXECUTABLE_NAME}
             OpenGL::GL
             Freetype::Freetype
+            ${ZEPRA_HARFBUZZ_LIB}
             user32 gdi32 opengl32 ws2_32
         )
     elseif(APPLE)
         # macOS: Cocoa/NSOpenGL frameworks come with nxrender (no X11, no SDL2)
         find_package(Freetype REQUIRED)
-        target_link_libraries(${EXECUTABLE_NAME} Freetype::Freetype)
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(ZEPRA_TEXT REQUIRED harfbuzz)
+        target_include_directories(${EXECUTABLE_NAME} PRIVATE ${ZEPRA_TEXT_INCLUDE_DIRS})
+        target_link_libraries(${EXECUTABLE_NAME} Freetype::Freetype ${ZEPRA_TEXT_LINK_LIBRARIES})
     else()
         # Linux: X11/GLX/FreeType/SDL2 as before
         find_package(X11 REQUIRED)
         find_package(Freetype REQUIRED)
         find_package(PkgConfig REQUIRED)
+        # Text: HarfBuzz shapes complex scripts, fontconfig finds fallback fonts
+        pkg_check_modules(ZEPRA_TEXT REQUIRED harfbuzz fontconfig)
         target_link_libraries(${EXECUTABLE_NAME}
             ${X11_LIBRARIES}
             X11
             GL GLX
             pthread dl m z
             Freetype::Freetype
+            ${ZEPRA_TEXT_LINK_LIBRARIES}
             SDL2
         )
         target_include_directories(${EXECUTABLE_NAME} PRIVATE
             ${X11_INCLUDE_DIR}
             ${FREETYPE_INCLUDE_DIRS}
+            ${ZEPRA_TEXT_INCLUDE_DIRS}
         )
     endif()
 
