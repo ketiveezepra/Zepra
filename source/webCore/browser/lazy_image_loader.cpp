@@ -710,11 +710,30 @@ ImageResult LazyImageLoader::loadImage(const PendingImage& pending) {
         std::vector<uint8_t> rgba;
         std::vector<int> delaysMs;  // animated GIF frames
         if (format == "webp") {
-            NXRender::DecodedImage image = NXRender::WebPDecoder().decode(data.data(), data.size());
+            NXRender::WebPDecoder decoder;
+            NXRender::DecodedImage image = decoder.decode(data.data(), data.size());
             if (!image.valid()) return fail("WebP decode failed", "[IMG: Decode Failed]", 0xFF0000);
             w = image.width;
             h = image.height;
-            rgba = std::move(image.pixels);
+            // An animated WebP plays like a GIF: every composited frame,
+            // within the same 64 MB
+            std::vector<NXRender::AnimationFrame> frames =
+                decoder.decodeAnimation(data.data(), data.size(), size_t(64) << 20);
+            if (frames.size() > 1) {
+                rgba.reserve((size_t)w * h * 4 * frames.size());
+                for (const NXRender::AnimationFrame& frame : frames) {
+                    if (frame.image.width != w || frame.image.height != h) break;
+                    rgba.insert(rgba.end(), frame.image.pixels.begin(), frame.image.pixels.end());
+                    int d = (int)std::lround(frame.delay * 1000);
+                    delaysMs.push_back(d <= 10 ? 100 : d);
+                }
+                if (delaysMs.size() < 2) {
+                    rgba.resize((size_t)w * h * 4);
+                    delaysMs.clear();
+                }
+            } else {
+                rgba = std::move(image.pixels);
+            }
         } else if (format == "gif") {
             // Every frame, composited by stb (disposal and transparency applied)
             int frames = 0, channels;

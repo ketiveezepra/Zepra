@@ -123,6 +123,10 @@ public:
     ImageMetadata probe(const uint8_t* data, size_t size) const override;
     DecodedImage decode(const uint8_t* data, size_t size) const override;
     std::vector<AnimationFrame> decodeAnimation(const uint8_t* data, size_t size) const override;
+    /// An animated WebP's frames, each the whole composited canvas, as many
+    /// as fit in `maxBytes` of pixels (at least the first). Empty when the
+    /// data is not an animation or libwebpdemux is missing.
+    std::vector<AnimationFrame> decodeAnimation(const uint8_t* data, size_t size, size_t maxBytes) const;
 };
 
 class GIFDecoder : public ImageDecoder {

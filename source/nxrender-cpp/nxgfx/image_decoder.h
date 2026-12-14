@@ -18,6 +18,12 @@ namespace NXRender {
 
 class ThreadPool;
 
+// In their own namespace: web/paint/image_loader.h has an ImageFormat,
+// DecodedImage and ImageDecoder of its own in NXRender, and two classes of
+// one name break the one-definition rule (the linker keeps one of their
+// inline members, so one class's objects run the other's code)
+namespace Gfx {
+
 /**
  * @brief Pixel format of decoded image.
  */
@@ -120,4 +126,5 @@ private:
     static ImageFormat channelsToFormat(int channels);
 };
 
+} // namespace Gfx
 } // namespace NXRender
