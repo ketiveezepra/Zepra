@@ -227,6 +227,21 @@ Verified when: every site on the beta list meets exit criterion 2.
 - Whatever the first full sweep finds on sites not checked yet. Each finding becomes a step of its own, S or M.
 - Blocked by: 0.1
 
+#### Step 2.6: Pages in general: the rendering engine against Chrome (Size: L, as the S/M steps below)
+The owner's focus (2026-12-14): Zepra loads any kind of page, not only the beta list. The yardstick is
+`tools/render-compat` (README there): 90 small cases, each laid out and painted by Zepra and Chrome and
+compared box by box and pixel by pixel. 27 matched at the start.
+- 2.6a Boxes and sizing: flexbox to the spec, containing blocks for positioned boxes, `min-content`/`max-content`/`fit-content`, `aspect-ratio`, `display: contents`, one style path for every element. 40 of 90.
+- 2.6b The CSS language: a real selector engine (escapes, validity, backtracking combinators, `:has()`, `:is()`/`:not()` lists, `:nth-child(of S)`, form states), nesting, `@supports` evaluated, `@scope`, invalid declarations dropped at parse time, `inherit`/`initial`/`unset` for every property. 45 of 90.
+- 2.6c Text in any script: HarfBuzz shaping for Indic, Arabic, Hebrew, Thai and the other complex scripts; system fallback fonts found through fontconfig on Linux, the system's script fonts listed on Windows and macOS.
+- 2.6c′ Images: animated WebP (news sites serve `.gif` thumbnails as animated WebP). Found on the way: NXRender defined `DecodedImage`, `ImageFormat` and `ImageDecoder` twice with different layouts (fixed); 11 more such same-name class pairs remain in nxrender (`ContainerQueryEvaluator`, `FilterPipeline`, `ProgressBar`, `Web::ScrollState`, `ScrollTimeline`, `Web::Selection`, `Web::SelectionRange`, `Web::TextDecoration`, `Tooltip`, `Web::TransitionManager`, `ViewTimeline`), each a crash waiting for the first code that copies one.
+- 2.6d Inline and float flow: line boxes, floats with text around them, margin collapsing, multi-column, `vertical-align`.
+- 2.6e Paint: per-corner radii and border sides, group opacity, `clip-path`, `filter`, `mask`, several backgrounds, `border-image`, 3D transforms.
+- 2.6f Grid areas, `dense`, subgrid; text gaps (`line-clamp`, `overflow-wrap`, justify, `first-letter`, `<br>`/`<wbr>`).
+- Verification command: `tools/render-compat/compare.py` (exits 1 when a case in `baseline.txt` stops matching); the sweep
+- Test seams: `webcore_layout_tests`, `css_language_tests`, render-compat cases
+- Blocked by: 0.1
+
 ### Phase 3: Speed
 Verified when: on a Release build, each site on the list paints its first content within 3 s and finishes loading within 10 s, measured on this machine's connection (median of 3 runs).
 
@@ -303,7 +318,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
 | 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b in review (#128, stacked on #127: VM and zepraScript roots, native captures retained, verify-mode collector; unit and integration tests, JS scripts and the GC corpus clean under ASan verify; webCore `ScriptContext` holders still report, as expected before 1.4c/1.4d); 1.4c next |
-| 2. Site blockers | not started |
+| 2. Site blockers | on `claude/universal-rendering`: 2.1 (one User-Agent; image requests send an image `Accept` and the page's cookies), 2.2 (`Object(symbol)` is a real wrapper, so core-js keeps the native `Symbol`), 2.6a–2.6c′; second sweep (2026-12-14): no crashes, Reddit and LinkedIn render, Hindi Wikipedia and Bhaskar shape correctly, Bhaskar's and Hindustan Times' images load; Google (captcha), Stack Overflow (Cloudflare check) and DuckDuckGo (duck captcha) still challenge Zepra with the single User-Agent, so their bot checks look at more than the UA; 45 of 91 render-compat cases match Chrome (27 at the start) |
 | 3. Speed | not started |
 | 4. Product polish | not started |
 | 5. Packaging and release | not started |
