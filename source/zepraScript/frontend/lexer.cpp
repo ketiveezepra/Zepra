@@ -373,6 +373,7 @@ void Lexer::scanDigits(DigitFn isDigitFn) {
 Token Lexer::scanNumber() {
     size_t start = offset_ - 1;
     auto dec = [](char c) { return c >= '0' && c <= '9'; };
+    bool legacyOctalNumber = false;
 
     // Hex, octal, binary
     if (src_[start] == '0' && offset_ < srcLen_) {
@@ -411,8 +412,12 @@ Token Lexer::scanNumber() {
                 std::string digits(src_ + start + 1, offset_ - start - 1);
                 Token token = makeToken(TokenType::Number, std::string(src_ + start, offset_ - start));
                 token.numericValue = radixValue(digits, 8);
+                token.legacyOctal = true;
                 return token;
             }
+            // 08 and 09 are decimal, and still only sloppy code's to say
+            // (Annex B's NonOctalDecimalIntegerLiteral)
+            legacyOctalNumber = true;
         }
     }
 
@@ -453,6 +458,7 @@ Token Lexer::scanNumber() {
     Token token = makeToken(TokenType::Number, value);
     std::string digits = stripNumericSeparators(value.data(), value.size());
     token.numericValue = std::strtod(digits.c_str(), nullptr);
+    token.legacyOctal = legacyOctalNumber;
     return token;
 }
 
@@ -542,6 +548,7 @@ void Lexer::scanEscape(std::string& out) {
                 out += '\0';
                 return;
             }
+            legacyOctalEscape_ = true;
             appendUtf8(out, value);
             return;
         }
@@ -549,6 +556,7 @@ void Lexer::scanEscape(std::string& out) {
             // \8 and \9 stand for themselves, and only sloppy code may say
             // them (Annex B's NonOctalDecimalEscapeSequence)
             advance();
+            legacyOctalEscape_ = true;
             out += c;
             return;
         case '\r':
@@ -606,6 +614,7 @@ void Lexer::scanEscape(std::string& out) {
 Token Lexer::scanString(char quote) {
     std::string value;
     bool hasEscapes = false;
+    legacyOctalEscape_ = false;
     
     while (current() != '\0' && current() != quote) {
         if (current() == '\\') {
@@ -627,6 +636,7 @@ Token Lexer::scanString(char quote) {
     
     Token token = makeToken(TokenType::String, value);
     token.hasEscapes = hasEscapes;
+    token.legacyOctal = legacyOctalEscape_;
     return token;
 }
 

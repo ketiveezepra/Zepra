@@ -143,6 +143,7 @@ private:
     void earlyError(const SourceLocation& loc, const std::string& message);
     static bool isStrictReservedWord(const std::string& name);
     void checkBindingName(const Token& token);          // a name being declared
+    void checkLegacyOctal(const Token& token);
     void checkIdentifierReference(const Token& token);  // a name being read
     void checkAssignmentTarget(const Expression* target, const char* operation);
     void collectBoundNames(const Expression* pattern,

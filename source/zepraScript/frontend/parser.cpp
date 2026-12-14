@@ -237,6 +237,22 @@ void Parser::checkBindingName(const Token& token) {
 
 // A name being read or written. Strict code reserves more words than sloppy
 // code, and a reserved word is not an identifier at all.
+// Annex B's legacy octal literals and escapes: `010`, `08`, "\\101", "\\8".
+// Sloppy code may hold them; strict code may not.
+void Parser::checkLegacyOctal(const Token& token) {
+    if (!strict_ || !token.legacyOctal) return;
+    if (token.type == TokenType::String) {
+        earlyError(token.start, "Octal escape sequences are not allowed in strict mode");
+        return;
+    }
+    // `08` and `09` are decimal, not octal: they are forbidden for their
+    // leading zero, so say so
+    const bool nonOctalDecimal = token.value.find_first_of("89") != std::string::npos;
+    earlyError(token.start, nonOctalDecimal
+                   ? "Decimals with leading zeros are not allowed in strict mode"
+                   : "Octal literals are not allowed in strict mode");
+}
+
 void Parser::checkIdentifierReference(const Token& token) {
     if (strict_ && isStrictReservedWord(token.value)) {
         earlyError(token, "'" + token.value + "' is a reserved word in strict mode");
@@ -607,9 +623,11 @@ ExprPtr Parser::parsePropertyKey(bool& computed) {
         return key;
     }
     if (match(TokenType::String)) {
+        checkLegacyOctal(previousToken_);
         return std::make_unique<LiteralExpr>(previousToken_.value, previousToken_.start);
     }
     if (match(TokenType::Number)) {
+        checkLegacyOctal(previousToken_);
         if (previousToken_.isBigInt) {
             return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
         }
@@ -979,6 +997,11 @@ bool continuesExpression(TokenType type) {
 // grammar's early errors.
 bool Parser::parseDirectivePrologue(std::vector<StmtPtr>& out) {
     bool useStrict = false;
+    // A directive before the "use strict" one is strict code too, so an octal
+    // escape in any of them is an error: `function f() { "\\01"; "use strict"; }`.
+    // They are kept until the prologue ends, since the directive that decides
+    // it may come last.
+    std::vector<Token> octalDirectives;
     while (check(TokenType::String)) {
         if (continuesExpression(peek().type)) break;  // an expression, not a directive
         Token token = advance();
@@ -988,10 +1011,12 @@ bool Parser::parseDirectivePrologue(std::vector<StmtPtr>& out) {
             useStrict = true;
             strict_ = true;
         }
+        if (token.legacyOctal) octalDirectives.push_back(token);
         auto literal = std::make_unique<LiteralExpr>(token.value, token.start);
         match(TokenType::Semicolon);
         out.push_back(std::make_unique<ExprStmt>(std::move(literal)));
     }
+    for (const Token& token : octalDirectives) checkLegacyOctal(token);
     return useStrict;
 }
 
@@ -1896,12 +1921,14 @@ ExprPtr Parser::parsePrimaryExpression() {
     }
     // Literals
     if (match(TokenType::Number)) {
+        checkLegacyOctal(previousToken_);
         if (previousToken_.isBigInt) {
             return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
         }
         return std::make_unique<LiteralExpr>(previousToken_.numericValue, previousToken_.start);
     }
     if (match(TokenType::String)) {
+        checkLegacyOctal(previousToken_);
         return std::make_unique<LiteralExpr>(previousToken_.value, previousToken_.start);
     }
     if (match(TokenType::True)) {

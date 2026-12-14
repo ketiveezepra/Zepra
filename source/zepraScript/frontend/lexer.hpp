@@ -119,6 +119,9 @@ private:
     Token scanNumber();
     template <typename DigitFn> void scanDigits(DigitFn isDigitFn);
     Token scanString(char quote);
+    // Set by scanEscape when it reads an escape only sloppy code may hold;
+    // read and cleared by the scanner of the literal holding it
+    bool legacyOctalEscape_ = false;
     Token scanIdentifierOrKeyword();
     Token scanRegExp();
     Token scanTemplate();
