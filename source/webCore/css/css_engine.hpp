@@ -30,6 +30,10 @@ class DOMDocument;
 class DOMElement;
 class DOMNode;
 class DOMShadowRoot;
+struct ComplexSelector;
+struct CompoundSelector;
+struct PseudoClassTest;
+using ComplexSelectorList = std::vector<ComplexSelector>;
 
 /**
  * @brief Style origin (cascade layer)
@@ -140,12 +144,6 @@ public:
     /// Check if selector matches element
     bool selectorMatches(DOMElement* element, const std::string& selector);
     
-    /// Match a single selector group (handles combinators)
-    bool selectorGroupMatches(DOMElement* element, const std::string& selector);
-    
-    /// Match compound selector (tag.class#id[attr]) against single element
-    bool compoundSelectorMatches(DOMElement* element, const std::string& compound);
-
     /// Matching rules of a shadow tree's style sheets: :host matches its
     /// host, combinators climb from the tree's top to the host. Null (the
     /// default) for the document's sheets, where :host matches nothing.
@@ -181,30 +179,17 @@ public:
     void setMatchPseudoElement(std::string name) { pseudoElement_ = std::move(name); }
     const std::string& matchPseudoElement() const { return pseudoElement_; }
 
-    /// Splits a trailing pseudo-element off one selector group:
-    /// "p.note::before" -> "p.note" and "before" (also the legacy one-colon
-    /// :before/:after/:first-line/:first-letter). Returns "" when the group
-    /// does not end in a pseudo-element; `rest` then holds the group as is.
-    static std::string splitPseudoElement(const std::string& group, std::string& rest);
+    /// The element :scope matches (querySelector's, matches()'s); null: the root
+    void setScopeRoot(DOMElement* root) { scopeRoot_ = root; }
 
 private:
-    /// Per-rule entry for the selector index
-    /// One selector of a rule's list, split once when the index is built:
-    /// its text without the trailing pseudo-element, and that pseudo-element
-    /// ("" for an element selector)
-    struct GroupTokens;
-    struct SelectorGroup {
-        std::string selector;
-        std::string pseudoElement;
-        Selector::Specificity specificity;   // of the whole group
-        std::shared_ptr<const GroupTokens> tokens;   // `selector` parsed, when not empty
-    };
+    /// Per-rule entry for the selector index: its selectors, parsed once
     struct IndexedRule {
         const CSSStyleRule* rule;
         StyleOrigin origin;
         size_t order;
         unsigned layer = MatchedRule::kUnlayered;
-        std::vector<SelectorGroup> groups;
+        std::shared_ptr<const ComplexSelectorList> selectors;
     };
     
     /// Selector index: maps class/tag/id tokens to the selector groups
@@ -223,38 +208,24 @@ private:
     /// Build the selector index from all stylesheets
     void buildIndex(const std::vector<std::pair<CSSStyleSheet*, StyleOrigin>>& sheets);
     
-    /// Extract the rightmost key selector tokens for indexing
-    void indexSelector(const std::string& selector, GroupRef ref, SelectorIndex& into);
-    /// Whether one group of a rule matches (the element, or the
-    /// pseudo-element being matched)
-    bool groupMatches(DOMElement* element, const SelectorGroup& group);
+    /// Files a selector under the names its subject must have
+    static void indexSelector(const ComplexSelector& selector, GroupRef ref, SelectorIndex& into);
 
-    bool compoundMatches(DOMElement* element, const std::string& compound);
+    // Matching (selector_matcher.cpp). groupMatches() is for the element or
+    // the pseudo-element being matched, the others for elements only
+    bool groupMatches(DOMElement* element, const ComplexSelector& selector);
+    bool listMatches(DOMElement* element, const ComplexSelectorList& list);
+    bool complexMatches(DOMElement* element, const ComplexSelector& selector, DOMElement* anchor = nullptr);
+    bool matchesLeftOf(DOMElement* element, const ComplexSelector& selector, size_t at, DOMElement* anchor);
+    bool hasMatches(DOMElement* anchor, const ComplexSelectorList& arguments);
+    bool compoundMatches(DOMElement* element, const CompoundSelector& compound);
+    bool pseudoClassMatches(DOMElement* element, const PseudoClassTest& test);
+    bool scopesMatch(DOMElement* element, const CSSStyleRule& rule);
+    DOMElement* selectorParent(DOMElement* element) const;
+    // Parsed selector lists by text (querySelector, matches(), @scope)
+    std::shared_ptr<const ComplexSelectorList> parsedSelectorList(const std::string& selector);
+    std::unordered_map<std::string, std::shared_ptr<const ComplexSelectorList>> selectorListCache_;
 
-    // Parse caches, keyed by selector text (selectors are matched against
-    // every element on each restyle; parsing them each time dominated it).
-    // A group's compound parts and combinators:
-    // What a compound requires of the element's tag, id and classes: a
-    // cheap test that rules most elements out before compoundMatches
-    struct CompoundKey {
-        std::string tag;                    // lower case; "" for any
-        std::string id;                     // "" for any
-        std::vector<std::string> classes;
-        bool usable = true;                 // false: escapes etc., test nothing
-        bool complete = true;               // nothing but these: the test is the whole match
-    };
-    static CompoundKey parseCompoundKey(const std::string& compound);
-    const CompoundKey& compoundKey(const std::string& compound);
-    std::unordered_map<std::string, CompoundKey> compoundKeyCache_;
-    struct GroupTokens {
-        bool valid = true;
-        std::vector<std::string> parts;
-        std::vector<CompoundKey> keys;      // each part's, parsed with it
-        std::vector<char> combinators;
-        // The tags, ids and classes the parts left of a descendant or child
-        // combinator need on some ancestor (AncestorFilter hashes)
-        std::vector<uint64_t> ancestorHashes;
-    };
     // Which tags, ids and classes the element's ancestors have, as a Bloom
     // filter: a selector needing one they lack ("nav .x" on an element with
     // no nav above it) fails without walking up the tree. Built once per
@@ -263,7 +234,7 @@ private:
         uint64_t bits[32] = {};
         const DOMElement* element = nullptr;
         uint64_t domVersion = 0;
-        static uint64_t hash(char kind, const char* text, size_t length);
+        void add(const DOMElement* element);
         void add(uint64_t h) { bits[(h & 2047) >> 6] |= 1ull << (h & 63); bits[((h >> 11) & 2047) >> 6] |= 1ull << ((h >> 11) & 63); }
         bool mayContain(uint64_t h) const {
             return (bits[(h & 2047) >> 6] >> (h & 63) & 1) && (bits[((h >> 11) & 2047) >> 6] >> ((h >> 11) & 63) & 1);
@@ -277,20 +248,12 @@ private:
     std::vector<uint32_t> touchedSlots_;
     bool matchingRules_ = false;   // a nested call (a container query's style) uses its own
     const AncestorFilter& ancestorFilterFor(const DOMElement* element);
-    const GroupTokens& groupTokens(const std::string& selector);
-    static GroupTokens parseGroupTokens(const std::string& selector);
-    std::unordered_map<std::string, GroupTokens> groupTokenCache_;
-    bool selectorGroupMatches(DOMElement* element, const GroupTokens& tokens);
-    bool compoundSelectorMatches(DOMElement* element, const std::string& compound, const CompoundKey& key);
-    // A selector list's trimmed groups (the arguments of :is()/:not() are
-    // matched through selectorMatches): group text, pseudo-element, rest
-    struct ListGroup { std::string group; std::string pseudoElement; std::string rest; };
-    const std::vector<ListGroup>& selectorListGroups(const std::string& selector);
-    std::unordered_map<std::string, std::vector<ListGroup>> selectorListCache_;
 
     bool indexed_ = false;
     const DOMShadowRoot* shadowScope_ = nullptr;
+    DOMElement* scopeRoot_ = nullptr;
     bool inHostArgument_ = false;
+    bool insideHas_ = false;
     std::string pseudoElement_;
     SelectorIndex index_;                                          // groups that style elements
     std::unordered_map<std::string, SelectorIndex> pseudoIndex_;   // groups ending in each pseudo-element
@@ -299,6 +262,8 @@ private:
 
 /// Whether a property inherits by default (color, font-*, line-height, text-align, visibility...)
 bool isInheritedProperty(const std::string& property);
+/// Whether the style resolver applies the property (what @supports answers)
+bool isAppliedProperty(const std::string& property);
 
 /// CSS animations and transitions run over time (true: the browser's
 /// CSSAnimationController samples them into each element's
@@ -421,7 +386,6 @@ private:
     std::unordered_map<const CSSStyleSheet*, SheetFeatures> sheetFeatures_;
     StyleRecalcStats stats_;
     CSSCascade cascade_;
-    SelectorMatcher matcher_;
     CSSLengthContext lengthContext_;               // for math functions, set per applyProperty
     bool skipCssAnimations_ = false;               // computeBaseStyle is running
     /// What rem resolves against: the root element's font size, known once
@@ -441,6 +405,9 @@ private:
     void applyProperty(CSSComputedStyle& style, const std::string& property,
                        const std::string& value, const CSSComputedStyle* parentStyle);
     CSSLength parseLength(const std::string& value);
+    /// Sets a length property; an invalid value leaves it as it was
+    void setLength(CSSLength& length, const std::string& value);
+    bool lineWidth(const CSSComputedStyle& style, const std::string& value, float& out);
     CSSColor parseColor(const std::string& value);
 };
 
@@ -455,9 +422,6 @@ public:
     /// Parse inline style
     std::unique_ptr<CSSStyleDeclaration> parseInlineStyle(const std::string& style);
 
-    /// Parse single selector
-    Selector parseSelector(const std::string& selector);
-
     /// Parse media query
     std::unique_ptr<MediaList> parseMediaQuery(const std::string& query);
 
@@ -467,6 +431,8 @@ private:
     /// Query lists of the `@media` blocks being parsed, outermost first
     std::vector<std::shared_ptr<const MediaQueryList>> mediaStack_;
     std::vector<std::shared_ptr<const ContainerQuery>> containerStack_;
+    std::vector<StyleScope> scopeStack_;
+    int nestingDepth_ = 0;
     /// A rule other than @import was seen (later @import rules are ignored)
     bool sawRule_ = false;
     /// Path of the @layer block being parsed ("" outside any layer) and the
@@ -481,9 +447,17 @@ private:
     bool match(char c);
     bool eof() const;
 
-    std::unique_ptr<CSSRule> parseRule();
-    std::unique_ptr<CSSStyleRule> parseStyleRule();
-    std::unique_ptr<CSSMediaRule> parseMediaRule();
+    void parseAtRule(CSSStyleSheet* sheet, const std::string* parent, int depth = 0);
+    void parseGroupBlock(CSSStyleSheet* sheet, const std::string* parent, int depth);
+    void parseScopeBlock(CSSStyleSheet* sheet, const std::string& root);
+    void parseStyleBlock(CSSStyleSheet* sheet, const std::string& selector, bool emitEmpty);
+    void addRule(CSSStyleSheet* sheet, std::unique_ptr<CSSRule> rule);
+    static std::unique_ptr<CSSStyleRule> newStyleRule(const std::string& selector);
+    bool atNestedRule() const;
+    std::string parsePrelude();
+    static std::string withoutComments(const std::string& css);
+    void copyString(std::string& out);
+    void parseDeclaration(CSSStyleDeclaration* decl);
     std::unique_ptr<CSSFontFaceRule> parseFontFaceRule();
     std::unique_ptr<CSSKeyframesRule> parseKeyframesRule();
     std::unique_ptr<CSSImportRule> parseImportRule();

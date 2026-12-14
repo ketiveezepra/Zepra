@@ -401,14 +401,17 @@ TEST(MathFunctions, ClampMinMaxCompareInPx) {
     EXPECT_FLOAT_EQ(d.style("b")->height.toPx(16, 16, 1280, 800, 500), 20.0f);
 }
 
+// An invalid declaration is dropped: the value before it, or the initial one, stays
 TEST(MathFunctions, InvalidExpressionsFallBack) {
     StyledDoc d("<!doctype html><div id=a>x</div>",
                 "#a { width: calc(1px + 2); height: calc(1px * 2px); margin-top: calc(10px / 0); "
                 "     padding-top: calc(1px +); }");
     EXPECT_TRUE(d.style("a")->width.isAuto());
     EXPECT_TRUE(d.style("a")->height.isAuto());
-    EXPECT_TRUE(d.style("a")->marginTop.isAuto());
-    EXPECT_TRUE(d.style("a")->paddingTop.isAuto());
+    EXPECT_FLOAT_EQ(d.style("a")->marginTop.value, 0);
+    EXPECT_FALSE(d.style("a")->marginTop.isAuto());
+    EXPECT_FLOAT_EQ(d.style("a")->paddingTop.value, 0);
+    EXPECT_FALSE(d.style("a")->paddingTop.isAuto());
 }
 
 TEST(Lengths, ScientificNotationAndHugeValuesAreClamped) {

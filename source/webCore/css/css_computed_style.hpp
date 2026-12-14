@@ -111,6 +111,10 @@ struct CSSColor {
     uint32_t toARGB() const { return (a << 24) | (r << 16) | (g << 8) | b; }
 
     static CSSColor parse(const std::string& str);
+    /// False, leaving `out`, when the text is no colour (an invalid
+    /// declaration); parse() reads that as black
+    static bool tryParse(const std::string& str, CSSColor& out);
+    static bool isValid(const std::string& str) { CSSColor c; return tryParse(str, c); }
     static CSSColor fromHex(const std::string& hex);
     static CSSColor fromRGB(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255);
 
@@ -459,6 +463,7 @@ public:
     // =========================================================================
 
     CSSColor backgroundColor = CSSColor::transparent();
+    bool backgroundCurrentColor = false;   // currentcolor: `color` once the cascade is done
     std::string backgroundImage;
     std::string backgroundPosition;
     std::string backgroundSize;
@@ -531,6 +536,7 @@ public:
     std::string outlineStyle;       // none, solid, dashed
     float outlineWidth = 0;
     CSSColor outlineColor;
+    bool outlineCurrentColor = true;    // currentcolor, the initial value here
     float outlineOffset = 0;
 
     // =========================================================================

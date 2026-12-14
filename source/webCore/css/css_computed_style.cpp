@@ -188,6 +188,8 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.letterSpacing = parent.letterSpacing;
     style.wordSpacing = parent.wordSpacing;
     style.visibility = parent.visibility;
+    style.cursor = parent.cursor;
+    style.pointerEvents = parent.pointerEvents;
     style.borderSpacingH = parent.borderSpacingH;
     style.borderSpacingV = parent.borderSpacingV;
     style.borderCollapse = parent.borderCollapse;
@@ -1054,123 +1056,7 @@ CSSColor CSSColor::fromRGB(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return {r, g, b, a};
 }
 
-CSSColor CSSColor::parse(const std::string& str) {
-    if (str.empty()) return black();
-
-    // Hex colors
-    if (str[0] == '#') return fromHex(str);
-
-    {
-        std::string lower = trimmed(str);
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-        CSSColor color;
-        if (lower.find('(') != std::string::npos && lower.rfind("color-mix(", 0) != 0 &&
-            parseColorFunction(lower, color)) {
-            return color;
-        }
-    }
-
-    // rgb()/rgba()
-    if (str.substr(0, 4) == "rgb(" || str.substr(0, 5) == "rgba(") {
-        size_t start = str.find('(') + 1;
-        size_t end = str.find(')');
-        if (start == std::string::npos || end == std::string::npos) return black();
-
-        std::string inner = str.substr(start, end - start);
-        int r = 0, g = 0, b = 0, a = 255;
-
-        // Parse comma or space separated values
-        size_t pos = 0;
-        auto nextNum = [&]() -> int {
-            while (pos < inner.length() && !std::isdigit(static_cast<unsigned char>(inner[pos])) && inner[pos] != '.' && inner[pos] != '-') pos++;
-            if (pos >= inner.length()) return 0;
-            size_t numPos;
-            float val;
-            if (!readNumber(inner, pos, val, numPos)) { pos++; return 0; }
-            pos += numPos;
-            // Check for percentage
-            while (pos < inner.length() && inner[pos] == ' ') pos++;
-            if (pos < inner.length() && inner[pos] == '%') { pos++; return channel(val * 255.0f / 100.0f); }
-            return channel(val);
-        };
-
-        r = nextNum();
-        g = nextNum();
-        b = nextNum();
-        if (str.substr(0, 5) == "rgba(") {
-            // Alpha can be 0-1 float or 0-255 int
-            while (pos < inner.length() && !std::isdigit(static_cast<unsigned char>(inner[pos])) && inner[pos] != '.') pos++;
-            float alpha;
-            size_t used;
-            if (pos < inner.length() && readNumber(inner, pos, alpha, used)) {
-                a = channel(alpha <= 1.0f ? alpha * 255.0f : alpha);
-            }
-        }
-        return {(uint8_t)r, (uint8_t)g, (uint8_t)b, (uint8_t)a};
-    }
-    
-    // hsl()/hsla()
-    if (str.substr(0, 4) == "hsl(" || str.substr(0, 5) == "hsla(") {
-        size_t start = str.find('(') + 1;
-        size_t end = str.find(')');
-        if (start != std::string::npos && end != std::string::npos) {
-            std::string inner = str.substr(start, end - start);
-            size_t pos = 0;
-            auto nextNum = [&]() -> float {
-                while (pos < inner.length() && !std::isdigit(static_cast<unsigned char>(inner[pos])) && inner[pos] != '.' && inner[pos] != '-') pos++;
-                if (pos >= inner.length()) return 0;
-                size_t numPos;
-                float val;
-                if (!readNumber(inner, pos, val, numPos)) { pos++; return 0; }
-                pos += numPos;
-                while (pos < inner.length() && inner[pos] == ' ') pos++;
-                if (pos < inner.length() && inner[pos] == '%') { pos++; }
-                return val;
-            };
-            
-            float h = nextNum();
-            float s = nextNum() / 100.0f;
-            float l = nextNum() / 100.0f;
-            int a = 255;
-            
-            if (str.substr(0, 5) == "hsla(") {
-                float alpha = nextNum();
-                if (alpha > 1.0f && std::to_string(alpha).find('.') == std::string::npos) alpha /= 255.0f;
-                a = channel(alpha <= 1.0f ? alpha * 255.0f : alpha);
-            }
-            s = std::clamp(s, 0.0f, 1.0f);
-            l = std::clamp(l, 0.0f, 1.0f);
-
-            // Normalize hue to 0-360 (fmod: subtracting 360 from 1e30 changes
-            // nothing, and that loop never ended)
-            h = std::fmod(h, 360.0f);
-            if (h < 0) h += 360.0f;
-            h /= 360.0f;
-            
-            auto hue2rgb = [](float p, float q, float t) -> float {
-                if (t < 0.0f) t += 1.0f;
-                if (t > 1.0f) t -= 1.0f;
-                if (t < 1.0f/6.0f) return p + (q - p) * 6.0f * t;
-                if (t < 1.0f/2.0f) return q;
-                if (t < 2.0f/3.0f) return p + (q - p) * (2.0f/3.0f - t) * 6.0f;
-                return p;
-            };
-            
-            float r_f, g_f, b_f;
-            if (s == 0) {
-                r_f = g_f = b_f = l; // achromatic
-            } else {
-                float q = l < 0.5f ? l * (1.0f + s) : l + s - l * s;
-                float p = 2.0f * l - q;
-                r_f = hue2rgb(p, q, h + 1.0f/3.0f);
-                g_f = hue2rgb(p, q, h);
-                b_f = hue2rgb(p, q, h - 1.0f/3.0f);
-            }
-            
-            return {channel(r_f * 255.0f), channel(g_f * 255.0f), channel(b_f * 255.0f), (uint8_t)a};
-        }
-    }
-
+static const std::unordered_map<std::string, CSSColor>& namedColors() {
     // Named colors: the 148 keywords of CSS Color 4 §6.1
     static const std::unordered_map<std::string, CSSColor> named = {
         {"aliceblue", {240, 248, 255, 255}},
@@ -1322,10 +1208,173 @@ CSSColor CSSColor::parse(const std::string& str) {
         {"yellow", {255, 255, 0, 255}},
         {"yellowgreen", {154, 205, 50, 255}},
         {"transparent", {0, 0, 0, 0}},
-        {"inherit", {0, 0, 0, 255}},
-        {"initial", {0, 0, 0, 255}},
         {"currentcolor", {0, 0, 0, 255}},
+        // System colours (§6.2), light scheme
+        {"accentcolor", {0, 117, 255, 255}},
+        {"accentcolortext", {255, 255, 255, 255}},
+        {"activetext", {255, 0, 0, 255}},
+        {"buttonborder", {0, 0, 0, 255}},
+        {"buttonface", {239, 239, 239, 255}},
+        {"buttontext", {0, 0, 0, 255}},
+        {"canvas", {255, 255, 255, 255}},
+        {"canvastext", {0, 0, 0, 255}},
+        {"field", {255, 255, 255, 255}},
+        {"fieldtext", {0, 0, 0, 255}},
+        {"graytext", {128, 128, 128, 255}},
+        {"highlight", {181, 213, 255, 255}},
+        {"highlighttext", {0, 0, 0, 255}},
+        {"linktext", {0, 0, 238, 255}},
+        {"mark", {255, 255, 0, 255}},
+        {"marktext", {0, 0, 0, 255}},
+        {"visitedtext", {85, 26, 139, 255}},
     };
+    return named;
+}
+
+bool CSSColor::tryParse(const std::string& str, CSSColor& out) {
+    std::string text = trimmed(str);
+    std::transform(text.begin(), text.end(), text.begin(), ::tolower);
+    if (text.empty()) return false;
+    if (text[0] == '#') {
+        const size_t digits = text.size() - 1;
+        if (digits != 3 && digits != 4 && digits != 6 && digits != 8) return false;
+        if (text.find_first_not_of("0123456789abcdef", 1) != std::string::npos) return false;
+        out = fromHex(text);
+        return true;
+    }
+    if (text.find('(') == std::string::npos) {
+        auto it = namedColors().find(text);
+        if (it == namedColors().end()) return false;
+        out = it->second;
+        return true;
+    }
+    if (text.rfind("color-mix(", 0) == 0) return parseColorMix(text, out);
+    if (parseColorFunction(text, out)) return true;
+    // Math in the channels: read by the lenient path in parse()
+    if ((text.rfind("rgb", 0) == 0 || text.rfind("hsl", 0) == 0) && text.find("calc(") != std::string::npos) {
+        out = parse(text);
+        return true;
+    }
+    return false;
+}
+
+CSSColor CSSColor::parse(const std::string& str) {
+    if (str.empty()) return black();
+
+    // Hex colors
+    if (str[0] == '#') return fromHex(str);
+
+    {
+        std::string lower = trimmed(str);
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        CSSColor color;
+        if (lower.find('(') != std::string::npos && lower.rfind("color-mix(", 0) != 0 &&
+            parseColorFunction(lower, color)) {
+            return color;
+        }
+    }
+
+    // rgb()/rgba()
+    if (str.substr(0, 4) == "rgb(" || str.substr(0, 5) == "rgba(") {
+        size_t start = str.find('(') + 1;
+        size_t end = str.find(')');
+        if (start == std::string::npos || end == std::string::npos) return black();
+
+        std::string inner = str.substr(start, end - start);
+        int r = 0, g = 0, b = 0, a = 255;
+
+        // Parse comma or space separated values
+        size_t pos = 0;
+        auto nextNum = [&]() -> int {
+            while (pos < inner.length() && !std::isdigit(static_cast<unsigned char>(inner[pos])) && inner[pos] != '.' && inner[pos] != '-') pos++;
+            if (pos >= inner.length()) return 0;
+            size_t numPos;
+            float val;
+            if (!readNumber(inner, pos, val, numPos)) { pos++; return 0; }
+            pos += numPos;
+            // Check for percentage
+            while (pos < inner.length() && inner[pos] == ' ') pos++;
+            if (pos < inner.length() && inner[pos] == '%') { pos++; return channel(val * 255.0f / 100.0f); }
+            return channel(val);
+        };
+
+        r = nextNum();
+        g = nextNum();
+        b = nextNum();
+        if (str.substr(0, 5) == "rgba(") {
+            // Alpha can be 0-1 float or 0-255 int
+            while (pos < inner.length() && !std::isdigit(static_cast<unsigned char>(inner[pos])) && inner[pos] != '.') pos++;
+            float alpha;
+            size_t used;
+            if (pos < inner.length() && readNumber(inner, pos, alpha, used)) {
+                a = channel(alpha <= 1.0f ? alpha * 255.0f : alpha);
+            }
+        }
+        return {(uint8_t)r, (uint8_t)g, (uint8_t)b, (uint8_t)a};
+    }
+    
+    // hsl()/hsla()
+    if (str.substr(0, 4) == "hsl(" || str.substr(0, 5) == "hsla(") {
+        size_t start = str.find('(') + 1;
+        size_t end = str.find(')');
+        if (start != std::string::npos && end != std::string::npos) {
+            std::string inner = str.substr(start, end - start);
+            size_t pos = 0;
+            auto nextNum = [&]() -> float {
+                while (pos < inner.length() && !std::isdigit(static_cast<unsigned char>(inner[pos])) && inner[pos] != '.' && inner[pos] != '-') pos++;
+                if (pos >= inner.length()) return 0;
+                size_t numPos;
+                float val;
+                if (!readNumber(inner, pos, val, numPos)) { pos++; return 0; }
+                pos += numPos;
+                while (pos < inner.length() && inner[pos] == ' ') pos++;
+                if (pos < inner.length() && inner[pos] == '%') { pos++; }
+                return val;
+            };
+            
+            float h = nextNum();
+            float s = nextNum() / 100.0f;
+            float l = nextNum() / 100.0f;
+            int a = 255;
+            
+            if (str.substr(0, 5) == "hsla(") {
+                float alpha = nextNum();
+                if (alpha > 1.0f && std::to_string(alpha).find('.') == std::string::npos) alpha /= 255.0f;
+                a = channel(alpha <= 1.0f ? alpha * 255.0f : alpha);
+            }
+            s = std::clamp(s, 0.0f, 1.0f);
+            l = std::clamp(l, 0.0f, 1.0f);
+
+            // Normalize hue to 0-360 (fmod: subtracting 360 from 1e30 changes
+            // nothing, and that loop never ended)
+            h = std::fmod(h, 360.0f);
+            if (h < 0) h += 360.0f;
+            h /= 360.0f;
+            
+            auto hue2rgb = [](float p, float q, float t) -> float {
+                if (t < 0.0f) t += 1.0f;
+                if (t > 1.0f) t -= 1.0f;
+                if (t < 1.0f/6.0f) return p + (q - p) * 6.0f * t;
+                if (t < 1.0f/2.0f) return q;
+                if (t < 2.0f/3.0f) return p + (q - p) * (2.0f/3.0f - t) * 6.0f;
+                return p;
+            };
+            
+            float r_f, g_f, b_f;
+            if (s == 0) {
+                r_f = g_f = b_f = l; // achromatic
+            } else {
+                float q = l < 0.5f ? l * (1.0f + s) : l + s - l * s;
+                float p = 2.0f * l - q;
+                r_f = hue2rgb(p, q, h + 1.0f/3.0f);
+                g_f = hue2rgb(p, q, h);
+                b_f = hue2rgb(p, q, h - 1.0f/3.0f);
+            }
+            
+            return {channel(r_f * 255.0f), channel(g_f * 255.0f), channel(b_f * 255.0f), (uint8_t)a};
+        }
+    }
+
 
     std::string lower = str;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
@@ -1333,8 +1382,8 @@ CSSColor CSSColor::parse(const std::string& str) {
     while (!lower.empty() && std::isspace(lower.front())) lower.erase(lower.begin());
     while (!lower.empty() && std::isspace(lower.back())) lower.pop_back();
 
-    auto it = named.find(lower);
-    if (it != named.end()) return it->second;
+    auto it = namedColors().find(lower);
+    if (it != namedColors().end()) return it->second;
 
     CSSColor mixed;
     if (lower.rfind("color-mix(", 0) == 0 && parseColorMix(lower, mixed)) return mixed;

@@ -486,6 +486,11 @@ void scanSheet(const CSSStyleSheet* sheet, SheetInfo& info) {
         if (!style->layer().empty()) info.local = false;
         const std::string selector = style->selectorText();
         info.features.addSelectorList(selector);
+        // @scope: what its ends match decides for everything inside
+        for (const StyleScope& scope : style->scopes()) {
+            for (const std::string& end : {scope.start, scope.end})
+                if (!end.empty()) info.features.addSelectorList(end + " *");
+        }
         if (info.keyed && !info.keys.addSelectorList(selector)) info.keyed = false;
         // content: attr(x) reads an attribute of the element
         if (const CSSStyleDeclaration* decl = style->style()) {

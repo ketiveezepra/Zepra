@@ -10,6 +10,8 @@
  */
 
 #include "css/css_engine.hpp"
+#include "css/css_supports.hpp"
+#include "css/selector_parser.hpp"
 #include "browser/style_change_log.hpp"
 #include <algorithm>
 #include "browser/dom.hpp"
@@ -114,19 +116,25 @@ std::string CSSParser::parseUrl() {
 std::string CSSParser::parseSelector_() {
     std::string selector;
     skipWhitespace();
-    int depth = 0;
-    while (!eof()) {
-        char c = peek();
-        if (c == '{' && depth == 0) break;
-        if (c == '(') depth++;
-        if (c == ')') depth--;
-        selector += consume();
+    while (!eof() && peek() != '{') {
+        if (peek() == '"' || peek() == '\'') { copyString(selector); continue; }
+        if (peek() == '\\') selector += consume();
+        if (!eof()) selector += consume();
     }
-    // Trim trailing whitespace
-    while (!selector.empty() && std::isspace(selector.back())) {
-        selector.pop_back();
-    }
+    while (!selector.empty() && std::isspace(static_cast<unsigned char>(selector.back()))) selector.pop_back();
     return selector;
+}
+
+// Adds the string that starts here to `out`, quotes and escapes as written.
+// An unclosed one ends at its line (CSS Syntax 3 §4.3.5).
+void CSSParser::copyString(std::string& out) {
+    const char quote = consume();
+    out += quote;
+    while (!eof() && peek() != quote && peek() != '\n') {
+        if (peek() == '\\') out += consume();
+        if (!eof()) out += consume();
+    }
+    if (!eof() && peek() == quote) out += consume();
 }
 
 std::string CSSParser::parsePropertyValue() {
@@ -135,14 +143,32 @@ std::string CSSParser::parsePropertyValue() {
     int depth = 0;
     while (!eof()) {
         char c = peek();
-        if (c == ';' && depth == 0) break;
-        if (c == '}' && depth == 0) break;
-        if (c == '(') depth++;
-        if (c == ')') depth--;
+        if (c == ';' && depth <= 0) break;
+        if (c == '}' && depth <= 0) break;
+        if (c == '"' || c == '\'') { copyString(value); continue; }
+        if (c == '\\') {
+            value += consume();
+            if (!eof()) value += consume();
+            continue;
+        }
+        if (c == '(' || c == '{' || c == '[') depth++;
+        if (c == ')' || c == '}' || c == ']') depth--;
+        // An unquoted url() is one token: its quotes and brackets are text
+        if (c == '(' && value.size() >= 3) {
+            std::string fn = value.substr(value.size() - 3);
+            for (char& ch : fn) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            value += consume();
+            size_t at = pos_;
+            while (at < input_.size() && std::isspace(static_cast<unsigned char>(input_[at]))) at++;
+            if (fn == "url" && at < input_.size() && input_[at] != '"' && input_[at] != '\'') {
+                while (!eof() && peek() != ')') value += consume();
+            }
+            continue;
+        }
         value += consume();
     }
     // Trim trailing whitespace
-    while (!value.empty() && std::isspace(value.back())) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
         value.pop_back();
     }
     return value;
@@ -161,89 +187,146 @@ std::string CSSParser::parseDeclarationBlock() {
     return block;
 }
 
+// One declaration, "name: value [!important]", and the ';' after it
+void CSSParser::parseDeclaration(CSSStyleDeclaration* decl) {
+    std::string property;
+    while (!eof() && peek() != ':' && peek() != '}' && peek() != ';') property += consume();
+    while (!property.empty() && std::isspace(static_cast<unsigned char>(property.back()))) property.pop_back();
+    while (!property.empty() && std::isspace(static_cast<unsigned char>(property.front()))) property.erase(property.begin());
+
+    if (property.empty() || !match(':')) {
+        // Not a declaration: skip to the next one
+        parsePropertyValue();
+        if (peek() == ';') consume();
+        return;
+    }
+    std::string value = parsePropertyValue();
+    bool important = false;
+    const bool custom = property.compare(0, 2, "--") == 0;
+    if (size_t bang = value.rfind('!'); bang != std::string::npos) {
+        std::string word;
+        for (size_t i = bang + 1; i < value.size(); i++) {
+            if (!std::isspace(static_cast<unsigned char>(value[i])))
+                word += static_cast<char>(std::tolower(static_cast<unsigned char>(value[i])));
+        }
+        if (word == "important") {
+            important = true;
+            value.resize(bang);
+            while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
+        }
+    }
+    // "--x:;" is a custom property with an empty value (CSS Variables 1 §2)
+    if (value.empty() && custom) value = " ";
+    // An invalid declaration is dropped at parse time (CSS Syntax 3 §5.4.6)
+    if (!value.empty() && (custom || cssValueValid(property, value))) {
+        // The last one of a property counts, in its place, unless an earlier
+        // one in the block is !important and it is not
+        const bool declared = !decl->getPropertyValue(property).empty();
+        if (declared && !important && !decl->getPropertyPriority(property).empty()) {
+            if (peek() == ';') consume();
+            return;
+        }
+        if (declared) decl->removeProperty(property);
+        decl->setProperty(property, value, important ? "important" : "");
+    }
+    if (peek() == ';') consume();
+}
+
 void CSSParser::parseDeclarations(CSSStyleDeclaration* decl) {
     if (!decl) return;
-    
     skipWhitespace();
     while (!eof() && peek() != '}') {
+        if (peek() == ';') consume();
+        else parseDeclaration(decl);
         skipWhitespace();
-        if (eof() || peek() == '}') break;
-        
-        // Parse property name
-        std::string property;
-        while (!eof() && peek() != ':' && peek() != '}' && peek() != ';') {
-            property += consume();
-        }
-        
-        // Trim
-        while (!property.empty() && std::isspace(property.back())) property.pop_back();
-        while (!property.empty() && std::isspace(property.front())) property.erase(property.begin());
-        
-        if (property.empty() || !match(':')) {
-            // Skip to next declaration
-            while (!eof() && peek() != ';' && peek() != '}') consume();
-            if (peek() == ';') consume();
+    }
+}
+
+// Whether what comes next in a style rule is a nested rule rather than a
+// declaration: a '{' before the ';' or '}' that would end one
+bool CSSParser::atNestedRule() const {
+    if (input_.compare(pos_, 2, "--") == 0) return false;  // --x: { ... } is a value
+    int depth = 0;
+    for (size_t i = pos_; i < input_.size(); i++) {
+        char c = input_[i];
+        if (c == '\\') { i++; continue; }
+        if (c == '"' || c == '\'') {
+            for (i++; i < input_.size() && input_[i] != c && input_[i] != '\n'; i++)
+                if (input_[i] == '\\') i++;
             continue;
         }
-        
-        // Parse value
-        std::string value = parsePropertyValue();
-        // Trim
-        while (!value.empty() && std::isspace(value.front())) value.erase(value.begin());
-        
-        // Check for !important
-        bool important = false;
-        size_t impPos = value.find("!important");
-        if (impPos != std::string::npos) {
-            important = true;
-            value = value.substr(0, impPos);
-            while (!value.empty() && std::isspace(value.back())) value.pop_back();
-        }
-        
-        if (!property.empty() && !value.empty()) {
-            decl->setProperty(property, value, important ? "important" : "");
-        }
-        
-        if (peek() == ';') consume();
-        skipWhitespace();
+        if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') depth--;
+        else if (depth > 0) continue;
+        else if (c == '{') return true;
+        else if (c == ';' || c == '}') return false;
     }
+    return false;
 }
 
-std::unique_ptr<CSSStyleRule> CSSParser::parseStyleRule() {
-    std::string selector = parseSelector_();
-    if (selector.empty()) return nullptr;
-    
+std::unique_ptr<CSSStyleRule> CSSParser::newStyleRule(const std::string& selector) {
     auto rule = std::make_unique<CSSStyleRule>();
     rule->setSelectorText(selector);
-    
-    if (!match('{')) return nullptr;
-    
-    // Parse declarations into the rule's style
-    parseDeclarations(rule->style());
-    
-    // Skip closing brace
-    if (peek() == '}') consume();
-    
     return rule;
 }
 
-std::unique_ptr<CSSMediaRule> CSSParser::parseMediaRule() {
-    // Skip @media query { ... }
-    std::string query;
-    while (!eof() && peek() != '{') query += consume();
-    
-    auto rule = std::make_unique<CSSMediaRule>();
-    if (match('{')) {
-        // Parse rules inside media block
-        int depth = 1;
-        while (!eof() && depth > 0) {
-            if (peek() == '{') depth++;
-            if (peek() == '}') depth--;
-            if (depth > 0) consume();
-        }
-        if (peek() == '}') consume();
+// The body of a style rule, after its '{'. Nested rules (CSS Nesting 1) are
+// added to the sheet with their selectors resolved, in source order: the
+// declarations after one make a rule of their own.
+void CSSParser::parseStyleBlock(CSSStyleSheet* sheet, const std::string& selector, bool emitEmpty) {
+    auto rule = newStyleRule(selector);
+    auto flush = [&] {
+        if (rule->style()->length() > 0 || emitEmpty) addRule(sheet, std::move(rule));
+        rule = newStyleRule(selector);
+        emitEmpty = false;
+    };
+    if (++nestingDepth_ > 64) {
+        // Not a page's nesting: skip the block
+        --nestingDepth_;
+        pos_--;
+        skipInvalidRule();
+        return;
     }
-    return rule;
+    for (;;) {
+        skipWhitespace();
+        if (eof()) break;
+        if (peek() == '}') { consume(); break; }
+        if (peek() == ';') { consume(); continue; }
+        if (peek() == '@') {
+            flush();
+            consume();
+            parseAtRule(sheet, &selector);
+            continue;
+        }
+        if (!atNestedRule()) {
+            parseDeclaration(rule->style());
+            continue;
+        }
+        std::string nested = resolveNestedSelector(parseSelector_(), selector);
+        if (nested.empty()) {
+            skipInvalidRule();
+            continue;
+        }
+        flush();
+        consume();  // '{'
+        parseStyleBlock(sheet, nested, true);
+    }
+    --nestingDepth_;
+    flush();
+}
+
+// Adds a rule with the conditions of the blocks it sits in
+void CSSParser::addRule(CSSStyleSheet* sheet, std::unique_ptr<CSSRule> rule) {
+    if (!rule || !sheet->cssRules()) return;
+    if (auto* style = dynamic_cast<CSSStyleRule*>(rule.get())) {
+        if (!layerPath_.empty()) style->setLayer(layerPath_);
+        if (!containerStack_.empty()) style->setContainers(containerStack_);
+        if (!mediaStack_.empty()) style->setMedia(mediaStack_);
+        if (!scopeStack_.empty()) style->setScopes(scopeStack_);
+    } else if (auto* font = dynamic_cast<CSSFontFaceRule*>(rule.get())) {
+        if (!mediaStack_.empty()) font->setMedia(mediaStack_);
+    }
+    sheet->cssRules()->add(std::move(rule));
 }
 
 std::unique_ptr<CSSFontFaceRule> CSSParser::parseFontFaceRule() {
@@ -416,68 +499,60 @@ std::unique_ptr<CSSImportRule> CSSParser::parseImportRule() {
     return rule;
 }
 
-std::unique_ptr<CSSRule> CSSParser::parseRule() {
-    skipWhitespace();
-    if (eof()) return nullptr;
-    
-    // Check for at-rules
-    if (peek() == '@') {
-        consume();
-        std::string atWord = parseIdentifier();
-        for (char& ch : atWord) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));  // at-keywords ignore case
-        
-        if (atWord == "media") return parseMediaRule();
-        if (atWord == "font-face") return parseFontFaceRule();
-        if (atWord == "keyframes" || atWord == "-webkit-keyframes") return parseKeyframesRule();
-        if (atWord == "import") return parseImportRule();
-        
-        // @layer, @supports — contain normal style rules, parse them
-        // (Firefox/Servo: collect_rules_in_list, WebKit: collectMatchingRules)
-        if (atWord == "layer" || atWord == "supports") {
-            // Skip name/condition until opening brace or semicolon
-            while (!eof() && peek() != '{' && peek() != ';') consume();
-            if (peek() == ';') {
-                consume(); // @layer name; declaration — no block
-                return nullptr;
+// Comments removed, outside strings and url(): they separate tokens but mean
+// nothing else (CSS Syntax 3 §4.3.2)
+std::string CSSParser::withoutComments(const std::string& css) {
+    if (css.find("/*") == std::string::npos) return css;
+    auto word = [](char c) {
+        unsigned char u = static_cast<unsigned char>(c);
+        return std::isalnum(u) || c == '-' || c == '_' || c == '%' || c == '#' || u >= 0x80;
+    };
+    std::string out;
+    out.reserve(css.size());
+    for (size_t i = 0; i < css.size();) {
+        char c = css[i];
+        if (c == '"' || c == '\'') {
+            size_t end = i + 1;
+            while (end < css.size() && css[end] != c && css[end] != '\n') end += css[end] == '\\' ? 2 : 1;
+            end = std::min(end + 1, css.size());
+            out.append(css, i, end - i);
+            i = end;
+        } else if (c == '\\' && i + 1 < css.size()) {
+            out.append(css, i, 2);
+            i += 2;
+        } else if (c == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+            size_t end = css.find("*/", i + 2);
+            i = end == std::string::npos ? css.size() : end + 2;
+            if (!out.empty() && i < css.size() && word(out.back()) && word(css[i])) out += ' ';
+        } else if (c == '(' && out.size() >= 3 && (out.compare(out.size() - 3, 3, "url") == 0 || out.compare(out.size() - 3, 3, "URL") == 0)) {
+            // url(https://a/*/b) has no comment in it
+            size_t at = i + 1;
+            while (at < css.size() && std::isspace(static_cast<unsigned char>(css[at]))) at++;
+            if (at < css.size() && css[at] != '"' && css[at] != '\'') {
+                size_t end = css.find(')', at);
+                if (end == std::string::npos) end = css.size();
+                out.append(css, i, end - i);
+                i = end;
+            } else {
+                out += c;
+                i++;
             }
-            // Handled by parse() which will re-enter the loop for inner rules
-            // We return nullptr here; the caller (parse/parseLayerBlock) handles it
-            return nullptr;
+        } else {
+            out += c;
+            i++;
         }
-        
-        // @property, @theme (Tailwind v4) — contain variable definitions
-        // Parse as :root style rules so var() fallbacks at least get the values
-        if (atWord == "property" || atWord == "theme") {
-            while (!eof() && peek() != '{' && peek() != ';') consume();
-            if (peek() == ';') { consume(); return nullptr; }
-            // Handled by parse() which will re-enter for inner rules
-            return nullptr;
-        }
-
-        // Unknown at-rule — skip to next semicolon or block
-        while (!eof() && peek() != ';' && peek() != '{') consume();
-        if (peek() == ';') consume();
-        else if (match('{')) {
-            int depth = 1;
-            while (!eof() && depth > 0) {
-                if (peek() == '{') depth++;
-                if (peek() == '}') depth--;
-                if (depth > 0) consume();
-            }
-            if (peek() == '}') consume();
-        }
-        return nullptr;
     }
-    
-    return parseStyleRule();
+    return out;
 }
 
 std::unique_ptr<CSSStyleSheet> CSSParser::parse(const std::string& css) {
-    input_ = css;
+    input_ = withoutComments(css);
     pos_ = 0;
     
     mediaStack_.clear();
     containerStack_.clear();
+    scopeStack_.clear();
+    nestingDepth_ = 0;
     sawRule_ = false;
     layerPath_.clear();
     anonymousLayers_ = 0;
@@ -486,141 +561,182 @@ std::unique_ptr<CSSStyleSheet> CSSParser::parse(const std::string& css) {
     return sheet;
 }
 
-// Recursively parse rules, handling nested @layer/@supports blocks
+// The text of an at-rule up to its '{' or ';', trimmed
+std::string CSSParser::parsePrelude() {
+    std::string prelude;
+    while (!eof() && peek() != '{' && peek() != ';' && peek() != '}') {
+        if (peek() == '"' || peek() == '\'') copyString(prelude);
+        else prelude += consume();
+    }
+    size_t a = prelude.find_first_not_of(" \t\r\n\f"), b = prelude.find_last_not_of(" \t\r\n\f");
+    return a == std::string::npos ? "" : prelude.substr(a, b - a + 1);
+}
+
+// The rules of an at-rule's block, after its '{': the sheet's own, or, in a
+// style rule (`parent`), that rule's declarations and nested rules
+void CSSParser::parseGroupBlock(CSSStyleSheet* sheet, const std::string* parent, int depth) {
+    if (parent) parseStyleBlock(sheet, *parent, false);
+    else parseRulesInto(sheet, depth + 1);
+}
+
+// An at-rule, after its '@'. The grouping ones wrap the rules in them; one
+// the engine does not know is skipped with its block.
+void CSSParser::parseAtRule(CSSStyleSheet* sheet, const std::string* parent, int depth) {
+    const size_t start = pos_;
+    std::string word = parseIdentifier();
+    for (char& ch : word) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));  // at-keywords ignore case
+
+    if (!parent) {
+        if (word == "import") {
+            // Only valid before every other rule of the sheet (@charset and
+            // @layer statements aside)
+            auto rule = parseImportRule();
+            if (rule && depth == 0 && !sawRule_) addRule(sheet, std::move(rule));
+            return;
+        }
+        if (word == "property") { parsePropertyRule(sheet); return; }
+        if (word == "font-face") { sawRule_ = true; addRule(sheet, parseFontFaceRule()); return; }
+        if (word == "keyframes" || word == "-webkit-keyframes") {
+            sawRule_ = true;
+            addRule(sheet, parseKeyframesRule());
+            return;
+        }
+    }
+    if (word == "charset") {
+        parsePrelude();
+        if (peek() == ';') consume();
+        return;
+    }
+
+    const std::string prelude = parsePrelude();
+    if (peek() != '{') {
+        // A statement. "@layer a, b;" fixes the order of those layers
+        if (word == "layer") {
+            for (const std::string& name : splitSelectorText(prelude))
+                if (!name.empty()) sheet->declareLayer(layerPath_.empty() ? name : layerPath_ + "." + name);
+        }
+        if (peek() == ';') consume();
+        return;
+    }
+    if (!parent) sawRule_ = true;
+
+    if (word == "media") {
+        // Its rules are kept (in source order) with the query list, which
+        // the cascade matches against the viewport
+        consume();
+        mediaStack_.push_back(MediaQueryList::parse(prelude));
+        parseGroupBlock(sheet, parent, depth);
+        mediaStack_.pop_back();
+    } else if (word == "container") {
+        // ... matched against the element's containers
+        consume();
+        containerStack_.push_back(ContainerQuery::parse(prelude));  // null: never applies
+        parseGroupBlock(sheet, parent, depth);
+        containerStack_.pop_back();
+    } else if (word == "layer") {
+        // The block's rules go in a layer (CSS Cascade 5 §6.4). Names nest
+        // as a dotted path under the enclosing layer.
+        consume();
+        std::string name = prelude.empty() ? "\x01" "anonymous" + std::to_string(++anonymousLayers_) : prelude;
+        std::string saved = layerPath_;
+        layerPath_ = saved.empty() ? name : saved + "." + name;
+        sheet->declareLayer(layerPath_);
+        parseGroupBlock(sheet, parent, depth);
+        layerPath_ = saved;
+    } else if (word == "supports") {
+        if (!cssSupportsCondition(prelude)) {
+            skipInvalidRule();
+            return;
+        }
+        consume();
+        parseGroupBlock(sheet, parent, depth);
+    } else if (word == "scope") {
+        // "(start) [to (end)]"; nested in a style rule, & is that rule
+        StyleScope scope;
+        size_t open = prelude.find('(');
+        auto argument = [&](size_t at) {
+            int level = 0;
+            for (size_t i = at; i < prelude.size(); i++) {
+                if (prelude[i] == '(') level++;
+                else if (prelude[i] == ')' && --level == 0) return prelude.substr(at + 1, i - at - 1);
+            }
+            return std::string();
+        };
+        size_t to = std::string::npos;
+        if (open == 0) {
+            scope.start = argument(0);
+            to = prelude.find("to", scope.start.size() + 2);
+        } else if (prelude.compare(0, 2, "to") == 0) {
+            to = 0;
+        }
+        if (to != std::string::npos) {
+            size_t limit = prelude.find('(', to);
+            if (limit != std::string::npos) scope.end = argument(limit);
+        }
+        consume();
+        scopeStack_.push_back(scope);
+        // :scope and & in it stand for the scope's root
+        const std::string root = scope.start.empty() ? ":root" : ":where(" + scope.start + ")";
+        parseScopeBlock(sheet, root);
+        scopeStack_.pop_back();
+    } else if (word == "theme") {
+        // Tailwind v4's, when a page ships it uncompiled
+        consume();
+        parseGroupBlock(sheet, parent, depth);
+    } else {
+        // @starting-style, @page, @counter-style, @font-feature-values and
+        // whatever comes next: no effect here, block and all
+        (void)start;
+        skipInvalidRule();
+    }
+}
+
+// The rules of an @scope block: like a sheet's, with :scope (and &) read as
+// the scope's root
+void CSSParser::parseScopeBlock(CSSStyleSheet* sheet, const std::string& root) {
+    for (;;) {
+        skipWhitespace();
+        if (eof()) return;
+        if (peek() == '}') { consume(); return; }
+        if (peek() == '@') { consume(); parseAtRule(sheet, nullptr, 1); continue; }
+        std::string selector = parseSelector_();
+        if (peek() != '{') return;
+        for (const char* name : {":scope", "&"}) {
+            for (size_t at = selector.find(name); at != std::string::npos; at = selector.find(name, at + root.size()))
+                selector.replace(at, std::strlen(name), root);
+        }
+        consume();
+        parseStyleBlock(sheet, selector, true);
+    }
+}
+
+// Rules up to the '}' of the block they are in (depth > 0) or the end
 void CSSParser::parseRulesInto(CSSStyleSheet* sheet, int depth) {
     while (!eof()) {
         skipWhitespace();
         if (eof()) break;
-        
-        // If we're inside a block (depth > 0), check for closing brace
-        if (depth > 0 && peek() == '}') {
+        if (peek() == '}') {
             consume();
-            return;
+            if (depth > 0) return;
+            continue;   // a stray one
         }
-        
-        // Check for @layer/@supports/@theme/@property — they need recursive descent
+        if (input_.compare(pos_, 4, "<!--") == 0) { pos_ += 4; continue; }
+        if (input_.compare(pos_, 3, "-->") == 0) { pos_ += 3; continue; }
         if (peek() == '@') {
-            size_t savedPos = pos_;
             consume();
-            std::string atWord = parseIdentifier();
-            for (char& ch : atWord) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));  // at-keywords ignore case
-            
-            // @media: its rules are kept (in source order) with the query
-            // list, which the cascade matches against the viewport
-            if (atWord == "media") {
-                std::string prelude;
-                while (!eof() && peek() != '{' && peek() != ';') prelude += consume();
-                if (peek() == ';') { consume(); continue; }
-                if (peek() == '{') {
-                    consume();
-                    sawRule_ = true;
-                    mediaStack_.push_back(MediaQueryList::parse(prelude));
-                    parseRulesInto(sheet, depth + 1);
-                    mediaStack_.pop_back();
-                    continue;
-                }
-                continue;  // end of input
-            }
-
-            // @container: its rules are kept with the container query, which
-            // the cascade matches against the element's containers
-            if (atWord == "container") {
-                std::string prelude;
-                while (!eof() && peek() != '{' && peek() != ';') prelude += consume();
-                if (peek() == ';') { consume(); continue; }
-                if (peek() == '{') {
-                    consume();
-                    sawRule_ = true;
-                    containerStack_.push_back(ContainerQuery::parse(prelude));  // null: never applies
-                    parseRulesInto(sheet, depth + 1);
-                    containerStack_.pop_back();
-                    continue;
-                }
-                continue;
-            }
-
-            if (atWord == "property") {
-                parsePropertyRule(sheet);
-                continue;
-            }
-
-            // @layer: a statement names layers (fixing their order), a block
-            // puts its rules in one (CSS Cascade 5 §6.4). Names nest as a
-            // dotted path under the enclosing layer.
-            if (atWord == "layer") {
-                std::string prelude;
-                while (!eof() && peek() != '{' && peek() != ';') prelude += consume();
-                auto fullName = [&](std::string name) {
-                    size_t a = name.find_first_not_of(" \t\r\n\f"), b = name.find_last_not_of(" \t\r\n\f");
-                    name = a == std::string::npos ? "" : name.substr(a, b - a + 1);
-                    if (name.empty()) name = "\x01anonymous" + std::to_string(++anonymousLayers_);
-                    return layerPath_.empty() ? name : layerPath_ + "." + name;
-                };
-                if (peek() == ';') {
-                    consume();
-                    size_t start = 0;
-                    for (size_t i = 0; i <= prelude.size(); i++) {
-                        if (i == prelude.size() || prelude[i] == ',') {
-                            std::string name = fullName(prelude.substr(start, i - start));
-                            if (name.find('\x01') == std::string::npos) sheet->declareLayer(name);
-                            start = i + 1;
-                        }
-                    }
-                    continue;
-                }
-                if (peek() == '{') {
-                    consume();
-                    sawRule_ = true;
-                    std::string saved = layerPath_;
-                    layerPath_ = fullName(prelude);
-                    sheet->declareLayer(layerPath_);
-                    parseRulesInto(sheet, depth + 1);
-                    layerPath_ = saved;
-                    continue;
-                }
-            }
-
-            if (atWord == "supports" || atWord == "theme") {
-                // Skip the condition; the block's rules apply as if unconditional
-                while (!eof() && peek() != '{' && peek() != ';') consume();
-                if (peek() == ';') {
-                    consume();
-                    continue;
-                }
-                if (peek() == '{') {
-                    consume(); // Enter the block
-                    sawRule_ = true;
-                    parseRulesInto(sheet, depth + 1); // Recursively parse inner rules
-                    continue;
-                }
-            }
-            
-            // Not a recursive at-rule — restore position and use normal parseRule
-            pos_ = savedPos;
+            parseAtRule(sheet, nullptr, depth);
+            continue;
         }
-        
-        size_t before = pos_;
-        auto rule = parseRule();
-        // @import is only valid before every other rule of the sheet
-        // (@charset and @layer statements aside)
-        if (rule && rule->type() == CSSRuleType::Import && (depth > 0 || sawRule_)) rule.reset();
-        if (rule && depth == 0 && rule->type() != CSSRuleType::Import) sawRule_ = true;
-        if (rule && !layerPath_.empty()) {
-            if (auto* styleRule = dynamic_cast<CSSStyleRule*>(rule.get())) styleRule->setLayer(layerPath_);
+        // A style rule. One without a selector is stepped over, block and all
+        std::string selector = parseSelector_();
+        if (peek() != '{') break;
+        if (selector.empty()) {
+            skipInvalidRule();
+            continue;
         }
-        if (rule && !containerStack_.empty()) {
-            if (auto* styleRule = dynamic_cast<CSSStyleRule*>(rule.get())) styleRule->setContainers(containerStack_);
-        }
-        if (rule && !mediaStack_.empty()) {
-            if (auto* styleRule = dynamic_cast<CSSStyleRule*>(rule.get())) styleRule->setMedia(mediaStack_);
-            else if (auto* fontRule = dynamic_cast<CSSFontFaceRule*>(rule.get())) fontRule->setMedia(mediaStack_);
-        }
-        if (rule && sheet->cssRules()) {
-            sheet->cssRules()->add(std::move(rule));
-        }
-        // A rule the parser could not read must still be stepped over, or this loop
-        // spins forever on the UI thread (a stray "{ ... }" with no selector did)
-        if (pos_ == before) skipInvalidRule();
+        sawRule_ = true;
+        consume();
+        parseStyleBlock(sheet, selector, true);
     }
 }
 
@@ -675,7 +791,9 @@ void CSSParser::skipInvalidRule() {
         return;
     }
     int depth = 0;
+    std::string ignored;
     while (!eof()) {
+        if (peek() == '"' || peek() == '\'') { copyString(ignored); continue; }
         char c = consume();
         if (c == '{') depth++;
         else if (c == '}' && --depth == 0) return;
@@ -683,17 +801,13 @@ void CSSParser::skipInvalidRule() {
 }
 
 std::unique_ptr<CSSStyleDeclaration> CSSParser::parseInlineStyle(const std::string& style) {
-    input_ = style;
+    input_ = withoutComments(style);
     pos_ = 0;
     
     auto decl = std::make_unique<CSSStyleDeclaration>();
     parseDeclarations(decl.get());
     
     return decl;
-}
-
-Selector CSSParser::parseSelector(const std::string& selector) {
-    return Selector::parse(selector);
 }
 
 std::unique_ptr<MediaList> CSSParser::parseMediaQuery(const std::string& query) {
@@ -878,20 +992,11 @@ void CSSEngine::invalidate(DOMElement* element) {
 }
 
 bool CSSEngine::supports(const std::string& property, const std::string& value) {
-    // Basic @supports check
-    static const std::string supportedProps[] = {
-        "display", "color", "background-color", "font-size", "font-family",
-        "font-weight", "font-style", "margin", "padding", "width", "height",
-        "text-align", "line-height", "visibility"
-    };
-    for (const auto& p : supportedProps) {
-        if (p == property) return true;
-    }
-    return false;
+    return cssSupportsDeclaration(property, value);
 }
 
 bool CSSEngine::supportsCondition(const std::string& condition) {
-    return true; // Optimistic
+    return cssSupportsCondition(condition);
 }
 
 std::string CSSEngine::escape(const std::string& ident) {
