@@ -711,3 +711,58 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+// ---------------------------------------------------------------------------
+// The shared TLS context outlives the program's exit: a detached thread (the
+// update check) may still be making a TLS socket while main returns. It was a
+// static object destroyed at exit, so that thread used a freed SSL_CTX (the
+// ASan sweep saw a SIGSEGV in SSLContext code when the browser exited early)
+// ---------------------------------------------------------------------------
+#if !defined(_WIN32)
+#include "ssl_context.hpp"
+#include <atomic>
+#include <cstdlib>
+#include <openssl/crypto.h>
+#include <string>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+std::atomic<bool> g_go{false};
+}
+
+// What the sweep caught: the update check's first HTTPS request set up the
+// TLS context while main was already returning (the X display failed), and
+// OpenSSL's own exit-time cleanup ran under it
+TEST(SSLContextLifetime, FirstUseWhileTheProgramExits) {
+    int crashed = 0;
+    std::string how;
+    for (int round = 0; round < 40; ++round) {
+        pid_t pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            int fds[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) _exit(3);
+            OPENSSL_init_crypto(0, nullptr);  // the browser used OpenSSL before (hashes, the updater)
+            std::thread([fd = fds[0]] {
+                while (!g_go.load()) {}
+                for (;;) auto socket = Zepra::Networking::getSSLContext().createSocket(fd, false);
+            }).detach();
+            // The thread starts its first TLS setup as the program exits
+            for (volatile int i = 0; i < (round % 8) * 2000; ++i) {}
+            g_go = true;
+            std::exit(0);
+        }
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+            ++crashed;
+            how = WIFSIGNALED(status) ? strsignal(WTERMSIG(status)) : "exit " + std::to_string(WEXITSTATUS(status));
+        }
+    }
+    EXPECT_EQ(crashed, 0) << "last: " << how;
+}
+#endif
