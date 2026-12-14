@@ -163,6 +163,18 @@ public:
      * @brief Call a function
      */
     Value call(Function* fn, Value thisValue, const std::vector<Value>& args);
+
+    /**
+     * @brief Call a function as a task of its own (a timer, an animation
+     * frame callback, a posted message)
+     *
+     * When no script runs on the thread this is a task boundary, and a
+     * plain compiled function (not a builtin, async function or generator)
+     * may collect at safepoints while it runs. The caller must not hold a
+     * JS value outside the VM's roots that it uses after the call, other
+     * than through fn, thisValue and args.
+     */
+    Value callTask(Function* fn, Value thisValue, const std::vector<Value>& args);
     
     /**
      * @brief Resume a suspended generator. With `isThrow` the value is thrown
@@ -489,7 +501,8 @@ private:
     std::vector<Value> takeArguments(size_t count);
     std::vector<Value> arrayElements(const Value& array);
     Function* functionOrThrow(const Value& callee, const std::string& what);
-    Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, bool isConstruct);
+    Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, bool isConstruct,
+                      bool safepoints = false);
     Value makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args);
     Object* defaultGeneratorPrototype();
 
@@ -621,6 +634,14 @@ private:
     std::vector<std::unique_ptr<Bytecode::BytecodeChunk>> retainedChunks_;
     bool hasException_ = false;
     size_t runDepth_ = 0;  // Nesting of run(): callbacks and generators run inside builtins
+    // The run() depth whose instruction boundaries are GC safepoints: the
+    // outermost run of a script the host started at a task boundary (0: none).
+    // Deeper runs have a builtin or host frame below them that may hold a
+    // JS value the collector cannot see.
+    size_t safepointRunDepth_ = 0;
+    bool safepointDue_ = false;  // a check fell in a deeper run: take it on return
+    bool safepointCall_ = false;  // callTask: the next executeCallback may allow safepoints
+    void safepoint();
     
     // Helper to capture/reuse upvalue
     RuntimeUpvalue* captureUpvalue(Value* local);

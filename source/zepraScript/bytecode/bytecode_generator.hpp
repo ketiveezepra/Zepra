@@ -30,7 +30,8 @@ namespace Zepra::Bytecode {
  */
 class BytecodeChunk : public Runtime::RootSource {
 public:
-    BytecodeChunk() = default;
+    // Only the compiler adds constants, and its cells are pinned
+    BytecodeChunk() : Runtime::RootSource(true) {}
 
     void traceRoots(Runtime::Tracer& tracer) const override { tracer.values(constants_); }
     

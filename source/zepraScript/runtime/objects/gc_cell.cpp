@@ -165,7 +165,7 @@ const GCCell* cellOf(const Value& value) {
 // Roots
 // =============================================================================
 
-RootSource::RootSource() {
+RootSource::RootSource(bool holdsOnlyPinnedCells) : rootPinnedOnly_(holdsOnlyPinnedCells) {
     CellHeap::current().linkRoot(this);
 }
 
@@ -175,23 +175,34 @@ RootSource::~RootSource() {
 
 void CellHeap::linkRoot(RootSource* root) {
     std::lock_guard<std::mutex> lock(mutex_);
+    RootSource*& first = root->rootPinnedOnly_ ? firstPinnedRoot_ : firstRoot_;
     root->rootHeap_ = this;
     root->rootPrev_ = nullptr;
-    root->rootNext_ = firstRoot_;
-    if (firstRoot_) firstRoot_->rootPrev_ = root;
-    firstRoot_ = root;
+    root->rootNext_ = first;
+    if (first) first->rootPrev_ = root;
+    first = root;
 }
 
 void CellHeap::unlinkRoot(RootSource* root) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (root->rootPrev_) root->rootPrev_->rootNext_ = root->rootNext_;
-    else firstRoot_ = root->rootNext_;
+    else (root->rootPinnedOnly_ ? firstPinnedRoot_ : firstRoot_) = root->rootNext_;
     if (root->rootNext_) root->rootNext_->rootPrev_ = root->rootPrev_;
     root->rootPrev_ = root->rootNext_ = nullptr;
     root->rootHeap_ = nullptr;
 }
 
 void CellHeap::traceRegisteredRoots(Tracer& tracer) const {
+    for (const RootSource* first : {firstRoot_, firstPinnedRoot_}) {
+        for (const RootSource* r = first; r; r = r->rootNext_) {
+            tracer.rootTracing_ = r;
+            r->traceRoots(tracer);
+        }
+    }
+    tracer.rootTracing_ = nullptr;
+}
+
+void CellHeap::traceRootsHoldingCollectable(Tracer& tracer) const {
     for (const RootSource* r = firstRoot_; r; r = r->rootNext_) {
         tracer.rootTracing_ = r;
         r->traceRoots(tracer);
@@ -211,6 +222,8 @@ CellHeap& CellHeap::current() {
         h->freeing_ = !(gc && std::strcmp(gc, "0") == 0);
         const char* minor = std::getenv("ZEPRA_GC_MINOR");
         h->minor_ = !(minor && std::strcmp(minor, "0") == 0);
+        const char* safepoints = std::getenv("ZEPRA_GC_SAFEPOINTS");
+        h->safepoints_on_ = !(safepoints && std::strcmp(safepoints, "0") == 0);
         const char* check = std::getenv("ZEPRA_GC_CHECK");
         h->check_ = check && *check && std::strcmp(check, "0") != 0;
         return h;
@@ -436,7 +449,14 @@ void Tracer::drain() {
             holdsCollectable_ = false;
             c->trace(*this);
             tracing_ = nullptr;
-            if (heap_ && !checkSeen_) heap_->afterTrace(c, holdsCollectable_);
+            if (heap_ && !checkSeen_) {
+                heap_->afterTrace(c, holdsCollectable_);
+                // Found while the cell is at hand: the weak step need not
+                // visit every young cell
+                if (c->heap_ && CellHeap::isYoung(c) && c->gcHoldsWeak()) {
+                    youngWeak_.push_back(const_cast<GCCell*>(c));
+                }
+            }
         }
         // Entries whose key was reached since they were seen
         size_t kept = 0;
@@ -539,21 +559,71 @@ unsigned CellHeap::stressInterval() {
     return n;
 }
 
-void CellHeap::taskBoundary() {
+void CellHeap::taskBoundary() { boundary(false); }
+
+// At a safepoint the task goes on, and its next safepoints run the dead
+// cells' destructors in slices; between tasks they run at once, since a
+// task may be followed only by jobs, which have no safepoints
+void CellHeap::boundary(bool atSafepoint) {
     unsigned every = stressInterval();
     if (verifyMode()) {
         if (every != 0 && ++boundaries_ % every == 0) collectForVerify();
         return;
     }
     if (!freeing_) return;
+    finalizeSome();
     if (every != 0) {
         if (++boundaries_ % every != 0) return;
         bool major = (boundaries_ / every) % 4 == 0;
-        collect(major || !minor_ ? Kind::Major : Kind::Minor);
+        collect(major || !minor_ ? Kind::Major : Kind::Minor, atSafepoint);
         return;
     }
-    if (allocatedSinceMajor_ >= trigger_) collect(Kind::Major);
-    else if (minor_ && allocatedSince_ >= kNurseryBytes) collect(Kind::Minor);
+    if (allocatedSinceMajor_ >= trigger_) collect(Kind::Major, atSafepoint);
+    else if (minor_ && allocatedSince_ >= kNurseryBytes) collect(Kind::Minor, atSafepoint);
+}
+
+void CellHeap::safepoint() {
+    if (stressInterval() != 0 && ++safepoints_ % kStressSafepoints != 0) {
+        if (freeing_ && !verifyMode()) finalizeSome();
+        return;
+    }
+    boundary(true);
+}
+
+bool CellHeap::finalizeSome(double budgetMs) {
+    if (doomedFreed_ == doomed_.size()) return true;
+    if (finalizing_) return false;  // a destructor got here
+    finalizing_ = true;
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    size_t n = 0;
+    auto over = [&] {
+        return (++n & 255) == 0 &&
+               std::chrono::duration<double, std::milli>(Clock::now() - started).count() >= budgetMs;
+    };
+    // Every destructor runs before any memory is freed: one may read another dead cell
+    while (doomedFinalized_ < doomed_.size()) {
+        doomed_[doomedFinalized_++].cell->~GCCell();
+        if (over()) {
+            finalizing_ = false;
+            return false;
+        }
+    }
+    while (doomedFreed_ < doomed_.size()) {
+        const Doomed& d = doomed_[doomedFreed_++];
+        if (d.alignLog2) ::operator delete(d.start, std::align_val_t{size_t{1} << d.alignLog2});
+        else ::operator delete(d.start);
+        ++freedCells_;
+        if (over()) {
+            finalizing_ = false;
+            return false;
+        }
+    }
+    if (doomed_.capacity() > 4096) doomed_ = {};
+    else doomed_.clear();
+    doomedFinalized_ = doomedFreed_ = 0;
+    finalizing_ = false;
+    return true;
 }
 
 void CellHeap::check(Kind) {
@@ -571,11 +641,16 @@ void CellHeap::check(Kind) {
     tracer.drain();
 }
 
-CellHeap::Collection CellHeap::collect(Kind kind) {
+CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
     using Clock = std::chrono::steady_clock;
     auto started = Clock::now();
+    // What an earlier collection left is finished first: dead memory waits
+    // one collection at most
+    finalizeAll();
+    double leftoverMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+    started = Clock::now();
     Collection result;
-    std::vector<GCCell*> dead;
+    const size_t doomedBefore = doomed_.size();  // 0: finalizeAll ran
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (needFull_ || !minor_) kind = Kind::Full;
@@ -594,7 +669,8 @@ CellHeap::Collection CellHeap::collect(Kind kind) {
 
         // Roots: the registered sources, the remembered cells, and the pinned
         // cells no collection has seen (Full: every pinned cell)
-        traceRegisteredRoots(tracer);
+        if (kind == Kind::Full) traceRegisteredRoots(tracer);
+        else traceRootsHoldingCollectable(tracer);
         if (kind == Kind::Full) {
             for (GCCell* c = heads_[Pinned]; c; c = c->gcNext_) tracer.cell(c);
         } else {
@@ -618,19 +694,26 @@ CellHeap::Collection CellHeap::collect(Kind kind) {
         }
         tracer.drain();
         if (check_) check(kind);
+        // Weak step: live cells drop entries whose cell is about to be freed.
+        // A minor frees only young cells, and an old holder given a young one
+        // (weakly too) since the last collection is remembered: the young
+        // holders and those are enough.
+        WeakSweep weak;
+        for (GCCell* c : tracer.youngWeak_) c->sweepWeak(weak);
+        if (kind == Kind::Minor) {
+            for (const GCCell* c : remembered_) {
+                if (c->gcWeakHolder_ && c->gcMarked_) const_cast<GCCell*>(c)->sweepWeak(weak);
+            }
+        } else {
+            for (GCCell* c : weakHolders_) {
+                if (c->gcMarked_) c->sweepWeak(weak);
+            }
+        }
+        for (const GCCell* m : tracer.markedByValue_) const_cast<GCCell*>(m)->sweepWeak(weak);
+
         // Every young cell is about to be old: nothing old holds a young one
         for (const GCCell* c : remembered_) c->gcRemembered_ = false;
         remembered_.clear();
-
-        // Weak step: live cells drop entries whose cell is about to be freed
-        WeakSweep weak;
-        for (GCCell* c = heads_[Young]; c; c = c->gcNext_) {
-            if (c->gcMarked_) c->sweepWeak(weak);
-        }
-        for (GCCell* c : weakHolders_) {
-            if (c->gcMarked_) c->sweepWeak(weak);
-        }
-        for (const GCCell* m : tracer.markedByValue_) const_cast<GCCell*>(m)->sweepWeak(weak);
 
         // Sweep: unlink the dead (from here no heap knows them); the young
         // that survive become old
@@ -641,10 +724,6 @@ CellHeap::Collection CellHeap::collect(Kind kind) {
                 if (c->gcList_ == Young) {
                     takeOff(c);
                     pushOn(c, c->gcCollectable_ ? Old : Pinned);
-                    if (c->gcHoldsWeak() && !c->gcWeakHolder_) {
-                        c->gcWeakHolder_ = true;
-                        weakHolders_.insert(c);
-                    }
                 }
                 return;
             }
@@ -658,7 +737,7 @@ CellHeap::Collection CellHeap::collect(Kind kind) {
             --count_;
             bytes_ -= c->gcSize_;
             result.sweptBytes += c->gcSize_;
-            dead.push_back(c);
+            doomed_.push_back({c, dynamic_cast<void*>(c), c->gcAlignLog2_});
         };
         for (GCCell* c = heads_[Young]; c;) {
             GCCell* next = c->gcNext_;
@@ -673,8 +752,15 @@ CellHeap::Collection CellHeap::collect(Kind kind) {
             }
         }
         for (const GCCell* m : tracer.markedByValue_) m->gcMarked_ = false;
+        // The young weak holders are old now
+        for (GCCell* c : tracer.youngWeak_) {
+            if (!c->gcWeakHolder_) {
+                c->gcWeakHolder_ = true;
+                weakHolders_.insert(c);
+            }
+        }
 
-        result.swept = dead.size();
+        result.swept = doomed_.size() - doomedBefore;
         allocatedSince_ = 0;
         if (kind != Kind::Minor) {
             allocatedSinceMajor_ = 0;
@@ -685,32 +771,23 @@ CellHeap::Collection CellHeap::collect(Kind kind) {
     }
     auto marked = Clock::now();
 
-    // Finalize all, then free all: a destructor may read another dead cell
-    struct Block { void* start; uint8_t alignLog2; };
-    std::vector<Block> blocks;
-    blocks.reserve(dead.size());
-    for (GCCell* c : dead) {
-        blocks.push_back({dynamic_cast<void*>(c), c->gcAlignLog2_});
-    }
-    for (GCCell* c : dead) c->~GCCell();
-    auto finalized = Clock::now();
-    for (const Block& b : blocks) {
-        if (b.alignLog2) ::operator delete(b.start, std::align_val_t{size_t{1} << b.alignLog2});
-        else ::operator delete(b.start);
-        ++freedCells_;
-    }
+    // Finalize all, then free all: a destructor may read another dead cell.
+    // Deferred, finalizeSome does both in slices at the next safepoints.
+    result.deferred = deferFinalize && result.swept != 0;
+    if (!deferFinalize) finalizeAll();
 
     auto done = Clock::now();
     using Ms = std::chrono::duration<double, std::milli>;
     result.markMilliseconds = Ms(marked - started).count();
-    result.finalizeMilliseconds = Ms(finalized - marked).count();
-    result.milliseconds = Ms(done - started).count();
+    result.finalizeMilliseconds = leftoverMs + Ms(done - marked).count();
+    result.milliseconds = leftoverMs + Ms(done - started).count();
     if (envNumber("ZEPRA_GC_LOG", 0)) {
         std::fprintf(stderr, "[GC] freed %zu of %zu cells (%zu KB) in %.2f ms "
-                     "(%s, mark %.2f, finalize %.2f, %zu remembered), %zu KB live, "
+                     "(%s, mark %.2f, finalize %.2f%s, %zu remembered), %zu KB live, "
                      "next at +%zu KB\n",
                      result.swept, result.cells, result.sweptBytes / 1024, result.milliseconds,
                      kindLabel(result.kind), result.markMilliseconds, result.finalizeMilliseconds,
+                     result.deferred ? " then deferred" : "",
                      result.remembered, bytes_ / 1024, trigger_ / 1024);
     }
     return result;

@@ -1039,6 +1039,8 @@ void FinalizationRegistry::registerTarget(Object* target, Value heldValue, Value
     reg.collected = false;
     registrations_.push_back(reg);
     gcWrite(reg.heldValue);
+    gcWrite(target);  // weak: for the minor weak step
+    gcWrite(reg.unregisterToken);
 }
 
 bool FinalizationRegistry::unregister(Value token) {

@@ -72,6 +72,10 @@ public:
     void registerTarget(Object* target, const Value& heldValue, Object* token) {
         registrations_.push_back({target, heldValue, token});
         gcWrite(heldValue);
+        // Weak, but a young target or token must bring this registry to the
+        // next minor collection's weak step
+        gcWrite(target);
+        gcWrite(token);
     }
 
     bool unregister(Object* token) {

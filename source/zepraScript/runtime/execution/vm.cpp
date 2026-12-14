@@ -265,11 +265,26 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
     // A new script with no other on the thread: a task boundary. (Not at the
     // end: the caller still has to read the result.)
     // The collection's time does not count against the script's limit.
-    if (!currentVM_ && callDepth() == 0) {
+    const bool atBoundary = !currentVM_ && callDepth() == 0;
+    if (atBoundary) {
         auto paused = std::chrono::steady_clock::now();
         CellHeap::current().taskBoundary();
         if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
     }
+    // Started at a boundary, the script's own run may collect between its
+    // instructions; a nested one (eval from a builtin, a host call made by
+    // a running script) may not
+    const size_t savedSafepointDepth = safepointRunDepth_;
+    safepointRunDepth_ = atBoundary && CellHeap::current().safepointsEnabled() ? runDepth_ + 1 : 0;
+    safepointDue_ = false;
+    struct RestoreSafepoint {
+        VM& vm;
+        size_t saved;
+        ~RestoreSafepoint() {
+            vm.safepointRunDepth_ = saved;
+            vm.safepointDue_ = false;
+        }
+    } restoreSafepoint{*this, savedSafepointDepth};
 
     // Set current VM for callbacks
     VM* previousVM = currentVM_;
@@ -307,6 +322,10 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
     }
     chunk_ = savedChunk;
     ip_ = savedIP;
+    // Jobs run next, from a std::function that holds their cells: no
+    // safepoints in them
+    safepointRunDepth_ = savedSafepointDepth;
+    safepointDue_ = false;
 
     // The outermost script is done, normally or by a throw: run the jobs it
     // queued (promise reactions, queueMicrotask). A nested run leaves them to
@@ -360,7 +379,13 @@ void VM::run() {
 
     // Calls switch chunk_, so the end is checked against the current chunk
     while (__builtin_expect(ip_ < chunk_->code().size(), 1)) {
-        if (__builtin_expect(isYielding_ || terminationRequested_, 0)) break;
+        if (__builtin_expect(isYielding_ || terminationRequested_ || safepointDue_, 0)) {
+            if (isYielding_ || terminationRequested_) break;
+            if (runDepth_ == safepointRunDepth_) {
+                safepointDue_ = false;
+                safepoint();
+            }
+        }
         
         instructionCounter_++;
         if (__builtin_expect(instructionCounter_ >= LIMIT_CHECK_INTERVAL, 0)) {
@@ -379,6 +404,10 @@ void VM::run() {
             if (gcHeap_) {
                 gcHeap_->maybeCollect();
             }
+            // Between two instructions of the outermost run: every value is on
+            // the VM stack or in a root. Long loops and call chains pass here.
+            if (runDepth_ == safepointRunDepth_) safepoint();
+            else if (safepointRunDepth_ != 0 && runDepth_ > safepointRunDepth_) safepointDue_ = true;
         }
         
         instructionStart_ = ip_;
@@ -399,6 +428,15 @@ void VM::run() {
             throwValue(makeError(tooDeep ? "RangeError" : "TypeError", message));
         }
     }
+}
+
+// A GC safepoint inside a long task: finishes a slice of an earlier
+// collection's destructors and collects if one is due, outside the
+// script's time limit
+void VM::safepoint() {
+    auto paused = std::chrono::steady_clock::now();
+    CellHeap::current().safepoint();
+    if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
 }
 
 void VM::throwValue(Value exception) {
@@ -2049,11 +2087,29 @@ Value VM::call(Function* function, Value thisValue, const std::vector<Value>& ar
     return executeCallback(function, thisValue, args);
 }
 
+Value VM::callTask(Function* function, Value thisValue, const std::vector<Value>& args) {
+    if (!function) return Value::undefined();
+    struct Clear {
+        bool& flag;
+        ~Clear() { flag = false; }
+    } clear{safepointCall_};
+    if (callDepth() == 0 && !currentVM_ && CellHeap::current().safepointsEnabled()) {
+        // A task boundary, like a new script's
+        auto paused = std::chrono::steady_clock::now();
+        CellHeap::current().taskBoundary();
+        if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
+        safepointCall_ = true;
+    }
+    return call(function, thisValue, args);
+}
+
 // Runs fn to completion and returns its result, for builtins (array
 // callbacks, accessors, the iterator protocol) and the host. Compiled
 // functions run in a nested run(); an exception reaches the caller with the
 // VM state restored.
 Value VM::executeCallback(Function* fn, Value thisValue, const std::vector<Value>& args) {
+    // Only the callTask that asked, never a callback of a builtin it reaches
+    const bool safepoints = std::exchange(safepointCall_, false);
     if (!fn) {
         return Value::undefined();
     }
@@ -2083,13 +2139,14 @@ Value VM::executeCallback(Function* fn, Value thisValue, const std::vector<Value
         return makeGenerator(fn, thisValue, callArgs);
     }
 
-    return runCompiled(fn, thisValue, callArgs, false);
+    return runCompiled(fn, thisValue, callArgs, false, safepoints);
 }
 
 // Runs a compiled function to completion in a nested run(). As a
 // constructor (`isConstruct`) a non-object result yields `this`, which
 // super() into a built-in parent may have replaced.
-Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& callArgs, bool isConstruct) {
+Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& callArgs, bool isConstruct,
+                      bool safepoints) {
     // Each nested run (a getter, a callback from a builtin or the DOM) is a
     // C++ re-entry of the interpreter; unbounded JS recursion through them
     // would overflow the native stack. Throw a catchable RangeError instead.
@@ -2113,6 +2170,22 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
     const size_t savedDepth = callDepth();
     const size_t savedStack = stack_.size();
     const size_t savedHandlers = exceptionHandlers_.size();
+    // A task's own run (callTask): its instruction boundaries are safepoints
+    const size_t savedSafepointDepth = safepointRunDepth_;
+    if (safepoints && nestedRuns_ == 1) {
+        safepointRunDepth_ = runDepth_ + 1;
+        safepointDue_ = false;
+    }
+    struct RestoreSafepoint {
+        VM& vm;
+        size_t saved;
+        bool own;
+        ~RestoreSafepoint() {
+            if (!own) return;
+            vm.safepointRunDepth_ = saved;
+            vm.safepointDue_ = false;
+        }
+    } restoreSafepoint{*this, savedSafepointDepth, safepoints && nestedRuns_ == 1};
 
     Value result;
     try {
@@ -3170,9 +3243,15 @@ void GeneratorFrame::trace(Tracer& tracer) const {
 
 void VM::traceRoots(Tracer& tracer) const {
     tracer.values(stack_);
-    for (const VMCallFrame& frame : heapStack_) {
-        tracer.cell(frame.function);
-        tracer.value(frame.thisValue);
+    // Every active frame, on the fixed native array and past it on the heap
+    // stack: at a safepoint a running function may be held by nothing else
+    for (size_t i = 0; i < nativeDepth_; ++i) {
+        tracer.cell(nativeStack_[i].function);
+        tracer.value(nativeStack_[i].thisValue);
+    }
+    for (size_t i = 0; i < heapDepth_; ++i) {
+        tracer.cell(heapStack_[i].function);
+        tracer.value(heapStack_[i].thisValue);
     }
     tracer.mapValues(globals_);
     for (const auto& [_, lexical] : lexicalGlobals_) tracer.value(lexical.value);
