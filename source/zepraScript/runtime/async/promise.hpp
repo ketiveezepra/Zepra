@@ -132,6 +132,22 @@ private:
     bool alreadyResolved_ = false;  // record used by resolve()/reject()
     bool isHandled_ = false;
     VM* vm_ = nullptr;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    // Native reactions (std::function captures) are rooted by their owners
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(result_);
+        for (const auto& r : reactions_) {
+            tracer.value(r.onFulfilled);
+            tracer.value(r.onRejected);
+            tracer.value(r.capability.promise);
+            tracer.value(r.capability.resolve);
+            tracer.value(r.capability.reject);
+            tracer.cell(r.capability.intrinsic);
+        }
+    }
 };
 
 /**

@@ -141,6 +141,10 @@ public:
     
 private:
     std::unordered_map<PrivateFieldName, Value, PrivateFieldNameHash> fields_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const { tracer.mapValues(fields_); }
 };
 
 /**
@@ -183,6 +187,13 @@ public:
 private:
     ClassBrand brand_;
     PrivateFields privateFields_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        privateFields_.trace(tracer);
+    }
 };
 
 /**

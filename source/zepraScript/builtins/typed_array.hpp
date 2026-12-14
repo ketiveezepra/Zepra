@@ -104,6 +104,13 @@ private:
     TypedArrayType type_;
     size_t byteOffset_;
     size_t length_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(buffer_);
+    }
 };
 
 /**

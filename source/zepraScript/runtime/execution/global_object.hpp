@@ -115,6 +115,10 @@ private:
     Object* mathObject_ = nullptr;
     Object* jsonObject_ = nullptr;
     Object* consoleObject_ = nullptr;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override;  // in global_object.cpp
 };
 
 } // namespace Zepra::Runtime

@@ -186,6 +186,14 @@ private:
     std::vector<ServiceWorkerRegistration*> registrations_;
     Promise* readyPromise_ = nullptr;
     bool messagesStarted_ = false;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    // onmessage and onmessageerror are opaque std::function captures
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(readyPromise_);
+    }
 };
 
 // =============================================================================

@@ -82,6 +82,15 @@ private:
 
     // Stack of awaited promises for resumption
     std::vector<Promise*> awaitStack_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const {
+        tracer.cell(fn_);
+        tracer.cell(resultPromise_);
+        tracer.value(resumeValue_);
+        tracer.cells(awaitStack_);
+    }
 };
 
 /**
@@ -120,6 +129,10 @@ public:
     
 private:
     std::unique_ptr<AsyncExecutionContext> currentContext_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override;  // in async_function.cpp
 };
 
 /**

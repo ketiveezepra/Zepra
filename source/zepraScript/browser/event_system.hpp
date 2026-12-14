@@ -66,6 +66,14 @@ private:
     bool immediatePropagationStopped_ = false;
     uint16_t eventPhase_ = NONE;
     double timeStamp_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(target_);
+        tracer.cell(currentTarget_);
+    }
 };
 
 /**
@@ -103,6 +111,14 @@ public:
     
 protected:
     std::unordered_map<std::string, std::vector<EventListener>> listeners_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        for (const auto& [_, listeners] : listeners_)
+            for (const auto& l : listeners) tracer.value(l.callback);
+    }
 };
 
 /**
@@ -165,6 +181,13 @@ public:
     
 private:
     Value detail_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Event::trace(tracer);
+        tracer.value(detail_);
+    }
 };
 
 } // namespace Zepra::Browser

@@ -94,6 +94,14 @@ private:
     Element* previousSibling_ = nullptr;
     
     std::unordered_map<std::string, std::vector<Value>> eventListeners_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(style_);
+        for (const auto& [_, listeners] : eventListeners_) tracer.values(listeners);
+    }
 };
 
 /**

@@ -689,6 +689,14 @@ private:
     std::atomic<bool> aborted_;
     std::vector<Value> abortListeners_;
     Value onAbortHandler_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Runtime::Object::trace(tracer);
+        tracer.values(abortListeners_);
+        tracer.value(onAbortHandler_);
+    }
 };
 
 class AbortController : public Runtime::Object {

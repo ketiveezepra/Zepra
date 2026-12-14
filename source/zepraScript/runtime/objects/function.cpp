@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include "runtime/execution/environment.hpp"
 #include "runtime/execution/vm.hpp"
+#include "bytecode/bytecode_generator.hpp"
 
 namespace Zepra::Runtime {
 
@@ -217,6 +218,20 @@ Function* Function::bind(Value thisArg, const std::vector<Value>& args) {
 Value Function::apply(Context* ctx, Value thisArg, const std::vector<Value>& args) {
     // apply() is just call() with an array of arguments
     return call(ctx, thisArg, args);
+}
+
+void Function::trace(Tracer& tracer) const {
+    Object::trace(tracer);
+    tracer.cell(boundTarget_);
+    tracer.value(boundThis_);
+    tracer.values(boundArgs_);
+    tracer.cells(upvalues_);
+    tracer.cell(homeObject_);
+    tracer.cell(fieldInitializer_);
+    // The compiled code's constants (strings, nested functions). The chunk
+    // itself belongs to its script, which roots it while the script lives.
+    if (bytecodeChunk_) tracer.values(bytecodeChunk_->constants());
+    // native_ and builtin_ captures are opaque: their owners root them
 }
 
 } // namespace Zepra::Runtime

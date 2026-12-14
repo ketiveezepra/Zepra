@@ -59,6 +59,16 @@ private:
     uint32_t findBucket(const Value& key) const;
     void rehash();
     void grow();
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        for (const auto& e : entries_) {
+            tracer.value(e.key);
+            tracer.value(e.value);
+        }
+    }
 };
 
 } // namespace Zepra::Runtime

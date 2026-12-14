@@ -14,6 +14,7 @@ set(ZEPRA_CORE_SOURCES
     runtime/objects/value.cpp
     runtime/objects/number_conversion.cpp
     runtime/objects/object.cpp
+    runtime/objects/gc_cell.cpp
     runtime/objects/function.cpp
     runtime/objects/symbol.cpp
     runtime/objects/proxy.cpp

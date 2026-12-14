@@ -28,6 +28,16 @@ public:
     Runtime::GeneratorFrame frame;
     // Initial arguments passed to the generator function
     std::vector<Runtime::Value> initialArgs;
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Runtime::Tracer& tracer) const override {
+        Runtime::Object::trace(tracer);
+        tracer.cell(frame.function);
+        tracer.values(frame.savedStack);
+        tracer.value(frame.thisValue);
+        for (const auto& u : frame.savedUpvalues) tracer.cell(u.second);
+        tracer.values(initialArgs);
+    }
 };
 
 /**

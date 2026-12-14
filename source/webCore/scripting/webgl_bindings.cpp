@@ -181,6 +181,12 @@ public:
     int unpackAlignment = 4;
     uint32_t error = 0;
     void setError(uint32_t e) { if (!error) error = e; }
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        for (const auto& [_, wrapper] : wrappers) tracer.cell(wrapper);
+    }
 };
 
 class WebGLHandleObject : public Object {
@@ -189,6 +195,12 @@ public:
     HandleKind kind;
     uint32_t handle;
     WebGLContextObject* owner;
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(owner);
+    }
 };
 
 class WebGLUniformLocationObject : public Object {

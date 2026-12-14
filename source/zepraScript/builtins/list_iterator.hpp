@@ -36,6 +36,13 @@ public:
 private:
     std::vector<Value> items_;
     size_t index_ = 0;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.values(items_);
+    }
 };
 
 class IteratorBuiltin {

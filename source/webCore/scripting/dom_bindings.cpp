@@ -64,6 +64,15 @@ static bool signalAborted(VM* vm, const Value& signal) {
 class EventTargetObject : public Object {
 public:
     std::vector<std::shared_ptr<Listener>> listeners;
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        for (const auto& l : listeners) {
+            tracer.value(l->callback);
+            tracer.value(l->signal);
+        }
+    }
 };
 
 /// A MediaQueryList from window.matchMedia(): its query, and the result its
@@ -73,6 +82,12 @@ public:
     std::shared_ptr<MediaQueryList> list;
     bool reportedMatches = false;
     Value onchange = Value::null();   // the `onchange` event handler
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        EventTargetObject::trace(tracer);
+        tracer.value(onchange);
+    }
 };
 
 class NodeWrapper final : public EventTargetObject, public NodeBinding {
@@ -91,6 +106,15 @@ public:
     enum class ImageState { None, Loading, Loaded, Broken } imageState = ImageState::None;
     uint64_t imageRequest = 0;
     int naturalWidth = 0, naturalHeight = 0;
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        EventTargetObject::trace(tracer);
+        tracer.cell(style);
+        tracer.cell(classList);
+        tracer.cell(dataset);
+        for (const auto& [_, handler] : inlineHandlers) tracer.value(handler.second);
+    }
 };
 
 class EventObject final : public Object {
@@ -113,6 +137,15 @@ public:
     /// retargeted to its host for listeners outside that tree
     std::vector<Value> pathTargets;
     double timeStamp = 0;
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(target);
+        tracer.value(currentTarget);
+        tracer.cells(path);
+        tracer.values(pathTargets);
+    }
 };
 
 namespace {
@@ -490,6 +523,13 @@ private:
 
     NodeWrapper* owner_;
     Object* methods_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(methods_);
+    }
 };
 
 StyleObject* thisStyle(const FunctionCallInfo& info, const char* name) {
@@ -599,6 +639,13 @@ private:
     NodeWrapper* owner_;
     std::string pseudo_;
     Object* methods_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(methods_);
+    }
 };
 
 ComputedStyleObject* thisComputedStyle(const FunctionCallInfo& info, const char* name) {
@@ -3390,6 +3437,14 @@ public:
     uint32_t whatToShow = 0xFFFFFFFF;
     Value filter = Value::null();
     bool active = false;
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(root);
+        tracer.cell(current);
+        tracer.value(filter);
+    }
 };
 }  // namespace
 

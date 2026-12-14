@@ -80,6 +80,14 @@ private:
     bool upperOpen_ = false;
     bool hasLower_ = false;
     bool hasUpper_ = false;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(lower_);
+        tracer.value(upper_);
+    }
 };
 
 // =============================================================================
@@ -119,6 +127,15 @@ private:
     ReadyState readyState_ = ReadyState::Pending;
     IDBTransaction* transaction_ = nullptr;
     Object* source_ = nullptr;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(result_);
+        tracer.value(error_);
+        tracer.cell(source_);
+    }
 };
 
 // =============================================================================
@@ -198,6 +215,15 @@ private:
     IDBRequest* request_ = nullptr;
     size_t position_ = 0;
     bool done_ = false;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(key_);
+        tracer.value(primaryKey_);
+        tracer.value(value_);
+    }
 };
 
 // =============================================================================
@@ -304,6 +330,12 @@ public:
     // Snapshot support for transaction rollback
     std::unordered_map<std::string, Value> takeSnapshot() const { return records_; }
     void restoreSnapshot(const std::unordered_map<std::string, Value>& snap) { records_ = snap; }
+
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.mapValues(records_);
+    }
 };
 
 // =============================================================================
@@ -359,6 +391,14 @@ private:
     bool finished_ = false;
     std::unordered_map<std::string, IDBObjectStore*> stores_;
     std::unordered_map<std::string, std::unordered_map<std::string, Value>> snapshots_;
+
+public:
+    // Every cell and value this object holds (the GC traces through it)
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.value(error_);
+        for (const auto& [_, store] : snapshots_) tracer.mapValues(store);
+    }
 };
 
 // =============================================================================
