@@ -525,9 +525,31 @@ void Lexer::scanEscape(std::string& out) {
         case 'b': advance(); out += '\b'; return;
         case 'f': advance(); out += '\f'; return;
         case 'v': advance(); out += '\v'; return;
-        case '0':
+        case '0': case '1': case '2': case '3':
+        case '4': case '5': case '6': case '7': {
+            // \0 is NUL, but \1 to \7, and \0 followed by a digit, are
+            // Annex B's legacy octal escapes: one to three octal digits, up
+            // to \377. "\\101" is "A", not "101".
             advance();
-            out += '\0';
+            uint32_t value = static_cast<uint32_t>(c - '0');
+            const int maxDigits = c <= '3' ? 3 : 2;
+            int digits = 1;
+            while (digits < maxDigits && current() >= '0' && current() <= '7') {
+                value = value * 8 + static_cast<uint32_t>(advance() - '0');
+                digits++;
+            }
+            if (c == '0' && digits == 1 && current() != '8' && current() != '9') {
+                out += '\0';
+                return;
+            }
+            appendUtf8(out, value);
+            return;
+        }
+        case '8': case '9':
+            // \8 and \9 stand for themselves, and only sloppy code may say
+            // them (Annex B's NonOctalDecimalEscapeSequence)
+            advance();
+            out += c;
             return;
         case '\r':
             // Line continuation: the escaped line break is not part of the value
@@ -656,6 +678,18 @@ Token Lexer::scanIdentifierOrKeyword() {
         }
         offset_ = end;
         location_ = endLocation;
+        // A \\uXXXX escape stands for a character of the name, so what it
+        // decodes to has to be one: `\\u007B\\u007D` is not the punctuator
+        // pair `{}`, and `\\u0020` is not a space between tokens, both are
+        // errors. Only ASCII is judged here, as elsewhere in the lexer: any
+        // byte of a multi-byte character passes.
+        bool validName = !name.empty();
+        for (size_t i = 0; validName && i < name.size(); i++) {
+            validName = i == 0 ? isIdentifierStart(name[i]) : isIdentifierPart(name[i]);
+        }
+        if (!validName) {
+            return errorToken("Invalid Unicode escape in identifier");
+        }
         return makeToken(TokenType::Identifier, std::move(name));
     }
     

@@ -2024,8 +2024,12 @@ ExprPtr Parser::parsePrimaryExpression() {
     }
     
     // Nothing can start an expression here: abandon the statement, as
-    // consume() does, rather than return without consuming input
-    std::string message = "Unexpected token: " + std::string(Token::typeName(currentToken_.type));
+    // consume() does, rather than return without consuming input. An error
+    // token carries what the lexer could not read, which says far more than
+    // its type name does.
+    std::string message = currentToken_.type == TokenType::Error
+        ? currentToken_.value
+        : "Unexpected token: " + std::string(Token::typeName(currentToken_.type));
     error(message);
     throw ParseError(message);
 }

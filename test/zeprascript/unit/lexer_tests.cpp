@@ -118,3 +118,66 @@ TEST(LexerTests, LineContinuationInStringsAndTemplates) {
     ASSERT_EQ(tok.type, TokenType::Template);
     EXPECT_EQ(tok.value, "cd");
 }
+
+TEST(LexerTests, AUnicodeEscapeMustSpellAnIdentifierCharacter) {
+    // A \uXXXX escape stands for a character of a name, so a punctuator or a
+    // space cannot be written as one: {} is not {}
+    auto source = SourceCode::fromString("\\u007B\\u007D");
+    Lexer lexer(source.get());
+    Token tok = lexer.nextToken();
+    EXPECT_EQ(tok.type, TokenType::Error);
+    EXPECT_NE(tok.value.find("Unicode escape"), std::string::npos);
+
+    auto space = SourceCode::fromString("\\u0020");
+    Lexer spaceLexer(space.get());
+    EXPECT_EQ(spaceLexer.nextToken().type, TokenType::Error);
+
+    // A digit cannot start a name, but may follow one
+    auto leadingDigit = SourceCode::fromString("\\u0030a");
+    Lexer digitLexer(leadingDigit.get());
+    EXPECT_EQ(digitLexer.nextToken().type, TokenType::Error);
+}
+
+TEST(LexerTests, EscapedIdentifiersStillRead) {
+    auto source = SourceCode::fromString("\\u0061bc a\\u0030 \\u{61}\\u{62}");
+    Lexer lexer(source.get());
+
+    Token tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::Identifier);
+    EXPECT_EQ(tok.value, "abc");
+
+    tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::Identifier);
+    EXPECT_EQ(tok.value, "a0");
+
+    tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::Identifier);
+    EXPECT_EQ(tok.value, "ab");
+}
+
+TEST(LexerTests, LegacyOctalEscapes) {
+    // Annex B: one to three octal digits, \4 to \7 taking two at most, and
+    // \0 alone still NUL
+    auto source = SourceCode::fromString("'\\101' '\\0' '\\400' '\\8' '\\012'");
+    Lexer lexer(source.get());
+
+    Token tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::String);
+    EXPECT_EQ(tok.value, "A");
+
+    tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::String);
+    EXPECT_EQ(tok.value, std::string(1, '\0'));
+
+    tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::String);
+    EXPECT_EQ(tok.value, " 0");  // \40 is a space, then a plain 0
+
+    tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::String);
+    EXPECT_EQ(tok.value, "8");   // \8 stands for itself
+
+    tok = lexer.nextToken();
+    ASSERT_EQ(tok.type, TokenType::String);
+    EXPECT_EQ(tok.value, "\n");  // \012
+}
