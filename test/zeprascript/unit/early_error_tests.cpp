@@ -267,3 +267,125 @@ TEST(EarlyErrors, ACatchParameterBindsEachNameOnce) {
     EXPECT_TRUE(Accepts("try {} catch (e) {}"));
     EXPECT_TRUE(Accepts("try {} catch {}"));
 }
+
+// =========================================================================
+// Redeclaration: the names a scope declares must not collide
+// =========================================================================
+
+TEST(EarlyErrors, ALexicalNameIsDeclaredOnce) {
+    EXPECT_TRUE(Rejects("let a; let a;", "already been declared"));
+    EXPECT_TRUE(Rejects("let a; var a;", "already been declared"));
+    EXPECT_TRUE(Rejects("var a; let a;", "already been declared"));
+    EXPECT_TRUE(Rejects("let a; const a = 1;", "already been declared"));
+    EXPECT_TRUE(Rejects("class A {} class A {}", "already been declared"));
+    EXPECT_TRUE(Rejects("var A; class A {}", "already been declared"));
+    EXPECT_TRUE(Rejects("let f; function f() {}", "already been declared"));
+    EXPECT_TRUE(Rejects("{ async function f() {} const f = 0 }", "already been declared"));
+    // A var declared twice, and a function at a function's top, are fine
+    EXPECT_TRUE(Accepts("var x; var x;"));
+    EXPECT_TRUE(Accepts("function f() {} function f() {}"));
+    EXPECT_TRUE(Accepts("function g() { var x; var x; }"));
+    // Sibling scopes declare their own names
+    EXPECT_TRUE(Accepts("{ let x; } { let x; }"));
+    EXPECT_TRUE(Accepts("if (1) { let x; } else { let x; }"));
+    EXPECT_TRUE(Accepts("let b = 1; { let b = 2; }"));
+    EXPECT_TRUE(Accepts("function g() { let x; } let x;"));
+}
+
+TEST(EarlyErrors, ABlockFunctionIsLexical) {
+    // Annex B lets sloppy code declare the same function twice in one block
+    EXPECT_TRUE(Accepts("{ function f() {} function f() {} }"));
+    EXPECT_TRUE(Rejects("\"use strict\"; { function f() {} function f() {} }",
+                        "already been declared"));
+    EXPECT_TRUE(Rejects("{ let f; function f() {} }", "already been declared"));
+    EXPECT_TRUE(Rejects("{ function f() {} var f; }", "already been declared"));
+    // The block's function does not collide with a var outside the block
+    EXPECT_TRUE(Accepts("function g() { { function f() {} } var f; }"));
+}
+
+TEST(EarlyErrors, ASwitchsCasesShareOneScope) {
+    EXPECT_TRUE(Rejects("switch (0) { case 1: var f; default: let f }",
+                        "already been declared"));
+    EXPECT_TRUE(Rejects("switch (0) { case 1: let f; default: let f }",
+                        "already been declared"));
+    EXPECT_TRUE(Accepts("switch (0) { case 1: { let f } default: { let f } }"));
+}
+
+TEST(EarlyErrors, AForHeadIsAScopeTheBodyIsInside) {
+    EXPECT_TRUE(Rejects("for (let x;;) var x;", "already been declared"));
+    EXPECT_TRUE(Rejects("for (let x, x;;) ;", "already been declared"));
+    EXPECT_TRUE(Rejects("for (const k in {}) { var k; }", "already been declared"));
+    EXPECT_TRUE(Accepts("for (let x = 0, y = 1; x < y; x++) ;"));
+    EXPECT_TRUE(Accepts("for (let x;;) { let x; }"));
+    EXPECT_TRUE(Accepts("for (let i of []) { let i; }"));
+    EXPECT_TRUE(Accepts("for (var x;;) { let x; }"));
+    EXPECT_TRUE(Accepts("for (var i = 0;;) { var i; }"));
+}
+
+TEST(EarlyErrors, ACatchParameterSharesItsBlocksScope) {
+    EXPECT_TRUE(Rejects("try {} catch (e) { let e; }", "already been declared"));
+    EXPECT_TRUE(Rejects("try {} catch (e) { class e {} }", "already been declared"));
+    // Annex B: a var of a simple parameter's name is allowed, a pattern's is not
+    EXPECT_TRUE(Accepts("try {} catch (e) { var e; }"));
+    EXPECT_TRUE(Rejects("try {} catch ({ e }) { var e; }", "already been declared"));
+    EXPECT_TRUE(Accepts("try {} catch (e) { let other; }"));
+    EXPECT_TRUE(Accepts("try {} catch (e) { { let e; } }"));
+}
+
+// =========================================================================
+// Reserved words, however they are spelled, and what may be a statement
+// =========================================================================
+
+TEST(EarlyErrors, AnEscapedKeywordIsStillAKeyword) {
+    EXPECT_TRUE(Rejects("var \\u0062\\u0072\\u0065\\u0061\\u006b = 123;",
+                        "must not contain escaped characters"));
+    EXPECT_TRUE(Rejects("var \\u{62}\\u{72}\\u{65}\\u{61}\\u{6b} = 123;",
+                        "must not contain escaped characters"));
+    EXPECT_TRUE(Rejects("v\\u0061r x = 1;", "must not contain escaped characters"));
+    EXPECT_TRUE(Rejects("x = \\u0074his;", "must not contain escaped characters"));
+    // After a dot and as a property key any IdentifierName will do
+    EXPECT_TRUE(Accepts("x = o.\\u0069f;"));
+    EXPECT_TRUE(Accepts("x = { \\u0069f: 1 };"));
+    // The words that are only reserved in some contexts are names in sloppy code
+    EXPECT_TRUE(Accepts("var l\\u0065t = 1;"));
+    EXPECT_TRUE(Accepts("var \\u0061sync = 1;"));
+}
+
+TEST(EarlyErrors, LetIsANameWhereNoDeclarationMayBegin) {
+    EXPECT_TRUE(Accepts("var let = 5; let;"));
+    EXPECT_TRUE(Accepts("function let() {} let();"));
+    // ASI: the `let` is the loop body, `x = 1` the statement after it
+    EXPECT_TRUE(Accepts("for (var x in null) let\nx = 1;"));
+    EXPECT_TRUE(Rejects("\"use strict\"; var let = 5;", "reserved word in strict mode"));
+    EXPECT_TRUE(Rejects("\"use strict\"; x = let;", "reserved word in strict mode"));
+    EXPECT_TRUE(Rejects("\"use strict\"; x = static;", "reserved word in strict mode"));
+    // A declaration still wins where one may begin
+    EXPECT_TRUE(Accepts("let x = 1;"));
+    EXPECT_TRUE(Accepts("let [a] = [1];"));
+    // ...but `let` is not a name a let or const declaration may bind
+    EXPECT_TRUE(Rejects("let let = 1;", "'let' cannot be declared"));
+    EXPECT_TRUE(Rejects("const let = 1;", "'let' cannot be declared"));
+    EXPECT_TRUE(Rejects("let [let] = [1];", "'let' cannot be declared"));
+    EXPECT_TRUE(Rejects("for (let let of []) ;", "'let' cannot be declared"));
+    EXPECT_TRUE(Accepts("var let = 1;"));
+    EXPECT_TRUE(Accepts("try {} catch (let) {}"));
+    // A shorthand property reads the name, so strict code refuses it there
+    EXPECT_TRUE(Rejects("\"use strict\"; var o = { let };", "reserved word in strict mode"));
+    EXPECT_TRUE(Accepts("var o = { let };"));
+    EXPECT_TRUE(Accepts("var o = { let: 1 };"));
+}
+
+TEST(EarlyErrors, ADeclarationIsNotAStatementBody) {
+    EXPECT_TRUE(Rejects("if (true) let x = 1;"));
+    EXPECT_TRUE(Rejects("if (true) const x = 1;", "cannot be the body of a statement"));
+    EXPECT_TRUE(Rejects("if (true) class A {}", "cannot be the body of a statement"));
+    EXPECT_TRUE(Rejects("while (0) let x = 1;"));
+    EXPECT_TRUE(Rejects("for (;;) const x = 1;", "cannot be the body of a statement"));
+    EXPECT_TRUE(Rejects("\"use strict\"; if (true) function f() {}",
+                        "cannot be the body of a statement"));
+    // `var`, and Annex B's function declaration in sloppy code, are allowed
+    EXPECT_TRUE(Accepts("if (true) var x = 1;"));
+    EXPECT_TRUE(Accepts("if (true) function f() {}"));
+    // Annex B's function is a block of its own, so it is no redeclaration
+    EXPECT_TRUE(Accepts("{ let f = 123; if (true) function f() {} }"));
+}

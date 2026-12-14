@@ -724,7 +724,13 @@ Token Lexer::scanIdentifierOrKeyword() {
         if (!validName) {
             return errorToken("Invalid Unicode escape in identifier");
         }
-        return makeToken(TokenType::Identifier, std::move(name));
+        // An escaped spelling is recorded: a reserved word stays reserved
+        // however it is written, so `v\u0061r` is neither the keyword `var`
+        // nor a name that may be bound -- but `o.\u0069f` is still a legal
+        // property name, so the parser judges it where it is used.
+        Token escapedToken = makeToken(TokenType::Identifier, std::move(name));
+        escapedToken.hasEscapes = true;
+        return escapedToken;
     }
     
     size_t len = offset_ - start;
