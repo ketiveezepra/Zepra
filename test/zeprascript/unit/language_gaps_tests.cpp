@@ -425,3 +425,15 @@ TEST_F(LanguageGaps, AnonymousFunctionsTakeTheirBindingName) {
                   "r = f() + h();"),
               "numberfunction");
 }
+
+// An accessor's name says how it is reached: `get x`, `set x`. A method keeps
+// the plain key.
+TEST_F(LanguageGaps, AccessorsAreNamedGetAndSet) {
+    EXPECT_EQ(run("class C { get g() { return 1 } set g(v) {} static get s() { return 2 } }"
+                  "var o = { get p() { return 1 }, set p(v) {}, m() {} };"
+                  "var c = Object.getOwnPropertyDescriptor(C.prototype, 'g');"
+                  "var e = Object.getOwnPropertyDescriptor(o, 'p');"
+                  "r = [c.get.name, c.set.name, e.get.name, e.set.name, o.m.name,"
+                  "     Object.getOwnPropertyDescriptor(C, 's').get.name].join(',');"),
+              "get g,set g,get p,set p,m,get s");
+}

@@ -872,3 +872,92 @@ TEST(GCMinor, OldWeakHoldersDropDeadYoungEntries) {
     registry->cleanupSome();
     EXPECT_EQ(cleaned, std::vector<double>{3});
 }
+
+// =============================================================================
+// Builtin results are collectable (step 1.4f)
+// =============================================================================
+
+// One probe per family: 2000 rounds of results the script drops at once. After
+// a full collection the heap holds about what it held before (the probe's own
+// function and one result); while each result was in use it was intact.
+TEST_F(GCCellScript, BuiltinResultsAreFreed) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    struct Family { const char* name; const char* body; const char* expect; };
+    const Family families[] = {
+        {"Array", "return [1, 2, 3].map(function (x) { return x * 2; }).filter(function (x) { return x > 2; })"
+                  ".slice(0).concat([9]).reverse().join('-');", "9-6-4"},
+        {"String", "var s = 'a,b,c'.split(',').join('') + 'xyz'.toUpperCase() + 'hello'.slice(1, 3)"
+                   " + 'abc'[1] + 'abc'.charAt(2) + ' pad '.trim() + 'q'.repeat(3) + String(i);"
+                   " return s.substring(0, 14);", "abcXYZelbcpadq"},
+        {"JSON", "return JSON.stringify(JSON.parse('{\"a\":[1,{\"b\":\"c\"}],\"n\":' + i + '}')).length > 20;", "true"},
+        {"RegExp", "var re = /b(c)/g; return re.exec('abcd')[1] + 'a1b2'.match(/\\d/g).join('')"
+                   " + 'aXbX'.replace(/X/g, '_');", "c12a_b_"},
+        {"Map and Set", "var m = new Map([[1, 'x'], [2, 'y']]); var s = new Set([1, 2, 2]);"
+                        " var n = 0; for (var e of m) n += e[0]; return m.get(2) + s.size + n;", "y23"},
+        {"Object", "var o = Object.assign({}, {p: 1, q: i});"
+                   " return Object.entries(o).length + Object.keys(o)[0] + Object.values(o).length"
+                   " + Object.getOwnPropertyNames(Object.create(null)).length;", "2p20"},
+        {"Date", "return new Date(86400000).getUTCDate() + new Date(i).toISOString().slice(0, 4);", "21970"},
+        {"BigInt", "return String((10n ** 20n + BigInt(i)) % 7n).length;", "1"},
+        {"Intl", "return new Intl.NumberFormat('en-US').format(1234.5) +"
+                 " new Intl.NumberFormat('en-US').resolvedOptions().locale.length;", "1,234.55"},
+        {"Iterators", "var n = ''; for (var c of 'hi') n += c; for (var x of [1, 2]) n += x;"
+                      " for (var k in {a: 1, b: 2}) n += k; return n;", "hi12ab"},
+        {"Constructors", "function F() { this.y = 2; } class A { constructor() { this.x = 1; } }"
+                         " class C extends A {} class L extends Array {}"
+                         " return new F().y + new A().x + new C().x + new L().length + Array(3).length"
+                         " + String(new String('s')) + new Map().size + F.prototype.constructor.name;", "7s0F"},
+    };
+    for (const Family& f : families) {
+        SCOPED_TRACE(f.name);
+        run(std::string("function probe(i) { ") + f.body + " }");
+        heap.collect(CellHeap::Kind::Full);
+        size_t before = heap.cellCount();
+        size_t freedBefore = heap.freedCells();
+        run("var last; for (var i = 0; i < 2000; i++) last = probe(i);");
+        EXPECT_EQ(vm_.getGlobal("last").toString(), f.expect);
+        heap.collect(CellHeap::Kind::Full);
+        EXPECT_LT(heap.cellCount(), before + 50) << "kept " << heap.cellCount() - before << " cells";
+        EXPECT_GT(heap.freedCells() - freedBefore, 2000u);
+    }
+}
+
+// A host constructor may keep `this` in C++: the object new made for it stays
+// pinned, called directly or through super(); one that returns an object of
+// its own leaves it unused, and it is freed
+TEST_F(GCCellScript, HostConstructorsKeepTheObjectTheyUse) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    static std::vector<const GCCell*> kept;
+    kept.clear();
+    vm_.setGlobal("Host", Value::object(new Function("Host", [](const FunctionCallInfo& info) {
+        kept.push_back(info.thisValue().asObject());  // held in C++ only
+        return Value::undefined();
+    }, 0)));
+    vm_.setGlobal("Own", Value::object(new Function("Own", [](const FunctionCallInfo& info) {
+        kept.push_back(info.thisValue().asObject());
+        return Value::object(collectable(new Object()));
+    }, 0)));
+    run("class Sub extends Host {} new Host(); new Sub(); new Own();");
+    ASSERT_EQ(kept.size(), 3u);
+    heap.collect(CellHeap::Kind::Full);
+    EXPECT_TRUE(heap.contains(kept[0]));
+    EXPECT_TRUE(heap.contains(kept[1]));
+    EXPECT_FALSE(heap.contains(kept[2])) << "unused by Own, nothing keeps it";
+}
+
+// typeof gives one string per type name: a hot loop makes no cells
+TEST_F(GCCellScript, TypeofMakesNoCells) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    run("var names = [undefined, null, true, 1, 's', Symbol(), 1n, function () {}, {}].map(function (v) {"
+        "  return typeof v; }).join();");
+    EXPECT_EQ(vm_.getGlobal("names").toString(), "undefined,object,boolean,number,string,symbol,bigint,function,object");
+    run("function kinds(v) { var n = 0; for (var i = 0; i < 20000; i++) if (typeof v === 'number') n++; return n; }");
+    run("kinds(1);");
+    size_t made = heap.allocatedTotal();
+    run("var counted = kinds(2);");
+    EXPECT_EQ(vm_.getGlobal("counted").toNumber(), 20000);
+    EXPECT_LT(heap.allocatedTotal() - made, 4096u) << "typeof made cells";
+}

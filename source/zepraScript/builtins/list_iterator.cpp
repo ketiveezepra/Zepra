@@ -19,7 +19,7 @@ using Runtime::VM;
 namespace {
 
 Value iterationResult(const Value& value, bool done) {
-    auto* result = new Object();
+    auto* result = Runtime::collectable(new Object());
     if (VM* vm = VM::current()) result->setPrototype(vm->intrinsic(VM::Intrinsic::Object));
     result->set("value", value);
     result->set("done", Value::boolean(done));
@@ -47,7 +47,7 @@ Object* IteratorBuiltin::createIteratorPrototype() {
 }
 
 Value IteratorBuiltin::makeListIterator(std::vector<Value> items) {
-    auto* iterator = new ListIterator(std::move(items));
+    auto* iterator = Runtime::collectable(new ListIterator(std::move(items)));
     if (VM* vm = VM::current()) iterator->setPrototype(vm->intrinsic(VM::Intrinsic::Iterator));
     return Value::object(iterator);
 }

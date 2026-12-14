@@ -21,9 +21,9 @@ using Runtime::Function;
 using Runtime::Object;
 using Runtime::Value;
 
-/** A JavaScript string value. */
+/** A JavaScript string value, freed once unreachable (strings hold no other cells) */
 inline Runtime::Value makeString(const std::string& text) {
-    return Runtime::Value::string(new Runtime::String(text));
+    return Runtime::Value::string(Runtime::collectable(new Runtime::String(text)));
 }
 
 /**

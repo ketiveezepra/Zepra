@@ -162,12 +162,46 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   Everything else stays pinned. The allocation trigger and the pause log come with it. Test: the zepra-repl probe
   makes 3M short-lived objects in 30 batches, one task each, and stays under 100 MB (3.7 GB today). Verify sweep
   is clean, and pause p99 is under 50 ms on Wikipedia.
+- **1.4e1 Write barrier and minor collections (M).** Cause (1.4e, #132): every collection traces every pinned
+  cell, so pauses grow with the heap: up to 1.5 s with 7M cells in the sweep's memory mode (Release). At 1M
+  pinned cells a pause is about 77 ms: walking the cell list 15, marking 40, the weak step 10, unlinking 10.
+  Removing pinning (1.4j) does not fix this, because then the same cells are live instead of pinned.
+  - Young and old: a cell that survives a collection becomes old (its mark bit stays set), and pinned cells are
+    always old. A minor collection marks from the roots, the remembered set and the young cells only, and frees
+    dead young cells. A major collection (today's full one) runs when the old heap has grown by half since the
+    last major, and clears the marks.
+  - Write barrier: storing a cell into an old cell puts the holder in the remembered set (a flag bit per cell, so
+    once). One inline `writeBarrier(holder, value)` on every path that writes a traced field: Object properties,
+    elements, internal slots, prototype and accessors; upvalues; Map, Set and WeakMap; promise state and
+    reactions; Proxy; bound functions; generator and async states; class fields; webCore host objects' traced
+    members. The 76 `trace()` overrides (about 30 files) list the fields; every writer of each gets the barrier.
+  - Separate lists for young, old and pinned cells, so a minor collection walks only the young list and the
+    remembered set; the weak step visits only cells that hold weak entries.
+  - Check mode checks the barrier: with `ZEPRA_GC_CHECK=1` every collection is followed by a full mark, and a
+    collectable cell that only the full mark reached aborts the run and names its holder's kind (the missing
+    barrier). Its own switch, because `ZEPRA_GC_VERIFY=1` is the poison mode, which never frees (#134).
+  - `ZEPRA_GC_MINOR=0` makes every collection major, as in 1.4e.
+  - Test: a young cell kept alive only through a store into an old object, a pinned object, an array element, a
+    Map entry and an upvalue survives a minor collection; dropping one barrier fails verify mode (mutation
+    check). Verify, stress-1 and ASan sweeps clean on the 25 sites. Pause p99 < 50 ms on Wikipedia (as now) and
+    for minor collections in the memory mode with 10 sites open; major pauses are recorded, not gated
+    (incremental marking is after the beta). The 1.4e probe stays under 100 MB.
 - **1.4e2 Safepoints inside a task (S–M).** Collect at loop back-edges and calls when the trigger fires and only
   interpreter frames are on the thread; otherwise wait for the next safepoint or task boundary. Test: the same
   3M objects in a single script stay under 100 MB; verify and stress sweep clean.
+  As built (#135): a safepoint is any instruction boundary of the outermost run of a script started at a task
+  boundary or of a host callback run with `VM::callTask` (timers, animation frames, posted messages), checked
+  every 4096 instructions; event listeners and jobs are not safepoints yet. Collections there defer their
+  destructors to 1 ms slices. The same 3M objects in one script peak at 30 MB.
 - **1.4f Migrate: builtins (S).** Results of Array, String (`new String` in builtins), JSON, RegExp, Map/Set,
   Object, Date, BigInt, Temporal and Intl builtins, and `IteratorState`. Test: a probe per family frees what it
   makes; verify sweep clean.
+  As built (#136): also the runtime's string and BigInt results, `for-in` key lists, `.prototype` objects made
+  for script functions, and the object `new` builds (collectable at once for a base constructor in bytecode;
+  for a derived class once `super()` reaches one; for a builtin or host constructor only if it returned an
+  object of its own, since a host constructor may keep `this` in C++). `typeof` returns one string per type
+  name: it was 71% of the strings BBC made. Left pinned: functions, promises and generators (1.4g), weak
+  holders (1.4j), typed arrays and buffers, Error and structured clone.
 - **1.4g Migrate: promises, async and generators (S).** Promises, reactions, generator objects, and the
   frames of finished async functions. Test: an await-heavy probe frees its promises; verify sweep clean.
 - **1.4h Migrate: webCore objects (S–M).** Events, observer entries, fetch Request and Response, Headers,
@@ -299,6 +333,9 @@ Verified when: exit criterion 5 holds for each beta platform.
 | JS memory (Step 1.4) | Full tracing GC in the beta (option B); exit criterion 3 unchanged | Owner's choice 2026-12-13. Per-context ownership (A) and idle cuts (C) alone could not reach the memory targets |
 | GC design | Non-moving mark-sweep; objects register at construction; one heap per thread; collect only at task boundaries | No allocation site has to change, no pointers move, and the C++ stack holds no JS values when the GC runs |
 | GC details (peer review, 2026-12-13) | Register through `operator new`, never by-value objects; trace every cell kind (strings, upvalue cells); allocation-scaled trigger with pause p99 < 50 ms; safepoints inside long tasks (1.4e2); finalize all, then free | One heavy script must not grow without bound; finalizers must not see freed cells |
+| GC pauses on big heaps (2026-12-14) | Write barrier and minor collections as step 1.4e1, before 1.4e2; major collections stay stop-the-world in the beta | 1.4e paused up to 1.5 s with 10 sites open, because every collection traces every pinned cell; owner's session chose to plan the barrier first |
+| Minor pauses after 1.4e2 (2026-12-14) | Ship 1.4e2 with the 10-site minor goal not met (p99 134 ms, 4 of 168 over 50 ms); the rest is expected from 1.4f/1.4g (builtin, promise and generator results become collectable, so fewer young pinned cells), plus safepoints in listeners and jobs and idle-time destructors | The remaining long minors trace 1.1–1.4M young pinned cells made in one native burst, or follow a listener or job task with no safepoints |
+| Observer callbacks (2026-12-14) | Measure again after 1.4g; add a step for observer delivery if a minor after it is still over 50 ms | After 1.4f the slowest minor (224 ms) follows about 1,200 observer callbacks that `ScriptContext::deliverObservations()` runs from `runAnimationFrames()` each frame, with no task boundary or safepoint between them (118–164 MB); not event listeners or microtask jobs |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
@@ -317,7 +354,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Phase | Status |
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
-| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b in review (#128, stacked on #127: VM and zepraScript roots, native captures retained, verify-mode collector; unit and integration tests, JS scripts and the GC corpus clean under ASan verify; webCore `ScriptContext` holders still report, as expected before 1.4c/1.4d); 1.4c next |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b done (#128, landed through #129); 1.4c done (#130); 1.4d done (#131); 1.4e done (#132); 1.4e1 done (#134); 1.4e2 done (#135: safepoints in scripts and timer callbacks, destructors in slices, running frames on the native array are roots (a crash the safepoints exposed); 10-site minors median 13.4 → 5.3 ms, p99 300 → 134 ms (goal not met: pinned-cell bursts from native code, and long tasks with no safepoints, i.e. listeners and jobs); probe 99.4 MB; ASan and check-mode sweeps clean); 1.4f in review (#136: builtin results, string and BigInt results, iterator states, and the objects `new` builds are collectable; `typeof` makes no string; the native bursts of young pinned cells are gone: 10-site minor median / p95 / p99 6.2 / 19.2 / 51.5 ms, 2 of 148 over 50 ms, RSS with all 10 open 5.8 → 3.5 GB; the slow minor left follows per-frame observer callbacks with no task boundary); 1.4g next |
 | 2. Site blockers | on `claude/universal-rendering`: 2.1 (one User-Agent; image requests send an image `Accept` and the page's cookies), 2.2 (`Object(symbol)` is a real wrapper, so core-js keeps the native `Symbol`), 2.6a–2.6c′; second sweep (2026-12-14): no crashes, Reddit and LinkedIn render, Hindi Wikipedia and Bhaskar shape correctly, Bhaskar's and Hindustan Times' images load; Google (captcha), Stack Overflow (Cloudflare check) and DuckDuckGo (duck captcha) still challenge Zepra with the single User-Agent, so their bot checks look at more than the UA; 45 of 91 render-compat cases match Chrome (27 at the start) |
 | 3. Speed | not started |
 | 4. Product polish | not started |

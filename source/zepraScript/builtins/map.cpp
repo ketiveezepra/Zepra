@@ -215,7 +215,7 @@ Object* MapBuiltin::createMapPrototype() {
     Function* entries = defineMethod(prototype, "entries", [](const FunctionCallInfo& info) -> Value {
         std::vector<Value> items;
         for (const auto& entry : thisMap(info, "entries")->entries()) {
-            items.push_back(Value::object(new Array(pair(entry.first, entry.second))));
+            items.push_back(Value::object(Runtime::collectable(new Array(pair(entry.first, entry.second)))));
         }
         return IteratorBuiltin::makeListIterator(std::move(items));
     }, 0);
@@ -240,7 +240,7 @@ Function* MapBuiltin::createMapConstructor(Object* prototype) {
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
             throw JSError("TypeError", "Constructor Map requires 'new'");
         }
-        auto* map = new MapObject();
+        auto* map = Runtime::collectable(new MapObject());
         map->setPrototype(self.asObject()->prototype());
 
         const Value iterable = info.argument(0);
@@ -263,14 +263,14 @@ Function* MapBuiltin::createMapConstructor(Object* prototype) {
     Zepra::Runtime::retaining(defineMethod(constructor, "groupBy", [prototype](const FunctionCallInfo& info) -> Value {
         Runtime::Function* callback = callbackArgument(info.argument(1), "groupBy");
         VM& vm = runningVM();
-        auto* groups = new MapObject();
+        auto* groups = Runtime::collectable(new MapObject());
         groups->setPrototype(prototype);
         double index = 0;
         vm.forOf(info.argument(0), [&](const Value& item) {
             const Value key = vm.executeCallback(callback, Value::undefined(), {item, Value::number(index++)});
             Value group = groups->get(key);
             if (!group.isObject()) {
-                group = Value::object(new Array());
+                group = Value::object(Runtime::collectable(new Array()));
                 groups->set(key, group);
             }
             static_cast<Array*>(group.asObject())->push(item);

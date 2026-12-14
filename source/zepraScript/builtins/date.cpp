@@ -534,17 +534,17 @@ double DateBuiltin::parseDate(const std::string& raw) {
 }
 
 Value DateBuiltin::constructor(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.empty()) return Value::object(new DateObject());
+    if (args.empty()) return Value::object(Runtime::collectable(new DateObject()));
     if (args.size() == 1) {
         Value v = args[0];
         if (v.isObject()) {
             if (auto* other = dynamic_cast<DateObject*>(v.asObject())) {
-                return Value::object(new DateObject(other->getTime()));
+                return Value::object(Runtime::collectable(new DateObject(other->getTime())));
             }
             if (Runtime::VM* vm = Runtime::VM::current()) v = vm->toPrimitiveValue(v, false);
         }
-        if (v.isString()) return Value::object(new DateObject(parseDate(v.toString())));
-        return Value::object(new DateObject(v.toNumber()));
+        if (v.isString()) return Value::object(Runtime::collectable(new DateObject(parseDate(v.toString()))));
+        return Value::object(Runtime::collectable(new DateObject(v.toNumber())));
     }
     double year = numberArg(args, 0, nan());
     if (std::isfinite(year)) {
@@ -554,7 +554,7 @@ Value DateBuiltin::constructor(Runtime::Context*, const std::vector<Value>& args
     const double t = makeDate(makeDay(year, numberArg(args, 1, 0), numberArg(args, 2, 1)),
                               makeTime(numberArg(args, 3, 0), numberArg(args, 4, 0),
                                        numberArg(args, 5, 0), numberArg(args, 6, 0)));
-    return Value::object(new DateObject(utcFromLocal(t)));
+    return Value::object(Runtime::collectable(new DateObject(utcFromLocal(t))));
 }
 
 Value DateBuiltin::now(Runtime::Context*, const std::vector<Value>&) {

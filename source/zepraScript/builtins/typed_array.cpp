@@ -754,7 +754,7 @@ Object* TypedArrayBuiltin::createTypedArrayPrototype() {
             for (size_t i = 0; i < ta->length(); ++i) {
                 const Value index = Value::number(static_cast<double>(i));
                 const Value v = ta->get(static_cast<uint32_t>(i));
-                items.push_back(mode == 0 ? index : mode == 1 ? v : Value::object(new Runtime::Array({index, v})));
+                items.push_back(mode == 0 ? index : mode == 1 ? v : Value::object(Runtime::collectable(new Runtime::Array({index, v}))));
             }
             return IteratorBuiltin::makeListIterator(std::move(items));
         };

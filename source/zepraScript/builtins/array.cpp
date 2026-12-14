@@ -141,7 +141,7 @@ Runtime::Value ArrayBuiltin::from(const Runtime::FunctionCallInfo& info) {
             return true;
         });
     }
-    return Runtime::Value::object(new Runtime::Array(std::move(elements)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(elements))));
 }
 
 // Array.of(...items)
@@ -152,7 +152,7 @@ Runtime::Value ArrayBuiltin::of(const Runtime::FunctionCallInfo& info) {
         elements.push_back(info.argument(i));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(elements)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(elements))));
 }
 
 // Array.prototype methods
@@ -229,12 +229,12 @@ Runtime::Value ArrayBuiltin::unshift(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::slice(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
     if (!arr) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     int64_t len = static_cast<int64_t>(arr->length());
@@ -256,7 +256,7 @@ Runtime::Value ArrayBuiltin::slice(const Runtime::FunctionCallInfo& info) {
         result.push_back(arr->at(static_cast<size_t>(i)));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // concat(...items)
@@ -288,7 +288,7 @@ Runtime::Value ArrayBuiltin::concat(const Runtime::FunctionCallInfo& info) {
         result.push_back(arg);
     }
     
-    auto* joined = new Runtime::Array(std::move(result));
+    auto* joined = Runtime::collectable(new Runtime::Array(std::move(result)));
     for (size_t h : holes) joined->markHoles(h, h + 1);
     return Runtime::Value::object(joined);
 }
@@ -336,12 +336,12 @@ Runtime::Value ArrayBuiltin::includes(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::join(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
-        return Runtime::Value::string(new Runtime::String(""));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("")));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
     if (!arr) {
-        return Runtime::Value::string(new Runtime::String(""));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("")));
     }
     
     std::string separator = ",";
@@ -350,7 +350,7 @@ Runtime::Value ArrayBuiltin::join(const Runtime::FunctionCallInfo& info) {
     // An array that contains itself joins as "" at the inner occurrence
     static thread_local std::vector<const Runtime::Array*> joining;
     if (std::find(joining.begin(), joining.end(), arr) != joining.end()) {
-        return Runtime::Value::string(new Runtime::String(""));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("")));
     }
     joining.push_back(arr);
     struct Pop { ~Pop() { joining.pop_back(); } } pop;
@@ -364,7 +364,7 @@ Runtime::Value ArrayBuiltin::join(const Runtime::FunctionCallInfo& info) {
         }
     }
 
-    return Runtime::Value::string(new Runtime::String(ss.str()));
+    return Runtime::Value::string(Runtime::collectable(new Runtime::String(ss.str())));
 }
 
 // reverse()
@@ -461,22 +461,22 @@ Runtime::Value ArrayBuiltin::forEach(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::map(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject() || info.argumentCount() < 1) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
     if (!arr) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Value callback = info.argument(0);
     if (!callback.isObject() || !callback.asObject()->isCallable()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Function* fn = dynamic_cast<Runtime::Function*>(callback.asObject());
     if (!fn) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Value callThisArg = info.argumentCount() > 1 ? info.argument(1) : Runtime::Value::undefined();
@@ -497,7 +497,7 @@ Runtime::Value ArrayBuiltin::map(const Runtime::FunctionCallInfo& info) {
         result.push_back(mapped);
     }
     
-    auto* mapped = new Runtime::Array(std::move(result));
+    auto* mapped = Runtime::collectable(new Runtime::Array(std::move(result)));
     for (size_t h : holes) mapped->markHoles(h, h + 1);
     return Runtime::Value::object(mapped);
 }
@@ -506,22 +506,22 @@ Runtime::Value ArrayBuiltin::map(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::filter(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject() || info.argumentCount() < 1) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
     if (!arr) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Value callback = info.argument(0);
     if (!callback.isObject() || !callback.asObject()->isCallable()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Function* fn = dynamic_cast<Runtime::Function*>(callback.asObject());
     if (!fn) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Value callThisArg = info.argumentCount() > 1 ? info.argument(1) : Runtime::Value::undefined();
@@ -544,7 +544,7 @@ Runtime::Value ArrayBuiltin::filter(const Runtime::FunctionCallInfo& info) {
         }
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // reduce(callback, initialValue?)
@@ -791,11 +791,11 @@ Runtime::Value ArrayBuiltin::some(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::flat(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
-    if (!arr) return Runtime::Value::object(new Runtime::Array({}));
+    if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     
     int64_t depth = 1;
     if (info.argumentCount() > 0 && !info.argument(0).isUndefined()) {
@@ -821,7 +821,7 @@ Runtime::Value ArrayBuiltin::flat(const Runtime::FunctionCallInfo& info) {
     };
     
     flattenHelper(arr, depth);
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // at(index) - ES2022 - allows negative indexing
@@ -857,15 +857,15 @@ Runtime::Value ArrayBuiltin::at(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::toSorted(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
-    if (!arr) return Runtime::Value::object(new Runtime::Array({}));
+    if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     
     std::vector<Runtime::Value> copy = arr->elements();
     sortValues(copy, info.argument(0));
-    return Runtime::Value::object(new Runtime::Array(std::move(copy)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(copy))));
 }
 
 // sort(compareFn?) - sorts in place and returns the array
@@ -886,7 +886,7 @@ Runtime::Value ArrayBuiltin::sort(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::splice(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     Runtime::Array* arr = thisVal.isObject() ? dynamic_cast<Runtime::Array*>(thisVal.asObject()) : nullptr;
-    if (!arr) return Runtime::Value::object(new Runtime::Array());
+    if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array()));
 
     const size_t length = arr->length();
     const size_t start = relativeIndex(info.argument(0), length, 0);
@@ -908,7 +908,7 @@ Runtime::Value ArrayBuiltin::splice(const Runtime::FunctionCallInfo& info) {
         items.push_back(info.argument(i));
     }
     arr->splice(start, deleteCount, items);
-    return Runtime::Value::object(new Runtime::Array(std::move(removed)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(removed))));
 }
 
 // lastIndexOf(searchElement, fromIndex?)
@@ -957,29 +957,29 @@ Runtime::Value ArrayBuiltin::copyWithin(const Runtime::FunctionCallInfo& info) {
 Runtime::Value ArrayBuiltin::toReversed(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
-    if (!arr) return Runtime::Value::object(new Runtime::Array({}));
+    if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     
     std::vector<Runtime::Value> copy;
     for (int64_t i = static_cast<int64_t>(arr->length()) - 1; i >= 0; i--) {
         copy.push_back(arr->at(static_cast<size_t>(i)));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(copy)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(copy))));
 }
 
 // toSpliced(start, deleteCount, ...items) - ES2023 - non-mutating splice
 Runtime::Value ArrayBuiltin::toSpliced(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
-    if (!arr) return Runtime::Value::object(new Runtime::Array({}));
+    if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     
     int64_t len = static_cast<int64_t>(arr->length());
     int64_t start = 0;
@@ -1014,18 +1014,18 @@ Runtime::Value ArrayBuiltin::toSpliced(const Runtime::FunctionCallInfo& info) {
         result.push_back(arr->at(static_cast<size_t>(i)));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // with(index, value) - ES2023 - returns new array with element replaced
 Runtime::Value ArrayBuiltin::with(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject() || info.argumentCount() < 2) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
-    if (!arr) return Runtime::Value::object(new Runtime::Array({}));
+    if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     
     int64_t index = static_cast<int64_t>(info.argument(0).toNumber());
     Runtime::Value value = info.argument(1);
@@ -1049,26 +1049,26 @@ Runtime::Value ArrayBuiltin::with(const Runtime::FunctionCallInfo& info) {
         }
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(copy)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(copy))));
 }
 
 // flatMap(callback, thisArg?) - ES2019
 Runtime::Value ArrayBuiltin::flatMap(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject() || info.argumentCount() < 1) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(thisVal.asObject());
-    if (!arr) return Runtime::Value::object(new Runtime::Array({}));
+    if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     
     Runtime::Value callback = info.argument(0);
     if (!callback.isObject() || !callback.asObject()->isCallable()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Function* fn = dynamic_cast<Runtime::Function*>(callback.asObject());
-    if (!fn) return Runtime::Value::object(new Runtime::Array({}));
+    if (!fn) return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     
     Runtime::Value callThisArg = info.argumentCount() > 1 ? info.argument(1) : Runtime::Value::undefined();
     std::vector<Runtime::Value> result;
@@ -1091,7 +1091,7 @@ Runtime::Value ArrayBuiltin::flatMap(const Runtime::FunctionCallInfo& info) {
         result.push_back(mapped);
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // reduceRight(callback, initialValue?) - reduces from right to left
@@ -1228,7 +1228,7 @@ Runtime::Object* ArrayBuiltin::createArrayPrototype(Runtime::Context*) {
             const std::vector<Runtime::Value> none;
             return join(Runtime::FunctionCallInfo(info.context(), self, none));
         }
-        return Runtime::Value::string(new Runtime::String("[object Object]"));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object Object]")));
     }, 0);
 
     auto elementsOf = [](const Runtime::FunctionCallInfo& info, const char* method) -> const std::vector<Runtime::Value>& {
@@ -1256,8 +1256,8 @@ Runtime::Object* ArrayBuiltin::createArrayPrototype(Runtime::Context*) {
         const auto& elements = elementsOf(info, "entries");
         std::vector<Runtime::Value> pairs;
         for (size_t i = 0; i < elements.size(); i++) {
-            pairs.push_back(Runtime::Value::object(new Runtime::Array(
-                std::vector<Runtime::Value>{Runtime::Value::number(static_cast<double>(i)), elements[i]})));
+            pairs.push_back(Runtime::Value::object(Runtime::collectable(new Runtime::Array(
+                std::vector<Runtime::Value>{Runtime::Value::number(static_cast<double>(i)), elements[i]}))));
         }
         return IteratorBuiltin::makeListIterator(std::move(pairs));
     }, 0);
@@ -1301,7 +1301,7 @@ Runtime::Object* ArrayBuiltin::createArrayPrototype(Runtime::Context*) {
                     elements.push_back(vm->getMember(self, std::to_string(i)));
                 }
             }
-            auto* copy = new Runtime::Array(std::move(elements));
+            auto* copy = Runtime::collectable(new Runtime::Array(std::move(elements)));
             return original->call(info.context(), Runtime::Value::object(copy), info.arguments());
         }, original->arity()), original);
         Runtime::PropertyDescriptor desc;

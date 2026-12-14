@@ -53,12 +53,12 @@ uint64_t toBitCount(const Value& value) {
 Value BigIntBuiltin::toBigInt(const Value& input) {
     Value value = primitiveOf(input);
     if (value.isBigInt()) return value;
-    if (value.isBoolean()) return Value::bigint(new BigIntObject(int64_t(value.asBoolean() ? 1 : 0)));
+    if (value.isBoolean()) return Value::bigint(Runtime::collectable(new BigIntObject(int64_t(value.asBoolean() ? 1 : 0))));
     if (value.isString()) {
         BigInt parsed;
         if (!BigInt::parse(value.asString()->value(), parsed))
             throw JSError("SyntaxError", "Cannot convert " + value.asString()->value() + " to a BigInt");
-        return Value::bigint(new BigIntObject(std::move(parsed)));
+        return Value::bigint(Runtime::collectable(new BigIntObject(std::move(parsed))));
     }
     if (value.isNumber()) {
         throw JSError("TypeError", "Cannot convert " + value.toString() + " to a BigInt");
@@ -105,7 +105,7 @@ Function* BigIntBuiltin::createBigIntConstructor(Object* prototype) {
                 throw JSError("RangeError", "The number " + Runtime::NumberConversion::toString(n) +
                                             " cannot be converted to a BigInt because it is not an integer");
             }
-            return Value::bigint(new BigIntObject(BigInt::fromDouble(n)));
+            return Value::bigint(Runtime::collectable(new BigIntObject(BigInt::fromDouble(n))));
         }
         return toBigInt(value);
     }, 1), prototype);
@@ -115,12 +115,12 @@ Function* BigIntBuiltin::createBigIntConstructor(Object* prototype) {
     defineMethod(constructor, "asUintN", [](const FunctionCallInfo& info) -> Value {
         uint64_t bits = toBitCount(info.argument(0));
         Value big = toBigInt(info.argument(1));
-        return Value::bigint(new BigIntObject(big.asBigInt()->value().asUintN(bits)));
+        return Value::bigint(Runtime::collectable(new BigIntObject(big.asBigInt()->value().asUintN(bits))));
     }, 2);
     defineMethod(constructor, "asIntN", [](const FunctionCallInfo& info) -> Value {
         uint64_t bits = toBitCount(info.argument(0));
         Value big = toBigInt(info.argument(1));
-        return Value::bigint(new BigIntObject(big.asBigInt()->value().asIntN(bits)));
+        return Value::bigint(Runtime::collectable(new BigIntObject(big.asBigInt()->value().asIntN(bits))));
     }, 2);
     return constructor;
 }
