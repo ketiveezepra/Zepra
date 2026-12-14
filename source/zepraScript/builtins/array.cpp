@@ -89,10 +89,14 @@ Runtime::Value ArrayBuiltin::isArray(const Runtime::FunctionCallInfo& info) {
         return Runtime::Value::boolean(false);
     }
     
-    // A Proxy is an array when its target is (Vue's reactive arrays)
+    // A Proxy is an array when its target is (Vue's reactive arrays). Host
+    // objects such as element.style share the Proxy object type without
+    // being one, so the class is checked
     Runtime::Object* object = arg.asObject();
-    for (int depth = 0; object && object->objectType() == Runtime::ObjectType::Proxy && depth < 100; depth++) {
-        object = static_cast<Runtime::Proxy*>(object)->target();
+    for (int depth = 0; depth < 100; depth++) {
+        auto* proxy = dynamic_cast<Runtime::Proxy*>(object);
+        if (!proxy) break;
+        object = proxy->target();
         if (!object) throw Runtime::JSError("TypeError", "Cannot perform 'IsArray' on a proxy that has been revoked");
     }
     return Runtime::Value::boolean(object && dynamic_cast<Runtime::Array*>(object) != nullptr);

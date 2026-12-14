@@ -341,25 +341,9 @@ static void orderIndexKeysFirst(std::vector<std::string>& keys) {
 }
 
 std::vector<std::string> Object::getOwnPropertyNames() const {
-    if (objectType_ == ObjectType::Proxy) return static_cast<const Proxy*>(this)->proxyOwnKeys();
-    if (callableProxy_) return static_cast<const CallableProxy*>(this)->inner()->proxyOwnKeys();
-    std::vector<std::string> names;
-    names.reserve(properties_.size() + elements_.size());
-    
-    // Add indexed properties
-    for (size_t i = 0; i < elements_.size(); i++) {
-        if (!elements_[i].isUndefined()) {
-            names.push_back(std::to_string(i));
-        }
-    }
-    
-    // Add named properties, in insertion order (symbol-keyed ones are not names)
-    for (auto& key : orderedNamedKeys()) {
-        if (isInternalPropertyKey(key)) continue;
-        names.push_back(std::move(key));
-    }
-    if (hasKeyedIndices_) orderIndexKeysFirst(names);
-    return names;
+    std::vector<std::string> exotic;
+    if (exoticOwnKeys(exotic, false)) return exotic;
+    return ordinaryOwnKeys(false);
 }
 
 std::vector<uint32_t> Object::ownSymbolKeys() const {
@@ -393,24 +377,30 @@ void Object::makeOwnPropertiesNonEnumerable() {
 }
 
 std::vector<std::string> Object::keys() const {
-    if (objectType_ == ObjectType::Proxy) return static_cast<const Proxy*>(this)->proxyEnumerableKeys();
-    if (callableProxy_) return static_cast<const CallableProxy*>(this)->inner()->proxyEnumerableKeys();
+    std::vector<std::string> exotic;
+    if (exoticOwnKeys(exotic, true)) return exotic;
+    return ordinaryOwnKeys(true);
+}
+
+std::vector<std::string> Object::ordinaryOwnKeys(bool enumerableOnly) const {
     std::vector<std::string> result;
-    
-    // Add indexed properties
+    result.reserve(properties_.size() + elements_.size());
+
+    // Indexed properties
     for (size_t i = 0; i < elements_.size(); i++) {
         if (!elements_[i].isUndefined()) {
             result.push_back(std::to_string(i));
         }
     }
-    
-    // Add enumerable named properties, in insertion order
+
+    // Named properties, in insertion order; symbol and private keys are not string keys
     for (auto& key : orderedNamedKeys()) {
-        if (isInternalPropertyKey(key)) continue;  // symbol and private keys are not string keys
-        auto descIt = descriptors_.find(key);
-        if (descIt == descriptors_.end() || descIt->second.isEnumerable()) {
-            result.push_back(std::move(key));
+        if (isInternalPropertyKey(key)) continue;
+        if (enumerableOnly) {
+            auto descIt = descriptors_.find(key);
+            if (descIt != descriptors_.end() && !descIt->second.isEnumerable()) continue;
         }
+        result.push_back(std::move(key));
     }
     if (hasKeyedIndices_) orderIndexKeysFirst(result);
     return result;
