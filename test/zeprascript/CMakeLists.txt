@@ -152,6 +152,11 @@ if(TARGET zepra-repl)
              COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/repl/uncaught_error.js)
     set_tests_properties(ReplExitsNonZeroOnUncaughtError PROPERTIES WILL_FAIL TRUE)
 
+    add_test(NAME ReplNamesAnErrorByItsConstructor
+             COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/repl/constructor_named_error.js)
+    set_tests_properties(ReplNamesAnErrorByItsConstructor PROPERTIES
+        PASS_REGULAR_EXPRESSION "Uncaught Test262Error: the thing under test is wrong")
+
     add_test(NAME ReplExitsZeroOnACleanRun
              COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/repl/clean_exit.js)
     set_tests_properties(ReplExitsZeroOnACleanRun PROPERTIES
