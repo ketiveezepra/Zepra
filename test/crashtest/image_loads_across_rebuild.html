@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html><head><title>Image loads across a second box tree build</title>
+<!-- An animation starting in the first build changes styles, so the browser
+     builds the box tree twice in a row. The broken images were queued for the
+     first tree's boxes; their decode errors must not be written into them.
+     Crashed (use after free in LazyImageLoader::pollCompleted) before the fix. -->
+<style>
+@keyframes fade { from { opacity: 0.2; width: 10px; } to { opacity: 1; width: 200px; } }
+.spin { animation: fade 0.5s infinite alternate; background: #c33; height: 20px; }
+</style></head>
+<body><div class="spin"></div>
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0000" alt="broken 0" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0001" alt="broken 1" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0002" alt="broken 2" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0003" alt="broken 3" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0004" alt="broken 4" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0005" alt="broken 5" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0006" alt="broken 6" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0007" alt="broken 7" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0008" alt="broken 8" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0009" alt="broken 9" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0010" alt="broken 10" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0011" alt="broken 11" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0012" alt="broken 12" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0013" alt="broken 13" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0014" alt="broken 14" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0015" alt="broken 15" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0016" alt="broken 16" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0017" alt="broken 17" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0018" alt="broken 18" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0019" alt="broken 19" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0020" alt="broken 20" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0021" alt="broken 21" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0022" alt="broken 22" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0023" alt="broken 23" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0024" alt="broken 24" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0025" alt="broken 25" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0026" alt="broken 26" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0027" alt="broken 27" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0028" alt="broken 28" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0029" alt="broken 29" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0030" alt="broken 30" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0031" alt="broken 31" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0032" alt="broken 32" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0033" alt="broken 33" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0034" alt="broken 34" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0035" alt="broken 35" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0036" alt="broken 36" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0037" alt="broken 37" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0038" alt="broken 38" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0039" alt="broken 39" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0040" alt="broken 40" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0041" alt="broken 41" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0042" alt="broken 42" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0043" alt="broken 43" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0044" alt="broken 44" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0045" alt="broken 45" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0046" alt="broken 46" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0047" alt="broken 47" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0048" alt="broken 48" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0049" alt="broken 49" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0050" alt="broken 50" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0051" alt="broken 51" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0052" alt="broken 52" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0053" alt="broken 53" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0054" alt="broken 54" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0055" alt="broken 55" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0056" alt="broken 56" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0057" alt="broken 57" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0058" alt="broken 58" width="40" height="40">
+<img src="data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ0059" alt="broken 59" width="40" height="40">
+</body></html>

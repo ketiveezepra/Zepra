@@ -1581,7 +1581,11 @@ static void rebuildLayoutTreeOnce() {
     g_cssEngine->computeStyles();
     // std::cout << "[CSS] Styles computed" << std::endl;
     
-    // Create layout root (Modular LayoutBox)
+    // Create layout root (Modular LayoutBox). The old tree's boxes are freed
+    // here, so image loads queued for them are dropped first: rebuildLayoutTree
+    // can build twice in a row (an animation's first frame), and the second
+    // build frees the boxes the first one queued images for
+    ZepraBrowser::g_lazyImageLoader.cancelTab(g_activeTabId);
     g_focusedBox = nullptr;
     g_layoutRoot = std::make_unique<LayoutBox>();
     g_layoutRoot->type = LayoutType::Block;
