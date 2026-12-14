@@ -23,10 +23,19 @@ std::vector<std::string> parseErrors(const std::string& code) {
     return parser.errors();
 }
 
-::testing::AssertionResult Rejects(const std::string& code) {
+// `expected`, when given, has to appear in one of the errors: that the parser
+// refused is half of it, refusing for the right reason is the other half.
+::testing::AssertionResult Rejects(const std::string& code, const std::string& expected = {}) {
     auto errors = parseErrors(code);
-    if (!errors.empty()) return ::testing::AssertionSuccess();
-    return ::testing::AssertionFailure() << "parsed without error: " << code;
+    if (errors.empty()) {
+        return ::testing::AssertionFailure() << "parsed without error: " << code;
+    }
+    if (expected.empty()) return ::testing::AssertionSuccess();
+    for (const auto& error : errors) {
+        if (error.find(expected) != std::string::npos) return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << code << " -> " << errors.front() << " (expected to mention \"" << expected << "\")";
 }
 
 ::testing::AssertionResult Accepts(const std::string& code) {
@@ -202,4 +211,42 @@ TEST(EarlyErrors, LabelsMustExist) {
     EXPECT_TRUE(Accepts("a: while (true) { b: while (true) { break a; } }"));
     // The same label may be used again once the first one has ended
     EXPECT_TRUE(Accepts("a: while (true) {} a: while (true) {}"));
+}
+
+TEST(EarlyErrors, StrictCodeForbidsLegacyOctal) {
+    // Annex B's three forms: an octal literal, a decimal with a leading zero,
+    // and an octal or \8 / \9 escape in a string
+    EXPECT_TRUE(Rejects("\"use strict\"; var x = 010;", "Octal literals"));
+    EXPECT_TRUE(Rejects("\"use strict\"; var x = 08;", "leading zeros"));
+    EXPECT_TRUE(Rejects("\"use strict\"; var s = \"\\101\";", "Octal escape"));
+    EXPECT_TRUE(Rejects("\"use strict\"; var s = \"\\8\";", "Octal escape"));
+    EXPECT_TRUE(Rejects("\"use strict\"; var o = { 010: 1 };", "Octal literals"));
+    EXPECT_TRUE(Rejects("class C { m() { return 010; } }", "Octal literals"));
+
+    // A directive before the one that turns strict mode on is strict code too
+    EXPECT_TRUE(Rejects("function f() { \"\\01\"; \"use strict\"; }", "Octal escape"));
+
+    // What strict code may still say
+    EXPECT_TRUE(Accepts("\"use strict\"; var x = 0o10 + 0x10 + 0b10 + 10 + 0;"));
+    EXPECT_TRUE(Accepts("\"use strict\"; var s = \"\\0\" + \"\\u0041\" + \"\\x41\";"));
+
+    // Sloppy code keeps Annex B
+    EXPECT_TRUE(Accepts("var x = 010; var y = 08; var s = \"\\101\" + \"\\8\";"));
+    EXPECT_TRUE(Accepts("function f() { var x = 010; } \"use strict\";"));
+}
+
+TEST(EarlyErrors, AccessorsTakeTheRightParameters) {
+    EXPECT_TRUE(Rejects("class C { get g(a) {} }", "getter takes no parameters"));
+    EXPECT_TRUE(Rejects("class C { set s() {} }", "exactly one parameter"));
+    EXPECT_TRUE(Rejects("class C { set s(a, b) {} }", "exactly one parameter"));
+    EXPECT_TRUE(Rejects("class C { set s(...a) {} }", "rest parameter"));
+    EXPECT_TRUE(Rejects("var o = { get g(a) {} };", "getter takes no parameters"));
+    EXPECT_TRUE(Rejects("var o = { set s() {} };", "exactly one parameter"));
+    EXPECT_TRUE(Rejects("var o = { static get g(a) {} };"));
+
+    // A setter's one parameter may have a default or be a pattern, and
+    // `get` and `set` are still ordinary property names
+    EXPECT_TRUE(Accepts("class C { get g() { return 1 } set g(v) {} }"));
+    EXPECT_TRUE(Accepts("var o = { set s(v = 1) {}, set t({ a }) {}, m(a, b) {} };"));
+    EXPECT_TRUE(Accepts("var o = { get: 1, set: 2, get get() { return 1 } };"));
 }

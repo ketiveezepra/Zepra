@@ -29,21 +29,16 @@ to read the result:
 | :-- | :-- |
 | ordinary | the appended `T262-DONE` line is printed (nothing threw) |
 | `negative: phase: parse` | the repl reports a parse or compile error |
-| `negative:` at runtime | the body threw (the error's *type* is not checked yet) |
+| `negative:` at runtime | the body threw the error the test names (`Uncaught TypeError: ...`) |
 | `flags: [async]` | `Test262:AsyncTestComplete` is printed |
 | `flags: [raw]` | the file runs with no harness and no error |
 
 A test that is killed by a signal counts as `crash`, which is always worth
 looking at: it is a bug in the engine, not a missing feature.
 
-Two shortcuts are worth knowing when reading a result:
-
-- `onlyStrict` tests get a `"use strict";` prefix; every other test runs in
-  sloppy mode only. Tests are not run in both modes, so the score hides some
-  strict-mode gaps.
-- The error's type is not checked on a runtime-negative test, because the repl
-  prints no name or message for an uncaught error yet. A test that throws the
-  *wrong* error therefore still passes.
+One shortcut is worth knowing when reading a result: `onlyStrict` tests get a
+`"use strict";` prefix, and every other test runs in sloppy mode only. Tests
+are not run in both modes, so the score hides some strict-mode gaps.
 
 ## Skipped tests
 

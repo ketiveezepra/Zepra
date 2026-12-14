@@ -5,10 +5,10 @@
     "language"
   ],
   "total": {
-    "pass": 22497,
-    "fail": 24308,
+    "pass": 23066,
+    "fail": 23740,
     "crash": 20,
-    "timeout": 7,
+    "timeout": 6,
     "skip": 2142
   },
   "by_directory": {
@@ -20,8 +20,8 @@
       "skip": 16
     },
     "annexB/language": {
-      "pass": 435,
-      "fail": 384,
+      "pass": 437,
+      "fail": 382,
       "crash": 0,
       "timeout": 0,
       "skip": 26
@@ -160,8 +160,8 @@
       "skip": 1
     },
     "built-ins/Function": {
-      "pass": 375,
-      "fail": 121,
+      "pass": 379,
+      "fail": 117,
       "crash": 0,
       "timeout": 0,
       "skip": 13
@@ -364,9 +364,9 @@
     },
     "built-ins/TypedArrayConstructors": {
       "pass": 202,
-      "fail": 499,
+      "fail": 500,
       "crash": 18,
-      "timeout": 1,
+      "timeout": 0,
       "skip": 24
     },
     "built-ins/Uint8Array": {
@@ -475,8 +475,8 @@
       "skip": 0
     },
     "language/arguments-object": {
-      "pass": 140,
-      "fail": 123,
+      "pass": 141,
+      "fail": 122,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -496,8 +496,8 @@
       "skip": 0
     },
     "language/comments": {
-      "pass": 44,
-      "fail": 7,
+      "pass": 45,
+      "fail": 6,
       "crash": 0,
       "timeout": 0,
       "skip": 1
@@ -517,8 +517,8 @@
       "skip": 0
     },
     "language/directive-prologue": {
-      "pass": 33,
-      "fail": 29,
+      "pass": 45,
+      "fail": 17,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -538,8 +538,8 @@
       "skip": 3
     },
     "language/expressions": {
-      "pass": 5942,
-      "fail": 4244,
+      "pass": 6220,
+      "fail": 3966,
       "crash": 0,
       "timeout": 2,
       "skip": 1052
@@ -552,15 +552,15 @@
       "skip": 0
     },
     "language/future-reserved-words": {
-      "pass": 38,
-      "fail": 17,
+      "pass": 54,
+      "fail": 1,
       "crash": 0,
       "timeout": 0,
       "skip": 0
     },
     "language/global-code": {
-      "pass": 18,
-      "fail": 24,
+      "pass": 19,
+      "fail": 23,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -573,8 +573,8 @@
       "skip": 0
     },
     "language/identifiers": {
-      "pass": 188,
-      "fail": 80,
+      "pass": 189,
+      "fail": 79,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -594,15 +594,15 @@
       "skip": 0
     },
     "language/line-terminators": {
-      "pass": 27,
-      "fail": 14,
+      "pass": 33,
+      "fail": 8,
       "crash": 0,
       "timeout": 0,
       "skip": 0
     },
     "language/literals": {
-      "pass": 257,
-      "fail": 279,
+      "pass": 284,
+      "fail": 252,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -615,8 +615,8 @@
       "skip": 598
     },
     "language/punctuators": {
-      "pass": 1,
-      "fail": 10,
+      "pass": 11,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -650,8 +650,8 @@
       "skip": 0
     },
     "language/statements": {
-      "pass": 4941,
-      "fail": 4489,
+      "pass": 5147,
+      "fail": 4283,
       "crash": 0,
       "timeout": 2,
       "skip": 20
@@ -664,8 +664,8 @@
       "skip": 2
     },
     "language/white-space": {
-      "pass": 59,
-      "fail": 8,
+      "pass": 63,
+      "fail": 4,
       "crash": 0,
       "timeout": 0,
       "skip": 0

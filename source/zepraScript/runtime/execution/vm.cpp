@@ -64,8 +64,23 @@ ThrownException::ThrownException(Value value)
               Value name = obj->get("name");
               Value message = obj->get("message");
               if (name.isString() || message.isString()) {
-                  std::string text = name.isString() ? name.toString() : "Error";
-                  if (message.isString()) text += ": " + message.toString();
+                  std::string text;
+                  if (name.isString()) {
+                      text = name.toString();
+                  } else {
+                      // An error class that sets no `name`, as test262's own
+                      // Test262Error does, is still known by what made it
+                      Value constructor = obj->get("constructor");
+                      if (constructor.isObject() && constructor.asObject()->isFunction()) {
+                          const std::string& made =
+                              static_cast<Function*>(constructor.asObject())->name();
+                          if (!made.empty() && made != "Object") text = made;
+                      }
+                      if (text.empty()) text = "Error";
+                  }
+                  if (message.isString() && !message.toString().empty()) {
+                      text += ": " + message.toString();
+                  }
                   return text;
               }
           }
