@@ -453,3 +453,20 @@ TEST_F(LanguageGaps, ACatchParameterCanBeAPattern) {
                   " catch (e) { r='outer' }"), "q1,fin");
     EXPECT_EQ(run("try { throw new Error('plain') } catch (e) { r=e.message }"), "plain");
 }
+
+TEST_F(LanguageGaps, ADefaultValueTakesItsBindingsName) {
+    EXPECT_EQ(run("var [fn = function(){}] = []; r=fn.name;"), "fn");
+    EXPECT_EQ(run("var [arrow = () => {}] = []; r=arrow.name;"), "arrow");
+    EXPECT_EQ(run("var {cls = class {}} = {}; r=cls.name;"), "cls");
+    EXPECT_EQ(run("var [gen = function*(){}] = []; r=gen.name;"), "gen");
+    // The cover grammar: an assignment, not a declaration
+    EXPECT_EQ(run("var cover; [cover = function(){}] = []; r=cover.name;"), "cover");
+    EXPECT_EQ(run("var {nested: {deep = () => {}} = {}} = {}; r=deep.name;"), "deep");
+    EXPECT_EQ(run("function f(cb = () => {}) { return cb.name } r=f();"), "cb");
+    // A function that names itself keeps its own name
+    EXPECT_EQ(run("var [kept = function keep(){}] = []; r=kept.name;"), "keep");
+    // Only a plain default takes the name: this one is an expression's value
+    EXPECT_EQ(run("var [paren = (0, function(){})] = []; r='['+paren.name+']';"), "[]");
+    // A default that is not reached leaves the value alone
+    EXPECT_EQ(run("var [given = function(){}] = [function named(){}]; r=given.name;"), "named");
+}
