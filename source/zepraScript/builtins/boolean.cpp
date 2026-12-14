@@ -50,7 +50,7 @@ Function* BooleanBuiltin::createBooleanConstructor(Object* prototype) {
         const Value self = info.thisValue();
         if (self.isObject() && self.asObject()->prototype() == prototype &&
             !dynamic_cast<BooleanObject*>(self.asObject())) {
-            auto* wrapper = new BooleanObject(truthy);
+            auto* wrapper = Runtime::collectable(new BooleanObject(truthy));
             wrapper->setPrototype(prototype);
             return Value::object(wrapper);
         }

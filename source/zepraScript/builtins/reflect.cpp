@@ -169,7 +169,7 @@ Runtime::Value ReflectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionC
         return Runtime::Value::undefined();
     }
 
-    Runtime::Object* result = new Runtime::Object();
+    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
     result->set("value", desc->value);
     result->set("writable", Runtime::Value::boolean(desc->isWritable()));
     result->set("enumerable", Runtime::Value::boolean(desc->isEnumerable()));
@@ -216,12 +216,12 @@ Runtime::Value ReflectBuiltin::ownKeys(const Runtime::FunctionCallInfo& info) {
     std::vector<Runtime::Value> keys;
 
     for (const auto& key : obj->getOwnPropertyNames()) {
-        keys.push_back(Runtime::Value::string(new Runtime::String(key)));
+        keys.push_back(Runtime::Value::string(Runtime::collectable(new Runtime::String(key))));
     }
     // Then the symbol keys (OrdinaryOwnPropertyKeys)
     for (uint32_t id : obj->ownSymbolKeys()) keys.push_back(Runtime::Value::symbol(id));
 
-    return Runtime::Value::object(new Runtime::Array(std::move(keys)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(keys))));
 }
 
 // ES2024 §26.1.12 Reflect.preventExtensions(target)

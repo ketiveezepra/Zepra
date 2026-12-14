@@ -128,7 +128,7 @@ Function* ErrorBuiltin::createAggregateErrorConstructor(Object* prototype, Funct
         } else if (!list.isUndefined()) {
             throw JSError("TypeError", "AggregateError requires an iterable of errors");
         }
-        defineHidden(target, "errors", Value::object(new Runtime::Array(std::move(errors))));
+        defineHidden(target, "errors", Value::object(Runtime::collectable(new Runtime::Array(std::move(errors)))));
         return Value::object(target);
     }, 2), prototype);
 

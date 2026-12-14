@@ -180,6 +180,11 @@ struct Token {
     // For string literals
     bool hasEscapes = false;
 
+    // A legacy octal literal (`010`), a non-octal decimal one (`08`), or a
+    // string holding an octal or \8 / \9 escape: Annex B allows all three,
+    // strict code allows none, so the parser has to be told
+    bool legacyOctal = false;
+
     // For template literals: the raw text of each string part (String.raw,
     // tagged templates); `value` holds the cooked text
     std::vector<std::string> templateRaw;

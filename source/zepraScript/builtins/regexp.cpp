@@ -92,16 +92,16 @@ Value RegExpObject::execAt(const std::string& str, size_t byteStart, bool ascii,
     if (matchByteStart) *matchByteStart = static_cast<size_t>(result.matchStart);
     if (matchByteEnd) *matchByteEnd = static_cast<size_t>(result.matchEnd);
 
-    Runtime::Array* arr = new Runtime::Array();
+    Runtime::Array* arr = Runtime::collectable(new Runtime::Array());
     // Group 0 = full match
-    arr->push(Value::string(new Runtime::String(
-        str.substr(result.matchStart, result.matchEnd - result.matchStart))));
+    arr->push(Value::string(Runtime::collectable(new Runtime::String(
+        str.substr(result.matchStart, result.matchEnd - result.matchStart)))));
 
     // Capture groups
     for (size_t i = 1; i < result.captures.size(); ++i) {
         if (result.captures[i].matched()) {
-            arr->push(Value::string(new Runtime::String(
-                result.captures[i].extract(str))));
+            arr->push(Value::string(Runtime::collectable(new Runtime::String(
+                result.captures[i].extract(str)))));
         } else {
             arr->push(Value::undefined());
         }
@@ -111,7 +111,7 @@ Value RegExpObject::execAt(const std::string& str, size_t byteStart, bool ascii,
         return static_cast<double>(ascii ? byte : Runtime::Utf16::unitOffsetOfByte(str, byte));
     };
     static_cast<Runtime::Object*>(arr)->set("index", Value::number(units(result.matchStart)));
-    static_cast<Runtime::Object*>(arr)->set("input", input.isString() ? input : Value::string(new Runtime::String(str)));
+    static_cast<Runtime::Object*>(arr)->set("input", input.isString() ? input : Value::string(Runtime::collectable(new Runtime::String(str))));
 
     // Named groups: { name: capture } (undefined without named groups)
     Value groups = Value::undefined();
@@ -119,7 +119,7 @@ Value RegExpObject::execAt(const std::string& str, size_t byteStart, bool ascii,
     for (size_t i = 1; i < names.size(); ++i) {
         if (names[i].empty()) continue;
         if (groups.isUndefined()) {
-            auto* object = new Object();
+            auto* object = Runtime::collectable(new Object());
             object->setPrototype(nullptr);
             groups = Value::object(object);
         }
@@ -129,14 +129,14 @@ Value RegExpObject::execAt(const std::string& str, size_t byteStart, bool ascii,
 
     // `d` flag: indices[i] = [start, end] per group
     if (flags_.hasIndices) {
-        auto* indices = new Runtime::Array();
-        indices->push(Value::object(new Runtime::Array({Value::number(units(result.matchStart)),
-                                                        Value::number(units(result.matchEnd))})));
+        auto* indices = Runtime::collectable(new Runtime::Array());
+        indices->push(Value::object(Runtime::collectable(new Runtime::Array({Value::number(units(result.matchStart)),
+                                                        Value::number(units(result.matchEnd))}))));
         for (size_t i = 1; i < result.captures.size(); ++i) {
             const auto& capture = result.captures[i];
             if (capture.matched()) {
-                indices->push(Value::object(new Runtime::Array({Value::number(units(capture.start)),
-                                                                Value::number(units(capture.end))})));
+                indices->push(Value::object(Runtime::collectable(new Runtime::Array({Value::number(units(capture.start)),
+                                                                Value::number(units(capture.end))}))));
             } else {
                 indices->push(Value::undefined());
             }
@@ -232,7 +232,7 @@ Value RegExpBuiltin::constructor(Runtime::Context*, const std::vector<Value>& ar
     // Regex literals evaluate to `new RegExp(...)`. A pattern this engine cannot
     // compile (lookbehind, named groups, ...) yields a RegExp that never
     // matches, rather than throwing and aborting the page's whole script.
-    auto* re = new RegExpObject(pattern, flags);
+    auto* re = Runtime::collectable(new RegExpObject(pattern, flags));
     // ZEPRA_JS_STACKS=1: report patterns the engine cannot compile
     static const bool report = std::getenv("ZEPRA_JS_STACKS") != nullptr;
     if (report && !re->isValid()) std::cerr << "[regexp] cannot compile /" << pattern.substr(0, 300) << "/" << flags << std::endl;
@@ -349,11 +349,11 @@ Object* RegExpBuiltin::createRegExpPrototype() {
     defineGetter("sticky", flag(&RegExpObject::sticky), Value::undefined());
     defineGetter("hasIndices", flag(&RegExpObject::hasIndices), Value::undefined());
     defineGetter("flags", [](RegExpObject* re) {
-        return Value::string(new Runtime::String(re->canonicalFlags()));
-    }, Value::string(new Runtime::String("")));
+        return Value::string(Runtime::collectable(new Runtime::String(re->canonicalFlags())));
+    }, Value::string(Runtime::collectable(new Runtime::String(""))));
     defineGetter("source", [](RegExpObject* re) {
-        return Value::string(new Runtime::String(escapedSource(re->pattern())));
-    }, Value::string(new Runtime::String("(?:)")));
+        return Value::string(Runtime::collectable(new Runtime::String(escapedSource(re->pattern()))));
+    }, Value::string(Runtime::collectable(new Runtime::String("(?:)"))));
 
     // lastIndex (an own data property in the spec; an accessor over the
     // internal value here, so the engine and scripts share one value)
@@ -382,7 +382,7 @@ Object* RegExpBuiltin::createRegExpPrototype() {
             RegExpObject* re = dynamic_cast<RegExpObject*>(info.thisValue().asObject());
             if (!re) return Value::undefined();
             std::string result = "/" + escapedSource(re->pattern()) + "/" + re->canonicalFlags();
-            return Value::string(new Runtime::String(result));
+            return Value::string(Runtime::collectable(new Runtime::String(result)));
         }, 0)));
 
     return proto;

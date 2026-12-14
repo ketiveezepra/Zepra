@@ -61,7 +61,7 @@ Runtime::Object* prototypeOf(Runtime::Object* obj) {
 // Object.keys(obj)
 Runtime::Value ObjectBuiltin::keys(const Runtime::FunctionCallInfo& info) {
     if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
@@ -69,10 +69,10 @@ Runtime::Value ObjectBuiltin::keys(const Runtime::FunctionCallInfo& info) {
     
     std::vector<Runtime::Value> result;
     for (const auto& key : keyNames) {
-        result.push_back(Runtime::Value::string(new Runtime::String(key)));
+        result.push_back(Runtime::Value::string(Runtime::collectable(new Runtime::String(key))));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // [[Get]] of an own enumerable key: runs getters and reads index keys
@@ -84,7 +84,7 @@ static Runtime::Value readKey(Runtime::Object* obj, const std::string& key) {
 // Object.values(obj)
 Runtime::Value ObjectBuiltin::values(const Runtime::FunctionCallInfo& info) {
     if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
@@ -95,13 +95,13 @@ Runtime::Value ObjectBuiltin::values(const Runtime::FunctionCallInfo& info) {
         result.push_back(readKey(obj, key));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // Object.entries(obj)
 Runtime::Value ObjectBuiltin::entries(const Runtime::FunctionCallInfo& info) {
     if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
@@ -110,13 +110,13 @@ Runtime::Value ObjectBuiltin::entries(const Runtime::FunctionCallInfo& info) {
     std::vector<Runtime::Value> result;
     for (const auto& key : keyNames) {
         std::vector<Runtime::Value> entry = {
-            Runtime::Value::string(new Runtime::String(key)),
+            Runtime::Value::string(Runtime::collectable(new Runtime::String(key))),
             readKey(obj, key)
         };
-        result.push_back(Runtime::Value::object(new Runtime::Array(std::move(entry))));
+        result.push_back(Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(entry)))));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // Object.assign(target, ...sources)
@@ -267,7 +267,7 @@ Runtime::Value ObjectBuiltin::create(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Object prototype may only be an Object or null");
     }
     
-    Runtime::Object* obj = new Runtime::Object();
+    Runtime::Object* obj = Runtime::collectable(new Runtime::Object());
     obj->setPrototype(proto);
 
     // The second argument defines own properties, as Object.defineProperties
@@ -326,7 +326,7 @@ Runtime::Value ObjectBuiltin::setPrototypeOf(const Runtime::FunctionCallInfo& in
 // Object.getOwnPropertyNames(obj)
 Runtime::Value ObjectBuiltin::getOwnPropertyNames(const Runtime::FunctionCallInfo& info) {
     if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(new Runtime::Array({}));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
@@ -334,10 +334,10 @@ Runtime::Value ObjectBuiltin::getOwnPropertyNames(const Runtime::FunctionCallInf
     
     std::vector<Runtime::Value> result;
     for (const auto& name : names) {
-        result.push_back(Runtime::Value::string(new Runtime::String(name)));
+        result.push_back(Runtime::Value::string(Runtime::collectable(new Runtime::String(name))));
     }
     
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // Object.getOwnPropertySymbols(obj): Lit reads it for every element class
@@ -348,7 +348,7 @@ Runtime::Value ObjectBuiltin::getOwnPropertySymbols(const Runtime::FunctionCallI
     if (target.isObject()) {
         for (uint32_t id : target.asObject()->ownSymbolKeys()) result.push_back(Runtime::Value::symbol(id));
     }
-    return Runtime::Value::object(new Runtime::Array(std::move(result)));
+    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
 }
 
 // Object.getOwnPropertyDescriptor(obj, prop)
@@ -367,7 +367,7 @@ Runtime::Value ObjectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionCa
         return Runtime::Value::undefined();
     }
     
-    Runtime::Object* result = new Runtime::Object();
+    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
     if (desc->isAccessorDescriptor()) {
         result->set("get", desc->getter);
         result->set("set", desc->setter);
@@ -453,7 +453,7 @@ Runtime::Value ObjectBuiltin::defineProperties(const Runtime::FunctionCallInfo& 
     
     std::vector<std::string> keys = props->keys();
     for (const auto& key : keys) {
-        std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::string(new Runtime::String(key)), props->get(key)};
+        std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::string(Runtime::collectable(new Runtime::String(key))), props->get(key)};
         Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
         defineProperty(subInfo);
     }
@@ -500,7 +500,7 @@ Runtime::Value ObjectBuiltin::fromEntries(const Runtime::FunctionCallInfo& info)
     }
     
     // OrdinaryObjectCreate(%Object.prototype%) (ES2024 §20.1.2.7)
-    Runtime::Object* result = new Runtime::Object();
+    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
     if (Runtime::VM* vm = Runtime::VM::current()) result->setPrototype(vm->intrinsic(Runtime::VM::Intrinsic::Object));
     Runtime::Value iterable = info.argument(0);
     
@@ -564,7 +564,7 @@ Runtime::Value ObjectBuiltin::groupBy(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Second argument must be a function");
     }
     
-    Runtime::Object* result = new Runtime::Object();
+    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
     
     Runtime::Array* arr = dynamic_cast<Runtime::Array*>(items.asObject());
     if (arr) {
@@ -581,7 +581,7 @@ Runtime::Value ObjectBuiltin::groupBy(const Runtime::FunctionCallInfo& info) {
             Runtime::Value groupVal = result->get(key);
             Runtime::Array* group;
             if (!groupVal.isObject()) {
-                group = new Runtime::Array();
+                group = Runtime::collectable(new Runtime::Array());
                 result->set(key, Runtime::Value::object(group));
             } else {
                 group = dynamic_cast<Runtime::Array*>(groupVal.asObject());
@@ -646,15 +646,15 @@ Runtime::Value ObjectBuiltin::toString(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
     
     if (thisVal.isNull()) {
-        return Runtime::Value::string(new Runtime::String("[object Null]"));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object Null]")));
     }
     if (thisVal.isUndefined()) {
-        return Runtime::Value::string(new Runtime::String("[object Undefined]"));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object Undefined]")));
     }
     if (!thisVal.isObject()) {
         const char* primitive = thisVal.isString() ? "String" : thisVal.isNumber() ? "Number"
                               : thisVal.isBoolean() ? "Boolean" : thisVal.isSymbol() ? "Symbol" : "Object";
-        return Runtime::Value::string(new Runtime::String(std::string("[object ") + primitive + "]"));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String(std::string("[object ") + primitive + "]")));
     }
 
     Runtime::Object* obj = thisVal.asObject();
@@ -665,7 +665,7 @@ Runtime::Value ObjectBuiltin::toString(const Runtime::FunctionCallInfo& info) {
         const Runtime::Value custom = vm->getMember(
             thisVal, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag));
         if (custom.isString()) {
-            return Runtime::Value::string(new Runtime::String("[object " + custom.toString() + "]"));
+            return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object " + custom.toString() + "]")));
         }
     }
 
@@ -686,7 +686,7 @@ Runtime::Value ObjectBuiltin::toString(const Runtime::FunctionCallInfo& info) {
             break;
     }
     
-    return Runtime::Value::string(new Runtime::String("[object " + tag + "]"));
+    return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object " + tag + "]")));
 }
 
 // Object.prototype.valueOf()

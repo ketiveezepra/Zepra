@@ -250,11 +250,11 @@ Runtime::Value AtomicsBuiltin::xor_(Runtime::Context*, const std::vector<Runtime
 // =============================================================================
 
 Runtime::Value AtomicsBuiltin::wait(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::string(new Runtime::String("not-equal"));
+    if (args.size() < 3) return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
     
     TypedArrayObject* ta;
     if (!validateSharedArray(args[0], ta)) {
-        return Runtime::Value::string(new Runtime::String("not-equal"));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
     }
     
     size_t index = static_cast<size_t>(args[1].toNumber());
@@ -262,7 +262,7 @@ Runtime::Value AtomicsBuiltin::wait(Runtime::Context*, const std::vector<Runtime
     int64_t timeout = args.size() > 3 ? static_cast<int64_t>(args[3].toNumber()) : -1;
     
     if (index >= ta->length()) {
-        return Runtime::Value::string(new Runtime::String("not-equal"));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
     }
     
     // Load current value
@@ -270,7 +270,7 @@ Runtime::Value AtomicsBuiltin::wait(Runtime::Context*, const std::vector<Runtime
     std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
     
     if (atomicPtr->load() != expected) {
-        return Runtime::Value::string(new Runtime::String("not-equal"));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
     }
     
     // Create wait entry
@@ -294,11 +294,11 @@ Runtime::Value AtomicsBuiltin::wait(Runtime::Context*, const std::vector<Runtime
             std::lock_guard<std::mutex> lock(waitListMutex_);
             auto& list = waitLists_[ptr];
             list.erase(std::remove(list.begin(), list.end(), &entry), list.end());
-            return Runtime::Value::string(new Runtime::String("timed-out"));
+            return Runtime::Value::string(Runtime::collectable(new Runtime::String("timed-out")));
         }
     }
     
-    return Runtime::Value::string(new Runtime::String("ok"));
+    return Runtime::Value::string(Runtime::collectable(new Runtime::String("ok")));
 }
 
 Runtime::Value AtomicsBuiltin::waitAsync(Runtime::Context*, const std::vector<Runtime::Value>&) {

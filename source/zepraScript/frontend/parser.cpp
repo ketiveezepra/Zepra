@@ -237,6 +237,37 @@ void Parser::checkBindingName(const Token& token) {
 
 // A name being read or written. Strict code reserves more words than sloppy
 // code, and a reserved word is not an identifier at all.
+// Annex B's legacy octal literals and escapes: `010`, `08`, "\\101", "\\8".
+// Sloppy code may hold them; strict code may not.
+// A getter takes nothing and a setter takes one plain parameter, so
+// `get x(a) {}`, `set x() {}` and `set x(...a) {}` are all errors.
+void Parser::checkAccessorParameters(const std::vector<FunctionParam>& params, bool isGetter,
+                                     bool isSetter, const SourceLocation& where) {
+    if (isGetter && !params.empty()) {
+        earlyError(where, "A getter takes no parameters");
+    } else if (isSetter) {
+        if (params.size() != 1) {
+            earlyError(where, "A setter takes exactly one parameter");
+        } else if (params[0].rest) {
+            earlyError(where, "A setter's parameter cannot be a rest parameter");
+        }
+    }
+}
+
+void Parser::checkLegacyOctal(const Token& token) {
+    if (!strict_ || !token.legacyOctal) return;
+    if (token.type == TokenType::String) {
+        earlyError(token.start, "Octal escape sequences are not allowed in strict mode");
+        return;
+    }
+    // `08` and `09` are decimal, not octal: they are forbidden for their
+    // leading zero, so say so
+    const bool nonOctalDecimal = token.value.find_first_of("89") != std::string::npos;
+    earlyError(token.start, nonOctalDecimal
+                   ? "Decimals with leading zeros are not allowed in strict mode"
+                   : "Octal literals are not allowed in strict mode");
+}
+
 void Parser::checkIdentifierReference(const Token& token) {
     if (strict_ && isStrictReservedWord(token.value)) {
         earlyError(token, "'" + token.value + "' is a reserved word in strict mode");
@@ -607,9 +638,11 @@ ExprPtr Parser::parsePropertyKey(bool& computed) {
         return key;
     }
     if (match(TokenType::String)) {
+        checkLegacyOctal(previousToken_);
         return std::make_unique<LiteralExpr>(previousToken_.value, previousToken_.start);
     }
     if (match(TokenType::Number)) {
+        checkLegacyOctal(previousToken_);
         if (previousToken_.isBigInt) {
             return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
         }
@@ -714,6 +747,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
         bool isGenerator = !isGetter && !isSetter && match(TokenType::Star);
 
         bool computed = false;
+        const Token keyToken = currentToken_;
         ExprPtr key = check(TokenType::PrivateName) ? privateNameDeclaration(advance())
                                                     : parsePropertyKey(computed);
         std::string name;
@@ -754,6 +788,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
         }
 
         auto methodFunc = parseMethod(isAsync, isGenerator, memberStart);
+        checkAccessorParameters(methodFunc->params(), isGetter, isSetter, keyToken.start);
 
         if (!isStatic && !computed && name == "constructor" && !isGetter && !isSetter) {
             constructor = std::move(methodFunc);
@@ -979,6 +1014,11 @@ bool continuesExpression(TokenType type) {
 // grammar's early errors.
 bool Parser::parseDirectivePrologue(std::vector<StmtPtr>& out) {
     bool useStrict = false;
+    // A directive before the "use strict" one is strict code too, so an octal
+    // escape in any of them is an error: `function f() { "\\01"; "use strict"; }`.
+    // They are kept until the prologue ends, since the directive that decides
+    // it may come last.
+    std::vector<Token> octalDirectives;
     while (check(TokenType::String)) {
         if (continuesExpression(peek().type)) break;  // an expression, not a directive
         Token token = advance();
@@ -988,10 +1028,12 @@ bool Parser::parseDirectivePrologue(std::vector<StmtPtr>& out) {
             useStrict = true;
             strict_ = true;
         }
+        if (token.legacyOctal) octalDirectives.push_back(token);
         auto literal = std::make_unique<LiteralExpr>(token.value, token.start);
         match(TokenType::Semicolon);
         out.push_back(std::make_unique<ExprStmt>(std::move(literal)));
     }
+    for (const Token& token : octalDirectives) checkLegacyOctal(token);
     return useStrict;
 }
 
@@ -1896,12 +1938,14 @@ ExprPtr Parser::parsePrimaryExpression() {
     }
     // Literals
     if (match(TokenType::Number)) {
+        checkLegacyOctal(previousToken_);
         if (previousToken_.isBigInt) {
             return std::make_unique<LiteralExpr>(BigIntLiteral{previousToken_.value}, previousToken_.start);
         }
         return std::make_unique<LiteralExpr>(previousToken_.numericValue, previousToken_.start);
     }
     if (match(TokenType::String)) {
+        checkLegacyOctal(previousToken_);
         return std::make_unique<LiteralExpr>(previousToken_.value, previousToken_.start);
     }
     if (match(TokenType::True)) {
@@ -2024,8 +2068,12 @@ ExprPtr Parser::parsePrimaryExpression() {
     }
     
     // Nothing can start an expression here: abandon the statement, as
-    // consume() does, rather than return without consuming input
-    std::string message = "Unexpected token: " + std::string(Token::typeName(currentToken_.type));
+    // consume() does, rather than return without consuming input. An error
+    // token carries what the lexer could not read, which says far more than
+    // its type name does.
+    std::string message = currentToken_.type == TokenType::Error
+        ? currentToken_.value
+        : "Unexpected token: " + std::string(Token::typeName(currentToken_.type));
     error(message);
     throw ParseError(message);
 }
@@ -2117,6 +2165,9 @@ ExprPtr Parser::parseObjectLiteral() {
         if (prop.kind != ObjectProperty::Kind::Init || isAsync || isGenerator ||
             check(TokenType::LeftParen)) {
             prop.value = parseMethod(isAsync, isGenerator, memberStart);
+            checkAccessorParameters(static_cast<const FunctionExpr*>(prop.value.get())->params(),
+                                    prop.kind == ObjectProperty::Kind::Get,
+                                    prop.kind == ObjectProperty::Kind::Set, keyToken.start);
             prop.method = true;
         } else {
             consume(TokenType::Colon, "Expected ':' after property key");

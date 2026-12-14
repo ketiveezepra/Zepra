@@ -194,7 +194,7 @@ void GlobalObject::initializeObjectConstructor() {
         auto* result = new Object();
         for (const std::string& key : target.asObject()->getOwnPropertyNames()) {
             Value desc = vm->executeCallback(static_cast<Function*>(getDescriptor.asObject()), Value::undefined(),
-                                             {target, Value::string(new String(key))});
+                                             {target, Value::string(collectable(new String(key)))});
             if (!desc.isUndefined()) result->set(key, desc);
         }
         return Value::object(result);
@@ -240,11 +240,11 @@ void GlobalObject::initializeArrayConstructor() {
             if (length > static_cast<double>(1u << 22)) {
                 throw JSError("RangeError", "Array length too large");
             }
-            auto* array = new Array(std::vector<Value>(static_cast<size_t>(length), Value::undefined()));
+            auto* array = collectable(new Array(std::vector<Value>(static_cast<size_t>(length), Value::undefined())));
             array->markHoles(0, array->length());
             return Value::object(array);
         }
-        return Value::object(new Array(std::vector<Value>(args.begin(), args.end())));
+        return Value::object(collectable(new Array(std::vector<Value>(args.begin(), args.end()))));
     }, 1);
     arrayConstructor_->set("isArray", Value::object(
         new Function("isArray", Builtins::ArrayBuiltin::isArray, 1)));
@@ -272,11 +272,11 @@ void GlobalObject::initializeStringConstructor() {
         const Value self = info.thisValue();
         if (self.isObject() && self.asObject()->prototype() == prototype &&
             !dynamic_cast<String*>(self.asObject())) {
-            auto* wrapper = new String(text);
+            auto* wrapper = collectable(new String(text));
             wrapper->setPrototype(prototype);
             return Value::object(wrapper);
         }
-        return Value::string(new String(text));
+        return Value::string(collectable(new String(text)));
     }, 1), prototype);
     Builtins::StringBuiltin::installStatics(stringConstructor_);
     Builtins::defineHidden(stringConstructor_, "prototype", Value::object(stringPrototype_));

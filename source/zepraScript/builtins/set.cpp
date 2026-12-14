@@ -170,7 +170,7 @@ struct SetRecord {
 };
 
 SetObject* newSetLike(const SetObject* source) {
-    auto* set = new SetObject();
+    auto* set = Runtime::collectable(new SetObject());
     set->setPrototype(source->prototype());
     return set;
 }
@@ -217,7 +217,7 @@ Object* SetBuiltin::createSetPrototype() {
     defineMethod(prototype, "entries", [](const FunctionCallInfo& info) -> Value {
         std::vector<Value> items;
         for (const Value& value : thisSet(info, "entries")->values()) {
-            items.push_back(Value::object(new Array(std::vector<Value>{value, value})));
+            items.push_back(Value::object(Runtime::collectable(new Array(std::vector<Value>{value, value}))));
         }
         return IteratorBuiltin::makeListIterator(std::move(items));
     }, 0);
@@ -334,7 +334,7 @@ Function* SetBuiltin::createSetConstructor(Object* prototype) {
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
             throw JSError("TypeError", "Constructor Set requires 'new'");
         }
-        auto* set = new SetObject();
+        auto* set = Runtime::collectable(new SetObject());
         set->setPrototype(self.asObject()->prototype());
 
         const Value iterable = info.argument(0);
