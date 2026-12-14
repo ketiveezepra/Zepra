@@ -340,6 +340,8 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     if (everything || !s.textTransform.empty()) add("text-transform", s.textTransform);
     if (everything || s.letterSpacing != 0) add("letter-spacing", formatComputedNumber(s.letterSpacing) + "px");
     add("white-space", s.whiteSpace);
+    add("overflow-wrap", s.overflowWrap);
+    add("word-break", s.wordBreak);
     add("vertical-align", s.verticalAlign);
     if (everything || !s.content.empty()) add("content", contentStr(s.content));
     add("cursor", s.cursor);

@@ -1780,9 +1780,11 @@ TEST(Overflow, ClippingBoxContainsItsFloats) {
     f.floatType = 1;
     f.cssWidth = ZepraBrowser::LayoutLength::px(50);
     f.cssHeight = ZepraBrowser::LayoutLength::px(80);
-    LayoutBox plain = outer;
-    ZepraBrowser::layoutBlock(plain, 400, 0);
-    EXPECT_FLOAT_EQ(plain.height, 0);  // floats hang out of an ordinary block
+    LayoutBox page;
+    page.children.push_back(outer);
+    ZepraBrowser::layoutBlock(page, 400, 0);
+    EXPECT_FLOAT_EQ(page.children.front().height, 0);  // floats hang out of an ordinary block
+    EXPECT_FLOAT_EQ(page.height, 80);                  // and the page's root contains them
     outer.overflowY = ZepraBrowser::kOverflowHidden;
     ZepraBrowser::layoutBlock(outer, 400, 0);
     EXPECT_FLOAT_EQ(outer.height, 80);
@@ -2239,7 +2241,7 @@ TEST(TextWrap, InlineBoxesAreSeparatedOnlyByTheirWhiteSpace) {
 
 TEST(TextWrap, RunMovesToANewLineWhenItsFirstWordDoesNotFit) {
     LayoutBox block;
-    addRun(block, "xxxxxxxxxx");  // 80px
+    addRun(block, "xxxxxxxxxx").spaceAfter = true;  // 80px
     LayoutBox& run = addRun(block, "aaaa bbbb cccc dddd eeee");
     ZepraBrowser::layoutBlock(block, 100, 0);
     EXPECT_EQ(lineTexts(run), (std::vector<std::string>{"aaaa bbbb", "cccc dddd", "eeee"}));
@@ -3165,4 +3167,158 @@ TEST(Sizing, DeeplyNestedBoxesAreLaidOut) {
     addBox(*at, 10, 25);
     ZepraBrowser::layoutBlock(root, 800, 0);
     EXPECT_FLOAT_EQ(root.height, 25);
+}
+
+// ---------------------------------------------------------------------------
+// Flow: floats, margins, inline boxes over lines (8px per character, 20px lines)
+// ---------------------------------------------------------------------------
+
+namespace {
+LayoutBox& addSized(LayoutBox& parent, LayoutType type, float w, float h) {
+    LayoutBox& b = addBox(parent, type);
+    b.cssWidth = ZepraBrowser::LayoutLength::px(w);
+    b.cssHeight = ZepraBrowser::LayoutLength::px(h);
+    return b;
+}
+}  // namespace
+
+TEST(InlineFlow, InlineBoxSplitsIntoAFragmentPerLine) {
+    LayoutBox block;
+    addRun(block, "aaaa").spaceAfter = true;
+    LayoutBox& span = addBox(block, LayoutType::Inline);
+    span.paddingLeft = span.paddingRight = 4;
+    LayoutBox& run = addRun(span, "bbbb cccc");
+    ZepraBrowser::layoutBlock(block, 80, 0);
+    // "aaaa [bbbb" / "cccc]"
+    ASSERT_EQ(span.fragments.size(), 2u);
+    EXPECT_FLOAT_EQ(span.x + span.fragments[0].x, 40);
+    EXPECT_FLOAT_EQ(span.fragments[0].width, 4 + 32);
+    EXPECT_TRUE(span.fragments[0].first);
+    EXPECT_FALSE(span.fragments[0].last);
+    EXPECT_FLOAT_EQ(span.x + span.fragments[1].x, 0);
+    EXPECT_FLOAT_EQ(span.fragments[1].width, 32 + 4);
+    EXPECT_FLOAT_EQ(span.y + span.fragments[1].y, 20);
+    EXPECT_TRUE(span.fragments[1].last);
+    EXPECT_EQ(lineTexts(run), (std::vector<std::string>{"bbbb", "cccc"}));
+    EXPECT_FLOAT_EQ(block.height, 40);
+}
+
+TEST(InlineFlow, WordsJoinAcrossElements) {
+    // "aaaa bb<b>cc</b>": "bbcc" moves to the next line whole
+    LayoutBox block;
+    LayoutBox& a = addRun(block, "aaaa bb");
+    LayoutBox& b = addBox(block, LayoutType::Inline);
+    addRun(b, "cc");
+    ZepraBrowser::layoutBlock(block, 60, 0);
+    EXPECT_EQ(lineTexts(a), (std::vector<std::string>{"aaaa", "bb"}));
+    EXPECT_FLOAT_EQ(b.x, 16);
+    EXPECT_FLOAT_EQ(b.y, 20);
+}
+
+TEST(InlineFlow, TextWrapsAroundAFloatAndThenUnderIt) {
+    LayoutBox block;
+    LayoutBox& f = addSized(block, LayoutType::Block, 50, 30);
+    f.floatType = 1;
+    LayoutBox& run = addRun(block, "aaaa bbbb cccc dddd");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_EQ(lineTexts(run), (std::vector<std::string>{"aaaa", "bbbb", "cccc dddd"}));
+    EXPECT_FLOAT_EQ(run.textLines[0].x, 50);
+    EXPECT_FLOAT_EQ(run.textLines[1].x, 50);
+    EXPECT_FLOAT_EQ(run.textLines[2].x, 0);
+}
+
+TEST(InlineFlow, FloatsNarrowTheLinesOfLaterBlocks) {
+    LayoutBox block;
+    LayoutBox& f = addSized(block, LayoutType::Block, 50, 30);
+    f.floatType = 1;
+    LayoutBox& p = addBox(block, LayoutType::Block);
+    LayoutBox& run = addRun(p, "aaaa");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_FLOAT_EQ(p.x, 0);  // the block itself goes under the float
+    EXPECT_FLOAT_EQ(p.width, 100);
+    EXPECT_FLOAT_EQ(run.x, 50);
+}
+
+TEST(InlineFlow, FloatsThatDoNotFitGoBelow) {
+    LayoutBox block;
+    LayoutBox* f[3];
+    for (auto& b : f) { b = &addSized(block, LayoutType::Block, 40, 30); b->floatType = 1; }
+    f[0]->cssHeight = ZepraBrowser::LayoutLength::px(50);
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_FLOAT_EQ(f[1]->x, 40);
+    EXPECT_FLOAT_EQ(f[2]->x, 40);  // beside the taller first one
+    EXPECT_FLOAT_EQ(f[2]->y, 30);
+}
+
+TEST(InlineFlow, BreaksAndEmptyLines) {
+    // a<br><br>b
+    LayoutBox block;
+    addRun(block, "a");
+    addBox(block, LayoutType::Inline).lineBreak = 1;
+    addBox(block, LayoutType::Inline).lineBreak = 1;
+    LayoutBox& b = addRun(block, "b");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_FLOAT_EQ(b.y, 40);
+    EXPECT_FLOAT_EQ(block.height, 60);
+}
+
+TEST(InlineFlow, AtomicInlinesSitOnTheBaseline) {
+    // Line: baseline 16 under the top of a 20px text line, 4 below it
+    LayoutBox block;
+    addRun(block, "a");
+    LayoutBox& base = addSized(block, LayoutType::InlineBlock, 10, 30);
+    LayoutBox& top = addSized(block, LayoutType::InlineBlock, 10, 10);
+    top.inlineAlign = ZepraBrowser::InlineAlign::Top;
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_FLOAT_EQ(base.y, 0);
+    EXPECT_FLOAT_EQ(top.y, 0);
+    EXPECT_FLOAT_EQ(block.children.front().y, 14);  // its baseline at 30
+    EXPECT_FLOAT_EQ(block.height, 34);
+}
+
+TEST(InlineFlow, LongWordsBreakOnlyWhenAsked) {
+    LayoutBox block;
+    LayoutBox& run = addRun(block, "aaaaaaaaaaaaaaaa");
+    ZepraBrowser::layoutBlock(block, 80, 0);
+    EXPECT_TRUE(run.textLines.empty());
+    run.wordBreak = 1;
+    ZepraBrowser::layoutBlock(block, 80, 0);
+    EXPECT_EQ(lineTexts(run), (std::vector<std::string>{"aaaaaaaaaa", "aaaaaa"}));
+}
+
+TEST(InlineFlow, IdeographsBreakWithoutSpaces) {
+    LayoutBox run;
+    run.text = "漢字。か";  // no line starts with the full stop
+    EXPECT_EQ(ZepraBrowser::wordBreaks(run, 0, run.text.size()), (std::vector<size_t>{3, 9}));
+}
+
+TEST(InlineFlow, BlockInsideAnInlineBoxSplitsItsLines) {
+    LayoutBox block;
+    LayoutBox& a = addBox(block, LayoutType::Inline);
+    addRun(a, "xx");
+    LayoutBox& inner = addSized(a, LayoutType::Block, 50, 30);
+    LayoutBox& after = addRun(a, "yy");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_FLOAT_EQ(a.y + inner.y, 20);
+    EXPECT_FLOAT_EQ(a.y + after.y, 50);
+    EXPECT_EQ(a.fragments.size(), 2u);
+    EXPECT_FLOAT_EQ(block.height, 70);
+}
+
+TEST(MarginCollapse, FirstChildsMarginGoesThroughItsParent) {
+    LayoutBox page;
+    LayoutBox& first = addSized(page, LayoutType::Block, 50, 10);
+    first.marginBottom = 20;
+    LayoutBox& parent = addBox(page, LayoutType::Block);
+    parent.marginTop = 10;
+    LayoutBox& child = addSized(parent, LayoutType::Block, 50, 10);
+    child.marginTop = 25;
+    ZepraBrowser::layoutBlock(page, 100, 0);
+    EXPECT_FLOAT_EQ(parent.y, 35);  // max(20, 10, 25) under the first
+    EXPECT_FLOAT_EQ(child.y, 0);
+    EXPECT_FLOAT_EQ(parent.height, 10);
+    parent.flowRoot = true;  // its own formatting context keeps the margin in
+    ZepraBrowser::layoutBlock(page, 100, 0);
+    EXPECT_FLOAT_EQ(parent.y, 30);
+    EXPECT_FLOAT_EQ(child.y, 25);
 }

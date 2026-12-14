@@ -131,6 +131,10 @@ bool boxBaseline(const LayoutBox& box, float& baseline) {
         return true;
     }
     if (box.isImage) return false;
+    if (box.firstBaseline >= 0) {
+        baseline = box.firstBaseline;
+        return true;
+    }
     for (const LayoutBox& child : box.children) {
         if (child.type == LayoutType::None || child.positionType == 2 || child.positionType == 3 || child.floatType) continue;
         if (boxBaseline(child, baseline)) {

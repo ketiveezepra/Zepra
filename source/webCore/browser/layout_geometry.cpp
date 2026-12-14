@@ -118,9 +118,13 @@ ElementGeometry LayoutGeometryIndex::geometryOf(const PageLayout& page, const DO
     g.hasBox = true;
     for (const Placed& p : found->second) {
         ScrollOffset s = scrollAround(p.container);
-        float x = p.x, y = p.y, w = p.box->width, h = p.box->height;
-        if (p.transformed) p.matrix.mapRect(x, y, w, h);
-        g.rects.push_back({left + x - s.x, top + y - s.y, w, h});
+        auto add = [&](float x, float y, float w, float h) {
+            if (p.transformed) p.matrix.mapRect(x, y, w, h);
+            g.rects.push_back({left + x - s.x, top + y - s.y, w, h});
+        };
+        // An inline box has a rectangle on each line (CSSOM View §6)
+        if (p.box->fragments.empty()) add(p.x, p.y, p.box->width, p.box->height);
+        for (const LayoutBox::InlineFragment& f : p.box->fragments) add(p.x + f.x, p.y + f.y, f.width, f.height);
     }
     const Placed& first = found->second.front();
     const LayoutBox& box = *first.box;
