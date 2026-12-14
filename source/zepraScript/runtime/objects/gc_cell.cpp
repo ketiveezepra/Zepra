@@ -2,7 +2,7 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file gc_cell.cpp
- * @brief Cell registry, marking and the dry run
+ * @brief Cell registry, marking, the dry run and the collector
  */
 
 #include "runtime/objects/gc_cell.hpp"
@@ -72,26 +72,28 @@ namespace {
 struct PendingBlock {
     const char* start;
     size_t size;
+    uint8_t alignLog2;  // 0: plain `new`
 };
 
 constexpr int kMaxPending = 32;
 thread_local PendingBlock t_pending[kMaxPending];
 thread_local int t_pendingCount = 0;
 
-void notePending(void* p, size_t size) {
+void notePending(void* p, size_t size, uint8_t alignLog2 = 0) {
     // Past the limit the cell simply stays unregistered (never swept)
     if (t_pendingCount < kMaxPending) {
-        t_pending[t_pendingCount++] = {static_cast<const char*>(p), size};
+        t_pending[t_pendingCount++] = {static_cast<const char*>(p), size, alignLog2};
     }
 }
 
 // Removes the pending block holding `p`, if any, and gives the bytes from
 // `p` to the block's end (a cell may sit past another base class)
-bool takePending(const void* p, size_t& size) {
+bool takePending(const void* p, size_t& size, uint8_t& alignLog2) {
     const char* c = static_cast<const char*>(p);
     for (int i = t_pendingCount - 1; i >= 0; --i) {
         if (c >= t_pending[i].start && c < t_pending[i].start + t_pending[i].size) {
             size = t_pending[i].size - static_cast<size_t>(c - t_pending[i].start);
+            alignLog2 = t_pending[i].alignLog2;
             t_pending[i] = t_pending[--t_pendingCount];
             return true;
         }
@@ -118,7 +120,9 @@ void* GCCell::operator new(std::size_t size) {
 
 void* GCCell::operator new(std::size_t size, std::align_val_t align) {
     void* p = ::operator new(size, align);
-    notePending(p, size);
+    uint8_t log2 = 0;
+    while ((size_t{1} << log2) < static_cast<size_t>(align)) ++log2;
+    notePending(p, size, log2);
     return p;
 }
 
@@ -134,7 +138,9 @@ void GCCell::operator delete(void* p, std::align_val_t align) noexcept {
 
 GCCell::GCCell() noexcept {
     size_t size = 0;
-    if (t_pendingCount > 0 && takePending(this, size)) {
+    uint8_t alignLog2 = 0;
+    if (t_pendingCount > 0 && takePending(this, size, alignLog2)) {
+        gcAlignLog2_ = alignLog2;
         CellHeap::current().link(this, size);
     }
 }
@@ -199,7 +205,12 @@ void CellHeap::traceRegisteredRoots(Tracer& tracer) const {
 
 CellHeap& CellHeap::current() {
     // Never destroyed: cells may unregister during exit or after the thread ends
-    thread_local CellHeap* heap = new CellHeap();
+    thread_local CellHeap* heap = [] {
+        auto* h = new CellHeap();
+        const char* gc = std::getenv("ZEPRA_GC");
+        h->freeing_ = !(gc && std::strcmp(gc, "0") == 0);
+        return h;
+    }();
     return *heap;
 }
 
@@ -213,6 +224,8 @@ void CellHeap::link(GCCell* cell, size_t size) {
     first_ = cell;
     ++count_;
     bytes_ += size;
+    allocatedSince_ += size;
+    if (bytes_ > peakBytes_) peakBytes_ = bytes_;
 }
 
 void CellHeap::unlink(GCCell* cell) {
@@ -381,10 +394,96 @@ unsigned CellHeap::stressInterval() {
 }
 
 void CellHeap::taskBoundary() {
-    if (!verifyMode()) return;
     unsigned every = stressInterval();
-    if (every == 0 || ++boundaries_ % every != 0) return;
-    collectForVerify();
+    if (verifyMode()) {
+        if (every != 0 && ++boundaries_ % every == 0) collectForVerify();
+        return;
+    }
+    if (!freeing_) return;
+    bool due = every != 0 ? ++boundaries_ % every == 0 : allocatedSince_ >= trigger_;
+    if (due) collect();
+}
+
+CellHeap::Collection CellHeap::collect() {
+    using Clock = std::chrono::steady_clock;
+    auto started = Clock::now();
+    Collection result;
+    std::vector<GCCell*> dead;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        // Roots: the registered sources, and every pinned cell
+        Tracer tracer;
+        traceRegisteredRoots(tracer);
+        for (GCCell* c = first_; c; c = c->gcNext_) {
+            if (!c->gcCollectable_) tracer.cell(c);
+        }
+        tracer.drain();
+
+        // Weak step: live cells drop entries whose cell is about to be freed
+        WeakSweep weak;
+        for (GCCell* live = first_; live; live = live->gcNext_) {
+            if (live->gcMarked_) live->sweepWeak(weak);
+        }
+        for (const GCCell* m : tracer.markedByValue_) const_cast<GCCell*>(m)->sweepWeak(weak);
+
+        // Unlink the dead: from here no heap knows them
+        GCCell* c = first_;
+        while (c) {
+            GCCell* next = c->gcNext_;
+            ++result.cells;
+            if (c->gcMarked_) {
+                c->gcMarked_ = false;
+            } else {
+                if (c->gcPrev_) c->gcPrev_->gcNext_ = c->gcNext_;
+                else first_ = c->gcNext_;
+                if (c->gcNext_) c->gcNext_->gcPrev_ = c->gcPrev_;
+                c->gcPrev_ = c->gcNext_ = nullptr;
+                c->heap_ = nullptr;
+                --count_;
+                bytes_ -= c->gcSize_;
+                result.sweptBytes += c->gcSize_;
+                dead.push_back(c);
+            }
+            c = next;
+        }
+        for (const GCCell* m : tracer.markedByValue_) m->gcMarked_ = false;
+
+        result.swept = dead.size();
+        allocatedSince_ = 0;
+        trigger_ = std::max(kMinTriggerBytes, bytes_ / 2);
+        ++collections_;
+    }
+    auto marked = Clock::now();
+
+    // Finalize all, then free all: a destructor may read another dead cell
+    struct Block { void* start; uint8_t alignLog2; };
+    std::vector<Block> blocks;
+    blocks.reserve(dead.size());
+    for (GCCell* c : dead) {
+        blocks.push_back({dynamic_cast<void*>(c), c->gcAlignLog2_});
+    }
+    for (GCCell* c : dead) c->~GCCell();
+    auto finalized = Clock::now();
+    for (const Block& b : blocks) {
+        if (b.alignLog2) ::operator delete(b.start, std::align_val_t{size_t{1} << b.alignLog2});
+        else ::operator delete(b.start);
+        ++freedCells_;
+    }
+
+    auto done = Clock::now();
+    using Ms = std::chrono::duration<double, std::milli>;
+    result.markMilliseconds = Ms(marked - started).count();
+    result.finalizeMilliseconds = Ms(finalized - marked).count();
+    result.milliseconds = Ms(done - started).count();
+    if (envNumber("ZEPRA_GC_LOG", 0)) {
+        std::fprintf(stderr, "[GC] freed %zu of %zu cells (%zu KB) in %.2f ms "
+                     "(mark %.2f, finalize %.2f), %zu KB live, next at +%zu KB\n",
+                     result.swept, result.cells, result.sweptBytes / 1024, result.milliseconds,
+                     result.markMilliseconds, result.finalizeMilliseconds, bytes_ / 1024,
+                     trigger_ / 1024);
+    }
+    return result;
 }
 
 const char* CellHeap::sweptKindAt(const void* address) const {

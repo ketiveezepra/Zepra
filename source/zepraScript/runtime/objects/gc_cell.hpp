@@ -8,8 +8,10 @@
  * `new` registers in its thread's CellHeap; one that lives by value (on the
  * stack, as a member, in a static) never registers and is never swept.
  *
- * Step 1.4a of the beta plan: cells are registered and traced, and a dry run
- * reports what a collection would free. Nothing is freed yet.
+ * Cells start pinned: never freed, and traced as roots. A cell marked
+ * collectable() is freed by a collection once nothing reaches it (step 1.4e
+ * of the beta plan: the cells bytecode makes; other kinds migrate later).
+ * ZEPRA_GC=0 turns freeing off.
  */
 
 #include <cstddef>
@@ -94,6 +96,11 @@ public:
     /// True for a cell made with `new` and so known to its heap
     bool isGCRegistered() const { return heap_ != nullptr; }
 
+    /// A registered cell becomes collectable: a collection frees it once
+    /// nothing reaches it. Unmarked cells are pinned (roots, never freed).
+    void setGCCollectable() { if (heap_) gcCollectable_ = true; }
+    bool isGCCollectable() const { return gcCollectable_; }
+
 protected:
     GCCell() noexcept;
     // A copy is a new cell: it never takes over the original's registration
@@ -116,7 +123,17 @@ private:
     uint32_t gcSize_ = 0;               // from this cell to the end of its block
     mutable bool gcMarked_ = false;
     bool gcSwept_ = false;              // verify mode: swept, poisoned, never freed
+    bool gcCollectable_ = false;        // freed once unreachable; otherwise pinned
+    uint8_t gcAlignLog2_ = 0;           // over-aligned `new`: log2 of the alignment
 };
+
+/// Marks a cell just made with `new` collectable (see GCCell). Only for a
+/// cell nothing in C++ keeps without a root.
+template<typename T>
+T* collectable(T* cell) {
+    if (cell) cell->setGCCollectable();
+    return cell;
+}
 
 /// The cell a value holds (an object or a string), or null
 const GCCell* cellOf(const Value& value);
@@ -247,10 +264,22 @@ public:
 
     struct Collection {
         size_t cells = 0;
-        size_t swept = 0;
+        size_t swept = 0;        // freed (or, in verify mode, poisoned)
         size_t sweptBytes = 0;
-        double milliseconds = 0;
+        double milliseconds = 0; // the whole pause
+        double markMilliseconds = 0;
+        double finalizeMilliseconds = 0;
     };
+
+    /**
+     * @brief Frees every collectable cell nothing reaches
+     *
+     * Marks from the registered roots and every pinned cell, lets live cells
+     * drop dead weak entries, then runs the destructors of all dead cells
+     * before freeing any of them, so no destructor sees freed memory. Only
+     * at a task boundary: no script runs and no C++ frame holds a JS value.
+     */
+    Collection collect();
 
     /**
      * @brief Verify mode (ZEPRA_GC_VERIFY=1): marks from the registered roots
@@ -262,12 +291,31 @@ public:
      */
     Collection collectForVerify();
 
-    /// A task boundary: no script runs on this thread. With ZEPRA_GC_VERIFY=1
-    /// and ZEPRA_GC_STRESS=N, every Nth boundary collects for verify.
+    /// A task boundary: no script runs on this thread. Collects when the
+    /// bytes allocated since the last collection pass the trigger, or with
+    /// ZEPRA_GC_STRESS=N at every Nth boundary. With ZEPRA_GC_VERIFY=1 it
+    /// collects for verify instead (every Nth boundary).
     void taskBoundary();
 
     static bool verifyMode();
     static unsigned stressInterval();
+
+    /// Freeing is on unless ZEPRA_GC=0; tests may switch it
+    bool freeingEnabled() const { return freeing_; }
+    void setFreeingEnabled(bool on) { freeing_ = on; }
+
+    /// The trigger: a collection is due once this many bytes were allocated
+    /// since the last one. 8 MB, then half the live size after each
+    /// collection (the heap may grow to 1.5x what survived).
+    size_t triggerBytes() const { return trigger_; }
+    size_t allocatedSinceCollection() const { return allocatedSince_; }
+    static constexpr size_t kMinTriggerBytes = 8u << 20;
+
+    /// Totals since the thread started
+    size_t collections() const { return collections_; }
+    size_t freedCells() const { return freedCells_; }
+    size_t peakBytes() const { return peakBytes_; }
+    void resetPeakBytes() { std::lock_guard<std::mutex> lock(mutex_); peakBytes_ = bytes_; }
 
     /// The kind of a cell swept in verify mode that holds `address`, or null
     const char* sweptKindAt(const void* address) const;
@@ -284,6 +332,12 @@ private:
 
     RootSource* firstRoot_ = nullptr;
     unsigned boundaries_ = 0;
+    bool freeing_ = true;
+    size_t trigger_ = kMinTriggerBytes;
+    size_t allocatedSince_ = 0;
+    size_t collections_ = 0;
+    size_t freedCells_ = 0;
+    size_t peakBytes_ = 0;
     std::map<const char*, std::pair<size_t, std::string>> swept_;  // start -> (size, kind)
 
     mutable std::mutex mutex_;

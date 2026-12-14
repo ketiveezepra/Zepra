@@ -362,3 +362,144 @@ TEST_F(GCVerifyDeathTest, WeakEntriesAndRefsDropDeadCells) {
         std::exit(ok ? 0 : 1);
     }, ::testing::ExitedWithCode(0), "");
 }
+
+// =============================================================================
+// Freeing (step 1.4e): collectable cells nothing reaches are freed at task
+// boundaries; pinned cells are roots. All destructors run before any free.
+// =============================================================================
+
+namespace gctest {
+
+// Records its destruction, and what it could still read of its peer then
+struct Finalized : public Object {
+    static std::vector<const void*>& destroyed() { static std::vector<const void*> d; return d; }
+    // freedCells() as each destructor ran: unchanged while finalizers run
+    static std::vector<size_t>& freedSeen() { static std::vector<size_t> f; return f; }
+    static std::vector<int>& peerMarks() { static std::vector<int> m; return m; }
+
+    Finalized* peer = nullptr;
+    int mark = 0x5EED;
+    char pad[256] = {};
+
+    ~Finalized() override {
+        destroyed().push_back(this);
+        freedSeen().push_back(CellHeap::current().freedCells());
+        if (peer) peerMarks().push_back(peer->mark);  // ASan: must not be freed yet
+        mark = 0;
+    }
+    void trace(Tracer& t) const override { Object::trace(t); t.cell(peer); }
+
+    static bool wasDestroyed(const void* p) {
+        for (const void* d : destroyed()) if (d == p) return true;
+        return false;
+    }
+    static void reset() { destroyed().clear(); freedSeen().clear(); peerMarks().clear(); }
+};
+
+} // namespace gctest
+
+using gctest::Finalized;
+
+TEST(GCFreeing, FreesUnreachableCollectableCellsAndKeepsTheRest) {
+    Finalized::reset();
+    auto* pinned = new Finalized();                       // never freed: a root
+    auto* keptByPinned = collectable(new Finalized());
+    pinned->peer = keptByPinned;
+    auto* rooted = collectable(new Finalized());
+    GCRoot<Finalized> root(rooted);
+    auto* garbage = collectable(new Finalized());
+    auto* garbageCycle = collectable(new Finalized());
+    garbage->peer = garbageCycle;
+    garbageCycle->peer = garbage;
+
+    CellHeap::Collection run = CellHeap::current().collect();
+    EXPECT_GE(run.swept, 2u);
+    EXPECT_TRUE(Finalized::wasDestroyed(garbage));
+    EXPECT_TRUE(Finalized::wasDestroyed(garbageCycle));
+    EXPECT_FALSE(Finalized::wasDestroyed(pinned));
+    EXPECT_FALSE(Finalized::wasDestroyed(keptByPinned));
+    EXPECT_FALSE(Finalized::wasDestroyed(rooted));
+    EXPECT_EQ(keptByPinned->mark, 0x5EED);
+    EXPECT_EQ(rooted->mark, 0x5EED);
+    EXPECT_TRUE(CellHeap::current().contains(keptByPinned));
+}
+
+TEST(GCFreeing, EveryFinalizerRunsBeforeAnyCellIsFreed) {
+    Finalized::reset();
+    CellHeap& heap = CellHeap::current();
+    heap.collect();  // nothing else dies in the next collection
+    Finalized::reset();
+    // Dead cells whose destructors read each other
+    std::vector<Finalized*> ring;
+    for (int i = 0; i < 64; ++i) ring.push_back(collectable(new Finalized()));
+    for (size_t i = 0; i < ring.size(); ++i) ring[i]->peer = ring[(i + 1) % ring.size()];
+
+    size_t freedBefore = heap.freedCells();
+    heap.collect();
+    ASSERT_EQ(Finalized::destroyed().size(), ring.size());
+    for (size_t seen : Finalized::freedSeen()) EXPECT_EQ(seen, freedBefore);
+    for (int m : Finalized::peerMarks()) EXPECT_TRUE(m == 0x5EED || m == 0);
+    EXPECT_EQ(heap.freedCells(), freedBefore + Finalized::destroyed().size());
+}
+
+TEST(GCFreeing, TheTriggerAndTheOffSwitch) {
+    Finalized::reset();
+    CellHeap& heap = CellHeap::current();
+    heap.collect();
+    EXPECT_GE(heap.triggerBytes(), CellHeap::kMinTriggerBytes);
+
+    // Below the trigger a boundary frees nothing
+    auto* early = collectable(new Finalized());
+    if (CellHeap::stressInterval() == 0) {
+        heap.taskBoundary();
+        EXPECT_FALSE(Finalized::wasDestroyed(early));
+    }
+
+    // Switched off: past the trigger, still nothing
+    heap.setFreeingEnabled(false);
+    while (heap.allocatedSinceCollection() < heap.triggerBytes()) collectable(new Finalized());
+    heap.taskBoundary();
+    EXPECT_TRUE(Finalized::destroyed().empty());
+
+    // Back on: the next boundary collects
+    heap.setFreeingEnabled(true);
+    heap.taskBoundary();
+    EXPECT_TRUE(Finalized::wasDestroyed(early));
+    EXPECT_EQ(heap.allocatedSinceCollection(), 0u);
+}
+
+// The plan's probe, smaller: short-lived literals, closures and strings in
+// 30 tasks; what survives across tasks keeps its contents
+TEST_F(GCCellScript, ShortLivedCellsAreFreedBetweenTasks) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    heap.collect();
+    heap.resetPeakBytes();
+    size_t start = heap.bytes();
+    size_t freedBefore = heap.freedCells();
+
+    run("var kept = []; var total = 0;"
+        "function batch(n) {"
+        "  for (var i = 0; i < 10000; i++) {"
+        "    let o = {id: i, tag: 'b' + n + '-' + i, pair: [i, n]};"
+        "    let get = function () { return o.id + n; };"
+        "    total += get() - n + o.pair.length;"
+        "    if (i % 5000 === 0) kept.push({o: o, get: get, s: `${o.tag}!`});"
+        "  }"
+        "}"
+        "for (var b = 0; b < 30; b++) {"
+        "  (function (n) { Promise.resolve().then(function () { batch(n); }); })(b);"
+        "}");
+    run("var check = kept.length + ':' + kept.map(function (k) {"
+        "  return k.o.id + '/' + k.get() + '/' + k.s; }).slice(0, 3).join(',') + ':' + total;");
+
+    EXPECT_EQ(vm_.getGlobal("check").toString(),
+              "60:0/0/b0-0!,5000/5000/b0-5000!,0/1/b1-0!:1500450000");
+    EXPECT_GT(heap.freedCells() - freedBefore, 1000000u);
+    // A batch leaves about 25 MB of cells: without freeing the heap grows by
+    // all 30 (750 MB); with it, by the trigger (8 MB, or half the live heap
+    // other tests left) plus about one batch: collections run only between
+    // tasks until 1.4e2
+    EXPECT_LT(heap.peakBytes() - start, heap.triggerBytes() + (32u << 20))
+        << "peak " << (heap.peakBytes() >> 20) << " MB from " << (start >> 20) << " MB";
+}

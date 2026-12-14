@@ -755,7 +755,13 @@ void VM::dispatch(Opcode op) {
             Value a = pop();
             if (a.isObject()) a = toPrimitiveWithHint(a, "default");
             if (b.isObject()) b = toPrimitiveWithHint(b, "default");
-            push(Value::add(a, b));
+            Value sum = Value::add(a, b);
+            // A string made by the concatenation (not one of the operands)
+            if (sum.isString() && !(a.isString() && a.asString() == sum.asString()) &&
+                !(b.isString() && b.asString() == sum.asString())) {
+                collectable(sum.asString());
+            }
+            push(sum);
             break;
         }
 
@@ -1045,7 +1051,7 @@ void VM::dispatch(Opcode op) {
             uint32_t funcIdx = readShort();
             uint32_t upvalueCount = readShort();
             auto* fnTemplate = static_cast<Function*>(chunk_->constant(funcIdx).asObject());
-            Function* closure = fnTemplate->instantiateClosure();
+            Function* closure = collectable(fnTemplate->instantiateClosure());
 
             VMCallFrame& frame = currentFrame();
             for (uint16_t i = 0; i < upvalueCount; i++) {
@@ -1124,12 +1130,13 @@ void VM::dispatch(Opcode op) {
         // Object creation
         case Opcode::OP_CREATE_ARRAY: {
             uint32_t count = readShort();
-            push(Value::object(new Array(takeArguments(count))));
+            // Cells bytecode makes are collectable (1.4e); others stay pinned
+            push(Value::object(collectable(new Array(takeArguments(count)))));
             break;
         }
 
         case Opcode::OP_CREATE_OBJECT: {
-            Object* obj = new Object();
+            Object* obj = collectable(new Object());
             obj->setPrototype(intrinsic(Intrinsic::Object));
             push(Value::object(obj));
             break;
@@ -2323,10 +2330,10 @@ void VM::pushArguments(Function* fn, const std::vector<Value>& args) {
     if (layout->hasRest) {
         std::vector<Value> rest;
         if (args.size() > fixed) rest.assign(args.begin() + static_cast<std::ptrdiff_t>(fixed), args.end());
-        push(Value::object(new Array(std::move(rest))));
+        push(Value::object(collectable(new Array(std::move(rest)))));
     }
     if (layout->hasArgumentsSlot) {
-        push(layout->usesArguments ? Value::object(new Array(args)) : Value::undefined());
+        push(layout->usesArguments ? Value::object(collectable(new Array(args))) : Value::undefined());
     }
 }
 
@@ -2860,7 +2867,7 @@ bool VM::iteratorStep(const Value& iterator, Value& value) {
 RuntimeUpvalue* VM::captureUpvalue(Value* local) {
     // One upvalue per stack slot, shared by every closure over it
     auto [it, inserted] = openUpvalues_.try_emplace(local, nullptr);
-    if (inserted) it->second = new RuntimeUpvalue(local);
+    if (inserted) it->second = collectable(new RuntimeUpvalue(local));
     return it->second;
 }
 
