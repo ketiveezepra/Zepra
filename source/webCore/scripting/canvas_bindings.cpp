@@ -66,13 +66,13 @@ void defineHidden(Object* obj, const std::string& name, Value value) {
 }
 
 void method(Object* obj, const char* name, size_t arity, NativeFn fn) {
-    defineHidden(obj, name, Value::object(createNativeFunction(name, std::move(fn), arity)));
+    defineHidden(obj, name, Value::object(retaining(createNativeFunction(name, std::move(fn), arity), obj)));
 }
 
 void accessor(Object* obj, const std::string& name, NativeFn getter, NativeFn setter) {
     PropertyDescriptor desc;
-    desc.getter = Value::object(createNativeFunction("get " + name, std::move(getter), 0));
-    if (setter) desc.setter = Value::object(createNativeFunction("set " + name, std::move(setter), 1));
+    desc.getter = Value::object(retaining(createNativeFunction("get " + name, std::move(getter), 0), obj));
+    if (setter) desc.setter = Value::object(retaining(createNativeFunction("set " + name, std::move(setter), 1), obj));
     desc.attributes = PropertyAttribute::Configurable | PropertyAttribute::Enumerable;
     obj->defineProperty(name, desc);
 }
@@ -406,6 +406,7 @@ CanvasRegistry::CanvasRegistry(VM* vm, Object* window) : vm_(vm) {
     // Interface objects with prototypes: polyfills patch
     // Path2D.prototype.roundRect (Twitch read it from an undefined prototype)
     auto* path2dProto = new Object();
+    root_->set("path2dPrototype", Value::object(path2dProto));   // Path2D's natives capture it
     root_->set("path2dPrototype", Value::object(path2dProto));
     context2dPrototype_ = new Object();
     root_->set("context2dPrototype", Value::object(context2dPrototype_));

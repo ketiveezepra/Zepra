@@ -31,7 +31,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace Zepra::Runtime { class Object; class Function; class VM; class FunctionCallInfo; class Promise; }
+namespace Zepra::Runtime { class Object; class Function; class VM; class FunctionCallInfo; class Promise; class Tracer; }
 
 namespace Zepra::WebCore {
 
@@ -96,6 +96,8 @@ public:
     void report(const std::exception& e);
 
     Zepra::Runtime::VM* vm() const { return vm_; }
+    /// The definitions and the whenDefined() promises
+    void traceRoots(Zepra::Runtime::Tracer& tracer) const;
 
 private:
     class Sink;

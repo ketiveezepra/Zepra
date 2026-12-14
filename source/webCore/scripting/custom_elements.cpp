@@ -66,6 +66,18 @@ struct ReactionState {
 
 ReactionState& reactionState() {
     static ReactionState state;
+    // Queued elements and their reactions' callbacks and arguments are roots
+    static RootTracer roots([](Tracer& tracer) {
+        for (const auto& queue : state.elementQueues) tracer.cells(queue);
+        tracer.cells(state.backupQueue);
+        for (const auto& [wrapper, reactions] : state.reactions) {
+            tracer.cell(wrapper);
+            for (const Reaction& r : reactions) {
+                tracer.value(r.callback);
+                tracer.values(r.args);
+            }
+        }
+    });
     return state;
 }
 
@@ -188,6 +200,18 @@ private:
 
 CustomElements::CustomElements(DOMBindings& bindings, VM* vm)
     : bindings_(bindings), vm_(vm), sink_(std::make_unique<Sink>(*this)) {}
+
+void CustomElements::traceRoots(Tracer& tracer) const {
+    for (const auto& [_, d] : definitions_) {
+        tracer.cell(d->constructor);
+        tracer.cell(d->prototype);
+        tracer.value(d->connectedCallback);
+        tracer.value(d->disconnectedCallback);
+        tracer.value(d->adoptedCallback);
+        tracer.value(d->attributeChangedCallback);
+    }
+    for (const auto& [_, promise] : whenDefined_) tracer.cell(promise);
+}
 
 CustomElements::~CustomElements() {
     // Reactions of this page must not run after it

@@ -94,6 +94,11 @@ protected:
     GCCell(const GCCell&) noexcept : GCCell() {}
     GCCell& operator=(const GCCell&) noexcept { return *this; }
 
+public:
+    /// Verify mode: a collection swept (poisoned) this cell. Only the header
+    /// may be read then, so weak lists check this before touching a cell.
+    bool gcSwept() const { return gcSwept_; }
+
 private:
     friend class CellHeap;
     friend class Tracer;
@@ -142,6 +147,24 @@ public:
 
 private:
     std::function<void(Tracer&)> trace_;
+};
+
+/// Cells kept alive for as long as their holder lives (a realm's prototypes
+/// and singletons that native code captured)
+class KeptCells final : public RootSource {
+public:
+    KeptCells() = default;
+    KeptCells(const KeptCells&) = delete;
+    KeptCells& operator=(const KeptCells&) = delete;
+    template<typename T>
+    T* keep(T* cell) {
+        if (cell) cells_.push_back(cell);
+        return cell;
+    }
+    void traceRoots(Tracer& tracer) const override { tracer.cells(cells_); }
+
+private:
+    std::vector<const GCCell*> cells_;
 };
 
 /// One cell kept alive by C++ (a cached prototype, a holder's field)

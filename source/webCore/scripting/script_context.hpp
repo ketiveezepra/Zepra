@@ -8,6 +8,7 @@
 #include "browser/dom.hpp"
 #include "browser/event.hpp"
 #include "scripting/console_format.hpp"
+#include "runtime/objects/gc_cell.hpp"
 #include <string>
 #include <functional>
 #include <vector>
@@ -519,6 +520,13 @@ private:
 
     // JS functions passed to setTimeout/setInterval/requestAnimationFrame are
     // kept in a hidden global object so the garbage collector keeps them alive
+    // GC roots: the stores and objects below, and the realm's singletons
+    // that native functions captured (keep())
+    Zepra::Runtime::KeptCells kept_;
+    Zepra::Runtime::RootTracer gcRoots_{[this](Zepra::Runtime::Tracer& t) { traceRoots(t); }};
+    void traceRoots(Zepra::Runtime::Tracer& tracer) const;
+    template<typename T>
+    T* keep(T* cell) { return kept_.keep(cell); }
     Zepra::Runtime::Object* callbackStore_ = nullptr;
     Zepra::Runtime::Object* globalObject_ = nullptr;  // the engine's built-ins (Object, Array, JSON, ...)
     std::vector<int> animationFrameQueue_;

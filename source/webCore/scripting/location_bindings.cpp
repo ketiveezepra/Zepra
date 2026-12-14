@@ -86,7 +86,7 @@ void ScriptContext::navigateFromScript(const std::string& url, NavigationKind ki
 }
 
 void ScriptContext::setupLocationAndHistory(Object* windowObj) {
-    auto* location = new Object();
+    auto* location = keep(new Object());
 
     // Resolves `text` against the page and navigates there
     auto go = [this](const std::string& text, NavigationKind kind) {

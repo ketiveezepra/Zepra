@@ -223,6 +223,11 @@ if(TARGET webcore)
         target_link_libraries(webcore_dom_bindings_tests pthread)
     endif()
     add_test(NAME WebCoreDomBindingsTests COMMAND webcore_dom_bindings_tests)
+    # The same tests with a verify collection at every task boundary (beta
+    # plan step 1.4c): a swept wrapper or DOM object reached again aborts
+    add_test(NAME WebCoreDomBindingsTestsGCVerify COMMAND webcore_dom_bindings_tests)
+    set_tests_properties(WebCoreDomBindingsTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
 
     # Dedicated workers: messages, structured clone, errors, terminate, importScripts
     add_executable(webcore_worker_tests webcore_worker_tests.cpp)

@@ -20,7 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace Zepra::Runtime { class Object; class Function; class Value; class VM; }
+namespace Zepra::Runtime { class Object; class Function; class Value; class VM; class Tracer; }
 
 namespace Zepra::WebCore {
 
@@ -39,6 +39,10 @@ public:
                    DOMNode* previousSibling, DOMNode* nextSibling) override;
     void attribute(DOMElement* element, const std::string& name, const std::string* oldValue) override;
     void characterData(DOMNode* node, const std::string& oldValue) override;
+
+    /// Every observer and its pending records (an observer is never
+    /// dropped once made)
+    void traceRoots(Zepra::Runtime::Tracer& tracer) const;
 
 private:
     struct Options {
