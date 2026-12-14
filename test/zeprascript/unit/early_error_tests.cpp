@@ -250,3 +250,20 @@ TEST(EarlyErrors, AccessorsTakeTheRightParameters) {
     EXPECT_TRUE(Accepts("var o = { set s(v = 1) {}, set t({ a }) {}, m(a, b) {} };"));
     EXPECT_TRUE(Accepts("var o = { get: 1, set: 2, get get() { return 1 } };"));
 }
+
+TEST(EarlyErrors, ACatchParameterBindsEachNameOnce) {
+    // The duplicate is an error in sloppy code too, unlike a duplicate
+    // function parameter
+    EXPECT_TRUE(Rejects("try {} catch ([a, a]) {}", "Duplicate binding 'a'"));
+    EXPECT_TRUE(Rejects("try {} catch ({ a, b: a }) {}", "Duplicate binding 'a'"));
+    EXPECT_TRUE(Rejects("try {} catch ([a, { a }]) {}", "Duplicate binding 'a'"));
+    EXPECT_TRUE(Rejects("\"use strict\"; try {} catch (eval) {}", "Cannot bind 'eval'"));
+    EXPECT_TRUE(Rejects("\"use strict\"; try {} catch ({ eval }) {}", "Cannot bind 'eval'"));
+    // Different names, and the same name at different depths of one pattern
+    EXPECT_TRUE(Accepts("try {} catch ([a, b]) {}"));
+    EXPECT_TRUE(Accepts("try {} catch ({ a, b: c }) {}"));
+    EXPECT_TRUE(Accepts("try {} catch ({ a: { b }, c: [d] }) {}"));
+    EXPECT_TRUE(Accepts("try {} catch ([a = 1, ...rest]) {}"));
+    EXPECT_TRUE(Accepts("try {} catch (e) {}"));
+    EXPECT_TRUE(Accepts("try {} catch {}"));
+}

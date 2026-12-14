@@ -437,3 +437,19 @@ TEST_F(LanguageGaps, AccessorsAreNamedGetAndSet) {
                   "     Object.getOwnPropertyDescriptor(C, 's').get.name].join(',');"),
               "get g,set g,get p,set p,m,get s");
 }
+
+TEST_F(LanguageGaps, ACatchParameterCanBeAPattern) {
+    EXPECT_EQ(run("try { throw {message:'m',code:7} } catch ({message,code}) { r=message+':'+code }"),
+              "m:7");
+    EXPECT_EQ(run("try { throw [1,2,3] } catch ([a,,c]) { r=a+','+c }"), "1,3");
+    EXPECT_EQ(run("try { throw {} } catch ({x = 'dflt'}) { r=x }"), "dflt");
+    EXPECT_EQ(run("try { throw {a:{b:5}} } catch ({a:{b}}) { r=b }"), "5");
+    EXPECT_EQ(run("try { throw [1,2,3] } catch ([h,...rest]) { r=h+'/'+rest.join('') }"), "1/23");
+    // The binding stays inside the catch block
+    EXPECT_EQ(run("var message='outer'; try { throw {message:'inner'} } catch ({message}) {}"
+                  " r=message;"), "outer");
+    // A pattern still runs the finally block, and an identifier still works
+    EXPECT_EQ(run("try { try { throw {q:1} } catch ({q}) { r='q'+q } finally { r+=',fin' } }"
+                  " catch (e) { r='outer' }"), "q1,fin");
+    EXPECT_EQ(run("try { throw new Error('plain') } catch (e) { r=e.message }"), "plain");
+}

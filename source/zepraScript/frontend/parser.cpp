@@ -223,15 +223,18 @@ bool Parser::isStrictReservedWord(const std::string& name) {
 // A name in a binding position: a declaration, a parameter, a catch
 // parameter, or a function or class name.
 void Parser::checkBindingName(const Token& token) {
-    const std::string& name = token.value;
+    checkBindingName(token.value, token.start);
+}
+
+void Parser::checkBindingName(const std::string& name, const SourceLocation& where) {
     if (!strict_) return;
     // Strict code may not bind these, however the name is spelled
     if (name == "eval" || name == "arguments") {
-        earlyError(token, "Cannot bind '" + name + "' in strict mode");
+        earlyError(where, "Cannot bind '" + name + "' in strict mode");
         return;
     }
     if (isStrictReservedWord(name) || name == "let" || name == "static" || name == "yield") {
-        earlyError(token, "'" + name + "' is a reserved word in strict mode");
+        earlyError(where, "'" + name + "' is a reserved word in strict mode");
     }
 }
 
@@ -1302,9 +1305,22 @@ StmtPtr Parser::parseTryStatement() {
         handler = std::make_unique<CatchClause>();
         
         if (match(TokenType::LeftParen)) {
-            Token param = consume(TokenType::Identifier, "Expected catch parameter");
-            checkBindingName(param);
-            handler->param = param.value;
+            handler->param = parseBindingPattern();
+            // A catch parameter may not bind the same name twice, in strict
+            // code or sloppy: `catch ([a, a])` is an error either way.
+            std::vector<std::pair<std::string, SourceLocation>> names;
+            collectBoundNames(handler->param.get(), names);
+            for (size_t i = 0; i < names.size(); ++i) {
+                checkBindingName(names[i].first, names[i].second);
+                for (size_t j = 0; j < i; ++j) {
+                    if (names[j].first == names[i].first) {
+                        earlyError(names[i].second,
+                                   "Duplicate binding '" + names[i].first +
+                                   "' in catch parameter");
+                        break;
+                    }
+                }
+            }
             consume(TokenType::RightParen, "Expected ')' after catch parameter");
         }
         

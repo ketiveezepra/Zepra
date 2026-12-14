@@ -143,6 +143,7 @@ private:
     void earlyError(const SourceLocation& loc, const std::string& message);
     static bool isStrictReservedWord(const std::string& name);
     void checkBindingName(const Token& token);          // a name being declared
+    void checkBindingName(const std::string& name, const SourceLocation& where);
     void checkAccessorParameters(const std::vector<FunctionParam>& params, bool isGetter,
                                  bool isSetter, const SourceLocation& where);
     void checkLegacyOctal(const Token& token);

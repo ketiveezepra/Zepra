@@ -1249,10 +1249,12 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
     beginScope();
     if (stmt->handler()) {
         const auto* handler = stmt->handler();
-        if (handler->param.empty()) {
+        if (!handler->param) {
             emit(Opcode::OP_POP);
         } else {
-            declareVariable(handler->param, false);
+            // The exception is on the stack: an identifier parameter becomes
+            // the local, a pattern is taken apart like any let binding.
+            emitBinding(handler->param.get(), BindingKind::Let);
         }
         // The catch block's completion replaces the try block's
         resetCompletion();

@@ -850,7 +850,9 @@ private:
  * @brief Catch clause
  */
 struct CatchClause {
-    std::string param;
+    // The binding, or null for `catch { }`. An identifier or a pattern:
+    // `catch ({ message })` and `catch ([first])` are both legal.
+    ExprPtr param;
     std::unique_ptr<BlockStmt> body;
     SourceLocation location;
 };
