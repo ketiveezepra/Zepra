@@ -353,6 +353,46 @@ std::string getContentType(const std::string& path);
 // The user's settings (search engine, home page, ...), saved in the profile folder
 static ZepraBrowser::UserData::Settings g_settings;
 
+// Crash recovery: the open tabs are saved while browsing (session.tsv in the
+// profile). After a run that did not quit normally, the start page offers
+// them back; zepra://restore-session reopens them.
+static constexpr const char* kRestoreSessionUrl = "zepra://restore-session";
+static ZepraBrowser::UserData::Session g_restoreOffer;
+static std::string g_savedSessionText;
+
+static std::string sessionPath() { return ZepraBrowser::UserData::profileDir() + "/session.tsv"; }
+static std::string sessionRestorePath() { return ZepraBrowser::UserData::profileDir() + "/session-restore.tsv"; }
+
+static void saveSession(bool cleanExit, bool force) {
+    ZepraBrowser::UserData::Session session;
+    session.cleanExit = cleanExit;
+    for (const Tab& tab : g_tabs) {
+        if (tab.id == g_activeTabId) session.activeIndex = session.tabs.size();
+        const std::string& url = tab.pendingLoad && !tab.pendingUrl.empty() ? tab.pendingUrl : tab.url;
+        session.tabs.push_back({url, tab.title});
+    }
+    std::string text = session.serialize();
+    if (!force && text == g_savedSessionText) return;
+    if (ZepraBrowser::UserData::writeFileAtomic(sessionPath(), text)) g_savedSessionText = std::move(text);
+}
+
+// The start page with the restore offer above the search box
+static std::string withRestoreOffer(std::string html) {
+    if (g_restoreOffer.tabs.empty()) return html;
+    size_t body = html.find("<body");
+    size_t open = body == std::string::npos ? std::string::npos : html.find('>', body);
+    if (open == std::string::npos) return html;
+    size_t n = g_restoreOffer.tabs.size();
+    std::string banner =
+        "<div class=\"restore-session\" style=\"display:flex;align-items:center;gap:16px;width:876px;"
+        "margin:0 auto 24px auto;padding:14px 22px;background:#F7E6FA;border-radius:16px\">"
+        "<span style=\"flex:1\">Zepra didn't close properly last time.</span>"
+        "<a href=\"" + std::string(kRestoreSessionUrl) + "\" style=\"padding:8px 18px;background:#8A54DE;color:#FFFFFF;"
+        "border-radius:18px;text-decoration:none\">Restore " + std::to_string(n) + (n == 1 ? " tab" : " tabs") + "</a></div>";
+    html.insert(open + 1, banner);
+    return html;
+}
+
 // Search URL for a query on the chosen search engine
 std::string getSearchUrl(const std::string& query) {
     using namespace ZepraBrowser::UserData;
@@ -5478,6 +5518,7 @@ void render() {
     if (++suspender_frame_counter >= 60) {
         suspender_frame_counter = 0;
         g_tabSuspender.tick();
+        saveSession(false, false);
         // Collect tab pointers for checkAllTabs
         std::vector<ZepraBrowser::Tab*> tabPtrs;
         for (auto& tab : g_tabs) {
@@ -6371,10 +6412,41 @@ void onSelectTab(int tabId) {
     std::cout << "[Tab] Switched to tab " << tabId << " with " << g_styledLines.size() << " lines" << std::endl;
 }
 
+// Reopens the tabs of the run that did not quit normally: the tab showing the
+// offer loads the first one, the others load when selected
+static void restoreCrashedSession() {
+    ZepraBrowser::UserData::Session offer = std::move(g_restoreOffer);
+    g_restoreOffer = {};
+    std::error_code ec;
+    std::filesystem::remove(sessionRestorePath(), ec);
+    if (offer.tabs.empty()) return;
+    std::vector<int> ids;
+    for (size_t i = 1; i < offer.tabs.size(); ++i) {
+        Tab tab;
+        tab.id = g_nextTabId++;
+        tab.url = offer.tabs[i].url;
+        tab.title = offer.tabs[i].title.empty() ? offer.tabs[i].url : offer.tabs[i].title;
+        tab.isStart = false;
+        tab.pendingLoad = true;
+        tab.pendingUrl = offer.tabs[i].url;
+        ids.push_back(tab.id);
+        g_tabs.push_back(std::move(tab));
+    }
+    std::cout << "[Session] Restored " << offer.tabs.size() << " tabs" << std::endl;
+    onNavigate(offer.tabs[0].url);
+    if (offer.activeIndex > 0 && offer.activeIndex - 1 < ids.size()) onSelectTab(ids[offer.activeIndex - 1]);
+    saveSession(false, true);
+}
+
 void onNavigate(const std::string& input, const NavigationPost* post) {
     // Parse the input intelligently
     std::string url = parseSmartUrl(input);
     clearPageSelection();
+
+    if (url == kRestoreSessionUrl) {
+        restoreCrashedSession();
+        return;
+    }
 
     // Links on the browser's own pages that change a setting (What's New)
     if (handleSettingsLink(url, g_currentUrl)) {
@@ -6432,7 +6504,7 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
 #ifdef USE_WEBCORE
         if (url == ZepraBrowser::UI::kStartPageUrl) {
             std::string source;
-            std::string startHtml = ZepraBrowser::UI::loadStartPageHTML(RESOURCE_PATH, &source);
+            std::string startHtml = withRestoreOffer(ZepraBrowser::UI::loadStartPageHTML(RESOURCE_PATH, &source));
             g_pageContent = startHtml;
             parseWithWebCore(startHtml);
             std::cout << "[Browser] Start page DOM built from " << source << std::endl;
@@ -6862,6 +6934,10 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         } else if (key == NXRender::KeyCode::W) {
             // Ctrl+W - Close tab (always allowed — onCloseTab handles last-tab case)
             onCloseTab(g_activeTabId);
+            return;
+        } else if (key == NXRender::KeyCode::Q) {
+            // Ctrl+Q - Quit (a clean exit: the next start doesn't offer to restore)
+            NXRender::requestQuit();
             return;
         } else if (key == NXRender::KeyCode::L) {
             // Ctrl+L - Focus address bar
@@ -7746,6 +7822,13 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
             (std::filesystem::path(config) / "localStorage").string());
     }
 
+    // Tabs left open by a run that did not quit normally: offered on the start page
+    g_restoreOffer = ZepraBrowser::UserData::takeCrashedSession(sessionPath(), sessionRestorePath());
+    if (!g_restoreOffer.tabs.empty()) {
+        std::cout << "[Session] The last run did not quit normally: offering to restore "
+                  << g_restoreOffer.tabs.size() << " tabs" << std::endl;
+    }
+
     // Create initial tab (CRITICAL: Must be done before entering main loop)
     std::cout << "[Init] Creating initial tab..." << std::flush;
     if (g_tabs.empty()) {
@@ -7790,10 +7873,32 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // Start Main Loop via NXRender
     std::cout << "Entering main loop..." << std::endl;
     NXRender::run();
+    // A clean exit: the next start doesn't offer to restore
+    saveSession(true, true);
+    {
+        std::error_code ec;
+        std::filesystem::remove(sessionRestorePath(), ec);
+    }
+    std::cout << "[Session] Saved (clean exit)" << std::endl;
     saveHistoryNow();
     Zepra::WebCore::flushLocalStorage(true);
 
-    // Cleanup
+    // Cleanup: the pages go first, while everything they use still exists.
+    // Left to the end of the program, globals and statics are destroyed in
+    // an order nothing controls (a page's CSS engine outlived its document)
+    ZepraBrowser::g_lazyImageLoader.stop();
+    g_focusedBox = nullptr;
+    g_scriptContext.reset();
+    g_layoutRoot.reset();
+    g_cssEngine.reset();
+    g_document.reset();
+    for (Tab& tab : g_tabs) {
+        tab.scriptContext.reset();
+        tab.layoutRoot.reset();
+        tab.cssEngine.reset();
+        tab.document.reset();
+    }
+    g_tabs.clear();
     NXRender::shutdown();
     return 0;
 }

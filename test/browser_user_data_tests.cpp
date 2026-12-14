@@ -868,3 +868,81 @@ TEST(SiteInfo, ReadsASelfSignedCertificate) {
     EXPECT_EQ(r.chain[0].sha256.size(), 95u);   // 32 bytes as AA:BB:…
     EXPECT_FALSE(r.protocol.empty());
 }
+
+// ---------------------------------------------------------------------------
+// Session (crash recovery)
+// ---------------------------------------------------------------------------
+
+TEST(Session, RoundTripsTabsTitlesAndTheCleanFlag) {
+    UserData::Session s;
+    s.cleanExit = false;
+    s.activeIndex = 1;
+    s.tabs = {{"https://example.com/a?q=1", "A\ttab"}, {"https://example.org/", "Line\nbreak"}};
+    UserData::Session back = UserData::Session::parse(s.serialize());
+    EXPECT_FALSE(back.cleanExit);
+    EXPECT_EQ(back.activeIndex, 1u);
+    ASSERT_EQ(back.tabs.size(), 2u);
+    EXPECT_EQ(back.tabs[0].url, "https://example.com/a?q=1");
+    EXPECT_EQ(back.tabs[0].title, "A tab");       // titles are kept on one line
+    EXPECT_EQ(back.tabs[1].title, "Line break");
+    s.cleanExit = true;
+    EXPECT_TRUE(UserData::Session::parse(s.serialize()).cleanExit);
+}
+
+TEST(Session, MissingOrForeignFileIsCleanAndEmpty) {
+    for (const char* text : {"", "garbage\n", "tab\thttps://x/\tx\n"}) {
+        UserData::Session s = UserData::Session::parse(text);
+        EXPECT_TRUE(s.cleanExit) << text;
+        EXPECT_TRUE(s.tabs.empty()) << text;
+    }
+    // Cut off before its clean line: the run that wrote it did not finish
+    EXPECT_FALSE(UserData::Session::parse("zepra-session\t1\n").cleanExit);
+}
+
+TEST(Session, RestorableSkipsStartAndBlankTabsAndFollowsTheActiveOne) {
+    UserData::Session s;
+    s.activeIndex = 2;
+    s.tabs = {{"zepra://start", "New Tab"}, {"https://a.example/", "A"}, {"https://b.example/", "B"}, {"about:blank", ""}};
+    UserData::Session r = s.restorable();
+    ASSERT_EQ(r.tabs.size(), 2u);
+    EXPECT_EQ(r.tabs[0].url, "https://a.example/");
+    EXPECT_EQ(r.activeIndex, 1u);   // still B
+    s.activeIndex = 0;              // the start page was active: the first restored tab is
+    EXPECT_EQ(s.restorable().activeIndex, 0u);
+}
+
+TEST(Session, OffersTabsOnlyAfterAnUncleanExit) {
+    TempDir dir;
+    std::string session = dir.file("session.tsv"), restore = dir.file("session-restore.tsv");
+    UserData::Session s;
+    s.tabs = {{"https://a.example/", "A"}, {"zepra://start", "New Tab"}};
+
+    // First run ever: nothing to offer
+    EXPECT_TRUE(UserData::takeCrashedSession(session, restore).tabs.empty());
+
+    // A clean exit: nothing to offer
+    s.cleanExit = true;
+    ASSERT_TRUE(s.save(session));
+    EXPECT_TRUE(UserData::takeCrashedSession(session, restore).tabs.empty());
+
+    // Killed while browsing: the web tabs are offered and kept aside
+    s.cleanExit = false;
+    ASSERT_TRUE(s.save(session));
+    UserData::Session offer = UserData::takeCrashedSession(session, restore);
+    ASSERT_EQ(offer.tabs.size(), 1u);
+    EXPECT_EQ(offer.tabs[0].url, "https://a.example/");
+    EXPECT_TRUE(fs::exists(restore));
+
+    // The next run crashes too before the user answered, with only a start page
+    // open: the earlier tabs are still offered
+    UserData::Session startOnly;
+    startOnly.tabs = {{"zepra://start", "New Tab"}};
+    ASSERT_TRUE(startOnly.save(session));
+    offer = UserData::takeCrashedSession(session, restore);
+    ASSERT_EQ(offer.tabs.size(), 1u);
+    EXPECT_EQ(offer.tabs[0].url, "https://a.example/");
+
+    // Once the offer file is gone (restored, or a clean exit), nothing is offered
+    fs::remove(restore);
+    EXPECT_TRUE(UserData::takeCrashedSession(session, restore).tabs.empty());
+}
