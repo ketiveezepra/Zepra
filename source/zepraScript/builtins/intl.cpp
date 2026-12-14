@@ -181,14 +181,14 @@ int IntlCollator::compare(const std::string& x, const std::string& y) const {
 }
 
 Object* IntlCollator::resolvedOptions() const {
-    Object* opts = new Object();
-    opts->set("locale", Value::string(new String(locale_.toString())));
-    opts->set("usage", Value::string(new String(options_.usage)));
-    opts->set("sensitivity", Value::string(new String(options_.sensitivity)));
+    Object* opts = Runtime::collectable(new Object());
+    opts->set("locale", Value::string(Runtime::collectable(new String(locale_.toString()))));
+    opts->set("usage", Value::string(Runtime::collectable(new String(options_.usage))));
+    opts->set("sensitivity", Value::string(Runtime::collectable(new String(options_.sensitivity))));
     opts->set("ignorePunctuation", Value::boolean(options_.ignorePunctuation));
     opts->set("numeric", Value::boolean(options_.numeric));
-    opts->set("caseFirst", Value::string(new String(options_.caseFirst)));
-    opts->set("collation", Value::string(new String(options_.collation)));
+    opts->set("caseFirst", Value::string(Runtime::collectable(new String(options_.caseFirst))));
+    opts->set("collation", Value::string(Runtime::collectable(new String(options_.collation))));
     return opts;
 }
 
@@ -352,22 +352,22 @@ std::string IntlNumberFormat::formatRange(double start, double end) const {
 }
 
 Object* IntlNumberFormat::resolvedOptions() const {
-    Object* opts = new Object();
-    opts->set("locale", Value::string(new String(locale_.toString())));
-    opts->set("style", Value::string(new String(options_.style)));
+    Object* opts = Runtime::collectable(new Object());
+    opts->set("locale", Value::string(Runtime::collectable(new String(locale_.toString()))));
+    opts->set("style", Value::string(Runtime::collectable(new String(options_.style))));
     opts->set("minimumIntegerDigits", Value::number(options_.minimumIntegerDigits));
     opts->set("minimumFractionDigits", Value::number(options_.minimumFractionDigits));
     opts->set("maximumFractionDigits", Value::number(options_.maximumFractionDigits));
     opts->set("useGrouping", Value::boolean(options_.useGrouping));
-    opts->set("notation", Value::string(new String(options_.notation)));
-    opts->set("signDisplay", Value::string(new String(options_.signDisplay)));
+    opts->set("notation", Value::string(Runtime::collectable(new String(options_.notation))));
+    opts->set("signDisplay", Value::string(Runtime::collectable(new String(options_.signDisplay))));
     if (options_.style == "currency") {
-        opts->set("currency", Value::string(new String(options_.currency)));
-        opts->set("currencyDisplay", Value::string(new String(options_.currencyDisplay)));
+        opts->set("currency", Value::string(Runtime::collectable(new String(options_.currency))));
+        opts->set("currencyDisplay", Value::string(Runtime::collectable(new String(options_.currencyDisplay))));
     }
     if (options_.style == "unit") {
-        opts->set("unit", Value::string(new String(options_.unit)));
-        opts->set("unitDisplay", Value::string(new String(options_.unitDisplay)));
+        opts->set("unit", Value::string(Runtime::collectable(new String(options_.unit))));
+        opts->set("unitDisplay", Value::string(Runtime::collectable(new String(options_.unitDisplay))));
     }
     return opts;
 }
@@ -485,18 +485,18 @@ std::string IntlDateTimeFormat::formatRange(double startDate, double endDate) co
 }
 
 Object* IntlDateTimeFormat::resolvedOptions() const {
-    Object* opts = new Object();
-    opts->set("locale", Value::string(new String(locale_.toString())));
-    opts->set("calendar", Value::string(new String(options_.calendar)));
-    opts->set("numberingSystem", Value::string(new String(options_.numberingSystem)));
+    Object* opts = Runtime::collectable(new Object());
+    opts->set("locale", Value::string(Runtime::collectable(new String(locale_.toString()))));
+    opts->set("calendar", Value::string(Runtime::collectable(new String(options_.calendar))));
+    opts->set("numberingSystem", Value::string(Runtime::collectable(new String(options_.numberingSystem))));
     if (!options_.timeZone.empty()) {
-        opts->set("timeZone", Value::string(new String(options_.timeZone)));
+        opts->set("timeZone", Value::string(Runtime::collectable(new String(options_.timeZone))));
     }
     if (!options_.dateStyle.empty()) {
-        opts->set("dateStyle", Value::string(new String(options_.dateStyle)));
+        opts->set("dateStyle", Value::string(Runtime::collectable(new String(options_.dateStyle))));
     }
     if (!options_.timeStyle.empty()) {
-        opts->set("timeStyle", Value::string(new String(options_.timeStyle)));
+        opts->set("timeStyle", Value::string(Runtime::collectable(new String(options_.timeStyle))));
     }
     return opts;
 }
@@ -1128,7 +1128,7 @@ IntlLocale* IntlLocale::maximize() const {
         maximized.script = "Jpan";
     }
     
-    auto* result = new IntlLocale(maximized.toString());
+    auto* result = Runtime::collectable(new IntlLocale(maximized.toString()));
     return result;
 }
 
@@ -1144,7 +1144,7 @@ IntlLocale* IntlLocale::minimize() const {
         minimized.region.clear();
     }
     
-    auto* result = new IntlLocale(minimized.toString());
+    auto* result = Runtime::collectable(new IntlLocale(minimized.toString()));
     return result;
 }
 

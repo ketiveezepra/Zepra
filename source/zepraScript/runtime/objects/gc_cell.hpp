@@ -426,6 +426,7 @@ public:
 
     /// Totals since the thread started
     size_t collections() const { return collections_; }
+    size_t allocatedTotal() const { return allocatedTotal_; }  // bytes
     size_t freedCells() const { return freedCells_; }
     size_t peakBytes() const { return peakBytes_; }
     void resetPeakBytes() { std::lock_guard<std::mutex> lock(mutex_); peakBytes_ = bytes_; }
@@ -469,6 +470,7 @@ private:
     bool needFull_ = false;  // marks were cleared, or a by-value cell was written
     size_t trigger_ = kMinTriggerBytes;
     size_t allocatedSince_ = 0;
+    size_t allocatedTotal_ = 0;
     size_t allocatedSinceMajor_ = 0;
     size_t byValueWrites_ = 0;
     std::unordered_set<const GCCell*> remembered_;      // written since the last collection

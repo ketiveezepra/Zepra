@@ -234,7 +234,7 @@ private:
         advance(); // Skip {
         
         // An ordinary object (ES2024 §25.5.1: OrdinaryObjectCreate(%Object.prototype%))
-        Runtime::Object* obj = new Runtime::Object();
+        Runtime::Object* obj = Runtime::collectable(new Runtime::Object());
         if (Runtime::VM* vm = Runtime::VM::current()) obj->setPrototype(vm->intrinsic(Runtime::VM::Intrinsic::Object));
         
         if (current_.type == JsonTokenType::RightBrace) {
@@ -278,7 +278,7 @@ private:
         
         if (current_.type == JsonTokenType::RightBracket) {
             advance();
-            return Runtime::Value::object(new Runtime::Array(std::move(elements)));
+            return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(elements))));
         }
         
         while (true) {
@@ -295,13 +295,13 @@ private:
             advance();
         }
         
-        return Runtime::Value::object(new Runtime::Array(std::move(elements)));
+        return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(elements))));
     }
     
     Runtime::Value parseString() {
         std::string value = current_.value;
         advance();
-        return Runtime::Value::string(new Runtime::String(value));
+        return Runtime::Value::string(Runtime::collectable(new Runtime::String(value)));
     }
     
     Runtime::Value parseNumber() {
@@ -329,7 +329,7 @@ public:
 
     // false: the result is undefined
     bool stringify(Runtime::Value value, std::string& out) {
-        auto* wrapper = new Runtime::Object();
+        auto* wrapper = Runtime::collectable(new Runtime::Object());
         wrapper->set("", value);
         return serializeProperty(Runtime::Value::object(wrapper), "", value, out);
     }
@@ -351,16 +351,16 @@ private:
     bool serializeProperty(const Runtime::Value& holder, const std::string& key, Runtime::Value value, std::string& out) {
         if (value.isObject()) {
             Runtime::Value toJSON = get(value, "toJSON");
-            if (isCallable(toJSON)) value = call(toJSON, value, {Runtime::Value::string(new Runtime::String(key))});
+            if (isCallable(toJSON)) value = call(toJSON, value, {Runtime::Value::string(Runtime::collectable(new Runtime::String(key)))});
         }
         if (isCallable(replacer_)) {
-            value = call(replacer_, holder, {Runtime::Value::string(new Runtime::String(key)), value});
+            value = call(replacer_, holder, {Runtime::Value::string(Runtime::collectable(new Runtime::String(key))), value});
         }
         if (value.isObject()) {
             Runtime::Object* obj = value.asObject();
             if (auto* n = dynamic_cast<NumberObject*>(obj)) value = Runtime::Value::number(n->valueOf());
             else if (auto* b = dynamic_cast<BooleanObject*>(obj)) value = Runtime::Value::boolean(b->valueOf());
-            else if (auto* str = dynamic_cast<Runtime::String*>(obj)) value = Runtime::Value::string(new Runtime::String(str->value()));
+            else if (auto* str = dynamic_cast<Runtime::String*>(obj)) value = Runtime::Value::string(Runtime::collectable(new Runtime::String(str->value())));
         }
         if (value.isBigInt()) throw Runtime::JSError("TypeError", "Do not know how to serialize a BigInt");
         if (value.isNull()) { out += "null"; return true; }
@@ -503,7 +503,7 @@ Runtime::Value internalize(Runtime::VM* vm, Runtime::Function* reviver, const Ru
             }
         }
     }
-    return vm->executeCallback(reviver, holder, {Runtime::Value::string(new Runtime::String(key)), value});
+    return vm->executeCallback(reviver, holder, {Runtime::Value::string(Runtime::collectable(new Runtime::String(key))), value});
 }
 } // namespace
 
@@ -521,7 +521,7 @@ Runtime::Value JSONBuiltin::parse(const Runtime::FunctionCallInfo& info) {
     const Runtime::Value reviver = info.argument(1);
     Runtime::VM* vm = Runtime::VM::current();
     if (vm && reviver.isObject() && reviver.asObject()->isFunction()) {
-        auto* root = new Runtime::Object();
+        auto* root = Runtime::collectable(new Runtime::Object());
         root->set("", result);
         return internalize(vm, static_cast<Runtime::Function*>(reviver.asObject()), Runtime::Value::object(root), "", 0);
     }
@@ -549,7 +549,7 @@ Runtime::Value JSONBuiltin::stringify(const Runtime::FunctionCallInfo& info) {
     Runtime::Value space = info.argument(2);
     if (space.isObject()) {
         if (auto* n = dynamic_cast<NumberObject*>(space.asObject())) space = Runtime::Value::number(n->valueOf());
-        else if (auto* str = dynamic_cast<Runtime::String*>(space.asObject())) space = Runtime::Value::string(new Runtime::String(str->value()));
+        else if (auto* str = dynamic_cast<Runtime::String*>(space.asObject())) space = Runtime::Value::string(Runtime::collectable(new Runtime::String(str->value())));
     }
     std::string gap;
     if (space.isNumber()) {
@@ -562,7 +562,7 @@ Runtime::Value JSONBuiltin::stringify(const Runtime::FunctionCallInfo& info) {
     JsonStringifier stringifier(gap, replacerFn, list, hasList);
     std::string result;
     if (!stringifier.stringify(info.argument(0), result)) return Runtime::Value::undefined();
-    return Runtime::Value::string(new Runtime::String(result));
+    return Runtime::Value::string(Runtime::collectable(new Runtime::String(result)));
 }
 
 Runtime::Object* JSONBuiltin::createJSONObject(Runtime::Context*) {

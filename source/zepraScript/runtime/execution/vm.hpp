@@ -641,7 +641,10 @@ private:
     size_t safepointRunDepth_ = 0;
     bool safepointDue_ = false;  // a check fell in a deeper run: take it on return
     bool safepointCall_ = false;  // callTask: the next executeCallback may allow safepoints
+    String* typeofNames_[8] = {};  // typeof results, made on first use (pinned)
     void safepoint();
+    bool isBaseConstructor(const Function* ctor);
+    Object* constructedInstance(const Function* ctor);
     
     // Helper to capture/reuse upvalue
     RuntimeUpvalue* captureUpvalue(Value* local);

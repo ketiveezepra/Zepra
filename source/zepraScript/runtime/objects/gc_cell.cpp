@@ -267,6 +267,7 @@ void CellHeap::link(GCCell* cell, size_t size) {
     ++count_;
     bytes_ += size;
     allocatedSince_ += size;
+    allocatedTotal_ += size;
     allocatedSinceMajor_ += size;
     if (bytes_ > peakBytes_) peakBytes_ = bytes_;
 }

@@ -190,8 +190,8 @@ void populateFunctionPrototype(Object* p) {
         // evaluates them on the next visit. Builtins and bound functions
         // read as native code.
         std::string text = fn->isBound() ? std::string() : fn->sourceText();
-        if (!text.empty()) return Value::string(new String(text));
-        return Value::string(new String("function " + fn->name() + "() { [native code] }"));
+        if (!text.empty()) return Value::string(collectable(new String(text)));
+        return Value::string(collectable(new String("function " + fn->name() + "() { [native code] }")));
     });
 }
 
@@ -490,7 +490,7 @@ Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
     Value exotic = getProperty(value, symbolPropertyKey(WellKnownSymbols::ToPrimitive));
     if (exotic.isObject() && exotic.asObject()->isFunction()) {
         Value result = executeCallback(static_cast<Function*>(exotic.asObject()), value,
-                                       {Value::string(new String(hint))});
+                                       {Value::string(collectable(new String(hint)))});
         if (result.isObject()) throw std::runtime_error("Cannot convert object to primitive value");
         return result;
     }
@@ -512,13 +512,13 @@ Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
             if (i > 0) joined += ",";
             if (!isNullish(elements[i])) joined += toPrimitive(elements[i], true).toString();
         }
-        return Value::string(new String(joined));
+        return Value::string(collectable(new String(joined)));
     }
     // A String wrapper without its prototype is its text; the rest use the
     // default form (Value::toString would call back into this function)
     Object* object = value.asObject();
-    if (auto* text = dynamic_cast<String*>(object)) return Value::string(new String(text->value()));
-    return Value::string(new String(object->isFunction() ? "[object Function]" : "[object Object]"));
+    if (auto* text = dynamic_cast<String*>(object)) return Value::string(collectable(new String(text->value())));
+    return Value::string(collectable(new String(object->isFunction() ? "[object Function]" : "[object Object]")));
 }
 
 void VM::toPrimitiveOperands(Value& a, Value& b) {
@@ -616,15 +616,15 @@ Value VM::makeError(const std::string& type, const std::string& message) {
         // prototype, with the type named on the object itself
         prototype = intrinsic(Intrinsic::Error);
         PropertyDescriptor name;
-        name.value = Value::string(new String(type));
+        name.value = Value::string(collectable(new String(type)));
         name.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
         error->defineProperty("name", name);
     }
     error->setPrototype(prototype);
 
     PropertyDescriptor stack;
-    stack.value = Value::string(new String(type + (message.empty() ? "" : ": " + message) + "\n" +
-                                           captureStackTrace()));
+    stack.value = Value::string(collectable(new String(type + (message.empty() ? "" : ": " + message) + "\n" +
+                                           captureStackTrace())));
     stack.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
     error->defineProperty("stack", stack);
     return Value::object(error);
@@ -1237,18 +1237,25 @@ void VM::dispatch(Opcode op) {
         // Type operations
         case Opcode::OP_TYPEOF: {
             Value a = pop();
-            std::string type;
-            if (a.isUndefined()) type = "undefined";
-            else if (a.isObject() && a.asObject()->isHTMLDDA()) type = "undefined";
-            else if (a.isNull()) type = "object";
-            else if (a.isBoolean()) type = "boolean";
-            else if (a.isNumber()) type = "number";
-            else if (a.isString()) type = "string";
-            else if (a.isSymbol()) type = "symbol";
-            else if (a.isBigInt()) type = "bigint";
-            else if (a.isObject() && dynamic_cast<Function*>(a.asObject())) type = "function";
-            else type = "object";
-            push(Value::string(new String(type)));
+            // One string per type name, made once: typeof in a hot loop
+            // made a new string each time (most of BBC's young cells)
+            static constexpr const char* kNames[] = {"undefined", "object", "boolean", "number",
+                                                     "string", "symbol", "bigint", "function"};
+            size_t type;
+            if (a.isUndefined()) type = 0;
+            else if (a.isObject() && a.asObject()->isHTMLDDA()) type = 0;
+            else if (a.isNull()) type = 1;
+            else if (a.isBoolean()) type = 2;
+            else if (a.isNumber()) type = 3;
+            else if (a.isString()) type = 4;
+            else if (a.isSymbol()) type = 5;
+            else if (a.isBigInt()) type = 6;
+            else if (a.isObject() && dynamic_cast<Function*>(a.asObject())) type = 7;
+            else type = 1;
+            // Pinned: never freed, and never changed (a string has no
+            // own properties a script could add)
+            if (!typeofNames_[type]) typeofNames_[type] = new String(kNames[type]);
+            push(Value::string(typeofNames_[type]));
             break;
         }
         
@@ -1322,7 +1329,7 @@ void VM::dispatch(Opcode op) {
                     std::string header = nameVal.isString() ? nameVal.toString() : "Error";
                     if (msgVal.isString() && !msgVal.toString().empty()) header += ": " + msgVal.toString();
                     PropertyDescriptor stack;
-                    stack.value = Value::string(new String(header + "\n" + captureStackTrace()));
+                    stack.value = Value::string(collectable(new String(header + "\n" + captureStackTrace())));
                     stack.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
                     errObj->defineProperty("stack", stack);
                 }
@@ -1483,7 +1490,7 @@ void VM::dispatch(Opcode op) {
             if (obj.isString()) {
                 size_t length = static_cast<size_t>(getProperty(obj, "length").toNumber());
                 keysVal.reserve(length);
-                for (size_t i = 0; i < length; ++i) keysVal.push_back(Value::string(new String(std::to_string(i))));
+                for (size_t i = 0; i < length; ++i) keysVal.push_back(Value::string(collectable(new String(std::to_string(i)))));
             } else if (obj.isObject()) {
                 std::unordered_set<std::string> seen;
                 int depth = 0;
@@ -1491,7 +1498,7 @@ void VM::dispatch(Opcode op) {
                     std::vector<std::string> enumerable = o->keys();
                     std::unordered_set<std::string> enumerableSet(enumerable.begin(), enumerable.end());
                     for (const auto& k : enumerable) {
-                        if (seen.insert(k).second) keysVal.push_back(Value::string(new String(k)));
+                        if (seen.insert(k).second) keysVal.push_back(Value::string(collectable(new String(k))));
                     }
                     // Non-enumerable own names still hide inherited ones
                     if (o->objectType() != ObjectType::Proxy) {
@@ -1501,7 +1508,7 @@ void VM::dispatch(Opcode op) {
                     }
                 }
             }
-            push(Value::object(new Array(keysVal)));
+            push(Value::object(collectable(new Array(keysVal))));
             break;
         }
 
@@ -1610,14 +1617,14 @@ void VM::dispatch(Opcode op) {
             if (source.isNull() || source.isUndefined()) {
                 throw std::runtime_error("Cannot destructure " + describeForError(source));
             }
-            Object* rest = new Object();
+            Object* rest = collectable(new Object());
             rest->setPrototype(intrinsic(Intrinsic::Object));
             if (source.isObject()) {
                 std::unordered_set<std::string> excluded;
                 for (const auto& key : keys) excluded.insert(propertyKeyName(key));
                 for (const auto& name : source.asObject()->keys()) {
                     if (excluded.count(name)) continue;
-                    Value key = Value::string(new String(name));
+                    Value key = Value::string(collectable(new String(name)));
                     setElement(Value::object(rest), key, getElement(source, key));
                 }
             }
@@ -1737,7 +1744,7 @@ void VM::dispatch(Opcode op) {
                     setElement(target, Value::number(i), from->get(i));
                 }
                 for (const auto& name : from->keys()) {
-                    Value key = Value::string(new String(name));
+                    Value key = Value::string(collectable(new String(name)));
                     setElement(target, key, getElement(source, key));
                 }
             }
@@ -1779,7 +1786,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_INCREMENT: {
             Value val = pop();
             if (val.isBigInt()) {
-                push(Value::add(val, Value::bigint(new BigIntObject(int64_t(1)))));
+                push(Value::add(val, Value::bigint(collectable(new BigIntObject(int64_t(1))))));
                 break;
             }
             if (!val.isNumber()) {
@@ -1791,7 +1798,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_DECREMENT: {
             Value val = pop();
             if (val.isBigInt()) {
-                push(Value::subtract(val, Value::bigint(new BigIntObject(int64_t(1)))));
+                push(Value::subtract(val, Value::bigint(collectable(new BigIntObject(int64_t(1))))));
                 break;
             }
             if (!val.isNumber()) {
@@ -1848,7 +1855,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_DELETE_PROPERTY: {
             const std::string& name = constantString(readShort());
             Value target = pop();
-            push(Value::boolean(deleteProperty(target, Value::string(new String(name)))));
+            push(Value::boolean(deleteProperty(target, Value::string(collectable(new String(name))))));
             break;
         }
 
@@ -1876,7 +1883,7 @@ void VM::dispatch(Opcode op) {
                     for (size_t i = 0; i < arr->length(); i++) {
                         elements.push_back(arr->get(i));
                     }
-                    push(Value::object(new Array(elements)));
+                    push(Value::object(collectable(new Array(elements))));
                 } else {
                     // Generic iterable: collect own enumerable values
                     std::vector<std::string> keyNames = obj->keys();
@@ -1885,7 +1892,7 @@ void VM::dispatch(Opcode op) {
                     for (const auto& k : keyNames) {
                         values.push_back(obj->get(k));
                     }
-                    push(Value::object(new Array(values)));
+                    push(Value::object(collectable(new Array(values))));
                 }
             } else if (iterable.isString()) {
                 // String: iterate code points
@@ -1894,10 +1901,10 @@ void VM::dispatch(Opcode op) {
                 chars.reserve(s.size());
                 for (size_t i = 0; i < s.size();) {
                     size_t bytes = std::min(utf8SequenceLength(static_cast<unsigned char>(s[i])), s.size() - i);
-                    chars.push_back(Value::string(new String(s.substr(i, bytes))));
+                    chars.push_back(Value::string(collectable(new String(s.substr(i, bytes)))));
                     i += bytes;
                 }
-                push(Value::object(new Array(chars)));
+                push(Value::object(collectable(new Array(chars))));
             } else {
                 throw std::runtime_error("Value is not iterable");
             }
@@ -2230,7 +2237,9 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
         throw std::runtime_error(constructor->name() + " is not a constructor");
     }
 
-    Object* instance = new Object();
+    // The object being built: freed once unreachable when only bytecode
+    // sees it (see constructedInstance)
+    Object* instance = constructedInstance(constructor);
     Object* proto = nullptr;
     if (newTarget && newTarget != constructor) {
         Value p = getProperty(Value::object(newTarget), "prototype");
@@ -2243,6 +2252,7 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
         return runCompiled(constructor, Value::object(instance), callArgs, true);
     }
     Value result = executeCallback(constructor, Value::object(instance), callArgs);
+    if (result.isObject() && result.asObject() != instance) instance->setGCCollectable();
     return result.isObject() ? result : Value::object(instance);
 }
 
@@ -2297,18 +2307,20 @@ void VM::constructValue(const Value& callee, std::vector<Value> args) {
                                  " is not a constructor");
     }
 
-    Object* instance = new Object();
+    Object* instance = constructedInstance(ctor);
     Object* proto = ensurePrototypeObject(ctor);
     instance->setPrototype(proto ? proto : intrinsic(Intrinsic::Object));
 
     if (ctor->isBuiltin()) {
         FunctionCallInfo info(context_, Value::object(instance), args);
         Value result = ctor->builtinFunction()(info);
+        if (result.isObject() && result.asObject() != instance) instance->setGCCollectable();
         push(result.isObject() ? result : Value::object(instance));
         return;
     }
     if (ctor->isNative()) {
         Value result = ctor->nativeFunction()(context_, args);
+        if (result.isObject() && result.asObject() != instance) instance->setGCCollectable();
         push(result.isObject() ? result : Value::object(instance));
         return;
     }
@@ -2345,6 +2357,8 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
         if (result.isObject() && thisValue.isObject() && result.asObject() != thisValue.asObject()) {
             result.asObject()->setPrototype(thisValue.asObject()->prototype());
             rebindConstructedThis(thisValue.asObject(), result.asObject());
+            // The parent did not use the object new made: nothing keeps it
+            thisValue.asObject()->setGCCollectable();
         }
         push(result);
         return;
@@ -2352,7 +2366,31 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
     if (!parent->isCompiled()) {
         throw std::runtime_error("Function '" + parent->name() + "' has no compiled body");
     }
+    // The chain ends in bytecode: only scripts see the object
+    if (thisValue.isObject() && isBaseConstructor(parent)) thisValue.asObject()->setGCCollectable();
     enterFrame(parent, thisValue, args, true, ip_);
+}
+
+// A plain function or base class (its prototype is %Function.prototype%,
+// or none set, which reads as it): no parent constructor will see the
+// object it builds. A derived class's prototype is its parent; anything
+// else counts as derived too.
+bool VM::isBaseConstructor(const Function* ctor) {
+    if (!ctor->isCompiled() || ctor->isBuiltin() || ctor->isNative()) return false;
+    const Object* proto = ctor->prototype();
+    return !proto || proto == intrinsic(Intrinsic::Function);
+}
+
+// The object `new ctor()` builds. Collectable at once for a base
+// constructor in bytecode, like an object literal. Otherwise it stays pinned
+// until it is known that no builtin or host constructor kept it: a host
+// constructor may hold `this` in C++. A builtin that returns an object of
+// its own (new Map, new Date) leaves it unused, and super() into a base
+// class in bytecode makes it collectable then.
+Object* VM::constructedInstance(const Function* ctor) {
+    auto* instance = new Object();
+    if (isBaseConstructor(ctor)) instance->setGCCollectable();
+    return instance;
 }
 
 // The constructor frames building `from` (one per class in a derived chain)
@@ -2606,7 +2644,7 @@ Object* VM::ensurePrototypeObject(Function* fn) {
     if (fn->isGenerator()) {
         // A generator function's prototype inherits from %GeneratorPrototype%
         // and has no constructor (ECMA-262 15.5.3 InstantiateGeneratorFunctionObject)
-        Object* proto = new Object();
+        Object* proto = collectable(new Object());
         proto->setPrototype(defaultGeneratorPrototype());
         PropertyDescriptor protoDesc;
         protoDesc.value = Value::object(proto);
@@ -2615,7 +2653,8 @@ Object* VM::ensurePrototypeObject(Function* fn) {
         return proto;
     }
     if (!fn->isCompiled() || !fn->isConstructor()) return nullptr;
-    Object* proto = new Object();
+    // Kept by its function, which a script made (a builtin's is made with it)
+    Object* proto = collectable(new Object());
     proto->setPrototype(intrinsic(Intrinsic::Object));
     // prototype.constructor and the function's own prototype are not
     // enumerable (ECMA-262 MakeConstructor / MakeClassConstructor)
@@ -2676,7 +2715,7 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
                 return proto ? Value::object(proto) : Value::undefined();
             }
             if (name == "length") return Value::number(static_cast<double>(fn->arity()));
-            if (name == "name") return Value::string(new String(fn->name()));
+            if (name == "name") return Value::string(collectable(new String(fn->name())));
         }
         // An object whose chain passes through an array or function
         // (Object.create([]): selector-set, used by GitHub, keeps its index
@@ -2701,7 +2740,7 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
         }
         uint32_t index;
         if (!name.empty() && name[0] >= '0' && name[0] <= '9' &&
-            toArrayIndex(Value::string(new String(name)), index)) {
+            toArrayIndex(Value::string(collectable(new String(name))), index)) {
             return index < str->length() ? str->charAt(index) : Value::undefined();
         }
     }
@@ -2758,7 +2797,7 @@ Value VM::getElement(const Value& target, const Value& key) {
         }
         return;
     }
-    setElement(thisValue, Value::string(new String(name)), value);
+    setElement(thisValue, Value::string(collectable(new String(name))), value);
 }
 
 void VM::setProperty(const Value& target, const std::string& name, const Value& value) {
@@ -2832,27 +2871,27 @@ bool VM::deleteProperty(const Value& target, const Value& key) {
 Value VM::makeIterator(const Value& iterable) {
     using Kind = IteratorState::Kind;
     if (iterable.isString()) {
-        return Value::object(new IteratorState(Kind::String, iterable));
+        return Value::object(collectable(new IteratorState(Kind::String, iterable)));
     }
     if (!iterable.isObject()) {
         throw std::runtime_error(describeForError(iterable) + " is not iterable");
     }
     Object* obj = iterable.asObject();
     if (obj->isArray()) {
-        return Value::object(new IteratorState(Kind::Indexed, iterable));
+        return Value::object(collectable(new IteratorState(Kind::Indexed, iterable)));
     }
     if (auto* map = dynamic_cast<Builtins::MapObject*>(obj)) {
-        auto* entries = new Array();
+        auto* entries = collectable(new Array());
         for (const auto& entry : map->entries()) {
-            entries->push(Value::object(new Array({entry.first, entry.second})));
+            entries->push(Value::object(collectable(new Array({entry.first, entry.second}))));
         }
-        auto* state = new IteratorState(Kind::Indexed, iterable);
+        auto* state = collectable(new IteratorState(Kind::Indexed, iterable));
         state->setSnapshot(entries);
         return Value::object(state);
     }
     if (auto* set = dynamic_cast<Builtins::SetObject*>(obj)) {
-        auto* state = new IteratorState(Kind::Indexed, iterable);
-        state->setSnapshot(new Array(set->values()));
+        auto* state = collectable(new IteratorState(Kind::Indexed, iterable));
+        state->setSnapshot(collectable(new Array(set->values())));
         return Value::object(state);
     }
 
@@ -2862,13 +2901,13 @@ Value VM::makeIterator(const Value& iterable) {
         if (!iterator.isObject()) {
             throw std::runtime_error("Result of the Symbol.iterator method is not an object");
         }
-        auto* state = new IteratorState(Kind::Protocol, iterator);
+        auto* state = collectable(new IteratorState(Kind::Protocol, iterator));
         state->setNextMethod(getProperty(iterator, "next"));
         return Value::object(state);
     }
     // Array-likes (a length and indices), such as DOM collections
     if (getProperty(iterable, "length").isNumber()) {
-        return Value::object(new IteratorState(Kind::Indexed, iterable));
+        return Value::object(collectable(new IteratorState(Kind::Indexed, iterable)));
     }
     throw std::runtime_error(describeForError(iterable) + " is not iterable");
 }
@@ -2912,7 +2951,7 @@ bool VM::iteratorStep(const Value& iterator, Value& value) {
             if (state->position_ < text.size()) {
                 size_t bytes = std::min(utf8SequenceLength(static_cast<unsigned char>(text[state->position_])),
                                         text.size() - state->position_);
-                value = Value::string(new String(text.substr(state->position_, bytes)));
+                value = Value::string(collectable(new String(text.substr(state->position_, bytes))));
                 state->position_ += bytes;
                 return true;
             }
@@ -3253,6 +3292,7 @@ void VM::traceRoots(Tracer& tracer) const {
         tracer.cell(heapStack_[i].function);
         tracer.value(heapStack_[i].thisValue);
     }
+    for (const String* name : typeofNames_) tracer.cell(name);
     tracer.mapValues(globals_);
     for (const auto& [_, lexical] : lexicalGlobals_) tracer.value(lexical.value);
     tracer.cell(globalObject_);

@@ -421,10 +421,10 @@ Value splitImpl(const FunctionCallInfo& info) {
     const size_t limit = static_cast<size_t>(limitValue);
 
     std::vector<Value> parts;
-    if (limit == 0) return Value::object(new Array(std::move(parts)));
+    if (limit == 0) return Value::object(Runtime::collectable(new Array(std::move(parts))));
     if (separator.isUndefined()) {
         parts.push_back(makeString(text));
-        return Value::object(new Array(std::move(parts)));
+        return Value::object(Runtime::collectable(new Array(std::move(parts))));
     }
 
     if (RegExpObject* re = asRegExp(separator)) {
@@ -433,7 +433,7 @@ Value splitImpl(const FunctionCallInfo& info) {
             Match match;
             if (!findMatch(scanner.get(), text, 0, match, true)) parts.push_back(makeString(text));
             scanner.get().setLastIndex(0);
-            return Value::object(new Array(std::move(parts)));
+            return Value::object(Runtime::collectable(new Array(std::move(parts))));
         }
         size_t last = 0;   // start of the piece being built
         size_t from = 0;   // where to look for the next match
@@ -448,17 +448,17 @@ Value splitImpl(const FunctionCallInfo& info) {
                 continue;
             }
             parts.push_back(makeString(text.substr(last, match.index - last)));
-            if (parts.size() == limit) { scanner.get().setLastIndex(0); return Value::object(new Array(std::move(parts))); }
+            if (parts.size() == limit) { scanner.get().setLastIndex(0); return Value::object(Runtime::collectable(new Array(std::move(parts)))); }
             for (const Value& capture : match.captures) {
                 parts.push_back(capture);
-                if (parts.size() == limit) { scanner.get().setLastIndex(0); return Value::object(new Array(std::move(parts))); }
+                if (parts.size() == limit) { scanner.get().setLastIndex(0); return Value::object(Runtime::collectable(new Array(std::move(parts)))); }
             }
             last = end;
             from = match.matched.empty() ? match.index + stepOver(text, match.index) : end;
         }
         scanner.get().setLastIndex(0);
         parts.push_back(makeString(text.substr(last)));
-        return Value::object(new Array(std::move(parts)));
+        return Value::object(Runtime::collectable(new Array(std::move(parts))));
     }
 
     const std::string needle = toText(separator);
@@ -480,7 +480,7 @@ Value splitImpl(const FunctionCallInfo& info) {
             }
             i += length;
         }
-        return Value::object(new Array(std::move(parts)));
+        return Value::object(Runtime::collectable(new Array(std::move(parts))));
     }
     size_t position = 0;
     while (parts.size() < limit) {
@@ -492,7 +492,7 @@ Value splitImpl(const FunctionCallInfo& info) {
         parts.push_back(makeString(text.substr(position, found - position)));
         position = found + needle.size();
     }
-    return Value::object(new Array(std::move(parts)));
+    return Value::object(Runtime::collectable(new Array(std::move(parts))));
 }
 
 // The RegExp a match/matchAll/search argument stands for
@@ -516,7 +516,7 @@ Value matchImpl(const FunctionCallInfo& info) {
     if (matches.empty()) return Value::null();
     std::vector<Value> found;
     for (const Match& match : matches) found.push_back(makeString(match.matched));
-    return Value::object(new Array(std::move(found)));
+    return Value::object(Runtime::collectable(new Array(std::move(found))));
 }
 
 Value matchAllImpl(const FunctionCallInfo& info) {

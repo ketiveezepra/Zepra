@@ -188,7 +188,7 @@ namespace {
     throw JSError("TypeError", "Cannot mix BigInt and other types, use explicit conversions");
 }
 
-Value makeBigInt(BigInt value) { return Value::bigint(new BigIntObject(std::move(value))); }
+Value makeBigInt(BigInt value) { return Value::bigint(collectable(new BigIntObject(std::move(value)))); }
 
 // Both operands BigInts: true; one of them: a TypeError; neither: false
 bool bigIntOperands(const Value& left, const Value& right) {
@@ -325,17 +325,17 @@ Value Value::add(const Value& left, const Value& right) {
         const String* text = left.isString() ? left.asString() : right.asString();
         std::string other = left.isString() ? right.toString() : left.toString();
         if (text->byteLength() >= 256) {
-            auto* piece = new String(std::move(other));
+            auto* piece = collectable(new String(std::move(other)));
             return Value::string(left.isString() ? String::concatenate(text, piece)
                                                  : String::concatenate(piece, text));
         }
         std::string joined = left.isString() ? text->value() : std::move(other);
         const std::string& tail = left.isString() ? other : text->value();
         if (Utf16::needsSurrogateJoin(joined, tail)) {
-            return Value::string(new String(Utf16::joinSurrogates(joined, tail)));
+            return Value::string(collectable(new String(Utf16::joinSurrogates(joined, tail))));
         }
         joined += tail;
-        return Value::string(new String(std::move(joined)));
+        return Value::string(collectable(new String(std::move(joined))));
     }
     
     // Numeric addition

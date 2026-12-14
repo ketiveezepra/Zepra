@@ -209,7 +209,7 @@ Function* NumberBuiltin::createNumberConstructor(Object* prototype, Function* pa
         const Value self = info.thisValue();
         if (self.isObject() && self.asObject()->prototype() == prototype &&
             !dynamic_cast<NumberObject*>(self.asObject())) {
-            auto* wrapper = new NumberObject(number);
+            auto* wrapper = Runtime::collectable(new NumberObject(number));
             wrapper->setPrototype(prototype);
             return Value::object(wrapper);
         }
