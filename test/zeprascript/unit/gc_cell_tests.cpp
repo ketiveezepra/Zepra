@@ -10,6 +10,9 @@
 #include "runtime/execution/context.hpp"
 #include "runtime/execution/global_object.hpp"
 #include "runtime/execution/vm.hpp"
+#include "builtins/set.hpp"
+#include "builtins/weakmap.hpp"
+#include "runtime/objects/function.hpp"
 #include "runtime/objects/gc_cell.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
@@ -687,4 +690,185 @@ TEST_F(GCMinorDeathTest, AStoreWithoutTheBarrierIsCaught) {
         holder->peer = collectable(new Finalized());  // no gcWrite()
         checked.heap.collect(CellHeap::Kind::Minor);
     }, "held by a gctest::Finalized was not marked: a write barrier is missing");
+}
+
+// =============================================================================
+// Safepoints in long tasks and destructors in slices (step 1.4e2)
+// =============================================================================
+
+// Dead cells of a collection at a safepoint are finalized in slices, all
+// before any is freed; the next collection finishes what is left. Between
+// tasks they are finalized at once.
+TEST(GCFreeing, DestructorsRunInSlicesAfterSafepointCollections) {
+    if (CellHeap::verifyMode() || CellHeap::stressInterval() != 0) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    heap.collect();
+    Finalized::reset();
+    Finalized* previous = nullptr;
+    size_t made = 0;
+    while (heap.allocatedSinceCollection() < CellHeap::kNurseryBytes) {
+        auto* f = collectable(new Finalized());
+        f->peer = previous;  // each reads one finalized in an earlier slice
+        previous = f;
+        ++made;
+    }
+    previous = nullptr;
+    size_t freedBefore = heap.freedCells();
+    heap.safepoint();
+    EXPECT_EQ(heap.pendingFinalization(), made);
+    EXPECT_TRUE(Finalized::destroyed().empty());
+
+    size_t slices = 0;
+    while (!heap.finalizeSome(0.0)) ++slices;
+    EXPECT_GT(slices, 10u);
+    ASSERT_EQ(Finalized::destroyed().size(), made);
+    for (size_t seen : Finalized::freedSeen()) EXPECT_EQ(seen, freedBefore);
+    EXPECT_EQ(heap.freedCells() - freedBefore, made);
+
+    // Left over, the rest is finished by the next collection
+    for (size_t i = 0; i < 1000; ++i) collectable(new Finalized());
+    heap.collect(CellHeap::Kind::Major, true);
+    EXPECT_EQ(heap.pendingFinalization(), 1000u);
+    heap.collect();
+    EXPECT_EQ(heap.pendingFinalization(), 0u);
+    EXPECT_EQ(Finalized::destroyed().size(), made + 1000);
+
+    // Between tasks: at once
+    while (heap.allocatedSinceCollection() < CellHeap::kNurseryBytes) collectable(new Finalized());
+    heap.taskBoundary();
+    EXPECT_EQ(heap.pendingFinalization(), 0u);
+}
+
+// One long script (no task boundary inside) frees as it runs: the heap
+// grows by about the trigger, not by everything the loop made
+TEST_F(GCCellScript, ALongScriptCollectsAtSafepoints) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    heap.collect();
+    heap.resetPeakBytes();
+    size_t start = heap.bytes();
+    size_t collectionsBefore = heap.collections();
+
+    run("var kept = []; var total = 0;"
+        "for (var i = 0; i < 600000; i++) {"
+        "  let o = {id: i, tag: 'b' + i, pair: [i, 1]};"
+        "  let get = function () { return o.id; };"
+        "  total += get() - i + o.pair.length;"
+        "  if (i % 100000 === 0) kept.push(o);"
+        "}"
+        "var check = kept.length + ':' + kept[3].tag + ':' + kept[5].pair[0] + ':' + total;");
+
+    EXPECT_EQ(vm_.getGlobal("check").toString(), "6:b300000:500000:1200000");
+    EXPECT_GE(heap.collections() - collectionsBefore, 3u);
+    EXPECT_LT(heap.peakBytes() - start, heap.triggerBytes() + (32u << 20))
+        << "peak " << (heap.peakBytes() >> 20) << " MB from " << (start >> 20) << " MB";
+}
+
+// No safepoint below a builtin (a map callback) or in a job: their native
+// frames hold values the collector cannot see
+TEST_F(GCCellScript, NoSafepointsInCallbacksOrJobs) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    vm_.setGlobal("gcCount", Value::object(new Function("gcCount", [](const FunctionCallInfo&) {
+        return Value::number(static_cast<double>(CellHeap::current().collections()));
+    }, 0)));
+    CellHeap::current().collect();
+
+    run("var seen = [];"
+        "function churn(tag) { var before = gcCount(); var junk = [];"
+        "  for (var i = 0; i < 150000; i++) junk.push({i: i, s: tag + i});"
+        "  return gcCount() - before; }"
+        "var out = [0, 1].map(function (k) { seen.push(churn('m')); return {k: k}; });"
+        "Promise.resolve().then(function () { seen.push(churn('j')); });"
+        "seen.push(churn('t'));");
+    run("var r = seen.slice(0, 2).join(',') + ',' + (seen[2] > 0) + ',' + seen[3] + ','"
+        "  + out.map(function (o) { return o.k; }).join('');");
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "0,0,true,0,01");
+}
+
+// A running function may be held by nothing but its call frame (here an
+// IIFE and a callee it was handed): the frames are roots, so a collection
+// at a safepoint inside it keeps it and its upvalues
+TEST_F(GCCellScript, RunningFunctionsAreHeldByTheirFrames) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    vm_.setGlobal("framesHold", Value::object(new Function("framesHold", [](const FunctionCallInfo& info) {
+        const GCCell* wanted = info.argument(0).isObject() ? info.argument(0).asObject() : nullptr;
+        bool held = false;
+        CellHeap& heap = CellHeap::current();
+        heap.dryRun([&heap](Tracer& t) { heap.traceRegisteredRoots(t); },
+                                   [&](const GCCell& c, bool live) { if (&c == wanted) held = live; });
+        return Value::boolean(held);
+    }, 0)));
+    CellHeap& heap = CellHeap::current();
+    heap.collect();
+    size_t collectionsBefore = heap.collections();
+
+    run("var r = (function self() {"
+        "  var o = {v: 7}; var read = function () { return o.v; };"
+        "  var held = framesHold(self);"
+        "  (function (f) { for (var i = 0; i < 300000; i++) ({i: i, s: 'x' + i}); held = held && f() === 7; })(read);"
+        "  return held + ':' + read() + ':' + framesHold(self);"
+        "})();");
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "true:7:true");
+    EXPECT_GE(heap.collections() - collectionsBefore, 1u);  // some ran inside the calls
+}
+
+// A host task (a timer callback) run with callTask collects at its
+// safepoints; the same function through call (an event listener, a
+// builtin's callback) does not
+TEST_F(GCCellScript, HostTasksCollectAtSafepoints) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    vm_.setGlobal("gcCount", Value::object(new Function("gcCount", [](const FunctionCallInfo&) {
+        return Value::number(static_cast<double>(CellHeap::current().collections()));
+    }, 0)));
+    run("var seen = []; var kept = {v: 5};"
+        "function tick() { var before = gcCount(); var read = function () { return kept.v; };"
+        "  for (var i = 0; i < 300000; i++) ({i: i, s: 't' + i});"
+        "  seen.push((gcCount() - before) + '/' + read()); }"
+        "async function later() { var before = gcCount();"
+        "  for (var i = 0; i < 300000; i++) ({i: i, s: 'a' + i});"
+        "  seen.push((gcCount() - before) + '/a'); }");
+    auto* tick = static_cast<Function*>(vm_.getGlobal("tick").asObject());
+    auto* later = static_cast<Function*>(vm_.getGlobal("later").asObject());
+    CellHeap::current().collect();
+    vm_.callTask(tick, Value::undefined(), {});
+    vm_.call(tick, Value::undefined(), {});
+    vm_.callTask(later, Value::undefined(), {});
+    run("var r = seen.join(',');");
+    std::string r = vm_.getGlobal("r").toString();
+    // The first ran collections (a count over 0); the others none
+    EXPECT_NE(r.rfind("0/5", 0), 0u) << r;
+    EXPECT_NE(r.find(",0/5,0/a"), std::string::npos) << r;
+}
+
+// A minor collection's weak step visits only young holders and the old
+// ones given a young cell since the last collection: those drop their dead
+// young entries, and keep the live ones
+TEST(GCMinor, OldWeakHoldersDropDeadYoungEntries) {
+    if (CellHeap::verifyMode()) GTEST_SKIP();
+    CheckedHeap checked;
+    CellHeap& heap = checked.heap;
+    auto* map = new Zepra::Builtins::WeakMapObject();  // pinned: never freed
+    auto* set = new Zepra::Builtins::WeakSetObject();
+    std::vector<double> cleaned;
+    auto* registry = new FinalizationRegistry([&cleaned](Value held) { cleaned.push_back(held.toNumber()); });
+    heap.collect(CellHeap::Kind::Minor);  // now old
+    ASSERT_TRUE(map->isGCOld());
+
+    auto* dead = collectable(new Finalized());
+    GCRoot<Finalized> live(collectable(new Finalized()));
+    map->set(dead, Value::number(1));
+    map->set(live, Value::number(2));
+    set->add(dead);
+    set->add(live);
+    registry->registerTarget(dead, Value::number(3));
+    EXPECT_GE(heap.rememberedCount(), 3u);
+
+    heap.collect(CellHeap::Kind::Minor);
+    EXPECT_TRUE(Finalized::wasDestroyed(dead));
+    EXPECT_FALSE(map->has(reinterpret_cast<Object*>(dead)));  // compares the address only
+    EXPECT_FALSE(set->has(reinterpret_cast<Object*>(dead)));
+    EXPECT_TRUE(map->has(live.get()));
+    EXPECT_TRUE(set->has(live.get()));
+    registry->cleanupSome();
+    EXPECT_EQ(cleaned, std::vector<double>{3});
 }

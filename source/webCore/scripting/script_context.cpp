@@ -622,7 +622,8 @@ void ScriptContext::callStoredCallback(const std::string& key, bool passTimestam
     if (!fn) return;
     std::vector<Value> args;
     if (passTimestamp) args.push_back(Value::number(timestampMs));
-    runTask([&] { vm_->call(fn, Value::undefined(), args); }, "callback");
+    // A task of its own: the callback is in callbackStore_, args are numbers
+    runTask([&] { vm_->callTask(fn, Value::undefined(), args); }, "callback");
 }
 
 void ScriptContext::runTask(const std::function<void()>& task, const char* what) {

@@ -87,6 +87,7 @@ private:
 
     std::vector<const GCCell*> worklist_;
     std::vector<const GCCell*> markedByValue_;  // unregistered cells, unmarked afterwards
+    std::vector<GCCell*> youngWeak_;  // young cells it traced that hold weak entries
     std::vector<std::pair<const GCCell*, const Value*>> ephemerons_;  // keys not reached yet
     const GCCell* tracing_ = nullptr;      // whose trace() is running (verify reports)
     const RootSource* rootTracing_ = nullptr;
@@ -200,9 +201,18 @@ class RootSource {
 public:
     virtual void traceRoots(Tracer& tracer) const = 0;
 
+    /// True for a source that only ever holds pinned cells (a bytecode
+    /// chunk's constants, which only the compiler writes). Minor and major
+    /// collections skip it: a young pinned cell is traced from the young
+    /// list, an old one keeps its mark, and its collectable cells are
+    /// reached through the barrier. Kept on a list of their own, so those
+    /// collections do not even walk them.
+    bool holdsOnlyPinnedCells() const { return rootPinnedOnly_; }
+
 protected:
-    RootSource();
-    RootSource(const RootSource&) : RootSource() {}
+    RootSource() : RootSource(false) {}
+    explicit RootSource(bool holdsOnlyPinnedCells);
+    RootSource(const RootSource& other) : RootSource(other.rootPinnedOnly_) {}
     RootSource& operator=(const RootSource&) { return *this; }
     virtual ~RootSource();
 
@@ -211,6 +221,7 @@ private:
     RootSource* rootPrev_ = nullptr;
     RootSource* rootNext_ = nullptr;
     CellHeap* rootHeap_ = nullptr;
+    bool rootPinnedOnly_ = false;
 };
 
 /// Roots traced by a function: for holders with many fields (a VM)
@@ -303,6 +314,8 @@ public:
 
     /// Hands the tracer every registered root (VMs, GCRoots, holders)
     void traceRegisteredRoots(Tracer& tracer) const;
+    /// Without the sources that hold only pinned cells (minor and major)
+    void traceRootsHoldingCollectable(Tracer& tracer) const;
 
     enum class Kind : uint8_t {
         Minor,  // young cells only
@@ -320,6 +333,7 @@ public:
         double markMilliseconds = 0;
         double finalizeMilliseconds = 0;
         size_t remembered = 0;   // remembered cells traced as roots
+        bool deferred = false;   // the dead cells' destructors run later, in slices
     };
 
     /**
@@ -329,10 +343,15 @@ public:
      * pinned cells (Full: every pinned cell), lets live cells drop dead weak
      * entries, then runs the destructors of all dead cells before freeing
      * any of them, so no destructor sees freed memory. Minor frees only
-     * young cells. Only at a task boundary: no script runs and no C++ frame
-     * holds a JS value.
+     * young cells. Only at a task boundary or a safepoint: no C++ frame holds
+     * a JS value.
+     *
+     * With `deferFinalize` the dead cells are only unlinked: their
+     * destructors run, and their memory is freed, in slices at the next
+     * boundaries and safepoints (finalizeSome). A collection first finishes
+     * what an earlier one left, so dead memory waits one collection at most.
      */
-    Collection collect(Kind kind = Kind::Major);
+    Collection collect(Kind kind = Kind::Major, bool deferFinalize = false);
 
     /**
      * @brief Verify mode (ZEPRA_GC_VERIFY=1): marks from the registered roots
@@ -350,6 +369,28 @@ public:
     /// ZEPRA_GC_STRESS=N one at every Nth boundary (every fourth a major).
     /// With ZEPRA_GC_VERIFY=1 it collects for verify instead.
     void taskBoundary();
+
+    /// A safepoint inside a long task: the interpreter is between two
+    /// instructions of a script or callback the host started at a task
+    /// boundary (VM::execute, VM::callTask), with no builtin or other native
+    /// frame above that run, so every JS value is on the VM's stack or in a
+    /// root. Collects as taskBoundary
+    /// does, but leaves the dead cells' destructors to the next safepoints
+    /// (finalizeSome); with ZEPRA_GC_STRESS, only every kStressSafepoints-th
+    /// one counts as a boundary (one comes every few thousand instructions).
+    void safepoint();
+    static constexpr unsigned kStressSafepoints = 64;
+    /// Safepoints are on unless ZEPRA_GC_SAFEPOINTS=0 (then only task
+    /// boundaries collect, as in 1.4e1)
+    bool safepointsEnabled() const { return safepoints_on_; }
+    void setSafepointsEnabled(bool on) { safepoints_on_ = on; }
+
+    /// Runs destructors of cells a deferred collection left, then frees
+    /// them once all have run, for at most `budgetMs`. True when none is left.
+    bool finalizeSome(double budgetMs = kFinalizeSliceMs);
+    void finalizeAll() { finalizeSome(1e18); }
+    size_t pendingFinalization() const { return doomed_.size() - doomedFreed_; }
+    static constexpr double kFinalizeSliceMs = 1.0;
 
     /// Minor collections are on unless ZEPRA_GC_MINOR=0, which makes every
     /// collection Full; tests may switch it
@@ -413,12 +454,17 @@ private:
     void forget(const GCCell* cell);
     void afterTrace(const GCCell* cell, bool holdsCollectable);
     void unstick();  // clears every mark: the next collection must be Full
+    void boundary(bool atSafepoint);
+    static bool isYoung(const GCCell* c) { return c->gcList_ == Young; }
     void check(Kind kind);
 
     RootSource* firstRoot_ = nullptr;
+    RootSource* firstPinnedRoot_ = nullptr;  // sources holding only pinned cells
     unsigned boundaries_ = 0;
+    unsigned safepoints_ = 0;
     bool freeing_ = true;
     bool minor_ = true;
+    bool safepoints_on_ = true;
     bool check_ = false;
     bool needFull_ = false;  // marks were cleared, or a by-value cell was written
     size_t trigger_ = kMinTriggerBytes;
@@ -432,6 +478,14 @@ private:
     size_t freedCells_ = 0;
     size_t peakBytes_ = 0;
     std::map<const char*, std::pair<size_t, std::string>> swept_;  // start -> (size, kind)
+
+    // Dead cells of a deferred collection: destructors run up to
+    // doomedFinalized_, then (once all have run) memory is freed up to doomedFreed_
+    struct Doomed { GCCell* cell; void* start; uint8_t alignLog2; };
+    std::vector<Doomed> doomed_;
+    size_t doomedFinalized_ = 0;
+    size_t doomedFreed_ = 0;
+    bool finalizing_ = false;
 
     mutable std::mutex mutex_;
     GCCell* heads_[kLists] = {nullptr, nullptr, nullptr};

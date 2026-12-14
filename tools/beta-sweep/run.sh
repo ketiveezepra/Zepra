@@ -14,7 +14,7 @@
 # and runs on a virtual display this script starts and stops. It writes report.md and a
 # contact sheet into the output folder, and exits 1 if the browser crashed anywhere.
 # Each collection's pause is logged (ZEPRA_GC_LOG=1) and summed up in the report; other
-# ZEPRA_GC* variables (ZEPRA_GC=0, ZEPRA_GC_MINOR=0, ZEPRA_GC_CHECK, ZEPRA_GC_STRESS, ZEPRA_GC_VERIFY) pass through.
+# ZEPRA_GC* variables (ZEPRA_GC=0, ZEPRA_GC_MINOR=0, ZEPRA_GC_SAFEPOINTS=0, ZEPRA_GC_CHECK, ZEPRA_GC_STRESS, ZEPRA_GC_VERIFY) pass through.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

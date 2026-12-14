@@ -71,7 +71,12 @@ class WeakSetObject : public Object {
 public:
     WeakSetObject() : Object(ObjectType::WeakSet) {}
 
-    void add(Object* value) { members_.insert(value); }
+    // Weak, but a young member must bring this set to the next minor
+    // collection's weak step
+    void add(Object* value) {
+        members_.insert(value);
+        gcWrite(value);
+    }
     bool has(Object* value) const { return members_.count(value) != 0; }
     bool deleteValue(Object* value) { return members_.erase(value) != 0; }
 
