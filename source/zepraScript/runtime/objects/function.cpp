@@ -231,7 +231,8 @@ void Function::trace(Tracer& tracer) const {
     // The compiled code's constants (strings, nested functions). The chunk
     // itself belongs to its script, which roots it while the script lives.
     if (bytecodeChunk_) tracer.values(bytecodeChunk_->constants());
-    // native_ and builtin_ captures are opaque: their owners root them
+    // native_ and builtin_ captures are opaque: retain() lists the cells they need
+    tracer.cells(retained_);
 }
 
 } // namespace Zepra::Runtime

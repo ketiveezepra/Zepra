@@ -134,7 +134,7 @@ Object* WeakMapBuiltin::createWeakMapPrototype() {
 }
 
 Runtime::Function* WeakMapBuiltin::createWeakMapConstructor(Object* prototype) {
-    auto* constructor = new Runtime::Function("WeakMap", [prototype](const Runtime::FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Runtime::Function("WeakMap", [prototype](const Runtime::FunctionCallInfo& info) -> Value {
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
             throw Runtime::JSError("TypeError", "Constructor WeakMap requires 'new'");
@@ -157,7 +157,7 @@ Runtime::Function* WeakMapBuiltin::createWeakMapConstructor(Object* prototype) {
             });
         }
         return Value::object(map);
-    }, 0);
+    }, 0), prototype);
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
     return constructor;

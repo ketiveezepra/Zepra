@@ -100,11 +100,13 @@ PromiseCapability newCapability(VM& vm, const Value& constructor) {
 Value capabilityFunction(const PromiseCapability& capability, bool resolve) {
     if (!capability.intrinsic) return resolve ? capability.resolve : capability.reject;
     Promise* promise = capability.intrinsic;
-    return Value::object(new Function("", [promise, resolve](const FunctionCallInfo& info) -> Value {
+    auto* fn = new Function("", [promise, resolve](const FunctionCallInfo& info) -> Value {
         if (resolve) promise->resolve(info.argument(0));
         else promise->reject(info.argument(0));
         return Value::undefined();
-    }, 1));
+    }, 1);
+    fn->retain(promise);
+    return Value::object(fn);
 }
 
 // SpeciesConstructor(promise, %Promise%)
@@ -163,9 +165,11 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
         return capability.promise;
     }
 
-    struct State {
+    // A cell: the element functions retain it, so the GC sees the values
+    struct State : Runtime::GCCell {
         std::vector<Value> values;
         size_t remaining = 1;
+        void trace(Runtime::Tracer& tracer) const override { tracer.values(values); }
     };
     auto state = std::make_shared<State>();
     auto finish = [state, kind, aggregate, capability](VM& vm) {
@@ -175,8 +179,8 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
     };
     // The function that settles slot `index`; for allSettled the fulfil and
     // reject functions of one slot share their "already called" flag
-    auto element = [state, kind, finish](size_t index, bool fulfilled, std::shared_ptr<bool> called) {
-        return Value::object(new Function("", [state, kind, finish, index, fulfilled, called](const FunctionCallInfo& info) -> Value {
+    auto element = [state, kind, finish, aggregate, capability](size_t index, bool fulfilled, std::shared_ptr<bool> called) {
+        auto* fn = new Function("", [state, kind, finish, index, fulfilled, called](const FunctionCallInfo& info) -> Value {
             if (*called) return Value::undefined();
             *called = true;
             VM& vm = runningVM();
@@ -184,7 +188,12 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
                 ? settledRecord(vm, fulfilled, info.argument(0)) : info.argument(0);
             if (--state->remaining == 0) finish(vm);
             return Value::undefined();
-        }, 1));
+        }, 1);
+        fn->retain(state.get());
+        fn->retain(aggregate);
+        for (const Value* v : {&capability.promise, &capability.resolve, &capability.reject}) fn->retain(*v);
+        fn->retain(capability.intrinsic);
+        return Value::object(fn);
     };
 
     const Value resolveFn = capabilityFunction(capability, true);
@@ -265,6 +274,7 @@ Object* PromiseBuiltin::createPromisePrototype() {
             Value promise = promiseResolve(vm, constructor, result);
             const Value value = inner.argument(0);
             auto* valueThunk = new Function("", [value](const FunctionCallInfo&) -> Value { return value; }, 0);
+            valueThunk->retain(value);
             return invoke(vm, promise, "then", {Value::object(valueThunk)});
         }, 1);
         auto* catchFinally = new Function("", [constructor, onFinally](const FunctionCallInfo& inner) -> Value {
@@ -275,8 +285,13 @@ Object* PromiseBuiltin::createPromisePrototype() {
             auto* thrower = new Function("", [reason](const FunctionCallInfo&) -> Value {
                 throw ThrownException(reason);
             }, 0);
+            thrower->retain(reason);
             return invoke(vm, promise, "then", {Value::object(thrower)});
         }, 1);
+        for (Function* fn : {thenFinally, catchFinally}) {
+            fn->retain(constructor);
+            fn->retain(onFinally);
+        }
         return invoke(vm, self, "then", {Value::object(thenFinally), Value::object(catchFinally)});
     }, 1);
 
@@ -285,7 +300,7 @@ Object* PromiseBuiltin::createPromisePrototype() {
 }
 
 Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* aggregate) {
-    auto* constructor = new Function("Promise", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("Promise", [prototype](const FunctionCallInfo& info) -> Value {
         // `new Promise()` arrives with a fresh object inheriting from Promise.prototype
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
@@ -307,7 +322,7 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
             callValue(&vm, Value::object(functions.second), Value::undefined(), {thrown});
         }
         return Value::object(promise);
-    }, 1);
+    }, 1), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
@@ -330,18 +345,18 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
         return capability.promise;
     }, 1);
 
-    defineMethod(constructor, "all", [aggregate](const FunctionCallInfo& info) -> Value {
+    Zepra::Runtime::retaining(defineMethod(constructor, "all", [aggregate](const FunctionCallInfo& info) -> Value {
         return combine(info, Combinator::All, aggregate);
-    }, 1);
-    defineMethod(constructor, "allSettled", [aggregate](const FunctionCallInfo& info) -> Value {
+    }, 1), aggregate);
+    Zepra::Runtime::retaining(defineMethod(constructor, "allSettled", [aggregate](const FunctionCallInfo& info) -> Value {
         return combine(info, Combinator::AllSettled, aggregate);
-    }, 1);
-    defineMethod(constructor, "any", [aggregate](const FunctionCallInfo& info) -> Value {
+    }, 1), aggregate);
+    Zepra::Runtime::retaining(defineMethod(constructor, "any", [aggregate](const FunctionCallInfo& info) -> Value {
         return combine(info, Combinator::Any, aggregate);
-    }, 1);
-    defineMethod(constructor, "race", [aggregate](const FunctionCallInfo& info) -> Value {
+    }, 1), aggregate);
+    Zepra::Runtime::retaining(defineMethod(constructor, "race", [aggregate](const FunctionCallInfo& info) -> Value {
         return combine(info, Combinator::Race, aggregate);
-    }, 1);
+    }, 1), aggregate);
 
     // withResolvers(): { promise, resolve, reject }
     defineMethod(constructor, "withResolvers", [](const FunctionCallInfo& info) -> Value {

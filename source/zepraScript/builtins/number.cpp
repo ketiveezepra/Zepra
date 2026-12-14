@@ -197,7 +197,7 @@ Function* NumberBuiltin::createIsFinite() {
 }
 
 Function* NumberBuiltin::createNumberConstructor(Object* prototype, Function* parseFloat, Function* parseInt) {
-    auto* constructor = new Function("Number", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("Number", [prototype](const FunctionCallInfo& info) -> Value {
         // Number(1n) is 1: the one conversion of a BigInt to a number (ToNumeric)
         Value argument = info.argument(0);
         if (argument.isObject() && !argument.isBigInt()) {
@@ -214,7 +214,7 @@ Function* NumberBuiltin::createNumberConstructor(Object* prototype, Function* pa
             return Value::object(wrapper);
         }
         return Value::number(number);
-    }, 1);
+    }, 1), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));

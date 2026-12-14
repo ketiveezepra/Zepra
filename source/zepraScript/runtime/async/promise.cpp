@@ -86,9 +86,18 @@ VM* Promise::vm() const {
     return vm_ ? vm_ : VM::current();
 }
 
-void Promise::enqueue(std::function<void()> job) {
+std::vector<const GCCell*> Promise::Reaction::cells() const {
+    std::vector<const GCCell*> out = nativeRetained;
+    for (const Value* v : {&onFulfilled, &onRejected, &capability.promise, &capability.resolve, &capability.reject}) {
+        if (const GCCell* c = cellOf(*v)) out.push_back(c);
+    }
+    if (capability.intrinsic) out.push_back(capability.intrinsic);
+    return out;
+}
+
+void Promise::enqueue(std::function<void()> job, std::vector<const GCCell*> retained) {
     if (VM* owner = vm()) {
-        owner->enqueueJob(std::move(job));
+        owner->enqueueJob(std::move(job), std::move(retained));
     } else {
         MicrotaskQueue::instance().enqueue(std::move(job));
     }
@@ -141,7 +150,7 @@ void Promise::resolveUnchecked(const Value& resolution) {
             }, error)) {
             callValue(owner, Value::object(functions.second), Value::undefined(), {error});
         }
-    });
+    }, {self, cellOf(resolution), cellOf(then)});
 }
 
 void Promise::settle(PromiseState state, const Value& value) {
@@ -165,12 +174,14 @@ std::pair<Function*, Function*> Promise::createResolvingFunctions() {
         self->resolveUnchecked(info.argument(0));
         return Value::undefined();
     }, 1);
+    resolveFn->retain(self);
     auto* rejectFn = new Function("", [self, alreadyResolved](const FunctionCallInfo& info) -> Value {
         if (*alreadyResolved) return Value::undefined();
         *alreadyResolved = true;
         self->settle(PromiseState::Rejected, info.argument(0));
         return Value::undefined();
     }, 1);
+    rejectFn->retain(self);
     return {resolveFn, rejectFn};
 }
 
@@ -179,6 +190,8 @@ void Promise::enqueueReaction(const Reaction& reaction) {
     const bool fulfilled = state_ == PromiseState::Fulfilled;
     const Value argument = result_;
     VM* owner = vm();
+    std::vector<const GCCell*> retained = reaction.cells();
+    if (const GCCell* c = cellOf(argument)) retained.push_back(c);
     enqueue([reaction, fulfilled, argument, owner] {
         if (reaction.isNative) {
             const auto& continuation = fulfilled ? reaction.nativeFulfilled : reaction.nativeRejected;
@@ -200,7 +213,7 @@ void Promise::enqueueReaction(const Reaction& reaction) {
         } else {
             reaction.capability.doReject(thrown);
         }
-    });
+    }, std::move(retained));
 }
 
 void Promise::addReactions(const Value& onFulfilled, const Value& onRejected, const PromiseCapability& capability) {
@@ -220,9 +233,11 @@ void Promise::addReactions(const Value& onFulfilled, const Value& onRejected, co
 }
 
 void Promise::addNativeReactions(std::function<void(const Value&)> onFulfilled,
-                                 std::function<void(const Value&)> onRejected) {
+                                 std::function<void(const Value&)> onRejected,
+                                 std::vector<const GCCell*> retained) {
     Reaction reaction;
     reaction.isNative = true;
+    reaction.nativeRetained = std::move(retained);
     reaction.nativeFulfilled = std::move(onFulfilled);
     reaction.nativeRejected = std::move(onRejected);
     if (state_ == PromiseState::Pending) {
@@ -274,7 +289,8 @@ Promise* Promise::then(PromiseCallback onFulfilled, PromiseCallback onRejected) 
         [onRejected, derived, settleWith](const Value& reason) {
             if (onRejected) settleWith(onRejected, reason);
             else derived->reject(reason);
-        });
+        },
+        {derived});
     return derived;
 }
 
@@ -292,7 +308,8 @@ Promise* Promise::finally(PromiseCallback onFinally) {
         [onFinally, derived](const Value& reason) {
             if (onFinally) onFinally(Value::undefined());
             derived->reject(reason);
-        });
+        },
+        {derived});
     return derived;
 }
 
@@ -314,9 +331,11 @@ Promise* Promise::all(const std::vector<Promise*>& promises) {
         result->resolve(Value::object(new Array({})));
         return result;
     }
-    struct State {
+    // A cell: the reactions retain it, so the GC sees the values it collects
+    struct State : GCCell {
         std::vector<Value> values;
-        size_t remaining;
+        size_t remaining = 0;
+        void trace(Tracer& tracer) const override { tracer.values(values); }
     };
     auto state = std::make_shared<State>();
     state->values.resize(promises.size());
@@ -327,7 +346,8 @@ Promise* Promise::all(const std::vector<Promise*>& promises) {
                 state->values[i] = value;
                 if (--state->remaining == 0) result->resolve(Value::object(new Array(state->values)));
             },
-            [result](const Value& reason) { result->reject(reason); });
+            [result](const Value& reason) { result->reject(reason); },
+            {result, state.get()});
     }
     return result;
 }
@@ -337,7 +357,8 @@ Promise* Promise::race(const std::vector<Promise*>& promises) {
     for (Promise* promise : promises) {
         promise->addNativeReactions(
             [result](const Value& value) { result->resolve(value); },
-            [result](const Value& reason) { result->reject(reason); });
+            [result](const Value& reason) { result->reject(reason); },
+            {result});
     }
     return result;
 }
@@ -376,9 +397,11 @@ Promise* Promise::allSettled(const std::vector<Promise*>& promises) {
         result->resolve(Value::object(new Array({})));
         return result;
     }
-    struct State {
+    // A cell: the reactions retain it, so the GC sees the values it collects
+    struct State : GCCell {
         std::vector<Value> results;
-        size_t remaining;
+        size_t remaining = 0;
+        void trace(Tracer& tracer) const override { tracer.values(results); }
     };
     auto state = std::make_shared<State>();
     state->results.resize(promises.size());
@@ -390,7 +413,8 @@ Promise* Promise::allSettled(const std::vector<Promise*>& promises) {
         };
         promises[i]->addNativeReactions(
             [record](const Value& value) { record(true, value); },
-            [record](const Value& reason) { record(false, reason); });
+            [record](const Value& reason) { record(false, reason); },
+            {result, state.get()});
     }
     return result;
 }
@@ -401,9 +425,11 @@ Promise* Promise::any(const std::vector<Promise*>& promises) {
         result->reject(aggregateError({}));
         return result;
     }
-    struct State {
+    // A cell: the reactions retain it, so the GC sees the values it collects
+    struct State : GCCell {
         std::vector<Value> errors;
-        size_t remaining;
+        size_t remaining = 0;
+        void trace(Tracer& tracer) const override { tracer.values(errors); }
     };
     auto state = std::make_shared<State>();
     state->errors.resize(promises.size());
@@ -414,7 +440,8 @@ Promise* Promise::any(const std::vector<Promise*>& promises) {
             [result, state, i](const Value& reason) {
                 state->errors[i] = reason;
                 if (--state->remaining == 0) result->reject(aggregateError(state->errors));
-            });
+            },
+            {result, state.get()});
     }
     return result;
 }

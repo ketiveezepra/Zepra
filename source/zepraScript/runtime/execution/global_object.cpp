@@ -254,7 +254,7 @@ void GlobalObject::initializeStringConstructor() {
     VM& vm = vmOf(context_);
     stringPrototype_ = vm.intrinsic(VM::Intrinsic::String);
     Object* prototype = stringPrototype_;
-    stringConstructor_ = new Function("String", [&vm, prototype](const FunctionCallInfo& info) -> Value {
+    stringConstructor_ = Zepra::Runtime::retaining(new Function("String", [&vm, prototype](const FunctionCallInfo& info) -> Value {
         std::string text;
         if (info.argumentCount() > 0) {
             // ToString: objects run their toString()/valueOf()
@@ -270,7 +270,7 @@ void GlobalObject::initializeStringConstructor() {
             return Value::object(wrapper);
         }
         return Value::string(new String(text));
-    }, 1);
+    }, 1), prototype);
     Builtins::StringBuiltin::installStatics(stringConstructor_);
     Builtins::defineHidden(stringConstructor_, "prototype", Value::object(stringPrototype_));
     Builtins::defineHidden(stringPrototype_, "constructor", Value::object(stringConstructor_));
@@ -499,14 +499,14 @@ void GlobalObject::initializeGlobalFunctions() {
     // Date constructor + prototype
     Object* dateProto = Builtins::DateBuiltin::createDatePrototype();
     dateProto->setPrototype(objectPrototype_);
-    Object* dateCtor = createNativeFunction("Date",
+    Object* dateCtor = Zepra::Runtime::retaining(createNativeFunction("Date",
         [dateProto](Context* ctx, const std::vector<Value>& args) -> Value {
             Value result = Builtins::DateBuiltin::constructor(ctx, args);
             if (result.isObject()) {
                 result.asObject()->setPrototype(dateProto);
             }
             return result;
-        }, 7);
+        }, 7), dateProto);
     // Date.now() as static method
     dateCtor->set("now", Value::object(
         createNativeFunction("now",
@@ -545,7 +545,7 @@ void GlobalObject::initializeGlobalFunctions() {
             return wr->deref();
         }, 0)));
 
-    Object* weakRefCtor = createNativeFunction("WeakRef",
+    Object* weakRefCtor = Zepra::Runtime::retaining(createNativeFunction("WeakRef",
         [weakRefProto](Context*, const std::vector<Value>& args) -> Value {
             if (args.empty() || !args[0].isObject()) {
                 throw std::runtime_error("TypeError: WeakRef target must be an object");
@@ -553,7 +553,7 @@ void GlobalObject::initializeGlobalFunctions() {
             auto* ref = new WeakReference(args[0].asObject());
             ref->setPrototype(weakRefProto);
             return Value::object(ref);
-        }, 1);
+        }, 1), weakRefProto);
     weakRefCtor->set("prototype", Value::object(weakRefProto));
     set("WeakRef", Value::object(weakRefCtor));
 
@@ -579,7 +579,7 @@ void GlobalObject::initializeGlobalFunctions() {
             return Value::boolean(fr->unregister(info.argument(0)));
         }, 1)));
 
-    Object* frCtor = createNativeFunction("FinalizationRegistry",
+    Object* frCtor = Zepra::Runtime::retaining(createNativeFunction("FinalizationRegistry",
         [frProto](Context*, const std::vector<Value>& args) -> Value {
             if (args.empty() || !args[0].isObject() || !args[0].asObject()->isFunction()) {
                 throw std::runtime_error("TypeError: FinalizationRegistry requires a callback function");
@@ -593,8 +593,10 @@ void GlobalObject::initializeGlobalFunctions() {
             // registry.register: "t.register is not a function")
             auto* registry = new FinalizationRegistry(cleanupFn);
             registry->setPrototype(frProto);
+            // cleanupFn captures the callback: keep it where the GC sees it
+            registry->setInternalSlot("[[CleanupCallback]]", Value::object(callback));
             return Value::object(registry);
-        }, 1);
+        }, 1), frProto);
     frCtor->set("prototype", Value::object(frProto));
     set("FinalizationRegistry", Value::object(frCtor));
 
@@ -602,14 +604,14 @@ void GlobalObject::initializeGlobalFunctions() {
     // RegExp constructor + prototype
     Object* regexpProto = Builtins::RegExpBuiltin::createRegExpPrototype();
     regexpProto->setPrototype(objectPrototype_);
-    Object* regexpCtor = createNativeFunction("RegExp",
+    Object* regexpCtor = Zepra::Runtime::retaining(createNativeFunction("RegExp",
         [regexpProto](Context* ctx, const std::vector<Value>& args) -> Value {
             Value result = Builtins::RegExpBuiltin::constructor(ctx, args);
             if (result.isObject()) {
                 result.asObject()->setPrototype(regexpProto);
             }
             return result;
-        }, 2);
+        }, 2), regexpProto);
     Builtins::defineHidden(regexpCtor, "prototype", Value::object(regexpProto));
     Builtins::defineHidden(regexpProto, "constructor", Value::object(regexpCtor));
     set("RegExp", Value::object(regexpCtor));
@@ -654,11 +656,11 @@ void GlobalObject::initializeGlobalFunctions() {
             Object* result = new Object();
             result->set("proxy", Value::object(pair.first));
             
-            Object* revokeFn = createNativeFunction("revoke",
+            Object* revokeFn = Zepra::Runtime::retaining(createNativeFunction("revoke",
                 [revoker = pair.second](Context*, const std::vector<Value>&) -> Value {
                     revoker();
                     return Value::undefined();
-                }, 0);
+                }, 0), pair.first);
             result->set("revoke", Value::object(revokeFn));
             
             return Value::object(result);

@@ -26,6 +26,7 @@ namespace Zepra::Runtime {
 class Value;
 class GCCell;
 class CellHeap;
+class RootSource;
 
 /**
  * @brief Marks the cells reachable from what it is given
@@ -62,6 +63,8 @@ private:
     std::vector<const GCCell*> worklist_;
     std::vector<const GCCell*> markedByValue_;  // unregistered cells, unmarked afterwards
     std::vector<std::pair<const GCCell*, const Value*>> ephemerons_;  // keys not reached yet
+    const GCCell* tracing_ = nullptr;      // whose trace() is running (verify reports)
+    const RootSource* rootTracing_ = nullptr;
 };
 
 /**
@@ -98,8 +101,62 @@ private:
     GCCell* gcPrev_ = nullptr;
     GCCell* gcNext_ = nullptr;
     CellHeap* heap_ = nullptr;
-    uint32_t gcSize_ = 0;
+    uint32_t gcSize_ = 0;               // from this cell to the end of its block
     mutable bool gcMarked_ = false;
+    bool gcSwept_ = false;              // verify mode: swept, poisoned, never freed
+};
+
+/// The cell a value holds (an object or a string), or null
+const GCCell* cellOf(const Value& value);
+
+/**
+ * @brief A C++ holder of JS values that lives between tasks: a root
+ *
+ * Registers with its thread's heap for its lifetime; the collector calls
+ * traceRoots() on every registered source.
+ */
+class RootSource {
+public:
+    virtual void traceRoots(Tracer& tracer) const = 0;
+
+protected:
+    RootSource();
+    RootSource(const RootSource&) : RootSource() {}
+    RootSource& operator=(const RootSource&) { return *this; }
+    virtual ~RootSource();
+
+private:
+    friend class CellHeap;
+    RootSource* rootPrev_ = nullptr;
+    RootSource* rootNext_ = nullptr;
+    CellHeap* rootHeap_ = nullptr;
+};
+
+/// Roots traced by a function: for holders with many fields (a VM)
+class RootTracer final : public RootSource {
+public:
+    explicit RootTracer(std::function<void(Tracer&)> trace) : trace_(std::move(trace)) {}
+    RootTracer(const RootTracer&) = delete;
+    RootTracer& operator=(const RootTracer&) = delete;
+    void traceRoots(Tracer& tracer) const override { if (trace_) trace_(tracer); }
+
+private:
+    std::function<void(Tracer&)> trace_;
+};
+
+/// One cell kept alive by C++ (a cached prototype, a holder's field)
+template<typename T>
+class GCRoot final : public RootSource {
+public:
+    GCRoot(T* cell = nullptr) : cell_(cell) {}
+    GCRoot& operator=(T* cell) { cell_ = cell; return *this; }
+    T* get() const { return cell_; }
+    operator T*() const { return cell_; }
+    T* operator->() const { return cell_; }
+    void traceRoots(Tracer& tracer) const override { tracer.cell(cell_); }
+
+private:
+    T* cell_;
 };
 
 /**
@@ -145,12 +202,49 @@ public:
     DryRun dryRun(const std::function<void(Tracer&)>& roots,
                   const std::function<void(const GCCell&, bool live)>& each = nullptr);
 
+    /// Hands the tracer every registered root (VMs, GCRoots, holders)
+    void traceRegisteredRoots(Tracer& tracer) const;
+
+    struct Collection {
+        size_t cells = 0;
+        size_t swept = 0;
+        size_t sweptBytes = 0;
+        double milliseconds = 0;
+    };
+
+    /**
+     * @brief Verify mode (ZEPRA_GC_VERIFY=1): marks from the registered roots
+     * and sweeps every cell not reached by poisoning it, never freeing it
+     *
+     * Every registered cell counts as collectable here, so a missing root
+     * shows up: reaching a swept cell again aborts and names its kind, and in
+     * an ASan build any use of one is reported as use-after-poison.
+     */
+    Collection collectForVerify();
+
+    /// A task boundary: no script runs on this thread. With ZEPRA_GC_VERIFY=1
+    /// and ZEPRA_GC_STRESS=N, every Nth boundary collects for verify.
+    void taskBoundary();
+
+    static bool verifyMode();
+    static unsigned stressInterval();
+
+    /// The kind of a cell swept in verify mode that holds `address`, or null
+    const char* sweptKindAt(const void* address) const;
+
 private:
     CellHeap() = default;
     friend class GCCell;
+    friend class RootSource;
 
     void link(GCCell* cell, size_t size);
     void unlink(GCCell* cell);
+    void linkRoot(RootSource* root);
+    void unlinkRoot(RootSource* root);
+
+    RootSource* firstRoot_ = nullptr;
+    unsigned boundaries_ = 0;
+    std::map<const char*, std::pair<size_t, std::string>> swept_;  // start -> (size, kind)
 
     mutable std::mutex mutex_;
     GCCell* first_ = nullptr;
