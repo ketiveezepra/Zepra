@@ -234,3 +234,19 @@ TEST(EarlyErrors, StrictCodeForbidsLegacyOctal) {
     EXPECT_TRUE(Accepts("var x = 010; var y = 08; var s = \"\\101\" + \"\\8\";"));
     EXPECT_TRUE(Accepts("function f() { var x = 010; } \"use strict\";"));
 }
+
+TEST(EarlyErrors, AccessorsTakeTheRightParameters) {
+    EXPECT_TRUE(Rejects("class C { get g(a) {} }", "getter takes no parameters"));
+    EXPECT_TRUE(Rejects("class C { set s() {} }", "exactly one parameter"));
+    EXPECT_TRUE(Rejects("class C { set s(a, b) {} }", "exactly one parameter"));
+    EXPECT_TRUE(Rejects("class C { set s(...a) {} }", "rest parameter"));
+    EXPECT_TRUE(Rejects("var o = { get g(a) {} };", "getter takes no parameters"));
+    EXPECT_TRUE(Rejects("var o = { set s() {} };", "exactly one parameter"));
+    EXPECT_TRUE(Rejects("var o = { static get g(a) {} };"));
+
+    // A setter's one parameter may have a default or be a pattern, and
+    // `get` and `set` are still ordinary property names
+    EXPECT_TRUE(Accepts("class C { get g() { return 1 } set g(v) {} }"));
+    EXPECT_TRUE(Accepts("var o = { set s(v = 1) {}, set t({ a }) {}, m(a, b) {} };"));
+    EXPECT_TRUE(Accepts("var o = { get: 1, set: 2, get get() { return 1 } };"));
+}

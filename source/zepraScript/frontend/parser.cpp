@@ -239,6 +239,21 @@ void Parser::checkBindingName(const Token& token) {
 // code, and a reserved word is not an identifier at all.
 // Annex B's legacy octal literals and escapes: `010`, `08`, "\\101", "\\8".
 // Sloppy code may hold them; strict code may not.
+// A getter takes nothing and a setter takes one plain parameter, so
+// `get x(a) {}`, `set x() {}` and `set x(...a) {}` are all errors.
+void Parser::checkAccessorParameters(const std::vector<FunctionParam>& params, bool isGetter,
+                                     bool isSetter, const SourceLocation& where) {
+    if (isGetter && !params.empty()) {
+        earlyError(where, "A getter takes no parameters");
+    } else if (isSetter) {
+        if (params.size() != 1) {
+            earlyError(where, "A setter takes exactly one parameter");
+        } else if (params[0].rest) {
+            earlyError(where, "A setter's parameter cannot be a rest parameter");
+        }
+    }
+}
+
 void Parser::checkLegacyOctal(const Token& token) {
     if (!strict_ || !token.legacyOctal) return;
     if (token.type == TokenType::String) {
@@ -732,6 +747,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
         bool isGenerator = !isGetter && !isSetter && match(TokenType::Star);
 
         bool computed = false;
+        const Token keyToken = currentToken_;
         ExprPtr key = check(TokenType::PrivateName) ? privateNameDeclaration(advance())
                                                     : parsePropertyKey(computed);
         std::string name;
@@ -772,6 +788,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
         }
 
         auto methodFunc = parseMethod(isAsync, isGenerator, memberStart);
+        checkAccessorParameters(methodFunc->params(), isGetter, isSetter, keyToken.start);
 
         if (!isStatic && !computed && name == "constructor" && !isGetter && !isSetter) {
             constructor = std::move(methodFunc);
@@ -2148,6 +2165,9 @@ ExprPtr Parser::parseObjectLiteral() {
         if (prop.kind != ObjectProperty::Kind::Init || isAsync || isGenerator ||
             check(TokenType::LeftParen)) {
             prop.value = parseMethod(isAsync, isGenerator, memberStart);
+            checkAccessorParameters(static_cast<const FunctionExpr*>(prop.value.get())->params(),
+                                    prop.kind == ObjectProperty::Kind::Get,
+                                    prop.kind == ObjectProperty::Kind::Set, keyToken.start);
             prop.method = true;
         } else {
             consume(TokenType::Colon, "Expected ':' after property key");
