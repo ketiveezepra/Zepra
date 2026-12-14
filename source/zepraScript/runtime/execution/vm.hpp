@@ -139,6 +139,8 @@ struct GeneratorFrame {
     };
     std::vector<SavedHandler> savedHandlers;
     std::vector<std::pair<size_t, RuntimeUpvalue*>> savedUpvalues;
+
+    void trace(Tracer& tracer) const;  // in vm.cpp
 };
 
 /**
@@ -170,7 +172,11 @@ public:
      * @brief Queue a job (promise reaction, queueMicrotask callback) on this
      * VM's microtask queue
      */
-    void enqueueJob(std::function<void()> job) { jobs_.push_back(std::move(job)); }
+    /// Queues a microtask. `retained` lists the cells the job's captures
+    /// need: the collector keeps them alive until the job has run.
+    void enqueueJob(std::function<void()> job, std::vector<const GCCell*> retained = {}) {
+        jobs_.push_back({std::move(job), std::move(retained)});
+    }
     bool hasPendingJobs() const { return !jobs_.empty(); }
     /// Drops queued jobs and pending rejections (a run stopped by its limits)
     void discardJobs() { jobs_.clear(); pendingRejections_.clear(); }
@@ -629,7 +635,11 @@ private:
     Value pendingResumeValue_;
 
     // Microtask queue
-    std::deque<std::function<void()>> jobs_;
+    struct Job {
+        std::function<void()> run;
+        std::vector<const GCCell*> retained;
+    };
+    std::deque<Job> jobs_;
     bool drainingJobs_ = false;
     std::vector<Promise*> pendingRejections_;     // Rejected with no handler yet
     std::function<void(const std::string&, const Value&)> errorReporter_;
@@ -644,6 +654,10 @@ private:
     bool terminationRequested_ = false;           // Termination flag
     uint64_t instructionCounter_ = 0;             // For periodic limit checks
     static constexpr uint64_t LIMIT_CHECK_INTERVAL = 4096;  // Check every N instructions
+
+    // GC roots: everything this VM keeps between and during tasks
+    void traceRoots(Tracer& tracer) const;
+    RootTracer gcRoots_{[this](Tracer& tracer) { traceRoots(tracer); }};
 };
 
 } // namespace Zepra::Runtime

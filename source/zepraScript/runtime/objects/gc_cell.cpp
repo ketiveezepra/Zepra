@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <typeinfo>
 #include <unordered_map>
 
@@ -20,7 +21,42 @@
 #include <cxxabi.h>
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+#define ZEPRA_GC_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ZEPRA_GC_ASAN 1
+#endif
+#endif
+#if defined(ZEPRA_GC_ASAN)
+#include <sanitizer/asan_interface.h>
+#endif
+
 namespace Zepra::Runtime {
+
+namespace {
+
+std::string kindName(const GCCell& cell) {
+    const std::type_info& type = typeid(cell);
+    static thread_local std::unordered_map<const std::type_info*, std::string> names;
+    auto it = names.find(&type);
+    if (it != names.end()) return it->second;
+    std::string name = type.name();
+#if defined(__GNUG__)
+    int status = 0;
+    if (char* demangled = abi::__cxa_demangle(type.name(), nullptr, nullptr, &status)) {
+        if (status == 0) name = demangled;
+        std::free(demangled);
+    }
+#endif
+    for (const char* prefix : {"Zepra::Runtime::", "Zepra::Browser::", "Zepra::WebCore::", "Zepra::"}) {
+        if (name.rfind(prefix, 0) == 0) { name.erase(0, std::char_traits<char>::length(prefix)); break; }
+    }
+    names.emplace(&type, name);
+    return name;
+}
+
+} // namespace
 
 // =============================================================================
 // Registration
@@ -49,12 +85,13 @@ void notePending(void* p, size_t size) {
     }
 }
 
-// Removes and returns the pending block holding `p`, if any
+// Removes the pending block holding `p`, if any, and gives the bytes from
+// `p` to the block's end (a cell may sit past another base class)
 bool takePending(const void* p, size_t& size) {
     const char* c = static_cast<const char*>(p);
     for (int i = t_pendingCount - 1; i >= 0; --i) {
         if (c >= t_pending[i].start && c < t_pending[i].start + t_pending[i].size) {
-            size = t_pending[i].size;
+            size = t_pending[i].size - static_cast<size_t>(c - t_pending[i].start);
             t_pending[i] = t_pending[--t_pendingCount];
             return true;
         }
@@ -103,7 +140,57 @@ GCCell::GCCell() noexcept {
 }
 
 GCCell::~GCCell() {
+    if (gcSwept_) {
+        const char* kind = CellHeap::current().sweptKindAt(this);
+        std::fprintf(stderr, "[GC verify] a swept %s was destroyed: something still owned it\n",
+                     kind ? kind : "cell");
+        std::abort();
+    }
     if (heap_) heap_->unlink(this);
+}
+
+const GCCell* cellOf(const Value& value) {
+    if (value.isObject()) return value.asObject();
+    if (value.isString()) return value.asString();
+    return nullptr;
+}
+
+// =============================================================================
+// Roots
+// =============================================================================
+
+RootSource::RootSource() {
+    CellHeap::current().linkRoot(this);
+}
+
+RootSource::~RootSource() {
+    if (rootHeap_) rootHeap_->unlinkRoot(this);
+}
+
+void CellHeap::linkRoot(RootSource* root) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    root->rootHeap_ = this;
+    root->rootPrev_ = nullptr;
+    root->rootNext_ = firstRoot_;
+    if (firstRoot_) firstRoot_->rootPrev_ = root;
+    firstRoot_ = root;
+}
+
+void CellHeap::unlinkRoot(RootSource* root) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (root->rootPrev_) root->rootPrev_->rootNext_ = root->rootNext_;
+    else firstRoot_ = root->rootNext_;
+    if (root->rootNext_) root->rootNext_->rootPrev_ = root->rootPrev_;
+    root->rootPrev_ = root->rootNext_ = nullptr;
+    root->rootHeap_ = nullptr;
+}
+
+void CellHeap::traceRegisteredRoots(Tracer& tracer) const {
+    for (const RootSource* r = firstRoot_; r; r = r->rootNext_) {
+        tracer.rootTracing_ = r;
+        r->traceRoots(tracer);
+    }
+    tracer.rootTracing_ = nullptr;
 }
 
 // =============================================================================
@@ -159,6 +246,15 @@ bool CellHeap::contains(const GCCell* cell) const {
 
 void Tracer::cell(const GCCell* c) {
     if (!c || c->gcMarked_) return;
+    if (c->gcSwept_) {
+        const char* kind = CellHeap::current().sweptKindAt(c);
+        std::string from = tracing_ ? "a " + kindName(*tracing_)
+                         : rootTracing_ ? std::string("root ") + typeid(*rootTracing_).name()
+                         : std::string("a root");
+        std::fprintf(stderr, "[GC verify] a swept %s was reached again from %s: a root is missing\n",
+                     kind ? kind : "cell", from.c_str());
+        std::abort();
+    }
     c->gcMarked_ = true;
     if (!c->heap_) markedByValue_.push_back(c);
     worklist_.push_back(c);
@@ -180,7 +276,9 @@ void Tracer::drain() {
         while (!worklist_.empty()) {
             const GCCell* c = worklist_.back();
             worklist_.pop_back();
+            tracing_ = c;
             c->trace(*this);
+            tracing_ = nullptr;
         }
         // Entries whose key was reached since they were seen
         size_t kept = 0;
@@ -194,29 +292,6 @@ void Tracer::drain() {
     ephemerons_.clear();
 }
 
-namespace {
-
-std::string kindName(const GCCell& cell) {
-    const std::type_info& type = typeid(cell);
-    static thread_local std::unordered_map<const std::type_info*, std::string> names;
-    auto it = names.find(&type);
-    if (it != names.end()) return it->second;
-    std::string name = type.name();
-#if defined(__GNUG__)
-    int status = 0;
-    if (char* demangled = abi::__cxa_demangle(type.name(), nullptr, nullptr, &status)) {
-        if (status == 0) name = demangled;
-        std::free(demangled);
-    }
-#endif
-    for (const char* prefix : {"Zepra::Runtime::", "Zepra::Browser::", "Zepra::WebCore::", "Zepra::"}) {
-        if (name.rfind(prefix, 0) == 0) { name.erase(0, std::char_traits<char>::length(prefix)); break; }
-    }
-    names.emplace(&type, name);
-    return name;
-}
-
-} // namespace
 
 CellHeap::DryRun CellHeap::dryRun(const std::function<void(Tracer&)>& roots,
                                    const std::function<void(const GCCell&, bool live)>& each) {
@@ -268,6 +343,108 @@ std::string CellHeap::DryRun::summary(size_t topKinds) const {
         out += line;
     }
     return out;
+}
+
+// =============================================================================
+// Verify mode
+// =============================================================================
+
+namespace {
+
+unsigned envNumber(const char* name, unsigned fallback) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return fallback;
+    return static_cast<unsigned>(std::strtoul(v, nullptr, 10));
+}
+
+#if defined(ZEPRA_GC_ASAN)
+// Names the swept cell an ASan report is about
+void reportSweptCell() {
+    const void* address = __asan_get_report_address();
+    if (!address) return;
+    if (const char* kind = CellHeap::current().sweptKindAt(address)) {
+        std::fprintf(stderr, "[GC verify] the address is in a swept %s: a root is missing\n", kind);
+    }
+}
+#endif
+
+} // namespace
+
+bool CellHeap::verifyMode() {
+    static const bool on = envNumber("ZEPRA_GC_VERIFY", 0) != 0;
+    return on;
+}
+
+unsigned CellHeap::stressInterval() {
+    static const unsigned n = envNumber("ZEPRA_GC_STRESS", 0);
+    return n;
+}
+
+void CellHeap::taskBoundary() {
+    if (!verifyMode()) return;
+    unsigned every = stressInterval();
+    if (every == 0 || ++boundaries_ % every != 0) return;
+    collectForVerify();
+}
+
+const char* CellHeap::sweptKindAt(const void* address) const {
+    const char* a = static_cast<const char*>(address);
+    auto it = swept_.upper_bound(a);
+    if (it == swept_.begin()) return nullptr;
+    --it;
+    return a < it->first + it->second.first ? it->second.second.c_str() : nullptr;
+}
+
+CellHeap::Collection CellHeap::collectForVerify() {
+#if defined(ZEPRA_GC_ASAN)
+    static bool callbackSet = [] { __asan_set_death_callback(reportSweptCell); return true; }();
+    (void)callbackSet;
+#endif
+    auto started = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    Tracer tracer;
+    traceRegisteredRoots(tracer);
+    tracer.drain();
+
+    Collection result;
+    GCCell* c = first_;
+    while (c) {
+        GCCell* next = c->gcNext_;
+        ++result.cells;
+        if (c->gcMarked_) {
+            c->gcMarked_ = false;
+        } else {
+            // Unlink, remember its kind, and poison everything past the cell header
+            if (c->gcPrev_) c->gcPrev_->gcNext_ = c->gcNext_;
+            else first_ = c->gcNext_;
+            if (c->gcNext_) c->gcNext_->gcPrev_ = c->gcPrev_;
+            c->gcPrev_ = c->gcNext_ = nullptr;
+            c->heap_ = nullptr;
+            c->gcSwept_ = true;
+            --count_;
+            bytes_ -= c->gcSize_;
+            ++result.swept;
+            result.sweptBytes += c->gcSize_;
+            swept_[reinterpret_cast<const char*>(c)] = {c->gcSize_, kindName(*c)};
+#if defined(ZEPRA_GC_ASAN)
+            if (c->gcSize_ > sizeof(GCCell)) {
+                ASAN_POISON_MEMORY_REGION(reinterpret_cast<char*>(c) + sizeof(GCCell),
+                                          c->gcSize_ - sizeof(GCCell));
+            }
+#endif
+        }
+        c = next;
+    }
+    for (const GCCell* m : tracer.markedByValue_) m->gcMarked_ = false;
+
+    result.milliseconds = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+    if (envNumber("ZEPRA_GC_LOG", 0)) {
+        std::fprintf(stderr, "[GC verify] swept %zu of %zu cells (%zu KB) in %.1f ms\n",
+                     result.swept, result.cells, result.sweptBytes / 1024, result.milliseconds);
+    }
+    return result;
 }
 
 } // namespace Zepra::Runtime

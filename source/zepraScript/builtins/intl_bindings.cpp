@@ -119,8 +119,8 @@ Value partsArray(const std::vector<std::pair<std::string, std::string>>& parts) 
 // A function bound to `self`, as the spec's format/compare getters return
 Value boundMethod(Object* self, const std::string& name,
                   std::function<Value(Object*, const FunctionCallInfo&)> body, size_t arity) {
-    return Value::object(new Runtime::Function(name,
-        [self, body](const FunctionCallInfo& info) -> Value { return body(self, info); }, arity));
+    return Value::object(Zepra::Runtime::retaining(new Runtime::Function(name,
+        [self, body](const FunctionCallInfo& info) -> Value { return body(self, info); }, arity), self));
 }
 
 template <typename T>
@@ -597,13 +597,13 @@ Object* defineService(Object* intl, Object* objectPrototype, const char* name,
                       std::function<Value(const Value&, const Value&)> make) {
     auto* proto = new Object();
     proto->setPrototype(objectPrototype);
-    auto* ctor = Runtime::createNativeFunction(name,
+    auto* ctor = Zepra::Runtime::retaining(Runtime::createNativeFunction(name,
         [proto, make](Context*, const std::vector<Value>& args) -> Value {
             Value instance = make(args.size() > 0 ? args[0] : Value::undefined(),
                                   args.size() > 1 ? args[1] : Value::undefined());
             if (instance.isObject()) instance.asObject()->setPrototype(proto);
             return instance;
-        }, 0);
+        }, 0), proto);
     defineHidden(ctor, "prototype", Value::object(proto));
     defineHidden(proto, "constructor", Value::object(ctor));
     defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
@@ -784,10 +784,10 @@ Object* createIntlObject(Object* objectPrototype) {
             index += Runtime::Utf16::length(piece);
         }
         auto* result = new Array(segments);
-        defineMethod(result, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator),
+        Zepra::Runtime::retaining(defineMethod(result, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator),
                      [segments](const FunctionCallInfo&) -> Value {
             return IteratorBuiltin::makeListIterator(segments);
-        }, 0);
+        }, 0), segments);
         return Value::object(result);
     }, 1);
 
@@ -817,20 +817,20 @@ Object* createIntlObject(Object* objectPrototype) {
     defineMethod(localeProto, "toString", [](const FunctionCallInfo& info) -> Value {
         return makeString(thisAs<Runtime::IntlLocale>(info, "toString")->toString());
     }, 0);
-    defineMethod(localeProto, "maximize", [localeProto](const FunctionCallInfo& info) -> Value {
+    Zepra::Runtime::retaining(defineMethod(localeProto, "maximize", [localeProto](const FunctionCallInfo& info) -> Value {
         Runtime::IntlLocale* max = thisAs<Runtime::IntlLocale>(info, "maximize")->maximize();
         max->setPrototype(localeProto);
         max->set("baseName", makeString(max->baseName()));
         max->set("language", makeString(max->language()));
         return Value::object(max);
-    }, 0);
-    defineMethod(localeProto, "minimize", [localeProto](const FunctionCallInfo& info) -> Value {
+    }, 0), localeProto);
+    Zepra::Runtime::retaining(defineMethod(localeProto, "minimize", [localeProto](const FunctionCallInfo& info) -> Value {
         Runtime::IntlLocale* min = thisAs<Runtime::IntlLocale>(info, "minimize")->minimize();
         min->setPrototype(localeProto);
         min->set("baseName", makeString(min->baseName()));
         min->set("language", makeString(min->language()));
         return Value::object(min);
-    }, 0);
+    }, 0), localeProto);
 
     return intl;
 }

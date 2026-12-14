@@ -123,7 +123,7 @@ Object* Proxy::create(Object* target, Object* handler) {
     struct State { Object* handler; Function* target; Object* self = nullptr; bool revoked = false; };
     auto state = std::make_shared<State>(State{handler, targetFn});
     auto* inner = new Proxy(target, handler);
-    auto* wrapper = new CallableProxy(targetFn->name(), [state](const FunctionCallInfo& info) -> Value {
+    auto* wrapper = Zepra::Runtime::retaining(new CallableProxy(targetFn->name(), [state](const FunctionCallInfo& info) -> Value {
         if (state->revoked) throw std::runtime_error("Cannot perform 'apply' on a proxy that has been revoked");
         VM* vm = VM::current();
         if (!vm) return Value::undefined();
@@ -149,7 +149,7 @@ Object* Proxy::create(Object* target, Object* handler) {
                                        {Value::object(state->target), self, Value::object(argArray)});
         }
         return vm->executeCallback(state->target, self, args);
-    }, targetFn->arity(), inner);
+    }, targetFn->arity(), inner), handler, targetFn);
     state->self = wrapper;
     // Reads without a trap reach the target through the inner proxy; the
     // prototype chain is the target's for instanceof

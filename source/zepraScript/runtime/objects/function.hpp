@@ -297,6 +297,7 @@ private:
     
     // Upvalues for closures
     std::vector<RuntimeUpvalue*> upvalues_;
+    std::vector<const GCCell*> retained_;  // cells native_ or builtin_ captured
 
     Object* homeObject_ = nullptr;
     Function* fieldInitializer_ = nullptr;
@@ -318,11 +319,24 @@ private:
 public:
     // Every cell and value this object holds (the GC traces through it)
     void trace(Tracer& tracer) const override;  // in function.cpp (needs the bytecode chunk)
+
+    /// A cell this native function's C++ code captured: kept alive with it
+    void retain(const GCCell* cell) { if (cell) retained_.push_back(cell); }
+    void retain(const Value& value) { retain(cellOf(value)); }
+    void retain(const std::vector<Value>& values) { for (const Value& v : values) retain(v); }
 };
 
 /**
  * @brief Create a native function
  */
+/// `fn`, after it retains the cells its native code captured:
+/// retaining(new Function("f", [proto](...) {...}), proto)
+template<typename F, typename... Captured>
+inline F* retaining(F* fn, const Captured&... captured) {
+    (fn->retain(captured), ...);
+    return fn;
+}
+
 inline Function* createNativeFunction(const std::string& name, 
                                        NativeFn fn, 
                                        size_t arity = 0) {

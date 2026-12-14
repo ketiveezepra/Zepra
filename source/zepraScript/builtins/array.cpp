@@ -1278,7 +1278,7 @@ Runtime::Object* ArrayBuiltin::createArrayPrototype(Runtime::Context*) {
         Runtime::Value existing = prototype->get(name);
         if (!existing.isObject() || !existing.asObject()->isFunction()) continue;
         auto* original = static_cast<Runtime::Function*>(existing.asObject());
-        auto* wrapper = new Runtime::Function(name, [original, name](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
+        auto* wrapper = Zepra::Runtime::retaining(new Runtime::Function(name, [original, name](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
             Runtime::Value self = info.thisValue();
             bool engineArray = self.isObject() && dynamic_cast<Runtime::Array*>(self.asObject()) != nullptr;
             if (engineArray || (!self.isObject() && !self.isString())) {
@@ -1303,7 +1303,7 @@ Runtime::Object* ArrayBuiltin::createArrayPrototype(Runtime::Context*) {
             }
             auto* copy = new Runtime::Array(std::move(elements));
             return original->call(info.context(), Runtime::Value::object(copy), info.arguments());
-        }, original->arity());
+        }, original->arity()), original);
         Runtime::PropertyDescriptor desc;
         desc.value = Runtime::Value::object(wrapper);
         desc.attributes = Runtime::PropertyAttribute::Writable | Runtime::PropertyAttribute::Configurable;

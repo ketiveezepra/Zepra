@@ -13,6 +13,8 @@
 #include "runtime/objects/gc_cell.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -265,4 +267,77 @@ TEST_F(GCCellScript, SuspendedGeneratorsKeepTheirFrame) {
     Reached reached = reachFrom({"it"});
     EXPECT_TRUE(reached.isLive(argument));
     EXPECT_TRUE(reached.isLive(local));
+}
+
+// =============================================================================
+// Roots (step 1.4b)
+// =============================================================================
+
+namespace {
+
+// Marks from every registered root only, as a collection does
+Reached reachFromRegisteredRoots() {
+    return Reached([](Tracer& t) { CellHeap::current().traceRegisteredRoots(t); });
+}
+
+} // namespace
+
+TEST(GCRoots, HandlesKeepTheirCellsAlive) {
+    auto* held = new Probe();
+    auto* heldByValue = new Probe();
+    auto* dropped = new Probe();
+    {
+        GCRoot<Probe> root(held);
+        ValueRoot valueRoot(Value::object(heldByValue));
+        Reached reached = reachFromRegisteredRoots();
+        EXPECT_TRUE(reached.isLive(held));
+        EXPECT_TRUE(reached.isLive(heldByValue));
+        EXPECT_TRUE(reached.isDead(dropped));
+    }
+    Reached after = reachFromRegisteredRoots();  // the handles are gone
+    EXPECT_TRUE(after.isDead(held));
+    EXPECT_TRUE(after.isDead(heldByValue));
+}
+
+TEST_F(GCCellScript, TheVMRootsItsGlobalsAndIntrinsics) {
+    run("var kept = {k: 1}; let lexical = {l: 1}; var dropped = {d: 1};"
+        "var closure = (function () { var hidden = {h: 1}; return function () { return hidden; }; })();"
+        "var hidden = closure();");
+    const GCCell* dropped = cellOf("dropped");
+    run("dropped = null;");
+    Reached reached = reachFromRegisteredRoots();
+    EXPECT_TRUE(reached.isLive(cellOf("kept")));
+    EXPECT_TRUE(reached.isLive(cellOf("hidden")));
+    EXPECT_TRUE(reached.isLive(global_));
+    EXPECT_TRUE(reached.isDead(dropped));
+}
+
+// Collections sweep (poison) every unreached cell of this process, so each
+// test that collects runs in a child process of its own
+using GCVerifyDeathTest = GCCellScript;
+
+TEST_F(GCVerifyDeathTest, ReachingASweptCellAgainAborts) {
+    EXPECT_DEATH({
+        auto* onlyCxx = new Probe();  // a C++ holder that is not a root
+        CellHeap::current().collectForVerify();
+        GCRoot<Probe> late(onlyCxx);  // now something roots it: too late
+        CellHeap::current().collectForVerify();
+    }, "swept gctest::Probe was reached again");
+}
+
+TEST_F(GCVerifyDeathTest, SuspendedAsyncFunctionsAndPromiseJobsSurvive) {
+    EXPECT_EXIT({
+        run("var log = []; var resume;"
+            "async function waits() { var local = {v: 'local'}; await new Promise(function (r) { resume = r; });"
+            "  log.push(local.v); var again = await Promise.all([Promise.resolve({n: 1}), 2]); log.push(again[0].n); }"
+            "async function only() { var mine = {v: 'only'}; await null; await null; log.push(mine.v); }"
+            "waits(); only();");
+        CellHeap::current().collectForVerify();
+        run("resume(); [3, 4].map(function (x) { return x; }).forEach(function (x) { log.push(x); });");
+        CellHeap::current().collectForVerify();
+        run("var r = log.join(',');");
+        bool ok = vm_.getGlobal("r").toString() == "only,3,4,local,1";
+        if (!ok) std::fprintf(stderr, "log: %s\n", vm_.getGlobal("r").toString().c_str());
+        std::exit(ok ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
 }

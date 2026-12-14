@@ -262,6 +262,10 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
     
     terminationRequested_ = false;
 
+    // A new script with no other on the thread: a task boundary. (Not at the
+    // end: the caller still has to read the result.)
+    if (!currentVM_ && callDepth() == 0) CellHeap::current().taskBoundary();
+
     // Set current VM for callbacks
     VM* previousVM = currentVM_;
     currentVM_ = this;
@@ -302,10 +306,14 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
     // The outermost script is done, normally or by a throw: run the jobs it
     // queued (promise reactions, queueMicrotask). A nested run leaves them to
     // its caller; a run stopped by its limits discards them.
+    // The script is done: restore the previous VM first, so an outermost
+    // drain sees no script running on the thread (its job boundaries collect)
+    currentVM_ = previousVM;
     if (terminationRequested_) {
         discardJobs();
     } else {
         try {
+            ValueRoot keepResult(result.value);  // collections may run between jobs
             runMicrotasks();
         } catch (const std::exception& e) {
             result.status = ExecutionResult::Status::Error;
@@ -2356,9 +2364,9 @@ Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
 Object* VM::defaultGeneratorPrototype() {
     Value ctor = getGlobal("Generator");
     Value value = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
-    static Object* fallback = nullptr;
+    static GCRoot<Object> fallback;
     Object* proto = value.isObject() ? value.asObject()
-                  : (fallback ? fallback : (fallback = Builtins::GeneratorBuiltin::createGeneratorPrototype()));
+                  : (fallback ? fallback.get() : (fallback = Builtins::GeneratorBuiltin::createGeneratorPrototype()).get());
     if (!proto->prototype() && proto != intrinsic(Intrinsic::Object)) proto->setPrototype(intrinsic(Intrinsic::Object));
     return proto;
 }
@@ -3066,10 +3074,17 @@ void VM::suspendGenerator(Value yielded) {
 // Async functions
 // =============================================================================
 
-struct VM::AsyncFunctionState {
+// A cell: while the body awaits, only the awaited promise's reaction holds it
+struct VM::AsyncFunctionState : GCCell {
     GeneratorFrame frame;
     std::vector<Value> args;
     Promise* promise = nullptr;
+
+    void trace(Tracer& tracer) const override {
+        frame.trace(tracer);
+        tracer.values(args);
+        tracer.cell(promise);
+    }
 };
 
 // Calling an async function: its promise is created first, then the body
@@ -3118,7 +3133,41 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
     }
     awaited->addNativeReactions(
         [this, state](const Value& settled) { asyncStep(state, settled, false); },
-        [this, state](const Value& reason) { asyncStep(state, reason, true); });
+        [this, state](const Value& reason) { asyncStep(state, reason, true); },
+        {state});
+}
+
+// =============================================================================
+// GC roots
+// =============================================================================
+
+// Everything the VM holds: the operand stack, call frames, globals,
+// intrinsics, open upvalues, the running generator, queued jobs and
+// unhandled rejections. Compiled chunks root their own constants.
+void GeneratorFrame::trace(Tracer& tracer) const {
+    tracer.cell(function);
+    tracer.values(savedStack);
+    tracer.value(thisValue);
+    for (const auto& u : savedUpvalues) tracer.cell(u.second);
+}
+
+void VM::traceRoots(Tracer& tracer) const {
+    tracer.values(stack_);
+    for (const VMCallFrame& frame : heapStack_) {
+        tracer.cell(frame.function);
+        tracer.value(frame.thisValue);
+    }
+    tracer.mapValues(globals_);
+    for (const auto& [_, lexical] : lexicalGlobals_) tracer.value(lexical.value);
+    tracer.cell(globalObject_);
+    for (const Object* intrinsic : intrinsics_) tracer.cell(intrinsic);
+    for (const auto& [_, upvalue] : openUpvalues_) tracer.cell(upvalue);
+    tracer.value(exceptionValue_);
+    tracer.value(yieldedValue_);
+    tracer.value(pendingResumeValue_);
+    if (currentGenerator_) currentGenerator_->trace(tracer);
+    for (const Job& job : jobs_) tracer.cells(job.retained);
+    tracer.cells(pendingRejections_);
 }
 
 // =============================================================================
@@ -3144,7 +3193,9 @@ void VM::runMicrotasks() {
     size_t ran = 0;
     try {
         while (!jobs_.empty()) {
-            std::function<void()> job = std::move(jobs_.front());
+            // Between jobs of the outermost drain no script runs on the thread
+            if (!restore.previous && callDepth() == 0) CellHeap::current().taskBoundary();
+            std::function<void()> job = std::move(jobs_.front().run);
             jobs_.pop_front();
             if (++ran % LIMIT_CHECK_JOBS == 0 && resourceMonitor_ && !resourceMonitor_->checkLimits()) {
                 terminationRequested_ = true;

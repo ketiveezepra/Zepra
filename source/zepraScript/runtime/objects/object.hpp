@@ -310,6 +310,20 @@ protected:
 };
 
 /**
+ * @brief One value kept alive by C++ across a task boundary
+ */
+class ValueRoot final : public RootSource {
+public:
+    explicit ValueRoot(const Value& value = Value::undefined()) : value_(value) {}
+    ValueRoot& operator=(const Value& value) { value_ = value; return *this; }
+    const Value& get() const { return value_; }
+    void traceRoots(Tracer& tracer) const override { tracer.value(value_); }
+
+private:
+    Value value_;
+};
+
+/**
  * @brief String object wrapper
  */
 class String : public Object {

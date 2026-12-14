@@ -44,7 +44,7 @@ Object* BooleanBuiltin::createBooleanPrototype() {
 }
 
 Function* BooleanBuiltin::createBooleanConstructor(Object* prototype) {
-    auto* constructor = new Function("Boolean", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("Boolean", [prototype](const FunctionCallInfo& info) -> Value {
         const bool truthy = info.argument(0).toBoolean();
         // `new Boolean(x)` arrives with a fresh object that inherits from Boolean.prototype
         const Value self = info.thisValue();
@@ -55,7 +55,7 @@ Function* BooleanBuiltin::createBooleanConstructor(Object* prototype) {
             return Value::object(wrapper);
         }
         return Value::boolean(truthy);
-    }, 1);
+    }, 1), prototype);
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
     return constructor;

@@ -503,7 +503,7 @@ void Object::setPropertyBySlot(uint32_t slot, Value value) {
 
 // Shared String prototype that gets attached to all String instances
 static Object* getStringPrototype() {
-    static Object* stringProto = nullptr;
+    static GCRoot<Object> stringProto;  // a root: only this static holds it
     if (!stringProto) {
         stringProto = new Object();
         

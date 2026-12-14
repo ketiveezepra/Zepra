@@ -278,7 +278,7 @@ Function* GlobalFunctions::createQueueMicrotask() {
         // A throw from the callback is reported by the microtask checkpoint
         vm->enqueueJob([vm, function]() {
             vm->executeCallback(function, Value::undefined(), {});
-        });
+        }, {function});
         return Value::undefined();
     }, 1);
 }

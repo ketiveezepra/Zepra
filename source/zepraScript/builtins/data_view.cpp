@@ -256,7 +256,7 @@ Object* DataViewBuiltin::createConstructor(Object* objectPrototype) {
     auto* proto = new Object();
     proto->setPrototype(objectPrototype);
 
-    auto* ctor = Runtime::createNativeFunction("DataView",
+    auto* ctor = Zepra::Runtime::retaining(Runtime::createNativeFunction("DataView",
         [proto](Runtime::Context*, const std::vector<Value>& args) -> Value {
             ArrayBufferObject* buffer = !args.empty() && args[0].isObject()
                 ? dynamic_cast<ArrayBufferObject*>(args[0].asObject()) : nullptr;
@@ -277,7 +277,7 @@ Object* DataViewBuiltin::createConstructor(Object* objectPrototype) {
             auto* view = new DataViewObject(buffer, static_cast<size_t>(offset), static_cast<size_t>(length));
             view->setPrototype(proto);
             return Value::object(view);
-        }, 1);
+        }, 1), proto);
     defineHidden(ctor, "prototype", Value::object(proto));
     defineHidden(proto, "constructor", Value::object(ctor));
     defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),

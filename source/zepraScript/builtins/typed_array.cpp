@@ -417,7 +417,7 @@ TypedArrayObject* TypedArrayBuiltin::construct(TypedArrayType type, const std::v
 Runtime::Function* TypedArrayBuiltin::createTypedArrayConstructor(TypedArrayType type, Object* prototype,
                                                                   Object* arrayBufferPrototype) {
     const char* name = typedArrayName(type);
-    auto* constructor = new Function(name, [type, prototype, arrayBufferPrototype, name](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function(name, [type, prototype, arrayBufferPrototype, name](const FunctionCallInfo& info) -> Value {
         // `new Float32Array()` arrives with a fresh object inheriting from the prototype; a plain call does not
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
@@ -427,7 +427,7 @@ Runtime::Function* TypedArrayBuiltin::createTypedArrayConstructor(TypedArrayType
         for (size_t i = 0; i < info.argumentCount(); ++i) args.push_back(info.argument(i));
         TypedArrayObject* ta = construct(type, args, self.asObject()->prototype(), arrayBufferPrototype);
         return Value::object(ta);
-    }, 3);
+    }, 3), prototype, arrayBufferPrototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
@@ -437,7 +437,7 @@ Runtime::Function* TypedArrayBuiltin::createTypedArrayConstructor(TypedArrayType
     defineConstant(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString(name));
 
     // Float32Array.from(source, mapFn?, thisArg?)
-    defineMethod(constructor, "from", [type, prototype, arrayBufferPrototype](const FunctionCallInfo& info) -> Value {
+    Zepra::Runtime::retaining(defineMethod(constructor, "from", [type, prototype, arrayBufferPrototype](const FunctionCallInfo& info) -> Value {
         const Value source = info.argument(0);
         if (!source.isObject() && !source.isString()) throw JSError("TypeError", source.toString() + " is not iterable");
         std::vector<Value> values = collectValues(source);
@@ -452,15 +452,15 @@ Runtime::Function* TypedArrayBuiltin::createTypedArrayConstructor(TypedArrayType
                                          prototype, arrayBufferPrototype);
         for (size_t i = 0; i < values.size(); ++i) ta->set(static_cast<uint32_t>(i), values[i]);
         return Value::object(ta);
-    }, 1);
+    }, 1), prototype, arrayBufferPrototype);
 
     // Float32Array.of(...items)
-    defineMethod(constructor, "of", [type, prototype, arrayBufferPrototype](const FunctionCallInfo& info) -> Value {
+    Zepra::Runtime::retaining(defineMethod(constructor, "of", [type, prototype, arrayBufferPrototype](const FunctionCallInfo& info) -> Value {
         TypedArrayObject* ta = construct(type, {Value::number(static_cast<double>(info.argumentCount()))},
                                          prototype, arrayBufferPrototype);
         for (size_t i = 0; i < info.argumentCount(); ++i) ta->set(static_cast<uint32_t>(i), info.argument(i));
         return Value::object(ta);
-    }, 0);
+    }, 0), prototype, arrayBufferPrototype);
 
     return constructor;
 }
@@ -492,7 +492,7 @@ Object* TypedArrayBuiltin::createArrayBufferPrototype() {
 }
 
 Runtime::Function* TypedArrayBuiltin::createArrayBufferConstructor(Object* prototype) {
-    auto* constructor = new Function("ArrayBuffer", [prototype](const FunctionCallInfo& info) -> Value {
+    auto* constructor = Zepra::Runtime::retaining(new Function("ArrayBuffer", [prototype](const FunctionCallInfo& info) -> Value {
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
             throw JSError("TypeError", "Constructor ArrayBuffer requires 'new'");
@@ -504,7 +504,7 @@ Runtime::Function* TypedArrayBuiltin::createArrayBufferConstructor(Object* proto
         auto* buffer = new ArrayBufferObject(byteLength);
         buffer->setPrototype(self.asObject()->prototype());
         return Value::object(buffer);
-    }, 1);
+    }, 1), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));

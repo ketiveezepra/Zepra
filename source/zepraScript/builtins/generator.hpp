@@ -32,10 +32,7 @@ public:
     // Every cell and value this object holds (the GC traces through it)
     void trace(Runtime::Tracer& tracer) const override {
         Runtime::Object::trace(tracer);
-        tracer.cell(frame.function);
-        tracer.values(frame.savedStack);
-        tracer.value(frame.thisValue);
-        for (const auto& u : frame.savedUpvalues) tracer.cell(u.second);
+        frame.trace(tracer);
         tracer.values(initialArgs);
     }
 };

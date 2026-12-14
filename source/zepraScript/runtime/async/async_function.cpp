@@ -191,19 +191,19 @@ Promise* AwaitHandler::toPromise(const Value& value) {
             Function* thenFn = dynamic_cast<Function*>(thenMethod.asObject());
             if (thenFn) {
                 // Create resolve/reject callbacks
-                Function* resolveFn = new Function("resolve", 
+                Function* resolveFn = Zepra::Runtime::retaining(new Function("resolve", 
                     [promise](const FunctionCallInfo& info) -> Value {
                         Value v = info.argumentCount() > 0 ? info.argument(0) : Value::undefined();
                         promise->resolve(v);
                         return Value::undefined();
-                    }, 1);
+                    }, 1), promise);
                 
-                Function* rejectFn = new Function("reject",
+                Function* rejectFn = Zepra::Runtime::retaining(new Function("reject",
                     [promise](const FunctionCallInfo& info) -> Value {
                         Value e = info.argumentCount() > 0 ? info.argument(0) : Value::undefined();
                         promise->reject(e);
                         return Value::undefined();
-                    }, 1);
+                    }, 1), promise);
                 
                 // Call thenable.then(resolve, reject)
                 std::vector<Value> callArgs = {
