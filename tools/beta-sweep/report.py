@@ -9,6 +9,7 @@ import argparse
 import csv
 import datetime
 import os
+import re
 import statistics
 import subprocess
 
@@ -101,6 +102,42 @@ def contact_sheet(rows, path, cols=5, thumb_w=360):
     return True
 
 
+GC_PAUSE = re.compile(r"^\[GC\] freed .* in ([0-9.]+) ms")
+PAUSE_P99_MS = 50.0
+
+
+def gc_pauses(log_paths):
+    """The pause of each collection in these logs ([GC] lines, ZEPRA_GC_LOG=1), in ms"""
+    pauses = []
+    for path in log_paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                pauses += [float(m.group(1)) for m in map(GC_PAUSE.match, f) if m]
+        except OSError:
+            pass
+    return pauses
+
+
+def percentile(values, pct):
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * pct / 100.0))]
+
+
+def pause_summary(pauses):
+    if not pauses:
+        return "no collection"
+    return f"{len(pauses)}, p99 {percentile(pauses, 99):.1f} ms, max {max(pauses):.1f} ms"
+
+
+def pause_lines(log_paths):
+    pauses = gc_pauses(log_paths)
+    if not pauses:
+        return ["GC pauses: none logged (freeing off, or no collection was due).", ""]
+    p99 = percentile(pauses, 99)
+    return [f"GC pauses: {pause_summary(pauses)} (goal: p99 < {PAUSE_P99_MS:.0f} ms on a Release build: "
+            f"{'met' if p99 < PAUSE_P99_MS else '**not met**'}).", ""]
+
+
 def sweep(args):
     rows = read_tsv(args.tsv)
     by_site = {}
@@ -110,8 +147,8 @@ def sweep(args):
     crashes = [r for r in rows if r["crashed"] == "yes"]
     lines += [f"{len(by_site)} sites, {args.runs} run(s) each; each load with a fresh profile, "
               f"frame captured at 20 s. **{len(crashes)} crash(es).**", ""]
-    lines += ["| # | Site | Crashed | Uncaught | Peak RSS (MB) | First paint (s) | Load (s) | Notes |",
-              "| --: | :-- | :-- | --: | --: | --: | --: | :-- |"]
+    lines += ["| # | Site | Crashed | Uncaught | Peak RSS (MB) | First paint (s) | Load (s) | GC pauses | Notes |",
+              "| --: | :-- | :-- | --: | --: | --: | --: | :-- | :-- |"]
     for index in sorted(by_site):
         site = by_site[index]
         n_crash = sum(r["crashed"] == "yes" for r in site)
@@ -126,10 +163,13 @@ def sweep(args):
             notes = "; ".join(filter(None, [notes, "no frame"]))
         lines.append(f"| {index} | [{site[0]['name']}]({site[0]['url']}) | {crashed} | {uncaught} | "
                      f"{mb(max(peaks)) if peaks else '–'} | {secs(r['first_paint_ms'] for r in site)} | "
-                     f"{secs(r['load_ms'] for r in site)} | {notes} |")
+                     f"{secs(r['load_ms'] for r in site)} | {pause_summary(gc_pauses(r['log'] for r in site))} | "
+                     f"{notes} |")
     lines += ["", "Uncaught: the most `Uncaught` lines in one run's log. Peak RSS: the highest `VmHWM` over the runs. "
               "First paint and load: median over the runs, from the last navigation's `ZEPRA_TRACE_LOAD` marks "
-              "(– when the mark never came within the run).", ""]
+              "(– when the mark never came within the run). GC pauses: collections over the runs, "
+              "with the 99th percentile and longest pause.", ""]
+    lines += pause_lines(r["log"] for r in rows)
     for run in range(1, args.runs + 1):
         run_rows = [r for r in rows if r["run"] == str(run)]
         name = f"sheet-run{run}.png"
@@ -158,6 +198,7 @@ def memory(args):
               check("10 sites open", all_open, TEN_SITES_MB),
               check("After closing them", stage.get("tabs closed"), AFTER_CLOSE_MB),
               "", f"Peak RSS over the check: {mb(args.peak)} MB. Crashed: {args.crashed}.", ""]
+    lines += pause_lines([args.log] if args.log else [])
     write(args.out, lines)
 
 
@@ -177,6 +218,7 @@ def soak(args):
         lines += [f"| {r['minute']} | {mb(r['rss_kb'])} |" for r in rows]
     else:
         lines += ["No samples: the browser exited in the first minute."]
+    lines += [""] + pause_lines([args.log] if args.log else [])
     write(args.out, lines)
 
 
@@ -195,6 +237,7 @@ def main():
     parser.add_argument("--crashed", default="no")
     parser.add_argument("--peak", default="")
     parser.add_argument("--url", default="")
+    parser.add_argument("--log", default="")
     args = parser.parse_args()
     {"sweep": sweep, "memory": memory, "soak": soak}[args.mode](args)
 

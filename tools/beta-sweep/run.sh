@@ -13,6 +13,8 @@
 # Each load gets a fresh profile (HOME and the XDG folders point at a new temporary folder)
 # and runs on a virtual display this script starts and stops. It writes report.md and a
 # contact sheet into the output folder, and exits 1 if the browser crashed anywhere.
+# Each collection's pause is logged (ZEPRA_GC_LOG=1) and summed up in the report; other
+# ZEPRA_GC* variables (ZEPRA_GC=0, ZEPRA_GC_STRESS, ZEPRA_GC_VERIFY) pass through.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -105,7 +107,7 @@ launch() {
     mkdir -p "$profile/home" "$profile/config" "$profile/data" "$profile/cache"
     env DISPLAY="$display" HOME="$profile/home" \
         XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" \
-        ZEPRA_TRACE_LOAD=1 ${capture:+ZEPRA_CAPTURE="$capture" ZEPRA_CAPTURE_MS="$capture_ms"} \
+        ZEPRA_TRACE_LOAD=1 ZEPRA_GC_LOG="${ZEPRA_GC_LOG:-1}" ${capture:+ZEPRA_CAPTURE="$capture" ZEPRA_CAPTURE_MS="$capture_ms"} \
         timeout "$secs" "$bin" "$url" >"$log" 2>&1 &
     browser_tpid=$!
     browser_pid=""
@@ -253,7 +255,7 @@ memory() {
     rm -rf "$profile"
     local crash=no
     crashed "$log" "$browser_status" && { crash=yes; any_crash=1; }
-    python3 -I "$here/report.py" memory "$results" "$out" --crashed "$crash" --peak "${peak:-}" --bin "$bin"
+    python3 -I "$here/report.py" memory "$results" "$out" --crashed "$crash" --peak "${peak:-}" --bin "$bin" --log "$log"
 }
 
 # --- Soak: one tab idle ------------------------------------------------------------------
@@ -276,7 +278,7 @@ soak() {
     rm -rf "$profile"
     local crash=no
     crashed "$log" "$browser_status" && { crash=yes; any_crash=1; }
-    python3 -I "$here/report.py" soak "$results" "$out" --crashed "$crash" --url "$url" --bin "$bin"
+    python3 -I "$here/report.py" soak "$results" "$out" --crashed "$crash" --url "$url" --bin "$bin" --log "$log"
 }
 
 case "$mode" in

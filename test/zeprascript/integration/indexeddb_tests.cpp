@@ -11,6 +11,7 @@
 #include "browser/StructuredClone.h"
 #include "builtins/string.hpp"
 #include "builtins/array.hpp"
+#include "runtime/objects/gc_cell.hpp"
 
 using namespace Zepra::Browser;
 using namespace Zepra::Runtime;
@@ -83,6 +84,30 @@ TEST(IDBFactoryTests, OpenNewDatabase) {
     
     // Cleanup
     factory->deleteDatabase("testdb1");
+}
+
+// Deleting a database drops it from the factory but never destroys the
+// connection object: the open request still holds it, and a collection
+// traces the request (it read freed memory before, under ASan)
+TEST(IDBFactoryTests, DeleteDatabaseLeavesOpenConnectionsIntact) {
+    auto* factory = IDBFactory::instance();
+    auto* request = factory->open("testdb-gc", 1);
+    auto* db = dynamic_cast<IDBDatabase*>(request->result().asObject());
+    ASSERT_NE(db, nullptr);
+    GCRoot<IDBOpenDBRequest> rooted(request);
+
+    size_t cellsBefore = CellHeap::current().cellCount();
+    factory->deleteDatabase("testdb-gc");
+    // Only cells were added (the delete request); none was destroyed
+    EXPECT_GE(CellHeap::current().cellCount(), cellsBefore + 1);
+    CellHeap::current().collect();
+    EXPECT_EQ(request->result().asObject(), db);
+    EXPECT_EQ(db->name(), "testdb-gc");
+
+    // A new open makes a new database
+    auto* again = factory->open("testdb-gc", 1);
+    EXPECT_NE(again->result().asObject(), db);
+    factory->deleteDatabase("testdb-gc");
 }
 
 TEST(IDBFactoryTests, DeleteDatabase) {

@@ -91,9 +91,8 @@ TEST(ClassTests, ClassBuilderStructure) {
     EXPECT_TRUE(ctorVal.isObject());
     EXPECT_EQ(ctorVal.asObject(), Ctor);
     
-    delete Ctor;  // Prototype is owned by Ctor usually via cycle, simplified here check memory model
-    // Note: In real GC, these would be collected. Here we manually managing for test.
-    // Assuming simple new/delete for test objects unless part of a VM heap.
+    // Cells belong to the heap: deleting Ctor would leave its prototype's
+    // `constructor` dangling for the next collection to trace
 }
 
 // =============================================================================
@@ -171,8 +170,7 @@ TEST(ClassTests, InitializeStatics) {
     // Check static block execution
     EXPECT_TRUE(blockRan);
     
-    delete Ctor;
-    delete staticBlock;
+    // Not deleted: the heap owns cells, and others point at these
 }
 
 TEST(ClassTests, InheritanceSetup) {
@@ -189,6 +187,5 @@ TEST(ClassTests, InheritanceSetup) {
     
     EXPECT_EQ(subProto->prototype(), baseProto);
     
-    delete Base;
-    delete Sub;
+    // Not deleted: Sub's prototype chain points into Base
 }

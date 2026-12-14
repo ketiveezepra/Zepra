@@ -881,11 +881,10 @@ IDBOpenDBRequest* IDBFactory::deleteDatabase(const std::string& name) {
     
     std::lock_guard<std::mutex> lock(mutex_);
     
-    auto it = databases_.find(name);
-    if (it != databases_.end()) {
-        delete it->second;
-        databases_.erase(it);
-    }
+    // The connection object stays: it is a heap cell, and the request that
+    // opened it still holds it as its result (the collector frees it once
+    // nothing does)
+    databases_.erase(name);
     
     req->setResult(Value::undefined());
     return req;
