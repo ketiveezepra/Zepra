@@ -282,6 +282,9 @@ public:
 
     size_t cellCount() const;
     size_t bytes() const;
+    /// Whether `cell` is a live cell of this heap. It compares addresses
+    /// only, never reading `cell`, so it may be given one already freed;
+    /// it walks every cell (for tests and checks).
     bool contains(const GCCell* cell) const;
 
     struct KindCount {
