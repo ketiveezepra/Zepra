@@ -136,13 +136,19 @@ def judge(output, flags, negative):
     if negative:
         if negative["phase"] == "parse":
             return parse_failed
-        # A runtime-negative test passes when the body threw, whatever the
-        # error's type: the repl does not report an uncaught error's type yet.
-        return DONE_MARKER not in output and not parse_failed
+        # A runtime-negative test names the error it expects, and the repl
+        # prints an uncaught one as "Uncaught TypeError: ...", so the type is
+        # checked too: throwing the wrong error is not a pass.
+        if parse_failed or DONE_MARKER in output:
+            return False
+        expected = negative.get("type")
+        if not expected:
+            return "Uncaught" in output
+        return f"Uncaught {expected}" in output or f"Uncaught {expected}:" in output
     if "async" in flags:
         return "Test262:AsyncTestComplete" in output and "AsyncTestFailure" not in output
     if "raw" in flags:
-        return not parse_failed and "Runtime error" not in output
+        return not parse_failed and "Uncaught" not in output and "Runtime error" not in output
     return DONE_MARKER in output
 
 
