@@ -444,7 +444,7 @@ Runtime::Object* TemporalBuiltin::createTemporalObject(Runtime::Context*) {
         }, 0)));
     now->set("timeZoneId", Runtime::Value::object(
         new Runtime::Function("timeZoneId", [](const Runtime::FunctionCallInfo&) -> Runtime::Value {
-            return Runtime::Value::string(new Runtime::String("UTC"));
+            return Runtime::Value::string(Runtime::collectable(new Runtime::String("UTC")));
         }, 0)));
     temporal->set("Now", Runtime::Value::object(now));
     
@@ -455,7 +455,7 @@ Runtime::Object* TemporalBuiltin::createTemporalObject(Runtime::Context*) {
                 return Runtime::Value::object(TemporalInstant::now());
             }
             int64_t ns = static_cast<int64_t>(info.argument(0).toNumber());
-            return Runtime::Value::object(new TemporalInstant(ns));
+            return Runtime::Value::object(Runtime::collectable(new TemporalInstant(ns)));
         }, 1)));
     
     // Temporal.PlainDate
@@ -464,7 +464,7 @@ Runtime::Object* TemporalBuiltin::createTemporalObject(Runtime::Context*) {
             int year = info.argumentCount() > 0 ? static_cast<int>(info.argument(0).toNumber()) : 1970;
             int month = info.argumentCount() > 1 ? static_cast<int>(info.argument(1).toNumber()) : 1;
             int day = info.argumentCount() > 2 ? static_cast<int>(info.argument(2).toNumber()) : 1;
-            return Runtime::Value::object(new TemporalPlainDate(year, month, day));
+            return Runtime::Value::object(Runtime::collectable(new TemporalPlainDate(year, month, day)));
         }, 3)));
     
     // Temporal.PlainTime
@@ -473,7 +473,7 @@ Runtime::Object* TemporalBuiltin::createTemporalObject(Runtime::Context*) {
             int hour = info.argumentCount() > 0 ? static_cast<int>(info.argument(0).toNumber()) : 0;
             int min = info.argumentCount() > 1 ? static_cast<int>(info.argument(1).toNumber()) : 0;
             int sec = info.argumentCount() > 2 ? static_cast<int>(info.argument(2).toNumber()) : 0;
-            return Runtime::Value::object(new TemporalPlainTime(hour, min, sec));
+            return Runtime::Value::object(Runtime::collectable(new TemporalPlainTime(hour, min, sec)));
         }, 3)));
     
     // Temporal.PlainDateTime
@@ -485,7 +485,7 @@ Runtime::Object* TemporalBuiltin::createTemporalObject(Runtime::Context*) {
             int hour = info.argumentCount() > 3 ? static_cast<int>(info.argument(3).toNumber()) : 0;
             int min = info.argumentCount() > 4 ? static_cast<int>(info.argument(4).toNumber()) : 0;
             int sec = info.argumentCount() > 5 ? static_cast<int>(info.argument(5).toNumber()) : 0;
-            return Runtime::Value::object(new TemporalPlainDateTime(year, month, day, hour, min, sec));
+            return Runtime::Value::object(Runtime::collectable(new TemporalPlainDateTime(year, month, day, hour, min, sec)));
         }, 6)));
     
     // Temporal.Duration
@@ -498,7 +498,7 @@ Runtime::Object* TemporalBuiltin::createTemporalObject(Runtime::Context*) {
             int hours = info.argumentCount() > 4 ? static_cast<int>(info.argument(4).toNumber()) : 0;
             int mins = info.argumentCount() > 5 ? static_cast<int>(info.argument(5).toNumber()) : 0;
             int secs = info.argumentCount() > 6 ? static_cast<int>(info.argument(6).toNumber()) : 0;
-            return Runtime::Value::object(new TemporalDuration(years, months, weeks, days, hours, mins, secs));
+            return Runtime::Value::object(Runtime::collectable(new TemporalDuration(years, months, weeks, days, hours, mins, secs)));
         }, 7)));
     
     return temporal;

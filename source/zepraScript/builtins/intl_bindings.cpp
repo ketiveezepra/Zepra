@@ -102,25 +102,26 @@ std::string languageOf(const std::string& tag) { return Runtime::Locale::parse(t
 Value makeArray(const std::vector<std::string>& items) {
     std::vector<Value> values;
     for (const auto& s : items) values.push_back(makeString(s));
-    return Value::object(new Array(std::move(values)));
+    return Value::object(Runtime::collectable(new Array(std::move(values))));
 }
 
 Value partsArray(const std::vector<std::pair<std::string, std::string>>& parts) {
     std::vector<Value> values;
     for (const auto& [type, value] : parts) {
-        auto* part = new Object();
+        auto* part = Runtime::collectable(new Object());
         part->set("type", makeString(type));
         part->set("value", makeString(value));
         values.push_back(Value::object(part));
     }
-    return Value::object(new Array(std::move(values)));
+    return Value::object(Runtime::collectable(new Array(std::move(values))));
 }
 
 // A function bound to `self`, as the spec's format/compare getters return
 Value boundMethod(Object* self, const std::string& name,
                   std::function<Value(Object*, const FunctionCallInfo&)> body, size_t arity) {
-    return Value::object(Zepra::Runtime::retaining(new Runtime::Function(name,
-        [self, body](const FunctionCallInfo& info) -> Value { return body(self, info); }, arity), self));
+    // Made for one object at run time: freed with it
+    return Value::object(Zepra::Runtime::retaining(Runtime::collectable(new Runtime::Function(name,
+        [self, body](const FunctionCallInfo& info) -> Value { return body(self, info); }, arity)), self));
 }
 
 template <typename T>
@@ -288,7 +289,7 @@ double numberArgument(const Value& v) {
 }
 
 Value makeNumberFormat(const Value& locales, const Value& options) {
-    auto* nf = new NumberFormat();
+    auto* nf = Runtime::collectable(new NumberFormat());
     nf->locale = resolveLocale(locales);
     nf->separators = separatorsFor(languageOf(nf->locale));
     nf->style = stringOption(options, "style", "decimal");
@@ -331,7 +332,7 @@ Value makeNumberFormat(const Value& locales, const Value& options) {
 }
 
 Value numberFormatResolvedOptions(NumberFormat* nf) {
-    auto* o = new Object();
+    auto* o = Runtime::collectable(new Object());
     o->set("locale", makeString(nf->locale));
     o->set("numberingSystem", makeString("latn"));
     o->set("style", makeString(nf->style));
@@ -561,7 +562,7 @@ double dateArgument(const Value& v) {
 }
 
 Value makeDateTimeFormat(const Value& locales, const Value& options) {
-    auto* f = new DateTimeFormat();
+    auto* f = Runtime::collectable(new DateTimeFormat());
     f->locale = resolveLocale(locales);
     f->weekday = stringOption(options, "weekday");
     f->era = stringOption(options, "era");
@@ -660,7 +661,7 @@ Object* createIntlObject(Object* objectPrototype) {
     }, 2);
     defineMethod(dtfProto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
         auto* f = thisAs<DateTimeFormat>(info, "resolvedOptions");
-        auto* o = new Object();
+        auto* o = Runtime::collectable(new Object());
         o->set("locale", makeString(f->locale));
         o->set("calendar", makeString("gregory"));
         o->set("numberingSystem", makeString("latn"));
@@ -695,7 +696,7 @@ Object* createIntlObject(Object* objectPrototype) {
         opts.ignorePunctuation = optionValue(options, "ignorePunctuation").toBoolean();
         opts.caseFirst = stringOption(options, "caseFirst", "false");
         std::vector<std::string> list = localeList(locales);
-        auto* collator = new Runtime::IntlCollator(list, opts);
+        auto* collator = Runtime::collectable(new Runtime::IntlCollator(list, opts));
         collator->set("compare", boundMethod(collator, "compare", [](Object* self, const FunctionCallInfo& info) {
             int r = static_cast<Runtime::IntlCollator*>(self)->compare(info.argument(0).toString(), info.argument(1).toString());
             return Value::number(r < 0 ? -1 : r > 0 ? 1 : 0);
@@ -710,14 +711,14 @@ Object* createIntlObject(Object* objectPrototype) {
     Object* pluralProto = defineService(intl, objectPrototype, "PluralRules", [](const Value& locales, const Value& options) {
         std::map<std::string, Value> opts;
         if (!optionValue(options, "type").isUndefined()) opts["type"] = makeString(stringOption(options, "type"));
-        return Value::object(new Runtime::IntlPluralRules(localeList(locales), opts));
+        return Value::object(Runtime::collectable(new Runtime::IntlPluralRules(localeList(locales), opts)));
     });
     defineMethod(pluralProto, "select", [](const FunctionCallInfo& info) -> Value {
         return makeString(thisAs<Runtime::IntlPluralRules>(info, "select")->select(numberArgument(info.argument(0))));
     }, 1);
     defineMethod(pluralProto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
         auto* rules = thisAs<Runtime::IntlPluralRules>(info, "resolvedOptions");
-        auto* o = new Object();
+        auto* o = Runtime::collectable(new Object());
         o->set("locale", makeString(resolveLocale(Value::undefined())));
         o->set("pluralCategories", makeArray(rules->resolvedOptions()));
         return Value::object(o);
@@ -728,7 +729,7 @@ Object* createIntlObject(Object* objectPrototype) {
         std::map<std::string, Value> opts;
         if (!optionValue(options, "type").isUndefined()) opts["type"] = makeString(stringOption(options, "type"));
         if (!optionValue(options, "style").isUndefined()) opts["style"] = makeString(stringOption(options, "style"));
-        return Value::object(new Runtime::IntlListFormat(localeList(locales), opts));
+        return Value::object(Runtime::collectable(new Runtime::IntlListFormat(localeList(locales), opts)));
     });
     auto listItems = [](const Value& v) {
         std::vector<std::string> items;
@@ -751,7 +752,7 @@ Object* createIntlObject(Object* objectPrototype) {
         std::map<std::string, Value> opts;
         if (!optionValue(options, "style").isUndefined()) opts["style"] = makeString(stringOption(options, "style"));
         if (!optionValue(options, "numeric").isUndefined()) opts["numeric"] = makeString(stringOption(options, "numeric"));
-        return Value::object(new Runtime::IntlRelativeTimeFormat(localeList(locales), opts));
+        return Value::object(Runtime::collectable(new Runtime::IntlRelativeTimeFormat(localeList(locales), opts)));
     });
     defineMethod(rtfProto, "format", [](const FunctionCallInfo& info) -> Value {
         std::string unit = info.argument(1).toString();
@@ -768,7 +769,7 @@ Object* createIntlObject(Object* objectPrototype) {
     Object* segProto = defineService(intl, objectPrototype, "Segmenter", [](const Value& locales, const Value& options) {
         std::map<std::string, Value> opts;
         if (!optionValue(options, "granularity").isUndefined()) opts["granularity"] = makeString(stringOption(options, "granularity"));
-        return Value::object(new Runtime::IntlSegmenter(localeList(locales), opts));
+        return Value::object(Runtime::collectable(new Runtime::IntlSegmenter(localeList(locales), opts)));
     });
     defineMethod(segProto, "segment", [](const FunctionCallInfo& info) -> Value {
         const std::string text = info.argument(0).toString();
@@ -776,14 +777,14 @@ Object* createIntlObject(Object* objectPrototype) {
         std::vector<Value> segments;
         size_t index = 0;
         for (const auto& piece : pieces) {
-            auto* seg = new Object();
+            auto* seg = Runtime::collectable(new Object());
             seg->set("segment", makeString(piece));
             seg->set("index", Value::number(static_cast<double>(index)));
             seg->set("input", makeString(text));
             segments.push_back(Value::object(seg));
             index += Runtime::Utf16::length(piece);
         }
-        auto* result = new Array(segments);
+        auto* result = Runtime::collectable(new Array(segments));
         Zepra::Runtime::retaining(defineMethod(result, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator),
                      [segments](const FunctionCallInfo&) -> Value {
             return IteratorBuiltin::makeListIterator(segments);
@@ -797,7 +798,7 @@ Object* createIntlObject(Object* objectPrototype) {
         for (const char* key : {"type", "style", "fallback", "languageDisplay"}) {
             if (!optionValue(options, key).isUndefined()) opts[key] = makeString(stringOption(options, key));
         }
-        return Value::object(new Runtime::IntlDisplayNames(localeList(locales), opts));
+        return Value::object(Runtime::collectable(new Runtime::IntlDisplayNames(localeList(locales), opts)));
     });
     defineMethod(dnProto, "of", [](const FunctionCallInfo& info) -> Value {
         return makeString(thisAs<Runtime::IntlDisplayNames>(info, "of")->of(info.argument(0).toString()));
@@ -807,7 +808,7 @@ Object* createIntlObject(Object* objectPrototype) {
     Object* localeProto = defineService(intl, objectPrototype, "Locale", [](const Value& tag, const Value&) {
         std::string text = tag.isObject() && dynamic_cast<Runtime::IntlLocale*>(tag.asObject())
                          ? static_cast<Runtime::IntlLocale*>(tag.asObject())->toString() : tag.toString();
-        auto* locale = new Runtime::IntlLocale(text);
+        auto* locale = Runtime::collectable(new Runtime::IntlLocale(text));
         locale->set("baseName", makeString(locale->baseName()));
         locale->set("language", makeString(locale->language()));
         if (!locale->script().empty()) locale->set("script", makeString(locale->script()));

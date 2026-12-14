@@ -530,9 +530,9 @@ static Object* getStringPrototype() {
                 if (end < 0) end = std::max(len + end, int64_t(0));
                 if (start > len) start = len;
                 if (end > len) end = len;
-                if (start >= end) return Value::string(new String(""));
+                if (start >= end) return Value::string(collectable(new String("")));
                 
-                return Value::string(new String(s.substr(static_cast<size_t>(start), static_cast<size_t>(end - start))));
+                return Value::string(collectable(new String(s.substr(static_cast<size_t>(start), static_cast<size_t>(end - start)))));
             }, 2)));
         
         // toUpperCase()
@@ -543,7 +543,7 @@ static Object* getStringPrototype() {
                 String* str = static_cast<String*>(thisVal.asObject());
                 std::string result = str->value();
                 std::transform(result.begin(), result.end(), result.begin(), ::toupper);
-                return Value::string(new String(result));
+                return Value::string(collectable(new String(result)));
             }, 0)));
         
         // toLowerCase()
@@ -554,7 +554,7 @@ static Object* getStringPrototype() {
                 String* str = static_cast<String*>(thisVal.asObject());
                 std::string result = str->value();
                 std::transform(result.begin(), result.end(), result.begin(), ::tolower);
-                return Value::string(new String(result));
+                return Value::string(collectable(new String(result)));
             }, 0)));
         
         // trim()
@@ -566,9 +566,9 @@ static Object* getStringPrototype() {
                 const std::string& s = str->value();
                 const std::string ws = " \t\n\r\f\v";
                 size_t start = s.find_first_not_of(ws);
-                if (start == std::string::npos) return Value::string(new String(""));
+                if (start == std::string::npos) return Value::string(collectable(new String("")));
                 size_t end = s.find_last_not_of(ws);
-                return Value::string(new String(s.substr(start, end - start + 1)));
+                return Value::string(collectable(new String(s.substr(start, end - start + 1))));
             }, 0)));
         
         // charAt(index)
@@ -578,8 +578,8 @@ static Object* getStringPrototype() {
                 if (!thisVal.isString()) return Value::undefined();
                 String* str = static_cast<String*>(thisVal.asObject());
                 size_t idx = info.argumentCount() > 0 ? static_cast<size_t>(info.argument(0).toNumber()) : 0;
-                if (idx >= str->value().size()) return Value::string(new String(""));
-                return Value::string(new String(std::string(1, str->value()[idx])));
+                if (idx >= str->value().size()) return Value::string(collectable(new String("")));
+                return Value::string(collectable(new String(std::string(1, str->value()[idx]))));
             }, 1)));
         
         // indexOf(search, start?)
@@ -604,7 +604,7 @@ static Object* getStringPrototype() {
                 
                 if (info.argumentCount() < 1) {
                     std::vector<Value> parts;
-                    parts.push_back(Value::string(new String(s)));
+                    parts.push_back(Value::string(collectable(new String(s))));
                     return Value::object(new Array(std::move(parts)));
                 }
                 
@@ -613,15 +613,15 @@ static Object* getStringPrototype() {
                 
                 if (sep.empty()) {
                     for (char c : s) {
-                        parts.push_back(Value::string(new String(std::string(1, c))));
+                        parts.push_back(Value::string(collectable(new String(std::string(1, c)))));
                     }
                 } else {
                     size_t pos = 0, found;
                     while ((found = s.find(sep, pos)) != std::string::npos) {
-                        parts.push_back(Value::string(new String(s.substr(pos, found - pos))));
+                        parts.push_back(Value::string(collectable(new String(s.substr(pos, found - pos)))));
                         pos = found + sep.size();
                     }
-                    parts.push_back(Value::string(new String(s.substr(pos))));
+                    parts.push_back(Value::string(collectable(new String(s.substr(pos)))));
                 }
                 
                 return Value::object(new Array(std::move(parts)));
@@ -657,16 +657,16 @@ String* String::concatenate(const String* left, const String* right) {
     if (right->byteLength() == 0) return const_cast<String*>(left);
     if (left->byteLength() == 0) return const_cast<String*>(right);
     if (left->endsWithLeadSurrogate() && right->startsWithTrailSurrogate()) {
-        return new String(Utf16::joinSurrogates(left->value(), right->value()));
+        return collectable(new String(Utf16::joinSurrogates(left->value(), right->value())));
     }
     if (left->byteLength() + right->byteLength() < kMinRopeBytes) {
         std::string text;
         text.reserve(left->byteLength() + right->byteLength());
         text += left->value();
         text += right->value();
-        return new String(std::move(text));
+        return collectable(new String(std::move(text)));
     }
-    return new String(left, right);
+    return collectable(new String(left, right));
 }
 
 bool String::endsWithLeadSurrogate() const {
@@ -725,12 +725,12 @@ std::string String::substringUnits(size_t from, size_t to) const {
 
 Value String::charAt(size_t index) const {
     if (index >= length()) {
-        return Value::string(new String(""));
+        return Value::string(collectable(new String("")));
     }
-    if (isAscii()) return Value::string(new String(std::string(1, value()[index])));
+    if (isAscii()) return Value::string(collectable(new String(std::string(1, value()[index]))));
     std::string unit;
     Utf16::appendWtf8(unit, utf16()[index]);
-    return Value::string(new String(std::move(unit)));
+    return Value::string(collectable(new String(std::move(unit))));
 }
 
 int String::charCodeAt(size_t index) const {
@@ -746,29 +746,29 @@ String* String::concat(const String* other) const {
 
 String* String::substring(size_t start, size_t end) const {
     if (start > end) std::swap(start, end);
-    return new String(substringUnits(start, end));
+    return collectable(new String(substringUnits(start, end)));
 }
 
 String* String::toLowerCase() const {
     std::string result = value();
     std::transform(result.begin(), result.end(), result.begin(), ::tolower);
-    return new String(result);
+    return collectable(new String(result));
 }
 
 String* String::toUpperCase() const {
     std::string result = value();
     std::transform(result.begin(), result.end(), result.begin(), ::toupper);
-    return new String(result);
+    return collectable(new String(result));
 }
 
 String* String::trim() const {
     const std::string whitespace = " \t\n\r\f\v";
     size_t start = value().find_first_not_of(whitespace);
     if (start == std::string::npos) {
-        return new String("");
+        return collectable(new String(""));
     }
     size_t end = value().find_last_not_of(whitespace);
-    return new String(value().substr(start, end - start + 1));
+    return collectable(new String(value().substr(start, end - start + 1)));
 }
 
 int String::indexOf(const std::string& search, size_t start) const {
