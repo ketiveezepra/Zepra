@@ -22,6 +22,7 @@
 #include "browser/dom.hpp"
 #include "scripting/page_geometry.hpp"
 #include "dom/form_controls.hpp"
+#include "runtime/objects/gc_cell.hpp"
 #include <functional>
 #include <memory>
 #include <string>
@@ -223,10 +224,25 @@ public:
     /// releaseDetachedNodes()
     void adoptDetachedNode(std::unique_ptr<DOMNode> root) { park(std::move(root)); }
 
+    /// Keeps `cell` alive as long as these bindings: for a realm's
+    /// prototypes and singletons that native functions captured
+    template<typename T>
+    T* keep(T* cell) { return kept_.keep(cell); }
+
 private:
     friend class CustomElements;
+    friend class NodeWrapper;
     using Args = std::vector<Zepra::Runtime::Value>;
     using Info = Zepra::Runtime::FunctionCallInfo;
+
+    // GC roots: first, so they are registered before anything is made and
+    // gone only after everything else
+    Zepra::Runtime::KeptCells kept_;
+    Zepra::Runtime::RootTracer gcRoots_{[this](Zepra::Runtime::Tracer& t) { traceRoots(t); }};
+    /// The window, the interfaces, and every wrapper whose node is alive and
+    /// not kept only by a wrapper (a wrapper lives while JS holds it or its
+    /// node is alive, so expandos survive)
+    void traceRoots(Zepra::Runtime::Tracer& tracer) const;
 
     Zepra::Runtime::VM* vm_;
     ErrorReporter reportError_;
@@ -285,7 +301,7 @@ private:
     /// Per-tag interfaces (HTMLDivElement, HTMLCanvasElement, ...) by lowercase tag
     std::unordered_map<std::string, std::pair<std::string, Zepra::Runtime::Object*>> tagInterfaces_;
 
-    std::vector<NodeWrapper*> wrappers_;                 // every wrapper made, to unbind them at the end
+    std::vector<NodeWrapper*> wrappers_;                 // every wrapper made (weak: never traced from here)
     std::vector<std::unique_ptr<DOMNode>> graveyard_;    // removed subtrees no wrapper refers to
 
     // Setup

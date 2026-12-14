@@ -47,6 +47,15 @@ MutationObservers::~MutationObservers() {
     DOMDocument::removeMutationSink(this);
 }
 
+void MutationObservers::traceRoots(Tracer& tracer) const {
+    tracer.cell(recordProto_);
+    for (const auto& observer : observers_) {
+        tracer.cell(observer->object);
+        tracer.cell(observer->callback);
+        tracer.values(observer->records);
+    }
+}
+
 void MutationObservers::install(Object* global) {
     // MutationRecord: made only by the browser
     recordProto_ = new Object();

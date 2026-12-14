@@ -107,13 +107,37 @@ public:
     uint64_t imageRequest = 0;
     int naturalWidth = 0, naturalHeight = 0;
 
-    // Every cell and value this object holds (the GC traces through it)
+    /// The wrapper that keeps the tree `n` is in (its root's wrapper owns
+    /// it), or null when something else keeps it (a document, the graveyard)
+    static const NodeWrapper* keeperOf(const DOMNode* n) {
+        const DOMNode* root = n;
+        while (root->parentNode()) root = root->parentNode();
+        auto* w = dynamic_cast<const NodeWrapper*>(root->binding());
+        return w && w->owned.get() == root ? w : nullptr;
+    }
+
+    // Every cell and value this object holds (the GC traces through it).
+    // A node keeps its wrapper: a wrapper keeps the wrapper owning its
+    // tree, and an owner the wrappers of every node it keeps.
     void trace(Zepra::Runtime::Tracer& tracer) const override {
         EventTargetObject::trace(tracer);
         tracer.cell(style);
         tracer.cell(classList);
         tracer.cell(dataset);
         for (const auto& [_, handler] : inlineHandlers) tracer.value(handler.second);
+        if (node) tracer.cell(keeperOf(node));
+        if (owned) traceSubtree(tracer, owned.get());
+    }
+
+private:
+    static void traceSubtree(Zepra::Runtime::Tracer& tracer, const DOMNode* n) {
+        std::vector<const DOMNode*> pending{n};
+        while (!pending.empty()) {
+            const DOMNode* at = pending.back();
+            pending.pop_back();
+            tracer.cell(dynamic_cast<const NodeWrapper*>(at->binding()));
+            for (const auto& child : at->childNodes()) pending.push_back(child.get());
+        }
     }
 };
 
@@ -841,9 +865,9 @@ DOMBindings::DOMBindings(VM* vm, ErrorReporter reportError) : vm_(vm), reportErr
     for (const char* name : {"addEventListener", "removeEventListener", "dispatchEvent"}) {
         Value fn = eventTargetProto_->get(name);
         auto* target = static_cast<Function*>(fn.asObject());
-        vm_->setGlobal(name, Value::object(new Function(name, [this, target](const FunctionCallInfo& info) -> Value {
+        vm_->setGlobal(name, Value::object(retaining(new Function(name, [this, target](const FunctionCallInfo& info) -> Value {
             return vm_->call(target, Value::object(global_), info.arguments());
-        }, target->arity())));
+        }, target->arity()), target)));
     }
 }
 
@@ -853,18 +877,47 @@ DOMBindings::~DOMBindings() {
     customElements_.reset();
     mutationObservers_.reset();
     // Nodes that outlive the page's script objects must not point at them
+    // (A wrapper a verify-mode collection swept is never touched again: its
+    // node and subtree are left as they are.)
     for (NodeWrapper* w : wrappers_) {
+        if (w->gcSwept()) continue;
         if (w->node) w->node->setBinding(nullptr);
         w->node = nullptr;
     }
-    for (NodeWrapper* w : wrappers_) w->owned.reset();
+    for (NodeWrapper* w : wrappers_) {
+        if (!w->gcSwept()) w->owned.reset();
+    }
     releaseDetachedNodes();
 }
 
 Object* DOMBindings::window() const { return global_; }
 
+void DOMBindings::traceRoots(Tracer& tracer) const {
+    tracer.cell(global_);
+    for (const Object* proto : {eventTargetProto_, nodeProto_, elementProto_, htmlElementProto_,
+                                characterDataProto_, textProto_, commentProto_, documentProto_,
+                                htmlDocumentProto_, fragmentProto_, shadowRootProto_, svgElementProto_,
+                                tokenListProto_, eventProto_, mouseEventProto_, dragEventProto_,
+                                styleDeclarationProto_, domRectProto_, keyboardEventProto_, inputEventProto_,
+                                focusEventProto_, submitEventProto_, listItemFn_, listNamedItemFn_,
+                                attrNamedItemFn_, allCollection_, mediaQueryListEventProto_}) {
+        tracer.cell(proto);
+    }
+    for (const auto& [_, entry] : svgInterfaces_) tracer.cell(entry.second);
+    for (const auto& [_, entry] : tagInterfaces_) tracer.cell(entry.second);
+    tracer.cells(mediaQueryLists_);
+    if (mutationObservers_) mutationObservers_->traceRoots(tracer);
+    if (customElements_) customElements_->traceRoots(tracer);
+    // A wrapper whose node is alive lives with it, unless the node is kept
+    // only by a wrapper (that wrapper's trace covers it)
+    for (const NodeWrapper* w : wrappers_) {
+        if (w->gcSwept() || !w->node) continue;
+        if (!NodeWrapper::keeperOf(w->node)) tracer.cell(w);
+    }
+}
+
 Object* DOMBindings::makeInterface(const std::string& name, Object* parentProto, Object* existingProto) {
-    Object* proto = existingProto ? existingProto : new Object();
+    Object* proto = keep(existingProto ? existingProto : new Object());
     proto->setPrototype(parentProto ? parentProto : vm_->intrinsic(VM::Intrinsic::Object));
     auto* ctor = new Function(name, [name](const FunctionCallInfo&) -> Value {
         throw JSError("TypeError", "Illegal constructor: " + name);
@@ -1550,7 +1603,7 @@ void DOMBindings::installElement() {
         });
 
     // element.style
-    Object* styleMethods = new Object();
+    Object* styleMethods = keep(new Object());
     method(styleMethods, "getPropertyValue", 1, [](const FunctionCallInfo& info) -> Value {
         StyleObject* s = thisStyle(info, "getPropertyValue");
         DOMElement* el = s->element();
@@ -1656,7 +1709,7 @@ void DOMBindings::installElement() {
             std::string newState = el->popoverOpen() ? "open" : "closed";
             if (oldState == newState) return;
             fireEvent(el, "toggle", false, false, {{"oldState", str(oldState)}, {"newState", str(newState)}});
-        });
+        }, {wrapper.asObject()});
     };
     method(h, "showPopover", 0, on<DOMElement>("showPopover", [setPopover](DOMElement& e, const Info&) {
         setPopover(e, true, "showPopover");
@@ -2158,7 +2211,7 @@ void DOMBindings::installGeometry() {
     // window.screen: the monitor's size (CSSOM View §4.3). There is no
     // taskbar to leave out, so the available area is the whole screen.
     Object* screenProto = makeInterface("Screen", nullptr);
-    auto* screen = new Object();
+    auto* screen = keep(new Object());
     screen->setPrototype(screenProto);
     auto screenSize = [this](bool width) -> double {
         if (!geometry_) return width ? kDefaultViewportWidth : kDefaultViewportHeight;
@@ -3086,7 +3139,7 @@ void DOMBindings::installComputedStyle() {
     // The interface of element.style and of computed styles
     styleDeclarationProto_ = makeInterface("CSSStyleDeclaration", nullptr);
 
-    Object* methods = new Object();
+    Object* methods = keep(new Object());
     method(methods, "getPropertyValue", 1, [](const FunctionCallInfo& info) -> Value {
         ComputedStyleObject* s = thisComputedStyle(info, "getPropertyValue");
         std::string name = argString(info, 0);
@@ -3636,7 +3689,7 @@ void DOMBindings::installTraversal() {
     // document.implementation: createHTMLDocument() makes an inert document
     // (no scripts, no rendering, no custom element upgrades)
     Object* implProto = makeInterface("DOMImplementation", nullptr);
-    auto* implementation = new Object();
+    auto* implementation = keep(new Object());
     implementation->setPrototype(implProto);
     method(implProto, "createHTMLDocument", 0, [this](const Info& info) -> Value {
         auto doc = std::make_unique<DOMDocument>();
@@ -4301,6 +4354,10 @@ bool DOMBindings::resetForm(DOMElement* form) {
 }
 
 bool DOMBindings::dispatch(Object* target, EventObject* e) {
+    // Listeners and handlers run scripts: the event (and through it the
+    // path) and the target are roots while it is dispatched
+    GCRoot<EventObject> rootedEvent(e);
+    GCRoot<Object> rootedTarget(target);
     if (e->dispatching) {
         throwDOMException("InvalidStateError", "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.");
     }

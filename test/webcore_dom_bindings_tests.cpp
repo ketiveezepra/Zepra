@@ -15,6 +15,10 @@
 #include "scripting/page_url.hpp"
 #include "scripting/script_context.hpp"
 #include "scripting/web_storage.hpp"
+#include "runtime/execution/vm.hpp"
+#include "runtime/objects/gc_cell.hpp"
+#include "runtime/objects/object.hpp"
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 
@@ -1940,4 +1944,79 @@ TEST(Cssom, StyleSheetsAndInsertRule) {
         r.push(root.styleSheets.length, root.styleSheets[0].cssRules[0].selectorText, typeof sheets.item);
         r.join('|'))JS"),
               "2|style|2|.a|4|x.css|0|true|3|true|4|1|.z|function");
+}
+
+// =============================================================================
+// Wrappers and the GC (beta plan step 1.4c): a wrapper lives while JS holds
+// it or its node is alive, so expandos survive; a removed subtree lives with
+// any of its wrappers
+// =============================================================================
+
+namespace {
+
+using Zepra::Runtime::CellHeap;
+using Zepra::Runtime::GCCell;
+
+const GCCell* globalCell(Page& page, const char* name) {
+    Zepra::Runtime::Value v = page.script->vm()->getGlobal(name);
+    return v.isObject() ? v.asObject() : nullptr;
+}
+
+/// Which of `cells` a collection now would keep (a dry run: nothing is swept)
+std::vector<bool> liveness(const std::vector<const GCCell*>& cells) {
+    std::map<const GCCell*, bool> live;
+    CellHeap::current().dryRun(
+        [](Zepra::Runtime::Tracer& t) { CellHeap::current().traceRegisteredRoots(t); },
+        [&](const GCCell& cell, bool isLive) { live[&cell] = isLive; });
+    std::vector<bool> out;
+    for (const GCCell* c : cells) out.push_back(live.count(c) && live[c]);
+    return out;
+}
+
+}  // namespace
+
+TEST(DomWrapperGC, AWrapperLivesWithItsNodeSoExpandosSurvive) {
+    Page page(kPage);
+    page.eval("var held = document.getElementById('first'); held.expando = 42;"
+              "held.style.color = 'red'; held.dataset.k = 'v'; held.classList.add('c');");
+    const GCCell* wrapper = globalCell(page, "held");
+    page.eval("held = null;");   // no script holds it now; its node is in the document
+    EXPECT_EQ(liveness({wrapper}), std::vector<bool>{true});
+
+    // A real (verify) collection, in a child process: collections sweep the
+    // whole process
+    EXPECT_EXIT({
+        CellHeap::current().collectForVerify();
+        bool ok = page.eval("var again = document.getElementById('first');"
+                            "again.expando + again.style.color + again.dataset.k + again.className")
+                  == "42redvc";
+        std::exit(ok ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(DomWrapperGC, ARemovedSubtreeLivesWithAnyOfItsWrappers) {
+    Page page(kPage);
+    page.eval("var d = document.createElement('div'); d.innerHTML = '<span><b>x</b></span>'; d.tag = 'root';"
+              "var s = d.firstChild; s.tag = 'span'; var b = s.firstChild;");
+    const GCCell* root = globalCell(page, "d");
+    const GCCell* span = globalCell(page, "s");
+    const GCCell* bold = globalCell(page, "b");
+    page.eval("d = null; b = null;");
+    // The span's wrapper keeps the wrapper that owns the subtree, and that
+    // one every wrapper in it (their nodes live while it does)
+    EXPECT_EQ(liveness({root, span, bold}), (std::vector<bool>{true, true, true}));
+    page.eval("s = null;");
+    EXPECT_EQ(liveness({root, span, bold}), (std::vector<bool>{false, false, false}));
+
+    // The page's script objects go after a collection swept the subtree's
+    // wrappers: nothing touches them (under ASan, any use is reported). With
+    // freeing (1.4e) the order is: mark, finalize all, then free.
+    EXPECT_EXIT({
+        page.eval("var keep = document.createElement('p'); keep.tag = 'kept';");
+        CellHeap::current().collectForVerify();
+        bool ok = root->gcSwept() && span->gcSwept() && bold->gcSwept()
+                  && page.eval("keep.tag") == "kept";
+        page.script.reset();
+        std::exit(ok ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
 }

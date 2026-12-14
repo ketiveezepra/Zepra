@@ -442,7 +442,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
     windowObj->set("Headers", Value::object(headersCtor));
 
     // --- Request ---
-    auto* requestProto = new Object();
+    auto* requestProto = keep(new Object());
     requestProto->setPrototype(objectProto);
     auto* requestCtor = createNativeFunction("Request",
         [this, requestProto](Context*, const std::vector<Value>& args) -> Value {
@@ -589,7 +589,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
     // --- XMLHttpRequest ---
     // XMLHttpRequest.prototype exists (libraries read and patch it); the
     // methods themselves are per instance
-    auto* xhrProto = new Object();
+    auto* xhrProto = keep(new Object());
     xhrProto->setPrototype(objectProto);
     auto* xhrCtor = createNativeFunction("XMLHttpRequest",
         [this, objectProto, xhrProto](Context*, const std::vector<Value>&) -> Value {
@@ -622,7 +622,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
             xhr->set("upload", Value::object(upload));
 
             auto method = [xhr](const char* name, size_t arity, NativeFn fn) {
-                xhr->set(name, Value::object(createNativeFunction(name, std::move(fn), arity)));
+                xhr->set(name, Value::object(retaining(createNativeFunction(name, std::move(fn), arity), xhr)));
             };
 
             method("open", 2, [this, xhr, state](Context*, const std::vector<Value>& args) -> Value {
@@ -889,7 +889,7 @@ Object* ScriptContext::makeFetchResponse(const std::shared_ptr<const FetchRespon
     res->set("headers", Value::object(makeHeadersObject(vm_, response->headers)));
 
     auto method = [res](const char* name, NativeFn fn) {
-        res->set(name, Value::object(createNativeFunction(name, std::move(fn), 0)));
+        res->set(name, Value::object(retaining(createNativeFunction(name, std::move(fn), 0), res)));
     };
     auto consume = [this, res, response](Value& error) -> bool {
         if (res->get("bodyUsed").toBoolean()) {

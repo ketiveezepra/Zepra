@@ -185,6 +185,14 @@ ScriptContext::ScriptContext() : vm_(nullptr), vmReady_(false) {
     }
 }
 
+void ScriptContext::traceRoots(Zepra::Runtime::Tracer& tracer) const {
+    for (const Zepra::Runtime::Object* o : {callbackStore_, globalObject_, moduleStore_, historyObject_,
+                                            pendingScriptStore_, dataTransferProto_}) {
+        tracer.cell(o);
+    }
+    for (const auto& pending : pendingDynamicImports_) tracer.cell(pending.promise);
+}
+
 ScriptContext::~ScriptContext() {
     // Per-instance VM destroyed automatically by unique_ptr (after the canvases)
 }
@@ -1028,13 +1036,13 @@ void ScriptContext::setupWindowGlobals() {
     // localStorage: the origin's area, kept on disk by the browser
     // (setPageUrl picks the origin); sessionStorage: this page's own, in memory
     opaqueStorage_ = std::make_unique<StorageArea>();
-    auto* localStorageObj = makeWebStorage(vm_, [this]() -> StorageArea* {
+    auto* localStorageObj = keep(makeWebStorage(vm_, [this]() -> StorageArea* {
         StorageArea* area = localStorageFor(storageOrigin_);
         return area ? area : opaqueStorage_.get();
-    });
+    }));
     auto sessionArea = std::make_shared<StorageArea>();
     sessionStorage_ = sessionArea;
-    auto* sessionStorageObj = makeWebStorage(vm_, [sessionArea]() { return sessionArea.get(); });
+    auto* sessionStorageObj = keep(makeWebStorage(vm_, [sessionArea]() { return sessionArea.get(); }));
     vm_->setGlobal("localStorage", Value::object(localStorageObj));
     vm_->setGlobal("sessionStorage", Value::object(sessionStorageObj));
     windowObj->set("localStorage", Value::object(localStorageObj));
