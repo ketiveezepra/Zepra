@@ -70,7 +70,7 @@ Value invoke(VM& vm, const Value& target, const std::string& name, const std::ve
 PromiseCapability newCapability(VM& vm, const Value& constructor) {
     PromiseCapability capability;
     if (constructor.strictEquals(intrinsicConstructor(vm))) {
-        auto* promise = new Promise();
+        auto* promise = Runtime::collectable(new Promise());
         capability.intrinsic = promise;
         capability.promise = Value::object(promise);
         return capability;
@@ -79,14 +79,14 @@ PromiseCapability newCapability(VM& vm, const Value& constructor) {
         throw JSError("TypeError", describe(constructor) + " is not a constructor");
     }
     auto slots = std::make_shared<std::pair<Value, Value>>(Value::undefined(), Value::undefined());
-    auto* executor = new Function("", [slots](const FunctionCallInfo& info) -> Value {
+    auto* executor = Runtime::collectable(new Function("", [slots](const FunctionCallInfo& info) -> Value {
         if (!slots->first.isUndefined() || !slots->second.isUndefined()) {
             throw JSError("TypeError", "Promise executor has already been invoked with non-undefined arguments");
         }
         slots->first = info.argument(0);
         slots->second = info.argument(1);
         return Value::undefined();
-    }, 2);
+    }, 2));
     capability.promise = vm.construct(static_cast<Function*>(constructor.asObject()), {Value::object(executor)});
     if (!isCallable(slots->first) || !isCallable(slots->second)) {
         throw JSError("TypeError", "Promise resolve or reject function is not callable");
@@ -100,11 +100,11 @@ PromiseCapability newCapability(VM& vm, const Value& constructor) {
 Value capabilityFunction(const PromiseCapability& capability, bool resolve) {
     if (!capability.intrinsic) return resolve ? capability.resolve : capability.reject;
     Promise* promise = capability.intrinsic;
-    auto* fn = new Function("", [promise, resolve](const FunctionCallInfo& info) -> Value {
+    auto* fn = Runtime::collectable(new Function("", [promise, resolve](const FunctionCallInfo& info) -> Value {
         if (resolve) promise->resolve(info.argument(0));
         else promise->reject(info.argument(0));
         return Value::undefined();
-    }, 1);
+    }, 1));
     fn->retain(promise);
     return Value::object(fn);
 }
@@ -131,7 +131,7 @@ Value promiseResolve(VM& vm, const Value& constructor, const Value& value) {
 }
 
 Value settledRecord(VM& vm, bool fulfilled, const Value& value) {
-    auto* record = new Object();
+    auto* record = Runtime::collectable(new Object());
     record->setPrototype(vm.intrinsic(VM::Intrinsic::Object));
     record->set("status", makeString(fulfilled ? "fulfilled" : "rejected"));
     record->set(fulfilled ? "value" : "reason", value);
@@ -165,22 +165,24 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
         return capability.promise;
     }
 
-    // A cell: the element functions retain it, so the GC sees the values
+    // A cell the element functions retain, so the GC sees the values and
+    // frees it with them (a builtin's locals are safe: no collection runs
+    // inside a builtin call)
     struct State : Runtime::GCCell {
         std::vector<Value> values;
         size_t remaining = 1;
         void trace(Runtime::Tracer& tracer) const override { tracer.values(values); }
     };
-    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
+    auto* state = Runtime::collectable(new State());
     auto finish = [state, kind, aggregate, capability](VM& vm) {
-        Value list = Value::object(new Array(state->values));
+        Value list = Value::object(Runtime::collectable(new Array(state->values)));
         if (kind == Combinator::Any) capability.doReject(aggregateError(vm, aggregate, list));
         else capability.doResolve(list);
     };
     // The function that settles slot `index`; for allSettled the fulfil and
     // reject functions of one slot share their "already called" flag
     auto element = [state, kind, finish, aggregate, capability](size_t index, bool fulfilled, std::shared_ptr<bool> called) {
-        auto* fn = new Function("", [state, kind, finish, index, fulfilled, called](const FunctionCallInfo& info) -> Value {
+        auto* fn = Runtime::collectable(new Function("", [state, kind, finish, index, fulfilled, called](const FunctionCallInfo& info) -> Value {
             if (*called) return Value::undefined();
             *called = true;
             VM& vm = runningVM();
@@ -189,8 +191,8 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
             state->gcWrite(state->values[index]);
             if (--state->remaining == 0) finish(vm);
             return Value::undefined();
-        }, 1);
-        fn->retain(state.get());
+        }, 1));
+        fn->retain(state);
         fn->retain(aggregate);
         for (const Value* v : {&capability.promise, &capability.resolve, &capability.reject}) fn->retain(*v);
         fn->retain(capability.intrinsic);
@@ -269,26 +271,26 @@ Object* PromiseBuiltin::createPromisePrototype() {
         if (!isCallable(onFinally)) return invoke(vm, self, "then", {onFinally, onFinally});
         const Value constructor = speciesConstructor(vm, self);
 
-        auto* thenFinally = new Function("", [constructor, onFinally](const FunctionCallInfo& inner) -> Value {
+        auto* thenFinally = Runtime::collectable(new Function("", [constructor, onFinally](const FunctionCallInfo& inner) -> Value {
             VM& vm = runningVM();
             Value result = callValue(&vm, onFinally, Value::undefined(), {});
             Value promise = promiseResolve(vm, constructor, result);
             const Value value = inner.argument(0);
-            auto* valueThunk = new Function("", [value](const FunctionCallInfo&) -> Value { return value; }, 0);
+            auto* valueThunk = Runtime::collectable(new Function("", [value](const FunctionCallInfo&) -> Value { return value; }, 0));
             valueThunk->retain(value);
             return invoke(vm, promise, "then", {Value::object(valueThunk)});
-        }, 1);
-        auto* catchFinally = new Function("", [constructor, onFinally](const FunctionCallInfo& inner) -> Value {
+        }, 1));
+        auto* catchFinally = Runtime::collectable(new Function("", [constructor, onFinally](const FunctionCallInfo& inner) -> Value {
             VM& vm = runningVM();
             Value result = callValue(&vm, onFinally, Value::undefined(), {});
             Value promise = promiseResolve(vm, constructor, result);
             const Value reason = inner.argument(0);
-            auto* thrower = new Function("", [reason](const FunctionCallInfo&) -> Value {
+            auto* thrower = Runtime::collectable(new Function("", [reason](const FunctionCallInfo&) -> Value {
                 throw ThrownException(reason);
-            }, 0);
+            }, 0));
             thrower->retain(reason);
             return invoke(vm, promise, "then", {Value::object(thrower)});
-        }, 1);
+        }, 1));
         for (Function* fn : {thenFinally, catchFinally}) {
             fn->retain(constructor);
             fn->retain(onFinally);
@@ -312,7 +314,7 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
             throw JSError("TypeError", "Promise resolver " + describe(executor) + " is not a function");
         }
         VM& vm = runningVM();
-        auto* promise = new Promise();
+        auto* promise = Runtime::collectable(new Promise());
         promise->setPrototype(self.asObject()->prototype());
         auto functions = promise->createResolvingFunctions();
         Value thrown;
@@ -363,7 +365,7 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
     defineMethod(constructor, "withResolvers", [](const FunctionCallInfo& info) -> Value {
         VM& vm = runningVM();
         PromiseCapability capability = newCapability(vm, info.thisValue());
-        auto* result = new Object();
+        auto* result = Runtime::collectable(new Object());
         result->setPrototype(vm.intrinsic(VM::Intrinsic::Object));
         result->set("promise", capability.promise);
         result->set("resolve", capabilityFunction(capability, true));

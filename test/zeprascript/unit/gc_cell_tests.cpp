@@ -961,3 +961,75 @@ TEST_F(GCCellScript, TypeofMakesNoCells) {
     EXPECT_EQ(vm_.getGlobal("counted").toNumber(), 20000);
     EXPECT_LT(heap.allocatedTotal() - made, 4096u) << "typeof made cells";
 }
+
+// =============================================================================
+// Promises, async functions and generators are collectable (step 1.4g)
+// =============================================================================
+
+// 2000 rounds of promise work the script drops: settled, chained, combined,
+// awaited, never settled, and generators run to the end or left suspended.
+// Each result arrives intact; after a full collection the heap holds about
+// what it held before.
+TEST_F(GCCellScript, PromisesAndGeneratorsAreFreed) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    struct Family { const char* name; const char* body; const char* expect; };
+    const Family families[] = {
+        {"Chains", "new Promise(function (r) { r(i); }).then(function (v) { return v + 1; })"
+                   ".then(function (v) { throw v; }).catch(function (v) { return v * 2; })"
+                   ".finally(function () {}).then(function (v) { last = v; });", "4000"},
+        {"Statics", "Promise.resolve(i).then(function (v) { return Promise.reject(v); })"
+                    ".then(null, function (v) { last = 'r' + v; });", "r1999"},
+        {"Combinators", "Promise.all([i, Promise.resolve(1)]).then(function (a) {"
+                        " return Promise.allSettled([Promise.reject(a[0]), a[1]]); }).then(function (s) {"
+                        " return Promise.any([Promise.reject(0), s[0].reason]); }).then(function (v) {"
+                        " return Promise.race([v, new Promise(function () {})]); }).then(function (v) { last = v; });",
+         "1999"},
+        {"Resolvers", "var w = Promise.withResolvers(); w.promise.then(function (v) { last = v; }); w.resolve(i);",
+         "1999"},
+        {"Async", "async function f(x) { var a = await x; var b = await Promise.resolve(a + 1);"
+                  " try { await Promise.reject(b); } catch (e) { return e + 1; } }"
+                  " f(i).then(function (v) { last = v; });", "2001"},
+        {"Never settled", "new Promise(function () {}).then(function () {});"
+                          " async function g() { await new Promise(function () {}); } g(); last = i;", "1999"},
+        {"Generators", "function* g(n) { var t = yield n; yield (t || 0) + 1; } var it = g(i); it.next();"
+                       " var s = it.next(5).value; var left = g(0); left.next();"
+                       " var n = 0; for (var v of g(1)) n += v; last = s + n;", "8"},
+    };
+    // Every promise job is a task boundary, so stress mode (a collection at
+    // each, and each one scales with the heap earlier tests left) runs fewer rounds
+    const bool stress = CellHeap::stressInterval() != 0;
+    const int rounds = stress ? 50 : 2000;
+    for (const Family& f : families) {
+        SCOPED_TRACE(f.name);
+        run(std::string("var last; function probe(i) { ") + f.body + " }");
+        heap.collect(CellHeap::Kind::Full);
+        size_t before = heap.cellCount();
+        size_t freedBefore = heap.freedCells();
+        run("for (var i = 0; i < " + std::to_string(rounds) + "; i++) probe(i);");
+        if (!stress) EXPECT_EQ(vm_.getGlobal("last").toString(), f.expect);
+        heap.collect(CellHeap::Kind::Full);
+        EXPECT_LT(heap.cellCount(), before + 50) << "kept " << heap.cellCount() - before << " cells";
+        EXPECT_GT(heap.freedCells() - freedBefore, size_t(rounds));
+    }
+}
+
+// A collection while a generator or async body runs (as at a safepoint) keeps
+// the generator object or async state that frame belongs to, even when only
+// C++ locals hold it: here the async state before its first await, and an
+// outer generator while an inner one runs
+TEST_F(GCCellScript, RunningGeneratorsAreRoots) {
+    if (!CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    vm_.setGlobal("collect", Value::object(new Function("collect", [&heap](const FunctionCallInfo&) {
+        heap.collect(CellHeap::Kind::Full);
+        return Value::undefined();
+    }, 0)));
+    run("var got; async function f(a) { var x = {v: a}; collect(); var y = await x.v; collect(); return y + x.v; }"
+        " f(21).then(function (v) { got = v; });");
+    EXPECT_EQ(vm_.getGlobal("got").toNumber(), 42);
+    run("function* inner() { collect(); yield 1; }"
+        " function* outer() { var o = {k: 2}; var it = inner(); var r = it.next().value; collect(); yield r + o.k; }"
+        " var seen = outer().next().value;");
+    EXPECT_EQ(vm_.getGlobal("seen").toNumber(), 3);
+}

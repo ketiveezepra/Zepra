@@ -2498,7 +2498,7 @@ Object* VM::defaultGeneratorPrototype() {
 // (so `g() instanceof g`), or %GeneratorPrototype% when that is not an
 // object (ECMA-262 OrdinaryCreateFromConstructor in EvaluateBody)
 Value VM::makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args) {
-    auto* generator = new Builtins::GeneratorObject(fn, thisValue, args);
+    auto* generator = collectable(new Builtins::GeneratorObject(fn, thisValue, args));
     ensurePrototypeObject(fn);
     Value proto = fn->get("prototype");
     generator->setPrototype(proto.isObject() ? proto.asObject() : defaultGeneratorPrototype());
@@ -3119,6 +3119,7 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
     }
     chunk_ = frame->function->bytecodeChunk();
     currentGenerator_ = frame;
+    runningGenerators_.push_back(frame);
     isYielding_ = false;
 
     Value result;
@@ -3129,6 +3130,7 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
         frame->isCompleted = true;
         frame->savedStack.clear();
         unwindTo(savedDepth, base, savedHandlers);
+        runningGenerators_.pop_back();
         currentGenerator_ = savedGen;
         chunk_ = savedChunk;
         ip_ = savedIP;
@@ -3153,6 +3155,7 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
         result = pop();  // Left by OP_RETURN
     }
 
+    runningGenerators_.pop_back();
     currentGenerator_ = savedGen;
     chunk_ = savedChunk;
     ip_ = savedIP;
@@ -3202,7 +3205,9 @@ void VM::suspendGenerator(Value yielded) {
 // Async functions
 // =============================================================================
 
-// A cell: while the body awaits, only the awaited promise's reaction holds it
+// A cell: while the body awaits, only the awaited promise's reaction holds
+// it, and while it runs the VM's list of running generator frames. When the
+// body ends it drops what it held and the collector frees it.
 struct VM::AsyncFunctionState : GCCell {
     GeneratorFrame frame;
     std::vector<Value> args;
@@ -3213,6 +3218,14 @@ struct VM::AsyncFunctionState : GCCell {
         tracer.values(args);
         tracer.cell(promise);
     }
+
+    // The body ended: keep nothing it used alive
+    void finish() {
+        frame.savedStack.clear();
+        frame.savedUpvalues.clear();
+        frame.savedHandlers.clear();
+        args.clear();
+    }
 };
 
 // Calling an async function: its promise is created first, then the body
@@ -3220,13 +3233,13 @@ struct VM::AsyncFunctionState : GCCell {
 Value VM::startAsyncFunction(Function* fn, Value thisValue, const std::vector<Value>& args) {
     VM* previousVM = currentVM_;
     currentVM_ = this;
-    auto* state = new AsyncFunctionState();
+    auto* state = collectable(new AsyncFunctionState());
     state->frame.function = fn;
     state->frame.thisValue = thisValue;
     state->frame.owner = state;
     state->frame.isAsync = true;
     state->args = args;
-    state->promise = new Promise();
+    state->promise = collectable(new Promise());
     Promise* promise = state->promise;
     try {
         asyncStep(state, Value::undefined(), false);
@@ -3246,12 +3259,12 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
     Value result;
     Value thrown;
     if (!catchAsValue(this, [&] { result = resumeGenerator(&state->frame, value, state->args, isThrow); }, thrown)) {
-        delete state;
+        state->finish();
         promise->reject(thrown);
         return;
     }
     if (state->frame.isCompleted) {
-        delete state;
+        state->finish();
         promise->resolve(result);
         return;
     }
@@ -3302,6 +3315,12 @@ void VM::traceRoots(Tracer& tracer) const {
     tracer.value(yieldedValue_);
     tracer.value(pendingResumeValue_);
     if (currentGenerator_) currentGenerator_->trace(tracer);
+    // Every generator or async body running now, with the cell it belongs
+    // to: at a safepoint an outer one may be held only by a C++ local
+    for (const GeneratorFrame* frame : runningGenerators_) {
+        frame->trace(tracer);
+        tracer.cell(frame->owner);
+    }
     for (const Job& job : jobs_) tracer.cells(job.retained);
     tracer.cells(pendingRejections_);
 }
