@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 #include "scripting/script_context.hpp"
+#include "runtime/objects/gc_cell.hpp"
 
 using namespace Zepra::WebCore;
 
@@ -305,4 +306,35 @@ TEST_F(ScriptContextTest, RunawayMicrotaskLoopStopped) {
     ctx_->processTimers();
     auto still = ctx_->evaluate("n === before", "<test>");
     EXPECT_EQ(still.value, "true");
+}
+
+// =============================================================================
+// Observer delivery is a task of its own (GC step 1.4g1)
+// =============================================================================
+
+// runAnimationFrames() delivers observations every frame. Each delivery is a
+// task boundary, so what one frame's observer work made can be collected
+// before the next: 300 frames of short-lived objects do not pile up until
+// some later task, and a value an observer keeps survives the collections.
+TEST_F(ScriptContextTest, ObserverDeliveryIsATaskBoundary) {
+    using Zepra::Runtime::CellHeap;
+    CellHeap& heap = CellHeap::current();
+    if (CellHeap::verifyMode() || !heap.freeingEnabled()) GTEST_SKIP();
+    auto setup = ctx_->evaluate(
+        "var frames = 0; var kept = {n: 0};"
+        "__zepraDeliverObservations = function () {"
+        "  frames++; var tmp = [];"
+        "  for (var i = 0; i < 2000; i++) tmp.push({i: i, s: 'x' + i});"
+        "  kept.n += tmp.length;"
+        "};", "<test>");
+    ASSERT_TRUE(setup.success) << setup.error;
+    const size_t collectionsBefore = heap.collections();
+    const size_t freedBefore = heap.freedCells();
+    for (int f = 0; f < 300; f++) ctx_->runAnimationFrames();
+    // Read before evaluating again: that is a task boundary of its own
+    const size_t collections = heap.collections() - collectionsBefore;
+    const size_t freed = heap.freedCells() - freedBefore;
+    EXPECT_EQ(ctx_->evaluate("frames + ':' + kept.n", "<test>").value, "300:600000");
+    EXPECT_GT(collections, 0u) << "no collection between frames";
+    EXPECT_GT(freed, 300000u);
 }
