@@ -264,7 +264,12 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
 
     // A new script with no other on the thread: a task boundary. (Not at the
     // end: the caller still has to read the result.)
-    if (!currentVM_ && callDepth() == 0) CellHeap::current().taskBoundary();
+    // The collection's time does not count against the script's limit.
+    if (!currentVM_ && callDepth() == 0) {
+        auto paused = std::chrono::steady_clock::now();
+        CellHeap::current().taskBoundary();
+        if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
+    }
 
     // Set current VM for callbacks
     VM* previousVM = currentVM_;
