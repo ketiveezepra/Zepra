@@ -103,6 +103,7 @@ bool Object::set(const std::string& key, Value value) {
         return false;
     }
     properties_[key] = value;
+    gcWrite(value);
     if (isNew && !hasKeyedIndices_ && canonicalIndexOf(key) != SIZE_MAX) hasKeyedIndices_ = true;
     if (isNew) {
         // Assign slot index for IC offset access
@@ -131,6 +132,7 @@ bool Object::set(uint32_t index, Value value) {
         if (hasKeyedIndices_) adoptKeyedIndices(oldSize);
     }
     elements_[index] = value;
+    gcWrite(value);
     return true;
 }
 
@@ -260,6 +262,9 @@ bool Object::defineProperty(const std::string& key, const PropertyDescriptor& de
     }
     descriptors_[key] = desc;
     properties_[key] = desc.value;
+    gcWrite(desc.value);
+    gcWrite(desc.getter);
+    gcWrite(desc.setter);
     return true;
 }
 
@@ -469,6 +474,7 @@ Value Object::internalSlot(const std::string& name) const {
 
 void Object::setInternalSlot(const std::string& name, Value value) {
     internalSlots_[name] = value;
+    gcWrite(value);
 }
 
 int32_t Object::findPropertySlot(const std::string& key) const {
@@ -494,6 +500,7 @@ void Object::setPropertyBySlot(uint32_t slot, Value value) {
     if (slot < propertySlots_.size()) {
         const std::string& key = propertySlots_[slot];
         properties_[key] = value;
+        gcWrite(value);
     }
 }
 
@@ -813,10 +820,12 @@ Array::Array(std::vector<Value> elements)
 {
     // Assign to the base class elements_
     Object::elements_ = std::move(elements);
+    for (const Value& v : Object::elements_) gcWrite(v);  // a by-value Array
 }
 
 void Array::push(Value value) {
     elements_.push_back(value);
+    gcWrite(value);
 }
 
 Value Array::pop() {
@@ -830,6 +839,7 @@ Value Array::pop() {
 
 void Array::unshift(Value value) {
     elements_.insert(elements_.begin(), value);
+    gcWrite(value);
 }
 
 Value Array::shift() {
@@ -857,6 +867,7 @@ void Array::splice(size_t start, size_t deleteCount, const std::vector<Value>& i
     elements_.erase(elements_.begin() + start, 
                     elements_.begin() + start + deleteCount);
     elements_.insert(elements_.begin() + start, items.begin(), items.end());
+    for (const Value& v : items) gcWrite(v);
 }
 
 Array* Array::slice(size_t start, size_t end) const {
@@ -898,6 +909,7 @@ void Array::fill(Value value, size_t start, size_t end) {
     for (size_t i = start; i < end; i++) {
         elements_[i] = value;
     }
+    gcWrite(value);
 }
 
 void Array::set(size_t index, Value value) {
@@ -909,6 +921,7 @@ void Array::set(size_t index, Value value) {
         elements_.resize(index + 1, Value::undefined());
     }
     elements_[index] = value;
+    gcWrite(value);
 }
 
 void Array::setLength(size_t len) {
@@ -1025,6 +1038,7 @@ void FinalizationRegistry::registerTarget(Object* target, Value heldValue, Value
     reg.unregisterToken = unregisterToken;
     reg.collected = false;
     registrations_.push_back(reg);
+    gcWrite(reg.heldValue);
 }
 
 bool FinalizationRegistry::unregister(Value token) {

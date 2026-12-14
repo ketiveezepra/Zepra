@@ -32,6 +32,7 @@ void SetObject::add(const Value& value) {
     if (value.isNumber() && value.asNumber() == 0) stored = Value::number(0);
     index_.emplace(id, entries_.size());
     entries_.push_back({stored, true});
+    gcWrite(stored);
     ++live_;
 }
 

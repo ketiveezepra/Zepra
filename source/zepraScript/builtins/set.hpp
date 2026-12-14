@@ -76,6 +76,7 @@ public:
     bool deleteValue(Object* value) { return members_.erase(value) != 0; }
 
     // Members are weak: a dead one leaves the set
+    bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const Runtime::WeakSweep& weak) override {
         for (auto it = members_.begin(); it != members_.end();) {
             if (weak.isLive(*it)) ++it;

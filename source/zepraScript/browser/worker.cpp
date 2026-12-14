@@ -153,6 +153,7 @@ SharedWorker::SharedWorker(const std::string& scriptUrl, const std::string& name
     , name_(name) {
     
     port_ = new Object();
+    gcWrite(port_);
 }
 
 // =============================================================================

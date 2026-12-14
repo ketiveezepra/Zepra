@@ -19,6 +19,8 @@ namespace Zepra::Builtins {
 void WeakMapObject::set(Object* key, const Value& value) {
     if (key) {
         entries_[key] = value;
+        gcWrite(key);  // the entry is traced with its key (an ephemeron)
+        gcWrite(value);
     }
 }
 

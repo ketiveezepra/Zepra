@@ -203,6 +203,7 @@ std::vector<Element*> Element::getElementsByTagName(const std::string& tagName) 
 
 void Element::addEventListener(const std::string& type, Value callback) {
     eventListeners_[type].push_back(callback);
+    gcWrite(callback);
 }
 
 void Element::removeEventListener(const std::string& type, Value callback) {

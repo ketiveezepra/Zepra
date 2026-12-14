@@ -204,7 +204,7 @@ public:
     
     // Prototype chain
     Object* prototype() const { return prototype_; }
-    void setPrototype(Object* proto) { prototype_ = proto; }
+    void setPrototype(Object* proto) { prototype_ = proto; gcWrite(proto); }
     
     // Type checking
     bool isArray() const { return objectType_ == ObjectType::Array; }
@@ -531,6 +531,7 @@ public:
     
     // Called by GC when target is collected
     void clearTarget() { target_ = nullptr; }
+    bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const WeakSweep& weak) override { if (!weak.isLive(target_)) clearTarget(); }
     
     Object* target() const { return target_; }
@@ -561,6 +562,7 @@ public:
     void notifyCollected(Object* target);
     // A dead target's registrations count as collected (cleanupSome() runs
     // their callbacks); a dead unregister token can no longer be passed in
+    bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const WeakSweep& weak) override;
     
 private:

@@ -157,6 +157,7 @@ void Promise::settle(PromiseState state, const Value& value) {
     if (state_ != PromiseState::Pending) return;
     state_ = state;
     result_ = value;
+    gcWrite(value);
     if (state == PromiseState::Rejected && !isHandled_) {
         if (VM* owner = vm()) owner->trackPromiseRejection(this, false);
     }
@@ -223,6 +224,7 @@ void Promise::addReactions(const Value& onFulfilled, const Value& onRejected, co
     reaction.capability = capability;
     if (state_ == PromiseState::Pending) {
         reactions_.push_back(std::move(reaction));
+        for (const GCCell* c : reactions_.back().cells()) gcWrite(c);
     } else {
         if (state_ == PromiseState::Rejected && !isHandled_) {
             if (VM* owner = vm()) owner->trackPromiseRejection(this, true);
@@ -242,6 +244,7 @@ void Promise::addNativeReactions(std::function<void(const Value&)> onFulfilled,
     reaction.nativeRejected = std::move(onRejected);
     if (state_ == PromiseState::Pending) {
         reactions_.push_back(std::move(reaction));
+        for (const GCCell* c : reactions_.back().cells()) gcWrite(c);
     } else {
         if (state_ == PromiseState::Rejected && !isHandled_) {
             if (VM* owner = vm()) owner->trackPromiseRejection(this, true);
@@ -337,13 +340,14 @@ Promise* Promise::all(const std::vector<Promise*>& promises) {
         size_t remaining = 0;
         void trace(Tracer& tracer) const override { tracer.values(values); }
     };
-    auto state = std::make_shared<State>();
+    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
     state->values.resize(promises.size());
     state->remaining = promises.size();
     for (size_t i = 0; i < promises.size(); i++) {
         promises[i]->addNativeReactions(
             [result, state, i](const Value& value) {
                 state->values[i] = value;
+                state->gcWrite(value);
                 if (--state->remaining == 0) result->resolve(Value::object(new Array(state->values)));
             },
             [result](const Value& reason) { result->reject(reason); },
@@ -403,12 +407,13 @@ Promise* Promise::allSettled(const std::vector<Promise*>& promises) {
         size_t remaining = 0;
         void trace(Tracer& tracer) const override { tracer.values(results); }
     };
-    auto state = std::make_shared<State>();
+    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
     state->results.resize(promises.size());
     state->remaining = promises.size();
     for (size_t i = 0; i < promises.size(); i++) {
         auto record = [result, state, i](bool fulfilled, const Value& value) {
             state->results[i] = settledRecord(fulfilled, value);
+            state->gcWrite(state->results[i]);
             if (--state->remaining == 0) result->resolve(Value::object(new Array(state->results)));
         };
         promises[i]->addNativeReactions(
@@ -431,7 +436,7 @@ Promise* Promise::any(const std::vector<Promise*>& promises) {
         size_t remaining = 0;
         void trace(Tracer& tracer) const override { tracer.values(errors); }
     };
-    auto state = std::make_shared<State>();
+    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
     state->errors.resize(promises.size());
     state->remaining = promises.size();
     for (size_t i = 0; i < promises.size(); i++) {
@@ -439,6 +444,7 @@ Promise* Promise::any(const std::vector<Promise*>& promises) {
             [result](const Value& value) { result->resolve(value); },
             [result, state, i](const Value& reason) {
                 state->errors[i] = reason;
+                state->gcWrite(reason);
                 if (--state->remaining == 0) result->reject(aggregateError(state->errors));
             },
             {result, state.get()});

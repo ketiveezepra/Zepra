@@ -46,6 +46,7 @@ public:
     void set(Value value) {
         if (isClosed_) {
             closed_ = value;
+            gcWrite(value);
         } else {
             *location_ = value;
         }
@@ -56,6 +57,7 @@ public:
         if (!isClosed_) {
             closed_ = *location_;
             isClosed_ = true;
+            gcWrite(closed_);
         }
     }
     
@@ -220,7 +222,7 @@ public:
     const std::vector<Value>& boundArgs() const { return boundArgs_; }
     
     // Upvalue access
-    void addUpvalue(RuntimeUpvalue* upvalue) { upvalues_.push_back(upvalue); }
+    void addUpvalue(RuntimeUpvalue* upvalue) { upvalues_.push_back(upvalue); gcWrite(upvalue); }
     RuntimeUpvalue* upvalue(size_t index) const { 
         return index < upvalues_.size() ? upvalues_[index] : nullptr; 
     }
@@ -229,12 +231,12 @@ public:
     // The object a method was defined on (a class prototype, a class, or an
     // object literal): super.x reads from its prototype
     Object* homeObject() const { return homeObject_; }
-    void setHomeObject(Object* home) { homeObject_ = home; }
+    void setHomeObject(Object* home) { homeObject_ = home; gcWrite(home); }
 
     // A class constructor's instance field initializers, run on each new
     // object (base classes on entry, derived ones after super())
     Function* fieldInitializer() const { return fieldInitializer_; }
-    void setFieldInitializer(Function* initializer) { fieldInitializer_ = initializer; }
+    void setFieldInitializer(Function* initializer) { fieldInitializer_ = initializer; gcWrite(initializer); }
 
     // Its text in the script it came from (Function.prototype.toString);
     // empty for builtins, bound functions and functions compiled without it
@@ -321,7 +323,7 @@ public:
     void trace(Tracer& tracer) const override;  // in function.cpp (needs the bytecode chunk)
 
     /// A cell this native function's C++ code captured: kept alive with it
-    void retain(const GCCell* cell) { if (cell) retained_.push_back(cell); }
+    void retain(const GCCell* cell) { if (cell) { retained_.push_back(cell); gcWrite(cell); } }
     void retain(const Value& value) { retain(cellOf(value)); }
     void retain(const std::vector<Value>& values) { for (const Value& v : values) retain(v); }
 };

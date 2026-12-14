@@ -187,6 +187,7 @@ ClassInstance::ClassInstance(const ClassBrand& brand)
 
 void ClassInstance::setPrivate(const PrivateFieldName& name, Value value) {
     privateFields_.set(name, value);
+    gcWrite(value);
 }
 
 Value ClassInstance::getPrivate(const PrivateFieldName& name) const {

@@ -86,6 +86,7 @@ void GlobalObject::initialize() {
     initializeGlobalFunctions();
 
     hideBuiltinMembers();
+    for (const GCCell* c : heldCells()) gcWrite(c);
 }
 
 void GlobalObject::installInto(VM& vm, const std::vector<std::string>& except) const {
@@ -811,15 +812,18 @@ void GlobalObject::initializeGlobalFunctions() {
     set("WebAssembly", Value::object(wasmNS));
 }
 
+std::array<const GCCell*, 21> GlobalObject::heldCells() const {
+    return {objectConstructor_, arrayConstructor_, stringConstructor_, numberConstructor_,
+            booleanConstructor_, functionConstructor_, errorConstructor_, typeErrorConstructor_,
+            syntaxErrorConstructor_, referenceErrorConstructor_, rangeErrorConstructor_,
+            objectPrototype_, arrayPrototype_, stringPrototype_, numberPrototype_,
+            booleanPrototype_, functionPrototype_, errorPrototype_, mathObject_, jsonObject_,
+            consoleObject_};
+}
+
 void GlobalObject::trace(Tracer& tracer) const {
     Object::trace(tracer);
-    tracer.cells(std::initializer_list<const GCCell*>{
-        objectConstructor_, arrayConstructor_, stringConstructor_, numberConstructor_,
-        booleanConstructor_, functionConstructor_, errorConstructor_, typeErrorConstructor_,
-        syntaxErrorConstructor_, referenceErrorConstructor_, rangeErrorConstructor_,
-        objectPrototype_, arrayPrototype_, stringPrototype_, numberPrototype_,
-        booleanPrototype_, functionPrototype_, errorPrototype_, mathObject_, jsonObject_,
-        consoleObject_});
+    tracer.cells(heldCells());
 }
 
 } // namespace Zepra::Runtime

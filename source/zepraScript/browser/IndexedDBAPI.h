@@ -115,7 +115,7 @@ public:
     void setResult(const Value& result);
     void setError(const Value& error);
     void setTransaction(IDBTransaction* tx) { transaction_ = tx; }
-    void setSource(Object* src) { source_ = src; }
+    void setSource(Object* src) { source_ = src; gcWrite(src); }
     
     // Event handlers
     std::function<void(IDBRequest*)> onsuccess;

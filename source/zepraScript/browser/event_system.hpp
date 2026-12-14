@@ -43,8 +43,8 @@ public:
     void stopImmediatePropagation();
     
     // For internal use
-    void setTarget(Object* target) { target_ = target; }
-    void setCurrentTarget(Object* currentTarget) { currentTarget_ = currentTarget; }
+    void setTarget(Object* target) { target_ = target; gcWrite(target); }
+    void setCurrentTarget(Object* currentTarget) { currentTarget_ = currentTarget; gcWrite(currentTarget); }
     void setEventPhase(uint16_t phase) { eventPhase_ = phase; }
     bool isPropagationStopped() const { return propagationStopped_; }
     bool isImmediatePropagationStopped() const { return immediatePropagationStopped_; }

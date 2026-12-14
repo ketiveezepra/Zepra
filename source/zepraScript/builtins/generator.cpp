@@ -22,6 +22,7 @@ GeneratorObject::GeneratorObject(Runtime::Function* function, Runtime::Value thi
     : Object(Runtime::ObjectType::Ordinary), initialArgs(args) {
     frame.function = function;
     frame.thisValue = thisBinding;
+    frame.owner = this;
     frame.suspendedIP = 0;
     frame.stackBase = 0;
     frame.isCompleted = false;

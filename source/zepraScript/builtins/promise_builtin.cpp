@@ -171,7 +171,7 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
         size_t remaining = 1;
         void trace(Runtime::Tracer& tracer) const override { tracer.values(values); }
     };
-    auto state = std::make_shared<State>();
+    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
     auto finish = [state, kind, aggregate, capability](VM& vm) {
         Value list = Value::object(new Array(state->values));
         if (kind == Combinator::Any) capability.doReject(aggregateError(vm, aggregate, list));
@@ -186,6 +186,7 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
             VM& vm = runningVM();
             state->values[index] = kind == Combinator::AllSettled
                 ? settledRecord(vm, fulfilled, info.argument(0)) : info.argument(0);
+            state->gcWrite(state->values[index]);
             if (--state->remaining == 0) finish(vm);
             return Value::undefined();
         }, 1);

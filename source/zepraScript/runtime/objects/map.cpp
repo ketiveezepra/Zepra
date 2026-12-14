@@ -79,6 +79,7 @@ void Map::set(const Value& key, const Value& value) {
     if (bucket != kEmpty) {
         uint32_t entryIdx = buckets_[bucket];
         entries_[entryIdx].value = value;
+        gcWrite(value);
         return;
     }
 
@@ -93,6 +94,8 @@ void Map::set(const Value& key, const Value& value) {
     Entry& entry = entries_.back();
     entry.key = key;
     entry.value = value;
+    gcWrite(key);
+    gcWrite(value);
     entry.occupied = true;
     entry.prev = tail_;
     entry.next = kEmpty;

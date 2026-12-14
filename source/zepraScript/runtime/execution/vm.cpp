@@ -3076,6 +3076,10 @@ void VM::suspendGenerator(Value yielded) {
     for (auto it = openUpvalues_.rbegin(); it != openUpvalues_.rend() && it->first >= bottom; ++it) {
         gen->savedUpvalues.emplace_back(static_cast<size_t>(it->first - bottom), it->second);
     }
+    if (gen->owner) {
+        for (const Value& v : gen->savedStack) gen->owner->gcWrite(v);
+        for (const auto& u : gen->savedUpvalues) gen->owner->gcWrite(u.second);
+    }
 
     yieldedValue_ = yielded;
     isYielding_ = true;
@@ -3107,6 +3111,7 @@ Value VM::startAsyncFunction(Function* fn, Value thisValue, const std::vector<Va
     auto* state = new AsyncFunctionState();
     state->frame.function = fn;
     state->frame.thisValue = thisValue;
+    state->frame.owner = state;
     state->frame.isAsync = true;
     state->args = args;
     state->promise = new Promise();

@@ -54,6 +54,7 @@ void EventTarget::addEventListener(const std::string& type, Value callback,
     listener.callback = callback;
     listener.options = options;
     listeners_[type].push_back(listener);
+    gcWrite(callback);
 }
 
 void EventTarget::removeEventListener(const std::string& type, Value callback,
