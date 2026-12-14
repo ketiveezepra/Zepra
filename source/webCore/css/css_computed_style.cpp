@@ -11,7 +11,12 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
+#include <deque>
+#include <mutex>
+#include <sstream>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Zepra::WebCore {
@@ -176,6 +181,7 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.lineHeightNormal = parent.lineHeightNormal;
     style.lineHeightPx = parent.lineHeightPx;
     style.textAlign = parent.textAlign;
+    style.rtl = parent.rtl;
     style.legacyAlign = parent.legacyAlign;
     style.whiteSpace = parent.whiteSpace;
     style.textTransform = parent.textTransform;
@@ -205,7 +211,8 @@ float CSSLength::toPx(float fontSize, float rootFontSize, float viewportWidth,
         case Unit::Em: return value * fontSize;
         case Unit::Rem: return value * rootFontSize;
         case Unit::Percent:
-            return (containerSize > 0 ? value / 100.0f * containerSize : value / 100.0f * fontSize) + pxOffset;
+            return (containerSize > 0 ? value / 100.0f * containerSize : value / 100.0f * fontSize) + pxOffset +
+                   evaluateDeferredMath(math, containerSize > 0 ? containerSize : fontSize);
         case Unit::Vw: return value / 100.0f * viewportWidth;
         case Unit::Vh: return value / 100.0f * viewportHeight;
         case Unit::Vmin: return value / 100.0f * std::min(viewportWidth, viewportHeight);
@@ -218,12 +225,65 @@ float CSSLength::toPx(float fontSize, float rootFontSize, float viewportWidth,
         case Unit::Ch: return value * fontSize * 0.5f;
         case Unit::Ex: return value * fontSize * 0.5f;
         case Unit::Fr: return value; // Grid-only, needs layout context
-        case Unit::Auto: return 0;
+        case Unit::Auto:
+        case Unit::MinContent:
+        case Unit::MaxContent:
+        case Unit::FitContent:
+        case Unit::Stretch: return 0;
     }
     return 0;
 }
 
 namespace {
+
+// min()/max() over values only known against a percentage base. A value is
+// percent% + px + the sum of its scaled nodes; a node is the smallest or
+// largest of its values. Interned, so a length stays a small plain struct.
+struct DeferredValue {
+    double percent = 0, px = 0;
+    std::vector<std::pair<double, int>> nodes;
+};
+struct DeferredNode {
+    int sign = 0;  // -1 min, 1 max, 0 the single value itself
+    std::vector<DeferredValue> values;
+};
+
+std::mutex& deferredMutex() {
+    static std::mutex* m = new std::mutex;
+    return *m;
+}
+std::deque<DeferredNode>& deferredNodes() {
+    static std::deque<DeferredNode>* nodes = new std::deque<DeferredNode>(1);  // id 0 is "none"
+    return *nodes;
+}
+
+int internDeferred(DeferredNode node) {
+    std::ostringstream key;
+    key.precision(9);
+    key << node.sign;
+    for (const auto& v : node.values) {
+        key << '|' << v.percent << ',' << v.px;
+        for (const auto& [scale, id] : v.nodes) key << ';' << scale << '*' << id;
+    }
+    std::lock_guard<std::mutex> lock(deferredMutex());
+    static auto* ids = new std::unordered_map<std::string, int>;
+    auto [it, added] = ids->emplace(key.str(), static_cast<int>(deferredNodes().size()));
+    if (added) deferredNodes().push_back(std::move(node));
+    return it->second;
+}
+
+double evaluateNode(int id, double base) {
+    const DeferredNode& node = deferredNodes()[static_cast<size_t>(id)];
+    double best = 0;
+    bool first = true;
+    for (const auto& v : node.values) {
+        double r = v.percent / 100.0 * base + v.px;
+        for (const auto& [scale, inner] : v.nodes) r += scale * evaluateNode(inner, base);
+        if (first || node.sign * (r - best) > 0) best = r;
+        first = false;
+    }
+    return best;
+}
 
 // Lengths past this are clamped (Chromium's LayoutUnit range): Tailwind's
 // rounded-full is 3.40282e38px, and a sum of such values overflows a float
@@ -253,6 +313,9 @@ bool lengthUnit(const std::string& u, CSSLength::Unit& out) {
         // they are without an eligible container (CSS Conditional 5 §6.1)
         {"cqw", Unit::Vw},   {"cqi", Unit::Vw},    {"cqh", Unit::Vh},    {"cqb", Unit::Vh},
         {"cqmin", Unit::Vmin}, {"cqmax", Unit::Vmax},
+        // Inline and block axes of horizontal writing
+        {"vi", Unit::Vw}, {"svi", Unit::Vw}, {"lvi", Unit::Vw}, {"dvi", Unit::Vw},
+        {"vb", Unit::Vh}, {"svb", Unit::Vh}, {"lvb", Unit::Vh}, {"dvb", Unit::Vh},
     };
     auto it = units.find(u);
     if (it == units.end()) return false;
@@ -296,6 +359,8 @@ struct Term {
     double percent = 0;
     bool hasNumber = false, hasLength = false, hasPercent = false;
     CSSLength::Unit unit = CSSLength::Unit::Px;
+    // Scaled interned min()/max() nodes added to it (hasPercent is set)
+    std::vector<std::pair<double, int>> nodes;
 
     bool isNumber() const { return hasNumber && !hasLength && !hasPercent; }
     bool isDimension() const { return !hasNumber && (hasLength || hasPercent); }
@@ -345,6 +410,7 @@ private:
         a.hasNumber |= b.hasNumber;
         a.hasLength |= b.hasLength;
         a.hasPercent |= b.hasPercent;
+        for (const auto& [scale, id] : b.nodes) a.nodes.push_back({sign * scale, id});
         return true;
     }
     bool multiply(Term& a, const Term& b) {
@@ -354,12 +420,14 @@ private:
             r.number *= a.number;
             r.length *= a.number;
             r.percent *= a.number;
+            for (auto& n : r.nodes) n.first *= a.number;
             a = r;
             return true;
         }
         a.number *= b.number;
         a.length *= b.number;
         a.percent *= b.number;
+        for (auto& n : a.nodes) n.first *= b.number;
         return true;
     }
     bool divide(Term& a, const Term& b) {
@@ -367,6 +435,7 @@ private:
         a.number /= b.number;
         a.length /= b.number;
         a.percent /= b.number;
+        for (auto& n : a.nodes) n.first /= b.number;
         return true;
     }
 
@@ -418,6 +487,8 @@ private:
             size_t save = i_;
             if (function(out)) return true;
             i_ = save;
+            if (constant(out)) return true;
+            i_ = save;
             if (c != '-') return false;
         }
         // A signed number with an optional unit or %
@@ -435,6 +506,9 @@ private:
         } else if (suffix == "%") {
             out.hasPercent = true;
             out.percent = v;
+        } else if (double perUnit; angleSuffix(suffix, perUnit)) {
+            out.hasNumber = true;
+            out.number = v * perUnit;
         } else if (lengthUnit(suffix, out.unit) && out.unit != CSSLength::Unit::Fr) {
             out.hasLength = true;
             out.length = v;
@@ -443,6 +517,115 @@ private:
         }
         return true;
     }
+    // pi, e, infinity, -infinity, NaN (CSS Values 4 §10.7.1)
+    bool constant(Term& out) {
+        size_t start = i_;
+        if (peek() == '-') i_++;
+        while (i_ < s_.size() && std::isalpha(static_cast<unsigned char>(s_[i_]))) i_++;
+        std::string name = lowerAscii(s_.substr(start, i_ - start));
+        double v;
+        if (name == "pi") v = 3.14159265358979323846;
+        else if (name == "e") v = 2.71828182845904523536;
+        else if (name == "infinity") v = kMaxLength;
+        else if (name == "-infinity") v = -kMaxLength;
+        else return false;
+        out = Term();
+        out.hasNumber = true;
+        out.number = v;
+        return true;
+    }
+    // Angles are read as plain radians: the trigonometric functions are the
+    // only place one can appear in a length or number
+    bool angleSuffix(const std::string& suffix, double& perUnit) const {
+        constexpr double kPi = 3.14159265358979323846;
+        if (suffix == "deg") perUnit = kPi / 180;
+        else if (suffix == "rad") perUnit = 1;
+        else if (suffix == "grad") perUnit = kPi / 200;
+        else if (suffix == "turn") perUnit = 2 * kPi;
+        else return false;
+        return true;
+    }
+    // The other functions of CSS Values 4 §10.3 to §10.6, over numbers or over
+    // lengths (in px when their units differ)
+    bool scalarFunction(const std::string& name, std::vector<Term> args, Term& out) {
+        for (Term& t : args) {
+            if (t.hasPercent || !t.nodes.empty()) return false;  // needs its percentage base
+            if (t.isNumber() != args[0].isNumber()) return false;
+        }
+        if (args.empty()) return false;
+        bool number = args[0].isNumber();
+        if (!number) {
+            for (size_t k = 1; k < args.size(); k++) {
+                if (args[k].unit == args[0].unit) continue;
+                for (Term& t : args) { t.length = px(t); t.unit = CSSLength::Unit::Px; }
+                break;
+            }
+        }
+        auto v = [&](size_t k) { return number ? args[k].number : args[k].length; };
+        auto give = [&](double r, bool asNumber) {
+            out = args[0];
+            if (asNumber) { out = Term(); out.hasNumber = true; out.number = r; }
+            else if (number) out.number = r;
+            else out.length = r;
+            return std::isfinite(r);
+        };
+        size_t n = args.size();
+        if (name == "abs" && n == 1) return give(std::fabs(v(0)), number);
+        if (name == "sign" && n == 1) return give(v(0) > 0 ? 1 : v(0) < 0 ? -1 : 0, true);
+        if (name == "mod" && n == 2) {
+            if (v(1) == 0) return false;
+            return give(v(0) - v(1) * std::floor(v(0) / v(1)), number);
+        }
+        if (name == "rem" && n == 2) return v(1) != 0 && give(std::fmod(v(0), v(1)), number);
+        if (name == "hypot") {
+            double sumSquares = 0;
+            for (size_t k = 0; k < n; k++) sumSquares += v(k) * v(k);
+            return give(std::sqrt(sumSquares), number);
+        }
+        if (!number) return false;
+        if (n == 1) {
+            double x = v(0);
+            if (name == "sqrt") return give(std::sqrt(x), true);
+            if (name == "exp") return give(std::exp(x), true);
+            if (name == "log") return give(std::log(x), true);
+            if (name == "sin") return give(std::sin(x), true);
+            if (name == "cos") return give(std::cos(x), true);
+            if (name == "tan") return give(std::tan(x), true);
+            if (name == "asin") return give(std::asin(x), true);
+            if (name == "acos") return give(std::acos(x), true);
+            if (name == "atan") return give(std::atan(x), true);
+        }
+        if (name == "pow" && n == 2) return give(std::pow(v(0), v(1)), true);
+        if (name == "log" && n == 2) return give(std::log(v(0)) / std::log(v(1)), true);
+        if (name == "atan2" && n == 2) return give(std::atan2(v(0), v(1)), true);
+        return false;
+    }
+    // round( [nearest | up | down | to-zero ,]? value [, interval]? )
+    bool round(const std::string& strategy, std::vector<Term> args, Term& out) {
+        if (args.empty() || args.size() > 2) return false;
+        if (args.size() == 1) {
+            if (!args[0].isNumber()) return false;  // a length needs its interval
+            Term one;
+            one.hasNumber = true;
+            one.number = 1;
+            args.push_back(one);
+        }
+        for (const Term& t : args) if (t.hasPercent || !t.nodes.empty()) return false;
+        if (args[0].isNumber() != args[1].isNumber()) return false;
+        unify(args[0], args[1]);
+        bool number = args[0].isNumber();
+        double a = number ? args[0].number : args[0].length, b = std::fabs(number ? args[1].number : args[1].length);
+        if (b == 0) return false;
+        double q = a / b;
+        if (strategy == "up") q = std::ceil(q);
+        else if (strategy == "down") q = std::floor(q);
+        else if (strategy == "to-zero") q = std::trunc(q);
+        else q = std::floor(q + 0.5);
+        out = args[0];
+        (number ? out.number : out.length) = q * b;
+        return true;
+    }
+
     // calc( <calc-sum> ), min()/max( <calc-sum># ), clamp( min, val, max )
     bool function(Term& out) {
         size_t start = i_;
@@ -451,6 +634,20 @@ private:
         if (peek() != '(') return false;
         i_++;
         std::vector<Term> args;
+        std::string strategy;
+        if (name == "round") {
+            ws();
+            size_t save = i_;
+            while (i_ < s_.size() && (std::isalpha(static_cast<unsigned char>(s_[i_])) || s_[i_] == '-')) i_++;
+            strategy = lowerAscii(s_.substr(save, i_ - save));
+            ws();
+            if (peek() == ',' && (strategy == "nearest" || strategy == "up" || strategy == "down" || strategy == "to-zero")) {
+                i_++;
+            } else {
+                i_ = save;
+                strategy.clear();
+            }
+        }
         for (;;) {
             Term t;
             if (!sum(t)) return false;
@@ -479,7 +676,8 @@ private:
             std::vector<Term> outer = {low, mid};
             return pick(outer, 1, out);
         }
-        return false;
+        if (name == "round") return round(strategy, args, out);
+        return scalarFunction(name, std::move(args), out);
     }
     // The smallest (sign -1) or largest (sign 1) of comparable terms: all
     // numbers, all lengths (compared in px) or all plain percentages
@@ -490,9 +688,9 @@ private:
             return t.percent;
         };
         for (const Term& t : args) {
-            bool sameKind = t.isNumber() == args[0].isNumber() && t.hasLength == args[0].hasLength &&
-                            t.hasPercent == args[0].hasPercent;
-            if (!sameKind || (t.hasLength && t.hasPercent)) return false;
+            if (t.isNumber() != args[0].isNumber()) return false;
+            bool sameKind = t.hasLength == args[0].hasLength && t.hasPercent == args[0].hasPercent;
+            if (!sameKind || (t.hasLength && t.hasPercent) || !t.nodes.empty()) return defer(args, sign, out);
         }
         size_t best = 0;
         for (size_t k = 1; k < args.size(); k++) {
@@ -507,6 +705,16 @@ private:
         }
         return true;
     }
+    // Which argument wins depends on the percentage base: keep them all
+    bool defer(const std::vector<Term>& args, int sign, Term& out) {
+        DeferredNode node;
+        node.sign = sign;
+        for (const Term& t : args) node.values.push_back({t.percent, t.hasLength ? px(t) : 0.0, t.nodes});
+        out = Term();
+        out.hasPercent = true;
+        out.nodes.push_back({1.0, internDeferred(std::move(node))});
+        return true;
+    }
 };
 
 bool mathPrefix(const std::string& value, size_t& nameEnd) {
@@ -517,11 +725,20 @@ bool mathPrefix(const std::string& value, size_t& nameEnd) {
     if (i >= value.size() || value[i] != '(') return false;
     std::string name = lowerAscii(value.substr(start, i - start));
     nameEnd = i;
-    return name == "calc" || name == "min" || name == "max" || name == "clamp" ||
-           name == "-webkit-calc" || name == "-moz-calc";
+    static const std::unordered_set<std::string> names = {
+        "calc", "min", "max", "clamp", "-webkit-calc", "-moz-calc", "round", "mod", "rem", "abs", "sign",
+        "sqrt", "pow", "hypot", "log", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2"};
+    return names.count(name) > 0;
 }
 
 } // namespace
+
+float evaluateDeferredMath(int id, float percentBase) {
+    if (id <= 0) return 0;
+    std::lock_guard<std::mutex> lock(deferredMutex());
+    if (static_cast<size_t>(id) >= deferredNodes().size()) return 0;
+    return clampLength(static_cast<float>(evaluateNode(id, percentBase)));
+}
 
 bool isCSSMathFunction(const std::string& value) {
     size_t end;
@@ -551,6 +768,13 @@ bool evaluateCSSMath(const std::string& value, const CSSLengthContext& ctx, CSSM
                 t.length * CSSLength{1.0f, t.unit}.toPx(ctx.fontSize, ctx.rootFontSize, ctx.viewportWidth,
                                                         ctx.viewportHeight, 0)));
         }
+        if (t.nodes.size() == 1 && t.nodes[0].first == 1.0) {
+            out.length.math = t.nodes[0].second;
+        } else if (!t.nodes.empty()) {
+            DeferredNode sum;
+            sum.values.push_back({0, 0, t.nodes});
+            out.length.math = internDeferred(std::move(sum));
+        }
     } else {
         out.length = {clampLength(static_cast<float>(t.length)), t.unit};
     }
@@ -570,8 +794,14 @@ CSSLength CSSLength::parse(const std::string& str, const CSSLengthContext& ctx) 
     float val;
     Unit unit;
     if (readDimension(str, val, unit)) return {val, unit};
-    // Keywords (max-content, min-content, fit-content, none, ...) and
-    // anything unreadable: auto, as before
+    std::string keyword = lowerAscii(str);
+    if (keyword.compare(0, 5, "-moz-") == 0) keyword.erase(0, 5);
+    else if (keyword.compare(0, 8, "-webkit-") == 0) keyword.erase(0, 8);
+    if (keyword == "min-content") return {0, Unit::MinContent};
+    if (keyword == "max-content") return {0, Unit::MaxContent};
+    if (keyword == "fit-content" || keyword.compare(0, 12, "fit-content(") == 0) return {0, Unit::FitContent};
+    if (keyword == "stretch" || keyword == "fill-available" || keyword == "available") return {0, Unit::Stretch};
+    // Other keywords (none, ...) and anything unreadable: auto, as before
     return auto_();
 }
 

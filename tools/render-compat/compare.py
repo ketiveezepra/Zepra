@@ -2,7 +2,6 @@
 """Compare Zepra's rendering with Chrome's, case by case.
 
     tools/render-compat/compare.py [--bin PATH] [--out DIR] [--only AREA] [--case NAME]
-                                   [--max-fail N] [--update-baseline]
 
 Each cases/*.html page holds up to 16 cases. Both browsers load it; harness.js reports each
 marked element's geometry (compared within GEOMETRY_TOLERANCE px) and both frames are

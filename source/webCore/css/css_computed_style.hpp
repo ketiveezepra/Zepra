@@ -36,6 +36,9 @@ struct CSSLength {
         Percent,
         Fr,     // Grid fraction
         Cm, Mm, In, Pt, Pc,
+        // Sizing keywords (CSS Sizing 3 §5.1). isAuto() is true for them, so
+        // code that only knows lengths keeps the automatic size
+        MinContent, MaxContent, FitContent, Stretch,
     };
 
     float value = 0;
@@ -44,8 +47,17 @@ struct CSSLength {
     /// value 100, pxOffset -20), added once the percentage is resolved.
     /// 0 for every other length.
     float pxOffset = 0;
+    /// A percentage from min(), max() or clamp() that mixes percentages with
+    /// lengths ("min(100%, 600px)") is only known once its containing block
+    /// is: this names the interned expression added to value and pxOffset
+    /// (evaluateDeferredMath; 0 for none)
+    int math = 0;
 
-    bool isAuto() const { return unit == Unit::Auto; }
+    bool isAuto() const { return unit == Unit::Auto || isSizingKeyword(); }
+    bool isSizingKeyword() const {
+        return unit == Unit::MinContent || unit == Unit::MaxContent || unit == Unit::FitContent ||
+               unit == Unit::Stretch;
+    }
     bool isPercent() const { return unit == Unit::Percent; }
 
     /// Resolve to pixels
@@ -69,8 +81,12 @@ struct CSSMathValue {
     CSSLength length;
 };
 
+/// The px value of an interned percentage expression (CSSLength::math) against
+/// `percentBase` (0 for id 0)
+float evaluateDeferredMath(int id, float percentBase);
+
 /// True when the value is a math function call: calc(), min(), max(),
-/// clamp() or -webkit-calc() (case-insensitive)
+/// clamp(), round(), abs() ... or -webkit-calc() (case-insensitive)
 bool isCSSMathFunction(const std::string& value);
 
 /**
@@ -78,8 +94,9 @@ bool isCSSMathFunction(const std::string& value);
  * nested functions; lengths of one unit stay in it ("calc(.25rem * 6)" is
  * 1.5rem), mixed units are combined in px through `ctx`, and a percentage
  * mixed with lengths keeps the percentage with the lengths in pxOffset.
- * False for a malformed or untyped expression (a number added to a length,
- * min() of a percentage and a length, division by zero, an unknown function).
+ * min()/max()/clamp() that mix percentages and lengths are deferred (see
+ * CSSLength::math). False for a malformed or untyped expression (a number
+ * added to a length, division by zero, an unknown function).
  */
 bool evaluateCSSMath(const std::string& value, const CSSLengthContext& ctx, CSSMathValue& out);
 
@@ -409,6 +426,7 @@ public:
         return lineHeightPx > 0 ? lineHeightPx : lineHeight * fontSize;
     }
     TextAlign textAlign = TextAlign::Start;
+    bool rtl = false;              // direction: rtl (inherited)
     // HTML "align descendants" (<center>, align attributes, -webkit-center):
     // block children are aligned too. 0=none, 1=left, 2=center, 3=right
     int legacyAlign = 0;
@@ -504,6 +522,8 @@ public:
     std::string containerType;      // normal, size, inline-size (container queries)
     std::string containerName;      // none or names
     std::string mixBlendMode;       // normal, multiply, ... ("" = normal)
+    std::string contain;            // none, layout, paint, strict, content, ...
+    std::string perspective;        // none or a length
     std::string willChange;         // auto, transform, opacity
     std::string content;            // for ::before/::after
     std::string userSelect;         // none, auto, text

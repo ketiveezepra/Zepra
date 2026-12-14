@@ -395,8 +395,10 @@ TEST(MathFunctions, ClampMinMaxCompareInPx) {
     EXPECT_FLOAT_EQ(d.style("b")->width.value, 16.0f);
     EXPECT_EQ(d.style("b")->width.unit, CSSLength::Unit::Px);
     EXPECT_FLOAT_EQ(d.style("b")->minWidth.value, 5.0f);
-    // A percentage can't be compared with a length before layout: invalid, auto
-    EXPECT_TRUE(d.style("b")->height.isAuto());
+    // A percentage is compared with a length once its base is known
+    EXPECT_FALSE(d.style("b")->height.isAuto());
+    EXPECT_FLOAT_EQ(d.style("b")->height.toPx(16, 16, 1280, 800, 100), 10.0f);
+    EXPECT_FLOAT_EQ(d.style("b")->height.toPx(16, 16, 1280, 800, 500), 20.0f);
 }
 
 TEST(MathFunctions, InvalidExpressionsFallBack) {
@@ -2988,4 +2990,176 @@ TEST(Selectors, OfTypePseudoClassesCountTheSameTag) {
     EXPECT_EQ(floatedIds(html, "p:nth-of-type(2) { float: left }"), "d");
     EXPECT_EQ(floatedIds(html, "p:nth-last-of-type(3) { float: left }"), "b");
     EXPECT_EQ(floatedIds(html, ":only-of-type { float: left }"), "acf");
+}
+
+// =============================================================================
+// Flex containers, out-of-flow boxes and intrinsic sizes, on boxes built by hand
+// =============================================================================
+
+namespace {
+using LL = ZepraBrowser::LayoutLength;
+
+LayoutBox& addBox(LayoutBox& parent, float width = -1, float height = -1) {
+    parent.children.emplace_back();
+    LayoutBox& box = parent.children.back();
+    box.type = LayoutType::Block;
+    if (width >= 0) box.cssWidth = LL::px(width);
+    if (height >= 0) box.cssHeight = LL::px(height);
+    return box;
+}
+
+LayoutBox flexBox(float height = -1) {
+    LayoutBox box;
+    box.type = LayoutType::Flex;
+    if (height >= 0) box.cssHeight = LL::px(height);
+    return box;
+}
+}  // namespace
+
+TEST(Flex, ZeroBasisSharesTheWholeLine) {
+    // flex: 1 1 0 ignores the content sizes, flex: 1 1 auto does not
+    LayoutBox box = flexBox();
+    LayoutBox& a = addBox(box);
+    addBox(a, 100, 10);
+    LayoutBox& b = addBox(box);
+    a.flexGrow = b.flexGrow = 1;
+    a.flexBasis = b.flexBasis = LL::px(0);
+    ZepraBrowser::layoutBlock(box, 400, 0);
+    EXPECT_FLOAT_EQ(a.width, 200);
+    EXPECT_FLOAT_EQ(b.width, 200);
+    a.flexBasis = b.flexBasis = LL::autoVal();
+    ZepraBrowser::layoutBlock(box, 400, 0);
+    EXPECT_FLOAT_EQ(a.width, 250);
+    EXPECT_FLOAT_EQ(b.width, 150);
+}
+
+TEST(Flex, GrowFactorsBelowOneLeaveSpace) {
+    LayoutBox box = flexBox();
+    LayoutBox& a = addBox(box, 100, 10);
+    a.flexGrow = 0.5f;
+    ZepraBrowser::layoutBlock(box, 300, 0);
+    EXPECT_FLOAT_EQ(a.width, 200);
+}
+
+TEST(Flex, ShrinkStopsAtTheContentMinimum) {
+    LayoutBox box = flexBox();
+    LayoutBox& a = addBox(box, 200);
+    addBox(a, 150, 10);
+    LayoutBox& b = addBox(box, 200, 10);
+    ZepraBrowser::layoutBlock(box, 300, 0);
+    EXPECT_FLOAT_EQ(a.width, 150);  // min-width: auto
+    EXPECT_FLOAT_EQ(b.width, 150);
+    a.overflowX = a.overflowY = ZepraBrowser::kOverflowHidden;
+    a.cssWidth = LL::px(250);
+    ZepraBrowser::layoutBlock(box, 250, 0);
+    EXPECT_NEAR(a.width, 138.9f, 0.1f);  // clipped content may shrink below it
+}
+
+TEST(Flex, GapsAreSeparatePerAxis) {
+    LayoutBox box = flexBox();
+    box.flexWrap = true;
+    box.rowGap = 30;
+    box.columnGap = 0;
+    for (int i = 0; i < 3; i++) addBox(box, 50, 20);
+    ZepraBrowser::layoutBlock(box, 100, 0);
+    auto it = box.children.begin();
+    EXPECT_FLOAT_EQ((++it)->x, 50);
+    EXPECT_FLOAT_EQ((++it)->y, 50);
+    EXPECT_FLOAT_EQ(box.height, 70);
+}
+
+TEST(Flex, CenteringOverflowsBothWays) {
+    LayoutBox box = flexBox(40);
+    box.justifyContent = 2;
+    box.alignItems = 3;
+    LayoutBox& a = addBox(box, 200, 60);
+    a.flexShrink = 0;
+    ZepraBrowser::layoutBlock(box, 100, 0);
+    EXPECT_FLOAT_EQ(a.x, -50);
+    EXPECT_FLOAT_EQ(a.y, -10);
+}
+
+TEST(Flex, ColumnItemsFillADefiniteHeight) {
+    LayoutBox box = flexBox(300);
+    box.flexDirection = 1;
+    LayoutBox& head = addBox(box, -1, 50);
+    LayoutBox& main = addBox(box);
+    main.flexGrow = 1;
+    LayoutBox& inner = addBox(main);
+    inner.cssHeight = LL::pct(100);  // the flexed height is definite (9.8)
+    ZepraBrowser::layoutBlock(box, 200, 0);
+    EXPECT_FLOAT_EQ(head.width, 200);
+    EXPECT_FLOAT_EQ(main.height, 250);
+    EXPECT_FLOAT_EQ(inner.height, 250);
+}
+
+TEST(Positioned, UsesTheNearestPositionedAncestor) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox& outer = addBox(root, 300, 200);
+    outer.positionType = 1;
+    outer.borderLeft = outer.borderTop = 5;
+    LayoutBox& plain = addBox(outer, 100, 50);
+    LayoutBox& abs = addBox(plain, 40, 20);
+    abs.positionType = 2;
+    abs.cssRight = LL::px(10);
+    abs.cssBottom = LL::px(0);
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    // 10px from the padding box's right edge, not from its parent's
+    EXPECT_FLOAT_EQ(plain.x + abs.x, 5 + 300 - 10 - 40);
+    EXPECT_FLOAT_EQ(plain.y + abs.y, 5 + 200 - 20);
+}
+
+TEST(Positioned, InsetsFillAndAutoMarginsCentre) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox& outer = addBox(root, 300, 200);
+    outer.positionType = 1;
+    LayoutBox& fill = addBox(outer);
+    LayoutBox& centred = addBox(outer, 100, 50);
+    for (LayoutBox* b : {&fill, &centred}) {
+        b->positionType = 2;
+        b->cssTop = b->cssRight = b->cssBottom = b->cssLeft = LL::px(0);
+    }
+    centred.marginLeftAuto = centred.marginRightAuto = centred.marginTopAuto = centred.marginBottomAuto = true;
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(fill.width, 300);
+    EXPECT_FLOAT_EQ(fill.height, 200);
+    EXPECT_FLOAT_EQ(centred.x, 100);
+    EXPECT_FLOAT_EQ(centred.y, 75);
+}
+
+TEST(Positioned, WithoutInsetsStaysWhereItWouldBe) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    addBox(root, 100, 30);
+    LayoutBox& abs = addBox(root);
+    abs.positionType = 2;
+    addBox(abs, 60, 10);
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(abs.y, 30);
+    EXPECT_FLOAT_EQ(abs.width, 60);  // shrink to fit
+}
+
+TEST(Sizing, KeywordsAndAspectRatio) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox& fit = addBox(root);
+    fit.cssWidth = {0, LL::Unit::FitContent};
+    addBox(fit, 120, 10);
+    LayoutBox& ratio = addBox(root, 160);
+    ratio.aspectRatio = 16.0f / 9.0f;
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(fit.width, 120);
+    EXPECT_FLOAT_EQ(ratio.height, 90);
+}
+
+TEST(Sizing, DeeplyNestedBoxesAreLaidOut) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox* at = &root;
+    for (int i = 0; i < 200; i++) at = &addBox(*at);
+    addBox(*at, 10, 25);
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(root.height, 25);
 }

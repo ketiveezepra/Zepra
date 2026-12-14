@@ -1787,6 +1787,12 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     }
     else if (property == "mix-blend-mode") { style.mixBlendMode = value; }
     else if (property == "will-change") { style.willChange = value; }
+    else if (property == "contain") { style.contain = value; }
+    else if (property == "perspective") { style.perspective = value; }
+    else if (property == "direction") {
+        if (value == "rtl") style.rtl = true;
+        else if (value == "ltr") style.rtl = false;
+    }
     else if (property == "content") { style.content = value; }
     else if (property == "user-select" || property == "-webkit-user-select") {
         style.userSelect = value;
