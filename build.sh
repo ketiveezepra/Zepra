@@ -87,6 +87,17 @@ if [ "$DO_CLEAN" = 1 ]; then
     rm -rf "$BUILD_DIR"
 fi
 
+# A build folder configured at another path (the checkout was moved or mounted
+# elsewhere) cannot be reused: CMake refuses a cache made for a different source folder
+if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
+    cached_src="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$BUILD_DIR/CMakeCache.txt")"
+    # -ef: same folder even through a symlink; false when the old path is gone
+    if [ -n "$cached_src" ] && ! [ "$cached_src" -ef "$ROOT" ]; then
+        echo -e "${YELLOW}${BUILD_DIR}/ was configured for ${cached_src}: starting it again${NC}"
+        rm -rf "$BUILD_DIR"
+    fi
+fi
+
 # A build folder made by another generator (e.g. Unix Makefiles) cannot be reused
 if [ -f "$BUILD_DIR/CMakeCache.txt" ] && ! grep -q '^CMAKE_GENERATOR:INTERNAL=Ninja$' "$BUILD_DIR/CMakeCache.txt"; then
     echo -e "${YELLOW}${BUILD_DIR}/ was configured with another generator: starting it again${NC}"
