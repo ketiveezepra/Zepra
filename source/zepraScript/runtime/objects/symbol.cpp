@@ -97,8 +97,8 @@ std::optional<std::string> symbolDescription(uint32_t id) {
     static const char* wellKnown[] = {
         "Symbol.iterator", "Symbol.toPrimitive", "Symbol.hasInstance", "Symbol.toStringTag",
         "Symbol.species", "Symbol.isConcatSpreadable", "Symbol.unscopables", "Symbol.asyncIterator",
-        "Symbol.match", "Symbol.replace", "Symbol.search", "Symbol.split"};
-    if (id >= 0xFFFF0001 && id <= 0xFFFF000C) return std::string(wellKnown[id - 0xFFFF0001]);
+        "Symbol.match", "Symbol.replace", "Symbol.search", "Symbol.split", "Symbol.matchAll"};
+    if (id >= 0xFFFF0001 && id <= 0xFFFF000D) return std::string(wellKnown[id - 0xFFFF0001]);
 
     std::string description = SymbolRegistry::instance().getDescription(id);
     if (description.empty()) return std::nullopt;

@@ -107,6 +107,15 @@ bool isNullish(const Value& value) {
 std::string propertyKeyName(const Value& key) {
     if (key.isString()) return static_cast<String*>(key.asObject())->value();
     if (key.isSymbol()) return symbolPropertyKey(key.asSymbol());
+    // ToPropertyKey: an object goes through ToPrimitive(string) first, so a
+    // Symbol wrapper names its symbol (ECMA-262 §7.1.19)
+    if (key.isObject() && !key.isBigInt()) {
+        if (VM* vm = VM::current()) {
+            const Value primitive = vm->toPrimitiveValue(key, true);
+            if (primitive.isSymbol()) return symbolPropertyKey(primitive.asSymbol());
+            return primitive.toString();
+        }
+    }
     return key.toString();
 }
 

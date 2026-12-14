@@ -20,6 +20,9 @@ namespace {
 
 uint32_t thisSymbol(const FunctionCallInfo& info, const char* method) {
     const Value self = info.thisValue();
+    if (self.isObject() && !self.isBigInt()) {
+        if (auto* wrapper = dynamic_cast<SymbolObject*>(self.asObject())) return wrapper->symbol();
+    }
     if (!self.isSymbol()) {
         throw JSError("TypeError", std::string("Symbol.prototype.") + method + " requires that 'this' be a Symbol");
     }
@@ -90,6 +93,7 @@ Runtime::Function* SymbolBuiltin::createSymbolConstructor(Runtime::Object* proto
     defineConstant(constructor, "unscopables", Value::symbol(Known::Unscopables));
     defineConstant(constructor, "asyncIterator", Value::symbol(Known::AsyncIterator));
     defineConstant(constructor, "match", Value::symbol(Known::Match));
+    defineConstant(constructor, "matchAll", Value::symbol(Known::MatchAll));
     defineConstant(constructor, "replace", Value::symbol(Known::Replace));
     defineConstant(constructor, "search", Value::symbol(Known::Search));
     defineConstant(constructor, "split", Value::symbol(Known::Split));

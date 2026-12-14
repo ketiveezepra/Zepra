@@ -12,6 +12,8 @@
 #include "runtime/execution/vm.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
+#include "builtins/boolean.hpp"
+#include "builtins/number.hpp"
 #include <algorithm>
 #include <stdexcept>
 
@@ -651,7 +653,7 @@ Runtime::Value ObjectBuiltin::toString(const Runtime::FunctionCallInfo& info) {
     }
     if (!thisVal.isObject()) {
         const char* primitive = thisVal.isString() ? "String" : thisVal.isNumber() ? "Number"
-                              : thisVal.isBoolean() ? "Boolean" : "Object";
+                              : thisVal.isBoolean() ? "Boolean" : thisVal.isSymbol() ? "Symbol" : "Object";
         return Runtime::Value::string(new Runtime::String(std::string("[object ") + primitive + "]"));
     }
 
@@ -676,7 +678,12 @@ Runtime::Value ObjectBuiltin::toString(const Runtime::FunctionCallInfo& info) {
         case Runtime::ObjectType::Map: tag = "Map"; break;
         case Runtime::ObjectType::Set: tag = "Set"; break;
         case Runtime::ObjectType::Promise: tag = "Promise"; break;
-        default: break;
+        default:
+            // The wrappers Object(5), Object(true) and new String("x") (§20.1.3.6 step 14)
+            if (dynamic_cast<NumberObject*>(obj)) tag = "Number";
+            else if (dynamic_cast<BooleanObject*>(obj)) tag = "Boolean";
+            else if (dynamic_cast<Runtime::String*>(obj)) tag = "String";
+            break;
     }
     
     return Runtime::Value::string(new Runtime::String("[object " + tag + "]"));
