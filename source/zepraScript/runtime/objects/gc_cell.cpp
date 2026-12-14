@@ -378,7 +378,14 @@ size_t CellHeap::bytes() const {
 }
 
 bool CellHeap::contains(const GCCell* cell) const {
-    return cell && cell->heap_ == this;
+    if (!cell) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const GCCell* head : heads_) {
+        for (const GCCell* c = head; c; c = c->gcNext_) {
+            if (c == cell) return true;
+        }
+    }
+    return false;
 }
 
 // =============================================================================
