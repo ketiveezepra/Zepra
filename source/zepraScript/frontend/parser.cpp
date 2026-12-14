@@ -528,8 +528,12 @@ void Parser::assertProgress() {
 bool Parser::letStartsDeclaration() {
     if (!check(TokenType::Let)) return false;
     const TokenType next = peek().type;
+    // `await` and `yield` are names a declaration may bind outside an async
+    // or generator function, and where they are not, the declaration itself
+    // is what reports it
     return next == TokenType::Identifier || next == TokenType::LeftBracket ||
-           next == TokenType::LeftBrace || isContextualKeyword(next);
+           next == TokenType::LeftBrace || next == TokenType::Await ||
+           next == TokenType::Yield || isContextualKeyword(next);
 }
 
 StmtPtr Parser::parseDeclaration() {
