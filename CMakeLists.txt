@@ -643,6 +643,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
         "libglib-2.0-0.dll"
         "libpcre2-8-0.dll"
         "libwebp-7.dll"
+        "libwebpdemux-2.dll"
         "libsharpyuv-0.dll"
         # The exe links libgcc/libstdc++ statically, but the MSYS2 DLLs above
         # (harfbuzz, graphite2) import them, and -Bstatic does not stick for
