@@ -102,8 +102,12 @@ char Lexer::advance() {
     char c = current();
     offset_++;
     
-    if (c == '\n') {
+    // CR, and a CR that LF follows, each end one line; the LF of a CRLF pair
+    // does not end a second
+    if (c == '\n' ? !(offset_ >= 2 && src_[offset_ - 2] == '\r') : c == '\r') {
         location_.line++;
+        location_.column = 1;
+    } else if (c == '\n') {
         location_.column = 1;
     } else {
         location_.column++;
@@ -158,9 +162,14 @@ void Lexer::skipWhitespace() {
                 break;
             default:
                 if (static_cast<unsigned char>(c) >= 0x80) {
+                    const bool lineSeparator = lineTerminatorLength(offset_) == 3;
                     size_t n = unicodeSpaceLength(offset_);
                     if (n) {
                         for (size_t i = 0; i < n; i++) advance();
+                        if (lineSeparator) {  // U+2028, U+2029
+                            location_.line++;
+                            location_.column = 1;
+                        }
                         break;
                     }
                 }
@@ -186,6 +195,21 @@ size_t Lexer::unicodeSpaceLength(size_t at) const {
     return 0;
 }
 
+// Byte length of the LineTerminator at `at` (LF, CR, CRLF, U+2028, U+2029);
+// 0 when there is none. A line comment ends at any of them, and each starts a
+// new line for the line counter.
+size_t Lexer::lineTerminatorLength(size_t at) const {
+    if (at >= srcLen_) return 0;
+    unsigned char b0 = static_cast<unsigned char>(src_[at]);
+    if (b0 == '\n') return 1;
+    if (b0 == '\r') return (at + 1 < srcLen_ && src_[at + 1] == '\n') ? 2 : 1;
+    if (b0 == 0xE2 && at + 2 < srcLen_ && static_cast<unsigned char>(src_[at + 1]) == 0x80) {
+        unsigned char b2 = static_cast<unsigned char>(src_[at + 2]);
+        if (b2 == 0xA8 || b2 == 0xA9) return 3;  // U+2028, U+2029
+    }
+    return 0;
+}
+
 // True when only spaces, tabs and block comments precede offset_ on its line
 bool Lexer::atLineStart() const {
     if (lastTokenLine_ == 0) return true;
@@ -197,7 +221,7 @@ void Lexer::skipLineComment() {
     advance();
     advance();
     
-    while (current() != '\0' && current() != '\n') {
+    while (current() != '\0' && !lineTerminatorLength(offset_)) {
         advance();
     }
 }

@@ -181,3 +181,32 @@ TEST(LexerTests, LegacyOctalEscapes) {
     ASSERT_EQ(tok.type, TokenType::String);
     EXPECT_EQ(tok.value, "\n");  // \012
 }
+
+TEST(LexerTests, ALineCommentEndsAtEveryLineTerminator) {
+    // CR, CRLF and the Unicode separators U+2028 and U+2029 all end a line
+    // comment, not only LF
+    const char* sources[] = {
+        "// comment\ra",
+        "// comment\r\na",
+        "// comment\xE2\x80\xA8" "a",
+        "// comment\xE2\x80\xA9" "a",
+        "// comment\na",
+    };
+    for (const char* text : sources) {
+        auto source = SourceCode::fromString(text);
+        Lexer lexer(source.get());
+        Token tok = lexer.nextToken();
+        ASSERT_EQ(tok.type, TokenType::Identifier) << text;
+        EXPECT_EQ(tok.value, "a") << text;
+    }
+}
+
+TEST(LexerTests, LineCountingFollowsEveryTerminator) {
+    auto source = SourceCode::fromString("a\rb\r\nc\xE2\x80\xA8" "d\ne");
+    Lexer lexer(source.get());
+    for (int expectedLine = 1; expectedLine <= 5; expectedLine++) {
+        Token tok = lexer.nextToken();
+        ASSERT_EQ(tok.type, TokenType::Identifier);
+        EXPECT_EQ(tok.start.line, expectedLine) << tok.value;
+    }
+}

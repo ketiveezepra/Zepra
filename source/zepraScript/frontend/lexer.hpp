@@ -113,6 +113,7 @@ private:
     void skipLineComment();
     void skipBlockComment();
     size_t unicodeSpaceLength(size_t at) const;
+    size_t lineTerminatorLength(size_t at) const;
     bool atLineStart() const;
     
     // Token scanning
