@@ -3194,7 +3194,11 @@ void VM::runMicrotasks() {
     try {
         while (!jobs_.empty()) {
             // Between jobs of the outermost drain no script runs on the thread
-            if (!restore.previous && callDepth() == 0) CellHeap::current().taskBoundary();
+            if (!restore.previous && callDepth() == 0) {
+                auto paused = std::chrono::steady_clock::now();
+                CellHeap::current().taskBoundary();
+                if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
+            }
             std::function<void()> job = std::move(jobs_.front().run);
             jobs_.pop_front();
             if (++ran % LIMIT_CHECK_JOBS == 0 && resourceMonitor_ && !resourceMonitor_->checkLimits()) {

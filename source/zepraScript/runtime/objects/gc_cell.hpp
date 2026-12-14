@@ -27,6 +27,7 @@ class Value;
 class GCCell;
 class CellHeap;
 class RootSource;
+class WeakSweep;
 
 /**
  * @brief Marks the cells reachable from what it is given
@@ -85,6 +86,11 @@ public:
     /// Hands the tracer every cell and value this cell holds
     virtual void trace(Tracer&) const {}
 
+    /// After marking, before sweeping: a live cell drops what it holds
+    /// weakly that is dead (WeakMap/WeakSet entries, WeakRef targets,
+    /// FinalizationRegistry targets). Must not allocate cells.
+    virtual void sweepWeak(const WeakSweep&) {}
+
     /// True for a cell made with `new` and so known to its heap
     bool isGCRegistered() const { return heap_ != nullptr; }
 
@@ -102,6 +108,7 @@ public:
 private:
     friend class CellHeap;
     friend class Tracer;
+    friend class WeakSweep;
 
     GCCell* gcPrev_ = nullptr;
     GCCell* gcNext_ = nullptr;
@@ -113,6 +120,16 @@ private:
 
 /// The cell a value holds (an object or a string), or null
 const GCCell* cellOf(const Value& value);
+
+/// What a collection's weak step asks: does this cell survive it?
+class WeakSweep {
+public:
+    /// Null, reached by the marking, or a cell no heap knows (by value)
+    bool isLive(const GCCell* cell) const {
+        return !cell || (!cell->gcSwept_ && (cell->gcMarked_ || !cell->heap_));
+    }
+    bool isLive(const Value& value) const { return isLive(cellOf(value)); }
+};
 
 /**
  * @brief A C++ holder of JS values that lives between tasks: a root

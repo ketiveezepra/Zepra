@@ -531,6 +531,7 @@ public:
     
     // Called by GC when target is collected
     void clearTarget() { target_ = nullptr; }
+    void sweepWeak(const WeakSweep& weak) override { if (!weak.isLive(target_)) clearTarget(); }
     
     Object* target() const { return target_; }
     
@@ -558,6 +559,9 @@ public:
     
     // Check if object was collected and queue callback
     void notifyCollected(Object* target);
+    // A dead target's registrations count as collected (cleanupSome() runs
+    // their callbacks); a dead unregister token can no longer be passed in
+    void sweepWeak(const WeakSweep& weak) override;
     
 private:
     struct Registration {

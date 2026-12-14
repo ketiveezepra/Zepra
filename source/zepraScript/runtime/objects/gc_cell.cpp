@@ -407,6 +407,14 @@ CellHeap::Collection CellHeap::collectForVerify() {
     traceRegisteredRoots(tracer);
     tracer.drain();
 
+    // Weak step: live cells drop what they hold weakly that is now dead,
+    // so nothing reaches a swept cell through a WeakMap or a WeakRef
+    WeakSweep weak;
+    for (GCCell* live = first_; live; live = live->gcNext_) {
+        if (live->gcMarked_) live->sweepWeak(weak);
+    }
+    for (const GCCell* m : tracer.markedByValue_) const_cast<GCCell*>(m)->sweepWeak(weak);
+
     Collection result;
     GCCell* c = first_;
     while (c) {

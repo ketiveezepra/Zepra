@@ -46,6 +46,13 @@ public:
         Object::trace(tracer);
         for (const auto& [key, value] : entries_) tracer.ephemeron(key, value);
     }
+    // An entry goes with its key
+    void sweepWeak(const Runtime::WeakSweep& weak) override {
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            if (weak.isLive(it->first)) ++it;
+            else it = entries_.erase(it);
+        }
+    }
 };
 
 /**

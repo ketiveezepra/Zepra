@@ -207,6 +207,10 @@ public:
     size_t heapUsed() const { return heapUsed_; }
     size_t callDepth() const { return callDepth_; }
     
+    /// Time the script did not spend running (a verify-mode GC collection
+    /// between jobs) does not count against the timeout
+    void excludeTime(std::chrono::steady_clock::duration paused) { startTime_ += paused; }
+
     auto elapsedTime() const {
         return std::chrono::steady_clock::now() - startTime_;
     }
