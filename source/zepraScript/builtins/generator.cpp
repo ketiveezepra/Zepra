@@ -42,7 +42,7 @@ Runtime::Value GeneratorBuiltin::next(const Runtime::FunctionCallInfo& info) {
     }
 
     if (genObj->frame.isCompleted) {
-        Runtime::Object* iterResult = new Runtime::Object();
+        Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
         iterResult->set("value", Runtime::Value::undefined());
         iterResult->set("done", Runtime::Value::boolean(true));
         return Runtime::Value::object(iterResult);
@@ -57,7 +57,7 @@ Runtime::Value GeneratorBuiltin::next(const Runtime::FunctionCallInfo& info) {
 
     Runtime::Value result = vm->resumeGenerator(&(genObj->frame), yieldVal, genObj->initialArgs);
 
-    Runtime::Object* iterResult = new Runtime::Object();
+    Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
     iterResult->set("value", result);
     iterResult->set("done", Runtime::Value::boolean(genObj->frame.isCompleted));
     return Runtime::Value::object(iterResult);
@@ -82,7 +82,7 @@ Runtime::Value GeneratorBuiltin::return_(const Runtime::FunctionCallInfo& info) 
     genObj->frame.isCompleted = true;
     genObj->frame.savedStack.clear();
 
-    Runtime::Object* iterResult = new Runtime::Object();
+    Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
     iterResult->set("value", retVal);
     iterResult->set("done", Runtime::Value::boolean(true));
     return Runtime::Value::object(iterResult);

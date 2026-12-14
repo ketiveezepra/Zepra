@@ -169,19 +169,20 @@ void Promise::settle(PromiseState state, const Value& value) {
 std::pair<Function*, Function*> Promise::createResolvingFunctions() {
     auto alreadyResolved = std::make_shared<bool>(false);
     Promise* self = this;
-    auto* resolveFn = new Function("", [self, alreadyResolved](const FunctionCallInfo& info) -> Value {
+    // Made for this promise at run time: freed with it
+    auto* resolveFn = collectable(new Function("", [self, alreadyResolved](const FunctionCallInfo& info) -> Value {
         if (*alreadyResolved) return Value::undefined();
         *alreadyResolved = true;
         self->resolveUnchecked(info.argument(0));
         return Value::undefined();
-    }, 1);
+    }, 1));
     resolveFn->retain(self);
-    auto* rejectFn = new Function("", [self, alreadyResolved](const FunctionCallInfo& info) -> Value {
+    auto* rejectFn = collectable(new Function("", [self, alreadyResolved](const FunctionCallInfo& info) -> Value {
         if (*alreadyResolved) return Value::undefined();
         *alreadyResolved = true;
         self->settle(PromiseState::Rejected, info.argument(0));
         return Value::undefined();
-    }, 1);
+    }, 1));
     rejectFn->retain(self);
     return {resolveFn, rejectFn};
 }
@@ -266,7 +267,8 @@ Promise* Promise::promiseResolve(const Value& value) {
             }
         }
     }
-    auto* promise = new Promise();
+    // Only await uses this: the awaiting function's reaction holds it
+    auto* promise = collectable(new Promise());
     promise->resolve(value);
     return promise;
 }
