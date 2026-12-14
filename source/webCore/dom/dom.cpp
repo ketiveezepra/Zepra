@@ -197,10 +197,12 @@ static void forgetPaintOnlyChange(const DOMElement* element) {
 
 namespace {
 // Documents with a mutation sink, by address: a node's ownerDocument pointer
-// is only compared, never followed (the document may be gone)
+// is only compared, never followed (the document may be gone). Never
+// destroyed: script contexts held by globals unregister their sinks while
+// the program exits, after function-local statics would be gone
 std::unordered_map<const DOMDocument*, DOMMutationSink*>& mutationSinks() {
-    static std::unordered_map<const DOMDocument*, DOMMutationSink*> sinks;
-    return sinks;
+    static auto* sinks = new std::unordered_map<const DOMDocument*, DOMMutationSink*>();
+    return *sinks;
 }
 
 DOMMutationSink* sinkOf(const DOMNode* node) {

@@ -399,7 +399,8 @@ TypedArrayObject* TypedArrayBuiltin::construct(TypedArrayType type, const std::v
         // new Float32Array(typedArray): element-wise copy with conversion
         TypedArrayObject* ta = allocate(source->length());
         if (source->type() == type) {
-            std::memcpy(ta->data(), source->data(), source->byteLength());
+            // memcpy wants real pointers even for 0 bytes; an empty array has none
+            if (source->byteLength() > 0) std::memcpy(ta->data(), source->data(), source->byteLength());
         } else {
             for (uint32_t i = 0; i < source->length(); ++i) ta->set(i, source->get(i));
         }
@@ -575,7 +576,9 @@ Object* TypedArrayBuiltin::createTypedArrayPrototype() {
         const size_t begin = relativeIndex(info.argument(0), ta->length(), 0);
         const size_t end = std::max(begin, relativeIndex(info.argument(1), ta->length(), ta->length()));
         TypedArrayObject* copy = makeLike(ta, end - begin);
-        std::memcpy(copy->data(), ta->data() + begin * ta->bytesPerElement(), copy->byteLength());
+        if (copy->byteLength() > 0) {  // an empty slice has no buffer to copy from or into
+            std::memcpy(copy->data(), ta->data() + begin * ta->bytesPerElement(), copy->byteLength());
+        }
         return Value::object(copy);
     }, 2);
 

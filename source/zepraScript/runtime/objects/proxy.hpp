@@ -70,9 +70,13 @@ public:
     bool hasProperty(const std::string& key) const { return has(key); }
     bool deleteProperty(const std::string& key) override;
     bool deleteProperty(uint32_t index) override { return deleteProperty(std::to_string(index)); }
-    // Object::getOwnPropertyNames/keys of a proxy: the ownKeys trap
+    // getOwnPropertyNames/keys of a proxy: the ownKeys trap
     std::vector<std::string> proxyOwnKeys() const;
     std::vector<std::string> proxyEnumerableKeys() const;
+    bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const override {
+        out = enumerableOnly ? proxyEnumerableKeys() : proxyOwnKeys();
+        return true;
+    }
 
     // A Proxy, or for a callable target a function honoring apply/construct
     static Object* create(Object* target, Object* handler);
@@ -117,6 +121,9 @@ public:
     bool has(uint32_t index) const override { return inner_->has(std::to_string(index)); }
     bool deleteProperty(const std::string& key) override { return inner_->deleteProperty(key); }
     bool deleteProperty(uint32_t index) override { return inner_->deleteProperty(std::to_string(index)); }
+    bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const override {
+        return inner_->exoticOwnKeys(out, enumerableOnly);
+    }
 
 private:
     Proxy* inner_;
