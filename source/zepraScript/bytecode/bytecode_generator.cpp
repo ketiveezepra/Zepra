@@ -2778,6 +2778,11 @@ void BytecodeGenerator::compileObjectExpression(const Frontend::ObjectExpr* expr
             // Methods, getters and setters know the object as their home
             std::string name;
             if (!prop.computed) staticPropertyKey(prop.key.get(), name);
+            // An accessor's name carries how it is reached: `get x`, `set x`
+            if (!name.empty()) {
+                if (prop.kind == Frontend::ObjectProperty::Kind::Get) name = "get " + name;
+                if (prop.kind == Frontend::ObjectProperty::Kind::Set) name = "set " + name;
+            }
             compileMethod(static_cast<const Frontend::FunctionExpr*>(prop.value.get()), name);
             uint8_t flags = MEMBER_ON_TARGET | MEMBER_ENUMERABLE;
             if (prop.kind == Frontend::ObjectProperty::Kind::Get) flags |= MEMBER_GETTER;
@@ -3249,7 +3254,13 @@ void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
 
     for (const auto& method : decl->methods()) {
         emitPropertyKey(method.key.get(), method.computed);
-        compileMethod(method.function.get(), method.name);  // [ctor, key, method]
+        // As in an object literal, an accessor's name says how it is reached
+        std::string methodName = method.name;
+        if (!methodName.empty()) {
+            if (method.isGetter) methodName = "get " + methodName;
+            if (method.isSetter) methodName = "set " + methodName;
+        }
+        compileMethod(method.function.get(), methodName);  // [ctor, key, method]
         uint8_t flags = 0;
         if (method.isGetter) flags |= MEMBER_GETTER;
         if (method.isSetter) flags |= MEMBER_SETTER;
