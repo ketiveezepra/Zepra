@@ -341,3 +341,24 @@ TEST_F(GCVerifyDeathTest, SuspendedAsyncFunctionsAndPromiseJobsSurvive) {
         std::exit(ok ? 0 : 1);
     }, ::testing::ExitedWithCode(0), "");
 }
+
+// =============================================================================
+// Weak references (step 1.4d): a collection's weak step drops dead WeakMap
+// and WeakSet entries and clears dead WeakRef targets, so nothing reaches a
+// swept cell through them
+// =============================================================================
+
+TEST_F(GCVerifyDeathTest, WeakEntriesAndRefsDropDeadCells) {
+    EXPECT_EXIT({
+        run("var wm = new WeakMap(); var ws = new WeakSet(); var ref;"
+            "(function () { var k = {}; wm.set(k, {v: 1}); ws.add(k); ref = new WeakRef(k); })();"
+            "var live = {}; wm.set(live, {v: 2}); ws.add(live); var liveRef = new WeakRef(live);");
+        CellHeap::current().collectForVerify();   // the key dies here
+        CellHeap::current().collectForVerify();   // its entry must not be followed again
+        run("var r = String(ref.deref()) + ',' + wm.get(live).v + ',' + ws.has(live) + ','"
+            " + (liveRef.deref() === live);");
+        bool ok = vm_.getGlobal("r").toString() == "undefined,2,true,true";
+        if (!ok) std::fprintf(stderr, "r: %s\n", vm_.getGlobal("r").toString().c_str());
+        std::exit(ok ? 0 : 1);
+    }, ::testing::ExitedWithCode(0), "");
+}

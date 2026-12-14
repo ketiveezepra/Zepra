@@ -1059,6 +1059,18 @@ void FinalizationRegistry::cleanupSome() {
         registrations_.end());
 }
 
+void FinalizationRegistry::sweepWeak(const WeakSweep& weak) {
+    for (auto& reg : registrations_) {
+        if (reg.target && !weak.isLive(reg.target)) {
+            reg.collected = true;
+            reg.target = nullptr;
+        }
+        if (reg.unregisterToken.isObject() && !weak.isLive(reg.unregisterToken)) {
+            reg.unregisterToken = Value::undefined();
+        }
+    }
+}
+
 void FinalizationRegistry::notifyCollected(Object* target) {
     for (auto& reg : registrations_) {
         if (reg.target == target) {

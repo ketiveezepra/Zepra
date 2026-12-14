@@ -46,6 +46,7 @@ public:
 
     Object* target() const { return target_; }
     bool alive() const { return alive_; }
+    void sweepWeak(const Runtime::WeakSweep& weak) override { if (!weak.isLive(target_)) clearTarget(); }
 
 private:
     Object* target_;
@@ -95,6 +96,14 @@ public:
 
     Function* callback() const { return callback_; }
     const std::vector<Registration>& registrations() const { return registrations_; }
+    // Targets and tokens are weak: a dead target is cleared (its registration
+    // waits for cleanup), a dead token can no longer be passed in
+    void sweepWeak(const Runtime::WeakSweep& weak) override {
+        for (auto& r : registrations_) {
+            if (!weak.isLive(r.target)) r.target = nullptr;
+            if (!weak.isLive(r.unregisterToken)) r.unregisterToken = nullptr;
+        }
+    }
 
 private:
     Function* callback_;
