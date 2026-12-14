@@ -982,6 +982,8 @@ void DOMBindings::installEventTarget() {
                 return Value::undefined();
             }
         }
+        target->gcWrite(l->callback);
+        target->gcWrite(l->signal);
         target->listeners.push_back(std::move(l));
         return Value::undefined();
     });
@@ -1317,6 +1319,7 @@ void DOMBindings::installElement() {
         NodeWrapper* w = thisWrapper(info, "classList");
         if (!w->classList) {
             w->classList = new TokenListObject(w);
+            w->gcWrite(w->classList);
             w->classList->setPrototype(tokenListProto_);
         }
         (void)e;
@@ -1648,6 +1651,7 @@ void DOMBindings::installElement() {
         NodeWrapper* w = thisWrapper(info, "style");
         if (!w->style) {
             w->style = new StyleObject(w, styleMethods);
+            w->gcWrite(w->style);
             w->style->setPrototype(styleDeclarationProto_);
         }
         return Value::object(w->style);
@@ -1657,7 +1661,10 @@ void DOMBindings::installElement() {
     }));
     accessor(h, "dataset", on<DOMElement>("dataset", [](DOMElement&, const Info& info) {
         NodeWrapper* w = thisWrapper(info, "dataset");
-        if (!w->dataset) w->dataset = new DatasetObject(w);
+        if (!w->dataset) {
+            w->dataset = new DatasetObject(w);
+            w->gcWrite(w->dataset);
+        }
         return Value::object(w->dataset);
     }));
 
@@ -3256,7 +3263,9 @@ void DOMBindings::installMediaQueries() {
         [thisList](const FunctionCallInfo& info) -> Value { return thisList(info, "onchange")->onchange; },
         [thisList](const FunctionCallInfo& info) -> Value {
             Value v = info.argument(0);
-            thisList(info, "onchange")->onchange = isFunction(v) ? v : Value::null();
+            auto* list = thisList(info, "onchange");
+            list->onchange = isFunction(v) ? v : Value::null();
+            list->gcWrite(list->onchange);
             return Value::undefined();
         });
     method(proto, "addListener", 1, forward("addListener", "addEventListener"));
@@ -3555,6 +3564,7 @@ void DOMBindings::installTraversal() {
     };
     auto setCurrent = [this](TreeWalkerObject* w, DOMNode* n) {
         w->current = wrap(n).asObject();
+        w->gcWrite(w->current);
         return Value::object(w->current);
     };
 
@@ -3571,6 +3581,7 @@ void DOMBindings::installTraversal() {
         TreeWalkerObject* w = self(info);
         DOMNode* n = nodeArg(info, 0, "currentNode", false);
         w->current = wrap(n).asObject();
+        w->gcWrite(w->current);
         return Value::undefined();
     });
     method(proto, "parentNode", 0, [self, nodeOfObj, accept, setCurrent](const Info& info) -> Value {
@@ -3681,8 +3692,10 @@ void DOMBindings::installTraversal() {
         auto* w = new TreeWalkerObject();
         w->setPrototype(proto);
         w->root = w->current = wrap(root).asObject();
+        w->gcWrite(w->root);
         if (!info.argument(1).isUndefined()) w->whatToShow = static_cast<uint32_t>(unsignedLong(info.argument(1)));
         if (info.argumentCount() > 2) w->filter = info.argument(2);
+        w->gcWrite(w->filter);
         return Value::object(w);
     }));
 
@@ -4363,6 +4376,7 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
     }
     e->dispatching = true;
     e->target = Value::object(target);
+    e->gcWrite(target);
 
     // The path: the target, its ancestors that can have listeners (wrapped,
     // or with an on<type> attribute), and the window above a connected node.
@@ -4399,6 +4413,7 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
         }
     }
     e->path = path;
+    for (const Object* o : path) e->gcWrite(o);
     // Retargeting (DOM §4.8): only when the target is in a shadow tree
     e->pathTargets.assign(path.size(), e->target);
     if (targetNode && asShadowRoot(treeRoot(targetNode))) {
@@ -4416,7 +4431,10 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
                 if (inclusiveAncestor(shadow, pathNodes[i])) break;
                 t = shadow->host();
             }
-            if (t != targetNode) e->pathTargets[i] = wrap(t);
+            if (t != targetNode) {
+                e->pathTargets[i] = wrap(t);
+                e->gcWrite(e->pathTargets[i]);
+            }
         }
     }
 
@@ -4454,6 +4472,7 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
 
 void DOMBindings::invokeListeners(Object* target, EventObject* e, bool capturePhase) {
     e->currentTarget = Value::object(target);
+    e->gcWrite(target);
     auto* et = dynamic_cast<EventTargetObject*>(target);
     if (et && !et->listeners.empty()) {
         // Listeners added while this runs wait for the next event
@@ -4519,6 +4538,7 @@ void DOMBindings::callHandler(Object* target, EventObject* e, bool) {
                 Value fn;
                 if (!compileFunction_("(function(event) {\n" + code + "\n})", fn) || !isFunction(fn)) return;
                 cached = {code, fn};
+                holder->gcWrite(fn);
             }
             handler = cached.second;
         }

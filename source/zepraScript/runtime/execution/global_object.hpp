@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 /**
  * @file global_object.hpp
  * @brief Global object and built-in initialization
@@ -119,6 +121,9 @@ private:
 public:
     // Every cell and value this object holds (the GC traces through it)
     void trace(Tracer& tracer) const override;  // in global_object.cpp
+private:
+    std::array<const GCCell*, 21> heldCells() const;
+public:
 };
 
 } // namespace Zepra::Runtime

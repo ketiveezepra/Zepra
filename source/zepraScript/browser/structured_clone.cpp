@@ -22,6 +22,7 @@ public:
     void push(const Value& val) {
         size_t len = elements_.size();
         elements_.push_back(val);
+        gcWrite(val);
     }
     
     size_t getLength() const {

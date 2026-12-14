@@ -404,6 +404,7 @@ void CanvasRegistry::installWebGL(Object* window) {
         const uint32_t handle = ctx->gl->newHandle();
         auto* obj = new WebGLHandleObject(kind, handle, ctx);
         ctx->wrappers[handle] = obj;
+        ctx->gcWrite(obj);
         defineHidden(ctx, "__h" + std::to_string(handle), Value::object(obj));
         record(ctx, cmd(op, {handle, arg}));
         return Value::object(obj);

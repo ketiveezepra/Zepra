@@ -25,6 +25,7 @@ public:
     
     void push(const Value& val) {
         elements_.push_back(val);
+        gcWrite(val);
     }
     
     size_t getLength() const {
@@ -100,6 +101,7 @@ IDBKeyRange* IDBKeyRange::only(const Value& value) {
     IDBKeyRange* range = new IDBKeyRange();
     range->lower_ = value;
     range->upper_ = value;
+    range->gcWrite(value);
     range->hasLower_ = true;
     range->hasUpper_ = true;
     range->lowerOpen_ = false;
@@ -112,6 +114,8 @@ IDBKeyRange* IDBKeyRange::bound(const Value& lower, const Value& upper,
     IDBKeyRange* range = new IDBKeyRange();
     range->lower_ = lower;
     range->upper_ = upper;
+    range->gcWrite(lower);
+    range->gcWrite(upper);
     range->hasLower_ = true;
     range->hasUpper_ = true;
     range->lowerOpen_ = lowerOpen;
@@ -146,6 +150,7 @@ IDBRequest::IDBRequest()
 
 void IDBRequest::setResult(const Value& result) {
     result_ = result;
+    gcWrite(result);
     readyState_ = ReadyState::Done;
     if (onsuccess) {
         onsuccess(this);
@@ -154,6 +159,7 @@ void IDBRequest::setResult(const Value& result) {
 
 void IDBRequest::setError(const Value& error) {
     error_ = error;
+    gcWrite(error);
     readyState_ = ReadyState::Done;
     if (onerror) {
         onerror(this);
@@ -199,6 +205,8 @@ void IDBCursor::continueKey(const Value& key) {
                 position_ = i;
                 key_ = records[i].first;
                 value_ = records[i].second;
+                gcWrite(key_);
+                gcWrite(value_);
                 return;
             }
         }
@@ -217,6 +225,7 @@ IDBRequest* IDBCursor::update(const Value& value) {
     
     store_->putInternal(key_, value);
     value_ = value;
+    gcWrite(value);
     
     req->setResult(key_);
     return req;
@@ -443,6 +452,7 @@ IDBRequest* IDBObjectStore::add(const Value& value, const Value& key) {
     // Clone value for storage
     Value cloned = StructuredClone::clone(value);
     records_[keyStr] = cloned;
+    gcWrite(cloned);
     
     req->setResult(actualKey);
     return req;
@@ -458,6 +468,7 @@ IDBRequest* IDBObjectStore::put(const Value& value, const Value& key) {
     
     Value cloned = StructuredClone::clone(value);
     records_[keyStr] = cloned;
+    gcWrite(cloned);
     
     req->setResult(actualKey);
     return req;
@@ -601,6 +612,8 @@ IDBRequest* IDBObjectStore::openCursor(const Value& query, IDBCursor::Direction 
         if (!records.empty()) {
             cursor->key_ = records[0].first;
             cursor->value_ = records[0].second;
+            cursor->gcWrite(cursor->key_);
+            cursor->gcWrite(cursor->value_);
             req->setResult(Value::object(cursor));
         } else {
             req->setResult(Value::null());
@@ -643,6 +656,7 @@ IDBIndex* IDBObjectStore::index(const std::string& name) {
 void IDBObjectStore::putInternal(const Value& key, const Value& value) {
     std::string keyStr = keyToString(key);
     records_[keyStr] = value;
+    gcWrite(value);
 }
 
 Value IDBObjectStore::getInternal(const Value& key) const {

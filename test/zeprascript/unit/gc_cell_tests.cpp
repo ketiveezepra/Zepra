@@ -503,3 +503,188 @@ TEST_F(GCCellScript, ShortLivedCellsAreFreedBetweenTasks) {
     EXPECT_LT(heap.peakBytes() - start, heap.triggerBytes() + (32u << 20))
         << "peak " << (heap.peakBytes() >> 20) << " MB from " << (start >> 20) << " MB";
 }
+
+// =============================================================================
+// Minor collections and the write barrier (step 1.4e1)
+// =============================================================================
+
+namespace gctest {
+
+// Turns on check mode (every collection is checked against a full mark) for
+// one test, and makes sure collections are on and minors allowed
+struct CheckedHeap {
+    CellHeap& heap = CellHeap::current();
+    bool check = heap.checkEnabled();
+    bool minor = heap.minorEnabled();
+    CheckedHeap() {
+        heap.setCheckEnabled(true);
+        heap.setMinorEnabled(true);
+        heap.collect(CellHeap::Kind::Full);  // everything there now is old
+    }
+    ~CheckedHeap() {
+        heap.setCheckEnabled(check);
+        heap.setMinorEnabled(minor);
+    }
+};
+
+} // namespace gctest
+
+using gctest::CheckedHeap;
+
+TEST(GCMinor, FreesOnlyYoungCells) {
+    if (CellHeap::verifyMode()) GTEST_SKIP();
+    CheckedHeap checked;
+    CellHeap& heap = checked.heap;
+    Finalized::reset();
+    auto* oldGarbage = collectable(new Finalized());
+    GCRoot<Finalized> root(oldGarbage);
+    heap.collect(CellHeap::Kind::Minor);  // survives: now old
+    EXPECT_TRUE(oldGarbage->isGCOld());
+    root = nullptr;
+    auto* youngGarbage = collectable(new Finalized());
+
+    CellHeap::Collection minor = heap.collect(CellHeap::Kind::Minor);
+    EXPECT_EQ(minor.kind, CellHeap::Kind::Minor);
+    EXPECT_TRUE(Finalized::wasDestroyed(youngGarbage));
+    EXPECT_FALSE(Finalized::wasDestroyed(oldGarbage));  // old: only a major frees it
+
+    heap.collect(CellHeap::Kind::Major);
+    EXPECT_TRUE(Finalized::wasDestroyed(oldGarbage));
+}
+
+// A young cell reachable only through a store into an old cell survives a
+// minor collection: the barrier put the holder in the remembered set
+TEST_F(GCCellScript, TheBarrierKeepsWhatOldCellsWereGiven) {
+    if (CellHeap::verifyMode()) GTEST_SKIP();
+    CheckedHeap checked;
+    CellHeap& heap = checked.heap;
+    run("var o = {}; var a = []; var m = new Map(); var s = new Set();"
+        "var wm = new WeakMap(); var key = {};"
+        "var f = (function () { var c = null; return function (x) { if (x) c = x; return c; }; })();"
+        "class P { #x = null; set(v) { this.#x = v; } get() { return this.#x; } }; var p = new P();"
+        "var proto = {}; var child = Object.create(proto);");
+    heap.collect(CellHeap::Kind::Full);  // all of them old now
+    // Pinned holders too: a native Array the test pins
+    Array* pinned = new Array();
+    GCRoot<Array> pinnedRoot(pinned);
+    heap.collect(CellHeap::Kind::Minor);
+    ASSERT_TRUE(pinned->isGCOld());
+    ASSERT_FALSE(pinned->isGCCollectable());
+
+    run("o.k = {v: 1}; a.push({v: 2}); m.set('k', {v: 3}); s.add({v: 4});"
+        "wm.set(key, {v: 5}); f({v: 6}); p.set({v: 7}); Object.setPrototypeOf(child, {v: 8});"
+        "var young = {v: 9};");
+    pinned->push(vm_.getGlobal("young"));
+    run("young = null;");
+    bool stressed = CellHeap::stressInterval() != 0;  // collections ran in between
+    if (!stressed) EXPECT_GT(heap.rememberedCount(), 0u);
+
+    // Check mode aborts here if any of those stores missed its barrier
+    CellHeap::Collection minor = heap.collect(CellHeap::Kind::Minor);
+    EXPECT_EQ(minor.kind, CellHeap::Kind::Minor);
+    if (!stressed) EXPECT_GT(minor.remembered, 0u);
+    run("var sum = o.k.v + a[0].v + m.get('k').v + s.values().next().value.v + wm.get(key).v"
+        " + f().v + p.get().v + Object.getPrototypeOf(child).v;");
+    EXPECT_EQ(vm_.getGlobal("sum").asNumber(), 36);
+    Value kept = pinned->get(0u);
+    ASSERT_TRUE(kept.isObject());
+    EXPECT_EQ(kept.asObject()->get("v").asNumber(), 9);
+    heap.collect(CellHeap::Kind::Major);
+    EXPECT_EQ(kept.asObject()->get("v").asNumber(), 9);
+}
+
+// What a minor collection walks is the young cells and the remembered set,
+// however many pinned cells there are: pauses no longer grow with the heap
+TEST(GCMinor, PinnedCellsAreNotWalked) {
+    if (CellHeap::verifyMode()) GTEST_SKIP();
+    CheckedHeap checked;
+    CellHeap& heap = checked.heap;
+    heap.setCheckEnabled(false);  // the check is a full mark: not what is measured
+    std::vector<Object*> pinned;
+    for (int i = 0; i < 100000; ++i) {
+        auto* o = new Object();
+        if (!pinned.empty()) o->set("next", Value::object(pinned.back()));
+        pinned.push_back(o);
+    }
+    heap.collect(CellHeap::Kind::Minor);  // seen once: old
+    for (int i = 0; i < 100; ++i) collectable(new Object());
+
+    CellHeap::Collection minor = heap.collect(CellHeap::Kind::Minor);
+    EXPECT_LT(minor.cells, 1000u) << "the sweep walked " << minor.cells << " cells";
+    EXPECT_LT(minor.remembered, 1000u);
+    EXPECT_GE(minor.swept, 100u);
+    CellHeap::Collection major = heap.collect(CellHeap::Kind::Major);
+    EXPECT_LT(major.cells, heap.cellCount() - 90000) << "a major walked the pinned cells";
+    for (Object* o : pinned) delete o;
+}
+
+// A pinned cell stays remembered while it holds a collectable cell
+TEST(GCMinor, PinnedHoldersStayRememberedWhileTheyHoldCollectableCells) {
+    if (CellHeap::verifyMode()) GTEST_SKIP();
+    CheckedHeap checked;
+    CellHeap& heap = checked.heap;
+    Finalized::reset();
+    auto* holder = new Object();  // pinned
+    heap.collect(CellHeap::Kind::Minor);
+    auto* held = collectable(new Finalized());
+    holder->set("held", Value::object(held));
+    EXPECT_GT(heap.rememberedCount(), 0u);
+    heap.collect(CellHeap::Kind::Minor);
+    EXPECT_EQ(heap.rememberedCount(), 0u);  // emptied by every collection
+    EXPECT_GT(heap.pinnedHolderCount(), 0u);  // the holder: for majors
+    heap.collect(CellHeap::Kind::Major);
+    heap.collect(CellHeap::Kind::Minor);
+    EXPECT_FALSE(Finalized::wasDestroyed(held));
+    holder->set("held", Value::undefined());
+    heap.collect(CellHeap::Kind::Major);
+    EXPECT_TRUE(Finalized::wasDestroyed(held));
+    heap.collect(CellHeap::Kind::Minor);
+    // An old collectable cell stored into a pinned one later: majors trace it
+    Finalized::reset();  // `late` may reuse `held`'s address
+    auto* late = collectable(new Finalized());
+    GCRoot<Finalized> lateRoot(late);
+    heap.collect(CellHeap::Kind::Minor);  // late is old now
+    lateRoot = nullptr;
+    holder->set("late", Value::object(late));
+    heap.collect(CellHeap::Kind::Major);
+    EXPECT_FALSE(Finalized::wasDestroyed(late));
+    size_t holders = heap.pinnedHolderCount();
+    delete holder;  // a deleted holder leaves the set
+    EXPECT_EQ(heap.pinnedHolderCount(), holders - 1);
+}
+
+TEST(GCMinor, TheOffSwitchAndByValueWritesMakeCollectionsFull) {
+    if (CellHeap::verifyMode()) GTEST_SKIP();
+    CheckedHeap checked;
+    CellHeap& heap = checked.heap;
+    heap.setMinorEnabled(false);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Full);
+    heap.setMinorEnabled(true);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Minor);
+
+    // A cell by value has no known holder: the next collection traces everything
+    auto holder = std::make_unique<gctest::Holder>();
+    size_t hits = heap.barrierHitsOnUnregistered();
+    holder->inner.set("x", Value::object(collectable(new Object())));
+    EXPECT_EQ(heap.barrierHitsOnUnregistered(), hits + 1);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Full);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Minor);
+
+    // So does a dry run, which clears the marks old cells keep
+    heap.dryRun(nullptr);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Full);
+}
+
+// The mutation check: a store that skips the barrier is caught by check mode
+using GCMinorDeathTest = ::testing::Test;
+TEST_F(GCMinorDeathTest, AStoreWithoutTheBarrierIsCaught) {
+    if (CellHeap::verifyMode()) GTEST_SKIP();
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH({
+        CheckedHeap checked;
+        auto* holder = new Finalized();  // pinned
+        checked.heap.collect(CellHeap::Kind::Minor);
+        holder->peer = collectable(new Finalized());  // no gcWrite()
+        checked.heap.collect(CellHeap::Kind::Minor);
+    }, "held by a gctest::Finalized was not marked: a write barrier is missing");
+}

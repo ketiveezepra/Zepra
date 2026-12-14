@@ -76,6 +76,7 @@ void Set::add(const Value& value) {
     Entry& entry = entries_.back();
     entry.value = value;
     entry.occupied = true;
+    gcWrite(value);
     entry.prev = tail_;
     entry.next = kEmpty;
 

@@ -46,6 +46,7 @@ public:
 
     Object* target() const { return target_; }
     bool alive() const { return alive_; }
+    bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const Runtime::WeakSweep& weak) override { if (!weak.isLive(target_)) clearTarget(); }
 
 private:
@@ -70,6 +71,7 @@ public:
 
     void registerTarget(Object* target, const Value& heldValue, Object* token) {
         registrations_.push_back({target, heldValue, token});
+        gcWrite(heldValue);
     }
 
     bool unregister(Object* token) {
@@ -98,6 +100,7 @@ public:
     const std::vector<Registration>& registrations() const { return registrations_; }
     // Targets and tokens are weak: a dead target is cleared (its registration
     // waits for cleanup), a dead token can no longer be passed in
+    bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const Runtime::WeakSweep& weak) override {
         for (auto& r : registrations_) {
             if (!weak.isLive(r.target)) r.target = nullptr;

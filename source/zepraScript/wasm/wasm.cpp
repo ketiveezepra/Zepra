@@ -634,6 +634,7 @@ void WasmInstance::resolveImports(const ImportObject& imports) {
             case ImportDesc::Kind::Func:
                 importedFuncs_.push_back(val);
                 functions_.push_back(val);
+                gcWrite(val);
                 break;
             case ImportDesc::Kind::Memory:
                 // Would extract WasmMemory from val

@@ -47,6 +47,7 @@ public:
         for (const auto& [key, value] : entries_) tracer.ephemeron(key, value);
     }
     // An entry goes with its key
+    bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const Runtime::WeakSweep& weak) override {
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (weak.isLive(it->first)) ++it;

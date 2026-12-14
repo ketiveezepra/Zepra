@@ -27,6 +27,7 @@ void MapObject::set(const Value& key, const Value& value) {
     auto found = index_.find(id);
     if (found != index_.end()) {
         entries_[found->second].value = value;
+        gcWrite(value);
         return;
     }
     // A -0 key is stored as +0
@@ -34,6 +35,8 @@ void MapObject::set(const Value& key, const Value& value) {
     if (key.isNumber() && key.asNumber() == 0) stored = Value::number(0);
     index_.emplace(id, entries_.size());
     entries_.push_back({stored, value, true});
+    gcWrite(stored);
+    gcWrite(value);
     ++live_;
 }
 

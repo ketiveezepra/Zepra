@@ -656,6 +656,7 @@ public:
     void addEventListener(const std::string& type, Value callback) {
         if (type == "abort" && callback.isObject()) {
             abortListeners_.push_back(callback);
+            gcWrite(callback);
         }
     }
     
@@ -679,6 +680,7 @@ public:
      */
     void setOnAbort(Value handler) {
         onAbortHandler_ = handler;
+        gcWrite(handler);
         if (handler.isObject()) {
             // Add to listeners if not already present
             addEventListener("abort", handler);

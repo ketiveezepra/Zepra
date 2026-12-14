@@ -21,13 +21,16 @@ AsyncExecutionContext::AsyncExecutionContext(Function* fn, Context* ctx)
     , ctx_(ctx)
     , state_(AsyncState::Running)
     , resultPromise_(new Promise())
-{}
+{
+    if (fn_) fn_->gcWrite(resultPromise_);  // fn_ holds this context
+}
 
 void AsyncExecutionContext::resume(const Value& awaitResult) {
     if (state_ != AsyncState::Suspended) return;
 
     state_ = AsyncState::Running;
     resumeValue_ = awaitResult;   // stored — VM reads this via takeResumeValue()
+    if (fn_) fn_->gcWrite(awaitResult);
     awaitDepth_--;
 
     if (!awaitStack_.empty()) {
@@ -53,6 +56,7 @@ void AsyncExecutionContext::suspend(Promise* awaitedPromise) {
     state_ = AsyncState::Suspended;
     awaitDepth_++;
     awaitStack_.push_back(awaitedPromise);
+    if (fn_) fn_->gcWrite(awaitedPromise);
     
     // Set up continuation when awaited promise settles
     awaitedPromise->then(

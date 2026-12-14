@@ -102,17 +102,20 @@ def contact_sheet(rows, path, cols=5, thumb_w=360):
     return True
 
 
-GC_PAUSE = re.compile(r"^\[GC\] freed .* in ([0-9.]+) ms")
+# "(minor, mark ...": the kind is there from step 1.4e1 on; older logs have none
+GC_PAUSE = re.compile(r"^\[GC\] freed .* in ([0-9.]+) ms \((?:(minor|major|full), )?")
 PAUSE_P99_MS = 50.0
 
 
-def gc_pauses(log_paths):
-    """The pause of each collection in these logs ([GC] lines, ZEPRA_GC_LOG=1), in ms"""
+def gc_pauses(log_paths, kind=None):
+    """The pause of each collection in these logs ([GC] lines, ZEPRA_GC_LOG=1), in ms;
+    with `kind` ("minor", "major" or "full") only those"""
     pauses = []
     for path in log_paths:
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                pauses += [float(m.group(1)) for m in map(GC_PAUSE.match, f) if m]
+                pauses += [float(m.group(1)) for m in map(GC_PAUSE.match, f)
+                           if m and (kind is None or m.group(2) == kind)]
         except OSError:
             pass
     return pauses
@@ -130,12 +133,17 @@ def pause_summary(pauses):
 
 
 def pause_lines(log_paths):
+    log_paths = list(log_paths)
     pauses = gc_pauses(log_paths)
     if not pauses:
         return ["GC pauses: none logged (freeing off, or no collection was due).", ""]
     p99 = percentile(pauses, 99)
-    return [f"GC pauses: {pause_summary(pauses)} (goal: p99 < {PAUSE_P99_MS:.0f} ms on a Release build: "
-            f"{'met' if p99 < PAUSE_P99_MS else '**not met**'}).", ""]
+    lines = [f"GC pauses: {pause_summary(pauses)} (goal: p99 < {PAUSE_P99_MS:.0f} ms on a Release build: "
+             f"{'met' if p99 < PAUSE_P99_MS else '**not met**'})."]
+    kinds = [(k, gc_pauses(log_paths, k)) for k in ("minor", "major", "full")]
+    if any(p for _, p in kinds):
+        lines.append("By kind: " + "; ".join(f"{k} {pause_summary(p)}" for k, p in kinds if p) + ".")
+    return lines + [""]
 
 
 def sweep(args):

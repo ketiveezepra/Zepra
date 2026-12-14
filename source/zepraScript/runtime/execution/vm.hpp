@@ -139,6 +139,9 @@ struct GeneratorFrame {
     };
     std::vector<SavedHandler> savedHandlers;
     std::vector<std::pair<size_t, RuntimeUpvalue*>> savedUpvalues;
+    // The cell this frame is a member of (a generator object or an async
+    // function's state): a suspension's writes go through its barrier
+    const GCCell* owner = nullptr;
 
     void trace(Tracer& tracer) const;  // in vm.cpp
 };

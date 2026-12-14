@@ -20,6 +20,7 @@ public:
     
     void push(const Value& val) {
         elements_.push_back(val);
+        gcWrite(val);
     }
 };
 }
@@ -120,6 +121,7 @@ ServiceWorkerContainer* ServiceWorkerContainer::instance() {
 Promise* ServiceWorkerContainer::ready() {
     if (!readyPromise_) {
         readyPromise_ = new Promise();
+        gcWrite(readyPromise_);
         
         // If we already have an active controller, resolve immediately
         if (controller_) {
