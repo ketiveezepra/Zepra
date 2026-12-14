@@ -39,6 +39,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "browser/user_agent.hpp"
 #include "browser/data_url.hpp"
 #include "platform/platform_compat.h"
 #include <csignal>
@@ -603,7 +604,7 @@ struct HttpRequestOptions {
     config.follow_redirects = true;
     config.max_redirects = 10;
     config.verify_ssl = false; // Match previous behavior
-    config.user_agent = "ZepraBrowser/1.0 (NeolyxOS)";
+    config.user_agent = Zepra::Networking::kUserAgent;
     return nx_http_client_create(&config);
 }
 
@@ -851,7 +852,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         config.followRedirects = true;
         config.maxRedirects = 10;
         config.verifySsl = true;  // reject untrusted or mismatched certificates
-        config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
+        config.userAgent = Zepra::Networking::kUserAgent;
         config.useCookies = true;
         
         Zepra::Networking::HttpClient client(config);
@@ -1051,7 +1052,7 @@ std::vector<uint8_t> httpGetBinary(const std::string& url) {
         config.followRedirects = true;
         config.maxRedirects = 10;
         config.verifySsl = true;
-        config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
+        config.userAgent = Zepra::Networking::kUserAgent;
         
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, url);

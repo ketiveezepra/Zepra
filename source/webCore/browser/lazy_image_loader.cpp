@@ -5,6 +5,7 @@
  * @brief Implementation of deferred image loading
  */
 
+#include "browser/user_agent.hpp"
 #include "lazy_image_loader.h"
 #include "data_url.hpp"
 #include "layout_engine.h"
@@ -606,10 +607,13 @@ ImageResult LazyImageLoader::loadImage(const PendingImage& pending) {
             config.followRedirects = true;
             config.maxRedirects = 10;
             config.verifySsl = true;
-            config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
+            // The page's cookies (a bot check's pass among them) go with it
+            config.useCookies = true;
+            config.userAgent = Zepra::Networking::kUserAgent;
 
             Zepra::Networking::HttpClient client(config);
             Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, pending.url);
+            request.setHeader("Accept", Zepra::Networking::kImageAccept);
             if (Zepra::WebCore::cacheDisabled()) {
                 request.setHeader("Cache-Control", "no-cache");
                 request.setHeader("Pragma", "no-cache");
