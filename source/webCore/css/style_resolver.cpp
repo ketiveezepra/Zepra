@@ -293,7 +293,7 @@ static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     // Typography
     "color", "font", "font-family", "font-size", "font-style", 
     "font-weight", "font-variant", "line-height", "letter-spacing",
-    "word-spacing", "text-align", "text-indent", "text-transform",
+    "word-spacing", "overflow-wrap", "word-wrap", "word-break", "text-align", "text-indent", "text-transform",
     "white-space", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
     "-webkit-text-stroke-width", "-webkit-text-stroke-color",
     // Lists
@@ -323,7 +323,7 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
     using S = CSSComputedStyle;
     static const std::unordered_map<std::string, CopyFields> fields = {
 #define F(name, ...) {name, copyFields<__VA_ARGS__>}
-        F("color", &S::color), F("display", &S::display), F("position", &S::position),
+        F("color", &S::color), F("display", &S::display, &S::flowRoot), F("position", &S::position),
         F("visibility", &S::visibility), F("box-sizing", &S::boxSizing), F("opacity", &S::opacity),
         F("float", &S::cssFloat), F("clear", &S::cssClear),
         F("clip", &S::hasClipRect, &S::clipTop, &S::clipRight, &S::clipBottom, &S::clipLeft),
@@ -388,6 +388,7 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("-webkit-text-stroke-width", &S::textStrokeWidth),
         F("-webkit-text-stroke-color", &S::hasTextStrokeColor, &S::textStrokeColor),
         F("letter-spacing", &S::letterSpacing), F("word-spacing", &S::wordSpacing), F("white-space", &S::whiteSpace),
+        F("overflow-wrap", &S::overflowWrap), F("word-wrap", &S::overflowWrap), F("word-break", &S::wordBreak),
         F("vertical-align", &S::verticalAlign), F("border-spacing", &S::borderSpacingH, &S::borderSpacingV),
         F("border-collapse", &S::borderCollapse), F("table-layout", &S::tableLayoutFixed),
         F("background", &S::backgroundColor, &S::backgroundCurrentColor, &S::backgroundImage, &S::backgroundPosition, &S::backgroundSize,
@@ -1053,6 +1054,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // Display
     // =====================================================================
     if (property == "display") {
+        style.flowRoot = value == "flow-root" || value == "block flow-root" || value == "flow-root block";
+        if (style.flowRoot) style.display = DisplayValue::Block;
         if (value == "none") style.display = DisplayValue::None;
         else if (value == "block") style.display = DisplayValue::Block;
         else if (value == "inline") style.display = DisplayValue::Inline;
@@ -1203,6 +1206,14 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "white-space") { style.whiteSpace = value; }
+    else if (property == "overflow-wrap" || property == "word-wrap") {
+        if (value == "normal" || value == "break-word" || value == "anywhere") style.overflowWrap = value;
+    }
+    else if (property == "word-break") {
+        if (value == "normal" || value == "break-all" || value == "keep-all" || value == "break-word" ||
+            value == "auto-phrase")
+            style.wordBreak = value;
+    }
 
     // =====================================================================
     // Tables

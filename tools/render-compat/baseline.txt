@@ -22,6 +22,9 @@ flex-grid.grid-named-lines
 layout.abs-centering
 layout.aspect-ratio
 layout.contents
+layout.floats
+layout.inline-block
+layout.margin-collapse
 layout.percent-height
 paint.blend
 paint.gradients
@@ -29,11 +32,14 @@ paint.outline
 paint.overflow-radius
 paint.shadow
 paint.z-order
+patterns.abs-ancestor
 patterns.abs-shrink
 patterns.abs-span
 patterns.abs-static
 patterns.clearfix
 patterns.flex-inline-items
+patterns.float-grid
+patterns.float-text-wrap
 patterns.media-object
 patterns.relative-percent
 patterns.sticky-footer

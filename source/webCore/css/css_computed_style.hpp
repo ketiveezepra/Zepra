@@ -447,6 +447,9 @@ public:
     float letterSpacing = 0;
     float wordSpacing = 0;
     std::string whiteSpace = "normal";
+    std::string overflowWrap = "normal";  ///< inherited (word-wrap is its old name)
+    std::string wordBreak = "normal";     ///< inherited
+    bool flowRoot = false;                ///< display: flow-root (display is Block)
     std::string verticalAlign = "baseline";
 
     // =========================================================================

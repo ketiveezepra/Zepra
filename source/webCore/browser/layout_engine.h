@@ -89,6 +89,9 @@ struct LayoutLength {
     static LayoutLength autoVal() { return {0, Unit::Auto}; }
 };
 
+/// vertical-align of inline-level boxes (CSS 2.1 §10.8.1)
+enum class InlineAlign : uint8_t { Baseline, Sub, Super, TextTop, TextBottom, Middle, Top, Bottom, Length };
+
 // =============================================================================
 // LAYOUT BOX
 // =============================================================================
@@ -178,7 +181,7 @@ struct LayoutBox {
     bool spaceAfter = false;
     /// Height of one line of this box's text: its line-height, or the
     /// font's own spacing for normal
-    float lineBoxHeight() const { return lineHeight > 0 ? lineHeight : fontSize + 4; }
+    float lineBoxHeight() const { return lineHeight > 0 ? lineHeight : fontSize > 0 ? fontSize + 4 : 0; }
     /// How far a set line-height moves the baseline from where normal puts
     /// it (fontSize below the line's top). The glyphs' content area is
     /// centred in the line (CSS Inline 3 §5.2, half-leading on each side),
@@ -289,12 +292,6 @@ struct LayoutBox {
     int floatType = 0;
     // clear: 0=none, 1=left, 2=right, 3=both (bit 1 left, bit 2 right)
     int clearType = 0;
-    // The lowest left and right float margin edges this box's flow placed,
-    // its own floats and those of block descendants that do not start a
-    // block formatting context, from its border-box top: floats escape such
-    // boxes, and a later sibling's clear must go below them (CSS 2.1 §9.5.2)
-    mutable float floatsLeftBottom = 0;
-    mutable float floatsRightBottom = 0;
     
     // Visibility: hidden (takes space in layout but not painted)
     bool visibilityHidden = false;
@@ -351,6 +348,24 @@ struct LayoutBox {
     int rowSpan = 1;             // TableCell: 0 = to the end of the row group
     int verticalAlign = 0;       // TableCell: 0=baseline, 1=top, 2=middle, 3=bottom
     bool noWrap = false;         // white-space nowrap/pre (table cells and text runs)
+    InlineAlign inlineAlign = InlineAlign::Baseline;  ///< vertical-align of an inline-level box
+    LayoutLength inlineAlignLength;  ///< for InlineAlign::Length; percentages are of the line height
+    int wordBreak = 0;           ///< words that do not fit: 0 overflow, 1 break anywhere, 2 break-all
+    int lineBreak = 0;           ///< 1: <br>, 2: <wbr>
+    bool flowRoot = false;       ///< display: flow-root: a block formatting context of its own
+    /// Baselines of the first and last line in the box's flow, from its
+    /// border box's top; -1 without lines
+    float firstBaseline = -1, lastBaseline = -1;
+
+    /// An inline box on several lines: its border box on each, relative to
+    /// this box, which spans them all (CSS 2.1 §9.2.2). The start edge is on
+    /// the first fragment, the end edge on the last.
+    struct InlineFragment {
+        float x = 0, y = 0, width = 0, height = 0;
+        bool first = true, last = true;
+    };
+    std::vector<InlineFragment> fragments;
+    bool fragmented = false;     ///< painted as `fragments` (none: it has no lines of its own)
 
     /// A text run broken over several lines: each line's byte range in
     /// `text` and its position relative to the box (the box spans from the
@@ -688,6 +703,19 @@ void layoutAtomicInline(LayoutBox& box, float containingWidth);
 
 /// Resolves percentage and viewport-unit padding and margins
 void resolveBoxModelLengths(LayoutBox& box, float containingWidth);
+
+/// Moves a relatively positioned box from its place in the flow; percentages
+/// are of a content box contentWidth wide and contentHeight tall (-1: not
+/// definite, CSS 2.1 §9.4.3)
+void offsetRelative(LayoutBox& box, float contentWidth, float contentHeight);
+
+/// The content area of an inline box over and under its baseline: what its
+/// background covers, whatever its line-height (CSS Inline 3 §5)
+void contentArea(const LayoutBox& box, float& above, float& below);
+
+/// Where a word may be broken without a space: between ideographs, after a
+/// hyphen, anywhere with word-break: break-all (byte offsets in the text)
+std::vector<size_t> wordBreaks(const LayoutBox& run, size_t start, size_t length);
 
 /// The first baseline of a box's content, from its border-box top; false
 /// when it has no text

@@ -2700,6 +2700,32 @@ static float aspectRatioOf(const std::string& value, bool replaced) {
     return w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h) ? w / h : 0;
 }
 
+// Where the box's text may break (white-space, overflow-wrap, word-break)
+static void setWrapping(LayoutBox* box, const CSSComputedStyle& style) {
+    box->noWrap = style.whiteSpace == "nowrap" || style.whiteSpace == "pre";
+    box->wordBreak = style.wordBreak == "break-all" ? 2
+                   : style.wordBreak == "break-word" || style.overflowWrap != "normal" ? 1 : 0;
+}
+
+// vertical-align of an inline-level box (table cells have their own field)
+static void setInlineAlign(LayoutBox* box, const CSSComputedStyle& style) {
+    using ZepraBrowser::InlineAlign;
+    const std::string& v = style.verticalAlign;
+    static const std::unordered_map<std::string, InlineAlign> kKeywords = {
+        {"baseline", InlineAlign::Baseline}, {"sub", InlineAlign::Sub},
+        {"super", InlineAlign::Super},       {"text-top", InlineAlign::TextTop},
+        {"middle", InlineAlign::Middle},     {"text-bottom", InlineAlign::TextBottom},
+        {"top", InlineAlign::Top},           {"bottom", InlineAlign::Bottom}};
+    auto found = kKeywords.find(v);
+    if (found != kKeywords.end()) { box->inlineAlign = found->second; return; }
+    Zepra::WebCore::CSSLengthContext context;
+    context.fontSize = style.fontSize;
+    auto length = Zepra::WebCore::CSSLength::parse(v, context);
+    if (length.isAuto()) return;
+    box->inlineAlign = InlineAlign::Length;
+    box->inlineAlignLength = cssToLayout(length);
+}
+
 // Everything a box takes from its element's (or pseudo-element's) computed
 // style, whatever the kind of element: an <img>, a ::before and a <div> are
 // sized, positioned, floated and painted by the same properties
@@ -2735,7 +2761,9 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->marginTopAuto = style.marginTop.isAuto();
     box->marginBottomAuto = style.marginBottom.isAuto();
     
-    box->noWrap = style.whiteSpace == "nowrap" || style.whiteSpace == "pre";
+    setWrapping(box, style);
+    setInlineAlign(box, style);
+    box->flowRoot = style.flowRoot;
 
     // Padding
     box->paddingTop = style.paddingTop.value;
@@ -3274,7 +3302,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             box->type = LayoutType::Inline;
             box->spaceBefore = leadingSpace;
             box->spaceAfter = trailingSpace;
-            if (style) box->noWrap = style->whiteSpace == "nowrap" || style->whiteSpace == "pre";
+            if (style) setWrapping(box, *style);
             
             // Apply ALL CSS styles from computed style
             if (style) {
@@ -3917,6 +3945,18 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 continue;
             }
 
+            // <br> ends its line and <wbr> is where one may end, whatever
+            // their display (HTML Rendering §15.3.4)
+            if (childTag == "br" || childTag == "wbr") {
+                LayoutBox* brk = addChild(parentBox);
+                brk->type = LayoutType::Inline;
+                if (childStyle) applyBoxStyle(brk, *childStyle);
+                brk->lineBreak = childTag == "br" ? 1 : 2;
+                brk->positionType = 0;
+                brk->floatType = 0;
+                continue;
+            }
+
             // 1. CSS display property (highest priority)
             if (childStyle) {
                 isBlockElement = isBlockified(*childStyle, *parentBox);
@@ -3956,9 +3996,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     childTag == "address" || childTag == "details" || childTag == "summary") {
                     isBlockElement = true;
                 }
-                // <br> is inline (CSS display), but this layout has no forced
-                // break inside a line: an empty block ends the line instead
-                if (childTag == "br") isBlockElement = true;
             }
             
             if (isBlockElement) {
