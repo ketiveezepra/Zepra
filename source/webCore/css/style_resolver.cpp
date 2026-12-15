@@ -1423,11 +1423,114 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         else CSSColor::tryParse(value, style.color);
     }
     else if (property == "font-size") {
-        CSSLength len = parseLength(value);
-        if (!len.isAuto()) {
-            float parentFontSize = parentStyle ? parentStyle->fontSize : 16.0f;
-            style.fontSize = len.toPx(parentFontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
+        // Keywords (CSS Fonts 4 §2.5: medium is 16px, the scale Chrome
+        // uses), larger/smaller (x1.2), and lengths and percentages of the
+        // parent's size
+        const float parentFontSize = parentStyle ? parentStyle->fontSize : 16.0f;
+        static const std::pair<const char*, float> kSizes[] = {
+            {"xx-small", 9}, {"x-small", 10}, {"small", 13}, {"medium", 16},
+            {"large", 18}, {"x-large", 24}, {"xx-large", 32}, {"xxx-large", 48},
+        };
+        const std::string v = lowerAscii(value);
+        for (const auto& [name, px] : kSizes) {
+            if (v == name) { style.fontSize = px; return; }
         }
+        if (v == "larger") { style.fontSize = parentFontSize * 1.2f; return; }
+        if (v == "smaller") { style.fontSize = parentFontSize / 1.2f; return; }
+        CSSLength len = parseLength(value);
+        if (len.isAuto() || len.value < 0) return;
+        style.fontSize = len.isPercent()
+            ? parentFontSize * len.value / 100.0f
+            : len.toPx(parentFontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight,
+                       parentFontSize);
+    }
+    else if (property == "font") {
+        // [ <font-style> || <font-variant-css2> || <font-weight> ||
+        //   <font-stretch-css3> ]? <font-size> [ / <line-height> ]? <font-family>
+        // (CSS Fonts 4 §3.7). Every longhand not given is reset: style,
+        // variant, weight and stretch to normal, line-height to normal.
+        // The system font keywords (caption, menu, ...) take the UA font.
+        const std::string v = trimGridText(value);
+        static const char* kSystem[] = {"caption", "icon", "menu", "message-box", "small-caption", "status-bar"};
+        for (const char* name : kSystem) {
+            if (lowerAscii(v) == name) {
+                applyProperty(style, "font-style", "normal", parentStyle);
+                applyProperty(style, "font-weight", "normal", parentStyle);
+                applyProperty(style, "font-size", "13px", parentStyle);
+                applyProperty(style, "line-height", "normal", parentStyle);
+                style.fontFamily = "system-ui";
+                return;
+            }
+        }
+        // Tokens up to the family: split at spaces outside functions and
+        // quotes, with "16px/20px" also split at its slash
+        std::vector<std::pair<std::string, size_t>> tokens;  // text, where the next token starts
+        {
+            size_t i = 0;
+            while (i < v.size()) {
+                while (i < v.size() && std::isspace(static_cast<unsigned char>(v[i]))) i++;
+                if (i >= v.size()) break;
+                if (v[i] == '/') { tokens.push_back({"/", i + 1}); i++; continue; }
+                size_t start = i;
+                int depth = 0;
+                char quote = 0;
+                while (i < v.size()) {
+                    char c = v[i];
+                    if (quote) { if (c == quote) quote = 0; }
+                    else if (c == '"' || c == '\'') quote = c;
+                    else if (c == '(') depth++;
+                    else if (c == ')' && depth > 0) depth--;
+                    else if (depth == 0 && (std::isspace(static_cast<unsigned char>(c)) || c == '/' || c == ',')) break;
+                    i++;
+                }
+                if (i < v.size() && v[i] == ',') i++;
+                tokens.push_back({v.substr(start, i - start), i});
+            }
+        }
+        std::string fontStyle = "normal", weight = "normal", size, lineHeight = "normal";
+        size_t familyAt = std::string::npos;
+        int prefix = 0;
+        for (size_t t = 0; t < tokens.size(); t++) {
+            const std::string token = lowerAscii(tokens[t].first);
+            if (size.empty()) {
+                if (token == "normal") { if (++prefix > 4) return; continue; }
+                if (token == "italic" || token == "oblique") { fontStyle = token; prefix++; continue; }
+                if (token == "small-caps") { prefix++; continue; }
+                if (token == "bold" || token == "bolder" || token == "lighter") { weight = token; prefix++; continue; }
+                if (token == "ultra-condensed" || token == "extra-condensed" || token == "condensed" ||
+                    token == "semi-condensed" || token == "semi-expanded" || token == "expanded" ||
+                    token == "extra-expanded" || token == "ultra-expanded") { prefix++; continue; }
+                char* end = nullptr;
+                const double number = std::strtod(token.c_str(), &end);
+                if (end && *end == 0 && !token.empty() && number >= 1 && number <= 1000) {
+                    weight = token;
+                    prefix++;
+                    continue;
+                }
+                size = token;  // checked below
+                if (t + 1 < tokens.size() && tokens[t + 1].first == "/") {
+                    if (t + 2 >= tokens.size()) return;
+                    lineHeight = tokens[t + 2].first;
+                    t += 2;
+                }
+                familyAt = tokens[t].second;
+                break;
+            }
+        }
+        if (size.empty() || familyAt == std::string::npos) return;
+        const std::string family = trimGridText(v.substr(familyAt));
+        if (family.empty()) return;
+        // The size must be one font-size accepts
+        static const char* kSizeWords[] = {"xx-small", "x-small", "small", "medium", "large", "x-large",
+                                            "xx-large", "xxx-large", "larger", "smaller"};
+        bool sizeWord = false;
+        for (const char* w : kSizeWords) sizeWord = sizeWord || size == w;
+        if (!sizeWord && parseLength(size).isAuto()) return;
+        applyProperty(style, "font-style", fontStyle, parentStyle);
+        applyProperty(style, "font-weight", weight, parentStyle);
+        applyProperty(style, "font-size", size, parentStyle);
+        applyProperty(style, "line-height", lineHeight, parentStyle);
+        style.fontFamily = family;
     }
     else if (property == "font-family") { style.fontFamily = value; }
     else if (property == "font-weight") {

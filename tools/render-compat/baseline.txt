@@ -30,6 +30,7 @@ layout.inline-block
 layout.margin-collapse
 layout.minmax-box
 layout.percent-height
+layout.sizing-keywords
 paint.blend
 paint.gradients
 paint.outline
@@ -51,7 +52,11 @@ patterns.relative-percent
 patterns.sticky-footer
 text.decoration
 text.ellipsis
+text.inline-box
+text.justify
 text.lists
+text.overflow-wrap
 text.rtl-text
 text.text-shadow
 text.transform-variant
+text.vertical-align

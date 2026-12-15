@@ -34,6 +34,7 @@ static void (*s_gfx_rect)(float, float, float, float, uint32_t) = nullptr;
 static void (*s_gfx_border)(float, float, float, float, uint32_t, float) = nullptr;
 static void (*s_text_render)(const std::string&, float, float, uint32_t, float, const LayoutBox*) = nullptr;
 static float (*s_text_width)(const std::string&, float, const LayoutBox*) = nullptr;
+static bool (*s_font_metrics)(const LayoutBox&, float&, float&, float&) = nullptr;
 static void (*s_register_link)(float, float, float, float, const std::string&, const std::string&) = nullptr;
 static void (*s_gfx_texture)(float, float, float, float, uint32_t) = nullptr;
 static void (*s_gfx_line)(float, float, float, float, uint32_t, float) = nullptr;
@@ -1043,8 +1044,30 @@ float layoutFlowBlock(LayoutBox& box, float containingWidth, FloatContext& float
 }
 
 void contentArea(const LayoutBox& box, float& above, float& below) {
+    if (box.fontAscent > 0) {
+        above = box.fontAscent;
+        below = box.fontDescent;
+        return;
+    }
     above = box.fontSize + box.halfLeadingShift();
     below = box.lineBoxHeight() - above;
+}
+
+void setFontMetricsCallback(bool (*metrics)(const LayoutBox&, float&, float&, float&)) {
+    s_font_metrics = metrics;
+}
+
+// Every box's font metrics, from the callback
+static void applyFontMetrics(LayoutBox& box) {
+    float ascent = 0, descent = 0, gap = 0;
+    if (box.fontSize > 0 && s_font_metrics(box, ascent, descent, gap)) {
+        box.fontAscent = ascent;
+        box.fontDescent = descent;
+        box.fontLineGap = gap;
+    } else {
+        box.fontAscent = box.fontDescent = box.fontLineGap = 0;
+    }
+    for (auto& child : box.children) applyFontMetrics(child);
 }
 
 void offsetRelative(LayoutBox& box, float contentWidth, float contentHeight) {
@@ -1067,6 +1090,7 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     // Guards the stack. Component frameworks nest well past a hundred boxes;
     // each level takes one or two of these frames
     static thread_local int s_depth = 0;
+    if (s_depth == 0 && !outer && s_font_metrics) applyFontMetrics(box);
     if (++s_depth > 1024) { --s_depth; return; }
     struct DepthGuard { ~DepthGuard() { --s_depth; } } guard;
 

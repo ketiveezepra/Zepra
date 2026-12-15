@@ -305,6 +305,17 @@ private:
      */
     static std::string normalizeFamily(const std::string& name);
 
+    /**
+     * @brief The installed family a family name stands for, or "" (Linux)
+     *
+     * Asks fontconfig, and keeps its answer only where Chrome would: the
+     * family itself, a metric-compatible replacement (Arial -> Liberation
+     * Sans), or any font for the generic names sans, serif and monospace.
+     * Otherwise the next family in the CSS list is tried. Call with mutex_
+     * held; the family is normalized.
+     */
+    std::string substituteFamily(const std::string& family);
+
     bool initialized_ = false;
 
     // All registered fonts
@@ -316,6 +327,9 @@ private:
 
     // Generic family map (e.g., "sans-serif" -> "DejaVu Sans")
     std::unordered_map<std::string, std::string> genericFamilies_;
+
+    // substituteFamily()'s answers, by normalized family ("" for none)
+    std::unordered_map<std::string, std::string> substitutes_;
 
     // Default fallback font path
     std::string defaultFontPath_;

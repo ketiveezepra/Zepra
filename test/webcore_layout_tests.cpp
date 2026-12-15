@@ -2640,6 +2640,83 @@ TEST(LineHeight, SetsTheTextLineBoxHeight) {
     EXPECT_FLOAT_EQ(block.height, 60);
 }
 
+TEST(FontShorthand, SetsTheLonghandsAndResetsTheRest) {
+    StyledDoc d("<!doctype html><div id=a>x</div><div id=b>y</div><div id=c>z</div><div id=e>w</div>",
+                "div { font-style: italic; line-height: 3; }"
+                "#a { font: 16px/20px \"Liberation Sans\", Arial, sans-serif; }"
+                "#b { font: italic bold 12px Georgia, serif; }"
+                "#c { font: small-caps 600 2em/1.5 monospace; }"
+                "#e { font: 20px; }");  // no family: invalid, ignored
+    const auto* a = d.style("a");
+    EXPECT_FLOAT_EQ(a->fontSize, 16);
+    EXPECT_FLOAT_EQ(a->usedLineHeight(), 20);
+    EXPECT_EQ(a->fontFamily, "\"Liberation Sans\", Arial, sans-serif");
+    EXPECT_EQ(a->fontStyle, FontStyle::Normal);  // reset by the shorthand
+    const auto* b = d.style("b");
+    EXPECT_EQ(b->fontStyle, FontStyle::Italic);
+    EXPECT_EQ(b->fontWeight, FontWeight::Bold);
+    EXPECT_FLOAT_EQ(b->fontSize, 12);
+    EXPECT_FLOAT_EQ(b->usedLineHeight(), 0);  // reset to normal
+    EXPECT_EQ(b->fontFamily, "Georgia, serif");
+    const auto* c = d.style("c");
+    EXPECT_EQ(c->fontWeight, FontWeight::W600);
+    EXPECT_FLOAT_EQ(c->fontSize, 32);
+    EXPECT_FLOAT_EQ(c->usedLineHeight(), 48);
+    const auto* e = d.style("e");
+    EXPECT_FLOAT_EQ(e->fontSize, 16);
+    EXPECT_FLOAT_EQ(e->usedLineHeight(), 48);  // line-height: 3 still applies
+}
+
+TEST(FontSize, KeywordsAndPercentages) {
+    StyledDoc d("<!doctype html><div id=p><span id=a>a</span><span id=b>b</span><span id=c>c</span>"
+                "<span id=e>e</span></div>",
+                "#p { font-size: 20px; } #a { font-size: small; } #b { font-size: xx-large; }"
+                "#c { font-size: 150%; } #e { font-size: larger; }");
+    EXPECT_FLOAT_EQ(d.style("a")->fontSize, 13);
+    EXPECT_FLOAT_EQ(d.style("b")->fontSize, 32);
+    EXPECT_FLOAT_EQ(d.style("c")->fontSize, 30);
+    EXPECT_FLOAT_EQ(d.style("e")->fontSize, 24);
+}
+
+namespace {
+// A font with ascent 14, descent 3 and line gap 1 at 16px (Liberation Sans)
+bool sixteenPxMetrics(const LayoutBox& box, float& ascent, float& descent, float& gap) {
+    if (box.fontSize != 16) return false;
+    ascent = 14;
+    descent = 3;
+    gap = 1;
+    return true;
+}
+} // namespace
+
+TEST(FontMetrics, NormalLineHeightAndInlineBoxesComeFromTheFont) {
+    ZepraBrowser::setFontMetricsCallback(sixteenPxMetrics);
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    LayoutBox& run = addBox(block, LayoutType::Inline);
+    run.text = "aaaa";
+    ZepraBrowser::layoutBlock(block, 400, 0);
+    EXPECT_FLOAT_EQ(block.height, 18);  // ascent + descent + line gap
+
+    // line-height 20: the span's box is its content area (17), its top one
+    // pixel down (half the 3px leading, rounded down)
+    LayoutBox block2;
+    block2.type = LayoutType::Block;
+    block2.lineHeight = 20;
+    LayoutBox& span = addBox(block2, LayoutType::Inline);
+    span.lineHeight = 20;
+    span.bgColor = 0xff0000;
+    span.hasBgColor = true;
+    LayoutBox& text = addBox(span, LayoutType::Inline);
+    text.text = "aaaa";
+    text.lineHeight = 20;
+    ZepraBrowser::layoutBlock(block2, 400, 0);
+    ZepraBrowser::setFontMetricsCallback(nullptr);
+    EXPECT_FLOAT_EQ(block2.height, 20);
+    EXPECT_FLOAT_EQ(span.y, 1);
+    EXPECT_FLOAT_EQ(span.height, 17);
+}
+
 TEST(FlexLayout, ColumnItemsDoNotShrinkBelowTheirContent) {
     // body { min-height: 100vh; display: flex; flex-direction: column }
     // main { flex: 1 } holding more than the viewport: main and the column

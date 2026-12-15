@@ -4870,6 +4870,12 @@ void text(const std::string& str, float x, float y, uint32_t c, float size = 14.
     }
 }
 
+// A page box's font metrics for layout (setFontMetricsCallback)
+static bool layoutFontMetrics(const LayoutBox& box, float& ascent, float& descent, float& lineGap) {
+    auto* font = fontFor(box.fontSize, &box);
+    return font && font->verticalMetrics(box.fontSize, ascent, descent, lineGap);
+}
+
 float textWidth(const std::string& str, float size = 14.0f, const LayoutBox* style = nullptr) {
     auto* font = fontFor(size, style);
     if (font) return font->measureText(str, style ? style->letterSpacing : 0, style ? style->wordSpacing : 0);
@@ -5146,6 +5152,7 @@ static void initLayoutEngine() {
         [](float x, float y, float w, float h) { g_nxGpu.pushClip(zoomed(x, y, w, h)); },
         [] { g_nxGpu.popClip(); });
     ZepraBrowser::setCanvasPaintCallback(layout_gfx_canvas);
+    ZepraBrowser::setFontMetricsCallback(layoutFontMetrics);
     ZepraBrowser::setPolygonCallback([](const float* xy, int count, uint32_t color, uint8_t alpha) {
         std::vector<NXRender::Point> points;
         points.reserve((size_t)count);
