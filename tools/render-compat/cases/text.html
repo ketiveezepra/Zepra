@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>text</title>
+<link rel="stylesheet" href="base.css">
+<div class="origin"></div>
+<div class="case" data-case="text-indent"><p style="margin:0;text-indent:40px;width:200px" data-m>Indented first line and then <b data-m>wraps</b> over more</p></div>
+<div class="case" data-case="text-shadow"><div style="font-size:40px;line-height:50px;text-shadow:3px 3px 0 red" data-m>Shadow</div></div>
+<div class="case" data-case="overflow-wrap"><div style="width:100px;overflow-wrap:break-word;background:#eee" data-m>Donaudampfschifffahrtsgesellschaft</div><div style="width:100px;word-break:break-all;background:#eee" data-m>some longwordwithoutbreaks</div></div>
+<div class="case" data-case="line-clamp"><div style="width:150px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;background:#eee" data-m>One two three four five six seven eight nine ten eleven twelve</div></div>
+<div class="case" data-case="decoration"><div style="text-decoration:underline wavy red 2px" data-m>Wavy underline</div><div style="text-decoration:line-through" data-m>Struck</div><div style="text-decoration:underline;text-decoration-color:#0a0;text-underline-offset:5px" data-m>Offset</div></div>
+<div class="case" data-case="justify"><div style="width:200px;text-align:justify;background:#eee" data-m>The quick brown fox jumps <b data-m>over</b> the lazy dog and keeps running on</div></div>
+<div class="case" data-case="lists"><ul style="margin:0" data-m><li data-m>one</li><li>two</li></ul><ol style="margin:0;list-style:upper-roman"><li>one</li><li>two</li></ol><ol start="5" style="margin:0"><li>five</li></ol></div>
+<div class="case" data-case="counters"><style>.cn{counter-reset:s}.cn p{margin:0;counter-increment:s}.cn p::before{content:"Step " counter(s) ": "}</style><div class="cn"><p><b data-m>A</b></p><p><b data-m>B</b></p></div></div>
+<div class="case" data-case="pre-tabs"><pre style="margin:0;tab-size:4;font:16px/20px 'Liberation Mono',monospace" data-m>a	<b data-m>b</b>
+  two</pre></div>
+<div class="case" data-case="vertical-align"><div><span data-m>Base</span><sup data-m>sup</sup><sub data-m>sub</sub><span style="vertical-align:5px" data-m>up</span></div></div>
+<div class="case" data-case="ellipsis"><div style="width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:#eee" data-m>A long line that does not fit</div></div>
+<div class="case" data-case="inline-box"><div style="width:180px">Text with <span style="background:#fc0;padding:2px 8px;border:1px solid red;border-radius:4px" data-m>boxed inline span</span> wrapping <code style="background:#ddd;padding:0 4px" data-m>code</code></div></div>
+<div class="case" data-case="transform-variant"><div style="text-transform:capitalize" data-m>hello world</div><div style="font-variant:small-caps" data-m>Small Caps</div><div style="text-transform:uppercase;letter-spacing:2px" data-m><span data-m>spaced</span></div></div>
+<div class="case" data-case="rtl-text"><div dir="rtl" data-m>שלום עולם 123 abc</div><div data-m>مرحبا بالعالم</div><div data-m>नमस्ते दुनिया क्षत्रिय</div></div>
+<div class="case" data-case="complex-scripts"><div style="font:16px/24px sans-serif"><span data-m>नमस्ते दुनिया क्षत्रिय</span></div><div style="font:16px/24px sans-serif"><span data-m>বাংলা লিপি</span> <span data-m>தமிழ் எழுத்து</span></div><div style="font:16px/24px sans-serif"><span data-m>مرحبا بالعالم</span> <span data-m>ภาษาไทย</span> <span data-m>עברית</span></div></div>
+<div class="case" data-case="first-letter"><style>.fl::first-letter{font-size:40px;float:left;line-height:40px;color:red}.fl2::first-line{color:blue}</style><p class="fl" style="margin:0;width:200px" data-m>Once upon a time there was a browser engine</p><p class="fl2" style="margin:0;width:200px" data-m>First line blue and the second one is not</p></div>
+<div class="case" data-case="br-wbr"><div style="width:120px" data-m>a<br>b<br><br>c aaaaaaaa<wbr>bbbbbbbbbb</div></div>
+<script src="harness.js"></script>

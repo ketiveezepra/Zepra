@@ -208,6 +208,14 @@ if(TARGET webcore)
     endif()
     add_test(NAME WebCoreLayoutTests COMMAND webcore_layout_tests)
 
+    # Selectors, nesting, @supports, @scope and values as pages write them
+    add_executable(css_language_tests css_language_tests.cpp)
+    target_link_libraries(css_language_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(css_language_tests pthread)
+    endif()
+    add_test(NAME CssLanguageTests COMMAND css_language_tests)
+
     # <audio>/<video> for page scripts (NXMedia behind HTMLMediaElement)
     add_executable(webcore_media_tests webcore_media_tests.cpp)
     target_link_libraries(webcore_media_tests webcore GTest::gtest GTest::gtest_main)

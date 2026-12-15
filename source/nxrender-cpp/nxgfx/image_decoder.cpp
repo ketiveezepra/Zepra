@@ -13,6 +13,7 @@
 #include "../../integration/stb_image.h"
 
 namespace NXRender {
+namespace Gfx {
 
 ImageDecoder& ImageDecoder::instance() {
     static ImageDecoder decoder;
@@ -243,4 +244,5 @@ void ImageDecoder::premultiplyAlpha(DecodedImage& img) {
     }
 }
 
+} // namespace Gfx
 } // namespace NXRender

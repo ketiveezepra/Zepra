@@ -5,6 +5,7 @@
  * @brief Implementation of deferred image loading
  */
 
+#include "browser/user_agent.hpp"
 #include "lazy_image_loader.h"
 #include "data_url.hpp"
 #include "layout_engine.h"
@@ -606,10 +607,13 @@ ImageResult LazyImageLoader::loadImage(const PendingImage& pending) {
             config.followRedirects = true;
             config.maxRedirects = 10;
             config.verifySsl = true;
-            config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
+            // The page's cookies (a bot check's pass among them) go with it
+            config.useCookies = true;
+            config.userAgent = Zepra::Networking::kUserAgent;
 
             Zepra::Networking::HttpClient client(config);
             Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, pending.url);
+            request.setHeader("Accept", Zepra::Networking::kImageAccept);
             if (Zepra::WebCore::cacheDisabled()) {
                 request.setHeader("Cache-Control", "no-cache");
                 request.setHeader("Pragma", "no-cache");
@@ -706,11 +710,30 @@ ImageResult LazyImageLoader::loadImage(const PendingImage& pending) {
         std::vector<uint8_t> rgba;
         std::vector<int> delaysMs;  // animated GIF frames
         if (format == "webp") {
-            NXRender::DecodedImage image = NXRender::WebPDecoder().decode(data.data(), data.size());
+            NXRender::WebPDecoder decoder;
+            NXRender::DecodedImage image = decoder.decode(data.data(), data.size());
             if (!image.valid()) return fail("WebP decode failed", "[IMG: Decode Failed]", 0xFF0000);
             w = image.width;
             h = image.height;
-            rgba = std::move(image.pixels);
+            // An animated WebP plays like a GIF: every composited frame,
+            // within the same 64 MB
+            std::vector<NXRender::AnimationFrame> frames =
+                decoder.decodeAnimation(data.data(), data.size(), size_t(64) << 20);
+            if (frames.size() > 1) {
+                rgba.reserve((size_t)w * h * 4 * frames.size());
+                for (const NXRender::AnimationFrame& frame : frames) {
+                    if (frame.image.width != w || frame.image.height != h) break;
+                    rgba.insert(rgba.end(), frame.image.pixels.begin(), frame.image.pixels.end());
+                    int d = (int)std::lround(frame.delay * 1000);
+                    delaysMs.push_back(d <= 10 ? 100 : d);
+                }
+                if (delaysMs.size() < 2) {
+                    rgba.resize((size_t)w * h * 4);
+                    delaysMs.clear();
+                }
+            } else {
+                rgba = std::move(image.pixels);
+            }
         } else if (format == "gif") {
             // Every frame, composited by stb (disposal and transparency applied)
             int frames = 0, channels;

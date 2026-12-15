@@ -1,0 +1,7 @@
+html, body { margin: 0; padding: 0; background: #fff; }
+body { font: 16px/20px "Liberation Sans", Arial, sans-serif; color: #000; }
+.origin { position: absolute; left: 0; top: 0; width: 6px; height: 6px; background: #ff00ff; }
+.case { position: absolute; width: 340px; height: 180px; overflow: hidden; }
+.b { background: #3366cc; width: 40px; height: 30px; }
+.g { background: #33aa55; width: 40px; height: 30px; }
+.r { background: #cc3333; width: 40px; height: 30px; }

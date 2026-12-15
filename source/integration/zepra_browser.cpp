@@ -39,6 +39,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "browser/user_agent.hpp"
 #include "browser/data_url.hpp"
 #include "platform/platform_compat.h"
 #include <csignal>
@@ -603,7 +604,7 @@ struct HttpRequestOptions {
     config.follow_redirects = true;
     config.max_redirects = 10;
     config.verify_ssl = false; // Match previous behavior
-    config.user_agent = "ZepraBrowser/1.0 (NeolyxOS)";
+    config.user_agent = Zepra::Networking::kUserAgent;
     return nx_http_client_create(&config);
 }
 
@@ -851,7 +852,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         config.followRedirects = true;
         config.maxRedirects = 10;
         config.verifySsl = true;  // reject untrusted or mismatched certificates
-        config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
+        config.userAgent = Zepra::Networking::kUserAgent;
         config.useCookies = true;
         
         Zepra::Networking::HttpClient client(config);
@@ -1051,7 +1052,7 @@ std::vector<uint8_t> httpGetBinary(const std::string& url) {
         config.followRedirects = true;
         config.maxRedirects = 10;
         config.verifySsl = true;
-        config.userAgent = "ZepraBrowser/1.0 (NeolyxOS)";
+        config.userAgent = Zepra::Networking::kUserAgent;
         
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, url);
@@ -1251,7 +1252,11 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
     switch (css.unit) {
         case CU::Auto:    return LL::autoVal();
         case CU::Px:      return LL::px(css.value);
-        case CU::Percent: { LL pct = LL::pct(css.value); pct.offset = css.pxOffset; return pct; }
+        case CU::Percent: { LL pct = LL::pct(css.value); pct.offset = css.pxOffset; pct.math = css.math; return pct; }
+        case CU::MinContent: return {0, LL::Unit::MinContent};
+        case CU::MaxContent: return {0, LL::Unit::MaxContent};
+        case CU::FitContent: return {0, LL::Unit::FitContent};
+        case CU::Stretch:    return {0, LL::Unit::Stretch};
         case CU::Em:      return {css.value, LL::Unit::Em};
         case CU::Rem:     return {css.value, LL::Unit::Rem};
         case CU::Vw:      return {css.value, LL::Unit::Vw};
@@ -1593,6 +1598,7 @@ static void syncPageStyleSheets();
 static float pageViewportHeight();
 
 static void rebuildLayoutTreeOnce();
+static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style);
 
 // Restyles and rebuilds the box tree. CSS animations and transitions follow
 // the new styles; when that changes values other than opacity and
@@ -1659,89 +1665,20 @@ static void rebuildLayoutTreeOnce() {
     if (g_document->body()) {
         const CSSComputedStyle* bodyStyle = g_cssEngine->getComputedStyle(g_document->body());
         if (bodyStyle) {
-            // Background
-            if (!bodyStyle->backgroundColor.isTransparent()) {
-                g_layoutRoot->bgColor = cssColorToRGB(bodyStyle->backgroundColor);
-                g_layoutRoot->bgAlpha = bodyStyle->backgroundColor.a;
-                g_layoutRoot->hasBgColor = true;
-            }
-            if (!bodyStyle->backgroundImage.empty() && bodyStyle->backgroundImage != "none") {
-                setBackgroundImage(g_layoutRoot.get(), *bodyStyle);
-            }
-            
-            // Typography
-            g_layoutRoot->color = cssColorToRGB(bodyStyle->color);
-            g_layoutRoot->fontSize = bodyStyle->fontSize;
-            
-            // Margins (clamp negative body margins — root is the viewport ICB)
-            g_layoutRoot->marginTop = std::max(0.0f, bodyStyle->marginTop.isAuto() ? 0.0f : bodyStyle->marginTop.value);
-            g_layoutRoot->marginBottom = std::max(0.0f, bodyStyle->marginBottom.isAuto() ? 0.0f : bodyStyle->marginBottom.value);
-            g_layoutRoot->marginLeft = std::max(0.0f, bodyStyle->marginLeft.isAuto() ? 0.0f : bodyStyle->marginLeft.value);
-            g_layoutRoot->marginRight = std::max(0.0f, bodyStyle->marginRight.isAuto() ? 0.0f : bodyStyle->marginRight.value);
-            
-            // Padding — always use CSS values when computed style exists
-            g_layoutRoot->paddingTop = bodyStyle->paddingTop.value;
-            g_layoutRoot->paddingBottom = bodyStyle->paddingBottom.value;
-            g_layoutRoot->paddingLeft = bodyStyle->paddingLeft.value;
-            g_layoutRoot->paddingRight = bodyStyle->paddingRight.value;
-            deferBoxModelLengths(g_layoutRoot.get(), *bodyStyle);
-            
-            // Dimensions
-            g_layoutRoot->cssWidth = cssToLayout(bodyStyle->width);
-            g_layoutRoot->cssHeight = cssToLayout(bodyStyle->height);
-            g_layoutRoot->cssMinWidth = cssToLayout(bodyStyle->minWidth);
-            g_layoutRoot->cssMinHeight = cssToLayout(bodyStyle->minHeight);
-            g_layoutRoot->cssMaxWidth = cssToLayout(bodyStyle->maxWidth);
-            g_layoutRoot->cssMaxHeight = cssToLayout(bodyStyle->maxHeight);
-            
-            // Border
-            g_layoutRoot->borderTop = bodyStyle->borderTopWidth;
-            g_layoutRoot->borderRight = bodyStyle->borderRightWidth;
-            g_layoutRoot->borderBottom = bodyStyle->borderBottomWidth;
-            g_layoutRoot->borderLeft = bodyStyle->borderLeftWidth;
-            if (bodyStyle->borderTopWidth > 0)
-                g_layoutRoot->borderColor = cssColorToRGB(bodyStyle->borderTopColor);
-            g_layoutRoot->borderRadius = bodyStyle->borderTopLeftRadius;
-            
-            // Visual
-            g_layoutRoot->opacity = bodyStyle->opacity;
-            g_layoutRoot->overflowHidden = (bodyStyle->overflowX == OverflowValue::Hidden ||
-                                            bodyStyle->overflowY == OverflowValue::Hidden);
-            g_layoutRoot->visibilityHidden = (bodyStyle->visibility == Visibility::Hidden);
-            
-            // Text alignment
-            if (bodyStyle->textAlign == TextAlign::Center) g_layoutRoot->textAlign = 1;
-            else if (bodyStyle->textAlign == TextAlign::Right) g_layoutRoot->textAlign = 2;
-            
-            // Display: flex on body
-            if (bodyStyle->display == DisplayValue::Flex || bodyStyle->display == DisplayValue::InlineFlex) {
-                g_layoutRoot->type = LayoutType::Flex;
-                using namespace Zepra::WebCore;
-                if (bodyStyle->flexDirection == FlexDirection::Column ||
-                    bodyStyle->flexDirection == FlexDirection::ColumnReverse)
-                    g_layoutRoot->flexDirection = (bodyStyle->flexDirection == FlexDirection::ColumnReverse) ? 3 : 1;
-                else if (bodyStyle->flexDirection == FlexDirection::RowReverse)
-                    g_layoutRoot->flexDirection = 2;
-                g_layoutRoot->flexWrap = bodyStyle->flexWrap;
-                g_layoutRoot->wrapReverse = bodyStyle->wrapReverse;
-                g_layoutRoot->gap = bodyStyle->gap.value;
-                switch (bodyStyle->justifyContent) {
-                    case JustifyAlign::FlexEnd: case JustifyAlign::End: g_layoutRoot->justifyContent = 1; break;
-                    case JustifyAlign::Center: g_layoutRoot->justifyContent = 2; break;
-                    case JustifyAlign::SpaceBetween: g_layoutRoot->justifyContent = 3; break;
-                    case JustifyAlign::SpaceAround: g_layoutRoot->justifyContent = 4; break;
-                    case JustifyAlign::SpaceEvenly: g_layoutRoot->justifyContent = 5; break;
-                    default: g_layoutRoot->justifyContent = 0; break;
-                }
-                switch (bodyStyle->alignItems) {
-                    case JustifyAlign::FlexStart: case JustifyAlign::Start: g_layoutRoot->alignItems = 1; break;
-                    case JustifyAlign::FlexEnd: case JustifyAlign::End: g_layoutRoot->alignItems = 2; break;
-                    case JustifyAlign::Center: g_layoutRoot->alignItems = 3; break;
-                    case JustifyAlign::Baseline: g_layoutRoot->alignItems = 4; break;
-                    default: g_layoutRoot->alignItems = 0; break;
-                }
-            }
-            
+            LayoutBox* root = g_layoutRoot.get();
+            applyBoxStyle(root, *bodyStyle);
+            if (root->type == LayoutType::InlineBlock) root->type = LayoutType::Block;
+            // The canvas shows its background, and the viewport its overflow
+            root->overflowX = root->overflowY = ZepraBrowser::kOverflowVisible;
+            root->opacity = bodyStyle->opacity;
+            root->floatType = root->clearType = 0;
+            // Margins (clamp negative body margins: root is the initial containing block)
+            root->marginTop = std::max(0.0f, root->marginTop);
+            root->marginBottom = std::max(0.0f, root->marginBottom);
+            root->marginLeft = std::max(0.0f, root->marginLeft);
+            root->marginRight = std::max(0.0f, root->marginRight);
+            root->marginTopAuto = root->marginBottomAuto = false;
+
             // Debug: body computed style
             // Removed Body CSS and LayoutRoot debug logging for performance
         }
@@ -2684,6 +2621,21 @@ static LayoutBox* wrapInAnonymousBox(LayoutBox* parent, std::list<LayoutBox>::it
     return &box;
 }
 
+// Each run of text directly in a flex or grid container is an anonymous
+// item (CSS Flexbox 1 §4); its elements are all block-level
+static void wrapItemText(LayoutBox* container, const CSSComputedStyle* style) {
+    auto& kids = container->children;
+    for (auto it = kids.begin(); it != kids.end();) {
+        if (it->type != LayoutType::Inline) { ++it; continue; }
+        auto end = it;
+        while (end != kids.end() && end->type == LayoutType::Inline) ++end;
+        LayoutBox* item = wrapInAnonymousBox(container, it, end, LayoutType::Block, style);
+        item->rtl = container->rtl;
+        item->noWrap = container->noWrap;
+        it = end;
+    }
+}
+
 // X11 headers define None as a macro
 #pragma push_macro("None")
 #undef None
@@ -2727,6 +2679,332 @@ static void fixupTableChildren(LayoutBox* parent, const CSSComputedStyle* style)
 }
 
 #pragma pop_macro("None")
+
+// aspect-ratio: [ auto || <ratio> ] as width / height, 0 for none. Replaced
+// elements with `auto` keep their own ratio once they have one
+static float aspectRatioOf(const std::string& value, bool replaced) {
+    if (value.empty()) return 0;
+    if (replaced && value.find("auto") != std::string::npos) return 0;
+    const char* p = value.c_str();
+    while (*p && !std::isdigit((unsigned char)*p) && *p != '.') p++;
+    char* end = nullptr;
+    float w = std::strtof(p, &end);
+    if (end == p) return 0;
+    float h = 1;
+    while (*end == ' ') end++;
+    if (*end == '/') {
+        const char* q = end + 1;
+        h = std::strtof(q, &end);
+        if (end == q) return 0;
+    }
+    return w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h) ? w / h : 0;
+}
+
+// Everything a box takes from its element's (or pseudo-element's) computed
+// style, whatever the kind of element: an <img>, a ::before and a <div> are
+// sized, positioned, floated and painted by the same properties
+static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
+    using namespace Zepra::WebCore;
+    box->fontSize = style.fontSize;
+    box->lineHeight = style.usedLineHeight();
+    box->color = cssColorToRGB(style.color);
+    box->colorAlpha = style.color.a;
+    box->fontWeight = static_cast<int>(style.fontWeight);
+    box->fontFamily = style.fontFamily;
+    box->bold = (box->fontWeight >= 600);
+    box->italic = (style.fontStyle == FontStyle::Italic);
+    box->textDecoration = style.textDecoration;
+    
+    if (!style.backgroundColor.isTransparent()) {
+        box->bgColor = cssColorToRGB(style.backgroundColor);
+        box->bgAlpha = style.backgroundColor.a;
+        box->hasBgColor = true;
+    }
+    if (!style.backgroundImage.empty() && style.backgroundImage != "none") {
+        setBackgroundImage(box, style);
+    }
+    setMaskImage(box, style);
+    
+    // Margins — transfer values and detect auto for centering
+    box->marginTop = style.marginTop.isAuto() ? 0 : style.marginTop.value;
+    box->marginBottom = style.marginBottom.isAuto() ? 0 : style.marginBottom.value;
+    box->marginLeft = style.marginLeft.isAuto() ? 0 : style.marginLeft.value;
+    box->marginRight = style.marginRight.isAuto() ? 0 : style.marginRight.value;
+    box->marginLeftAuto = style.marginLeft.isAuto();
+    box->marginRightAuto = style.marginRight.isAuto();
+    box->marginTopAuto = style.marginTop.isAuto();
+    box->marginBottomAuto = style.marginBottom.isAuto();
+    
+    box->noWrap = style.whiteSpace == "nowrap" || style.whiteSpace == "pre";
+
+    // Padding
+    box->paddingTop = style.paddingTop.value;
+    box->paddingBottom = style.paddingBottom.value;
+    box->paddingLeft = style.paddingLeft.value;
+    box->paddingRight = style.paddingRight.value;
+    deferBoxModelLengths(box, style);
+    
+    // Dimensions — store raw CSSLength for deferred resolution in layoutBlock
+    box->cssWidth = cssToLayout(style.width);
+    box->cssHeight = cssToLayout(style.height);
+    
+    // Min/max constraints
+    box->cssMinWidth = cssToLayout(style.minWidth);
+    box->cssMinHeight = cssToLayout(style.minHeight);
+    box->cssMaxWidth = cssToLayout(style.maxWidth);
+    box->cssMaxHeight = cssToLayout(style.maxHeight);
+    
+    // Border
+    box->borderTop = style.borderTopWidth;
+    box->borderRight = style.borderRightWidth;
+    box->borderBottom = style.borderBottomWidth;
+    box->borderLeft = style.borderLeftWidth;
+    if (style.borderTopWidth > 0 || style.borderRightWidth > 0 ||
+        style.borderBottomWidth > 0 || style.borderLeftWidth > 0) {
+        Zepra::WebCore::CSSColor borderColor = usedBorderColor(style);
+        box->borderColor = cssColorToRGB(borderColor);
+        box->borderVisible = borderColor.a > 0;
+        box->borderAlpha = borderColor.a;
+        box->borderStyle = usedBorderStyle(style);
+    }
+    box->borderRadius = style.borderTopLeftRadius;
+    box->blendMode = (uint8_t)ZepraBrowser::parseBlendMode(style.mixBlendMode);
+    box->bgClipText = style.backgroundClipText;
+    box->boxShadow = style.boxShadow;
+    setOutline(box, style);
+    box->borderRadiusPercent = style.borderTopLeftRadiusPercent;
+    
+    // Visual
+    box->opacity = style.opacity;
+    setTransform(box, style);
+    box->backdropBlur = backdropBlurOf(style.backdropFilter);
+    box->overflowHidden = (style.overflowX == OverflowValue::Hidden || 
+                                style.overflowY == OverflowValue::Hidden);
+    // Clipping and scrolling (overflow other than visible): the
+    // element's box is a scroll container (see layout_engine.h)
+    box->overflowX = overflowKind(style.overflowX);
+    box->overflowY = overflowKind(style.overflowY);
+    box->visibilityHidden = (style.visibility == Visibility::Hidden);
+    box->boxSizing = (style.boxSizing == Zepra::WebCore::BoxSizing::BorderBox) ? 1 : 0;
+    
+    // CSS Positioning
+    switch (style.position) {
+        case PositionValue::Static:   box->positionType = 0; break;
+        case PositionValue::Relative: box->positionType = 1; break;
+        case PositionValue::Absolute: box->positionType = 2; break;
+        case PositionValue::Fixed:    box->positionType = 3; break;
+        case PositionValue::Sticky:   box->positionType = 4; break;
+    }
+    
+    // Inset offsets (resolve to px and store as LayoutLength{value, Px})
+    if (!style.top.isAuto()) box->cssTop = cssToLayout(style.top);
+    if (!style.right.isAuto()) box->cssRight = cssToLayout(style.right);
+    if (!style.bottom.isAuto()) box->cssBottom = cssToLayout(style.bottom);
+    if (!style.left.isAuto()) box->cssLeft = cssToLayout(style.left);
+    box->zIndex = style.zIndex;
+    box->zIndexAuto = style.zIndexAuto;
+    applyClipRect(box, style);
+    
+    // Float
+    box->floatType = style.cssFloat;
+    box->clearType = style.cssClear;
+    
+    // Text alignment
+    if (style.textAlign == TextAlign::Center) box->textAlign = 1;
+    else if (style.textAlign == TextAlign::Right) box->textAlign = 2;
+    else box->textAlign = 0;
+    
+    // Display type overrides
+    if (style.display == DisplayValue::Flex || style.display == DisplayValue::InlineFlex) {
+        box->type = LayoutType::Flex;
+        using namespace Zepra::WebCore;
+
+        // Direction: 0=row, 1=column, 2=row-reverse, 3=column-reverse
+        switch (style.flexDirection) {
+            case FlexDirection::Row:           box->flexDirection = 0; break;
+            case FlexDirection::Column:        box->flexDirection = 1; break;
+            case FlexDirection::RowReverse:    box->flexDirection = 2; break;
+            case FlexDirection::ColumnReverse: box->flexDirection = 3; break;
+        }
+
+        // Wrap
+        box->flexWrap = style.flexWrap;
+        box->wrapReverse = style.wrapReverse;
+
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+
+        // justify-content
+        switch (style.justifyContent) {
+            case JustifyAlign::FlexEnd: case JustifyAlign::End: box->justifyContent = 1; break;
+            case JustifyAlign::Center: box->justifyContent = 2; break;
+            case JustifyAlign::SpaceBetween: box->justifyContent = 3; break;
+            case JustifyAlign::SpaceAround: box->justifyContent = 4; break;
+            case JustifyAlign::SpaceEvenly: box->justifyContent = 5; break;
+            default: box->justifyContent = 0; break;
+        }
+        // align-items
+        switch (style.alignItems) {
+            case JustifyAlign::FlexStart: case JustifyAlign::Start: box->alignItems = 1; break;
+            case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignItems = 2; break;
+            case JustifyAlign::Center: box->alignItems = 3; break;
+            case JustifyAlign::Baseline: box->alignItems = 4; break;
+            default: box->alignItems = 0; break; // stretch
+        }
+        // align-content (multi-line)
+        switch (style.alignContent) {
+            case JustifyAlign::FlexStart: case JustifyAlign::Start: box->alignContent = 1; break;
+            case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignContent = 2; break;
+            case JustifyAlign::Center: box->alignContent = 3; break;
+            case JustifyAlign::SpaceBetween: box->alignContent = 4; break;
+            case JustifyAlign::SpaceAround: box->alignContent = 5; break;
+            default: box->alignContent = 0; break; // stretch
+        }
+    } else if (style.display == DisplayValue::Grid ||
+               style.display == DisplayValue::InlineGrid) {
+        box->type = LayoutType::Grid;
+        using namespace Zepra::WebCore;
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        box->gridTemplateColumns = style.gridTemplateColumns;
+        box->gridTemplateRows = style.gridTemplateRows;
+        box->gridTemplateAreas = style.gridTemplateAreas;
+        box->gridAutoColumns = style.gridAutoColumns;
+        box->gridAutoRows = style.gridAutoRows;
+        box->gridAutoFlowColumn = style.gridAutoFlowColumn;
+        box->gridAutoFlowDense = style.gridAutoFlowDense;
+        // justify-content: 0 normal (auto tracks stretch), then as flex; 6 = start
+        switch (style.justifyContent) {
+            case JustifyAlign::FlexEnd: case JustifyAlign::End: box->justifyContent = 1; break;
+            case JustifyAlign::Center: box->justifyContent = 2; break;
+            case JustifyAlign::SpaceBetween: box->justifyContent = 3; break;
+            case JustifyAlign::SpaceAround: box->justifyContent = 4; break;
+            case JustifyAlign::SpaceEvenly: box->justifyContent = 5; break;
+            default: box->justifyContent = style.justifyContentNormal ? 0 : 6; break;
+        }
+        auto selfAlign = [](JustifyAlign a) {
+            switch (a) {
+                case JustifyAlign::FlexStart: case JustifyAlign::Start: case JustifyAlign::Baseline: return 1;
+                case JustifyAlign::FlexEnd: case JustifyAlign::End: return 2;
+                case JustifyAlign::Center: return 3;
+                default: return 0;
+            }
+        };
+        box->alignItems = selfAlign(style.alignItems);
+        box->justifyItems = selfAlign(style.justifyItems);
+        switch (style.alignContent) {
+            case JustifyAlign::FlexStart: case JustifyAlign::Start: box->alignContent = 1; break;
+            case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignContent = 2; break;
+            case JustifyAlign::Center: box->alignContent = 3; break;
+            case JustifyAlign::SpaceBetween: box->alignContent = 4; break;
+            case JustifyAlign::SpaceAround: box->alignContent = 5; break;
+            case JustifyAlign::SpaceEvenly: box->alignContent = 6; break;
+            default: box->alignContent = 0; break;
+        }
+    } else if (style.display == DisplayValue::InlineBlock) {
+        box->type = LayoutType::InlineBlock;
+    }
+    box->alignChildren = style.legacyAlign;
+
+    // Flex item properties — applied to ALL children of flex containers.
+    // The parent type isn't known here, so always store these; they're
+    // only consumed when the parent is LayoutType::Flex.
+    box->flexGrow = style.flexGrow;
+    box->flexShrink = style.flexShrink;
+    box->flexBasis = cssToLayout(style.flexBasis);
+    box->order = style.order;
+    // align-self: map to int (-1=auto, 0=stretch, 1=start, 2=end, 3=center)
+    switch (style.alignSelf) {
+        case JustifyAlign::Stretch: box->alignSelf = 0; break;
+        case JustifyAlign::FlexStart: case JustifyAlign::Start: box->alignSelf = 1; break;
+        case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignSelf = 2; break;
+        case JustifyAlign::Center: box->alignSelf = 3; break;
+        case JustifyAlign::Baseline: box->alignSelf = 4; break;
+        default: box->alignSelf = -1; break; // auto = inherit from parent
+    }
+    // Grid item placement, consumed when the parent is LayoutType::Grid
+    box->gridColumnStart = style.gridColumnStart;
+    box->gridColumnEnd = style.gridColumnEnd;
+    box->gridRowStart = style.gridRowStart;
+    box->gridRowEnd = style.gridRowEnd;
+    switch (style.justifySelf) {
+        case JustifyAlign::Stretch: box->justifySelf = 0; break;
+        case JustifyAlign::FlexStart: case JustifyAlign::Start: case JustifyAlign::Baseline: box->justifySelf = 1; break;
+        case JustifyAlign::FlexEnd: case JustifyAlign::End: box->justifySelf = 2; break;
+        case JustifyAlign::Center: box->justifySelf = 3; break;
+        default: box->justifySelf = -1; break;
+    }
+
+    box->letterSpacing = style.letterSpacing;
+    box->wordSpacing = style.wordSpacing;
+    box->rtl = style.rtl;
+    box->aspectRatio = aspectRatioOf(style.aspectRatio, box->isImage);
+    // What else holds absolutely positioned descendants (Filter Effects 1
+    // §5, CSS Containment 2 §3.2, CSS Will Change 1 §3)
+    auto named = [](const std::string& list, std::initializer_list<const char*> names) {
+        for (const char* name : names)
+            if (list.find(name) != std::string::npos) return true;
+        return false;
+    };
+    box->absoluteContainer = (!style.filter.empty() && style.filter != "none") ||
+                             (!style.backdropFilter.empty() && style.backdropFilter != "none") ||
+                             (!style.perspective.empty() && style.perspective != "none") ||
+                             named(style.contain, {"layout", "paint", "strict", "content"}) ||
+                             named(style.willChange, {"transform", "filter", "perspective"});
+}
+
+// Blockification (CSS Display 3 §2.7): flex and grid items, floats and
+// absolutely positioned boxes are block-level whatever their display says.
+// Otherwise the inline-* types are placed on a line
+static bool isBlockified(const CSSComputedStyle& style, const LayoutBox& parent) {
+    return parent.type == LayoutType::Flex || parent.type == LayoutType::Grid || style.cssFloat != 0 ||
+           style.position == PositionValue::Absolute || style.position == PositionValue::Fixed;
+}
+
+// Leaves an inline box only what applies to one: no sizes, vertical
+// margins, transform or overflow (CSS 2.1 §10.3.1, CSS Transforms 1 §3)
+static void makeInlineBox(LayoutBox* box) {
+    box->type = LayoutType::Inline;
+    box->cssWidth = box->cssHeight = box->cssMinWidth = box->cssMinHeight = box->cssMaxWidth = box->cssMaxHeight =
+        ZepraBrowser::LayoutLength::none();
+    box->aspectRatio = 0;
+    box->marginTop = box->marginBottom = 0;
+    box->cssMargin[0] = box->cssMargin[2] = ZepraBrowser::LayoutLength::none();
+    box->marginTopAuto = box->marginBottomAuto = box->marginLeftAuto = box->marginRightAuto = false;
+    box->textAlign = box->alignChildren = 0;
+    box->transform.clear();
+    box->overflowHidden = false;
+    box->overflowX = box->overflowY = ZepraBrowser::kOverflowVisible;
+}
+
+// Whether display puts the box on lines of its own
+static bool isBlockOutside(const CSSComputedStyle& style) {
+    switch (style.display) {
+        case DisplayValue::Inline: case DisplayValue::InlineBlock: case DisplayValue::InlineFlex:
+        case DisplayValue::InlineGrid: case DisplayValue::InlineTable:
+            return false;
+        default:
+            return true;
+    }
+}
+
+static void placeInFlow(LayoutBox* box, const CSSComputedStyle& style, const LayoutBox& parent) {
+    const bool outOfFlow = box->positionType == 2 || box->positionType == 3;
+    // An absolutely positioned box or a flex or grid item does not float
+    if (outOfFlow || parent.type == LayoutType::Flex || parent.type == LayoutType::Grid) box->floatType = 0;
+    const DisplayValue d = style.display;
+    const bool inlineOutside = d == DisplayValue::Inline || d == DisplayValue::InlineBlock || d == DisplayValue::InlineFlex ||
+                               d == DisplayValue::InlineGrid || d == DisplayValue::InlineTable;
+    box->staticInline = outOfFlow && inlineOutside;
+    if (isBlockified(style, parent)) {
+        box->inlineLevel = false;
+        if (box->type == LayoutType::InlineBlock || box->type == LayoutType::Inline) box->type = LayoutType::Block;
+    } else {
+        box->inlineLevel = inlineOutside && isBlockLevel(box->type);
+    }
+    // Only block-level boxes clear
+    if (inlineOutside && !box->floatType) box->clearType = 0;
+}
 
 // The text a ::before/::after `content` value generates: its strings (CSS
 // escapes such as "\f101" decoded, the icon fonts' way) and attr(name)
@@ -2822,90 +3100,20 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     LayoutBox* box = addChild(parentBox);
     g_layoutOwner = savedOwner;
 
-    // Absolutely positioned and floated boxes are blockified (CSS 2.1 §9.7);
-    // an absolutely positioned one does not float
-    const bool outOfFlow = ps->position == PositionValue::Absolute || ps->position == PositionValue::Fixed;
-    const bool floated = ps->cssFloat != 0 && !outOfFlow;
-    const DisplayValue d = ps->display;
-    const bool blockLevel = outOfFlow || floated || d == DisplayValue::Block || d == DisplayValue::Table ||
-                            d == DisplayValue::ListItem || d == DisplayValue::Flex || d == DisplayValue::Grid ||
-                            d == DisplayValue::TableCaption;
-    const bool inlineBlock = !blockLevel && (d == DisplayValue::InlineBlock || d == DisplayValue::InlineFlex ||
-                                             d == DisplayValue::InlineGrid || d == DisplayValue::InlineTable);
-    box->type = blockLevel ? LayoutType::Block : inlineBlock ? LayoutType::InlineBlock : LayoutType::Inline;
-    box->floatType = floated ? ps->cssFloat : 0;
-    box->clearType = blockLevel && !outOfFlow ? ps->cssClear : 0;
-    switch (ps->position) {
-        case PositionValue::Static:   box->positionType = 0; break;
-        case PositionValue::Relative: box->positionType = 1; break;
-        case PositionValue::Absolute: box->positionType = 2; break;
-        case PositionValue::Fixed:    box->positionType = 3; break;
-        case PositionValue::Sticky:   box->positionType = 4; break;
+    applyBoxStyle(box, *ps);
+    switch (ps->display) {
+        case DisplayValue::Flex: case DisplayValue::InlineFlex: case DisplayValue::Grid: case DisplayValue::InlineGrid:
+        case DisplayValue::InlineBlock:
+            break;
+        case DisplayValue::Inline:
+            makeInlineBox(box);
+            break;
+        default:
+            box->type = LayoutType::Block;
+            break;
     }
-    if (!ps->top.isAuto()) box->cssTop = cssToLayout(ps->top);
-    if (!ps->right.isAuto()) box->cssRight = cssToLayout(ps->right);
-    if (!ps->bottom.isAuto()) box->cssBottom = cssToLayout(ps->bottom);
-    if (!ps->left.isAuto()) box->cssLeft = cssToLayout(ps->left);
-    box->zIndex = ps->zIndex;
-    box->zIndexAuto = ps->zIndexAuto;
-
-    box->fontSize = ps->fontSize;
-    box->lineHeight = ps->usedLineHeight();
-    box->color = cssColorToRGB(ps->color);
-    box->colorAlpha = ps->color.a;
-    box->fontWeight = static_cast<int>(ps->fontWeight);
-    box->fontFamily = ps->fontFamily;
-    box->bold = box->fontWeight >= 600;
-    box->italic = ps->fontStyle == FontStyle::Italic;
-    box->textDecoration = ps->textDecoration;
-    box->letterSpacing = ps->letterSpacing;
+    placeInFlow(box, *ps, *parentBox);
     box->noWrap = true;   // a generated glyph or label does not break
-    box->visibilityHidden = ps->visibility == Visibility::Hidden;
-    if (!ps->backgroundColor.isTransparent()) {
-        box->bgColor = cssColorToRGB(ps->backgroundColor);
-        box->bgAlpha = ps->backgroundColor.a;
-        box->hasBgColor = true;
-    }
-    if (!ps->backgroundImage.empty() && ps->backgroundImage != "none") setBackgroundImage(box, *ps);
-    setMaskImage(box, *ps);
-
-    // Box geometry (margins, padding and borders: an inline run takes its
-    // horizontal ones, a block or inline-block all of them)
-    box->marginTop = ps->marginTop.isAuto() ? 0 : ps->marginTop.value;
-    box->marginBottom = ps->marginBottom.isAuto() ? 0 : ps->marginBottom.value;
-    box->marginLeft = ps->marginLeft.isAuto() ? 0 : ps->marginLeft.value;
-    box->marginRight = ps->marginRight.isAuto() ? 0 : ps->marginRight.value;
-    box->marginLeftAuto = ps->marginLeft.isAuto();
-    box->marginRightAuto = ps->marginRight.isAuto();
-    box->paddingTop = ps->paddingTop.value;
-    box->paddingBottom = ps->paddingBottom.value;
-    box->paddingLeft = ps->paddingLeft.value;
-    box->paddingRight = ps->paddingRight.value;
-    deferBoxModelLengths(box, *ps);
-    box->borderTop = ps->borderTopWidth;
-    box->borderRight = ps->borderRightWidth;
-    box->borderBottom = ps->borderBottomWidth;
-    box->borderLeft = ps->borderLeftWidth;
-    if (ps->borderTopWidth > 0 || ps->borderRightWidth > 0 || ps->borderBottomWidth > 0 || ps->borderLeftWidth > 0) {
-        Zepra::WebCore::CSSColor borderColor = usedBorderColor(*ps);
-        box->borderColor = cssColorToRGB(borderColor);
-        box->borderVisible = borderColor.a > 0;
-        box->borderAlpha = borderColor.a;
-        box->borderStyle = usedBorderStyle(*ps);
-    }
-    box->borderRadius = ps->borderTopLeftRadius;
-    box->borderRadiusPercent = ps->borderTopLeftRadiusPercent;
-    box->opacity = ps->opacity;
-    box->boxSizing = ps->boxSizing == Zepra::WebCore::BoxSizing::BorderBox ? 1 : 0;
-    if (box->type != LayoutType::Inline) {
-        box->cssWidth = cssToLayout(ps->width);
-        box->cssHeight = cssToLayout(ps->height);
-        box->cssMinHeight = cssToLayout(ps->minHeight);
-        if (!ps->width.isAuto() && ps->width.value > 0 && ps->width.unit == Zepra::WebCore::CSSLength::Unit::Px)
-            box->width = ps->width.value;
-        if (!ps->height.isAuto() && ps->height.value > 0 && ps->height.unit == Zepra::WebCore::CSSLength::Unit::Px)
-            box->height = ps->height.value;
-    }
 
     // White space collapses as in any text (content: " " is an empty line)
     const bool preserveSpace = ps->whiteSpace == "pre" || ps->whiteSpace == "pre-wrap" ||
@@ -3625,34 +3833,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (const CSSComputedStyle* imgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                         // width/height from CSS or the width/height attributes;
                         // layout sizes the box from these and the natural size
-                        imgBox->cssWidth = cssToLayout(imgStyle->width);
-                        imgBox->cssHeight = cssToLayout(imgStyle->height);
-                        imgBox->cssMinWidth = cssToLayout(imgStyle->minWidth);
-                        imgBox->cssMaxWidth = cssToLayout(imgStyle->maxWidth);
-                        imgBox->cssMinHeight = cssToLayout(imgStyle->minHeight);
-                        imgBox->cssMaxHeight = cssToLayout(imgStyle->maxHeight);
-                        imgBox->fontSize = imgStyle->fontSize;
-                        imgBox->marginTop = imgStyle->marginTop.isAuto() ? 0 : imgStyle->marginTop.value;
-                        imgBox->marginBottom = imgStyle->marginBottom.isAuto() ? 0 : imgStyle->marginBottom.value;
-                        imgBox->marginLeft = imgStyle->marginLeft.isAuto() ? 0 : imgStyle->marginLeft.value;
-                        imgBox->marginRight = imgStyle->marginRight.isAuto() ? 0 : imgStyle->marginRight.value;
-                        imgBox->floatType = imgStyle->cssFloat;
-                        imgBox->clearType = imgStyle->cssClear;
-                        // Padding and border surround the image; with
-                        // box-sizing: border-box they come out of its size
-                        imgBox->paddingTop = imgStyle->paddingTop.value;
-                        imgBox->paddingRight = imgStyle->paddingRight.value;
-                        imgBox->paddingBottom = imgStyle->paddingBottom.value;
-                        imgBox->paddingLeft = imgStyle->paddingLeft.value;
-                        deferBoxModelLengths(imgBox, *imgStyle);
-                        imgBox->borderTop = imgStyle->borderTopWidth;
-                        imgBox->borderRight = imgStyle->borderRightWidth;
-                        imgBox->borderBottom = imgStyle->borderBottomWidth;
-                        imgBox->borderLeft = imgStyle->borderLeftWidth;
-                        if (imgBox->borderTop > 0 || imgBox->borderRight > 0 || imgBox->borderBottom > 0 ||
-                            imgBox->borderLeft > 0)
-                            imgBox->borderColor = cssColorToRGB(imgStyle->borderTopColor);
-                        imgBox->boxSizing = imgStyle->boxSizing == Zepra::WebCore::BoxSizing::BorderBox ? 1 : 0;
+                        applyBoxStyle(imgBox, *imgStyle);
+                        imgBox->type = isBlockOutside(*imgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
+                        placeInFlow(imgBox, *imgStyle, *parentBox);
+                        imgBox->color = 0xAAAAAA;
                     }
 
                     ZepraBrowser::g_lazyImageLoader.queueImage(imgBox, src, 0, g_activeTabId);
@@ -3680,32 +3864,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 canvasBox->naturalHeight = Zepra::WebCore::CanvasRegistry::attributeSize(childElement, "height");
                 }
                 if (const CSSComputedStyle* cs = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
-                    canvasBox->cssWidth = cssToLayout(cs->width);
-                    canvasBox->cssHeight = cssToLayout(cs->height);
-                    canvasBox->cssMinWidth = cssToLayout(cs->minWidth);
-                    canvasBox->cssMaxWidth = cssToLayout(cs->maxWidth);
-                    canvasBox->cssMinHeight = cssToLayout(cs->minHeight);
-                    canvasBox->cssMaxHeight = cssToLayout(cs->maxHeight);
-                    canvasBox->fontSize = cs->fontSize;
-                    canvasBox->marginTop = cs->marginTop.isAuto() ? 0 : cs->marginTop.value;
-                    canvasBox->marginBottom = cs->marginBottom.isAuto() ? 0 : cs->marginBottom.value;
-                    canvasBox->marginLeft = cs->marginLeft.isAuto() ? 0 : cs->marginLeft.value;
-                    canvasBox->marginRight = cs->marginRight.isAuto() ? 0 : cs->marginRight.value;
-                    canvasBox->paddingTop = cs->paddingTop.value;
-                    canvasBox->paddingBottom = cs->paddingBottom.value;
-                    canvasBox->paddingLeft = cs->paddingLeft.value;
-                    canvasBox->paddingRight = cs->paddingRight.value;
-                    deferBoxModelLengths(canvasBox, *cs);
-                    canvasBox->borderTop = cs->borderTopWidth;
-                    canvasBox->borderRight = cs->borderRightWidth;
-                    canvasBox->borderBottom = cs->borderBottomWidth;
-                    canvasBox->borderLeft = cs->borderLeftWidth;
-                    canvasBox->borderColor = cssColorToRGB(cs->borderTopColor);
-                    if (cs->backgroundColor.a > 0) {
-                        canvasBox->bgColor = cssColorToRGB(cs->backgroundColor);
-                        canvasBox->hasBgColor = true;
-                    }
-                    canvasBox->floatType = cs->cssFloat;
+                    applyBoxStyle(canvasBox, *cs);
+                    canvasBox->type = isBlockOutside(*cs) ? LayoutType::Block : LayoutType::InlineBlock;
+                    placeInFlow(canvasBox, *cs, *parentBox);
                 }
                 continue;
             }
@@ -3722,12 +3883,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     svgBox->naturalWidth = dim.width;
                     svgBox->naturalHeight = dim.height;
                     if (const CSSComputedStyle* svgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
-                        svgBox->cssWidth = cssToLayout(svgStyle->width);
-                        svgBox->cssHeight = cssToLayout(svgStyle->height);
-                        svgBox->color = cssColorToRGB(svgStyle->color);  // currentColor
+                        applyBoxStyle(svgBox, *svgStyle);  // its color is currentColor
+                        svgBox->type = isBlockOutside(*svgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
+                        placeInFlow(svgBox, *svgStyle, *parentBox);
                     }
-                    svgBox->marginTop = 2;
-                    svgBox->marginBottom = 2;
                 }
                 continue;
             }
@@ -3751,8 +3910,16 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             }
 #pragma pop_macro("None")
 
+            // display: contents: the element makes no box, its children are
+            // laid out as its parent's (CSS Display 3 §2.5)
+            if (childStyle && childStyle->display == DisplayValue::Contents) {
+                buildLayoutFromDOM(childElement, parentBox, nowInLink, href, target);
+                continue;
+            }
+
             // 1. CSS display property (highest priority)
             if (childStyle) {
+                isBlockElement = isBlockified(*childStyle, *parentBox);
                 switch (childStyle->display) {
                     case DisplayValue::Table:
                     case DisplayValue::InlineTable:
@@ -3801,256 +3968,17 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 
                 // Apply CSS styles to this block container
                 if (childStyle) {
-                    blockBox->fontSize = childStyle->fontSize;
-                    blockBox->lineHeight = childStyle->usedLineHeight();
-                    blockBox->color = cssColorToRGB(childStyle->color);
-                    blockBox->colorAlpha = childStyle->color.a;
-                    blockBox->fontWeight = static_cast<int>(childStyle->fontWeight);
-                    blockBox->fontFamily = childStyle->fontFamily;
-                    blockBox->bold = (blockBox->fontWeight >= 600);
-                    blockBox->italic = (childStyle->fontStyle == FontStyle::Italic);
-                    blockBox->textDecoration = childStyle->textDecoration;
-                    
-                    if (!childStyle->backgroundColor.isTransparent()) {
-                        blockBox->bgColor = cssColorToRGB(childStyle->backgroundColor);
-                        blockBox->bgAlpha = childStyle->backgroundColor.a;
-                        blockBox->hasBgColor = true;
+                    applyBoxStyle(blockBox, *childStyle);
+                    switch (childStyle->display) {
+                        case DisplayValue::Flex: case DisplayValue::InlineFlex:
+                        case DisplayValue::Grid: case DisplayValue::InlineGrid:
+                        case DisplayValue::InlineBlock:
+                            break;
+                        default:
+                            applyTableDisplay(blockBox, childElement, childTag, childStyle);
+                            break;
                     }
-                    if (!childStyle->backgroundImage.empty() && childStyle->backgroundImage != "none") {
-                        setBackgroundImage(blockBox, *childStyle);
-                    }
-                    setMaskImage(blockBox, *childStyle);
-                    
-                    // Margins — transfer values and detect auto for centering
-                    blockBox->marginTop = childStyle->marginTop.isAuto() ? 0 : childStyle->marginTop.value;
-                    blockBox->marginBottom = childStyle->marginBottom.isAuto() ? 0 : childStyle->marginBottom.value;
-                    blockBox->marginLeft = childStyle->marginLeft.isAuto() ? 0 : childStyle->marginLeft.value;
-                    blockBox->marginRight = childStyle->marginRight.isAuto() ? 0 : childStyle->marginRight.value;
-                    blockBox->marginLeftAuto = childStyle->marginLeft.isAuto();
-                    blockBox->marginRightAuto = childStyle->marginRight.isAuto();
-                    blockBox->marginTopAuto = childStyle->marginTop.isAuto();
-                    blockBox->marginBottomAuto = childStyle->marginBottom.isAuto();
-                    
-                    blockBox->noWrap = childStyle->whiteSpace == "nowrap" || childStyle->whiteSpace == "pre";
-
-                    // Padding
-                    blockBox->paddingTop = childStyle->paddingTop.value;
-                    blockBox->paddingBottom = childStyle->paddingBottom.value;
-                    blockBox->paddingLeft = childStyle->paddingLeft.value;
-                    blockBox->paddingRight = childStyle->paddingRight.value;
-                    deferBoxModelLengths(blockBox, *childStyle);
-                    
-                    // Dimensions — store raw CSSLength for deferred resolution in layoutBlock
-                    blockBox->cssWidth = cssToLayout(childStyle->width);
-                    blockBox->cssHeight = cssToLayout(childStyle->height);
-                    
-                    // Min/max constraints
-                    blockBox->cssMinWidth = cssToLayout(childStyle->minWidth);
-                    blockBox->cssMinHeight = cssToLayout(childStyle->minHeight);
-                    blockBox->cssMaxWidth = cssToLayout(childStyle->maxWidth);
-                    blockBox->cssMaxHeight = cssToLayout(childStyle->maxHeight);
-                    
-                    // Pre-resolve px-only width/height for backwards compat
-                    if (!childStyle->width.isAuto() && childStyle->width.value > 0 &&
-                        childStyle->width.unit == Zepra::WebCore::CSSLength::Unit::Px)
-                        blockBox->width = childStyle->width.value;
-                    if (!childStyle->height.isAuto() && childStyle->height.value > 0 &&
-                        childStyle->height.unit == Zepra::WebCore::CSSLength::Unit::Px)
-                        blockBox->height = childStyle->height.value;
-                    
-                    // Border
-                    blockBox->borderTop = childStyle->borderTopWidth;
-                    blockBox->borderRight = childStyle->borderRightWidth;
-                    blockBox->borderBottom = childStyle->borderBottomWidth;
-                    blockBox->borderLeft = childStyle->borderLeftWidth;
-                    if (childStyle->borderTopWidth > 0 || childStyle->borderRightWidth > 0 ||
-                        childStyle->borderBottomWidth > 0 || childStyle->borderLeftWidth > 0) {
-                        Zepra::WebCore::CSSColor borderColor = usedBorderColor(*childStyle);
-                        blockBox->borderColor = cssColorToRGB(borderColor);
-                        blockBox->borderVisible = borderColor.a > 0;
-                        blockBox->borderAlpha = borderColor.a;
-                        blockBox->borderStyle = usedBorderStyle(*childStyle);
-                    }
-                    blockBox->borderRadius = childStyle->borderTopLeftRadius;
-                    blockBox->blendMode = (uint8_t)ZepraBrowser::parseBlendMode(childStyle->mixBlendMode);
-                    blockBox->bgClipText = childStyle->backgroundClipText;
-                    blockBox->boxShadow = childStyle->boxShadow;
-                    setOutline(blockBox, *childStyle);
-                    blockBox->borderRadiusPercent = childStyle->borderTopLeftRadiusPercent;
-                    
-                    // Visual
-                    blockBox->opacity = childStyle->opacity;
-                    setTransform(blockBox, *childStyle);
-                    blockBox->backdropBlur = backdropBlurOf(childStyle->backdropFilter);
-                    blockBox->overflowHidden = (childStyle->overflowX == OverflowValue::Hidden || 
-                                                childStyle->overflowY == OverflowValue::Hidden);
-                    // Clipping and scrolling (overflow other than visible): the
-                    // element's box is a scroll container (see layout_engine.h)
-                    blockBox->overflowX = overflowKind(childStyle->overflowX);
-                    blockBox->overflowY = overflowKind(childStyle->overflowY);
-                    blockBox->visibilityHidden = (childStyle->visibility == Visibility::Hidden);
-                    blockBox->boxSizing = (childStyle->boxSizing == Zepra::WebCore::BoxSizing::BorderBox) ? 1 : 0;
-                    
-                    // CSS Positioning
-                    switch (childStyle->position) {
-                        case PositionValue::Static:   blockBox->positionType = 0; break;
-                        case PositionValue::Relative: blockBox->positionType = 1; break;
-                        case PositionValue::Absolute: blockBox->positionType = 2; break;
-                        case PositionValue::Fixed:    blockBox->positionType = 3; break;
-                        case PositionValue::Sticky:   blockBox->positionType = 4; break;
-                    }
-                    
-                    // Inset offsets (resolve to px and store as LayoutLength{value, Px})
-                    if (!childStyle->top.isAuto()) blockBox->cssTop = cssToLayout(childStyle->top);
-                    if (!childStyle->right.isAuto()) blockBox->cssRight = cssToLayout(childStyle->right);
-                    if (!childStyle->bottom.isAuto()) blockBox->cssBottom = cssToLayout(childStyle->bottom);
-                    if (!childStyle->left.isAuto()) blockBox->cssLeft = cssToLayout(childStyle->left);
-                    blockBox->zIndex = childStyle->zIndex;
-                    blockBox->zIndexAuto = childStyle->zIndexAuto;
-                    applyClipRect(blockBox, *childStyle);
-                    
-                    // Float
-                    blockBox->floatType = childStyle->cssFloat;
-                    blockBox->clearType = childStyle->cssClear;
-                    
-                    // Text alignment
-                    if (childStyle->textAlign == TextAlign::Center) blockBox->textAlign = 1;
-                    else if (childStyle->textAlign == TextAlign::Right) blockBox->textAlign = 2;
-                    else blockBox->textAlign = 0;
-                    
-                    // Display type overrides
-                    if (childStyle->display == DisplayValue::Flex || childStyle->display == DisplayValue::InlineFlex) {
-                        blockBox->type = LayoutType::Flex;
-                        using namespace Zepra::WebCore;
-
-                        // Direction: 0=row, 1=column, 2=row-reverse, 3=column-reverse
-                        switch (childStyle->flexDirection) {
-                            case FlexDirection::Row:           blockBox->flexDirection = 0; break;
-                            case FlexDirection::Column:        blockBox->flexDirection = 1; break;
-                            case FlexDirection::RowReverse:    blockBox->flexDirection = 2; break;
-                            case FlexDirection::ColumnReverse: blockBox->flexDirection = 3; break;
-                        }
-
-                        // Wrap
-                        blockBox->flexWrap = childStyle->flexWrap;
-                        blockBox->wrapReverse = childStyle->wrapReverse;
-
-                        // Gap: prefer row-gap/column-gap if set, else fall back to gap
-                        float gapPx = childStyle->gap.toPx(style->fontSize, 16.0f, (float)g_width, (float)g_height, 0);
-                        blockBox->gap = gapPx;
-                        blockBox->rowGap = childStyle->rowGap.value > 0 ?
-                            childStyle->rowGap.toPx(style->fontSize, 16.0f, (float)g_width, (float)g_height, 0) : gapPx;
-                        blockBox->columnGap = childStyle->columnGap.value > 0 ?
-                            childStyle->columnGap.toPx(style->fontSize, 16.0f, (float)g_width, (float)g_height, 0) : gapPx;
-
-                        // justify-content
-                        switch (childStyle->justifyContent) {
-                            case JustifyAlign::FlexEnd: case JustifyAlign::End: blockBox->justifyContent = 1; break;
-                            case JustifyAlign::Center: blockBox->justifyContent = 2; break;
-                            case JustifyAlign::SpaceBetween: blockBox->justifyContent = 3; break;
-                            case JustifyAlign::SpaceAround: blockBox->justifyContent = 4; break;
-                            case JustifyAlign::SpaceEvenly: blockBox->justifyContent = 5; break;
-                            default: blockBox->justifyContent = 0; break;
-                        }
-                        // align-items
-                        switch (childStyle->alignItems) {
-                            case JustifyAlign::FlexStart: case JustifyAlign::Start: blockBox->alignItems = 1; break;
-                            case JustifyAlign::FlexEnd: case JustifyAlign::End: blockBox->alignItems = 2; break;
-                            case JustifyAlign::Center: blockBox->alignItems = 3; break;
-                            case JustifyAlign::Baseline: blockBox->alignItems = 4; break;
-                            default: blockBox->alignItems = 0; break; // stretch
-                        }
-                        // align-content (multi-line)
-                        switch (childStyle->alignContent) {
-                            case JustifyAlign::FlexStart: case JustifyAlign::Start: blockBox->alignContent = 1; break;
-                            case JustifyAlign::FlexEnd: case JustifyAlign::End: blockBox->alignContent = 2; break;
-                            case JustifyAlign::Center: blockBox->alignContent = 3; break;
-                            case JustifyAlign::SpaceBetween: blockBox->alignContent = 4; break;
-                            case JustifyAlign::SpaceAround: blockBox->alignContent = 5; break;
-                            default: blockBox->alignContent = 0; break; // stretch
-                        }
-                    } else if (childStyle->display == DisplayValue::Grid ||
-                               childStyle->display == DisplayValue::InlineGrid) {
-                        // inline-grid lays out as a block-level grid for now
-                        blockBox->type = LayoutType::Grid;
-                        using namespace Zepra::WebCore;
-                        float gapPx = childStyle->gap.toPx(style->fontSize, 16.0f, (float)g_width, (float)g_height, 0);
-                        blockBox->gap = gapPx;
-                        blockBox->rowGap = childStyle->rowGap.value > 0 ?
-                            childStyle->rowGap.toPx(style->fontSize, 16.0f, (float)g_width, (float)g_height, 0) : gapPx;
-                        blockBox->columnGap = childStyle->columnGap.value > 0 ?
-                            childStyle->columnGap.toPx(style->fontSize, 16.0f, (float)g_width, (float)g_height, 0) : gapPx;
-                        blockBox->gridTemplateColumns = childStyle->gridTemplateColumns;
-                        blockBox->gridTemplateRows = childStyle->gridTemplateRows;
-                        blockBox->gridTemplateAreas = childStyle->gridTemplateAreas;
-                        blockBox->gridAutoColumns = childStyle->gridAutoColumns;
-                        blockBox->gridAutoRows = childStyle->gridAutoRows;
-                        blockBox->gridAutoFlowColumn = childStyle->gridAutoFlowColumn;
-                        blockBox->gridAutoFlowDense = childStyle->gridAutoFlowDense;
-                        // justify-content: 0 normal (auto tracks stretch), then as flex; 6 = start
-                        switch (childStyle->justifyContent) {
-                            case JustifyAlign::FlexEnd: case JustifyAlign::End: blockBox->justifyContent = 1; break;
-                            case JustifyAlign::Center: blockBox->justifyContent = 2; break;
-                            case JustifyAlign::SpaceBetween: blockBox->justifyContent = 3; break;
-                            case JustifyAlign::SpaceAround: blockBox->justifyContent = 4; break;
-                            case JustifyAlign::SpaceEvenly: blockBox->justifyContent = 5; break;
-                            default: blockBox->justifyContent = childStyle->justifyContentNormal ? 0 : 6; break;
-                        }
-                        auto selfAlign = [](JustifyAlign a) {
-                            switch (a) {
-                                case JustifyAlign::FlexStart: case JustifyAlign::Start: case JustifyAlign::Baseline: return 1;
-                                case JustifyAlign::FlexEnd: case JustifyAlign::End: return 2;
-                                case JustifyAlign::Center: return 3;
-                                default: return 0;
-                            }
-                        };
-                        blockBox->alignItems = selfAlign(childStyle->alignItems);
-                        blockBox->justifyItems = selfAlign(childStyle->justifyItems);
-                        switch (childStyle->alignContent) {
-                            case JustifyAlign::FlexStart: case JustifyAlign::Start: blockBox->alignContent = 1; break;
-                            case JustifyAlign::FlexEnd: case JustifyAlign::End: blockBox->alignContent = 2; break;
-                            case JustifyAlign::Center: blockBox->alignContent = 3; break;
-                            case JustifyAlign::SpaceBetween: blockBox->alignContent = 4; break;
-                            case JustifyAlign::SpaceAround: blockBox->alignContent = 5; break;
-                            case JustifyAlign::SpaceEvenly: blockBox->alignContent = 6; break;
-                            default: blockBox->alignContent = 0; break;
-                        }
-                    } else if (childStyle->display == DisplayValue::InlineBlock) {
-                        blockBox->type = LayoutType::InlineBlock;
-                    } else {
-                        applyTableDisplay(blockBox, childElement, childTag, childStyle);
-                    }
-                    blockBox->alignChildren = childStyle->legacyAlign;
-
-                    // Flex item properties — applied to ALL children of flex containers.
-                    // The parent type isn't known here, so always store these; they're
-                    // only consumed when the parent is LayoutType::Flex.
-                    blockBox->flexGrow = childStyle->flexGrow;
-                    blockBox->flexShrink = childStyle->flexShrink;
-                    if (!childStyle->flexBasis.isAuto() && childStyle->flexBasis.value > 0) {
-                        blockBox->flexBasis = cssToLayout(childStyle->flexBasis);
-                    }
-                    blockBox->order = childStyle->order;
-                    // align-self: map to int (-1=auto, 0=stretch, 1=start, 2=end, 3=center)
-                    switch (childStyle->alignSelf) {
-                        case JustifyAlign::Stretch: blockBox->alignSelf = 0; break;
-                        case JustifyAlign::FlexStart: case JustifyAlign::Start: blockBox->alignSelf = 1; break;
-                        case JustifyAlign::FlexEnd: case JustifyAlign::End: blockBox->alignSelf = 2; break;
-                        case JustifyAlign::Center: blockBox->alignSelf = 3; break;
-                        default: blockBox->alignSelf = -1; break; // auto = inherit from parent
-                    }
-                    // Grid item placement, consumed when the parent is LayoutType::Grid
-                    blockBox->gridColumnStart = childStyle->gridColumnStart;
-                    blockBox->gridColumnEnd = childStyle->gridColumnEnd;
-                    blockBox->gridRowStart = childStyle->gridRowStart;
-                    blockBox->gridRowEnd = childStyle->gridRowEnd;
-                    switch (childStyle->justifySelf) {
-                        case JustifyAlign::Stretch: blockBox->justifySelf = 0; break;
-                        case JustifyAlign::FlexStart: case JustifyAlign::Start: case JustifyAlign::Baseline: blockBox->justifySelf = 1; break;
-                        case JustifyAlign::FlexEnd: case JustifyAlign::End: blockBox->justifySelf = 2; break;
-                        case JustifyAlign::Center: blockBox->justifySelf = 3; break;
-                        default: blockBox->justifySelf = -1; break;
-                    }
+                    placeInFlow(blockBox, *childStyle, *parentBox);
                 } else {
                     // Fallback margins for common block tags (no CSS engine available)
                     if (childTag == "h1") { blockBox->marginTop = 16; blockBox->marginBottom = 16; blockBox->fontSize = 32; blockBox->bold = true; }
@@ -4068,56 +3996,8 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 inlineBox->type = LayoutType::Inline;
                 
                 if (childStyle) {
-                    inlineBox->fontSize = childStyle->fontSize;
-                    inlineBox->lineHeight = childStyle->usedLineHeight();
-                    inlineBox->color = cssColorToRGB(childStyle->color);
-                    inlineBox->colorAlpha = childStyle->color.a;
-                    inlineBox->fontWeight = static_cast<int>(childStyle->fontWeight);
-                    inlineBox->fontFamily = childStyle->fontFamily;
-                    inlineBox->bold = (inlineBox->fontWeight >= 600);
-                    inlineBox->italic = (childStyle->fontStyle == FontStyle::Italic);
-                    inlineBox->textDecoration = childStyle->textDecoration;
-                    
-                    if (!childStyle->backgroundColor.isTransparent()) {
-                        inlineBox->bgColor = cssColorToRGB(childStyle->backgroundColor);
-                        inlineBox->bgAlpha = childStyle->backgroundColor.a;
-                        inlineBox->hasBgColor = true;
-                    }
-                    setMaskImage(inlineBox, *childStyle);
-                    
-                    inlineBox->paddingTop = childStyle->paddingTop.value;
-                    inlineBox->paddingBottom = childStyle->paddingBottom.value;
-                    inlineBox->paddingLeft = childStyle->paddingLeft.value;
-                    inlineBox->paddingRight = childStyle->paddingRight.value;
-                    // Horizontal margins push the neighbours on the line apart;
-                    // vertical ones do nothing on an inline box (CSS 2.1 §8.3)
-                    auto inlineMargin = [](const Zepra::WebCore::CSSLength& m) {
-                        return m.isAuto() || m.unit == Zepra::WebCore::CSSLength::Unit::Percent ? 0.0f : m.value;
-                    };
-                    inlineBox->marginLeft = inlineMargin(childStyle->marginLeft);
-                    inlineBox->marginRight = inlineMargin(childStyle->marginRight);
-                    deferBoxModelLengths(inlineBox, *childStyle, true, false);
-                    inlineBox->noWrap = childStyle->whiteSpace == "nowrap" || childStyle->whiteSpace == "pre";
-                    
-                    inlineBox->borderTop = childStyle->borderTopWidth;
-                    inlineBox->borderRight = childStyle->borderRightWidth;
-                    inlineBox->borderBottom = childStyle->borderBottomWidth;
-                    inlineBox->borderLeft = childStyle->borderLeftWidth;
-                    if (childStyle->borderTopWidth > 0 || childStyle->borderRightWidth > 0 ||
-                        childStyle->borderBottomWidth > 0 || childStyle->borderLeftWidth > 0) {
-                        Zepra::WebCore::CSSColor borderColor = usedBorderColor(*childStyle);
-                        inlineBox->borderColor = cssColorToRGB(borderColor);
-                        inlineBox->borderVisible = borderColor.a > 0;
-                        inlineBox->borderAlpha = borderColor.a;
-                        inlineBox->borderStyle = usedBorderStyle(*childStyle);
-                    }
-                    inlineBox->borderRadius = childStyle->borderTopLeftRadius;
-                    inlineBox->blendMode = (uint8_t)ZepraBrowser::parseBlendMode(childStyle->mixBlendMode);
-                    inlineBox->boxShadow = childStyle->boxShadow;
-                    setOutline(inlineBox, *childStyle);
-                    inlineBox->borderRadiusPercent = childStyle->borderTopLeftRadiusPercent;
-                    inlineBox->opacity = childStyle->opacity;
-                    inlineBox->visibilityHidden = (childStyle->visibility == Visibility::Hidden);
+                    applyBoxStyle(inlineBox, *childStyle);
+                    makeInlineBox(inlineBox);
                 }
                 
                 // Link styling on the inline box itself
@@ -4135,6 +4015,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
     }
     addGeneratedContentBox(element, parentBox, "after");
 
+    // (a display: contents element leaves these to the one that has the box)
+    if (style && style->display == DisplayValue::Contents && element != g_document->body()) return;
+    if (parentBox->type == LayoutType::Flex || parentBox->type == LayoutType::Grid) wrapItemText(parentBox, style);
     fixupTableChildren(parentBox, style);
 }
 #endif

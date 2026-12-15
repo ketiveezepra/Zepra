@@ -6,48 +6,21 @@
  */
 
 #include "css/css_supports.hpp"
+#include "css/css_computed_style.hpp"
+#include "css/css_engine.hpp"
+#include "css/custom_properties.hpp"
+#include "css/selector_parser.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <sstream>
 #include <unordered_set>
 #include <vector>
 
 namespace Zepra::WebCore {
 
 namespace {
-
-// The properties StyleResolver::applyProperty() resolves (keep in step with it)
-const std::unordered_set<std::string>& knownProperties() {
-    static const std::unordered_set<std::string> names = {
-        "align-content", "align-items", "align-self", "animation", "appearance", "aspect-ratio",
-        "backdrop-filter", "background", "background-color", "background-image", "background-position",
-        "background-repeat", "background-size", "border", "border-bottom", "border-bottom-color",
-        "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-width",
-        "border-collapse", "border-color", "border-left", "border-left-color", "border-left-width",
-        "border-radius", "border-right", "border-right-color", "border-right-width", "border-spacing",
-        "border-top", "border-top-color", "border-top-left-radius", "border-top-right-radius",
-        "border-top-width", "border-width", "bottom", "box-shadow", "box-sizing", "clear", "color", "column-gap",
-        "container", "container-name", "container-type",
-        "content", "cursor", "display", "filter", "flex", "flex-basis", "flex-direction", "flex-grow",
-        "flex-shrink", "flex-wrap", "float", "font-family", "font-size", "font-style", "font-weight",
-        "gap", "grid", "grid-area", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
-        "grid-column", "grid-column-end", "grid-column-gap", "grid-column-start", "grid-gap", "grid-row",
-        "grid-row-end", "grid-row-gap", "grid-row-start", "grid-template", "grid-template-areas",
-        "grid-template-columns", "grid-template-rows", "height", "isolation",
-        "justify-content", "justify-items", "justify-self", "left", "letter-spacing", "line-height", "margin", "margin-bottom",
-        "margin-left", "margin-right", "margin-top", "max-height", "max-width", "min-height",
-        "min-width", "mix-blend-mode", "object-fit", "object-position", "opacity", "order", "outline", "outline-color",
-        "outline-offset", "outline-style", "outline-width", "overflow", "overflow-x", "overflow-y",
-        "padding", "padding-bottom", "padding-left", "padding-right", "padding-top", "place-content",
-        "place-items", "place-self", "pointer-events", "position", "right", "row-gap", "table-layout", "text-align",
-        "text-decoration", "text-decoration-line", "clip", "text-overflow", "text-transform", "top",
-        "transform", "transition", "user-select", "vertical-align", "visibility",
-        "-webkit-appearance", "-webkit-backdrop-filter", "-webkit-user-select", "white-space",
-        "width", "will-change", "word-spacing", "z-index",
-    };
-    return names;
-}
 
 std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n\f"), b = s.find_last_not_of(" \t\r\n\f");
@@ -168,9 +141,8 @@ private:
             pos_ += 9;
             std::string text;
             if (!block(text)) return false;
-            // Any non-empty selector (the selector parser accepts what it can
-            // match and has no validity check of its own yet)
-            result = !trim(text).empty();
+            ComplexSelectorList selectors;
+            result = parseSelectorList(text, selectors);
             return true;
         }
         // Some other function: general-enclosed
@@ -203,12 +175,94 @@ private:
 
 } // namespace
 
+bool cssValueValid(const std::string& property, const std::string& rawValue) {
+    const std::string name = lower(property);
+    const std::string v = lower(trim(rawValue));
+    if (v.empty()) return false;
+    if (v == "inherit" || v == "initial" || v == "unset" || v == "revert" || v == "revert-layer") return true;
+    // var() is only known at computed-value time
+    if (containsVarFunction(v)) return true;
+    // One token: no white space outside brackets
+    auto oneToken = [&] {
+        int depth = 0;
+        for (char c : v) {
+            if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (depth == 0 && std::isspace(static_cast<unsigned char>(c))) return false;
+        }
+        return true;
+    };
+    if (name == "display") {
+        static const std::unordered_set<std::string> single = {
+            "none", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table",
+            "inline-table", "table-row", "table-cell", "table-row-group", "table-header-group", "table-footer-group",
+            "table-column", "table-column-group", "table-caption", "list-item", "contents", "flow-root", "ruby",
+            "ruby-text", "run-in", "math", "-webkit-box", "-webkit-inline-box",
+        };
+        if (single.count(v)) return true;
+        // The two- and three-keyword forms ("inline flex", "block flow-root list-item")
+        static const std::unordered_set<std::string> parts = {
+            "block", "inline", "run-in", "flow", "flow-root", "table", "flex", "grid", "ruby", "list-item",
+        };
+        std::istringstream words(v);
+        std::string word;
+        int count = 0;
+        while (words >> word) {
+            if (!parts.count(word)) return false;
+            count++;
+        }
+        return count >= 2 && count <= 3;
+    }
+    if (name == "position")
+        return v == "static" || v == "relative" || v == "absolute" || v == "fixed" || v == "sticky" || v == "-webkit-sticky";
+    if (name == "border-color") {
+        int count = 0;
+        int depth = 0;
+        std::string part;
+        auto flush = [&] {
+            if (part.empty()) return true;
+            count++;
+            bool ok = CSSColor::isValid(part);
+            part.clear();
+            return ok;
+        };
+        for (char c : v) {
+            if (c == '(') depth++;
+            if (c == ')') depth--;
+            if (depth == 0 && std::isspace(static_cast<unsigned char>(c))) {
+                if (!flush()) return false;
+            } else {
+                part += c;
+            }
+        }
+        return flush() && count >= 1 && count <= 4;
+    }
+    const bool colorProperty = name == "color" ||
+        (name.size() > 6 && name.compare(name.size() - 6, 6, "-color") == 0 && name != "scrollbar-color");
+    if (colorProperty) return CSSColor::isValid(v);
+    static const std::unordered_set<std::string> sizes = {
+        "width", "height", "min-width", "min-height", "max-width", "max-height", "top", "right", "bottom", "left",
+        "margin-top", "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right", "padding-bottom",
+        "padding-left", "row-gap", "column-gap", "flex-basis", "inline-size", "block-size", "min-inline-size",
+        "min-block-size", "max-inline-size", "max-block-size",
+    };
+    if (sizes.count(name)) {
+        if (!oneToken()) return false;
+        if (v == "auto" || v == "none" || v == "normal" || v == "content") return true;
+        const CSSLength length = CSSLength::parse(v);
+        if (!length.isAuto() || length.isSizingKeyword()) return true;
+        return false;
+    }
+    return true;
+}
+
 bool cssSupportsDeclaration(const std::string& property, const std::string& value) {
     std::string name = trim(property);
     if (name.empty() || !validValue(value)) return false;
     // Custom properties take any value (CSS Variables 1 §2)
     if (name.rfind("--", 0) == 0) return name.size() > 2;
-    return knownProperties().count(lower(name)) > 0;
+    name = lower(name);
+    return isAppliedProperty(name) && cssValueValid(name, value);
 }
 
 bool cssSupportsCondition(const std::string& conditionText) {

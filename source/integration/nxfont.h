@@ -24,6 +24,17 @@
 #include FT_GLYPH_H
 #include FT_STROKER_H
 
+// Complex scripts (Indic, Arabic, Hebrew, Thai, ...) are shaped with
+// HarfBuzz; on Linux, fontconfig finds a font for characters the listed
+// fallbacks lack
+#include <hb.h>
+#include <hb-ft.h>
+#if !defined(_WIN32) && !defined(__APPLE__)
+#  define NXFONT_FONTCONFIG 1
+#  include <fontconfig/fontconfig.h>
+#endif
+#include <unordered_set>
+
 #include "rendering/font_manager.hpp"
 
 #ifdef __APPLE__
@@ -121,8 +132,17 @@ public:
         }
         strokeGlyphs_.clear();
         
+        for (auto& pair : shapedGlyphs_) {
+            if (pair.second.textureId) glDeleteTextures(1, &pair.second.textureId);
+        }
+        shapedGlyphs_.clear();
+        for (auto& pair : hbFonts_) hb_font_destroy(pair.second);
+        hbFonts_.clear();
+        if (hbBuffer_) { hb_buffer_destroy(hbBuffer_); hbBuffer_ = nullptr; }
         for (FT_Face face : fallbacks_) FT_Done_Face(face);
         fallbacks_.clear();
+        fallbackPaths_.clear();
+        fontconfigTried_.clear();
         fallbacksLoaded_ = false;
         if (emojiFace_) { FT_Done_Face(emojiFace_); emojiFace_ = nullptr; }
         emojiLoaded_ = false;
@@ -237,7 +257,24 @@ public:
     template <typename F>
     void eachGlyph(const std::string& text, F f) {
         for (size_t i = 0; i < text.size();) {
+            const size_t start = i;
             uint32_t c = nextCodepoint(text, i);
+            if (needsShaping(c)) {
+                // The run of this script: shaped as one (marks, conjuncts,
+                // joining forms, reordering), spaces and joiners inside it
+                size_t end = i, scan = i;
+                while (scan < text.size()) {
+                    size_t next = scan;
+                    uint32_t d = nextCodepoint(text, next);
+                    if (needsShaping(d)) end = next;
+                    else if (!staysInRun(d)) break;
+                    scan = next;
+                }
+                if (shapeRun(c, text.substr(start, end - start), f)) {
+                    i = end;
+                    continue;
+                }
+            }
             if (c == ' ') { f(nullptr); continue; }
             if (wantsEmoji(c, text, i) && emojiFace()) {
                 size_t j = i;
@@ -296,6 +333,86 @@ private:
     /// How far synthetic bold thickens strokes, in pixels
     int emboldenPx() const { return std::max(1, size_ / 24); }
 
+    /// Characters of scripts that need shaping: their glyphs depend on their
+    /// neighbours (Unicode chapters 9-16: South and Southeast Asian scripts,
+    /// Arabic, Hebrew, Syriac, Thaana, Tibetan, Mongolian)
+    static bool needsShaping(uint32_t c) {
+        return (c >= 0x0590 && c <= 0x08FF) || (c >= 0x0900 && c <= 0x0DFF) || (c >= 0x0E00 && c <= 0x0FFF) ||
+               (c >= 0x1000 && c <= 0x109F) || (c >= 0x1780 && c <= 0x18AF) || (c >= 0x1900 && c <= 0x1AAF) ||
+               (c >= 0x1B00 && c <= 0x1C4F) || (c >= 0xA800 && c <= 0xA8FF) || (c >= 0xA980 && c <= 0xAAFF) ||
+               (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF) || (c >= 0x11000 && c <= 0x111FF);
+    }
+
+    /// Characters that do not end a shaped run between two of its letters:
+    /// spaces (Arabic words are shaped with their spaces), joiners and
+    /// combining marks
+    static bool staysInRun(uint32_t c) {
+        return c == ' ' || c == 0xA0 || c == 0x200C || c == 0x200D || c == 0x25CC || (c >= 0x0300 && c <= 0x036F);
+    }
+
+    /// The HarfBuzz font of one of our faces, made once
+    hb_font_t* hbFontFor(FT_Face face) {
+        auto it = hbFonts_.find(face);
+        if (it != hbFonts_.end()) return it->second;
+        hb_font_t* font = hb_ft_font_create_referenced(face);
+        hb_ft_font_set_load_flags(font, FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING);
+        return hbFonts_[face] = font;
+    }
+
+    /// Shapes one run with the face that has its first letter (this font
+    /// first) and calls `f` with each glyph, its advance and mark offsets as
+    /// HarfBuzz placed them. An RTL run comes out in visual order. False when
+    /// no font has the letter (the caller draws it as it can).
+    template <typename F>
+    bool shapeRun(uint32_t first, const std::string& run, F& f) {
+        FT_Face face = FT_Get_Char_Index(face_, first) ? face_ : faceWith(first);
+        if (!face) return false;
+        if (!hbBuffer_) hbBuffer_ = hb_buffer_create();
+        hb_buffer_clear_contents(hbBuffer_);
+        hb_buffer_add_utf8(hbBuffer_, run.data(), static_cast<int>(run.size()), 0, static_cast<int>(run.size()));
+        hb_buffer_guess_segment_properties(hbBuffer_);
+        hb_shape(hbFontFor(face), hbBuffer_, nullptr, 0);
+        unsigned int count = 0;
+        const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(hbBuffer_, &count);
+        const hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(hbBuffer_, &count);
+        const int faceSlot = faceSlotOf(face);
+        const int bold = syntheticBold_ ? emboldenPx() : 0;
+        // Advances in 26.6 are summed and rounded at each pen position, so
+        // the run is as wide as HarfBuzz says
+        int64_t pen = 0;
+        int drawnPx = 0;
+        for (unsigned int k = 0; k < count; k++) {
+            const Glyph* cached = shapedGlyph(face, faceSlot, infos[k].codepoint);
+            Glyph placed = cached ? *cached : Glyph();
+            pen += positions[k].x_advance;
+            const int penPx = static_cast<int>((pen + 32) >> 6);
+            placed.bearingX += static_cast<int>(std::lround(positions[k].x_offset / 64.0));
+            placed.bearingY += static_cast<int>(std::lround(positions[k].y_offset / 64.0));
+            placed.advance = penPx - drawnPx + (positions[k].x_advance > 0 ? bold : 0);
+            drawnPx = penPx;
+            f(&placed);
+        }
+        return true;
+    }
+
+    /// 0 for this font, 1 + n for fallbacks_[n]
+    int faceSlotOf(FT_Face face) const {
+        if (face == face_) return 0;
+        for (size_t n = 0; n < fallbacks_.size(); n++)
+            if (fallbacks_[n] == face) return static_cast<int>(n) + 1;
+        return 0;
+    }
+
+    /// A glyph of `face` by glyph index (what shaping gives), cached
+    const Glyph* shapedGlyph(FT_Face face, int faceSlot, uint32_t index) {
+        const uint64_t key = (static_cast<uint64_t>(faceSlot) << 32) | index;
+        auto it = shapedGlyphs_.find(key);
+        if (it != shapedGlyphs_.end()) return &it->second;
+        Glyph glyph;
+        renderGlyph(face, index, glyph);
+        return &(shapedGlyphs_[key] = glyph);
+    }
+
     /// The glyph for a character: from this font, else from the first
     /// fallback font that has it, else the font's missing-glyph box. Null
     /// for control characters, which draw nothing.
@@ -328,13 +445,31 @@ private:
                 "C:\\Windows\\Fonts\\msyh.ttc",
                 "C:\\Windows\\Fonts\\meiryo.ttc",
                 "C:\\Windows\\Fonts\\malgun.ttf",
-                "C:\\Windows\\Fonts\\Nirmala.ttf",
+                "C:\\Windows\\Fonts\\Nirmala.ttf",       // Indic scripts
+                "C:\\Windows\\Fonts\\NirmalaS.ttf",
+                "C:\\Windows\\Fonts\\arial.ttf",         // Arabic, Hebrew
+                "C:\\Windows\\Fonts\\tahoma.ttf",
+                "C:\\Windows\\Fonts\\LeelawUI.ttf",      // Thai, Lao, Khmer
+                "C:\\Windows\\Fonts\\himalaya.ttf",      // Tibetan
+                "C:\\Windows\\Fonts\\mmrtext.ttf",       // Myanmar
 #elif defined(__APPLE__)
                 "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
                 "/System/Library/Fonts/Apple Symbols.ttf",
                 "/System/Library/Fonts/PingFang.ttc",
                 "/System/Library/Fonts/Hiragino Sans GB.ttc",
                 "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/System/Library/Fonts/Kohinoor.ttc",                       // Devanagari
+                "/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc",
+                "/System/Library/Fonts/KohinoorBangla.ttc",
+                "/System/Library/Fonts/Supplemental/Tamil Sangam MN.ttc",
+                "/System/Library/Fonts/Supplemental/Telugu Sangam MN.ttc",
+                "/System/Library/Fonts/Supplemental/Gujarati Sangam MN.ttc",
+                "/System/Library/Fonts/Supplemental/Gurmukhi Sangam MN.ttc",
+                "/System/Library/Fonts/Supplemental/Kannada Sangam MN.ttc",
+                "/System/Library/Fonts/Supplemental/Malayalam Sangam MN.ttc",
+                "/System/Library/Fonts/GeezaPro.ttc",                       // Arabic
+                "/System/Library/Fonts/SFHebrew.ttf",
+                "/System/Library/Fonts/Thonburi.ttc",                       // Thai
 #else
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -358,7 +493,7 @@ private:
                 nullptr
             };
             for (int i = 0; kFallbacks[i]; i++) {
-                if (path_ == kFallbacks[i]) continue;
+                if (path_ == kFallbacks[i] || !fallbackPaths_.insert(std::string(kFallbacks[i]) + "#0").second) continue;
                 FT_Face face = nullptr;
                 if (FT_New_Face(ft_, kFallbacks[i], 0, &face) == 0) {
                     FT_Set_Pixel_Sizes(face, 0, size_);
@@ -369,7 +504,52 @@ private:
         for (FT_Face face : fallbacks_) {
             if (FT_Get_Char_Index(face, c)) return face;
         }
+        return fontconfigFaceWith(c);
+    }
+
+    /// The system's best font with `c` (fontconfig), opened at this size and
+    /// kept with the fallbacks: Devanagari, Bengali, Tamil, Arabic, Thai, ...
+    /// text in a page whose fonts lack it. Asked once per character.
+    FT_Face fontconfigFaceWith(uint32_t c) {
+#ifdef NXFONT_FONTCONFIG
+        if (!fontconfigTried_.insert(c).second || fontconfigTried_.size() > 4096) return nullptr;
+        static const bool ready = FcInit() == FcTrue;
+        if (!ready) return nullptr;
+        FcPattern* pattern = FcPatternCreate();
+        FcCharSet* wanted = FcCharSetCreate();
+        FcCharSetAddChar(wanted, c);
+        FcPatternAddCharSet(pattern, FC_CHARSET, wanted);
+        FcPatternAddBool(pattern, FC_SCALABLE, FcTrue);
+        FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
+        FcDefaultSubstitute(pattern);
+        FcResult result = FcResultNoMatch;
+        FcPattern* match = FcFontMatch(nullptr, pattern, &result);
+        FT_Face found = nullptr;
+        FcChar8* file = nullptr;
+        FcCharSet* has = nullptr;
+        int index = 0;
+        if (match && FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch &&
+            FcPatternGetCharSet(match, FC_CHARSET, 0, &has) == FcResultMatch && FcCharSetHasChar(has, c)) {
+            FcPatternGetInteger(match, FC_INDEX, 0, &index);
+            const std::string path = reinterpret_cast<const char*>(file);
+            if (path != path_ && fallbackPaths_.insert(path + "#" + std::to_string(index)).second) {
+                FT_Face face = nullptr;
+                if (FT_New_Face(ft_, path.c_str(), index, &face) == 0) {
+                    if (FT_IS_SCALABLE(face)) FT_Set_Pixel_Sizes(face, 0, size_);
+                    else if (face->num_fixed_sizes > 0) FT_Select_Size(face, 0);
+                    fallbacks_.push_back(face);
+                    if (FT_Get_Char_Index(face, c)) found = face;
+                }
+            }
+        }
+        if (match) FcPatternDestroy(match);
+        FcCharSetDestroy(wanted);
+        FcPatternDestroy(pattern);
+        return found;
+#else
+        (void)c;
         return nullptr;
+#endif
     }
 
     /// Characters drawn from the colour emoji font when there is one: those
@@ -659,15 +839,22 @@ private:
             return;
         }
         
-        // Load glyph with rendering; a character no font has shows the
-        // missing-glyph box rather than vanishing
+        // A character no font has shows the missing-glyph box rather than
+        // vanishing
         FT_Face face = faceWith(c);
+        const FT_UInt index = face ? FT_Get_Char_Index(face, c) : 0;
+        Glyph glyph;
+        if (!renderGlyph(face ? face : face_, index, glyph)) return;
+        glyphs_[c] = glyph;
+    }
+
+    /// Glyph `index` of `face` rendered into a texture, with the synthetic
+    /// bold and italic of this font. False when FreeType cannot load it.
+    bool renderGlyph(FT_Face face, FT_UInt index, Glyph& glyph) {
         bool synthetic = syntheticBold_ || syntheticItalic_;
         FT_Int32 flags = synthetic ? (FT_LOAD_DEFAULT | FT_LOAD_NO_BITMAP) : FT_LOAD_RENDER;
-        FT_Error error = face ? FT_Load_Char(face, c, flags)
-                              : FT_Load_Glyph(face = face_, 0, flags);
-        if (error) return;
-        
+        if (FT_Load_Glyph(face, index, flags)) return false;
+
         FT_GlyphSlot slot = face->glyph;
         if (synthetic && slot->format == FT_GLYPH_FORMAT_OUTLINE) {
             if (syntheticItalic_) {
@@ -680,54 +867,34 @@ private:
                 slot->advance.x += strength;
             }
         }
-        if (slot->format != FT_GLYPH_FORMAT_BITMAP && FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL)) return;
+        if (slot->format != FT_GLYPH_FORMAT_BITMAP && FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL)) return false;
         FT_Bitmap& bitmap = slot->bitmap;
-        
-        Glyph glyph;
+
         glyph.width = bitmap.width;
         glyph.height = bitmap.rows;
         glyph.bearingX = slot->bitmap_left;
         glyph.bearingY = slot->bitmap_top;
         glyph.advance = slot->advance.x >> 6;  // Convert from 26.6 fixed point
-        
+
         if (glyph.width > 0 && glyph.height > 0 && bitmap.buffer) {
-            // Create RGBA texture from grayscale bitmap
-            // This ensures proper alpha blending with any background
-            std::vector<uint8_t> rgbaData(glyph.width * glyph.height * 4);
-            
+            // White RGBA with the glyph's coverage as alpha: tinted when drawn
+            std::vector<uint8_t> rgbaData(static_cast<size_t>(glyph.width) * glyph.height * 4, 255);
             for (int row = 0; row < glyph.height; row++) {
                 for (int col = 0; col < glyph.width; col++) {
-                    int srcIdx = row * bitmap.pitch + col;
-                    int dstIdx = (row * glyph.width + col) * 4;
-                    uint8_t alpha = bitmap.buffer[srcIdx];
-                    
-                    // White text with alpha from glyph
-                    rgbaData[dstIdx + 0] = 255;    // R
-                    rgbaData[dstIdx + 1] = 255;    // G
-                    rgbaData[dstIdx + 2] = 255;    // B
-                    rgbaData[dstIdx + 3] = alpha;  // A
+                    rgbaData[(static_cast<size_t>(row) * glyph.width + col) * 4 + 3] = bitmap.buffer[row * bitmap.pitch + col];
                 }
             }
-            
-            // Create OpenGL texture
             glGenTextures(1, &glyph.textureId);
             glBindTexture(GL_TEXTURE_2D, glyph.textureId);
-            
-            // Upload RGBA texture
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 
-                         glyph.width, glyph.height, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, rgbaData.data());
-            
-            // Set texture parameters
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, glyph.width, glyph.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         rgbaData.data());
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            
             glBindTexture(GL_TEXTURE_2D, 0);
         }
-        
-        glyphs_[c] = glyph;
+        return true;
     }
     
     FT_Library ft_;
@@ -783,6 +950,11 @@ private:
         return &glyph;
     }
     std::vector<FT_Face> fallbacks_;
+    std::unordered_set<std::string> fallbackPaths_;  // "path#index" already open
+    std::unordered_set<uint32_t> fontconfigTried_;   // characters fontconfig was asked for
+    std::unordered_map<uint64_t, Glyph> shapedGlyphs_;  // (face slot, glyph index)
+    std::unordered_map<FT_Face, hb_font_t*> hbFonts_;
+    hb_buffer_t* hbBuffer_ = nullptr;
     bool fallbacksLoaded_ = false;
     FT_Face emojiFace_ = nullptr;
     bool emojiLoaded_ = false;

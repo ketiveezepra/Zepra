@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>css-parsing</title>
+<link rel="stylesheet" href="base.css">
+<style>
+@supports (display: grid) { .s1 { width: 100px; } }
+@supports not (display: grid) { .s2 { width: 300px !important; } }
+@supports (display: nonsense) { .s3 { width: 300px !important; } }
+@supports (display: flex) and (not (foo: bar)) { .s4 { width: 120px !important; } }
+@supports selector(:has(a)) { .s5 { width: 130px !important; } }
+@supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color: rgb(from red r g b)))) { .s6 { width: 300px !important; } }
+.nest { width: 200px; .in { width: 50px; } & > .kid { height: 12px; } &.on { height: 60px; } @media (min-width: 10px) { padding-left: 7px; } .up & { margin-left: 9px; } color: red; }
+.sel-a:is(.x, .y) { width: 111px !important; }
+.sel-b:not(.no, .nope) { width: 112px !important; }
+.sel-c:nth-child(2 of .pick) { width: 113px !important; }
+.sel-d:has(> .g) { width: 114px !important; }
+[data-k="V" i] { width: 115px !important; }
+.esc\:w\[10px\] { width: 116px !important; }
+:root { --w: 40px; --list: 1px 2px; --empty:; }
+.v1 { width: calc(var(--w) * 2 + 10px) !important; }
+.v2 { width: var(--none, calc(100px - 20%)) !important; }
+.m1 { width: min(50%, 100px) !important; } .m2 { width: max(10%, 90px) !important; } .m3 { width: clamp(10px, 50%, 95px) !important; }
+.m4 { width: round(47px, 10px) !important; } .m5 { width: calc(10px * sqrt(16)) !important; } .m6 { width: abs(-33px) !important; }
+.c1 { background: rgb(255 0 0 / 50%); } .c2 { background: hsl(120deg 100% 25%); } .c3 { background: color-mix(in srgb, red 50%, blue); } .c4 { background: oklch(0.7 0.15 150); } .c5 { background: rgb(from #336699 r g b / 0.5); } .c6 { background: color(srgb 0 0.5 1); }
+@layer lo, hi; @layer hi { .ly { width: 70px; } } @layer lo { .ly { width: 200px; } }
+@scope (.sc) to (.lim) { .b { width: 77px; } }
+</style>
+<div class="origin"></div>
+<div class="case" data-case="supports"><div class="b s1" data-m></div><div class="g s2" data-m></div><div class="r s3" data-m></div><div class="b s4" data-m></div><div class="g s5" data-m></div></div>
+<div class="case" data-case="supports-tailwind"><div class="b s6" data-m></div></div>
+<div class="case" data-case="nesting"><div class="nest on" data-m><div class="b in" data-m></div><div class="g kid" data-m></div></div><div class="up"><div class="nest" data-m>x</div></div></div>
+<div class="case" data-case="selectors"><div class="b sel-a y" data-m></div><div class="g sel-b" data-m></div><div><i class="pick"></i><u></u><div class="r sel-c pick" data-m></div></div><div class="sel-d" data-m><div class="g"></div></div><div class="b" data-k="v" data-m></div><div class="g esc:w[10px]" data-m></div></div>
+<div class="case" data-case="var-calc"><div class="b v1" data-m></div><div class="g v2" data-m></div><div class="r m1" data-m></div><div class="b m2" data-m></div><div class="g m3" data-m></div></div>
+<div class="case" data-case="math-functions"><div class="b m4" data-m></div><div class="g m5" data-m></div><div class="r m6" data-m></div></div>
+<div class="case" data-case="colors"><div class="b c1"></div><div class="b c2"></div><div class="b c3"></div><div class="b c4"></div><div class="b c5"></div><div class="b c6"></div></div>
+<div class="case" data-case="layers"><div class="r ly" data-m style="width:"></div></div>
+<div class="case" data-case="scope"><div class="sc"><div class="b" data-m></div><div class="lim"><div class="b" data-m></div></div></div><div class="b" data-m></div></div>
+<div class="case" data-case="logical"><div data-m class="b" style="margin-inline: 10px 20px; padding-block: 5px; inline-size: 60px; block-size: 20px; border-inline-start: 4px solid red"></div><div style="position:relative;height:80px"><div data-m class="g" style="position:absolute; inset: 10px auto auto 30px"></div><div data-m class="r" style="position:absolute; inset-inline-end: 10px; inset-block-start: 20px"></div></div></div>
+<script src="harness.js"></script>
