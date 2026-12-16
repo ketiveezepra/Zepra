@@ -2740,7 +2740,10 @@ void ScriptContext::deliverObservations() {
     Value deliver = vm_->getGlobal("__zepraDeliverObservations");
     if (!deliver.isObject() || !deliver.asObject()->isFunction()) return;
     auto* fn = static_cast<Function*>(deliver.asObject());
-    runTask([&] { vm_->call(fn, Value::undefined(), {}); }, "observer callback");
+    // A task of its own, like a timer callback: a task boundary before it
+    // (each frame's observer work can be collected after the frame) and
+    // safepoints while it runs. fn is a global and there are no arguments.
+    runTask([&] { vm_->callTask(fn, Value::undefined(), {}); }, "observer callback");
 }
 
 void ScriptContext::setupDocumentGlobals() {

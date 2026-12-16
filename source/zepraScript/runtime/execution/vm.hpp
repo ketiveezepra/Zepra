@@ -656,6 +656,7 @@ private:
     
     // Generator support
     GeneratorFrame* currentGenerator_ = nullptr;  // Active generator being executed
+    std::vector<GeneratorFrame*> runningGenerators_;  // Generator and async bodies running now, innermost last (roots)
     bool isYielding_ = false;                     // Set when yield suspends execution
     Value yieldedValue_;                          // Value passed to yield
     bool pendingResumeThrow_ = false;             // run() throws this first (throw into a resumed frame)
