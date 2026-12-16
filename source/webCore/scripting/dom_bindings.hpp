@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Zepra::Runtime { class Object; class Value; class VM; class FunctionCallInfo; }
@@ -38,6 +39,7 @@ class CustomElements;
 class MutationObservers;
 class CSSComputedStyle;
 class NodeWrapper;
+class WrapperTable;
 class EventObject;
 
 /// The members of a KeyboardEvent the browser fills in for a key the user pressed
@@ -232,6 +234,7 @@ public:
 private:
     friend class CustomElements;
     friend class NodeWrapper;
+    friend class WrapperTable;
     using Args = std::vector<Zepra::Runtime::Value>;
     using Info = Zepra::Runtime::FunctionCallInfo;
 
@@ -301,7 +304,10 @@ private:
     /// Per-tag interfaces (HTMLDivElement, HTMLCanvasElement, ...) by lowercase tag
     std::unordered_map<std::string, std::pair<std::string, Zepra::Runtime::Object*>> tagInterfaces_;
 
-    std::vector<NodeWrapper*> wrappers_;                 // every wrapper made (weak: never traced from here)
+    /// Every wrapper alive (weak: never traced from here). The collection
+    /// that finds one dead takes it off and unbinds its node (WrapperTable)
+    std::unordered_set<NodeWrapper*> wrappers_;
+    WrapperTable* wrapperTable_ = nullptr;
     std::vector<std::unique_ptr<DOMNode>> graveyard_;    // removed subtrees no wrapper refers to
 
     // Setup

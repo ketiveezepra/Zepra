@@ -132,9 +132,9 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
         const bool ok = response.error.empty() &&
                         (response.status == 0 || (response.status >= 200 && response.status < 300)) &&
                         sniffImageSize(response.body, width, height);
+        // The store keeps the wrapper until its load or error event has run
+        if (domBindings_) runTask([&] { domBindings_->imageLoaded(wrapper, request, ok, width, height); }, "image load");
         if (callbackStore_) callbackStore_->deleteProperty(key);
-        if (!domBindings_) return;
-        runTask([&] { domBindings_->imageLoaded(wrapper, request, ok, width, height); }, "image load");
     };
 
     FetchRequest fetch;

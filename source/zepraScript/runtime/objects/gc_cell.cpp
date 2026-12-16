@@ -825,6 +825,7 @@ CellHeap::Collection CellHeap::collectForVerify() {
     // Weak step: live cells drop what they hold weakly that is now dead,
     // so nothing reaches a swept cell through a WeakMap or a WeakRef
     WeakSweep weak;
+    weak.frees_ = false;
     forEachCell([&](GCCell* live) {
         if (live->gcMarked_) live->sweepWeak(weak);
     });

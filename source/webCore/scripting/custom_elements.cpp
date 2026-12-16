@@ -24,7 +24,7 @@ using namespace Zepra::Runtime;
 
 namespace {
 
-Value str(const std::string& s) { return Value::string(new String(s)); }
+Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
 
 void defineHidden(Object* obj, const std::string& name, Value value) {
     PropertyDescriptor desc;

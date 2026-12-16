@@ -35,7 +35,7 @@ void method(Object* obj, const char* name, size_t arity, NativeFn fn) {
     obj->defineProperty(name, desc);
 }
 
-Value str(const std::string& s) { return Value::string(new String(s)); }
+Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
 
 std::string lower(std::string s) {
     for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));

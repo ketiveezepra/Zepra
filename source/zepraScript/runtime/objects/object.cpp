@@ -966,8 +966,8 @@ void Error::defineHidden(const std::string& key, Value value) {
 }
 
 void Error::defineStandardProperties() {
-    defineHidden("message", Value::string(new String(message_)));
-    defineHidden("name", Value::string(new String(name_)));
+    defineHidden("message", Value::string(collectable(new String(message_))));
+    defineHidden("name", Value::string(collectable(new String(name_))));
 }
 
 Error* Error::typeError(const std::string& message) {

@@ -95,6 +95,19 @@ public:
     explicit NodeWrapper(DOMNode* n) : node(n) {}
     void nodeDestroyed() override { node = nullptr; }
 
+    /// Found dead by a collection. Its node forgets it at once, since its
+    /// destructor may run later and the node must not hand it out meanwhile.
+    /// A removed tree it kept goes to the graveyard, freed with the other
+    /// removed trees once no layout box points into it
+    void unbind() {
+        if (node) node->setBinding(nullptr);
+        node = nullptr;
+        if (owned && bindings) bindings->graveyard_.push_back(std::move(owned));
+        bindings = nullptr;
+    }
+
+    DOMBindings* bindings = nullptr;  // null once the bindings are gone
+
     DOMNode* node;                    // null once the node is destroyed
     std::unique_ptr<DOMNode> owned;   // a removed subtree (rooted at `node`) kept alive for the script
     Object* style = nullptr;          // made on first use, then the same object
@@ -129,6 +142,11 @@ public:
         if (owned) traceSubtree(tracer, owned.get());
     }
 
+    /// The wrappers of the removed tree this one owns
+    void traceTree(Zepra::Runtime::Tracer& tracer) const {
+        if (owned) traceSubtree(tracer, owned.get());
+    }
+
 private:
     static void traceSubtree(Zepra::Runtime::Tracer& tracer, const DOMNode* n) {
         std::vector<const DOMNode*> pending{n};
@@ -137,6 +155,28 @@ private:
             pending.pop_back();
             tracer.cell(dynamic_cast<const NodeWrapper*>(at->binding()));
             for (const auto& child : at->childNodes()) pending.push_back(child.get());
+        }
+    }
+};
+
+/// The bindings' weak hold on their wrappers: after marking, the dead ones
+/// are unbound and taken off the list
+class WrapperTable final : public Zepra::Runtime::GCCell {
+public:
+    explicit WrapperTable(DOMBindings* b) : bindings(b) {}
+    DOMBindings* bindings;   // null once they are gone
+
+    bool gcHoldsWeak() const override { return true; }
+    void sweepWeak(const Zepra::Runtime::WeakSweep& sweep) override {
+        // A verify collection leaves the dead bound: a node handing out a
+        // swept wrapper is the missing root it looks for
+        if (!bindings || !sweep.frees()) return;
+        auto& wrappers = bindings->wrappers_;
+        for (auto it = wrappers.begin(); it != wrappers.end();) {
+            // (One a verify collection swept is poisoned, and never freed)
+            if ((*it)->gcSwept() || sweep.isLive(*it)) { ++it; continue; }
+            (*it)->unbind();
+            it = wrappers.erase(it);
         }
     }
 };
@@ -178,7 +218,7 @@ namespace {
 // Helpers
 // ----------------------------------------------------------------------------
 
-Value str(const std::string& s) { return Value::string(new String(s)); }
+Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
 
 std::string lower(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -553,6 +593,7 @@ public:
     void trace(Zepra::Runtime::Tracer& tracer) const override {
         Object::trace(tracer);
         tracer.cell(methods_);
+        tracer.cell(owner_);  // a collectable wrapper
     }
 };
 
@@ -669,6 +710,7 @@ public:
     void trace(Zepra::Runtime::Tracer& tracer) const override {
         Object::trace(tracer);
         tracer.cell(methods_);
+        tracer.cell(owner_);  // a collectable wrapper
     }
 };
 
@@ -747,6 +789,11 @@ private:
         return names;
     }
 
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(owner_);  // a collectable wrapper
+    }
+
     NodeWrapper* owner_;
 };
 
@@ -768,6 +815,11 @@ public:
         if (!el) return;
         std::string value = joinTokens(tokens);
         if (value != el->getAttribute("class") || !el->hasAttribute("class")) el->setAttribute("class", value);
+    }
+
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(owner);  // a collectable wrapper
     }
 
     NodeWrapper* owner;
@@ -876,6 +928,7 @@ DOMBindings::~DOMBindings() {
     // custom elements sink passes records on to the observers: it goes first)
     customElements_.reset();
     mutationObservers_.reset();
+    if (wrapperTable_ && !wrapperTable_->gcSwept()) wrapperTable_->bindings = nullptr;
     // Nodes that outlive the page's script objects must not point at them
     // (A wrapper a verify-mode collection swept is never touched again: its
     // node and subtree are left as they are.)
@@ -883,6 +936,7 @@ DOMBindings::~DOMBindings() {
         if (w->gcSwept()) continue;
         if (w->node) w->node->setBinding(nullptr);
         w->node = nullptr;
+        w->bindings = nullptr;
     }
     for (NodeWrapper* w : wrappers_) {
         if (!w->gcSwept()) w->owned.reset();
@@ -910,9 +964,20 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
     if (customElements_) customElements_->traceRoots(tracer);
     // A wrapper whose node is alive lives with it, unless the node is kept
     // only by a wrapper (that wrapper's trace covers it)
+    // A removed tree lives whole while any wrapper in it does. The DOM makes
+    // those edges (a node wrapped, appended or removed), not a JS write, so
+    // no write barrier sees them: a tree with a wrapper already marked (an
+    // old one, in a minor collection) is traced from here.
+    std::unordered_set<const NodeWrapper*> keepers;
     for (const NodeWrapper* w : wrappers_) {
         if (w->gcSwept() || !w->node) continue;
-        if (!NodeWrapper::keeperOf(w->node)) tracer.cell(w);
+        const NodeWrapper* keeper = NodeWrapper::keeperOf(w->node);
+        if (!keeper) tracer.cell(w);
+        else if (w->isGCOld()) keepers.insert(keeper);
+    }
+    for (const NodeWrapper* keeper : keepers) {
+        tracer.cell(keeper);
+        keeper->traceTree(tracer);
     }
 }
 
@@ -1318,7 +1383,7 @@ void DOMBindings::installElement() {
     accessor(p, "classList", on<DOMElement>("classList", [this](DOMElement& e, const Info& info) {
         NodeWrapper* w = thisWrapper(info, "classList");
         if (!w->classList) {
-            w->classList = new TokenListObject(w);
+            w->classList = Zepra::Runtime::collectable(new TokenListObject(w));
             w->gcWrite(w->classList);
             w->classList->setPrototype(tokenListProto_);
         }
@@ -1329,11 +1394,11 @@ void DOMBindings::installElement() {
         return Value::undefined();
     }));
     accessor(p, "attributes", on<DOMElement>("attributes", [this](DOMElement& e, const Info&) {
-        auto* list = new Array();
+        auto* list = Zepra::Runtime::collectable(new Array());
         std::vector<std::pair<std::string, std::string>> attrs(e.attributes().begin(), e.attributes().end());
         std::sort(attrs.begin(), attrs.end());
         for (const auto& [name, value] : attrs) {
-            auto* attr = new Object();
+            auto* attr = Zepra::Runtime::collectable(new Object());
             attr->setPrototype(vm_->intrinsic(VM::Intrinsic::Object));
             attr->set("name", str(name));
             attr->set("localName", str(name));
@@ -1397,7 +1462,7 @@ void DOMBindings::installElement() {
         std::vector<std::string> names;
         for (const auto& kv : e.attributes()) names.push_back(kv.first);
         std::sort(names.begin(), names.end());
-        auto* list = new Array();
+        auto* list = Zepra::Runtime::collectable(new Array());
         for (const auto& n : names) list->push(str(n));
         return Value::object(list);
     }));
@@ -1650,7 +1715,7 @@ void DOMBindings::installElement() {
     accessor(h, "style", on<DOMElement>("style", [this, styleMethods](DOMElement&, const Info& info) {
         NodeWrapper* w = thisWrapper(info, "style");
         if (!w->style) {
-            w->style = new StyleObject(w, styleMethods);
+            w->style = Zepra::Runtime::collectable(new StyleObject(w, styleMethods));
             w->gcWrite(w->style);
             w->style->setPrototype(styleDeclarationProto_);
         }
@@ -1662,7 +1727,7 @@ void DOMBindings::installElement() {
     accessor(h, "dataset", on<DOMElement>("dataset", [](DOMElement&, const Info& info) {
         NodeWrapper* w = thisWrapper(info, "dataset");
         if (!w->dataset) {
-            w->dataset = new DatasetObject(w);
+            w->dataset = Zepra::Runtime::collectable(new DatasetObject(w));
             w->gcWrite(w->dataset);
         }
         return Value::object(w->dataset);
@@ -1957,7 +2022,7 @@ bool DOMBindings::isScrollingElement(const DOMElement* element) const {
 }
 
 Value DOMBindings::rectObject(const GeometryRect& r) {
-    auto* rect = new Object();
+    auto* rect = Zepra::Runtime::collectable(new Object());
     rect->setPrototype(domRectProto_);
     const std::pair<const char*, double> fields[] = {
         {"x", r.x}, {"y", r.y}, {"width", r.width}, {"height", r.height},
@@ -2007,7 +2072,7 @@ void DOMBindings::installGeometry() {
         return rectObject(geometryOf(&e).bounds());
     }));
     method(p, "getClientRects", 0, on<DOMElement>("getClientRects", [this](DOMElement& e, const Info&) {
-        auto* list = new Array();
+        auto* list = Zepra::Runtime::collectable(new Array());
         ElementGeometry g = geometryOf(&e);
         for (const GeometryRect& r : g.rects) list->push(rectObject(r));
         return Value::object(list);
@@ -3014,7 +3079,7 @@ void DOMBindings::installEvents() {
         return Value::undefined();
     });
     method(p, "composedPath", 0, [](const FunctionCallInfo& info) -> Value {
-        auto* list = new Array();
+        auto* list = Zepra::Runtime::collectable(new Array());
         for (Object* o : thisEvent(info, "composedPath")->path) list->push(Value::object(o));
         return Value::object(list);
     });
@@ -3097,7 +3162,9 @@ void DOMBindings::installEvents() {
 
 EventObject* DOMBindings::newEvent(Object* proto, const std::string& type, const Value& init) {
     static const double origin = nowMs();
-    auto* e = new EventObject();
+    // Native code holds the event only while it dispatches it, which is no
+    // task boundary
+    auto* e = Zepra::Runtime::collectable(new EventObject());
     e->setPrototype(proto);
     e->type = type;
     e->timeStamp = nowMs() - origin;
@@ -3196,7 +3263,7 @@ void DOMBindings::installComputedStyle() {
                 pseudo = (kNames.count(name) && (doubleColon || legacy)) ? name : ComputedStyleObject::kInvalidPseudo;
             }
         }
-        auto* style = new ComputedStyleObject(vm_, this, w, pseudo, methods);
+        auto* style = Zepra::Runtime::collectable(new ComputedStyleObject(vm_, this, w, pseudo, methods));
         style->setPrototype(styleDeclarationProto_);
         return Value::object(style);
     }, 1);
@@ -3855,10 +3922,14 @@ Value DOMBindings::wrap(DOMNode* node) {
     if (!node) return Value::null();
     // The page's bindings are the only ones that bind nodes
     if (NodeBinding* bound = node->binding()) return Value::object(static_cast<NodeWrapper*>(bound));
-    auto* w = new NodeWrapper(node);
+    // Collectable: alive while its node is (traceRoots) or JS holds it
+    auto* w = Zepra::Runtime::collectable(new NodeWrapper(node));
+    w->bindings = this;
     w->setPrototype(prototypeFor(node));
     node->setBinding(w);
-    wrappers_.push_back(w);
+    wrappers_.insert(w);
+    if (!wrapperTable_) wrapperTable_ = kept_.keep(Zepra::Runtime::collectable(new WrapperTable(this)));
+    wrapperTable_->gcWrite(w);  // a minor collection sweeps the table too
     if (canvases_) {
         if (DOMElement* el = asElement(node); el && lower(el->tagName()) == "canvas") canvases_->decorate(w, el);
     }
@@ -4088,19 +4159,19 @@ void DOMBindings::setText(DOMNode* node, const std::string& text) {
 }
 
 Value DOMBindings::nodeList(const std::vector<DOMNode*>& nodes) {
-    auto* list = new Array();
+    auto* list = Zepra::Runtime::collectable(new Array());
     for (DOMNode* n : nodes) list->push(wrap(n));
     defineHidden(list, "item", Value::object(listItemFn_));
-    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), Value::string(new Zepra::Runtime::String("NodeList")));
+    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), str("NodeList"));
     return Value::object(list);
 }
 
 Value DOMBindings::elementList(const std::vector<DOMElement*>& elements) {
-    auto* list = new Array();
+    auto* list = Zepra::Runtime::collectable(new Array());
     for (DOMElement* e : elements) list->push(wrap(e));
     defineHidden(list, "item", Value::object(listItemFn_));
     defineHidden(list, "namedItem", Value::object(listNamedItemFn_));
-    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), Value::string(new Zepra::Runtime::String("NodeList")));
+    defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), str("NodeList"));
     return Value::object(list);
 }
 

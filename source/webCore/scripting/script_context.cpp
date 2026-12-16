@@ -108,7 +108,7 @@ Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, std::function<Sto
     method("getItem", 1, [area, text, needs](Context*, const std::vector<Value>& args) -> Value {
         needs(args, 1, "getItem");
         auto value = area()->getItem(text(args, 0));
-        return value ? Value::string(new String(*value)) : Value::null();
+        return value ? Value::string(Zepra::Runtime::collectable(new String(*value))) : Value::null();
     });
     method("setItem", 2, [vm, area, text, needs](Context*, const std::vector<Value>& args) -> Value {
         needs(args, 2, "setItem");
@@ -138,7 +138,7 @@ Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, std::function<Sto
         const double index = args[0].toNumber();
         if (!(index >= 0) || index >= 4294967296.0) return Value::null();
         auto key = area()->key(static_cast<size_t>(index));
-        return key ? Value::string(new String(*key)) : Value::null();
+        return key ? Value::string(Zepra::Runtime::collectable(new String(*key))) : Value::null();
     });
 
     PropertyDescriptor length;
@@ -812,7 +812,7 @@ void ScriptContext::setupWindowGlobals() {
         [this](Context*, const std::vector<Value>& args) -> Value {
             std::string msg = args.empty() ? "" : args[0].toString();
             std::string def = args.size() > 1 ? args[1].toString() : "";
-            return Value::string(new String(prompt(msg, def)));
+            return Value::string(Zepra::Runtime::collectable(new String(prompt(msg, def))));
         }, 2);
     vm_->setGlobal("prompt", Value::object(promptFn));
     
@@ -1005,7 +1005,7 @@ void ScriptContext::setupWindowGlobals() {
                               "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
                               bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                               bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
-                return Value::string(new String(text));
+                return Value::string(Zepra::Runtime::collectable(new String(text)));
             }, 0);
         cryptoObj->set("randomUUID", Value::object(randomUUID));
         windowObj->set("crypto", Value::object(cryptoObj));
@@ -1070,33 +1070,33 @@ void ScriptContext::setupWindowGlobals() {
     // URL constructor
     auto* urlCtor = createNativeFunction("URL",
         [](Context*, const std::vector<Value>& args) -> Value {
-            auto* urlObj = new Object();
+            auto* urlObj = Zepra::Runtime::collectable(new Object());
             std::string href = args.empty() ? "" : args[0].toString();
-            urlObj->set("href", Value::string(new String(href)));
+            urlObj->set("href", Value::string(Zepra::Runtime::collectable(new String(href))));
             // Basic URL parsing
             size_t protoEnd = href.find("://");
             if (protoEnd != std::string::npos) {
-                urlObj->set("protocol", Value::string(new String(href.substr(0, protoEnd + 1))));
+                urlObj->set("protocol", Value::string(Zepra::Runtime::collectable(new String(href.substr(0, protoEnd + 1)))));
                 size_t hostStart = protoEnd + 3;
                 size_t pathStart = href.find('/', hostStart);
                 if (pathStart != std::string::npos) {
-                    urlObj->set("hostname", Value::string(new String(href.substr(hostStart, pathStart - hostStart))));
-                    urlObj->set("pathname", Value::string(new String(href.substr(pathStart))));
+                    urlObj->set("hostname", Value::string(Zepra::Runtime::collectable(new String(href.substr(hostStart, pathStart - hostStart)))));
+                    urlObj->set("pathname", Value::string(Zepra::Runtime::collectable(new String(href.substr(pathStart)))));
                 } else {
-                    urlObj->set("hostname", Value::string(new String(href.substr(hostStart))));
-                    urlObj->set("pathname", Value::string(new String("/")));
+                    urlObj->set("hostname", Value::string(Zepra::Runtime::collectable(new String(href.substr(hostStart)))));
+                    urlObj->set("pathname", Value::string(Zepra::Runtime::collectable(new String("/"))));
                 }
             } else {
-                urlObj->set("protocol", Value::string(new String("")));
-                urlObj->set("hostname", Value::string(new String("")));
-                urlObj->set("pathname", Value::string(new String(href)));
+                urlObj->set("protocol", Value::string(Zepra::Runtime::collectable(new String(""))));
+                urlObj->set("hostname", Value::string(Zepra::Runtime::collectable(new String(""))));
+                urlObj->set("pathname", Value::string(Zepra::Runtime::collectable(new String(href))));
             }
-            urlObj->set("search", Value::string(new String("")));
-            urlObj->set("hash", Value::string(new String("")));
-            urlObj->set("origin", Value::string(new String("")));
+            urlObj->set("search", Value::string(Zepra::Runtime::collectable(new String(""))));
+            urlObj->set("hash", Value::string(Zepra::Runtime::collectable(new String(""))));
+            urlObj->set("origin", Value::string(Zepra::Runtime::collectable(new String(""))));
             urlObj->set("toString", Value::object(createNativeFunction("toString",
                 [href](Context*, const std::vector<Value>&) -> Value {
-                    return Value::string(new String(href));
+                    return Value::string(Zepra::Runtime::collectable(new String(href)));
                 }, 0)));
             return Value::object(urlObj);
         }, 1);
@@ -1112,7 +1112,7 @@ void ScriptContext::setupWindowGlobals() {
             usp->set("has", Value::object(createNativeFunction("has",
                 [](Context*, const std::vector<Value>&) -> Value { return Value::boolean(false); }, 1)));
             usp->set("toString", Value::object(createNativeFunction("toString",
-                [](Context*, const std::vector<Value>&) -> Value { return Value::string(new String("")); }, 0)));
+                [](Context*, const std::vector<Value>&) -> Value { return Value::string(Zepra::Runtime::collectable(new String(""))); }, 0)));
             return Value::object(usp);
         }, 0);
     vm_->setGlobal("URLSearchParams", Value::object(uspCtor));

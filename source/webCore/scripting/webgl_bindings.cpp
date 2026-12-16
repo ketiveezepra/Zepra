@@ -230,7 +230,7 @@ void defineConstant(Object* obj, const std::string& name, Value value) {
     obj->defineProperty(name, desc);
 }
 
-Value str(const std::string& s) { return Value::string(new String(s)); }
+Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
 
 template <typename T>
 T* objectAs(const Value& v) {
