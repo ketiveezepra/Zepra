@@ -246,8 +246,15 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   pinned cells too; destructors run in slices, then `malloc_trim` hands empty pages back. Tests: a page closed
   with a timer, fetch, XHR, script load, worker and observers pending leaves no cell; navigating away frees the
   old page while the new one works on; a terminated worker's objects go. With 10 sites open and then closed the
-  heap holds 2.9 MB of cells, and RSS falls from 3,078 to 657–708 MB (four runs). That is still about
-  400–450 MB over the target of about 260 MB: see "Where the memory is". A Realm collection costs 130–340 ms with many tabs open, once per close or navigation.
+  heap holds 2.9 MB of cells. The fonts only closed pages used are dropped too (a font keeps a texture per glyph,
+  and its small blocks were spread over the heap, so 114 MB of nearly empty pages could not be given back), and
+  so are expired media query entries. After closing, RSS is 424 and 451 MB (3,078 before; 612–708 without the
+  font part). **That is still 165–190 MB over the target of about 260 MB**; see "Where the memory is" for what is
+  left. A Realm collection costs 130–340 ms with many tabs open, once per close or navigation. Minor pauses did
+  not get slower: in alternating runs on one evening the p99 was 55.0 and 60.1 ms with 1.4h, 53.9 and 57.1 with
+  1.4i (1.4h measured 48.1 and 52.8 earlier; the live pages change from run to run). An ASan run also found a
+  use-after-free older than the GC: an animation or scroll event queued for an element that was destroyed before
+  it fired (GitHub). A destroyed element now leaves both queues.
 - **1.4j Contract (S–M).** Remove pinning (every object collectable), make WeakMap, WeakRef and
   FinalizationRegistry weak, remove the unused `GCHeap` young-generation and `addRoot` paths, and add verify
   mode to ctest. Bring the per-cell overhead from 32 bytes (1.4a) down to 16 or less, for example a header in
@@ -348,9 +355,23 @@ use. An empty new tab alone is 159 MB, so 300 MB leaves 14 MB a site. The other 
 
 **After closing:** a browser that never opened a page is at 157–159 MB, so the old target of < 100 MB was out of
 reach, and the target is now within 100 MB of that, about 260 MB. Of the baseline, about 100 MB is mapped libraries and 50 GL, both measured with software rendering; a real GPU driver is not measured.
-After 1.4i, 657–708 MB is left, about 400–450 MB over, and only 2.9 MB of it is cells. Before 1.4i, about 330 MB of the closed state was
-libraries, textures, GL and fonts. **The split of the rest is still to be measured**; holes in malloc's heap that
-`malloc_trim` cannot return are the likely bulk of it.
+After 1.4i, 424 and 451 MB are left. Where the part above a fresh start is (profiled run, the profiler's own
+tables taken out; 166 MB at the start, 422 after closing):
+
+| MB | Fresh start | 10 closed | More | What it is |
+|:--|--:|--:|--:|:--|
+| Heap, in use | 43 | ~100 | ~60 | Image textures 25 (the cache never evicts), the GL driver's text buffers about 30, the rest small |
+| Heap, holes | ~0 | ~105 | ~105 | Nearly empty pages, held by one or two small blocks each |
+| Other anonymous memory | 15 | 88 | 73 | Other threads' heaps and driver mappings, not split further |
+| Mapped files | 108 | 127 | 19 | Libraries first used by a page (video, SVG) |
+
+The holes are mostly the new tab's own objects: it has as many as on a fresh start, but they were put wherever the
+ten pages had left room, about 80 MB of pages for 13 MB of data. What would close the gap of 165–190 MB:
+1. **Cells and small blocks in blocks of their own** (item 2 above): up to about 80 MB here, and the 1 GB of holes
+   that BBC News leaves with 10 sites open. Recommended as a step of its own.
+2. **Drop image textures no open page uses** (in 1.4l): 25 MB.
+3. **A glyph atlas** instead of one texture per glyph: fewer driver blocks; not measured.
+4. Find out what the 73 MB of other anonymous memory is: 1.4n's breakdown can cover it.
 
 ### Phase 2: Site blockers
 Verified when: every site on the beta list meets exit criterion 2.
@@ -470,7 +491,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Observer callbacks (2026-12-14) | Measure again after 1.4g; add a step for observer delivery if a minor after it is still over 50 ms | After 1.4f the slowest minor (224 ms) follows about 1,200 observer callbacks that `ScriptContext::deliverObservations()` runs from `runAnimationFrames()` each frame, with no task boundary or safepoint between them (118–164 MB); not event listeners or microtask jobs |
 | Observer delivery after 1.4g (2026-12-15) | Add step 1.4g1 (observer callbacks as tasks of their own) and do it before 1.4h | After 1.4g the slowest minor is still 268 ms, in the same place (after the tenth tab opens, about 775k young cells, nearly all dead, no task boundary since the observer callbacks began) |
 | Minor pauses after 1.4g1 (2026-12-15) | Ship 1.4g1 with the 10-site minor goal missed by 1 ms (p99 51.1 ms); go on to 1.4h; how to make the remaining minors cheaper is open | The two minors over 50 ms (51 and 73 ms) are safepoint collections of 430–570k young cells, 90–95% dead, and all of their time is marking: the young list is walked whole, and 144–3,919 remembered cells are traced |
-| Minor p99 goal (2026-12-16) | 51.1 ms after 1.4g1, re-measured after 1.4h and 1.4j; not a blocker for either. Add step 1.4k after 1.4j | After 1.4h it is 48.1 and 52.8 ms in two 10-site runs, so it sits at the 50 ms goal; the cost follows the number of young cells, not the live ones |
+| Minor p99 goal (2026-12-16) | 51.1 ms after 1.4g1, re-measured after 1.4h and 1.4j; not a blocker for either. Add step 1.4k after 1.4j | After 1.4h it was 48.1 and 52.8 ms in two 10-site runs, and 55.0 and 60.1 in two more on 2026-12-16, so it is at or just over the 50 ms goal depending on the pages; the cost follows the number of young cells, not the live ones |
 | Background tab unloading (2026-12-16) | In the beta, as steps 1.4l and 1.4m after 1.4k. "10 sites open < 300 MB" stays, measured with unloading on | Owner's choice. 10 loaded sites need about 1.7 GB of heap even without holes or dead cells, so 1.4i–1.4k cannot reach it. See "Where the memory is" |
 | Memory targets after closing and idle (2026-12-16) | After closing all tabs: within 100 MB of a fresh start with a new tab (about 260 MB), instead of < 100 MB. Idle new tab: set from the breakdown in step 1.4n, instead of < 80 MB. Idle growth < 5 % an hour is unchanged | Owner's choice. A fresh start is 157–159 MB today, so neither old number could be met by freeing pages |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
