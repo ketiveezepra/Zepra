@@ -35,7 +35,11 @@ Still missing: `{n,m}` quantifiers don't limit the count (`/^a{2,3}$/` matches `
 
 1. **No crash on the beta site list** (Phase 0) across 3 runs each, Release build.
 2. **Every site on the list is usable.** It renders its main content and passes any bot check, which needs no more than an ordinary click.
-3. **Memory** (targets from `TODO.md`): 1 idle tab < 80 MB, 10 sites < 300 MB, < 100 MB after closing them, < 5 % growth over a 1-hour idle soak.
+3. **Memory** (changed by the owner 2026-12-16, see the decision log):
+   - 10 sites open: < 300 MB, measured with background tab unloading on (steps 1.4l and 1.4m).
+   - After closing all tabs: within 100 MB of the same build freshly started with a new tab (157–159 MB today, so about 260 MB).
+   - Idle new tab: to be set from the breakdown of the 157–159 MB baseline (step 1.4n; the owner approves the number).
+   - Idle soak: < 5 % growth over 1 hour.
 4. **Crash recovery:** after `kill -9` with 10 tabs open, the next start offers to restore them.
 5. **Installers** for the beta platforms install, start and uninstall on a clean machine, from a `v0.1.0-beta` tag.
 6. **Bug reports:** testers have one documented way to report a problem, with the crash log attached.
@@ -103,7 +107,7 @@ Verified when: the sweep shows no crash in 3 runs, and the ASan build loads the 
 Cause (Phase 0, `docs/test-reports/2026-12-13-beta-sweep.md`): the browser's VMs have no GC heap; about 900
 `new Object/Array/Function/String/Promise` sites in zepraScript and webCore make objects that are never freed, not
 even when a tab closes. JS objects are 72–88 % of the live heap. Owner's choice (2026-12-13): a full GC in the
-beta, and exit criterion 3 stays as written.
+beta, and exit criterion 3 stays as written (its targets were changed on 2026-12-16).
 
 Design (see the decision log):
 - Non-moving mark-and-sweep. Only heap allocations register, through `operator new` on the GC cell base class, so
@@ -234,15 +238,16 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   pinned until 1.4j: XMLHttpRequest and MutationObserver objects, DataTransfer, what structured clone makes,
   module records, and the promises that modules and custom elements make.
 - **1.4i Tab close and navigation (S).** A closed context drops its roots, and the next collection frees its
-  objects. Test: the sweep's memory mode, 10 sites < 300 MB and < 100 MB after closing.
+  objects. Test: the sweep's memory mode, after closing all 10 tabs RSS is within 100 MB of a fresh start (the
+  300 MB with 10 open is 1.4l's).
   As built: a compiled function owns its bytecode, so it goes with its last closure (before, a process-wide list
   kept every function body ever compiled and rooted its constants). Once a page's or worker's VM is gone, the
   event loop runs a Realm collection: it marks from the registered roots alone, as verify mode does, and frees
   pinned cells too; destructors run in slices, then `malloc_trim` hands empty pages back. Tests: a page closed
   with a timer, fetch, XHR, script load, worker and observers pending leaves no cell; navigating away frees the
   old page while the new one works on; a terminated worker's objects go. With 10 sites open and then closed the
-  heap holds 2.9 MB of cells, and RSS falls from 3,078 to 657–708 MB (four runs). The targets are not met: see
-  "Where the memory is". A Realm collection costs 130–340 ms with many tabs open, once per close or navigation.
+  heap holds 2.9 MB of cells, and RSS falls from 3,078 to 657–708 MB (four runs). That is still about
+  400–450 MB over the target of about 260 MB: see "Where the memory is". A Realm collection costs 130–340 ms with many tabs open, once per close or navigation.
 - **1.4j Contract (S–M).** Remove pinning (every object collectable), make WeakMap, WeakRef and
   FinalizationRegistry weak, remove the unused `GCHeap` young-generation and `addRoot` paths, and add verify
   mode to ctest. Bring the per-cell overhead from 32 bytes (1.4a) down to 16 or less, for example a header in
@@ -256,6 +261,32 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   cells in one 35 ms pass), once to unlink it. Two changes follow: a list of their own for young pinned cells,
   which 1.4j makes unnecessary, and unlinking in slices or by whole list instead of cell by cell in the pause.
   Test: the 10-site minor p99 < 50 ms, and a minor of 500k dead cells costs about as much as one of 50k.
+- **1.4l Background tabs: unload and reload (M).** A tab not used for a while gives up its page (script context,
+  DOM, styles, layout, its images) and loads again when the user returns to it. Split from 1.4m because the whole
+  is larger than M; 1.4l stays behind a setting that is off until 1.4m's rules are in.
+  - Frees the page through 1.4i's close path (drop the context, Realm collection, `malloc_trim`): no second one.
+  - The tab keeps its title, icon, URL, back and forward history and scroll position. On return it loads as a
+    restored tab does (`pendingLoad`), then scrolls back once the page is tall enough.
+  - Crash recovery (#124) still restores unloaded tabs: the session file lists them like any other.
+  - Images: the texture cache is shared by all tabs and never evicts, so it needs to drop what no open page uses.
+  - Test: unload and return restores all of the above; `kill -9` with unloaded tabs, then restore, brings back all
+    of them; after unloading, no cell of the page is left (1.4i's test); ASan clean. The sweep's memory mode gets
+    a stage with unloading on (with a short idle time, as it opens a tab every 15 s): 10 sites < 300 MB.
+- **1.4m Background tabs: what is never unloaded (M).** The active tab, and any tab that is playing media, has
+  unsaved form input, has an active download or upload, or holds an open WebSocket, unless that state can be saved
+  and restored. Pages have no `WebSocket` today; the rule goes in with the API. In the first version none of it is
+  saved: such a tab simply stays loaded. Test: one tab of each kind stays loaded past the idle time and under
+  memory pressure, and can be unloaded once the reason ends. Then the setting goes on by default.
+  - **Risk to the 300 MB:** the active tab stays loaded, and in the sweep that is BBC News, 1.3 GB by itself after
+    `malloc_trim`. Unloading the other nine cannot bring that run under 300 MB; BBC News must shrink too (heap
+    holes, objects: see "Where the memory is"). Report the number with each of the 10 sites active, not only the last.
+  - **Open question for the owner, idle time:** recommended 10 minutes since the tab was last active. Shorter costs
+    reloads for people who switch between a few tabs; longer leaves the memory in use for most of a session.
+  - **Open question for the owner, memory pressure:** recommended yes: when the system has less than 15 % of its
+    memory available, unload the least recently used tab, one at a time, if it has been idle for at least 1 minute.
+- **1.4n New-tab baseline (S).** Break down the 157–159 MB of a fresh start by the method of "Where the memory is",
+  without the profiler's own share and on a real GPU driver as well as software GL, then propose the idle target.
+  The owner approves the number. Known so far: about 100 MB mapped libraries and fonts, 50 GL, 8 the VM's stack.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
@@ -302,12 +333,12 @@ The cells (MB, usable block sizes):
 With 10 open, functions are 233 MB, strings 213, plain objects 75, arrays 19 and errors 14. The 238 MB "pinned,
 live" after closing were compiled constants, rooted by the bytecode list 1.4i removed.
 
-**Can 10 sites fit in 300 MB with 1.4i–1.4k? No.** With no holes in the heap at all, they would still use about
+**Can 10 sites, all loaded, fit in 300 MB with 1.4i–1.4k? No.** With no holes in the heap at all, they would still use about
 1.7 GB of heap plus the mapped files. What 1.4i–1.4k can still take from that is the dead cells (87 MB), what
 those own, the collector's tables (48 MB) and 16 bytes a cell (about 22 MB): well over 1 GB stays, all of it in
 use. An empty new tab alone is 159 MB, so 300 MB leaves 14 MB a site. The other work it needs, largest first:
-1. **Unload background tabs** (keep URL, scroll and form state, reload on return). Nothing else comes near the
-   target, since all 10 pages are fully live today.
+1. **Unload background tabs**: now steps 1.4l and 1.4m. Nothing else comes near the target, since all 10 pages
+   are fully live today. The active page still counts in full.
 2. **Heap holes, 1.0 GB:** BBC News alone leaves them. Find what churns there; keep cells in size-class blocks of
    their own, so short-lived garbage does not scatter between live blocks.
 3. **Objects, about 1 GB of cells and what they own:** shared shapes instead of a property map per object,
@@ -315,9 +346,9 @@ use. An empty new tab alone is 159 MB, so 300 MB leaves 14 MB a site. The other 
 4. **Style, 252 MB:** share computed style between elements that match the same rules; one parse per selector.
 5. **Source and bytecode, 192 MB:** compile functions on first call, free the AST and the source copies.
 
-**< 100 MB after closing?** Not with 1.4i–1.4k either: a browser that never opened a page is at 157–159 MB, about
-100 of it mapped libraries and 50 GL, both measured with software rendering; a real GPU driver is not measured.
-After 1.4i, 657–708 MB is left, of which 2.9 MB is cells. Before 1.4i, about 330 MB of the closed state was
+**After closing:** a browser that never opened a page is at 157–159 MB, so the old target of < 100 MB was out of
+reach, and the target is now within 100 MB of that, about 260 MB. Of the baseline, about 100 MB is mapped libraries and 50 GL, both measured with software rendering; a real GPU driver is not measured.
+After 1.4i, 657–708 MB is left, about 400–450 MB over, and only 2.9 MB of it is cells. Before 1.4i, about 330 MB of the closed state was
 libraries, textures, GL and fonts. **The split of the rest is still to be measured**; holes in malloc's heap that
 `malloc_trim` cannot return are the likely bulk of it.
 
@@ -440,7 +471,8 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Observer delivery after 1.4g (2026-12-15) | Add step 1.4g1 (observer callbacks as tasks of their own) and do it before 1.4h | After 1.4g the slowest minor is still 268 ms, in the same place (after the tenth tab opens, about 775k young cells, nearly all dead, no task boundary since the observer callbacks began) |
 | Minor pauses after 1.4g1 (2026-12-15) | Ship 1.4g1 with the 10-site minor goal missed by 1 ms (p99 51.1 ms); go on to 1.4h; how to make the remaining minors cheaper is open | The two minors over 50 ms (51 and 73 ms) are safepoint collections of 430–570k young cells, 90–95% dead, and all of their time is marking: the young list is walked whole, and 144–3,919 remembered cells are traced |
 | Minor p99 goal (2026-12-16) | 51.1 ms after 1.4g1, re-measured after 1.4h and 1.4j; not a blocker for either. Add step 1.4k after 1.4j | After 1.4h it is 48.1 and 52.8 ms in two 10-site runs, so it sits at the 50 ms goal; the cost follows the number of young cells, not the live ones |
-| Memory targets (2026-12-16) | Kept as they are (owner); the gap is reported instead | 10 sites need about 1.7 GB of heap even without holes or dead cells, and an empty tab is 159 MB: 1.4i–1.4k cannot reach 300 MB open or 100 MB after closing. See "Where the memory is" |
+| Background tab unloading (2026-12-16) | In the beta, as steps 1.4l and 1.4m after 1.4k. "10 sites open < 300 MB" stays, measured with unloading on | Owner's choice. 10 loaded sites need about 1.7 GB of heap even without holes or dead cells, so 1.4i–1.4k cannot reach it. See "Where the memory is" |
+| Memory targets after closing and idle (2026-12-16) | After closing all tabs: within 100 MB of a fresh start with a new tab (about 260 MB), instead of < 100 MB. Idle new tab: set from the breakdown in step 1.4n, instead of < 80 MB. Idle growth < 5 % an hour is unchanged | Owner's choice. A fresh start is 157–159 MB today, so neither old number could be met by freeing pages |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
