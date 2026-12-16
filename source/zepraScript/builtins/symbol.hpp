@@ -14,6 +14,19 @@
 
 namespace Zepra::Builtins {
 
+/**
+ * @brief A Symbol wrapper object: what Object(symbol) makes (ECMA-262
+ *        §20.4.3: its [[SymbolData]]). Symbol.prototype's methods accept it.
+ */
+class SymbolObject : public Runtime::Object {
+public:
+    explicit SymbolObject(uint32_t symbol) : Object(Runtime::ObjectType::Ordinary), symbol_(symbol) {}
+    uint32_t symbol() const { return symbol_; }
+
+private:
+    uint32_t symbol_;
+};
+
 class SymbolBuiltin {
 public:
     /** Symbol.prototype: toString, valueOf, the description getter and [Symbol.toPrimitive]. */

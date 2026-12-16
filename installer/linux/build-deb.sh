@@ -72,7 +72,7 @@ Version: ${FULL_VERSION}
 Section: web
 Priority: optional
 Architecture: ${ARCH}
-Depends: libfreetype6 (>= 2.10), libx11-6, libgl1, zlib1g, libssl3 | libssl1.1
+Depends: libfreetype6 (>= 2.10), libharfbuzz0b, libfontconfig1, libx11-6, libgl1, zlib1g, libssl3 | libssl1.1
 Recommends: fonts-noto, xdg-utils
 Suggests: zenity
 Installed-Size: $(du -sk "$BIN_DIR/zepra_browser" 2>/dev/null | cut -f1 || echo "200000")

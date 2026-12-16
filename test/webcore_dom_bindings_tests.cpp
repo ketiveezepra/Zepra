@@ -9,6 +9,8 @@
 
 #include <gtest/gtest.h>
 
+#include "browser/user_agent.hpp"
+
 #include "browser/dom.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/dom_bindings.hpp"
@@ -87,6 +89,17 @@ TEST(DomBindings, InterfacesAndInstanceof) {
               "true,true,true,true,true,true,true,true,true");
     EXPECT_EQ(page.eval("String(document.getElementById('root'))"), "[object HTMLDivElement]");
     EXPECT_EQ(page.eval("Node.ELEMENT_NODE + document.body.TEXT_NODE"), "4");
+}
+
+// One Chrome-compatible User-Agent ending in Zepra's name (beta plan Step 2.1)
+TEST(DomBindings, NavigatorIdentity) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("navigator.userAgent"), Zepra::Networking::kUserAgent);
+    EXPECT_EQ(page.eval("/^Mozilla\\/5\\.0 \\(.*\\) AppleWebKit\\/537\\.36 .* Chrome\\/\\d+.* Zepra\\/0\\.1$/.test(navigator.userAgent)"),
+              "true");
+    EXPECT_EQ(page.eval("'Mozilla/' + navigator.appVersion === navigator.userAgent"), "true");
+    EXPECT_EQ(page.eval("navigator.platform"), Zepra::Networking::kNavigatorPlatform);
+    EXPECT_EQ(page.eval("[navigator.appName, navigator.appCodeName, navigator.product].join()"), "Netscape,Mozilla,Gecko");
 }
 
 TEST(MutationObserver, ChildListRecordsArriveInAMicrotask) {

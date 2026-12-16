@@ -7,9 +7,13 @@
 #include <sstream>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 
 #ifdef NXRENDER_HAVE_WEBP
 #include <webp/decode.h>
+#endif
+#ifdef NXRENDER_HAVE_WEBP_ANIM
+#include <webp/demux.h>
 #endif
 
 namespace NXRender {
@@ -204,9 +208,14 @@ DecodedImage WebPDecoder::decode(const uint8_t* data, size_t size) const {
     DecodedImage result;
     result.sourceFormat = ImageFormat::WebP;
 #ifdef NXRENDER_HAVE_WEBP
-    // Lossy, lossless and alpha; animated files decode to their first frame
+    // Lossy, lossless and alpha. WebPDecode refuses an animated file: its
+    // first frame comes from the animation decoder.
     int width = 0, height = 0;
     uint8_t* rgba = WebPDecodeRGBA(data, size, &width, &height);
+    if (!rgba) {
+        std::vector<AnimationFrame> frames = decodeAnimation(data, size, 1);  // a budget of one frame
+        if (!frames.empty()) return std::move(frames.front().image);
+    }
     if (rgba) {
         result.width = width;
         result.height = height;
@@ -223,8 +232,51 @@ DecodedImage WebPDecoder::decode(const uint8_t* data, size_t size) const {
 }
 
 std::vector<AnimationFrame> WebPDecoder::decodeAnimation(const uint8_t* data, size_t size) const {
-    // Would use libwebp's animation API
-    return ImageDecoder::decodeAnimation(data, size);
+    return decodeAnimation(data, size, SIZE_MAX);
+}
+
+std::vector<AnimationFrame> WebPDecoder::decodeAnimation(const uint8_t* data, size_t size, size_t maxBytes) const {
+    std::vector<AnimationFrame> frames;
+#ifdef NXRENDER_HAVE_WEBP_ANIM
+    // Each frame comes out as the whole canvas, with the earlier frames'
+    // blending and disposal already applied (WebP container spec, "Assembling
+    // the canvas from frames")
+    WebPData webp = {data, size};
+    WebPAnimDecoderOptions options;
+    if (!WebPAnimDecoderOptionsInit(&options)) return frames;
+    options.color_mode = MODE_RGBA;
+    options.use_threads = 0;
+    WebPAnimDecoder* decoder = WebPAnimDecoderNew(&webp, &options);
+    if (!decoder) return frames;
+    WebPAnimInfo info;
+    if (WebPAnimDecoderGetInfo(decoder, &info) && info.canvas_width > 0 && info.canvas_height > 0) {
+        const size_t stride = static_cast<size_t>(info.canvas_width) * 4;
+        int previous = 0;
+        const size_t frameBytes = stride * info.canvas_height;
+        // The first frame always; later ones while they fit in maxBytes
+        while (WebPAnimDecoderHasMoreFrames(decoder) &&
+               (frames.empty() || (frames.size() + 1) * frameBytes <= maxBytes)) {
+            uint8_t* canvas = nullptr;
+            int timestamp = 0;  // when this frame ends, in ms
+            if (!WebPAnimDecoderGetNext(decoder, &canvas, &timestamp) || !canvas) break;
+            AnimationFrame frame;
+            frame.image.sourceFormat = ImageFormat::WebP;
+            frame.image.width = static_cast<int>(info.canvas_width);
+            frame.image.height = static_cast<int>(info.canvas_height);
+            frame.image.stride = static_cast<int>(stride);
+            frame.image.pixels.assign(canvas, canvas + stride * info.canvas_height);
+            frame.delay = static_cast<float>(timestamp - previous) / 1000.0f;
+            previous = timestamp;
+            frames.push_back(std::move(frame));
+        }
+    }
+    WebPAnimDecoderDelete(decoder);
+#else
+    (void)data;
+    (void)size;
+    (void)maxBytes;
+#endif
+    return frames;
 }
 
 // ==================================================================

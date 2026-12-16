@@ -113,12 +113,16 @@ private:
     void skipLineComment();
     void skipBlockComment();
     size_t unicodeSpaceLength(size_t at) const;
+    size_t lineTerminatorLength(size_t at) const;
     bool atLineStart() const;
     
     // Token scanning
     Token scanNumber();
     template <typename DigitFn> void scanDigits(DigitFn isDigitFn);
     Token scanString(char quote);
+    // Set by scanEscape when it reads an escape only sloppy code may hold;
+    // read and cleared by the scanner of the literal holding it
+    bool legacyOctalEscape_ = false;
     Token scanIdentifierOrKeyword();
     Token scanRegExp();
     Token scanTemplate();

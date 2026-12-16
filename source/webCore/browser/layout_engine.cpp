@@ -5,6 +5,7 @@
  */
 
 #include "layout_engine.h"
+#include "layout_flow.h"
 #include <algorithm>
 #include <iostream>
 #include <cfloat>
@@ -658,6 +659,7 @@ static constexpr float kLineFitSlop = 0.01f;
 // Restores what a layout pass overwrites to the values the box was built
 // with (recording them on the first pass)
 static void resetLayoutState(LayoutBox& box) {
+    box.laidPass = 0;
     if (!box.specSaved) {
         box.specSaved = true;
         box.specType = box.type;
@@ -681,86 +683,181 @@ static void resetLayoutState(LayoutBox& box) {
 
 // Lays a flex item out again at a given border-box width (its fit-content
 // or flexed width), as a block filling exactly that width
-static void layoutAtWidth(LayoutBox& item, float width) {
+static void layoutAtWidth(LayoutBox& item, float width) { layoutBoxAtSize(item, width, -1); }
+
+// The layout pass the results cached on boxes belong to
+static uint32_t s_layoutPass = 0;
+static thread_local float s_percentHeightBase = -1;
+
+void layoutBoxAtSize(LayoutBox& item, float width, float height) {
+    width = std::max(0.0f, width);
+    if (s_layoutPass != 0 && item.laidPass == s_layoutPass && item.laidWidth == width &&
+        item.laidGivenHeight == height && item.laidBase == s_percentHeightBase) {
+        // Laid out like this already, and nothing inside moved since
+        item.type = item.specType;
+        item.marginTop = item.specMarginTop; item.marginRight = item.specMarginRight;
+        item.marginBottom = item.specMarginBottom; item.marginLeft = item.specMarginLeft;
+        item.width = width;
+        item.height = item.laidHeight;
+        return;
+    }
     resetLayoutState(item);
     LayoutType type = item.type;
     LayoutLength cssWidth = item.cssWidth, cssMinWidth = item.cssMinWidth, cssMaxWidth = item.cssMaxWidth;
+    LayoutLength cssHeight = item.cssHeight, cssMinHeight = item.cssMinHeight, cssMaxHeight = item.cssMaxHeight;
     bool mla = item.marginLeftAuto, mra = item.marginRightAuto;
+    int sizing = item.boxSizing;
 
     if (!isBlockLevel(type)) item.type = LayoutType::Block;
-    item.cssWidth = item.cssMinWidth = item.cssMaxWidth = LayoutLength::none();
+    // As a length, so neither aspect-ratio nor negative margins change it
+    const float edges = item.paddingLeft + item.paddingRight + item.borderLeft + item.borderRight;
+    item.cssWidth = LayoutLength::px(sizing == 1 || height >= 0 ? width : width - edges);
+    item.cssMinWidth = item.cssMaxWidth = LayoutLength::none();
     item.marginLeftAuto = item.marginRightAuto = false;
+    if (height >= 0) {
+        item.cssHeight = LayoutLength::px(height);
+        item.cssMinHeight = item.cssMaxHeight = LayoutLength::none();
+        item.boxSizing = 1;
+        item.height = height;
+    }
     layoutBlock(item, width + item.marginLeft + item.marginRight, 0);
 
     item.type = type;
     item.cssWidth = cssWidth; item.cssMinWidth = cssMinWidth; item.cssMaxWidth = cssMaxWidth;
+    item.cssHeight = cssHeight; item.cssMinHeight = cssMinHeight; item.cssMaxHeight = cssMaxHeight;
     item.marginLeftAuto = mla; item.marginRightAuto = mra;
+    item.boxSizing = sizing;
     item.width = width;
+    if (height >= 0) item.height = height;
+    item.laidPass = s_layoutPass;
+    item.laidWidth = width;
+    item.laidGivenHeight = height;
+    item.laidHeight = item.height;
+    item.laidBase = s_percentHeightBase;
 }
 
-// Greedy line breaking at spaces (CSS Text 3 §5): the first line has
-// `firstWidth`, the rest `width`. A word wider than a line gets a line of
-// its own. Line ranges leave out the spaces they break at. The first line
-// is empty when not even the first word fits in `firstWidth`. A '\n' (kept
-// by white-space: pre, pre-wrap and pre-line) always ends its line; with
-// `wrap` false the text breaks only there.
-static std::vector<LayoutBox::TextLine> breakTextLines(const LayoutBox& box, float firstWidth, float width,
-                                                       bool wrap = true) {
-    std::vector<LayoutBox::TextLine> lines;
-    const std::string& text = box.text;
-    float space = measureTextWidth(" ", box.fontSize, &box);
-    LayoutBox::TextLine line;
-    bool open = false;  // a line has been started
-    float avail = firstWidth;
-    size_t i = 0;
-    bool first = true;
-    while (i < text.size()) {
-        size_t end = text.find_first_of(wrap ? " \n" : "\n", i);
-        if (end == std::string::npos) end = text.size();
-        bool hardBreak = end < text.size() && text[end] == '\n';
-        float w = measureTextWidth(text.substr(i, end - i), box.fontSize, &box);
-        if (!open) {
-            if (wrap && w > avail && first && avail < width) {
-                // Nothing fits on the first (partial) line
-                line.start = i;
-                lines.push_back(line);
-                avail = width;
-                first = false;
-                continue;
-            }
-            line.start = i;
-            line.length = end - i;
-            line.width = w;
-            open = true;
-        } else if (line.width + space + w <= avail) {
-            line.length = end - line.start;
-            line.width += space + w;
-        } else {
-            lines.push_back(line);
-            line = LayoutBox::TextLine{};
-            open = false;
-            avail = width;
-            first = false;
-            continue;  // this word starts the next line
+float boxContentHeight(LayoutBox& box, float width) {
+    if (s_layoutPass != 0 && box.measuredPass == s_layoutPass && box.measuredWidth == width &&
+        box.measuredBase == s_percentHeightBase)
+        return box.measuredHeight;
+    LayoutLength cssHeight = box.cssHeight, cssMinHeight = box.cssMinHeight, cssMaxHeight = box.cssMaxHeight;
+    float specHeight = box.specHeight, ownHeight = box.height;
+    const bool control = box.isInput || box.isSelect;  // their default size is in `height`
+    if (!control) {
+        box.cssHeight = box.cssMinHeight = box.cssMaxHeight = LayoutLength::none();
+        box.specHeight = 0;
+        if (!box.specSaved) box.height = 0;
+    }
+    box.laidPass = 0;
+    layoutBoxAtSize(box, width, -1);
+    const bool ownAuto = !cssHeight.isSet() || cssHeight.isAuto();
+    const bool limits = (cssMinHeight.isSet() && !cssMinHeight.isAuto()) || (cssMaxHeight.isSet() && !cssMaxHeight.isAuto());
+    // The layout stands as the box's own only where its height has no say
+    if (!ownAuto || limits) box.laidPass = 0;
+    box.cssHeight = cssHeight; box.cssMinHeight = cssMinHeight; box.cssMaxHeight = cssMaxHeight;
+    if (!control) box.specHeight = specHeight;
+    (void)ownHeight;
+    box.measuredPass = s_layoutPass;
+    box.measuredWidth = width;
+    box.measuredBase = s_percentHeightBase;
+    box.measuredHeight = box.height;
+    return box.measuredHeight;
+}
+
+bool usesDefiniteHeight(const LayoutBox& box) {
+    if (box.specType == LayoutType::Flex || box.specType == LayoutType::Grid || box.type == LayoutType::Flex ||
+        box.type == LayoutType::Grid)
+        return true;
+    for (const LayoutBox& child : box.children) {
+        if (child.type == LayoutType::None || child.positionType == 2 || child.positionType == 3) continue;
+        if (child.cssHeight.isPercent() || child.cssMinHeight.isPercent() || child.cssMaxHeight.isPercent()) return true;
+        if (child.anonymous && usesDefiniteHeight(child)) return true;
+    }
+    return false;
+}
+
+bool usedWidth(const LayoutBox& box, const LayoutLength& length, float containingWidth, float& width) {
+    if (!length.isSet()) return false;
+    const float edges = box.paddingLeft + box.paddingRight + box.borderLeft + box.borderRight;
+    if (length.isKeyword()) {
+        const float stretch = containingWidth - box.marginLeft - box.marginRight;
+        if (length.unit == LayoutLength::Unit::Stretch) {
+            width = std::max(edges, stretch);
+            return true;
         }
-        i = end + 1;
-        if (hardBreak) {
-            lines.push_back(line);
-            line = LayoutBox::TextLine{};
-            open = false;
-            avail = width;
-            first = false;
+        float cmin, cmax;
+        contentWidths(box, cmin, cmax);
+        width = length.unit == LayoutLength::Unit::MinContent ? cmin
+              : length.unit == LayoutLength::Unit::MaxContent ? cmax
+              : std::min(cmax, std::max(cmin, stretch));
+        return true;
+    }
+    if (length.isAuto()) return false;
+    float v = length.resolve(containingWidth, box.fontSize, layoutViewportWidth(), layoutViewportHeight());
+    width = std::max(edges, box.boxSizing == 1 ? v : v + edges);
+    return true;
+}
+
+bool usedHeight(const LayoutBox& box, const LayoutLength& length, float containingHeight, float& height) {
+    if (!length.isSet() || length.isAuto() || (length.isPercent() && containingHeight < 0)) return false;
+    const float edges = box.paddingTop + box.paddingBottom + box.borderTop + box.borderBottom;
+    float v = length.resolve(containingHeight, box.fontSize, layoutViewportWidth(), layoutViewportHeight());
+    height = std::max(edges, box.boxSizing == 1 ? v : v + edges);
+    return true;
+}
+
+void layoutAtomicInline(LayoutBox& box, float containingWidth) {
+    if (box.isImage) {
+        imageSize(box, containingWidth, box.width, box.height);
+        return;
+    }
+    if (box.isInput || box.isSelect) {
+        // Form controls have the size they were given unless CSS sets one
+        if (box.width == 0) box.width = 200;
+        if (box.height == 0) box.height = std::max(24.0f, box.fontSize + 8);
+        float v;
+        if (usedWidth(box, box.cssWidth, containingWidth, v)) box.width = v;
+        if (usedWidth(box, box.cssMaxWidth, containingWidth, v)) box.width = std::min(box.width, v);
+        if (usedWidth(box, box.cssMinWidth, containingWidth, v)) box.width = std::max(box.width, v);
+        if (usedHeight(box, box.cssHeight, -1, v)) box.height = v;
+        if (usedHeight(box, box.cssMaxHeight, -1, v)) box.height = std::min(box.height, v);
+        if (usedHeight(box, box.cssMinHeight, -1, v)) box.height = std::max(box.height, v);
+        if (!box.children.empty()) layoutBoxAtSize(box, box.width, box.height);
+        return;
+    }
+    float width;
+    if (!usedWidth(box, box.cssWidth, containingWidth, width)) {
+        // Shrink to fit (CSS 2.1 §10.3.5, §10.3.9)
+        float cmin, cmax;
+        contentWidths(box, cmin, cmax);
+        const float available = containingWidth - box.marginLeft - box.marginRight;
+        width = std::min(cmax, std::max(cmin, available));
+        float h;
+        if (box.aspectRatio > 0 && usedHeight(box, box.cssHeight, -1, h)) {
+            const float edgesH = box.paddingLeft + box.paddingRight + box.borderLeft + box.borderRight;
+            const float edgesV = box.paddingTop + box.paddingBottom + box.borderTop + box.borderBottom;
+            width = box.boxSizing == 1 ? h * box.aspectRatio : (h - edgesV) * box.aspectRatio + edgesH;
         }
     }
-    if (open) lines.push_back(line);
-    return lines;
+    float limit;
+    if (usedWidth(box, box.cssMaxWidth, containingWidth, limit)) width = std::min(width, limit);
+    if (usedWidth(box, box.cssMinWidth, containingWidth, limit)) width = std::max(width, limit);
+    layoutBoxAtSize(box, width, -1);
 }
+
+float deferredLength(int math, float percentBase) { return Zepra::WebCore::evaluateDeferredMath(math, percentBase); }
+
+float layoutFixedWidth() { return layoutViewportWidth() - s_scrollbarW; }
 
 /// The widest line of a text with preserved newlines (0 when it has none)
 float widestForcedLine(const LayoutBox& box) {
     if (box.text.find('\n') == std::string::npos) return 0;
     float widest = 0;
-    for (const auto& line : breakTextLines(box, FLT_MAX, FLT_MAX, false)) widest = std::max(widest, line.width);
+    for (size_t i = 0; i <= box.text.size();) {
+        const size_t end = std::min(box.text.find('\n', i), box.text.size());
+        widest = std::max(widest, measureTextWidth(box.text.substr(i, end - i), box.fontSize, &box));
+        i = end + 1;
+    }
     return widest;
 }
 
@@ -822,73 +919,6 @@ void imageSize(const LayoutBox& img, float containingWidth, float& width, float&
     height = h + edgesH;
 }
 
-// A position: fixed box, laid out against the viewport (CSS 2.1 §10.3.7,
-// §10.6.4) less the page's scrollbar. x and y are viewport coordinates;
-// paintBox draws it there.
-static void layoutFixed(LayoutBox& box, float viewportW, float vpH) {
-    const float vpW = std::max(0.0f, viewportW - s_scrollbarW);  // the containing block
-    auto given = [](const LayoutLength& l) { return l.isSet() && !l.isAuto(); };
-    bool hasL = given(box.cssLeft), hasR = given(box.cssRight);
-    bool hasT = given(box.cssTop), hasB = given(box.cssBottom);
-    float left = hasL ? box.cssLeft.resolve(vpW, box.fontSize, viewportW, vpH) : 0;
-    float right = hasR ? box.cssRight.resolve(vpW, box.fontSize, viewportW, vpH) : 0;
-    float top = hasT ? box.cssTop.resolve(vpH, box.fontSize, viewportW, vpH) : 0;
-    float bottom = hasB ? box.cssBottom.resolve(vpH, box.fontSize, viewportW, vpH) : 0;
-
-    bool autoWidth = !box.cssWidth.isSet() || box.cssWidth.isAuto();
-    bool autoHeight = !box.cssHeight.isSet() || box.cssHeight.isAuto();
-    // An auto height between two insets is known before the box is laid
-    // out, so its absolutely positioned and percentage-height children
-    // resolve against it (§10.6.4), as for position: absolute
-    LayoutLength savedHeight = box.cssHeight, savedWidth = box.cssWidth;
-    int savedSizing = box.boxSizing;
-    if (autoHeight && hasT && hasB) {
-        box.cssHeight = LayoutLength::px(std::max(0.0f, vpH - top - bottom - box.marginTop - box.marginBottom));
-        if (box.boxSizing != 1 && !autoWidth) {
-            box.cssWidth = LayoutLength::px(box.cssWidth.resolve(vpW, box.fontSize, viewportW, vpH) +
-                                            (box.boxSizing == 0 ? box.paddingLeft + box.paddingRight +
-                                                                      box.borderLeft + box.borderRight : 0.0f));
-        }
-        box.boxSizing = 1;
-    }
-    if (autoWidth && hasL && hasR) {
-        layoutBlock(box, std::max(0.0f, vpW - left - right), 0);  // stretched between the insets
-    } else if (autoWidth && !box.isImage) {
-        // Shrink-to-fit within the space the insets leave
-        float minW, maxW;
-        intrinsicWidths(box, minW, maxW);
-        float available = vpW - left - right - box.marginLeft - box.marginRight;
-        layoutAtWidth(box, std::max(0.0f, std::min(maxW, std::max(minW, available))));
-    } else {
-        layoutBlock(box, vpW, 0);
-    }
-    if (autoHeight && hasT && hasB) {
-        box.height = std::max(box.height, vpH - top - bottom - box.marginTop - box.marginBottom);
-        box.cssHeight = savedHeight;
-        box.cssWidth = savedWidth;
-        box.boxSizing = savedSizing;
-    }
-
-    if (hasL) box.x = left + box.marginLeft;
-    else if (hasR) box.x = vpW - right - box.width - box.marginRight;
-    else box.x = box.marginLeft;
-    if (hasT) box.y = top + box.marginTop;
-    else if (hasB) box.y = vpH - bottom - box.height - box.marginBottom;
-    else box.y = box.marginTop;
-}
-
-// An inline element box that draws nothing itself (no padding, border,
-// margin or background) around exactly one in-flow child
-static bool isPlainInlineWrapper(const LayoutBox& box) {
-    if (box.type != LayoutType::Inline || !box.text.empty() || box.isImage || box.children.size() != 1) return false;
-    const LayoutBox& only = box.children.front();
-    if (only.type == LayoutType::None || only.positionType != 0) return false;
-    return box.paddingLeft == 0 && box.paddingRight == 0 && box.paddingTop == 0 && box.paddingBottom == 0 &&
-           box.borderLeft == 0 && box.borderRight == 0 && box.borderTop == 0 && box.borderBottom == 0 &&
-           box.marginLeft == 0 && box.marginRight == 0 && !box.hasBgColor && box.backgroundImage.empty() &&
-           box.positionType == 0;
-}
-
 // Whether collapsed white space sits at the start (end) of an inline-level
 // box's content: its own text run's, or for an inline element with
 // children, its first (last) child's. Atomic inlines (inline-block,
@@ -931,7 +961,6 @@ bool isBlockLevel(LayoutType type) {
 // height when it is definite, else they behave as auto. s_percentHeightBase
 // is that height for the boxes layoutBlock is laying out now (-1 when it is
 // not definite); each box sets it for its own children.
-static thread_local float s_percentHeightBase = -1;
 static float s_rootPercentageBase = -1;
 
 void setRootPercentageBase(float height) { s_rootPercentageBase = height; }
@@ -953,6 +982,7 @@ struct PercentWidthBaseScope {
     explicit PercentWidthBaseScope(float base) : saved(s_percentWidthBase) { s_percentWidthBase = base; }
     ~PercentWidthBaseScope() { s_percentWidthBase = saved; }
 };
+}  // namespace
 
 // Resolves a box's percentage and viewport-unit padding and margins against
 // its containing block width. Margins also become the box's specified ones,
@@ -972,21 +1002,73 @@ void resolveBoxModelLengths(LayoutBox& box, float containingWidth) {
         }
     }
 }
-}  // namespace
+
+// The formatting context around the block layoutFlowChild is laying out, and
+// what its flow came to. Taken by the next layoutBlock; null for any other.
+static thread_local const FlowOrigin* t_flowOrigin = nullptr;
+static thread_local FlowResult t_flowResult;
+
+FlowResult layoutFlowChild(LayoutBox& box, float containingWidth, FloatContext& floats, float x, float y) {
+    // (x, y): its containing block's content edge and its border box's top
+    FlowOrigin origin{&floats, x, y};
+    t_flowOrigin = &origin;
+    t_flowResult = FlowResult();
+    layoutBlock(box, containingWidth, 0);
+    t_flowOrigin = nullptr;
+    return t_flowResult;
+}
+
+float layoutFlowBlock(LayoutBox& box, float containingWidth, FloatContext& floats, float x, float y) {
+    CollapsedMargin below;
+    if (startsFormattingContext(box)) {
+        layoutBlock(box, containingWidth, 0);
+    } else {
+        below = layoutFlowChild(box, containingWidth, floats, x, y + box.marginTop).after;
+    }
+    below.add(box.marginBottom);
+    return below.total();
+}
+
+void contentArea(const LayoutBox& box, float& above, float& below) {
+    above = box.fontSize + box.halfLeadingShift();
+    below = box.lineBoxHeight() - above;
+}
+
+void offsetRelative(LayoutBox& box, float contentWidth, float contentHeight) {
+    auto shift = [&](const LayoutLength& l, float base, float& out) {
+        if (!l.isSet() || l.isAuto() || (l.isPercent() && base < 0)) return false;
+        out = l.resolve(base, box.fontSize, layoutViewportWidth(), layoutViewportHeight());
+        return true;
+    };
+    float d;
+    if (shift(box.cssTop, contentHeight, d)) box.y += d;
+    else if (shift(box.cssBottom, contentHeight, d)) box.y -= d;
+    if (shift(box.cssLeft, contentWidth, d)) box.x += d;
+    else if (shift(box.cssRight, contentWidth, d)) box.x -= d;
+}
 
 void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
-    // Guard against deep recursion (complex pages like github.com with 1800+ boxes)
+    const FlowOrigin* outer = t_flowOrigin;
+    t_flowOrigin = nullptr;
+    const FlowOrigin around = outer ? *outer : FlowOrigin();
+    // Guards the stack. Component frameworks nest well past a hundred boxes;
+    // each level takes one or two of these frames
     static thread_local int s_depth = 0;
-    if (++s_depth > 64) { --s_depth; return; }
+    if (++s_depth > 1024) { --s_depth; return; }
     struct DepthGuard { ~DepthGuard() { --s_depth; } } guard;
 
     // A pass over the whole tree starts from the boxes as built; the root's
     // own percentage padding and margins resolve against the viewport width
     // it is given (everyone else's are resolved by their parent)
     if (s_depth == 1) {
+        if (++s_layoutPass == 0) s_layoutPass = 1;
         resetLayoutState(box);
         resolveBoxModelLengths(box, containingWidth);
     }
+
+    box.laidPass = 0;
+    for (auto& child : box.children) child.laidPass = 0;
+    box.firstBaseline = box.lastBaseline = -1;
 
     // A percentage height becomes a length against a definite containing
     // block height, or auto without one; restored when this layout ends, as
@@ -1026,6 +1108,10 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
 
     if (box.isImage) {
         imageSize(box, containingWidth, box.width, box.height);
+        const float free = std::max(0.0f, containingWidth - box.width - box.marginLeft - box.marginRight);
+        if (box.marginLeftAuto && box.marginRightAuto) box.marginLeft = box.marginRight = free / 2;
+        else if (box.marginLeftAuto) box.marginLeft = free;
+        else if (box.marginRightAuto) box.marginRight = free;
         box.x = box.marginLeft;
         box.y = startY + box.marginTop;
         return;
@@ -1035,15 +1121,20 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     float vpH = layoutViewportHeight();
     
     // Resolve deferred CSS width
-    if (box.cssWidth.isSet() && !box.cssWidth.isAuto()) {
-        box.width = box.cssWidth.resolve(containingWidth, box.fontSize, vpW, vpH);
-        if (box.boxSizing == 0) {
-            box.width += box.paddingLeft + box.paddingRight + box.borderLeft + box.borderRight;
-        }
+    const float edgesW = box.paddingLeft + box.paddingRight + box.borderLeft + box.borderRight;
+    const float edgesH = box.paddingTop + box.paddingBottom + box.borderTop + box.borderBottom;
+    const bool definiteWidth = usedWidth(box, box.cssWidth, containingWidth, box.width);
+    const bool definiteHeight = box.cssHeight.isSet() && !box.cssHeight.isAuto();
+    if (definiteWidth) {
+        // (a length or a sizing keyword)
+    } else if (box.aspectRatio > 0 && definiteHeight) {
+        float h;
+        usedHeight(box, box.cssHeight, 0, h);
+        box.width = box.boxSizing == 1 ? h * box.aspectRatio : (h - edgesH) * box.aspectRatio + edgesW;
     } else if (isBlockLevel(box.type)) {
         // Block and Flex containers fill their containing block width (CSS2 §10.3.3)
         float w = containingWidth - box.marginLeft - box.marginRight;
-        box.width = w > 0 ? w : containingWidth;
+        box.width = std::max(edgesW, w > 0 ? w : 0.0f);
     }
     
     // Resolve deferred CSS height (container height is 0 for now — auto)
@@ -1054,14 +1145,15 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
         }
     }
     
-    // Apply min/max width constraints
-    if (box.cssMinWidth.isSet() && !box.cssMinWidth.isAuto()) {
-        float minW = box.cssMinWidth.resolve(containingWidth, box.fontSize, vpW, vpH);
-        if (box.width < minW) box.width = minW;
-    }
-    if (box.cssMaxWidth.isSet() && !box.cssMaxWidth.isAuto()) {
-        float maxW = box.cssMaxWidth.resolve(containingWidth, box.fontSize, vpW, vpH);
-        if (box.width > maxW) box.width = maxW;
+    // Apply max, then min width constraints (min wins, CSS 2.1 §10.4)
+    if (float maxW; usedWidth(box, box.cssMaxWidth, containingWidth, maxW)) box.width = std::min(box.width, maxW);
+    if (float minW; usedWidth(box, box.cssMinWidth, containingWidth, minW)) box.width = std::max(box.width, minW);
+
+    // aspect-ratio gives an auto height (CSS Sizing 4 §5.1); taller content
+    // still grows the box below, as min-height: auto does
+    if (box.aspectRatio > 0 && !definiteHeight) {
+        float h = box.boxSizing == 1 ? box.width / box.aspectRatio : (box.width - edgesW) / box.aspectRatio + edgesH;
+        box.height = std::max(h, edgesH);
     }
     
     // Resolve margin: auto (horizontal centering for block elements with explicit width)
@@ -1083,15 +1175,7 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     
     // Layout children
     float childY = box.paddingTop + box.borderTop;
-    float floatBottom = 0;  // lowest float margin edge of the block flow below
-    // What clear must go below: the flow's floats and the ones that escaped
-    // its earlier block children (their widths are not tracked, so they do
-    // not narrow later lines); passed up as box.floatsLeft/RightBottom
-    float clearLeftBottom = 0, clearRightBottom = 0;
-    box.floatsLeftBottom = box.floatsRightBottom = 0;
     float childX = box.paddingLeft + box.borderLeft;
-    float lineHeight = 0;
-    float lineWidth = 0;
     float contentWidth = box.width - box.paddingLeft - box.paddingRight - box.borderLeft - box.borderRight;
     if (contentWidth < 0) contentWidth = 0;
 
@@ -1112,879 +1196,28 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
         if (box.height < minH) box.height = minH;
     }
     
+    FlowResult flow;
+    flow.empty = false;
     if (box.type == LayoutType::Grid) {
         childY = layoutGrid(box, contentWidth, childX, childY);
     } else if (box.type == LayoutType::Flex) {
-        float flexGap = box.gap;
-        bool isColumn = (box.flexDirection == 1 || box.flexDirection == 3);
-        bool isReverse = (box.flexDirection == 2 || box.flexDirection == 3);
-        
-        // Pre-resolve container height for column flex
-        if (isColumn) {
-            if (box.cssHeight.isSet() && !box.cssHeight.isAuto()) {
-                float h = box.cssHeight.resolve(0, box.fontSize, vpW, vpH);
-                if (h > box.height) box.height = h;
-            }
-            if (box.cssMinHeight.isSet() && !box.cssMinHeight.isAuto()) {
-                float minH = box.cssMinHeight.resolve(0, box.fontSize, vpW, vpH);
-                if (box.height < minH) box.height = minH;
-            }
-        }
-        
-        struct FlexChild {
-            LayoutBox* ptr;
-            float mainSize;
-            float crossSize;
-            float flexBasis;
-            float flexGrow;
-            float flexShrink;
-            int alignSelf;
-            int order;
-            float contentMain = 0;  // column items: the height laid out before flexing
-        };
-        
-        struct FlexLine {
-            std::vector<FlexChild> items;
-            float mainSize = 0;
-            float crossSize = 0;
-            float freeSpace = 0;
-        };
-        std::vector<FlexLine> lines;
-        lines.push_back(FlexLine());
-        
-        bool mainSizeAuto = false;
-        float containerMainSize = isColumn
-            ? (box.height - box.paddingTop - box.paddingBottom - box.borderTop - box.borderBottom)
-            : contentWidth;
-        if (containerMainSize <= 0 && isColumn) {
-            mainSizeAuto = true;
-            containerMainSize = 999999; // large value — items won't shrink
-        }
-        if (containerMainSize < 0) containerMainSize = 0;
-        
-        float containerCrossSize = isColumn ? contentWidth
-            : (box.height - box.paddingTop - box.paddingBottom - box.borderTop - box.borderBottom);
-        
-        // Collect and measure all flex children
-        std::vector<FlexChild> allItems;
-        for (auto& child : box.children) {
-            if (child.type == LayoutType::None) continue;
-            if (child.positionType == 2 || child.positionType == 3) continue;  // out of flow
-            
-            float childAvailableWidth = contentWidth > 0 ? contentWidth : 200;
-
-            // Items whose width isn't the container's (every row item, and
-            // column items that aren't stretched) are as wide as their
-            // content, within the space available: fit-content
-            // (CSS Flexbox §9.2 step 3, §9.4 step 11)
-            int align = child.alignSelf >= 0 ? child.alignSelf : box.alignItems;
-            bool autoWidth = !child.cssWidth.isSet() || child.cssWidth.isAuto();
-            if (autoWidth && !child.isImage && (!isColumn || align != 0) &&
-                (isBlockLevel(child.type) || !child.children.empty())) {
-                float minW, maxW;
-                intrinsicWidths(child, minW, maxW);
-                float available = childAvailableWidth - child.marginLeft - child.marginRight;
-                // A row item that may not shrink keeps its max-content width
-                // even past the line (its flex base size, §9.2 step 3)
-                bool keepsMaxContent = !isColumn && child.flexShrink <= 0 &&
-                                       (!child.flexBasis.isSet() || child.flexBasis.isAuto());
-                layoutAtWidth(child, keepsMaxContent ? maxW : std::min(maxW, std::max(minW, available)));
-            } else {
-                layoutBlock(child, childAvailableWidth, 0);
-            }
-            
-            // Shrink-to-fit: compute width from children if no explicit width was set
-            if (child.width == 0 || (!child.cssWidth.isSet() || child.cssWidth.isAuto())) {
-                float maxChildRight = 0;
-                for (auto& grandchild : child.children) {
-                    float right = grandchild.x + grandchild.width + grandchild.marginRight;
-                    maxChildRight = std::max(maxChildRight, right);
-                }
-                if (!child.text.empty()) {
-                    float tw = measureTextWidth(child.text, child.fontSize, &child);
-                    maxChildRight = std::max(maxChildRight, tw);
-                }
-                float shrinkWidth = maxChildRight + child.paddingRight + child.borderRight;
-                if (shrinkWidth > child.width) child.width = shrinkWidth;
-                // Ensure at least padding box
-                float minPadBox = child.paddingLeft + child.paddingRight + child.borderLeft + child.borderRight;
-                if (child.width < minPadBox) child.width = minPadBox;
-            }
-            // Ensure minimum height from content
-            if (child.height == 0) {
-                float maxChildBottom = 0;
-                for (auto& grandchild : child.children) {
-                    float bottom = grandchild.y + grandchild.height + grandchild.marginBottom;
-                    maxChildBottom = std::max(maxChildBottom, bottom);
-                }
-                child.height = maxChildBottom + child.paddingBottom + child.borderBottom;
-                // A text run is at least a line tall; an empty item stays
-                // 0 (an empty <div> in a column takes no space)
-                if (child.height == 0 && !child.text.empty()) child.height = child.fontSize + 8;
-            }
-            
-            FlexChild fc;
-            fc.ptr = &child;
-            fc.flexGrow = child.flexGrow;
-            fc.flexShrink = child.flexShrink;
-            fc.alignSelf = child.alignSelf;
-            fc.order = child.order;
-            
-            // Resolve flex-basis: explicit overrides content size
-            if (child.flexBasis.isSet() && !child.flexBasis.isAuto()) {
-                fc.flexBasis = child.flexBasis.resolve(containerMainSize, child.fontSize, vpW, vpH);
-            } else {
-                fc.flexBasis = isColumn
-                    ? (child.height + child.marginTop + child.marginBottom)
-                    : (child.width + child.marginLeft + child.marginRight);
-            }
-            
-            fc.mainSize = fc.flexBasis;
-            if (isColumn) fc.contentMain = child.height + child.marginTop + child.marginBottom;
-            fc.crossSize = isColumn
-                ? (child.width + child.marginLeft + child.marginRight)
-                : (child.height + child.marginTop + child.marginBottom);
-            
-            allItems.push_back(fc);
-        }
-        
-        // Sort by CSS order
-        std::stable_sort(allItems.begin(), allItems.end(),
-            [](const FlexChild& a, const FlexChild& b) { return a.order < b.order; });
-        
-        // Reverse for row-reverse / column-reverse
-        if (isReverse) {
-            std::reverse(allItems.begin(), allItems.end());
-        }
-        
-        // Partition into lines
-        for (auto& fc : allItems) {
-            FlexLine& currentLine = lines.back();
-            float gapRequired = currentLine.items.empty() ? 0 : flexGap;
-            
-            if (box.flexWrap && !currentLine.items.empty() &&
-                currentLine.mainSize + gapRequired + fc.mainSize > containerMainSize) {
-                lines.push_back(FlexLine());
-                FlexLine& newLine = lines.back();
-                newLine.items.push_back(fc);
-                newLine.mainSize = fc.mainSize;
-                newLine.crossSize = fc.crossSize;
-            } else {
-                currentLine.items.push_back(fc);
-                currentLine.mainSize += gapRequired + fc.mainSize;
-                currentLine.crossSize = std::max(currentLine.crossSize, fc.crossSize);
-            }
-        }
-        
-        // A column whose height is indefinite is as tall as its items'
-        // hypothetical main sizes (CSS Flexbox §9.2 step 3, §9.3 step 4): each
-        // item keeps its flex base size clamped by min/max-height (min-height:
-        // auto is the content height unless the item clips its overflow), and
-        // no free space is left for flex-grow or justify-content. The large
-        // placeholder size above only kept items from shrinking while the
-        // lines were built.
-        if (mainSizeAuto) {
-            float tallest = 0;
-            for (auto& line : lines) {
-                float sum = 0;
-                for (size_t i = 0; i < line.items.size(); ++i) {
-                    FlexChild& fc = line.items[i];
-                    const LayoutBox& c = *fc.ptr;
-                    float hyp = fc.flexBasis;
-                    if (c.cssMinHeight.isSet() && !c.cssMinHeight.isAuto() && !c.cssMinHeight.isPercent()) {
-                        hyp = std::max(hyp, c.cssMinHeight.resolve(0, c.fontSize, vpW, vpH) + c.marginTop + c.marginBottom);
-                    } else if (!c.overflowHidden && c.overflowY == 0) {
-                        hyp = std::max(hyp, fc.contentMain);
-                    }
-                    if (c.cssMaxHeight.isSet() && !c.cssMaxHeight.isAuto() && !c.cssMaxHeight.isPercent()) {
-                        hyp = std::min(hyp, c.cssMaxHeight.resolve(0, c.fontSize, vpW, vpH) + c.marginTop + c.marginBottom);
-                    }
-                    fc.flexBasis = fc.mainSize = hyp;
-                    sum += hyp + (i > 0 ? flexGap : 0);
-                }
-                line.mainSize = sum;
-                tallest = std::max(tallest, sum);
-            }
-            containerMainSize = tallest;
-        }
-
-        // Wrap-reverse: reverse line stacking order
-        if (box.wrapReverse && lines.size() > 1) {
-            std::reverse(lines.begin(), lines.end());
-        }
-
-        // The line of a single-line container is as big as the container's
-        // definite cross size, min-height included (§9.4 step 15), so
-        // align-items: center centres in the whole row
-        // A definite height also bounds the line when the items are taller:
-        // they are then centred (or aligned) within it and overflow it, as
-        // in other browsers, instead of being pushed down to the top
-        bool definiteHeight = box.cssHeight.isSet() && !box.cssHeight.isAuto() && !box.cssHeight.isPercent();
-        if (lines.size() == 1 && !box.flexWrap &&
-            (containerCrossSize > lines[0].crossSize || (!isColumn && definiteHeight && containerCrossSize > 0))) {
-            lines[0].crossSize = containerCrossSize;
-        }
-        
-        // Align-content: distribute cross-axis free space across lines
-        float totalLinesCross = 0;
-        for (auto& line : lines) totalLinesCross += line.crossSize;
-        totalLinesCross += flexGap * std::max(0, (int)lines.size() - 1);
-        
-        float crossFreeSpace = containerCrossSize - totalLinesCross;
-        if (crossFreeSpace < 0) crossFreeSpace = 0;
-        
-        float crossStart = 0;
-        float lineCrossSpacing = flexGap;
-        if (lines.size() > 1 && crossFreeSpace > 0) {
-            int lineCount = lines.size();
-            switch (box.alignContent) {
-                case 1: crossStart = 0; break; // start
-                case 2: crossStart = crossFreeSpace; break; // end
-                case 3: crossStart = crossFreeSpace / 2.0f; break; // center
-                case 4: // space-between
-                    if (lineCount > 1) lineCrossSpacing = flexGap + crossFreeSpace / (lineCount - 1);
-                    break;
-                case 5: // space-around
-                    if (lineCount > 0) {
-                        float pad = crossFreeSpace / (lineCount * 2);
-                        crossStart = pad;
-                        lineCrossSpacing = flexGap + pad * 2;
-                    }
-                    break;
-                default: // stretch (0)
-                    if (lineCount > 0) {
-                        float extra = crossFreeSpace / lineCount;
-                        for (auto& line : lines) line.crossSize += extra;
-                    }
-                    break;
-            }
-        }
-        
-        // Resolve grow/shrink per line, then position
-        float crossCursor = crossStart;
-        
-        for (auto& line : lines) {
-            if (line.items.empty()) continue;
-            
-            // Grow or shrink the items into the free space, then clamp each to
-            // its min/max. A clamped item is frozen at that size and the others
-            // are resolved again in the space that leaves (CSS Flexbox §9.7), so
-            // a minimum one item keeps is taken from its siblings, not overflow
-            auto mainLimits = [&](const FlexChild& fc, float& minMain, float& maxMain) {
-                const LayoutBox& child = *fc.ptr;
-                minMain = 0;
-                maxMain = FLT_MAX;
-                if (isColumn) {
-                    if (child.cssMinHeight.isSet() && !child.cssMinHeight.isAuto()) {
-                        float minH = child.cssMinHeight.resolve(containerMainSize, child.fontSize, vpW, vpH);
-                        minMain = minH + child.marginTop + child.marginBottom;
-                    } else if (!mainSizeAuto && !child.overflowHidden && child.overflowY == 0) {
-                        // min-height: auto (CSS Flexbox §4.5): an item that
-                        // does not clip its overflow never gets shorter than
-                        // its content, so `flex: 1` (a 0% basis) in a column
-                        // with only a min-height grows the column instead
-                        minMain = fc.contentMain;
-                    }
-                    if (child.cssMaxHeight.isSet() && !child.cssMaxHeight.isAuto()) {
-                        float maxH = child.cssMaxHeight.resolve(containerMainSize, child.fontSize, vpW, vpH);
-                        maxMain = maxH + child.marginTop + child.marginBottom;
-                    }
-                } else {
-                    if (child.cssMinWidth.isSet() && !child.cssMinWidth.isAuto()) {
-                        float minW = child.cssMinWidth.resolve(containerMainSize, child.fontSize, vpW, vpH);
-                        minMain = minW + child.marginLeft + child.marginRight;
-                    } else if (child.isImage && child.naturalWidth > 0 && !child.overflowHidden &&
-                               child.overflowX == 0) {
-                        // min-width: auto of a replaced item (CSS Flexbox §4.5):
-                        // the smaller of its content size (the natural width)
-                        // and its specified or aspect-ratio-transferred size,
-                        // which imageSize() computed. So an image given only a
-                        // height never shrinks below the width its ratio gives
-                        float minW = child.width;
-                        bool specified = child.cssWidth.isSet() && !child.cssWidth.isAuto();
-                        if (specified) {
-                            float edges = child.paddingLeft + child.paddingRight + child.borderLeft + child.borderRight;
-                            minW = std::min(minW, child.naturalWidth + edges);
-                        }
-                        minMain = minW + child.marginLeft + child.marginRight;
-                    }
-                    if (child.cssMaxWidth.isSet() && !child.cssMaxWidth.isAuto()) {
-                        float maxW = child.cssMaxWidth.resolve(containerMainSize, child.fontSize, vpW, vpH);
-                        maxMain = maxW + child.marginLeft + child.marginRight;
-                    }
-                }
-                if (maxMain < minMain) maxMain = minMain;
-            };
-            std::vector<bool> frozen(line.items.size(), false);
-            float gaps = flexGap * (line.items.size() > 1 ? line.items.size() - 1 : 0);
-            for (size_t pass = 0; pass <= line.items.size(); pass++) {
-                float used = gaps, totalGrow = 0, totalShrinkWeighted = 0;
-                for (size_t i = 0; i < line.items.size(); i++) {
-                    FlexChild& fc = line.items[i];
-                    if (!frozen[i]) fc.mainSize = fc.flexBasis;
-                    used += fc.mainSize;
-                    if (frozen[i]) continue;
-                    totalGrow += fc.flexGrow;
-                    totalShrinkWeighted += fc.flexShrink * fc.flexBasis;
-                }
-                float freeSpace = containerMainSize - used;
-                for (size_t i = 0; i < line.items.size(); i++) {
-                    if (frozen[i]) continue;
-                    FlexChild& fc = line.items[i];
-                    if (freeSpace > 0 && totalGrow > 0) {
-                        // Grow: distribute positive free space proportionally
-                        fc.mainSize += freeSpace * (fc.flexGrow / totalGrow);
-                    } else if (freeSpace < 0 && totalShrinkWeighted > 0) {
-                        // Shrink: distribute negative overflow weighted by shrink*basis
-                        fc.mainSize += freeSpace * ((fc.flexShrink * fc.flexBasis) / totalShrinkWeighted);
-                        if (fc.mainSize < 0) fc.mainSize = 0;
-                    }
-                }
-                bool violated = false;
-                for (size_t i = 0; i < line.items.size(); i++) {
-                    if (frozen[i]) continue;
-                    FlexChild& fc = line.items[i];
-                    float minMain, maxMain;
-                    mainLimits(fc, minMain, maxMain);
-                    if (fc.mainSize < minMain) { fc.mainSize = minMain; frozen[i] = violated = true; }
-                    else if (fc.mainSize > maxMain) { fc.mainSize = maxMain; frozen[i] = violated = true; }
-                }
-                if (!violated) break;
-            }
-            
-            // Recalculate line main size after flex + clamping
-            line.mainSize = 0;
-            for (size_t i = 0; i < line.items.size(); i++) {
-                line.mainSize += line.items[i].mainSize;
-                if (i < line.items.size() - 1) line.mainSize += flexGap;
-            }
-            line.freeSpace = containerMainSize - line.mainSize;
-            if (line.freeSpace < 0) line.freeSpace = 0;
-
-            // Row items that grew or shrank are laid out again at their new
-            // width, so their contents wrap and align to it
-            if (!isColumn) {
-                for (auto& fc : line.items) {
-                    LayoutBox& child = *fc.ptr;
-                    float w = std::max(0.0f, fc.mainSize - child.marginLeft - child.marginRight);
-                    if (child.children.empty() || child.isImage || std::fabs(w - child.width) < 0.5f) continue;
-                    layoutAtWidth(child, w);
-                    fc.crossSize = child.height + child.marginTop + child.marginBottom;
-                    line.crossSize = std::max(line.crossSize, fc.crossSize);
-                }
-            }
-
-            // Margin auto: absorb remaining free space before alignment
-            // Per CSS Flexbox spec §9.5, auto margins consume free space first
-            if (line.freeSpace > 0) {
-                int autoMarginCount = 0;
-                for (auto& fc : line.items) {
-                    LayoutBox& child = *fc.ptr;
-                    if (isColumn) {
-                        if (child.marginTopAuto) autoMarginCount++;
-                        if (child.marginBottomAuto) autoMarginCount++;
-                    } else {
-                        if (child.marginLeftAuto) autoMarginCount++;
-                        if (child.marginRightAuto) autoMarginCount++;
-                    }
-                }
-                if (autoMarginCount > 0) {
-                    float perAutoMargin = line.freeSpace / autoMarginCount;
-                    for (auto& fc : line.items) {
-                        LayoutBox& child = *fc.ptr;
-                        if (isColumn) {
-                            if (child.marginTopAuto) child.marginTop = perAutoMargin;
-                            if (child.marginBottomAuto) child.marginBottom = perAutoMargin;
-                        } else {
-                            if (child.marginLeftAuto) child.marginLeft = perAutoMargin;
-                            if (child.marginRightAuto) child.marginRight = perAutoMargin;
-                        }
-                    }
-                    line.freeSpace = 0; // Auto margins consume all free space
-                }
-            }
-            
-            // Main-axis alignment (justify-content)
-            float mainOffset = 0;
-            float itemSpacing = flexGap;
-            int childCount = line.items.size();
-            
-            switch (box.justifyContent) {
-                case 1: mainOffset = line.freeSpace; break;
-                case 2: mainOffset = line.freeSpace / 2.0f; break;
-                case 3:
-                    if (childCount > 1) itemSpacing = flexGap + line.freeSpace / (childCount - 1);
-                    break;
-                case 4:
-                    if (childCount > 0) {
-                        float pad = line.freeSpace / (childCount * 2);
-                        mainOffset = pad;
-                        itemSpacing = flexGap + pad * 2;
-                    }
-                    break;
-                case 5:
-                    if (childCount > 0) {
-                        float pad = line.freeSpace / (childCount + 1);
-                        mainOffset = pad;
-                        itemSpacing = flexGap + pad;
-                    }
-                    break;
-                default: break;
-            }
-            
-            float cursor = mainOffset;
-            for (size_t i = 0; i < line.items.size(); i++) {
-                auto& fc = line.items[i];
-                LayoutBox& child = *fc.ptr;
-                
-                // Per-item align-self (-1 = inherit alignItems)
-                int effectiveAlign = (fc.alignSelf >= 0) ? fc.alignSelf : box.alignItems;
-                
-                // Write resolved main size back to child
-                if (isColumn) {
-                    child.height = fc.mainSize - child.marginTop - child.marginBottom;
-                    if (child.height < 0) child.height = 0;
-                } else {
-                    child.width = fc.mainSize - child.marginLeft - child.marginRight;
-                    if (child.width < 0) child.width = 0;
-                }
-                
-                // Cross-axis alignment
-                float crossOffset = 0;
-                float crossSpace = isColumn ? contentWidth : line.crossSize;
-                switch (effectiveAlign) {
-                    case 1: crossOffset = 0; break;
-                    case 2: crossOffset = crossSpace - fc.crossSize; break;
-                    case 3: crossOffset = (crossSpace - fc.crossSize) / 2.0f; break;
-                    default: {
-                        // Stretch fills the line only when the item's cross
-                        // size is auto (CSS Flexbox §9.4 step 11); a definite
-                        // height (or width, in a column) is kept and the item
-                        // sits at the line's start
-                        const LayoutLength& cross = isColumn ? child.cssWidth : child.cssHeight;
-                        bool definite = cross.isSet() && !cross.isAuto() && (isColumn || !cross.isPercent());
-                        if (definite) break;
-                        if (isColumn)
-                            child.width = contentWidth - child.marginLeft - child.marginRight;
-                        else
-                            child.height = line.crossSize - child.marginTop - child.marginBottom;
-                        break;
-                    }
-                }
-                
-                // A column item whose height flexing changed is laid out again
-                // at that height, which is definite for its own children
-                // (CSS Flexbox §9.8): a flex: 1 item's flex: 1 child or
-                // height: 100% child fills it
-                if (isColumn && !child.children.empty() && !child.isImage &&
-                    std::fabs(fc.mainSize - fc.contentMain) > 0.5f) {
-                    float finalH = child.height, finalW = child.width;
-                    LayoutLength savedH = child.cssHeight, savedW = child.cssWidth;
-                    int savedSizing = child.boxSizing;
-                    child.cssHeight = LayoutLength::px(finalH);
-                    child.cssWidth = LayoutLength::px(finalW);
-                    child.boxSizing = 1;
-                    layoutBlock(child, finalW + child.marginLeft + child.marginRight, 0);
-                    child.cssHeight = savedH;
-                    child.cssWidth = savedW;
-                    child.boxSizing = savedSizing;
-                    child.height = finalH;
-                    child.width = finalW;
-                }
-
-                if (isColumn) {
-                    child.x = childX + child.marginLeft + crossOffset + crossCursor;
-                    child.y = box.paddingTop + box.borderTop + cursor + child.marginTop;
-                    cursor += fc.mainSize;
-                    if (i < line.items.size() - 1) cursor += itemSpacing;
-                } else {
-                    child.x = childX + cursor + child.marginLeft;
-                    child.y = childY + child.marginTop + crossOffset + crossCursor;
-                    cursor += fc.mainSize;
-                    if (i < line.items.size() - 1) cursor += itemSpacing;
-                }
-                child.type = LayoutType::FlexItem;
-            }
-            
-            crossCursor += line.crossSize + lineCrossSpacing;
-        }
-        
-        if (isColumn) {
-            // For column flex, set childY to total items height for auto-height
-            float totalMainSize = 0;
-            for (auto& line : lines) {
-                for (auto& fc : line.items) {
-                    totalMainSize += fc.mainSize;
-                }
-                totalMainSize += flexGap * (line.items.size() > 1 ? line.items.size() - 1 : 0);
-            }
-            childY = box.paddingTop + box.borderTop + totalMainSize;
-        } else {
-            lineHeight = std::max(lineHeight, crossCursor > 0 ? crossCursor - flexGap : 0);
-        }
+        childY += layoutFlex(box, contentWidth, childX, childY);
     } else {
-    // Block/Inline flow layout
-    float prevBlockMarginBottom = 0;
-    const LayoutBox* prevInline = nullptr;  // the inline-level box before this one on the line
-    float floatLeftX = 0, floatRightX = contentWidth;
-    float floatLeftBottom = 0, floatRightBottom = 0;
-    // clear: the box's top border edge moves below the floats it clears,
-    // and that clearance stops its margin collapsing with the one above
-    auto applyClear = [&](const LayoutBox& child) {
-        float below = 0;
-        if (child.clearType & 1) below = std::max(below, clearLeftBottom);
-        if (child.clearType & 2) below = std::max(below, clearRightBottom);
-        if (below > childY + child.marginTop) {
-            if (lineHeight > 0) {
-                childY += lineHeight;
-                lineHeight = 0;
-                lineWidth = 0;
-            }
-            childY = std::max(childY, below - child.marginTop);
-            prevBlockMarginBottom = 0;
+        // Blocks, floats and lines (layout_flow.cpp)
+        FlowOrigin origin;
+        if (around.floats && !startsFormattingContext(box)) {
+            origin = around;
+            origin.x += box.marginLeft;
         }
-    };
-
-    for (auto& child : box.children) {
-        if (child.type == LayoutType::None) continue;
-
-        // Skip absolutely positioned elements from normal flow
-        if (child.positionType == 2 || child.positionType == 3) continue;
-
-        // Float handling
-        if (child.floatType > 0) {
-            if (child.clearType) {
-                applyClear(child);
-                if (childY >= floatLeftBottom) floatLeftX = 0;
-                if (childY >= floatRightBottom) floatRightX = contentWidth;
-            }
-            if ((!child.cssWidth.isSet() || child.cssWidth.isAuto()) && !child.isImage) {
-                // A float with width: auto is shrink-to-fit (CSS 2.1 §10.3.5):
-                // its content's width within the line, not the whole line (an
-                // empty clearfix-style float is 0 wide)
-                float minW, maxW;
-                intrinsicWidths(child, minW, maxW);
-                float available = contentWidth - child.marginLeft - child.marginRight;
-                layoutAtWidth(child, std::max(0.0f, std::min(maxW, std::max(minW, available))));
-            } else {
-                layoutBlock(child, contentWidth, childY);
-            }
-            if (child.floatType == 1) { // float:left
-                child.x = childX + floatLeftX + child.marginLeft;
-                child.y = childY + child.marginTop;
-                floatLeftX += child.width + child.marginLeft + child.marginRight;
-                floatLeftBottom = std::max(floatLeftBottom, child.y + child.height + child.marginBottom);
-                floatBottom = std::max(floatBottom, floatLeftBottom);
-            } else { // float:right
-                child.x = childX + floatRightX - child.width - child.marginRight;
-                child.y = childY + child.marginTop;
-                floatRightX -= child.width + child.marginLeft + child.marginRight;
-                floatRightBottom = std::max(floatRightBottom, child.y + child.height + child.marginBottom);
-                floatBottom = std::max(floatBottom, floatRightBottom);
-            }
-            clearLeftBottom = std::max(clearLeftBottom, floatLeftBottom);
-            clearRightBottom = std::max(clearRightBottom, floatRightBottom);
-            continue;
-        }
-        
-        if (isBlockLevel(child.type)) {
-            prevInline = nullptr;
-            // Flush any inline content first
-            if (lineHeight > 0) {
-                childY += lineHeight;
-                lineHeight = 0;
-                lineWidth = 0;
-                prevBlockMarginBottom = 0;
-            }
-            if (child.clearType) applyClear(child);
-
-            // Margin collapsing: adjacent block margins collapse to max(prev_bottom, cur_top)
-            // instead of summing (CSS2 §8.3.1, WebKit RenderBlockFlow::MarginValues)
-            float effectiveMarginTop = child.marginTop;
-            if (prevBlockMarginBottom > 0 && effectiveMarginTop > 0) {
-                float collapsed = std::max(prevBlockMarginBottom, effectiveMarginTop);
-                childY -= prevBlockMarginBottom; // undo prev bottom margin
-                child.marginTop = collapsed;     // apply collapsed margin
-            } else if (prevBlockMarginBottom < 0 && effectiveMarginTop < 0) {
-                float collapsed = std::min(prevBlockMarginBottom, effectiveMarginTop);
-                childY -= prevBlockMarginBottom;
-                child.marginTop = collapsed;
-            }
-            
-            // Adjust available width for floats
-            float blockAvailWidth = contentWidth;
-            float blockOffsetX = 0;
-            if (childY < floatLeftBottom) {
-                blockAvailWidth -= floatLeftX;
-                blockOffsetX = floatLeftX;
-            }
-            if (childY < floatRightBottom) {
-                blockAvailWidth -= (contentWidth - floatRightX);
-            }
-            
-            layoutBlock(child, blockAvailWidth, childY);
-            child.x += box.paddingLeft + box.borderLeft + blockOffsetX;
-
-            // <center> and align attributes also align narrower block
-            // children whose own margins don't position them
-            if (box.alignChildren >= 2 && !child.marginLeftAuto && !child.marginRightAuto) {
-                float freeSpace = blockAvailWidth - child.totalWidth();
-                if (freeSpace > 0) child.x += box.alignChildren == 2 ? freeSpace / 2.0f : freeSpace;
-            }
-            
-            childY = child.y + child.height + child.marginBottom;
-            prevBlockMarginBottom = child.marginBottom;
-
-            // Floats inside a plain block escape it: later siblings clear
-            // them, and a formatting-context root up the tree contains them
-            if (child.type == LayoutType::Block && !clipsContent(child)) {
-                if (child.floatsLeftBottom > 0)
-                    clearLeftBottom = std::max(clearLeftBottom, child.y + child.floatsLeftBottom);
-                if (child.floatsRightBottom > 0)
-                    clearRightBottom = std::max(clearRightBottom, child.y + child.floatsRightBottom);
-                floatBottom = std::max(floatBottom, std::max(clearLeftBottom, clearRightBottom));
-            }
-
-            // Clear floats if child extends past them
-            if (childY >= floatLeftBottom) floatLeftX = 0;
-            if (childY >= floatRightBottom) floatRightX = contentWidth;
-            
-        } else if (child.type == LayoutType::Inline || child.type == LayoutType::Text || child.type == LayoutType::InlineBlock) {
-            // Inline/Text/InlineBlock: flow horizontally with wrapping
-
-            // An inline element that only wraps one text run (<em>text</em>,
-            // nested ones too) and draws nothing of its own breaks across
-            // lines as that run does; its box takes the run's geometry
-            std::vector<LayoutBox*> wrappers;
-            LayoutBox* wrappedRun = nullptr;
-            if (child.type == LayoutType::Inline && !child.isImage && !child.isInput && !child.isSelect) {
-                LayoutBox* cur = &child;
-                while (isPlainInlineWrapper(*cur)) {
-                    wrappers.push_back(cur);
-                    cur = &cur->children.front();
-                }
-                if (!wrappers.empty() && cur->type == LayoutType::Inline && cur->children.empty() &&
-                    !cur->text.empty() && !cur->isImage && !cur->isInput && !cur->isSelect) {
-                    wrappedRun = cur;
-                } else {
-                    wrappers.clear();
-                }
-            }
-            LayoutBox& run = wrappedRun ? *wrappedRun : child;
-            // Gives the wrappers the run's place and size (the run sits at
-            // their origin)
-            auto fitWrappers = [&]() {
-                if (!wrappedRun) return;
-                for (size_t w = 0; w < wrappers.size(); ++w) {
-                    LayoutBox* outer = wrappers[w];
-                    outer->width = run.width;
-                    outer->height = run.height;
-                    if (w > 0) outer->x = outer->y = 0;
-                }
-                run.x = run.y = 0;
-            };
-
-            // Measure width/height
-            if (child.isInput || child.isSelect) {
-                // Input defaults (form controls keep the size they were given)
-                if (child.width == 0) child.width = 200;
-                if (child.height == 0) child.height = std::max(24.0f, child.fontSize + 8);
-            } else if (child.isImage) {
-                imageSize(child, contentWidth, child.width, child.height);
-            } else if (!child.children.empty() && !wrappedRun) {
-                // Inline element with children — recursive layout
-                float availWidth = contentWidth > 0 ? contentWidth : containingWidth;
-                child.width = availWidth;
-                layoutBlock(child, availWidth, 0);
-                // Shrink-to-fit: compute content width from children
-                float maxChildRight = 0;
-                for (const auto& gc : child.children) {
-                    float right = gc.x + gc.width + gc.marginRight;
-                    maxChildRight = std::max(maxChildRight, right);
-                }
-                // (only an auto width shrinks: a specified one stays, CSS 2.1 §10.3.9)
-                float contentW = maxChildRight + child.paddingRight + child.borderRight;
-                bool definiteWidth = child.cssWidth.isSet() && !child.cssWidth.isAuto();
-                if (contentW > 0 && contentW < availWidth && !definiteWidth)
-                    child.width = contentW;
-            } else if (child.type == LayoutType::Inline && !wrappedRun && run.text.empty() &&
-                       child.children.empty() && child.paddingLeft == 0 && child.paddingRight == 0 &&
-                       child.paddingTop == 0 && child.paddingBottom == 0 && child.borderLeft == 0 &&
-                       child.borderRight == 0 && child.borderTop == 0 && child.borderBottom == 0 &&
-                       child.marginLeft == 0 && child.marginRight == 0) {
-                // An empty inline element (<span></span>, an unknown or
-                // custom element with no content) adds no line height: a
-                // line with nothing else is zero-height (CSS 2.1 §9.4.2)
-                child.width = 0;
-                child.height = 0;
-            } else {
-                bool forcedBreaks = run.text.find('\n') != std::string::npos;
-                float textW = forcedBreaks ? widestForcedLine(run) : measureTextWidth(run.text, run.fontSize, &run);
-                run.width = textW;
-                run.height = run.lineBoxHeight();
-                run.textLines.clear();
-                float gap = lineWidth > 0 && prevInline ? inlineSpacing(*prevInline, child) : 0;
-                bool wraps = !run.noWrap && !box.noWrap && contentWidth > 0;
-                if (forcedBreaks || (lineWidth + gap + textW > contentWidth + kLineFitSlop && wraps &&
-                                     run.text.find(' ') != std::string::npos)) {
-                    // Too long for the rest of the line (or holding preserved
-                    // newlines): break it at spaces
-                    float firstAvail = wraps ? contentWidth - lineWidth - gap : FLT_MAX;
-                    float avail = wraps ? contentWidth : FLT_MAX;
-                    auto lines = breakTextLines(run, firstAvail, avail, wraps);
-                    if (lineWidth > 0 && !lines.empty() && lines[0].length == 0 && wraps) {
-                        // Not even its first word fits here: start on a new line
-                        childY += lineHeight;
-                        lineWidth = 0;
-                        lineHeight = 0;
-                        gap = 0;
-                        lines = breakTextLines(run, contentWidth, contentWidth);
-                    }
-                    if (lines.size() > 1) {
-                        float lh = run.lineBoxHeight();
-                        float firstHeight = std::max(lineHeight, lh);
-                        float right = 0;
-                        for (size_t i = 0; i < lines.size(); ++i) {
-                            lines[i].x = i == 0 ? lineWidth + gap : 0;
-                            lines[i].y = i == 0 ? 0 : firstHeight + lh * static_cast<float>(i - 1);
-                            right = std::max(right, lines[i].x + lines[i].width);
-                        }
-                        run.width = right;
-                        run.height = lines.back().y + lh;
-                        run.textLines = std::move(lines);
-                        fitWrappers();
-                        child.x = childX;
-                        child.y = childY;
-                        // The line box goes on after the last line
-                        childY += run.textLines.back().y;
-                        lineWidth = run.textLines.back().width;
-                        lineHeight = lh;
-                        prevInline = &child;
-                        continue;
-                    }
-                }
-                fitWrappers();
-            }
-            
-            // The collapsed space before this box, if there is one; a box
-            // that starts a new line drops it (CSS Text 3 §4.1.2)
-            float gap = lineWidth > 0 && prevInline ? inlineSpacing(*prevInline, child) : 0;
-
-            // Check for line wrap
-            if (lineWidth > 0 && !box.noWrap &&
-                lineWidth + gap + child.width + child.marginLeft + child.marginRight > contentWidth + kLineFitSlop) {
-                // Start new line
-                childY += lineHeight;
-                lineWidth = 0;
-                lineHeight = 0;
-                gap = 0;
-            }
-            
-            child.x = childX + lineWidth + gap + child.marginLeft;
-            child.y = childY + child.marginTop;
-            
-            lineWidth += gap + child.width + child.marginLeft + child.marginRight;
-            lineHeight = std::max(lineHeight, child.height + child.marginTop + child.marginBottom);
-            prevInline = &child;
-        }
+        const bool inFlow = origin.floats != nullptr;
+        flow = layoutFlow(box, contentWidth, childX, childY, origin, inFlow && collapsesThroughTop(box),
+                          inFlow && collapsesThroughBottom(box));
+        childY = flow.bottom;
     }
-    
-    // Add height of the last inline line
-    if (lineHeight > 0) {
-        childY += lineHeight;
-        lineHeight = 0;
-    }
-    } // end else (block/inline flow)
-    
-    // Shrink-to-fit for InlineBlock wrappers (MUST be before text-align so we don't include huge X shifts)
-    // (an inline-block with a specified width keeps it, CSS 2.1 §10.3.9)
-    bool shrinkable = box.type == LayoutType::Inline ||
-                      (box.type == LayoutType::InlineBlock && !(box.cssWidth.isSet() && !box.cssWidth.isAuto()));
-    if (shrinkable) {
-        float maxRight = 0;
-        for (const auto& child : box.children) {
-            maxRight = std::max(maxRight, child.x + child.width + child.marginRight);
-        }
-        float tightWidth = maxRight + box.paddingRight + box.borderRight;
-        if (tightWidth > 0 && tightWidth < box.width) {
-            box.width = tightWidth;
-            // Also need to update contentWidth so text-align uses the new smaller width!
-            contentWidth = box.width - box.paddingLeft - box.paddingRight - box.borderLeft - box.borderRight;
-        }
-    }
-    
-    // Apply text-align: center/right to inline children. Not in a flex
-    // container: its items are placed by justify-content, and its text
-    // runs are anonymous flex items (CSS Flexbox 1 §4), not lines
-    if (box.textAlign > 0 && contentWidth > 0 && box.type != LayoutType::Flex) {
-        // Group children into lines by Y position and shift their X. A
-        // wrapped text run is on several lines: each of its lines moves on
-        // its own (frag >= 0), with whatever shares that line.
-        struct Piece { LayoutBox* box; int frag; };
-        float currentLineY = -1;
-        float lineMaxRight = 0;
-        std::vector<Piece> lineChildren;
-        
-        auto flushLine = [&]() {
-            if (lineChildren.empty()) return;
-            float lineContentWidth = lineMaxRight - (box.paddingLeft + box.borderLeft);
-            float shift = 0;
-            if (box.textAlign == 1) // center
-                shift = (contentWidth - lineContentWidth) / 2.0f;
-            else if (box.textAlign == 2) // right
-                shift = contentWidth - lineContentWidth;
-            if (shift > 0) {
-                for (auto& pc : lineChildren) {
-                    // Whole pixels, so the glyphs aren't drawn blurred
-                    if (pc.frag >= 0) pc.box->textLines[pc.frag].x += std::floor(shift);
-                    else if (!isBlockLevel(pc.box->type)) pc.box->x += shift;
-                }
-            }
-            lineChildren.clear();
-        };
-        auto addPiece = [&](LayoutBox* lc, int frag, float y, float right) {
-            if (y != currentLineY) {
-                flushLine();
-                currentLineY = y;
-                lineMaxRight = 0;
-            }
-            lineChildren.push_back({lc, frag});
-            lineMaxRight = std::max(lineMaxRight, right);
-        };
-        
-        for (auto& child : box.children) {
-            if (child.type == LayoutType::None) continue;
-            if (isBlockLevel(child.type)) {
-                flushLine();
-                currentLineY = -1;
-                continue;
-            }
-            if (!child.textLines.empty()) {
-                for (size_t f = 0; f < child.textLines.size(); ++f) {
-                    const auto& tl = child.textLines[f];
-                    addPiece(&child, static_cast<int>(f), child.y + tl.y, child.x + tl.x + tl.width);
-                }
-                continue;
-            }
-            addPiece(&child, -1, child.y, child.x + child.width);
-        }
-        flushLine();
-    }
-    
-    // Add remaining line height
-    if (lineHeight > 0) {
-        childY += lineHeight;
-    }
-    
+
     // Calculate height from children (auto height)
     // For auto-height boxes, use children's computed height but never shrink below
     // a pre-resolved min-height (e.g. flex column pre-resolve sets height from min-height)
-    // A box that clips its overflow starts a block formatting context, which
-    // grows to contain its floats (CSS 2.1 §10.6.7)
-    if (clipsContent(box)) childY = std::max(childY, floatBottom);
-    // Floats escape a box that does not start a formatting context
-    box.floatsLeftBottom = clipsContent(box) ? 0 : clearLeftBottom;
-    box.floatsRightBottom = clipsContent(box) ? 0 : clearRightBottom;
     float computedHeight = childY + box.paddingBottom + box.borderBottom;
     if (box.cssHeight.isAuto() || !box.cssHeight.isSet()) {
         if (box.height <= 0) {
@@ -2012,87 +1245,15 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
                                               box.paddingTop + box.paddingBottom);
     }
     
-    // Post-layout: apply CSS positioning offsets
-    for (auto& child : box.children) {
-        if (child.positionType == 2) {
-            // Absolute: positioned in this box's padding box (CSS 2.1 §10.1)
-            float contW = box.width;
-            float contH = box.height;
-            float padW = std::max(0.0f, contW - box.borderLeft - box.borderRight);
-            float padH = std::max(0.0f, contH - box.borderTop - box.borderBottom);
-            auto offset = [&](const LayoutLength& l, float against, float& out) {
-                if (!l.isSet() || l.isAuto()) return false;
-                out = l.resolve(against, child.fontSize, vpW, vpH);
-                return true;
-            };
-            float left = 0, right = 0, top = 0, bottom = 0;
-            bool hasLeft = offset(child.cssLeft, padW, left), hasRight = offset(child.cssRight, padW, right);
-            bool hasTop = offset(child.cssTop, padH, top), hasBottom = offset(child.cssBottom, padH, bottom);
+    // Relatively positioned children move from their place in the flow.
+    // Percentages are of this box's content box; top and bottom ones need
+    // its height to be definite (CSS 2.1 §9.4.3)
+    for (auto& child : box.children)
+        if (child.positionType == 1) offsetRelative(child, contentWidth, childBase);
+    t_flowResult = flow;
 
-            // An auto size between two insets fills the space between them
-            // (§10.3.7 and §10.6.4: "inset: 0" covers the containing block)
-            LayoutLength savedWidth = child.cssWidth, savedHeight = child.cssHeight;
-            int savedSizing = child.boxSizing;
-            bool autoWidth = !child.cssWidth.isSet() || child.cssWidth.isAuto();
-            bool autoHeight = !child.cssHeight.isSet() || child.cssHeight.isAuto();
-            if (autoWidth && hasLeft && hasRight) {
-                float w = padW - left - right - child.marginLeft - child.marginRight;
-                child.cssWidth = LayoutLength::px(std::max(0.0f, w));
-                child.boxSizing = 1;
-            }
-            if (autoHeight && hasTop && hasBottom) {
-                float h = padH - top - bottom - child.marginTop - child.marginBottom;
-                child.cssHeight = LayoutLength::px(std::max(0.0f, h));
-                if (child.boxSizing != 1) {
-                    // Keep a set width in its own box-sizing
-                    if (!autoWidth && savedSizing == 0) {
-                        child.cssWidth = LayoutLength::px(child.cssWidth.resolve(padW, child.fontSize, vpW, vpH) +
-                                                          child.paddingLeft + child.paddingRight +
-                                                          child.borderLeft + child.borderRight);
-                    }
-                    child.boxSizing = 1;
-                }
-            }
-            // Lay the child out to resolve its own dimensions; a percentage
-            // height is of this padding box (§10.5)
-            {
-                PercentHeightBaseScope absBase(padH);
-                layoutBlock(child, autoWidth && hasLeft && hasRight ? padW : contentWidth, 0);
-            }
-            child.cssWidth = savedWidth;
-            child.cssHeight = savedHeight;
-            child.boxSizing = savedSizing;
-
-            // Resolve horizontal
-            if (hasLeft) {
-                child.x = box.borderLeft + left + child.marginLeft;
-            } else if (hasRight) {
-                child.x = contW - box.borderRight - right - child.marginRight - child.width;
-            }
-
-            // Resolve vertical
-            if (hasTop) {
-                child.y = box.borderTop + top + child.marginTop;
-            } else if (hasBottom) {
-                child.y = contH - box.borderBottom - bottom - child.marginBottom - child.height;
-            }
-        }
-        else if (child.positionType == 3) {
-            PercentHeightBaseScope fixedBase(vpH);  // the viewport
-            layoutFixed(child, vpW, vpH);
-        }
-        else if (child.positionType == 1) {
-            // Relative: offset from normal flow position
-            if (child.cssTop.isSet() && !child.cssTop.isAuto())
-                child.y += child.cssTop.resolve(0, child.fontSize, vpW, vpH);
-            else if (child.cssBottom.isSet() && !child.cssBottom.isAuto())
-                child.y -= child.cssBottom.resolve(0, child.fontSize, vpW, vpH);
-            if (child.cssLeft.isSet() && !child.cssLeft.isAuto())
-                child.x += child.cssLeft.resolve(0, child.fontSize, vpW, vpH);
-            else if (child.cssRight.isSet() && !child.cssRight.isAuto())
-                child.x -= child.cssRight.resolve(0, child.fontSize, vpW, vpH);
-        }
-    }
+    // The flow is final: place what is out of it
+    if (s_depth == 1) layoutPositioned(box, 0, 0, vpW, vpH);
 }
 
 // =============================================================================
@@ -3021,6 +2182,136 @@ void paintBox(const LayoutBox& box, float offsetX, float offsetY,
     t_frame.root = nullptr;
 }
 
+// A box's shadows and background at its border box's screen position
+static void paintBackground(const LayoutBox& box, float screenX, float screenY) {
+    // The background colour's own alpha (rgba(), #rrggbbaa) times opacity
+    uint8_t alpha = (uint8_t)std::lround(box.bgAlpha * box.paintOpacity);
+    
+    // Outer shadows under everything the box paints (CSS Backgrounds 3 §7.1)
+    paintShadows(box, screenX, screenY, false);
+
+    // backdrop-filter: the page under the box, blurred, behind its
+    // background (it reads the screen: a box turned or resized by a
+    // transform goes without)
+    if (box.backdropBlur > 0 && s_backdrop_blur) {
+        atScreenCoordinates([&](float dx, float dy) {
+            s_backdrop_blur(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, box.backdropBlur);
+        });
+    }
+
+    // Row and row-group backgrounds show through their cells only, not the
+    // border-spacing between them (CSS 2.1 §17.5.1)
+    // mask-image: the background shows through the mask's alpha; while an
+    // SVG mask is loading (or a raster one, not drawn) the box paints no
+    // background rather than a solid block where an icon belongs
+    const bool masked = box.hasMask;
+    if (masked) {
+        paintMaskedBackground(box, screenX, screenY, alpha);
+    } else if (box.bgClipText) {
+        // background-clip: text: the background is painted through the
+        // glyphs of the box's text (drawTextRun), not here
+    } else if (box.hasBgColor && (box.type == LayoutType::TableRow || box.type == LayoutType::TableRowGroup)) {
+        auto paintCells = [&](const LayoutBox& row, float rowX, float rowY) {
+            for (const auto& cell : row.children) {
+                if (cell.type == LayoutType::TableCell && s_gfx_rect)
+                    s_gfx_rect(rowX + cell.x, rowY + cell.y, cell.width, cell.height, box.bgColor);
+            }
+        };
+        if (box.type == LayoutType::TableRow) {
+            paintCells(box, screenX, screenY);
+        } else {
+            for (const auto& row : box.children)
+                paintCells(row, screenX + row.x, screenY + row.y);
+        }
+    } else if (box.hasBgColor && !s_gfx_gradient_bg && isGradientBackground(box.backgroundImage) &&
+               s_gfx_gradient && s_gfx_rect) {
+        // Without a gradient painter: linear gradients as bands of the GPU's
+        // two-colour fills (the top layer only)
+        paintGradient(box.backgroundImage, screenX, screenY, box.width, box.height, box.bgColor);
+    } else {
+        if (!box.hasBgColor) {
+            // no colour of its own
+        } else if (box.blendMode != 0 && s_gfx_blend_fill) {
+            // mix-blend-mode: mixed with what is already drawn under it
+            // (it reads the screen under the box: a box that is turned or
+            // resized by a transform is filled without the blend)
+            bool blended = atScreenCoordinates([&](float dx, float dy) {
+                s_gfx_blend_fill(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, box.bgColor,
+                                 alpha, box.blendMode);
+            });
+            if (!blended && s_gfx_rrect)
+                s_gfx_rrect(screenX, screenY, box.width, box.height, box.borderRadius, box.bgColor, alpha);
+        } else if ((box.borderRadius > 0 || alpha < 255) && s_gfx_rrect) {
+            // Translucent fills go through the rounded-rect path, the one that
+            // takes an alpha (a radius of 0 is a plain rectangle)
+            s_gfx_rrect(screenX, screenY, box.width, box.height, box.borderRadius, box.bgColor, alpha);
+        } else if (s_gfx_rect) {
+            s_gfx_rect(screenX, screenY, box.width, box.height, box.bgColor);
+        }
+        // Gradient layers over the colour (CSS Backgrounds 3 §2.11.1)
+        if ((box.hasBgGradient || box.hasBgColor) && s_gfx_gradient_bg && isGradientBackground(box.backgroundImage)) {
+            GradientBackground bg;
+            bg.image = box.backgroundImage;
+            bg.size = box.bgSize;
+            bg.position = box.bgPosition;
+            bg.repeat = box.bgRepeat;
+            bg.width = box.width;
+            bg.height = box.height;
+            bg.borderTop = box.borderTop;
+            bg.borderRight = box.borderRight;
+            bg.borderBottom = box.borderBottom;
+            bg.borderLeft = box.borderLeft;
+            bg.radius = box.borderRadius;
+            s_gfx_gradient_bg(screenX, screenY, bg);
+        }
+    }
+    if (!masked && !box.bgClipText && (box.bgTextureId > 0 || !box.bgSvgData.empty())) paintBackgroundImage(box, screenX, screenY);
+}
+
+// Its inset shadows and border, over the background
+static void paintBorder(const LayoutBox& box, float screenX, float screenY) {
+    // Inset shadows over the background, under the border and content
+    paintShadows(box, screenX, screenY, true);
+    
+    // Draw border, inside the border box (CSS Backgrounds 3, 4): each side is
+    // a rectangle of its own width along that edge. Strokes are centered on
+    // their path, so a stroke is only used for rounded boxes, inset by half
+    // its width so it stays inside the box too.
+    if ((box.borderTop > 0 || box.borderRight > 0 || box.borderBottom > 0 || box.borderLeft > 0) &&
+        box.borderVisible && (s_gfx_rect || s_gfx_border)) {
+        if (paintStyledBorder(box, screenX, screenY)) {
+            // dashed, dotted, double, or around rounded corners
+        } else if ((box.borderRadius > 0 || !s_gfx_rect) && s_gfx_border) {
+            float thickness = std::max({box.borderTop, box.borderRight, box.borderBottom, box.borderLeft});
+            float t = std::min({thickness, box.width / 2.0f, box.height / 2.0f});
+            if (t > 0) {
+                s_gfx_border(screenX + t / 2.0f, screenY + t / 2.0f, box.width - t, box.height - t,
+                             box.borderColor, t);
+            }
+        } else {
+            // Top and bottom span the full width; left and right fill the
+            // height between them (only the sides that have a width:
+            // border-bottom alone is a rule, not a frame)
+            float top = std::min(box.borderTop, box.height);
+            float bottom = std::min(box.borderBottom, std::max(0.0f, box.height - top));
+            float middle = box.height - top - bottom;
+            float left = std::min(box.borderLeft, box.width);
+            float right = std::min(box.borderRight, std::max(0.0f, box.width - left));
+            // A translucent border colour (rgba(), #rrggbbaa) goes through the
+            // fill that takes an alpha, as the background does
+            uint8_t borderAlpha = (uint8_t)std::lround(box.borderAlpha * std::clamp(box.opacity, 0.0f, 1.0f));
+            auto side = [&](float sx, float sy, float sw, float sh) {
+                if (borderAlpha < 255 && s_gfx_rrect) s_gfx_rrect(sx, sy, sw, sh, 0, box.borderColor, borderAlpha);
+                else s_gfx_rect(sx, sy, sw, sh, box.borderColor);
+            };
+            if (top > 0) side(screenX, screenY, box.width, top);
+            if (bottom > 0) side(screenX, screenY + box.height - bottom, box.width, bottom);
+            if (middle > 0 && left > 0) side(screenX, screenY + top, left, middle);
+            if (middle > 0 && right > 0) side(screenX + box.width - right, screenY + top, right, middle);
+        }
+    }
+}
+
 static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
                          float viewportHeight, float scrollY) {
     // Budget: limit total painted boxes per frame to prevent UI hang on complex pages
@@ -3109,131 +2400,28 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         if (cullY + cullH < 0 || cullY > viewportHeight) return;
     }
     
-    // The background colour's own alpha (rgba(), #rrggbbaa) times opacity
-    uint8_t alpha = (uint8_t)std::lround(box.bgAlpha * box.paintOpacity);
-    
-    // Outer shadows under everything the box paints (CSS Backgrounds 3 §7.1)
-    paintShadows(box, screenX, screenY, false);
-
-    // backdrop-filter: the page under the box, blurred, behind its
-    // background (it reads the screen: a box turned or resized by a
-    // transform goes without)
-    if (box.backdropBlur > 0 && s_backdrop_blur) {
-        atScreenCoordinates([&](float dx, float dy) {
-            s_backdrop_blur(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, box.backdropBlur);
-        });
-    }
-
-    // Row and row-group backgrounds show through their cells only, not the
-    // border-spacing between them (CSS 2.1 §17.5.1)
-    // mask-image: the background shows through the mask's alpha; while an
-    // SVG mask is loading (or a raster one, not drawn) the box paints no
-    // background rather than a solid block where an icon belongs
-    const bool masked = box.hasMask;
-    if (masked) {
-        paintMaskedBackground(box, screenX, screenY, alpha);
-    } else if (box.bgClipText) {
-        // background-clip: text: the background is painted through the
-        // glyphs of the box's text (drawTextRun), not here
-    } else if (box.hasBgColor && (box.type == LayoutType::TableRow || box.type == LayoutType::TableRowGroup)) {
-        auto paintCells = [&](const LayoutBox& row, float rowX, float rowY) {
-            for (const auto& cell : row.children) {
-                if (cell.type == LayoutType::TableCell && s_gfx_rect)
-                    s_gfx_rect(rowX + cell.x, rowY + cell.y, cell.width, cell.height, box.bgColor);
-            }
-        };
-        if (box.type == LayoutType::TableRow) {
-            paintCells(box, screenX, screenY);
-        } else {
-            for (const auto& row : box.children)
-                paintCells(row, screenX + row.x, screenY + row.y);
+    if (box.fragmented) {
+        // An inline box over several lines: a background and border on each,
+        // the side borders on the first and last (box-decoration-break: slice)
+        LayoutBox& b = const_cast<LayoutBox&>(box);  // restored below
+        const float width = b.width, height = b.height, left = b.borderLeft, right = b.borderRight;
+        for (const LayoutBox::InlineFragment& f : box.fragments) {
+            b.width = f.width;
+            b.height = f.height;
+            b.borderLeft = f.first ? left : 0;
+            b.borderRight = f.last ? right : 0;
+            paintBackground(box, screenX + f.x, screenY + f.y);
+            paintBorder(box, screenX + f.x, screenY + f.y);
         }
-    } else if (box.hasBgColor && !s_gfx_gradient_bg && isGradientBackground(box.backgroundImage) &&
-               s_gfx_gradient && s_gfx_rect) {
-        // Without a gradient painter: linear gradients as bands of the GPU's
-        // two-colour fills (the top layer only)
-        paintGradient(box.backgroundImage, screenX, screenY, box.width, box.height, box.bgColor);
+        b.width = width; b.height = height;
+        b.borderLeft = left; b.borderRight = right;
     } else {
-        if (!box.hasBgColor) {
-            // no colour of its own
-        } else if (box.blendMode != 0 && s_gfx_blend_fill) {
-            // mix-blend-mode: mixed with what is already drawn under it
-            // (it reads the screen under the box: a box that is turned or
-            // resized by a transform is filled without the blend)
-            bool blended = atScreenCoordinates([&](float dx, float dy) {
-                s_gfx_blend_fill(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, box.bgColor,
-                                 alpha, box.blendMode);
-            });
-            if (!blended && s_gfx_rrect)
-                s_gfx_rrect(screenX, screenY, box.width, box.height, box.borderRadius, box.bgColor, alpha);
-        } else if ((box.borderRadius > 0 || alpha < 255) && s_gfx_rrect) {
-            // Translucent fills go through the rounded-rect path, the one that
-            // takes an alpha (a radius of 0 is a plain rectangle)
-            s_gfx_rrect(screenX, screenY, box.width, box.height, box.borderRadius, box.bgColor, alpha);
-        } else if (s_gfx_rect) {
-            s_gfx_rect(screenX, screenY, box.width, box.height, box.bgColor);
-        }
-        // Gradient layers over the colour (CSS Backgrounds 3 §2.11.1)
-        if ((box.hasBgGradient || box.hasBgColor) && s_gfx_gradient_bg && isGradientBackground(box.backgroundImage)) {
-            GradientBackground bg;
-            bg.image = box.backgroundImage;
-            bg.size = box.bgSize;
-            bg.position = box.bgPosition;
-            bg.repeat = box.bgRepeat;
-            bg.width = box.width;
-            bg.height = box.height;
-            bg.borderTop = box.borderTop;
-            bg.borderRight = box.borderRight;
-            bg.borderBottom = box.borderBottom;
-            bg.borderLeft = box.borderLeft;
-            bg.radius = box.borderRadius;
-            s_gfx_gradient_bg(screenX, screenY, bg);
-        }
+        paintBackground(box, screenX, screenY);
     }
-    if (!masked && !box.bgClipText && (box.bgTextureId > 0 || !box.bgSvgData.empty())) paintBackgroundImage(box, screenX, screenY);
     // Text inside a background-clip: text box shows its background
     ClipTextScope clipText(box, screenX, screenY);
-    // Inset shadows over the background, under the border and content
-    paintShadows(box, screenX, screenY, true);
-    
-    // Draw border, inside the border box (CSS Backgrounds 3, 4): each side is
-    // a rectangle of its own width along that edge. Strokes are centered on
-    // their path, so a stroke is only used for rounded boxes, inset by half
-    // its width so it stays inside the box too.
-    if ((box.borderTop > 0 || box.borderRight > 0 || box.borderBottom > 0 || box.borderLeft > 0) &&
-        box.borderVisible && (s_gfx_rect || s_gfx_border)) {
-        if (paintStyledBorder(box, screenX, screenY)) {
-            // dashed, dotted, double, or around rounded corners
-        } else if ((box.borderRadius > 0 || !s_gfx_rect) && s_gfx_border) {
-            float thickness = std::max({box.borderTop, box.borderRight, box.borderBottom, box.borderLeft});
-            float t = std::min({thickness, box.width / 2.0f, box.height / 2.0f});
-            if (t > 0) {
-                s_gfx_border(screenX + t / 2.0f, screenY + t / 2.0f, box.width - t, box.height - t,
-                             box.borderColor, t);
-            }
-        } else {
-            // Top and bottom span the full width; left and right fill the
-            // height between them (only the sides that have a width:
-            // border-bottom alone is a rule, not a frame)
-            float top = std::min(box.borderTop, box.height);
-            float bottom = std::min(box.borderBottom, std::max(0.0f, box.height - top));
-            float middle = box.height - top - bottom;
-            float left = std::min(box.borderLeft, box.width);
-            float right = std::min(box.borderRight, std::max(0.0f, box.width - left));
-            // A translucent border colour (rgba(), #rrggbbaa) goes through the
-            // fill that takes an alpha, as the background does
-            uint8_t borderAlpha = (uint8_t)std::lround(box.borderAlpha * std::clamp(box.opacity, 0.0f, 1.0f));
-            auto side = [&](float sx, float sy, float sw, float sh) {
-                if (borderAlpha < 255 && s_gfx_rrect) s_gfx_rrect(sx, sy, sw, sh, 0, box.borderColor, borderAlpha);
-                else s_gfx_rect(sx, sy, sw, sh, box.borderColor);
-            };
-            if (top > 0) side(screenX, screenY, box.width, top);
-            if (bottom > 0) side(screenX, screenY + box.height - bottom, box.width, bottom);
-            if (middle > 0 && left > 0) side(screenX, screenY + top, left, middle);
-            if (middle > 0 && right > 0) side(screenX + box.width - right, screenY + top, right, middle);
-        }
-    }
-    
+    if (!box.fragmented) paintBorder(box, screenX, screenY);
+
     // Draw a canvas bitmap (stretched to the content box, as CSS sizes it)
     if (box.isCanvas) {
         if (s_gfx_canvas && box.domElement) {

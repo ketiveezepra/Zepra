@@ -368,7 +368,7 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
         // Inline-level leaves are exactly as wide as their text in layoutBlock;
         // a run that can wrap is at least as wide as its widest word
         float wordW = textW;
-        if (!box.noWrap && !box.isLink && box.text.find(' ') != std::string::npos) {
+        if (!box.noWrap && box.text.find(' ') != std::string::npos) {
             wordW = 0;
             size_t i = 0;
             while (i <= box.text.size()) {
@@ -384,17 +384,8 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
         gridIntrinsicWidths(box, minW, maxW);
         minW += edges;
         maxW += edges;
-    } else if (box.type == LayoutType::Flex && (box.flexDirection == 0 || box.flexDirection == 2)) {
-        int count = 0;
-        for (const auto& child : box.children) {
-            if (child.type == LayoutType::None || child.positionType == 2 || child.positionType == 3) continue;
-            float cmin, cmax;
-            intrinsicWidths(child, cmin, cmax);
-            float m = child.marginLeft + child.marginRight;
-            maxW += cmax + m + (count > 0 ? box.gap : 0);
-            minW = box.flexWrap ? std::max(minW, cmin + m) : minW + cmin + m + (count > 0 ? box.gap : 0);
-            count++;
-        }
+    } else if (box.type == LayoutType::Flex) {
+        flexIntrinsicWidths(box, minW, maxW);
         minW += edges;
         maxW += edges;
     } else {
@@ -406,7 +397,7 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
             intrinsicWidths(child, cmin, cmax);
             float m = child.marginLeft + child.marginRight;
             minW = std::max(minW, cmin + m);
-            if (isBlockLevel(child.type) && child.floatType == 0) {
+            if (isBlockLevel(child.type) && !child.inlineLevel && child.floatType == 0) {
                 maxW = std::max(maxW, line);
                 if (box.noWrap) minW = std::max(minW, line);
                 line = 0;
@@ -431,6 +422,15 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
         box.type != LayoutType::Inline && box.type != LayoutType::Text) {
         float spec = fixedBorderBoxWidth(box, box.cssWidth);
         if (spec >= 0) minW = maxW = spec;
+        else if (box.cssWidth.unit == LayoutLength::Unit::MinContent) maxW = minW;
+        else if (box.cssWidth.unit == LayoutLength::Unit::MaxContent) minW = maxW;
+        else if (box.aspectRatio > 0 && !box.isImage && box.cssHeight.isSet() && !box.cssHeight.isAuto() &&
+                 !box.cssHeight.isPercent()) {
+            float h;
+            usedHeight(box, box.cssHeight, -1, h);
+            float eV = box.paddingTop + box.paddingBottom + box.borderTop + box.borderBottom;
+            minW = maxW = box.boxSizing == 1 ? h * box.aspectRatio : (h - eV) * box.aspectRatio + edges;
+        }
     }
     float maxLimit = fixedBorderBoxWidth(box, box.cssMaxWidth);
     if (maxLimit >= 0) { maxW = std::min(maxW, maxLimit); minW = std::min(minW, maxLimit); }
@@ -443,6 +443,27 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
     box.intrinsicMin = minW;
     box.intrinsicMax = maxW;
     box.intrinsicKey = key;
+}
+
+void contentWidths(const LayoutBox& box, float& minW, float& maxW) {
+    LayoutBox& b = const_cast<LayoutBox&>(box);  // restored below
+    const LayoutLength width = b.cssWidth, minWidth = b.cssMinWidth, maxWidth = b.cssMaxWidth;
+    const float ratio = b.aspectRatio;
+    if (!width.isSet() && !minWidth.isSet() && !maxWidth.isSet() && ratio <= 0) {
+        intrinsicWidths(box, minW, maxW);
+        return;
+    }
+    const int key = b.intrinsicKey;
+    const float cachedMin = b.intrinsicMin, cachedMax = b.intrinsicMax;
+    b.cssWidth = b.cssMinWidth = b.cssMaxWidth = LayoutLength::none();
+    b.aspectRatio = 0;
+    b.intrinsicKey = -1;
+    intrinsicWidths(box, minW, maxW);
+    b.cssWidth = width; b.cssMinWidth = minWidth; b.cssMaxWidth = maxWidth;
+    b.aspectRatio = ratio;
+    b.intrinsicKey = key;
+    b.intrinsicMin = cachedMin;
+    b.intrinsicMax = cachedMax;
 }
 
 void layoutTable(LayoutBox& table, float containingWidth, float startY) {

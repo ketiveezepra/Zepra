@@ -254,6 +254,9 @@ small, sub, sup {
     font-size: 0.83em;
 }
 
+sub { vertical-align: sub; }
+sup { vertical-align: super; }
+
 big {
     font-size: 1.2em;
 }

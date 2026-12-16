@@ -127,7 +127,7 @@ struct Upvalue {
  * @brief A loop, switch or labeled statement that break/continue can target
  */
 struct JumpContext {
-    std::string label;                 // Empty when unlabeled
+    std::vector<std::string> labels;   // Every label on this statement; empty when unlabeled
     bool isLoop = false;               // Accepts continue
     bool takesPlainBreak = false;      // Loops and switch take an unlabeled break
     int scopeDepth = 0;                // Locals deeper than this are popped on exit
@@ -188,7 +188,8 @@ struct CompilerState {
         size_t visibleLocals = 0;    // locals in scope at the try statement: the finally block sees only these
     };
     std::vector<Finally> finallies;
-    std::string pendingLabel;        // Label for the loop being compiled next
+    // Labels of the loop being compiled next: `a: b: for (;;)` gives it both
+    std::vector<std::string> pendingLabels;
     int completionSlot = -1;         // Script only: slot holding the completion value so far
     bool strict = false;             // Strict mode code ("use strict", class bodies)
 };

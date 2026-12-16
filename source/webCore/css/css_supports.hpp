@@ -15,6 +15,12 @@
 
 namespace Zepra::WebCore {
 
+/// Whether a declaration's value can be what the property takes, for the
+/// properties whose values are checked here (colours, display, position,
+/// sizes); any other property's value passes. The parser drops a declaration
+/// that fails, so the one before it applies.
+bool cssValueValid(const std::string& property, const std::string& value);
+
 /// CSS.supports(property, value)
 bool cssSupportsDeclaration(const std::string& property, const std::string& value);
 

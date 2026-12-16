@@ -47,21 +47,34 @@ enum class LayoutType {
 // LAYOUT LENGTH — Deferred CSS dimension resolution
 // =============================================================================
 
+/// The px of a percentage expression interned by the CSS parser
+/// (CSSLength::math: "min(100%, 600px)") against its base
+float deferredLength(int math, float percentBase);
+
 struct LayoutLength {
-    enum class Unit { None, Px, Percent, Em, Rem, Vw, Vh, Auto };
+    enum class Unit { None, Px, Percent, Em, Rem, Vw, Vh, Auto, MinContent, MaxContent, FitContent, Stretch };
 
     float value = 0;
     Unit unit = Unit::None;
     float offset = 0;   // px added to a percentage: calc(100% - 20px)
+    int math = 0;       // a deferred min()/max()/clamp() added to it (0: none)
 
-    bool isAuto() const { return unit == Unit::Auto; }
+    /// A sizing keyword (min-content, ...); usedWidth() resolves them. They
+    /// count as auto for code that only handles lengths.
+    bool isKeyword() const {
+        return unit == Unit::MinContent || unit == Unit::MaxContent || unit == Unit::FitContent || unit == Unit::Stretch;
+    }
+    bool isAuto() const { return unit == Unit::Auto || isKeyword(); }
     bool isPercent() const { return unit == Unit::Percent; }
     bool isSet() const { return unit != Unit::None; }
 
     float resolve(float containerSize, float fontSize, float vpW, float vpH) const {
         switch (unit) {
             case Unit::Px:      return value;
-            case Unit::Percent: return value / 100.0f * containerSize + offset;
+            case Unit::Percent: {
+                float v = value / 100.0f * containerSize + offset;
+                return math ? v + deferredLength(math, containerSize) : v;
+            }
             case Unit::Em:      return value * fontSize;
             case Unit::Rem:     return value * 16.0f;
             case Unit::Vw:      return value / 100.0f * vpW;
@@ -75,6 +88,9 @@ struct LayoutLength {
     static LayoutLength pct(float v) { return {v, Unit::Percent}; }
     static LayoutLength autoVal() { return {0, Unit::Auto}; }
 };
+
+/// vertical-align of inline-level boxes (CSS 2.1 §10.8.1)
+enum class InlineAlign : uint8_t { Baseline, Sub, Super, TextTop, TextBottom, Middle, Top, Bottom, Length };
 
 // =============================================================================
 // LAYOUT BOX
@@ -135,8 +151,15 @@ struct LayoutBox {
     LayoutLength cssMaxWidth;
     LayoutLength cssMaxHeight;
     
+    /// aspect-ratio (width / height; 0: none), of the box boxSizing names
+    float aspectRatio = 0;
+
     // Display type
     LayoutType type = LayoutType::Block;
+    /// inline-flex, inline-grid and inline-table: laid out inside as `type`,
+    /// placed on a line like an inline-block
+    bool inlineLevel = false;
+    bool rtl = false;                ///< direction: rtl
     int flexDirection = 0; // 0=Row, 1=Column, 2=RowReverse, 3=ColumnReverse
     
     // Content (for text nodes)
@@ -158,7 +181,7 @@ struct LayoutBox {
     bool spaceAfter = false;
     /// Height of one line of this box's text: its line-height, or the
     /// font's own spacing for normal
-    float lineBoxHeight() const { return lineHeight > 0 ? lineHeight : fontSize + 4; }
+    float lineBoxHeight() const { return lineHeight > 0 ? lineHeight : fontSize > 0 ? fontSize + 4 : 0; }
     /// How far a set line-height moves the baseline from where normal puts
     /// it (fontSize below the line's top). The glyphs' content area is
     /// centred in the line (CSS Inline 3 §5.2, half-leading on each side),
@@ -255,6 +278,13 @@ struct LayoutBox {
     LayoutLength cssRight;
     LayoutLength cssBottom;
     LayoutLength cssLeft;
+    /// Absolute descendants are placed in this box though it is not
+    /// positioned itself (filter, contain, will-change: transform)
+    bool absoluteContainer = false;
+    /// Where an out-of-flow box would be in the flow, from its parent's
+    /// border box: its place when it has no insets (the static position)
+    float staticX = 0, staticY = 0;
+    bool staticInline = false;       ///< display was inline before blockification
     int zIndex = 0;
     bool zIndexAuto = true;  ///< z-index: auto (no stacking context of its own when positioned)
     
@@ -262,12 +292,6 @@ struct LayoutBox {
     int floatType = 0;
     // clear: 0=none, 1=left, 2=right, 3=both (bit 1 left, bit 2 right)
     int clearType = 0;
-    // The lowest left and right float margin edges this box's flow placed,
-    // its own floats and those of block descendants that do not start a
-    // block formatting context, from its border-box top: floats escape such
-    // boxes, and a later sibling's clear must go below them (CSS 2.1 §9.5.2)
-    mutable float floatsLeftBottom = 0;
-    mutable float floatsRightBottom = 0;
     
     // Visibility: hidden (takes space in layout but not painted)
     bool visibilityHidden = false;
@@ -324,6 +348,24 @@ struct LayoutBox {
     int rowSpan = 1;             // TableCell: 0 = to the end of the row group
     int verticalAlign = 0;       // TableCell: 0=baseline, 1=top, 2=middle, 3=bottom
     bool noWrap = false;         // white-space nowrap/pre (table cells and text runs)
+    InlineAlign inlineAlign = InlineAlign::Baseline;  ///< vertical-align of an inline-level box
+    LayoutLength inlineAlignLength;  ///< for InlineAlign::Length; percentages are of the line height
+    int wordBreak = 0;           ///< words that do not fit: 0 overflow, 1 break anywhere, 2 break-all
+    int lineBreak = 0;           ///< 1: <br>, 2: <wbr>
+    bool flowRoot = false;       ///< display: flow-root: a block formatting context of its own
+    /// Baselines of the first and last line in the box's flow, from its
+    /// border box's top; -1 without lines
+    float firstBaseline = -1, lastBaseline = -1;
+
+    /// An inline box on several lines: its border box on each, relative to
+    /// this box, which spans them all (CSS 2.1 §9.2.2). The start edge is on
+    /// the first fragment, the end edge on the last.
+    struct InlineFragment {
+        float x = 0, y = 0, width = 0, height = 0;
+        bool first = true, last = true;
+    };
+    std::vector<InlineFragment> fragments;
+    bool fragmented = false;     ///< painted as `fragments` (none: it has no lines of its own)
 
     /// A text run broken over several lines: each line's byte range in
     /// `text` and its position relative to the box (the box spans from the
@@ -371,6 +413,12 @@ struct LayoutBox {
     LayoutType specType = LayoutType::Block;
     float specWidth = 0, specHeight = 0;
     float specMarginTop = 0, specMarginRight = 0, specMarginBottom = 0, specMarginLeft = 0;
+
+    // Results kept within one layout pass, so a box measured by several
+    // ancestors is not laid out once for each (see boxContentHeight)
+    uint32_t measuredPass = 0, laidPass = 0;
+    float measuredWidth = 0, measuredHeight = 0, measuredBase = 0;
+    float laidWidth = 0, laidGivenHeight = 0, laidHeight = 0, laidBase = 0;
 
     // Children (using list for stable pointers - vector invalidates on realloc)
     std::list<LayoutBox> children;
@@ -609,15 +657,78 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
 /// Min-/max-content widths of a Grid container's content (no edges)
 void gridIntrinsicWidths(const LayoutBox& box, float& minWidth, float& maxWidth);
 
+/**
+ * @brief Lay out a Flex container's items (CSS Flexbox 1) in its content
+ * box, which starts at (contentX, contentY) and is innerWidth wide. Returns
+ * the height of its content. Called by layoutBlock.
+ */
+float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float contentY);
+
+/// Min-/max-content widths of a Flex container's content (no edges)
+void flexIntrinsicWidths(const LayoutBox& box, float& minWidth, float& maxWidth);
+
+/**
+ * @brief Lays out every absolutely positioned and fixed box under `root`
+ * (the rest of the tree is final): against the padding box of its nearest
+ * positioned ancestor, the initial containing block (the rectangle given) or
+ * the viewport. Called once at the end of a layout pass.
+ */
+void layoutPositioned(LayoutBox& root, float viewportX, float viewportY, float viewportW, float viewportH);
+/// Whether absolutely positioned descendants are placed in this box
+bool isAbsoluteContainer(const LayoutBox& box);
+/// Width of the containing block of fixed boxes (the viewport less its scrollbar)
+float layoutFixedWidth();
+
 /// Lays a box out again as a block exactly `width` wide (border box),
 /// ignoring its own width and min/max-width
 void layoutBoxAtWidth(LayoutBox& box, float width);
+/// The same with a definite border-box height too (below 0: the box's own)
+void layoutBoxAtSize(LayoutBox& box, float width, float height);
+/// The border-box height the box's content gives it at a border-box width,
+/// ignoring its height and min/max-height. Measured once per layout pass.
+float boxContentHeight(LayoutBox& box, float width);
+/// Whether the box's content depends on its height being definite
+bool usesDefiniteHeight(const LayoutBox& box);
+
+/// The border-box width a width, min-width or max-width gives the box,
+/// sizing keywords included; false when it is auto (or not set)
+bool usedWidth(const LayoutBox& box, const LayoutLength& length, float containingWidth, float& width);
+/// The same for a height; a percentage needs a definite containing height
+/// (not below 0)
+bool usedHeight(const LayoutBox& box, const LayoutLength& length, float containingHeight, float& height);
+
+/// Lays a float or an inline-level box that is placed as a whole
+/// (inline-block, inline-flex, a control, an image) out at its used width
+void layoutAtomicInline(LayoutBox& box, float containingWidth);
+
+/// Resolves percentage and viewport-unit padding and margins
+void resolveBoxModelLengths(LayoutBox& box, float containingWidth);
+
+/// Moves a relatively positioned box from its place in the flow; percentages
+/// are of a content box contentWidth wide and contentHeight tall (-1: not
+/// definite, CSS 2.1 §9.4.3)
+void offsetRelative(LayoutBox& box, float contentWidth, float contentHeight);
+
+/// The content area of an inline box over and under its baseline: what its
+/// background covers, whatever its line-height (CSS Inline 3 §5)
+void contentArea(const LayoutBox& box, float& above, float& below);
+
+/// Where a word may be broken without a space: between ideographs, after a
+/// hyphen, anywhere with word-break: break-all (byte offsets in the text)
+std::vector<size_t> wordBreaks(const LayoutBox& run, size_t start, size_t length);
+
+/// The first baseline of a box's content, from its border-box top; false
+/// when it has no text
+bool boxBaseline(const LayoutBox& box, float& baseline);
 
 /**
  * @brief Min-content and max-content border-box widths of a box (the
  * shrink-to-fit inputs for table cells), excluding its margins
  */
 void intrinsicWidths(const LayoutBox& box, float& minWidth, float& maxWidth);
+/// The same from the content alone, ignoring the box's own width and
+/// min/max-width (what min-content and max-content name)
+void contentWidths(const LayoutBox& box, float& minWidth, float& maxWidth);
 
 /// Drop cached intrinsic widths (an image's size changed after loading)
 void invalidateIntrinsicWidths();
