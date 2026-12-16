@@ -716,6 +716,21 @@ TEST(LayoutGeometryIndex, TransformsMoveTheBoxesScriptsSee) {
               "128,300");
 }
 
+TEST(ScrollContainers, ADestroyedContainerGetsNoScrollEvent) {
+    ScrollPage page;
+    auto& offsets = ZepraBrowser::elementScrollOffsets();
+    offsets.clear();
+    ZepraBrowser::scrollContainerTo(page.box("list"), 0, 30);
+    ZepraBrowser::scrollContainerTo(page.box("nested"), 0, 25);
+    ASSERT_EQ(offsets.queuedScrolls(), 2u);
+    EXPECT_EQ(offsets.nextScrolled(), page.byId("list"));
+    const DOMElement* nested = page.byId("nested");
+    offsets.forget(nested);   // what its destructor does
+    EXPECT_EQ(offsets.nextScrolled(), nullptr);
+    EXPECT_EQ(offsets.get(nested).y, 0);   // a new element there starts at the top
+    offsets.clear();
+}
+
 TEST(ScrollContainers, MovedContainersAreReportedOnceForTheirScrollEvent) {
     ScrollPage page;
     ZepraBrowser::elementScrollOffsets().takeScrolled();

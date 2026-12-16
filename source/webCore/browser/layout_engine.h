@@ -475,6 +475,14 @@ public:
     /// The elements whose scroll position changed since the last call, each
     /// once, in order (they get a `scroll` event, CSSOM View §13.1)
     std::vector<const Zepra::WebCore::DOMElement*> takeScrolled();
+    /// The first of them alone (null: none): a listener may destroy the others
+    const Zepra::WebCore::DOMElement* nextScrolled();
+    size_t queuedScrolls() const { return scrolled_.size(); }
+    /// Forgets one element (it is being destroyed)
+    void forget(const Zepra::WebCore::DOMElement* element) {
+        std::erase(scrolled_, element);
+        std::erase_if(offsets_, [element](const auto& entry) { return entry.first == element; });
+    }
 
 private:
     std::vector<std::pair<const Zepra::WebCore::DOMElement*, ScrollOffset>> offsets_;

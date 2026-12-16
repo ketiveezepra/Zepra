@@ -4740,7 +4740,10 @@ static void initLayoutEngine() {
     // element's cached style at once, so getComputedStyle() reads it anew
     // CSS animations and transitions run over time (CSSAnimationController)
     Zepra::WebCore::setCssAnimationsDriven(true);
-    Zepra::WebCore::setElementDestroyedListener([](DOMElement* element) { g_cssAnimations.forget(element); });
+    Zepra::WebCore::setElementDestroyedListener([](DOMElement* element) {
+        g_cssAnimations.forget(element);
+        ZepraBrowser::elementScrollOffsets().forget(element);
+    });
     Zepra::WebCore::setPaintOnlyChangeListener([](DOMElement* element) {
         if (g_cssEngine) g_cssEngine->invalidate(element);
     });
@@ -5658,15 +5661,21 @@ void render() {
             }
             // Scroll containers that moved (wheel, scrollbar, scrollTop):
             // `scroll` at the element, not bubbling
-            for (const DOMElement* element : ZepraBrowser::elementScrollOffsets().takeScrolled())
+            // (what a listener scrolls waits for the next frame)
+            auto& scrolls = ZepraBrowser::elementScrollOffsets();
+            for (size_t n = scrolls.queuedScrolls(); n > 0; --n) {
+                const DOMElement* element = scrolls.nextScrolled();
+                if (!element) break;
                 g_scriptContext->fireElementEvent(const_cast<DOMElement*>(element), "scroll");
+            }
         }
         g_scriptContext->runAnimationFrames();
         // CSS animations and transitions take this frame's values; their
         // events go out after (CSS Animations 1 §4.2: with the frame)
         if (g_layoutRoot) {
             g_cssAnimations.tick(g_frameTimeMs);
-            for (const auto& event : g_cssAnimations.takeEvents())
+            Zepra::WebCore::CSSAnimationEvent event;
+            for (size_t n = g_cssAnimations.queuedEvents(); n > 0 && g_cssAnimations.nextEvent(event); --n)
                 g_scriptContext->fireAnimationEvent(event.target, event.type, event.name, event.elapsedSeconds);
         }
         if (g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) {

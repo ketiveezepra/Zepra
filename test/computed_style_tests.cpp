@@ -568,6 +568,32 @@ TEST(CssAnimations, AnimationsRunOverTimeAndSendTheirEvents) {
     setCssAnimationsDriven(false);
 }
 
+// GitHub, ASan: an event queued for an element that a timer then removed was
+// fired at freed memory
+TEST(CssAnimations, ADestroyedElementsQueuedEventsAreDropped) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kTransformPage);
+        DOMElement* a = page.doc->getElementById("a");
+        DOMElement* f = page.doc->getElementById("f");
+        CSSAnimationController controller;
+        setElementDestroyedListener([&](DOMElement* element) { controller.forget(element); });
+        controller.update(page.doc.get(), page.css->resolver(), 1000);
+        controller.tick(1250);   // animationstart for both
+        ASSERT_EQ(controller.queuedEvents(), 2u);
+        CSSAnimationEvent event;
+        ASSERT_TRUE(controller.nextEvent(event));
+        // Its listener removes the other one, for good
+        DOMElement* other = event.target == a ? f : a;
+        DOMElement* fired = event.target;
+        other->parentNode()->removeChild(other).reset();
+        EXPECT_FALSE(controller.nextEvent(event));
+        EXPECT_EQ(event.target, fired);
+        setElementDestroyedListener(nullptr);
+    }
+    setCssAnimationsDriven(false);
+}
+
 TEST(CssAnimations, TransitionsStartFromTheOldValue) {
     setCssAnimationsDriven(true);
     {

@@ -443,6 +443,13 @@ std::vector<const Zepra::WebCore::DOMElement*> ElementScrollOffsets::takeScrolle
     return out;
 }
 
+const Zepra::WebCore::DOMElement* ElementScrollOffsets::nextScrolled() {
+    if (scrolled_.empty()) return nullptr;
+    const Zepra::WebCore::DOMElement* element = scrolled_.front();
+    scrolled_.erase(scrolled_.begin());
+    return element;
+}
+
 void ElementScrollOffsets::prune(const LayoutBox& root) {
     if (offsets_.empty()) return;
     std::vector<const Zepra::WebCore::DOMElement*> live;
@@ -467,8 +474,9 @@ void ElementScrollOffsets::prune(const LayoutBox& root) {
 }
 
 ElementScrollOffsets& elementScrollOffsets() {
-    static ElementScrollOffsets offsets;
-    return offsets;
+    // Never destroyed: elements that go at exit still tell it (forget())
+    static auto* offsets = new ElementScrollOffsets;
+    return *offsets;
 }
 
 void scrollableSize(const LayoutBox& box, float& width, float& height) {

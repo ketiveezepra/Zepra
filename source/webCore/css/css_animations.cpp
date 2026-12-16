@@ -372,9 +372,16 @@ bool CSSAnimationController::active() const {
 }
 
 std::vector<CSSAnimationEvent> CSSAnimationController::takeEvents() {
-    std::vector<CSSAnimationEvent> out;
-    out.swap(events_);
+    std::vector<CSSAnimationEvent> out(events_.begin(), events_.end());
+    events_.clear();
     return out;
+}
+
+bool CSSAnimationController::nextEvent(CSSAnimationEvent& event) {
+    if (events_.empty()) return false;
+    event = std::move(events_.front());
+    events_.pop_front();
+    return true;
 }
 
 std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesFor(
