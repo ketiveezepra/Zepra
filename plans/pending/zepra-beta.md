@@ -299,7 +299,7 @@ The cells (MB, usable block sizes):
 | Pinned, live | 47 | 251 | 238 |
 | Pinned, dead | 17 | 37 | 53 |
 
-With 10 open, functions are 233 MB, strings 213, plain objects 74, arrays 19 and errors 14. The 238 MB "pinned,
+With 10 open, functions are 233 MB, strings 213, plain objects 75, arrays 19 and errors 14. The 238 MB "pinned,
 live" after closing were compiled constants, rooted by the bytecode list 1.4i removed.
 
 **Can 10 sites fit in 300 MB with 1.4i–1.4k? No.** With no holes in the heap at all, they would still use about
