@@ -235,6 +235,14 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   module records, and the promises that modules and custom elements make.
 - **1.4i Tab close and navigation (S).** A closed context drops its roots, and the next collection frees its
   objects. Test: the sweep's memory mode, 10 sites < 300 MB and < 100 MB after closing.
+  As built: a compiled function owns its bytecode, so it goes with its last closure (before, a process-wide list
+  kept every function body ever compiled and rooted its constants). Once a page's or worker's VM is gone, the
+  event loop runs a Realm collection: it marks from the registered roots alone, as verify mode does, and frees
+  pinned cells too; destructors run in slices, then `malloc_trim` hands empty pages back. Tests: a page closed
+  with a timer, fetch, XHR, script load, worker and observers pending leaves no cell; navigating away frees the
+  old page while the new one works on; a terminated worker's objects go. With 10 sites open and then closed the
+  heap holds 2.9 MB of cells, and RSS falls from 3,078 to 657–708 MB (four runs). The targets are not met: see
+  "Where the memory is". A Realm collection costs 130–340 ms with many tabs open, once per close or navigation.
 - **1.4j Contract (S–M).** Remove pinning (every object collectable), make WeakMap, WeakRef and
   FinalizationRegistry weak, remove the unused `GCHeap` young-generation and `addRoot` paths, and add verify
   mode to ctest. Bring the per-cell overhead from 32 bytes (1.4a) down to 16 or less, for example a header in
@@ -254,6 +262,64 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   `source/webCore/scripting/`
 - Blocked by: 1.2 for the ASan baseline. Step C from the proposal (idle observer delivery allocating every frame)
   is folded into 1.4h if the soak still misses.
+
+#### Where the memory is (2026-12-16, 1.4h build, before 1.4i)
+
+MB, Release, 1440×900 under Xvfb with software GL. Native memory is from a sampling malloc profiler (one sample
+per 64 KB, live bytes by call stack), cells from a census against the registered roots. The profiler itself adds
+about 34 MB to every column. "Closed" is 30 s after closing every tab.
+
+| | New tab | BBC open | BBC closed | 10 sites open | 10 closed |
+|:--|--:|--:|--:|--:|--:|
+| **RSS** | 193 | 1,853 | 1,320 | 3,265 | 2,772 |
+| RSS after `malloc_trim` | 191 | 1,311 | 1,260 | 2,661 | 2,493 |
+| Free inside malloc's heap (¹) | 9 | 1,007 | 1,067 | 1,056 | 1,465 |
+| GC cells | 4 | 157 | 158 | 563 | 565 |
+| Native memory owned by cells (property maps, elements, stack traces) | 1 | 228 | 225 | 445 | 438 |
+| Stylesheets and computed style | 0 | 13 | 0 | 252 | 1 |
+| Source, AST, bytecode | 1 | 33 | 29 | 192 | 176 |
+| Mapped files (libraries, fonts) | 103 | 108 | 108 | 127 | 168 |
+| Textures and GL, decoded images included (²) | 52 | 60 | 60 | 75 | 136 |
+| Collector tables | 0 | 48 | 48 | 48 | 48 |
+| VM stacks | 8 | 12 | 8 | 48 | 8 |
+| DOM tree | 0 | 4 | 0 | 45 | 0 |
+| Layout boxes | 0 | 3 | 0 | 28 | 1 |
+| HTTP, TLS, network log (³) | 1 | 6 | 2 | 26 | 5 |
+| Font data | 0 | 14 | 6 | 16 | 23 |
+
+¹ Partly not resident, so the closed columns add up to more than RSS. ² Images are uploaded and their pixels
+freed; the texture cache is shared by all tabs and never evicts. ³ No separate in-memory HTTP cache showed up.
+
+The cells (MB, usable block sizes):
+
+| | BBC open | 10 open | 10 closed |
+|:--|--:|--:|--:|
+| Collectable, live | 74 | 244 | 1 |
+| Collectable, dead | 24 | 50 | 293 |
+| Pinned, live | 47 | 251 | 238 |
+| Pinned, dead | 17 | 37 | 53 |
+
+With 10 open, functions are 233 MB, strings 213, plain objects 74, arrays 19 and errors 14. The 238 MB "pinned,
+live" after closing were compiled constants, rooted by the bytecode list 1.4i removed.
+
+**Can 10 sites fit in 300 MB with 1.4i–1.4k? No.** With no holes in the heap at all, they would still use about
+1.7 GB of heap plus the mapped files. What 1.4i–1.4k can still take from that is the dead cells (87 MB), what
+those own, the collector's tables (48 MB) and 16 bytes a cell (about 22 MB): well over 1 GB stays, all of it in
+use. An empty new tab alone is 159 MB, so 300 MB leaves 14 MB a site. The other work it needs, largest first:
+1. **Unload background tabs** (keep URL, scroll and form state, reload on return). Nothing else comes near the
+   target, since all 10 pages are fully live today.
+2. **Heap holes, 1.0 GB:** BBC News alone leaves them. Find what churns there; keep cells in size-class blocks of
+   their own, so short-lived garbage does not scatter between live blocks.
+3. **Objects, about 1 GB of cells and what they own:** shared shapes instead of a property map per object,
+   which is most of the native memory (`Object::set` alone 297 MB), and smaller functions.
+4. **Style, 252 MB:** share computed style between elements that match the same rules; one parse per selector.
+5. **Source and bytecode, 192 MB:** compile functions on first call, free the AST and the source copies.
+
+**< 100 MB after closing?** Not with 1.4i–1.4k either: a browser that never opened a page is at 157–159 MB, about
+100 of it mapped libraries and 50 GL, both measured with software rendering; a real GPU driver is not measured.
+After 1.4i, 657–708 MB is left, of which 2.9 MB is cells. Before 1.4i, about 330 MB of the closed state was
+libraries, textures, GL and fonts. **The split of the rest is still to be measured**; holes in malloc's heap that
+`malloc_trim` cannot return are the likely bulk of it.
 
 ### Phase 2: Site blockers
 Verified when: every site on the beta list meets exit criterion 2.
@@ -374,6 +440,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Observer delivery after 1.4g (2026-12-15) | Add step 1.4g1 (observer callbacks as tasks of their own) and do it before 1.4h | After 1.4g the slowest minor is still 268 ms, in the same place (after the tenth tab opens, about 775k young cells, nearly all dead, no task boundary since the observer callbacks began) |
 | Minor pauses after 1.4g1 (2026-12-15) | Ship 1.4g1 with the 10-site minor goal missed by 1 ms (p99 51.1 ms); go on to 1.4h; how to make the remaining minors cheaper is open | The two minors over 50 ms (51 and 73 ms) are safepoint collections of 430–570k young cells, 90–95% dead, and all of their time is marking: the young list is walked whole, and 144–3,919 remembered cells are traced |
 | Minor p99 goal (2026-12-16) | 51.1 ms after 1.4g1, re-measured after 1.4h and 1.4j; not a blocker for either. Add step 1.4k after 1.4j | After 1.4h it is 48.1 and 52.8 ms in two 10-site runs, so it sits at the 50 ms goal; the cost follows the number of young cells, not the live ones |
+| Memory targets (2026-12-16) | Kept as they are (owner); the gap is reported instead | 10 sites need about 1.7 GB of heap even without holes or dead cells, and an empty tab is 159 MB: 1.4i–1.4k cannot reach 300 MB open or 100 MB after closing. See "Where the memory is" |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
