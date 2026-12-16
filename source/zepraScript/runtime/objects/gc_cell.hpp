@@ -189,6 +189,13 @@ public:
         return !cell || (!cell->gcSwept_ && (cell->gcMarked_ || !cell->heap_));
     }
     bool isLive(const Value& value) const { return isLive(cellOf(value)); }
+    /// False in a verify collection, which poisons dead cells but never
+    /// frees them
+    bool frees() const { return frees_; }
+
+private:
+    friend class CellHeap;
+    bool frees_ = true;
 };
 
 /**

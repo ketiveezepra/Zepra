@@ -168,19 +168,17 @@ public:
 
     bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const Zepra::Runtime::WeakSweep& sweep) override {
-        // Verify mode leaves the dead bound: a node handing out a swept
-        // wrapper is the missing root it looks for
-        if (!bindings || CellHeap::verifyMode()) return;
+        // A verify collection leaves the dead bound: a node handing out a
+        // swept wrapper is the missing root it looks for
+        if (!bindings || !sweep.frees()) return;
         auto& wrappers = bindings->wrappers_;
         for (auto it = wrappers.begin(); it != wrappers.end();) {
-            if (sweep.isLive(*it)) { ++it; continue; }
+            // (One a verify collection swept is poisoned, and never freed)
+            if ((*it)->gcSwept() || sweep.isLive(*it)) { ++it; continue; }
             (*it)->unbind();
             it = wrappers.erase(it);
         }
     }
-
-private:
-    using CellHeap = Zepra::Runtime::CellHeap;
 };
 
 class EventObject final : public Object {
