@@ -2115,3 +2115,39 @@ TEST(DomWrapperGC, ARemovedScriptElementSurvivesUntilItsLoadEvent) {
     EXPECT_EQ(page.eval("log.join()"), "ran,onload:mine");
     page.script->releaseDetachedNodes();
 }
+
+// A wrapper is bound to its tree by the DOM, not by a JS write, so no write
+// barrier sees these edges: a minor collection must still follow them
+TEST(DomWrapperGC, MinorCollectionsKeepTheWrappersOfAHeldTree) {
+    if (!CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    Page page(kPage);
+    page.eval("var top1 = document.createElement('div'); top1.innerHTML = '<i><b>x</b></i>';"
+              "var leaf; (function () { var t = document.createElement('div'); t.tag = 'owner';"
+              "  t.innerHTML = '<u><s>y</s></u>'; leaf = t.firstChild.firstChild; })();");
+    CellHeap::current().collect(CellHeap::Kind::Full);   // all of them are old now
+    // An old owner, and a wrapper of its tree made since that only the tree keeps
+    page.eval("(function () { top1.firstChild.firstChild.tag = 'young'; })();");
+    // An old leaf whose tree gets a new owner
+    page.eval("(function () { var n = document.createElement('section'); n.tag = 'new owner';"
+              "  n.appendChild(leaf.parentNode); })();");
+    CellHeap::current().collect(CellHeap::Kind::Minor);
+    page.script->releaseDetachedNodes();
+    EXPECT_EQ(page.eval("top1.firstChild.firstChild.tag"), "young");
+    EXPECT_EQ(page.eval("leaf.parentNode.parentNode ? leaf.parentNode.parentNode.tag : 'owner lost'"), "new owner");
+}
+
+// Destructors may run in slices after the collection (deferFinalize): a node
+// must not hand out its dying wrapper meanwhile
+TEST(DomWrapperGC, ADyingWrapperIsNeverHandedOutAgain) {
+    // (Verify mode leaves dead wrappers bound, to report who reaches them)
+    if (!CellHeap::current().freeingEnabled() || CellHeap::verifyMode()) GTEST_SKIP();
+    Page page(kPage);
+    page.eval("var gone = document.createElement('div'); gone.tag = 'old';");
+    auto* node = DOMBindings::nodeOf(static_cast<const Zepra::Runtime::Object*>(globalCell(page, "gone")));
+    ASSERT_NE(node, nullptr);
+    page.eval("gone = null;");
+    CellHeap::current().collect(CellHeap::Kind::Full, /*deferFinalize=*/true);
+    EXPECT_EQ(node->binding(), nullptr);
+    CellHeap::current().collect(CellHeap::Kind::Full);
+    page.script->releaseDetachedNodes();
+}

@@ -93,17 +93,18 @@ public:
 class NodeWrapper final : public EventTargetObject, public NodeBinding {
 public:
     explicit NodeWrapper(DOMNode* n) : node(n) {}
-    /// Collected: nothing can reach it. Its node, if alive, forgets it, and a
-    /// removed tree it kept goes to the graveyard, freed with the other
-    /// removed trees once no layout box points into it
-    ~NodeWrapper() override {
-        if (node) node->setBinding(nullptr);
-        if (bindings) {
-            bindings->wrappers_.erase(this);
-            if (owned) bindings->graveyard_.push_back(std::move(owned));
-        }
-    }
     void nodeDestroyed() override { node = nullptr; }
+
+    /// Found dead by a collection. Its node forgets it at once, since its
+    /// destructor may run later and the node must not hand it out meanwhile.
+    /// A removed tree it kept goes to the graveyard, freed with the other
+    /// removed trees once no layout box points into it
+    void unbind() {
+        if (node) node->setBinding(nullptr);
+        node = nullptr;
+        if (owned && bindings) bindings->graveyard_.push_back(std::move(owned));
+        bindings = nullptr;
+    }
 
     DOMBindings* bindings = nullptr;  // null once the bindings are gone
 
@@ -141,6 +142,11 @@ public:
         if (owned) traceSubtree(tracer, owned.get());
     }
 
+    /// The wrappers of the removed tree this one owns
+    void traceTree(Zepra::Runtime::Tracer& tracer) const {
+        if (owned) traceSubtree(tracer, owned.get());
+    }
+
 private:
     static void traceSubtree(Zepra::Runtime::Tracer& tracer, const DOMNode* n) {
         std::vector<const DOMNode*> pending{n};
@@ -151,6 +157,30 @@ private:
             for (const auto& child : at->childNodes()) pending.push_back(child.get());
         }
     }
+};
+
+/// The bindings' weak hold on their wrappers: after marking, the dead ones
+/// are unbound and taken off the list
+class WrapperTable final : public Zepra::Runtime::GCCell {
+public:
+    explicit WrapperTable(DOMBindings* b) : bindings(b) {}
+    DOMBindings* bindings;   // null once they are gone
+
+    bool gcHoldsWeak() const override { return true; }
+    void sweepWeak(const Zepra::Runtime::WeakSweep& sweep) override {
+        // Verify mode leaves the dead bound: a node handing out a swept
+        // wrapper is the missing root it looks for
+        if (!bindings || CellHeap::verifyMode()) return;
+        auto& wrappers = bindings->wrappers_;
+        for (auto it = wrappers.begin(); it != wrappers.end();) {
+            if (sweep.isLive(*it)) { ++it; continue; }
+            (*it)->unbind();
+            it = wrappers.erase(it);
+        }
+    }
+
+private:
+    using CellHeap = Zepra::Runtime::CellHeap;
 };
 
 class EventObject final : public Object {
@@ -900,6 +930,7 @@ DOMBindings::~DOMBindings() {
     // custom elements sink passes records on to the observers: it goes first)
     customElements_.reset();
     mutationObservers_.reset();
+    if (wrapperTable_ && !wrapperTable_->gcSwept()) wrapperTable_->bindings = nullptr;
     // Nodes that outlive the page's script objects must not point at them
     // (A wrapper a verify-mode collection swept is never touched again: its
     // node and subtree are left as they are.)
@@ -935,9 +966,20 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
     if (customElements_) customElements_->traceRoots(tracer);
     // A wrapper whose node is alive lives with it, unless the node is kept
     // only by a wrapper (that wrapper's trace covers it)
+    // A removed tree lives whole while any wrapper in it does. The DOM makes
+    // those edges (a node wrapped, appended or removed), not a JS write, so
+    // no write barrier sees them: a tree with a wrapper already marked (an
+    // old one, in a minor collection) is traced from here.
+    std::unordered_set<const NodeWrapper*> keepers;
     for (const NodeWrapper* w : wrappers_) {
         if (w->gcSwept() || !w->node) continue;
-        if (!NodeWrapper::keeperOf(w->node)) tracer.cell(w);
+        const NodeWrapper* keeper = NodeWrapper::keeperOf(w->node);
+        if (!keeper) tracer.cell(w);
+        else if (w->isGCOld()) keepers.insert(keeper);
+    }
+    for (const NodeWrapper* keeper : keepers) {
+        tracer.cell(keeper);
+        keeper->traceTree(tracer);
     }
 }
 
@@ -3888,6 +3930,8 @@ Value DOMBindings::wrap(DOMNode* node) {
     w->setPrototype(prototypeFor(node));
     node->setBinding(w);
     wrappers_.insert(w);
+    if (!wrapperTable_) wrapperTable_ = kept_.keep(Zepra::Runtime::collectable(new WrapperTable(this)));
+    wrapperTable_->gcWrite(w);  // a minor collection sweeps the table too
     if (canvases_) {
         if (DOMElement* el = asElement(node); el && lower(el->tagName()) == "canvas") canvases_->decorate(w, el);
     }

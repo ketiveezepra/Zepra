@@ -1858,10 +1858,6 @@ static LayoutBox* findBoxForElement(LayoutBox* box, DOMElement* element) {
     return nullptr;
 }
 
-// Script reads of geometry lay the page out again while scripts are running
-// (see BrowserPageGeometry); they leave the removed nodes for the next frame
-static bool g_releaseDetachedPending = false;
-
 // Restyles and rebuilds the box tree of the current document (after script
 // DOM changes or a :hover/:active/:focus change), keeping input focus.
 // `releaseNodes` false: a script is running, which may still hold the nodes
@@ -1875,12 +1871,9 @@ static void relayoutDocument(bool releaseNodes = true) {
     rebuildLayoutTree();
     g_focusedBox = findBoxForElement(g_layoutRoot.get(), focusedElement);
     // No box points at the nodes scripts removed any more
-    if (!releaseNodes) {
-        g_releaseDetachedPending = true;
-    } else if (g_scriptContext) {
-        g_scriptContext->releaseDetachedNodes();
-        g_releaseDetachedPending = false;
-    }
+    // (Script reads of geometry lay the page out while scripts are running, see
+    // BrowserPageGeometry: they leave the removed nodes for the next frame)
+    if (releaseNodes && g_scriptContext) g_scriptContext->releaseDetachedNodes();
 }
 
 // Element geometry, viewport and scrolling for page scripts (defined below)
@@ -5725,9 +5718,10 @@ void render() {
         }
         if (g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) {
             relayoutDocument();
-        } else if (g_releaseDetachedPending) {
+        } else {
+            // The boxes match the DOM: no box points at a removed node (one a
+            // script removed, or whose wrapper a collection found dead)
             g_scriptContext->releaseDetachedNodes();
-            g_releaseDetachedPending = false;
         }
         syncPageFocus();
     }
