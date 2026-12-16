@@ -64,8 +64,23 @@ ThrownException::ThrownException(Value value)
               Value name = obj->get("name");
               Value message = obj->get("message");
               if (name.isString() || message.isString()) {
-                  std::string text = name.isString() ? name.toString() : "Error";
-                  if (message.isString()) text += ": " + message.toString();
+                  std::string text;
+                  if (name.isString()) {
+                      text = name.toString();
+                  } else {
+                      // An error class that sets no `name`, as test262's own
+                      // Test262Error does, is still known by what made it
+                      Value constructor = obj->get("constructor");
+                      if (constructor.isObject() && constructor.asObject()->isFunction()) {
+                          const std::string& made =
+                              static_cast<Function*>(constructor.asObject())->name();
+                          if (!made.empty() && made != "Object") text = made;
+                      }
+                      if (text.empty()) text = "Error";
+                  }
+                  if (message.isString() && !message.toString().empty()) {
+                      text += ": " + message.toString();
+                  }
                   return text;
               }
           }
@@ -107,6 +122,15 @@ bool isNullish(const Value& value) {
 std::string propertyKeyName(const Value& key) {
     if (key.isString()) return static_cast<String*>(key.asObject())->value();
     if (key.isSymbol()) return symbolPropertyKey(key.asSymbol());
+    // ToPropertyKey: an object goes through ToPrimitive(string) first, so a
+    // Symbol wrapper names its symbol (ECMA-262 §7.1.19)
+    if (key.isObject() && !key.isBigInt()) {
+        if (VM* vm = VM::current()) {
+            const Value primitive = vm->toPrimitiveValue(key, true);
+            if (primitive.isSymbol()) return symbolPropertyKey(primitive.asSymbol());
+            return primitive.toString();
+        }
+    }
     return key.toString();
 }
 

@@ -66,6 +66,11 @@ protected:
     CSSRule* parentRule_ = nullptr;
 };
 
+/// An `@scope (start) to (end)` block; an empty start is the document root
+struct StyleScope {
+    std::string start, end;
+};
+
 /**
  * @brief CSSStyleRule - selector { declarations }
  */
@@ -106,9 +111,14 @@ public:
     const std::string& layer() const { return layer_; }
     void setLayer(std::string layer) { layer_ = std::move(layer); }
 
+    /// The `@scope` blocks the rule sits inside
+    const std::vector<StyleScope>& scopes() const { return scopes_; }
+    void setScopes(std::vector<StyleScope> scopes) { scopes_ = std::move(scopes); }
+
 private:
     std::string selectorText_;
     std::string layer_;
+    std::vector<StyleScope> scopes_;
     std::unique_ptr<CSSStyleDeclaration> style_;
     std::vector<std::shared_ptr<const MediaQueryList>> media_;
     std::vector<std::shared_ptr<const ContainerQuery>> containers_;

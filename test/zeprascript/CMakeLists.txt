@@ -49,6 +49,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/gc_concurrent_stress_test.cpp
     unit/jit_stress_test.cpp
     unit/syntax_p0_tests.cpp
+    unit/early_error_tests.cpp
     unit/language_gaps_tests.cpp
     unit/engine_memory_tests.cpp
 )
@@ -136,4 +137,28 @@ if(TARGET zepra-repl)
         ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1"
         PASS_REGULAR_EXPRESSION "gc corpus: [0-9]+ passed, 0 failed"
         FAIL_REGULAR_EXPRESSION "GC verify\\]|FAIL ")
+
+    # An uncaught error has to be reported by name and message, not as
+    # [object Object], and has to make the process exit non-zero: that is how
+    # a script runner (tools/test262, a shell script) tells a run that failed
+    # from one that finished.
+    add_test(NAME ReplReportsUncaughtErrors
+             COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/repl/uncaught_error.js)
+    set_tests_properties(ReplReportsUncaughtErrors PROPERTIES
+        PASS_REGULAR_EXPRESSION "Uncaught TypeError: Cannot read properties of undefined"
+        FAIL_REGULAR_EXPRESSION "never reached|\\[object Object\\]")
+
+    add_test(NAME ReplExitsNonZeroOnUncaughtError
+             COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/repl/uncaught_error.js)
+    set_tests_properties(ReplExitsNonZeroOnUncaughtError PROPERTIES WILL_FAIL TRUE)
+
+    add_test(NAME ReplNamesAnErrorByItsConstructor
+             COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/repl/constructor_named_error.js)
+    set_tests_properties(ReplNamesAnErrorByItsConstructor PROPERTIES
+        PASS_REGULAR_EXPRESSION "Uncaught Test262Error: the thing under test is wrong")
+
+    add_test(NAME ReplExitsZeroOnACleanRun
+             COMMAND zepra-repl ${CMAKE_CURRENT_SOURCE_DIR}/repl/clean_exit.js)
+    set_tests_properties(ReplExitsZeroOnACleanRun PROPERTIES
+        FAIL_REGULAR_EXPRESSION "Uncaught|error")
 endif()

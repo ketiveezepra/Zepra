@@ -903,8 +903,8 @@ JumpContext& BytecodeGenerator::pushJumpContext(bool isLoop, bool takesPlainBrea
     ctx.scopeDepth = current_->scopeDepth;
     ctx.tryDepth = current_->tryDepth;
     if (isLoop) {
-        ctx.label = std::move(current_->pendingLabel);
-        current_->pendingLabel.clear();
+        ctx.labels = std::move(current_->pendingLabels);
+        current_->pendingLabels.clear();
     }
     current_->jumps.push_back(std::move(ctx));
     return current_->jumps.back();
@@ -984,7 +984,7 @@ JumpContext* BytecodeGenerator::findJumpContext(const std::string& label, bool f
         if (forContinue && !it->isLoop) continue;
         if (label.empty()) {
             if (forContinue || it->takesPlainBreak) return &*it;
-        } else if (it->label == label) {
+        } else if (std::find(it->labels.begin(), it->labels.end(), label) != it->labels.end()) {
             return &*it;
         }
     }
@@ -1206,13 +1206,19 @@ void BytecodeGenerator::compileContinueStatement(const Frontend::ContinueStmt* s
 }
 
 void BytecodeGenerator::compileLabeledStatement(const Frontend::LabeledStmt* stmt) {
-    if (isLoopStatement(stmt->body())) {
-        // The loop's own context takes the label, so `continue label` works
-        current_->pendingLabel = stmt->label();
+    // A label may sit on another label: `a: b: for (;;) continue a;` labels
+    // the loop with both, so look through the chain for one
+    const Frontend::Statement* innermost = stmt->body();
+    while (innermost && innermost->type() == Frontend::NodeType::LabeledStatement) {
+        innermost = static_cast<const Frontend::LabeledStmt*>(innermost)->body();
+    }
+    if (innermost && isLoopStatement(innermost)) {
+        // The loop's own context takes the labels, so `continue label` works
+        current_->pendingLabels.push_back(stmt->label());
         compileStatement(stmt->body());
         return;
     }
-    pushJumpContext(false, false).label = stmt->label();
+    pushJumpContext(false, false).labels.push_back(stmt->label());
     compileStatement(stmt->body());
     popJumpContext();
 }
@@ -2772,6 +2778,11 @@ void BytecodeGenerator::compileObjectExpression(const Frontend::ObjectExpr* expr
             // Methods, getters and setters know the object as their home
             std::string name;
             if (!prop.computed) staticPropertyKey(prop.key.get(), name);
+            // An accessor's name carries how it is reached: `get x`, `set x`
+            if (!name.empty()) {
+                if (prop.kind == Frontend::ObjectProperty::Kind::Get) name = "get " + name;
+                if (prop.kind == Frontend::ObjectProperty::Kind::Set) name = "set " + name;
+            }
             compileMethod(static_cast<const Frontend::FunctionExpr*>(prop.value.get()), name);
             uint8_t flags = MEMBER_ON_TARGET | MEMBER_ENUMERABLE;
             if (prop.kind == Frontend::ObjectProperty::Kind::Get) flags |= MEMBER_GETTER;
@@ -3243,7 +3254,13 @@ void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
 
     for (const auto& method : decl->methods()) {
         emitPropertyKey(method.key.get(), method.computed);
-        compileMethod(method.function.get(), method.name);  // [ctor, key, method]
+        // As in an object literal, an accessor's name says how it is reached
+        std::string methodName = method.name;
+        if (!methodName.empty()) {
+            if (method.isGetter) methodName = "get " + methodName;
+            if (method.isSetter) methodName = "set " + methodName;
+        }
+        compileMethod(method.function.get(), methodName);  // [ctor, key, method]
         uint8_t flags = 0;
         if (method.isGetter) flags |= MEMBER_GETTER;
         if (method.isSetter) flags |= MEMBER_SETTER;

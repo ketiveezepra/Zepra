@@ -1,0 +1,289 @@
+// Copyright (c) 2026 KetiveeAI. All rights reserved.
+// Licensed under KPL-2.0. See LICENSE file for details.
+/**
+ * css_language_tests.cpp - The CSS language as pages write it: selectors
+ * (Selectors 4), nesting, @supports, @scope, comments and strings, the
+ * CSS-wide keywords and invalid declarations.
+ */
+
+#include <gtest/gtest.h>
+
+#include "browser/dom.hpp"
+#include "css/css_engine.hpp"
+#include "css/css_supports.hpp"
+#include "css/selector_parser.hpp"
+#include "css/ua_stylesheet.h"
+#include "html/html_parser.hpp"
+
+#include <memory>
+#include <string>
+
+int g_width = 1280;
+int g_height = 800;
+
+using namespace Zepra::WebCore;
+
+namespace {
+
+struct StyledDoc {
+    std::unique_ptr<DOMDocument> doc;
+    std::unique_ptr<CSSEngine> css;
+
+    explicit StyledDoc(const std::string& html, const std::string& authorCss = "") {
+        HTMLParser parser;
+        doc = parser.parse(html);
+        css = std::make_unique<CSSEngine>();
+        css->initialize(doc.get());
+        css->addStyleSheet(ZepraUAStylesheet::getStylesheet(), StyleOrigin::UserAgent);
+        if (!authorCss.empty()) css->addStyleSheet(authorCss, StyleOrigin::Author);
+    }
+    const CSSComputedStyle* style(const std::string& id) { return css->getComputedStyle(doc->getElementById(id)); }
+    DOMElement* el(const std::string& id) { return doc->getElementById(id); }
+    uint8_t red(const std::string& id) { return style(id)->color.r; }
+};
+
+const char* kRed = "color: rgb(255, 0, 0)";
+
+bool valid(const std::string& selector) {
+    ComplexSelectorList list;
+    return parseSelectorList(selector, list);
+}
+
+Selector::Specificity spec(const std::string& selector) {
+    ComplexSelectorList list;
+    parseSelectorList(selector, list);
+    return list.empty() ? Selector::Specificity{} : list[0].specificity;
+}
+
+}  // namespace
+
+// =============================================================================
+// Parsing
+// =============================================================================
+
+TEST(SelectorParser, ValidityFollowsSelectors4) {
+    EXPECT_TRUE(valid("div > p + a ~ span"));
+    EXPECT_TRUE(valid("a:not(.b, .c > d)"));
+    EXPECT_TRUE(valid(".a:is(.b, :unknown-thing)"));   // :is() is forgiving
+    EXPECT_TRUE(valid("::-webkit-scrollbar-thumb:hover"));
+    EXPECT_TRUE(valid("svg|rect, *|*, |a"));
+    EXPECT_TRUE(valid("[data-k=\"v\" i]"));
+    EXPECT_TRUE(valid(".md\\:flex, .w-1\\/2, .\\32xl\\:p-4"));
+    EXPECT_TRUE(valid("li:nth-child(2n + 1 of .x)"));
+    EXPECT_TRUE(valid(":has(> img)"));
+    EXPECT_FALSE(valid(":-moz-focusring"));
+    EXPECT_FALSE(valid("a, :unknown"));         // one bad selector drops the list
+    EXPECT_FALSE(valid("a:not(:unknown)"));
+    EXPECT_FALSE(valid("::before .x"));         // nothing after a pseudo-element
+    EXPECT_FALSE(valid("a >> b"));
+    EXPECT_FALSE(valid("[data-x=1]"));
+    EXPECT_FALSE(valid(""));
+    EXPECT_FALSE(valid("a,"));
+}
+
+TEST(SelectorParser, Specificity) {
+    EXPECT_EQ(spec("div"), (Selector::Specificity{0, 0, 1}));
+    EXPECT_EQ(spec("#a .b c"), (Selector::Specificity{1, 1, 1}));
+    EXPECT_EQ(spec(":is(#a, .b) p"), (Selector::Specificity{1, 0, 1}));
+    EXPECT_EQ(spec(":where(#a) p"), (Selector::Specificity{0, 0, 1}));
+    EXPECT_EQ(spec(":not(.a, #b)"), (Selector::Specificity{1, 0, 0}));
+    EXPECT_EQ(spec("li:nth-child(odd of .x)"), (Selector::Specificity{0, 2, 1}));
+    EXPECT_EQ(spec("p::before"), (Selector::Specificity{0, 0, 2}));
+    EXPECT_EQ(spec("*"), (Selector::Specificity{0, 0, 0}));
+}
+
+TEST(SelectorParser, EscapesResolve) {
+    ComplexSelectorList list;
+    ASSERT_TRUE(parseSelectorList(".md\\:flex.\\31 0\\%", list));
+    ASSERT_EQ(list[0].compounds[0].classes.size(), 2u);
+    EXPECT_EQ(list[0].compounds[0].classes[0], "md:flex");
+    EXPECT_EQ(list[0].compounds[0].classes[1], "10%");
+}
+
+TEST(SelectorParser, NestedSelectorsResolve) {
+    EXPECT_EQ(resolveNestedSelector("&:hover", ".a"), ".a:hover");
+    EXPECT_EQ(resolveNestedSelector(".b", ".a"), ".a .b");
+    EXPECT_EQ(resolveNestedSelector("> .b", ".a, .c"), ".a > .b, .c > .b");
+    EXPECT_EQ(resolveNestedSelector(".b &", ".a"), ".b .a");
+    EXPECT_EQ(resolveNestedSelector("&.b", "#x, .y"), ":is(#x, .y).b");  // different specificities
+}
+
+// =============================================================================
+// Matching
+// =============================================================================
+
+TEST(SelectorMatching, CombinatorsBacktrack) {
+    // The nearest .a has no section parent; the one further up does
+    StyledDoc d("<section><div class=a><div class=a><p id=t>x</p></div></div></section>",
+                std::string("section > .a #t { ") + kRed + "}");
+    EXPECT_EQ(d.red("t"), 255);
+}
+
+TEST(SelectorMatching, AttributesWithSpacesAndCase) {
+    StyledDoc d("<p id=a data-k='Hello World'>x</p><p id=b data-k='hello world'>y</p><p id=c lang='EN-us'>z</p>",
+                std::string("[data-k='hello world' i] { ") + kRed + "} [lang|=en] { background: red }");
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_EQ(d.red("b"), 255);
+    EXPECT_EQ(d.style("c")->backgroundColor.r, 255);
+}
+
+TEST(SelectorMatching, NotIsAndNthOf) {
+    StyledDoc d("<ul><li id=a class=x>1</li><li id=b>2</li><li id=c class=x>3</li><li id=d class=x>4</li></ul>",
+                std::string("li:not(.x, :first-child) { color: blue } li:nth-child(2 of .x) { ") + kRed + "}");
+    EXPECT_EQ(d.style("b")->color.b, 255);
+    EXPECT_NE(d.red("a"), 255);
+    EXPECT_EQ(d.red("c"), 255);   // the second .x
+    EXPECT_NE(d.red("d"), 255);
+}
+
+TEST(SelectorMatching, HasLooksDownAndAcross) {
+    StyledDoc d("<div id=a class=card><img></div><div id=b class=card><p>x</p></div>"
+                "<h2 id=h>t</h2><p>after</p><h2 id=h2>t</h2>",
+                std::string(".card:has(> img) { ") + kRed + "} h2:has(+ p) { background: red }");
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_NE(d.red("b"), 255);
+    EXPECT_EQ(d.style("h")->backgroundColor.r, 255);
+    EXPECT_EQ(d.style("h2")->backgroundColor.a, 0);
+}
+
+TEST(SelectorMatching, FormStates) {
+    StyledDoc d("<form><input id=r required><input id=o value=x><input id=e type=email value=nope>"
+                "<input id=n type=number min=1 max=5 value=9><fieldset disabled><input id=f></fieldset></form>",
+                "input:invalid { color: rgb(255,0,0) } input:optional { background: blue }"
+                "input:out-of-range { outline-color: lime } input:disabled { border-color: red }");
+    EXPECT_EQ(d.red("r"), 255);
+    EXPECT_NE(d.red("o"), 255);
+    EXPECT_EQ(d.style("o")->backgroundColor.b, 255);
+    EXPECT_EQ(d.red("e"), 255);
+    EXPECT_EQ(d.red("n"), 255);
+    EXPECT_EQ(d.style("f")->borderTopColor.r, 255);
+}
+
+TEST(SelectorMatching, StatesThatNeverHoldHereDoNotMatch) {
+    StyledDoc d("<a id=a href=/x>l</a><input id=i>",
+                "a:visited, input:autofill, :fullscreen, :modal { color: rgb(255,0,0) }");
+    EXPECT_NE(d.red("a"), 255);
+    EXPECT_NE(d.red("i"), 255);
+}
+
+TEST(SelectorMatching, EmptyIgnoresComments) {
+    StyledDoc d("<div id=a><!-- c --></div><div id=b> </div>", std::string(":empty { ") + kRed + "}");
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_NE(d.red("b"), 255);
+}
+
+TEST(SelectorMatching, LangAndDir) {
+    StyledDoc d("<div lang=hi-IN><p id=a>x</p></div><div dir=rtl><p id=b>y</p></div>",
+                std::string(":lang(hi) { ") + kRed + "} p:dir(rtl) { background: red }");
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_EQ(d.style("b")->backgroundColor.r, 255);
+}
+
+TEST(SelectorMatching, QuerySelectorScope) {
+    StyledDoc d("<div id=o><div id=i><p id=p>x</p></div></div>");
+    auto found = selectDescendants(d.el("i"), ":scope > p", false);
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(found[0], d.el("p"));
+    EXPECT_TRUE(selectDescendants(d.el("o"), ":scope > p", false).empty());
+}
+
+// =============================================================================
+// Stylesheets
+// =============================================================================
+
+TEST(StyleSheets, Nesting) {
+    StyledDoc d("<div class=card id=c><h2 id=h>t</h2><a id=a class=on>l</a></div><div class=x id=x></div>",
+                ".card { color: blue;"
+                "  h2 { color: rgb(255, 0, 0) }"
+                "  & > a { &.on { background: red } }"
+                "  @media (min-width: 1px) { & { outline-style: solid } }"
+                "  border-style: dashed; }"
+                ".x { .card & { color: red } }");
+    EXPECT_EQ(d.style("c")->color.b, 255);
+    EXPECT_EQ(d.red("h"), 255);
+    EXPECT_EQ(d.style("a")->backgroundColor.r, 255);
+    EXPECT_EQ(d.style("c")->outlineStyle, "solid");
+    EXPECT_EQ(d.style("c")->borderTopStyle, BorderStyle::Dashed);  // after the nested rules
+    EXPECT_NE(d.red("x"), 255);
+}
+
+TEST(StyleSheets, SupportsIsEvaluated) {
+    StyledDoc d("<p id=a>x</p><p id=b>y</p><p id=c>z</p>",
+                "@supports (display: grid) { #a { color: rgb(255,0,0) } }"
+                "@supports (display: frobnicate) { #b { color: rgb(255,0,0) } }"
+                "@supports not (frobnicate: 1) { #c { color: rgb(255,0,0) } }"
+                "@supports selector(:has(a)) { #a { background: red } }");
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_NE(d.red("b"), 255);
+    EXPECT_EQ(d.red("c"), 255);
+    EXPECT_EQ(d.style("a")->backgroundColor.r, 255);
+    EXPECT_FALSE(cssSupportsDeclaration("color", "nonsense"));
+    EXPECT_TRUE(cssSupportsDeclaration("color", "oklch(0.7 0.1 200)"));
+    EXPECT_FALSE(cssSupportsDeclaration("-moz-appearance", "none"));
+}
+
+TEST(StyleSheets, Scope) {
+    StyledDoc d("<div class=card><p id=a>x</p><div class=content><p id=b>y</p></div></div><p id=c>z</p>",
+                "@scope (.card) to (.content) { p { color: rgb(255,0,0) } :scope { background: red } }");
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_NE(d.red("b"), 255);
+    EXPECT_NE(d.red("c"), 255);
+}
+
+TEST(StyleSheets, CommentsAndStrings) {
+    StyledDoc d("<p id=a class=x>x</p><p id=b>y</p>",
+                "/* a { } */ .x/**/{ color: /* blue */ rgb(255,0,0); content: \"a;b}\"; }"
+                "#b { font-family: 'x}y'; color: rgb(255, 0, 0) !IMPORTANT; } #b { color: blue }");
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_EQ(d.style("a")->content, "\"a;b}\"");
+    EXPECT_EQ(d.red("b"), 255);
+}
+
+TEST(StyleSheets, InvalidSelectorDropsTheRule) {
+    StyledDoc d("<button id=b>x</button>", "button:-moz-focusring, button { color: rgb(255,0,0) }");
+    EXPECT_NE(d.red("b"), 255);
+}
+
+// =============================================================================
+// Values
+// =============================================================================
+
+TEST(Values, CssWideKeywordsCoverEveryProperty) {
+    StyledDoc d("<div id=p style='padding-left: 7px; display: flex; border-top: 2px solid red'>"
+                "<div id=c style='padding-left: inherit; border-top: inherit; display: inherit'></div>"
+                "<div id=u style='padding-left: unset; color: unset'></div></div>"
+                "<span id=i style='display: block; display: initial'></span>",
+                "#p { color: rgb(255, 0, 0) }");
+    EXPECT_FLOAT_EQ(d.style("c")->paddingLeft.value, 7);
+    EXPECT_EQ(d.style("c")->display, DisplayValue::Flex);
+    EXPECT_FLOAT_EQ(d.style("c")->borderTopWidth, 2);
+    EXPECT_EQ(d.style("c")->borderTopColor.r, 255);
+    EXPECT_FLOAT_EQ(d.style("u")->paddingLeft.value, 0);  // not inherited
+    EXPECT_EQ(d.red("u"), 255);                            // inherited
+    EXPECT_EQ(d.style("i")->display, DisplayValue::Inline);
+}
+
+TEST(Values, InvalidDeclarationsAreDropped) {
+    StyledDoc d("<div id=a></div>",
+                "#a { width: 50px; width: 10 px; color: rgb(255,0,0); color: notacolor;"
+                "     background-color: blue; background-color: #12; }");
+    EXPECT_FLOAT_EQ(d.style("a")->width.value, 50);
+    EXPECT_EQ(d.red("a"), 255);
+    EXPECT_EQ(d.style("a")->backgroundColor.b, 255);
+}
+
+TEST(Values, BorderShorthandsAndMediumWidth) {
+    StyledDoc d("<div id=a></div><div id=b></div><div id=c></div>",
+                "#a { border-width: 1px 2px; border-style: solid; border-color: red rgb(0, 0, 255) }"
+                "#b { border-style: solid }"
+                "#c { color: rgb(0,128,0); border: 1px solid; background-color: currentcolor }");
+    EXPECT_FLOAT_EQ(d.style("a")->borderTopWidth, 1);
+    EXPECT_FLOAT_EQ(d.style("a")->borderRightWidth, 2);
+    EXPECT_FLOAT_EQ(d.style("a")->borderLeftWidth, 2);
+    EXPECT_EQ(d.style("a")->borderTopColor.r, 255);
+    EXPECT_EQ(d.style("a")->borderRightColor.b, 255);
+    EXPECT_EQ(d.style("a")->borderLeftColor.b, 255);
+    EXPECT_FLOAT_EQ(d.style("b")->borderTopWidth, 3);   // medium
+    EXPECT_EQ(d.style("c")->borderTopColor.g, 128);
+    EXPECT_EQ(d.style("c")->backgroundColor.g, 128);
+}

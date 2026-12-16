@@ -134,7 +134,30 @@ private:
     ExprPtr parsePropertyKey(bool& computed);
     bool startsPropertyKey(TokenType type) const;
     std::unique_ptr<FunctionExpr> parseMethod(bool isAsync, bool isGenerator, uint32_t start);
-    std::unique_ptr<BlockStmt> parseFunctionBody(bool* superFlag);
+    std::unique_ptr<BlockStmt> parseFunctionBody(bool* superFlag, bool* hadUseStrict = nullptr);
+
+    // Early errors: the grammar's static rules, which the parser reports
+    // itself so that every caller gets them (the SyntaxChecker is optional
+    // and the repl, modules and workers never run it)
+    void earlyError(const Token& token, const std::string& message);
+    void earlyError(const SourceLocation& loc, const std::string& message);
+    static bool isStrictReservedWord(const std::string& name);
+    void checkBindingName(const Token& token);          // a name being declared
+    void checkAccessorParameters(const std::vector<FunctionParam>& params, bool isGetter,
+                                 bool isSetter, const SourceLocation& where);
+    void checkLegacyOctal(const Token& token);
+    void checkIdentifierReference(const Token& token);  // a name being read
+    void checkAssignmentTarget(const Expression* target, const char* operation);
+    void collectBoundNames(const Expression* pattern,
+                           std::vector<std::pair<std::string, SourceLocation>>& out) const;
+    // uniqueNamesRequired: methods and arrows reject a duplicate parameter
+    // name even in sloppy code
+    void checkFunctionParameters(const std::vector<FunctionParam>& params, bool hadUseStrict,
+                                 bool uniqueNamesRequired = false);
+    // The leading string-literal statements of a script or function body;
+    // sets strict_ when one of them is "use strict". Returns true if it was.
+    bool parseDirectivePrologue(std::vector<StmtPtr>& out);
+    void parseStatementList(std::vector<StmtPtr>& out, TokenType terminator);
 
     // Destructuring patterns
     ExprPtr parseBindingPattern();
@@ -169,6 +192,21 @@ private:
     bool inLoop_ = false;
     bool inSwitch_ = false;
     bool inFunction_ = false;
+    // Strict mode: a "use strict" directive, a class body or a module turns
+    // it on, and a nested function inherits it. Several of the grammar's
+    // early errors only apply in strict code.
+    bool strict_ = false;
+    // Functions the parser is inside. `return` outside one is an error, and
+    // `super()` and `new.target` need one too.
+    int functionDepth_ = 0;
+    // Labels of the enclosing labelled statements, innermost last.
+    // `iteration` marks a label on a loop: the only kind `continue` may name.
+    struct Label {
+        std::string name;
+        bool iteration;
+    };
+    std::vector<Label> labels_;
+    bool hasLabel(const std::string& name, bool iterationOnly) const;
     bool noIn_ = false;  // Suppress 'in' as binary operator (for-loop init context)
     // Set inside a method, constructor or field initializer (arrows keep the
     // enclosing one): parsing `super` marks it. Null where super is a syntax error.

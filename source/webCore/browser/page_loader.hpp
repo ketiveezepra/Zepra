@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "browser/user_agent.hpp"
 #include "networking/http_client.hpp"
 #include <algorithm>
 #include "networking/http_request.hpp"
@@ -186,7 +187,7 @@ private:
     PermissionRequestCallback onPermissionRequest_;
     
     // Config
-    std::string userAgent_ = "ZepraBrowser/1.0";
+    std::string userAgent_ = Zepra::Networking::kUserAgent;
     std::string referrer_;
     CacheMode cacheMode_ = CacheMode::Default;
     CredentialsMode credentialsMode_ = CredentialsMode::SameOrigin;

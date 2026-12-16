@@ -27,7 +27,17 @@ std::string formatComputedNumber(float v) {
 
 namespace {
 
+const char* sizingKeyword(const CSSLength& l) {
+    switch (l.unit) {
+        case CSSLength::Unit::MinContent: return "min-content";
+        case CSSLength::Unit::MaxContent: return "max-content";
+        case CSSLength::Unit::FitContent: return "fit-content";
+        default: return "stretch";
+    }
+}
+
 std::string lengthStr(const CSSLength& l) {
+    if (l.isSizingKeyword()) return sizingKeyword(l);
     if (l.isAuto()) return "auto";
     std::string n = formatComputedNumber(l.value);
     switch (l.unit) {
@@ -75,6 +85,7 @@ std::string colorStr(const CSSColor& c) {
 // A length as its computed value: font- and viewport-relative units in px
 // (percentages and auto stay)
 std::string absLengthStr(const CSSLength& l, float fontSize) {
+    if (l.isSizingKeyword()) return sizingKeyword(l);
     if (l.isAuto()) return "auto";
     const MediaEnvironment& env = mediaEnvironment();
     float px;
@@ -92,7 +103,7 @@ std::string absLengthStr(const CSSLength& l, float fontSize) {
 
 // max-width / max-height: their initial value is none
 std::string maxLengthStr(const CSSLength& l, float fontSize) {
-    return l.isAuto() ? "none" : absLengthStr(l, fontSize);
+    return l.isAuto() && !l.isSizingKeyword() ? "none" : absLengthStr(l, fontSize);
 }
 
 // Strings in `content` print double-quoted with their escapes resolved, as
@@ -329,6 +340,8 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     if (everything || !s.textTransform.empty()) add("text-transform", s.textTransform);
     if (everything || s.letterSpacing != 0) add("letter-spacing", formatComputedNumber(s.letterSpacing) + "px");
     add("white-space", s.whiteSpace);
+    add("overflow-wrap", s.overflowWrap);
+    add("word-break", s.wordBreak);
     add("vertical-align", s.verticalAlign);
     if (everything || !s.content.empty()) add("content", contentStr(s.content));
     add("cursor", s.cursor);

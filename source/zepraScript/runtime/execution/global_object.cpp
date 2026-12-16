@@ -26,6 +26,7 @@
 #include "builtins/object_builtins.hpp"
 #include "builtins/number.hpp"
 #include "builtins/boolean.hpp"
+#include "builtins/symbol.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/error.hpp"
 #include "builtins/global_functions.hpp"
@@ -132,6 +133,11 @@ Value objectFromValue(VM& vm, const Value& value) {
     if (value.isString()) {
         auto* wrapper = new String(value.toString());
         wrapper->setPrototype(vm.intrinsic(VM::Intrinsic::String));
+        return Value::object(wrapper);
+    }
+    if (value.isSymbol()) {
+        auto* wrapper = new Builtins::SymbolObject(value.asSymbol());
+        wrapper->setPrototype(vm.intrinsic(VM::Intrinsic::Symbol));
         return Value::object(wrapper);
     }
     return value;

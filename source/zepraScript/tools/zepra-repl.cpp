@@ -761,8 +761,12 @@ void tokenize(const std::string& code) {
 
 /**
  * @brief Evaluate JavaScript code using full pipeline
+ * @return false when the code did not run to the end: a parse or compile
+ *         error, an uncaught exception, or an internal error. A script run
+ *         from the command line exits non-zero then, so a caller (a test
+ *         runner, a shell script) can tell.
  */
-void evaluate(const std::string& code, Runtime::VM& vm) {
+bool evaluate(const std::string& code, Runtime::VM& vm) {
     try {
         auto t0 = std::chrono::steady_clock::now();
         
@@ -781,7 +785,7 @@ void evaluate(const std::string& code, Runtime::VM& vm) {
             for (const auto& err : parser.errors()) {
                 std::cerr << "Parse error: " << err << "\n";
             }
-            return;
+            return false;
         }
         
         // 2. Compile AST to bytecode
@@ -797,7 +801,7 @@ void evaluate(const std::string& code, Runtime::VM& vm) {
             for (const auto& err : generator.errors()) {
                 std::cerr << "Compile error: " << err << "\n";
             }
-            return;
+            return false;
         }
         
         // 3. Execute bytecode
@@ -810,16 +814,26 @@ void evaluate(const std::string& code, Runtime::VM& vm) {
         
         if (result.status == Runtime::ExecutionResult::Status::Error) {
             std::cerr << "Runtime error: " << result.error << "\n";
-            return;
+            return false;
         }
-        
+
+        // An exception nothing caught. result.error already reads
+        // "Uncaught TypeError: ...", built from the thrown value's name and
+        // message; printing the value itself would only say [object Object].
+        if (result.status == Runtime::ExecutionResult::Status::Exception) {
+            std::cerr << result.error << "\n";
+            return false;
+        }
+
         // 4. Print result
         if (!result.value.isUndefined()) {
             std::cout << result.value.toString() << "\n";
         }
-        
+        return true;
+
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
+        return false;
     }
 }
 
@@ -844,8 +858,7 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         
-        evaluate(source->content(), vm);
-        return 0;
+        return evaluate(source->content(), vm) ? 0 : 1;
     }
     
     printBanner();

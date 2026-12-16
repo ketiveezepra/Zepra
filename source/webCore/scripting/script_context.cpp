@@ -9,6 +9,7 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "browser/user_agent.hpp"
 #include "css/media_query.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/canvas_bindings.hpp"
@@ -874,8 +875,15 @@ void ScriptContext::setupWindowGlobals() {
     
     // navigator.userAgent
     auto* navObj = new Object();
-    navObj->set("userAgent", Value::string(new String("ZepraBrowser/1.0")));
-    navObj->set("platform", Value::string(new String("Linux")));
+    // One User-Agent everywhere (browser/user_agent.hpp)
+    navObj->set("userAgent", Value::string(new String(Zepra::Networking::kUserAgent)));
+    navObj->set("appVersion", Value::string(new String(Zepra::Networking::kAppVersion)));
+    navObj->set("platform", Value::string(new String(Zepra::Networking::kNavigatorPlatform)));
+    navObj->set("appName", Value::string(new String("Netscape")));
+    navObj->set("appCodeName", Value::string(new String("Mozilla")));
+    navObj->set("product", Value::string(new String("Gecko")));
+    navObj->set("productSub", Value::string(new String("20030107")));
+    navObj->set("vendor", Value::string(new String("")));
     navObj->set("language", Value::string(new String("en-US")));
     vm_->setGlobal("navigator", Value::object(navObj));
     
