@@ -520,6 +520,7 @@ private:
     // Dead cells of a deferred collection: destructors run up to
     // doomedFinalized_, then (once all have run) memory is freed up to doomedFreed_
     struct Doomed { GCCell* cell; void* start; uint8_t alignLog2; };
+    static constexpr size_t kDoomedKept = 512u << 10;  // entries, 12 MB
     std::vector<Doomed> doomed_;
     size_t doomedFinalized_ = 0;
     size_t doomedFreed_ = 0;

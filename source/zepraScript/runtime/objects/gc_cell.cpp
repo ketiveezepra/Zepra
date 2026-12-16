@@ -630,7 +630,9 @@ bool CellHeap::finalizeSome(double budgetMs) {
             return false;
         }
     }
-    if (doomed_.capacity() > 4096) std::vector<Doomed>().swap(doomed_);  // (`= {}` keeps the capacity)
+    // Minors reuse the list; one huge collection, or the last page of a
+    // closed tab, must not keep its memory (`= {}` would)
+    if (doomed_.capacity() > kDoomedKept || realmFinalizing_) std::vector<Doomed>().swap(doomed_);
     else doomed_.clear();
     doomedFinalized_ = doomedFreed_ = 0;
     finalizing_ = false;
