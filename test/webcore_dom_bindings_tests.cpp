@@ -17,6 +17,7 @@
 #include "scripting/web_storage.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/gc_cell.hpp"
+#include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
 #include <cstdlib>
 #include <filesystem>
@@ -2011,6 +2012,9 @@ TEST(DomWrapperGC, ARemovedSubtreeLivesWithAnyOfItsWrappers) {
     // The page's script objects go after a collection swept the subtree's
     // wrappers: nothing touches them (under ASan, any use is reported). With
     // freeing (1.4e) the order is: mark, finalize all, then free.
+    // Wrappers are collectable (1.4h): under ZEPRA_GC_STRESS the boundary of
+    // the last eval already freed them, so there is nothing left to sweep
+    if (CellHeap::stressInterval() != 0) return;
     EXPECT_EXIT({
         page.eval("var keep = document.createElement('p'); keep.tag = 'kept';");
         CellHeap::current().collectForVerify();
@@ -2019,4 +2023,95 @@ TEST(DomWrapperGC, ARemovedSubtreeLivesWithAnyOfItsWrappers) {
         page.script.reset();
         std::exit(ok ? 0 : 1);
     }, ::testing::ExitedWithCode(0), "");
+}
+
+// Collectable wrappers (beta plan step 1.4h): real collections free the
+// wrappers nothing reaches; a removed tree they kept waits for
+// releaseDetachedNodes(), like any removed tree no box may point into
+// =============================================================================
+
+namespace {
+
+/// collect(): a full collection, from inside a script
+void installCollect(Page& page) {
+    page.script->vm()->setGlobal("collect", Zepra::Runtime::Value::object(new Zepra::Runtime::Function(
+        "collect", [](const Zepra::Runtime::FunctionCallInfo&) {
+            CellHeap::current().collect(CellHeap::Kind::Full);
+            return Zepra::Runtime::Value::undefined();
+        }, 0)));
+}
+
+}  // namespace
+
+TEST(DomWrapperGC, UnreachableWrappersAndTheirTreesAreFreed) {
+    if (!CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    Page page(kPage);
+    // Made and dropped, removed from the document and dropped, and one kept
+    page.eval("for (var i = 0; i < 500; i++) {"
+              "  var d = document.createElement('div'); d.innerHTML = '<span>' + i + '</span>'; d.x = i;"
+              "  var p = document.createElement('p'); document.body.appendChild(p); p.remove(); p.y = i;"
+              "}"
+              "var made = document.createElement('div'); var removed = document.createElement('p');"
+              "document.body.appendChild(removed); removed.remove();"
+              "var kept = document.createElement('section'); kept.innerHTML = '<i><b>deep</b></i>'; kept.tag = 'kept';"
+              "var deep = kept.firstChild.firstChild; kept = null; d = null; p = null;");
+    const GCCell* madeCell = globalCell(page, "made");
+    const GCCell* removedCell = globalCell(page, "removed");
+    page.eval("made = null; removed = null;");
+    CellHeap::Collection c = CellHeap::current().collect(CellHeap::Kind::Full);
+    // (under ZEPRA_GC_STRESS the evals' boundaries already freed most)
+    if (CellHeap::stressInterval() == 0) EXPECT_GE(c.swept, 2000u);
+    EXPECT_FALSE(CellHeap::current().contains(madeCell));
+    EXPECT_FALSE(CellHeap::current().contains(removedCell));
+    // The trees they kept go once no layout box can point into them (under
+    // ASan, a node or wrapper used after it is freed is reported)
+    page.script->releaseDetachedNodes();
+    // A wrapper anywhere in a removed tree keeps the whole tree and its
+    // wrappers; one in the document keeps its expandos
+    EXPECT_EQ(page.eval("deep.textContent + ' ' + deep.parentNode.parentNode.tag + ' ' + deep.parentNode.parentNode.localName"),
+              "deep kept section");
+    page.eval("document.getElementById('first').expando = 7;");
+    CellHeap::current().collect(CellHeap::Kind::Full);
+    page.script->releaseDetachedNodes();
+    EXPECT_EQ(page.eval("document.getElementById('first').expando + ' ' + document.querySelectorAll('p').length"), "7 2");
+}
+
+TEST(DomWrapperGC, StyleClassListAndDatasetKeepTheirElement) {
+    if (!CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    Page page(kPage);
+    // Only the style object is held: it keeps its wrapper, and so the
+    // removed element and its expandos
+    page.eval("var el = document.createElement('div'); el.tag = 't'; var st = el.style; var cl = el.classList;"
+              "var ds = el.dataset; var cs = getComputedStyle(el); el = null;");
+    CellHeap::current().collect(CellHeap::Kind::Full);
+    page.script->releaseDetachedNodes();
+    EXPECT_EQ(page.eval("st.color = 'red'; cl.add('k'); ds.v = 'w'; cs.length >= 0"), "true");
+}
+
+// ops #405: the element of a script that runs as a task of its own is held
+// only by C++ while its script runs and its load event fires. A page that
+// removed it (YouTube's loader does) must still see that event.
+TEST(DomWrapperGC, ARemovedScriptElementSurvivesUntilItsLoadEvent) {
+    if (!CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    Page page("<html><head></head><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    installCollect(page);
+    HeldFetches net;
+    net.files["/a.js"] = "collect(); log.push('ran')";
+    page.script->setScriptFetcher(net.fetcher());
+    page.eval(R"JS(
+        var log = [];
+        (function () {
+            var s = document.createElement('script');
+            s.src = 'a.js';
+            s.tag = 'mine';
+            s.onload = function (e) { log.push('onload:' + e.target.tag); };
+            document.head.appendChild(s);
+            s.remove();
+        })();)JS");
+    ASSERT_EQ(net.pending.size(), 1u);
+    net.answer("/a.js");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "ran,onload:mine");
+    page.script->releaseDetachedNodes();
 }

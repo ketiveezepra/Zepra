@@ -47,7 +47,7 @@ std::string lower(std::string s) {
     return s;
 }
 
-Value str(const std::string& text) { return Value::string(new String(text)); }
+Value str(const std::string& text) { return Value::string(Zepra::Runtime::collectable(new String(text))); }
 
 bool editableField(const DOMElement* e) {
     return e && isTextControl(e) && !e->hasAttribute("readonly") && !isDisabledControl(e);

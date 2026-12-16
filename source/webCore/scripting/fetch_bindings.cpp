@@ -65,7 +65,7 @@ bool equalsIgnoreCase(const std::string& a, const std::string& b) {
     return true;
 }
 
-Value str(const std::string& s) { return Value::string(new String(s)); }
+Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
 
 bool isFunction(const Value& v) { return v.isObject() && v.asObject()->isFunction(); }
 
@@ -96,7 +96,7 @@ std::vector<std::pair<std::string, std::string>> headersFromObject(Object* obj) 
 /// A Headers object: header names are its own properties (lower-cased); its
 /// methods come from Headers.prototype
 Object* makeHeadersObject(VM* vm, const std::vector<std::pair<std::string, std::string>>& headers) {
-    auto* obj = new Object();
+    auto* obj = Zepra::Runtime::collectable(new Object());
     // Headers.prototype when there is one (what `x instanceof Headers`
     // checks; the methods stay on each object)
     Object* proto = vm ? vm->intrinsic(VM::Intrinsic::Object) : nullptr;
@@ -115,7 +115,7 @@ Object* makeHeadersObject(VM* vm, const std::vector<std::pair<std::string, std::
     // The fields live in a hidden map (lower-cased name -> value) and the
     // methods on Headers.prototype (platform shims), so Headers.prototype.set
     // can be wrapped (Reddit) and a header named "get" shadows nothing
-    auto* map = new Object();
+    auto* map = Zepra::Runtime::collectable(new Object());
     map->setPrototype(nullptr);
     for (const auto& [name, value] : headers) {
         std::string key = lower(name);
@@ -308,7 +308,7 @@ RequestData readRequest(VM* vm, const std::string& baseUrl, const Value& input, 
 
 /// A Request object for `data`, inheriting `proto` (Request.prototype)
 RequestObject* makeRequestObject(VM* vm, Object* proto, const RequestData& data) {
-    auto* req = new RequestObject();
+    auto* req = Zepra::Runtime::collectable(new RequestObject());
     if (proto) req->setPrototype(proto);
     req->url = data.url;
     req->method = data.method;
@@ -343,7 +343,7 @@ FetchRequest toFetchRequest(const RequestData& data) {
 
 /// A ProgressEvent-like object for XHR listeners
 Object* makeXhrEvent(VM* vm, const std::string& type, Object* target, size_t loaded) {
-    auto* ev = new Object();
+    auto* ev = Zepra::Runtime::collectable(new Object());
     if (vm) ev->setPrototype(vm->intrinsic(VM::Intrinsic::Object));
     ev->set("type", str(type));
     ev->set("target", Value::object(target));
@@ -400,7 +400,8 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
     // --- fetch(input, init) -> Promise<Response> ---
     auto* fetchFn = createNativeFunction("fetch",
         [this](Context*, const std::vector<Value>& args) -> Value {
-            auto* promise = new Promise();
+            // The store keeps it until settleFetch() has settled it
+            auto* promise = Zepra::Runtime::collectable(new Promise());
             Value result = Value::object(promise);
             if (args.empty() || args[0].isNullOrUndefined()) {
                 promise->reject(makeScriptError("TypeError",
@@ -712,7 +713,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 Value list = xhr->get(key);
                 Array* arr = list.isObject() ? dynamic_cast<Array*>(list.asObject()) : nullptr;
                 if (!arr) {
-                    arr = new Array();
+                    arr = Zepra::Runtime::collectable(new Array());
                     xhr->set(key, Value::object(arr));
                 }
                 for (size_t i = 0; i < arr->length(); i++) {
@@ -728,7 +729,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 Value list = xhr->get(key);
                 Array* arr = list.isObject() ? dynamic_cast<Array*>(list.asObject()) : nullptr;
                 if (!arr) return Value::undefined();
-                auto* kept = new Array();
+                auto* kept = Zepra::Runtime::collectable(new Array());
                 for (size_t i = 0; i < arr->length(); i++) {
                     Value fn = arr->get((uint32_t)i);
                     if (!(fn.isObject() && fn.asObject() == args[1].asObject())) kept->push(fn);
@@ -869,7 +870,7 @@ Value ScriptContext::makeScriptError(const std::string& type, const std::string&
 }
 
 Object* ScriptContext::makeFetchResponse(const std::shared_ptr<const FetchResponse>& response) {
-    auto* res = new Object();
+    auto* res = Zepra::Runtime::collectable(new Object());
     // Response.prototype, for instanceof (the methods stay on each object)
     Object* proto = vm_->intrinsic(VM::Intrinsic::Object);
     Value ctor = vm_->getGlobal("Response");
@@ -935,9 +936,11 @@ void ScriptContext::settleFetch(int id, const FetchResponse& response) {
     const std::string key = "F" + std::to_string(id);
     if (!callbackStore_ || !callbackStore_->has(key)) return;
     Value stored = callbackStore_->get(key);
-    callbackStore_->deleteProperty(key);
     Promise* promise = stored.isObject() ? dynamic_cast<Promise*>(stored.asObject()) : nullptr;
-    if (!promise) return;
+    if (!promise) {
+        callbackStore_->deleteProperty(key);
+        return;
+    }
     auto shared = std::make_shared<const FetchResponse>(response);
     runTask([&] {
         if (!response.error.empty()) {
@@ -946,6 +949,7 @@ void ScriptContext::settleFetch(int id, const FetchResponse& response) {
             promise->resolve(Value::object(makeFetchResponse(shared)));
         }
     }, "fetch");
+    if (callbackStore_) callbackStore_->deleteProperty(key);
 }
 
 void ScriptContext::settleXhrNow(Object* xhr, const std::shared_ptr<XhrState>& state,
@@ -984,16 +988,18 @@ void ScriptContext::settleXhr(int id, const FetchResponse& response) {
     const std::string key = "X" + std::to_string(id);
     if (!callbackStore_ || !callbackStore_->has(key)) return;  // aborted
     Value stored = callbackStore_->get(key);
-    callbackStore_->deleteProperty(key);
-    if (!stored.isObject()) return;
-    Object* xhr = stored.asObject();
     auto it = xhrInFlight_.find(id);
-    if (it == xhrInFlight_.end()) return;
-    std::shared_ptr<XhrState> state = it->second;
-    xhrInFlight_.erase(it);
-    if (state->id != id) return;  // re-opened since
-    state->id = 0;
-    runTask([&] { settleXhrNow(xhr, state, response); }, "XMLHttpRequest");
+    std::shared_ptr<XhrState> state = it == xhrInFlight_.end() ? nullptr : it->second;
+    if (it != xhrInFlight_.end()) xhrInFlight_.erase(it);
+    // re-opened since, when the ids differ
+    if (stored.isObject() && state && state->id == id) {
+        state->id = 0;
+        Object* xhr = stored.asObject();
+        runTask([&] { settleXhrNow(xhr, state, response); }, "XMLHttpRequest");
+    }
+    // The store keeps the object until its events have run: the task's
+    // microtasks are a boundary
+    if (callbackStore_) callbackStore_->deleteProperty(key);
 }
 
 } // namespace Zepra::WebCore

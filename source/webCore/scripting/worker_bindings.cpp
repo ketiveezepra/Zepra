@@ -72,7 +72,7 @@ double nowMs() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-Value str(const std::string& text) { return Value::string(new String(text)); }
+Value str(const std::string& text) { return Value::string(Zepra::Runtime::collectable(new String(text))); }
 
 bool isFunction(const Value& value) { return value.isObject() && value.asObject()->isFunction(); }
 

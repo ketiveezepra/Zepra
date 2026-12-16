@@ -290,11 +290,13 @@ bool ScriptContext::advanceParserScripts(bool wait, std::chrono::steady_clock::t
         if (parserScriptNext_ >= parserScriptCount_) return true;
         const std::string key = "p" + std::to_string(parserScriptNext_++);
         Value wrapper = pendingScriptStore_->get(key);
-        pendingScriptStore_->deleteProperty(key);
         auto* element = wrapper.isObject() ? static_cast<DOMElement*>(DOMBindings::nodeOf(wrapper.asObject())) : nullptr;
-        // One an earlier script removed does not run (prepareScript checks)
+        // One an earlier script removed does not run (prepareScript checks).
+        // The store keeps the element until prepareScript is done with it,
+        // since running the script is a task boundary
+        if (element) prepareScript(element, true, parserFirstLine_ ? parserFirstLine_(element) : 1);
+        pendingScriptStore_->deleteProperty(key);
         if (!element) continue;
-        prepareScript(element, true, parserFirstLine_ ? parserFirstLine_(element) : 1);
         if (!parserBlockingScript_ && pastDeadline()) return parserScriptNext_ >= parserScriptCount_;
     }
 }
@@ -507,9 +509,19 @@ void ScriptContext::executeScriptElement(PendingScript& script) {
     if (pendingScriptStore_ && pendingScriptStore_->has(key)) {
         Value wrapper = pendingScriptStore_->get(key);
         if (wrapper.isObject()) element = static_cast<DOMElement*>(DOMBindings::nodeOf(wrapper.asObject()));
-        pendingScriptStore_->deleteProperty(key);
     }
-    if (!element || !domBindings_) return;
+    // The store keeps the wrapper (and with it an element the page removed)
+    // until the element's load or error event has fired: running the script
+    // is a task boundary, where a wrapper held only here could be collected
+    struct Release {
+        Zepra::Runtime::Object* store;
+        const std::string& key;
+        ~Release() { if (store) store->deleteProperty(key); }
+    } release{element ? pendingScriptStore_ : nullptr, key};
+    if (!element || !domBindings_) {
+        if (pendingScriptStore_) pendingScriptStore_->deleteProperty(key);
+        return;
+    }
 
     if (script.failed) {
         std::cerr << "[JS] Failed to load: " << (script.url.empty() ? "<script>" : script.url)

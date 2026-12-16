@@ -27,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Zepra::Runtime { class Object; class Value; class VM; class FunctionCallInfo; }
@@ -301,7 +302,9 @@ private:
     /// Per-tag interfaces (HTMLDivElement, HTMLCanvasElement, ...) by lowercase tag
     std::unordered_map<std::string, std::pair<std::string, Zepra::Runtime::Object*>> tagInterfaces_;
 
-    std::vector<NodeWrapper*> wrappers_;                 // every wrapper made (weak: never traced from here)
+    /// Every wrapper alive (weak: never traced from here); a collected
+    /// wrapper takes itself off
+    std::unordered_set<NodeWrapper*> wrappers_;
     std::vector<std::unique_ptr<DOMNode>> graveyard_;    // removed subtrees no wrapper refers to
 
     // Setup

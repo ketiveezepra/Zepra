@@ -22,7 +22,7 @@ using namespace Zepra::Runtime;
 
 namespace {
 
-Value str(const std::string& s) { return Value::string(new String(s)); }
+Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
 
 void defineHidden(Object* obj, const std::string& name, Value value) {
     PropertyDescriptor desc;
@@ -32,7 +32,7 @@ void defineHidden(Object* obj, const std::string& name, Value value) {
 }
 
 Value nodeArray(DOMBindings& bindings, DOMNode* node) {
-    auto* list = new Array();
+    auto* list = Zepra::Runtime::collectable(new Array());
     if (node) list->push(bindings.wrap(node));
     return Value::object(list);
 }
@@ -106,7 +106,7 @@ void MutationObservers::install(Object* global) {
         return Value::undefined();
     }, 0)));
     defineHidden(proto, "takeRecords", Value::object(new Function("takeRecords", [this](const FunctionCallInfo& info) -> Value {
-        auto* list = new Array();
+        auto* list = Zepra::Runtime::collectable(new Array());
         if (Observer* observer = observerOf(info.thisValue())) {
             for (const Value& record : observer->records) list->push(record);
             observer->records.clear();
@@ -207,12 +207,14 @@ void MutationObservers::forEachInterested(DOMNode* node, const std::function<boo
 }
 
 Object* MutationObservers::newRecord(const std::string& type, DOMNode* target) {
-    auto* record = new Object();
+    // Records live in their observer's queue (traced) and then in what the
+    // callback keeps
+    auto* record = Zepra::Runtime::collectable(new Object());
     record->setPrototype(recordProto_);
     record->set("type", str(type));
     record->set("target", bindings_.wrap(target));
-    record->set("addedNodes", Value::object(new Array()));
-    record->set("removedNodes", Value::object(new Array()));
+    record->set("addedNodes", Value::object(Zepra::Runtime::collectable(new Array())));
+    record->set("removedNodes", Value::object(Zepra::Runtime::collectable(new Array())));
     record->set("previousSibling", Value::null());
     record->set("nextSibling", Value::null());
     record->set("attributeName", Value::null());
@@ -239,7 +241,7 @@ void MutationObservers::deliver() {
     for (const auto& observer : observers_) order.push_back(observer.get());
     for (Observer* observer : order) {
         if (observer->records.empty()) continue;
-        auto* list = new Array();
+        auto* list = Zepra::Runtime::collectable(new Array());
         for (const Value& record : observer->records) list->push(record);
         observer->records.clear();
         try {

@@ -30,7 +30,7 @@ using namespace Zepra::Runtime;
 
 namespace {
 
-Value str(const std::string& text) { return Value::string(new String(text)); }
+Value str(const std::string& text) { return Value::string(Zepra::Runtime::collectable(new String(text))); }
 
 std::string argText(const std::vector<Value>& args, size_t index) {
     return index < args.size() ? args[index].toString() : std::string("undefined");

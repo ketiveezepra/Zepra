@@ -77,7 +77,7 @@ void accessor(Object* obj, const std::string& name, NativeFn getter, NativeFn se
     obj->defineProperty(name, desc);
 }
 
-Value str(const std::string& s) { return Value::string(new String(s)); }
+Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
 
 void need(const Args& args, size_t n, const char* name) {
     if (args.size() < n) {
