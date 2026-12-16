@@ -5424,20 +5424,32 @@ void renderSidebar() {
 // Main render
 // A closed tab or an abandoned page leaves its script objects behind: frees
 // them once no page has closed for a moment (a row of tabs closed one after
-// another costs one collection), then gives the empty heap pages back
+// another costs one collection). Then the fonts nothing uses any more go, and
+// the empty heap pages are given back.
 static void freeClosedPages() {
+    constexpr double kQuietMs = 500;
     auto& heap = Zepra::Runtime::CellHeap::current();
-    static double dueAt = 0;
+    auto& fonts = nxfont::FontManager::instance();
+    static double collectAt = 0, tidyAt = 0;
+    if (tidyAt != 0 && g_frameTimeMs >= tidyAt) {
+        tidyAt = 0;
+        fonts.dropUnusedFonts();
+        Zepra::WebCore::MediaQueryList::dropExpired();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
     if (heap.hasClosedRealm()) {
-        if (dueAt == 0) dueAt = g_frameTimeMs + 500;
-        if (g_frameTimeMs < dueAt) return;
-        dueAt = 0;
+        if (collectAt == 0) collectAt = g_frameTimeMs + kQuietMs;
+        if (g_frameTimeMs < collectAt) return;
+        collectAt = 0;
     }
     bool freed = false;
     heap.collectClosedRealms(4.0, &freed);
-#if defined(__GLIBC__)
-    if (freed) malloc_trim(0);
-#endif
+    if (!freed) return;
+    // Only now are all the closed pages done drawing
+    fonts.markFonts();
+    tidyAt = g_frameTimeMs + kQuietMs;
 }
 
 void render() {

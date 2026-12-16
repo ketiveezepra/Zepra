@@ -397,6 +397,14 @@ if(TARGET webcore)
         target_link_libraries(layout_geometry_tests pthread)
     endif()
     add_test(NAME LayoutGeometryTests COMMAND layout_geometry_tests)
+    # The cache behind the page fonts: what closed pages leave is freed
+    add_executable(stamped_cache_tests stamped_cache_tests.cpp)
+    target_include_directories(stamped_cache_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+    target_link_libraries(stamped_cache_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(stamped_cache_tests pthread)
+    endif()
+    add_test(NAME StampedCacheTests COMMAND stamped_cache_tests)
     # The DevTools Network panel: filter terms, Headers, Response lines, Timings, text bodies kept
     add_executable(devtools_network_tests devtools_network_tests.cpp
                    ${PROJECT_SOURCE_DIR}/source/integration/devtools/network_details.cpp)

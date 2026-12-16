@@ -10,6 +10,9 @@
 #include <string>
 #include <algorithm>
 #include <unordered_map>
+
+#include "stamped_cache.h"
+
 #include <vector>
 #include <cmath>
 #include <cstdint>
@@ -979,14 +982,14 @@ public:
         if (!font->load(path, size)) {
             return false;
         }
-        fonts_[name] = std::move(font);
-        if (!defaultFont_) defaultFont_ = fonts_[name].get();
+        Font* loaded = fonts_.put(name, std::move(font));
+        if (!defaultFont_) defaultFont_ = loaded;
         return true;
     }
     
     Font* getFont(const std::string& name) {
-        auto it = fonts_.find(name);
-        return (it != fonts_.end()) ? it->second.get() : nullptr;
+        auto* cached = fonts_.find(name);
+        return cached ? cached->get() : nullptr;
     }
     
     Font* defaultFont() { return defaultFont_; }
@@ -1044,8 +1047,7 @@ public:
             webFontGeneration_ = generation;
         }
         std::string key = families + '\x1f' + std::to_string(weight) + (italic ? "i" : "n") + std::to_string(size);
-        auto it = styled_.find(key);
-        if (it != styled_.end()) return it->second ? it->second.get() : getSystemFont(size);
+        if (auto* cached = styled_.find(key)) return *cached ? cached->get() : getSystemFont(size);
 
         bool bold = weight >= 600;
         const auto* reg = Zepra::Fonts::FontManager::instance().match(families, weight, italic);
@@ -1067,30 +1069,36 @@ public:
                 if (!font->load(system->path(), size, bold, italic)) font.reset();
             }
         }
-        Font* result = font.get();
-        styled_[key] = std::move(font);  // null: use the system font
+        Font* result = styled_.put(key, std::move(font));  // null: use the system font
         return result ? result : getSystemFont(size);
     }
 
     // Get or load system font of specific size
     Font* getSystemFont(int size) {
         std::string key = "sys_" + std::to_string(size);
-        auto it = fonts_.find(key);
-        if (it != fonts_.end()) return it->second.get();
-        
-        if (loadSystemFont(key, size)) {
-            return fonts_[key].get();
-        }
-        
+        if (auto* cached = fonts_.find(key)) return cached->get();
+
+        if (loadSystemFont(key, size)) return fonts_.find(key)->get();
+
         // Fallback to default if size load fails
         return defaultFont_;
+    }
+
+    /// Closed pages leave their fonts behind, each with a texture per glyph.
+    /// dropUnusedFonts() frees those no text has asked for since the last
+    /// markFonts(); an open page that needs one again loads it again. Needs the
+    /// GL context, and no draw pending.
+    void markFonts() { fonts_.mark(); styled_.mark(); }
+    size_t dropUnusedFonts() {
+        fonts_.find("default");  // defaultFont_ points at it
+        return fonts_.dropUnused() + styled_.dropUnused();
     }
     
 private:
     FontManager() = default;
-    std::unordered_map<std::string, std::unique_ptr<Font>> fonts_;
+    ZepraBrowser::StampedCache<Font> fonts_;
     Font* defaultFont_ = nullptr;
-    std::unordered_map<std::string, std::unique_ptr<Font>> styled_;  // getFontFor()
+    ZepraBrowser::StampedCache<Font> styled_;  // getFontFor()
     uint64_t webFontGeneration_ = 0;
 };
 
