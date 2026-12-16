@@ -294,6 +294,20 @@ Each step below is one PR, green on its own, with a test that frees objects and 
 - **1.4n New-tab baseline (S).** Break down the 157–159 MB of a fresh start by the method of "Where the memory is",
   without the profiler's own share and on a real GPU driver as well as software GL, then propose the idle target.
   The owner approves the number. Known so far: about 100 MB mapped libraries and fonts, 50 GL, 8 the VM's stack.
+- **1.4o Pack small heap blocks together (M).** Today cells and their small native blocks come from the general
+  heap, so a few live ones keep whole 4 KB pages that `malloc_trim` cannot return. Runs after 1.4k and before 1.4l:
+  1.4j changes the cell header, and so the sizes, and 1.4m's 300 MB needs BBC News smaller.
+  - First, find what makes the holes: which sizes and which owners hold the nearly empty pages, on BBC News with the
+    page open and on the new tab after closing 10 sites. If most are not cells or what cells own, say so and change
+    the plan before building.
+  - Then give cells blocks of their own, one size class per block, still non-moving. An empty block goes back to the
+    system; new cells fill the fullest blocks first. Small buffers that cells own follow if the measurement says so.
+  - ASan must still see each cell: poison free slots, or use the general heap in ASan builds.
+  - Test: free 90 % of a mixed set of cells at random, allocate again, and the number of blocks stays near what the
+    live cells need; freeing all of them returns every block. ASan and check-mode sweeps clean.
+  - Measure, before and after: holes with 10 sites open (1.0 GB today), RSS after closing (424 and 451 MB today,
+    target about 260), minor p99 and allocation speed, neither worse than before. Expected after closing: up to
+    about 80 MB less, which does not reach the target by itself.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
@@ -368,7 +382,7 @@ tables taken out; 166 MB at the start, 422 after closing):
 The holes are mostly the new tab's own objects: it has as many as on a fresh start, but they were put wherever the
 ten pages had left room, about 80 MB of pages for 13 MB of data. What would close the gap of 165–190 MB:
 1. **Cells and small blocks in blocks of their own** (item 2 above): up to about 80 MB here, and the 1 GB of holes
-   that BBC News leaves with 10 sites open. Recommended as a step of its own.
+   that BBC News leaves with 10 sites open. Now step 1.4o.
 2. **Drop image textures no open page uses** (in 1.4l): 25 MB.
 3. **A glyph atlas** instead of one texture per glyph: fewer driver blocks; not measured.
 4. Find out what the 73 MB of other anonymous memory is: 1.4n's breakdown can cover it.
@@ -494,6 +508,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Minor p99 goal (2026-12-16) | 51.1 ms after 1.4g1, re-measured after 1.4h and 1.4j; not a blocker for either. Add step 1.4k after 1.4j | After 1.4h it was 48.1 and 52.8 ms in two 10-site runs, and 55.0 and 60.1 in two more on 2026-12-16, so it is at or just over the 50 ms goal depending on the pages; the cost follows the number of young cells, not the live ones |
 | Background tab unloading (2026-12-16) | In the beta, as steps 1.4l and 1.4m after 1.4k. "10 sites open < 300 MB" stays, measured with unloading on | Owner's choice. 10 loaded sites need about 1.7 GB of heap even without holes or dead cells, so 1.4i–1.4k cannot reach it. See "Where the memory is" |
 | Memory targets after closing and idle (2026-12-16) | After closing all tabs: within 100 MB of a fresh start with a new tab (about 260 MB), instead of < 100 MB. Idle new tab: set from the breakdown in step 1.4n, instead of < 80 MB. Idle growth < 5 % an hour is unchanged | Owner's choice. A fresh start is 157–159 MB today, so neither old number could be met by freeing pages |
+| Packing small heap blocks (2026-12-16) | Add as step 1.4o, after 1.4k and before 1.4l | Owner's choice. Nearly empty heap pages are about 105 MB after closing 10 sites and 1.0 GB with them open |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
