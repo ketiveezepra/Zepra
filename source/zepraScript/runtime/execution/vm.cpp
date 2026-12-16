@@ -270,9 +270,9 @@ VM::VM(Context* context) : context_(context), jit_(this) {
 }
 
 VM::~VM() {
-    // GCHeap owns all managed objects — just clear the reference map.
-    // When ScriptContext destroys its GCHeap, all objects are freed.
     globals_.clear();
+    // Its objects stay until the host's next collectClosedRealms()
+    CellHeap::current().realmClosed();
 }
 
 ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {

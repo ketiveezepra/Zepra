@@ -169,7 +169,9 @@ RootSource::RootSource(bool holdsOnlyPinnedCells) : rootPinnedOnly_(holdsOnlyPin
     CellHeap::current().linkRoot(this);
 }
 
-RootSource::~RootSource() {
+RootSource::~RootSource() { unregisterRoot(); }
+
+void RootSource::unregisterRoot() {
     if (rootHeap_) rootHeap_->unlinkRoot(this);
 }
 
@@ -363,6 +365,7 @@ const char* CellHeap::kindLabel(Kind kind) {
     case Kind::Minor: return "minor";
     case Kind::Major: return "major";
     case Kind::Full: return "full";
+    case Kind::Realm: return "realm";
     }
     return "?";
 }
@@ -627,14 +630,14 @@ bool CellHeap::finalizeSome(double budgetMs) {
             return false;
         }
     }
-    if (doomed_.capacity() > 4096) doomed_ = {};
+    if (doomed_.capacity() > 4096) std::vector<Doomed>().swap(doomed_);  // (`= {}` keeps the capacity)
     else doomed_.clear();
     doomedFinalized_ = doomedFreed_ = 0;
     finalizing_ = false;
     return true;
 }
 
-void CellHeap::check(Kind) {
+void CellHeap::check(Kind kind) {
     // A full mark of its own: every collectable cell it reaches must have
     // been marked by the collection, or the collection would free it
     std::unordered_set<const GCCell*> seen;
@@ -642,6 +645,7 @@ void CellHeap::check(Kind) {
     tracer.checkSeen_ = &seen;
     traceRegisteredRoots(tracer);
     for (List list : {Young, Pinned}) {
+        if (kind == Kind::Realm) break;  // unreached pinned cells go too
         for (GCCell* c = heads_[list]; c; c = c->gcNext_) {
             if (!c->gcCollectable_) tracer.cell(c);
         }
@@ -661,12 +665,13 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
     const size_t doomedBefore = doomed_.size();  // 0: finalizeAll ran
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (needFull_ || !minor_) kind = Kind::Full;
+        if (kind != Kind::Realm && (needFull_ || !minor_)) kind = Kind::Full;
+        const bool everything = kind == Kind::Full || kind == Kind::Realm;
         result.kind = kind;
 
         Tracer tracer;
         tracer.heap_ = this;
-        if (kind == Kind::Full) {
+        if (everything) {
             // Everything is traced again, and the remembered set rebuilt
             forEachCell([](GCCell* c) { c->gcMarked_ = false; });
             for (const GCCell* c : pinnedHolders_) c->gcPinnedHolder_ = false;
@@ -676,12 +681,13 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
         }
 
         // Roots: the registered sources, the remembered cells, and the pinned
-        // cells no collection has seen (Full: every pinned cell)
-        if (kind == Kind::Full) traceRegisteredRoots(tracer);
+        // cells no collection has seen (Full: every pinned cell; Realm: the
+        // registered sources only)
+        if (everything) traceRegisteredRoots(tracer);
         else traceRootsHoldingCollectable(tracer);
         if (kind == Kind::Full) {
             for (GCCell* c = heads_[Pinned]; c; c = c->gcNext_) tracer.cell(c);
-        } else {
+        } else if (kind != Kind::Realm) {
             // Minor: the cells written since the last collection. Major: the
             // pinned holders, and the pinned cells written since (it reaches
             // old collectable cells by marking)
@@ -697,7 +703,7 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
             result.remembered = scan.size();
             for (const GCCell* c : scan) tracer.scan(c);
         }
-        for (GCCell* c = heads_[Young]; c; c = c->gcNext_) {
+        for (GCCell* c = kind == Kind::Realm ? nullptr : heads_[Young]; c; c = c->gcNext_) {
             if (!c->gcCollectable_) tracer.cell(c);
         }
         tracer.drain();
@@ -727,8 +733,8 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
         // that survive become old
         auto sweep = [&](GCCell* c) {
             ++result.cells;
-            if (c->gcMarked_ || !c->gcCollectable_) {
-                c->gcMarked_ = true;  // a pinned cell is never freed
+            if (c->gcMarked_ || (!c->gcCollectable_ && kind != Kind::Realm)) {
+                c->gcMarked_ = true;  // a pinned cell goes only with its realm
                 if (c->gcList_ == Young) {
                     takeOff(c);
                     pushOn(c, c->gcCollectable_ ? Old : Pinned);
@@ -759,6 +765,13 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
                 c = next;
             }
         }
+        if (kind == Kind::Realm) {
+            for (GCCell* c = heads_[Pinned]; c;) {
+                GCCell* next = c->gcNext_;
+                sweep(c);
+                c = next;
+            }
+        }
         for (const GCCell* m : tracer.markedByValue_) m->gcMarked_ = false;
         // The young weak holders are old now
         for (GCCell* c : tracer.youngWeak_) {
@@ -774,7 +787,8 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
             allocatedSinceMajor_ = 0;
             trigger_ = std::max(kMinTriggerBytes, bytes_ / 2);
         }
-        if (kind == Kind::Full) needFull_ = false;
+        if (everything) needFull_ = false;
+        if (kind == Kind::Realm) realmClosed_ = false;
         ++collections_;
     }
     auto marked = Clock::now();
@@ -799,6 +813,26 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
                      result.remembered, bytes_ / 1024, trigger_ / 1024);
     }
     return result;
+}
+
+bool CellHeap::collectClosedRealms(double budgetMs, bool* freed) {
+    if (freed) *freed = false;
+    if (!freeing_) return true;
+    if (realmClosed_) {
+        if (verifyMode()) {  // it never frees
+            collectForVerify();
+            realmClosed_ = false;
+            return true;
+        }
+        collect(Kind::Realm, /*deferFinalize=*/true);
+        realmFinalizing_ = true;
+        return false;
+    }
+    if (!realmFinalizing_) return true;
+    if (!finalizeSome(budgetMs)) return false;
+    realmFinalizing_ = false;
+    if (freed) *freed = true;
+    return true;
 }
 
 const char* CellHeap::sweptKindAt(const void* address) const {

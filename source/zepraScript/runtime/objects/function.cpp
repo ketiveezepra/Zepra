@@ -228,8 +228,7 @@ void Function::trace(Tracer& tracer) const {
     tracer.cells(upvalues_);
     tracer.cell(homeObject_);
     tracer.cell(fieldInitializer_);
-    // The compiled code's constants (strings, nested functions). The chunk
-    // itself belongs to its script, which roots it while the script lives.
+    // The compiled code's constants (strings, nested functions)
     if (bytecodeChunk_) tracer.values(bytecodeChunk_->constants());
     // native_ and builtin_ captures are opaque: retain() lists the cells they need
     tracer.cells(retained_);

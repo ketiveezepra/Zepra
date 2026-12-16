@@ -222,6 +222,8 @@ protected:
     RootSource(const RootSource& other) : RootSource(other.rootPinnedOnly_) {}
     RootSource& operator=(const RootSource&) { return *this; }
     virtual ~RootSource();
+    /// No root from now on: cells trace what it holds
+    void unregisterRoot();
 
 private:
     friend class CellHeap;
@@ -331,6 +333,7 @@ public:
         Minor,  // young cells only
         Major,  // every collectable cell; pinned cells through the remembered set
         Full,   // every cell traced, as in 1.4e; rebuilds the remembered set
+        Realm,  // from the registered roots only: frees pinned cells too
     };
     static const char* kindLabel(Kind kind);
 
@@ -414,6 +417,27 @@ public:
     bool checkEnabled() const { return check_; }
     void setCheckEnabled(bool on) { check_ = on; }
 
+    /**
+     * @brief A realm (a page's or worker's VM) on this thread is gone
+     *
+     * Its pinned cells (interfaces, prototypes, compiled code) are now
+     * garbage, which no other collection frees: collectClosedRealms() does.
+     */
+    void realmClosed() { realmClosed_ = true; }
+    bool hasClosedRealm() const { return realmClosed_; }
+
+    /**
+     * @brief Frees what closed realms left behind; the host calls it from
+     * its event loop, when no script runs
+     *
+     * A Realm collection marks from the registered roots alone, as verify
+     * mode does, and frees every cell not reached, pinned or not. The
+     * destructors run in slices of `budgetMs`: call it again until it
+     * returns true (nothing left to do). `freed`, if given, is set when this
+     * call finished the work, so the host can hand free pages back.
+     */
+    bool collectClosedRealms(double budgetMs = 4.0, bool* freed = nullptr);
+
     /// What the barrier and the remembered set look like now
     size_t rememberedCount() const { return remembered_.size(); }
     size_t pinnedHolderCount() const { return pinnedHolders_.size(); }
@@ -477,6 +501,8 @@ private:
     bool minor_ = true;
     bool safepoints_on_ = true;
     bool check_ = false;
+    bool realmClosed_ = false;      // a Realm collection is due
+    bool realmFinalizing_ = false;  // it ran; its destructors are not done
     bool needFull_ = false;  // marks were cleared, or a by-value cell was written
     size_t trigger_ = kMinTriggerBytes;
     size_t allocatedSince_ = 0;

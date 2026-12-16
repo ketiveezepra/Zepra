@@ -496,6 +496,9 @@ static std::vector<StyledTextLine> g_styledLines;
 
 // Per-tab content cache (tab ID -> styled lines)
 #include <map>
+#if defined(__GLIBC__)
+#include <malloc.h>   // malloc_trim
+#endif
 static std::map<int, std::vector<StyledTextLine>> g_tabContentCache;
 
 // Link hit boxes for click detection
@@ -5419,6 +5422,24 @@ void renderSidebar() {
 }
 
 // Main render
+// A closed tab or an abandoned page leaves its script objects behind: frees
+// them once no page has closed for a moment (a row of tabs closed one after
+// another costs one collection), then gives the empty heap pages back
+static void freeClosedPages() {
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    static double dueAt = 0;
+    if (heap.hasClosedRealm()) {
+        if (dueAt == 0) dueAt = g_frameTimeMs + 500;
+        if (g_frameTimeMs < dueAt) return;
+        dueAt = 0;
+    }
+    bool freed = false;
+    heap.collectClosedRealms(4.0, &freed);
+#if defined(__GLIBC__)
+    if (freed) malloc_trim(0);
+#endif
+}
+
 void render() {
   try {
     ZepraBrowser::LoadTrace::frameStart();
@@ -5658,6 +5679,7 @@ void render() {
     fireLinkEvents();
     // localStorage changes reach the disk (at most once a second per origin)
     Zepra::WebCore::flushLocalStorage();
+    freeClosedPages();
     // A form submitted during the last script task
     if (!g_pendingSubmission.url.empty()) {
         PendingSubmission submission = std::move(g_pendingSubmission);
