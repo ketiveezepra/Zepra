@@ -14,7 +14,7 @@
 
 #include <gtest/gtest.h>
 #include "scripting/script_context.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 
 using namespace Zepra::WebCore;
 

@@ -18,7 +18,7 @@
 #include "scripting/script_context.hpp"
 #include "scripting/web_storage.hpp"
 #include "runtime/execution/vm.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
 #include <cstdlib>

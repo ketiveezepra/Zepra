@@ -22,7 +22,7 @@
 #include "browser/dom.hpp"
 #include "scripting/page_geometry.hpp"
 #include "dom/form_controls.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 #include <functional>
 #include <memory>
 #include <string>

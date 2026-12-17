@@ -8,7 +8,7 @@
 #include "browser/dom.hpp"
 #include "browser/event.hpp"
 #include "scripting/console_format.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 #include <string>
 #include <functional>
 #include <vector>

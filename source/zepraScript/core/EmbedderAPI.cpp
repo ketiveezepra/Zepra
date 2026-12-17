@@ -50,11 +50,11 @@ void ZebraIsolate::Exit() {
 }
 
 void ZebraIsolate::RequestGC() {
-    // The collector is CellHeap (runtime/objects/gc_cell.hpp), not the VM
+    // The collector is CellHeap (heap/heap.hpp), not the VM
 }
 
 void ZebraIsolate::ForceGC() {
-    // The collector is CellHeap (runtime/objects/gc_cell.hpp), not the VM
+    // The collector is CellHeap (heap/heap.hpp), not the VM
 }
 
 ZebraIsolate::HeapStats ZebraIsolate::GetHeapStats() const {

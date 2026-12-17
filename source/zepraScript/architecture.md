@@ -83,7 +83,7 @@ zeprascript/
 |   +-- proposals/     # TC39 proposal stubs                          (9 files)
 |
 |-- builtins/          # Native builtin implementations              (43 files)
-|-- heap/              # Generational, incremental, concurrent GC   (191 files)
+|-- heap/              # Generational mark-sweep GC                  (14 files)
 |-- memory/            # Page, arena, slab allocators                 (6 files)
 |-- optimization/      # Hidden classes, property tables, speculation (4 files)
 |
@@ -186,20 +186,28 @@ Registered into the global object at engine startup. Performance-critical paths 
 
 ### 3.7 Heap (GC)
 
-**Location:** `heap/`
+**Location:** `heap/`. Include `heap/heap.hpp` to use it.
 
-Generational, incremental, concurrent garbage collector.
+A generational mark-sweep collector, one heap per thread (all tabs on the
+main thread share one; each page is a realm in it). It collects only at task
+boundaries and at safepoints between two bytecode instructions, so C++ locals
+need no handles. The beta plan's GC steps (1.4) built it.
 
-| Component      | Description                                                  |
-| -------------- | ------------------------------------------------------------ |
-| Nursery        | Young generation, bump-pointer allocation, frequent minor GC |
-| Old Generation | Mark-sweep-compact with incremental slicing                  |
-| Concurrent GC  | Background marking thread concurrent with JS execution       |
-| Write Barrier  | Dijkstra-style barrier for cross-generation references       |
-| Compaction     | Optional compacting phase to reduce fragmentation            |
-| Handles        | Rooted handle system for GC-safe C++ references              |
-| Finalizers     | Post-collection callbacks for native resources               |
-| Weak Refs      | GC-aware per WeakRef/FinalizationRegistry spec               |
+| File                | What it does                                                    |
+| ------------------- | --------------------------------------------------------------- |
+| `cell.hpp/.cpp`     | `GCCell`, the base of every cell; registration; barrier fast path |
+| `tracer.hpp`        | `Tracer`, what each cell's `trace()` hands its references to     |
+| `roots.hpp/.cpp`    | `RootSource`, `RootTracer`, `KeptCells`, `GCRoot`: C++ holders   |
+| `write_barrier.cpp` | Barrier slow path; the remembered set of old cells written       |
+| `marking.cpp`       | Mark worklist; WeakMap entries (ephemerons); check mode          |
+| `heap.cpp`          | `CellHeap`: cell lists, counters, when a collection is due       |
+| `collector.cpp`     | A collection: mark, weak step, sweep; freeing closed realms      |
+| `finalizer.cpp`     | Dead cells' destructors, run in time slices                      |
+| `verifier.cpp`      | `ZEPRA_GC_VERIFY=1`: poison dead cells instead of freeing them   |
+| `heap_census.cpp`   | Dry run: what a collection would free, by kind                   |
+
+Not built yet (see the beta plan): cell blocks with a smaller header (1.4o),
+incremental or concurrent marking, compaction.
 
 ### 3.8 Memory
 
@@ -319,28 +327,17 @@ Deoptimization occurs when a speculation assumption is invalidated. The engine b
 
 ## 6. GC Strategy
 
-```
-Heap Layout:
-
-  +------------------------------------------------------+
-  |                     Nursery (Young Gen)               |
-  |    bump-pointer allocation | semi-space copy GC       |
-  +------------------------------------------------------+
-  +------------------------------------------------------+
-  |                  Old Generation                       |
-  |    mark-sweep-compact | incremental | concurrent      |
-  +------------------------------------------------------+
-  +------------------------------------------------------+
-  |               Large Object Space                      |
-  |    directly mapped pages | no compaction              |
-  +------------------------------------------------------+
-```
-
-- Minor GC: Nursery collection, ~every few MB, pauses < 1ms
-- Major GC: Old gen, incremental slices keep pauses < 5ms
-- Concurrent marking: Background thread marks while JS runs
-- Write barrier: Every pointer store, tracks cross-generation refs
-- Compaction: On demand, moves objects to contiguous ranges
+- Minor collection: young cells only, once 8 MB were allocated since the last
+  collection. Old cells written since then (the remembered set, kept by the
+  write barrier `gcWrite`) are its extra roots.
+- Major collection: every cell, once the heap grew to 1.5x what survived the
+  last major (at least 8 MB).
+- Weak references (WeakMap, WeakSet, WeakRef, FinalizationRegistry, DOM
+  wrapper caches) never keep a cell alive; `sweepWeak()` drops dead entries.
+- Destructors of dead cells may run later, in 1 ms slices at safepoints.
+- A closed tab's realm is freed by one major collection once tabs stop closing.
+- Debug switches: `ZEPRA_GC_CHECK=1`, `ZEPRA_GC_VERIFY=1`, `ZEPRA_GC_STRESS=N`,
+  `ZEPRA_GC_LOG=1`, `ZEPRA_GC_MINOR=0`, `ZEPRA_GC=0`.
 
 ---
 

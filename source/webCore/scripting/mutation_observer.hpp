@@ -14,7 +14,7 @@
 #pragma once
 
 #include "browser/dom.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 #include "runtime/objects/value.hpp"
 #include <functional>
 #include <memory>

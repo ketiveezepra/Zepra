@@ -11,7 +11,7 @@
 #include "browser/StructuredClone.h"
 #include "builtins/string.hpp"
 #include "builtins/array.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 
 using namespace Zepra::Browser;
 using namespace Zepra::Runtime;

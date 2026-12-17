@@ -17,7 +17,7 @@
 
 #include "property_table.hpp"
 #include "value.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 
 namespace Zepra::Runtime {
 
