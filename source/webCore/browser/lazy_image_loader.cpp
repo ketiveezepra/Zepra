@@ -155,6 +155,7 @@ void LazyImageLoader::showFailure(LayoutBox* box, bool background, bool mask, co
 
 void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, int tabId) {
     if (!box || url.empty()) return;
+    noteUse(url, tabId);
     CachedTexture cached;
     bool refetch = false;
     if (findCached(url, cached, refetch)) {
@@ -178,6 +179,7 @@ void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, in
 
 void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabId) {
     if (!box || url.empty()) return;
+    noteUse(url, tabId);
     CachedTexture cached;
     bool refetch = false;
     if (findCached(url, cached, refetch)) {
@@ -203,6 +205,7 @@ void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabI
 void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url, 
                                   int priority, int tabId) {
     if (!box || url.empty()) return;
+    noteUse(url, tabId);
     
     // Check cache first
     CachedTexture cached;
@@ -264,6 +267,45 @@ void LazyImageLoader::cancelTab(int tabId) {
     }
     pendingQueue_.swap(kept);
     pendingCount_ = (int)pendingQueue_.size();
+}
+
+void LazyImageLoader::noteUse(const std::string& url, int tabId) {
+    usedBy_[url][tabId] = pageOf_[tabId];
+}
+
+void LazyImageLoader::releaseTab(int tabId) { ++pageOf_[tabId]; }
+
+size_t LazyImageLoader::dropUnused() {
+    for (auto it = usedBy_.begin(); it != usedBy_.end();) {
+        std::erase_if(it->second, [this](const auto& use) { return use.second != pageOf_[use.first]; });
+        it = it->second.empty() ? usedBy_.erase(it) : std::next(it);
+    }
+    std::vector<uint32_t> textures;
+    std::vector<std::string> urls;
+    {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        for (auto it = textureCache_.begin(); it != textureCache_.end();) {
+            if (usedBy_.count(it->first)) { ++it; continue; }
+            if (it->second.textureId) textures.push_back(it->second.textureId);
+            urls.push_back(it->first);
+            it = textureCache_.erase(it);
+        }
+    }
+    {
+        // Asked for again in this page load, they are fetched again, not waited for
+        std::lock_guard<std::mutex> lock(flightMutex_);
+        for (const std::string& url : urls) fetched_.erase(url);
+    }
+    for (uint32_t texture : textures) {
+        auto animation = animations_.find(texture);
+        std::vector<uint32_t> frames{texture};
+        if (animation != animations_.end()) {
+            frames = std::move(animation->second.frames);   // the first one is `texture`
+            animations_.erase(animation);
+        }
+        if (textureDestroyer_) for (uint32_t frame : frames) textureDestroyer_(frame);
+    }
+    return urls.size();
 }
 
 void LazyImageLoader::cancelAll() {

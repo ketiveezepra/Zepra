@@ -84,6 +84,11 @@ bool formControlChecked(const DOMElement* element);
 /// (same name, same form owner)
 void setFormControlChecked(DOMElement* element, bool checked);
 
+/// Whether the user typed or chose something in the document that is still
+/// there and not what the page came with (a reload would lose it). What
+/// scripts set does not count.
+bool hasUnsavedInput(const DOMNode* root);
+
 /// A <select>'s options in tree order: its <option> children and those of
 /// its <optgroup> children (select.options)
 std::vector<DOMElement*> selectOptions(const DOMElement* select);

@@ -235,6 +235,7 @@ Settings Settings::parse(const std::string& text) {
             }
         }
         else if (key == "auto_update") settings.autoUpdate = parseBool(value, settings.autoUpdate);
+        else if (key == "unload_tabs") settings.unloadTabs = parseBool(value, settings.unloadTabs);
         else if (key == "last_seen_version") settings.lastSeenVersion = value;
     }
     return settings;
@@ -251,6 +252,7 @@ std::string Settings::serialize() const {
     out << "fast_downloads=" << (fastDownloads ? "true" : "false") << "\n";
     out << "download_connections=" << downloadConnections << "\n";
     out << "auto_update=" << (autoUpdate ? "true" : "false") << "\n";
+    out << "unload_tabs=" << (unloadTabs ? "true" : "false") << "\n";
     out << "last_seen_version=" << escapeField(lastSeenVersion) << "\n";
     return out.str();
 }

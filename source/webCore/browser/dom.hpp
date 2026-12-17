@@ -408,10 +408,13 @@ public:
     void setScriptAlreadyStarted(bool v) { scriptAlreadyStarted_ = v; }
     bool scriptForceAsync() const { return scriptForceAsync_; }
     void setScriptForceAsync(bool v) { scriptForceAsync_ = v; }
+    /// The user (not a script) changed the control: typing, a click, a choice
+    bool userEdited() const { return userEdited_; }
+    void setUserEdited() { userEdited_ = true; }
     /// Back to the attributes (form reset)
     void resetControlState() {
         dirtyValue_.clear();
-        valueDirty_ = checkedDirty_ = checked_ = false;
+        valueDirty_ = checkedDirty_ = checked_ = userEdited_ = false;
         clearSelection();
     }
 
@@ -427,6 +430,7 @@ private:
     CustomElementState ceState_ = CustomElementState::Uncustomized;
     bool svgNamespace_ = false;
     bool valueDirty_ = false;
+    bool userEdited_ = false;
     bool checkedDirty_ = false;
     size_t selectionStart_ = 0;
     size_t selectionEnd_ = 0;

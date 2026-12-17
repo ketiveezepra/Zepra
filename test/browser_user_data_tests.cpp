@@ -452,6 +452,13 @@ TEST(DownloadEngine, SaveResponseAndPersistedList) {
 // Fast downloads (several connections)
 // ---------------------------------------------------------------------------
 
+TEST(UserDataSettings, UnloadTabs) {
+    EXPECT_TRUE(UserData::Settings{}.unloadTabs);
+    auto s = UserData::Settings::parse("unload_tabs=false\n");
+    EXPECT_FALSE(s.unloadTabs);
+    EXPECT_FALSE(UserData::Settings::parse(s.serialize()).unloadTabs);
+}
+
 TEST(UserDataSettings, FastDownloadSettings) {
     UserData::Settings d;
     EXPECT_FALSE(d.fastDownloads);   // off unless the user turns it on

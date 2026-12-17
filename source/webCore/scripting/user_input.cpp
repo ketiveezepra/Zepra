@@ -98,6 +98,7 @@ bool typeInto(DOMBindings& bindings, const std::string& text, const std::string&
     if (bindings.focusedElement() != focused) return false;
     selection = formControlSelection(focused);
     replaceFormControlText(focused, selection.start, selection.end, data);
+    focused->setUserEdited();
     bindings.fireInputEvent(focused, "input", inputType, eventData);
     return true;
 }
@@ -184,6 +185,7 @@ void deleteText(DOMBindings& bindings, DOMElement* field, bool forward, bool wor
     if (!bindings.fireInputEvent(field, "beforeinput", inputType, "")) return;
     if (bindings.focusedElement() != field) return;
     replaceFormControlText(field, from, to, "");
+    field->setUserEdited();
     bindings.fireInputEvent(field, "input", inputType, "");
 }
 
