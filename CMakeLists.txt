@@ -485,7 +485,7 @@ if(USE_NXRENDER)
         ${CMAKE_SOURCE_DIR}/UI
     )
     target_compile_definitions(${EXECUTABLE_NAME} PRIVATE USE_WEBCORE
-        RESOURCE_PATH="${CMAKE_SOURCE_DIR}/resources"
+        ZEPRA_SOURCE_RESOURCES="${CMAKE_SOURCE_DIR}/resources"
     )
     message(STATUS "Using NXRENDER native rendering (platform: ${CMAKE_SYSTEM_NAME})")
     message(STATUS "Using NXRENDER + REOX native rendering with X11/OpenGL/FreeType (NO SDL)")

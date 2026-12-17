@@ -1,0 +1,23 @@
+# Ubuntu 24.04 packages needed to build the browser and its Linux packages
+build-essential
+ca-certificates
+cmake
+curl
+file
+git
+libcurl4-openssl-dev
+libfontconfig-dev
+libfreetype-dev
+libgl-dev
+libglu1-mesa-dev
+libharfbuzz-dev
+libsdl2-dev
+libssl-dev
+libwebp-dev
+libx11-dev
+libxrandr-dev
+ninja-build
+patchelf
+pkg-config
+python3
+zlib1g-dev

@@ -1,173 +1,84 @@
 #!/bin/bash
-# =============================================================================
-# Zepra Browser — AppImage Builder
-# Creates a self-contained AppImage for any Linux distribution.
+# Builds dist/ZepraBrowser-<version>-x86_64.AppImage from a Release build.
 # Copyright (c) 2025-2026 KetiveeAI. All rights reserved.
-# =============================================================================
+#
+# Usage: installer/linux/build-appimage.sh [build folder]     (default: build_ninja, then build)
+#
+# The AppImage runs on systems with the glibc of the build system or newer. Build
+# release packages on Ubuntu 24.04 (build-in-docker.sh does).
+#
+# appimagetool and the AppImage runtime are downloaded once, checked against the
+# sums below and kept in dist/.tools.
 
-set -e
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+need curl file ldd objdump patchelf sha256sum strip
+find_build "$@"
+[ "$(uname -m)" = x86_64 ] || die "only x86_64 is supported"
 
-VERSION="0.1.0-beta"
-APP_NAME="ZepraBrowser"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-OUTPUT_DIR="$ROOT_DIR/dist"
-APPDIR="$OUTPUT_DIR/${APP_NAME}.AppDir"
+TOOL_URL=https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+TOOL_SHA=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+RUNTIME_URL=https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+RUNTIME_SHA=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+# Libraries taken from the user's system: glibc, the C++ runtime, and those tied to
+# its graphics driver, X server or fonts. From the AppImage project's list:
+# https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist
+SYSTEM_LIBS=" ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libresolv.so.2
+ libstdc++.so.6 libgcc_s.so.1 libGL.so.1 libGLX.so.0 libGLdispatch.so.0 libOpenGL.so.0 libEGL.so.1
+ libX11.so.6 libxcb.so.1 libfontconfig.so.1 libfreetype.so.6 libharfbuzz.so.0 libexpat.so.1 libz.so.1 "
 
-echo -e "${CYAN}"
-echo "============================================="
-echo "  Zepra Browser — AppImage Builder"
-echo "  Version: ${VERSION}"
-echo "============================================="
-echo -e "${NC}"
-
-# Detect binary location
-BIN_DIR="$ROOT_DIR/build/bin"
-if [ ! -f "$BIN_DIR/zepra_browser" ]; then
-    BIN_DIR="$ROOT_DIR/build_ninja/bin"
-fi
-if [ ! -f "$BIN_DIR/zepra_browser" ]; then
-    echo -e "${RED}[ERROR] zepra_browser binary not found.${NC}"
-    echo "Build first with: ./build.sh release"
-    exit 1
-fi
-
-# Ensure appimagetool is available
-APPIMAGETOOL=$(command -v appimagetool 2>/dev/null || true)
-if [ -z "$APPIMAGETOOL" ]; then
-    echo -e "${YELLOW}appimagetool not found. Attempting to download...${NC}"
-    TOOLS_DIR="$ROOT_DIR/tools"
-    mkdir -p "$TOOLS_DIR"
-    APPIMAGETOOL="$TOOLS_DIR/appimagetool-x86_64.AppImage"
-    if [ ! -f "$APPIMAGETOOL" ]; then
-        wget -q -O "$APPIMAGETOOL" \
-            "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
-        chmod +x "$APPIMAGETOOL"
+fetch() {   # fetch <url> <sha256> <file>
+    if ! echo "$2  $3" | sha256sum --check --status 2>/dev/null; then
+        curl -fsSL --retry 3 -o "$3" "$1"
+        echo "$2  $3" | sha256sum --check --quiet || { rm -f "$3"; die "wrong checksum for $1"; }
     fi
-fi
+}
 
-mkdir -p "$OUTPUT_DIR"
+TOOLS="$OUTPUT_DIR/.tools"
+mkdir -p "$TOOLS"
+fetch "$TOOL_URL" "$TOOL_SHA" "$TOOLS/appimagetool"
+fetch "$RUNTIME_URL" "$RUNTIME_SHA" "$TOOLS/runtime"
+chmod +x "$TOOLS/appimagetool"
 
-echo "[1/6] Creating AppDir structure..."
-rm -rf "$APPDIR"
-mkdir -p "$APPDIR/usr/bin"
-mkdir -p "$APPDIR/usr/share/applications"
-mkdir -p "$APPDIR/usr/share/icons/hicolor/scalable/apps"
-mkdir -p "$APPDIR/usr/share/doc/zepra-browser"
-mkdir -p "$APPDIR/opt/zepra-browser/resources/icons"
-mkdir -p "$APPDIR/opt/zepra-browser/resources/web"
-mkdir -p "$APPDIR/opt/zepra-browser/legal"
+APPIMAGE="$OUTPUT_DIR/ZepraBrowser-${VERSION}-x86_64.AppImage"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+APPDIR="$WORK/AppDir"
+APP="$APPDIR/opt/zepra-browser"
+echo "Packaging $BINARY ($VERSION) as $APPIMAGE"
 
-echo "[2/6] Copying binaries..."
-cp "$BIN_DIR/zepra_browser" "$APPDIR/usr/bin/"
-chmod +x "$APPDIR/usr/bin/zepra_browser"
-ln -sf usr/bin/zepra_browser "$APPDIR/AppRun"
+stage_app "$APP"
+stage_desktop "$APPDIR/usr/share"
+# No wrapper script: the browser finds its resources and libraries from its own path
+ln -s opt/zepra-browser/bin/zepra_browser "$APPDIR/AppRun"
+ln -s usr/share/applications/zepra-browser.desktop "$APPDIR/zepra-browser.desktop"
+ln -s usr/share/icons/hicolor/scalable/apps/zepra-browser.svg "$APPDIR/zepra-browser.svg"
+ln -s zepra-browser.svg "$APPDIR/.DirIcon"
 
-for tool in zepra-repl zepra-dump-bytecode; do
-    if [ -f "$BIN_DIR/$tool" ]; then
-        cp "$BIN_DIR/$tool" "$APPDIR/usr/bin/"
-        chmod +x "$APPDIR/usr/bin/$tool"
-    fi
+# Copy in every library that is not in SYSTEM_LIBS, and what those need. A run path
+# is used, not LD_LIBRARY_PATH, which programs the browser starts would inherit.
+install -d "$APP/lib"
+declare -A lib_path
+while read -r name _ path _; do
+    if [ "$path" = not ]; then die "$name is not installed here"; fi
+    lib_path[$name]="$path"
+done < <(ldd "$BINARY" | grep '=>')
+queue=("$APP/bin/zepra_browser")
+while [ ${#queue[@]} -gt 0 ]; do
+    file="${queue[0]}"; queue=("${queue[@]:1}")
+    for name in $(objdump -p "$file" | awk '$1 == "NEEDED" {print $2}'); do
+        if [[ " ${SYSTEM_LIBS//$'\n'/ } " == *" $name "* ]] || [ -e "$APP/lib/$name" ]; then continue; fi
+        install -m 644 "${lib_path[$name]}" "$APP/lib/$name"
+        patchelf --set-rpath '$ORIGIN' "$APP/lib/$name"
+        queue+=("$APP/lib/$name")
+        echo "  bundled $name"
+    done
 done
+patchelf --set-rpath '$ORIGIN/../lib' "$APP/bin/zepra_browser"
 
-echo "[3/6] Copying resources..."
-if [ -d "$ROOT_DIR/resources/icons" ]; then
-    cp -r "$ROOT_DIR/resources/icons/"* "$APPDIR/opt/zepra-browser/resources/icons/" 2>/dev/null || true
-fi
-if [ -d "$ROOT_DIR/resources/web" ]; then
-    cp -r "$ROOT_DIR/resources/web/"* "$APPDIR/opt/zepra-browser/resources/web/" 2>/dev/null || true
-fi
-
-# App icon (AppImage requires a top-level icon named after the app)
-if [ -f "$ROOT_DIR/resources/icons/zepra.svg" ]; then
-    cp "$ROOT_DIR/resources/icons/zepra.svg" \
-       "$APPDIR/usr/share/icons/hicolor/scalable/apps/zepra-browser.svg"
-    cp "$ROOT_DIR/resources/icons/zepra.svg" "$APPDIR/zepra-browser.svg"
-fi
-
-echo "[4/6] Copying legal documents..."
-if [ -d "$ROOT_DIR/legal" ]; then
-    cp "$ROOT_DIR/legal/"* "$APPDIR/opt/zepra-browser/legal/" 2>/dev/null || true
-fi
-[ -f "$ROOT_DIR/LICENSE.md" ] && cp "$ROOT_DIR/LICENSE.md" "$APPDIR/opt/zepra-browser/legal/"
-[ -f "$ROOT_DIR/RELEASE_NOTES.md" ] && cp "$ROOT_DIR/RELEASE_NOTES.md" "$APPDIR/usr/share/doc/zepra-browser/"
-
-echo "[5/6] Writing desktop entry and AppStream metadata..."
-
-# Desktop entry (required by AppImage)
-cat > "$APPDIR/zepra-browser.desktop" <<EOF
-[Desktop Entry]
-Name=Zepra Browser (Beta)
-GenericName=Web Browser
-Comment=Independent web browser by KetiveeAI — Beta Release
-Exec=zepra_browser %U
-Icon=zepra-browser
-Terminal=false
-Type=Application
-Categories=Network;WebBrowser;
-MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
-StartupNotify=true
-Keywords=browser;web;internet;zepra;ketivee;
-EOF
-
-cp "$APPDIR/zepra-browser.desktop" "$APPDIR/usr/share/applications/"
-
-# AppStream metadata (for software centers)
-mkdir -p "$APPDIR/usr/share/metainfo"
-cat > "$APPDIR/usr/share/metainfo/zepra-browser.appdata.xml" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<component type="desktop-application">
-  <id>com.ketiveeai.zepra-browser</id>
-  <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-KPL-2.0</project_license>
-  <name>Zepra Browser</name>
-  <summary>Independent web browser by KetiveeAI</summary>
-  <description>
-    <p>
-      Zepra Browser is a high-performance web browser built entirely from scratch
-      by KetiveeAI. It features a custom JavaScript engine (ZepraScript),
-      hardware-accelerated rendering engine (NXRender), and networking stack (NXNet).
-    </p>
-    <p>
-      This is a BETA release intended for testing and evaluation.
-    </p>
-  </description>
-  <url type="homepage">https://zepra.ketivee.com</url>
-  <url type="bugtracker">https://github.com/KetiveeAI/Zepra/issues</url>
-  <releases>
-    <release version="0.1.0-beta" date="2026-05-27">
-      <description><p>First public beta release.</p></description>
-    </release>
-  </releases>
-  <content_rating type="oars-1.1"/>
-</component>
-EOF
-
-echo "[6/6] Building AppImage..."
-mkdir -p "$OUTPUT_DIR"
-OUTPUT_APPIMAGE="$OUTPUT_DIR/ZepraBrowser-${VERSION}-x86_64.AppImage"
-
-ARCH=x86_64 "$APPIMAGETOOL" "$APPDIR" "$OUTPUT_APPIMAGE"
-chmod +x "$OUTPUT_APPIMAGE"
-
-APP_SIZE=$(du -sh "$OUTPUT_APPIMAGE" | cut -f1)
-
-echo ""
-echo -e "${GREEN}=============================================${NC}"
-echo -e "${GREEN}  AppImage built successfully!${NC}"
-echo -e "${GREEN}=============================================${NC}"
-echo ""
-echo "  File: $OUTPUT_APPIMAGE"
-echo "  Size: $APP_SIZE"
-echo ""
-echo "  Install: Just run it — no installation needed!"
-echo "    chmod +x ZepraBrowser-${VERSION}-x86_64.AppImage"
-echo "    ./ZepraBrowser-${VERSION}-x86_64.AppImage"
-echo ""
+# The tool is an AppImage itself; unpacking it works without FUSE (containers, CI)
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 "$TOOLS/appimagetool" --no-appstream \
+    --runtime-file "$TOOLS/runtime" "$APPDIR" "$APPIMAGE"
+chmod 755 "$APPIMAGE"
+ls -lh "$APPIMAGE"
