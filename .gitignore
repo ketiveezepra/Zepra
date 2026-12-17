@@ -1,6 +1,11 @@
 # Build outputs
 build/
 build_*/
+/build-win/
+/build_*.txt
+/err*.txt
+/gcc_err*.txt
+/ZepraConfigVersion.cmake
 */build/
 **/build/
 **/CMakeFiles/
