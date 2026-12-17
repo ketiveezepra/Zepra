@@ -18,8 +18,8 @@ namespace Zepra::Modules {
 // ModuleExecutor Implementation
 // =============================================================================
 
-ModuleExecutor::ModuleExecutor(ModuleLinker* linker, GC::GCController* gc)
-    : linker_(linker), gcRoots_(gc) {}
+ModuleExecutor::ModuleExecutor(ModuleLinker* linker)
+    : linker_(linker) {}
 
 Runtime::Value ModuleExecutor::execute(ModuleRecord* module) {
     if (!module) {

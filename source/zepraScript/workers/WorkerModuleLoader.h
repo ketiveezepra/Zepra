@@ -73,9 +73,6 @@ public:
     ImportMeta& importMeta() { return importMeta_; }
     const ImportMeta& importMeta() const { return importMeta_; }
     
-    // GC integration
-    void registerWithGC(GC::GCController* gc);
-    
 private:
     WorkerType type_;
     std::string scriptUrl_;

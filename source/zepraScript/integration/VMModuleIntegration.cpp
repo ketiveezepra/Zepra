@@ -15,13 +15,11 @@ namespace Zepra::Integration {
 
 VMModuleIntegration::VMModuleIntegration(VM::Interpreter* interpreter,
                                           Modules::ModuleLoader* loader,
-                                          Modules::ModuleExecutor* executor,
-                                          GC::GCController* gc)
+                                          Modules::ModuleExecutor* executor)
     : interpreter_(interpreter)
     , loader_(loader)
     , executor_(executor)
-    , importHandler_(loader, executor)
-    , gc_(gc) {}
+    , importHandler_(loader, executor) {}
 
 Runtime::Value VMModuleIntegration::evaluateModule(Modules::ModuleRecord* module) {
     if (!module) {
@@ -130,8 +128,6 @@ Runtime::Value VMModuleIntegration::createModuleError(const std::string& message
 }
 
 void VMModuleIntegration::registerModuleRoots(Modules::ModuleRecord* module) {
-    if (!gc_) return;
-    
     auto& state = currentState();
     
     if (state.moduleEnv) {

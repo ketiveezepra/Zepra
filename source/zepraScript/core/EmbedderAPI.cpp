@@ -3,7 +3,6 @@
 
 #include "core/EmbedderAPI.h"
 #include "runtime/execution/vm.hpp"
-#include "heap/gc_heap.hpp"
 #include "config.hpp"
 
 #include <thread>
@@ -51,11 +50,11 @@ void ZebraIsolate::Exit() {
 }
 
 void ZebraIsolate::RequestGC() {
-    // GC is managed by GCHeap, not directly by VM
+    // The collector is CellHeap (runtime/objects/gc_cell.hpp), not the VM
 }
 
 void ZebraIsolate::ForceGC() {
-    // GC is managed by GCHeap, not directly by VM
+    // The collector is CellHeap (runtime/objects/gc_cell.hpp), not the VM
 }
 
 ZebraIsolate::HeapStats ZebraIsolate::GetHeapStats() const {

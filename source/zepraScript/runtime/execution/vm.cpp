@@ -26,7 +26,6 @@
 #include "frontend/parser.hpp"
 #include "frontend/syntax_checker.hpp"
 #include "runtime/execution/Sandbox.h"
-#include "heap/gc_heap.hpp"
 #include "builtins/string.hpp"
 #include "builtins/number.hpp"
 #include "builtins/boolean.hpp"
@@ -425,9 +424,6 @@ void VM::run() {
                 }
             }
             
-            if (gcHeap_) {
-                gcHeap_->maybeCollect();
-            }
             // Between two instructions of the outermost run: every value is on
             // the VM stack or in a root. Long loops and call chains pass here.
             if (runDepth_ == safepointRunDepth_) safepoint();
@@ -1192,7 +1188,6 @@ void VM::dispatch(Opcode op) {
         // Object creation
         case Opcode::OP_CREATE_ARRAY: {
             uint32_t count = readShort();
-            // Cells bytecode makes are collectable (1.4e); others stay pinned
             push(Value::object(collectable(new Array(takeArguments(count)))));
             break;
         }
@@ -1276,7 +1271,7 @@ void VM::dispatch(Opcode op) {
             else if (a.isBigInt()) type = 6;
             else if (a.isObject() && dynamic_cast<Function*>(a.asObject())) type = 7;
             else type = 1;
-            // Pinned: never freed, and never changed (a string has no
+            // A root (traceRoots), and never changed (a string has no
             // own properties a script could add)
             if (!typeofNames_[type]) typeofNames_[type] = new String(kNames[type]);
             push(Value::string(typeofNames_[type]));
@@ -2126,6 +2121,12 @@ Value VM::callTask(Function* function, Value thisValue, const std::vector<Value>
     } clear{safepointCall_};
     if (callDepth() == 0 && !currentVM_ && CellHeap::current().safepointsEnabled()) {
         // A task boundary, like a new script's
+        RootTracer held([&](Tracer& tracer) {  // the caller may hold them in C++ only
+            tracer.cell(function);
+            tracer.value(thisValue);
+            tracer.values(args);
+        });
+        keptDuringJob_.clear();
         auto paused = std::chrono::steady_clock::now();
         CellHeap::current().taskBoundary();
         if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
@@ -2261,9 +2262,7 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
         throw std::runtime_error(constructor->name() + " is not a constructor");
     }
 
-    // The object being built: freed once unreachable when only bytecode
-    // sees it (see constructedInstance)
-    Object* instance = constructedInstance(constructor);
+    auto* instance = new Object();
     Object* proto = nullptr;
     if (newTarget && newTarget != constructor) {
         Value p = getProperty(Value::object(newTarget), "prototype");
@@ -2276,7 +2275,6 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
         return runCompiled(constructor, Value::object(instance), callArgs, true);
     }
     Value result = executeCallback(constructor, Value::object(instance), callArgs);
-    if (result.isObject() && result.asObject() != instance) instance->setGCCollectable();
     return result.isObject() ? result : Value::object(instance);
 }
 
@@ -2331,20 +2329,18 @@ void VM::constructValue(const Value& callee, std::vector<Value> args) {
                                  " is not a constructor");
     }
 
-    Object* instance = constructedInstance(ctor);
+    auto* instance = new Object();
     Object* proto = ensurePrototypeObject(ctor);
     instance->setPrototype(proto ? proto : intrinsic(Intrinsic::Object));
 
     if (ctor->isBuiltin()) {
         FunctionCallInfo info(context_, Value::object(instance), args);
         Value result = ctor->builtinFunction()(info);
-        if (result.isObject() && result.asObject() != instance) instance->setGCCollectable();
         push(result.isObject() ? result : Value::object(instance));
         return;
     }
     if (ctor->isNative()) {
         Value result = ctor->nativeFunction()(context_, args);
-        if (result.isObject() && result.asObject() != instance) instance->setGCCollectable();
         push(result.isObject() ? result : Value::object(instance));
         return;
     }
@@ -2381,8 +2377,6 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
         if (result.isObject() && thisValue.isObject() && result.asObject() != thisValue.asObject()) {
             result.asObject()->setPrototype(thisValue.asObject()->prototype());
             rebindConstructedThis(thisValue.asObject(), result.asObject());
-            // The parent did not use the object new made: nothing keeps it
-            thisValue.asObject()->setGCCollectable();
         }
         push(result);
         return;
@@ -2390,31 +2384,7 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
     if (!parent->isCompiled()) {
         throw std::runtime_error("Function '" + parent->name() + "' has no compiled body");
     }
-    // The chain ends in bytecode: only scripts see the object
-    if (thisValue.isObject() && isBaseConstructor(parent)) thisValue.asObject()->setGCCollectable();
     enterFrame(parent, thisValue, args, true, ip_);
-}
-
-// A plain function or base class (its prototype is %Function.prototype%,
-// or none set, which reads as it): no parent constructor will see the
-// object it builds. A derived class's prototype is its parent; anything
-// else counts as derived too.
-bool VM::isBaseConstructor(const Function* ctor) {
-    if (!ctor->isCompiled() || ctor->isBuiltin() || ctor->isNative()) return false;
-    const Object* proto = ctor->prototype();
-    return !proto || proto == intrinsic(Intrinsic::Function);
-}
-
-// The object `new ctor()` builds. Collectable at once for a base
-// constructor in bytecode, like an object literal. Otherwise it stays pinned
-// until it is known that no builtin or host constructor kept it: a host
-// constructor may hold `this` in C++. A builtin that returns an object of
-// its own (new Map, new Date) leaves it unused, and super() into a base
-// class in bytecode makes it collectable then.
-Object* VM::constructedInstance(const Function* ctor) {
-    auto* instance = new Object();
-    if (isBaseConstructor(ctor)) instance->setGCCollectable();
-    return instance;
 }
 
 // The constructor frames building `from` (one per class in a derived chain)
@@ -2857,9 +2827,6 @@ void VM::setProperty(const Value& target, const std::string& name, const Value& 
         }
     }
     obj->set(name, value);
-    if (value.isObject() && gcHeap_) {
-        gcHeap_->writeBarrier(obj, value.asObject());
-    }
 }
 
 void VM::setElement(const Value& target, const Value& key, const Value& value) {
@@ -2868,9 +2835,6 @@ void VM::setElement(const Value& target, const Value& key, const Value& value) {
         toArrayIndex(key, index)) {
         Object* obj = target.asObject();
         obj->set(index, value);
-        if (value.isObject() && gcHeap_) {
-            gcHeap_->writeBarrier(obj, value.asObject());
-        }
         return;
     }
     setProperty(target, propertyKeyName(key), value);
@@ -3346,6 +3310,7 @@ void VM::traceRoots(Tracer& tracer) const {
         tracer.cell(frame->owner);
     }
     for (const Job& job : jobs_) tracer.cells(job.retained);
+    for (const GCCell* kept : keptDuringJob_) tracer.cell(kept);
     tracer.cells(pendingRejections_);
 }
 
@@ -3372,6 +3337,7 @@ void VM::runMicrotasks() {
     size_t ran = 0;
     try {
         while (!jobs_.empty()) {
+            keptDuringJob_.clear();  // the script or job before this one is done
             // Between jobs of the outermost drain no script runs on the thread
             if (!restore.previous && callDepth() == 0) {
                 auto paused = std::chrono::steady_clock::now();
@@ -3402,8 +3368,10 @@ void VM::runMicrotasks() {
         // A stopped run takes its queued work with it
         jobs_.clear();
         pendingRejections_.clear();
+        keptDuringJob_.clear();
         throw;
     }
+    keptDuringJob_.clear();
 
     std::vector<Promise*> rejected;
     rejected.swap(pendingRejections_);

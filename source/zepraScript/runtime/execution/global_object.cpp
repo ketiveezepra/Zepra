@@ -38,6 +38,7 @@
 #include "builtins/date.hpp"
 #include "builtins/intl_bindings.hpp"
 #include "builtins/weakmap.hpp"
+#include "builtins/weakref.hpp"
 #include "builtins/regexp.hpp"
 #include "builtins/typed_array.hpp"
 #include "builtins/data_view.hpp"
@@ -542,70 +543,8 @@ void GlobalObject::initializeGlobalFunctions() {
     weakMapProto->setPrototype(objectPrototype_);
     set("WeakMap", Value::object(Builtins::WeakMapBuiltin::createWeakMapConstructor(weakMapProto)));
 
-    // WeakRef constructor + prototype (ES2021)
-    Object* weakRefProto = new Object();
-    weakRefProto->set("deref", Value::object(
-        new Function("deref", [](const FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::undefined();
-            auto* wr = dynamic_cast<WeakReference*>(info.thisValue().asObject());
-            if (!wr) return Value::undefined();
-            return wr->deref();
-        }, 0)));
-
-    Object* weakRefCtor = Zepra::Runtime::retaining(createNativeFunction("WeakRef",
-        [weakRefProto](Context*, const std::vector<Value>& args) -> Value {
-            if (args.empty() || !args[0].isObject()) {
-                throw std::runtime_error("TypeError: WeakRef target must be an object");
-            }
-            auto* ref = new WeakReference(args[0].asObject());
-            ref->setPrototype(weakRefProto);
-            return Value::object(ref);
-        }, 1), weakRefProto);
-    weakRefCtor->set("prototype", Value::object(weakRefProto));
-    set("WeakRef", Value::object(weakRefCtor));
-
-    // FinalizationRegistry constructor + prototype (ES2021)
-    Object* frProto = new Object();
-    frProto->set("register", Value::object(
-        new Function("register", [](const FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::undefined();
-            auto* fr = dynamic_cast<FinalizationRegistry*>(info.thisValue().asObject());
-            if (!fr || info.argumentCount() < 2 || !info.argument(0).isObject()) {
-                return Value::undefined();
-            }
-            Value token = info.argumentCount() > 2 ? info.argument(2) : Value::undefined();
-            fr->registerTarget(info.argument(0).asObject(), info.argument(1), token);
-            return Value::undefined();
-        }, 3)));
-
-    frProto->set("unregister", Value::object(
-        new Function("unregister", [](const FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::boolean(false);
-            auto* fr = dynamic_cast<FinalizationRegistry*>(info.thisValue().asObject());
-            if (!fr || info.argumentCount() < 1) return Value::boolean(false);
-            return Value::boolean(fr->unregister(info.argument(0)));
-        }, 1)));
-
-    Object* frCtor = Zepra::Runtime::retaining(createNativeFunction("FinalizationRegistry",
-        [frProto](Context*, const std::vector<Value>& args) -> Value {
-            if (args.empty() || !args[0].isObject() || !args[0].asObject()->isFunction()) {
-                throw std::runtime_error("TypeError: FinalizationRegistry requires a callback function");
-            }
-            Function* callback = static_cast<Function*>(args[0].asObject());
-            auto cleanupFn = [callback](Value heldValue) {
-                std::vector<Value> cbArgs = { heldValue };
-                callback->call(nullptr, Value::undefined(), cbArgs);
-            };
-            // Instances get the prototype (DuckDuckGo's React called
-            // registry.register: "t.register is not a function")
-            auto* registry = new FinalizationRegistry(cleanupFn);
-            registry->setPrototype(frProto);
-            // cleanupFn captures the callback: keep it where the GC sees it
-            registry->setInternalSlot("[[CleanupCallback]]", Value::object(callback));
-            return Value::object(registry);
-        }, 1), frProto);
-    frCtor->set("prototype", Value::object(frProto));
-    set("FinalizationRegistry", Value::object(frCtor));
+    set("WeakRef", Value::object(Builtins::createWeakRefConstructor(objectPrototype_)));
+    set("FinalizationRegistry", Value::object(Builtins::createFinalizationRegistryConstructor(objectPrototype_)));
 
 
     // RegExp constructor + prototype

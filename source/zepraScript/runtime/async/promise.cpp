@@ -342,7 +342,7 @@ Promise* Promise::all(const std::vector<Promise*>& promises) {
         size_t remaining = 0;
         void trace(Tracer& tracer) const override { tracer.values(values); }
     };
-    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
+    auto* state = new State();  // the reactions retain it
     state->values.resize(promises.size());
     state->remaining = promises.size();
     for (size_t i = 0; i < promises.size(); i++) {
@@ -353,7 +353,7 @@ Promise* Promise::all(const std::vector<Promise*>& promises) {
                 if (--state->remaining == 0) result->resolve(Value::object(new Array(state->values)));
             },
             [result](const Value& reason) { result->reject(reason); },
-            {result, state.get()});
+            {result, state});
     }
     return result;
 }
@@ -409,7 +409,7 @@ Promise* Promise::allSettled(const std::vector<Promise*>& promises) {
         size_t remaining = 0;
         void trace(Tracer& tracer) const override { tracer.values(results); }
     };
-    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
+    auto* state = new State();  // the reactions retain it
     state->results.resize(promises.size());
     state->remaining = promises.size();
     for (size_t i = 0; i < promises.size(); i++) {
@@ -421,7 +421,7 @@ Promise* Promise::allSettled(const std::vector<Promise*>& promises) {
         promises[i]->addNativeReactions(
             [record](const Value& value) { record(true, value); },
             [record](const Value& reason) { record(false, reason); },
-            {result, state.get()});
+            {result, state});
     }
     return result;
 }
@@ -438,7 +438,7 @@ Promise* Promise::any(const std::vector<Promise*>& promises) {
         size_t remaining = 0;
         void trace(Tracer& tracer) const override { tracer.values(errors); }
     };
-    auto state = std::shared_ptr<State>(new State());  // a registered (pinned) cell: its writes hit the barrier
+    auto* state = new State();  // the reactions retain it
     state->errors.resize(promises.size());
     state->remaining = promises.size();
     for (size_t i = 0; i < promises.size(); i++) {
@@ -449,7 +449,7 @@ Promise* Promise::any(const std::vector<Promise*>& promises) {
                 state->gcWrite(reason);
                 if (--state->remaining == 0) result->reject(aggregateError(state->errors));
             },
-            {result, state.get()});
+            {result, state});
     }
     return result;
 }

@@ -236,6 +236,11 @@ if(TARGET webcore)
     add_test(NAME WebCoreDomBindingsTestsGCVerify COMMAND webcore_dom_bindings_tests)
     set_tests_properties(WebCoreDomBindingsTestsGCVerify PROPERTIES
         ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    # And with real collections at every boundary, each checked against a
+    # full mark: a store without its write barrier aborts
+    add_test(NAME WebCoreDomBindingsTestsGCCheck COMMAND webcore_dom_bindings_tests)
+    set_tests_properties(WebCoreDomBindingsTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
 
     # Dedicated workers: messages, structured clone, errors, terminate, importScripts
     add_executable(webcore_worker_tests webcore_worker_tests.cpp)
@@ -244,6 +249,12 @@ if(TARGET webcore)
         target_link_libraries(webcore_worker_tests pthread)
     endif()
     add_test(NAME WebCoreWorkerTests COMMAND webcore_worker_tests)
+    add_test(NAME WebCoreWorkerTestsGCVerify COMMAND webcore_worker_tests)
+    set_tests_properties(WebCoreWorkerTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    add_test(NAME WebCoreWorkerTestsGCCheck COMMAND webcore_worker_tests)
+    set_tests_properties(WebCoreWorkerTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
 
     # Media queries: parsing and matching, @media rules as the viewport changes, matchMedia()
     add_executable(webcore_media_query_tests webcore_media_query_tests.cpp)

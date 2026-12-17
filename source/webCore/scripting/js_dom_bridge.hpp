@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include "runtime/objects/object.hpp"
 
 // Forward declarations
 namespace Zepra::Runtime {
@@ -65,6 +66,7 @@ private:
     
     // Cache of wrapped objects
     std::unordered_map<void*, Runtime::Object*> wrappedObjects_;
+    Runtime::RootTracer roots_{[this](Runtime::Tracer& t) { for (const auto& [_, o] : wrappedObjects_) t.cell(o); }};
     
     // Built-in functions for DOM manipulation
     static Runtime::Value js_getElementById(Runtime::Context* ctx, 

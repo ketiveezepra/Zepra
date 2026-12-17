@@ -231,6 +231,10 @@ public:
     template<typename T>
     T* keep(T* cell) { return kept_.keep(cell); }
 
+    /// The bindings (or what they own) point at `cell` but do not keep it:
+    /// the next collection's weak step visits them if it is dead
+    void holdsWeakly(const Zepra::Runtime::GCCell* cell);
+
 private:
     friend class CustomElements;
     friend class NodeWrapper;
@@ -330,9 +334,17 @@ private:
     /// The SVG interface of an element in the SVG namespace (or under <svg>), else null
     const std::pair<std::string, Zepra::Runtime::Object*>* svgInterfaceOf(const DOMElement* element) const;
 
-    // window.matchMedia(): the lists made, in creation order
+    // window.matchMedia(): the lists made, in creation order. Held weakly,
+    // except those with a change listener
     std::vector<Zepra::Runtime::Object*> mediaQueryLists_;
     Zepra::Runtime::Object* mediaQueryListEventProto_ = nullptr;
+
+public:
+    /// How many lists and observers the page still has (tests)
+    size_t mediaQueryListCount() const { return mediaQueryLists_.size(); }
+    size_t mutationObserverCount() const;
+
+private:
 
     // Layout geometry
     static constexpr double kDefaultViewportWidth = 1280, kDefaultViewportHeight = 720;

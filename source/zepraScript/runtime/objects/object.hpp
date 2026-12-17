@@ -21,7 +21,6 @@
 namespace Zepra::Runtime {
 
 // Forward declarations
-class GCHeap;
 class HiddenClass;
 
 /**
@@ -273,10 +272,6 @@ public:
         }
     }
     
-    // GC management flag — true for objects allocated via GCHeap
-    bool isGCManaged() const { return gcManaged_; }
-    void setGCManaged(bool managed) { gcManaged_ = managed; }
-    
     // Internal slots
     Value internalSlot(const std::string& name) const;
     void setInternalSlot(const std::string& name, Value value);
@@ -286,7 +281,6 @@ protected:
     Object* prototype_ = nullptr;
     bool extensible_ = true;
     bool gcMarked_ = false;
-    bool gcManaged_ = false;            // True when allocated via GCHeap
     bool htmlDDA_ = false;              // Annex B [[IsHTMLDDA]]
     bool hasKeyedIndices_ = false;      // Some index key is in properties_
     bool callableProxy_ = false;        // A Proxy of a function (CallableProxy)
@@ -513,75 +507,6 @@ public:
     void trace(Tracer& tracer) const override {
         Object::trace(tracer);
         tracer.value(cause_);
-    }
-};
-
-/**
- * @brief WeakRef - holds weak reference to object (ES2021)
- */
-class WeakReference : public Object {
-public:
-    explicit WeakReference(Object* target);
-    
-    // deref() - returns target if still alive, undefined otherwise
-    Value deref() const;
-    
-    // Check if target is still alive
-    bool isAlive() const { return target_ != nullptr; }
-    
-    // Called by GC when target is collected
-    void clearTarget() { target_ = nullptr; }
-    bool gcHoldsWeak() const override { return true; }
-    void sweepWeak(const WeakSweep& weak) override { if (!weak.isLive(target_)) clearTarget(); }
-    
-    Object* target() const { return target_; }
-    
-private:
-    Object* target_;
-};
-
-/**
- * @brief FinalizationRegistry - callback when objects are collected (ES2021)
- */
-class FinalizationRegistry : public Object {
-public:
-    using CleanupCallback = std::function<void(Value heldValue)>;
-    
-    explicit FinalizationRegistry(CleanupCallback callback);
-    
-    // Register object with held value and optional unregister token
-    void registerTarget(Object* target, Value heldValue, Value unregisterToken = Value::undefined());
-    
-    // Unregister by token
-    bool unregister(Value token);
-    
-    // Called by GC - process any ready cleanup callbacks
-    void cleanupSome();
-    
-    // Check if object was collected and queue callback
-    void notifyCollected(Object* target);
-    // A dead target's registrations count as collected (cleanupSome() runs
-    // their callbacks); a dead unregister token can no longer be passed in
-    bool gcHoldsWeak() const override { return true; }
-    void sweepWeak(const WeakSweep& weak) override;
-    
-private:
-    struct Registration {
-        Object* target;
-        Value heldValue;
-        Value unregisterToken;
-        bool collected;
-    };
-    
-    CleanupCallback callback_;
-    std::vector<Registration> registrations_;
-
-public:
-    // Every cell and value this object holds (the GC traces through it)
-    // Targets are weak; held values are strong
-    void trace(Tracer& tracer) const override {
-        Object::trace(tracer);
-        for (const auto& r : registrations_) tracer.value(r.heldValue);
     }
 };
 

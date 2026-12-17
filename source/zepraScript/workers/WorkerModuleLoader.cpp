@@ -52,16 +52,9 @@ WorkerModuleContext::WorkerModuleContext(WorkerType type, const std::string& scr
     , scriptUrl_(scriptUrl)
     , loader_(Modules::ModuleLoaderHooks{})
     , linker_()
-    , executor_(&linker_, nullptr) {
+    , executor_(&linker_) {
     
     importMeta_.url = scriptUrl;
-}
-
-void WorkerModuleContext::registerWithGC(GC::GCController* gc) {
-    if (gc) {
-        executor_.gcRoots();
-        executor_.prepareForGC();
-    }
 }
 
 // =============================================================================

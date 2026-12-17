@@ -8,20 +8,18 @@
  * `new` registers in its thread's CellHeap; one that lives by value (on the
  * stack, as a member, in a static) never registers and is never swept.
  *
- * Cells start pinned: never freed. A cell marked collectable() is freed by a
- * collection once nothing reaches it (step 1.4e of the beta plan: the cells
- * bytecode makes; other kinds migrate later). ZEPRA_GC=0 turns freeing off.
+ * A cell is freed by a collection once nothing reaches it from a registered
+ * root (step 1.4j of the beta plan ended pinning). Collections run only at
+ * task boundaries and safepoints, so C++ locals need no root; a cell C++
+ * keeps between tasks does. ZEPRA_GC=0 turns freeing off.
  *
- * Young and old (step 1.4e1): a cell that survives a collection, and every
- * pinned cell once a collection has seen it, is old and stays marked. A
- * minor collection marks only young cells and frees only young ones; a
- * major one marks every collectable cell. Neither walks the pinned cells:
- * the remembered set holds the old cells written since the last collection
- * (they may reach a young cell), and the pinned holders the pinned cells
- * that hold a collectable one (only a major collection needs them). Every store of a cell into
- * a cell goes through gcWrite() (the write barrier), which keeps that set.
- * ZEPRA_GC_MINOR=0 makes every collection full (as in 1.4e: every pinned
- * cell traced); ZEPRA_GC_CHECK=1 checks each collection against a full mark.
+ * Young and old: a cell that survives a collection is old and stays marked.
+ * A minor collection marks and frees only young cells; a major one marks
+ * everything. The remembered set holds the old cells written since the last
+ * collection (they may reach a young cell). Every store of a cell into a
+ * cell goes through gcWrite() (the write barrier), which keeps that set.
+ * ZEPRA_GC_MINOR=0 makes every collection major; ZEPRA_GC_CHECK=1 checks
+ * each collection against a full mark of its own.
  */
 
 #include <cstddef>
@@ -79,8 +77,6 @@ private:
 
     CellHeap* heap_ = nullptr;   // a collection's: keeps the remembered set
 
-    // While a cell's trace() runs: it holds a collectable or young cell
-    bool holdsCollectable_ = false;
     // Check mode (ZEPRA_GC_CHECK=1): a full mark into its own set that
     // aborts on a cell the collection's own mark missed
     std::unordered_set<const GCCell*>* checkSeen_ = nullptr;
@@ -119,18 +115,13 @@ public:
     /// True for a cell made with `new` and so known to its heap
     bool isGCRegistered() const { return heap_ != nullptr; }
 
-    /// A registered young cell becomes collectable: a collection frees it
-    /// once nothing reaches it. Unmarked cells are pinned (never freed).
-    void setGCCollectable() { if (heap_ && !gcMarked_) gcCollectable_ = true; }
-    bool isGCCollectable() const { return gcCollectable_; }
-
     /// The write barrier: call it whenever this cell starts holding `target`
     /// (a property, element, slot, captured value, entry, reaction...).
     /// Cheap for a young cell; an old one joins the remembered set.
     void gcWrite(const GCCell* target) const { if (gcMarked_ || !heap_) gcWriteSlow(target); }
     void gcWrite(const Value& target) const { if (gcMarked_ || !heap_) gcWriteSlow(target); }
 
-    /// Survived a collection (or is pinned and was seen by one)
+    /// Survived a collection
     bool isGCOld() const { return heap_ && gcMarked_; }
 
     /// Cells with a sweepWeak() override say so, so a collection visits
@@ -164,19 +155,14 @@ private:
     uint8_t gcList_ = 0;                // CellHeap::List
     mutable bool gcMarked_ : 1 = false;       // reached; stays set on old cells
     bool gcSwept_ : 1 = false;                // verify mode: swept, poisoned, never freed
-    bool gcCollectable_ : 1 = false;          // freed once unreachable; otherwise pinned
     mutable bool gcRemembered_ : 1 = false;   // in the heap's remembered set
-    mutable bool gcPinnedHolder_ : 1 = false; // pinned, holds a collectable cell
     bool gcWeakHolder_ : 1 = false;           // in the heap's list of old weak holders
 };
 
-/// Marks a cell just made with `new` collectable (see GCCell). Only for a
-/// cell nothing in C++ keeps without a root.
+/// Does nothing: every cell is collectable since step 1.4j. New code leaves
+/// it out; the calls left over go in a cleanup of their own.
 template<typename T>
-T* collectable(T* cell) {
-    if (cell) cell->setGCCollectable();
-    return cell;
-}
+T* collectable(T* cell) { return cell; }
 
 /// The cell a value holds (an object or a string), or null
 const GCCell* cellOf(const Value& value);
@@ -208,18 +194,9 @@ class RootSource {
 public:
     virtual void traceRoots(Tracer& tracer) const = 0;
 
-    /// True for a source that only ever holds pinned cells (a bytecode
-    /// chunk's constants, which only the compiler writes). Minor and major
-    /// collections skip it: a young pinned cell is traced from the young
-    /// list, an old one keeps its mark, and its collectable cells are
-    /// reached through the barrier. Kept on a list of their own, so those
-    /// collections do not even walk them.
-    bool holdsOnlyPinnedCells() const { return rootPinnedOnly_; }
-
 protected:
-    RootSource() : RootSource(false) {}
-    explicit RootSource(bool holdsOnlyPinnedCells);
-    RootSource(const RootSource& other) : RootSource(other.rootPinnedOnly_) {}
+    RootSource();
+    RootSource(const RootSource&) : RootSource() {}
     RootSource& operator=(const RootSource&) { return *this; }
     virtual ~RootSource();
     /// No root from now on: cells trace what it holds
@@ -230,7 +207,6 @@ private:
     RootSource* rootPrev_ = nullptr;
     RootSource* rootNext_ = nullptr;
     CellHeap* rootHeap_ = nullptr;
-    bool rootPinnedOnly_ = false;
 };
 
 /// Roots traced by a function: for holders with many fields (a VM)
@@ -326,14 +302,10 @@ public:
 
     /// Hands the tracer every registered root (VMs, GCRoots, holders)
     void traceRegisteredRoots(Tracer& tracer) const;
-    /// Without the sources that hold only pinned cells (minor and major)
-    void traceRootsHoldingCollectable(Tracer& tracer) const;
 
     enum class Kind : uint8_t {
         Minor,  // young cells only
-        Major,  // every collectable cell; pinned cells through the remembered set
-        Full,   // every cell traced, as in 1.4e; rebuilds the remembered set
-        Realm,  // from the registered roots only: frees pinned cells too
+        Major,  // every cell
     };
     static const char* kindLabel(Kind kind);
 
@@ -350,14 +322,13 @@ public:
     };
 
     /**
-     * @brief Frees the collectable cells nothing reaches
+     * @brief Frees the cells nothing reaches
      *
-     * Marks from the registered roots, the remembered set and the young
-     * pinned cells (Full: every pinned cell), lets live cells drop dead weak
-     * entries, then runs the destructors of all dead cells before freeing
-     * any of them, so no destructor sees freed memory. Minor frees only
-     * young cells. Only at a task boundary or a safepoint: no C++ frame holds
-     * a JS value.
+     * Marks from the registered roots (Minor: and the remembered set), lets
+     * live cells drop dead weak entries, then runs the destructors of all
+     * dead cells before freeing any of them, so no destructor sees freed
+     * memory. Minor frees only young cells. Only at a task boundary or a
+     * safepoint: no C++ frame holds a JS value.
      *
      * With `deferFinalize` the dead cells are only unlinked: their
      * destructors run, and their memory is freed, in slices at the next
@@ -370,8 +341,7 @@ public:
      * @brief Verify mode (ZEPRA_GC_VERIFY=1): marks from the registered roots
      * and sweeps every cell not reached by poisoning it, never freeing it
      *
-     * Every registered cell counts as collectable here, so a missing root
-     * shows up: reaching a swept cell again aborts and names its kind, and in
+     * A missing root shows up: reaching a swept cell again aborts and names its kind, and in
      * an ASan build any use of one is reported as use-after-poison.
      */
     Collection collectForVerify();
@@ -406,13 +376,13 @@ public:
     static constexpr double kFinalizeSliceMs = 1.0;
 
     /// Minor collections are on unless ZEPRA_GC_MINOR=0, which makes every
-    /// collection Full; tests may switch it
+    /// collection Major; tests may switch it
     bool minorEnabled() const { return minor_; }
     void setMinorEnabled(bool on) { minor_ = on; }
     static constexpr size_t kNurseryBytes = 8u << 20;
 
     /// Check mode (ZEPRA_GC_CHECK=1): after its own mark, every collection
-    /// runs a full mark and aborts on a collectable cell it would have freed
+    /// runs a full mark and aborts on a cell it would have freed
     /// that the full mark reaches, naming the holder (a missing barrier)
     bool checkEnabled() const { return check_; }
     void setCheckEnabled(bool on) { check_ = on; }
@@ -420,8 +390,8 @@ public:
     /**
      * @brief A realm (a page's or worker's VM) on this thread is gone
      *
-     * Its pinned cells (interfaces, prototypes, compiled code) are now
-     * garbage, which no other collection frees: collectClosedRealms() does.
+     * Its cells (interfaces, prototypes, compiled code) are garbage now, but
+     * no allocation may bring the next major: collectClosedRealms() does it.
      */
     void realmClosed() { realmClosed_ = true; }
     bool hasClosedRealm() const { return realmClosed_; }
@@ -430,8 +400,7 @@ public:
      * @brief Frees what closed realms left behind; the host calls it from
      * its event loop, when no script runs
      *
-     * A Realm collection marks from the registered roots alone, as verify
-     * mode does, and frees every cell not reached, pinned or not. The
+     * A major collection with nothing on the stack. The dead cells'
      * destructors run in slices of `budgetMs`: call it again until it
      * returns true (nothing left to do). `freed`, if given, is set when this
      * call finished the work, so the host can hand free pages back.
@@ -440,7 +409,6 @@ public:
 
     /// What the barrier and the remembered set look like now
     size_t rememberedCount() const { return remembered_.size(); }
-    size_t pinnedHolderCount() const { return pinnedHolders_.size(); }
     size_t youngCount() const { return listCount_[Young]; }
     size_t barrierHitsOnUnregistered() const { return byValueWrites_; }
 
@@ -475,7 +443,7 @@ private:
 
     friend class Tracer;
 
-    enum List : uint8_t { Young = 0, Old = 1, Pinned = 2, kLists = 3 };
+    enum List : uint8_t { Young = 0, Old = 1, kLists = 2 };
 
     void link(GCCell* cell, size_t size);
     void unlink(GCCell* cell);
@@ -485,32 +453,28 @@ private:
     void unlinkRoot(RootSource* root);
     template<typename F> void forEachCell(F&& f);
     void remember(const GCCell* cell);
-    void holdsCollectable(const GCCell* cell, bool holds);
     void forget(const GCCell* cell);
-    void afterTrace(const GCCell* cell, bool holdsCollectable);
-    void unstick();  // clears every mark: the next collection must be Full
+    void unstick();  // clears every mark: the next collection must be Major
     void boundary(bool atSafepoint);
     static bool isYoung(const GCCell* c) { return c->gcList_ == Young; }
-    void check(Kind kind);
+    void check();
 
     RootSource* firstRoot_ = nullptr;
-    RootSource* firstPinnedRoot_ = nullptr;  // sources holding only pinned cells
     unsigned boundaries_ = 0;
     unsigned safepoints_ = 0;
     bool freeing_ = true;
     bool minor_ = true;
     bool safepoints_on_ = true;
     bool check_ = false;
-    bool realmClosed_ = false;      // a Realm collection is due
+    bool realmClosed_ = false;      // a closed realm's cells are to be freed
     bool realmFinalizing_ = false;  // it ran; its destructors are not done
-    bool needFull_ = false;  // marks were cleared, or a by-value cell was written
+    bool needMajor_ = false;  // marks were cleared, or a by-value cell was written
     size_t trigger_ = kMinTriggerBytes;
     size_t allocatedSince_ = 0;
     size_t allocatedTotal_ = 0;
     size_t allocatedSinceMajor_ = 0;
     size_t byValueWrites_ = 0;
     std::unordered_set<const GCCell*> remembered_;      // written since the last collection
-    std::unordered_set<const GCCell*> pinnedHolders_;   // pinned cells holding collectable ones
     std::unordered_set<GCCell*> weakHolders_;  // old cells that hold weak entries
     size_t collections_ = 0;
     size_t freedCells_ = 0;
@@ -527,8 +491,8 @@ private:
     bool finalizing_ = false;
 
     mutable std::mutex mutex_;
-    GCCell* heads_[kLists] = {nullptr, nullptr, nullptr};
-    size_t listCount_[kLists] = {0, 0, 0};
+    GCCell* heads_[kLists] = {nullptr, nullptr};
+    size_t listCount_[kLists] = {0, 0};
     size_t count_ = 0;
     size_t bytes_ = 0;
 };

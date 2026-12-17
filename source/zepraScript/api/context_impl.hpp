@@ -12,7 +12,6 @@
 #include "runtime/objects/value.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/execution/Sandbox.h"
-#include "heap/gc_heap.hpp"
 #include "frontend/source_code.hpp"
 #include "frontend/parser.hpp"
 #include "frontend/syntax_checker.hpp"
@@ -35,22 +34,18 @@ public:
     explicit ContextImpl(IsolateImpl* isolate)
         : isolate_(isolate)
         , globalObject_(new Runtime::Object(Runtime::ObjectType::Global))
-        , gcHeap_(std::make_unique<Runtime::GCHeap>())
         , sandbox_(Runtime::SandboxConfig::browser())
         , resourceMonitor_(std::make_unique<Runtime::ResourceMonitor>(sandbox_.limits))
         , vm_(std::make_unique<Runtime::VM>(nullptr))
         , domDocument_(std::make_unique<Zepra::WebCore::Mini::DOMDocument>())
         , jsDomBridge_(std::make_unique<Zepra::Bridge::JSDOMBridge>())
     {
-        vm_->setGCHeap(gcHeap_.get());
         vm_->setSandbox(resourceMonitor_.get());
         initializeGlobals();
         initializeDOMBridge();
     }
 
-    ~ContextImpl() override {
-        delete globalObject_;
-    }
+    ~ContextImpl() override = default;
 
     Result<Runtime::Value> evaluate(std::string_view source,
                                     std::string_view filename) override {
@@ -125,8 +120,7 @@ private:
     }
 
     IsolateImpl* isolate_;
-    Runtime::Object* globalObject_;
-    std::unique_ptr<Runtime::GCHeap> gcHeap_;
+    Runtime::GCRoot<Runtime::Object> globalObject_;
     Runtime::SandboxConfig sandbox_;
     std::unique_ptr<Runtime::ResourceMonitor> resourceMonitor_;
     std::unique_ptr<Runtime::VM> vm_;

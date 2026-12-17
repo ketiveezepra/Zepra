@@ -14,6 +14,8 @@
 #pragma once
 
 #include "browser/dom.hpp"
+#include "runtime/objects/gc_cell.hpp"
+#include "runtime/objects/value.hpp"
 #include <functional>
 #include <memory>
 #include <string>
@@ -40,9 +42,12 @@ public:
     void attribute(DOMElement* element, const std::string& name, const std::string* oldValue) override;
     void characterData(DOMNode* node, const std::string& oldValue) override;
 
-    /// Every observer and its pending records (an observer is never
-    /// dropped once made)
+    /// The observers at work (observing a node, or with records to deliver).
+    /// The others live as long as a script holds them
     void traceRoots(Zepra::Runtime::Tracer& tracer) const;
+    /// A collection found observers dead: drop them
+    void sweepWeak(const Zepra::Runtime::WeakSweep& sweep);
+    size_t count() const { return observers_.size(); }
 
 private:
     struct Options {
@@ -57,7 +62,7 @@ private:
     };
     struct Observer {
         Zepra::Runtime::Object* object = nullptr;
-        Zepra::Runtime::Function* callback = nullptr;
+        Zepra::Runtime::Value callback;   // a function; lives as long as `object`
         std::vector<Registration> registrations;
         std::vector<Zepra::Runtime::Value> records;
     };

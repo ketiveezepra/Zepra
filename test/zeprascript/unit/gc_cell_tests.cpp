@@ -2,8 +2,8 @@
  * @file gc_cell_tests.cpp
  * @brief Cell registration, tracing and the dry run (beta plan step 1.4a)
  *
- * Nothing is freed yet: the dry run marks from the roots a test gives it and
- * reports which cells a collection would free.
+ * The dry run marks from the roots a test gives it and reports which cells a
+ * collection would free; the later parts test the collector itself.
  */
 
 #include <gtest/gtest.h>
@@ -367,8 +367,8 @@ TEST_F(GCVerifyDeathTest, WeakEntriesAndRefsDropDeadCells) {
 }
 
 // =============================================================================
-// Freeing (step 1.4e): collectable cells nothing reaches are freed at task
-// boundaries; pinned cells are roots. All destructors run before any free.
+// Freeing (steps 1.4e and 1.4j): cells nothing reaches are freed at task
+// boundaries. All destructors run before any free.
 // =============================================================================
 
 namespace gctest {
@@ -403,12 +403,12 @@ struct Finalized : public Object {
 
 using gctest::Finalized;
 
-TEST(GCFreeing, FreesUnreachableCollectableCellsAndKeepsTheRest) {
+TEST(GCFreeing, FreesWhatNoRootReaches) {
     Finalized::reset();
-    auto* pinned = new Finalized();                       // never freed: a root
-    auto* keptByPinned = collectable(new Finalized());
-    pinned->peer = keptByPinned;
+    auto* unrooted = new Finalized();  // held by this C++ local alone
+    auto* heldByRooted = new Finalized();
     auto* rooted = collectable(new Finalized());
+    rooted->peer = heldByRooted;
     GCRoot<Finalized> root(rooted);
     auto* garbage = collectable(new Finalized());
     auto* garbageCycle = collectable(new Finalized());
@@ -419,12 +419,12 @@ TEST(GCFreeing, FreesUnreachableCollectableCellsAndKeepsTheRest) {
     EXPECT_GE(run.swept, 2u);
     EXPECT_TRUE(Finalized::wasDestroyed(garbage));
     EXPECT_TRUE(Finalized::wasDestroyed(garbageCycle));
-    EXPECT_FALSE(Finalized::wasDestroyed(pinned));
-    EXPECT_FALSE(Finalized::wasDestroyed(keptByPinned));
+    EXPECT_TRUE(Finalized::wasDestroyed(unrooted)) << "no cell is pinned (1.4j)";
+    EXPECT_FALSE(Finalized::wasDestroyed(heldByRooted));
     EXPECT_FALSE(Finalized::wasDestroyed(rooted));
-    EXPECT_EQ(keptByPinned->mark, 0x5EED);
+    EXPECT_EQ(heldByRooted->mark, 0x5EED);
     EXPECT_EQ(rooted->mark, 0x5EED);
-    EXPECT_TRUE(CellHeap::current().contains(keptByPinned));
+    EXPECT_TRUE(CellHeap::current().contains(heldByRooted));
 }
 
 TEST(GCFreeing, EveryFinalizerRunsBeforeAnyCellIsFreed) {
@@ -522,7 +522,7 @@ struct CheckedHeap {
     CheckedHeap() {
         heap.setCheckEnabled(true);
         heap.setMinorEnabled(true);
-        heap.collect(CellHeap::Kind::Full);  // everything there now is old
+        heap.collect(CellHeap::Kind::Major);  // everything there now is old
     }
     ~CheckedHeap() {
         heap.setCheckEnabled(check);
@@ -566,18 +566,17 @@ TEST_F(GCCellScript, TheBarrierKeepsWhatOldCellsWereGiven) {
         "var f = (function () { var c = null; return function (x) { if (x) c = x; return c; }; })();"
         "class P { #x = null; set(v) { this.#x = v; } get() { return this.#x; } }; var p = new P();"
         "var proto = {}; var child = Object.create(proto);");
-    heap.collect(CellHeap::Kind::Full);  // all of them old now
-    // Pinned holders too: a native Array the test pins
-    Array* pinned = new Array();
-    GCRoot<Array> pinnedRoot(pinned);
+    heap.collect(CellHeap::Kind::Major);  // all of them old now
+    // A native holder too
+    Array* held = new Array();
+    GCRoot<Array> heldRoot(held);
     heap.collect(CellHeap::Kind::Minor);
-    ASSERT_TRUE(pinned->isGCOld());
-    ASSERT_FALSE(pinned->isGCCollectable());
+    ASSERT_TRUE(held->isGCOld());
 
     run("o.k = {v: 1}; a.push({v: 2}); m.set('k', {v: 3}); s.add({v: 4});"
         "wm.set(key, {v: 5}); f({v: 6}); p.set({v: 7}); Object.setPrototypeOf(child, {v: 8});"
         "var young = {v: 9};");
-    pinned->push(vm_.getGlobal("young"));
+    held->push(vm_.getGlobal("young"));
     run("young = null;");
     bool stressed = CellHeap::stressInterval() != 0;  // collections ran in between
     if (!stressed) EXPECT_GT(heap.rememberedCount(), 0u);
@@ -589,7 +588,7 @@ TEST_F(GCCellScript, TheBarrierKeepsWhatOldCellsWereGiven) {
     run("var sum = o.k.v + a[0].v + m.get('k').v + s.values().next().value.v + wm.get(key).v"
         " + f().v + p.get().v + Object.getPrototypeOf(child).v;");
     EXPECT_EQ(vm_.getGlobal("sum").asNumber(), 36);
-    Value kept = pinned->get(0u);
+    Value kept = held->get(0u);
     ASSERT_TRUE(kept.isObject());
     EXPECT_EQ(kept.asObject()->get("v").asNumber(), 9);
     heap.collect(CellHeap::Kind::Major);
@@ -597,71 +596,59 @@ TEST_F(GCCellScript, TheBarrierKeepsWhatOldCellsWereGiven) {
 }
 
 // What a minor collection walks is the young cells and the remembered set,
-// however many pinned cells there are: pauses no longer grow with the heap
-TEST(GCMinor, PinnedCellsAreNotWalked) {
+// however many old cells there are: pauses do not grow with the heap
+TEST(GCMinor, OldCellsAreNotWalked) {
     if (CellHeap::verifyMode()) GTEST_SKIP();
     CheckedHeap checked;
     CellHeap& heap = checked.heap;
     heap.setCheckEnabled(false);  // the check is a full mark: not what is measured
-    std::vector<Object*> pinned;
+    GCRoot<Object> head;
     for (int i = 0; i < 100000; ++i) {
         auto* o = new Object();
-        if (!pinned.empty()) o->set("next", Value::object(pinned.back()));
-        pinned.push_back(o);
+        if (head) o->set("next", Value::object(head));
+        head = o;
     }
     heap.collect(CellHeap::Kind::Minor);  // seen once: old
-    for (int i = 0; i < 100; ++i) collectable(new Object());
+    for (int i = 0; i < 100; ++i) new Object();
 
     CellHeap::Collection minor = heap.collect(CellHeap::Kind::Minor);
     EXPECT_LT(minor.cells, 1000u) << "the sweep walked " << minor.cells << " cells";
     EXPECT_LT(minor.remembered, 1000u);
     EXPECT_GE(minor.swept, 100u);
-    CellHeap::Collection major = heap.collect(CellHeap::Kind::Major);
-    EXPECT_LT(major.cells, heap.cellCount() - 90000) << "a major walked the pinned cells";
-    for (Object* o : pinned) delete o;
+    head = nullptr;
+    EXPECT_GE(heap.collect(CellHeap::Kind::Major).swept, 100000u);
 }
 
-// A pinned cell stays remembered while it holds a collectable cell
-TEST(GCMinor, PinnedHoldersStayRememberedWhileTheyHoldCollectableCells) {
+// An old cell given a young one is remembered for one collection; after it,
+// both are old and a major finds one through the other
+TEST(GCMinor, OldHoldersAreRememberedUntilTheNextCollection) {
     if (CellHeap::verifyMode()) GTEST_SKIP();
     CheckedHeap checked;
     CellHeap& heap = checked.heap;
     Finalized::reset();
-    auto* holder = new Object();  // pinned
+    GCRoot<Object> holder(new Object());
     heap.collect(CellHeap::Kind::Minor);
-    auto* held = collectable(new Finalized());
+    auto* held = new Finalized();
     holder->set("held", Value::object(held));
-    EXPECT_GT(heap.rememberedCount(), 0u);
+    EXPECT_EQ(heap.rememberedCount(), 1u);
     heap.collect(CellHeap::Kind::Minor);
-    EXPECT_EQ(heap.rememberedCount(), 0u);  // emptied by every collection
-    EXPECT_GT(heap.pinnedHolderCount(), 0u);  // the holder: for majors
+    EXPECT_EQ(heap.rememberedCount(), 0u);
     heap.collect(CellHeap::Kind::Major);
     heap.collect(CellHeap::Kind::Minor);
     EXPECT_FALSE(Finalized::wasDestroyed(held));
     holder->set("held", Value::undefined());
+    heap.collect(CellHeap::Kind::Minor);
+    EXPECT_FALSE(Finalized::wasDestroyed(held));  // old: only a major frees it
     heap.collect(CellHeap::Kind::Major);
     EXPECT_TRUE(Finalized::wasDestroyed(held));
-    heap.collect(CellHeap::Kind::Minor);
-    // An old collectable cell stored into a pinned one later: majors trace it
-    Finalized::reset();  // `late` may reuse `held`'s address
-    auto* late = collectable(new Finalized());
-    GCRoot<Finalized> lateRoot(late);
-    heap.collect(CellHeap::Kind::Minor);  // late is old now
-    lateRoot = nullptr;
-    holder->set("late", Value::object(late));
-    heap.collect(CellHeap::Kind::Major);
-    EXPECT_FALSE(Finalized::wasDestroyed(late));
-    size_t holders = heap.pinnedHolderCount();
-    delete holder;  // a deleted holder leaves the set
-    EXPECT_EQ(heap.pinnedHolderCount(), holders - 1);
 }
 
-TEST(GCMinor, TheOffSwitchAndByValueWritesMakeCollectionsFull) {
+TEST(GCMinor, TheOffSwitchAndByValueWritesMakeCollectionsMajor) {
     if (CellHeap::verifyMode()) GTEST_SKIP();
     CheckedHeap checked;
     CellHeap& heap = checked.heap;
     heap.setMinorEnabled(false);
-    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Full);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Major);
     heap.setMinorEnabled(true);
     EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Minor);
 
@@ -670,12 +657,12 @@ TEST(GCMinor, TheOffSwitchAndByValueWritesMakeCollectionsFull) {
     size_t hits = heap.barrierHitsOnUnregistered();
     holder->inner.set("x", Value::object(collectable(new Object())));
     EXPECT_EQ(heap.barrierHitsOnUnregistered(), hits + 1);
-    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Full);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Major);
     EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Minor);
 
     // So does a dry run, which clears the marks old cells keep
     heap.dryRun(nullptr);
-    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Full);
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Major);
 }
 
 // The mutation check: a store that skips the barrier is caught by check mode
@@ -685,7 +672,7 @@ TEST_F(GCMinorDeathTest, AStoreWithoutTheBarrierIsCaught) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_DEATH({
         CheckedHeap checked;
-        auto* holder = new Finalized();  // pinned
+        GCRoot<Finalized> holder(new Finalized());
         checked.heap.collect(CellHeap::Kind::Minor);
         holder->peer = collectable(new Finalized());  // no gcWrite()
         checked.heap.collect(CellHeap::Kind::Minor);
@@ -840,6 +827,24 @@ TEST_F(GCCellScript, HostTasksCollectAtSafepoints) {
     EXPECT_NE(r.find(",0/5,0/a"), std::string::npos) << r;
 }
 
+// What callTask is given may be held by its C++ caller alone: the boundary
+// it starts with must not free it
+TEST_F(GCCellScript, HostTasksKeepWhatTheyAreCalledWith) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    run("var make = function () { return function (a) { return this.n + a.n; }; }; 0;");
+    auto* fn = static_cast<Function*>(vm_.call(static_cast<Function*>(vm_.getGlobal("make").asObject()),
+                                               Value::undefined(), {}).asObject());
+    auto* self = new Object();
+    self->set("n", Value::number(40));
+    auto* arg = new Object();
+    arg->set("n", Value::number(2));
+    const size_t collections = heap.collections();
+    while (heap.allocatedSinceCollection() < CellHeap::kNurseryBytes) new Object();  // one is due
+    EXPECT_EQ(vm_.callTask(fn, Value::object(self), {Value::object(arg)}).toNumber(), 42);
+    EXPECT_GT(heap.collections(), collections);
+}
+
 // A minor collection's weak step visits only young holders and the old
 // ones given a young cell since the last collection: those drop their dead
 // young entries, and keep the live ones
@@ -847,10 +852,8 @@ TEST(GCMinor, OldWeakHoldersDropDeadYoungEntries) {
     if (CellHeap::verifyMode()) GTEST_SKIP();
     CheckedHeap checked;
     CellHeap& heap = checked.heap;
-    auto* map = new Zepra::Builtins::WeakMapObject();  // pinned: never freed
-    auto* set = new Zepra::Builtins::WeakSetObject();
-    std::vector<double> cleaned;
-    auto* registry = new FinalizationRegistry([&cleaned](Value held) { cleaned.push_back(held.toNumber()); });
+    GCRoot<Zepra::Builtins::WeakMapObject> map(new Zepra::Builtins::WeakMapObject());
+    GCRoot<Zepra::Builtins::WeakSetObject> set(new Zepra::Builtins::WeakSetObject());
     heap.collect(CellHeap::Kind::Minor);  // now old
     ASSERT_TRUE(map->isGCOld());
 
@@ -860,8 +863,7 @@ TEST(GCMinor, OldWeakHoldersDropDeadYoungEntries) {
     map->set(live, Value::number(2));
     set->add(dead);
     set->add(live);
-    registry->registerTarget(dead, Value::number(3));
-    EXPECT_GE(heap.rememberedCount(), 3u);
+    EXPECT_GE(heap.rememberedCount(), 2u);
 
     heap.collect(CellHeap::Kind::Minor);
     EXPECT_TRUE(Finalized::wasDestroyed(dead));
@@ -869,8 +871,6 @@ TEST(GCMinor, OldWeakHoldersDropDeadYoungEntries) {
     EXPECT_FALSE(set->has(reinterpret_cast<Object*>(dead)));
     EXPECT_TRUE(map->has(live.get()));
     EXPECT_TRUE(set->has(live.get()));
-    registry->cleanupSome();
-    EXPECT_EQ(cleaned, std::vector<double>{3});
 }
 
 // =============================================================================
@@ -912,39 +912,118 @@ TEST_F(GCCellScript, BuiltinResultsAreFreed) {
     for (const Family& f : families) {
         SCOPED_TRACE(f.name);
         run(std::string("function probe(i) { ") + f.body + " }");
-        heap.collect(CellHeap::Kind::Full);
+        heap.collect(CellHeap::Kind::Major);
         size_t before = heap.cellCount();
         size_t freedBefore = heap.freedCells();
         run("var last; for (var i = 0; i < 2000; i++) last = probe(i);");
         EXPECT_EQ(vm_.getGlobal("last").toString(), f.expect);
-        heap.collect(CellHeap::Kind::Full);
+        heap.collect(CellHeap::Kind::Major);
         EXPECT_LT(heap.cellCount(), before + 50) << "kept " << heap.cellCount() - before << " cells";
         EXPECT_GT(heap.freedCells() - freedBefore, 2000u);
     }
 }
 
-// A host constructor may keep `this` in C++: the object new made for it stays
-// pinned, called directly or through super(); one that returns an object of
-// its own leaves it unused, and it is freed
-TEST_F(GCCellScript, HostConstructorsKeepTheObjectTheyUse) {
+// A host constructor that keeps `this` in C++ needs a root for it, like any
+// other holder; without one the object goes when scripts let go of it
+TEST_F(GCCellScript, HostConstructorsRootTheObjectTheyKeep) {
     if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
     CellHeap& heap = CellHeap::current();
-    static std::vector<const GCCell*> kept;
-    kept.clear();
-    vm_.setGlobal("Host", Value::object(new Function("Host", [](const FunctionCallInfo& info) {
-        kept.push_back(info.thisValue().asObject());  // held in C++ only
+    static std::vector<const GCCell*> made;
+    made.clear();
+    GCRoot<Object> kept;
+    vm_.setGlobal("Rooted", Value::object(new Function("Rooted", [&kept](const FunctionCallInfo& info) {
+        made.push_back(kept = info.thisValue().asObject());
         return Value::undefined();
     }, 0)));
-    vm_.setGlobal("Own", Value::object(new Function("Own", [](const FunctionCallInfo& info) {
-        kept.push_back(info.thisValue().asObject());
-        return Value::object(collectable(new Object()));
+    vm_.setGlobal("Unrooted", Value::object(new Function("Unrooted", [](const FunctionCallInfo& info) {
+        made.push_back(info.thisValue().asObject());
+        return Value::undefined();
     }, 0)));
-    run("class Sub extends Host {} new Host(); new Sub(); new Own();");
-    ASSERT_EQ(kept.size(), 3u);
-    heap.collect(CellHeap::Kind::Full);
-    EXPECT_TRUE(heap.contains(kept[0]));
-    EXPECT_TRUE(heap.contains(kept[1]));
-    EXPECT_FALSE(heap.contains(kept[2])) << "unused by Own, nothing keeps it";
+    run("class Sub extends Rooted {} new Sub(); new Unrooted(); 0;");
+    ASSERT_EQ(made.size(), 2u);
+    heap.collect(CellHeap::Kind::Major);
+    EXPECT_TRUE(heap.contains(made[0]));
+    EXPECT_FALSE(heap.contains(made[1]));
+    kept = nullptr;
+    heap.collect(CellHeap::Kind::Major);
+    EXPECT_FALSE(heap.contains(made[0]));
+}
+
+// WeakMap, WeakSet, WeakRef and FinalizationRegistry hold their targets
+// weakly (step 1.4j): entries go with their keys, and the callback gets the
+// held value of each target that died, once
+TEST_F(GCCellScript, WeakCollectionsLetTheirTargetsGo) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    run("var wm = new WeakMap(), ws = new WeakSet(), refs = [], cleaned = [];"
+        "var fr = new FinalizationRegistry(function (held) { cleaned.push(held); if (held === 1) throw new Error('x'); });"
+        "var key = {name: 'kept'}; wm.set(key, {back: key}); ws.add(key); var keyRef = new WeakRef(key);"
+        "fr.register(key, 'key');");
+    heap.collect(CellHeap::Kind::Major);
+    const size_t before = heap.cellCount();
+    run("(function () { for (var i = 0; i < 5000; i++) { var k = {i: i}; wm.set(k, {k: k, pad: [i, i]}); ws.add(k); }"
+        " for (var j = 0; j < 3; j++) { var t = {j: j}; refs.push(new WeakRef(t)); fr.register(t, j, t); }"
+        " var u = {}; fr.register(u, 'unregistered', u); fr.unregister(u); })(); 0;");
+    heap.collect(CellHeap::Kind::Major);
+    heap.collect(CellHeap::Kind::Major);
+    EXPECT_LT(heap.cellCount(), before + 60) << "entries outlived their keys";
+    for (int i = 0; i < 3; ++i) vm_.runMicrotasks();
+    run("var alive = refs.filter(function (r) { return r.deref() !== undefined; }).length;"
+        "var r = alive + '|' + cleaned.sort().join() + '|' + (wm.get(key).back === key) + '|' + ws.has(key)"
+        " + '|' + (keyRef.deref() === key);");
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "0|0,1,2|true|true|true");
+    run("key = null;");
+    heap.collect(CellHeap::Kind::Major);
+    for (int i = 0; i < 2; ++i) vm_.runMicrotasks();
+    run("var r2 = String(keyRef.deref()) + '|' + cleaned.length + '|' + cleaned.includes('key');");
+    EXPECT_EQ(vm_.getGlobal("r2").toString(), "undefined|4|true");
+}
+
+// An old registry and an old WeakRef holder learn of a young target's death
+// from a minor collection: the barrier brings them to its weak step
+TEST_F(GCCellScript, MinorCollectionsReachAnOldRegistry) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled() || !CellHeap::current().minorEnabled()) {
+        GTEST_SKIP();
+    }
+    CellHeap& heap = CellHeap::current();
+    run("var cleaned = []; var fr = new FinalizationRegistry(function (held) { cleaned.push(held); });");
+    heap.collect(CellHeap::Kind::Major);
+    run("(function () { fr.register({}, 'young'); })(); 0;");
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).kind, CellHeap::Kind::Minor);
+    vm_.runMicrotasks();
+    run("var r = cleaned.join();");
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "young");
+}
+
+// A WeakRef's target, once made or handed out, outlives the collections of
+// its own job (ClearKeptObjects), and goes afterwards
+TEST_F(GCCellScript, WeakRefTargetsLastTheirJob) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    run("function churn() { var a; for (var i = 0; i < 300000; i++) a = {i: i, s: [i]}; return a.i; }");
+    const size_t before = heap.collections();
+    run("var ref = new WeakRef({a: 7}); churn(); var r = ref.deref() === undefined ? 'gone' : ref.deref().a;"
+        "churn(); r += '|' + (ref.deref() !== undefined);");
+    EXPECT_GT(heap.collections(), before + 1) << "the script should have met collections";
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "7|true");
+    heap.collect(CellHeap::Kind::Major);
+    run("r = String(ref.deref());");
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "undefined");
+}
+
+TEST_F(GCCellScript, WeakRefAndRegistryCheckTheirArguments) {
+    run("function kind(f) { try { f(); return 'ok'; } catch (e) { return e instanceof TypeError ? 'T' : String(e); } }"
+        "var fr = new FinalizationRegistry(function () {}), o = {};"
+        "var r = [() => WeakRef(o), () => new WeakRef(1), () => new WeakRef(), () => WeakRef.prototype.deref.call(o),"
+        " () => FinalizationRegistry(function () {}), () => new FinalizationRegistry(o), () => fr.register(1, 2),"
+        " () => fr.register(o, o), () => fr.register(o, 1, 1), () => fr.unregister(), () => fr.register(o, 1, o),"
+        " () => new WeakRef(Symbol('s'))].map(kind).join();"
+        "class R extends WeakRef { own() { return this.deref() === o; } }"
+        "r += '|' + new R(o).own() + '|' + fr.unregister(o) + fr.unregister(o) + '|' + Object.keys(WeakRef.prototype).length"
+        " + '|' + Object.prototype.toString.call(new WeakRef(o)) + Object.prototype.toString.call(fr)"
+        " + '|' + fr.register.length + fr.unregister.length + '|' + ('cleanupSome' in fr);");
+    EXPECT_EQ(vm_.getGlobal("r").toString(),
+              "T,T,T,T,T,T,T,T,T,T,ok,ok|true|truefalse|0|[object WeakRef][object FinalizationRegistry]|21|false");
 }
 
 // typeof gives one string per type name: a hot loop makes no cells
@@ -1003,12 +1082,12 @@ TEST_F(GCCellScript, PromisesAndGeneratorsAreFreed) {
     for (const Family& f : families) {
         SCOPED_TRACE(f.name);
         run(std::string("var last; function probe(i) { ") + f.body + " }");
-        heap.collect(CellHeap::Kind::Full);
+        heap.collect(CellHeap::Kind::Major);
         size_t before = heap.cellCount();
         size_t freedBefore = heap.freedCells();
         run("for (var i = 0; i < " + std::to_string(rounds) + "; i++) probe(i);");
         if (!stress) EXPECT_EQ(vm_.getGlobal("last").toString(), f.expect);
-        heap.collect(CellHeap::Kind::Full);
+        heap.collect(CellHeap::Kind::Major);
         EXPECT_LT(heap.cellCount(), before + 50) << "kept " << heap.cellCount() - before << " cells";
         EXPECT_GT(heap.freedCells() - freedBefore, size_t(rounds));
     }
@@ -1022,7 +1101,7 @@ TEST_F(GCCellScript, RunningGeneratorsAreRoots) {
     if (!CellHeap::current().freeingEnabled()) GTEST_SKIP();
     CellHeap& heap = CellHeap::current();
     vm_.setGlobal("collect", Value::object(new Function("collect", [&heap](const FunctionCallInfo&) {
-        heap.collect(CellHeap::Kind::Full);
+        heap.collect(CellHeap::Kind::Major);
         return Value::undefined();
     }, 0)));
     run("var got; async function f(a) { var x = {v: a}; collect(); var y = await x.v; collect(); return y + x.v; }"

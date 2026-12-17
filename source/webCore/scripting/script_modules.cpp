@@ -295,7 +295,7 @@ Value ScriptContext::loadModule(const std::string& key, const std::string& baseU
         throw ThrownException(error);
     }
 
-    Object* ns = record->ns;
+    Object* ns = record->ns;   // moduleStore_ keeps it
     auto* importFn = createNativeFunction("import", [this, baseUrl](Context*, const std::vector<Value>& args) -> Value {
         return importModule(args.empty() ? std::string() : args[0].toString(), baseUrl);
     }, 1);

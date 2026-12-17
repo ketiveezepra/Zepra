@@ -20,7 +20,6 @@
 #include "ModuleLinker.h"
 #include "ModuleNamespace.h"
 #include "runtime/objects/value.hpp"
-#include "heap/GCController.h"
 #include <future>
 #include <optional>
 
@@ -73,19 +72,11 @@ struct ModuleCapability {
 
 class ModuleGCRoots {
 public:
-    explicit ModuleGCRoots(GC::GCController* gc) : gc_(gc) {}
-    
     /**
      * @brief Register module namespace as GC root
      */
     void registerNamespace(ModuleNamespace* ns) {
         namespaces_.push_back(ns);
-        // Register with GC as root
-        if (gc_) {
-            gc_->addRoot(ns, [](void* root, auto& marker) {
-                static_cast<ModuleNamespace*>(root)->markReferences(marker);
-            });
-        }
     }
     
     /**
@@ -93,11 +84,6 @@ public:
      */
     void registerEnvironment(ModuleEnvironmentRecord* env) {
         environments_.push_back(env);
-        if (gc_) {
-            gc_->addRoot(env, [](void* root, auto& marker) {
-                static_cast<ModuleEnvironmentRecord*>(root)->markReferences(marker);
-            });
-        }
     }
     
     /**
@@ -119,7 +105,6 @@ public:
     }
     
 private:
-    GC::GCController* gc_;
     std::vector<ModuleNamespace*> namespaces_;
     std::vector<ModuleEnvironmentRecord*> environments_;
 };
@@ -132,7 +117,7 @@ class ModuleExecutor {
 public:
     using EvalCallback = std::function<Runtime::Value(ModuleRecord*, ModuleEnvironmentRecord*)>;
     
-    ModuleExecutor(ModuleLinker* linker, GC::GCController* gc = nullptr);
+    explicit ModuleExecutor(ModuleLinker* linker);
     
     // =========================================================================
     // Execution

@@ -178,7 +178,8 @@ public:
      * @brief Execute JavaScript code
      * @param source The JavaScript source code
      * @param filename Optional filename for error messages
-     * @return The result value or an exception
+     * @return The result value or an exception. An object or string in it is
+     * kept only until the next script runs: store it on a global to keep it
      */
     virtual Result<Value> evaluate(std::string_view source, 
                                    std::string_view filename = "<eval>") = 0;
