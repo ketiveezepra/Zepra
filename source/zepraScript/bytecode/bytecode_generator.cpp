@@ -154,16 +154,6 @@ size_t BytecodeChunk::disassembleInstruction(size_t offset) const {
 
 namespace {
 
-// Compiled function bodies live as long as the process: closures made from
-// them can outlive the script that defined them (timers, event handlers),
-// and nothing yet tracks when the last closure of a body is collected.
-void retainChunk(std::unique_ptr<BytecodeChunk> chunk) {
-    static std::mutex mutex;
-    static std::vector<std::unique_ptr<BytecodeChunk>> chunks;
-    std::lock_guard<std::mutex> lock(mutex);
-    chunks.push_back(std::move(chunk));
-}
-
 // Parameters before the first one with a default or rest: the function's
 // `length`.
 size_t expectedArgumentCount(const std::vector<Frontend::FunctionParam>& params) {
@@ -1519,9 +1509,11 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
 
     stampSource(fnState.chunk);
     fnState.chunk.finish();
-    auto chunk = std::make_unique<BytecodeChunk>(std::move(fnState.chunk));
-    fn->setBytecodeChunk(chunk.get());
-    retainChunk(std::move(chunk));
+    // The function and its closures own the body and trace its constants: it
+    // is no root, or a page's functions would never go (they hold each other)
+    auto chunk = std::make_shared<BytecodeChunk>(std::move(fnState.chunk));
+    chunk->dropRoot();
+    fn->setBytecodeChunk(std::move(chunk));
 
     std::vector<Upvalue> upvalues = std::move(fnState.upvalues);
     current_ = fnState.enclosing;

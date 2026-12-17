@@ -34,6 +34,8 @@ public:
     BytecodeChunk() : Runtime::RootSource(true) {}
 
     void traceRoots(Runtime::Tracer& tracer) const override { tracer.values(constants_); }
+    /// For a function's body: the functions that own it trace its constants
+    void dropRoot() { unregisterRoot(); }
     
     // Bytecode manipulation
     void write(uint8_t byte, uint32_t line = 0);

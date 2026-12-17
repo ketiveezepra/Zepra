@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <deque>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -70,12 +71,19 @@ public:
     void tick(double nowMs);
     /// The events queued since the last call, in order
     std::vector<CSSAnimationEvent> takeEvents();
+    /// One at a time, so that a target destroyed by an earlier event's
+    /// listener is never handed out; false when none is queued
+    bool nextEvent(CSSAnimationEvent& event);
+    size_t queuedEvents() const { return events_.size(); }
     /// Anything to sample on the next frame
     bool active() const;
     /// Forgets every element (a new document); touches none of them
     void clear();
     /// Forgets one element (it is being destroyed)
-    void forget(const DOMElement* element) { states_.erase(const_cast<DOMElement*>(element)); }
+    void forget(const DOMElement* element) {
+        states_.erase(const_cast<DOMElement*>(element));
+        std::erase_if(events_, [element](const CSSAnimationEvent& e) { return e.target == element; });
+    }
 
 private:
     struct Keyframe {
@@ -114,7 +122,7 @@ private:
     void sample(DOMElement* element, ElementState& state, double nowMs);
 
     std::unordered_map<DOMElement*, ElementState> states_;
-    std::vector<CSSAnimationEvent> events_;
+    std::deque<CSSAnimationEvent> events_;
     const DOMDocument* document_ = nullptr;
 };
 

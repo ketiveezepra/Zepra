@@ -98,6 +98,8 @@ public:
     struct Node;  // a parsed query or condition (media_query.cpp)
 
     static std::shared_ptr<MediaQueryList> parse(const std::string& text);
+    /// Forgets the lists that are gone (a closed page's); returns how many live
+    static size_t dropExpired();
     ~MediaQueryList();
 
     bool matches(const MediaEnvironment& env) const;

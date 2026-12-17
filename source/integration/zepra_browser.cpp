@@ -496,6 +496,9 @@ static std::vector<StyledTextLine> g_styledLines;
 
 // Per-tab content cache (tab ID -> styled lines)
 #include <map>
+#if defined(__GLIBC__)
+#include <malloc.h>   // malloc_trim
+#endif
 static std::map<int, std::vector<StyledTextLine>> g_tabContentCache;
 
 // Link hit boxes for click detection
@@ -4737,7 +4740,10 @@ static void initLayoutEngine() {
     // element's cached style at once, so getComputedStyle() reads it anew
     // CSS animations and transitions run over time (CSSAnimationController)
     Zepra::WebCore::setCssAnimationsDriven(true);
-    Zepra::WebCore::setElementDestroyedListener([](DOMElement* element) { g_cssAnimations.forget(element); });
+    Zepra::WebCore::setElementDestroyedListener([](DOMElement* element) {
+        g_cssAnimations.forget(element);
+        ZepraBrowser::elementScrollOffsets().forget(element);
+    });
     Zepra::WebCore::setPaintOnlyChangeListener([](DOMElement* element) {
         if (g_cssEngine) g_cssEngine->invalidate(element);
     });
@@ -5419,6 +5425,36 @@ void renderSidebar() {
 }
 
 // Main render
+// A closed tab or an abandoned page leaves its script objects behind: frees
+// them once no page has closed for a moment (a row of tabs closed one after
+// another costs one collection). Then the fonts nothing uses any more go, and
+// the empty heap pages are given back.
+static void freeClosedPages() {
+    constexpr double kQuietMs = 500;
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    auto& fonts = nxfont::FontManager::instance();
+    static double collectAt = 0, tidyAt = 0;
+    if (tidyAt != 0 && g_frameTimeMs >= tidyAt) {
+        tidyAt = 0;
+        fonts.dropUnusedFonts();
+        Zepra::WebCore::MediaQueryList::dropExpired();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
+    if (heap.hasClosedRealm()) {
+        if (collectAt == 0) collectAt = g_frameTimeMs + kQuietMs;
+        if (g_frameTimeMs < collectAt) return;
+        collectAt = 0;
+    }
+    bool freed = false;
+    heap.collectClosedRealms(4.0, &freed);
+    if (!freed) return;
+    // Only now are all the closed pages done drawing
+    fonts.markFonts();
+    tidyAt = g_frameTimeMs + kQuietMs;
+}
+
 void render() {
   try {
     ZepraBrowser::LoadTrace::frameStart();
@@ -5625,15 +5661,21 @@ void render() {
             }
             // Scroll containers that moved (wheel, scrollbar, scrollTop):
             // `scroll` at the element, not bubbling
-            for (const DOMElement* element : ZepraBrowser::elementScrollOffsets().takeScrolled())
+            // (what a listener scrolls waits for the next frame)
+            auto& scrolls = ZepraBrowser::elementScrollOffsets();
+            for (size_t n = scrolls.queuedScrolls(); n > 0; --n) {
+                const DOMElement* element = scrolls.nextScrolled();
+                if (!element) break;
                 g_scriptContext->fireElementEvent(const_cast<DOMElement*>(element), "scroll");
+            }
         }
         g_scriptContext->runAnimationFrames();
         // CSS animations and transitions take this frame's values; their
         // events go out after (CSS Animations 1 §4.2: with the frame)
         if (g_layoutRoot) {
             g_cssAnimations.tick(g_frameTimeMs);
-            for (const auto& event : g_cssAnimations.takeEvents())
+            Zepra::WebCore::CSSAnimationEvent event;
+            for (size_t n = g_cssAnimations.queuedEvents(); n > 0 && g_cssAnimations.nextEvent(event); --n)
                 g_scriptContext->fireAnimationEvent(event.target, event.type, event.name, event.elapsedSeconds);
         }
         if (g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) {
@@ -5658,6 +5700,7 @@ void render() {
     fireLinkEvents();
     // localStorage changes reach the disk (at most once a second per origin)
     Zepra::WebCore::flushLocalStorage();
+    freeClosedPages();
     // A form submitted during the last script task
     if (!g_pendingSubmission.url.empty()) {
         PendingSubmission submission = std::move(g_pendingSubmission);

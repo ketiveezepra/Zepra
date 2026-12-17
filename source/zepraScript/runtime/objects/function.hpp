@@ -212,8 +212,10 @@ public:
     const BuiltinFn& builtinFunction() const { return builtin_; }
     
     // Bytecode access (for compiled functions)
-    const Bytecode::BytecodeChunk* bytecodeChunk() const { return bytecodeChunk_; }
-    void setBytecodeChunk(const Bytecode::BytecodeChunk* chunk) { bytecodeChunk_ = chunk; }
+    const Bytecode::BytecodeChunk* bytecodeChunk() const { return bytecodeChunk_.get(); }
+    /// The compiled body, shared by the function in its script's constants
+    /// and every closure made from it: it is freed with the last of them
+    void setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> chunk) { bytecodeChunk_ = std::move(chunk); }
     bool isCompiled() const { return bytecodeChunk_ != nullptr; }
     
     // Bound function access
@@ -286,7 +288,7 @@ private:
     const Frontend::ArrowFunctionExpr* arrowExpr_ = nullptr;
     
     // For bytecode-compiled functions
-    const Bytecode::BytecodeChunk* bytecodeChunk_ = nullptr;
+    std::shared_ptr<const Bytecode::BytecodeChunk> bytecodeChunk_;
     
     // For native functions
     NativeFn native_;

@@ -10,6 +10,7 @@
 
 #include "browser/dom.hpp"
 #include "html/html_parser.hpp"
+#include "runtime/objects/gc_cell.hpp"
 #include "scripting/script_context.hpp"
 
 #include <chrono>
@@ -429,4 +430,162 @@ TEST(Workers, NestedPageAndWorkerTimersInterleave) {
         0)JS");
     ASSERT_TRUE(page.pumpUntil("trail[trail.length - 1] === 'done'"));
     EXPECT_EQ(page.eval("trail.join()"), "1,3,5,done");
+}
+
+// =============================================================================
+// Closing a page (beta plan step 1.4i): its VM's objects are freed, whatever
+// was pending when it went
+// =============================================================================
+
+namespace {
+
+using Zepra::Runtime::CellHeap;
+
+// What the browser's event loop does after a page or worker is gone
+void freeClosedRealms() {
+    while (!CellHeap::current().collectClosedRealms()) {}
+}
+
+// The cells of a process with no page in it
+size_t cellsWithNoPage() {
+    { Page warmUp; }   // anything made once per process exists now
+    freeClosedRealms();
+    return CellHeap::current().cellCount();
+}
+
+bool canFree() { return CellHeap::current().freeingEnabled() && !CellHeap::verifyMode(); }
+
+// Leaves something waiting of every kind that holds script values
+const char* kBusyPage = R"JS(
+  var log = [], big = [];
+  for (var i = 0; i < 2000; i++) big.push({ n: i, f: function () { return big; } });
+  setTimeout(function () { log.push('late timer'); }, 100000);
+  setInterval(function () { log.push(big.length); }, 100000);
+  requestAnimationFrame(function () { log.push('frame'); });
+  fetch('/never.json').then(function (r) { log.push(r); });
+  var xhr = new XMLHttpRequest(); xhr.open('GET', '/never.txt');
+  xhr.onload = function () { log.push(xhr); }; xhr.send();
+  var s = document.createElement('script'); s.src = '/never.js';
+  s.onload = function () { log.push(s); }; document.head.appendChild(s);
+  var pending = new Promise(function () {}); pending.then(function () { log.push(big); });
+  (async function () { await pending; log.push('never'); })();
+  var gen = (function* () { yield big; yield log; })(); gen.next();
+  new MutationObserver(function (r) { log.push(r); }).observe(document.body, { childList: true, subtree: true });
+  new IntersectionObserver(function (r) { log.push(r); }).observe(document.body);
+  new ResizeObserver(function (r) { log.push(r); }).observe(document.body);
+  var detached = document.createElement('div'); detached.innerHTML = '<p><b>x</b></p>'; detached.self = detached;
+  document.body.addEventListener('click', function () { log.push(detached); });
+  document.body.expando = { back: document.body, big: big };
+  document.body.appendChild(document.createElement('p'));
+  var weak = new WeakMap(); weak.set(document.body, big); var ref = new WeakRef(big);
+  var registry = new FinalizationRegistry(function () { log.push('gone'); }); registry.register({}, 1);
+)JS";
+
+struct BusyPage : Page {
+    std::vector<FetchDone> fetches;
+    std::vector<ScriptFetchDone> scripts;
+
+    BusyPage() {
+        files["/app/worker.js"] =
+            "var kept = []; setInterval(function () { kept.push({}); postMessage(kept.length); }, 1);"
+            "onmessage = function (e) { kept.push(e.data); };";
+        auto answering = [this](const std::string& url, ScriptFetchDone done) {
+            auto file = files.find(url.substr(std::string("https://example.test").size()));
+            if (file == files.end()) { scripts.push_back(std::move(done)); return; }  // stays pending
+            ScriptFetchResult result;
+            result.ok = true;
+            result.body = file->second;
+            done(std::move(result));
+        };
+        script->setScriptFetcher(answering);
+        script->setFetchHandler([this](const FetchRequest&, FetchDone done) { fetches.push_back(std::move(done)); });
+        eval(kBusyPage);
+        eval("var fromWorker = 0; var w = new Worker('worker.js');"
+             "w.onmessage = function (e) { fromWorker = e.data; }; w.postMessage({ big: big.slice(0, 3).length });");
+        EXPECT_TRUE(pumpUntil("fromWorker > 1"));
+        EXPECT_FALSE(fetches.empty());
+        EXPECT_FALSE(scripts.empty());
+    }
+};
+
+}  // namespace
+
+TEST(ClosedPage, FreesEveryObjectOfAnEmptyPage) {
+    if (!canFree()) GTEST_SKIP();
+    const size_t none = cellsWithNoPage();
+    auto page = std::make_unique<Page>();
+    EXPECT_GT(CellHeap::current().cellCount(), none + 1000);
+    page.reset();
+    EXPECT_TRUE(CellHeap::current().hasClosedRealm());
+    freeClosedRealms();
+    EXPECT_FALSE(CellHeap::current().hasClosedRealm());
+    EXPECT_EQ(CellHeap::current().cellCount(), none);
+}
+
+TEST(ClosedPage, FreesEverythingWithTimersFetchesWorkersAndObserversPending) {
+    if (!canFree()) GTEST_SKIP();
+    const size_t none = cellsWithNoPage();
+    std::vector<FetchDone> fetches;
+    std::vector<ScriptFetchDone> scripts;
+    {
+        BusyPage page;
+        fetches = page.fetches;
+        scripts = page.scripts;
+    }
+    freeClosedRealms();
+    EXPECT_EQ(CellHeap::current().cellCount(), none);
+    // The network answers after the page has gone
+    for (auto& done : fetches) done({});
+    for (auto& done : scripts) done({});
+    freeClosedRealms();
+    EXPECT_EQ(CellHeap::current().cellCount(), none);
+}
+
+// The browser makes the new page's context before it drops the old one
+TEST(ClosedPage, NavigatingAwayFreesTheOldPageAndKeepsTheNewOne) {
+    if (!canFree()) GTEST_SKIP();
+    const size_t none = cellsWithNoPage();
+    auto old = std::make_unique<BusyPage>();
+    auto next = std::make_unique<BusyPage>();
+    const size_t both = CellHeap::current().cellCount();
+    old.reset();
+    freeClosedRealms();
+    const size_t one = CellHeap::current().cellCount();
+    EXPECT_LT(one, none + (both - none) * 2 / 3);
+    // The page that stays works on, through every collection that follows
+    EXPECT_EQ(next->eval("big.length + ' ' + big[7].f()[8].n + ' ' + (gen.next().value === log) + ' ' +"
+                         " (document.body.expando.back === document.body) + ' ' + weak.get(document.body).length +"
+                         " ' ' + ref.deref().length + ' ' + detached.firstChild.firstChild.textContent"),
+              "2000 8 true true 2000 2000 x");
+    EXPECT_TRUE(next->pumpUntil("fromWorker > 5"));
+    for (auto& done : next->fetches) done({});
+    EXPECT_TRUE(next->pumpUntil("log.length > 0"));
+    CellHeap::current().collect(CellHeap::Kind::Minor);
+    CellHeap::current().collect(CellHeap::Kind::Major);
+    CellHeap::current().collect(CellHeap::Kind::Realm);
+    EXPECT_EQ(next->eval("eval('(function () { return new Map([[1, big.length]]).get(1); })')()"), "2000");
+    next.reset();
+    freeClosedRealms();
+    EXPECT_EQ(CellHeap::current().cellCount(), none);
+}
+
+// A terminated worker's VM goes while its page stays
+TEST(ClosedPage, ATerminatedWorkersObjectsAreFreed) {
+    if (!canFree()) GTEST_SKIP();
+    cellsWithNoPage();
+    Page page;
+    page.files["/app/w.js"] = "postMessage(1);";
+    const std::string start = "var got = 0; var w = new Worker('w.js'); w.onmessage = function (e) { got = e.data; };";
+    const std::string stop = "w.terminate(); w = null;";
+    size_t after[3] = {};
+    for (size_t& cells : after) {
+        page.eval(start);
+        ASSERT_TRUE(page.pumpUntil("got === 1"));
+        page.eval(stop);
+        page.pumpFor(20);
+        CellHeap::current().realmClosed();   // the page's own garbage too
+        freeClosedRealms();
+        cells = CellHeap::current().cellCount();
+    }
+    EXPECT_LT(after[2], after[1] + 200) << "a worker's VM has thousands";
 }

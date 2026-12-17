@@ -652,3 +652,16 @@ TEST_F(MediaCascadeTest, ContainerQueriesFollowTheReportedContainer) {
     EXPECT_EQ(color("p"), kGreen);
     clearContainers();
 }
+
+// A closed page's lists must not stay behind in the change registry: each left
+// a small block, and those kept thousands of heap pages from being returned
+TEST(MediaQueries, AClosedPagesListsAreForgotten) {
+    const size_t before = MediaQueryList::dropExpired();
+    auto open = MediaQueryList::parse("(min-width: 1px)");
+    {
+        std::vector<std::shared_ptr<MediaQueryList>> page;
+        for (int i = 0; i < 1000; ++i) page.push_back(MediaQueryList::parse("(min-width: 600px)"));
+        EXPECT_EQ(MediaQueryList::dropExpired(), before + 1001);
+    }
+    EXPECT_EQ(MediaQueryList::dropExpired(), before + 1);
+}

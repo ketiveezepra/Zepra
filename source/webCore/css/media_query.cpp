@@ -1088,6 +1088,10 @@ void clearContainers() {
 
 MediaQueryList::~MediaQueryList() = default;
 
+static void eraseExpired(std::vector<std::weak_ptr<MediaQueryList>>& lists) {
+    std::erase_if(lists, [](const std::weak_ptr<MediaQueryList>& w) { return w.expired(); });
+}
+
 std::shared_ptr<MediaQueryList> MediaQueryList::parse(const std::string& text) {
     std::shared_ptr<MediaQueryList> list(new MediaQueryList());
     std::vector<std::string> parts;
@@ -1101,13 +1105,17 @@ std::shared_ptr<MediaQueryList> MediaQueryList::parse(const std::string& text) {
     list->lastResult_ = list->matches(s_env) ? 1 : 0;
     std::lock_guard<std::mutex> lock(s_registryMutex);
     auto& lists = registry();
-    if (lists.size() > 256 && lists.size() % 256 == 0) {
-        lists.erase(std::remove_if(lists.begin(), lists.end(),
-                                   [](const std::weak_ptr<MediaQueryList>& w) { return w.expired(); }),
-                    lists.end());
-    }
+    if (lists.size() > 256 && lists.size() % 256 == 0) eraseExpired(lists);
     lists.push_back(list);
     return list;
+}
+
+size_t MediaQueryList::dropExpired() {
+    std::lock_guard<std::mutex> lock(s_registryMutex);
+    auto& lists = registry();
+    eraseExpired(lists);
+    lists.shrink_to_fit();
+    return lists.size();
 }
 
 bool MediaQueryList::matches(const MediaEnvironment& env) const {
