@@ -323,6 +323,16 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   internal slots) out of line. Test: an empty object, a string and a function are each under a third of today's
   size; property order, descriptors and inline caches behave as before (test262 does not drop); BBC News open and
   10 sites open are measured before and after.
+  As built: `PropertyTable` (`runtime/objects/property_table.*`), 16 bytes a property in one block, names shared by
+  all threads; a hash index only above 8 places. The closures of one function share its code. A rope's halves use the
+  place of its text. Bytes, before and after: object 336 and 88, array 376 and 96, string 408 and 128, function 688
+  and 144. 300,000 objects of four properties: 698 and 159 MB. The slot numbers and shape ids no inline cache read
+  are gone, and so are five files of the old collector that needed them. 10 sites, Release, one run each, without
+  unloading, 1.4j and 1.4p: open 2,756 and **1,236 MB**, BBC News' share 1,434 and 231, closed 407 and 360, minor p99
+  42.8 and 29.6 ms, worst major 586 and 205 ms. Scripts are as fast or faster: object literals, dictionaries and
+  JSON.parse take about half the time.
+  - **Left over:** `source/zepraScript/heap/` still has about 170 files (over 50,000 lines) of collectors no page
+    uses; only `handle.hpp` is included from outside. Removing them is the owner's call.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,

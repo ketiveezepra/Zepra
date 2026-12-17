@@ -174,8 +174,8 @@ public:
         bool hasArgumentsSlot = false;
         bool usesArguments = false;
     };
-    void setFrameLayout(const FrameLayout& layout) { layout_ = layout; hasLayout_ = true; }
-    const FrameLayout* frameLayout() const { return hasLayout_ ? &layout_ : nullptr; }
+    void setFrameLayout(const FrameLayout& layout) { Code& code = own(); code.layout = layout; code.hasLayout = true; }
+    const FrameLayout* frameLayout() const { return code_->hasLayout ? &code_->layout : nullptr; }
 
     /**
      * @brief A new closure of this compiled function, made each time its
@@ -187,41 +187,41 @@ public:
     ~Function() override = default;
     
     // Function info
-    const std::string& name() const { return name_; }
-    size_t arity() const { return arity_; }
-    bool isNative() const { return native_ != nullptr || builtin_ != nullptr; }
-    bool isBuiltin() const { return builtin_ != nullptr; }
+    const std::string& name() const { return code_->name; }
+    size_t arity() const { return code_->arity; }
+    bool isNative() const { return code_->native != nullptr || code_->builtin != nullptr; }
+    bool isBuiltin() const { return code_->builtin != nullptr; }
     bool isBound() const { return objectType_ == ObjectType::BoundFunction; }
-    bool isArrow() const { return isArrow_; }
-    bool isAsync() const { return isAsync_; }
+    bool isArrow() const { return code_->isArrow; }
+    bool isAsync() const { return code_->isAsync; }
     /// A module with top-level await is compiled as an async function
-    void setAsync(bool async) { isAsync_ = async; }
-    bool isGenerator() const { return isGenerator_; }
-    bool isConstructor() const { return !isArrow_ && !isBound(); }
+    void setAsync(bool async) { own().isAsync = async; }
+    bool isGenerator() const { return code_->isGenerator; }
+    bool isConstructor() const { return !code_->isArrow && !isBound(); }
     
     // Closure access
-    Environment* closure() const { return closure_; }
+    Environment* closure() const { return rare_ ? rare_->environment : nullptr; }
     
     // AST access (for interpreted execution)
-    const Frontend::FunctionDecl* functionDecl() const { return functionDecl_; }
-    const Frontend::FunctionExpr* functionExpr() const { return functionExpr_; }
-    const Frontend::ArrowFunctionExpr* arrowExpr() const { return arrowExpr_; }
+    const Frontend::FunctionDecl* functionDecl() const { return code_->functionDecl; }
+    const Frontend::FunctionExpr* functionExpr() const { return code_->functionExpr; }
+    const Frontend::ArrowFunctionExpr* arrowExpr() const { return code_->arrowExpr; }
     
     // Native function access
-    const NativeFn& nativeFunction() const { return native_; }
-    const BuiltinFn& builtinFunction() const { return builtin_; }
+    const NativeFn& nativeFunction() const { return code_->native; }
+    const BuiltinFn& builtinFunction() const { return code_->builtin; }
     
     // Bytecode access (for compiled functions)
-    const Bytecode::BytecodeChunk* bytecodeChunk() const { return bytecodeChunk_.get(); }
+    const Bytecode::BytecodeChunk* bytecodeChunk() const { return code_->chunk.get(); }
     /// The compiled body, shared by the function in its script's constants
     /// and every closure made from it: it is freed with the last of them
-    void setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> chunk) { bytecodeChunk_ = std::move(chunk); }
-    bool isCompiled() const { return bytecodeChunk_ != nullptr; }
+    void setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> chunk) { own().chunk = std::move(chunk); }
+    bool isCompiled() const { return code_->chunk != nullptr; }
     
     // Bound function access
-    Function* boundTarget() const { return boundTarget_; }
-    const Value& boundThis() const { return boundThis_; }
-    const std::vector<Value>& boundArgs() const { return boundArgs_; }
+    Function* boundTarget() const { return rare_ ? rare_->boundTarget : nullptr; }
+    const Value& boundThis() const { return rare().boundThis; }
+    const std::vector<Value>& boundArgs() const { return rare().boundArgs; }
     
     // Upvalue access
     void addUpvalue(RuntimeUpvalue* upvalue) { upvalues_.push_back(upvalue); gcWrite(upvalue); }
@@ -237,29 +237,31 @@ public:
 
     // A class constructor's instance field initializers, run on each new
     // object (base classes on entry, derived ones after super())
-    Function* fieldInitializer() const { return fieldInitializer_; }
-    void setFieldInitializer(Function* initializer) { fieldInitializer_ = initializer; gcWrite(initializer); }
+    Function* fieldInitializer() const { return rare_ ? rare_->fieldInitializer : nullptr; }
+    void setFieldInitializer(Function* initializer) { if (initializer || rare_) ownRare().fieldInitializer = initializer; gcWrite(initializer); }
 
     // Its text in the script it came from (Function.prototype.toString);
     // empty for builtins, bound functions and functions compiled without it
     void setSourceText(std::shared_ptr<const std::string> script, uint32_t start, uint32_t end) {
-        sourceScript_ = std::move(script);
-        sourceStart_ = start;
-        sourceEnd_ = end;
+        Code& code = own();
+        code.sourceScript = std::move(script);
+        code.sourceStart = start;
+        code.sourceEnd = end;
     }
     std::string sourceText() const {
-        if (!sourceScript_ || sourceEnd_ <= sourceStart_ || sourceEnd_ > sourceScript_->size()) return {};
-        return sourceScript_->substr(sourceStart_, sourceEnd_ - sourceStart_);
+        const Code& c = *code_;
+        if (!c.sourceScript || c.sourceEnd <= c.sourceStart || c.sourceEnd > c.sourceScript->size()) return {};
+        return c.sourceScript->substr(c.sourceStart, c.sourceEnd - c.sourceStart);
     }
 
     // Source metadata for debugging
-    const std::string& sourceFile() const { return sourceFile_; }
-    uint32_t sourceLine() const { return sourceLine_; }
-    void setSourceFile(const std::string& file) { sourceFile_ = file; }
-    void setSourceLine(uint32_t line) { sourceLine_ = line; }
+    const std::string& sourceFile() const { return code_->sourceFile; }
+    uint32_t sourceLine() const { return code_->sourceLine; }
+    void setSourceFile(const std::string& file) { own().sourceFile = file; }
+    void setSourceLine(uint32_t line) { own().sourceLine = line; }
     
     // Closure environment access for debugger
-    Environment* getClosureEnvironment() const { return closure_; }
+    Environment* getClosureEnvironment() const { return rare_ ? rare_->environment : nullptr; }
 
     // Debug metadata for frame introspection (shared by every closure of
     // the same compiled function)
@@ -276,56 +278,70 @@ public:
     Value apply(Context* ctx, Value thisArg, const std::vector<Value>& args);
     
 private:
-    std::string name_;
-    size_t arity_ = 0;
-    std::shared_ptr<const std::string> sourceScript_;   // shared by the script's functions
-    uint32_t sourceStart_ = 0, sourceEnd_ = 0;
-    
-    // For JavaScript functions
-    Environment* closure_ = nullptr;
-    const Frontend::FunctionDecl* functionDecl_ = nullptr;
-    const Frontend::FunctionExpr* functionExpr_ = nullptr;
-    const Frontend::ArrowFunctionExpr* arrowExpr_ = nullptr;
-    
-    // For bytecode-compiled functions
-    std::shared_ptr<const Bytecode::BytecodeChunk> bytecodeChunk_;
-    
-    // For native functions
-    NativeFn native_;
-    BuiltinFn builtin_;
-    
-    // For bound functions
-    Function* boundTarget_ = nullptr;
-    Value boundThis_;
-    std::vector<Value> boundArgs_;
-    
-    // Upvalues for closures
-    std::vector<RuntimeUpvalue*> upvalues_;
-    std::vector<const GCCell*> retained_;  // cells native_ or builtin_ captured
-
-    Object* homeObject_ = nullptr;
-    Function* fieldInitializer_ = nullptr;
-
-    // Function flags
-    bool isArrow_ = false;
-    bool isAsync_ = false;
-    bool isGenerator_ = false;
-    std::string sourceFile_;
     struct DebugNames {
         std::vector<std::string> params;
         std::vector<std::string> locals;
     };
-    std::shared_ptr<const DebugNames> debugNames_;
-    uint32_t sourceLine_ = 0;
-    FrameLayout layout_;
-    bool hasLayout_ = false;
+    /// What the closures of one compiled function have in common, or a native
+    /// function's code: made once, held by each of them
+    struct Code {
+        std::string name;
+        size_t arity = 0;
+        bool isArrow = false;
+        bool isAsync = false;
+        bool isGenerator = false;
+        bool hasLayout = false;
+        FrameLayout layout;
+        std::shared_ptr<const Bytecode::BytecodeChunk> chunk;   // compiled functions
+        NativeFn native;
+        BuiltinFn builtin;
+        // Its text, and where it is, for toString and the debugger
+        std::shared_ptr<const std::string> sourceScript;   // shared by the script's functions
+        uint32_t sourceStart = 0, sourceEnd = 0;
+        std::string sourceFile;
+        uint32_t sourceLine = 0;
+        std::shared_ptr<const DebugNames> debugNames;
+        const Frontend::FunctionDecl* functionDecl = nullptr;
+        const Frontend::FunctionExpr* functionExpr = nullptr;
+        const Frontend::ArrowFunctionExpr* arrowExpr = nullptr;
+    };
+    /// What few functions have
+    struct Rare {
+        Function* boundTarget = nullptr;
+        Value boundThis;
+        std::vector<Value> boundArgs;
+        Function* fieldInitializer = nullptr;
+        Environment* environment = nullptr;
+        std::vector<const GCCell*> retained;  // cells native or builtin code captured
+    };
+
+    /// The code to change: a copy if other closures hold it too
+    Code& own() {
+        if (code_.use_count() > 1) code_ = std::make_shared<Code>(*code_);
+        return *code_;
+    }
+    Rare& ownRare() {
+        if (!rare_) rare_ = std::make_unique<Rare>();
+        return *rare_;
+    }
+    const Rare& rare() const {
+        static const Rare none;
+        return rare_ ? *rare_ : none;
+    }
+
+    explicit Function(std::shared_ptr<Code> code);
+
+    std::shared_ptr<Code> code_;
+    std::vector<RuntimeUpvalue*> upvalues_;   // captured variables
+    Object* homeObject_ = nullptr;
+    std::unique_ptr<Rare> rare_;
 
 public:
     // Every cell and value this object holds (the GC traces through it)
     void trace(Tracer& tracer) const override;  // in function.cpp (needs the bytecode chunk)
 
     /// A cell this native function's C++ code captured: kept alive with it
-    void retain(const GCCell* cell) { if (cell) { retained_.push_back(cell); gcWrite(cell); } }
+    void retain(const GCCell* cell) { if (cell) { ownRare().retained.push_back(cell); gcWrite(cell); } }
     void retain(const Value& value) { retain(cellOf(value)); }
     void retain(const std::vector<Value>& values) { for (const Value& v : values) retain(v); }
 };

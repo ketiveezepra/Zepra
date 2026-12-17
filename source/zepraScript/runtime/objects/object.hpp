@@ -15,6 +15,7 @@
 #include <limits>
 #include <functional>
 
+#include "property_table.hpp"
 #include "value.hpp"
 #include "runtime/objects/gc_cell.hpp"
 
@@ -162,11 +163,6 @@ public:
     virtual bool deleteProperty(const std::string& key);
     virtual bool deleteProperty(uint32_t index);
     
-    // Slot-indexed property access for inline cache
-    int32_t findPropertySlot(const std::string& key) const;
-    Value getPropertyBySlot(uint32_t slot) const;
-    void setPropertyBySlot(uint32_t slot, Value value);
-    
     // Property descriptor operations
     bool defineProperty(const std::string& key, const PropertyDescriptor& desc);
     std::optional<PropertyDescriptor> getOwnPropertyDescriptor(const std::string& key) const;
@@ -225,9 +221,6 @@ public:
     bool isExtensible() const { return extensible_; }
     void preventExtensions() { extensible_ = false; }
     
-    // Shape/hidden class for inline caching
-    uint32_t shapeId() const { return shapeId_; }
-    
     // Alias for getOwnPropertyNames for convenience
     std::vector<std::string> ownPropertyNames() const { return getOwnPropertyNames(); }
     
@@ -235,72 +228,22 @@ public:
     virtual size_t length() const;
     virtual void setLength(size_t len);
     
-    // GC support
-    void markGC();
-    bool isMarked() const { return gcMarked_; }
-    void clearMark() { gcMarked_ = false; }
-    
-    /**
-     * @brief Visit all object references for GC traversal
-     * @param visitor Callback that receives each referenced Object*
-     */
-    template<typename Visitor>
-    void visitRefs(Visitor&& visitor) {
-        // Prototype reference
-        if (prototype_) visitor(prototype_);
-        
-        // Property values that are objects
-        for (auto& [key, val] : properties_) {
-            if (val.isObject()) visitor(val.asObject());
-        }
-        
-        // Descriptor getters/setters
-        for (auto& [key, desc] : descriptors_) {
-            if (desc.value.isObject()) visitor(desc.value.asObject());
-            if (desc.getter.isObject()) visitor(desc.getter.asObject());
-            if (desc.setter.isObject()) visitor(desc.setter.asObject());
-        }
-        
-        // Array elements
-        for (auto& elem : elements_) {
-            if (elem.isObject()) visitor(elem.asObject());
-        }
-        
-        // Internal slots
-        for (auto& [key, val] : internalSlots_) {
-            if (val.isObject()) visitor(val.asObject());
-        }
-    }
-    
     // Internal slots
     Value internalSlot(const std::string& name) const;
     void setInternalSlot(const std::string& name, Value value);
     
 protected:
+    void adoptKeyedIndices(size_t from);
+
     ObjectType objectType_;
     Object* prototype_ = nullptr;
+    PropertyTable properties_;      // named properties and internal slots
+    std::vector<Value> elements_;   // indexed properties
+    // Last, so the small members of a subclass fill the bytes after them
     bool extensible_ = true;
-    bool gcMarked_ = false;
     bool htmlDDA_ = false;              // Annex B [[IsHTMLDDA]]
     bool hasKeyedIndices_ = false;      // Some index key is in properties_
     bool callableProxy_ = false;        // A Proxy of a function (CallableProxy)
-    void adoptKeyedIndices(size_t from);
-    uint32_t shapeId_ = 0;          // Shape identifier for IC
-    static uint32_t nextShapeId_;   // Global shape counter
-    
-    // Property storage
-    std::unordered_map<std::string, Value> properties_;
-    std::unordered_map<std::string, PropertyDescriptor> descriptors_;
-    
-    // Slot-indexed property names (insertion order) for IC offset access
-    std::vector<std::string> propertySlots_;
-    std::unordered_map<std::string, uint32_t> slotIndex_;  // name → slot
-    
-    // Indexed properties (for arrays)
-    std::vector<Value> elements_;
-    
-    // Internal slots [[...]]
-    std::unordered_map<std::string, Value> internalSlots_;
 };
 
 /**
@@ -334,17 +277,18 @@ public:
      * collected, in memory: every intermediate copy stayed allocated.
      */
     String(const String* left, const String* right);
+    ~String() override;
 
     // left + right, as a flat string or a rope (callers never see which)
     static String* concatenate(const String* left, const String* right);
 
     // The text in WTF-8 (UTF-8 plus 3-byte lone surrogates; see string_utf16.hpp)
     const std::string& value() const {
-        if (left_) flatten();
-        return value_;
+        if (rope_) flatten();
+        return text_.flat;
     }
     // Length of the WTF-8 text in bytes, without flattening a rope
-    size_t byteLength() const { return left_ ? ropeBytes_ : value_.size(); }
+    size_t byteLength() const { return rope_ ? text_.halves.bytes : text_.flat.size(); }
     // Length in UTF-16 code units, as JavaScript sees it
     size_t length() const override {
         return isAscii() ? byteLength() : utf16().size();
@@ -385,8 +329,9 @@ public:
     // An unflattened rope holds its two halves
     void trace(Tracer& tracer) const override {
         Object::trace(tracer);
-        tracer.cell(left_);
-        tracer.cell(right_);
+        if (!rope_) return;
+        tracer.cell(text_.halves.left);
+        tracer.cell(text_.halves.right);
     }
     
 private:
@@ -397,13 +342,21 @@ private:
     bool startsWithTrailSurrogate() const;
     void flatten() const;
 
-    mutable std::string value_;
-    // A rope until flattened: the two halves, and the total byte length
-    mutable const String* left_ = nullptr;
-    mutable const String* right_ = nullptr;
-    size_t ropeBytes_ = 0;
-    int8_t ropeEdges_ = 0;                            // bit 0: ends with lead, bit 1: starts with trail
-    mutable int8_t ascii_ = -1;                       // -1: not computed yet
+    mutable bool rope_ = false;       // not flattened yet
+    int8_t ropeEdges_ = 0;            // bit 0: ends with lead, bit 1: starts with trail
+    mutable int8_t ascii_ = -1;       // -1: not computed yet
+    // Flat text, or while rope_ the two halves and the byte length of both
+    mutable union Text {
+        std::string flat;
+        struct {
+            const String* left;
+            const String* right;
+            size_t bytes;
+        } halves;
+        explicit Text(std::string text) : flat(std::move(text)) {}
+        Text(const String* left, const String* right, size_t bytes) : halves{left, right, bytes} {}
+        ~Text() {}  // ~String destroys the text
+    } text_;
     mutable std::unique_ptr<std::u16string> utf16_;   // non-ASCII only
 };
 
@@ -453,16 +406,18 @@ public:
     // but the iteration methods (map, forEach, filter, ...) skip them. A slot
     // stops being a hole once anything but undefined is stored in it.
     bool isHole(size_t index) const {
-        return index < holes_.size() && holes_[index] && elements_[index].isUndefined();
+        return holes_ && index < holes_->size() && (*holes_)[index] && elements_[index].isUndefined();
     }
     void markHoles(size_t from, size_t to) {
         if (to > elements_.size()) to = elements_.size();
-        if (holes_.size() < to) holes_.resize(to, false);
-        for (size_t i = from; i < to; ++i) holes_[i] = true;
+        if (from >= to) return;
+        if (!holes_) holes_ = std::make_unique<std::vector<bool>>();
+        if (holes_->size() < to) holes_->resize(to, false);
+        for (size_t i = from; i < to; ++i) (*holes_)[i] = true;
     }
 
 private:
-    std::vector<bool> holes_;
+    std::unique_ptr<std::vector<bool>> holes_;  // few arrays have any
 };
 
 /**

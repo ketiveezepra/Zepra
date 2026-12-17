@@ -23,99 +23,93 @@ namespace Zepra::Runtime {
 // =============================================================================
 
 Function::Function(const Frontend::FunctionDecl* decl, Environment* closure)
-    : Object(ObjectType::Function)
-    , functionDecl_(decl)
-    , closure_(closure) {
+    : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
+    if (closure) ownRare().environment = closure;
+    code_->functionDecl = decl;
     if (decl) {
-        name_ = decl->name();
-        // Set arity from parameter count
-        arity_ = decl->params().size();
-        isGenerator_ = decl->isGenerator();
+        code_->name = decl->name();
+        code_->arity = decl->params().size();
+        code_->isGenerator = decl->isGenerator();
     }
 }
 
 Function::Function(const Frontend::FunctionExpr* expr, Environment* closure)
-    : Object(ObjectType::Function)
-    , functionExpr_(expr)
-    , closure_(closure) {
+    : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
+    if (closure) ownRare().environment = closure;
+    code_->functionExpr = expr;
     if (expr) {
-        name_ = expr->name();
-        arity_ = expr->params().size();
-        isGenerator_ = expr->isGenerator();
+        code_->name = expr->name();
+        code_->arity = expr->params().size();
+        code_->isGenerator = expr->isGenerator();
     }
 }
 
 Function::Function(const Frontend::ArrowFunctionExpr* arrow, Environment* closure)
-    : Object(ObjectType::Function)
-    , arrowExpr_(arrow)
-    , closure_(closure)
-    , isArrow_(true) {
-    if (arrow) {
-        arity_ = arrow->params().size();
-    }
+    : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
+    if (closure) ownRare().environment = closure;
+    code_->arrowExpr = arrow;
+    code_->isArrow = true;
+    if (arrow) code_->arity = arrow->params().size();
 }
 
 Function::Function(std::string name, NativeFn native, size_t arity)
-    : Object(ObjectType::Function)
-    , name_(std::move(name))
-    , arity_(arity)
-    , native_(std::move(native)) {}
+    : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
+    code_->name = std::move(name);
+    code_->arity = arity;
+    code_->native = std::move(native);
+}
 
 Function::Function(std::string name, BuiltinFn builtin, size_t arity)
-    : Object(ObjectType::Function)
-    , name_(std::move(name))
-    , arity_(arity)
-    , builtin_(std::move(builtin)) {}
+    : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
+    code_->name = std::move(name);
+    code_->arity = arity;
+    code_->builtin = std::move(builtin);
+}
 
 Function::Function(Function* target, Value boundThis, std::vector<Value> boundArgs)
-    : Object(ObjectType::BoundFunction)
-    , boundTarget_(target)
-    , boundThis_(boundThis)
-    , boundArgs_(std::move(boundArgs)) {
+    : Object(ObjectType::BoundFunction), code_(std::make_shared<Code>()) {
+    Rare& rare = ownRare();
+    rare.boundTarget = target;
+    rare.boundThis = boundThis;
+    rare.boundArgs = std::move(boundArgs);
     if (target) {
-        name_ = "bound " + target->name();
+        code_->name = "bound " + target->name();
         // Adjust arity: max(0, target.arity - boundArgs.length)
         size_t targetArity = target->arity();
-        size_t boundCount = boundArgs_.size();
-        arity_ = targetArity > boundCount ? targetArity - boundCount : 0;
+        size_t boundCount = rare.boundArgs.size();
+        code_->arity = targetArity > boundCount ? targetArity - boundCount : 0;
     }
 }
 
 Function::Function(std::string name, size_t arity, bool isArrow, bool isGenerator, bool isAsync)
-    : Object(ObjectType::Function)
-    , name_(std::move(name))
-    , arity_(arity)
-    , isArrow_(isArrow)
-    , isAsync_(isAsync)
-    , isGenerator_(isGenerator) {}
+    : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
+    code_->name = std::move(name);
+    code_->arity = arity;
+    code_->isArrow = isArrow;
+    code_->isAsync = isAsync;
+    code_->isGenerator = isGenerator;
+}
+
+Function::Function(std::shared_ptr<Code> code) : Object(ObjectType::Function), code_(std::move(code)) {}
 
 Function* Function::instantiateClosure() const {
-    auto* closure = new Function(name_, arity_, isArrow_, isGenerator_, isAsync_);
-    closure->bytecodeChunk_ = bytecodeChunk_;
-    closure->layout_ = layout_;
-    closure->hasLayout_ = hasLayout_;
-    closure->sourceFile_ = sourceFile_;
-    closure->sourceLine_ = sourceLine_;
-    closure->sourceScript_ = sourceScript_;
-    closure->sourceStart_ = sourceStart_;
-    closure->sourceEnd_ = sourceEnd_;
-    closure->debugNames_ = debugNames_;
+    auto* closure = new Function(code_);
     closure->setPrototype(prototype());
     return closure;
 }
 
 const std::vector<std::string>& Function::localNames() const {
     static const std::vector<std::string> none;
-    return debugNames_ ? debugNames_->locals : none;
+    return code_->debugNames ? code_->debugNames->locals : none;
 }
 
 const std::vector<std::string>& Function::paramNames() const {
     static const std::vector<std::string> none;
-    return debugNames_ ? debugNames_->params : none;
+    return code_->debugNames ? code_->debugNames->params : none;
 }
 
 void Function::setDebugNames(std::vector<std::string> params, std::vector<std::string> locals) {
-    debugNames_ = std::make_shared<const DebugNames>(DebugNames{std::move(params), std::move(locals)});
+    own().debugNames = std::make_shared<const DebugNames>(DebugNames{std::move(params), std::move(locals)});
 }
 
 // =============================================================================
@@ -124,26 +118,26 @@ void Function::setDebugNames(std::vector<std::string> params, std::vector<std::s
 
 Value Function::call(Context* ctx, Value thisValue, const std::vector<Value>& args) {
     // Handle bound functions - unwrap and prepend bound arguments
-    if (isBound() && boundTarget_) {
+    if (isBound() && boundTarget()) {
         // Combine bound args with call args
         std::vector<Value> combinedArgs;
-        combinedArgs.reserve(boundArgs_.size() + args.size());
-        combinedArgs.insert(combinedArgs.end(), boundArgs_.begin(), boundArgs_.end());
+        combinedArgs.reserve(boundArgs().size() + args.size());
+        combinedArgs.insert(combinedArgs.end(), boundArgs().begin(), boundArgs().end());
         combinedArgs.insert(combinedArgs.end(), args.begin(), args.end());
         
         // Use bound 'this' value (ignore passed thisValue)
-        return boundTarget_->call(ctx, boundThis_, combinedArgs);
+        return boundTarget()->call(ctx, boundThis(), combinedArgs);
     }
     
     // Handle builtin functions (with FunctionCallInfo)
-    if (builtin_) {
+    if (code_->builtin) {
         FunctionCallInfo info(ctx, thisValue, args);
-        return builtin_(info);
+        return code_->builtin(info);
     }
     
     // Handle native functions (simple signature)
-    if (native_) {
-        return native_(ctx, args);
+    if (code_->native) {
+        return code_->native(ctx, args);
     }
     
     // Bytecode functions run on the VM executing the caller, with the same
@@ -151,12 +145,12 @@ Value Function::call(Context* ctx, Value thisValue, const std::vector<Value>& ar
     if (isCompiled()) {
         VM* vm = VM::current();
         if (!vm) {
-            throw std::runtime_error("Cannot call '" + name_ + "' outside a running script");
+            throw std::runtime_error("Cannot call '" + name() + "' outside a running script");
         }
         return vm->executeCallback(this, thisValue, args);
     }
 
-    throw std::runtime_error("Function '" + name_ + "' has no compiled body");
+    throw std::runtime_error("Function '" + name() + "' has no compiled body");
 }
 
 // =============================================================================
@@ -165,21 +159,21 @@ Value Function::call(Context* ctx, Value thisValue, const std::vector<Value>& ar
 
 Value Function::construct(Context* ctx, const std::vector<Value>& args) {
     // Arrow functions cannot be constructors
-    if (isArrow_) {
+    if (code_->isArrow) {
         // In a full implementation, this would throw TypeError:
         // "ArrowFunctionName is not a constructor"
         return Value::undefined();
     }
     
     // Bound functions delegate to the target
-    if (isBound() && boundTarget_) {
+    if (isBound() && boundTarget()) {
         // Combine bound args with construct args
         std::vector<Value> combinedArgs;
-        combinedArgs.reserve(boundArgs_.size() + args.size());
-        combinedArgs.insert(combinedArgs.end(), boundArgs_.begin(), boundArgs_.end());
+        combinedArgs.reserve(boundArgs().size() + args.size());
+        combinedArgs.insert(combinedArgs.end(), boundArgs().begin(), boundArgs().end());
         combinedArgs.insert(combinedArgs.end(), args.begin(), args.end());
         
-        return boundTarget_->construct(ctx, combinedArgs);
+        return boundTarget()->construct(ctx, combinedArgs);
     }
     
     // Create new instance object
@@ -222,16 +216,17 @@ Value Function::apply(Context* ctx, Value thisArg, const std::vector<Value>& arg
 
 void Function::trace(Tracer& tracer) const {
     Object::trace(tracer);
-    tracer.cell(boundTarget_);
-    tracer.value(boundThis_);
-    tracer.values(boundArgs_);
     tracer.cells(upvalues_);
     tracer.cell(homeObject_);
-    tracer.cell(fieldInitializer_);
     // The compiled code's constants (strings, nested functions)
-    if (bytecodeChunk_) tracer.values(bytecodeChunk_->constants());
-    // native_ and builtin_ captures are opaque: retain() lists the cells they need
-    tracer.cells(retained_);
+    if (code_->chunk) tracer.values(code_->chunk->constants());
+    if (!rare_) return;
+    tracer.cell(rare_->boundTarget);
+    tracer.value(rare_->boundThis);
+    tracer.values(rare_->boundArgs);
+    tracer.cell(rare_->fieldInitializer);
+    // A native function's captures are opaque: retain() lists the cells they need
+    tracer.cells(rare_->retained);
 }
 
 } // namespace Zepra::Runtime

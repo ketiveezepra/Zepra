@@ -56,58 +56,6 @@ TEST(GCConcurrentStress, AllocationBurst100K) {
 }
 
 // =============================================================================
-// Mark-Sweep Simulation
-// =============================================================================
-
-TEST(GCConcurrentStress, MarkSweepCycle10K) {
-    std::vector<Object*> objects;
-    objects.reserve(10000);
-
-    for (int i = 0; i < 10000; ++i) {
-        Object* obj = new Object();
-        objects.push_back(obj);
-    }
-
-    // Mark all objects
-    for (auto* obj : objects) {
-        EXPECT_FALSE(obj->isMarked());
-        obj->markGC();
-        EXPECT_TRUE(obj->isMarked());
-    }
-
-    // Clear marks (simulating sweep preparation)
-    for (auto* obj : objects) {
-        obj->clearMark();
-        EXPECT_FALSE(obj->isMarked());
-    }
-
-    // Mark only even-indexed objects as "live"
-    for (int i = 0; i < 10000; i += 2) {
-        objects[i]->markGC();
-    }
-
-    // Sweep: delete unmarked (odd-indexed == dead)
-    int deleted = 0;
-    for (int i = 0; i < 10000; ++i) {
-        if (!objects[i]->isMarked()) {
-            delete objects[i];
-            objects[i] = nullptr;
-            deleted++;
-        }
-    }
-
-    EXPECT_EQ(deleted, 5000);
-
-    // Cleanup survivors
-    for (auto* obj : objects) {
-        if (obj) {
-            obj->clearMark();
-            delete obj;
-        }
-    }
-}
-
-// =============================================================================
 // Object Graph Walk
 // =============================================================================
 
@@ -223,49 +171,6 @@ TEST(GCConcurrentStress, ConcurrentAllocation4Threads) {
     std::cout << "\n=== Concurrent Allocation (4×25K) ===" << std::endl;
     std::cout << "Total: " << totalAllocated.load() << " objects" << std::endl;
     std::cout << "Time: " << ms << " ms" << std::endl;
-}
-
-// =============================================================================
-// Mark Concurrency (4 threads marking disjoint sets)
-// =============================================================================
-
-TEST(GCConcurrentStress, ConcurrentMarking4Threads) {
-    constexpr int TOTAL = 40000;
-    constexpr int THREADS = 4;
-    constexpr int PER_THREAD = TOTAL / THREADS;
-
-    std::vector<Object*> objects(TOTAL);
-    for (int i = 0; i < TOTAL; ++i) {
-        objects[i] = new Object();
-    }
-
-    auto markWorker = [&](int start, int end) {
-        for (int i = start; i < end; ++i) {
-            objects[i]->markGC();
-        }
-    };
-
-    auto t0 = std::chrono::high_resolution_clock::now();
-
-    std::vector<std::thread> threads;
-    for (int t = 0; t < THREADS; ++t) {
-        threads.emplace_back(markWorker, t * PER_THREAD, (t + 1) * PER_THREAD);
-    }
-    for (auto& t : threads) t.join();
-
-    auto t1 = std::chrono::high_resolution_clock::now();
-    auto us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
-
-    int markedCount = 0;
-    for (auto* obj : objects) {
-        if (obj->isMarked()) markedCount++;
-    }
-    EXPECT_EQ(markedCount, TOTAL);
-
-    std::cout << "\n=== Concurrent Marking (4 threads × 10K) ===" << std::endl;
-    std::cout << "Time: " << (us / 1000.0) << " ms" << std::endl;
-
-    for (auto* obj : objects) delete obj;
 }
 
 // =============================================================================
