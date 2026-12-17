@@ -508,11 +508,14 @@ void Object::setPropertyBySlot(uint32_t slot, Value value) {
 // String
 // =============================================================================
 
-// Shared String prototype that gets attached to all String instances
+// The prototype every String of this thread starts with. One per thread: each
+// thread collects its own cells, so a page and a worker cannot share one.
+// Never destroyed: strings may be made until the thread ends.
 static Object* getStringPrototype() {
-    static GCRoot<Object> stringProto;  // a root: only this static holds it
-    if (!stringProto) {
-        stringProto = new Object();
+    static thread_local GCRoot<Object>* root = nullptr;  // a root: nothing else holds it
+    if (!root) {
+        root = new GCRoot<Object>(new Object());
+        Object* stringProto = root->get();
         
         // slice(start, end?)
         stringProto->set("slice", Value::object(
@@ -627,7 +630,7 @@ static Object* getStringPrototype() {
                 return Value::object(new Array(std::move(parts)));
             }, 1)));
     }
-    return stringProto;
+    return root->get();
 }
 
 String::String(std::string value)

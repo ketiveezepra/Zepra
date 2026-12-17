@@ -2481,9 +2481,12 @@ Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
 Object* VM::defaultGeneratorPrototype() {
     Value ctor = getGlobal("Generator");
     Value value = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
-    static GCRoot<Object> fallback;
-    Object* proto = value.isObject() ? value.asObject()
-                  : (fallback ? fallback.get() : (fallback = Builtins::GeneratorBuiltin::createGeneratorPrototype()).get());
+    // One per thread: each thread collects its own cells. Never destroyed
+    static thread_local GCRoot<Object>* fallback = nullptr;
+    if (!value.isObject() && !fallback) {
+        fallback = new GCRoot<Object>(Builtins::GeneratorBuiltin::createGeneratorPrototype());
+    }
+    Object* proto = value.isObject() ? value.asObject() : fallback->get();
     if (!proto->prototype() && proto != intrinsic(Intrinsic::Object)) proto->setPrototype(intrinsic(Intrinsic::Object));
     return proto;
 }

@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -993,6 +994,17 @@ TEST_F(GCCellScript, MinorCollectionsReachAnOldRegistry) {
     vm_.runMicrotasks();
     run("var r = cleaned.join();");
     EXPECT_EQ(vm_.getGlobal("r").toString(), "young");
+}
+
+// A page and a worker each collect their own cells, so they share none
+TEST(GCThreads, EachThreadHasItsOwnStringPrototype) {
+    const Object* here = (new String("a"))->prototype();
+    const Object* there = nullptr;
+    std::thread([&] { there = (new String("b"))->prototype(); }).join();
+    ASSERT_NE(here, nullptr);
+    ASSERT_NE(there, nullptr);
+    EXPECT_NE(here, there);
+    EXPECT_EQ((new String("c"))->prototype(), here);
 }
 
 // A WeakRef's target, once made or handed out, outlives the collections of
