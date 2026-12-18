@@ -104,6 +104,16 @@ public:
     void cancelTab(int tabId);
     
     /**
+     * @brief The tab's page is gone (closed, unloaded, or replaced by another):
+     * it no longer uses the images it asked for. They stay cached until
+     * dropUnused(), so the tab's next page can still take them over.
+     */
+    void releaseTab(int tabId);
+
+    /// Destroys the cached images no open page asked for. Returns how many.
+    size_t dropUnused();
+
+    /**
      * @brief Cancel all pending images
      */
     void cancelAll();
@@ -159,6 +169,10 @@ public:
      */
     using TextureUpdater = std::function<void(uint32_t textureId, int width, int height, const uint8_t* pixels)>;
     void setTextureUpdater(TextureUpdater updater) { textureUpdater_ = updater; }
+
+    /// Set callback that frees a texture (dropUnused; main thread)
+    using TextureDestroyer = std::function<void(uint32_t textureId)>;
+    void setTextureDestroyer(TextureDestroyer destroyer) { textureDestroyer_ = destroyer; }
 
     /**
      * @brief The texture to draw now for an image texture (main thread). For an
@@ -246,6 +260,7 @@ private:
     // Texture creator and updater (main thread callbacks)
     TextureCreator textureCreator_;
     TextureUpdater textureUpdater_;
+    TextureDestroyer textureDestroyer_;
 
     // Bumped by newPageLoad()
     std::atomic<uint64_t> loadEpoch_{0};
@@ -265,6 +280,12 @@ private:
     bool findCached(const std::string& url, CachedTexture& out, bool& refetch);
     std::unordered_map<std::string, CachedTexture> textureCache_;
     std::mutex cacheMutex_;
+
+    // Who asked for an image: the tab and which of its pages (pageOf_, bumped
+    // by releaseTab). Main thread only, like the queue functions that fill it.
+    void noteUse(const std::string& url, int tabId);
+    std::unordered_map<std::string, std::unordered_map<int, uint64_t>> usedBy_;
+    std::unordered_map<int, uint64_t> pageOf_;
 
     // Animated GIFs by first-frame texture (main thread only)
     struct Animation {

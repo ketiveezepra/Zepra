@@ -169,4 +169,33 @@ TEST_F(LazyImageLoaderTest, RequestQueuedWhileFetchRunsGetsTheImage) {
     EXPECT_EQ(loader_.fetchCount(), 1u);
 }
 
+TEST_F(LazyImageLoaderTest, ImagesGoWithTheLastPageThatUsesThem) {
+    std::vector<uint32_t> destroyed;
+    loader_.setTextureDestroyer([&](uint32_t t) { destroyed.push_back(t); });
+    const std::string shared = writeBmp(dir_ / "shared.bmp");
+    const std::string own = writeBmp(dir_ / "own.bmp");
+    loader_.start(2);
+    LayoutBox a, b, c;
+    loader_.queueImage(&a, shared, 0, 1);
+    loader_.queueBackground(&b, own, 1);
+    loader_.queueImage(&c, shared, 0, 2);
+    ASSERT_TRUE(pollUntil([&] { return a.textureId && b.bgTextureId && c.textureId; }));
+    EXPECT_EQ(loader_.dropUnused(), 0u);
+
+    loader_.releaseTab(1);   // tab 2 still shows the shared one
+    EXPECT_EQ(loader_.dropUnused(), 1u);
+    EXPECT_EQ(destroyed, std::vector<uint32_t>{b.bgTextureId});
+
+    loader_.releaseTab(2);   // navigates to a page with the same image: kept
+    loader_.queueImage(&c, shared, 0, 2);
+    EXPECT_EQ(loader_.dropUnused(), 0u);
+
+    loader_.releaseTab(2);
+    EXPECT_EQ(loader_.dropUnused(), 1u);
+    EXPECT_EQ(destroyed.size(), 2u);
+    LayoutBox again;         // asked for later: fetched again
+    loader_.queueImage(&again, shared, 0, 3);
+    EXPECT_TRUE(pollUntil([&] { return again.textureId != 0; }));
+}
+
 } // namespace

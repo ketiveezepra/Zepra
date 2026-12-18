@@ -484,6 +484,15 @@ if(NOT WIN32)
 endif()
 add_test(NAME BrowserUserDataTests COMMAND browser_user_data_tests)
 
+# Which background tabs are unloaded to free memory
+add_executable(tab_unload_tests tab_unload_tests.cpp ${PROJECT_SOURCE_DIR}/source/integration/tab_unload.cpp)
+target_include_directories(tab_unload_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(tab_unload_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(tab_unload_tests pthread)
+endif()
+add_test(NAME TabUnloadTests COMMAND tab_unload_tests)
+
 # The browser's image loader: one fetch per URL, failures remembered, cancelled boxes left alone
 if(TARGET webcore AND TARGET nxrender AND TARGET networking)
     add_executable(lazy_image_loader_tests lazy_image_loader_tests.cpp

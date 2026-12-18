@@ -4186,6 +4186,7 @@ bool DOMBindings::pickOption(DOMElement* select, long index) {
     if (isSingleSelect(select) && selectedIndex(select) == index) return false;
     if (isSingleSelect(select)) setSelectedIndex(select, index);
     else setOptionSelected(options[index], !optionSelected(options[index]));
+    select->setUserEdited();
     noteDomMutation();
     fireEvent(select, "input", true, false);
     fireEvent(select, "change", true, false);
@@ -4300,6 +4301,7 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY) {
             setFormControlChecked(activator, wasChecked);
             if (previousRadio) setFormControlChecked(previousRadio, true);
         } else if (formControlChecked(activator) != wasChecked) {
+            activator->setUserEdited();
             fireEvent(activator, "input", true, false);
             fireEvent(activator, "change", true, false);
         }

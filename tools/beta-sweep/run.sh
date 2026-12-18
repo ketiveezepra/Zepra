@@ -37,6 +37,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --runs) runs="$2"; shift 2 ;;
         --memory) mode=memory; shift ;;
+        --unload) export ZEPRA_TAB_UNLOAD_S="$2"; shift 2 ;;   # unload background tabs after N seconds
         --soak) mode=soak; soak_minutes="$2"; shift 2 ;;
         --soak-url) soak_url="$2"; shift 2 ;;
         --bin) bin="$2"; shift 2 ;;

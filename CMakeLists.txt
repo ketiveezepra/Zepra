@@ -285,7 +285,7 @@ if(USE_NXRENDER)
         source/aiEngine/src/ai_sidebar.cpp
         # Memory optimization
         source/platform/src/memory/memory_pools.cpp
-        source/webCore/browser/tab_suspender.cpp
+        source/integration/tab_unload.cpp
         source/webCore/browser/lazy_image_loader.cpp
         source/webCore/browser/svg_raster.cpp
         # WebCore integration
@@ -294,7 +294,6 @@ if(USE_NXRENDER)
         source/webCore/browser/nxrender_layout_bridge.cpp
         # Stubs for missing WebCore symbols (WebGL, etc.)
         source/integration/stubs/webgl_stubs.cpp
-        # tab_suspender_stubs removed â€” real impl now active
         source/integration/stubs/link_stubs.cpp
     )
     set(EXECUTABLE_NAME "zepra_browser")
@@ -557,7 +556,7 @@ endif()
 # Link OpenGL and platform libraries
 target_link_libraries(${EXECUTABLE_NAME} ${OPENGL_LIBRARIES} ${PLATFORM_LIBS})
 
-# zlib (used by tab_suspender, nxpdf)
+# zlib (used by nxpdf)
 find_package(ZLIB QUIET)
 if(ZLIB_FOUND)
     target_link_libraries(${EXECUTABLE_NAME} ZLIB::ZLIB)

@@ -1149,3 +1149,34 @@ TEST(DragAndDrop, ScriptMadeDataTransfer) {
                         " new DragEvent('dragover').dataTransfer, dt.files.length].join()"),
               "text/plain,x,none,uninitialized,true,,0");
 }
+
+// A background tab is not unloaded while this holds (tab_unload.hpp)
+TEST(UnsavedInput, OnlyWhatTheUserChanged) {
+    Page page("<input id=t value=ab><textarea id=a>x</textarea><input type=checkbox id=c>"
+              "<select id=s><option>1<option>2</select><input id=js>");
+    EXPECT_FALSE(hasUnsavedInput(page.doc.get()));
+    page.eval("document.getElementById('js').value = 'set by a script'");
+    EXPECT_FALSE(hasUnsavedInput(page.doc.get()));
+
+    page.eval("document.getElementById('t').focus()");
+    ASSERT_TRUE(page.script->insertText("c"));
+    EXPECT_TRUE(hasUnsavedInput(page.doc.get()));
+    page.eval("document.getElementById('t').value = 'ab'");   // the page took it (sent it) and cleared up
+    EXPECT_FALSE(hasUnsavedInput(page.doc.get()));
+
+    page.eval("document.getElementById('a').focus()");
+    ASSERT_TRUE(page.script->insertText("y"));
+    EXPECT_TRUE(hasUnsavedInput(page.doc.get()));
+    page.eval("document.getElementById('a').value = 'x'");
+    EXPECT_FALSE(hasUnsavedInput(page.doc.get()));
+
+    page.script->mouseDown(page.byId("c"), 0, 0);
+    page.script->mouseUp(page.byId("c"), 0, 0);
+    EXPECT_TRUE(hasUnsavedInput(page.doc.get()));
+    page.script->mouseDown(page.byId("c"), 0, 0);
+    page.script->mouseUp(page.byId("c"), 0, 0);
+    EXPECT_FALSE(hasUnsavedInput(page.doc.get()));
+
+    ASSERT_TRUE(page.script->chooseOption(page.byId("s"), 1));
+    EXPECT_TRUE(hasUnsavedInput(page.doc.get()));
+}

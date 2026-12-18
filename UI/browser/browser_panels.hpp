@@ -729,6 +729,16 @@ static float drawSettingsPanel(float x, float y, float w) {
     }
 
     y += 14;
+    panelSectionLabel(x, y, "MEMORY");
+    y += 22;
+    y += drawToggleRow(x, y, w, "Unload unused tabs", g_settings.unloadTabs, []() {
+        g_settings.unloadTabs = !g_settings.unloadTabs;
+        saveSettings();
+    });
+    text(fitText("After 10 minutes, or sooner when memory is low.", w, 11.0f), x, y + 6, PanelColor::faint, 11.0f);
+    y += 18;
+
+    y += 14;
     panelSectionLabel(x, y, "UPDATES");
     y += 22;
     text(std::string("Zepra ") + ZEPRA_VERSION_STRING + "  (" + ZEPRA_BUILD_CHANNEL + ")", x, y + 14,

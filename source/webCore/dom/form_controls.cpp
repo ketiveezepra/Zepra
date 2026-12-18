@@ -326,6 +326,27 @@ void setFormControlChecked(DOMElement* element, bool checked) {
     element->setDirtyChecked(checked);
 }
 
+bool hasUnsavedInput(const DOMNode* root) {
+    if (!root) return false;
+    if (auto* element = dynamic_cast<const DOMElement*>(root)) {
+        if (element->userEdited()) {
+            std::string tag = tagOf(element);
+            if (tag == "select") return true;
+            if (isCheckable(element)) {
+                if (formControlChecked(element) != element->hasAttribute("checked")) return true;
+            } else if (formControlValue(element) !=
+                       (tag == "textarea" ? element->textContent() : element->getAttribute("value"))) {
+                return true;
+            }
+        }
+        if (hasUnsavedInput(element->shadowRoot())) return true;
+    }
+    for (const auto& child : root->childNodes()) {
+        if (hasUnsavedInput(child.get())) return true;
+    }
+    return false;
+}
+
 DOMElement* formOwner(const DOMElement* control) {
     if (!control) return nullptr;
     if (control->hasAttribute("form")) {
