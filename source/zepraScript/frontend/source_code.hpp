@@ -28,12 +28,18 @@ public:
      * @brief Load from file
      */
     static std::unique_ptr<SourceCode> fromFile(const std::string& filepath);
+
+    /// Text another SourceCode or a function already holds: shared, not copied
+    static std::unique_ptr<SourceCode> fromShared(std::shared_ptr<const std::string> source,
+                                                  std::string filename = "<eval>");
     
     ~SourceCode() = default;
     
-    const std::string& content() const { return content_; }
+    const std::string& content() const { return *content_; }
+    /// The text, for what outlives the parse (function source, lazy compiles)
+    const std::shared_ptr<const std::string>& shared() const { return content_; }
     const std::string& filename() const { return filename_; }
-    size_t length() const { return content_.length(); }
+    size_t length() const { return content_->length(); }
     
     /**
      * @brief Get character at offset
@@ -66,11 +72,11 @@ public:
     uint32_t lineCount() const;
     
 private:
-    SourceCode(std::string content, std::string filename);
+    SourceCode(std::shared_ptr<const std::string> content, std::string filename);
     
     void ensureLineIndex() const;
     
-    std::string content_;
+    std::shared_ptr<const std::string> content_;
     std::string filename_;
     mutable std::vector<size_t> lineOffsets_;  // Offset of each line start
     mutable bool lineIndexBuilt_ = false;

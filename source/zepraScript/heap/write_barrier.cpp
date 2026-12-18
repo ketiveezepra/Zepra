@@ -6,6 +6,7 @@
  */
 
 #include "heap/heap_internal.hpp"
+#include "runtime/objects/value.hpp"
 
 namespace Zepra::Runtime {
 
@@ -13,6 +14,14 @@ void CellHeap::remember(const GCCell* cell) {
     if (cell->gcRemembered_) return;
     cell->gcRemembered_ = true;
     remembered_.insert(cell);
+}
+
+void CellHeap::keepUntilOld(const std::vector<Value>& values) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const Value& value : values) {
+        const GCCell* cell = cellOf(value);
+        if (cell && cell->heap_ == this && !cell->gcMarked_) keptUntilOld_.push_back(cell);
+    }
 }
 
 void CellHeap::forget(const GCCell* cell) {

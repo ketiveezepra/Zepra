@@ -17,6 +17,7 @@
 
 namespace Zepra::Bytecode {
 class BytecodeChunk;
+struct LazyFunction;
 }
 
 namespace Zepra::Runtime {
@@ -216,7 +217,17 @@ public:
     /// The compiled body, shared by the function in its script's constants
     /// and every closure made from it: it is freed with the last of them
     void setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> chunk) { own().chunk = std::move(chunk); }
-    bool isCompiled() const { return code_->chunk != nullptr; }
+    /// A script function: compiled, or compiled on its first call
+    bool isCompiled() const { return code_->chunk != nullptr || code_->lazy != nullptr; }
+
+    /// Lazy compilation: most of a page's functions never run, so a function
+    /// keeps where its source is, and its body is compiled when first called
+    /// (Bytecode::compileLazy). Its frame layout is set from the start.
+    const Bytecode::LazyFunction* lazySource() const { return code_->chunk ? nullptr : code_->lazy.get(); }
+    void setLazySource(std::shared_ptr<const Bytecode::LazyFunction> lazy) { own().lazy = std::move(lazy); }
+    /// Takes the body and debug names `compiled` was given, for this function
+    /// and every closure that shares its code
+    void adoptCompiledBody(const Function& compiled);
     
     // Bound function access
     Function* boundTarget() const { return rare_ ? rare_->boundTarget : nullptr; }
@@ -293,6 +304,7 @@ private:
         bool hasLayout = false;
         FrameLayout layout;
         std::shared_ptr<const Bytecode::BytecodeChunk> chunk;   // compiled functions
+        std::shared_ptr<const Bytecode::LazyFunction> lazy;     // until the first call compiles it
         NativeFn native;
         BuiltinFn builtin;
         // Its text, and where it is, for toString and the debugger

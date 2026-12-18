@@ -2404,6 +2404,7 @@ void VM::rebindConstructedThis(Object* from, Object* to) {
 
 void VM::enterFrame(Function* fn, Value thisValue, const std::vector<Value>& args,
                     bool isConstruct, size_t returnAddress) {
+    Bytecode::compileLazy(fn);   // its first call: before the frame, in case it throws
     VMCallFrame frame;
     frame.function = fn;
     frame.returnAddress = returnAddress;
@@ -2495,6 +2496,7 @@ Object* VM::defaultGeneratorPrototype() {
 // (so `g() instanceof g`), or %GeneratorPrototype% when that is not an
 // object (ECMA-262 OrdinaryCreateFromConstructor in EvaluateBody)
 Value VM::makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args) {
+    Bytecode::compileLazy(fn);
     auto* generator = collectable(new Builtins::GeneratorObject(fn, thisValue, args));
     ensurePrototypeObject(fn);
     Value proto = fn->get("prototype");
@@ -3108,6 +3110,7 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
         }
         ip_ = frame->suspendedIP;
     }
+    Bytecode::compileLazy(frame->function);   // compiled already when it was made
     chunk_ = frame->function->bytecodeChunk();
     currentGenerator_ = frame;
     runningGenerators_.push_back(frame);

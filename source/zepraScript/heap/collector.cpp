@@ -40,6 +40,11 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
             for (GCCell* c = heads_[Old]; c; c = c->gcNext_) c->gcMarked_ = false;
         }
         traceRegisteredRoots(tracer);
+        // A major marks whatever still holds them; a minor sees no old holder
+        if (kind == Kind::Minor) {
+            for (const GCCell* c : keptUntilOld_) tracer.cell(c);
+        }
+        keptUntilOld_.clear();
         if (kind == Kind::Minor) {
             // The old cells written since the last collection
             result.remembered = remembered_.size();
