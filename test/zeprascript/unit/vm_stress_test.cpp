@@ -12,7 +12,6 @@
 #include "runtime/execution/Sandbox.h"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/function.hpp"
-#include "heap/gc_heap.hpp"
 #include <thread>
 #include <vector>
 #include <chrono>

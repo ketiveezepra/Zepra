@@ -7,10 +7,11 @@
 
 #include "config.hpp"
 #include "runtime/objects/value.hpp"
-#include "runtime/objects/object.hpp"  // ObjectType (allocObject default argument)
+#include "runtime/objects/object.hpp"
 #include "environment.hpp"
 #include "bytecode/opcode.hpp"
 #include <vector>
+#include <unordered_set>
 #include <map>
 #include <memory>
 #include <functional>
@@ -27,7 +28,6 @@ namespace Zepra::Runtime {
 class Context;
 class Object;
 class Function;
-class GCHeap;
 class RuntimeUpvalue;
 class ResourceMonitor;
 struct SandboxConfig;
@@ -192,9 +192,14 @@ public:
     void enqueueJob(std::function<void()> job, std::vector<const GCCell*> retained = {}) {
         jobs_.push_back({std::move(job), std::move(retained)});
     }
+    /// AddToKeptObjects (ECMA-262 9.10): what a WeakRef was made with or gave
+    /// out stays alive until the running job ends
+    void keepDuringJob(const Value& value) {
+        if (value.isObject()) keptDuringJob_.insert(value.asObject());
+    }
     bool hasPendingJobs() const { return !jobs_.empty(); }
     /// Drops queued jobs and pending rejections (a run stopped by its limits)
-    void discardJobs() { jobs_.clear(); pendingRejections_.clear(); }
+    void discardJobs() { jobs_.clear(); keptDuringJob_.clear(); pendingRejections_.clear(); }
 
     /**
      * @brief Microtask checkpoint: runs queued jobs, and the jobs they queue,
@@ -405,24 +410,6 @@ public:
      */
     void setSandbox(ResourceMonitor* monitor) { resourceMonitor_ = monitor; }
     ResourceMonitor* resourceMonitor() const { return resourceMonitor_; }
-    
-    /**
-     * @brief Set GC heap for safe-point and write barrier integration
-     */
-    void setGCHeap(GCHeap* heap) { gcHeap_ = heap; }
-    GCHeap* gcHeap() const { return gcHeap_; }
-    
-    /**
-     * @brief Allocate an Object via GCHeap when available, raw new otherwise.
-     * All VM-internal object creation should go through this.
-     */
-    Object* allocObject(ObjectType type = ObjectType::Ordinary);
-    
-    /**
-     * @brief Scan all GC roots: globals, operand stack, call frames.
-     * Called by GCHeap root scanner during marking.
-     */
-    void scanRoots(std::function<void(Object*)> visitor) const;
     
     /**
      * @brief Check if execution should be terminated (timeout/limit)
@@ -641,10 +628,8 @@ private:
     size_t safepointRunDepth_ = 0;
     bool safepointDue_ = false;  // a check fell in a deeper run: take it on return
     bool safepointCall_ = false;  // callTask: the next executeCallback may allow safepoints
-    String* typeofNames_[8] = {};  // typeof results, made on first use (pinned)
+    String* typeofNames_[8] = {};  // typeof results, made on first use (roots)
     void safepoint();
-    bool isBaseConstructor(const Function* ctor);
-    Object* constructedInstance(const Function* ctor);
     
     // Helper to capture/reuse upvalue
     RuntimeUpvalue* captureUpvalue(Value* local);
@@ -668,13 +653,13 @@ private:
         std::vector<const GCCell*> retained;
     };
     std::deque<Job> jobs_;
+    std::unordered_set<const GCCell*> keptDuringJob_;  // see keepDuringJob()
     bool drainingJobs_ = false;
     std::vector<Promise*> pendingRejections_;     // Rejected with no handler yet
     std::function<void(const std::string&, const Value&)> errorReporter_;
     
     // Sandbox/Security support
     ResourceMonitor* resourceMonitor_ = nullptr;  // Resource limit tracking
-    GCHeap* gcHeap_ = nullptr;                    // GC heap for safe-points/barriers
     JIT::JITProfiler jitProfiler_;                  // Hot function detection
     JIT::BaselineJIT jit_;                          // Baseline JIT compiler
     std::unordered_map<void*, std::unique_ptr<JIT::CompiledCode>> jitCache_;

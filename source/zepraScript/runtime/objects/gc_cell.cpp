@@ -165,9 +165,7 @@ const GCCell* cellOf(const Value& value) {
 // Roots
 // =============================================================================
 
-RootSource::RootSource(bool holdsOnlyPinnedCells) : rootPinnedOnly_(holdsOnlyPinnedCells) {
-    CellHeap::current().linkRoot(this);
-}
+RootSource::RootSource() { CellHeap::current().linkRoot(this); }
 
 RootSource::~RootSource() { unregisterRoot(); }
 
@@ -177,34 +175,23 @@ void RootSource::unregisterRoot() {
 
 void CellHeap::linkRoot(RootSource* root) {
     std::lock_guard<std::mutex> lock(mutex_);
-    RootSource*& first = root->rootPinnedOnly_ ? firstPinnedRoot_ : firstRoot_;
     root->rootHeap_ = this;
     root->rootPrev_ = nullptr;
-    root->rootNext_ = first;
-    if (first) first->rootPrev_ = root;
-    first = root;
+    root->rootNext_ = firstRoot_;
+    if (firstRoot_) firstRoot_->rootPrev_ = root;
+    firstRoot_ = root;
 }
 
 void CellHeap::unlinkRoot(RootSource* root) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (root->rootPrev_) root->rootPrev_->rootNext_ = root->rootNext_;
-    else (root->rootPinnedOnly_ ? firstPinnedRoot_ : firstRoot_) = root->rootNext_;
+    else firstRoot_ = root->rootNext_;
     if (root->rootNext_) root->rootNext_->rootPrev_ = root->rootPrev_;
     root->rootPrev_ = root->rootNext_ = nullptr;
     root->rootHeap_ = nullptr;
 }
 
 void CellHeap::traceRegisteredRoots(Tracer& tracer) const {
-    for (const RootSource* first : {firstRoot_, firstPinnedRoot_}) {
-        for (const RootSource* r = first; r; r = r->rootNext_) {
-            tracer.rootTracing_ = r;
-            r->traceRoots(tracer);
-        }
-    }
-    tracer.rootTracing_ = nullptr;
-}
-
-void CellHeap::traceRootsHoldingCollectable(Tracer& tracer) const {
     for (const RootSource* r = firstRoot_; r; r = r->rootNext_) {
         tracer.rootTracing_ = r;
         r->traceRoots(tracer);
@@ -298,42 +285,21 @@ void CellHeap::forget(const GCCell* cell) {
         cell->gcRemembered_ = false;
         remembered_.erase(cell);
     }
-    holdsCollectable(cell, false);
-}
-
-void CellHeap::holdsCollectable(const GCCell* cell, bool holds) {
-    if (cell->gcPinnedHolder_ == holds) return;
-    cell->gcPinnedHolder_ = holds;
-    if (holds) pinnedHolders_.insert(cell);
-    else pinnedHolders_.erase(cell);
-}
-
-void CellHeap::afterTrace(const GCCell* cell, bool holds) {
-    // A pinned cell that holds a collectable one is traced by every major
-    // collection (the remembered set is emptied after each collection)
-    if (cell->heap_ && !cell->gcCollectable_) holdsCollectable(cell, holds);
 }
 
 void CellHeap::unstick() {
     forEachCell([](GCCell* c) { c->gcMarked_ = false; });
-    needFull_ = true;
+    needMajor_ = true;
 }
 
 // =============================================================================
 // The write barrier
 // =============================================================================
 
-namespace {
-// Only a young or collectable target has to be found through its holder:
-// an old pinned cell is never freed
-inline bool needsRemembering(const GCCell* target, bool targetMarked, bool targetCollectable) {
-    return target && (!targetMarked || targetCollectable);
-}
-} // namespace
-
 void GCCell::gcWriteSlow(const GCCell* target) const {
-    if (!target || !target->heap_) return;  // a cell no heap knows is never freed
-    if (!needsRemembering(target, target->gcMarked_, target->gcCollectable_)) return;
+    // Only a young target has to be found through its holder; a cell no heap
+    // knows is never freed
+    if (!target || !target->heap_ || target->gcMarked_) return;
     if (!heap_) {
         // A cell by value (or swept): whoever holds it is unknown, so the next
         // collection traces everything
@@ -341,19 +307,12 @@ void GCCell::gcWriteSlow(const GCCell* target) const {
         CellHeap& heap = *target->heap_;
         std::lock_guard<std::mutex> lock(heap.mutex_);
         ++heap.byValueWrites_;
-        heap.needFull_ = true;
+        heap.needMajor_ = true;
         return;
     }
-    if (!target->gcMarked_) {
-        // A young target: found through this holder until the next collection
-        if (gcRemembered_) return;
-        std::lock_guard<std::mutex> lock(heap_->mutex_);
-        heap_->remember(this);
-    } else if (!gcCollectable_ && !gcPinnedHolder_) {
-        // An old collectable target in a pinned holder: majors trace the holder
-        std::lock_guard<std::mutex> lock(heap_->mutex_);
-        heap_->holdsCollectable(this, true);
-    }
+    if (gcRemembered_) return;
+    std::lock_guard<std::mutex> lock(heap_->mutex_);
+    heap_->remember(this);
 }
 
 void GCCell::gcWriteSlow(const Value& target) const {
@@ -364,8 +323,6 @@ const char* CellHeap::kindLabel(Kind kind) {
     switch (kind) {
     case Kind::Minor: return "minor";
     case Kind::Major: return "major";
-    case Kind::Full: return "full";
-    case Kind::Realm: return "realm";
     }
     return "?";
 }
@@ -406,9 +363,9 @@ void Tracer::scan(const GCCell* c) {
 
 void Tracer::checkCell(const GCCell* c) {
     if (!checkSeen_->insert(c).second) return;
-    // Old cells are marked in every collection, so an unmarked collectable
-    // cell the full mark reaches is one the collection would free
-    if (c->heap_ && !c->gcSwept_ && !c->gcMarked_ && c->gcCollectable_) {
+    // Old cells stay marked between majors, so an unmarked cell the full mark
+    // reaches is one the collection would free
+    if (c->heap_ && !c->gcSwept_ && !c->gcMarked_) {
         std::string from = tracing_ ? "a " + kindName(*tracing_) : std::string("a root");
         std::fprintf(stderr, "[GC check] a %s held by %s was not marked: %s\n",
                      kindName(*c).c_str(), from.c_str(),
@@ -422,7 +379,6 @@ void Tracer::checkCell(const GCCell* c) {
 void Tracer::cell(const GCCell* c) {
     if (!c) return;
     if (checkSeen_) { checkCell(c); return; }
-    if (c->gcCollectable_) holdsCollectable_ = true;
     if (c->gcMarked_) return;
     if (c->gcSwept_) {
         const char* kind = CellHeap::current().sweptKindAt(c);
@@ -444,8 +400,6 @@ void Tracer::value(const Value& v) {
 }
 
 void Tracer::ephemeron(const GCCell* key, const Value& v) {
-    if (key && key->gcCollectable_) holdsCollectable_ = true;
-    if (const GCCell* held = cellOf(v); held && held->gcCollectable_) holdsCollectable_ = true;
     // A cell that is never swept (by value) keeps its entries
     if (!key || reached(key) || !key->heap_) value(v);
     else ephemerons_.emplace_back(key, &v);
@@ -457,11 +411,9 @@ void Tracer::drain() {
             const GCCell* c = worklist_.back();
             worklist_.pop_back();
             tracing_ = c;
-            holdsCollectable_ = false;
             c->trace(*this);
             tracing_ = nullptr;
             if (heap_ && !checkSeen_) {
-                heap_->afterTrace(c, holdsCollectable_);
                 // Found while the cell is at hand: the weak step need not
                 // visit every young cell
                 if (c->heap_ && CellHeap::isYoung(c) && c->gcHoldsWeak()) {
@@ -639,19 +591,13 @@ bool CellHeap::finalizeSome(double budgetMs) {
     return true;
 }
 
-void CellHeap::check(Kind kind) {
-    // A full mark of its own: every collectable cell it reaches must have
-    // been marked by the collection, or the collection would free it
+void CellHeap::check() {
+    // A full mark of its own: every cell it reaches must have been marked by
+    // the collection, or the collection would free it
     std::unordered_set<const GCCell*> seen;
     Tracer tracer;
     tracer.checkSeen_ = &seen;
     traceRegisteredRoots(tracer);
-    for (List list : {Young, Pinned}) {
-        if (kind == Kind::Realm) break;  // unreached pinned cells go too
-        for (GCCell* c = heads_[list]; c; c = c->gcNext_) {
-            if (!c->gcCollectable_) tracer.cell(c);
-        }
-    }
     tracer.drain();
 }
 
@@ -667,49 +613,22 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
     const size_t doomedBefore = doomed_.size();  // 0: finalizeAll ran
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (kind != Kind::Realm && (needFull_ || !minor_)) kind = Kind::Full;
-        const bool everything = kind == Kind::Full || kind == Kind::Realm;
+        if (needMajor_ || !minor_) kind = Kind::Major;
         result.kind = kind;
 
         Tracer tracer;
         tracer.heap_ = this;
-        if (everything) {
-            // Everything is traced again, and the remembered set rebuilt
-            forEachCell([](GCCell* c) { c->gcMarked_ = false; });
-            for (const GCCell* c : pinnedHolders_) c->gcPinnedHolder_ = false;
-            pinnedHolders_.clear();
-        } else if (kind == Kind::Major) {
+        if (kind == Kind::Major) {
             for (GCCell* c = heads_[Old]; c; c = c->gcNext_) c->gcMarked_ = false;
         }
-
-        // Roots: the registered sources, the remembered cells, and the pinned
-        // cells no collection has seen (Full: every pinned cell; Realm: the
-        // registered sources only)
-        if (everything) traceRegisteredRoots(tracer);
-        else traceRootsHoldingCollectable(tracer);
-        if (kind == Kind::Full) {
-            for (GCCell* c = heads_[Pinned]; c; c = c->gcNext_) tracer.cell(c);
-        } else if (kind != Kind::Realm) {
-            // Minor: the cells written since the last collection. Major: the
-            // pinned holders, and the pinned cells written since (it reaches
-            // old collectable cells by marking)
-            std::vector<const GCCell*> scan;
-            if (kind == Kind::Major) {
-                scan.assign(pinnedHolders_.begin(), pinnedHolders_.end());
-                for (const GCCell* c : remembered_) {
-                    if (!c->gcCollectable_ && !c->gcPinnedHolder_) scan.push_back(c);
-                }
-            } else {
-                scan.assign(remembered_.begin(), remembered_.end());
-            }
-            result.remembered = scan.size();
-            for (const GCCell* c : scan) tracer.scan(c);
-        }
-        for (GCCell* c = kind == Kind::Realm ? nullptr : heads_[Young]; c; c = c->gcNext_) {
-            if (!c->gcCollectable_) tracer.cell(c);
+        traceRegisteredRoots(tracer);
+        if (kind == Kind::Minor) {
+            // The old cells written since the last collection
+            result.remembered = remembered_.size();
+            for (const GCCell* c : remembered_) tracer.scan(c);
         }
         tracer.drain();
-        if (check_) check(kind);
+        if (check_) check();
         // Weak step: live cells drop entries whose cell is about to be freed.
         // A minor frees only young cells, and an old holder given a young one
         // (weakly too) since the last collection is remembered: the young
@@ -735,11 +654,10 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
         // that survive become old
         auto sweep = [&](GCCell* c) {
             ++result.cells;
-            if (c->gcMarked_ || (!c->gcCollectable_ && kind != Kind::Realm)) {
-                c->gcMarked_ = true;  // a pinned cell goes only with its realm
+            if (c->gcMarked_) {
                 if (c->gcList_ == Young) {
                     takeOff(c);
-                    pushOn(c, c->gcCollectable_ ? Old : Pinned);
+                    pushOn(c, Old);
                 }
                 return;
             }
@@ -767,13 +685,6 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
                 c = next;
             }
         }
-        if (kind == Kind::Realm) {
-            for (GCCell* c = heads_[Pinned]; c;) {
-                GCCell* next = c->gcNext_;
-                sweep(c);
-                c = next;
-            }
-        }
         for (const GCCell* m : tracer.markedByValue_) m->gcMarked_ = false;
         // The young weak holders are old now
         for (GCCell* c : tracer.youngWeak_) {
@@ -785,12 +696,11 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
 
         result.swept = doomed_.size() - doomedBefore;
         allocatedSince_ = 0;
-        if (kind != Kind::Minor) {
+        if (kind == Kind::Major) {
             allocatedSinceMajor_ = 0;
             trigger_ = std::max(kMinTriggerBytes, bytes_ / 2);
+            needMajor_ = false;
         }
-        if (everything) needFull_ = false;
-        if (kind == Kind::Realm) realmClosed_ = false;
         ++collections_;
     }
     auto marked = Clock::now();
@@ -826,7 +736,8 @@ bool CellHeap::collectClosedRealms(double budgetMs, bool* freed) {
             realmClosed_ = false;
             return true;
         }
-        collect(Kind::Realm, /*deferFinalize=*/true);
+        collect(Kind::Major, /*deferFinalize=*/true);
+        realmClosed_ = false;
         realmFinalizing_ = true;
         return false;
     }

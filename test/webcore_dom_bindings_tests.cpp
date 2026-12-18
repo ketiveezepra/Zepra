@@ -2049,7 +2049,7 @@ namespace {
 void installCollect(Page& page) {
     page.script->vm()->setGlobal("collect", Zepra::Runtime::Value::object(new Zepra::Runtime::Function(
         "collect", [](const Zepra::Runtime::FunctionCallInfo&) {
-            CellHeap::current().collect(CellHeap::Kind::Full);
+            CellHeap::current().collect(CellHeap::Kind::Major);
             return Zepra::Runtime::Value::undefined();
         }, 0)));
 }
@@ -2071,7 +2071,7 @@ TEST(DomWrapperGC, UnreachableWrappersAndTheirTreesAreFreed) {
     const GCCell* madeCell = globalCell(page, "made");
     const GCCell* removedCell = globalCell(page, "removed");
     page.eval("made = null; removed = null;");
-    CellHeap::Collection c = CellHeap::current().collect(CellHeap::Kind::Full);
+    CellHeap::Collection c = CellHeap::current().collect(CellHeap::Kind::Major);
     // (under ZEPRA_GC_STRESS the evals' boundaries already freed most)
     if (CellHeap::stressInterval() == 0) EXPECT_GE(c.swept, 2000u);
     EXPECT_FALSE(CellHeap::current().contains(madeCell));
@@ -2084,7 +2084,7 @@ TEST(DomWrapperGC, UnreachableWrappersAndTheirTreesAreFreed) {
     EXPECT_EQ(page.eval("deep.textContent + ' ' + deep.parentNode.parentNode.tag + ' ' + deep.parentNode.parentNode.localName"),
               "deep kept section");
     page.eval("document.getElementById('first').expando = 7;");
-    CellHeap::current().collect(CellHeap::Kind::Full);
+    CellHeap::current().collect(CellHeap::Kind::Major);
     page.script->releaseDetachedNodes();
     EXPECT_EQ(page.eval("document.getElementById('first').expando + ' ' + document.querySelectorAll('p').length"), "7 2");
 }
@@ -2096,7 +2096,7 @@ TEST(DomWrapperGC, StyleClassListAndDatasetKeepTheirElement) {
     // removed element and its expandos
     page.eval("var el = document.createElement('div'); el.tag = 't'; var st = el.style; var cl = el.classList;"
               "var ds = el.dataset; var cs = getComputedStyle(el); el = null;");
-    CellHeap::current().collect(CellHeap::Kind::Full);
+    CellHeap::current().collect(CellHeap::Kind::Major);
     page.script->releaseDetachedNodes();
     EXPECT_EQ(page.eval("st.color = 'red'; cl.add('k'); ds.v = 'w'; cs.length >= 0"), "true");
 }
@@ -2137,7 +2137,7 @@ TEST(DomWrapperGC, MinorCollectionsKeepTheWrappersOfAHeldTree) {
     page.eval("var top1 = document.createElement('div'); top1.innerHTML = '<i><b>x</b></i>';"
               "var leaf; (function () { var t = document.createElement('div'); t.tag = 'owner';"
               "  t.innerHTML = '<u><s>y</s></u>'; leaf = t.firstChild.firstChild; })();");
-    CellHeap::current().collect(CellHeap::Kind::Full);   // all of them are old now
+    CellHeap::current().collect(CellHeap::Kind::Major);   // all of them are old now
     // An old owner, and a wrapper of its tree made since that only the tree keeps
     page.eval("(function () { top1.firstChild.firstChild.tag = 'young'; })();");
     // An old leaf whose tree gets a new owner
@@ -2159,8 +2159,35 @@ TEST(DomWrapperGC, ADyingWrapperIsNeverHandedOutAgain) {
     auto* node = DOMBindings::nodeOf(static_cast<const Zepra::Runtime::Object*>(globalCell(page, "gone")));
     ASSERT_NE(node, nullptr);
     page.eval("gone = null;");
-    CellHeap::current().collect(CellHeap::Kind::Full, /*deferFinalize=*/true);
+    CellHeap::current().collect(CellHeap::Kind::Major, /*deferFinalize=*/true);
     EXPECT_EQ(node->binding(), nullptr);
-    CellHeap::current().collect(CellHeap::Kind::Full);
+    CellHeap::current().collect(CellHeap::Kind::Major);
     page.script->releaseDetachedNodes();
+}
+
+// matchMedia() lists and mutation observers go once no script holds them
+// and they have nothing to do (step 1.4j); one with a listener, or observing,
+// lives on without a reference and still works
+TEST(DomWrapperGC, IdleMediaQueryListsAndObserversAreFreed) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    Page page("<!DOCTYPE html><html><body><p id='p'></p></body></html>");
+    auto* bindings = page.script->domBindings();
+    const size_t lists = bindings->mediaQueryListCount(), observers = bindings->mutationObserverCount();
+    page.eval("var seen = 0; var heldList = matchMedia('(min-width: 1px)'); var heldObserver = new MutationObserver(function () {});"
+              "for (var i = 0; i < 500; i++) { matchMedia('(min-width: ' + i + 'px)').matches; new MutationObserver(function () {}); }"
+              "matchMedia('(min-width: 5px)').addEventListener('change', function () {});"
+              "new MutationObserver(function (r) { seen += r.length; })"
+              "  .observe(document.getElementById('p'), {attributes: true}); 0");
+    CellHeap::current().collect(CellHeap::Kind::Major);
+    EXPECT_EQ(bindings->mediaQueryListCount(), lists + 2);
+    EXPECT_EQ(bindings->mutationObserverCount(), observers + 2);
+    page.eval("document.getElementById('p').setAttribute('a', '1');");
+    EXPECT_EQ(page.eval("seen + ' ' + heldList.matches"), "1 true");
+    // Disconnected, a held observer keeps its callback and can observe again
+    page.eval("var again = 0; heldObserver = new MutationObserver(function () { again++; });"
+              "heldObserver.observe(document.body, {attributes: true}); heldObserver.disconnect();");
+    CellHeap::current().collect(CellHeap::Kind::Minor);
+    CellHeap::current().collect(CellHeap::Kind::Major);
+    page.eval("heldObserver.observe(document.body, {attributes: true}); document.body.setAttribute('b', '1');");
+    EXPECT_EQ(page.eval("again"), "1");
 }

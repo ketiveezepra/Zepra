@@ -339,6 +339,15 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   mode to ctest. Bring the per-cell overhead from 32 bytes (1.4a) down to 16 or less, for example a header in
   the `operator new` block instead of fields in each object, or mark bits in a side table; measure BBC News's
   peak again afterwards (1.4a: 3.47 GB on `main`, 3.57 GB with the registry, Debug). Test: exit criterion 3 in the sweep's memory and soak modes, Release build.
+  As built: pinning, its tables and its two collection kinds (Full, Realm) are gone: a collection is minor or
+  major, and a closed page needs only a major one. The old `GCHeap` and its controller, about 5,000 lines no page
+  used, are removed. Mutation observers and matchMedia lists that do nothing are held weakly. `WeakRef` and
+  `FinalizationRegistry` had two versions, and scripts got the one that never ran its callbacks: there is one now,
+  it runs them, and a target stays alive until the job that read it ends. Verify and check mode run in ctest on the
+  DOM and worker tests. 10 sites, Release, one run each, before and after: open 2,812 and 2,756 MB, closed 415 and
+  407, minor p99 55.4 and 42.8 ms (goal 50), worst major 635 and 586 ms. **Not done here: the header, still 32
+  bytes.** It is a tenth of what a cell costs (an empty object is 336 bytes, a string 408, a function 688), so
+  the objects go first (step 1.4p) and the header goes with the blocks of 1.4o.
 - **1.4k Make minor marking cost track live cells, not young cells (S–M).** Profiled in 1.4h (timers in
   `CellHeap::collect`, Release, 10 sites; they slow the minors down, so read the shares). The slowest minor:
   547k young cells, 94 % dead, 101 ms. Roots 10 %, remembered cells (3,856) 3 %, the pass over the young list
@@ -397,6 +406,12 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   - Measure, before and after: holes with 10 sites open (1.0 GB today), RSS after closing (424 and 451 MB today,
     target about 260), minor p99 and allocation speed, neither worse than before. Expected after closing: up to
     about 80 MB less, which does not reach the target by itself.
+- **1.4p Small objects (M), before 1.4k.** Every object carries four hash maps and two vectors, and stores each
+  property's name up to three times. A string is a whole object around its text. Keep one compact table of
+  properties per object, made on first use, with names shared by the whole engine; keep rare state (accessors,
+  internal slots) out of line. Test: an empty object, a string and a function are each under a third of today's
+  size; property order, descriptors and inline caches behave as before (test262 does not drop); BBC News open and
+  10 sites open are measured before and after.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,

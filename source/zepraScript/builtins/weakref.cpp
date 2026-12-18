@@ -2,19 +2,18 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file weakref.cpp
- * @brief JS WeakRef + FinalizationRegistry builtins
+ * @brief WeakRef and FinalizationRegistry (ECMA-262 26.1, 26.2)
  *
- * WeakRef: holds a weak reference to a target object. deref() returns
- * the target if it hasn't been GC'd, undefined otherwise.
- *
- * FinalizationRegistry: registers cleanup callbacks that fire after
- * registered targets are GC'd.
+ * Both hold their targets weakly: the collector's weak step (sweepWeak)
+ * clears what died. A registry then queues its callbacks as jobs.
  */
 
-#include "runtime/objects/object.hpp"
+#include "builtins/weakref.hpp"
+#include "builtins/builtin_helpers.hpp"
+#include "runtime/execution/vm.hpp"
+#include "runtime/objects/well_known_symbols.hpp"
 #include <algorithm>
-#include "runtime/objects/function.hpp"
-#include "runtime/objects/value.hpp"
+#include <vector>
 
 namespace Zepra::Builtins {
 
@@ -23,53 +22,38 @@ using Runtime::Object;
 using Runtime::ObjectType;
 using Runtime::Function;
 using Runtime::FunctionCallInfo;
-using Runtime::String;
+using Runtime::JSError;
+using Runtime::VM;
 
-// =============================================================================
-// WeakRefObject — wraps a raw Object* with GC weak-ref semantics
-// =============================================================================
+namespace {
 
-class WeakRefObject : public Object {
+bool canBeHeldWeakly(const Value& v) { return v.isObject() || v.isSymbol(); }
+
+class WeakRefObject final : public Object {
 public:
-    explicit WeakRefObject(Object* target)
-        : Object(ObjectType::Ordinary), target_(target), alive_(true) {}
-
-    Value deref() const {
-        if (!alive_ || !target_) return Value::undefined();
-        return Value::object(target_);
+    explicit WeakRefObject(const Value& target) : Object(ObjectType::WeakRef), target_(target) {
+        gcWrite(target);  // weak, but a minor's weak step must visit this
     }
 
-    void clearTarget() {
-        target_ = nullptr;
-        alive_ = false;
-    }
+    const Value& target() const { return target_; }
 
-    Object* target() const { return target_; }
-    bool alive() const { return alive_; }
     bool gcHoldsWeak() const override { return true; }
-    void sweepWeak(const Runtime::WeakSweep& weak) override { if (!weak.isLive(target_)) clearTarget(); }
+    void sweepWeak(const Runtime::WeakSweep& weak) override {
+        if (!weak.isLive(target_)) target_ = Value::undefined();
+    }
 
 private:
-    Object* target_;
-    bool alive_;
+    Value target_;  // not traced
 };
 
-// =============================================================================
-// FinalizationRegistryObject
-// =============================================================================
-
-class FinalizationRegistryObject : public Object {
+class FinalizationRegistryObject final : public Object {
 public:
-    explicit FinalizationRegistryObject(Function* callback)
-        : Object(ObjectType::Ordinary), callback_(callback) {}
+    FinalizationRegistryObject(Function* callback, VM* vm)
+        : Object(ObjectType::FinalizationRegistry), callback_(callback), vm_(vm) {
+        gcWrite(callback);
+    }
 
-    struct Registration {
-        Object* target;
-        Value heldValue;
-        Object* unregisterToken; // nullable
-    };
-
-    void registerTarget(Object* target, const Value& heldValue, Object* token) {
+    void registerTarget(const Value& target, const Value& heldValue, const Value& token) {
         registrations_.push_back({target, heldValue, token});
         gcWrite(heldValue);
         // Weak, but a young target or token must bring this registry to the
@@ -78,142 +62,156 @@ public:
         gcWrite(token);
     }
 
-    bool unregister(Object* token) {
-        if (!token) return false;
-        bool removed = false;
-        registrations_.erase(
-            std::remove_if(registrations_.begin(), registrations_.end(),
-                [token, &removed](const Registration& r) {
-                    if (r.unregisterToken == token) {
-                        removed = true;
-                        return true;
-                    }
-                    return false;
-                }),
-            registrations_.end());
+    bool unregister(const Value& token) {
+        auto gone = std::remove_if(registrations_.begin(), registrations_.end(),
+                                   [&](const Registration& r) { return r.token.strictEquals(token); });
+        const bool removed = gone != registrations_.end();
+        registrations_.erase(gone, registrations_.end());
         return removed;
     }
 
-    void cleanupSome() {
-        // In a real GC integration, this would check liveness.
-        // For now, registrations are cleaned up when the GC notifies us.
-        (void)callback_;
-    }
-
-    Function* callback() const { return callback_; }
-    const std::vector<Registration>& registrations() const { return registrations_; }
-    // Targets and tokens are weak: a dead target is cleared (its registration
-    // waits for cleanup), a dead token can no longer be passed in
-    bool gcHoldsWeak() const override { return true; }
-    void sweepWeak(const Runtime::WeakSweep& weak) override {
-        for (auto& r : registrations_) {
-            if (!weak.isLive(r.target)) r.target = nullptr;
-            if (!weak.isLive(r.unregisterToken)) r.unregisterToken = nullptr;
-        }
-    }
-
-private:
-    Function* callback_;
-    std::vector<Registration> registrations_;
-
-public:
-    // Every cell and value this object holds (the GC traces through it)
-    // Targets and tokens are weak; held values are strong
     void trace(Runtime::Tracer& tracer) const override {
         Object::trace(tracer);
         tracer.cell(callback_);
         for (const auto& r : registrations_) tracer.value(r.heldValue);
     }
+
+    bool gcHoldsWeak() const override { return true; }
+    void sweepWeak(const Runtime::WeakSweep& weak) override {
+        for (auto& r : registrations_) {
+            if (!r.dead && !weak.isLive(r.target)) {
+                r.target = Value::undefined();
+                r.dead = true;
+                queueCleanup();
+            }
+            // A dead token can no longer be passed in
+            if (!weak.isLive(r.token)) r.token = Value::undefined();
+        }
+    }
+
+private:
+    struct Registration {
+        Value target;
+        Value heldValue;
+        Value token;
+        bool dead = false;  // the target was collected: its callback is due
+    };
+
+    void queueCleanup() {
+        if (cleanupQueued_) return;
+        cleanupQueued_ = true;
+        vm_->enqueueJob([this] { cleanupOne(); }, {this});
+    }
+
+    /// CleanupFinalizationRegistry (9.12), one held value a job, so a
+    /// callback that throws does not stop the others
+    void cleanupOne() {
+        cleanupQueued_ = false;
+        const auto isDead = [](const Registration& r) { return r.dead; };
+        auto due = std::find_if(registrations_.begin(), registrations_.end(), isDead);
+        if (due == registrations_.end()) return;
+        const Value held = due->heldValue;
+        registrations_.erase(due);
+        if (std::any_of(registrations_.begin(), registrations_.end(), isDead)) queueCleanup();
+        vm_->call(callback_, Value::undefined(), {held});
+    }
+
+    Function* callback_;
+    VM* vm_;  // its realm's: gone only when this registry is garbage
+    bool cleanupQueued_ = false;
+    std::vector<Registration> registrations_;
 };
 
-// =============================================================================
-// WeakRef constructor + prototype
-// =============================================================================
+VM* runningVM(const char* what) {
+    VM* vm = VM::current();
+    if (!vm) throw JSError("TypeError", std::string(what) + " used outside a running script");
+    return vm;
+}
 
-namespace WeakRefBuiltin {
+template<typename T>
+T* receiver(const FunctionCallInfo& info, const char* method) {
+    const Value self = info.thisValue();
+    auto* object = self.isObject() ? dynamic_cast<T*>(self.asObject()) : nullptr;
+    if (!object) throw JSError("TypeError", std::string(method) + " called on an incompatible receiver");
+    return object;
+}
 
-Value constructor(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.empty() || !args[0].isObject()) {
-        // TypeError: WeakRef target must be an object
-        return Value::undefined();
+void requireNew(const FunctionCallInfo& info, const Object* prototype, const char* name) {
+    const Value self = info.thisValue();
+    if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
+        throw JSError("TypeError", std::string("Constructor ") + name + " requires 'new'");
     }
-    return Value::object(new WeakRefObject(args[0].asObject()));
 }
 
-Object* createPrototype() {
-    Object* proto = new Object();
-
-    proto->set("deref", Value::object(
-        new Function("deref", [](const FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::undefined();
-            auto* wr = dynamic_cast<WeakRefObject*>(info.thisValue().asObject());
-            if (!wr) return Value::undefined();
-            return wr->deref();
-        }, 0)));
-
-    return proto;
+Object* makePrototype(Object* objectPrototype, const char* tag) {
+    auto* prototype = new Object();
+    prototype->setPrototype(objectPrototype);
+    defineConstant(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString(tag));
+    return prototype;
 }
 
-} // namespace WeakRefBuiltin
+Function* link(Function* constructor, Object* prototype) {
+    Runtime::retaining(constructor, prototype);
+    defineHidden(constructor, "prototype", Value::object(prototype));
+    defineHidden(prototype, "constructor", Value::object(constructor));
+    return constructor;
+}
 
-// =============================================================================
-// FinalizationRegistry constructor + prototype
-// =============================================================================
+} // namespace
 
-namespace FinalizationRegistryBuiltin {
+Function* createWeakRefConstructor(Object* objectPrototype) {
+    Object* prototype = makePrototype(objectPrototype, "WeakRef");
+    defineHidden(prototype, "deref", Value::object(new Function("deref", [](const FunctionCallInfo& info) -> Value {
+        const Value target = receiver<WeakRefObject>(info, "WeakRef.prototype.deref")->target();
+        // The script may go on using it, and ask again, until its job ends
+        if (VM* vm = VM::current()) vm->keepDuringJob(target);
+        return target;
+    }, 0)));
 
-Value constructor(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.empty() || !args[0].isObject()) {
+    return link(new Function("WeakRef", [prototype](const FunctionCallInfo& info) -> Value {
+        requireNew(info, prototype, "WeakRef");
+        const Value target = info.argument(0);
+        if (!canBeHeldWeakly(target)) throw JSError("TypeError", "WeakRef: invalid target");
+        runningVM("WeakRef")->keepDuringJob(target);
+        auto* ref = new WeakRefObject(target);
+        ref->setPrototype(info.thisValue().asObject()->prototype());
+        return Value::object(ref);
+    }, 1), prototype);
+}
+
+Function* createFinalizationRegistryConstructor(Object* objectPrototype) {
+    Object* prototype = makePrototype(objectPrototype, "FinalizationRegistry");
+    defineHidden(prototype, "register", Value::object(new Function("register", [](const FunctionCallInfo& info) -> Value {
+        auto* registry = receiver<FinalizationRegistryObject>(info, "FinalizationRegistry.prototype.register");
+        const Value target = info.argument(0), held = info.argument(1), token = info.argument(2);
+        if (!canBeHeldWeakly(target)) throw JSError("TypeError", "FinalizationRegistry.register: invalid target");
+        if (target.strictEquals(held)) {
+            throw JSError("TypeError", "FinalizationRegistry.register: target and held value must not be the same");
+        }
+        if (!canBeHeldWeakly(token) && !token.isUndefined()) {
+            throw JSError("TypeError", "FinalizationRegistry.register: invalid unregister token");
+        }
+        registry->registerTarget(target, held, token);
         return Value::undefined();
-    }
-    auto* fn = dynamic_cast<Function*>(args[0].asObject());
-    if (!fn) return Value::undefined();
-    return Value::object(new FinalizationRegistryObject(fn));
+    }, 2)));
+    defineHidden(prototype, "unregister", Value::object(new Function("unregister", [](const FunctionCallInfo& info) -> Value {
+        auto* registry = receiver<FinalizationRegistryObject>(info, "FinalizationRegistry.prototype.unregister");
+        const Value token = info.argument(0);
+        if (!canBeHeldWeakly(token)) {
+            throw JSError("TypeError", "FinalizationRegistry.unregister: invalid unregister token");
+        }
+        return Value::boolean(registry->unregister(token));
+    }, 1)));
+
+    return link(new Function("FinalizationRegistry", [prototype](const FunctionCallInfo& info) -> Value {
+        requireNew(info, prototype, "FinalizationRegistry");
+        const Value callback = info.argument(0);
+        auto* function = callback.isObject() ? dynamic_cast<Function*>(callback.asObject()) : nullptr;
+        if (!function) throw JSError("TypeError", "FinalizationRegistry: cleanup must be callable");
+        auto* registry = new FinalizationRegistryObject(function, runningVM("FinalizationRegistry"));
+        registry->setPrototype(info.thisValue().asObject()->prototype());
+        return Value::object(registry);
+    }, 1), prototype);
 }
-
-Object* createPrototype() {
-    Object* proto = new Object();
-
-    proto->set("register", Value::object(
-        new Function("register", [](const FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::undefined();
-            auto* fr = dynamic_cast<FinalizationRegistryObject*>(info.thisValue().asObject());
-            if (!fr || info.argumentCount() < 2) return Value::undefined();
-
-            if (!info.argument(0).isObject()) return Value::undefined();
-
-            Object* target = info.argument(0).asObject();
-            Value heldValue = info.argument(1);
-            Object* token = nullptr;
-            if (info.argumentCount() > 2 && info.argument(2).isObject()) {
-                token = info.argument(2).asObject();
-            }
-
-            fr->registerTarget(target, heldValue, token);
-            return Value::undefined();
-        }, 3)));
-
-    proto->set("unregister", Value::object(
-        new Function("unregister", [](const FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::boolean(false);
-            auto* fr = dynamic_cast<FinalizationRegistryObject*>(info.thisValue().asObject());
-            if (!fr || info.argumentCount() < 1 || !info.argument(0).isObject()) {
-                return Value::boolean(false);
-            }
-            return Value::boolean(fr->unregister(info.argument(0).asObject()));
-        }, 1)));
-
-    proto->set("cleanupSome", Value::object(
-        new Function("cleanupSome", [](const FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::undefined();
-            auto* fr = dynamic_cast<FinalizationRegistryObject*>(info.thisValue().asObject());
-            if (fr) fr->cleanupSome();
-            return Value::undefined();
-        }, 0)));
-
-    return proto;
-}
-
-} // namespace FinalizationRegistryBuiltin
 
 } // namespace Zepra::Builtins

@@ -562,7 +562,6 @@ TEST(ClosedPage, NavigatingAwayFreesTheOldPageAndKeepsTheNewOne) {
     EXPECT_TRUE(next->pumpUntil("log.length > 0"));
     CellHeap::current().collect(CellHeap::Kind::Minor);
     CellHeap::current().collect(CellHeap::Kind::Major);
-    CellHeap::current().collect(CellHeap::Kind::Realm);
     EXPECT_EQ(next->eval("eval('(function () { return new Map([[1, big.length]]).get(1); })')()"), "2000");
     next.reset();
     freeClosedRealms();

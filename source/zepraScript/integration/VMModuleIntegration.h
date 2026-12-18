@@ -17,7 +17,6 @@
 #include "../modules/DynamicImport.h"
 #include "runtime/execution/Interpreter.h"
 #include "runtime/execution/ExecutionContext.h"
-#include "heap/GCController.h"
 
 namespace Zepra::Bytecode { class BytecodeGenerator; }
 
@@ -64,8 +63,7 @@ class VMModuleIntegration {
 public:
     VMModuleIntegration(VM::Interpreter* interpreter,
                         Modules::ModuleLoader* loader,
-                        Modules::ModuleExecutor* executor,
-                        GC::GCController* gc);
+                        Modules::ModuleExecutor* executor);
     
     // =========================================================================
     // Module Evaluation
@@ -163,7 +161,6 @@ private:
     Modules::ModuleLoader* loader_;
     Modules::ModuleExecutor* executor_;
     Modules::DynamicImportHandler importHandler_;
-    GC::GCController* gc_;
     
     // Module evaluation stack
     std::vector<ModuleVMState> moduleStack_;

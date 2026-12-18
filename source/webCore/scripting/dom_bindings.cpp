@@ -159,8 +159,9 @@ private:
     }
 };
 
-/// The bindings' weak hold on their wrappers: after marking, the dead ones
-/// are unbound and taken off the list
+/// What the bindings hold weakly: after marking, the dead wrappers are
+/// unbound and taken off the list, and dead matchMedia() lists and mutation
+/// observers leave theirs
 class WrapperTable final : public Zepra::Runtime::GCCell {
 public:
     explicit WrapperTable(DOMBindings* b) : bindings(b) {}
@@ -168,9 +169,14 @@ public:
 
     bool gcHoldsWeak() const override { return true; }
     void sweepWeak(const Zepra::Runtime::WeakSweep& sweep) override {
+        if (!bindings) return;
+        auto& lists = bindings->mediaQueryLists_;
+        lists.erase(std::remove_if(lists.begin(), lists.end(), [&](const Object* o) { return !sweep.isLive(o); }),
+                    lists.end());
+        if (bindings->mutationObservers_) bindings->mutationObservers_->sweepWeak(sweep);
         // A verify collection leaves the dead bound: a node handing out a
         // swept wrapper is the missing root it looks for
-        if (!bindings || !sweep.frees()) return;
+        if (!sweep.frees()) return;
         auto& wrappers = bindings->wrappers_;
         for (auto it = wrappers.begin(); it != wrappers.end();) {
             // (One a verify collection swept is poisoned, and never freed)
@@ -959,7 +965,10 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
     }
     for (const auto& [_, entry] : svgInterfaces_) tracer.cell(entry.second);
     for (const auto& [_, entry] : tagInterfaces_) tracer.cell(entry.second);
-    tracer.cells(mediaQueryLists_);
+    for (const Object* o : mediaQueryLists_) {
+        const auto* list = static_cast<const MediaQueryListObject*>(o);
+        if (!list->listeners.empty() || list->onchange.isObject()) tracer.cell(list);
+    }
     if (mutationObservers_) mutationObservers_->traceRoots(tracer);
     if (customElements_) customElements_->traceRoots(tracer);
     // A wrapper whose node is alive lives with it, unless the node is kept
@@ -3346,6 +3355,7 @@ void DOMBindings::installMediaQueries() {
         list->list = MediaQueryList::parse(info.argument(0).toString());
         list->reportedMatches = list->list->matches();
         mediaQueryLists_.push_back(list);
+        holdsWeakly(list);
         return Value::object(list);
     }, 1);
     global_->set("matchMedia", Value::object(fn));
@@ -3918,18 +3928,24 @@ Value DOMBindings::own(std::unique_ptr<DOMNode> node) {
     return Value::object(w);
 }
 
+void DOMBindings::holdsWeakly(const Zepra::Runtime::GCCell* cell) {
+    if (!wrapperTable_) wrapperTable_ = kept_.keep(new WrapperTable(this));
+    wrapperTable_->gcWrite(cell);  // a minor collection sweeps the table too
+}
+
+size_t DOMBindings::mutationObserverCount() const { return mutationObservers_ ? mutationObservers_->count() : 0; }
+
 Value DOMBindings::wrap(DOMNode* node) {
     if (!node) return Value::null();
     // The page's bindings are the only ones that bind nodes
     if (NodeBinding* bound = node->binding()) return Value::object(static_cast<NodeWrapper*>(bound));
-    // Collectable: alive while its node is (traceRoots) or JS holds it
-    auto* w = Zepra::Runtime::collectable(new NodeWrapper(node));
+    // Alive while its node is (traceRoots) or JS holds it
+    auto* w = new NodeWrapper(node);
     w->bindings = this;
     w->setPrototype(prototypeFor(node));
     node->setBinding(w);
     wrappers_.insert(w);
-    if (!wrapperTable_) wrapperTable_ = kept_.keep(Zepra::Runtime::collectable(new WrapperTable(this)));
-    wrapperTable_->gcWrite(w);  // a minor collection sweeps the table too
+    holdsWeakly(w);
     if (canvases_) {
         if (DOMElement* el = asElement(node); el && lower(el->tagName()) == "canvas") canvases_->decorate(w, el);
     }

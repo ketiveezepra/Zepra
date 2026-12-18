@@ -75,8 +75,6 @@ set(ZEPRA_CORE_SOURCES
 
     # Heap (was gc/)
     heap/heap.cpp
-    heap/gc_heap.cpp
-    heap/concurrent_gc.cpp
     heap/allocator.cpp
     heap/marking.cpp
     heap/sweeping.cpp
@@ -84,7 +82,6 @@ set(ZEPRA_CORE_SOURCES
     heap/write_barrier.cpp
     heap/incremental_gc.cpp
     heap/compacting.cpp
-    heap/generational_gc.cpp
     heap/finalizer.cpp
     heap/concurrent_sweeper.cpp
     heap/gc_pipeline.cpp
@@ -126,7 +123,6 @@ set(ZEPRA_CORE_SOURCES
     heap/gc_safepoint.cpp
     heap/heap_snapshot.cpp
     heap/gc_tracing_engine.cpp
-    heap/gc_heap_facade.cpp
     heap/gc_handle_scope.cpp
     heap/gc_integration_test.cpp
     heap/remembered_set.cpp

@@ -369,7 +369,7 @@ inline SealHandleScope::~SealHandleScope() {
     sealed_ = previousState_;
 }
 
-// Persistent handle global registration (implemented in gc_heap.cpp)
+// Persistent handle global registration
 template<typename T>
 void PersistentHandle<T>::registerGlobal(void** slot) {
     // In production, this adds the slot to a global root set

@@ -508,11 +508,14 @@ void Object::setPropertyBySlot(uint32_t slot, Value value) {
 // String
 // =============================================================================
 
-// Shared String prototype that gets attached to all String instances
+// The prototype every String of this thread starts with. One per thread: each
+// thread collects its own cells, so a page and a worker cannot share one.
+// Never destroyed: strings may be made until the thread ends.
 static Object* getStringPrototype() {
-    static GCRoot<Object> stringProto;  // a root: only this static holds it
-    if (!stringProto) {
-        stringProto = new Object();
+    static thread_local GCRoot<Object>* root = nullptr;  // a root: nothing else holds it
+    if (!root) {
+        root = new GCRoot<Object>(new Object());
+        Object* stringProto = root->get();
         
         // slice(start, end?)
         stringProto->set("slice", Value::object(
@@ -627,7 +630,7 @@ static Object* getStringPrototype() {
                 return Value::object(new Array(std::move(parts)));
             }, 1)));
     }
-    return stringProto;
+    return root->get();
 }
 
 String::String(std::string value)
@@ -1002,98 +1005,6 @@ Error* Error::aggregateError(const std::string& message, const std::vector<Value
 
 Error* Error::withCause(const std::string& name, const std::string& message, Value cause) {
     return new Error(message, name, cause);
-}
-
-// =============================================================================
-// WeakReference (ES2021)
-// =============================================================================
-
-WeakReference::WeakReference(Object* target)
-    : Object(ObjectType::WeakRef)
-    , target_(target)
-{
-}
-
-Value WeakReference::deref() const {
-    if (target_ != nullptr) {
-        return Value::object(target_);
-    }
-    return Value::undefined();
-}
-
-// =============================================================================
-// FinalizationRegistry (ES2021)
-// =============================================================================
-
-FinalizationRegistry::FinalizationRegistry(CleanupCallback callback)
-    : Object(ObjectType::FinalizationRegistry)
-    , callback_(callback)
-{
-}
-
-void FinalizationRegistry::registerTarget(Object* target, Value heldValue, Value unregisterToken) {
-    Registration reg;
-    reg.target = target;
-    reg.heldValue = heldValue;
-    reg.unregisterToken = unregisterToken;
-    reg.collected = false;
-    registrations_.push_back(reg);
-    gcWrite(reg.heldValue);
-    gcWrite(target);  // weak: for the minor weak step
-    gcWrite(reg.unregisterToken);
-}
-
-bool FinalizationRegistry::unregister(Value token) {
-    if (token.isUndefined()) {
-        return false;
-    }
-    
-    bool found = false;
-    auto it = registrations_.begin();
-    while (it != registrations_.end()) {
-        if (it->unregisterToken.strictEquals(token)) {
-            it = registrations_.erase(it);
-            found = true;
-        } else {
-            ++it;
-        }
-    }
-    return found;
-}
-
-void FinalizationRegistry::cleanupSome() {
-    for (auto& reg : registrations_) {
-        if (reg.collected && callback_) {
-            callback_(reg.heldValue);
-        }
-    }
-    
-    // Remove collected registrations
-    registrations_.erase(
-        std::remove_if(registrations_.begin(), registrations_.end(),
-            [](const Registration& r) { return r.collected; }),
-        registrations_.end());
-}
-
-void FinalizationRegistry::sweepWeak(const WeakSweep& weak) {
-    for (auto& reg : registrations_) {
-        if (reg.target && !weak.isLive(reg.target)) {
-            reg.collected = true;
-            reg.target = nullptr;
-        }
-        if (reg.unregisterToken.isObject() && !weak.isLive(reg.unregisterToken)) {
-            reg.unregisterToken = Value::undefined();
-        }
-    }
-}
-
-void FinalizationRegistry::notifyCollected(Object* target) {
-    for (auto& reg : registrations_) {
-        if (reg.target == target) {
-            reg.collected = true;
-            reg.target = nullptr;
-        }
-    }
 }
 
 // =============================================================================

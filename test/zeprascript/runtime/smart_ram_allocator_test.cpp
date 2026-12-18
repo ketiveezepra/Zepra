@@ -7,7 +7,6 @@
 
 #include "runtime/smart_ram_allocator.h"
 #include "runtime/memory_pressure.h"
-#include "heap/gc_heap.hpp"
 
 namespace Zepra {
 namespace runtime {

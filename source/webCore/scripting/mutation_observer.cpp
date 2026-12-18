@@ -50,10 +50,18 @@ MutationObservers::~MutationObservers() {
 void MutationObservers::traceRoots(Tracer& tracer) const {
     tracer.cell(recordProto_);
     for (const auto& observer : observers_) {
-        tracer.cell(observer->object);
-        tracer.cell(observer->callback);
+        if (!observer->registrations.empty() || !observer->records.empty()) tracer.cell(observer->object);
+        tracer.ephemeron(observer->object, observer->callback);
         tracer.values(observer->records);
     }
+}
+
+void MutationObservers::sweepWeak(const WeakSweep& sweep) {
+    observers_.erase(std::remove_if(observers_.begin(), observers_.end(), [&](const auto& observer) {
+        if (sweep.isLive(observer->object)) return false;
+        byObject_.erase(observer->object);
+        return true;
+    }), observers_.end());
 }
 
 void MutationObservers::install(Object* global) {
@@ -77,12 +85,14 @@ void MutationObservers::install(Object* global) {
         auto observer = std::make_unique<Observer>();
         observer->object = new Object();
         observer->object->setPrototype(proto);
-        observer->callback = static_cast<Function*>(callback.asObject());
+        observer->callback = callback;
         byObject_[observer->object] = observer.get();
+        bindings_.holdsWeakly(observer->object);
         Value result = Value::object(observer->object);
         observers_.push_back(std::move(observer));
         return result;
     }, 1);
+    ctor->retain(proto);
     ctor->set("prototype", Value::object(proto));
     defineHidden(proto, "constructor", Value::object(ctor));
 
@@ -245,7 +255,7 @@ void MutationObservers::deliver() {
         for (const Value& record : observer->records) list->push(record);
         observer->records.clear();
         try {
-            vm_->call(observer->callback, Value::object(observer->object),
+            vm_->call(static_cast<Function*>(observer->callback.asObject()), Value::object(observer->object),
                       {Value::object(list), Value::object(observer->object)});
         } catch (const ThrownException& ex) {
             if (report_) report_(ex);
