@@ -446,7 +446,13 @@ protected:
             p.update();
             auto e = p.pollEvents();
             if (ev) ev->insert(ev->end(), e.begin(), e.end());
-            if (pred()) return true;
+            if (pred()) {
+                // The worker may have finished after the poll above: take the
+                // events that came with what pred() saw
+                e = p.pollEvents();
+                if (ev) ev->insert(ev->end(), e.begin(), e.end());
+                return true;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         return false;

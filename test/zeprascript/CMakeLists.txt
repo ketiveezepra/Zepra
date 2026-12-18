@@ -70,7 +70,9 @@ target_include_directories(zeprascript-unit-tests
 )
 
 include(GoogleTest)
-gtest_discover_tests(zeprascript-unit-tests)
+# Listing the tests gets 5 s by default, which a busy CI machine can miss (the
+# first start of a new .exe is slow on Windows)
+gtest_discover_tests(zeprascript-unit-tests DISCOVERY_TIMEOUT 60)
 
 # =============================================================================
 # Integration Tests
@@ -125,7 +127,7 @@ target_compile_definitions(zeprascript-integration-tests
         SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 
-gtest_discover_tests(zeprascript-integration-tests)
+gtest_discover_tests(zeprascript-integration-tests DISCOVERY_TIMEOUT 60)
 
 # GC verify corpus (beta plan step 1.4b): async/await, generators, closures
 # and promises with a verify collection at every task boundary; a swept cell
