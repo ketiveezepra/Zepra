@@ -94,6 +94,7 @@ CellHeap::Collection CellHeap::collect(Kind kind, bool deferFinalize) {
             --count_;
             bytes_ -= c->gcSize_;
             result.sweptBytes += c->gcSize_;
+            sweptBytes_ += c->gcSize_;
             doomed_.push_back({c, dynamic_cast<void*>(c), c->gcAlignLog2_});
         };
         for (GCCell* c = heads_[Young]; c;) {

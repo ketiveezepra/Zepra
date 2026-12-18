@@ -165,6 +165,20 @@ public:
     bool safepointsEnabled() const { return safepoints_on_; }
     void setSafepointsEnabled(bool on) { safepoints_on_ = on; }
 
+    /**
+     * @brief For a host that is idle: no script ran and no input came for a
+     * while. A major collection, its destructors left to finalizeSome, if a
+     * quarter of the major trigger (an eighth of the live bytes at the last
+     * major), and at least kMinTriggerBytes, were allocated since then: an idle
+     * page with a slow timer does not pay for a major every few seconds.
+     *
+     * The triggers count allocation, so a page that drops a large live set
+     * and goes quiet keeps it as garbage until it allocates again. Only at a
+     * task boundary. True if it collected.
+     */
+    bool collectWhenIdle();
+    size_t allocatedSinceMajor() const { return allocatedSinceMajor_; }
+
     /// Runs destructors of cells a deferred collection left, then frees
     /// them once all have run, for at most `budgetMs`. True when none is left.
     bool finalizeSome(double budgetMs = kFinalizeSliceMs);
@@ -237,6 +251,9 @@ public:
     size_t collections() const { return collections_; }
     size_t allocatedTotal() const { return allocatedTotal_; }  // bytes
     size_t freedCells() const { return freedCells_; }
+    /// Cell bytes collections found dead, in all (freed once their
+    /// destructors ran: pendingFinalization() is 0)
+    size_t sweptBytes() const { return sweptBytes_; }
     size_t peakBytes() const { return peakBytes_; }
     void resetPeakBytes() { std::lock_guard<std::mutex> lock(mutex_); peakBytes_ = bytes_; }
 
@@ -286,6 +303,7 @@ private:
     std::unordered_set<GCCell*> weakHolders_;  // old cells that hold weak entries
     size_t collections_ = 0;
     size_t freedCells_ = 0;
+    size_t sweptBytes_ = 0;
     size_t peakBytes_ = 0;
     std::map<const char*, std::pair<size_t, std::string>> swept_;  // start -> (size, kind)
 
