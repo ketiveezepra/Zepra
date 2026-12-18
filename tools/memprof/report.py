@@ -1,6 +1,8 @@
 """Reads a memprof dump: live sampled bytes by owner.
 
 usage: report.py DUMP.txt [--top N] [--depth D] [--grep TEXT]
+DUMP.sparse.txt (MEMPROF_PAGES=1) gives instead the bytes of nearly empty heap
+pages each owner's blocks hold.
 The owner of a block is the first frame outside the allocator, libc, libstdc++
 and std:: templates; --depth D prints D frames from there.
 """
@@ -10,12 +12,14 @@ import subprocess
 import sys
 
 dump = sys.argv[1]
+sparse = dump.endswith('.sparse.txt')
+base = dump[:-len('.sparse.txt')] if sparse else dump[:-4]
 top = int(sys.argv[sys.argv.index('--top') + 1]) if '--top' in sys.argv else 40
 depth = int(sys.argv[sys.argv.index('--depth') + 1]) if '--depth' in sys.argv else 1
 grep = sys.argv[sys.argv.index('--grep') + 1] if '--grep' in sys.argv else None
 
 maps = []
-for line in open(dump[:-4] + '.maps'):
+for line in open(base + '.maps'):
     parts = line.split()
     if len(parts) < 6 or 'x' not in parts[1]:
         continue
@@ -90,6 +94,7 @@ for weight, _, pcs in rows:
     total += weight
     by[key] += weight
 
-print(f'{total / 2**20:.0f} MB live in sampled blocks ({dump})')
+what = 'of nearly empty heap pages held, by the blocks on them' if sparse else 'live in sampled blocks'
+print(f'{total / 2**20:.0f} MB {what} ({dump})')
 for key, w in by.most_common(top):
     print(f'{w / 2**20:8.1f}  {key}')

@@ -26,4 +26,20 @@ partly resident: holes.
 MB. The live bytes by owner stay right (223 MB sampled against 209 MB in use without sampling), but read RSS and
 holes from a run with `--totals`, which samples nothing.
 
+**Pages: what holds the holes.** With `MEMPROF_PAGES=1` the profiler also marks where every live block starts
+(one bit per 16 bytes, no lock), and each dump scores every resident page of the heap by how full it is:
+
+```bash
+MEMPROF_PAGES=1 MEMPROF_RATE=16384 tools/memprof/memory.sh --out /tmp/mp --bin build_release/bin/zepra_browser
+cat /tmp/mp/dump-stage11.pages                                   # pages by fill; block sizes on nearly empty ones
+python3 tools/memprof/report.py /tmp/mp/dump-stage11.sparse.txt --top 20   # who holds the nearly empty pages
+```
+
+A page with no live block ("0 (free, held)") is free memory glibc keeps: `free()` returns memory only from the
+top of the heap, and `malloc_trim` gives the rest back. A page under 25 % full is a hole only moving or
+regrouping blocks can close; `.sparse.txt` splits each such page's 4096 bytes among its blocks and adds them up by
+the sampled blocks' stacks. `MEMPROF_RATE` (default 65536) sets the sampling; a lower rate samples more small
+blocks. Samples are spaced at random (exponential gaps), so a program that allocates in a fixed pattern is not
+sampled in step with it.
+
 Function names come from the symbol table, so a Release build works; a build with `-g` adds nothing here.

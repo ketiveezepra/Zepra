@@ -19,7 +19,7 @@ done
 [ -n "$out" ] || { echo "memory.sh: --out DIR is required" >&2; exit 2; }
 mkdir -p "$out/sweep"
 so="$out/memprof.so"
-cc -O2 -fPIC -shared -o "$so" "$here/memprof.c" -ldl -lpthread
+cc -O2 -fPIC -shared -o "$so" "$here/memprof.c" -ldl -lpthread -lm
 
 # One request per line the check appends to memory.tsv (the header excepted)
 (
@@ -34,7 +34,7 @@ cc -O2 -fPIC -shared -o "$so" "$here/memprof.c" -ldl -lpthread
 ) &
 watcher=$!
 
-rate=65536
+rate=${MEMPROF_RATE:-65536}
 [ "$totals" = 1 ] && rate=1000000000000000
 status=0
 MEMPROF_EXE=zepra_browser MEMPROF_DIR="$out" MEMPROF_RATE=$rate MEMPROF_EVERY=10 LD_PRELOAD="$so" \
