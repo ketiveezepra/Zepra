@@ -474,6 +474,15 @@ TEST(UserDataSettings, FastDownloadSettings) {
     EXPECT_EQ(UserData::Settings::parse("download_connections=junk\n").downloadConnections, 8);
 }
 
+// Background tab unloading (step 1.4l): off until 1.4m's rules are in
+TEST(UserDataSettings, UnloadBackgroundTabsSetting) {
+    EXPECT_FALSE(UserData::Settings().unloadBackgroundTabs);
+    auto s = UserData::Settings::parse("unload_background_tabs=true\n");
+    EXPECT_TRUE(s.unloadBackgroundTabs);
+    EXPECT_TRUE(UserData::Settings::parse(s.serialize()).unloadBackgroundTabs);
+    EXPECT_FALSE(UserData::Settings::parse(UserData::Settings().serialize()).unloadBackgroundTabs);
+}
+
 TEST(DownloadEngine, FastDownloadUsesSeveralConnectionsAtOnce) {
     TempDir dir;
     auto server = std::make_shared<FakeServer>();

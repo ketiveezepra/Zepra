@@ -170,3 +170,40 @@ TEST_F(LazyImageLoaderTest, RequestQueuedWhileFetchRunsGetsTheImage) {
 }
 
 } // namespace
+
+// A closed or unloaded tab gives up the images only it used (step 1.4l): their
+// textures come back to be destroyed, and the cache forgets them; an image
+// another tab also uses stays
+TEST_F(LazyImageLoaderTest, ReleasingATabReturnsTheTexturesOnlyItUsed) {
+    const std::string shared = writeBmp(dir_ / "shared.bmp");
+    const std::string own = writeBmp(dir_ / "own.bmp");
+    loader_.start(2);
+    LayoutBox a1, a2, b1;
+    loader_.queueImage(&a1, shared, 0, 1);
+    loader_.queueImage(&a2, own, 0, 1);
+    ASSERT_TRUE(pollUntil([&] { return a1.textureId != 0 && a2.textureId != 0; }));
+    loader_.queueImage(&b1, shared, 0, 2);   // tab 2: from the cache
+    EXPECT_EQ(b1.textureId, a1.textureId);
+
+    loader_.cancelTab(1);
+    std::vector<uint32_t> released = loader_.releaseTab(1);
+    ASSERT_EQ(released.size(), 1u);
+    EXPECT_EQ(released[0], a2.textureId);
+
+    // Tab 1 loads again: its own image is fetched again, the shared one is still cached
+    LayoutBox again, sharedAgain;
+    loader_.queueImage(&sharedAgain, shared, 0, 1);
+    EXPECT_EQ(sharedAgain.textureId, a1.textureId);
+    loader_.queueImage(&again, own, 0, 1);
+    ASSERT_TRUE(pollUntil([&] { return again.textureId != 0; }));
+    EXPECT_EQ(loader_.fetchCount(), 3u);
+
+    // Both tabs gone: everything comes back; an unknown tab (-1) or a tab with nothing gives nothing
+    std::vector<uint32_t> fromTab1 = loader_.releaseTab(1);
+    EXPECT_EQ(fromTab1.size(), 1u);   // its own image; the shared one is still tab 2's
+    std::vector<uint32_t> fromTab2 = loader_.releaseTab(2);
+    ASSERT_EQ(fromTab2.size(), 1u);
+    EXPECT_EQ(fromTab2[0], a1.textureId);
+    EXPECT_TRUE(loader_.releaseTab(2).empty());
+    EXPECT_TRUE(loader_.releaseTab(-1).empty());
+}

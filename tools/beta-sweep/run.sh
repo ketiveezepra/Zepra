@@ -8,7 +8,8 @@
 # Options: --bin PATH (default build_ninja/bin/zepra_browser), --out DIR (default a new
 # folder under ${TMPDIR:-/tmp}), --sites FILE, --only NAME (sites whose name contains NAME),
 # --soak-url URL (default the first site), --wait SECONDS (per site, default 32),
-# --capture-ms MS (default 20000).
+# --capture-ms MS (default 20000), --unload-idle SECONDS (memory mode: background tabs unload
+# after SECONDS idle, then the check returns to the first site's tab and records it reloaded).
 #
 # Each load gets a fresh profile (HOME and the XDG folders point at a new temporary folder)
 # and runs on a virtual display this script starts and stops. It writes report.md and a
@@ -29,9 +30,10 @@ soak_url=""
 only=""
 wait_s=32
 capture_ms=20000
+unload_idle=""
 out=""
 
-usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,6 +47,7 @@ while [ $# -gt 0 ]; do
         --only) only="$2"; shift 2 ;;
         --wait) wait_s="$2"; shift 2 ;;
         --capture-ms) capture_ms="$2"; shift 2 ;;
+        --unload-idle) unload_idle="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "run.sh: unknown option $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -225,7 +228,11 @@ memory() {
         printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${r:-}" "${h:-}" >>"$results"
         printf '  %-28s %-18s RSS %s MB\n' "$1" "$2" "$(( ${r:-0} / 1024 ))"
     }
-    echo "[memory] new-tab page, then ${#mem_idx[@]} sites in tabs, then close them"
+    echo "[memory] new-tab page, then ${#mem_idx[@]} sites in tabs, then close them${unload_idle:+ (tabs unload after $unload_idle s idle)}"
+    if [ -n "$unload_idle" ]; then
+        export ZEPRA_TAB_UNLOAD_IDLE_S="$unload_idle"
+        total=$((total + 60))
+    fi
     launch zepra://start "$log" "$profile" "" "$total"
     sleep 15
     record "1 idle new tab" "New tab"
@@ -242,6 +249,14 @@ memory() {
     done
     sleep 15
     record "all ${#mem_idx[@]} sites open" "-"
+    if [ -n "$unload_idle" ]; then
+        # Back to the first site (unloaded by now): past the new-tab page, Ctrl+Tab twice
+        "${keys[@]}" key ctrl+Tab
+        sleep 1
+        "${keys[@]}" key ctrl+Tab
+        sleep "$tab_wait"
+        record "back to tab 1 (reloaded)" "${names[${mem_idx[0]}]}"
+    fi
     # Close every tab, the new-tab page too: closing the last tab opens a fresh new tab
     for i in $(seq 0 "${#mem_idx[@]}"); do
         "${keys[@]}" key ctrl+w

@@ -104,6 +104,14 @@ public:
     void cancelTab(int tabId);
     
     /**
+     * @brief The tab's page is gone (closed or unloaded): it no longer uses
+     * any cached image. Returns the textures of the images no other tab
+     * uses, now out of the cache, for the caller to destroy (an animated
+     * GIF's frames included). Images asked for with no tab (-1) stay.
+     */
+    std::vector<uint32_t> releaseTab(int tabId);
+
+    /**
      * @brief Cancel all pending images
      */
     void cancelAll();
@@ -259,10 +267,12 @@ private:
         std::string svgData;       // SVG images: the document (textureId stays 0)
         bool animated = false;     // a GIF with frames in animations_
         uint64_t loadEpoch = 0;    // the page load that fetched (or refetched) it
+        std::vector<int> tabs;     // the tabs whose pages use it (-1: unknown, kept)
     };
-    /// The cached image for `url`, if any; `refetch` is set (once per page load)
-    /// when "Disable cache" wants it fetched again
-    bool findCached(const std::string& url, CachedTexture& out, bool& refetch);
+    static void addUser(CachedTexture& entry, int tabId);
+    /// The cached image for `url`, if any, now also used by `tabId`; `refetch`
+    /// is set (once per page load) when "Disable cache" wants it fetched again
+    bool findCached(const std::string& url, CachedTexture& out, bool& refetch, int tabId);
     std::unordered_map<std::string, CachedTexture> textureCache_;
     std::mutex cacheMutex_;
 

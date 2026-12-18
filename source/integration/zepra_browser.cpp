@@ -130,7 +130,6 @@ extern "C" {
 // ===========================================================================
 #include "browser/layout_engine.h"
 #include "browser/layout_geometry.h"
-#include "browser/tab_suspender.h"
 #include "browser/mouse_handler.h"
 #include "browser/lazy_image_loader.h"
 #include "browser/svg_raster.h"
@@ -296,6 +295,13 @@ struct Tab {
     bool pendingLoad = false;       // True if tab was created but not loaded
     std::string pendingUrl;         // URL to load when tab becomes active
 
+    // Unloading (tab_unloading.hpp): when it last stopped being the active
+    // tab, and, after an unload, the scroll offset its reload goes back to
+    double lastActiveMs = 0;
+    float restoreScrollY = -1;      // -1: none
+    std::string restoreUrl;         // the page it belongs to
+    double restoreUntilMs = 0;      // gives up (scrolls as far as the page goes) after this
+
     // Session history: the pages Back and Forward go to
     std::vector<std::string> backStack;
     std::vector<std::string> forwardStack;
@@ -434,7 +440,6 @@ static ZepraBrowser::DevTools::DevToolsPanel g_devTools;
 ZepraBrowser::MouseHandler g_mouseHandler;
 
 // Tab suspender (multi-level: ACTIVE → SLEEP → LIGHT_SLEEP → DEEP_SLEEP)
-ZepraBrowser::TabSuspender g_tabSuspender;
 
 // Downloads (source/integration/downloads.cpp)
 static ZepraBrowser::Downloads::Manager g_downloads;
@@ -498,6 +503,7 @@ static std::vector<StyledTextLine> g_styledLines;
 #include <map>
 #if defined(__GLIBC__)
 #include <malloc.h>   // malloc_trim
+#include "tab_unloading.hpp"
 #endif
 static std::map<int, std::vector<StyledTextLine>> g_tabContentCache;
 
@@ -5492,6 +5498,109 @@ static void returnFreedMemory() {
     trimHeap();
 }
 
+// ---------------------------------------------------------------------------
+// Background tabs: unload and reload (plan step 1.4l)
+// ---------------------------------------------------------------------------
+// An unloaded tab gives up its page (scripts, DOM, styles, layout, the images
+// only it uses) through the close path: its script context goes, and
+// freeClosedPages collects and trims. It keeps its title, address, history
+// and scroll offset, and loads again as a restored tab does when selected.
+// Off unless the setting is on (until 1.4m's rules for tabs that must stay:
+// media, unsaved input, downloads); ZEPRA_TAB_UNLOAD=1 turns it on, and
+// ZEPRA_TAB_UNLOAD_IDLE_S=N also sets the idle time (the memory check).
+
+static void releaseTabImages(int tabId);   // with the tab events below
+
+static void unloadTab(Tab& tab, const char* why) {
+    releaseTabImages(tab.id);
+    g_pageLoads.erase(tab.id);
+    g_pageResources.erase(tab.id);
+    g_tabContentCache.erase(tab.id);
+    tab.restoreScrollY = tab.scrollY;
+    tab.restoreUrl = tab.url;
+    tab.scrollY = 0;
+    // Scripts first: they hold the document
+    tab.scriptContext.reset();
+    tab.layoutRoot.reset();
+    tab.cssEngine.reset();
+    tab.document.reset();
+    tab.hasRenderedContent = false;
+    tab.pageContent.clear();
+    tab.pageContent.shrink_to_fit();
+    tab.pendingLoad = true;
+    tab.pendingUrl = tab.url;
+    std::cout << "[Tab] Unloaded tab " << tab.id << " (" << why << ", scrolled to " << tab.restoreScrollY
+              << "): " << tab.url << std::endl;
+}
+
+static bool tabUnloadingEnabled(ZepraBrowser::TabUnloading::Policy& policy) {
+    static const char* idle = std::getenv("ZEPRA_TAB_UNLOAD_IDLE_S");
+    static const bool forced = (std::getenv("ZEPRA_TAB_UNLOAD") && std::atoi(std::getenv("ZEPRA_TAB_UNLOAD")) != 0) ||
+                               (idle && *idle);
+    if (idle && *idle) {
+        policy.idleMs = std::max(1.0, std::atof(idle)) * 1000.0;
+        policy.pressureIdleMs = std::min(policy.pressureIdleMs, policy.idleMs);
+    }
+    return forced || g_settings.unloadBackgroundTabs;
+}
+
+static void unloadIdleTabs() {
+    constexpr double kCheckEveryMs = 1000;
+    constexpr double kAfterUnloadMs = 3000;   // its memory goes first
+    static double checkedAt = 0, unloadedAt = 0;
+    const double now = steadyMs();
+    if (now - checkedAt < kCheckEveryMs) return;
+    checkedAt = now;
+    ZepraBrowser::TabUnloading::Policy policy;
+    if (!tabUnloadingEnabled(policy)) return;
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    if (now - unloadedAt < kAfterUnloadMs || heap.hasClosedRealm() || heap.pendingFinalization() != 0) return;
+    std::vector<ZepraBrowser::TabUnloading::TabState> states;
+    for (const Tab& tab : g_tabs) {
+        ZepraBrowser::TabUnloading::TabState state;
+        state.id = tab.id;
+        state.active = tab.id == g_activeTabId;
+        state.loaded = !tab.pendingLoad && (tab.scriptContext || tab.document) &&
+                       tab.url.rfind("zepra://", 0) != 0;
+        state.loading = tab.isLoading || g_pageLoads.count(tab.id) != 0;
+        state.lastActiveMs = tab.lastActiveMs;
+        states.push_back(std::move(state));
+    }
+    const double available = ZepraBrowser::TabUnloading::availableMemoryFraction();
+    auto pick = ZepraBrowser::TabUnloading::pickTabToUnload(states, now, available, policy);
+    if (!pick) return;
+    for (Tab& tab : g_tabs) {
+        if (tab.id != *pick) continue;
+        const bool pressure = available >= 0 && available < policy.pressureFraction;
+        unloadTab(tab, pressure ? "memory pressure" : "idle");
+        unloadedAt = now;
+        break;
+    }
+}
+
+// After a reload: back to the scroll offset the tab had, once the page is
+// tall enough (or as far as it goes, after 10 s); a scroll by the user wins
+static void restoreTabScroll() {
+    Tab* tab = activeTab();
+    if (!tab || tab->restoreScrollY < 0 || tab->pendingLoad) return;
+    if (tab->scrollY != 0 || tab->url != tab->restoreUrl) {   // scrolled or went elsewhere meanwhile
+        tab->restoreScrollY = -1;
+        return;
+    }
+    if (!g_layoutRoot) return;
+    const float maxScroll = std::max(0.0f, pageHeight() - pageViewportHeight());
+    if (maxScroll >= tab->restoreScrollY) {
+        tab->scrollY = tab->restoreScrollY;
+    } else if (steadyMs() > tab->restoreUntilMs && !tab->isLoading) {
+        tab->scrollY = maxScroll;   // the page is shorter now
+    } else {
+        return;
+    }
+    std::cout << "[Tab] Scroll restored to " << tab->scrollY << " (was " << tab->restoreScrollY << ") in tab "
+              << tab->id << std::endl;
+    tab->restoreScrollY = -1;
+}
+
 // Main render
 // A closed tab or an abandoned page leaves its script objects behind: frees
 // them once no page has closed for a moment (a row of tabs closed one after
@@ -5528,20 +5637,12 @@ void render() {
     // Track last URL for crash context
     g_crash_url = g_currentUrl.c_str();
 
-    // === TAB SUSPENDER TICK (every ~1 second @ 60fps) ===
-    static int suspender_frame_counter = 0;
-    if (++suspender_frame_counter >= 60) {
-        suspender_frame_counter = 0;
-        g_tabSuspender.tick();
+    // The session file, about once a second (60 fps). Background tabs are
+    // unloaded by unloadIdleTabs (tab_unloading.hpp), after the frame
+    static int session_frame_counter = 0;
+    if (++session_frame_counter >= 60) {
+        session_frame_counter = 0;
         saveSession(false, false);
-        // Collect tab pointers for checkAllTabs
-        std::vector<ZepraBrowser::Tab*> tabPtrs;
-        for (auto& tab : g_tabs) {
-            tabPtrs.push_back(reinterpret_cast<ZepraBrowser::Tab*>(&tab));
-        }
-        if (!tabPtrs.empty()) {
-            g_tabSuspender.checkAllTabs(tabPtrs, g_activeTabId);
-        }
     }
 
     // === ASYNC LOAD COMPLETION HANDLER ===
@@ -5768,6 +5869,8 @@ void render() {
     Zepra::WebCore::flushLocalStorage();
     freeClosedPages();
     returnFreedMemory();
+    unloadIdleTabs();
+    restoreTabScroll();
     // A form submitted during the last script task
     if (!g_pendingSubmission.url.empty()) {
         PendingSubmission submission = std::move(g_pendingSubmission);
@@ -6266,6 +6369,7 @@ static void saveActiveTabState() {
             t.layoutRoot = std::move(g_layoutRoot);
             t.scriptContext = std::move(g_scriptContext);
             t.hasRenderedContent = true;
+            t.lastActiveMs = steadyMs();
             g_tabContentCache[t.id] = g_styledLines;
             break;
         }
@@ -6308,9 +6412,14 @@ void onNewTab() {
     g_addressInput.clear();
 }
 
+static void releaseTabImages(int tabId) {
+    ZepraBrowser::g_lazyImageLoader.cancelTab(tabId);
+    for (uint32_t texture : ZepraBrowser::g_lazyImageLoader.releaseTab(tabId)) g_nxGpu.destroyTexture(texture);
+}
+
 void onCloseTab(int tabId) {
     // The tab's layout boxes are destroyed below
-    ZepraBrowser::g_lazyImageLoader.cancelTab(tabId);
+    releaseTabImages(tabId);
     size_t closedIndex = 0;
     for (auto it = g_tabs.begin(); it != g_tabs.end(); ++it) {
         if (it->id == tabId) {
@@ -6359,6 +6468,7 @@ void onSelectTab(int tabId) {
             std::cout << "[Tab] Triggering deferred load for tab " << tabId 
                       << ": " << tab.pendingUrl << std::endl;
             tab.pendingLoad = false;
+            if (tab.restoreScrollY >= 0) tab.restoreUntilMs = steadyMs() + 10000;
             // Nothing of the previous page stays live while this one loads
             g_scriptContext = nullptr;
             g_layoutRoot = nullptr;
@@ -7788,8 +7898,6 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     ::g_mouseHandler.onDownload([](const std::string& url) {
         startDownload(url);
     });
-    ::g_tabSuspender.setVideoDetector([](int) -> bool { return false; });
-    ::g_tabSuspender.setAudioDetector([](int) -> bool { return false; });
     std::cout << " OK" << std::endl;
 
     // Initialize Graphics Resources - load ALL icons used in UI
@@ -7877,9 +7985,6 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     }
     std::cout << " OK" << std::endl;
 #endif
-
-    // Setup periodic tab suspension check
-    std::cout << "[TabSuspender] Enabled" << std::endl;
 
     // Initialize LazyImageLoader for background image loading
     ZepraBrowser::g_lazyImageLoader.setTextureCreator([](int w, int h, const uint8_t* pixels) -> uint32_t {
