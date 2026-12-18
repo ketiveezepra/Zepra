@@ -31,6 +31,85 @@ async generators and `for await`, `WeakRef`, `Intl.NumberFormat` and `structured
 Still missing: `{n,m}` quantifiers don't limit the count (`/^a{2,3}$/` matches `aaaa`), and there is no
 `WebAssembly.Module`. Test report item #1 (Wasm `f32.abs`/`neg`/`copysign` emitted wrong on x86) is still open.
 
+## Road to release (2026-12-17)
+
+Checked on `origin/main` at `393d107b` by reading the code, reports and PRs. No new sweep was run: the last one is
+from 2026-12-14, before #145–#149.
+
+### Where we are
+
+| Area | State | Evidence |
+| :-- | :-- | :-- |
+| Crashes | None in the second sweep (25 sites); ASan sweep clean. Exit criterion 1 (3 runs, Release) not run yet | Progress table |
+| Idle memory | Met: +0.6 % in an hour | 1.4h |
+| Memory, 10 sites open / closed | 3.0 GB / 424–451 MB; targets 300 / about 260 | 1.4h, 1.4i |
+| Rendering against Chrome | 45 of 91 cases at the second sweep; `baseline.txt` now lists 51 | `tools/render-compat` |
+| JavaScript conformance | 23,066 of 46,832 test262 tests pass (49 %), 20 crash | `test262/baseline.json` |
+| Bot checks | Google, Stack Overflow and DuckDuckGo still challenge Zepra, also with the new User-Agent | Progress table |
+| APIs pages cannot use | `WebSocket`, `EventSource`, `indexedDB`, `crypto.subtle`, `BroadcastChannel`, service workers, `MediaSource`: no script binding found (some have unused C++ headers) | code search |
+| Isolation | Pages run in the browser's own process; `source/sandbox` starts no process and applies no OS sandbox | code search |
+| Polish, packaging | Not finished; Linux packages have one commit on `claude/linux-packages-e57f38` | Phases 4, 5 |
+
+**Merged work that is not on `main`:** #144 was merged into `claude/uncaught-error-reporting` after that branch had
+landed, so its 4 commits are missing. They merge into `main` without conflicts and add 1,068 passing test262 tests.
+
+### Releases
+
+One release cannot both ship soon and match Chrome. Each release makes one promise and keeps it.
+
+| Release | Promise | Gate |
+| :-- | :-- | :-- |
+| **0.1.0-beta** | Read the web on Linux without crashes | The exit criteria, memory included |
+| **0.2.0-beta** | Use web apps, also on Windows | Missing APIs above; pages in a sandboxed process; signed updates; 100 sites |
+| **0.3.0-beta** | Use it as the daily browser | Password manager and import, screen readers, service workers, macOS |
+| **1.0** | Stable | 4 weeks of beta use with no open crash or security bug; 200 sites; outside security review |
+
+### The 0.1.0 exit criteria
+
+1. **Memory (criterion 3) is unchanged and blocks the release** (owner, 2026-12-17). Testers run AI models on the same
+   machine, so a browser that takes most of the RAM is not a stable beta. The collector (1.4j, 1.4k, 1.4o) and
+   unloading (1.4l, 1.4m) all land in 0.1.0, as does the NXRender and ZepraScript memory work they need. Under memory
+   pressure Zepra gives memory back first. The active BBC News tab alone is 1.3 GB, so the 300 MB target also needs
+   that page to shrink: "Where the memory is", items 2 to 5.
+2. **Bot checks (criterion 2), proposed, not yet confirmed by the owner.** A site that only refuses Zepra at its bot check is a listed known issue, not a
+   blocker, once Zepra fails no standard API that the check uses. Fix the missing standards, then ask Cloudflare
+   and Google to recognise the browser. Never copy Chrome's TLS fingerprint or solve challenges automatically.
+
+### Order of work for 0.1.0
+
+The first unfinished row comes first; rows with no open blocker may run in parallel chats, with one heavy build at a time.
+
+| # | Work | Size | Done when | Blocked by |
+| --: | :-- | :-- | :-- | :-- |
+| R1 | Land #144's commits on `main` | XS | `tools/test262/run.sh --check` passes at 24,134 or more | none |
+| R2 | Land the open chats: regex, Wasm sign bits, network speed, web security, Linux packages, font matching | S each | Each PR merged with its tests | none |
+| R3 | 1.4j: remove pinning | M | Verify and ASan sweeps clean | none |
+| R4 | Fresh Release sweep, `--runs 3`, with `--memory`; commit the report | S | Every site is marked usable, broken or bot check | R1, R2, R3 |
+| R5 | 1.4l and 1.4m: unload background tabs, and drop images no page uses | M + M | No tab with unsaved input is ever unloaded; memory measured with each of the 10 sites active | none |
+| R5a | 1.4k and 1.4o, then smaller objects, shared styles and lazy function compilation | M each | Exit criterion 3 | R3 |
+| R6 | Fix what R4 finds. Already known: Flipkart, Gmail and Outlook sign-in pages, ChatGPT, X | S–M each | The site is usable in the sweep, with a reduced test | R4 |
+| R7 | The 20 test262 tests that crash the engine | S–M | 0 crashes in `baseline.json` | R1 |
+| R8 | Render-compat: text flow, paint and grid (2.6d–2.6f), most common on real pages first | M each | 70 of 91 cases match | none |
+| R9 | Speed (3.1) | M | First content < 3 s, loaded < 10 s, median of 3 runs | R4 |
+| R10 | Polish: 4.1, 4.2, 4.3. The beta guide says not to use Zepra for banking or other sensitive accounts, because pages are not isolated | S each | Checklist done on a Release build | 4.3: R6 |
+| R11 | Packages: install, start, update and uninstall on a clean Ubuntu 24.04 | M | 5.1's check | R2 |
+| R12 | Freeze: only crash, security and data-loss fixes. 20 testers use it for 7 days | S | No open crash, security or data-loss bug | R5–R11 |
+| R13 | The owner pushes `v0.1.0-beta` | XS | Packages are on the prerelease page | R12 |
+
+Memory (R3, R5, R5a) goes first. Keep the order "crash, security, data loss, unusable site, speed, looks" when two
+things compete.
+
+### Where Zepra can win
+
+Chrome's lead is compatibility, so Zepra has to be good enough there and better elsewhere. Candidates, each to be
+measured before it is advertised: less memory with many tabs (unloading), no tracking by the browser, its own
+engine, and correct Indian-language text. No claim goes in release notes without a number from the sweep.
+
+### Not yet specified
+
+- 0.2.0: process split. Which parts leave the browser process first, and how drawing crosses over: needs a design.
+- 0.2.0 and 0.3.0: steps and sizes are written when the release before them freezes.
+
 ## Beta exit criteria (proposed; the owner confirms them in the question round)
 
 1. **No crash on the beta site list** (Phase 0) across 3 runs each, Release build.
@@ -279,6 +358,11 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   - Test: unload and return restores all of the above; `kill -9` with unloaded tabs, then restore, brings back all
     of them; after unloading, no cell of the page is left (1.4i's test); ASan clean. The sweep's memory mode gets
     a stage with unloading on (with a short idle time, as it opens a tab every 15 s): 10 sites < 300 MB.
+  As built (2026-12-18, together with 1.4m, so it is on by default, with a switch in Settings): the old `TabSuspender`
+  never unloaded anything and read each tab through the wrong struct; it is gone. Images: each cached image knows which
+  tabs' pages asked for it, and goes once none of them is open. Release, 10 sites, tabs unloaded after 20 s instead of
+  10 minutes: 2,811 -> 1,144 MB with all 10 open (BBC News active), 414 -> 336 MB after closing. **The 300 and
+  260 MB targets are not met.** What is left with 10 open is mostly the active page. ASan and UBSan: no reports.
 - **1.4m Background tabs: what is never unloaded (M).** The active tab, and any tab that is playing media, has
   unsaved form input, has an active download or upload, or holds an open WebSocket, unless that state can be saved
   and restored. Pages have no `WebSocket` today; the rule goes in with the API. In the first version none of it is
@@ -291,6 +375,11 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     reloads for people who switch between a few tabs; longer leaves the memory in use for most of a session.
   - **Open question for the owner, memory pressure:** recommended yes: when the system has less than 15 % of its
     memory available, unload the least recently used tab, one at a time, if it has been idle for at least 1 minute.
+  - As built: kept loaded are the active tab, a loading tab, playing media, text or a choice the user entered that is
+    still there, a page that handles typed keys itself, and the answer to a form POST. 10 minutes idle, or 1 minute when
+    less than 15 % of memory is available (one tab every 5 s); the owner can still change these numbers. Downloads do
+    not depend on their tab. Not covered yet: an upload a page's script is still sending, and `beforeunload`, which
+    Zepra does not fire.
 - **1.4n New-tab baseline (S).** Break down the 157–159 MB of a fresh start by the method of "Where the memory is",
   without the profiler's own share and on a real GPU driver as well as software GL, then propose the idle target.
   The owner approves the number. Known so far: about 100 MB mapped libraries and fonts, 50 GL, 8 the VM's stack.
