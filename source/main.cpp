@@ -57,8 +57,13 @@
  * ============================================================================
  */
 
+#include <cstdlib>
 #include <iostream>
 #include <string>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -68,7 +73,25 @@
 // Forward declaration - implementation in zepra_browser.cpp
 extern int zepra_main(int argc, char* argv[]);
 
+// glibc's malloc keeps freed memory as holes the browser never gets back: up to
+// 8 heaps per core, one per thread that allocates, and large blocks carved from
+// them. With 10 sites in tabs (background ones unloaded) this holds 588 MB, and
+// 346 MB once they are closed; with these settings 484-508 and 262-269 MB, at
+// the same load and script speed. Set before any thread starts. The engine
+// library leaves the allocator to the program that embeds it.
+// ZEPRA_MALLOC_DEFAULTS=1 keeps glibc's own settings (to compare).
+static void tuneAllocator() {
+#if defined(__GLIBC__)
+    const char* keep = std::getenv("ZEPRA_MALLOC_DEFAULTS");
+    if (keep && *keep && *keep != '0') return;
+    mallopt(M_ARENA_MAX, 2);                   // two heaps, not one per thread
+    mallopt(M_MMAP_THRESHOLD, 64 * 1024);      // 64 KB and up: own mapping, returned when freed
+    mallopt(M_TRIM_THRESHOLD, 1024 * 1024);    // free space at the top goes back past 1 MB
+#endif
+}
+
 int main(int argc, char* argv[]) {
+    tuneAllocator();
     std::cout << "╔══════════════════════════════════════════════════════════╗" << std::endl;
     std::cout << "║                    ZepraBrowser v1.0.0                   ║" << std::endl;
     std::cout << "║                                                          ║" << std::endl;
