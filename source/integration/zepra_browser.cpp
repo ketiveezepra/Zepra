@@ -5512,6 +5512,7 @@ static void unloadTab(Tab& tab) {
     g_pageLoads.erase(tab.id);
     g_pageResources.erase(tab.id);
     g_tabContentCache.erase(tab.id);
+    dropTabMonitor(tab.id);  // its network log: the reload records a new one
     // As when a tab closes: scripts first, the document they use last
     tab.scriptContext.reset();
     tab.layoutRoot.reset();
