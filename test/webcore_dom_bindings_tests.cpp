@@ -28,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
@@ -832,7 +833,10 @@ TEST(WebStorage, LocalStorageIsPerOriginAndSessionStorageIsPerPage) {
 
 TEST(WebStorage, LocalStorageIsKeptOnDisk) {
     namespace fs = std::filesystem;
-    fs::path dir = fs::temp_directory_path() / ("zepra-storage-test-" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
+    // The process id: ctest runs this binary and its GC-check twin at the
+    // same time, and the random seed is 0 for both unless tests are shuffled
+    fs::path dir = fs::temp_directory_path() / ("zepra-storage-test-" + std::to_string(::getpid()) + "-" +
+                                                std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
     fs::remove_all(dir);
     setLocalStorageDirectory(dir.string());
     {
