@@ -142,7 +142,9 @@ private:
     void earlyError(const Token& token, const std::string& message);
     void earlyError(const SourceLocation& loc, const std::string& message);
     static bool isStrictReservedWord(const std::string& name);
+    void checkEscapedKeyword(const Token& token);       // `v\u0061r` is still `var`
     void checkBindingName(const Token& token);          // a name being declared
+    void checkBindingName(const std::string& name, const SourceLocation& where);
     void checkAccessorParameters(const std::vector<FunctionParam>& params, bool isGetter,
                                  bool isSetter, const SourceLocation& where);
     void checkLegacyOctal(const Token& token);
@@ -157,7 +159,32 @@ private:
     // The leading string-literal statements of a script or function body;
     // sets strict_ when one of them is "use strict". Returns true if it was.
     bool parseDirectivePrologue(std::vector<StmtPtr>& out);
+
+    // Declared names, so that a redeclaration is refused before anything
+    // runs. One scope per part of the grammar that declares its own names:
+    // the script, a function body, a block, a switch's case block, a for
+    // statement's head and a catch clause.
+    struct DeclScope {
+        bool functionTop = false;   // `var` declarations reach no further
+        bool isCatch = false;
+        bool simpleCatch = false;   // `catch (e)`: Annex B lets `var e` through
+        std::vector<std::string> lexical;    // let, const, class, block function
+        std::vector<std::string> functions;  // those of them that are functions
+        std::vector<std::string> vars;       // var, and a function at the top
+    };
+    enum class DeclKind { Var, Lexical, BlockFunction };
+    void declareName(const std::string& name, const SourceLocation& where, DeclKind kind);
+    void declareBoundNames(const Expression* pattern, DeclKind kind);
+    void checkNotLet(const Expression* pattern);
+    bool atFunctionTop() const { return scopes_.empty() || scopes_.back().functionTop; }
+    struct ScopeGuard {
+        Parser& parser;
+        ScopeGuard(Parser& p, bool functionTop = false);
+        ~ScopeGuard() { parser.scopes_.pop_back(); }
+    };
+    std::vector<DeclScope> scopes_;
     void parseStatementList(std::vector<StmtPtr>& out, TokenType terminator);
+    bool letStartsDeclaration();
 
     // Destructuring patterns
     ExprPtr parseBindingPattern();

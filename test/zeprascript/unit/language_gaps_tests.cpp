@@ -437,3 +437,36 @@ TEST_F(LanguageGaps, AccessorsAreNamedGetAndSet) {
                   "     Object.getOwnPropertyDescriptor(C, 's').get.name].join(',');"),
               "get g,set g,get p,set p,m,get s");
 }
+
+TEST_F(LanguageGaps, ACatchParameterCanBeAPattern) {
+    EXPECT_EQ(run("try { throw {message:'m',code:7} } catch ({message,code}) { r=message+':'+code }"),
+              "m:7");
+    EXPECT_EQ(run("try { throw [1,2,3] } catch ([a,,c]) { r=a+','+c }"), "1,3");
+    EXPECT_EQ(run("try { throw {} } catch ({x = 'dflt'}) { r=x }"), "dflt");
+    EXPECT_EQ(run("try { throw {a:{b:5}} } catch ({a:{b}}) { r=b }"), "5");
+    EXPECT_EQ(run("try { throw [1,2,3] } catch ([h,...rest]) { r=h+'/'+rest.join('') }"), "1/23");
+    // The binding stays inside the catch block
+    EXPECT_EQ(run("var message='outer'; try { throw {message:'inner'} } catch ({message}) {}"
+                  " r=message;"), "outer");
+    // A pattern still runs the finally block, and an identifier still works
+    EXPECT_EQ(run("try { try { throw {q:1} } catch ({q}) { r='q'+q } finally { r+=',fin' } }"
+                  " catch (e) { r='outer' }"), "q1,fin");
+    EXPECT_EQ(run("try { throw new Error('plain') } catch (e) { r=e.message }"), "plain");
+}
+
+TEST_F(LanguageGaps, ADefaultValueTakesItsBindingsName) {
+    EXPECT_EQ(run("var [fn = function(){}] = []; r=fn.name;"), "fn");
+    EXPECT_EQ(run("var [arrow = () => {}] = []; r=arrow.name;"), "arrow");
+    EXPECT_EQ(run("var {cls = class {}} = {}; r=cls.name;"), "cls");
+    EXPECT_EQ(run("var [gen = function*(){}] = []; r=gen.name;"), "gen");
+    // The cover grammar: an assignment, not a declaration
+    EXPECT_EQ(run("var cover; [cover = function(){}] = []; r=cover.name;"), "cover");
+    EXPECT_EQ(run("var {nested: {deep = () => {}} = {}} = {}; r=deep.name;"), "deep");
+    EXPECT_EQ(run("function f(cb = () => {}) { return cb.name } r=f();"), "cb");
+    // A function that names itself keeps its own name
+    EXPECT_EQ(run("var [kept = function keep(){}] = []; r=kept.name;"), "keep");
+    // Only a plain default takes the name: this one is an expression's value
+    EXPECT_EQ(run("var [paren = (0, function(){})] = []; r='['+paren.name+']';"), "[]");
+    // A default that is not reached leaves the value alone
+    EXPECT_EQ(run("var [given = function(){}] = [function named(){}]; r=given.name;"), "named");
+}

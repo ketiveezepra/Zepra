@@ -1239,10 +1239,12 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
     beginScope();
     if (stmt->handler()) {
         const auto* handler = stmt->handler();
-        if (handler->param.empty()) {
+        if (!handler->param) {
             emit(Opcode::OP_POP);
         } else {
-            declareVariable(handler->param, false);
+            // The exception is on the stack: an identifier parameter becomes
+            // the local, a pattern is taken apart like any let binding.
+            emitBinding(handler->param.get(), BindingKind::Let);
         }
         // The catch block's completion replaces the try block's
         resetCompletion();
@@ -1527,7 +1529,7 @@ void BytecodeGenerator::emitParameterPrologue(const std::vector<Frontend::Functi
         const int slot = static_cast<int>(i) + 1;
         if (param.defaultValue) {
             emitLocal(Opcode::OP_GET_LOCAL, slot);
-            emitDefaultValue(param.defaultValue.get());
+            emitDefaultValue(param.defaultValue.get(), param.pattern.get());
             emitLocal(Opcode::OP_SET_LOCAL, slot);
             emit(Opcode::OP_POP);
         }
@@ -1547,15 +1549,21 @@ bool BytecodeGenerator::bindsToLocals(BindingKind kind) const {
            !(current_->isScript && current_->scopeDepth == 0);
 }
 
-// Replaces an undefined value on top of the stack with a default.
-void BytecodeGenerator::emitDefaultValue(const Frontend::Expression* defaultValue) {
+// Replaces an undefined value on top of the stack with a default. When the
+// binding it belongs to is a plain name, that name is the default's inferred
+// name: `function f(cb = () => {})` and `var [cb = () => {}] = []` both name
+// the arrow function `cb`.
+void BytecodeGenerator::emitDefaultValue(const Frontend::Expression* defaultValue,
+                                         const Frontend::Expression* target) {
     emit(Opcode::OP_DUP);
     emitConstant(Runtime::Value::undefined());
     emit(Opcode::OP_STRICT_EQUAL);
     size_t keep = emitJump(Opcode::OP_JUMP_IF_FALSE);
     emit(Opcode::OP_POP);  // Comparison
     emit(Opcode::OP_POP);  // undefined
-    compileExpression(defaultValue);
+    const std::string* inferred = target ? identifierName(target) : nullptr;
+    if (inferred) compileNamedValue(defaultValue, *inferred);
+    else compileExpression(defaultValue);
     size_t done = emitJump(Opcode::OP_JUMP);
     patchJump(keep);
     emit(Opcode::OP_POP);  // Comparison
@@ -1585,7 +1593,7 @@ void BytecodeGenerator::emitBinding(const Frontend::Expression* target, BindingK
         }
         case Frontend::NodeType::AssignmentPattern: {
             const auto* pattern = static_cast<const Frontend::AssignmentPatternExpr*>(target);
-            emitDefaultValue(pattern->right());
+            emitDefaultValue(pattern->right(), pattern->left());
             emitBinding(pattern->left(), kind);
             return;
         }
@@ -1593,7 +1601,7 @@ void BytecodeGenerator::emitBinding(const Frontend::Expression* target, BindingK
             // [a = 1] = ... parses as an array literal holding an assignment
             const auto* assign = static_cast<const Frontend::AssignmentExpr*>(target);
             if (kind == BindingKind::Assign && assign->op() == Frontend::TokenType::Assign) {
-                emitDefaultValue(assign->right());
+                emitDefaultValue(assign->right(), assign->left());
                 emitBinding(assign->left(), kind);
                 return;
             }

@@ -5,8 +5,8 @@
     "language"
   ],
   "total": {
-    "pass": 23066,
-    "fail": 23740,
+    "pass": 24134,
+    "fail": 22672,
     "crash": 20,
     "timeout": 6,
     "skip": 2142
@@ -20,8 +20,8 @@
       "skip": 16
     },
     "annexB/language": {
-      "pass": 437,
-      "fail": 382,
+      "pass": 477,
+      "fail": 342,
       "crash": 0,
       "timeout": 0,
       "skip": 26
@@ -489,8 +489,8 @@
       "skip": 0
     },
     "language/block-scope": {
-      "pass": 48,
-      "fail": 97,
+      "pass": 127,
+      "fail": 18,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -538,8 +538,8 @@
       "skip": 3
     },
     "language/expressions": {
-      "pass": 6220,
-      "fail": 3966,
+      "pass": 6541,
+      "fail": 3645,
       "crash": 0,
       "timeout": 2,
       "skip": 1052
@@ -573,8 +573,8 @@
       "skip": 0
     },
     "language/identifiers": {
-      "pass": 189,
-      "fail": 79,
+      "pass": 261,
+      "fail": 7,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -601,8 +601,8 @@
       "skip": 0
     },
     "language/literals": {
-      "pass": 284,
-      "fail": 252,
+      "pass": 287,
+      "fail": 249,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -622,8 +622,8 @@
       "skip": 0
     },
     "language/reserved-words": {
-      "pass": 18,
-      "fail": 7,
+      "pass": 21,
+      "fail": 4,
       "crash": 0,
       "timeout": 0,
       "skip": 2
@@ -650,8 +650,8 @@
       "skip": 0
     },
     "language/statements": {
-      "pass": 5147,
-      "fail": 4283,
+      "pass": 5697,
+      "fail": 3733,
       "crash": 0,
       "timeout": 2,
       "skip": 20

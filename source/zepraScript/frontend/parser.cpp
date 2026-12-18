@@ -7,6 +7,7 @@
 
 #include "frontend/parser.hpp"
 #include <algorithm>
+#include <unordered_set>
 #include "frontend/ast.hpp"
 #include <stdexcept>
 #include <atomic>
@@ -20,6 +21,7 @@ Parser::Parser(const SourceCode* source)
 
 std::unique_ptr<Program> Parser::parseProgram() {
     std::vector<StmtPtr> body;
+    ScopeGuard programScope(*this, /*functionTop=*/true);
 
     // A script's own "use strict", before anything else is parsed
     try {
@@ -112,6 +114,11 @@ static bool isContextualKeyword(TokenType type) {
         case TokenType::Get: case TokenType::Set: case TokenType::Of:
         case TokenType::Static: case TokenType::From: case TokenType::As:
         case TokenType::Async:
+        // `let` is a keyword only where a declaration may begin; everywhere
+        // else sloppy code may use it as a name (`var let = 1`, `let` on its
+        // own as the body of a loop). Strict code is refused by
+        // checkBindingName and checkIdentifierReference.
+        case TokenType::Let:
             return true;
         default:
             return false;
@@ -222,16 +229,43 @@ bool Parser::isStrictReservedWord(const std::string& name) {
 
 // A name in a binding position: a declaration, a parameter, a catch
 // parameter, or a function or class name.
+// A word that is reserved in every context, as against `let` or `async`,
+// which are ordinary names in sloppy code.
+static bool isAlwaysReservedWord(const std::string& name) {
+    static const std::unordered_set<std::string> reserved = {
+        "break", "case", "catch", "class", "const", "continue", "debugger",
+        "default", "delete", "do", "else", "enum", "export", "extends",
+        "false", "finally", "for", "function", "if", "import", "in",
+        "instanceof", "new", "null", "return", "super", "switch", "this",
+        "throw", "true", "try", "typeof", "var", "void", "while", "with",
+    };
+    return reserved.count(name) > 0;
+}
+
+// `v\u0061r` is the reserved word `var`, not a name: a reserved word may not
+// be spelled with escapes where an identifier is wanted. After a dot or as a
+// property key any IdentifierName will do, and those paths do not come here.
+void Parser::checkEscapedKeyword(const Token& token) {
+    if (token.hasEscapes && isAlwaysReservedWord(token.value)) {
+        earlyError(token, "Keyword '" + token.value +
+                              "' must not contain escaped characters");
+    }
+}
+
 void Parser::checkBindingName(const Token& token) {
-    const std::string& name = token.value;
+    checkEscapedKeyword(token);
+    checkBindingName(token.value, token.start);
+}
+
+void Parser::checkBindingName(const std::string& name, const SourceLocation& where) {
     if (!strict_) return;
     // Strict code may not bind these, however the name is spelled
     if (name == "eval" || name == "arguments") {
-        earlyError(token, "Cannot bind '" + name + "' in strict mode");
+        earlyError(where, "Cannot bind '" + name + "' in strict mode");
         return;
     }
     if (isStrictReservedWord(name) || name == "let" || name == "static" || name == "yield") {
-        earlyError(token, "'" + name + "' is a reserved word in strict mode");
+        earlyError(where, "'" + name + "' is a reserved word in strict mode");
     }
 }
 
@@ -269,6 +303,13 @@ void Parser::checkLegacyOctal(const Token& token) {
 }
 
 void Parser::checkIdentifierReference(const Token& token) {
+    checkEscapedKeyword(token);
+    // Reserved in strict code, ordinary names in sloppy code
+    if (strict_ && (token.value == "let" || token.value == "static" ||
+                    token.value == "yield")) {
+        earlyError(token, "'" + token.value + "' is a reserved word in strict mode");
+        return;
+    }
     if (strict_ && isStrictReservedWord(token.value)) {
         earlyError(token, "'" + token.value + "' is a reserved word in strict mode");
     }
@@ -300,6 +341,84 @@ void Parser::checkAssignmentTarget(const Expression* target, const char* operati
             earlyError(target->location(),
                        std::string("Invalid left-hand side in ") + operation);
             return;
+    }
+}
+
+Parser::ScopeGuard::ScopeGuard(Parser& p, bool functionTop) : parser(p) {
+    DeclScope scope;
+    scope.functionTop = functionTop;
+    parser.scopes_.push_back(std::move(scope));
+}
+
+namespace {
+
+bool holds(const std::vector<std::string>& names, const std::string& name) {
+    return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+} // namespace
+
+// A name being declared. A lexical name must be the only declaration of that
+// name in its scope; a var may not pass a lexical name of its own name on the
+// way up to the function it belongs to.
+void Parser::declareName(const std::string& name, const SourceLocation& where, DeclKind kind) {
+    if (name.empty() || scopes_.empty()) return;
+    const std::string already = "Identifier '" + name + "' has already been declared";
+
+    if (kind == DeclKind::Var) {
+        for (size_t i = scopes_.size(); i-- > 0;) {
+            DeclScope& level = scopes_[i];
+            // `catch (e) { var e; }` is allowed, `catch ({ e }) { var e; }` is not
+            const bool excused = level.isCatch && level.simpleCatch;
+            if (!excused && holds(level.lexical, name)) {
+                earlyError(where, already);
+                return;
+            }
+            if (!holds(level.vars, name)) level.vars.push_back(name);
+            if (level.functionTop) break;
+        }
+        return;
+    }
+
+    DeclScope& scope = scopes_.back();
+    if (holds(scope.vars, name)) {
+        earlyError(where, already);
+        return;
+    }
+    if (holds(scope.lexical, name)) {
+        // Annex B: sloppy code may declare the same function twice in one
+        // block. Anything else is a redeclaration.
+        if (strict_ || kind != DeclKind::BlockFunction || !holds(scope.functions, name)) {
+            earlyError(where, already);
+        }
+        return;
+    }
+    // A catch parameter and its block are one scope as far as this rule goes
+    if (scopes_.size() >= 2) {
+        const DeclScope& parent = scopes_[scopes_.size() - 2];
+        if (parent.isCatch && holds(parent.lexical, name)) {
+            earlyError(where, already);
+            return;
+        }
+    }
+    scope.lexical.push_back(name);
+    if (kind == DeclKind::BlockFunction) scope.functions.push_back(name);
+}
+
+void Parser::declareBoundNames(const Expression* pattern, DeclKind kind) {
+    std::vector<std::pair<std::string, SourceLocation>> names;
+    collectBoundNames(pattern, names);
+    for (const auto& [name, where] : names) declareName(name, where, kind);
+}
+
+// `let let = 1`, `const let = 1` and `for (let let of x)` are errors in
+// sloppy code as well as strict, where `var let = 1` and `catch (let)` are
+// not: the rule belongs to let and const declarations alone.
+void Parser::checkNotLet(const Expression* pattern) {
+    std::vector<std::pair<std::string, SourceLocation>> names;
+    collectBoundNames(pattern, names);
+    for (const auto& [name, where] : names) {
+        if (name == "let") earlyError(where, "'let' cannot be declared by let or const");
     }
 }
 
@@ -403,8 +522,26 @@ void Parser::assertProgress() {
 #endif
 
 // Declaration parsing
+// `let` begins a declaration only when a name or a pattern follows it.
+// Anywhere else it is an ordinary name in sloppy code: `let;`, `let = 1`,
+// `let instanceof x`.
+bool Parser::letStartsDeclaration() {
+    if (!check(TokenType::Let)) return false;
+    const TokenType next = peek().type;
+    // `await` and `yield` are names a declaration may bind outside an async
+    // or generator function, and where they are not, the declaration itself
+    // is what reports it
+    return next == TokenType::Identifier || next == TokenType::LeftBracket ||
+           next == TokenType::LeftBrace || next == TokenType::Await ||
+           next == TokenType::Yield || isContextualKeyword(next);
+}
+
 StmtPtr Parser::parseDeclaration() {
-    if (match(TokenType::Var) || match(TokenType::Let) || match(TokenType::Const)) {
+    if (match(TokenType::Var) || match(TokenType::Const)) {
+        return parseVariableDeclaration();
+    }
+    if (letStartsDeclaration()) {
+        advance();
         return parseVariableDeclaration();
     }
     // Handle function* generators
@@ -474,6 +611,9 @@ StmtPtr Parser::parseVariableDeclaration() {
             init = parseAssignmentExpression();
         }
 
+        if (kind != VariableDecl::Kind::Var) checkNotLet(id.get());
+        declareBoundNames(id.get(), kind == VariableDecl::Kind::Var
+                                        ? DeclKind::Var : DeclKind::Lexical);
         declarators.push_back({std::move(id), std::move(init)});
     } while (match(TokenType::Comma));
     
@@ -486,6 +626,8 @@ StmtPtr Parser::parseVariableDeclaration() {
 StmtPtr Parser::parseFunctionDeclaration(bool isAsync, bool isGenerator, uint32_t start) {
     Token name = consume(TokenType::Identifier, "Expected function name");
     checkBindingName(name);
+    declareName(name.value, name.start,
+                atFunctionTop() ? DeclKind::Var : DeclKind::BlockFunction);
 
     consume(TokenType::LeftParen, "Expected '(' after function name");
     std::vector<FunctionParam> params = parseParameters();
@@ -521,6 +663,7 @@ std::unique_ptr<BlockStmt> Parser::parseFunctionBody(bool* superFlag, bool* hadU
     inLoop_ = false;
     inSwitch_ = false;
 
+    ScopeGuard bodyScope(*this, /*functionTop=*/true);
     std::unique_ptr<BlockStmt> body;
     auto restore = [&]() {
         superFlag_ = savedSuperFlag;
@@ -657,7 +800,12 @@ ExprPtr Parser::parsePropertyKey(bool& computed) {
 }
 
 StmtPtr Parser::parseClassDeclaration() {
-    return parseClass(true);
+    // The name is read inside parseClass, where the body's strict mode is
+    // already on; a class binds its name lexically wherever it is written
+    const Token nameToken = currentToken_;
+    auto decl = parseClass(true);
+    if (decl) declareName(decl->name(), nameToken.start, DeclKind::Lexical);
+    return decl;
 }
 
 // After `class`: [Name] [extends Expr] { members }
@@ -908,11 +1056,39 @@ StmtPtr Parser::parseStatement() {
     }
     // A declaration where a Statement is expected: `if (x) var a = 1;`,
     // `label: var a;`, `if (x) function f() {}` (Annex B). Only the
-    // top-level and block parsers route through parseDeclaration, so these
-    // reached parseExpressionStatement and failed on the keyword.
-    if (check(TokenType::Var) || check(TokenType::Let) || check(TokenType::Const) ||
-        check(TokenType::Function) || check(TokenType::Class) ||
+    // top-level and block parsers route through parseDeclaration, so a
+    // declaration keyword that reaches here is in a single-statement
+    // context, where the grammar allows far less.
+    if (check(TokenType::Var)) {
+        return parseDeclaration();
+    }
+    if (check(TokenType::Const) || check(TokenType::Class)) {
+        earlyError(currentToken_, std::string(check(TokenType::Const) ? "A lexical declaration"
+                                                                     : "A class declaration") +
+                                      " cannot be the body of a statement");
+        return parseDeclaration();
+    }
+    if (check(TokenType::Function) ||
         (check(TokenType::Async) && peek().type == TokenType::Function)) {
+        if (strict_) {
+            earlyError(currentToken_,
+                       "A function declaration cannot be the body of a statement");
+        }
+        // Annex B allows this in sloppy code and treats the declaration as a
+        // block of its own, so the name is not one of the enclosing block's:
+        // `{ let f = 1; if (true) function f() {} }` is not a redeclaration
+        ScopeGuard annexBScope(*this);
+        return parseDeclaration();
+    }
+    // A `let` declaration is no more allowed here than a `const` one. Where
+    // no declaration follows the word, it is an ordinary name: in
+    // `for (;;) let` + newline + `y = 1;` the `let` is the loop's body,
+    // which automatic semicolon insertion then ends.
+    if (letStartsDeclaration()) {
+        // Unless a line terminator follows the word, in which case the `let`
+        // is the whole body and a semicolon is inserted after it
+        if (currentToken_.end.line < peek().start.line) return parseExpressionStatement();
+        earlyError(currentToken_, "A lexical declaration cannot be the body of a statement");
         return parseDeclaration();
     }
     
@@ -953,6 +1129,7 @@ void Parser::parseStatementList(std::vector<StmtPtr>& out, TokenType terminator)
 }
 
 StmtPtr Parser::parseBlockStatement() {
+    ScopeGuard blockScope(*this);
     std::vector<StmtPtr> statements;
     parseStatementList(statements, TokenType::RightBrace);
     consume(TokenType::RightBrace, "Expected '}' after block");
@@ -1081,6 +1258,10 @@ StmtPtr Parser::parseDoWhileStatement() {
 }
 
 StmtPtr Parser::parseForStatement() {
+    // The head's bindings are a scope of their own, which the body sits
+    // inside: `for (let x;;) var x;` is a redeclaration, while
+    // `for (let x;;) { let x; }` is not
+    ScopeGuard headScope(*this);
     // for await (...of...) — detect await before '('
     bool isAwait = match(TokenType::Await);
     consume(TokenType::LeftParen, "Expected '(' after 'for'");
@@ -1109,6 +1290,10 @@ StmtPtr Parser::parseForStatement() {
             Token varName = advance();
             loopVarId = std::make_unique<IdentifierExpr>(varName.value, varName.start);
         }
+        const DeclKind headKind =
+            declType == TokenType::Var ? DeclKind::Var : DeclKind::Lexical;
+        if (headKind != DeclKind::Var) checkNotLet(loopVarId.get());
+        declareBoundNames(loopVarId.get(), headKind);
         
         // Check if this is for...of or for...in
         if (match(TokenType::Of) || match(TokenType::In)) {
@@ -1163,6 +1348,8 @@ StmtPtr Parser::parseForStatement() {
                 Token name = advance();
                 varId = std::make_unique<IdentifierExpr>(name.value, name.start);
             }
+            if (headKind != DeclKind::Var) checkNotLet(varId.get());
+            declareBoundNames(varId.get(), headKind);
             ExprPtr varInit = nullptr;
             if (match(TokenType::Assign)) {
                 varInit = parseAssignmentExpression();
@@ -1241,6 +1428,9 @@ StmtPtr Parser::parseSwitchStatement() {
     consume(TokenType::RightParen, "Expected ')' after switch expression");
 
     consume(TokenType::LeftBrace, "Expected '{' before switch cases");
+    // The whole case block is one scope: `case 1: var f; default: let f` is
+    // a redeclaration even though the two sit in different cases
+    ScopeGuard caseBlockScope(*this);
 
     // A plain `break` is legal in the cases, a plain `continue` is not
     const bool prevInSwitch = inSwitch_;
@@ -1301,10 +1491,28 @@ StmtPtr Parser::parseTryStatement() {
     if (match(TokenType::Catch)) {
         handler = std::make_unique<CatchClause>();
         
+        ScopeGuard catchScope(*this);
+        scopes_.back().isCatch = true;
         if (match(TokenType::LeftParen)) {
-            Token param = consume(TokenType::Identifier, "Expected catch parameter");
-            checkBindingName(param);
-            handler->param = param.value;
+            handler->param = parseBindingPattern();
+            scopes_.back().simpleCatch =
+                handler->param->type() == NodeType::Identifier;
+            // A catch parameter may not bind the same name twice, in strict
+            // code or sloppy: `catch ([a, a])` is an error either way.
+            std::vector<std::pair<std::string, SourceLocation>> names;
+            collectBoundNames(handler->param.get(), names);
+            for (size_t i = 0; i < names.size(); ++i) {
+                checkBindingName(names[i].first, names[i].second);
+                for (size_t j = 0; j < i; ++j) {
+                    if (names[j].first == names[i].first) {
+                        earlyError(names[i].second,
+                                   "Duplicate binding '" + names[i].first +
+                                   "' in catch parameter");
+                        break;
+                    }
+                }
+            }
+            declareBoundNames(handler->param.get(), DeclKind::Lexical);
             consume(TokenType::RightParen, "Expected ')' after catch parameter");
         }
         
@@ -2034,7 +2242,8 @@ ExprPtr Parser::parsePrimaryExpression() {
 
     // Identifier, including contextual keywords used as names
     if (match(TokenType::Identifier) || match({TokenType::Get, TokenType::Set, TokenType::Of,
-                                               TokenType::Static, TokenType::From, TokenType::As})) {
+                                               TokenType::Static, TokenType::From, TokenType::As,
+                                               TokenType::Let})) {
         checkIdentifierReference(previousToken_);
         return std::make_unique<IdentifierExpr>(previousToken_.value, previousToken_.start);
     }
@@ -2151,6 +2360,8 @@ ExprPtr Parser::parseObjectLiteral() {
                 error(keyToken, "Expected ':' after property key");
                 throw ParseError("Expected ':' after property key");
             }
+            // `{ x }` reads x, so the name has to be one strict code allows
+            checkIdentifierReference(keyToken);
             prop.value = std::make_unique<IdentifierExpr>(keyToken.value, keyToken.start);
             prop.shorthand = true;
             properties.push_back(std::move(prop));

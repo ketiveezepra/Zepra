@@ -361,7 +361,8 @@ private:
     void emitBinding(const Frontend::Expression* target, BindingKind kind);
     void emitPattern(const Frontend::Expression* pattern, BindingKind kind);
     void emitPatternElements(const Frontend::Expression* pattern, BindingKind kind, int sourceSlot);
-    void emitDefaultValue(const Frontend::Expression* defaultValue);
+    void emitDefaultValue(const Frontend::Expression* defaultValue,
+                          const Frontend::Expression* target = nullptr);
     void emitVarStore(const std::string& name);
     void emitLexicalBinding(const std::string& name, bool isConst);
     void emitStoreVariable(const std::string& name);   // Leaves the value on the stack
