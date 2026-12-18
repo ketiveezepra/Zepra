@@ -14,6 +14,7 @@ set(ZEPRA_CORE_SOURCES
     runtime/objects/value.cpp
     runtime/objects/number_conversion.cpp
     runtime/objects/object.cpp
+    runtime/objects/property_table.cpp
     runtime/objects/gc_cell.cpp
     runtime/objects/function.cpp
     runtime/objects/symbol.cpp
@@ -74,13 +75,8 @@ set(ZEPRA_CORE_SOURCES
     runtime/handles/inline_cache.cpp
 
     # Heap (was gc/)
-    heap/heap.cpp
     heap/allocator.cpp
-    heap/marking.cpp
-    heap/sweeping.cpp
     heap/handle.cpp
-    heap/write_barrier.cpp
-    heap/incremental_gc.cpp
     heap/compacting.cpp
     heap/finalizer.cpp
     heap/concurrent_sweeper.cpp

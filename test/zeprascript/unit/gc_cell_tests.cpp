@@ -76,9 +76,11 @@ TEST(GCCell, NewRegistersAndByValueDoesNot) {
     auto holder = std::make_unique<gctest::Holder>();  // a member of a non-cell
     EXPECT_FALSE(holder->inner.isGCRegistered());
 
-    auto* copy = new Object(*onHeap);  // a copy is a new cell of its own
+    struct Plain : GCCell {};  // (objects cannot be copied)
+    GCRoot<Plain> original(new Plain());
+    auto* copy = new Plain(*original.get());  // a copy is a new cell of its own
     EXPECT_TRUE(copy->isGCRegistered());
-    Object byValueCopy(*onHeap);
+    Plain byValueCopy(*original.get());
     EXPECT_FALSE(byValueCopy.isGCRegistered());
 
     // A cell made while another's `new` is pending registers on its own
@@ -86,10 +88,10 @@ TEST(GCCell, NewRegistersAndByValueDoesNot) {
     withString->set("s", Value::string(new String("nested")));
     EXPECT_TRUE(withString->get("s").asString()->isGCRegistered());
 
-    EXPECT_EQ(heap.cellCount(), before + 4);
+    EXPECT_EQ(heap.cellCount(), before + 5);
     delete copy;
     delete onHeap;
-    EXPECT_EQ(heap.cellCount(), before + 2);
+    EXPECT_EQ(heap.cellCount(), before + 3);
 }
 
 // =============================================================================

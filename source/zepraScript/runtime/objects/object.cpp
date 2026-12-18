@@ -11,20 +11,20 @@
 #include "runtime/objects/function.hpp"
 #include "builtins/array.hpp"
 #include <algorithm>
+#include <memory>
 
 namespace Zepra::Runtime {
-
-// Global shape counter for inline cache validation
-uint32_t Object::nextShapeId_ = 1;
 
 // =============================================================================
 // Object
 // =============================================================================
 
-Object::Object(ObjectType type)
-    : objectType_(type)
-    , shapeId_(nextShapeId_++)
-{
+Object::Object(ObjectType type) : objectType_(type) {}
+
+static constexpr uint8_t kDefaultAttributes = static_cast<uint8_t>(PropertyAttribute::Default);
+
+static PropertyAttribute attributesOf(const PropertyTable::Slot& slot) {
+    return static_cast<PropertyAttribute>(slot.attributes());
 }
 
 // The element slot a canonical array-index key ("0", "17"; not "01" or
@@ -42,10 +42,7 @@ static size_t canonicalIndexOf(const std::string& key) {
 
 Value Object::get(const std::string& key) const {
     // Check own properties
-    auto it = properties_.find(key);
-    if (it != properties_.end()) {
-        return it->second;
-    }
+    if (const auto* own = properties_.find(key)) return own->value();
 
     // An index key written as a string ("0" from Object.keys, JSON, assign)
     // names the dense element storage
@@ -67,8 +64,7 @@ Value Object::get(uint32_t index) const {
         if (!elements_[index].isUndefined()) return elements_[index];
         // A hole may still be an index property kept by key (an accessor)
         if (hasKeyedIndices_) {
-            auto it = properties_.find(std::to_string(index));
-            if (it != properties_.end()) return it->second;
+            if (const auto* own = properties_.find(std::to_string(index))) return own->value();
         }
     } else {
         // Keyed storage (own, then the prototypes' named properties)
@@ -87,31 +83,18 @@ Value Object::get(uint32_t index) const {
 }
 
 bool Object::set(const std::string& key, Value value) {
-    // Check if property is writable
-    auto descIt = descriptors_.find(key);
-    if (descIt != descriptors_.end()) {
-        if (!descIt->second.isWritable()) {
-            return false;
-        }
+    if (auto* own = properties_.find(key)) {
+        if (!hasAttribute(attributesOf(*own), PropertyAttribute::Writable)) return false;
+        own->setValue(value);
+        gcWrite(value);
+        return true;
     }
-    
-    // Shape transition on new property (not on update)
-    bool isNew = properties_.find(key) == properties_.end();
     // A non-extensible object takes no new properties (private fields are
     // still added: they are not properties)
-    if (isNew && !extensible_ && descIt == descriptors_.end() && key.compare(0, 10, "@@private:") != 0) {
-        return false;
-    }
-    properties_[key] = value;
+    if (!extensible_ && key.compare(0, 10, "@@private:") != 0) return false;
+    properties_.add(key, kDefaultAttributes, value);
     gcWrite(value);
-    if (isNew && !hasKeyedIndices_ && canonicalIndexOf(key) != SIZE_MAX) hasKeyedIndices_ = true;
-    if (isNew) {
-        // Assign slot index for IC offset access
-        uint32_t slot = static_cast<uint32_t>(propertySlots_.size());
-        propertySlots_.push_back(key);
-        slotIndex_[key] = slot;
-        shapeId_ = nextShapeId_++;
-    }
+    if (!hasKeyedIndices_ && canonicalIndexOf(key) != SIZE_MAX) hasKeyedIndices_ = true;
     return true;
 }
 
@@ -142,27 +125,22 @@ bool Object::set(uint32_t index, Value value) {
 // lost entries once a smaller id grew the array past them
 void Object::adoptKeyedIndices(size_t from) {
     bool remaining = false;
-    for (auto it = properties_.begin(); it != properties_.end();) {
-        size_t index = canonicalIndexOf(it->first);
-        if (index == SIZE_MAX) { ++it; continue; }
-        if (index < from || index >= elements_.size() || descriptors_.count(it->first) ||
-            it->second.isUndefined()) {
+    properties_.forEach([&](PropertyTable::Slot& slot) {
+        const size_t index = canonicalIndexOf(std::string(slot.name()->text()));
+        if (index == SIZE_MAX) return;
+        if (index < from || index >= elements_.size() || slot.isAccessor() ||
+            slot.attributes() != kDefaultAttributes || slot.value().isUndefined()) {
             remaining = true;
-            ++it;
-            continue;
+            return;
         }
-        elements_[index] = it->second;
-        slotIndex_.erase(it->first);
-        it = properties_.erase(it);
-        shapeId_ = nextShapeId_++;
-    }
+        elements_[index] = slot.value();
+        properties_.remove(slot);
+    });
     hasKeyedIndices_ = remaining;
 }
 
 bool Object::has(const std::string& key) const {
-    if (properties_.find(key) != properties_.end()) {
-        return true;
-    }
+    if (properties_.find(key)) return true;
     if (!elements_.empty()) {
         size_t index = canonicalIndexOf(key);
         if (index < elements_.size() && !elements_[index].isUndefined()) return true;
@@ -186,7 +164,7 @@ bool Object::has(uint32_t index) const {
 }
 
 bool Object::hasOwnProperty(const std::string& key) const {
-    if (properties_.find(key) != properties_.end()) return true;
+    if (properties_.find(key)) return true;
 
     // A canonical array index ("0", "17"; not "01") names an element
     if (!key.empty() && key.size() <= 10 && (key.size() == 1 || key[0] != '0')) {
@@ -201,43 +179,19 @@ bool Object::hasOwnProperty(const std::string& key) const {
 }
 
 bool Object::deleteProperty(const std::string& key) {
-    auto descIt = descriptors_.find(key);
-    if (descIt != descriptors_.end()) {
-        if (!descIt->second.isConfigurable()) {
-            return false;
-        }
-        descriptors_.erase(descIt);
-    }
-    
-    if (properties_.erase(key) > 0) {
-        slotIndex_.erase(key);
-        shapeId_ = nextShapeId_++;  // Shape transition on delete
-        // The deleted key's slot stays behind; once stale slots outnumber
-        // live ones, rebuild the list so delete/re-add churn cannot grow it
-        if (propertySlots_.size() > 2 * properties_.size() + 8) {
-            std::vector<std::string> live = orderedNamedKeys();
-            propertySlots_ = std::move(live);
-            slotIndex_.clear();
-            for (uint32_t i = 0; i < propertySlots_.size(); i++) {
-                slotIndex_[propertySlots_[i]] = i;
-            }
-        }
+    if (auto* own = properties_.find(key)) {
+        if (!hasAttribute(attributesOf(*own), PropertyAttribute::Configurable)) return false;
+        properties_.remove(*own);
     }
     return true;
 }
 
 // Named keys in insertion order. A key that was deleted and added again
-// counts at its newer slot.
+// counts where it was added last.
 std::vector<std::string> Object::orderedNamedKeys() const {
     std::vector<std::string> keys;
     keys.reserve(properties_.size());
-    for (uint32_t i = 0; i < propertySlots_.size(); i++) {
-        const std::string& key = propertySlots_[i];
-        auto slot = slotIndex_.find(key);
-        if (slot != slotIndex_.end() && slot->second == i && properties_.count(key)) {
-            keys.push_back(key);
-        }
-    }
+    properties_.forEach([&](const PropertyTable::Slot& slot) { keys.emplace_back(slot.name()->text()); });
     return keys;
 }
 
@@ -250,18 +204,14 @@ bool Object::deleteProperty(uint32_t index) {
 }
 
 bool Object::defineProperty(const std::string& key, const PropertyDescriptor& desc) {
-    if (!extensible_ && properties_.find(key) == properties_.end()) {
-        return false;
+    const uint8_t attributes = static_cast<uint8_t>(desc.attributes);
+    auto* own = properties_.find(key);
+    if (!own) {
+        if (!extensible_) return false;
+        own = &properties_.add(key, attributes, desc.value);
     }
-    
-    if (properties_.find(key) == properties_.end()) {
-        uint32_t slot = static_cast<uint32_t>(propertySlots_.size());
-        propertySlots_.push_back(key);
-        slotIndex_[key] = slot;
-        shapeId_ = nextShapeId_++;
-    }
-    descriptors_[key] = desc;
-    properties_[key] = desc.value;
+    if (desc.isAccessorDescriptor()) PropertyTable::setAccessor(*own, desc);
+    else PropertyTable::setData(*own, desc.value, attributes);
     gcWrite(desc.value);
     gcWrite(desc.getter);
     gcWrite(desc.setter);
@@ -272,17 +222,9 @@ bool Object::lookupProperty(const std::string& key, Value& value,
                             const PropertyDescriptor*& accessor) const {
     const size_t index = canonicalIndexOf(key);
     for (const Object* o = this; o; o = o->prototype_) {
-        if (!o->descriptors_.empty()) {
-            auto desc = o->descriptors_.find(key);
-            if (desc != o->descriptors_.end() && desc->second.isAccessorDescriptor()) {
-                accessor = &desc->second;
-                return true;
-            }
-        }
-        auto prop = o->properties_.find(key);
-        if (prop != o->properties_.end()) {
-            value = prop->second;
-            accessor = nullptr;
+        if (const auto* own = o->properties_.find(key)) {
+            accessor = own->accessor();
+            if (!accessor) value = own->value();
             return true;
         }
         if (index < o->elements_.size() && !o->elements_[index].isUndefined()) {
@@ -295,32 +237,18 @@ bool Object::lookupProperty(const std::string& key, Value& value,
 }
 
 std::optional<PropertyDescriptor> Object::getOwnPropertyDescriptor(const std::string& key) const {
-    auto it = descriptors_.find(key);
-    if (it != descriptors_.end()) {
-        PropertyDescriptor desc = it->second;
-        // A data property's value lives in properties_ (assignment updates
-        // only that); the descriptor keeps the attributes
-        if (!desc.isAccessorDescriptor()) {
-            auto current = properties_.find(key);
-            if (current != properties_.end()) desc.value = current->second;
-        }
-        return desc;
-    }
-    
-    auto propIt = properties_.find(key);
-    if (propIt != properties_.end()) {
-        PropertyDescriptor desc;
-        desc.value = propIt->second;
-        desc.attributes = PropertyAttribute::Default;
-        return desc;
-    }
-    
-    return std::nullopt;
+    const auto* own = properties_.find(key);
+    if (!own) return std::nullopt;
+    if (const PropertyDescriptor* pair = own->accessor()) return *pair;
+    PropertyDescriptor desc;
+    desc.value = own->value();
+    desc.attributes = attributesOf(*own);
+    return desc;
 }
 
 // Symbol-keyed and class-private (#name) properties share the string key
 // space under reserved "@@" prefixes; they are never property names
-static bool isInternalPropertyKey(const std::string& key) {
+static bool isInternalPropertyKey(std::string_view key) {
     return key.size() > 2 && key[0] == '@' && key[1] == '@' &&
            (key.compare(2, 7, "symbol:") == 0 || key.compare(2, 8, "private:") == 0);
 }
@@ -365,20 +293,12 @@ std::vector<uint32_t> Object::ownSymbolKeys() const {
 }
 
 void Object::makeOwnPropertiesNonEnumerable() {
-    for (const std::string& key : orderedNamedKeys()) {
-        if (isInternalPropertyKey(key)) continue;
-        auto it = descriptors_.find(key);
-        if (it != descriptors_.end()) {
-            it->second.attributes = it->second.attributes & ~PropertyAttribute::Enumerable;
-            continue;
-        }
-        auto value = properties_.find(key);
-        if (value == properties_.end()) continue;
-        PropertyDescriptor desc;
-        desc.value = value->second;
-        desc.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
-        descriptors_[key] = desc;
-    }
+    properties_.forEach([](PropertyTable::Slot& slot) {
+        if (isInternalPropertyKey(slot.name()->text())) return;
+        const PropertyAttribute attributes = attributesOf(slot) & ~PropertyAttribute::Enumerable;
+        slot.setAttributes(static_cast<uint8_t>(attributes));
+        if (PropertyDescriptor* pair = slot.accessor()) pair->attributes = attributes;
+    });
 }
 
 std::vector<std::string> Object::keys() const {
@@ -399,14 +319,11 @@ std::vector<std::string> Object::ordinaryOwnKeys(bool enumerableOnly) const {
     }
 
     // Named properties, in insertion order; symbol and private keys are not string keys
-    for (auto& key : orderedNamedKeys()) {
-        if (isInternalPropertyKey(key)) continue;
-        if (enumerableOnly) {
-            auto descIt = descriptors_.find(key);
-            if (descIt != descriptors_.end() && !descIt->second.isEnumerable()) continue;
-        }
-        result.push_back(std::move(key));
-    }
+    properties_.forEach([&](const PropertyTable::Slot& slot) {
+        if (isInternalPropertyKey(slot.name()->text())) return;
+        if (enumerableOnly && !hasAttribute(attributesOf(slot), PropertyAttribute::Enumerable)) return;
+        result.emplace_back(slot.name()->text());
+    });
     if (hasKeyedIndices_) orderIndexKeysFirst(result);
     return result;
 }
@@ -430,78 +347,18 @@ void Object::setLength(size_t len) {
 
 void Object::trace(Tracer& tracer) const {
     tracer.cell(prototype_);
-    tracer.mapValues(properties_);
-    for (const auto& [_, desc] : descriptors_) {
-        tracer.value(desc.value);
-        tracer.value(desc.getter);
-        tracer.value(desc.setter);
-    }
+    properties_.trace(tracer);
     tracer.values(elements_);
-    tracer.mapValues(internalSlots_);
-}
-
-void Object::markGC() {
-    if (gcMarked_) return;
-    gcMarked_ = true;
-    
-    // Mark prototype
-    if (prototype_) {
-        prototype_->markGC();
-    }
-    
-    // Mark properties
-    for (const auto& [_, value] : properties_) {
-        if (value.isObject()) {
-            value.asObject()->markGC();
-        }
-    }
-    
-    // Mark elements
-    for (const auto& value : elements_) {
-        if (value.isObject()) {
-            value.asObject()->markGC();
-        }
-    }
 }
 
 Value Object::internalSlot(const std::string& name) const {
-    auto it = internalSlots_.find(name);
-    if (it != internalSlots_.end()) {
-        return it->second;
-    }
-    return Value::undefined();
+    const Value* value = properties_.internalSlot(name);
+    return value ? *value : Value::undefined();
 }
 
 void Object::setInternalSlot(const std::string& name, Value value) {
-    internalSlots_[name] = value;
+    properties_.setInternalSlot(name, value);
     gcWrite(value);
-}
-
-int32_t Object::findPropertySlot(const std::string& key) const {
-    auto it = slotIndex_.find(key);
-    if (it != slotIndex_.end()) {
-        return static_cast<int32_t>(it->second);
-    }
-    return -1;
-}
-
-Value Object::getPropertyBySlot(uint32_t slot) const {
-    if (slot < propertySlots_.size()) {
-        const std::string& key = propertySlots_[slot];
-        auto it = properties_.find(key);
-        if (it != properties_.end()) {
-            return it->second;
-        }
-    }
-    return Value::undefined();
-}
-
-void Object::setPropertyBySlot(uint32_t slot, Value value) {
-    if (slot < propertySlots_.size()) {
-        const std::string& key = propertySlots_[slot];
-        properties_[key] = value;
-        gcWrite(value);
-    }
 }
 
 // =============================================================================
@@ -635,7 +492,7 @@ static Object* getStringPrototype() {
 
 String::String(std::string value)
     : Object(ObjectType::String)
-    , value_(std::move(value))
+    , text_(std::move(value))
 {
     setPrototype(getStringPrototype());
 }
@@ -643,14 +500,17 @@ String::String(std::string value)
 
 String::String(const String* left, const String* right)
     : Object(ObjectType::String)
-    , left_(left)
-    , right_(right)
-    , ropeBytes_(left->byteLength() + right->byteLength())
+    , rope_(true)
+    , text_(left, right, left->byteLength() + right->byteLength())
 {
     setPrototype(getStringPrototype());
     ascii_ = left->isAscii() && right->isAscii() ? 1 : 0;
     ropeEdges_ = static_cast<int8_t>((right->endsWithLeadSurrogate() ? 1 : 0) |
                                      (left->startsWithTrailSurrogate() ? 2 : 0));
+}
+
+String::~String() {
+    if (!rope_) std::destroy_at(&text_.flat);
 }
 
 // Below this size a flat copy costs no more than a rope node
@@ -673,16 +533,16 @@ String* String::concatenate(const String* left, const String* right) {
 }
 
 bool String::endsWithLeadSurrogate() const {
-    if (left_) return (ropeEdges_ & 1) != 0;
-    if (value_.size() < 3) return false;
-    const auto* x = reinterpret_cast<const unsigned char*>(value_.data() + value_.size() - 3);
+    if (rope_) return (ropeEdges_ & 1) != 0;
+    if (text_.flat.size() < 3) return false;
+    const auto* x = reinterpret_cast<const unsigned char*>(text_.flat.data() + text_.flat.size() - 3);
     return x[0] == 0xED && (x[1] & 0xF0) == 0xA0;
 }
 
 bool String::startsWithTrailSurrogate() const {
-    if (left_) return (ropeEdges_ & 2) != 0;
-    if (value_.size() < 3) return false;
-    const auto* y = reinterpret_cast<const unsigned char*>(value_.data());
+    if (rope_) return (ropeEdges_ & 2) != 0;
+    if (text_.flat.size() < 3) return false;
+    const auto* y = reinterpret_cast<const unsigned char*>(text_.flat.data());
     return y[0] == 0xED && (y[1] & 0xF0) == 0xB0;
 }
 
@@ -690,23 +550,22 @@ bool String::startsWithTrailSurrogate() const {
 // `s += x` in a loop makes ropes hundreds of thousands of nodes deep
 void String::flatten() const {
     std::string text;
-    text.reserve(ropeBytes_);
+    text.reserve(text_.halves.bytes);
     std::vector<const String*> pending;
-    pending.push_back(right_);
-    pending.push_back(left_);
+    pending.push_back(text_.halves.right);
+    pending.push_back(text_.halves.left);
     while (!pending.empty()) {
         const String* node = pending.back();
         pending.pop_back();
-        if (node->left_) {
-            pending.push_back(node->right_);
-            pending.push_back(node->left_);
+        if (node->rope_) {
+            pending.push_back(node->text_.halves.right);
+            pending.push_back(node->text_.halves.left);
         } else {
-            text += node->value_;
+            text += node->text_.flat;
         }
     }
-    value_ = std::move(text);
-    left_ = nullptr;
-    right_ = nullptr;
+    std::construct_at(&text_.flat, std::move(text));
+    rope_ = false;
 }
 
 bool String::asciiText(const std::string& text) {
@@ -930,7 +789,7 @@ void Array::set(size_t index, Value value) {
 void Array::setLength(size_t len) {
     const size_t old = elements_.size();
     elements_.resize(len, Value::undefined());
-    if (holes_.size() > len) holes_.resize(len);
+    if (holes_ && holes_->size() > len) holes_->resize(len);
     if (len > old) markHoles(old, len);  // a.length = n adds empty slots
 }
 

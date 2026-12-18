@@ -57,18 +57,6 @@ TEST(ObjectTests, PropertyDelete) {
     delete obj;
 }
 
-TEST(ObjectTests, Marking) {
-    Object* obj = new Object();
-    
-    EXPECT_FALSE(obj->isMarked());
-    obj->markGC();
-    EXPECT_TRUE(obj->isMarked());
-    obj->clearMark();
-    EXPECT_FALSE(obj->isMarked());
-    
-    delete obj;
-}
-
 TEST(ObjectTests, Prototype) {
     Object* proto = new Object();
     proto->set("inherited", Value::number(100));
