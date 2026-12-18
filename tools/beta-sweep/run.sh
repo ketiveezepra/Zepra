@@ -264,6 +264,13 @@ memory() {
     done
     sleep 30
     record "tabs closed (+30 s)" "New tab"
+    # Under tools/memprof/memory.sh each stage gets a heap dump: the last one
+    # before the browser stops (dump NN is data row NN of memory.tsv)
+    if [ -n "${MEMPROF_DIR:-}" ]; then
+        local last; last="$MEMPROF_DIR/dump-stage$(printf %02d $(( $(wc -l < "$results") - 1 ))).txt"
+        for i in $(seq 1 600); do [ -f "$last" ] && break; sleep 0.2; done
+        sleep 2   # the .sparse.txt (MEMPROF_PAGES) follows the .txt
+    fi
     local peak; peak="$(rss_kb VmHWM)"
     kill "$browser_tpid" 2>/dev/null
     finish
