@@ -13,6 +13,7 @@
 #include <string>
 #include <functional>
 #include <unordered_set>
+#include <unordered_map>
 
 namespace Zepra::Frontend {
 
@@ -45,6 +46,27 @@ public:
      * @brief Parse a single expression
      */
     ExprPtr parseExpression();
+
+    /// The kinds of function a lazy compile parses again
+    enum class FunctionKind : uint8_t { Declaration, Expression, Arrow, Method };
+    /**
+     * @brief One function of a script parsed before, for its lazy compile:
+     * from its SourceText::reparseAt, in code that is strict when `strict`.
+     * isAsync and isGenerator are a method's (the others read their own).
+     * Null when it fails to parse, which its first parse rules out.
+     */
+    /// A function inside it that the lazy compile knows already, by the
+    /// offset of its SourceText::reparseAt: the parser jumps to its end and
+    /// leaves a placeholder (FunctionDecl::skipped)
+    struct SkippableFunction {
+        SourceLocation end;      // SourceText::endAt
+        uint32_t arity = 0;      // its length, for the placeholder parameters
+        bool isAsync = false;    // an arrow's (the others read their own)
+        bool usesSuper = false;  // an arrow's or a method's
+    };
+    using SkippableFunctions = std::unordered_map<uint32_t, SkippableFunction>;
+    ASTNodePtr parseFunctionAt(FunctionKind kind, const SourceLocation& at, bool strict,
+                               bool isAsync, bool isGenerator, const SkippableFunctions* skippable = nullptr);
     
     /**
      * @brief Get all parse errors
@@ -79,7 +101,7 @@ private:
     StmtPtr parseStatement();
     StmtPtr parseDeclaration();
     StmtPtr parseVariableDeclaration();
-    StmtPtr parseFunctionDeclaration(bool isAsync, bool isGenerator, uint32_t start);
+    StmtPtr parseFunctionDeclaration(bool isAsync, bool isGenerator, SourceLocation start);
     StmtPtr parseClassDeclaration();
     std::unique_ptr<ClassDecl> parseClass(bool requireName);
     StmtPtr parseBlockStatement();
@@ -124,8 +146,14 @@ private:
     // Literal/specific parsing
     ExprPtr parseArrayLiteral();
     ExprPtr parseObjectLiteral();
-    ExprPtr parseFunctionExpression(bool isAsync, uint32_t start);
+    ExprPtr parseFunctionExpression(bool isAsync, SourceLocation start);
     ExprPtr tryParseArrowFunction();
+    void markRunsSoon(Expression* expr);
+    // Lazy compiles: the functions to jump over (parseFunctionAt)
+    const SkippableFunctions* skippable_ = nullptr;
+    const SkippableFunction* skippableAt(uint32_t offset) const;
+    void skipFunctionBody(const SkippableFunction& skip, bool endsOperand);
+    static std::vector<FunctionParam> placeholderParams(uint32_t arity);
     ExprPtr parseClassExpression();
     ExprPtr parseTemplateLiteral();
     bool parseTemplateParts(std::vector<std::string>& cooked, std::vector<ExprPtr>& expressions);
@@ -234,7 +262,17 @@ private:
     // The script's text, shared by its functions for toString; and the
     // text from `start` to the end of the last token read
     std::shared_ptr<const std::string> scriptText_;
-    SourceText textFrom(uint32_t start) const { return SourceText{scriptText_, start, previousToken_.end.offset}; }
+    // text from `start` to the end of the last token read; `reparseAt` is
+    // where a lazy compile starts parsing the function again
+    SourceText textFrom(uint32_t start, const SourceLocation* reparseAt = nullptr) const {
+        SourceText text{scriptText_, start, previousToken_.end.offset};
+        if (reparseAt) {
+            text.reparseAt = *reparseAt;
+            text.endAt = previousToken_.end;
+            text.reparsable = true;
+        }
+        return text;
+    }
     // True when a line terminator separates the previous and the current token
     bool newlineBeforeCurrent() const { return previousToken_.end.line < currentToken_.start.line; }
 

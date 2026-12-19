@@ -12,7 +12,7 @@
 
 namespace Zepra::Frontend {
 
-SourceCode::SourceCode(std::string content, std::string filename)
+SourceCode::SourceCode(std::shared_ptr<const std::string> content, std::string filename)
     : content_(std::move(content))
     , filename_(std::move(filename))
 {
@@ -23,7 +23,13 @@ SourceCode::SourceCode(std::string content, std::string filename)
 std::unique_ptr<SourceCode> SourceCode::fromString(std::string source,
                                                     std::string filename) {
     return std::unique_ptr<SourceCode>(
-        new SourceCode(std::move(source), std::move(filename)));
+        new SourceCode(std::make_shared<const std::string>(std::move(source)), std::move(filename)));
+}
+
+std::unique_ptr<SourceCode> SourceCode::fromShared(std::shared_ptr<const std::string> source,
+                                                    std::string filename) {
+    if (!source) source = std::make_shared<const std::string>();
+    return std::unique_ptr<SourceCode>(new SourceCode(std::move(source), std::move(filename)));
 }
 
 std::unique_ptr<SourceCode> SourceCode::fromFile(const std::string& filepath) {
@@ -39,17 +45,17 @@ std::unique_ptr<SourceCode> SourceCode::fromFile(const std::string& filepath) {
 }
 
 char SourceCode::at(size_t offset) const {
-    if (offset >= content_.length()) {
+    if (offset >= content_->length()) {
         return '\0';
     }
-    return content_[offset];
+    return (*content_)[offset];
 }
 
 std::string_view SourceCode::substring(size_t start, size_t length) const {
-    if (start >= content_.length()) {
+    if (start >= content_->length()) {
         return {};
     }
-    return std::string_view(content_).substr(start, length);
+    return std::string_view(*content_).substr(start, length);
 }
 
 std::string_view SourceCode::getLine(uint32_t lineNumber) const {
@@ -64,17 +70,17 @@ std::string_view SourceCode::getLine(uint32_t lineNumber) const {
     if (lineNumber < lineOffsets_.size()) {
         end = lineOffsets_[lineNumber];
         // Remove trailing newline
-        if (end > start && content_[end - 1] == '\n') {
+        if (end > start && (*content_)[end - 1] == '\n') {
             end--;
         }
-        if (end > start && content_[end - 1] == '\r') {
+        if (end > start && (*content_)[end - 1] == '\r') {
             end--;
         }
     } else {
-        end = content_.length();
+        end = content_->length();
     }
     
-    return std::string_view(content_).substr(start, end - start);
+    return std::string_view(*content_).substr(start, end - start);
 }
 
 uint32_t SourceCode::lineAt(size_t offset) const {
@@ -104,8 +110,8 @@ void SourceCode::ensureLineIndex() const {
     lineOffsets_.clear();
     lineOffsets_.push_back(0);  // First line starts at offset 0
     
-    for (size_t i = 0; i < content_.length(); i++) {
-        if (content_[i] == '\n') {
+    for (size_t i = 0; i < content_->length(); i++) {
+        if ((*content_)[i] == '\n') {
             lineOffsets_.push_back(i + 1);
         }
     }

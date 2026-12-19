@@ -204,6 +204,16 @@ public:
      */
     bool collectClosedRealms(double budgetMs = 4.0, bool* freed = nullptr);
 
+    /**
+     * @brief Young cells that old cells nobody can list came to reach, kept
+     * alive by the next collection (which makes them old)
+     *
+     * The barrier for a write into data that many cells share: a function
+     * compiled on its first call gives its body to every closure of it, and
+     * old ones among them hold the body's constants from then on.
+     */
+    void keepUntilOld(const std::vector<Value>& values);
+
     /// What the barrier and the remembered set look like now
     size_t rememberedCount() const { return remembered_.size(); }
     size_t youngCount() const { return listCount_[Young]; }
@@ -272,6 +282,7 @@ private:
     size_t allocatedSinceMajor_ = 0;
     size_t byValueWrites_ = 0;
     std::unordered_set<const GCCell*> remembered_;      // written since the last collection
+    std::vector<const GCCell*> keptUntilOld_;           // keepUntilOld: roots of the next collection
     std::unordered_set<GCCell*> weakHolders_;  // old cells that hold weak entries
     size_t collections_ = 0;
     size_t freedCells_ = 0;
