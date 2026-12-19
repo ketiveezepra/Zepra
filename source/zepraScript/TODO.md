@@ -277,7 +277,11 @@ Declarations exist for Temporal, Decorators, Pipeline, WeakRef, FinalizationRegi
 - [x] Registered `atob`, `btoa`, `structuredClone`
 - [x] Build verified
 
-### Phase 73: GC Expansion (In Progress)
+### Phase 73: GC Expansion (removed December 2026)
+
+None of this code was ever called by the engine; the collector that runs is
+the one in `heap/` now (see architecture.md, section 3.7). The old files are
+in git history.
 
 Target: 80K GC lines | Current: ~50K | 120+ files across heap/, runtime/, test/
 

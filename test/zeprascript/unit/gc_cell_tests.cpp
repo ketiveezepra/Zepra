@@ -13,7 +13,7 @@
 #include "builtins/set.hpp"
 #include "builtins/weakmap.hpp"
 #include "runtime/objects/function.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 #include <cstdio>

@@ -10,7 +10,7 @@
 
 #include "browser/dom.hpp"
 #include "html/html_parser.hpp"
-#include "runtime/objects/gc_cell.hpp"
+#include "heap/heap.hpp"
 #include "scripting/script_context.hpp"
 
 #include <chrono>

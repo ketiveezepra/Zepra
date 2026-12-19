@@ -1,0 +1,146 @@
+// Copyright (c) 2025 KetiveeAI. All rights reserved.
+// Licensed under KPL-2.0. See LICENSE file for details.
+/**
+ * @file heap.cpp
+ * @brief CellHeap: the cell lists, counters, and when a collection is due
+ */
+
+#include "heap/heap_internal.hpp"
+
+namespace Zepra::Runtime {
+
+CellHeap& CellHeap::current() {
+    // Never destroyed: cells may unregister during exit or after the thread ends
+    thread_local CellHeap* heap = [] {
+        auto* h = new CellHeap();
+        const char* gc = std::getenv("ZEPRA_GC");
+        h->freeing_ = !(gc && std::strcmp(gc, "0") == 0);
+        const char* minor = std::getenv("ZEPRA_GC_MINOR");
+        h->minor_ = !(minor && std::strcmp(minor, "0") == 0);
+        const char* safepoints = std::getenv("ZEPRA_GC_SAFEPOINTS");
+        h->safepoints_on_ = !(safepoints && std::strcmp(safepoints, "0") == 0);
+        const char* check = std::getenv("ZEPRA_GC_CHECK");
+        h->check_ = check && *check && std::strcmp(check, "0") != 0;
+        return h;
+    }();
+    return *heap;
+}
+
+void CellHeap::pushOn(GCCell* cell, List list) {
+    cell->gcList_ = list;
+    cell->gcPrev_ = nullptr;
+    cell->gcNext_ = heads_[list];
+    if (heads_[list]) heads_[list]->gcPrev_ = cell;
+    heads_[list] = cell;
+    ++listCount_[list];
+}
+
+void CellHeap::takeOff(GCCell* cell) {
+    if (cell->gcPrev_) cell->gcPrev_->gcNext_ = cell->gcNext_;
+    else heads_[cell->gcList_] = cell->gcNext_;
+    if (cell->gcNext_) cell->gcNext_->gcPrev_ = cell->gcPrev_;
+    cell->gcPrev_ = cell->gcNext_ = nullptr;
+    --listCount_[cell->gcList_];
+}
+
+void CellHeap::link(GCCell* cell, size_t size) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cell->heap_ = this;
+    cell->gcSize_ = static_cast<uint32_t>(std::min<size_t>(size, UINT32_MAX));
+    pushOn(cell, Young);
+    ++count_;
+    bytes_ += size;
+    allocatedSince_ += size;
+    allocatedTotal_ += size;
+    allocatedSinceMajor_ += size;
+    if (bytes_ > peakBytes_) peakBytes_ = bytes_;
+}
+
+void CellHeap::unlink(GCCell* cell) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    takeOff(cell);
+    forget(cell);
+    if (cell->gcWeakHolder_) {
+        weakHolders_.erase(cell);
+        cell->gcWeakHolder_ = false;
+    }
+    cell->heap_ = nullptr;
+    --count_;
+    bytes_ -= cell->gcSize_;
+}
+
+void CellHeap::unstick() {
+    forEachCell([](GCCell* c) { c->gcMarked_ = false; });
+    needMajor_ = true;
+}
+
+const char* CellHeap::kindLabel(Kind kind) {
+    switch (kind) {
+    case Kind::Minor: return "minor";
+    case Kind::Major: return "major";
+    }
+    return "?";
+}
+
+size_t CellHeap::cellCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return count_;
+}
+
+size_t CellHeap::bytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return bytes_;
+}
+
+bool CellHeap::contains(const GCCell* cell) const {
+    if (!cell) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const GCCell* head : heads_) {
+        for (const GCCell* c = head; c; c = c->gcNext_) {
+            if (c == cell) return true;
+        }
+    }
+    return false;
+}
+
+bool CellHeap::verifyMode() {
+    static const bool on = envNumber("ZEPRA_GC_VERIFY", 0) != 0;
+    return on;
+}
+
+unsigned CellHeap::stressInterval() {
+    static const unsigned n = envNumber("ZEPRA_GC_STRESS", 0);
+    return n;
+}
+
+void CellHeap::taskBoundary() { boundary(false); }
+
+// At a safepoint the task goes on, and its next safepoints run the dead
+// cells' destructors in slices; between tasks they run at once, since a
+// task may be followed only by jobs, which have no safepoints
+void CellHeap::boundary(bool atSafepoint) {
+    unsigned every = stressInterval();
+    if (verifyMode()) {
+        if (every != 0 && ++boundaries_ % every == 0) collectForVerify();
+        return;
+    }
+    if (!freeing_) return;
+    finalizeSome();
+    if (every != 0) {
+        if (++boundaries_ % every != 0) return;
+        bool major = (boundaries_ / every) % 4 == 0;
+        collect(major || !minor_ ? Kind::Major : Kind::Minor, atSafepoint);
+        return;
+    }
+    if (allocatedSinceMajor_ >= trigger_) collect(Kind::Major, atSafepoint);
+    else if (minor_ && allocatedSince_ >= kNurseryBytes) collect(Kind::Minor, atSafepoint);
+}
+
+void CellHeap::safepoint() {
+    if (stressInterval() != 0 && ++safepoints_ % kStressSafepoints != 0) {
+        if (freeing_ && !verifyMode()) finalizeSome();
+        return;
+    }
+    boundary(true);
+}
+} // namespace Zepra::Runtime
