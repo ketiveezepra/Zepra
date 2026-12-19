@@ -495,6 +495,12 @@ if(NOT WIN32)
 endif()
 add_test(NAME BrowserUserDataTests COMMAND browser_user_data_tests)
 
+add_executable(browser_tab_unloading_tests browser_tab_unloading_tests.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/tab_unloading.cpp)
+target_include_directories(browser_tab_unloading_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(browser_tab_unloading_tests GTest::gtest GTest::gtest_main)
+add_test(NAME BrowserTabUnloadingTests COMMAND browser_tab_unloading_tests)
+
 # The browser's image loader: one fetch per URL, failures remembered, cancelled boxes left alone
 if(TARGET webcore AND TARGET nxrender AND TARGET networking)
     add_executable(lazy_image_loader_tests lazy_image_loader_tests.cpp

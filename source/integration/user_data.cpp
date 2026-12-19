@@ -228,6 +228,7 @@ Settings Settings::parse(const std::string& text) {
         else if (key == "show_bookmarks_bar") settings.showBookmarksBar = parseBool(value, settings.showBookmarksBar);
         else if (key == "record_history") settings.recordHistory = parseBool(value, settings.recordHistory);
         else if (key == "fast_downloads") settings.fastDownloads = parseBool(value, settings.fastDownloads);
+        else if (key == "unload_background_tabs") settings.unloadBackgroundTabs = parseBool(value, settings.unloadBackgroundTabs);
         else if (key == "download_connections") {
             try {
                 settings.downloadConnections = std::clamp(std::stoi(value), kMinConnections, kMaxConnections);
@@ -249,6 +250,7 @@ std::string Settings::serialize() const {
     out << "show_bookmarks_bar=" << (showBookmarksBar ? "true" : "false") << "\n";
     out << "record_history=" << (recordHistory ? "true" : "false") << "\n";
     out << "fast_downloads=" << (fastDownloads ? "true" : "false") << "\n";
+    out << "unload_background_tabs=" << (unloadBackgroundTabs ? "true" : "false") << "\n";
     out << "download_connections=" << downloadConnections << "\n";
     out << "auto_update=" << (autoUpdate ? "true" : "false") << "\n";
     out << "last_seen_version=" << escapeField(lastSeenVersion) << "\n";

@@ -3,6 +3,7 @@
     python3 -I xkeys.py --display :81 key ctrl+t
     python3 -I xkeys.py --display :81 type https://example.org/
     python3 -I xkeys.py --display :81 key Return
+    python3 -I xkeys.py --display :81 click 720,500   (left button at x,y on the screen)
     python3 -I xkeys.py --display :81 check      (exits 0 once the display takes connections)
 
 The display has no window manager: the largest mapped top-level window gets the focus first.
@@ -63,6 +64,9 @@ class X:
         self.x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.x11.XFree.argtypes = [ctypes.c_void_p]
         self.xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                   ctypes.c_ulong]
+        self.xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
         self.dpy = self.x11.XOpenDisplay(display.encode())
         if not self.dpy:
             sys.exit(f"xkeys: cannot open display {display}")
@@ -117,6 +121,16 @@ class X:
             codes.append(self.keycode("Shift_L")[0])
         self.press(codes + [code])
 
+    def click(self, spec):
+        x, y = (int(v) for v in spec.split(","))
+        self.xtst.XTestFakeMotionEvent(self.dpy, -1, x, y, 0)
+        self.x11.XFlush(self.dpy)
+        time.sleep(0.05)
+        for down in (1, 0):
+            self.xtst.XTestFakeButtonEvent(self.dpy, 1, down, 0)
+            self.x11.XFlush(self.dpy)
+            time.sleep(0.03)
+
     def type(self, text):
         for ch in text:
             if ch.isascii() and ch.isalnum():
@@ -132,7 +146,7 @@ class X:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--display", required=True)
-    parser.add_argument("action", choices=["key", "type", "check"])
+    parser.add_argument("action", choices=["key", "type", "click", "check"])
     parser.add_argument("value", nargs="?", default="")
     args = parser.parse_args()
     x = X(args.display)
@@ -141,6 +155,8 @@ def main():
     x.focus_browser()
     if args.action == "key":
         x.combo(args.value)
+    elif args.action == "click":
+        x.click(args.value)
     else:
         x.type(args.value)
     x.x11.XSync(x.dpy, 0)

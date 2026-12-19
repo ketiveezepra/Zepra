@@ -79,6 +79,10 @@ struct Settings {
     int downloadConnections = 8;      // used when fastDownloads is on (2..16)
     /// Check for browser updates (on NeolyxOS the App Store does this instead)
     bool autoUpdate = true;
+    /// Background tabs give up their page after 10 minutes (or sooner when the
+    /// system runs low on memory) and load again when selected. Off until the
+    /// tabs that must stay loaded (media, unsaved input, downloads) are known.
+    bool unloadBackgroundTabs = false;
     /// The version whose What's New page was last shown ("" before the first run)
     std::string lastSeenVersion;
 

@@ -109,10 +109,15 @@ static void applyImage(LayoutBox* box, bool background, uint32_t textureId, cons
     box->isImage = true;
 }
 
-bool LazyImageLoader::findCached(const std::string& url, CachedTexture& out, bool& refetch) {
+void LazyImageLoader::addUser(CachedTexture& entry, int tabId) {
+    if (std::find(entry.tabs.begin(), entry.tabs.end(), tabId) == entry.tabs.end()) entry.tabs.push_back(tabId);
+}
+
+bool LazyImageLoader::findCached(const std::string& url, CachedTexture& out, bool& refetch, int tabId) {
     std::lock_guard<std::mutex> lock(cacheMutex_);
     auto it = textureCache_.find(url);
     if (it == textureCache_.end()) return false;
+    addUser(it->second, tabId);
     // An animated GIF's frames can't be replaced in place; it stays cached
     uint64_t epoch = loadEpoch_.load();
     refetch = Zepra::WebCore::cacheDisabled() && it->second.loadEpoch != epoch && !it->second.animated;
@@ -157,7 +162,7 @@ void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, in
     if (!box || url.empty()) return;
     CachedTexture cached;
     bool refetch = false;
-    if (findCached(url, cached, refetch)) {
+    if (findCached(url, cached, refetch, tabId)) {
         applyImage(box, true, cached.textureId, cached.svgData, cached.width, cached.height);
         if (!refetch) return;
     }
@@ -180,7 +185,7 @@ void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabI
     if (!box || url.empty()) return;
     CachedTexture cached;
     bool refetch = false;
-    if (findCached(url, cached, refetch)) {
+    if (findCached(url, cached, refetch, tabId)) {
         applyImage(box, true, cached.textureId, cached.svgData, cached.width, cached.height, true);
         if (!refetch) return;
     }
@@ -207,7 +212,7 @@ void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url,
     // Check cache first
     CachedTexture cached;
     bool refetch = false;
-    if (findCached(url, cached, refetch)) {
+    if (findCached(url, cached, refetch, tabId)) {
         // Already loaded - update box directly
         applyImage(box, false, cached.textureId, cached.svgData, cached.width, cached.height);
         invalidateIntrinsicWidths();
@@ -264,6 +269,56 @@ void LazyImageLoader::cancelTab(int tabId) {
     }
     pendingQueue_.swap(kept);
     pendingCount_ = (int)pendingQueue_.size();
+}
+
+std::vector<uint32_t> LazyImageLoader::releaseTab(int tabId) {
+    std::vector<uint32_t> released;
+    if (tabId < 0) return released;
+    std::unordered_set<std::string> urls;
+    {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    for (auto it = textureCache_.begin(); it != textureCache_.end();) {
+        auto& tabs = it->second.tabs;
+        auto user = std::find(tabs.begin(), tabs.end(), tabId);
+        if (user == tabs.end()) { ++it; continue; }
+        tabs.erase(user);
+        if (!tabs.empty()) { ++it; continue; }
+        const uint32_t texture = it->second.textureId;
+        if (texture) {
+            auto animation = animations_.find(texture);
+            if (animation != animations_.end()) {
+                released.insert(released.end(), animation->second.frames.begin(), animation->second.frames.end());
+                animations_.erase(animation);
+            } else {
+                released.push_back(texture);
+            }
+        }
+        urls.insert(it->first);
+        it = textureCache_.erase(it);
+    }
+    }
+    if (urls.empty()) return released;
+    // Fetched in this page load no longer means cached: a request for one of
+    // these fetches it again, and one already waiting for its image goes back
+    // to the queue
+    std::vector<PendingImage> again;
+    {
+        std::lock_guard<std::mutex> lock(flightMutex_);
+        for (const std::string& url : urls) fetched_.erase(url);
+        auto waiting = std::stable_partition(settled_.begin(), settled_.end(),
+                                             [&](const PendingImage& p) { return !urls.count(p.url); });
+        again.assign(waiting, settled_.end());
+        settled_.erase(waiting, settled_.end());
+    }
+    if (!again.empty()) {
+        std::lock_guard<std::mutex> lock(pendingMutex_);
+        for (PendingImage& pending : again) {
+            pending.sequence = nextSequence_++;
+            pendingQueue_.push(pending);
+            pendingCount_++;
+        }
+    }
+    return released;
 }
 
 void LazyImageLoader::cancelAll() {
@@ -352,6 +407,10 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
             }
             if (!raw.url.empty()) {
                 std::lock_guard<std::mutex> cacheLock(cacheMutex_);
+                // Who used it before stays (a refetch, or a second fetch at once)
+                auto now = textureCache_.find(raw.url);
+                if (now != textureCache_.end()) entry.tabs = now->second.tabs;
+                addUser(entry, raw.tabId);
                 textureCache_[raw.url] = entry;
             }
             if (!boxAlive) continue;
@@ -377,7 +436,11 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
         {
             std::lock_guard<std::mutex> cacheLock(cacheMutex_);
             auto it = textureCache_.find(pending.url);
-            if (it != textureCache_.end()) { cached = it->second; cachedNow = true; }
+            if (it != textureCache_.end()) {
+                addUser(it->second, pending.tabId);
+                cached = it->second;
+                cachedNow = true;
+            }
         }
         if (cachedNow) {
             if (!pending.background && !pending.mask) invalidateIntrinsicWidths();
