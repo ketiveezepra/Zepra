@@ -519,3 +519,25 @@ TEST_F(LanguageGaps, StringObjectsOwnTheirLengthAndCharacters) {
               "2,b,01,object,ab!");
     EXPECT_EQ(run("r=[][Symbol.iterator].name.length>0 && !/@@/.test(String(Set.prototype[Symbol.iterator]));"), "true");
 }
+
+// Babel ends every class with Object.defineProperty(C, "prototype",
+// {writable: false}), often before anything read the prototype
+TEST_F(LanguageGaps, LockingAFunctionKeepsItsPrototype) {
+    EXPECT_EQ(run("function A(){} Object.defineProperty(A,'prototype',{writable:false});"
+                  "r=[typeof A.prototype, new A instanceof A, A.prototype.constructor===A].join();"),
+              "object,true,true");
+    EXPECT_EQ(run("function F(){} Object.freeze(F); r=[typeof F.prototype, new F instanceof F].join();"), "object,true");
+    EXPECT_EQ(run("function H(){} var f=()=>1; r=[H.hasOwnProperty('prototype'),"
+                  "Object.getOwnPropertyNames(function(){}).includes('prototype'),"
+                  "'prototype' in function(){}, 'prototype' in f, f.hasOwnProperty('prototype')].join();"),
+              "true,true,true,false,false");
+}
+
+TEST_F(LanguageGaps, MethodsAreNotConstructors) {
+    EXPECT_EQ(run("class C { m(){} static s(){} get g(){return 1} *gen(){} } var o={k(){}};"
+                  "function t(f){ try { new f; return 'made'; } catch (e) { return e.name; } }"
+                  "o.k(); new C().m();"
+                  "r=[t(new C().m),t(C.s),t(o.k),t(new C().gen),t(async function(){}),t(function(){}),t(C),"
+                  "'prototype' in o.k,'prototype' in C.prototype.gen].join();"),
+              "TypeError,TypeError,TypeError,TypeError,TypeError,made,made,false,true");
+}

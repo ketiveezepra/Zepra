@@ -3533,7 +3533,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     std::string val = childElement->getAttribute("value");
                     uint32_t swatchColor = 0x000000;
                     if (!val.empty() && val[0] == '#' && val.size() >= 7) {
-                        swatchColor = (uint32_t)std::stoul(val.substr(1, 6), nullptr, 16);
+                        swatchColor = (uint32_t)std::strtoul(val.substr(1, 6).c_str(), nullptr, 16);   // 0 when it is no colour
                     }
                     colorBox->width = 32; colorBox->height = 24;
                     colorBox->bgColor = swatchColor;
@@ -3584,7 +3584,11 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     }
                     inputBox->text = value;
                     inputBox->placeholder = childElement->getAttribute("placeholder");
-                    if (inputBox->text.empty() && inputBox->placeholder.empty()) {
+                    // A picker without a value says what it picks; an empty
+                    // text field is empty
+                    if (inputBox->text.empty() && inputBox->placeholder.empty() &&
+                        (inputType == "date" || inputType == "time" || inputType == "datetime-local" ||
+                         inputType == "month" || inputType == "week")) {
                         inputBox->placeholder = inputType;
                     }
                     

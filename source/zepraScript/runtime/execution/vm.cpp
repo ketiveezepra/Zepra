@@ -1871,6 +1871,7 @@ void VM::dispatch(Opcode op) {
                 found = target->has(index);
             } else {
                 std::string name = propertyKeyName(key);
+                if (name == "prototype") target->storeLazyPrototype();
                 found = target->has(name);
                 // What arrays and functions on the chain hold without storing
                 // it: an array's length, then the built-in prototype past the
@@ -2719,6 +2720,12 @@ Object* VM::ensurePrototypeObject(Function* fn) {
     protoDesc.attributes = PropertyAttribute::Writable;
     fn->defineProperty("prototype", protoDesc);
     return proto;
+}
+
+void Object::storeLazyPrototype() const {
+    if (!isFunction()) return;
+    auto* fn = static_cast<Function*>(const_cast<Object*>(this));
+    if (fn->isCompiled()) runningVM().ensurePrototypeObject(fn);
 }
 
 // obj.name: getters run with obj as `this`, primitives read through their

@@ -189,6 +189,11 @@ public:
     /// The own string keys as a script lists them (Reflect.ownKeys): those
     /// of getOwnPropertyNames() and, for an array, "length"
     std::vector<std::string> ownStringKeys() const;
+
+    /// A script function's `prototype` object is made on first use. What
+    /// describes, lists or locks own properties makes it first; no-op for
+    /// anything else. (vm.cpp)
+    void storeLazyPrototype() const;
     /// The ids of the symbols keying own properties, in insertion order
     std::vector<uint32_t> ownSymbolKeys() const;
     /// Those of them that are enumerable: what { ...o }, rest and

@@ -44,6 +44,7 @@ namespace {
 // hasOwnProperty: stored on the object itself, plus the properties arrays
 // and functions provide without storing them
 bool hasOwnKey(Runtime::Object* obj, const std::string& key) {
+    if (key == "prototype") obj->storeLazyPrototype();
     if (obj->hasOwnProperty(key)) return true;
     if (obj->isArray()) return key == "length";
     if (obj->isFunction()) return key == "length" || key == "name";
@@ -156,6 +157,7 @@ Runtime::Value ObjectBuiltin::freeze(const Runtime::FunctionCallInfo& info) {
     }
 
     Runtime::Object* obj = info.argument(0).asObject();
+    obj->storeLazyPrototype();
     obj->preventExtensions();
 
     std::vector<std::string> names = obj->getOwnPropertyNames();
@@ -189,6 +191,7 @@ Runtime::Value ObjectBuiltin::seal(const Runtime::FunctionCallInfo& info) {
     }
 
     Runtime::Object* obj = info.argument(0).asObject();
+    obj->storeLazyPrototype();
     obj->preventExtensions();
 
     std::vector<std::string> names = obj->getOwnPropertyNames();
@@ -747,7 +750,10 @@ Runtime::Object* ObjectBuiltin::createObjectConstructor(Runtime::Context*) {
     objConstructor->set("preventExtensions", Runtime::Value::object(new Runtime::Function("preventExtensions",
         [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
             const Runtime::Value target = info.argument(0);
-            if (target.isObject() && !target.isBigInt()) target.asObject()->preventExtensions();
+            if (target.isObject() && !target.isBigInt()) {
+                target.asObject()->storeLazyPrototype();
+                target.asObject()->preventExtensions();
+            }
             return target;
         }, 1)));
     objConstructor->set("isSealed", Runtime::Value::object(new Runtime::Function("isSealed", isSealed, 1)));

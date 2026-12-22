@@ -513,6 +513,7 @@ private:
     bool deleteProperty(const Value& target, const Value& key);
     Object* primitivePrototype(const Value& value);
     bool readProperty(Object* holder, const Value& receiver, const std::string& name, Value& out);
+    friend class Object;   // storeLazyPrototype()
     Object* ensurePrototypeObject(Function* fn);
 
     // Iteration (for-of, spread, array destructuring)

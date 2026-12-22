@@ -218,6 +218,7 @@ Runtime::Value ReflectBuiltin::preventExtensions(const Runtime::FunctionCallInfo
         throw std::runtime_error("Reflect.preventExtensions: target must be an object");
     }
 
+    info.argument(0).asObject()->storeLazyPrototype();
     info.argument(0).asObject()->preventExtensions();
     return Runtime::Value::boolean(true);
 }

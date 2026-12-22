@@ -248,6 +248,7 @@ std::optional<PropertyDescriptor> Object::getOwnPropertyDescriptor(const std::st
 }
 
 std::optional<PropertyDescriptor> Object::describeOwnProperty(const std::string& key) const {
+    if (key == "prototype") storeLazyPrototype();
     if (auto named = getOwnPropertyDescriptor(key)) return named;
     PropertyDescriptor desc;
     const size_t index = canonicalIndexOf(key);
@@ -300,6 +301,7 @@ std::vector<std::string> Object::getOwnPropertyNames() const {
 }
 
 std::vector<std::string> Object::ownStringKeys() const {
+    storeLazyPrototype();
     std::vector<std::string> names = getOwnPropertyNames();
     if (!isArray() || properties_.find("length")) return names;
     // Created with the array: after the indices, before any other name

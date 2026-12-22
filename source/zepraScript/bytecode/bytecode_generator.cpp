@@ -3376,6 +3376,7 @@ void BytecodeGenerator::emitStaticFields(const Frontend::ClassDecl* decl) {
 void BytecodeGenerator::compileMethod(const Frontend::FunctionExpr* fnExpr, const std::string& name) {
     auto* fn = new Runtime::Function(name, expectedArgumentCount(fnExpr->params()),
                                      false, fnExpr->isGenerator(), fnExpr->isAsync());
+    fn->setMethod();
     FunctionSource source;
     source.name = name;
     source.text = &fnExpr->sourceText();

@@ -198,7 +198,12 @@ public:
     /// A module with top-level await is compiled as an async function
     void setAsync(bool async) { own().isAsync = async; }
     bool isGenerator() const { return code_->isGenerator; }
-    bool isConstructor() const { return !code_->isArrow && !isBound(); }
+    /// A method, getter or setter of a class or object literal
+    void setMethod() { own().isMethod = true; }
+    /// Has [[Construct]]: not arrows, methods, async functions or generators
+    bool isConstructor() const {
+        return !code_->isArrow && !code_->isMethod && !code_->isAsync && !code_->isGenerator && !isBound();
+    }
     
     // Closure access
     Environment* closure() const { return rare_ ? rare_->environment : nullptr; }
@@ -301,6 +306,7 @@ private:
         bool isArrow = false;
         bool isAsync = false;
         bool isGenerator = false;
+        bool isMethod = false;
         bool hasLayout = false;
         FrameLayout layout;
         std::shared_ptr<const Bytecode::BytecodeChunk> chunk;   // compiled functions
