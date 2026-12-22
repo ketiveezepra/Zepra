@@ -28,6 +28,19 @@ static bool pointInRect(float px, float py, int x, int y, int w, int h) {
     return px >= x && px < x + w && py >= y && py < y + h;
 }
 
+// Byte offset of the UTF-8 character before / after pos.
+static size_t previousCharacter(const std::string& s, size_t pos) {
+    if (pos > 0) --pos;
+    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) --pos;
+    return pos;
+}
+
+static size_t nextCharacter(const std::string& s, size_t pos) {
+    if (pos < s.size()) ++pos;
+    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) ++pos;
+    return pos;
+}
+
 namespace ZepraUI {
 
 // ============================================================================
@@ -127,17 +140,19 @@ bool TextInput::handleEvent(const NXEvent& e) {
         return m_focused;
     }
     if (m_focused && e.type == NXRender::EventType::TextInput) {
-        m_text += e.textInput;
-        m_cursorPos = static_cast<int>(m_text.size());
+        m_text.insert(static_cast<size_t>(m_cursorPos), e.textInput);
+        m_cursorPos += static_cast<int>(e.textInput.size());
         if (m_onTextChange) m_onTextChange(m_text);
         return true;
     }
     if (m_focused && e.type == NXRender::EventType::KeyDown) {
         switch (e.key.key) {
             case NXRender::KeyCode::Backspace:
-                if (!m_text.empty()) {
-                    m_text.pop_back();
-                    m_cursorPos = static_cast<int>(m_text.size());
+                if (m_cursorPos > 0) {
+                    size_t end   = static_cast<size_t>(m_cursorPos);
+                    size_t start = previousCharacter(m_text, end);
+                    m_text.erase(start, end - start);
+                    m_cursorPos = static_cast<int>(start);
                     if (m_onTextChange) m_onTextChange(m_text);
                 }
                 return true;
@@ -145,10 +160,10 @@ bool TextInput::handleEvent(const NXEvent& e) {
                 if (m_onEnter) m_onEnter();
                 return true;
             case NXRender::KeyCode::Left:
-                m_cursorPos = std::max(0, m_cursorPos - 1);
+                m_cursorPos = static_cast<int>(previousCharacter(m_text, static_cast<size_t>(m_cursorPos)));
                 return true;
             case NXRender::KeyCode::Right:
-                m_cursorPos = std::min(static_cast<int>(m_text.size()), m_cursorPos + 1);
+                m_cursorPos = static_cast<int>(nextCharacter(m_text, static_cast<size_t>(m_cursorPos)));
                 return true;
             default: break;
         }
