@@ -140,6 +140,8 @@ protected:
 class Expression : public ASTNode {
 public:
     using ASTNode::ASTNode;
+    /// Links of the operator or member chain this ends (Parser::ChainGuard)
+    uint32_t chainDepth = 0;
 };
 
 /**

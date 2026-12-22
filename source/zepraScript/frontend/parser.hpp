@@ -235,6 +235,19 @@ private:
     // (`x = [[[[...` or `((((...` a hundred thousand levels deep did)
 public:
     static constexpr int kMaxNestingDepth = 400;
+
+    // a+b+c+... and a.b.c... are parsed by a loop, but give a tree as deep as
+    // the chain is long, and the compiler and the tree's destructors recurse
+    // through it. Far more than real code has, and less than the stack holds
+    static constexpr uint32_t kMaxChainDepth = 10000;
+    struct ChainGuard {
+        Parser& parser;
+        ExprPtr& expr;    // the chain so far; its own depth counts, for (a+b)+c
+        uint32_t depth;
+        ChainGuard(Parser& p, ExprPtr& e);
+        void next();
+        void finish();
+    };
 private:
     int nestingDepth_ = 0;
     struct NestingGuard {

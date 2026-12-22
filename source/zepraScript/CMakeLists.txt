@@ -196,6 +196,7 @@ set(ZEPRA_CORE_SOURCES
     # Utils
     utils/platform.cpp
     utils/unicode.cpp
+    utils/native_stack.cpp
     utils/string_builder.cpp
 
     # Host

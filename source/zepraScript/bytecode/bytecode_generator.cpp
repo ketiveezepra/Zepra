@@ -14,6 +14,8 @@
  * globals; its blocks get locals like any function.
  */
 
+#include "utils/native_stack.hpp"
+#include "runtime/execution/js_error.hpp"
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "bytecode/bytecode_generator.hpp"
 #include <algorithm>
@@ -1941,6 +1943,7 @@ bool BytecodeGenerator::isAssignmentPattern(const Frontend::Expression* expr) co
 // =============================================================================
 
 void BytecodeGenerator::compileExpression(const Frontend::Expression* expr) {
+    if (Utils::nativeStackLow()) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
     if (!expr) {
         emitConstant(Runtime::Value::undefined());
         return;

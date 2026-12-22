@@ -12,6 +12,7 @@
 
 #include "builtins/generator.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include <stdexcept>
@@ -77,6 +78,8 @@ Runtime::Value GeneratorBuiltin::return_(const Runtime::FunctionCallInfo& info) 
 
     Runtime::Value retVal = info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
 
+    if (genObj->frame.isRunning) throw Runtime::JSError("TypeError", "Generator is already running");
+
     // If generator hasn't started or is already suspended, we can immediately
     // close it and return the value (ES2024 §27.5.3.4 step 5-7)
     genObj->frame.isCompleted = true;
@@ -90,46 +93,27 @@ Runtime::Value GeneratorBuiltin::return_(const Runtime::FunctionCallInfo& info) 
 
 // ES2024 §27.5.3.3 Generator.prototype.throw(exception)
 //
-// the exception is set as pending and the interpreter's exception-handling
-// machinery (try/catch) in the generator's bytecode picks it up.
-// If uncaught, the generator completes and the exception propagates.
+// Resumes the body with the exception thrown at its paused yield, so a
+// try/catch around that yield catches it and the generator goes on. Uncaught,
+// or before the first next(), it completes the generator and reaches the
+// caller as the same value.
 Runtime::Value GeneratorBuiltin::throw_(const Runtime::FunctionCallInfo& info) {
     Runtime::Value thisVal = info.thisValue();
-    if (!thisVal.isObject()) {
-        throw std::runtime_error("Generator.prototype.throw called on incompatible receiver");
-    }
-
-    GeneratorObject* genObj = dynamic_cast<GeneratorObject*>(thisVal.asObject());
+    GeneratorObject* genObj = thisVal.isObject() ? dynamic_cast<GeneratorObject*>(thisVal.asObject()) : nullptr;
     if (!genObj) {
         throw std::runtime_error("Generator.prototype.throw called on incompatible receiver");
     }
-
-    Runtime::Value exception = info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
-
-    // If the generator hasn't started yet (before first yield), or is already
-    // completed, the throw immediately propagates without resuming.
-    if (!genObj->frame.isStarted || genObj->frame.isCompleted) {
-        genObj->frame.isCompleted = true;
-        // Propagate the exception to the caller per spec
-        std::string msg = exception.isString()
-            ? static_cast<Runtime::String*>(exception.asObject())->value()
-            : exception.toString();
-        throw std::runtime_error(msg);
+    Runtime::VM* vm = Runtime::VM::current();
+    if (!vm) {
+        throw std::runtime_error("Generator.prototype.throw called outside a running script");
     }
+    const Runtime::Value exception = info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
+    Runtime::Value result = vm->resumeGenerator(&genObj->frame, exception, genObj->initialArgs, /*isThrow=*/true);
 
-    // Generator is suspended at a yield point. Resume execution and let the
-    // VM's exception handler dispatch to any try/catch in the generator's
-    // bytecode. If uncaught, the generator completes with the exception.
-    genObj->frame.isCompleted = true;
-    genObj->frame.savedStack.clear();
-
-    // Propagate exception — if the generator has a try/catch around the
-    // yield, the bytecode interpreter will handle it via OP_TRY/OP_CATCH.
-    // For now, since we can't inject a pending exception into the miniVM's
-    // run loop mid-resume, we throw directly from C++. This is correct
-    // behavior for generators without try/catch around their yield points.
-    std::string msg = exception.toString();
-    throw std::runtime_error(msg);
+    Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
+    iterResult->set("value", result);
+    iterResult->set("done", Runtime::Value::boolean(genObj->frame.isCompleted));
+    return Runtime::Value::object(iterResult);
 }
 
 Runtime::Object* GeneratorBuiltin::createGeneratorPrototype() {

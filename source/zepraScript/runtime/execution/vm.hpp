@@ -122,6 +122,7 @@ struct GeneratorFrame {
     Value thisValue;                  // 'this' binding
     bool isCompleted = false;         // Generator finished
     bool isStarted = false;           // Has been called at least once
+    bool isRunning = false;           // Its body is on the stack now
 
     // An async function's body: `await` suspends it like `yield`
     bool isAsync = false;

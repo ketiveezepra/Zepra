@@ -5,6 +5,7 @@
  * @brief Array builtin implementation
  */
 
+#include "utils/native_stack.hpp"
 #include "builtins/array.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/list_iterator.hpp"
@@ -344,6 +345,8 @@ Runtime::Value ArrayBuiltin::join(const Runtime::FunctionCallInfo& info) {
         return Runtime::Value::string(Runtime::collectable(new Runtime::String("")));
     }
     
+    if (Utils::nativeStackLow()) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
+
     std::string separator = ",";
     if (!info.argument(0).isUndefined()) separator = info.argument(0).toString();
 
@@ -808,6 +811,8 @@ Runtime::Value ArrayBuiltin::flat(const Runtime::FunctionCallInfo& info) {
     
     std::function<void(Runtime::Array*, int64_t)> flattenHelper;
     flattenHelper = [&result, &flattenHelper](Runtime::Array* a, int64_t d) {
+        // Also what ends flat(Infinity) on an array that contains itself
+        if (Utils::nativeStackLow()) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
         for (size_t i = 0; i < a->length(); i++) {
             Runtime::Value elem = a->at(i);
             if (d > 0 && elem.isObject()) {

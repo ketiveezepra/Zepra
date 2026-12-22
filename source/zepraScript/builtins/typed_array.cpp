@@ -277,7 +277,7 @@ TypedArrayObject* thisTypedArray(const FunctionCallInfo& info, const char* metho
     auto* ta = self.isObject() ? dynamic_cast<TypedArrayObject*>(self.asObject()) : nullptr;
     if (!ta) {
         throw JSError("TypeError", std::string("Method %TypedArray%.prototype.") + method +
-                                   " called on incompatible receiver " + self.toString());
+                                   " called on incompatible receiver " + (self.isObject() ? std::string("#<Object>") : self.toString()));
     }
     return ta;
 }
@@ -287,7 +287,7 @@ ArrayBufferObject* thisArrayBuffer(const FunctionCallInfo& info, const char* met
     auto* buffer = self.isObject() ? dynamic_cast<ArrayBufferObject*>(self.asObject()) : nullptr;
     if (!buffer) {
         throw JSError("TypeError", std::string("Method ArrayBuffer.prototype.") + method +
-                                   " called on incompatible receiver " + self.toString());
+                                   " called on incompatible receiver " + (self.isObject() ? std::string("#<Object>") : self.toString()));
     }
     return buffer;
 }
@@ -323,6 +323,11 @@ std::vector<Value> collectValues(const Value& source) {
         return values;
     }
     VM& vm = runningVM("TypedArray constructor");
+    if (obj && vm.getMember(source, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator)).isUndefined()) {
+        // Before reading that many elements, not after
+        const double length = vm.getMember(source, "length").toNumber();
+        if (length > static_cast<double>(size_t(1) << 31)) throw JSError("RangeError", "Invalid typed array length");
+    }
     vm.forOf(source, [&](const Value& v) {
         values.push_back(v);
         return true;

@@ -117,7 +117,7 @@ SetObject* thisSet(const FunctionCallInfo& info, const char* method) {
     auto* set = self.isObject() ? dynamic_cast<SetObject*>(self.asObject()) : nullptr;
     if (!set) {
         throw JSError("TypeError", std::string("Method Set.prototype.") + method +
-                                   " called on incompatible receiver " + self.toString());
+                                   " called on incompatible receiver " + (self.isObject() ? std::string("#<Object>") : self.toString()));
     }
     return set;
 }
@@ -359,7 +359,7 @@ WeakSetObject* thisWeakSet(const FunctionCallInfo& info, const char* method) {
     auto* set = self.isObject() ? dynamic_cast<WeakSetObject*>(self.asObject()) : nullptr;
     if (!set) {
         throw JSError("TypeError", std::string("Method WeakSet.prototype.") + method +
-                                   " called on incompatible receiver " + self.toString());
+                                   " called on incompatible receiver " + (self.isObject() ? std::string("#<Object>") : self.toString()));
     }
     return set;
 }

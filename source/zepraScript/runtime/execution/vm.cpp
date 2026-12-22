@@ -5,6 +5,7 @@
  * @brief JavaScript Virtual Machine implementation
  */
 
+#include "utils/native_stack.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/execution/js_error.hpp"
 #include <fstream>
@@ -2154,6 +2155,9 @@ Value VM::executeCallback(Function* fn, Value thisValue, const std::vector<Value
         thisValue = fn->boundThis();
         fn = fn->boundTarget();
     }
+    // A builtin that ends up calling itself (through a getter or toString)
+    // never reaches runCompiled's check
+    if (Utils::nativeStackLow()) throw JSError("RangeError", "Maximum call stack size exceeded");
     if (fn->isBuiltin()) {
         FunctionCallInfo info(context_, thisValue, callArgs);
         return fn->builtinFunction()(info);
@@ -3040,6 +3044,8 @@ void VM::shrinkHeapIfNeeded() {
 
 Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vector<Value>& args,
                           bool isThrow) {
+    // Its own body (or something it called) resumes it: the frame is in use
+    if (frame && frame->isRunning) throw JSError("TypeError", "Generator is already running");
     if (!frame || frame->isCompleted) {
         if (isThrow) throw ThrownException(yieldVal);
         return Value::undefined();
@@ -3049,6 +3055,12 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
         frame->isCompleted = true;
         throw ThrownException(yieldVal);
     }
+
+    frame->isRunning = true;
+    struct Running {
+        GeneratorFrame& frame;
+        ~Running() { frame.isRunning = false; }
+    } running{*frame};
 
     VM* previousVM = currentVM_;
     currentVM_ = this;

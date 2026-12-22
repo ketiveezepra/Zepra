@@ -130,6 +130,20 @@ Parser::NestingGuard::NestingGuard(Parser& p) : parser(p) {
     }
 }
 
+Parser::ChainGuard::ChainGuard(Parser& p, ExprPtr& e) : parser(p), expr(e), depth(e ? e->chainDepth : 0) {}
+
+// Called for every pass of the loop, the last one (which adds nothing) included
+void Parser::ChainGuard::next() {
+    if (depth++ > kMaxChainDepth) {
+        parser.error("Expression too long");
+        throw ParseError("Expression too long");
+    }
+}
+
+void Parser::ChainGuard::finish() {
+    if (expr) expr->chainDepth = depth;
+}
+
 // Token handling
 Token& Parser::current() { return currentToken_; }
 
@@ -1731,11 +1745,14 @@ ExprPtr Parser::parseExpression() {
     ExprPtr expr = parseAssignmentExpression();
     
     // Comma operator: (a, b, c) evaluates all, returns last
+    ChainGuard chain(*this, expr);
     while (match(TokenType::Comma)) {
+        chain.next();
         ExprPtr right = parseAssignmentExpression();
         expr = std::make_unique<BinaryExpr>(TokenType::Comma, std::move(expr), std::move(right));
     }
     
+    chain.finish();
     return expr;
 }
 
@@ -1887,69 +1904,87 @@ ExprPtr Parser::parseConditionalExpression() {
 ExprPtr Parser::parseLogicalOrExpression() {
     ExprPtr left = parseLogicalAndExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Or, TokenType::QuestionQuestion})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseLogicalAndExpression();
         left = std::make_unique<LogicalExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseLogicalAndExpression() {
     ExprPtr left = parseBitwiseOrExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::And)) {
+        chain.next();
         ExprPtr right = parseBitwiseOrExpression();
         left = std::make_unique<LogicalExpr>(TokenType::And, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseBitwiseOrExpression() {
     ExprPtr left = parseBitwiseXorExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::Pipe)) {
+        chain.next();
         ExprPtr right = parseBitwiseXorExpression();
         left = std::make_unique<BinaryExpr>(TokenType::Pipe, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseBitwiseXorExpression() {
     ExprPtr left = parseBitwiseAndExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::Caret)) {
+        chain.next();
         ExprPtr right = parseBitwiseAndExpression();
         left = std::make_unique<BinaryExpr>(TokenType::Caret, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseBitwiseAndExpression() {
     ExprPtr left = parseEqualityExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::Ampersand)) {
+        chain.next();
         ExprPtr right = parseEqualityExpression();
         left = std::make_unique<BinaryExpr>(TokenType::Ampersand, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseEqualityExpression() {
     ExprPtr left = parseRelationalExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Equal, TokenType::NotEqual, 
                   TokenType::StrictEqual, TokenType::StrictNotEqual})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseRelationalExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
@@ -1959,7 +1994,9 @@ ExprPtr Parser::parseRelationalExpression() {
     // When noIn_ is set (for-loop init context), exclude 'in' from
     // relational operators per ES spec [In] grammar parameter.
     // This prevents for(x in obj) from consuming 'in' as binary op.
+    ChainGuard chain(*this, left);
     for (;;) {
+        chain.next();
         if (match({TokenType::Less, TokenType::LessEqual,
                    TokenType::Greater, TokenType::GreaterEqual,
                    TokenType::Instanceof})) {
@@ -1976,42 +2013,52 @@ ExprPtr Parser::parseRelationalExpression() {
         break;
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseShiftExpression() {
     ExprPtr left = parseAdditiveExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::LeftShift, TokenType::RightShift, TokenType::UnsignedRightShift})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseAdditiveExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseAdditiveExpression() {
     ExprPtr left = parseMultiplicativeExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Plus, TokenType::Minus})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseMultiplicativeExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseMultiplicativeExpression() {
     ExprPtr left = parseExponentiationExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Star, TokenType::Slash, TokenType::Percent})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseExponentiationExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
@@ -2095,7 +2142,9 @@ ExprPtr Parser::parseLeftHandSideExpression() {
     }
     
     // Call expressions
+    ChainGuard chain(*this, expr);
     while (true) {
+        chain.next();
         if (match(TokenType::LeftParen)) {
             expr = parseCallExpression(std::move(expr));
         } else if (match(TokenType::Dot)) {
@@ -2162,6 +2211,7 @@ ExprPtr Parser::parseLeftHandSideExpression() {
         }
     }
     
+    chain.finish();
     return expr;
 }
 
@@ -2203,7 +2253,9 @@ std::vector<ExprPtr> Parser::parseArguments() {
 ExprPtr Parser::parseMemberExpression() {
     ExprPtr expr = parsePrimaryExpression();
     
+    ChainGuard chain(*this, expr);
     while (true) {
+        chain.next();
         if (match(TokenType::Dot)) {
             if (check(TokenType::PrivateName)) {
                 expr = std::make_unique<MemberExpr>(std::move(expr), privateNameReference(advance()), false);
@@ -2228,6 +2280,7 @@ ExprPtr Parser::parseMemberExpression() {
         }
     }
     
+    chain.finish();
     return expr;
 }
 
