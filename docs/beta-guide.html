@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <meta name="description" content="Getting started with Zepra Browser Beta - Installation guide, features, and feedback instructions.">
+    <meta name="description" content="How to install Zepra Browser 0.1.0-beta on Linux, what works and how to report a problem.">
     <title>Getting Started with Zepra Browser Beta | KetiveeAI</title>
     <style>
         :root {
@@ -155,37 +155,6 @@
         }
         .code-block .comment { color: var(--text-dim); }
 
-        /* Platform tabs */
-        .platform-tabs {
-            display: flex;
-            gap: 4px;
-            margin-bottom: 16px;
-        }
-        .platform-tab {
-            padding: 10px 20px;
-            background: var(--bg-card);
-            border: 1px solid var(--border);
-            border-radius: 8px 8px 0 0;
-            cursor: pointer;
-            color: var(--text-dim);
-            font-size: 14px;
-            font-weight: 500;
-            transition: all 0.2s;
-        }
-        .platform-tab.active {
-            background: var(--bg-secondary);
-            color: var(--accent-light);
-            border-bottom-color: var(--bg-secondary);
-        }
-        .platform-content {
-            display: none;
-            background: var(--bg-secondary);
-            border: 1px solid var(--border);
-            border-radius: 0 8px 8px 8px;
-            padding: 24px;
-        }
-        .platform-content.active { display: block; }
-
         /* Table */
         table {
             width: 100%;
@@ -224,25 +193,25 @@
 <body>
 
 <div class="beta-banner">
-    ⚠ BETA RELEASE — This is pre-release software for testing and feedback
+    First version (0.1.0-beta) — please report what does not work
 </div>
 
 <div class="header">
-    <h1>🌐 Zepra Browser</h1>
+    <h1>Zepra Browser</h1>
     <div class="version">v0.1.0-beta</div>
     <div class="tagline">
-        The first public beta of an independent web browser built entirely from scratch by KetiveeAI.
+        A web browser for Linux with its own engine, from KetiveeAI.
     </div>
 </div>
 
 <div class="container">
 
     <div class="warning-box">
-        <div class="label">⚠ Beta Software Notice</div>
+        <div class="label">Before you start</div>
         <p>
-            This is a pre-release version intended for testing and community feedback.
-            It may contain bugs, incomplete features, and performance issues.
-            Do not use this as your primary browser for sensitive activities (banking, medical, legal).
+            Zepra is new. It does not isolate sites from each other in separate processes, and nobody
+            outside the project has audited it. Keep another browser for banking, health, work accounts
+            and anything else you could not afford to lose.
         </p>
     </div>
 
@@ -251,34 +220,28 @@
         <h2>What's Inside</h2>
         <div class="card-grid">
             <div class="card">
-                <div class="icon">⚡</div>
-                <h4>ZepraScript Engine</h4>
-                <p>Custom JavaScript engine with multi-tier JIT, ES2023+ support, and WebAssembly interpreter.</p>
+                <h4>Its own engine</h4>
+                <p>ZepraScript runs JavaScript and WebAssembly; webCore and NXRender lay out and draw the page. Nothing comes from Chromium, Firefox or WebKit.</p>
             </div>
             <div class="card">
-                <div class="icon">🎨</div>
-                <h4>NXRender</h4>
-                <p>Hardware-accelerated OpenGL rendering with HTML5/CSS3 layout and NXSVG vector graphics.</p>
+                <h4>Tabs that give memory back</h4>
+                <p>Tabs you have not used for 10 minutes are unloaded and load again when you return. A tab with text you typed is kept.</p>
             </div>
             <div class="card">
-                <div class="icon">🌐</div>
-                <h4>NXNet</h4>
-                <p>Custom HTTP client, TLS/SSL, DNS resolver, cookie manager, and response cache.</p>
+                <h4>Crash recovery</h4>
+                <p>If Zepra stops unexpectedly, the next start offers to reopen your tabs.</p>
             </div>
             <div class="card">
-                <div class="icon">🔒</div>
-                <h4>Security First</h4>
-                <p>File quarantine, sandbox flags, executable detection, and URL scheme classification.</p>
+                <h4>Fast downloads</h4>
+                <p>Optional: one big file over several connections at once. Turn it on in Settings.</p>
             </div>
             <div class="card">
-                <div class="icon">🗂️</div>
-                <h4>Tab Management</h4>
-                <p>Tabbed browsing with tab suspension for memory management and per-tab history.</p>
+                <h4>Search engines</h4>
+                <p>Bing, Google, DuckDuckGo, Brave, Startpage, Ecosia, Yahoo, Qwant or Wikipedia, chosen in Settings.</p>
             </div>
             <div class="card">
-                <div class="icon">🤖</div>
-                <h4>AI Sidebar</h4>
-                <p>Page summarization, Q&A, and entity extraction powered by ZepraSearch ML services.</p>
+                <h4>Developer tools</h4>
+                <p>Press F12 to inspect the page, its network requests and its storage.</p>
             </div>
         </div>
     </div>
@@ -287,83 +250,52 @@
     <div class="section">
         <h2>Installation</h2>
 
-        <div class="platform-tabs">
-            <div class="platform-tab active" onclick="showPlatform('windows')">🪟 Windows</div>
-            <div class="platform-tab" onclick="showPlatform('linux')">🐧 Linux</div>
-            <div class="platform-tab" onclick="showPlatform('macos')">🍎 macOS</div>
+        <h3>Ubuntu 24.04, Debian 13 and newer</h3>
+        <div class="code-block">sudo apt install ./zepra-browser_0.1.0-beta_amd64.deb</div>
+        <h3>Other distributions</h3>
+        <div class="code-block">
+            chmod +x ZepraBrowser-0.1.0-beta-x86_64.AppImage<br>
+            ./ZepraBrowser-0.1.0-beta-x86_64.AppImage
         </div>
-
-        <div id="windows" class="platform-content active">
-            <h3>Option A: GUI Installer (Recommended)</h3>
-            <p>Download the installer package and run:</p>
-            <div class="code-block">
-                <span class="comment"># Right-click and select "Run with PowerShell"</span><br>
-                Install-ZepraBrowser.ps1<br><br>
-                <span class="comment"># Or from terminal (as Administrator):</span><br>
-                powershell -ExecutionPolicy Bypass -File Install-ZepraBrowser.ps1
-            </div>
-            <h3>Option B: Silent Install</h3>
-            <div class="code-block">
-                powershell -ExecutionPolicy Bypass -File Install-ZepraBrowser.ps1 -Silent
-            </div>
-            <p><strong>System Requirements:</strong> Windows 10 or later, x86_64, 2 GB RAM, OpenGL 2.0</p>
-        </div>
-
-        <div id="linux" class="platform-content">
-            <h3>Option A: .deb Package (Debian/Ubuntu)</h3>
-            <div class="code-block">
-                <span class="comment"># Install the .deb package</span><br>
-                sudo apt install ./zepra-browser_0.1.0-beta_amd64.deb<br><br>
-                <span class="comment"># Or with dpkg:</span><br>
-                sudo dpkg -i zepra-browser_0.1.0-beta_amd64.deb<br>
-                sudo apt-get install -f &nbsp;<span class="comment"># fix dependencies</span>
-            </div>
-            <h3>Option B: Interactive Installer</h3>
-            <div class="code-block">
-                chmod +x install-zepra.sh<br>
-                sudo ./install-zepra.sh
-            </div>
-            <p>The installer auto-detects GUI availability and uses zenity for graphical dialogs when available.</p>
-            <p><strong>Dependencies:</strong> libfreetype6, libx11-6, libgl1, zlib1g, libssl3</p>
-        </div>
-
-        <div id="macos" class="platform-content">
-            <h3>DMG Installation</h3>
-            <p>1. Download <code>ZepraBrowser-0.1.0-beta.dmg</code></p>
-            <p>2. Double-click to mount the disk image</p>
-            <p>3. Drag <strong>Zepra Browser</strong> to the <strong>Applications</strong> folder</p>
-            <p>4. Right-click and select "Open" on first launch (unsigned beta)</p>
-            <p><strong>Requirements:</strong> macOS 11.0 (Big Sur) or later</p>
-        </div>
+        <p>To check a download, put <code>SHA256SUMS</code> next to it and run
+            <code>sha256sum -c SHA256SUMS --ignore-missing</code>.</p>
+        <p>Windows and macOS packages come later.</p>
     </div>
 
     <!-- System Requirements -->
     <div class="section">
         <h2>System Requirements</h2>
         <table>
-            <tr><th>Component</th><th>Minimum</th><th>Recommended</th></tr>
-            <tr><td>CPU</td><td>x86_64, 2 cores</td><td>x86_64, 4+ cores</td></tr>
-            <tr><td>RAM</td><td>2 GB</td><td>4 GB+</td></tr>
-            <tr><td>Disk Space</td><td>200 MB</td><td>500 MB</td></tr>
-            <tr><td>GPU</td><td>OpenGL 2.0</td><td>OpenGL 3.3+</td></tr>
-            <tr><td>OS</td><td>Win 10 / Ubuntu 20.04</td><td>Win 11 / Ubuntu 22.04+</td></tr>
+            <tr><th>Component</th><th>Needed</th></tr>
+            <tr><td>System</td><td>Linux, x86-64: Ubuntu 24.04, Debian 13 or newer</td></tr>
+            <tr><td>Memory</td><td>4 GB. Ten sites open at once use about 1.2 GB</td></tr>
+            <tr><td>Graphics</td><td>OpenGL 2.0</td></tr>
+            <tr><td>Video</td><td>FFmpeg for H.264, HEVC and AAC (the .deb recommends it)</td></tr>
         </table>
+    </div>
+
+    <!-- Known limits -->
+    <div class="section">
+        <h2>Known limits</h2>
+        <p>Google Search, Amazon, Stack Overflow, DuckDuckGo and IRCTC turn away browsers they do not know.
+            X stays blank, and YouTube videos do not play yet.</p>
+        <p>Closing Zepra signs you out of every site. Find in page, zoom and full screen are not in this version.</p>
+        <p>The release notes have the full list.</p>
     </div>
 
     <!-- Reporting Bugs -->
     <div class="section">
         <h2>Reporting Bugs</h2>
-        <p>Your feedback is critical for improving Zepra Browser. Here's how to report issues:</p>
+        <p>Choose <strong>Report a problem</strong> in Zepra. It opens a GitHub issue with your version and system
+            filled in; nothing is sent until you submit it.</p>
         <div class="card-grid">
             <div class="card">
-                <div class="icon">🐛</div>
                 <h4>GitHub Issues</h4>
-                <p><a href="https://github.com/KetiveeAI/Zepra/issues">github.com/KetiveeAI/Zepra/issues</a> — Preferred method. Include OS, steps to reproduce, and screenshots.</p>
+                <p><a href="https://github.com/ketiveezepra/Zepra/issues">github.com/ketiveezepra/Zepra/issues</a>. Say which site, what you did and what you expected.</p>
             </div>
             <div class="card">
-                <div class="icon">✉️</div>
                 <h4>Email</h4>
-                <p><a href="mailto:support@ketivee.com">support@ketivee.com</a> — For sensitive reports or if you can't use GitHub.</p>
+                <p><a href="mailto:support@ketivee.com">support@ketivee.com</a>, for private reports or without a GitHub account.</p>
             </div>
         </div>
     </div>
@@ -377,14 +309,6 @@
     </p>
 </div>
 
-<script>
-    function showPlatform(id) {
-        document.querySelectorAll('.platform-content').forEach(el => el.classList.remove('active'));
-        document.querySelectorAll('.platform-tab').forEach(el => el.classList.remove('active'));
-        document.getElementById(id).classList.add('active');
-        event.target.classList.add('active');
-    }
-</script>
 
 </body>
 </html>

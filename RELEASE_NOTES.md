@@ -1,193 +1,96 @@
-# Zepra Browser v0.1.0-beta — Release Notes
+# Zepra Browser 0.1.0-beta
 
-**Release Date:** May 27, 2026
-**Build Channel:** Beta
-**License:** KetiveeAI Public License (KPL-2.0)
+The first version of Zepra: a web browser for Linux with its own engine. It is not built
+on Chromium, Firefox or WebKit.
 
----
+**Build:** Linux, x86-64. Windows and macOS packages come later.
+**License:** KetiveeAI Public License (KPL-2.0), see [LICENSE.md](LICENSE.md)
 
-> ⚠️ **Beta Release** — This is a pre-release version intended for testing and community feedback. It may contain bugs, incomplete features, and performance issues. Please report any issues on [GitHub](https://github.com/KetiveeAI/Zepra/issues).
+> **Before you start.** Zepra is new. It does not isolate sites from each other in separate
+> processes, and nobody outside the project has audited it. Keep another browser for
+> banking, health, work accounts and anything else you could not afford to lose.
 
----
+## Install
 
-## Why a Beta Release?
+Works on Ubuntu 24.04, Debian 13 and newer systems.
 
-This is the **first public build** of Zepra Browser — an independent, from-scratch web browser built entirely by KetiveeAI without using V8, SpiderMonkey, WebKit, Blink, or any existing browser engine code.
+**Ubuntu and Debian**
 
-### Motivation
-
-1. **Community Validation** — We need real users testing on real hardware across Windows, Linux, and NeolyxOS to find issues we can't catch in development.
-
-2. **Stability Benchmarking** — Our custom engine stack (ZepraScript, NXRender, NXNet) needs to be stress-tested under real-world browsing conditions before we can call it stable.
-
-3. **Compatibility Testing** — Every web browser needs broad website compatibility testing. The beta lets us identify rendering, JavaScript, and networking gaps across the modern web.
-
-4. **Performance Profiling** — Real usage patterns reveal performance bottlenecks that synthetic benchmarks miss. We need data from diverse hardware configurations.
-
-5. **Security Auditing** — Exposing the browser to public testing helps identify security vulnerabilities early, before a stable release reaches a wider audience.
-
-6. **Feedback Loop** — Your feedback directly shapes the roadmap. Features you report as missing or broken get prioritized for v0.2.0.
-
----
-
-## What's Included
-
-### Core Engine — ZepraScript
-- Custom JavaScript engine with multi-tier JIT compilation
-- ES2023+ syntax support (classes, async/await, generators, modules)
-- WebAssembly interpreter with WASM binary parser
-- Concurrent garbage collector with generational collection
-- ZIR (Zepra Intermediate Representation) optimizing compiler
-
-### Rendering — NXRender
-- Hardware-accelerated OpenGL rendering pipeline
-- HTML5/CSS3 parser and layout engine
-- NXSVG vector graphics rasterizer
-- NXFont cross-platform font rendering (FreeType integration)
-- WebGL 1.0 compatible rendering context
-
-### Networking — NXNet
-- NxHTTP — lightweight HTTP/1.1 client (replaces libcurl)
-- NxCrypto — TLS/SSL with OpenSSL integration
-- DNS resolver with caching
-- Cookie manager with secure storage
-- HTTP response cache with LRU eviction
-- WebSocket client support
-- IDN/Punycode international domain support
-
-### Browser Features
-- Tabbed browsing with tab suspension (memory management)
-- URL bar with search detection (powered by ketivee.com)
-- Navigation history (per-tab back/forward)
-- Download manager
-- Settings panel with password manager
-- Developer tools (DOM inspector, console, network panel)
-- AI sidebar (powered by ZepraSearch ML services)
-- Dark theme UI
-
-### Platform Support
-| Platform | Status | Notes |
-|---|---|---|
-| **Windows** (10/11) | ✅ Supported | MinGW/MSYS2 build, native Win32 APIs |
-| **Linux** (x86_64) | ✅ Supported | X11, Freetype, OpenGL |
-| **NeolyxOS** | ✅ Native | Primary target platform |
-| **macOS** | 🔧 Experimental | Build scripts provided, untested |
-
----
-
-## System Requirements
-
-### Minimum
-- **CPU:** x86_64, 2 cores
-- **RAM:** 2 GB
-- **Disk:** 200 MB free space
-- **GPU:** OpenGL 2.0 capable
-- **OS:** Windows 10+ / Ubuntu 20.04+ / NeolyxOS 1.0+
-
-### Recommended
-- **CPU:** x86_64, 4+ cores
-- **RAM:** 4 GB+
-- **GPU:** OpenGL 3.3+ capable
-- **Network:** Broadband internet
-
----
-
-## Installation
-
-### Windows
-Download and run the installer:
-```powershell
-# Run as Administrator
-powershell -ExecutionPolicy Bypass -File Install-ZepraBrowser.ps1
-```
-
-### Linux (Debian/Ubuntu)
 ```bash
-# Install .deb package
-sudo dpkg -i zepra-browser_0.1.0-beta_amd64.deb
-sudo apt-get install -f  # Fix any missing dependencies
-
-# Or use the interactive installer
-chmod +x install-zepra.sh
-sudo ./install-zepra.sh
+sudo apt install ./zepra-browser_0.1.0-beta_amd64.deb
 ```
 
-### macOS
-Mount the `.dmg` and drag Zepra Browser to Applications.
+**Other distributions**
 
----
-
-## Known Issues
-
-| Issue | Severity | Description |
-|---|---|---|
-| Limited CSS Grid support | Medium | Complex grid layouts may not render correctly |
-| WebRTC not implemented | Low | Video/audio calling APIs not yet available |
-| No extension API | Low | Browser extensions not supported in this release |
-| PDF viewer basic | Low | NxPDF renders simple PDFs; complex layouts may fail |
-| High memory usage | Medium | Tab suspension helps but GC tuning is ongoing |
-| No sync | Low | No cross-device bookmark/history sync yet |
-
----
-
-## How to Report Bugs
-
-1. **GitHub Issues** (preferred): [github.com/KetiveeAI/Zepra/issues](https://github.com/KetiveeAI/Zepra/issues)
-2. **Email**: support@ketivee.com
-3. **Include**: OS version, steps to reproduce, expected vs. actual behavior, console output if available
-
----
-
-## Roadmap — What's Next
-
-### v0.2.0 (Planned)
-- CSS Grid and Flexbox improvements
-- Service Worker support
-- IndexedDB persistence
-- Browser extension API (basic)
-- Performance optimizations (JIT tier 2)
-- Improved font rendering (subpixel anti-aliasing)
-
-### v0.3.0 (Planned)
-- WebRTC support
-- Cross-device sync
-- PWA (Progressive Web App) installation
-- HTTP/2 support
-- Enhanced developer tools
-
-### v1.0.0 (Stable)
-- Feature-complete web standards support
-- Full security audit
-- Performance parity with major browsers
-- Production-ready for daily use
-
----
-
-## Credits
-
-**Built by KetiveeAI** — an independent technology company building the future of web browsing from scratch.
-
-- **ZepraScript** — Custom JavaScript engine
-- **NXRender** — Custom rendering engine
-- **NXNet** — Custom networking stack
-- **NXSVG** — Custom SVG rasterizer
-
-All components are original work by KetiveeAI, built without V8, SpiderMonkey, WebKit, Blink, or Gecko code.
-
----
-
-## License
-
-Zepra Browser is licensed under the **KetiveeAI Public License (KPL-2.0)**.
-See [LICENSE.md](LICENSE.md) for full terms.
-
-```
-ZepraBrowser / ZepraScript
-Copyright (c) 2025-2026 KetiveeAI
-Licensed under KPL-2.0
-https://zepra.ketivee.com/license
+```bash
+chmod +x ZepraBrowser-0.1.0-beta-x86_64.AppImage
 ```
 
----
+```bash
+./ZepraBrowser-0.1.0-beta-x86_64.AppImage
+```
 
-*Built in India. Independent by design.*
+`SHA256SUMS`, next to the downloads, lets you check them with `sha256sum -c SHA256SUMS`.
+
+## What works
+
+- **Pages:** HTML, CSS (flexbox, grid, custom properties, media queries, web fonts), SVG,
+  2D canvas, shadow DOM and custom elements, and text in Indian and other scripts.
+- **JavaScript:** Zepra's own engine, with modules, classes, async functions, generators,
+  proxies, web workers and WebAssembly.
+- **Media:** audio and video. H.264, HEVC and AAC need FFmpeg, which the `.deb` recommends.
+- **Browsing:** tabs, history, bookmarks, downloads, a choice of search engines, site
+  information and developer tools. Ctrl+Shift+T reopens the last closed tab.
+- **Safety:** HTTPS certificates are checked, and cookies follow the current rules
+  (`SameSite`, `HttpOnly`, `Secure`).
+- **Recovery:** after a crash, Zepra offers to reopen your tabs.
+- **Memory:** tabs you have not used for a while are unloaded and load again when you
+  return. A tab with text you typed is kept.
+
+## Tested
+
+Checked on 22 December 2026 with 25 popular sites, each loaded three times:
+
+- No crash in the 75 loads.
+- 19 of the 25 open and can be read, among them Wikipedia (English and Hindi), GitHub, Reddit, LinkedIn,
+  BBC News, Hindustan Times, Dainik Bhaskar, Flipkart, Zomato, MDN, Bing and ChatGPT's start page.
+- After the browser is killed, the next start offers the open tabs again.
+- One new tab uses about 145 MB of memory. Ten sites open at once use about 1.2 GB.
+
+The full report is in [docs/test-reports](docs/test-reports/2026-12-22-release-sweep.md).
+
+## Known limits
+
+**Sites that refuse Zepra.** Google Search, Amazon, Stack Overflow, DuckDuckGo and IRCTC
+have checks that turn away browsers they do not know. Bing is the default search engine for
+this reason.
+
+**Sites that do not work yet.** X (Twitter) stays blank. YouTube opens and searches, but its
+videos do not play.
+
+**Sign-ins end when you close Zepra.** Cookies are kept in memory only. Signing in to
+Google and Microsoft accounts has not been tested.
+
+**Not in this version**
+
+- Find in page, page zoom and full screen
+- WebSocket, IndexedDB, service workers, Web Crypto (`crypto.subtle`), Web Audio, WebRTC,
+  Media Source streaming
+- Notifications, location, camera and microphone
+- HTTP/2 and HTTP/3
+- Extensions, sync, a password manager, private windows
+- Protected video (Netflix playback, for example)
+
+**Smaller things**
+
+- An invalid regular expression matches nothing instead of raising an error.
+- A script can still change an array it has frozen with `Object.freeze`.
+
+## Report a problem
+
+Choose **Report a problem** in Zepra. It opens a GitHub issue with your version and system
+filled in, and the last crash if there was one. Nothing is sent until you submit it.
+
+You can also write one at
+[github.com/ketiveezepra/Zepra/issues](https://github.com/ketiveezepra/Zepra/issues). Say
+which site, what you did and what you expected.

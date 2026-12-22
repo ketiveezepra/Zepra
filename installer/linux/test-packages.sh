@@ -95,7 +95,7 @@ echo 'body { margin: 0; background: #00c853; color: #00c853 }' > /tmp/site/style
 echo 'fetch("/ran?" + document.querySelector("h1").textContent.length);' > /tmp/site/script.js
 (cd /tmp/site && exec python3 -m http.server 8000 --bind 127.0.0.1) > "$OUT/server.log" 2>&1 &
 
-Xvfb :7 -screen 0 1280x800x24 +extension GLX > "$OUT/xvfb.log" 2>&1 &
+Xvfb :7 -noreset -screen 0 1280x800x24 +extension GLX > "$OUT/xvfb.log" 2>&1 &
 export DISPLAY=:7
 for _ in $(seq 50); do xdpyinfo > /dev/null 2>&1 && break; sleep 0.2; done
 xdpyinfo > /dev/null 2>&1 || fail "the virtual display did not start"
@@ -114,10 +114,31 @@ start() {   # start <name> [URL]: as an ordinary user with a home directory
     wait_for 60 window || fail "$name: no window with class zepra-browser"
 }
 shot() { import -window root "$OUT/$1.png"; }
+close_window() {   # what a window manager sends for the close button (Ubuntu 24.04's xdotool has no windowquit)
+    python3 - "$1" <<'PY'
+import ctypes, sys
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XInternAtom.restype = ctypes.c_ulong
+x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+class ClientMessage(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int), ("data", ctypes.c_long * 5), ("pad", ctypes.c_long * 24)]
+d = x.XOpenDisplay(None) or sys.exit("no display")
+w = int(sys.argv[1])
+e = ClientMessage(type=33, window=w, message_type=x.XInternAtom(d, b"WM_PROTOCOLS", 0), format=32)
+e.data[0] = x.XInternAtom(d, b"WM_DELETE_WINDOW", 0)
+if not x.XSendEvent(d, w, 0, 0, ctypes.byref(e)): sys.exit("XSendEvent failed")
+x.XSync(d, 0)
+PY
+}
 quit() {   # ask the window to close, as its close button does, and expect a clean exit
     local status=0
     kill -0 "$BROWSER" 2>/dev/null || { wait "$BROWSER" || status=$?; fail "$1: exited by itself with status $status"; }
-    xdotool windowquit "$WINDOW"
+    close_window "$WINDOW" || fail "$1: could not ask the window to close"
     for _ in $(seq 40); do kill -0 "$BROWSER" 2>/dev/null || break; sleep 0.5; done
     ! kill -0 "$BROWSER" 2>/dev/null || fail "$1: still running 20 s after its window was closed"
     wait "$BROWSER" || status=$?

@@ -5,8 +5,8 @@
     "language"
   ],
   "total": {
-    "pass": 24416,
-    "fail": 22410,
+    "pass": 24782,
+    "fail": 22044,
     "crash": 0,
     "timeout": 6,
     "skip": 2142
@@ -41,8 +41,8 @@
       "skip": 1
     },
     "built-ins/Array": {
-      "pass": 1826,
-      "fail": 1247,
+      "pass": 1858,
+      "fail": 1215,
       "crash": 0,
       "timeout": 0,
       "skip": 16
@@ -76,8 +76,8 @@
       "skip": 0
     },
     "built-ins/AsyncFunction": {
-      "pass": 7,
-      "fail": 10,
+      "pass": 8,
+      "fail": 9,
       "crash": 0,
       "timeout": 0,
       "skip": 1
@@ -160,8 +160,8 @@
       "skip": 1
     },
     "built-ins/Function": {
-      "pass": 379,
-      "fail": 117,
+      "pass": 381,
+      "fail": 115,
       "crash": 0,
       "timeout": 0,
       "skip": 13
@@ -174,8 +174,8 @@
       "skip": 2
     },
     "built-ins/GeneratorPrototype": {
-      "pass": 41,
-      "fail": 20,
+      "pass": 46,
+      "fail": 15,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -195,8 +195,8 @@
       "skip": 1
     },
     "built-ins/JSON": {
-      "pass": 106,
-      "fail": 58,
+      "pass": 107,
+      "fail": 57,
       "crash": 0,
       "timeout": 0,
       "skip": 2
@@ -258,15 +258,15 @@
       "skip": 1
     },
     "built-ins/Proxy": {
-      "pass": 117,
-      "fail": 156,
+      "pass": 123,
+      "fail": 150,
       "crash": 0,
       "timeout": 0,
       "skip": 38
     },
     "built-ins/Reflect": {
-      "pass": 78,
-      "fail": 75,
+      "pass": 88,
+      "fail": 65,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -363,8 +363,8 @@
       "skip": 0
     },
     "built-ins/TypedArrayConstructors": {
-      "pass": 218,
-      "fail": 502,
+      "pass": 221,
+      "fail": 499,
       "crash": 0,
       "timeout": 0,
       "skip": 24
@@ -538,8 +538,8 @@
       "skip": 3
     },
     "language/expressions": {
-      "pass": 6565,
-      "fail": 3621,
+      "pass": 6666,
+      "fail": 3520,
       "crash": 0,
       "timeout": 2,
       "skip": 1052
@@ -650,8 +650,8 @@
       "skip": 0
     },
     "language/statements": {
-      "pass": 5720,
-      "fail": 3710,
+      "pass": 5925,
+      "fail": 3505,
       "crash": 0,
       "timeout": 2,
       "skip": 20

@@ -26,7 +26,7 @@ trap cleanup EXIT
 display=""
 for n in $(seq 221 260); do
     [ -e "/tmp/.X11-unix/X$n" ] || [ -e "/tmp/.X$n-lock" ] && continue
-    Xvfb ":$n" -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
+    Xvfb ":$n" -noreset -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
     xvfb_pid=$!
     for _ in $(seq 1 50); do
         python3 -I "$here/xkeys.py" --display ":$n" check 2>/dev/null && { display=":$n"; break; }

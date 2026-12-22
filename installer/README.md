@@ -8,6 +8,9 @@ This directory contains the official installer scripts and package builders for 
 
 ## Quick Start
 
+0.1.0-beta is released for Linux only. The Windows and macOS scripts are here for later releases and were not
+checked for this one.
+
 | Platform | Method | Command |
 |---|---|---|
 | **Windows** | GUI Installer | `powershell -ExecutionPolicy Bypass -File installer\windows\Install-ZepraBrowser.ps1` |

@@ -11,6 +11,7 @@ libfreetype-dev
 libgl-dev
 libglu1-mesa-dev
 libharfbuzz-dev
+libjson-c-dev
 libsdl2-dev
 libssl-dev
 libwebp-dev
