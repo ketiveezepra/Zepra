@@ -7,6 +7,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include "runtime/execution/context.hpp"
 #include "runtime/execution/global_object.hpp"
 #include "runtime/execution/vm.hpp"
@@ -1125,4 +1126,41 @@ TEST_F(GCCellScript, RunningGeneratorsAreRoots) {
         " function* outer() { var o = {k: 2}; var it = inner(); var r = it.next().value; collect(); yield r + o.k; }"
         " var seen = outer().next().value;");
     EXPECT_EQ(vm_.getGlobal("seen").toNumber(), 3);
+}
+
+// =============================================================================
+// Collecting when the host is idle (step 1.4o)
+// =============================================================================
+
+// A page that drops a large live set and goes quiet allocates nothing, so no
+// trigger frees it: collectWhenIdle does, once enough was allocated since the
+// last major that the collection can be worth it
+TEST_F(GCCellScript, AnIdleHostFreesALiveSetThePageDropped) {
+    CellHeap& heap = CellHeap::current();
+    if (CellHeap::verifyMode() || CellHeap::stressInterval() != 0 || !heap.freeingEnabled()) GTEST_SKIP();
+    run("var big = []; for (var i = 0; i < 200000; i++) big.push({id: i, tag: 'item ' + i});");
+    heap.collect(CellHeap::Kind::Major);
+    const size_t withSet = heap.bytes();
+
+    // Dropped, and nothing allocated since the major: not worth one
+    run("big = null;");
+    EXPECT_FALSE(heap.collectWhenIdle());
+
+    // A little more allocated, still under the major trigger: worth one now
+    const size_t needed = std::max(CellHeap::kMinTriggerBytes, heap.triggerBytes() / 4);
+    ASSERT_LT(needed, heap.triggerBytes());
+    run("var tail = []; for (var j = 0; j < 400; j++) tail.push('x'.repeat(64) + j);");
+    while (heap.allocatedSinceMajor() < needed) run("tail.push({at: tail.length});");
+    ASSERT_LT(heap.allocatedSinceMajor(), heap.triggerBytes());
+    const size_t sweptBefore = heap.sweptBytes();
+    EXPECT_TRUE(heap.collectWhenIdle());
+    EXPECT_GT(heap.pendingFinalization(), 0u);   // destructors left to the host's slices
+    while (!heap.finalizeSome(1000)) {}
+    EXPECT_LT(heap.bytes(), withSet / 4) << (heap.bytes() >> 20) << " MB left of " << (withSet >> 20);
+    // What the host's trim counts: the bytes the collection found dead
+    EXPECT_GE(heap.sweptBytes() - sweptBefore, withSet / 2);
+    EXPECT_EQ(vm_.getGlobal("tail").isObject(), true);
+
+    // Right after it, nothing new to free
+    EXPECT_FALSE(heap.collectWhenIdle());
 }

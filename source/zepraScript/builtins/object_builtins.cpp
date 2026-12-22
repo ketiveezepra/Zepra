@@ -44,6 +44,7 @@ namespace {
 // hasOwnProperty: stored on the object itself, plus the properties arrays
 // and functions provide without storing them
 bool hasOwnKey(Runtime::Object* obj, const std::string& key) {
+    if (key == "prototype") obj->storeLazyPrototype();
     if (obj->hasOwnProperty(key)) return true;
     if (obj->isArray()) return key == "length";
     if (obj->isFunction()) return key == "length" || key == "name";
@@ -132,7 +133,8 @@ Runtime::Value ObjectBuiltin::assign(const Runtime::FunctionCallInfo& info) {
         
         Runtime::Object* source = info.argument(i).asObject();
         std::vector<std::string> keyNames = source->keys();
-        
+        for (uint32_t id : source->enumerableSymbolKeys()) keyNames.push_back(Runtime::symbolPropertyKey(id));
+
         // [[Get]] and [[Set]] (ES2024 §20.1.2.1): a getter on the source
         // runs (a module's "default" export getter copied onto its default
         // function, as bundlers do), a setter on the target is called
@@ -155,9 +157,12 @@ Runtime::Value ObjectBuiltin::freeze(const Runtime::FunctionCallInfo& info) {
     }
 
     Runtime::Object* obj = info.argument(0).asObject();
+    obj->storeLazyPrototype();
     obj->preventExtensions();
 
-    for (const auto& key : obj->getOwnPropertyNames()) {
+    std::vector<std::string> names = obj->getOwnPropertyNames();
+    for (uint32_t id : obj->ownSymbolKeys()) names.push_back(Runtime::symbolPropertyKey(id));
+    for (const auto& key : names) {
         auto desc = obj->getOwnPropertyDescriptor(key);
         if (!desc.has_value()) continue;
 
@@ -186,9 +191,12 @@ Runtime::Value ObjectBuiltin::seal(const Runtime::FunctionCallInfo& info) {
     }
 
     Runtime::Object* obj = info.argument(0).asObject();
+    obj->storeLazyPrototype();
     obj->preventExtensions();
 
-    for (const auto& key : obj->getOwnPropertyNames()) {
+    std::vector<std::string> names = obj->getOwnPropertyNames();
+    for (uint32_t id : obj->ownSymbolKeys()) names.push_back(Runtime::symbolPropertyKey(id));
+    for (const auto& key : names) {
         auto desc = obj->getOwnPropertyDescriptor(key);
         if (!desc.has_value()) continue;
 
@@ -330,7 +338,7 @@ Runtime::Value ObjectBuiltin::getOwnPropertyNames(const Runtime::FunctionCallInf
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
-    std::vector<std::string> names = obj->getOwnPropertyNames();
+    std::vector<std::string> names = obj->ownStringKeys();
     
     std::vector<Runtime::Value> result;
     for (const auto& name : names) {
@@ -362,7 +370,7 @@ Runtime::Value ObjectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionCa
     std::string key = info.argument(1).isSymbol() ? Runtime::symbolPropertyKey(info.argument(1).asSymbol())
                                                   : info.argument(1).toString();
     
-    auto desc = obj->getOwnPropertyDescriptor(key);
+    auto desc = obj->describeOwnProperty(key);
     if (!desc) {
         return Runtime::Value::undefined();
     }
@@ -409,7 +417,7 @@ Runtime::Value ObjectBuiltin::defineProperty(const Runtime::FunctionCallInfo& in
     // for a new property they default to undefined and false
     Runtime::PropertyDescriptor desc;
     desc.attributes = Runtime::PropertyAttribute::None;
-    if (auto current = obj->getOwnPropertyDescriptor(key)) desc = *current;
+    if (auto current = obj->describeOwnProperty(key)) desc = *current;
 
     auto accessorField = [descObj](const char* name) {
         const Runtime::Value fn = descObj->get(name);
@@ -438,6 +446,26 @@ Runtime::Value ObjectBuiltin::defineProperty(const Runtime::FunctionCallInfo& in
     applyFlag(descObj->has("enumerable"), "enumerable", Runtime::PropertyAttribute::Enumerable);
     applyFlag(descObj->has("configurable"), "configurable", Runtime::PropertyAttribute::Configurable);
 
+    // An array keeps its elements and length outside the named properties: a
+    // change that leaves an element an ordinary one is made there
+    if (obj->isArray() && !desc.isAccessorDescriptor() && !obj->getOwnPropertyDescriptor(key)) {
+        if (key == "length") {
+            if (hasValue) {
+                const double length = desc.value.toNumber();
+                if (length < 0 || length > 4294967295.0 || length != std::floor(length)) {
+                    throw Runtime::JSError("RangeError", "Invalid array length");
+                }
+                obj->setLength(static_cast<size_t>(length));
+            }
+            return info.argument(0);
+        }
+        const bool element = !key.empty() && key.size() < 10 && (key.size() == 1 || key[0] != '0') &&
+                             std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; });
+        if (element && desc.attributes == Runtime::PropertyAttribute::Default) {
+            obj->set(static_cast<uint32_t>(std::stoul(key)), desc.value);
+            return info.argument(0);
+        }
+    }
     obj->defineProperty(key, desc);
     
     return info.argument(0);
@@ -454,6 +482,12 @@ Runtime::Value ObjectBuiltin::defineProperties(const Runtime::FunctionCallInfo& 
     std::vector<std::string> keys = props->keys();
     for (const auto& key : keys) {
         std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::string(Runtime::collectable(new Runtime::String(key))), props->get(key)};
+        Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
+        defineProperty(subInfo);
+    }
+    for (uint32_t id : props->enumerableSymbolKeys()) {
+        std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::symbol(id),
+                                               props->get(Runtime::symbolPropertyKey(id))};
         Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
         defineProperty(subInfo);
     }
@@ -633,7 +667,7 @@ Runtime::Value ObjectBuiltin::propertyIsEnumerable(const Runtime::FunctionCallIn
     Runtime::Object* obj = thisVal.asObject();
     std::string key = objectKey(info.argument(0));
     
-    auto desc = obj->getOwnPropertyDescriptor(key);
+    auto desc = obj->describeOwnProperty(key);
     if (!desc) {
         return Runtime::Value::boolean(false);
     }
@@ -716,7 +750,10 @@ Runtime::Object* ObjectBuiltin::createObjectConstructor(Runtime::Context*) {
     objConstructor->set("preventExtensions", Runtime::Value::object(new Runtime::Function("preventExtensions",
         [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
             const Runtime::Value target = info.argument(0);
-            if (target.isObject() && !target.isBigInt()) target.asObject()->preventExtensions();
+            if (target.isObject() && !target.isBigInt()) {
+                target.asObject()->storeLazyPrototype();
+                target.asObject()->preventExtensions();
+            }
             return target;
         }, 1)));
     objConstructor->set("isSealed", Runtime::Value::object(new Runtime::Function("isSealed", isSealed, 1)));

@@ -10,6 +10,7 @@
 #include "runtime/objects/proxy.hpp"
 #include "runtime/objects/function.hpp"
 #include "builtins/array.hpp"
+#include <charconv>
 #include <algorithm>
 #include <memory>
 
@@ -219,9 +220,13 @@ bool Object::defineProperty(const std::string& key, const PropertyDescriptor& de
 }
 
 bool Object::lookupProperty(const std::string& key, Value& value,
-                            const PropertyDescriptor*& accessor) const {
+                            const PropertyDescriptor*& accessor, Object** proxy) const {
     const size_t index = canonicalIndexOf(key);
     for (const Object* o = this; o; o = o->prototype_) {
+        if (o->isAnyProxy() && o != this) {
+            if (proxy) *proxy = const_cast<Object*>(o);
+            return false;
+        }
         if (const auto* own = o->properties_.find(key)) {
             accessor = own->accessor();
             if (!accessor) value = own->value();
@@ -244,6 +249,26 @@ std::optional<PropertyDescriptor> Object::getOwnPropertyDescriptor(const std::st
     desc.value = own->value();
     desc.attributes = attributesOf(*own);
     return desc;
+}
+
+std::optional<PropertyDescriptor> Object::describeOwnProperty(const std::string& key) const {
+    if (key == "prototype") storeLazyPrototype();
+    if (auto named = getOwnPropertyDescriptor(key)) return named;
+    PropertyDescriptor desc;
+    const size_t index = canonicalIndexOf(key);
+    const auto* array = dynamic_cast<const Array*>(this);
+    // A slot holding undefined is an element of an array unless it is a hole
+    if (index < elements_.size() && (array ? !array->isHole(index) : !elements_[index].isUndefined())) {
+        desc.value = elements_[index];
+        desc.attributes = static_cast<PropertyAttribute>(kDefaultAttributes);
+        return desc;
+    }
+    if (isArray() && key == "length") {
+        desc.value = Value::number(static_cast<double>(length()));
+        desc.attributes = PropertyAttribute::Writable;
+        return desc;
+    }
+    return std::nullopt;
 }
 
 // Symbol-keyed and class-private (#name) properties share the string key
@@ -279,6 +304,17 @@ std::vector<std::string> Object::getOwnPropertyNames() const {
     return ordinaryOwnKeys(false);
 }
 
+std::vector<std::string> Object::ownStringKeys() const {
+    storeLazyPrototype();
+    std::vector<std::string> names = getOwnPropertyNames();
+    if (!isArray() || properties_.find("length")) return names;
+    // Created with the array: after the indices, before any other name
+    auto at = std::find_if(names.begin(), names.end(),
+                           [](const std::string& name) { return canonicalIndexOf(name) == SIZE_MAX; });
+    names.insert(at, "length");
+    return names;
+}
+
 std::vector<uint32_t> Object::ownSymbolKeys() const {
     std::vector<uint32_t> symbols;
     if (objectType_ == ObjectType::Proxy) return symbols;
@@ -289,6 +325,21 @@ std::vector<uint32_t> Object::ownSymbolKeys() const {
         unsigned long id = std::strtoul(key.c_str() + prefix.size(), &end, 10);
         if (end && *end == '\0') symbols.push_back(static_cast<uint32_t>(id));
     }
+    return symbols;
+}
+
+std::vector<uint32_t> Object::enumerableSymbolKeys() const {
+    std::vector<uint32_t> symbols;
+    if (objectType_ == ObjectType::Proxy) return symbols;
+    static constexpr std::string_view prefix = "@@symbol:";
+    properties_.forEach([&](const PropertyTable::Slot& slot) {
+        const std::string_view key = slot.name()->text();
+        if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0) return;
+        if (!hasAttribute(attributesOf(slot), PropertyAttribute::Enumerable)) return;
+        uint32_t id = 0;
+        auto [end, error] = std::from_chars(key.data() + prefix.size(), key.data() + key.size(), id);
+        if (error == std::errc() && end == key.data() + key.size()) symbols.push_back(id);
+    });
     return symbols;
 }
 

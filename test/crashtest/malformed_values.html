@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Malformed values</title>
+<meta name="viewport" content="width=abc, initial-scale=1e99999">
+<style>textarea { background: transparent } .z { z-index: 99999999999999999999; opacity: x; order: 9e99 }</style></head>
+<body>
+<!-- Numbers a page gets wrong must not end the browser -->
+<p>&amp;#x; &amp;#; &amp;#99999999; &amp;#xFFFFFFF; &#x; &#; &#xFFFFFFFFFF; &amp;lt;b&amp;gt;</p>
+<input type="color" value="#zzzzzz"><input type="color" value="#99999999999999999">
+<input size="99999999999999"><input type="range" min="a" max="b" value="c">
+<textarea rows="99999999999" cols="-5">text</textarea><textarea rows="-3"></textarea>
+<table><tr><td colspan="99999999999999">a</td><td rowspan="-9">b</td></tr></table>
+<svg width="1e999" height="abc" viewBox="0 0 x y"><path d="M 1e999 z L"/></svg>
+<div class="z">end</div>
+</body></html>

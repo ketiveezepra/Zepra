@@ -7,6 +7,8 @@
 
 #include "heap/heap_internal.hpp"
 
+#include <algorithm>
+
 namespace Zepra::Runtime {
 
 CellHeap& CellHeap::current() {
@@ -134,6 +136,13 @@ void CellHeap::boundary(bool atSafepoint) {
     }
     if (allocatedSinceMajor_ >= trigger_) collect(Kind::Major, atSafepoint);
     else if (minor_ && allocatedSince_ >= kNurseryBytes) collect(Kind::Minor, atSafepoint);
+}
+
+bool CellHeap::collectWhenIdle() {
+    if (!freeing_ || verifyMode() || stressInterval() != 0) return false;
+    if (allocatedSinceMajor_ < std::max(kMinTriggerBytes, trigger_ / 4)) return false;
+    collect(Kind::Major, true);
+    return true;
 }
 
 void CellHeap::safepoint() {

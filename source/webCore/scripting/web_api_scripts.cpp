@@ -201,6 +201,36 @@ const char* webApiScripts() {
     g.ReadableStreamDefaultController = ReadableStreamDefaultController;
   }
 
+  // Response.body (Fetch, Body mixin): one stream per response. The body
+  // counts as used from the first read, not from looking at .body
+  var bodies = new WeakMap();
+  Object.defineProperty(g, '__zepraResponseBody', { configurable: true, value: function (res) {
+    if (bodies.has(res)) return bodies.get(res);
+    var bytes = null, at = 0, stream = null, s = res.status;
+    if (s !== 204 && s !== 205 && s !== 304 && res.type !== 'error') {
+      stream = new ReadableStream({
+        pull: function (c) {
+          var next = function () {
+            if (at < bytes.length) {
+              c.enqueue(bytes.slice(at, at + 65536));
+              at += 65536;
+            }
+            if (at >= bytes.length) { bytes = null; c.close(); }
+          };
+          if (bytes) return next();
+          return res.arrayBuffer().then(function (b) { bytes = new Uint8Array(b); next(); });
+        },
+        cancel: function () { bytes = null; if (!res.bodyUsed) res.arrayBuffer(); }
+      }, { highWaterMark: 0 });
+    }
+    bodies.set(res, stream);
+    return stream;
+  } });
+  if (typeof g.Response === 'function' && !('body' in g.Response.prototype)) {
+    Object.defineProperty(g.Response.prototype, 'body', { configurable: true, enumerable: true,
+      get: function () { return this === g.Response.prototype ? undefined : g.__zepraResponseBody(this); } });
+  }
+
   // URLSearchParams and URL (WHATWG URL, the parts pages use): the native
   // stubs answered nothing (no relative URLs, search, searchParams, origin)
   (function () {

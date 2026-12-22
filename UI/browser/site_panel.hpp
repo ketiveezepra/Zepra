@@ -13,6 +13,7 @@ namespace SI = ZepraBrowser::SiteInfo;
 namespace NET = Zepra::Networking;
 
 static UD::SitePermissionStore g_sitePermissions;
+static void loadSiteZoom();   // page_zoom.hpp
 
 // The page's site: its host for web pages, "" for the browser's own pages
 static std::string siteOfUrl(const std::string& url) {
@@ -99,6 +100,7 @@ static bool siteBlocksCookies(const std::string& cookieDomain) {
 static void initSitePermissions() {
     g_sitePermissions = UD::SitePermissionStore(UD::profileDir() + "/site_permissions.tsv");
     g_sitePermissions.load();
+    loadSiteZoom();
     NET::getCookieManager().setChangeCallback([](const NET::Cookie& cookie, bool removed) {
         if (removed) return;
         std::lock_guard<std::mutex> lock(g_blockedCookiesMutex);

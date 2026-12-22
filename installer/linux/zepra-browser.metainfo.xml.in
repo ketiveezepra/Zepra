@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.ketiveeai.zepra-browser</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-KPL-2.0</project_license>
+  <name>Zepra Browser</name>
+  <developer id="com.ketiveeai"><name>KetiveeAI</name></developer>
+  <summary>Independent web browser by KetiveeAI</summary>
+  <description>
+    <p>
+      Zepra Browser is a web browser built from scratch by KetiveeAI, with its own
+      JavaScript engine (ZepraScript), rendering engine (NXRender) and networking
+      stack (NXNet).
+    </p>
+    <p>This is a beta release for testing and evaluation.</p>
+  </description>
+  <launchable type="desktop-id">zepra-browser.desktop</launchable>
+  <url type="homepage">https://zepra.ketivee.com</url>
+  <url type="bugtracker">https://github.com/ketiveezepra/Zepra/issues</url>
+  <releases>
+    <release version="@VERSION@" date="@DATE@" type="development"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

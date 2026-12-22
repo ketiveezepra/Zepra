@@ -5,6 +5,7 @@
  * @brief Array builtin implementation
  */
 
+#include "utils/native_stack.hpp"
 #include "builtins/array.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/list_iterator.hpp"
@@ -76,7 +77,189 @@ void sortValues(std::vector<Runtime::Value>& values, const Runtime::Value& compa
     });
 }
 
+// The methods that change their receiver, for one that is not an engine Array
+// (a proxied array of Immer, MobX or Valtio, { length: 0 }): the steps of
+// ECMA-262 23.1.3 through ordinary property access, so proxy traps run.
+class GenericArray {
+public:
+    explicit GenericArray(const Runtime::Value& self, const char* method)
+        : self_(self), vm_(Runtime::VM::current()) {
+        if (self.isNullOrUndefined()) {
+            throw Runtime::JSError("TypeError", std::string("Array.prototype.") + method + " called on null or undefined");
+        }
+        if (!self.isObject() || self.isString() || !vm_) {
+            throw Runtime::JSError("TypeError", std::string("Array.prototype.") + method + " cannot change this value");
+        }
+        const double n = vm_->getMember(self_, "length").toNumber();
+        // Every step below visits each index: a runaway length must end
+        if (n > 1e7) throw Runtime::JSError("RangeError", "Invalid array length");
+        length = n > 0 ? static_cast<size_t>(n) : 0;
+    }
+
+    Runtime::Value get(size_t i) const { return vm_->getMember(self_, std::to_string(i)); }
+    void set(size_t i, const Runtime::Value& v) { store(std::to_string(i), v); }
+    void remove(size_t i) {
+        if (!self_.asObject()->deleteProperty(std::to_string(i))) {
+            throw Runtime::JSError("TypeError", "Cannot delete property '" + std::to_string(i) + "'");
+        }
+    }
+    // Moves an element, a hole staying a hole
+    void move(size_t from, size_t to) {
+        if (self_.asObject()->has(std::to_string(from))) set(to, get(from));
+        else remove(to);
+    }
+    void setLength(size_t n) { length = n; store("length", Runtime::Value::number(static_cast<double>(n))); }
+
+    size_t length = 0;
+
+private:
+    void store(const std::string& key, const Runtime::Value& v) {
+        if (!vm_->setMember(self_.asObject(), key, v, self_)) {
+            throw Runtime::JSError("TypeError", "Cannot assign to read only property '" + key + "'");
+        }
+    }
+
+    Runtime::Value self_;
+    Runtime::VM* vm_;
+};
+
+bool isEngineArray(const Runtime::Value& value) {
+    return value.isObject() && value.asObject()->isArray();
+}
+
+Runtime::Value number(size_t n) { return Runtime::Value::number(static_cast<double>(n)); }
+
+Runtime::Value genericPush(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "push");
+    for (size_t i = 0; i < info.argumentCount(); i++) a.set(a.length + i, info.argument(i));
+    a.setLength(a.length + info.argumentCount());
+    return number(a.length);
+}
+
+Runtime::Value genericPop(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "pop");
+    if (a.length == 0) {
+        a.setLength(0);
+        return Runtime::Value::undefined();
+    }
+    Runtime::Value last = a.get(a.length - 1);
+    a.remove(a.length - 1);
+    a.setLength(a.length - 1);
+    return last;
+}
+
+Runtime::Value genericShift(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "shift");
+    if (a.length == 0) {
+        a.setLength(0);
+        return Runtime::Value::undefined();
+    }
+    Runtime::Value first = a.get(0);
+    for (size_t i = 1; i < a.length; i++) a.move(i, i - 1);
+    a.remove(a.length - 1);
+    a.setLength(a.length - 1);
+    return first;
+}
+
+Runtime::Value genericUnshift(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "unshift");
+    const size_t count = info.argumentCount();
+    if (count > 0) {
+        for (size_t i = a.length; i > 0; i--) a.move(i - 1, i - 1 + count);
+        for (size_t i = 0; i < count; i++) a.set(i, info.argument(i));
+    }
+    a.setLength(a.length + count);
+    return number(a.length);
+}
+
+Runtime::Value genericReverse(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "reverse");
+    Runtime::Object* self = info.thisValue().asObject();
+    for (size_t lower = 0; lower < a.length / 2; lower++) {
+        const size_t upper = a.length - 1 - lower;
+        const bool hasLower = self->has(std::to_string(lower)), hasUpper = self->has(std::to_string(upper));
+        Runtime::Value low = a.get(lower), high = a.get(upper);
+        if (hasUpper) a.set(lower, high); else if (hasLower) a.remove(lower);
+        if (hasLower) a.set(upper, low); else if (hasUpper) a.remove(upper);
+    }
+    return info.thisValue();
+}
+
+Runtime::Value genericFill(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "fill");
+    const size_t start = relativeIndex(info.argument(1), a.length, 0);
+    const size_t end = relativeIndex(info.argument(2), a.length, a.length);
+    for (size_t i = start; i < end; i++) a.set(i, info.argument(0));
+    return info.thisValue();
+}
+
+Runtime::Value genericSort(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "sort");
+    Runtime::Object* self = info.thisValue().asObject();
+    // In an engine array: the collector must see the values while a compare
+    // function runs
+    auto* present = Runtime::collectable(new Runtime::Array());
+    for (size_t i = 0; i < a.length; i++) {
+        if (self->has(std::to_string(i))) present->push(a.get(i));
+    }
+    std::vector<Runtime::Value> values = present->elements();
+    sortValues(values, info.argument(0));
+    for (size_t i = 0; i < values.size(); i++) a.set(i, values[i]);
+    for (size_t i = values.size(); i < a.length; i++) a.remove(i);
+    return info.thisValue();
+}
+
+Runtime::Value genericCopyWithin(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "copyWithin");
+    size_t to = relativeIndex(info.argument(0), a.length, 0);
+    size_t from = relativeIndex(info.argument(1), a.length, 0);
+    const size_t end = relativeIndex(info.argument(2), a.length, a.length);
+    if (from >= end) return info.thisValue();
+    const size_t count = std::min(end - from, a.length - to);
+    const bool backwards = from < to && to < from + count;
+    for (size_t i = 0; i < count; i++) {
+        const size_t k = backwards ? count - 1 - i : i;
+        a.move(from + k, to + k);
+    }
+    return info.thisValue();
+}
+
+Runtime::Value genericSplice(const Runtime::FunctionCallInfo& info) {
+    GenericArray a(info.thisValue(), "splice");
+    const size_t start = relativeIndex(info.argument(0), a.length, 0);
+    const size_t items = info.argumentCount() > 2 ? info.argumentCount() - 2 : 0;
+    size_t removing = 0;
+    if (info.argumentCount() == 1) {
+        removing = a.length - start;
+    } else if (info.argumentCount() > 1) {
+        const double d = info.argument(1).toNumber();
+        if (d > 0) removing = static_cast<size_t>(std::min(std::floor(d), static_cast<double>(a.length - start)));
+    }
+    auto* removed = Runtime::collectable(new Runtime::Array());
+    for (size_t i = 0; i < removing; i++) removed->push(a.get(start + i));
+    const size_t length = a.length, end = length - removing + items;
+    if (items < removing) {
+        for (size_t i = start; i < length - removing; i++) a.move(i + removing, i + items);
+        for (size_t i = length; i > end; i--) a.remove(i - 1);
+    } else if (items > removing) {
+        for (size_t i = length - removing; i > start; i--) a.move(i - 1 + removing, i - 1 + items);
+    }
+    for (size_t i = 0; i < items; i++) a.set(start + i, info.argument(i + 2));
+    a.setLength(end);
+    return Runtime::Value::object(removed);
+}
+
 } // namespace
+
+bool ArrayBuiltin::isArrayObject(Runtime::Object* object) {
+    for (int depth = 0; depth < 100 && object; depth++) {
+        auto* proxy = dynamic_cast<Runtime::Proxy*>(object);
+        if (!proxy) break;
+        object = proxy->target();
+        if (!object) throw Runtime::JSError("TypeError", "Cannot perform 'IsArray' on a proxy that has been revoked");
+    }
+    return object && dynamic_cast<Runtime::Array*>(object) != nullptr;
+}
 
 // Array.isArray(value)
 Runtime::Value ArrayBuiltin::isArray(const Runtime::FunctionCallInfo& info) {
@@ -92,14 +275,7 @@ Runtime::Value ArrayBuiltin::isArray(const Runtime::FunctionCallInfo& info) {
     // A Proxy is an array when its target is (Vue's reactive arrays). Host
     // objects such as element.style share the Proxy object type without
     // being one, so the class is checked
-    Runtime::Object* object = arg.asObject();
-    for (int depth = 0; depth < 100; depth++) {
-        auto* proxy = dynamic_cast<Runtime::Proxy*>(object);
-        if (!proxy) break;
-        object = proxy->target();
-        if (!object) throw Runtime::JSError("TypeError", "Cannot perform 'IsArray' on a proxy that has been revoked");
-    }
-    return Runtime::Value::boolean(object && dynamic_cast<Runtime::Array*>(object) != nullptr);
+    return Runtime::Value::boolean(isArrayObject(arg.asObject()));
 }
 
 // Array.from(arrayLike, mapFn?, thisArg?)
@@ -159,6 +335,7 @@ Runtime::Value ArrayBuiltin::of(const Runtime::FunctionCallInfo& info) {
 
 // push(...items) - returns new length
 Runtime::Value ArrayBuiltin::push(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericPush(info);
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
         return Runtime::Value::undefined();
@@ -178,6 +355,7 @@ Runtime::Value ArrayBuiltin::push(const Runtime::FunctionCallInfo& info) {
 
 // pop() - returns removed element
 Runtime::Value ArrayBuiltin::pop(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericPop(info);
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
         return Runtime::Value::undefined();
@@ -193,6 +371,7 @@ Runtime::Value ArrayBuiltin::pop(const Runtime::FunctionCallInfo& info) {
 
 // shift() - removes first element
 Runtime::Value ArrayBuiltin::shift(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericShift(info);
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
         return Runtime::Value::undefined();
@@ -208,6 +387,7 @@ Runtime::Value ArrayBuiltin::shift(const Runtime::FunctionCallInfo& info) {
 
 // unshift(...items) - adds to beginning
 Runtime::Value ArrayBuiltin::unshift(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericUnshift(info);
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
         return Runtime::Value::undefined();
@@ -344,6 +524,8 @@ Runtime::Value ArrayBuiltin::join(const Runtime::FunctionCallInfo& info) {
         return Runtime::Value::string(Runtime::collectable(new Runtime::String("")));
     }
     
+    if (Utils::nativeStackLow()) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
+
     std::string separator = ",";
     if (!info.argument(0).isUndefined()) separator = info.argument(0).toString();
 
@@ -369,6 +551,7 @@ Runtime::Value ArrayBuiltin::join(const Runtime::FunctionCallInfo& info) {
 
 // reverse()
 Runtime::Value ArrayBuiltin::reverse(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericReverse(info);
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject()) {
         return thisVal;
@@ -385,6 +568,7 @@ Runtime::Value ArrayBuiltin::reverse(const Runtime::FunctionCallInfo& info) {
 
 // fill(value, start?, end?)
 Runtime::Value ArrayBuiltin::fill(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericFill(info);
     Runtime::Value thisVal = info.thisValue();
     if (!thisVal.isObject() || info.argumentCount() < 1) {
         return thisVal;
@@ -808,6 +992,8 @@ Runtime::Value ArrayBuiltin::flat(const Runtime::FunctionCallInfo& info) {
     
     std::function<void(Runtime::Array*, int64_t)> flattenHelper;
     flattenHelper = [&result, &flattenHelper](Runtime::Array* a, int64_t d) {
+        // Also what ends flat(Infinity) on an array that contains itself
+        if (Utils::nativeStackLow()) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
         for (size_t i = 0; i < a->length(); i++) {
             Runtime::Value elem = a->at(i);
             if (d > 0 && elem.isObject()) {
@@ -870,6 +1056,7 @@ Runtime::Value ArrayBuiltin::toSorted(const Runtime::FunctionCallInfo& info) {
 
 // sort(compareFn?) - sorts in place and returns the array
 Runtime::Value ArrayBuiltin::sort(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericSort(info);
     Runtime::Value thisVal = info.thisValue();
     Runtime::Array* arr = thisVal.isObject() ? dynamic_cast<Runtime::Array*>(thisVal.asObject()) : nullptr;
     if (!arr) return thisVal;
@@ -884,6 +1071,7 @@ Runtime::Value ArrayBuiltin::sort(const Runtime::FunctionCallInfo& info) {
 
 // splice(start, deleteCount?, ...items) - returns the removed elements
 Runtime::Value ArrayBuiltin::splice(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericSplice(info);
     Runtime::Value thisVal = info.thisValue();
     Runtime::Array* arr = thisVal.isObject() ? dynamic_cast<Runtime::Array*>(thisVal.asObject()) : nullptr;
     if (!arr) return Runtime::Value::object(Runtime::collectable(new Runtime::Array()));
@@ -933,6 +1121,7 @@ Runtime::Value ArrayBuiltin::lastIndexOf(const Runtime::FunctionCallInfo& info) 
 
 // copyWithin(target, start, end?) - copies a range inside the array
 Runtime::Value ArrayBuiltin::copyWithin(const Runtime::FunctionCallInfo& info) {
+    if (!isEngineArray(info.thisValue())) return genericCopyWithin(info);
     Runtime::Value thisVal = info.thisValue();
     Runtime::Array* arr = thisVal.isObject() ? dynamic_cast<Runtime::Array*>(thisVal.asObject()) : nullptr;
     if (!arr) return thisVal;

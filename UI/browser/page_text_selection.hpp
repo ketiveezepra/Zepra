@@ -1,5 +1,7 @@
 #pragma once
 
+// Positions here are page coordinates (PageView in zepra_browser.cpp).
+
 // Selecting text on the page with the mouse (Selection:: in
 // source/integration/page_selection.hpp does the geometry). Included once
 // into zepra_browser.cpp, after the layout callbacks and the panels.
@@ -31,6 +33,12 @@ static const SEL::WidthFn& selWidth() {
 // or a copy needs them, not on every frame.
 static const std::vector<SEL::Run>& selRuns() {
     if (g_selRunsStale && g_layoutRoot) {
+        // Painting leaves out what is off screen, so those boxes still have
+        // the place they had when last seen, or none
+        PageFrame frame = pageFrame();
+        Tab* tab = activeTab();
+        ZepraBrowser::placeBoxes(*g_layoutRoot, g_pageView.x + frame.originX, g_pageView.y + frame.originY,
+                                 tab ? tab->scrollY : 0);
         g_selRunsCache = SEL::collectRuns(*g_layoutRoot, selWidth());
         g_selRunsStale = false;
     }
@@ -68,7 +76,7 @@ static void paintPageSelection(float top, float bottom) {
     if (!hasPageSelection()) return;
     for (const auto& r : SEL::highlightRects(runs, g_selAnchor, g_selFocus, selWidth())) {
         float y1 = std::max(r.y, top), y2 = std::min(r.y + r.h, bottom);
-        if (y2 > y1 && r.w > 0) gfx::rect(r.x, y1, r.w, y2 - y1, 0x3B82F6, 80);
+        if (y2 > y1 && r.w > 0) pageRect(r.x, y1, r.w, y2 - y1, 0x3B82F6, 80);
     }
 }
 

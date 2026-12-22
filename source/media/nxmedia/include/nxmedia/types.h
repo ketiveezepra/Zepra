@@ -57,6 +57,7 @@ struct Packet {
     double duration = 0;              // seconds (0 if unknown)
     bool keyframe = true;
     std::vector<uint8_t> data;
+    std::shared_ptr<const TrackInfo> config;   // streams: the decoder settings it needs, which may change
 };
 
 // Decoded audio: interleaved float samples in [-1, 1].

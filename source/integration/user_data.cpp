@@ -590,6 +590,54 @@ void SitePermissionStore::parse(const std::string& text) {
 }
 
 // ---------------------------------------------------------------------------
+// Page zoom
+// ---------------------------------------------------------------------------
+
+static constexpr int kZoomLevels[] = {30, 50, 67, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300};
+
+int nextZoomLevel(int percent, int direction) {
+    if (direction > 0) {
+        for (int level : kZoomLevels) if (level > percent) return level;
+        return kZoomLevels[std::size(kZoomLevels) - 1];
+    }
+    for (size_t i = std::size(kZoomLevels); i > 0; i--) if (kZoomLevels[i - 1] < percent) return kZoomLevels[i - 1];
+    return kZoomLevels[0];
+}
+
+void SiteZoomStore::load() { parse(readFile(path_)); }
+bool SiteZoomStore::save() const { return writeFileAtomic(path_, serialize()); }
+
+int SiteZoomStore::get(const std::string& site) const {
+    auto it = levels_.find(site);
+    return it == levels_.end() ? 100 : it->second;
+}
+
+void SiteZoomStore::set(const std::string& site, int percent) {
+    if (site.empty()) return;
+    percent = std::clamp(percent, 30, 300);
+    if (percent == 100) levels_.erase(site);
+    else levels_[site] = percent;
+}
+
+std::string SiteZoomStore::serialize() const {
+    std::string out;
+    for (const auto& [site, percent] : levels_) out += escapeField(site) + "\t" + std::to_string(percent) + "\n";
+    return out;
+}
+
+void SiteZoomStore::parse(const std::string& text) {
+    levels_.clear();
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        auto f = splitFields(line);
+        if (f.size() < 2) continue;
+        int percent = std::atoi(f[1].c_str());
+        if (percent > 0) set(f[0], percent);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------
 

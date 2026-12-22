@@ -21,6 +21,7 @@
 #include "scripting/worker_bindings.hpp"
 #include "scripting/console_format.hpp"
 #include "scripting/page_url.hpp"
+#include "scripting/request_body.hpp"
 #include "scripting/web_api_scripts.hpp"
 
 #include "builtins/boolean.hpp"
@@ -52,6 +53,7 @@
 #include <deque>
 #include <iostream>
 #include <map>
+#include <strings.h>
 #include <mutex>
 #include <random>
 #include <unordered_map>
@@ -329,15 +331,14 @@ private:
         }
         if (source->objectType() == ObjectType::Ordinary) {
             // Blob and File are script objects (script_context.cpp's shims)
-            Value text = source->get("__text");
-            if (text.isString()) {
+            std::string blobBytes;
+            if (readBlobBytes(source, blobBytes)) {
                 std::string ctor = constructorName(source);
                 if (ctor == "Blob" || ctor == "File") {
                     uint32_t i = reserve(SNode::Kind::Blob, source);
                     SNode& n = out_.nodes[i];
-                    n.text = text.toString();
+                    n.text = std::move(blobBytes);
                     n.text2 = source->get("type").isString() ? source->get("type").toString() : "";
-                    n.number = source->get("size").isNumber() ? source->get("size").asNumber() : 0;
                     n.isFile = ctor == "File";
                     if (n.isFile) {
                         n.text3 = source->get("name").toString();
@@ -462,9 +463,7 @@ private:
             auto* blob = new Object();
             blob->setPrototype(realmPrototype(vm_, n.isFile ? "File" : "Blob"));
             remember(index, blob);
-            blob->set("__text", str(n.text));
-            blob->set("size", Value::number(n.number));
-            blob->set("type", str(n.text2));
+            setBlobBytes(vm_, blob, n.text, n.text2);
             if (n.isFile) {
                 blob->set("name", str(n.text3));
                 blob->set("lastModified", Value::number(static_cast<double>(n.offset)));
@@ -580,16 +579,14 @@ bool decodeDataUrl(const std::string& url, std::string& body, std::string& media
     return true;
 }
 
-/// The text of the Blob a blob: URL names in `vm`'s registry (URL.createObjectURL)
+/// The bytes of the Blob a blob: URL names in `vm`'s registry (URL.createObjectURL)
 bool readBlobUrl(VM* vm, const std::string& url, std::string& text, std::string& type) {
     if (!vm) return false;
     Value registry = vm->getGlobal("__zepraBlobRegistry");
     if (!registry.isObject()) return false;
     Value blob = registry.asObject()->get(stripFragment(url));
     if (!blob.isObject()) return false;
-    Value body = blob.asObject()->get("__text");
-    if (!body.isString()) return false;
-    text = body.toString();
+    if (!readBlobBytes(blob.asObject(), text)) return false;
     Value t = blob.asObject()->get("type");
     type = t.isString() ? t.toString() : "";
     return true;
@@ -605,27 +602,6 @@ std::string resolveAgainst(const std::string& base, const std::string& fallback,
     }
     PageUrl url = PageUrl::resolve(fallback, reference);
     return url.valid ? url.href() : "";
-}
-
-/// The bytes a fetch() body gives: strings as UTF-8, buffers and views as they are, Blobs their text
-std::string bodyBytes(VM* vm, const Value& body) {
-    if (body.isNullOrUndefined()) return "";
-    if (body.isObject()) {
-        Object* object = body.asObject();
-        if (auto* view = dynamic_cast<B::TypedArrayObject*>(object)) {
-            return std::string(reinterpret_cast<const char*>(view->data()), view->byteLength());
-        }
-        if (auto* buffer = dynamic_cast<B::ArrayBufferObject*>(object)) {
-            return std::string(reinterpret_cast<const char*>(buffer->data()), buffer->byteLength());
-        }
-        if (auto* view = dynamic_cast<B::DataViewObject*>(object)) {
-            return std::string(reinterpret_cast<const char*>(view->buffer()->data() + view->byteOffset()), view->byteLength());
-        }
-        Value text = object->get("__text");
-        if (text.isString()) return text.toString();
-        return vm->toPrimitiveValue(body, true).toString();
-    }
-    return body.toString();
 }
 
 /// "file:line" of the top frame of an error's stack, when it has one
@@ -945,8 +921,8 @@ const char* const kWorkerScopeScript = R"JS(
     this.type = 'default'; this.url = ''; this.redirected = false; this.bodyUsed = false;
     var bytes = bytesOf(body);
     if (bytes) hidden(this, '__bytes', bytes);
-    else if (body && typeof body.__text === 'string') {
-      hidden(this, '__text', body.__text);
+    else if (body && typeof Blob === 'function' && body instanceof Blob) {
+      hidden(this, '__bytes', body.__blobBytes);
       if (body.type && !this.headers.has('content-type')) this.headers.set('content-type', body.type);
     } else {
       hidden(this, '__text', body === undefined || body === null ? '' : String(body));
@@ -971,7 +947,7 @@ const char* const kWorkerScopeScript = R"JS(
     arrayBuffer: function () {
       var used = consume(this, 'arrayBuffer'); if (used) return used;
       if (this.__native) return Promise.resolve(this.__native.buffer());
-      if (this.__bytes) return Promise.resolve(this.__bytes.buffer.slice(0));
+      if (this.__bytes) return Promise.resolve(new Uint8Array(this.__bytes).buffer);
       return Promise.resolve(new TextEncoder().encode(this.__text).buffer);
     },
     bytes: function () { return this.arrayBuffer().then(function (b) { return new Uint8Array(b); }); },
@@ -991,11 +967,7 @@ const char* const kWorkerScopeScript = R"JS(
     }
   });
   Object.defineProperty(Response.prototype, 'body', { configurable: true, get: function () {
-    if (typeof ReadableStream !== 'function') return null;
-    var res = this;
-    return new ReadableStream({ start: function (c) {
-      res.arrayBuffer().then(function (b) { c.enqueue(new Uint8Array(b)); c.close(); }, function (e) { c.error(e); });
-    } });
+    return __zepraResponseBody(this);
   } });
   Response.error = function () { var r = makeResponse({ status: 0, statusText: '', headers: [], url: '', text: function () { return ''; }, buffer: function () { return new ArrayBuffer(0); } }); r.type = 'error'; return r; };
   Response.json = function (data, init) { init = init || {}; var h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { status: init.status, statusText: init.statusText, headers: h }); };
@@ -1869,7 +1841,14 @@ void WorkerHost::installNatives(WorkerInstance& w) {
                                          pair.asObject()->get(static_cast<uint32_t>(1)).toString());
             }
         }
-        if (args.size() > 3) req.body = bodyBytes(w.vm.get(), args[3]);
+        if (args.size() > 3) {
+            std::string contentType;
+            extractBody(w.vm.get(), args[3], req.body, contentType);
+            const bool named = std::any_of(req.headers.begin(), req.headers.end(), [](const auto& header) {
+                return header.first.size() == 12 && strcasecmp(header.first.c_str(), "content-type") == 0;
+            });
+            if (!named && !contentType.empty()) req.headers.emplace_back("content-type", contentType);
+        }
         return req;
     };
     defineMethod(w.hooks, "fetch", 5, [this, worker, request](Context*, const std::vector<Value>& args) -> Value {

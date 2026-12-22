@@ -38,6 +38,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 #include "browser/user_agent.hpp"
 #include "browser/data_url.hpp"
@@ -96,8 +98,10 @@
 #include "page_styles.hpp"
 #include "media_environment.hpp"
 #include "user_data.hpp"
+#include "crash_log.hpp"
 #include "downloads.hpp"
 #include "updater.hpp"
+#include "page_find.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "version.h"
@@ -195,13 +199,29 @@ int g_width = 1920;
 int g_height = 1080;
 static float g_mouseX = 0, g_mouseY = 0;
 
+// Page zoom. The page is laid out, painted and hit-tested in CSS pixels
+// around the content area's top left (x, y); the drawing callbacks turn those
+// into window pixels, and the mouse handlers turn the pointer into them.
+struct PageView {
+    float zoom = 1, x = 0, y = 0;
+    float toWindowX(float px) const { return x + (px - x) * zoom; }
+    float toWindowY(float py) const { return y + (py - y) * zoom; }
+    float toPageX(float wx) const { return x + (wx - x) / zoom; }
+    float toPageY(float wy) const { return y + (wy - y) / zoom; }
+};
+static PageView g_pageView;
+static bool g_clampScroll = false;      // the page may now be shorter than its scroll position
+static bool g_pageFullscreen = false;   // F11: the page has the whole window
+static bool g_topBarRevealed = false;   // ...and the top bar is shown over it
+
 // Forward Declarations
 /// The body of a POST navigation (a form with method="post")
 struct NavigationPost {
     std::string body;
     std::string contentType;
 };
-void onNavigate(const std::string& input, const NavigationPost* post = nullptr);
+/// `initiator`: the URL of the page whose link, form or script asks; empty for the user
+void onNavigate(const std::string& input, const NavigationPost* post = nullptr, const std::string& initiator = {});
 static bool g_mouseDown = false;
 
 // X11 cursors
@@ -291,7 +311,6 @@ struct Tab {
     std::string pageContent;
     std::string loadError;
     float scrollY = 0;  // Scroll position per tab
-    float zoomLevel = 1.0f;  // Zoom level (1.0 = 100%)
     
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
@@ -313,6 +332,7 @@ struct Tab {
     std::unique_ptr<CSSEngine> cssEngine;
     std::unique_ptr<ZepraBrowser::LayoutBox> layoutRoot;
     std::unique_ptr<ScriptContext> scriptContext;  // paused while the tab is in the background
+    bool changedInBackground = false; // its scripts ran there (picture-in-picture): lay out again when shown
     bool hasRenderedContent = false;  // true if tab has been through parseWithWebCore
 
     // Unloading in the background (unloadIdleTabs)
@@ -468,14 +488,16 @@ static struct PendingSubmission {
     int tabId = -1;
     bool isPost = false;
     NavigationPost post;
+    std::string initiator;   // the page the form is on
 } g_pendingSubmission;
 // A location.href/assign/replace/reload waiting for the end of the script task
 static struct PendingScriptNavigation {
     std::string url;
     int tabId = -1;
+    std::string initiator;   // the page the script is on
 } g_pendingScriptNavigation;
 static void syncPageFocus();
-void openNewTab(const std::string& url, const NavigationPost* post = nullptr);
+void openNewTab(const std::string& url, const NavigationPost* post = nullptr, const std::string& initiator = {});
 
 // Input cursor position (for visual feedback)
 static int g_cursorBlink = 0;
@@ -562,6 +584,7 @@ static DOMElement* g_layoutOwner = nullptr;
 
 // Helper to add child (using std::list for stable pointers)
 float textWidth(const std::string& str, float size, const LayoutBox* style);
+static float pageTextWidth(const std::string& str, float size, const LayoutBox* style);
 
 static LayoutBox* addChild(LayoutBox* parent) {
     if (!parent) return nullptr;
@@ -612,7 +635,13 @@ struct HttpRequestOptions {
     std::string body;
     Zepra::WebCore::ResourceKind kind = Zepra::WebCore::ResourceKind::Other;
     int tabId = -1;   // -1: the active tab
+    std::string initiator;   // the page that asks, empty for the user: decides which cookies go with it
 };
+
+/// The initiator for requests of the page shown now; the browser's own pages act for the user
+static std::string pageInitiator() {
+    return g_currentUrl.rfind("zepra:", 0) == 0 ? std::string() : g_currentUrl;
+}
 
 // Helper to configure client matching previous curl settings
 [[maybe_unused]] static NxHttpClient* createClient() {
@@ -872,6 +901,8 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         config.verifySsl = true;  // reject untrusted or mismatched certificates
         config.userAgent = Zepra::Networking::kUserAgent;
         config.useCookies = true;
+        config.cookieContext.initiator = options.initiator;
+        config.cookieContext.topLevelNavigation = options.kind == Zepra::WebCore::ResourceKind::Document;
         
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(httpMethodFromString(options.method), url);
@@ -955,6 +986,7 @@ static void prefetchResource(const std::string& url, Zepra::WebCore::ResourceKin
     HttpRequestOptions options;
     options.kind = kind;
     options.tabId = tabId;
+    options.initiator = pageInitiator();
     fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority, [url, options, entry] {
         bool skip;
         {
@@ -1024,13 +1056,14 @@ static void fetchAsync(const std::string& url, Zepra::WebCore::ResourceKind kind
     HttpRequestOptions options;
     options.kind = kind;
     options.tabId = tabId;
+    options.initiator = pageInitiator();
     fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority,
                      [url, options, done = std::move(done)] { done(httpRequest(url, options)); });
 }
 
 HttpResponse httpGet(const std::string& url,
                      Zepra::WebCore::ResourceKind kind = Zepra::WebCore::ResourceKind::Other,
-                     int tabId = -1) {
+                     int tabId = -1, const std::string& initiator = {}) {
     HttpResponse prefetched;
     if ((kind == Zepra::WebCore::ResourceKind::Stylesheet || kind == Zepra::WebCore::ResourceKind::Script) &&
         takePrefetched(url, prefetched)) {
@@ -1039,6 +1072,7 @@ HttpResponse httpGet(const std::string& url,
     HttpRequestOptions options;
     options.kind = kind;
     options.tabId = tabId;
+    options.initiator = initiator;
     return httpRequest(url, options);
 }
 
@@ -1201,64 +1235,6 @@ std::string extractTitle(const std::string& html) {
 // Helper: Convert CSSColor to uint32
 // Helper: Convert CSSColor to uint32 - Moved to css_utils.cpp
 
-// Helper: Decode HTML entities (&#2361; &amp; &lt; etc.)
-static std::string decodeHtmlEntities(const std::string& input) {
-    std::string result;
-    result.reserve(input.size());
-    
-    for (size_t i = 0; i < input.size(); i++) {
-        if (input[i] == '&') {
-            // Find end of entity
-            size_t end = input.find(';', i);
-            if (end != std::string::npos && end - i < 12) {
-                std::string entity = input.substr(i + 1, end - i - 1);
-                
-                // Numeric entity
-                if (!entity.empty() && entity[0] == '#') {
-                    int codepoint = 0;
-                    if (entity.size() > 1 && (entity[1] == 'x' || entity[1] == 'X')) {
-                        // Hex: &#x1F600;
-                        codepoint = std::stoi(entity.substr(2), nullptr, 16);
-                    } else {
-                        // Decimal: &#2361;
-                        codepoint = std::stoi(entity.substr(1));
-                    }
-                    
-                    // Convert codepoint to UTF-8
-                    if (codepoint < 0x80) {
-                        result += (char)codepoint;
-                    } else if (codepoint < 0x800) {
-                        result += (char)(0xC0 | (codepoint >> 6));
-                        result += (char)(0x80 | (codepoint & 0x3F));
-                    } else if (codepoint < 0x10000) {
-                        result += (char)(0xE0 | (codepoint >> 12));
-                        result += (char)(0x80 | ((codepoint >> 6) & 0x3F));
-                        result += (char)(0x80 | (codepoint & 0x3F));
-                    } else {
-                        result += (char)(0xF0 | (codepoint >> 18));
-                        result += (char)(0x80 | ((codepoint >> 12) & 0x3F));
-                        result += (char)(0x80 | ((codepoint >> 6) & 0x3F));
-                        result += (char)(0x80 | (codepoint & 0x3F));
-                    }
-                    i = end;
-                    continue;
-                }
-                // Named entities
-                else if (entity == "amp") { result += '&'; i = end; continue; }
-                else if (entity == "lt") { result += '<'; i = end; continue; }
-                else if (entity == "gt") { result += '>'; i = end; continue; }
-                else if (entity == "quot") { result += '"'; i = end; continue; }
-                else if (entity == "apos") { result += '\''; i = end; continue; }
-                else if (entity == "nbsp") { result += ' '; i = end; continue; }
-                else if (entity == "copy") { result += "©"; i = end; continue; }
-                else if (entity == "reg") { result += "®"; i = end; continue; }
-            }
-        }
-        result += input[i];
-    }
-    return result;
-}
-
 // Forward declaration for buildLayoutFromDOM
 void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink = false, 
                         const std::string& linkHref = "", const std::string& linkTarget = "");
@@ -1280,7 +1256,7 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
         case CU::Vw:      return {css.value, LL::Unit::Vw};
         case CU::Vh:      return {css.value, LL::Unit::Vh};
         // Absolute units and the others (ch, ex, vmin, vmax) resolve here
-        default:          return LL::px(css.toPx(16.0f, 16.0f, (float)g_width, (float)g_height, 0));
+        default:          return LL::px(css.toPx(16.0f, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0));
     }
 }
 
@@ -1291,7 +1267,7 @@ static void applyClipRect(ZepraBrowser::LayoutBox* box, const Zepra::WebCore::CS
     if (!box->hasClipRect) return;
     auto px = [&](const Zepra::WebCore::CSSLength& l) {
         if (l.isAuto()) return std::numeric_limits<float>::quiet_NaN();
-        return l.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        return l.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
     };
     box->clipTop = px(style.clipTop);
     box->clipRight = px(style.clipRight);
@@ -1471,7 +1447,7 @@ static void loadPageWebFonts() {
     // pumpPageFonts() downloaded the fonts in the background; a source it
     // did not foresee (a face's fallback src) is fetched here
     const std::unordered_map<std::string, HttpResponse>* downloaded = pageFontDownloads();
-    auto fetch = [tabId, downloaded](const std::vector<std::string>& urls) {
+    auto fetch = [tabId, downloaded, initiator = pageInitiator()](const std::vector<std::string>& urls) {
         std::vector<std::future<HttpResponse>> inFlight;
         for (const auto& url : urls) {
             const HttpResponse* have = nullptr;
@@ -1485,10 +1461,11 @@ static void loadPageWebFonts() {
                 inFlight.push_back(ready.get_future());
                 continue;
             }
-            inFlight.push_back(std::async(std::launch::async, [url, tabId] {
+            inFlight.push_back(std::async(std::launch::async, [url, tabId, initiator] {
                 HttpRequestOptions options;
                 options.kind = Zepra::WebCore::ResourceKind::Font;
                 options.tabId = tabId;
+                options.initiator = initiator;
                 return httpRequest(url, options);
             }));
         }
@@ -1522,7 +1499,7 @@ static void setBackgroundImage(LayoutBox* box, const CSSComputedStyle& style) {
     }
     std::string url = ZepraBrowser::cssUrl(style.backgroundImage);
     if (url.empty()) return;
-    ZepraBrowser::g_lazyImageLoader.queueBackground(box, resolveUrl(g_currentUrl, url), g_activeTabId);
+    ZepraBrowser::g_lazyImageLoader.queueBackground(box, resolveUrl(g_currentUrl, url), g_activeTabId, pageInitiator());
 }
 
 // The natural size an SVG states (width/height, else its viewBox), or 0
@@ -1581,7 +1558,7 @@ static void setMaskImage(LayoutBox* box, const CSSComputedStyle& style) {
         }
         return;
     }
-    ZepraBrowser::g_lazyImageLoader.queueMask(box, resolveUrl(g_currentUrl, url), g_activeTabId);
+    ZepraBrowser::g_lazyImageLoader.queueMask(box, resolveUrl(g_currentUrl, url), g_activeTabId, pageInitiator());
 }
 
 // Helper: Polyfill CSS shorthands (background -> background-color, etc.)
@@ -2132,7 +2109,7 @@ void parseWithWebCore(const std::string& html) {
     }();
     if (parseWhole) {
         HTMLParser parser;
-        load.document = parser.parse(html);
+        load.document = parser.parse(html, true);
     } else {
         load.parser = std::make_unique<Zepra::WebCore::HTMLDocumentParser>(html);
         load.parser->pump();
@@ -2143,7 +2120,7 @@ void parseWithWebCore(const std::string& html) {
             // The preload scan and the render-blocking sheets look at the
             // whole page, as a browser's preload scanner does
             HTMLParser lookahead;
-            load.lookahead = lookahead.parse(html);
+            load.lookahead = lookahead.parse(html, true);
         }
     }
     if (!load.document) {
@@ -2329,6 +2306,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             options.body = request.body;
             options.kind = request.xhr ? Zepra::WebCore::ResourceKind::Xhr : Zepra::WebCore::ResourceKind::Fetch;
             options.tabId = pageTabId;
+            options.initiator = request.initiator;
             std::string url = resolveUrl(g_currentUrl, request.url);
             std::thread([url, options, done = std::move(done)]() mutable {
                 HttpResponse http = httpRequest(url, options);
@@ -2349,14 +2327,14 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         std::string action = resolveUrl(pageUrl, form.action.empty() ? pageUrl : form.action);
         if (form.method == "post") {
             // The action URL as it is (its query stays), the data in the body
-            g_pendingSubmission = {action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}};
+            g_pendingSubmission = {action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}, pageInitiator()};
             return;
         }
         if (form.method != "get") {
             std::cout << "[Form] " << form.method << " submissions are not supported yet: " << action << std::endl;
             return;
         }
-        g_pendingSubmission = {Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId};
+        g_pendingSubmission = {Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId, false, {}, pageInitiator()};
     });
 
     // location.href = ..., assign/replace/reload load once the script task is
@@ -2373,7 +2351,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             return;
         }
         // replace() has no history entry to replace yet: it loads like assign()
-        g_pendingScriptNavigation = {request.url, pageTabId};
+        g_pendingScriptNavigation = {request.url, pageTabId, pageInitiator()};
     });
 
     // Wire alert/confirm/prompt handlers
@@ -2890,8 +2868,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
         box->flexWrap = style.flexWrap;
         box->wrapReverse = style.wrapReverse;
 
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
 
         // justify-content
         switch (style.justifyContent) {
@@ -2923,8 +2901,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
                style.display == DisplayValue::InlineGrid) {
         box->type = LayoutType::Grid;
         using namespace Zepra::WebCore;
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
         box->gridTemplateColumns = style.gridTemplateColumns;
         box->gridTemplateRows = style.gridTemplateRows;
         box->gridTemplateAreas = style.gridTemplateAreas;
@@ -3322,8 +3300,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 continue;
             }
             
-            // Decode HTML entities (&nbsp; &amp; etc.)
-            normalized = decodeHtmlEntities(normalized);
             if (style && !style->textTransform.empty())
                 normalized = ZepraBrowser::applyTextTransform(normalized, style->textTransform);
             
@@ -3516,7 +3492,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     std::string val = childElement->getAttribute("value");
                     uint32_t swatchColor = 0x000000;
                     if (!val.empty() && val[0] == '#' && val.size() >= 7) {
-                        swatchColor = (uint32_t)std::stoul(val.substr(1, 6), nullptr, 16);
+                        swatchColor = (uint32_t)std::strtoul(val.substr(1, 6).c_str(), nullptr, 16);   // 0 when it is no colour
                     }
                     colorBox->width = 32; colorBox->height = 24;
                     colorBox->bgColor = swatchColor;
@@ -3567,7 +3543,11 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     }
                     inputBox->text = value;
                     inputBox->placeholder = childElement->getAttribute("placeholder");
-                    if (inputBox->text.empty() && inputBox->placeholder.empty()) {
+                    // A picker without a value says what it picks; an empty
+                    // text field is empty
+                    if (inputBox->text.empty() && inputBox->placeholder.empty() &&
+                        (inputType == "date" || inputType == "time" || inputType == "datetime-local" ||
+                         inputType == "month" || inputType == "week")) {
                         inputBox->placeholder = inputType;
                     }
                     
@@ -3577,13 +3557,12 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         inputBox->color = cssColorToRGB(style->color);
                         inputBox->fontSize = style->fontSize > 0 ? style->fontSize : 14;
                         
-                        // Background — CSS value or UA default
-                        if (!style->backgroundColor.isTransparent()) {
+                        // White comes from the UA sheet; a page's `transparent` stays
+                        inputBox->hasBgColor = !style->backgroundColor.isTransparent();
+                        if (inputBox->hasBgColor) {
                             inputBox->bgColor = cssColorToRGB(style->backgroundColor);
-                        } else {
-                            inputBox->bgColor = 0xFFFFFF;
+                            inputBox->bgAlpha = style->backgroundColor.a;
                         }
-                        inputBox->hasBgColor = true;
                         
                         // Padding — always use CSS values (padding:0 from * reset is valid)
                         inputBox->paddingTop = style->paddingTop.value;
@@ -3614,7 +3593,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->width.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->width = style->width.value;
                             else
-                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, g_width, g_height, 0);
+                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
                         } else {
                             std::string sizeAttr = childElement->getAttribute("size");
                             if (!sizeAttr.empty()) {
@@ -3633,7 +3612,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         // Max-width constraint (e.g. max-width: 90vw)
                         if (!style->maxWidth.isAuto() && style->maxWidth.value > 0) {
                             inputBox->cssMaxWidth = cssToLayout(style->maxWidth);
-                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, g_width, g_height, 0);
+                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
                             if (maxW > 0 && inputBox->width > maxW)
                                 inputBox->width = maxW;
                         }
@@ -3644,7 +3623,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->height.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->height = style->height.value;
                             else
-                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, g_width, g_height, 0);
+                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
                         } else {
                             inputBox->height = inputBox->fontSize + inputBox->paddingTop + inputBox->paddingBottom +
                                                inputBox->borderTop + inputBox->borderBottom;
@@ -3779,9 +3758,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 const CSSComputedStyle* style = g_cssEngine->getComputedStyle(childElement);
                 selBox->fontSize = style && style->fontSize > 0 ? style->fontSize : 14;
                 selBox->color = style ? cssColorToRGB(style->color) : 0x1D2330;
-                selBox->bgColor = style && !style->backgroundColor.isTransparent() ? cssColorToRGB(style->backgroundColor)
-                                                                                 : 0xFFFFFF;
-                selBox->hasBgColor = true;
+                // White comes from the UA sheet; a page's `transparent` stays
+                selBox->hasBgColor = !style || !style->backgroundColor.isTransparent();
+                selBox->bgColor = style && selBox->hasBgColor ? cssColorToRGB(style->backgroundColor) : 0xFFFFFF;
+                if (style && selBox->hasBgColor) selBox->bgAlpha = style->backgroundColor.a;
                 selBox->paddingTop = style && style->paddingTop.value > 0 ? style->paddingTop.value : 3;
                 selBox->paddingBottom = style && style->paddingBottom.value > 0 ? style->paddingBottom.value : 3;
                 selBox->paddingLeft = style && style->paddingLeft.value > 0 ? style->paddingLeft.value : 6;
@@ -3794,9 +3774,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 // As wide as its longest option, as tall as a line
                 float widest = 0;
                 for (DOMElement* option : Zepra::WebCore::selectOptions(childElement)) {
-                    widest = std::max(widest, textWidth(Zepra::WebCore::optionLabel(option), selBox->fontSize, selBox));
+                    widest = std::max(widest, pageTextWidth(Zepra::WebCore::optionLabel(option), selBox->fontSize, selBox));
                 }
-                widest = std::max(widest, textWidth(displayText, selBox->fontSize, selBox));
+                widest = std::max(widest, pageTextWidth(displayText, selBox->fontSize, selBox));
                 selBox->width = widest + selBox->paddingLeft + selBox->paddingRight + 2 * border;
                 if (style && !style->width.isAuto() && style->width.value > 0 &&
                     style->width.unit == Zepra::WebCore::CSSLength::Unit::Px) {
@@ -3811,7 +3791,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 line.fontSize = selBox->fontSize;
                 line.color = selBox->color;
                 line.bgColor = selBox->bgColor;
-                line.hasBgColor = true;
+                line.hasBgColor = selBox->hasBgColor;
                 g_styledLines.push_back(line);
                 continue;
             }
@@ -3832,22 +3812,25 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 if (style) {
                     taBox->fontSize = style->fontSize;
                     taBox->color = cssColorToRGB(style->color);
-                    if (!style->backgroundColor.isTransparent())
+                    taBox->hasBgColor = !style->backgroundColor.isTransparent();
+                    if (taBox->hasBgColor) {
                         taBox->bgColor = cssColorToRGB(style->backgroundColor);
-                    else
-                        taBox->bgColor = 0x1E1E1E;
-                    taBox->hasBgColor = true;
-                    taBox->paddingTop = style->paddingTop.value > 0 ? style->paddingTop.value : 8;
-                    taBox->paddingBottom = style->paddingBottom.value > 0 ? style->paddingBottom.value : 8;
-                    taBox->paddingLeft = style->paddingLeft.value > 0 ? style->paddingLeft.value : 8;
-                    taBox->paddingRight = style->paddingRight.value > 0 ? style->paddingRight.value : 8;
-                    taBox->borderRadius = style->borderTopLeftRadius > 0 ? style->borderTopLeftRadius : 4;
-                    taBox->borderTop = style->borderTopWidth > 0 ? style->borderTopWidth : 1;
+                        taBox->bgAlpha = style->backgroundColor.a;
+                    }
+                    taBox->paddingTop = style->paddingTop.value;
+                    taBox->paddingBottom = style->paddingBottom.value;
+                    taBox->paddingLeft = style->paddingLeft.value;
+                    taBox->paddingRight = style->paddingRight.value;
+                    taBox->borderRadius = style->borderTopLeftRadius;
+                    taBox->borderTop = style->borderTopWidth;
+                    taBox->borderRight = style->borderRightWidth;
+                    taBox->borderBottom = style->borderBottomWidth;
+                    taBox->borderLeft = style->borderLeftWidth;
                     taBox->borderColor = cssColorToRGB(style->borderTopColor);
                 } else {
                     taBox->fontSize = 14;
-                    taBox->color = 0xCCCCCC;
-                    taBox->bgColor = 0x1E1E1E;
+                    taBox->color = 0x333333;
+                    taBox->bgColor = 0xFFFFFF;
                     taBox->hasBgColor = true;
                     taBox->paddingTop = 8; taBox->paddingBottom = 8;
                     taBox->paddingLeft = 8; taBox->paddingRight = 8;
@@ -3862,7 +3845,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     try { rows = std::stoi(childElement->getAttribute("rows")); } catch (...) {}
                 }
                 taBox->width = 300;
-                taBox->height = rows * (taBox->fontSize + 4) + taBox->paddingTop + taBox->paddingBottom;
+                taBox->height = std::clamp(rows, 1, 1000) * (taBox->fontSize + 4) + taBox->paddingTop + taBox->paddingBottom;
+                // The page's own size wins over rows and the default width
+                if (style && !style->width.isAuto() && style->width.value > 0) taBox->cssWidth = cssToLayout(style->width);
+                if (style && !style->height.isAuto() && style->height.value > 0) taBox->cssHeight = cssToLayout(style->height);
                 
                 StyledTextLine line;
                 line.text = taBox->text;
@@ -3871,7 +3857,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 line.inputType = "textarea";
                 line.color = taBox->color;
                 line.bgColor = taBox->bgColor;
-                line.hasBgColor = true;
+                line.hasBgColor = taBox->hasBgColor;
                 g_styledLines.push_back(line);
                 continue;
             }
@@ -3898,7 +3884,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         imgBox->color = 0xAAAAAA;
                     }
 
-                    ZepraBrowser::g_lazyImageLoader.queueImage(imgBox, src, 0, g_activeTabId);
+                    ZepraBrowser::g_lazyImageLoader.queueImage(imgBox, src, 0, g_activeTabId, pageInitiator());
                 }
                 continue;
             }
@@ -4307,20 +4293,22 @@ static void cachedRaster(const std::string& cacheKey, int pw, int ph, const NXRe
 }
 
 // A gradient background (gradient_raster.cpp)
-void gradientBackground(float x, float y, const ZepraBrowser::GradientBackground& bg) {
+void gradientBackground(float x, float y, const ZepraBrowser::GradientBackground& bg, float zoom = 1) {
     int pw = 0, ph = 0;
     ZepraBrowser::gradientPixelSize(bg.width, bg.height, pw, ph);
     cachedRaster("grad|" + ZepraBrowser::gradientBackgroundKey(bg, pw, ph), pw, ph,
-                 NXRender::Rect(x, y, bg.width, bg.height),
+                 NXRender::Rect(x, y, bg.width * zoom, bg.height * zoom),
                  [&](std::vector<uint8_t>& rgba) { return ZepraBrowser::rasterizeGradientBackground(bg, pw, ph, rgba); });
 }
 
 // One box-shadow (box_shadow.cpp)
-void boxShadow(float x, float y, const ZepraBrowser::ShadowBox& box, const ZepraBrowser::BoxShadow& shadow) {
+void boxShadow(float x, float y, const ZepraBrowser::ShadowBox& box, const ZepraBrowser::BoxShadow& shadow,
+               float zoom = 1) {
     ZepraBrowser::ShadowRect r = ZepraBrowser::shadowRect(box, shadow);
     int pw = 0, ph = 0;
     ZepraBrowser::shadowPixelSize(r, pw, ph);
-    cachedRaster(ZepraBrowser::shadowKey(box, shadow, pw, ph), pw, ph, NXRender::Rect(x + r.x, y + r.y, r.width, r.height),
+    cachedRaster(ZepraBrowser::shadowKey(box, shadow, pw, ph), pw, ph, 
+                 NXRender::Rect(x + r.x * zoom, y + r.y * zoom, r.width * zoom, r.height * zoom),
                  [&](std::vector<uint8_t>& rgba) { return ZepraBrowser::rasterizeShadow(box, shadow, pw, ph, rgba); });
 }
 
@@ -4543,6 +4531,47 @@ float textWidth(const std::string& str, float size = 14.0f, const LayoutBox* sty
     return str.length() * (size * 0.6f);
 }
 
+// Page text: drawn with glyphs of the zoomed size, and measured with the same
+// ones, so that lines break where they are drawn to end
+static float zoomedFontSize(float size) {
+    return g_pageView.zoom == 1 ? size : std::max(1.0f, std::round(size * g_pageView.zoom));
+}
+
+static void pageText(const std::string& str, float x, float y, uint32_t c, float size, const LayoutBox* style) {
+    const float zoom = g_pageView.zoom;
+    if (zoom == 1) return text(str, x, y, c, size, style);
+    x = g_pageView.toWindowX(x);
+    y = g_pageView.toWindowY(y);
+    auto* font = fontFor(zoomedFontSize(size), style);
+    if (!font) return;
+    if (!style) return text(str, x, y, c, zoomedFontSize(size));
+    const float letter = style->letterSpacing * zoom, word = style->wordSpacing * zoom;
+    const float opacity = std::clamp(style->paintOpacity, 0.0f, 1.0f);
+    const uint8_t fillAlpha = (uint8_t)std::lround(style->colorAlpha * opacity);
+    if (fillAlpha > 0) font->drawText(str, x, y, R(c), G(c), B(c), letter, word, fillAlpha);
+    if (style->textStrokeWidth > 0) {
+        const uint32_t sc = style->textStrokeColor;
+        font->drawTextStroke(str, x, y, R(sc), G(sc), B(sc), (uint8_t)std::lround(style->textStrokeAlpha * opacity),
+                             style->textStrokeWidth * zoom, letter, word);
+    }
+}
+
+static float pageTextWidth(const std::string& str, float size, const LayoutBox* style) {
+    const float zoom = g_pageView.zoom;
+    if (zoom == 1) return textWidth(str, size, style);
+    auto* font = fontFor(zoomedFontSize(size), style);
+    if (!font) return textWidth(str, size, style);
+    return font->measureText(str, style ? style->letterSpacing * zoom : 0, style ? style->wordSpacing * zoom : 0) / zoom;
+}
+
+// A rectangle given in page coordinates
+static NXRender::Rect zoomed(float x, float y, float w, float h) {
+    return NXRender::Rect(g_pageView.toWindowX(x), g_pageView.toWindowY(y), w * g_pageView.zoom, h * g_pageView.zoom);
+}
+static void pageRect(float x, float y, float w, float h, uint32_t color, uint8_t alpha = 255) {
+    g_nxGpu.fillRect(zoomed(x, y, w, h), NXRender::Color(color).withAlpha(alpha));
+}
+
 // ============================================================================
 // DEVTOOLS BRIDGE: the panel draws with the gfx helpers and reads the active page
 // ============================================================================
@@ -4594,7 +4623,9 @@ static ZepraBrowser::Media::Painter mediaPainter() {
     return p;
 }
 
+static void keepPictureInPicture();   // picture_in_picture.hpp
 static void mediaFrameStart() {
+    keepPictureInPicture();
     auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
     if (media) media->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
     g_mediaControls.beginFrame(media, steadyMs() / 1000.0);
@@ -4633,31 +4664,34 @@ void svg(const std::string& name, float x, float y, float sz, uint32_t c) {
 
 // Setup layout engine callbacks
 static void layout_gfx_rect(float x, float y, float w, float h, uint32_t color) {
-    gfx::rect(x, y, w, h, color);
+    pageRect(x, y, w, h, color);
 }
 
 static void layout_gfx_border(float x, float y, float w, float h, uint32_t color, float thickness) {
-    gfx::border(x, y, w, h, thickness, color);
+    NXRender::Rect at = zoomed(x, y, w, h);
+    gfx::border(at.x, at.y, at.width, at.height, thickness * g_pageView.zoom, color);
 }
 
 static void layout_gfx_texture(float x, float y, float w, float h, uint32_t textureId) {
     // An animated GIF's box holds its first frame; draw the frame due now
-    gfx::texture(x, y, w, h, ZepraBrowser::g_lazyImageLoader.currentFrame(textureId));
+    g_nxGpu.drawTexture(ZepraBrowser::g_lazyImageLoader.currentFrame(textureId), zoomed(x, y, w, h));
 }
 
 static void layout_text_render(const std::string& str, float x, float y, uint32_t c, float fontSize,
                                const LayoutBox* font) {
-    text(str, x, y, c, fontSize, font);
+    pageText(str, x, y, c, fontSize, font);
 }
 
 static float layout_text_width(const std::string& str, float fontSize, const LayoutBox* font) {
-    return textWidth(str, fontSize, font);
+    return pageTextWidth(str, fontSize, font);
 }
 
 static void layout_register_link(float x, float y, float w, float h,
                                  const std::string& href, const std::string& target) {
     LinkHitBox box;
-    box.x = x; box.y = y; box.w = w; box.h = h;
+    // In window pixels, like the pointer they are compared with
+    NXRender::Rect at = zoomed(x, y, w, h);
+    box.x = at.x; box.y = at.y; box.w = at.width; box.h = at.height;
     box.href = href; box.target = target;
     g_linkHitBoxes.push_back(box);
 }
@@ -4665,22 +4699,24 @@ static void layout_register_link(float x, float y, float w, float h,
 // Line drawing for underlines
 static void layout_gfx_line(float x1, float y1, float x2, float y2, uint32_t color, float thickness) {
     float y = std::min(y1, y2);
-    float h = std::max(thickness, 1.0f);
-    gfx::rect(x1, y, x2 - x1, h, color);
+    float h = std::max(thickness, 1.0f / g_pageView.zoom);
+    pageRect(x1, y, x2 - x1, h, color);
 }
 
 // Rounded rect callback for border-radius
 static void layout_gfx_rrect(float x, float y, float w, float h, float radius, uint32_t color, uint8_t alpha) {
-    gfx::rrect(x, y, w, h, radius, color, alpha);
+    NXRender::Rect at = zoomed(x, y, w, h);
+    gfx::rrect(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, color, alpha);
 }
 
 // Gradient callback for background-image: linear-gradient(...)
 static void layout_gfx_gradient(float x, float y, float w, float h, uint32_t c1, uint32_t c2) {
-    gfx::gradient(x, y, w, h, c1, c2);
+    NXRender::Rect at = zoomed(x, y, w, h);
+    gfx::gradient(at.x, at.y, at.width, at.height, c1, c2);
 }
 
 static void layout_gfx_hgradient(float x, float y, float w, float h, uint32_t c1, uint32_t c2) {
-    g_nxGpu.fillRectGradient(NXRender::Rect(x, y, w, h),
+    g_nxGpu.fillRectGradient(zoomed(x, y, w, h),
                              NXRender::Color(c1).withAlpha(255), NXRender::Color(c2).withAlpha(255),
                              true);
 }
@@ -4688,6 +4724,9 @@ static void layout_gfx_hgradient(float x, float y, float w, float h, uint32_t c1
 // Paints a <canvas> of the active page. Its bitmap is uploaded to a texture
 // again only when the page has drawn into it since the last upload.
 static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* canvas) {
+    // From here on in window pixels (the players' controls are not zoomed)
+    NXRender::Rect at = zoomed(x, y, w, h);
+    x = at.x; y = at.y; w = at.width; h = at.height;
     if (canvas && (canvas->tagName() == "video" || canvas->tagName() == "VIDEO" ||
                    canvas->tagName() == "audio" || canvas->tagName() == "AUDIO")) {
         g_mediaControls.paintElement(mediaPainter(), canvas, x, y, w, h);
@@ -4746,29 +4785,46 @@ static void initLayoutEngine() {
         // SVG images (<img>, data: and inline <svg>), rasterized at the box size
         [](float x, float y, float w, float h, const std::string& svgData, const std::string& svgKey,
            uint32_t currentColor) {
-            gfx::svgImage(svgKey, svgData, x, y, w, h, currentColor, false);
+            NXRender::Rect at = zoomed(x, y, w, h);
+            gfx::svgImage(svgKey, svgData, at.x, at.y, at.width, at.height, currentColor, false);
         },
         layout_gfx_hgradient
     );
     ZepraBrowser::setLayoutMaskCallback([](float x, float y, float w, float h, const std::string& svgData,
                                            const std::string& svgKey, uint32_t color, uint8_t alpha) {
-        gfx::svgMaskImage(svgKey, svgData, x, y, w, h, color, alpha);
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::svgMaskImage(svgKey, svgData, at.x, at.y, at.width, at.height, color, alpha);
     });
     ZepraBrowser::setLayoutClipCallbacks(
-        [](float x, float y, float w, float h) { g_nxGpu.pushClip(NXRender::Rect(x, y, w, h)); },
+        [](float x, float y, float w, float h) { g_nxGpu.pushClip(zoomed(x, y, w, h)); },
         [] { g_nxGpu.popClip(); });
     ZepraBrowser::setCanvasPaintCallback(layout_gfx_canvas);
     ZepraBrowser::setPolygonCallback([](const float* xy, int count, uint32_t color, uint8_t alpha) {
         std::vector<NXRender::Point> points;
         points.reserve((size_t)count);
-        for (int i = 0; i < count; i++) points.push_back(NXRender::Point(xy[2 * i], xy[2 * i + 1]));
+        for (int i = 0; i < count; i++) points.push_back(NXRender::Point(g_pageView.toWindowX(xy[2 * i]), g_pageView.toWindowY(xy[2 * i + 1])));
         g_nxGpu.fillPath(points, NXRender::Color(color).withAlpha(alpha));
     });
-    ZepraBrowser::setGradientPaintCallback(gfx::gradientBackground);
-    ZepraBrowser::setRoundedClipCallbacks(gfx::saveCorners, gfx::restoreCorners);
-    ZepraBrowser::setBlendFillCallback(gfx::blendFill);
-    ZepraBrowser::setShadowPaintCallback(gfx::boxShadow);
-    ZepraBrowser::setBackdropBlurCallback(gfx::backdropBlur);
+    ZepraBrowser::setGradientPaintCallback([](float x, float y, const ZepraBrowser::GradientBackground& bg) {
+        gfx::gradientBackground(g_pageView.toWindowX(x), g_pageView.toWindowY(y), bg, g_pageView.zoom);
+    });
+    ZepraBrowser::setRoundedClipCallbacks([](float x, float y, float w, float h, float radius) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        return gfx::saveCorners(at.x, at.y, at.width, at.height, radius * g_pageView.zoom);
+    }, gfx::restoreCorners);
+    ZepraBrowser::setBlendFillCallback([](float x, float y, float w, float h, float radius, uint32_t color, uint8_t alpha,
+                                          uint8_t mode) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::blendFill(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, color, alpha, mode);
+    });
+    ZepraBrowser::setShadowPaintCallback([](float x, float y, const ZepraBrowser::ShadowBox& box,
+                                            const ZepraBrowser::BoxShadow& shadow) {
+        gfx::boxShadow(g_pageView.toWindowX(x), g_pageView.toWindowY(y), box, shadow, g_pageView.zoom);
+    });
+    ZepraBrowser::setBackdropBlurCallback([](float x, float y, float w, float h, float radius, float blur) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::backdropBlur(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, blur * g_pageView.zoom);
+    });
     // CSS transforms: the GL modelview matrix carries every primitive and
     // glyph through them (the scissor clips are mapped by the layout engine)
     // A paint-only style change (see applyPaintOnlyChanges) drops the
@@ -4785,7 +4841,11 @@ static void initLayoutEngine() {
     ZepraBrowser::setTransformCallbacks(
         [](const float m[6]) {
             g_nxGpu.pushTransform();
-            g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
+            // The matrix is for page coordinates, and what it carries comes in
+            // window ones: only the translation changes
+            const float z = g_pageView.zoom, tx = g_pageView.x * (1 - z), ty = g_pageView.y * (1 - z);
+            g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], z * m[4] + tx - m[0] * tx - m[2] * ty,
+                                      z * m[5] + ty - m[1] * tx - m[3] * ty);
         },
         [] { g_nxGpu.popTransform(); });
     
@@ -4794,7 +4854,8 @@ static void initLayoutEngine() {
     // Register MouseHandler callbacks for text selection
     g_mouseHandler.onGetText([](float x, float y, float w, float h) -> std::string {
         if (g_layoutRoot) {
-            return ZepraBrowser::getTextInRect(*g_layoutRoot, x, y, w, h);
+            return ZepraBrowser::getTextInRect(*g_layoutRoot, g_pageView.toPageX(x), g_pageView.toPageY(y),
+                                               w / g_pageView.zoom, h / g_pageView.zoom);
         }
         return "";
     });
@@ -4834,14 +4895,23 @@ static bool g_leftSidebarExpanded = false;
 // Helper: Get current sidebar offset (for content area positioning)
 // This unifies the old g_sidebarVisible with the new left sidebar system
 inline float getSidebarOffset() {
-    if (!g_leftSidebarVisible) return 0;
+    if (!g_leftSidebarVisible || g_pageFullscreen) return 0;
     return g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
 }
 
-// Height of the page's content area: below the top bar, above the docked DevTools
-static float pageViewportHeight() {
-    return (float)g_height - TOPBAR_HEIGHT - (g_devTools.visible() ? g_devTools.height() : 0.0f);
+// Where the page starts, and down to where the browser's own bar covers the
+// window (in full screen it is shown over the page, when it is)
+static float pageTop() { return g_pageFullscreen ? 0 : TOPBAR_HEIGHT; }
+static float chromeBottom() { return g_pageFullscreen && !g_topBarRevealed ? 0 : TOPBAR_HEIGHT; }
+
+// Height of the page's content area in the window: below the top bar, above the docked DevTools
+static float contentAreaHeight() {
+    return (float)g_height - pageTop() - (g_devTools.visible() ? g_devTools.height() : 0.0f);
 }
+
+// The page's viewport in CSS pixels: the content area, less for a zoomed page
+static float pageViewportHeight() { return contentAreaHeight() / g_pageView.zoom; }
+static float pageViewportWidth() { return (g_width - getSidebarOffset()) / g_pageView.zoom; }
 
 // How tall the page is for scrolling (pageContentHeight walks every box, so
 // once per layout pass, not on each of the frame's several reads)
@@ -4860,14 +4930,14 @@ static float pageHeight() {
 
 // The page's vertical scrollbar: shown while the page is taller than the
 // viewport, over the right edge of the content area. Like a classic
-// scrollbar it takes its width from the page's layout width (and from the
+// scrollbar (it is not zoomed) it takes its width from the page's layout width (and from the
 // containing block of fixed boxes). The height is the last layout's, which
 // runs every frame.
 static constexpr float kPageScrollbarWidth = 15;
 static float pageScrollbarWidth() {
     bool isStart = g_currentUrl == "zepra://start" || g_currentUrl.empty();
     if (isStart || !g_layoutRoot) return 0;
-    return pageHeight() > pageViewportHeight() + 0.5f ? kPageScrollbarWidth : 0;
+    return pageHeight() > pageViewportHeight() + 0.5f ? kPageScrollbarWidth / g_pageView.zoom : 0;
 }
 
 // Where the root box goes in the content area and the width it is laid out
@@ -4877,8 +4947,7 @@ struct PageFrame {
     float originX, originY, layoutWidth;
 };
 static PageFrame pageFrame() {
-    float contentW = g_width - getSidebarOffset();
-    return PageFrame{0, 0, std::max(0.0f, contentW - pageScrollbarWidth())};
+    return PageFrame{0, 0, std::max(0.0f, pageViewportWidth() - pageScrollbarWidth())};
 }
 
 // Tells media queries the page viewport's size (what window.innerWidth/innerHeight
@@ -4887,18 +4956,19 @@ static PageFrame pageFrame() {
 static void updateMediaViewport() {
     // Device pixels per CSS pixel: the GL framebuffer's scale over the window
     double dpr = g_width > 0 && g_nxGpu.width() > 0 ? (double)g_nxGpu.width() / (double)g_width : 1.0;
+    dpr *= g_pageView.zoom;
     static std::pair<double, double> screen = [] {
         NXRender::DisplayInfo& info = NXRender::DisplayInfo::instance();
         if (info.screenWidth() <= 0) info.queryFromOS();
         return std::make_pair((double)std::max(0, (int)info.screenWidth()), (double)std::max(0, (int)info.screenHeight()));
     }();
-    ZepraBrowser::updatePageMediaEnvironment(std::max(0.0f, (float)g_width - getSidebarOffset()),
+    ZepraBrowser::updatePageMediaEnvironment(std::max(0.0f, pageViewportWidth()),
                                              std::max(0.0f, pageViewportHeight()), dpr, screen.first, screen.second);
 }
 
 static void layoutPage() {
     PageFrame frame = pageFrame();
-    ZepraBrowser::setLayoutViewport(g_width - getSidebarOffset(), pageViewportHeight(), frame.originX, frame.originY,
+    ZepraBrowser::setLayoutViewport(pageViewportWidth(), pageViewportHeight(), frame.originX, frame.originY,
                                     pageScrollbarWidth());
     ZepraBrowser::layoutBlock(*g_layoutRoot, frame.layoutWidth, 0);
     g_layoutPending = false;
@@ -4923,7 +4993,7 @@ public:
         reindex();
         return index_.geometryOf(currentPage(), element, withScrollSize);
     }
-    double viewportWidth() override { return g_width - getSidebarOffset(); }
+    double viewportWidth() override { return pageViewportWidth(); }
     double viewportHeight() override { return pageViewportHeight(); }
     // The monitor's resolution, asked of the OS once (the window when unknown)
     double screenWidth() override { return screenSize().first; }
@@ -4990,7 +5060,7 @@ private:
         page.originY = frame.originY;
         Tab* tab = activeTab();
         page.scrollY = tab ? tab->scrollY : 0;
-        page.viewportWidth = g_width - getSidebarOffset();
+        page.viewportWidth = pageViewportWidth();
         page.viewportHeight = pageViewportHeight();
         return page;
     }
@@ -5009,7 +5079,7 @@ static void placeUnpaintedBoxes() {
     if (g_layoutPending) layoutPage();
     PageFrame frame = pageFrame();
     Tab* tab = activeTab();
-    ZepraBrowser::placeBoxes(*g_layoutRoot, getSidebarOffset() + frame.originX, TOPBAR_HEIGHT + frame.originY,
+    ZepraBrowser::placeBoxes(*g_layoutRoot, g_pageView.x + frame.originX, g_pageView.y + frame.originY,
                              tab ? tab->scrollY : 0);
     g_layoutPainted = true;
 }
@@ -5018,7 +5088,7 @@ static void placeUnpaintedBoxes() {
 static ZepraBrowser::SelectPopup g_selectPopup;
 
 // Where the page's content area is on screen (the popup stays inside it)
-static float pageViewportTop() { return TOPBAR_HEIGHT; }
+static float pageViewportTop() { return pageTop(); }
 static float pageViewportBottom() {
     return g_devTools.visible() ? g_height - g_devTools.height() : (float)g_height;
 }
@@ -5027,8 +5097,9 @@ static void openSelectPopup(DOMElement* select) {
     if (!g_layoutRoot || !Zepra::WebCore::isSingleSelect(select) || Zepra::WebCore::isDisabledControl(select)) return;
     LayoutBox* box = findBoxForElement(g_layoutRoot.get(), select);
     if (!box) return;
-    g_selectPopup.open(select, box->screenX, box->screenY, box->width, box->height, pageViewportTop(),
-                       pageViewportBottom(), box->fontSize > 0 ? box->fontSize : 14,
+    NXRender::Rect at = zoomed(box->screenX, box->screenY, box->width, box->height);
+    g_selectPopup.open(select, at.x, at.y, at.width, at.height, pageViewportTop(), pageViewportBottom(),
+                       zoomedFontSize(box->fontSize > 0 ? box->fontSize : 14),
                        [](const std::string& s, float size) { return textWidth(s, size); });
 }
 
@@ -5047,11 +5118,12 @@ static void pickFromSelectPopup() {
 static void paintSelectPopup() {
     if (!g_selectPopup.isOpen()) return;
     LayoutBox* box = g_layoutRoot ? findBoxForElement(g_layoutRoot.get(), g_selectPopup.select()) : nullptr;
-    if (!box || box->screenY + box->height < pageViewportTop() || box->screenY > pageViewportBottom()) {
+    NXRender::Rect at = box ? zoomed(box->screenX, box->screenY, box->width, box->height) : NXRender::Rect(0, 0, 0, 0);
+    if (!box || at.y + at.height < pageViewportTop() || at.y > pageViewportBottom()) {
         g_selectPopup.close();
         return;
     }
-    g_selectPopup.place(box->screenX, box->screenY, box->width, box->height, pageViewportTop(), pageViewportBottom());
+    g_selectPopup.place(at.x, at.y, at.width, at.height, pageViewportTop(), pageViewportBottom());
     g_selectPopup.paint(devToolsPainter());
 }
 
@@ -5088,9 +5160,13 @@ static std::vector<Shortcut> g_shortcuts;
 static std::vector<std::string> g_recentPages;  // Last 10 visited URLs
 
 std::string parseSmartUrl(const std::string& input);
+static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/browser_panels.hpp"
 #include "../UI/browser/page_text_selection.hpp"
 #include "../UI/browser/site_panel.hpp"
+#include "../UI/browser/page_zoom.hpp"
+#include "../UI/browser/picture_in_picture.hpp"
+#include "../UI/browser/find_bar.hpp"
 static DOMElement* pageFocusedElement();
 #include "../UI/browser/top_navigation.hpp"
 
@@ -5459,6 +5535,74 @@ void renderSidebar() {
     }
 }
 
+static double g_lastInputMs = 0;          // steadyMs() of the last window event
+
+// Free heap pages back to the system. glibc's free() returns memory only from
+// the top of the heap: the pages a page's garbage leaves in the middle stay
+// resident until malloc_trim (BBC News: about 800 MB of whole free pages after
+// a burst of short-lived strings and errors). A trim costs up to about 80 ms
+// with 1 GB free, so it runs only after the collector freed a lot. The count
+// is the collector's, not live bytes seen at frames: a page can build and
+// drop half a gigabyte inside one task.
+static size_t g_sweptAtTrim = 0;       // CellHeap::sweptBytes() at the last trim
+static double g_trimmedAt = 0;
+
+static void trimHeap() {
+    static const bool log = std::getenv("ZEPRA_GC_LOG") && std::atoi(std::getenv("ZEPRA_GC_LOG")) != 0;
+    const double started = steadyMs();
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    const size_t swept = heap.sweptBytes() - g_sweptAtTrim;
+    g_sweptAtTrim = heap.sweptBytes();
+    g_trimmedAt = g_frameTimeMs;
+    if (log) {
+        std::fprintf(stderr, "[Memory] heap trimmed in %.1f ms (%zu KB of cells freed since the last trim, %zu KB live)\n",
+                     steadyMs() - started, swept / 1024, heap.bytes() / 1024);
+    }
+}
+
+// A page that drops a large live set and goes quiet allocates nothing, so no
+// trigger frees it: once nothing has happened for kIdleMs (no input, under
+// 1 MB of cells allocated), one major collection runs, its destructors in
+// slices over the next frames.
+static void collectWhenIdle() {
+    constexpr double kIdleMs = 2000;
+    constexpr size_t kQuietBytes = 1u << 20;
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    static size_t allocatedAt = 0;
+    static double quietSince = 0;
+    const double now = steadyMs();
+    const size_t allocated = heap.allocatedTotal();
+    if (allocated - allocatedAt > kQuietBytes || now - g_lastInputMs < kIdleMs) {
+        allocatedAt = allocated;
+        quietSince = now;
+        return;
+    }
+    if (now - quietSince < kIdleMs) return;
+    heap.collectWhenIdle();
+    allocatedAt = heap.allocatedTotal();
+    quietSince = now;
+}
+
+static void returnFreedMemory() {
+    constexpr size_t kSweptBytes = 64u << 20;   // of cells: their native memory goes with them
+    constexpr double kEveryMs = 5000;
+    // ZEPRA_HEAP_TRIM=0: neither this nor the idle collection (only closing pages trims)
+    static const bool enabled = !std::getenv("ZEPRA_HEAP_TRIM") || std::atoi(std::getenv("ZEPRA_HEAP_TRIM")) != 0;
+    if (!enabled) return;
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    if (heap.pendingFinalization() != 0) {
+        heap.finalizeSome();
+        return;
+    }
+    collectWhenIdle();
+    if (heap.pendingFinalization() != 0) return;   // the idle collection's, freed in slices
+    if (heap.sweptBytes() - g_sweptAtTrim < kSweptBytes || g_frameTimeMs - g_trimmedAt < kEveryMs) return;
+    trimHeap();
+}
+
 // Main render
 // A closed tab or an abandoned page leaves its script objects behind: frees
 // them once no page has closed for a moment (a row of tabs closed one after
@@ -5474,9 +5618,7 @@ static void freeClosedPages() {
         fonts.dropUnusedFonts();
         ZepraBrowser::g_lazyImageLoader.dropUnused();
         Zepra::WebCore::MediaQueryList::dropExpired();
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+        trimHeap();
     }
     if (heap.hasClosedRealm()) {
         if (collectAt == 0) collectAt = g_frameTimeMs + kQuietMs;
@@ -5494,19 +5636,23 @@ static void freeClosedPages() {
 // Background tabs not used for a while (sooner when the system runs low on
 // memory) give up their page, unless it holds something a reload would lose
 // (tab_unload.hpp). Selecting the tab loads it again (Tab::unloaded).
-static void unloadTab(Tab& tab) {
-    ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
-    ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
+static Tab::Unloaded pageToReload(const Tab& tab, ScriptContext* scripts) {
     Tab::Unloaded keep;
     keep.url = tab.url;
     keep.scrollY = tab.scrollY;
-    if (tab.scriptContext) {
-        keep.storageOrigin = tab.scriptContext->storageOrigin();
-        if (auto* area = tab.scriptContext->sessionStorageArea(); area && area->length() > 0) {
+    if (scripts) {
+        keep.storageOrigin = scripts->storageOrigin();
+        if (auto* area = scripts->sessionStorageArea(); area && area->length() > 0) {
             keep.sessionStorage = area->serialize();
         }
     }
-    tab.unloaded = std::move(keep);
+    return keep;
+}
+
+static void unloadTab(Tab& tab) {
+    ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
+    ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
+    tab.unloaded = pageToReload(tab, tab.scriptContext.get());
     tab.pendingLoad = true;
     tab.pendingUrl = tab.url;
     g_pageLoads.erase(tab.id);
@@ -5545,6 +5691,7 @@ static void unloadIdleTabs() {
             for (const auto& entry : media->elements()) {
                 if (entry.media && !entry.media->paused()) state.playingMedia = true;
             }
+            if (g_mediaControls.pipIn(media)) state.playingMedia = true;   // paused in its window
         }
         states.push_back(state);
     }
@@ -5556,6 +5703,14 @@ static void unloadIdleTabs() {
             if (tab.id == id) { unloadTab(tab); break; }
         }
         pressureCheckAt = now + 5000;
+    }
+}
+
+// A zoom level, or a taller window, can leave the page scrolled past its end
+static void clampPageScroll() {
+    if (!std::exchange(g_clampScroll, false)) return;
+    if (Tab* tab = activeTab()) {
+        tab->scrollY = std::clamp(tab->scrollY, 0.0f, std::max(0.0f, pageHeight() - pageViewportHeight()));
     }
 }
 
@@ -5584,6 +5739,9 @@ void render() {
         saveSession(false, false);
         unloadIdleTabs();
     }
+
+    updateFullscreen();
+    updatePageView();
 
     // === ASYNC LOAD COMPLETION HANDLER ===
     if (g_asyncLoadComplete.exchange(false)) {
@@ -5743,6 +5901,8 @@ void render() {
     pumpPageLoad();
     restoreTabScroll();
 
+    stepPictureInPicturePage();
+
     // === SCRIPT TIMERS AND ANIMATION FRAMES ===
     g_frameTimeMs = steadyMs();
     if (g_scriptContext) {
@@ -5795,6 +5955,8 @@ void render() {
         }
         syncPageFocus();
     }
+    // This frame may show another page, or have opened a panel
+    updatePageView();
     // A resized window (or opened DevTools) can change which @media rules apply
     updateMediaViewport();
     if (g_scriptContext) g_scriptContext->evaluateMediaQueries();
@@ -5809,19 +5971,20 @@ void render() {
     // localStorage changes reach the disk (at most once a second per origin)
     Zepra::WebCore::flushLocalStorage();
     freeClosedPages();
+    returnFreedMemory();
     // A form submitted during the last script task
     if (!g_pendingSubmission.url.empty()) {
         PendingSubmission submission = std::move(g_pendingSubmission);
         g_pendingSubmission = {};
         const NavigationPost* post = submission.isPost ? &submission.post : nullptr;
-        if (submission.newTab) openNewTab(submission.url, post);
-        else if (submission.tabId == g_activeTabId) onNavigate(submission.url, post);
+        if (submission.newTab) openNewTab(submission.url, post, submission.initiator);
+        else if (submission.tabId == g_activeTabId) onNavigate(submission.url, post, submission.initiator);
     }
     // A navigation a script asked for during the last script task
     if (!g_pendingScriptNavigation.url.empty()) {
         PendingScriptNavigation navigation = std::move(g_pendingScriptNavigation);
         g_pendingScriptNavigation = {};
-        if (navigation.tabId == g_activeTabId) onNavigate(navigation.url);
+        if (navigation.tabId == g_activeTabId) onNavigate(navigation.url, nullptr, navigation.initiator);
     }
 
     // === LAZY IMAGE LOADER POLL ===
@@ -5850,9 +6013,10 @@ void render() {
     // Content area MUST start below the unified top bar
     // Use left sidebar offset for proper content positioning
     float contentX = getSidebarOffset();
-    float contentY = TOPBAR_HEIGHT;  // FIXED: Adjusted for unified Safari-style top bar
+    float contentY = pageTop();
     float contentW = g_width - contentX;
-    float contentH = pageViewportHeight();
+    float contentH = contentAreaHeight();
+    float viewH = pageViewportHeight();   // the same in CSS pixels, for the page
     
     // Render current page
     bool isStart = g_currentUrl == "zepra://start" || g_currentUrl.empty();
@@ -5865,17 +6029,19 @@ void render() {
         g_cursorIsPointer = false;
         // vh is the content area (body's min-height: 100vh fills it)
         layoutPage();
+        clampPageScroll();
         // The background covers the whole content area
-        if (g_layoutRoot->height < contentH)
-            g_layoutRoot->height = contentH;
+        if (g_layoutRoot->height < viewH)
+            g_layoutRoot->height = viewH;
         float scrollY = 0;
         for (const auto& tab : g_tabs) {
             if (tab.id == g_activeTabId) { scrollY = tab.scrollY; break; }
         }
         markFocusedTextField();
-        ZepraBrowser::paintBox(*g_layoutRoot, contentX, contentY, contentY + contentH, scrollY);
+        ZepraBrowser::paintBox(*g_layoutRoot, contentX, contentY, contentY + viewH, scrollY);
         g_layoutPainted = true;
-        paintPageSelection(contentY, contentY + contentH);
+        paintPageSelection(contentY, contentY + viewH);
+        paintFindMatches(contentY, contentY + viewH);
         for (const auto& hitBox : g_linkHitBoxes) {
             if (g_mouseX >= hitBox.x && g_mouseX < hitBox.x + hitBox.w &&
                 g_mouseY >= hitBox.y && g_mouseY < hitBox.y + hitBox.h) {
@@ -5907,7 +6073,7 @@ void render() {
         } else if (!g_pageContent.empty()) {
 #ifdef USE_WEBCORE
             // Render with Layout Engine
-            float maxY = contentY + contentH - 20;
+            float maxY = contentY + viewH;
             
             // Clear link hit boxes for this frame
             g_linkHitBoxes.clear();
@@ -5916,6 +6082,7 @@ void render() {
             if (g_layoutRoot) {
                 // Run layout algorithm (see pageFrame)
                 layoutPage();
+                clampPageScroll();
                 
                 // Paint the layout tree
                 float scrollY = 0;
@@ -5930,6 +6097,7 @@ void render() {
                 ZepraBrowser::paintBox(*g_layoutRoot, contentX + frame.originX, contentY + frame.originY, maxY, scrollY);
                 g_layoutPainted = true;
                 paintPageSelection(contentY, maxY);
+                paintFindMatches(contentY, maxY);
                 
                 // Check if mouse is over any link hit box for pointer cursor
                 for (const auto& hitBox : g_linkHitBoxes) {
@@ -5969,11 +6137,11 @@ void render() {
     for (const auto& t : g_tabs) { if (t.id == g_activeTabId) { activeTabPtr = &t; break; } }
     if (g_layoutRoot && activeTabPtr && activeTabPtr->url != "zepra://start") {
         float viewportHeight = contentH;
-        float pageHeight = ::pageHeight();
+        float pageHeight = ::pageHeight() * g_pageView.zoom;
         if (pageScrollbarWidth() > 0 && pageHeight > viewportHeight) {
             float scrollY = 0;
             for (const auto& tab : g_tabs) {
-                if (tab.id == g_activeTabId) { scrollY = tab.scrollY; break; }
+                if (tab.id == g_activeTabId) { scrollY = tab.scrollY * g_pageView.zoom; break; }
             }
             float thumbHeight = std::max(40.0f, (viewportHeight / pageHeight) * viewportHeight);
             float maxScroll = pageHeight - viewportHeight;
@@ -5992,14 +6160,22 @@ void render() {
     }
     
     // DevTools element highlight over the page (clipped to the content area)
-    g_devTools.drawPageOverlay(devToolsPainter(), devToolsPage(), contentX, contentY, contentW, contentH);
+    {
+        ZepraBrowser::DevTools::Painter page = devToolsPainter();
+        page.rect = [](float x, float y, float w, float h, uint32_t c, uint8_t a) { pageRect(x, y, w, h, c, a); };
+        page.text = [](const std::string& s, float x, float y, uint32_t c, float size) { pageText(s, x, y, c, size, nullptr); };
+        page.textWidth = [](const std::string& s, float size) { return pageTextWidth(s, size, nullptr); };
+        page.pushClip = [](float x, float y, float w, float h) { g_nxGpu.pushClip(zoomed(x, y, w, h)); };
+        g_devTools.drawPageOverlay(page, devToolsPage(), contentX, contentY, pageViewportWidth(), viewH);
+    }
 
     // Browser UI: the top bar and the left rail register their click regions as they draw
     userDataTick();
     sitePermissionsTick();
     beginChromeFrame();
-    renderTopBar();          // Tabs, toolbar buttons, bookmarks bar
+    if (chromeBottom() > 0) renderTopBar();   // Tabs, toolbar buttons, bookmarks bar
     renderRail();            // Left rail: home, bookmarks, history, downloads, apps, settings
+    renderFindBar();
     
     // Docked DevTools panel (F12)
     if (g_devTools.visible()) {
@@ -6016,7 +6192,7 @@ void render() {
     endChromeFrame();
 
     // Full-window and picture-in-picture players over everything
-    g_mediaControls.paintOverlays(mediaPainter(), (float)g_width, (float)g_height, (float)TOPBAR_HEIGHT);
+    g_mediaControls.paintOverlays(mediaPainter(), (float)g_width, (float)g_height, chromeBottom());
 
     // Render context menu (if visible)
     auto& ctxMenu = g_mouseHandler.getContextMenu();
@@ -6128,7 +6304,7 @@ void render() {
 #endif
     // Detect hover over any clickable UI element (buttons, tabs, sidebar items)
     // Top bar buttons area (y < TOPBAR_HEIGHT, outside address bar focus zone)
-    if (g_mouseY < TOPBAR_HEIGHT && !g_addressFocused) {
+    if (g_mouseY < chromeBottom() && !g_addressFocused) {
         float sidebarOffset = g_leftSidebarVisible ? 
             (g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH) : 0;
         // Left buttons (sidebar toggle, zepra logo)
@@ -6142,7 +6318,7 @@ void render() {
         }
     }
     // Left sidebar icons
-    if (g_leftSidebarVisible && g_mouseY > TOPBAR_HEIGHT) {
+    if (g_leftSidebarVisible && !g_pageFullscreen && g_mouseY > TOPBAR_HEIGHT) {
         float sidebarW = g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
         if (g_mouseX < sidebarW) {
             g_uiHoverHand = true;
@@ -6300,6 +6476,8 @@ std::string parseSmartUrl(const std::string& input) {
 
 // Moves the active tab's page (DOM, CSS, layout, scripts) out of the globals into the tab
 static void saveActiveTabState() {
+    // Changes the page has not been laid out for since
+    const bool changed = g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
     for (Tab& t : g_tabs) {
         if (t.id == g_activeTabId) {
             t.document = std::move(g_document);
@@ -6307,6 +6485,7 @@ static void saveActiveTabState() {
             t.layoutRoot = std::move(g_layoutRoot);
             t.scriptContext = std::move(g_scriptContext);
             t.hasRenderedContent = true;
+            t.changedInBackground = changed;
             t.leftAtMs = steadyMs();
             g_tabContentCache[t.id] = g_styledLines;
             break;
@@ -6315,7 +6494,7 @@ static void saveActiveTabState() {
 }
 
 // Opens a tab, makes it active and loads url in it
-void openNewTab(const std::string& url, const NavigationPost* post) {
+void openNewTab(const std::string& url, const NavigationPost* post, const std::string& initiator) {
     saveActiveTabState();
 
     Tab tab;
@@ -6338,7 +6517,7 @@ void openNewTab(const std::string& url, const NavigationPost* post) {
     g_focusedBox = nullptr;
     Zepra::WebCore::interactionState() = {};
 
-    onNavigate(url, post);
+    onNavigate(url, post, initiator);
 }
 
 void onNewTab() {
@@ -6350,6 +6529,27 @@ void onNewTab() {
     g_addressInput.clear();
 }
 
+// The pages of closed tabs, the last closed at the end (Ctrl+Shift+T)
+static std::vector<Tab::Unloaded> g_closedTabs;
+constexpr size_t kMaxClosedTabs = 25;
+
+static void rememberClosedTab(const Tab& tab) {
+    if (tab.url.empty() || tab.url.rfind("zepra://", 0) == 0) return;
+    // The active tab's scripts are held by the page globals
+    ScriptContext* scripts = tab.id == g_activeTabId ? g_scriptContext.get() : tab.scriptContext.get();
+    g_closedTabs.push_back(tab.unloaded ? *tab.unloaded : pageToReload(tab, scripts));
+    if (g_closedTabs.size() > kMaxClosedTabs) g_closedTabs.erase(g_closedTabs.begin());
+}
+
+static void reopenClosedTab() {
+    if (g_closedTabs.empty()) return;
+    Tab::Unloaded page = std::move(g_closedTabs.back());
+    g_closedTabs.pop_back();
+    std::cout << "[Tab] Reopening " << page.url << std::endl;
+    openNewTab(page.url);
+    if (Tab* tab = activeTab()) tab->unloaded = std::move(page);   // its scroll position and session storage
+}
+
 void onCloseTab(int tabId) {
     // The tab's layout boxes are destroyed below
     ZepraBrowser::g_lazyImageLoader.cancelTab(tabId);
@@ -6358,6 +6558,7 @@ void onCloseTab(int tabId) {
     for (auto it = g_tabs.begin(); it != g_tabs.end(); ++it) {
         if (it->id == tabId) {
             closedIndex = it - g_tabs.begin();
+            rememberClosedTab(*it);
             g_tabs.erase(it);
             dropTabMonitor(tabId);
             break;
@@ -6422,6 +6623,10 @@ void onSelectTab(int tabId) {
             g_currentUrl = tab.url;
             g_pageTitle = tab.title;
             g_isLoading = tab.isLoading;
+            // The address bar too: what was typed there belongs to the other tab
+            g_displayUrl = getDisplayUrl(tab.url);
+            g_addressInput = g_displayUrl;
+            g_addressFocused = false;
             
             // Restore per-tab DOM, CSS engine and scripts; hover/focus belong to the old page
             Zepra::WebCore::interactionState() = {};
@@ -6431,6 +6636,8 @@ void onSelectTab(int tabId) {
                 g_cssEngine = std::move(tab.cssEngine);
                 g_layoutRoot = std::move(tab.layoutRoot);
                 g_layoutDomVersion = Zepra::WebCore::domMutationVersion();
+                // Changed since its last layout: the next frame does it over
+                if (std::exchange(tab.changedInBackground, false)) Zepra::WebCore::noteDomMutation();
             } else {
                 g_document = nullptr;
                 g_cssEngine = nullptr;
@@ -6505,7 +6712,7 @@ static void restoreCrashedSession() {
     saveSession(false, true);
 }
 
-void onNavigate(const std::string& input, const NavigationPost* post) {
+void onNavigate(const std::string& input, const NavigationPost* post, const std::string& initiator) {
     // Parse the input intelligently
     std::string url = parseSmartUrl(input);
     clearPageSelection();
@@ -6608,7 +6815,7 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
         int tabId = g_activeTabId;
         std::optional<NavigationPost> postData;
         if (post) postData = *post;
-        std::thread([url, tabId, postData]() {
+        std::thread([url, tabId, postData, initiator]() {
             // Fetch in background
             HttpResponse resp;
             if (postData) {
@@ -6616,11 +6823,12 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
                 options.method = "POST";
                 options.kind = Zepra::WebCore::ResourceKind::Document;
                 options.tabId = tabId;
+                options.initiator = initiator;
                 options.body = postData->body;
                 options.headers.emplace_back("Content-Type", postData->contentType);
                 resp = httpRequest(url, options);
             } else {
-                resp = httpGet(url, Zepra::WebCore::ResourceKind::Document, tabId);
+                resp = httpGet(url, Zepra::WebCore::ResourceKind::Document, tabId, initiator);
             }
             
             // Prepare data
@@ -6774,10 +6982,10 @@ bool followLinkAt(float mx, float my, float pressX, float pressY) {
                 if (linkBox.target == "_blank") {
                     // Open in new tab
                     std::cout << "[Browser] Opening in new tab: " << targetUrl << std::endl;
-                    openNewTab(targetUrl);
+                    openNewTab(targetUrl, nullptr, pageInitiator());
                 } else {
                     // Open in same window (default or _self)
-                    onNavigate(targetUrl);
+                    onNavigate(targetUrl, nullptr, pageInitiator());
                 }
             }
             return true;
@@ -6807,11 +7015,12 @@ void handleClick(float mx, float my) {
     
     // ====== BROWSER UI: rail, panels, toolbar buttons, bookmarks bar ======
     g_panelField = PanelField::NoField;   // a field's own region focuses it again
+    g_findFocused = false;
     if (handleChromeClick(mx, my)) return;
     if (panelOpen()) {
         // A click outside the panel closes it; on the page that is all it does
         closePanel();
-        if (my > TOPBAR_HEIGHT) return;
+        if (my > chromeBottom()) return;
     }
 
     // === UNIFIED TOP BAR CLICK HANDLING ===
@@ -6829,10 +7038,11 @@ void handleClick(float mx, float my) {
     // submit button submits). preventDefault() on the click keeps links from
     // navigating. Nodes a listener removes stay alive until the next
     // relayout, so the boxes below are safe.
-    if (my > TOPBAR_HEIGHT && g_layoutRoot && g_scriptContext) {
-        DOMElement* target = findElementAt(g_layoutRoot.get(), mx, my);
+    const float px = g_pageView.toPageX(mx), py = g_pageView.toPageY(my);
+    if (my > chromeBottom() && g_layoutRoot && g_scriptContext) {
+        DOMElement* target = findElementAt(g_layoutRoot.get(), px, py);
         bool pressed = false;
-        if (target) pressed = g_scriptContext->mouseDown(target, mx - getSidebarOffset(), my - TOPBAR_HEIGHT);
+        if (target) pressed = g_scriptContext->mouseDown(target, px - g_pageView.x, py - g_pageView.y);
         else g_scriptContext->focusElement(nullptr);
         // A drop-down opens on the press (unless a listener canceled it)
         DOMElement* control = pressed ? Zepra::WebCore::focusableSelfOrAncestor(target) : nullptr;
@@ -6844,14 +7054,14 @@ void handleClick(float mx, float my) {
         // tree that was never painted: place it for the hit-tests below
         placeUnpaintedBoxes();
         syncPageFocus();
-        placeCaretAt(mx, my);
+        placeCaretAt(px, py);
         // The click, and the link it may follow, wait for the release
         g_pagePress = {true, mx, my};
     }
     
     // Check web content layout tree for inputs (HTML-rendered search box)
-    if (my > TOPBAR_HEIGHT && g_layoutRoot) {
-        LayoutBox* clicked = g_scriptContext ? g_focusedBox : findBoxAt(g_layoutRoot.get(), mx, my);
+    if (my > chromeBottom() && g_layoutRoot) {
+        LayoutBox* clicked = g_scriptContext ? g_focusedBox : findBoxAt(g_layoutRoot.get(), px, py);
         if (clicked && clicked->isInput) {
             g_focusedBox = clicked;
             // The HTML start page acts as the main search driver (zepra://start)
@@ -6903,6 +7113,12 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         return;
     }
 
+    if (!g_addressFocused && findBarKey(key, text, ctrl, shift, alt)) return;
+    if (key == NXRender::KeyCode::F11) {   // the page cannot keep the user in full screen
+        toggleFullscreen();
+        return;
+    }
+
     // DevTools text fields (console input, Network filter) take the keys while focused
     if (g_devTools.onKey(key, text, ctrl, shift, devToolsPage())) return;
 
@@ -6920,7 +7136,8 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     // keydown/keypress, then typing into its focused field. A key the page
     // canceled or its field used goes no further, except the shortcuts the
     // browser keeps (new/close/switch tab, DevTools).
-    if (!g_addressFocused && !g_searchFocused && g_panelField == PanelField::NoField && g_scriptContext && g_layoutRoot) {
+    if (!g_addressFocused && !g_searchFocused && !g_findFocused && g_panelField == PanelField::NoField &&
+        g_scriptContext && g_layoutRoot) {
         Zepra::WebCore::KeyResult result;
         if (key == NXRender::KeyCode::Unknown) {
             // Text without a key (IME, characters outside ASCII)
@@ -6941,9 +7158,34 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         if ((result.canceled || result.consumed) && !reserved) return;
     }
 
+    if (key == NXRender::KeyCode::F3 || (ctrl && key == NXRender::KeyCode::G)) {
+        findStep(shift ? -1 : 1);
+        return;
+    }
+    // Escape also closes the find bar from the page
+    if (key == NXRender::KeyCode::Escape && g_findOpen && !g_addressFocused) {
+        closeFindBar();
+        return;
+    }
+
     // Keyboard shortcuts (Ctrl+...)
     if (ctrl) {
-        if (key == NXRender::KeyCode::C || key == NXRender::KeyCode::X) {
+        if (shift && key == NXRender::KeyCode::RightBracket) {
+            g_mediaControls.togglePipShortcut();
+            return;
+        } else if (key == NXRender::KeyCode::F) {
+            openFindBar();
+            return;
+        } else if (key == NXRender::KeyCode::Plus || key == NXRender::KeyCode::Equals) {
+            zoomPage(1);
+            return;
+        } else if (key == NXRender::KeyCode::Minus) {
+            zoomPage(-1);
+            return;
+        } else if (key == NXRender::KeyCode::Num0) {
+            zoomPage(0);
+            return;
+        } else if (key == NXRender::KeyCode::C || key == NXRender::KeyCode::X) {
             // Ctrl+C copies (Ctrl+X cuts in the address bar): the address
             // bar's text, a page field's selection, or the page's selection
             bool cut = key == NXRender::KeyCode::X;
@@ -6999,8 +7241,9 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
             }
             return;
         } else if (key == NXRender::KeyCode::T) {
-            // Ctrl+T - New tab
-            onNewTab();
+            // Ctrl+T - New tab; Ctrl+Shift+T - the last closed one again
+            if (shift) reopenClosedTab();
+            else onNewTab();
             return;
         } else if (key == NXRender::KeyCode::W) {
             // Ctrl+W - Close tab (always allowed — onCloseTab handles last-tab case)
@@ -7089,12 +7332,9 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     syncBrowserTypedField(activeInput);
     // Global shortcuts (when no input focused)
     if (ctrl && key == KeyCode::T) {
-        onNewTab();
+        shift ? reopenClosedTab() : onNewTab();
     } else if (ctrl && key == KeyCode::W) {
         onCloseTab(g_activeTabId);
-    } else if (ctrl && shift && key == KeyCode::T) {
-        // Ctrl+Shift+T - Reopen last closed tab (TODO: implement closed tab history)
-        std::cout << "[Browser] Ctrl+Shift+T: Reopen last closed tab (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::Tab) {
         // Ctrl+Tab - Switch to next tab
         if (!g_tabs.empty()) {
@@ -7139,9 +7379,6 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         // Ctrl+Shift+E - DevTools on the Network panel (as in Firefox)
         g_devTools.show();
         g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Network);
-    } else if (ctrl && key == KeyCode::F) {
-        // Ctrl+F - Find on page (TODO: implement find bar)
-        std::cout << "[Browser] Ctrl+F: Find on page (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::H) {
         // Ctrl+H - History panel
         g_leftSidebarVisible = true;
@@ -7153,36 +7390,6 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     } else if (ctrl && key == KeyCode::D) {
         // Ctrl+D - Bookmark the current page (again: remove it)
         toggleBookmarkForCurrentPage();
-    } else if (ctrl && (key == KeyCode::Plus || key == KeyCode::Equals)) {
-        // Ctrl+Plus - Zoom in
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.zoomLevel = std::min(tab.zoomLevel + 0.1f, 3.0f);
-                std::cout << "[Browser] Zoom: " << (int)(tab.zoomLevel * 100) << "%" << std::endl;
-                break;
-            }
-        }
-    } else if (ctrl && key == KeyCode::Minus) {
-        // Ctrl+Minus - Zoom out
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.zoomLevel = std::max(tab.zoomLevel - 0.1f, 0.5f);
-                std::cout << "[Browser] Zoom: " << (int)(tab.zoomLevel * 100) << "%" << std::endl;
-                break;
-            }
-        }
-    } else if (ctrl && key == KeyCode::Num0) {
-        // Ctrl+0 - Reset zoom
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.zoomLevel = 1.0f;
-                std::cout << "[Browser] Zoom reset: 100%" << std::endl;
-                break;
-            }
-        }
-    } else if (key == KeyCode::F11) {
-        // F11 - Toggle fullscreen (TODO: implement with NXRender)
-        std::cout << "[Browser] F11: Fullscreen toggle (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::A) {
         // Select all: the address bar's text while it has focus, else the page's text
         if (g_addressFocused) {
@@ -7408,7 +7615,7 @@ static void markFocusedTextField() {
     static const DOMElement* lastField = nullptr;
     static std::string lastState;
     static int blink = 0;
-    DOMElement* focused = (g_addressFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
+    DOMElement* focused = (g_addressFocused || g_findFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
     if (!Zepra::WebCore::isTextControl(focused)) focused = nullptr;
     std::string state;
     if (focused) {
@@ -7423,6 +7630,7 @@ static void markFocusedTextField() {
 }
 
 void handleNXEvent(const NXRender::Event& event) {
+    g_lastInputMs = steadyMs();
     if (event.type == NXRender::EventType::Close) {
         g_running = false;
     } else if (event.type == NXRender::EventType::Resize) {
@@ -7432,9 +7640,10 @@ void handleNXEvent(const NXRender::Event& event) {
         
         // Update GPU viewport
         g_nxGpu.setViewport(0, 0, g_width, g_height);
+        g_clampScroll = true;
     } else if (event.isKeyboard()) {
         bool down = (event.type == NXRender::EventType::KeyDown);
-        if (down && !g_addressFocused && !g_searchFocused && !g_devTools.textInputFocused() &&
+        if (down && !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused() &&
             (g_mediaControls.fullscreenActive() || !pageFocusedElement()) &&
             g_mediaControls.key(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, event.textInput, event.key.modifiers).key,
                                 event.key.modifiers.ctrl || event.key.modifiers.meta)) {
@@ -7448,7 +7657,7 @@ void handleNXEvent(const NXRender::Event& event) {
             // Text that came without a key (IME commits, characters outside ASCII)
             handleKeyPress(NXRender::KeyCode::Unknown, event.textInput, false, false);
         } else if (event.type == NXRender::EventType::KeyUp && g_scriptContext && g_layoutRoot &&
-                   !g_addressFocused && !g_searchFocused && !g_devTools.textInputFocused()) {
+                   !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused()) {
             g_scriptContext->keyUp(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, "", event.key.modifiers));
         }
     } else if (event.type == NXRender::EventType::FileDrop) {
@@ -7462,6 +7671,7 @@ void handleNXEvent(const NXRender::Event& event) {
     } else if (event.isMouse()) {
         float x = event.mouse.x;
         float y = event.mouse.y;
+        const float px = g_pageView.toPageX(x), py = g_pageView.toPageY(y);   // for the page
 
         // The media players' controls come first
         {
@@ -7481,28 +7691,28 @@ void handleNXEvent(const NXRender::Event& event) {
         if (event.type == NXRender::EventType::MouseMove) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);
              ::g_mouseHandler.handleMouseMove(x, y, g_mouseDown); 
-             if (g_mouseDown) pageSelectionMove(x, y);
+             if (g_mouseDown) pageSelectionMove(px, py);
              g_mouseX = x; 
              g_mouseY = y;
              
              // :hover state (content area only)
              if (g_layoutRoot && g_layoutPainted) {
                  const auto& state = Zepra::WebCore::interactionState();
-                 bool overPage = y > TOPBAR_HEIGHT && !g_devTools.contains(x, y);
-                 DOMElement* hovered = overPage ? findElementAt(g_layoutRoot.get(), x, y) : nullptr;
+                 bool overPage = y > chromeBottom() && !g_devTools.contains(x, y);
+                 DOMElement* hovered = overPage ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                  setInteractionState(hovered, state.active, state.focused);
                  // mouseover/out, mouseenter/leave and mousemove for the page
                  if (g_scriptContext) {
-                     g_scriptContext->mouseMove(hovered, x - getSidebarOffset(), y - TOPBAR_HEIGHT, g_mouseDown);
+                     g_scriptContext->mouseMove(hovered, px - g_pageView.x, py - g_pageView.y, g_mouseDown);
                      placeUnpaintedBoxes();
                  }
-                 if (g_mouseDown && g_fieldDrag.field) dragCaretTo(x, y);
+                 if (g_mouseDown && g_fieldDrag.field) dragCaretTo(px, py);
                  if (g_devTools.pickerActive()) g_devTools.pickerHover(hovered);
              }
 
              // Link hover detection - show URL in status bar
              if (g_layoutRoot && !g_devTools.contains(x, y)) {
-                 LayoutBox* hoverBox = findBoxAt(g_layoutRoot.get(), x, y);
+                 LayoutBox* hoverBox = findBoxAt(g_layoutRoot.get(), px, py);
                  if (hoverBox && hoverBox->isLink && !hoverBox->href.empty()) {
                      g_hoverUrl = hoverBox->href;
                      g_currentCursorIsHand = true;
@@ -7537,9 +7747,9 @@ void handleNXEvent(const NXRender::Event& event) {
                  if (g_devTools.onMouseDown(x, y, devToolsPage())) {
                      // Click inside the DevTools panel
                      g_mouseDown = true;
-                 } else if (g_devTools.pickerActive() && y > TOPBAR_HEIGHT) {
+                 } else if (g_devTools.pickerActive() && y > chromeBottom()) {
                      // Inspect-element picker: the click chooses the element
-                     g_devTools.pickerSelect(g_layoutRoot ? findElementAt(g_layoutRoot.get(), x, y) : nullptr);
+                     g_devTools.pickerSelect(g_layoutRoot ? findElementAt(g_layoutRoot.get(), px, py) : nullptr);
                      g_mouseDown = true;
                  } else {
                  g_devTools.blurInputs();
@@ -7550,16 +7760,16 @@ void handleNXEvent(const NXRender::Event& event) {
                  ::g_mouseHandler.handleLeftClick(x, y); 
                  g_mouseDown = true;
                  // Text selection starts on the page, not on a field or a panel over it
-                 bool onPage = y > TOPBAR_HEIGHT && x > getSidebarOffset() + (panelOpen() ? kPanelWidth : 0) &&
+                 bool onPage = y > chromeBottom() && x > getSidebarOffset() + (panelOpen() ? kPanelWidth : 0) &&
                                !g_devTools.contains(x, y) && !g_addressFocused &&
-                               !(g_focusedBox && g_focusedBox->isInput && hit(g_focusedBox->screenX, g_focusedBox->screenY, g_focusedBox->width, g_focusedBox->height));
-                 if (onPage) pageSelectionPress(x, y);
-                 else if (y > TOPBAR_HEIGHT) g_selPressed = false;
+                               !g_findFocused && !(g_focusedBox && g_focusedBox->isInput && boxContains(g_focusedBox, px, py));
+                 if (onPage) pageSelectionPress(px, py);
+                 else if (y > chromeBottom()) g_selPressed = false;
 
                  // :active on the pressed element; :focus follows the focused input
                  if (g_layoutRoot && g_layoutPainted) {
                      const auto& state = Zepra::WebCore::interactionState();
-                     DOMElement* pressed = (y > TOPBAR_HEIGHT) ? findElementAt(g_layoutRoot.get(), x, y) : nullptr;
+                     DOMElement* pressed = (y > chromeBottom()) ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                      setInteractionState(state.hovered, pressed, pageFocusedElement());
                  }
                  }
@@ -7569,7 +7779,7 @@ void handleNXEvent(const NXRender::Event& event) {
                      // The Inspector tree's own context menu
                  } else if (ctxMenu.visible) {
                      ctxMenu.hide();
-                 } else if (hasPageSelection() && y > TOPBAR_HEIGHT) {
+                 } else if (hasPageSelection() && y > chromeBottom()) {
                      // Copy the page's selection from the menu
                      g_mouseHandler.getSelection().selectedText = pageSelectionText();
                      g_mouseHandler.handleRightClickOnSelection(x, y, pageSelectionText());
@@ -7590,12 +7800,12 @@ void handleNXEvent(const NXRender::Event& event) {
                  if (g_pagePress.active) {
                      PagePress press = g_pagePress;
                      g_pagePress = {};
-                     bool overPage = y > TOPBAR_HEIGHT && !g_devTools.contains(x, y);
+                     bool overPage = y > chromeBottom() && !g_devTools.contains(x, y);
                      DOMElement* released = (overPage && g_layoutRoot && g_layoutPainted)
-                                                ? findElementAt(g_layoutRoot.get(), x, y) : nullptr;
+                                                ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                      Zepra::WebCore::MouseUpResult up;
                      if (g_scriptContext) {
-                         up = g_scriptContext->mouseUp(released, x - getSidebarOffset(), y - TOPBAR_HEIGHT);
+                         up = g_scriptContext->mouseUp(released, px - g_pageView.x, py - g_pageView.y);
                          placeUnpaintedBoxes();
                          syncPageFocus();
                      }
@@ -7615,11 +7825,15 @@ void handleNXEvent(const NXRender::Event& event) {
              }
              if (handlePanelWheel(x, y, event.mouse.wheelDelta)) return;
              if (g_devTools.onMouseWheel(x, y, event.mouse.wheelDelta)) return;
+             if (event.mouse.modifiers.ctrl) {
+                 zoomPage(event.mouse.wheelDelta > 0 ? 1 : -1);
+                 return;
+             }
              // The innermost scroll container under the pointer that can
              // still move that way scrolls; otherwise the page does
              if (g_layoutRoot && g_layoutPainted) {
-                 float dy = -event.mouse.wheelDelta * 40.0f;
-                 if (const LayoutBox* box = ZepraBrowser::userScrollContainerAt(*g_layoutRoot, x, y, 0, dy)) {
+                 float dy = -event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
+                 if (const LayoutBox* box = ZepraBrowser::userScrollContainerAt(*g_layoutRoot, px, py, 0, dy)) {
                      ZepraBrowser::ScrollOffset at = ZepraBrowser::scrollOffsetOf(*box);
                      ZepraBrowser::scrollContainerTo(*box, at.x, at.y + dy);
                      return;
@@ -7627,7 +7841,7 @@ void handleNXEvent(const NXRender::Event& event) {
              }
              for (auto& tab : g_tabs) {
                  if (tab.id == g_activeTabId) {
-                     tab.scrollY -= event.mouse.wheelDelta * 40.0f;
+                     tab.scrollY -= event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
                      if (tab.scrollY < 0) tab.scrollY = 0;
                      // Clamp to max scroll (page height - viewport height)
                      if (g_layoutRoot) {
@@ -7653,26 +7867,39 @@ static void crash_signal_handler(int sig) {
         case SIGSEGV: name = "SIGSEGV"; break;
         case SIGABRT: name = "SIGABRT"; break;
         case SIGFPE:  name = "SIGFPE"; break;
+        case SIGILL:  name = "SIGILL"; break;
+#ifdef SIGBUS
+        case SIGBUS:  name = "SIGBUS"; break;
+#endif
     }
-    // Write directly to stderr (async-signal-safe)
-    write(STDERR_FILENO, "\n[FATAL] Signal: ", 17);
-    write(STDERR_FILENO, name, strlen(name));
-    write(STDERR_FILENO, "\n", 1);
+#ifndef _WIN32
+    // The crash may have left a lock held that the shutdown below waits for:
+    // end the process anyway, so a crash never becomes a frozen window
+    signal(SIGALRM, SIG_DFL);
+    alarm(2);
+#endif
+    // To stderr and the profile's crash.log (async-signal-safe)
+    namespace CrashLog = ZepraBrowser::CrashLog;
+    CrashLog::begin();
+    CrashLog::write("\n[FATAL] Signal: ");
+    CrashLog::write(name);
+    CrashLog::write("\n[FATAL] Version: " ZEPRA_VERSION_STRING "\n");
     if (g_crash_url) {
-        write(STDERR_FILENO, "[FATAL] Last URL: ", 18);
-        write(STDERR_FILENO, g_crash_url, strlen(g_crash_url));
-        write(STDERR_FILENO, "\n", 1);
+        CrashLog::write("[FATAL] Last URL: ");
+        CrashLog::write(g_crash_url);
+        CrashLog::write("\n");
     }
 #if defined(__linux__)
     // The stack, for the crash log (backtrace_symbols_fd writes without malloc)
     {
         void* frames[64];
         int n = backtrace(frames, 64);
-        write(STDERR_FILENO, "[FATAL] Stack:\n", 15);
+        CrashLog::write("[FATAL] Stack:\n");
         backtrace_symbols_fd(frames, n, STDERR_FILENO);
+        if (CrashLog::fd() >= 0) backtrace_symbols_fd(frames, n, CrashLog::fd());
     }
 #endif
-    write(STDERR_FILENO, "[FATAL] Attempting graceful shutdown...\n", 39);
+    CrashLog::write("[FATAL] Attempting graceful shutdown...\n");
 
     // Try to shut down NXRender cleanly
     NXRender::shutdown();
@@ -7719,9 +7946,27 @@ static bool validate_startup_resources() {
 
 int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // Install crash signal handlers
+    ZepraBrowser::CrashLog::setPath(ZepraBrowser::UserData::profileDir() + "/crash.log");
+#ifdef _WIN32
     signal(SIGSEGV, crash_signal_handler);
     signal(SIGABRT, crash_signal_handler);
     signal(SIGFPE, crash_signal_handler);
+#else
+    // On a stack of its own: a page that overflows the normal one leaves no
+    // room for the handler, and the crash would go unlogged
+    {
+        static char handlerStack[128 * 1024];
+        stack_t stack{};
+        stack.ss_sp = handlerStack;
+        stack.ss_size = sizeof(handlerStack);
+        sigaltstack(&stack, nullptr);
+        struct sigaction action{};
+        action.sa_handler = crash_signal_handler;
+        action.sa_flags = SA_ONSTACK;
+        sigemptyset(&action.sa_mask);
+        for (int sig : {SIGSEGV, SIGABRT, SIGFPE, SIGBUS, SIGILL}) sigaction(sig, &action, nullptr);
+    }
+#endif
 #if defined(__linux__)
     // backtrace() loads libgcc on first use: do it now, not in the crash handler
     { void* frame[1]; backtrace(frame, 1); }
@@ -7801,6 +8046,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     
     // Set Render Callback (Fixes blank screen)
     NXRender::setRenderCallback(render);
+    NXRender::setAfterFrameCallback(paintPictureInPicture);
     std::cout << "[Init] Render callback registered" << std::endl;
 
     // Initialize Components
@@ -7819,14 +8065,15 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     ::g_mouseHandler.onInspect([](float x, float y) {
         g_devTools.show();
         g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Inspector);
-        if (g_layoutRoot) g_devTools.pickerSelect(findElementAt(g_layoutRoot.get(), x, y));
+        if (g_layoutRoot) g_devTools.pickerSelect(findElementAt(g_layoutRoot.get(), g_pageView.toPageX(x), g_pageView.toPageY(y)));
     });
     ::g_mouseHandler.onGetText([](float x, float y, float w, float h) -> std::string {
         if (g_layoutRoot) return ZepraBrowser::getTextInRect(*g_layoutRoot, x, y, w, h);
         return "";
     });
     ::g_mouseHandler.onNewTab([](const std::string& url) {
-        openNewTab(url.empty() ? ZepraBrowser::UI::kStartPageUrl : url);
+        if (url.empty()) openNewTab(ZepraBrowser::UI::kStartPageUrl);
+        else openNewTab(url, nullptr, pageInitiator());   // a link of the page
     });
     ::g_mouseHandler.onSearch([](const std::string& query) {
         onNavigate(getSearchUrl(query));   // with the chosen search engine

@@ -505,7 +505,10 @@ void serializeNodes(const DOMNode& parent, bool raw, std::string& out);
 
 void serializeChildren(const DOMElement& element, std::string& out) {
     // Script and style text is raw text: written as it is
-    bool raw = element.tagName() == "script" || element.tagName() == "style";
+    // Text the parser takes as it is comes back as it is (HTML §13.3)
+    static const std::unordered_set<std::string> rawText = {
+        "script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"};
+    const bool raw = rawText.count(element.tagName()) != 0;
     // A <template> serializes its contents (HTML §13.3, step 3)
     const DOMNode* parent = &element;
     if (const DOMDocumentFragment* content = element.existingTemplateContent()) parent = content;

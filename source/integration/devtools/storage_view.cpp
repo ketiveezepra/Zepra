@@ -89,7 +89,7 @@ std::string formatCookieExpiry(const Zepra::Networking::Cookie& cookie) {
 std::vector<StorageEntry> cookieEntries(const std::vector<Zepra::Networking::Cookie>& all, const std::string& host) {
     std::vector<StorageEntry> out;
     for (const auto& c : all) {
-        if (!cookieDomainMatches(c.domain, host)) continue;
+        if (!cookieDomainMatches(c.domain, host) || (c.hostOnly && c.domain != lowered(host))) continue;
         StorageEntry e;
         e.name = c.name;
         e.value = c.value;

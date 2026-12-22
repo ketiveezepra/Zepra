@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "platform/platform_compat.h"
+#include "platform/resource_path.h"
 
 namespace ZepraBrowser {
 namespace UI {

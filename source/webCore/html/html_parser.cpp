@@ -21,8 +21,9 @@ namespace Zepra::WebCore {
 // HTMLParser — public API, delegates to production implementation
 // ============================================================================
 
-std::unique_ptr<DOMDocument> HTMLParser::parse(const std::string& html) {
+std::unique_ptr<DOMDocument> HTMLParser::parse(const std::string& html, bool scripting) {
     HTML5TreeConstructor constructor;
+    constructor.setScriptingEnabled(scripting);
     document_ = constructor.construct(html);
     return std::move(document_);
 }
@@ -167,7 +168,7 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
     // parsing algorithm, step 4): script.innerHTML = "for(;r<t;)" is all
     // script, not a <t> tag (BBC's consent stub lost its tail)
     if (tag == "script" || tag == "style" || tag == "xmp" || tag == "iframe" || tag == "noembed" ||
-        tag == "noframes" || tag == "plaintext" || tag == "textarea" || tag == "title") {
+        tag == "noframes" || tag == "noscript" || tag == "plaintext" || tag == "textarea" || tag == "title") {
         std::vector<std::unique_ptr<DOMNode>> text;
         if (html.empty()) return text;
         bool rcdata = tag == "textarea" || tag == "title";
@@ -190,6 +191,7 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
 
     std::vector<std::unique_ptr<DOMNode>> nodes;
     HTML5TreeConstructor constructor;
+    constructor.setScriptingEnabled(true);  // the context is a page's element
     auto doc = constructor.construct("<!DOCTYPE html><body>" + open + html + close);
     if (!doc) return nodes;
 

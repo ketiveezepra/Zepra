@@ -21,6 +21,7 @@ MediaElement::MediaElement(bool isVideo, MediaFetcher fetcher)
 MediaElement::~MediaElement() {
     std::lock_guard<std::mutex> g(inbox_->m);
     inbox_->generation = ~0ull;   // late fetch results are dropped
+    if (stream_) stream_->close();
 }
 
 // ------------------------------------------------------------------ markup
@@ -65,6 +66,7 @@ void MediaElement::load() {
         inbox_->generation = ++loadGeneration_;
         inbox_->has = false;
     }
+    detachStream();
     if (network_ == NETWORK_LOADING || network_ == NETWORK_IDLE) queue("abort");
     if (network_ != NETWORK_EMPTY) {
         queue("emptied");
@@ -141,6 +143,7 @@ bool MediaElement::tryNextSource() {
         inbox_->generation = ++loadGeneration_;
         inbox_->has = false;
     }
+    detachStream();
     player_->reset();
     selectAndFetch();
     return true;
@@ -198,8 +201,9 @@ void MediaElement::setCurrentTime(double t) {
         frozenTime_ = startPosition_;
         return;
     }
-    double d = player_->duration();
-    if (d > 0) t = std::min(t, d);
+    double d = duration();
+    if (stream_) player_->setDuration(d);   // may be newer than the last tick
+    if (std::isfinite(d) && d > 0) t = std::min(t, d);
     t = std::max(0.0, t);
     notePlayed(currentTime());
     if (playStart_ >= 0) playStart_ = t;
@@ -253,15 +257,35 @@ double MediaElement::currentTime() const {
 
 double MediaElement::duration() const {
     if (ready_ < HAVE_METADATA) return std::numeric_limits<double>::quiet_NaN();
+    if (stream_) return stream_->duration();
     double d = player_->duration();
     return d > 0 ? d : std::numeric_limits<double>::infinity();
 }
 
 double MediaElement::bufferedEnd() const {
-    // the whole resource is in memory once metadata is known
     if (ready_ < HAVE_METADATA) return 0;
+    if (stream_) {
+        double t = currentTime(), end = 0;
+        for (const auto& range : stream_->buffered()) if (range.first <= t + 0.3) end = range.second;
+        return end;
+    }
+    // the whole resource is in memory once metadata is known
     double d = player_->duration();
     return d > 0 ? d : 0;
+}
+
+TimeRangeList MediaElement::buffered() const {
+    if (stream_) return stream_->buffered();
+    double end = bufferedEnd();
+    return end > 0 ? TimeRangeList{{0, end}} : TimeRangeList{};
+}
+
+TimeRangeList MediaElement::seekable() const {
+    if (!stream_) return buffered();
+    double d = stream_->duration();
+    if (std::isfinite(d)) return d > 0 ? TimeRangeList{{0, d}} : TimeRangeList{};
+    TimeRangeList b = stream_->buffered();
+    return b.empty() ? TimeRangeList{} : TimeRangeList{{0, b.back().second}};   // live
 }
 
 uint32_t MediaElement::videoWidth() const {
@@ -327,6 +351,92 @@ void MediaElement::becameReady() {
     startPlayingIfReady();
 }
 
+// ------------------------------------------------------------------ streams
+
+void MediaElement::detachStream() {
+    if (!stream_) return;
+    player_->reset();
+    stream_->close();
+    stream_.reset();
+}
+
+// The player read the initialization segments; frames may still be missing
+void MediaElement::streamMetadata() {
+    ready_ = HAVE_METADATA;
+    streamDuration_ = stream_->duration();
+    queue("durationchange");
+    if (isVideo_ && player_->info().hasVideo) queue("resize");
+    queue("loadedmetadata");
+    if (startPosition_ > 0) {
+        double t = startPosition_;
+        startPosition_ = 0;
+        setCurrentTime(t);
+    }
+}
+
+// What the data around the playback position allows
+MediaElement::ReadyState MediaElement::streamReadyState() const {
+    const double t = currentTime(), duration = stream_->duration();
+    const bool ended = stream_->state() == StreamSource::State::Ended;
+    for (const auto& [from, to] : stream_->buffered()) {
+        if (t < from - 0.3 || t > to) continue;
+        if (ended || (std::isfinite(duration) && to >= duration - 0.1)) return HAVE_ENOUGH_DATA;
+        // Stops just before the data does, and starts again with a little more
+        const double left = to - t;
+        if (left < (ready_ >= HAVE_FUTURE_DATA ? 0.06 : 0.35)) return HAVE_CURRENT_DATA;
+        return left < 3 ? HAVE_FUTURE_DATA : HAVE_ENOUGH_DATA;
+    }
+    return HAVE_METADATA;
+}
+
+void MediaElement::tickStream() {
+    if (!stream_ || errorCode_ != MEDIA_ERR_NONE) return;
+    if (!streamLoaded_ && stream_->ready()) {
+        streamLoaded_ = true;
+        player_->load(stream_->demuxer());
+    }
+    if (ready_ < HAVE_METADATA) return;
+    const double duration = stream_->duration();
+    if (duration != streamDuration_ && !(std::isnan(duration) && std::isnan(streamDuration_))) {
+        streamDuration_ = duration;
+        player_->setDuration(duration);
+        queue("durationchange");
+    }
+    stream_->setPlayhead(currentTime());
+    if (uint64_t appends = stream_->appends(); appends != streamAppends_) {
+        streamAppends_ = appends;
+        queue("progress");
+    }
+    if (player_->ended() || (seeking_ && !streamSeekWaits_)) return;
+
+    const ReadyState before = ready_;
+    ready_ = streamReadyState();
+    if (ready_ >= HAVE_CURRENT_DATA && streamSeekWaits_) {
+        streamSeekWaits_ = false;
+        seeking_ = false;
+        queue("timeupdate");
+        queue("seeked");
+    }
+    if (ready_ >= HAVE_CURRENT_DATA && !streamShown_) {
+        streamShown_ = true;
+        queue("loadeddata");
+    }
+    if (ready_ >= HAVE_FUTURE_DATA && before < HAVE_FUTURE_DATA) {
+        queue("canplay");
+        if (paused_ && autoplay_ && inDocument_) {
+            paused_ = false;
+            queue("play");
+        }
+        playRequested_ = !paused_;
+        startPlayingIfReady();
+    } else if (ready_ < HAVE_FUTURE_DATA && before >= HAVE_FUTURE_DATA && !paused_) {
+        player_->pause();   // out of data, not paused by anyone
+        queue("timeupdate");
+        queue("waiting");
+    }
+    if (ready_ == HAVE_ENOUGH_DATA && before < HAVE_ENOUGH_DATA) queue("canplaythrough");
+}
+
 void MediaElement::startPlayingIfReady() {
     if (paused_ || !playRequested_ || ready_ < HAVE_FUTURE_DATA) return;
     player_->play();
@@ -350,7 +460,16 @@ std::vector<std::string> MediaElement::tick() {
         }
     }
     if (haveResult) {
-        if (!fr.ok || !fr.data || fr.data->empty()) {
+        if (fr.stream) {
+            stream_ = fr.stream;
+            streamLoaded_ = streamSeekWaits_ = streamShown_ = false;
+            streamAppends_ = 0;
+            player_->setVolume(volume_);
+            player_->setMuted(muted_);
+            player_->setRate(rate_ > 0 ? rate_ : 1.0);
+            player_->setLoop(false);   // looping seeks back, which the page has to feed
+            stream_->open();
+        } else if (!fr.ok || !fr.data || fr.data->empty()) {
             if (!tryNextSource()) {
                 std::string why = !fr.error.empty() ? fr.error
                                 : fr.status ? "HTTP status " + std::to_string(fr.status) : "empty response";
@@ -370,7 +489,8 @@ std::vector<std::string> MediaElement::tick() {
     for (auto e : player_->pollEvents()) {
         switch (e) {
         case MediaPlayer::Event::MetadataLoaded:
-            becameReady();
+            if (stream_) streamMetadata();
+            else becameReady();
             break;
         case MediaPlayer::Event::Error:
             if (ready_ == HAVE_NOTHING) {
@@ -381,10 +501,14 @@ std::vector<std::string> MediaElement::tick() {
             break;
         case MediaPlayer::Event::SeekDone:
             if (pendingSeeks_ > 0 && --pendingSeeks_ == 0 && seeking_) {
+                lastTimeUpdate_ = clock();
+                if (stream_) {   // done once there is something to show there
+                    streamSeekWaits_ = true;
+                    continue;
+                }
                 seeking_ = false;
                 queue("timeupdate");
                 queue("seeked");
-                lastTimeUpdate_ = clock();
             }
             break;
         case MediaPlayer::Event::Ended:
@@ -404,8 +528,10 @@ std::vector<std::string> MediaElement::tick() {
         }
     }
 
+    tickStream();
+
     // timeupdate every 250 ms while playing
-    if (!paused_ && !seeking_ && ready_ >= HAVE_METADATA) {
+    if (!paused_ && !seeking_ && (!stream_ || ready_ >= HAVE_FUTURE_DATA) && ready_ >= HAVE_METADATA) {
         double now = clock();
         if (now - lastTimeUpdate_ >= 0.25) {
             lastTimeUpdate_ = now;

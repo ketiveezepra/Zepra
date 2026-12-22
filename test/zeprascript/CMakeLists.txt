@@ -52,7 +52,9 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/syntax_p0_tests.cpp
     unit/early_error_tests.cpp
     unit/language_gaps_tests.cpp
+    unit/native_recursion_tests.cpp
     unit/engine_memory_tests.cpp
+    unit/lazy_compile_tests.cpp
 )
 
 add_executable(zeprascript-unit-tests ${ZEPRASCRIPT_UNIT_TEST_SOURCES})

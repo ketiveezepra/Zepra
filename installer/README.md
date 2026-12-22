@@ -8,12 +8,14 @@ This directory contains the official installer scripts and package builders for 
 
 ## Quick Start
 
+0.1.0-beta is released for Linux only. The Windows and macOS scripts are here for later releases and were not
+checked for this one.
+
 | Platform | Method | Command |
 |---|---|---|
 | **Windows** | GUI Installer | `powershell -ExecutionPolicy Bypass -File installer\windows\Install-ZepraBrowser.ps1` |
 | **Windows** | Silent | `... Install-ZepraBrowser.ps1 -Silent` |
 | **Linux** | .deb package | `sudo apt install ./dist/zepra-browser_0.1.0-beta_amd64.deb` |
-| **Linux** | Interactive | `sudo ./installer/linux/install-zepra.sh` |
 | **Linux** | AppImage | `./dist/ZepraBrowser-0.1.0-beta-x86_64.AppImage` |
 | **macOS** | DMG | Mount and drag to Applications |
 
@@ -40,21 +42,23 @@ powershell -ExecutionPolicy Bypass -File installer\windows\build-installer.ps1
 # Output: dist\ZepraBrowser-0.1.0-beta-win64.zip
 ```
 
-### Linux — Build .deb package
+### Linux — .deb and AppImage
 
 ```bash
-chmod +x installer/linux/build-deb.sh
-./installer/linux/build-deb.sh
+./installer/linux/build-in-docker.sh    # builds both in an Ubuntu 24.04 container
+./installer/linux/test-packages.sh      # checks both on a clean Ubuntu 24.04
 # Output: dist/zepra-browser_0.1.0-beta_amd64.deb
+#         dist/ZepraBrowser-0.1.0-beta-x86_64.AppImage
 ```
 
-### Linux — Build AppImage
+A package only runs on systems with the glibc it was built with or newer, so release
+packages are built on Ubuntu 24.04: they run on Ubuntu 24.04, Debian 13 and later.
+To package a build you already have, for this system, use `build-deb.sh [build folder]`
+and `build-appimage.sh [build folder]`. They refuse a build that is not a Release build.
 
-```bash
-chmod +x installer/linux/build-appimage.sh
-./installer/linux/build-appimage.sh
-# Output: dist/ZepraBrowser-0.1.0-beta-x86_64.AppImage
-```
+The version comes from the build (`ZEPRA_VERSION_STRING`). The `.deb` declares the
+libraries the binary links. Sound, FFmpeg (H.264, HEVC, AAC) and the Noto fonts are
+"recommended": apt installs them by default, and the browser starts without them.
 
 ### macOS — Build DMG
 
@@ -75,10 +79,15 @@ installer/
 │   ├── Uninstall-ZepraBrowser.ps1    # Clean uninstaller
 │   └── build-installer.ps1           # Packages everything into a .zip
 ├── linux/
-│   ├── build-deb.sh                  # Builds .deb with proper DEBIAN/ structure
-│   ├── install-zepra.sh              # Interactive installer (GUI + terminal modes)
-│   ├── build-appimage.sh             # Self-contained AppImage builder
-│   └── zepra-browser.desktop         # FreeDesktop .desktop entry
+│   ├── build-in-docker.sh            # Builds both packages on Ubuntu 24.04
+│   ├── build-deb.sh                  # .deb from a Release build
+│   ├── build-appimage.sh             # AppImage from a Release build
+│   ├── common.sh                     # What both packages contain
+│   ├── test-packages.sh              # Install, start and uninstall on a clean system
+│   ├── build-deps.txt                # Ubuntu packages needed to build
+│   ├── install-zepra.sh              # Older interactive installer, not part of the beta
+│   ├── zepra-browser.desktop         # Menu entry
+│   └── zepra-browser.metainfo.xml.in # Software-centre metadata
 └── macos/
     ├── build-dmg.sh                  # Creates .app bundle + .dmg
     └── Info.plist                    # App bundle metadata

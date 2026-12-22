@@ -15,8 +15,76 @@
 namespace Zepra::Frontend {
 
 Parser::Parser(const SourceCode* source)
-    : lexer_(source), scriptText_(std::make_shared<const std::string>(source ? source->content() : std::string())) {
+    : lexer_(source), scriptText_(source ? source->shared() : std::make_shared<const std::string>()) {
     currentToken_ = lexer_.nextToken();
+}
+
+const Parser::SkippableFunction* Parser::skippableAt(uint32_t offset) const {
+    if (!skippable_) return nullptr;
+    auto it = skippable_->find(offset);
+    return it == skippable_->end() ? nullptr : &it->second;
+}
+
+// Goes on after the function whose body the lazy compile knows: the token
+// read last is its closing one
+void Parser::skipFunctionBody(const SkippableFunction& skip, bool endsOperand) {
+    lexer_.resetTo(skip.end, endsOperand);
+    previousToken_ = Token{};
+    previousToken_.type = TokenType::RightBrace;
+    previousToken_.start = skip.end;
+    previousToken_.end = skip.end;
+    currentToken_ = lexer_.nextToken();
+}
+
+std::vector<FunctionParam> Parser::placeholderParams(uint32_t arity) {
+    std::vector<FunctionParam> params(arity);
+    for (auto& param : params) param.pattern = std::make_unique<IdentifierExpr>(" skipped");
+    return params;
+}
+
+ASTNodePtr Parser::parseFunctionAt(FunctionKind kind, const SourceLocation& at, bool strict,
+                                   bool isAsync, bool isGenerator, const SkippableFunctions* skippable) {
+    skippable_ = skippable;
+    lexer_.resetTo(at);
+    previousToken_ = Token{};
+    currentToken_ = lexer_.nextToken();
+    strict_ = strict;
+    // The first parse checked what the enclosing code allows: `return`,
+    // new.target, and `super` in an arrow inside a method
+    functionDepth_ = 1;
+    inFunction_ = true;
+    bool superSeen = false;
+    superFlag_ = &superSeen;
+    ASTNodePtr node;
+    try {
+        switch (kind) {
+            case FunctionKind::Declaration: {
+                const SourceLocation start = currentToken_.start;
+                const bool async = match(TokenType::Async);
+                consume(TokenType::Function, "Expected 'function'");
+                const bool generator = match(TokenType::Star);
+                node = parseFunctionDeclaration(async, generator, start);
+                break;
+            }
+            case FunctionKind::Expression: {
+                const SourceLocation start = currentToken_.start;
+                const bool async = match(TokenType::Async);
+                consume(TokenType::Function, "Expected 'function'");
+                node = parseFunctionExpression(async, start);
+                break;
+            }
+            case FunctionKind::Arrow:
+                node = tryParseArrowFunction();
+                break;
+            case FunctionKind::Method:
+                node = parseMethod(isAsync, isGenerator, at.offset);
+                break;
+        }
+    } catch (const ParseError&) {
+        node = nullptr;
+    }
+    if (hasErrors()) node = nullptr;
+    return node;
 }
 
 std::unique_ptr<Program> Parser::parseProgram() {
@@ -60,6 +128,20 @@ Parser::NestingGuard::NestingGuard(Parser& p) : parser(p) {
         parser.error("Maximum nesting depth exceeded");
         throw ParseError("Maximum nesting depth exceeded");
     }
+}
+
+Parser::ChainGuard::ChainGuard(Parser& p, ExprPtr& e) : parser(p), expr(e), depth(e ? e->chainDepth : 0) {}
+
+// Called for every pass of the loop, the last one (which adds nothing) included
+void Parser::ChainGuard::next() {
+    if (depth++ > kMaxChainDepth) {
+        parser.error("Expression too long");
+        throw ParseError("Expression too long");
+    }
+}
+
+void Parser::ChainGuard::finish() {
+    if (expr) expr->chainDepth = depth;
 }
 
 // Token handling
@@ -546,14 +628,14 @@ StmtPtr Parser::parseDeclaration() {
     }
     // Handle function* generators
     if (match(TokenType::Function)) {
-        const uint32_t start = previousToken_.start.offset;
+        const SourceLocation start = previousToken_.start;
         bool isGenerator = match(TokenType::Star);
         return parseFunctionDeclaration(false, isGenerator, start);
     }
     // 'async function' declarations. Any other `async` (an async arrow, or
     // an identifier) starts an expression statement.
     if (check(TokenType::Async) && peek().type == TokenType::Function) {
-        const uint32_t start = currentToken_.start.offset;
+        const SourceLocation start = currentToken_.start;
         advance();
         advance();
         bool isGenerator = match(TokenType::Star);  // async function*
@@ -623,11 +705,20 @@ StmtPtr Parser::parseVariableDeclaration() {
     return std::make_unique<VariableDecl>(kind, std::move(declarators));
 }
 
-StmtPtr Parser::parseFunctionDeclaration(bool isAsync, bool isGenerator, uint32_t start) {
+StmtPtr Parser::parseFunctionDeclaration(bool isAsync, bool isGenerator, SourceLocation start) {
     Token name = consume(TokenType::Identifier, "Expected function name");
     checkBindingName(name);
     declareName(name.value, name.start,
                 atFunctionTop() ? DeclKind::Var : DeclKind::BlockFunction);
+    if (const SkippableFunction* skip = skippableAt(start.offset)) {
+        skipFunctionBody(*skip, false);
+        auto decl = std::make_unique<FunctionDecl>(name.value, placeholderParams(skip->arity),
+                                                   std::make_unique<BlockStmt>(std::vector<StmtPtr>()),
+                                                   isAsync, isGenerator);
+        decl->setSourceText(textFrom(start.offset, &start));
+        decl->setSkipped();
+        return decl;
+    }
 
     consume(TokenType::LeftParen, "Expected '(' after function name");
     std::vector<FunctionParam> params = parseParameters();
@@ -639,7 +730,7 @@ StmtPtr Parser::parseFunctionDeclaration(bool isAsync, bool isGenerator, uint32_
     checkFunctionParameters(params, hadUseStrict);
 
     auto decl = std::make_unique<FunctionDecl>(name.value, std::move(params), std::move(body), isAsync, isGenerator);
-    decl->setSourceText(textFrom(start));
+    decl->setSourceText(textFrom(start.offset, &start));
     return decl;
 }
 
@@ -690,6 +781,17 @@ std::unique_ptr<BlockStmt> Parser::parseFunctionBody(bool* superFlag, bool* hadU
 
 // `(params) { body }` of a method, getter, setter or constructor
 std::unique_ptr<FunctionExpr> Parser::parseMethod(bool isAsync, bool isGenerator, uint32_t start) {
+    const SourceLocation parameters = currentToken_.start;  // where a lazy compile parses it again
+    if (const SkippableFunction* skip = skippableAt(parameters.offset)) {
+        skipFunctionBody(*skip, true);
+        auto method = std::make_unique<FunctionExpr>("", placeholderParams(skip->arity),
+                                                     std::make_unique<BlockStmt>(std::vector<StmtPtr>()),
+                                                     isAsync, isGenerator);
+        method->setUsesSuper(skip->usesSuper);
+        method->setSourceText(textFrom(start, &parameters));
+        method->setSkipped();
+        return method;
+    }
     consume(TokenType::LeftParen, "Expected '(' after method name");
     std::vector<FunctionParam> params = parseParameters();
     consume(TokenType::RightParen, "Expected ')' after parameters");
@@ -701,7 +803,7 @@ std::unique_ptr<FunctionExpr> Parser::parseMethod(bool isAsync, bool isGenerator
     auto method = std::make_unique<FunctionExpr>("", std::move(params), std::move(body),
                                                  isAsync, isGenerator);
     method->setUsesSuper(usesSuper);
-    method->setSourceText(textFrom(start));
+    method->setSourceText(textFrom(start, &parameters));
     return method;
 }
 
@@ -1643,11 +1745,14 @@ ExprPtr Parser::parseExpression() {
     ExprPtr expr = parseAssignmentExpression();
     
     // Comma operator: (a, b, c) evaluates all, returns last
+    ChainGuard chain(*this, expr);
     while (match(TokenType::Comma)) {
+        chain.next();
         ExprPtr right = parseAssignmentExpression();
         expr = std::make_unique<BinaryExpr>(TokenType::Comma, std::move(expr), std::move(right));
     }
     
+    chain.finish();
     return expr;
 }
 
@@ -1689,6 +1794,17 @@ ExprPtr Parser::tryParseArrowFunction() {
     };
 
     const SourceLocation loc = currentToken_.start;
+    if (const SkippableFunction* skip = skippableAt(startOffset)) {
+        skipFunctionBody(*skip, true);
+        auto arrow = std::make_unique<ArrowFunctionExpr>(placeholderParams(skip->arity),
+                                                         std::make_unique<BlockStmt>(std::vector<StmtPtr>()),
+                                                         skip->isAsync, loc);
+        if (skip->usesSuper && superFlag_) *superFlag_ = true;
+        arrow->setUsesSuper(skip->usesSuper);
+        arrow->setSourceText(textFrom(startOffset, &loc));
+        arrow->setSkipped();
+        return arrow;
+    }
     bool isAsync = false;
     if (check(TokenType::Async)) {
         advance();
@@ -1717,18 +1833,30 @@ ExprPtr Parser::tryParseArrowFunction() {
 
     std::variant<std::unique_ptr<BlockStmt>, ExprPtr> body;
     bool hadUseStrict = false;
+    // It keeps the enclosing method's `super`; whether it uses it is noted
+    // for itself too (a lazy compile that jumps over it needs to know)
+    bool* const enclosingSuper = superFlag_;
+    bool usesSuper = false;
     if (match(TokenType::LeftBrace)) {
         // An arrow is a function: `return` belongs to it, labels and loops
-        // outside it do not, and it may have its own "use strict". It keeps
-        // the enclosing `super`, so superFlag_ is passed through.
-        body = parseFunctionBody(superFlag_, &hadUseStrict);
+        // outside it do not, and it may have its own "use strict"
+        body = parseFunctionBody(enclosingSuper ? &usesSuper : nullptr, &hadUseStrict);
     } else {
-        body = parseAssignmentExpression();
+        superFlag_ = enclosingSuper ? &usesSuper : nullptr;
+        try {
+            body = parseAssignmentExpression();
+        } catch (...) {
+            superFlag_ = enclosingSuper;
+            throw;
+        }
+        superFlag_ = enclosingSuper;
     }
+    if (usesSuper && enclosingSuper) *enclosingSuper = true;
     // An arrow never allows a duplicate parameter name, strict or not
     checkFunctionParameters(params, hadUseStrict, true);
     auto arrow = std::make_unique<ArrowFunctionExpr>(std::move(params), std::move(body), isAsync, loc);
-    arrow->setSourceText(textFrom(startOffset));
+    arrow->setUsesSuper(usesSuper);
+    arrow->setSourceText(textFrom(startOffset, &loc));
     return arrow;
 }
 
@@ -1776,69 +1904,87 @@ ExprPtr Parser::parseConditionalExpression() {
 ExprPtr Parser::parseLogicalOrExpression() {
     ExprPtr left = parseLogicalAndExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Or, TokenType::QuestionQuestion})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseLogicalAndExpression();
         left = std::make_unique<LogicalExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseLogicalAndExpression() {
     ExprPtr left = parseBitwiseOrExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::And)) {
+        chain.next();
         ExprPtr right = parseBitwiseOrExpression();
         left = std::make_unique<LogicalExpr>(TokenType::And, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseBitwiseOrExpression() {
     ExprPtr left = parseBitwiseXorExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::Pipe)) {
+        chain.next();
         ExprPtr right = parseBitwiseXorExpression();
         left = std::make_unique<BinaryExpr>(TokenType::Pipe, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseBitwiseXorExpression() {
     ExprPtr left = parseBitwiseAndExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::Caret)) {
+        chain.next();
         ExprPtr right = parseBitwiseAndExpression();
         left = std::make_unique<BinaryExpr>(TokenType::Caret, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseBitwiseAndExpression() {
     ExprPtr left = parseEqualityExpression();
     
+    ChainGuard chain(*this, left);
     while (match(TokenType::Ampersand)) {
+        chain.next();
         ExprPtr right = parseEqualityExpression();
         left = std::make_unique<BinaryExpr>(TokenType::Ampersand, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseEqualityExpression() {
     ExprPtr left = parseRelationalExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Equal, TokenType::NotEqual, 
                   TokenType::StrictEqual, TokenType::StrictNotEqual})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseRelationalExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
@@ -1848,7 +1994,9 @@ ExprPtr Parser::parseRelationalExpression() {
     // When noIn_ is set (for-loop init context), exclude 'in' from
     // relational operators per ES spec [In] grammar parameter.
     // This prevents for(x in obj) from consuming 'in' as binary op.
+    ChainGuard chain(*this, left);
     for (;;) {
+        chain.next();
         if (match({TokenType::Less, TokenType::LessEqual,
                    TokenType::Greater, TokenType::GreaterEqual,
                    TokenType::Instanceof})) {
@@ -1865,42 +2013,52 @@ ExprPtr Parser::parseRelationalExpression() {
         break;
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseShiftExpression() {
     ExprPtr left = parseAdditiveExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::LeftShift, TokenType::RightShift, TokenType::UnsignedRightShift})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseAdditiveExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseAdditiveExpression() {
     ExprPtr left = parseMultiplicativeExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Plus, TokenType::Minus})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseMultiplicativeExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
 ExprPtr Parser::parseMultiplicativeExpression() {
     ExprPtr left = parseExponentiationExpression();
     
+    ChainGuard chain(*this, left);
     while (match({TokenType::Star, TokenType::Slash, TokenType::Percent})) {
+        chain.next();
         TokenType op = previousToken_.type;
         ExprPtr right = parseExponentiationExpression();
         left = std::make_unique<BinaryExpr>(op, std::move(left), std::move(right));
     }
     
+    chain.finish();
     return left;
 }
 
@@ -1984,7 +2142,9 @@ ExprPtr Parser::parseLeftHandSideExpression() {
     }
     
     // Call expressions
+    ChainGuard chain(*this, expr);
     while (true) {
+        chain.next();
         if (match(TokenType::LeftParen)) {
             expr = parseCallExpression(std::move(expr));
         } else if (match(TokenType::Dot)) {
@@ -2051,10 +2211,20 @@ ExprPtr Parser::parseLeftHandSideExpression() {
         }
     }
     
+    chain.finish();
     return expr;
 }
 
+// A function expression or arrow that runs as soon as it is evaluated: one
+// in parentheses, or one called where it is written
+void Parser::markRunsSoon(Expression* expr) {
+    if (!expr) return;
+    if (expr->type() == NodeType::FunctionExpression) static_cast<FunctionExpr*>(expr)->setRunsSoon();
+    if (expr->type() == NodeType::ArrowFunction) static_cast<ArrowFunctionExpr*>(expr)->setRunsSoon();
+}
+
 ExprPtr Parser::parseCallExpression(ExprPtr callee) {
+    markRunsSoon(callee.get());
     std::vector<ExprPtr> args = parseArguments();
     consume(TokenType::RightParen, "Expected ')' after arguments");
     return std::make_unique<CallExpr>(std::move(callee), std::move(args));
@@ -2083,7 +2253,9 @@ std::vector<ExprPtr> Parser::parseArguments() {
 ExprPtr Parser::parseMemberExpression() {
     ExprPtr expr = parsePrimaryExpression();
     
+    ChainGuard chain(*this, expr);
     while (true) {
+        chain.next();
         if (match(TokenType::Dot)) {
             if (check(TokenType::PrivateName)) {
                 expr = std::make_unique<MemberExpr>(std::move(expr), privateNameReference(advance()), false);
@@ -2108,6 +2280,7 @@ ExprPtr Parser::parseMemberExpression() {
         }
     }
     
+    chain.finish();
     return expr;
 }
 
@@ -2209,7 +2382,7 @@ ExprPtr Parser::parsePrimaryExpression() {
 
     // async function expression, or `async` used as a name
     if (match(TokenType::Async)) {
-        const uint32_t start = previousToken_.start.offset;
+        const SourceLocation start = previousToken_.start;
         if (match(TokenType::Function)) {
             return parseFunctionExpression(true, start);
         }
@@ -2253,6 +2426,7 @@ ExprPtr Parser::parsePrimaryExpression() {
         AllowIn allowIn(noIn_);
         ExprPtr expr = parseExpression();
         consume(TokenType::RightParen, "Expected ')'");
+        markRunsSoon(expr.get());   // `(function () {...})`: how bundles mark what runs at load
         return expr;
     }
     
@@ -2273,7 +2447,7 @@ ExprPtr Parser::parsePrimaryExpression() {
     
     // Function expression
     if (match(TokenType::Function)) {
-        return parseFunctionExpression(false, previousToken_.start.offset);
+        return parseFunctionExpression(false, previousToken_.start);
     }
     
     // Nothing can start an expression here: abandon the statement, as
@@ -2396,13 +2570,22 @@ ExprPtr Parser::parseObjectLiteral() {
     return std::make_unique<ObjectExpr>(std::move(properties));
 }
 
-ExprPtr Parser::parseFunctionExpression(bool isAsync, uint32_t start) {
+ExprPtr Parser::parseFunctionExpression(bool isAsync, SourceLocation start) {
     const bool isGenerator = match(TokenType::Star);  // function*
     std::string name;
     // A contextual keyword is an ordinary name here: function from(t) {}
     if (check(TokenType::Identifier) || isContextualKeyword(currentToken_.type)) {
         name = advance().value;
         checkBindingName(previousToken_);
+    }
+    if (const SkippableFunction* skip = skippableAt(start.offset)) {
+        skipFunctionBody(*skip, true);
+        auto fn = std::make_unique<FunctionExpr>(std::move(name), placeholderParams(skip->arity),
+                                                 std::make_unique<BlockStmt>(std::vector<StmtPtr>()),
+                                                 isAsync, isGenerator);
+        fn->setSourceText(textFrom(start.offset, &start));
+        fn->setSkipped();
+        return fn;
     }
 
     consume(TokenType::LeftParen, "Expected '(' after function");
@@ -2416,7 +2599,7 @@ ExprPtr Parser::parseFunctionExpression(bool isAsync, uint32_t start) {
 
     auto fn = std::make_unique<FunctionExpr>(std::move(name), std::move(params), std::move(body),
                                              isAsync, isGenerator);
-    fn->setSourceText(textFrom(start));
+    fn->setSourceText(textFrom(start.offset, &start));
     return fn;
 }
 
@@ -2444,6 +2627,9 @@ bool Parser::parseTemplateParts(std::vector<std::string>& cooked, std::vector<Ex
         exprParser.superFlag_ = superFlag_;  // `${super.x}` inside a method
         exprParser.inFunction_ = inFunction_;
         exprParser.nestingDepth_ = nestingDepth_;
+        // Strict code stays strict in a substitution; a function in it is
+        // parsed again in the same mode when compiled lazily
+        exprParser.strict_ = strict_;
         // `${this.#x}` inside a class: the sub-parser collects its private
         // name references, which the enclosing class body resolves
         if (!privateScopes_.empty()) exprParser.privateScopes_.push_back(PrivateScope{privateScopes_.back().id, {}, {}, {}});
@@ -2589,7 +2775,7 @@ StmtPtr Parser::parseExportDeclaration() {
         // (`export default function App() {}`); anything else is an
         // expression whose value is the default export
         if (check(TokenType::Function) && peek().type == TokenType::Identifier) {
-            const uint32_t start = currentToken_.start.offset;
+            const SourceLocation start = currentToken_.start;
             advance();
             return std::make_unique<ExportDecl>(parseFunctionDeclaration(false, false, start), true, loc);
         }

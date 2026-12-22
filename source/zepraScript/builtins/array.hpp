@@ -23,6 +23,8 @@ class ArrayBuiltin {
 public:
     // Static methods
     static Runtime::Value isArray(const Runtime::FunctionCallInfo& info);
+    /// IsArray (ECMA-262 7.2.2): an array, or a proxy of one
+    static bool isArrayObject(Runtime::Object* object);
     static Runtime::Value from(const Runtime::FunctionCallInfo& info);
     static Runtime::Value of(const Runtime::FunctionCallInfo& info);
     

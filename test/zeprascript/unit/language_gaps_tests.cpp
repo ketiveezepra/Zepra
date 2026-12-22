@@ -470,3 +470,113 @@ TEST_F(LanguageGaps, ADefaultValueTakesItsBindingsName) {
     // A default that is not reached leaves the value alone
     EXPECT_EQ(run("var [given = function(){}] = [function named(){}]; r=given.name;"), "named");
 }
+
+// An array's elements and length are own properties (ChatGPT copies arrays by
+// their descriptors)
+TEST_F(LanguageGaps, ArraysDescribeTheirElementsAndLength) {
+    EXPECT_EQ(run("r=JSON.stringify(Object.getOwnPropertyDescriptor([5],'0'));"),
+              "{\"value\":5,\"writable\":true,\"enumerable\":true,\"configurable\":true}");
+    EXPECT_EQ(run("r=JSON.stringify(Reflect.getOwnPropertyDescriptor([5],'length'));"),
+              "{\"value\":1,\"writable\":true,\"enumerable\":false,\"configurable\":false}");
+    EXPECT_EQ(run("var a=[1,2]; a.x=3; r=Reflect.ownKeys(a).join()+'|'+Object.getOwnPropertyNames(a).join()+'|'+Object.keys(a).join();"),
+              "0,1,length,x|0,1,length,x|0,1,x");
+    EXPECT_EQ(run("var c=Object.create(Array.prototype,Object.getOwnPropertyDescriptors([5,6])); r=c[1]+','+c.length;"), "6,2");
+    EXPECT_EQ(run("var a=[1,2,3]; Object.defineProperty(a,'1',{value:9}); r=a.join()+a.length;"), "1,9,33");
+    EXPECT_EQ(run("var a=[1,2,3]; Object.defineProperty(a,'length',{value:1}); r=a.join();"), "1");
+    EXPECT_EQ(run("r=typeof Reflect.getOwnPropertyDescriptor({get x(){return 1}},'x').get;"), "function");
+}
+
+// Fluent UI marks its slots with symbols and copies them with spread: every
+// Microsoft sign-in page lost the mark
+TEST_F(LanguageGaps, CopiesKeepSymbolKeys) {
+    const std::string o = "var s=Symbol('s'), t=Symbol('t'), u=Symbol('u'); var o={a:1,[s]:2,[t]:3};"
+                          "Object.defineProperty(o,u,{value:4});";
+    EXPECT_EQ(run(o + "var c={...o}; r=[c.a,c[s],c[t],c[u]].join();"), "1,2,3,");
+    EXPECT_EQ(run(o + "var c=Object.assign({},o); r=[c.a,c[s],c[t],c[u]].join();"), "1,2,3,");
+    EXPECT_EQ(run(o + "var {a,[s]:x,...c}=o; r=[x,c.a,c[s],c[t]].join();"), "2,,,3");
+    EXPECT_EQ(run(o + "var c=Object.defineProperties({},{[s]:{value:9}}); r=c[s];"), "9");
+    EXPECT_EQ(run(o + "var c=Object.create(null,Object.getOwnPropertyDescriptors(o)); r=[c[s],c[u]].join();"), "2,4");
+    EXPECT_EQ(run(o + "Object.freeze(o); o[s]=7; r=o[s];"), "2");
+}
+
+// Babel asks Reflect.construct(Boolean, [], f) whether it works before it
+// uses it for every derived class
+TEST_F(LanguageGaps, BuiltinsConstructForAnotherNewTarget) {
+    EXPECT_EQ(run("r=!Boolean.prototype.valueOf.call(Reflect.construct(Boolean,[],function(){}));"), "true");
+    EXPECT_EQ(run("function N(){} r=Number.prototype.valueOf.call(Reflect.construct(Number,[5],N));"), "5");
+    EXPECT_EQ(run("function N(){} r=Map.prototype.get.call(Reflect.construct(Map,[[[1,2]]],N),1);"), "2");
+    EXPECT_EQ(run("function N(){} r=[Boolean,Number,String,Array,Date,Map,Set,Error,RegExp,Object,Int8Array].map(function(C){"
+                  "return Reflect.construct(C,[],N) instanceof N ? '' : C.name}).join('');"), "");
+    EXPECT_EQ(run("class B extends Boolean{}; class M extends Map{ x=1 }; class E extends Error{}; class A extends Array{};"
+                  "class S extends String{}; var m=new M([[1,2]]), a=new A(); a.push(4);"
+                  "r=[new B(true).valueOf(),new B() instanceof B,m.get(1),m.x,m instanceof M,new E('q').message,"
+                  "new E('q') instanceof E,a.length,a instanceof A,new S('zz').length].join();"),
+              "true,true,2,1,true,q,true,1,true,2");
+}
+
+TEST_F(LanguageGaps, StringObjectsOwnTheirLengthAndCharacters) {
+    EXPECT_EQ(run("var s=new String('ab'); s.length=9; r=[s.length,s[1],Object.keys(s).join(''),typeof s,s+'!'].join();"),
+              "2,b,01,object,ab!");
+    EXPECT_EQ(run("r=[][Symbol.iterator].name.length>0 && !/@@/.test(String(Set.prototype[Symbol.iterator]));"), "true");
+}
+
+// Babel ends every class with Object.defineProperty(C, "prototype",
+// {writable: false}), often before anything read the prototype
+TEST_F(LanguageGaps, LockingAFunctionKeepsItsPrototype) {
+    EXPECT_EQ(run("function A(){} Object.defineProperty(A,'prototype',{writable:false});"
+                  "r=[typeof A.prototype, new A instanceof A, A.prototype.constructor===A].join();"),
+              "object,true,true");
+    EXPECT_EQ(run("function F(){} Object.freeze(F); r=[typeof F.prototype, new F instanceof F].join();"), "object,true");
+    EXPECT_EQ(run("function H(){} var f=()=>1; r=[H.hasOwnProperty('prototype'),"
+                  "Object.getOwnPropertyNames(function(){}).includes('prototype'),"
+                  "'prototype' in function(){}, 'prototype' in f, f.hasOwnProperty('prototype')].join();"),
+              "true,true,true,false,false");
+}
+
+TEST_F(LanguageGaps, MethodsAreNotConstructors) {
+    EXPECT_EQ(run("class C { m(){} static s(){} get g(){return 1} *gen(){} } var o={k(){}};"
+                  "function t(f){ try { new f; return 'made'; } catch (e) { return e.name; } }"
+                  "o.k(); new C().m();"
+                  "r=[t(new C().m),t(C.s),t(o.k),t(new C().gen),t(async function(){}),t(function(){}),t(C),"
+                  "'prototype' in o.k,'prototype' in C.prototype.gen].join();"),
+              "TypeError,TypeError,TypeError,TypeError,TypeError,made,made,false,true");
+}
+
+TEST_F(LanguageGaps, ProxyOnThePrototypeChain) {
+    EXPECT_EQ(run("var V={a:1,m(){return this.a}}, o=Object.create(new Proxy(V,{get:(t,k)=>t[k],"
+                  "set(t,k,v){t[k]=v;return true},has:(t,k)=>k in t}));"
+                  "o.b=5; o[3]=7; r=[o.a,o.m(),'a' in o,V.b,V[3],Object.keys(o).length].join();"),
+              "1,1,true,5,7,0");
+    EXPECT_EQ(run("class A{static s(){return 'S'}} class B extends (new Proxy(A,{})){}"
+                  "r=B.s()+(new B instanceof A);"), "Strue");
+    EXPECT_EQ(run("var l; var o={set x(v){l=v+','+(this===q)}}, q={}; Reflect.set(o,'x',5,q); r=l;"), "5,true");
+}
+
+TEST_F(LanguageGaps, ArrayMethodsChangeProxiedArrays) {
+    EXPECT_EQ(run("var a=[3,1,2], p=new Proxy(a,{}); p.push(9); p.sort(); p.shift(); p.unshift(0); p.splice(1,1);"
+                  "p.reverse(); r=a.join()+JSON.stringify(p)+p.pop()+a.length;"), "9,3,0[9,3,0]02");
+    EXPECT_EQ(run("var o={length:0}; Array.prototype.push.call(o,'a','b'); r=JSON.stringify(o);"),
+              "{\"0\":\"a\",\"1\":\"b\",\"length\":2}");
+}
+
+TEST_F(LanguageGaps, EachTurnOfALetLoopHasItsOwnVariable) {
+    EXPECT_EQ(run("var f=[]; for(let i=0;i<4;i++){ if(i==1) continue; f.push(()=>i); } r=f.map(g=>g()).join();"), "0,2,3");
+    EXPECT_EQ(run("var f=[]; for(let i=0;i<6;i++){ f.push(()=>i); i++; } r=f.map(g=>g()).join();"), "1,3,5");
+    EXPECT_EQ(run("var f=[]; a:for(let i=0;i<2;i++) for(let j=0;j<3;j++){ f.push(()=>i*10+j); if(j) continue a; }"
+                  "r=f.map(g=>g()).join();"), "0,1,10,11");
+}
+
+TEST_F(LanguageGaps, YieldStarDelegates) {
+    EXPECT_EQ(run("function* i(){ var x=yield 1; return x*2 } function* o(){ var v=yield* i(); yield* [v,5]; }"
+                  "var g=o(); r=[g.next().value,g.next(4).value,g.next().value,g.next().done].join();"), "1,8,5,true");
+    EXPECT_EQ(run("function* i(){ try{yield 1}catch(e){yield 'in '+e} } function* o(){ yield* i() }"
+                  "var g=o(); g.next(); r=g.throw('X').value;"), "in X");
+}
+
+TEST_F(LanguageGaps, ReturnRunsFinallyAndLoopsCloseIterators) {
+    EXPECT_EQ(run("var l=[]; function* g(){ try{ l.push(1+(yield 1)) }finally{ l.push('f') } }"
+                  "var i=g(); i.next(); r=JSON.stringify(i.return(9))+l.join();"), "{\"value\":9,\"done\":true}f");
+    EXPECT_EQ(run("var l=[]; var it={[Symbol.iterator]:()=>({next:()=>({value:1,done:false}),return(){l.push('c');return {}}})};"
+                  "for(var x of it) break; try{ for(x of it) throw 'e' }catch(e){ l.push(e) }"
+                  "(function(){ for(var y of it) return 5 })(); r=l.join();"), "c,c,e,c");
+}

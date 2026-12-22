@@ -20,7 +20,9 @@
 #include "scripting/web_api_scripts.hpp"
 #include "scripting/web_storage.hpp"
 #include "scripting/worker_bindings.hpp"
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
@@ -783,6 +785,8 @@ void ScriptContext::setupGlobals() {
     }
     ScriptResult media = evaluate(MediaRegistry::shimSource(), "<zepra-media>");
     if (!media.success) std::cerr << "[ScriptContext] media API failed to install: " << media.error << std::endl;
+    ScriptResult streams = evaluate(MediaRegistry::streamShimSource(), "<zepra-media-source>");
+    if (!streams.success) std::cerr << "[ScriptContext] MediaSource failed to install: " << streams.error << std::endl;
 }
 
 void ScriptContext::setupWindowGlobals() {
@@ -885,6 +889,7 @@ void ScriptContext::setupWindowGlobals() {
     navObj->set("productSub", Value::string(new String("20030107")));
     navObj->set("vendor", Value::string(new String("")));
     navObj->set("language", Value::string(new String("en-US")));
+    navObj->set("cookieEnabled", Value::boolean(true));
     vm_->setGlobal("navigator", Value::object(navObj));
     
     // 'window' — self-referencing global scope alias
@@ -1138,7 +1143,16 @@ void ScriptContext::setupWindowGlobals() {
     installWebTaskApis(windowObj);
 
     // new Worker(url) (worker_bindings.cpp)
-    workerHost_ = installWorkers(*this, {[this] { return scriptFetcher_; }, [this] { return fetchHandler_; },
+    workerHost_ = installWorkers(*this, {[this] { return scriptFetcher_; },
+                                         [this]() -> FetchHandler {
+                                             // A worker's requests are its page's
+                                             if (!fetchHandler_) return {};
+                                             return [handler = fetchHandler_, page = pageUrl_](const FetchRequest& request, FetchDone done) {
+                                                 FetchRequest own = request;
+                                                 own.initiator = page;
+                                                 handler(own, std::move(done));
+                                             };
+                                         },
                                          [this](const std::function<void()>& task, const char* what) { runTask(task, what); },
                                          [this](ConsoleMessage message) { emitConsole(std::move(message)); }});
 
@@ -1562,23 +1576,48 @@ const char* const kPlatformShims = R"JS(
 
   // ---- Blob / File / FormData ----
   if (!has('Blob')) {
+    var hide = function (o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true }); };
+    var partBytes = function (p) {
+      if (p instanceof Blob) return p.__blobBytes;
+      if (p instanceof ArrayBuffer) return new Uint8Array(p);
+      if (p && p.buffer instanceof ArrayBuffer) return new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+      return new TextEncoder().encode(String(p));
+    };
+    // __blobBytes: the contents, a Uint8Array nothing changes (request_body.cpp
+    // reads it). __blobText: the text, when only strings went in.
     var Blob = function Blob(parts, options) {
-      var text = '';
-      (parts || []).forEach(function (p) {
-        if (typeof p === 'string') text += p;
-        else if (p instanceof Blob) text += p.__text;
-        else if (p instanceof ArrayBuffer || (p && p.buffer instanceof ArrayBuffer)) text += new TextDecoder('latin1').decode(p);
-        else text += String(p);
-      });
-      this.__text = text;
-      this.size = new TextEncoder().encode(text).length;
-      this.type = options && options.type ? String(options.type).toLowerCase() : '';
+      var chunks = [], total = 0, text = '', allText = true;
+      if (parts !== undefined) {
+        if (parts === null || typeof parts !== 'object') throw new TypeError("Failed to construct 'Blob': The provided value cannot be converted to a sequence.");
+        Array.from(parts).forEach(function (p) {
+          var isText = p === null || typeof p !== 'object';
+          if (isText) text += String(p); else allText = false;
+          var bytes = partBytes(p);
+          chunks.push(bytes); total += bytes.length;
+        });
+      }
+      var all = new Uint8Array(total), at = 0;
+      chunks.forEach(function (c) { all.set(c, at); at += c.length; });
+      hide(this, '__blobBytes', all);
+      if (allText) hide(this, '__blobText', text);
+      this.size = total;
+      this.type = options && options.type !== undefined ? String(options.type).toLowerCase() : '';
     };
     proto(Blob, {
-      text: function () { return Promise.resolve(this.__text); },
-      arrayBuffer: function () { return Promise.resolve(new TextEncoder().encode(this.__text).buffer); },
-      slice: function (a, b, type) { return new Blob([this.__text.slice(a, b)], { type: type || this.type }); },
-      stream: function () { throw new TypeError('Blob.stream is not supported'); }
+      text: function () { return Promise.resolve(this.__blobText !== undefined ? this.__blobText : new TextDecoder().decode(this.__blobBytes)); },
+      arrayBuffer: function () { return Promise.resolve(new Uint8Array(this.__blobBytes).buffer); },
+      bytes: function () { return Promise.resolve(new Uint8Array(this.__blobBytes)); },
+      slice: function (start, end, type) {
+        var b = new Blob([], { type: type === undefined ? '' : type }), part = this.__blobBytes.slice(start, end);
+        hide(b, '__blobBytes', part);
+        delete b.__blobText;
+        b.size = part.length;
+        return b;
+      },
+      stream: function () {
+        var bytes = this.__blobBytes;
+        return new ReadableStream({ start: function (c) { if (bytes.length) c.enqueue(new Uint8Array(bytes)); c.close(); } });
+      }
     });
     var File = function File(parts, name, options) {
       Blob.call(this, parts, options);
@@ -1590,9 +1629,80 @@ const char* const kPlatformShims = R"JS(
     def('Blob', Blob);
     def('File', File);
   }
+
+  // ---- FileReader (File API §6) ----
+  if (!has('FileReader') && typeof EventTarget === 'function' && typeof Event === 'function') {
+    var FileReader = function FileReader() {
+      var r = new EventTarget();
+      Object.setPrototypeOf(r, new.target ? new.target.prototype : FileReader.prototype);
+      r.readyState = 0; r.result = null; r.error = null;
+      ['onloadstart', 'onprogress', 'onload', 'onabort', 'onerror', 'onloadend'].forEach(function (k) { r[k] = null; });
+      Object.defineProperty(r, '__read', { value: 0, writable: true });
+      return r;
+    };
+    FileReader.prototype = Object.create(EventTarget.prototype);
+    Object.defineProperty(FileReader.prototype, 'constructor', { value: FileReader, writable: true, configurable: true });
+    ['EMPTY', 'LOADING', 'DONE'].forEach(function (k, i) { FileReader[k] = i; FileReader.prototype[k] = i; });
+    var binaryString = function (bytes) {
+      var out = [];
+      for (var i = 0; i < bytes.length; i += 8192) out.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
+      return out.join('');
+    };
+    var readerFire = function (r, type, total) {
+      var ev = typeof ProgressEvent === 'function' ? new ProgressEvent(type, { lengthComputable: true, loaded: total, total: total }) : new Event(type);
+      var before = r['on' + type], called = false;
+      // EventTarget calls on* itself where it knows them; make sure once
+      r['on' + type] = typeof before === 'function' ? function (e) { if (!called) { called = true; before.call(r, e); } } : before;
+      var wrapped = r['on' + type];
+      r.dispatchEvent(ev);
+      if (typeof wrapped === 'function') wrapped.call(r, ev);
+      if (r['on' + type] === wrapped) r['on' + type] = before;
+    };
+    var startRead = function (r, method, blob, convert) {
+      if (!(blob instanceof Blob)) throw new TypeError("Failed to execute '" + method + "' on 'FileReader': parameter 1 is not of type 'Blob'.");
+      if (r.readyState === 1) throw new DOMException("Failed to execute '" + method + "' on 'FileReader': The object is already busy reading Blobs.", 'InvalidStateError');
+      r.readyState = 1; r.result = null; r.error = null;
+      var id = ++r.__read, bytes = blob.__blobBytes;
+      setTimeout(function () {
+        if (r.__read !== id) return;
+        readerFire(r, 'loadstart', 0);
+        if (r.__read !== id) return;
+        var result = convert(bytes);
+        readerFire(r, 'progress', bytes.length);
+        if (r.__read !== id) return;
+        r.readyState = 2; r.result = result;
+        readerFire(r, 'load', bytes.length);
+        if (r.__read === id) readerFire(r, 'loadend', bytes.length);
+      }, 0);
+    };
+    proto(FileReader, {
+      readAsArrayBuffer: function (blob) { startRead(this, 'readAsArrayBuffer', blob, function (b) { return new Uint8Array(b).buffer; }); },
+      readAsBinaryString: function (blob) { startRead(this, 'readAsBinaryString', blob, binaryString); },
+      readAsText: function (blob, label) {
+        startRead(this, 'readAsText', blob, function (b) {
+          var decoder;
+          try { decoder = new TextDecoder(label === undefined ? 'utf-8' : label); } catch (e) { decoder = new TextDecoder(); }
+          return decoder.decode(b);
+        });
+      },
+      readAsDataURL: function (blob) {
+        startRead(this, 'readAsDataURL', blob, function (b) {
+          return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(binaryString(b));
+        });
+      },
+      abort: function () {
+        if (this.readyState !== 1) { this.result = null; return; }
+        this.__read++;
+        this.readyState = 2; this.result = null;
+        readerFire(this, 'abort', 0);
+        if (this.readyState !== 1) readerFire(this, 'loadend', 0);
+      }
+    });
+    def('FileReader', FileReader);
+  }
   if (!has('FormData')) {
     var FormData = function FormData(form) {
-      this.__entries = [];
+      Object.defineProperty(this, '__entries', { value: [], writable: true, configurable: true });
       if (form && form.elements) {
         for (var i = 0; i < form.elements.length; i++) {
           var el = form.elements[i];
@@ -1600,9 +1710,24 @@ const char* const kPlatformShims = R"JS(
         }
       }
     };
+    // A Blob entry is a File: named by the third argument, else "blob"
+    var formValue = function (v, filename) {
+      if (!(v instanceof Blob)) return String(v);
+      if (v instanceof File && filename === undefined) return v;
+      return new File([v], filename === undefined ? 'blob' : filename, { type: v.type, lastModified: v.lastModified });
+    };
     proto(FormData, {
-      append: function (k, v) { this.__entries.push([String(k), v instanceof Blob ? v : String(v)]); },
-      set: function (k, v) { this.delete(k); this.append(k, v); },
+      append: function (k, v, filename) { this.__entries.push([String(k), formValue(v, filename)]); },
+      set: function (k, v, filename) {
+        var key = String(k), entry = [key, formValue(v, filename)], done = false;
+        this.__entries = this.__entries.filter(function (e) {
+          if (e[0] !== key) return true;
+          if (done) return false;
+          e[1] = entry[1];
+          return done = true;
+        });
+        if (!done) this.__entries.push(entry);
+      },
       get: function (k) { for (var i = 0; i < this.__entries.length; i++) if (this.__entries[i][0] === String(k)) return this.__entries[i][1]; return null; },
       getAll: function (k) { return this.__entries.filter(function (e) { return e[0] === String(k); }).map(function (e) { return e[1]; }); },
       has: function (k) { return this.get(k) !== null; },

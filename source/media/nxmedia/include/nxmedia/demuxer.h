@@ -32,6 +32,8 @@ public:
 
     // Next packet in decode order across all tracks. False at end of data.
     virtual bool readPacket(Packet& out) = 0;
+    // After readPacket() returned false: more data may still come
+    virtual bool waiting() const { return false; }
 
     // Position so the next packets start at or before `seconds` (the
     // nearest earlier keyframe of the video track when there is one).
@@ -55,6 +57,7 @@ std::unique_ptr<Demuxer> createAdtsDemuxer(Bytes data);
 std::unique_ptr<Demuxer> createFlacDemuxer(Bytes data);
 std::unique_ptr<Demuxer> createOggDemuxer(Bytes data);
 std::unique_ptr<Demuxer> createMp4Demuxer(Bytes data);
+std::unique_ptr<Demuxer> createMp4SegmentDemuxer(Bytes data);   // ftyp and moov, with or without fragments after them
 std::unique_ptr<Demuxer> createMatroskaDemuxer(Bytes data);
 
 } // namespace nxmedia

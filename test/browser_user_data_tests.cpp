@@ -2,7 +2,10 @@
 // history and the download engine (with a fake network).
 #include <gtest/gtest.h>
 
+#include "platform/resource_path.h"
+#include "crash_log.hpp"
 #include "downloads.hpp"
+#include "page_find.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "updater.hpp"
@@ -57,6 +60,20 @@ std::string readAll(const std::string& path) {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// The browser's own files
+// ---------------------------------------------------------------------------
+
+TEST(ResourceDirectory, IsNextToTheInstalledBinary) {
+    TempDir dir;
+    const fs::path exe = dir.path / "bin" / "zepra_browser";
+    // A developer build: no resources folder there, so the source tree's is used
+    EXPECT_EQ(Zepra::Platform::resourceDirectoryFor(exe, "/src/resources"), "/src/resources");
+    fs::create_directories(dir.path / "resources" / "icons");
+    EXPECT_EQ(Zepra::Platform::resourceDirectoryFor(exe, "/src/resources"), (dir.path / "resources").string());
+    EXPECT_EQ(Zepra::Platform::resourceDirectoryFor("", "/src/resources"), "/src/resources");
+}
 
 // ---------------------------------------------------------------------------
 // Search engines
@@ -775,6 +792,62 @@ LayoutBox textBox(const std::string& text, float x, float y) {
 }
 }  // namespace
 
+TEST(PageFind, MatchesAcrossInlineElementsAndWrappedLines) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox p1;
+    p1.type = LayoutType::Block;
+    p1.children.push_back(textBox("The nee", 0, 0));
+    p1.children.push_back(textBox("dle, NEEDLE", 70, 0));   // touching: one word
+    LayoutBox p2;
+    p2.type = LayoutType::Block;
+    LayoutBox wrapped = textBox("second para here", 0, 100);
+    wrapped.textLines.push_back({0, 11, 0, 0, 110});
+    wrapped.textLines.push_back({12, 4, 0, 20, 40});
+    p2.children.push_back(wrapped);
+    root.children.push_back(p1);
+    root.children.push_back(p2);
+    auto runs = Selection::collectRuns(root, kTenPx);
+
+    auto needles = Find::findAll(runs, "Needle");
+    ASSERT_EQ(needles.size(), 2u);
+    EXPECT_EQ(needles[0].from, (Selection::Point{0, 4}));
+    EXPECT_EQ(needles[0].to, (Selection::Point{1, 3}));
+    EXPECT_EQ(Find::findAll(runs, "para  here").size(), 1u);     // over the line break
+    EXPECT_TRUE(Find::findAll(runs, "NEEDLE second").empty());   // not into another block
+    EXPECT_TRUE(Find::findAll(runs, "").empty());
+    EXPECT_TRUE(Find::findAll(runs, " ").empty());
+}
+
+TEST(PageFind, FoldsCaseBeyondAsciiAndDoesNotOverlap) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    root.children.push_back(textBox("\u00C9T\u00C9 \u041C\u0418\u0420 \u03A3\u039F\u03A6\u039F\u03A3 aaaa", 0, 0));
+    auto runs = Selection::collectRuns(root, kTenPx);
+    EXPECT_EQ(Find::findAll(runs, "\u00E9t\u00E9").size(), 1u);
+    EXPECT_EQ(Find::findAll(runs, "\u043C\u0438\u0440").size(), 1u);
+    EXPECT_EQ(Find::findAll(runs, "\u03C3\u03BF\u03C6\u03BF\u03C2").size(), 1u);
+    EXPECT_EQ(Find::findAll(runs, "aa").size(), 2u);
+}
+
+TEST(PageZoom, StepsAndRemembersPerSite) {
+    EXPECT_EQ(UserData::nextZoomLevel(100, 1), 110);
+    EXPECT_EQ(UserData::nextZoomLevel(100, -1), 90);
+    EXPECT_EQ(UserData::nextZoomLevel(300, 1), 300);
+    EXPECT_EQ(UserData::nextZoomLevel(30, -1), 30);
+    UserData::SiteZoomStore store;
+    store.set("a.com", 150);
+    store.set("b.org", 9000);
+    store.set("c.net", 100);   // the default is not kept
+    UserData::SiteZoomStore read;
+    read.parse(store.serialize() + "broken\nd.com\tx\n");
+    EXPECT_EQ(read.get("a.com"), 150);
+    EXPECT_EQ(read.get("b.org"), 300);
+    EXPECT_EQ(read.get("c.net"), 100);
+    EXPECT_EQ(read.get("d.com"), 100);
+    EXPECT_EQ(read.serialize(), store.serialize());
+}
+
 TEST(PageSelection, CollectsRunsAndHitTests) {
     LayoutBox root;
     root.type = LayoutType::Block;
@@ -952,4 +1025,47 @@ TEST(Session, OffersTabsOnlyAfterAnUncleanExit) {
     // Once the offer file is gone (restored, or a clean exit), nothing is offered
     fs::remove(restore);
     EXPECT_TRUE(UserData::takeCrashedSession(session, restore).tabs.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Crash log and problem report
+// ---------------------------------------------------------------------------
+
+TEST(CrashLogTests, WritesTheLogAndReplacesTheOneBefore) {
+    TempDir dir;
+    const std::string path = (dir.path / "crash.log").string();
+    std::ofstream(path) << "an older and much longer crash log";
+    CrashLog::setPath(path);
+    CrashLog::begin();
+    CrashLog::write("[FATAL] Signal: SIGSEGV\n");
+    EXPECT_EQ(CrashLog::readLast(path), "[FATAL] Signal: SIGSEGV\n");
+    CrashLog::setPath("");
+}
+
+TEST(CrashLogTests, NoCrashNoLog) {
+    TempDir dir;
+    EXPECT_EQ(CrashLog::readLast((dir.path / "crash.log").string()), "");
+    CrashLog::Report report = CrashLog::problemReport("0.1.0-beta", "Ubuntu", "");
+    EXPECT_EQ(report.url.rfind("https://github.com/ketiveezepra/Zepra/issues/new?title=", 0), 0u);
+    EXPECT_NE(report.url.find("0.1.0-beta%20on%20Ubuntu"), std::string::npos);
+    EXPECT_EQ(report.url.find("crash"), std::string::npos);
+    EXPECT_TRUE(report.clipboard.empty());
+}
+
+TEST(CrashLogTests, ReportLeavesOutThePageAddressAndHomeFolder) {
+    setEnv("HOME", "/home/someone");
+    const std::string log = "[FATAL] Signal: SIGABRT\n[FATAL] Last URL: https://bank.example/?token=abc\n"
+                            "/home/someone/zepra(main+0x1)\n";
+    CrashLog::Report report = CrashLog::problemReport("0.1.0-beta", "Ubuntu", log);
+    EXPECT_NE(report.url.find("SIGABRT"), std::string::npos);
+    EXPECT_EQ(report.url.find("bank.example"), std::string::npos);
+    EXPECT_EQ(report.url.find("someone"), std::string::npos);
+}
+
+TEST(CrashLogTests, LongLogGoesToTheClipboard) {
+    const std::string log = "[FATAL] Last URL: https://private.example/\n" + std::string(20000, 'x') + "\n";
+    CrashLog::Report report = CrashLog::problemReport("0.1.0-beta", "Ubuntu", log);
+    EXPECT_LT(report.url.size(), 8000u);
+    EXPECT_GE(report.clipboard.size(), 20000u);
+    EXPECT_EQ(report.clipboard.find("private.example"), std::string::npos);
 }

@@ -34,7 +34,7 @@
  *   │                                                                     │
  *   └─────────────────────────────────────────────────────────────────────┘
  * 
- * NXRender Location: source/nxrender/
+ * NXRender Location: source/nxrender-cpp/
  *   - nxgfx/          GPU graphics backend (Rust)
  *   - nxrender-core/  Compositor & surfaces
  *   - nxrender-widgets/ UI widgets (Button, TextField, etc.)
@@ -57,6 +57,7 @@
  * ============================================================================
  */
 
+#include "version.h"
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -93,7 +94,12 @@ static void tuneAllocator() {
 int main(int argc, char* argv[]) {
     tuneAllocator();
     std::cout << "╔══════════════════════════════════════════════════════════╗" << std::endl;
-    std::cout << "║                    ZepraBrowser v1.0.0                   ║" << std::endl;
+    {
+        // Centred in the 58 columns of the box
+        const std::string title = "ZepraBrowser v" ZEPRA_VERSION_STRING;
+        const size_t space = title.size() < 58 ? 58 - title.size() : 0;
+        std::cout << "║" << std::string(space / 2, ' ') << title << std::string(space - space / 2, ' ') << "║" << std::endl;
+    }
     std::cout << "║                                                          ║" << std::endl;
     std::cout << "║  Rendering: NXRender + NXGFX (Native, No SDL)            ║" << std::endl;
     std::cout << "║  Graphics:  OpenGL Direct                                ║" << std::endl;
@@ -107,9 +113,9 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[1];
         
         if (arg == "--version" || arg == "-v") {
-            std::cout << "ZepraBrowser 1.0.0" << std::endl;
+            std::cout << "ZepraBrowser " ZEPRA_VERSION_STRING << std::endl;
             std::cout << "Built with:" << std::endl;
-            std::cout << "  - NXRender (source/nxrender/)" << std::endl;
+            std::cout << "  - NXRender (source/nxrender-cpp/)" << std::endl;
             std::cout << "  - NXGFX OpenGL Backend" << std::endl;
             std::cout << "  - NxSVG Icon Loader" << std::endl;
             std::cout << "  - NxFont FreeType Renderer" << std::endl;
@@ -127,8 +133,8 @@ int main(int argc, char* argv[]) {
             std::cout << "  -v, --version    Show version information" << std::endl;
             std::cout << std::endl;
             std::cout << "Rendering Stack:" << std::endl;
-            std::cout << "  NXRender:  source/nxrender/" << std::endl;
-            std::cout << "  NXGFX:     source/nxrender/nxgfx/" << std::endl;
+            std::cout << "  NXRender:  source/nxrender-cpp/" << std::endl;
+            std::cout << "  NXGFX:     source/nxrender-cpp/nxgfx/" << std::endl;
             std::cout << "  NxSVG:     include/nxsvg.h" << std::endl;
             std::cout << "  NxFont:    include/nxfont.h" << std::endl;
             std::cout << std::endl;
@@ -140,8 +146,8 @@ int main(int argc, char* argv[]) {
     
     // Launch browser with native NXRender stack
     std::cout << "[Init] Starting NXRender engine..." << std::endl;
-    std::cout << "[Init] NXRender path: source/nxrender/" << std::endl;
-    std::cout << "[Init] NXGFX path: source/nxrender/nxgfx/" << std::endl;
+    std::cout << "[Init] NXRender path: source/nxrender-cpp/" << std::endl;
+    std::cout << "[Init] NXGFX path: source/nxrender-cpp/nxgfx/" << std::endl;
     std::cout << std::endl;
     
     // Note: The actual browser implementation is in zepra_browser.cpp

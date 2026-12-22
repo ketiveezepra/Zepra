@@ -148,6 +148,9 @@ using ResizeCallback = std::function<void(int width, int height)>;
 
 void setEventHandler(EventCallback handler);
 void setRenderCallback(RenderCallback callback);
+/// Called once the frame is on screen: the time to draw the floating window,
+/// since changing the drawable before that can lose the frame
+void setAfterFrameCallback(RenderCallback callback);
 void setResizeCallback(ResizeCallback callback);
 
 // =========================================================================
@@ -184,6 +187,19 @@ bool shouldQuit();
  */
 enum class CursorType { Arrow, Hand, Text };
 void setCursor(CursorType type);
+
+/**
+ * @brief Give the main window the whole screen, or take it back; false when
+ *        the platform cannot. isFullscreen() is what the window has now.
+ */
+bool setFullscreen(bool enabled);
+bool isFullscreen();
+
+/// The floating window: see Platform::openFloatingWindow
+bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input);
+void closeFloatingWindow();
+bool beginFloatingFrame(int& width, int& height);
+void endFloatingFrame();
 
 /**
  * @brief Native window-system handles of the main window (X11: Display*,

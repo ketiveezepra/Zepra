@@ -35,6 +35,7 @@ struct PendingImage {
     std::string url;          // Image URL
     int priority;             // Higher = load first (viewport images get higher priority)
     int tabId;                // Tab that requested this image
+    std::string pageUrl;      // Page that requested it (which cookies go with it)
     uint64_t generation = 0;  // Loader generation when queued (see cancelAll)
     uint64_t tabGeneration = 0;  // The tab's generation when queued (see cancelTab)
     bool background = false;  // background-image: fills box->bg*, no placeholder
@@ -77,16 +78,18 @@ public:
      * @param url Image URL
      * @param priority Higher = load first
      * @param tabId Tab ID for cancellation
+     * @param pageUrl The page showing the image: another site's image gets no SameSite cookies
      */
-    void queueImage(LayoutBox* box, const std::string& url, int priority = 0, int tabId = -1);
+    void queueImage(LayoutBox* box, const std::string& url, int priority = 0, int tabId = -1,
+                    const std::string& pageUrl = {});
 
     /**
      * @brief Queue a CSS background-image for a box (bgTextureId / bgSvgData);
      * no placeholder text, and a failed load leaves the box as it is
      */
-    void queueBackground(LayoutBox* box, const std::string& url, int tabId = -1);
+    void queueBackground(LayoutBox* box, const std::string& url, int tabId = -1, const std::string& pageUrl = {});
     /// mask-image: url(...) for a box (maskSvgData; raster masks are not used)
-    void queueMask(LayoutBox* box, const std::string& url, int tabId = -1);
+    void queueMask(LayoutBox* box, const std::string& url, int tabId = -1, const std::string& pageUrl = {});
     
     /**
      * @brief Queue image with viewport priority
@@ -96,7 +99,7 @@ public:
      * @param tabId Tab ID
      */
     void queueImageWithViewport(LayoutBox* box, const std::string& url, 
-                                 bool inViewport, int tabId = -1);
+                                 bool inViewport, int tabId = -1, const std::string& pageUrl = {});
     
     /**
      * @brief Cancel all pending images for a tab (e.g., on navigation)

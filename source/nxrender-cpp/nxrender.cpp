@@ -26,6 +26,7 @@ static std::unique_ptr<Platform> g_platform;
 
 static EventCallback g_eventHandler;
 static std::function<void()> g_renderCallback;
+static std::function<void()> g_afterFrameCallback;
 static ResizeCallback g_resizeCallback;
 
 static int g_width = 0;
@@ -221,6 +222,7 @@ void shutdown() {
 
     g_eventHandler = nullptr;
     g_renderCallback = nullptr;
+    g_afterFrameCallback = nullptr;
     g_resizeCallback = nullptr;
 
     g_compositor.reset();
@@ -294,6 +296,8 @@ void setEventHandler(EventCallback handler) {
     g_eventHandler = std::move(handler);
 }
 
+void setAfterFrameCallback(RenderCallback callback) { g_afterFrameCallback = std::move(callback); }
+
 void setRenderCallback(std::function<void()> callback) {
     g_renderCallback = std::move(callback);
 }
@@ -331,6 +335,7 @@ void render() {
     if (g_platform) {
         g_platform->swapBuffers();
     }
+    if (g_afterFrameCallback) g_afterFrameCallback();
 }
 
 void run() {
@@ -364,6 +369,16 @@ void setCursor(CursorType type) {
         g_platform->setCursor(ptype);
     }
 }
+
+bool setFullscreen(bool enabled) { return g_platform && g_platform->setFullscreen(enabled); }
+bool isFullscreen() { return g_platform && g_platform->isFullscreen(); }
+
+bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input) {
+    return g_platform && g_platform->openFloatingWindow(title, aspect, std::move(input));
+}
+void closeFloatingWindow() { if (g_platform) g_platform->closeFloatingWindow(); }
+bool beginFloatingFrame(int& width, int& height) { return g_platform && g_platform->beginFloatingFrame(width, height); }
+void endFloatingFrame() { if (g_platform) g_platform->endFloatingFrame(); }
 
 void* nativeDisplay() {
     return g_platform ? g_platform->nativeDisplay() : nullptr;

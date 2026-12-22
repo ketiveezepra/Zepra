@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <cstdint>
 #include <vector>
@@ -167,5 +168,16 @@ struct Event {
                type == EventType::TextInput;
     }
 };
+
+/// What happens in the floating window (see Platform::openFloatingWindow)
+struct FloatingEvent {
+    enum class Type { Move, Press, Release, Leave, Key, Close };
+    Type type = Type::Move;
+    float x = 0, y = 0;                 // pointer, from the window's top left
+    KeyCode key = KeyCode::Unknown;     // Key
+};
+/// Returns true when a press was on a control, so that it does not start
+/// moving the window
+using FloatingInput = std::function<bool(const FloatingEvent&)>;
 
 } // namespace NXRender

@@ -113,6 +113,7 @@ struct Local {
     int depth = 0;       // Scope depth
     bool isCaptured = false;
     bool isConst = false;
+    bool isIterator = false;  // A for-of loop's iterator: leaving the loop early closes it
     bool reserved = false;  // Created before its declaration runs (classes, switch clauses)
 };
 
@@ -123,6 +124,55 @@ struct Upvalue {
     uint16_t index;   // Enclosing function's local slot, or its upvalue index
     bool isLocal;
 };
+
+/**
+ * @brief Where a lazily compiled function's source is, and what it captures
+ *
+ * Its script compiles it once when loaded, which reports its early errors
+ * and settles what it captures, and keeps this in place of the body: most
+ * of a page's functions never run. Its first call parses it again and
+ * compiles it (compileLazy) with the same captures, by name.
+ */
+struct LazyFunction {
+    enum class Kind : uint8_t { Declaration, Expression, Arrow, Method };
+    std::shared_ptr<const std::string> script;   // shared by the script's functions
+    Frontend::SourceLocation at;                 // Frontend::SourceText::reparseAt
+    Frontend::SourceLocation end;                // Frontend::SourceText::endAt
+    std::shared_ptr<const std::string> sourceName;
+    std::vector<std::string> upvalues;           // the closure's upvalues, by name, in order
+    std::string name;                            // a method's name; a function's own
+    uint32_t lineOffset = 0;
+    uint32_t entryLine = 0, entryColumn = 0;     // the compiler's position as it began it
+    uint32_t exitLine = 0, exitColumn = 0;       // and as it finished
+    uint16_t arity = 0;
+    uint16_t parameterSlots = 0;                 // its frame layout
+    bool hasRest = false, hasArgumentsSlot = false, usesArguments = false;
+    Kind kind = Kind::Expression;
+    bool strict = false;                         // the code around it is strict
+    bool isAsync = false;
+    bool usesSuper = false;                      // a method's or an arrow's
+    // The functions directly inside it that were deferred too (the larger
+    // ones): its compile jumps over their source and makes their closures
+    // from these, so nested code is not parsed and compiled once per level
+    std::vector<std::shared_ptr<const LazyFunction>> children;
+    // ZEPRA_LAZY_VERIFY: what its first compile made, which the first call's
+    // compile must make again
+    struct Fingerprint {
+        std::vector<uint8_t> code;
+        std::vector<uint32_t> lines;
+        std::vector<std::string> constants;
+    };
+    std::shared_ptr<const Fingerprint> fingerprint;
+};
+
+/// Compiles a lazy function's body for it and every closure sharing its
+/// code; nothing for a function compiled already. Throws when it fails,
+/// which its first compile rules out.
+void compileLazy(Runtime::Function* fn);
+
+/// Functions compile lazily unless ZEPRA_LAZY=0. With ZEPRA_LAZY_VERIFY=1 a
+/// function's first call aborts when its compile differs from the first one.
+bool lazyCompilationEnabled();
 
 /**
  * @brief A loop, switch or labeled statement that break/continue can target
@@ -149,6 +199,11 @@ struct CompilerState {
     // popLocal(), which keep localSlots in step.
     std::vector<Local> locals;
     std::vector<Upvalue> upvalues;
+    std::vector<std::string> upvalueNames;   // the name each upvalue captures
+    std::vector<std::shared_ptr<const LazyFunction>> deferredChildren;   // LazyFunction::children
+    // A lazily compiled function's own state: what it captures, by name, in
+    // its upvalue order (it has no enclosing state)
+    const std::vector<std::string>* lazyUpvalues = nullptr;
 
     // Name -> the slots holding that name, innermost (highest) last. Module
     // bundles put tens of thousands of locals in one function, where a
@@ -280,6 +335,8 @@ private:
     void compileThisExpression(const Frontend::ThisExpr* expr);
     void compileAwaitExpression(const Frontend::AwaitExpr* expr);
     void compileYieldExpression(const Frontend::YieldExpr* expr);
+    void emitReturnOfTop();   // `return` of the value on top of the stack
+    void emitFreshBindings(size_t firstLocal);
     void compileSpreadElement(const Frontend::SpreadExpr* expr);
     void compileRestElement(const Frontend::RestElem* expr);
 
@@ -317,7 +374,27 @@ private:
         const Frontend::ClassDecl* namedClass = nullptr;
         // An ES module's top-level statements (compileModule)
         const std::vector<Frontend::StmtPtr>* moduleBody = nullptr;
+        // How its body can be compiled on its first call instead (not
+        // with any of the class, field or module bodies above)
+        bool lazyKindSet = false;
+        LazyFunction::Kind lazyKind = LazyFunction::Kind::Expression;
+        bool arrowUsesSuper = false;
+        bool skipped = false;   // a placeholder: compiled from its record (lazyChildren_)
     };
+    static FunctionSource sourceOf(const Frontend::ASTNode* node, LazyFunction::Kind kind, const std::string& name);
+    bool defersBody(const FunctionSource& source) const;
+
+    // The lazy function the next compileFunction compiles (compileLazy), and
+    // the deferred functions inside it, by source offset
+    const LazyFunction* lazyRoot_ = nullptr;
+    const std::unordered_map<uint32_t, std::shared_ptr<const LazyFunction>>* lazyChildren_ = nullptr;
+    void compileSkippedFunction(const std::shared_ptr<const LazyFunction>& lazy, Runtime::Function* fn);
+    // Source length from which a function is deferred (a smaller one is
+    // compiled with its script)
+    static constexpr uint32_t kSkippableBytes = 128;
+    // Parses and compiles a lazy function into a new function like `like`
+    static Runtime::Function* compileLazyBody(const LazyFunction& lazy, const Runtime::Function& like);
+    friend void compileLazy(Runtime::Function* fn);
     void compileFunction(const FunctionSource& source, Runtime::Function* fn);
     void compileFinalizerOutside(const Frontend::BlockStmt* block, size_t visibleLocals);
     // ES modules: the module function's state while its body compiles, and
@@ -409,7 +486,7 @@ private:
     int resolveLocal(const std::string& name);
     int resolveUpvalue(const std::string& name);
     int resolveUpvalueIn(CompilerState* state, const std::string& name);
-    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal);
+    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name);
     void addLocal(const std::string& name, bool isConst = false);
     int addTemporary(const char* name);
     void declareVariable(const std::string& name, bool isConst = false);

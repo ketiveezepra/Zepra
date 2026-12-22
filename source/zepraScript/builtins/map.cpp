@@ -143,7 +143,7 @@ MapObject* thisMap(const FunctionCallInfo& info, const char* method) {
     auto* map = self.isObject() ? dynamic_cast<MapObject*>(self.asObject()) : nullptr;
     if (!map) {
         throw JSError("TypeError", std::string("Method Map.prototype.") + method +
-                                   " called on incompatible receiver " + self.toString());
+                                   " called on incompatible receiver " + (self.isObject() ? std::string("#<Object>") : self.toString()));
     }
     return map;
 }

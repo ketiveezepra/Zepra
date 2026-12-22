@@ -958,6 +958,9 @@ TEST(NetworkMonitorThreads, ConcurrentRecordingAndReading) {
         }
     });
 
+    // On a busy machine the writers could be done before the reader starts
+    while (reads == 0) std::this_thread::yield();
+
     std::vector<std::thread> writers;
     for (int w = 0; w < kWriters; w++) {
         writers.emplace_back([&, w] {

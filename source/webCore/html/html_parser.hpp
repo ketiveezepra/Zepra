@@ -74,8 +74,10 @@ class HTMLParser {
 public:
     /**
      * @brief Parse HTML string into DOM document
+     *
+     * `scripting`: the document's scripts run, so <noscript> holds text.
      */
-    std::unique_ptr<DOMDocument> parse(const std::string& html);
+    std::unique_ptr<DOMDocument> parse(const std::string& html, bool scripting = false);
     
     /**
      * @brief Parse HTML fragment into element

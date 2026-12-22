@@ -14,12 +14,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-namespace nxmedia { class MediaElement; struct FetchResult; }
+namespace nxmedia { class StreamSource; class MediaElement; struct FetchResult; }
 namespace Zepra::Runtime { class Object; class VM; }
 
 namespace Zepra::WebCore {
@@ -43,6 +44,8 @@ public:
 
     /// The JS layer, evaluated after the platform shims
     static const char* shimSource();
+    /// MediaSource and SourceBuffer (media_source.cpp), after it
+    static const char* streamShimSource();
 
     /// Main thread, every frame: finds new media elements, reads their
     /// markup (src, <source>, autoplay, loop, preload), advances playback
@@ -74,7 +77,13 @@ public:
     void dispatch(DOMElement* element, const std::string& type);
 
 private:
-    struct Item;
+    struct Item {
+        DOMElement* element = nullptr;
+        Zepra::Runtime::Object* wrapper = nullptr;
+        std::unique_ptr<nxmedia::MediaElement> media;
+        int id = 0;
+        PaintState paint;
+    };
     Zepra::Runtime::VM* vm_;
     DOMBindings* dom_;
     TaskRunner runTask_;
@@ -85,8 +94,16 @@ private:
     uint64_t scannedVersion_ = ~0ull;
     int nextId_ = 1;
     std::function<void(uint32_t)> releaseTexture_;
+    std::map<int, std::shared_ptr<nxmedia::StreamSource>> streams_;   // MediaSource objects by id
+    std::unordered_map<std::string, int> streamUrls_;
+    std::vector<std::string> revokedStreamUrls_;   // go after the next pump()
+    int nextStream_ = 1;
 
     void installNatives();
+    void installStreamNatives(Zepra::Runtime::Object* api);   // media_source.cpp
+    void pumpStreams(bool elementsLoaded);
+    /// The MediaSource a blob: URL names (URL.createObjectURL)
+    std::shared_ptr<nxmedia::StreamSource> streamFor(const std::string& url) const;
     void scanDocument();
     void syncMarkup(Item& item);
     void forget(const DOMElement* element);

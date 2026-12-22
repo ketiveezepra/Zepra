@@ -6,23 +6,21 @@ set -u
 browser="$1"; page="$2"; secs="${3:-12}"
 command -v Xvfb >/dev/null || { echo "Xvfb is not installed: skipped"; exit 77; }
 
-display=""
-for n in $(seq 140 200); do
-    [ -e "/tmp/.X${n}-lock" ] || [ -e "/tmp/.X11-unix/X${n}" ] && continue
-    Xvfb ":$n" -screen 0 1280x800x24 -nolisten tcp >/dev/null 2>&1 &
-    xvfb=$!
-    for _ in $(seq 1 50); do
-        [ -e "/tmp/.X11-unix/X${n}" ] && { display=":$n"; break; }
-        kill -0 "$xvfb" 2>/dev/null || break
-        sleep 0.1
-    done
-    [ -n "$display" ] && break
-    kill "$xvfb" 2>/dev/null
+# Xvfb picks a free display itself: tests that run at once must not share one
+display_file="$(mktemp)"
+Xvfb -displayfd 4 -screen 0 1280x800x24 -nolisten tcp 4>"$display_file" >/dev/null 2>&1 &
+xvfb=$!
+for _ in $(seq 1 100); do
+    [ -s "$display_file" ] && break
+    kill -0 "$xvfb" 2>/dev/null || break
+    sleep 0.1
 done
+display="$(tr -d '[:space:]' < "$display_file")"
+rm -f "$display_file"
+[ -n "$display" ] && display=":$display"
 [ -n "$display" ] || { echo "could not start Xvfb"; exit 1; }
 profile="$(mktemp -d)"
 trap 'kill "$xvfb" 2>/dev/null; rm -rf "$profile"' EXIT
-sleep 0.5   # the socket comes up before Xvfb takes connections
 mkdir -p "$profile/home" "$profile/config" "$profile/data" "$profile/cache"
 
 log="$profile/browser.log"

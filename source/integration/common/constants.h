@@ -8,7 +8,6 @@ namespace zepra {
 
 // Browser Constants
 constexpr const char* BROWSER_NAME = "Zepra Browser";
-constexpr const char* BROWSER_VERSION = "1.0.0";
 constexpr const char* BROWSER_USER_AGENT = "Zepra/1.0.0 (Ketivee OS)";
 
 // Window Constants

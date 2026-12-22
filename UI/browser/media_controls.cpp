@@ -17,6 +17,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <utility>
 
 namespace ZepraBrowser::Media {
 
@@ -126,19 +127,32 @@ void Controls::beginFrame(MediaRegistry* registry, double now) {
     building_.clear();
     auto alive = [&](DOMElement* el) { return el && registry_ && registry_->find(el); };
     if (!alive(fullscreen_)) fullscreen_ = nullptr;
-    if (!alive(pip_)) pip_ = nullptr;
     if (!alive(hovered_)) hovered_ = nullptr;
     if (!alive(lastUsed_)) lastUsed_ = nullptr;
     if (!alive(dragElement_)) { dragElement_ = nullptr; drag_ = Part::None; }
     ui_.erase(std::remove_if(ui_.begin(), ui_.end(), [&](const UiState& s) { return !alive(s.element); }), ui_.end());
     animating_ = false;
+    videos_.clear();
+    if (pipLeft_ && registry_ == pipRegistry_) {
+        pipLeft_ = false;
+        if (alive(pipLeftElement_)) registry_->dispatch(pipLeftElement_, "leavepictureinpicture");
+    }
+}
+
+void Controls::keepPip(const std::vector<MediaRegistry*>& open) {
+    auto isOpen = [&](MediaRegistry* r) { return r && std::find(open.begin(), open.end(), r) != open.end(); };
+    if (!isOpen(pipReturn_)) pipReturn_ = nullptr;
+    if (isOpen(pipRegistry_) && (!pip_ || pipRegistry_->find(pip_))) return;
+    pip_ = nullptr;
+    pipRegistry_ = nullptr;
+    pipLeft_ = false;
 }
 
 void Controls::reset() {
     hits_.clear();
     building_.clear();
     ui_.clear();
-    fullscreen_ = pip_ = hovered_ = lastUsed_ = dragElement_ = nullptr;
+    fullscreen_ = hovered_ = lastUsed_ = dragElement_ = nullptr;
     drag_ = Part::None;
 }
 
@@ -149,7 +163,10 @@ Controls::UiState& Controls::ui(DOMElement* el) {
     return ui_.back();
 }
 
-MediaElement* Controls::media(DOMElement* el) { return registry_ && el ? registry_->find(el) : nullptr; }
+MediaElement* Controls::media(DOMElement* el) {
+    MediaRegistry* registry = registryOf(el);
+    return registry && el ? registry->find(el) : nullptr;
+}
 
 void Controls::addHit(float x, float y, float w, float h, Part part, DOMElement* el, float a, float b) {
     building_.push_back(Hit{x, y, w, h, part, el, a, b});
@@ -209,9 +226,59 @@ void Controls::toggleFullscreen(DOMElement* el) {
 }
 
 void Controls::togglePip(DOMElement* el) {
-    pip_ = pip_ == el ? nullptr : el;
-    if (pip_ && fullscreen_ == el) fullscreen_ = nullptr;
-    if (registry_) registry_->dispatch(el, pip_ ? "enterpictureinpicture" : "leavepictureinpicture");
+    if (pip_ == el) {
+        closePip(false);
+        return;
+    }
+    if (pip_) closePip(true);
+    pip_ = el;
+    pipRegistry_ = registry_;
+    pipLeft_ = false;
+    pipMouseLeft();
+    pipHits_.clear();
+    if (fullscreen_ == el) toggleFullscreen(el);
+    if (registry_) registry_->dispatch(el, "enterpictureinpicture");
+}
+
+void Controls::closePip(bool pause) {
+    DOMElement* el = pip_;
+    if (!el) return;
+    MediaElement* m = media(el);
+    if (pause && m && !m->paused()) m->pause();
+    if (!pause) pipReturn_ = pipRegistry_;
+    pip_ = nullptr;
+    pipHits_.clear();
+    if (pipRegistry_ == registry_) {
+        registry_->dispatch(el, "leavepictureinpicture");
+    } else {   // its tab is asleep
+        pipLeft_ = true;
+        pipLeftElement_ = el;
+    }
+}
+
+MediaRegistry* Controls::takePipReturn() { return std::exchange(pipReturn_, nullptr); }
+
+void Controls::togglePipShortcut() {
+    if (pip_) {
+        closePip(false);
+        return;
+    }
+    DOMElement* best = nullptr;
+    double bestScore = 0;
+    for (const auto& entry : registry_ ? registry_->elements() : std::vector<MediaRegistry::Entry>{}) {
+        if (!entry.media || !entry.media->videoWidth() || lower(entry.element->tagName()) != "video") continue;
+        double score = double(entry.media->videoWidth()) * entry.media->videoHeight() * (entry.media->paused() ? 1 : 1e9);
+        if (score > bestScore) {
+            best = entry.element;
+            bestScore = score;
+        }
+    }
+    if (best) togglePip(best);
+}
+
+float Controls::pipAspect() {
+    MediaElement* m = media(pip_);
+    return m && m->videoWidth() && m->videoHeight() ? float(m->videoWidth()) / float(m->videoHeight()) : 16.0f / 9.0f;
 }
 
 // ------------------------------------------------------------------ painting
@@ -220,7 +287,8 @@ void Controls::paintVideoFrame(const Painter& p, DOMElement* el, MediaElement& m
                                bool fill) {
     if (fill) p.rect(x, y, w, h, 0x000000, 255);
     const nxmedia::VideoFrame* frame = m.player().currentVideoFrame();
-    MediaRegistry::PaintState* ps = registry_ ? registry_->paintState(el) : nullptr;
+    MediaRegistry* registry = registryOf(el);
+    MediaRegistry::PaintState* ps = registry ? registry->paintState(el) : nullptr;
     if (!frame || !ps || frame->rgba.empty()) return;
     uint64_t v = m.player().videoFrameVersion();
     if (!ps->textureId || ps->version != v) {
@@ -511,12 +579,14 @@ void Controls::paintElement(const Painter& p, DOMElement* el, float x, float y, 
         std::string msg = pip_ == el ? "Playing in picture-in-picture" : "Playing full window";
         float tw = p.textWidth(msg, 13);
         if (tw < w - 12) p.text(msg, x + (w - tw) / 2, y + h / 2 + 4, kSoft, 13);
+        if (pip_ == el && controls) addHit(x, y, w, h, Part::BackFromPip, el);
         p.popClip();
         return;
     }
     paintVideoFrame(p, el, *m, x, y, w, h, controls || m->readyState() >= MediaElement::HAVE_METADATA);
     paintStatus(p, *m, x, y, w, h);
     if (controls) paintVideoControls(p, el, *m, x, y, w, h, false);
+    else if (m->videoWidth() && w >= 160 && h >= 90 && !el->hasAttribute("disablepictureinpicture")) videos_.push_back({el, x, y, w, h});
     p.popClip();
 }
 
@@ -531,46 +601,93 @@ void Controls::paintOverlays(const Painter& p, float W, float H, float topInset)
         }
         return;
     }
-    if (pip_) {
+    if (pip_ && !pipWindow_) {   // no window of its own here: a corner of the page's
         MediaElement* m = media(pip_);
         if (!m) return;
-        float vw = float(m->videoWidth()), vh = float(m->videoHeight());
-        float pw = std::min(360.0f, W * 0.4f);
-        float ph = vw > 0 && vh > 0 ? pw * vh / vw : pw * 9 / 16;
+        float pw = std::min(360.0f, W * 0.4f), ph = pw / pipAspect();
         float x = W - pw - 18, y = H - ph - 18;
         if (y < topInset + 8) y = topInset + 8;
         // shadow and frame
         for (int i = 3; i >= 1; --i) p.rrect(x - i * 2, y - i * 2 + 3, pw + i * 4, ph + i * 4, 14 + i * 2, 0x000000, uint8_t(18 * i));
         p.rrect(x - 1, y - 1, pw + 2, ph + 2, 13, 0x2A2233, 255);
         p.pushClip(x, y, pw, ph);
-        paintVideoFrame(p, pip_, *m, x, y, pw, ph, true);
-        paintStatus(p, *m, x, y, pw, ph);
-        bool hover = mouseX_ >= x && mouseX_ < x + pw && mouseY_ >= y && mouseY_ < y + ph;
         addHit(x, y, pw, ph, Part::Surface, pip_);
-        if (hover || m->paused()) {
-            p.rect(x, y, pw, ph, 0x000000, 70);
-            float cx = x + pw / 2, cy = y + ph / 2;
-            p.circle(cx, cy, 24, kAccent, 230);
-            const char* icon = m->paused() ? kIconPlay : kIconPause;
-            p.icon(m->paused() ? "m-play" : "m-pause", icon, cx - 12, cy - 12, 24, kWhite);
-            addHit(cx - 24, cy - 24, 48, 48, Part::Play, pip_);
-            p.circle(x + pw - 20, y + 20, 14, 0x000000, 140);
-            p.icon("m-close", kIconClose, x + pw - 29, y + 11, 18, kWhite);
-            addHit(x + pw - 34, y + 6, 28, 28, Part::ClosePip, pip_);
-            p.circle(x + 20, y + 20, 14, 0x000000, 140);
-            p.icon("m-back", kIconBack, x + 11, y + 11, 18, kWhite);
-            addHit(x + 6, y + 6, 28, 28, Part::BackFromPip, pip_);
-            // thin progress line along the bottom
-            double d = m->duration();
-            if (std::isfinite(d) && d > 0) {
-                float f = clampf(float(m->currentTime() / d), 0, 1);
-                p.rect(x, y + ph - 3, pw, 3, kWhite, 50);
-                p.rect(x, y + ph - 3, pw * f, 3, kAccentHi, 255);
-            }
-        }
+        paintPipContents(p, *m, x, y, pw, ph, mouseX_, mouseY_, building_);
         p.popClip();
         if (!m->paused()) animating_ = true;
     }
+    paintPipToggle(p, topInset);
+}
+
+// On a video the page has its own controls for: a button that pops it out,
+// while the mouse is over the video
+void Controls::paintPipToggle(const Painter& p, float topInset) {
+    for (auto v = videos_.rbegin(); v != videos_.rend(); ++v) {
+        if (v->element == pip_ || mouseX_ < v->x || mouseX_ >= v->x + v->w || mouseY_ < std::max(v->y, topInset) ||
+            mouseY_ >= v->y + v->h) continue;
+        const float size = 36, x = v->x + v->w - size - 12, y = v->y + v->h / 2 - size / 2;
+        if (y < topInset) return;
+        bool hover = mouseX_ >= x && mouseX_ < x + size && mouseY_ >= y && mouseY_ < y + size;
+        p.rrect(x, y, size, size, 10, hover ? kAccent : kGlass, hover ? 240 : 190);
+        p.icon("m-pip", kIconPip, x + 7, y + 7, 22, kWhite);
+        addHit(x, y, size, size, Part::Pip, v->element);
+        return;
+    }
+}
+
+void Controls::paintPipContents(const Painter& p, MediaElement& m, float x, float y, float w, float h, float mouseX,
+                                float mouseY, std::vector<Hit>& hits) {
+    paintVideoFrame(p, pip_, m, x, y, w, h, true);
+    paintStatus(p, m, x, y, w, h);
+    bool hover = mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + h;
+    if (!hover && !m.paused()) return;
+    p.rect(x, y, w, h, 0x000000, 70);
+    auto over = [&](float bx, float by, float size) {
+        return mouseX >= bx && mouseX < bx + size && mouseY >= by && mouseY < by + size;
+    };
+    const float cx = x + w / 2, cy = y + h / 2;
+    p.circle(cx, cy, 24, over(cx - 24, cy - 24, 48) ? kAccentHi : kAccent, 230);
+    const bool ended = m.ended();
+    p.icon(ended ? "m-replay" : m.paused() ? "m-play" : "m-pause", ended ? kIconReplay : m.paused() ? kIconPlay : kIconPause,
+           cx - 12, cy - 12, 24, kWhite);
+    hits.push_back(Hit{cx - 24, cy - 24, 48, 48, Part::Play, pip_});
+    auto corner = [&](float bx, const char* key, const char* svg, Part part) {
+        p.circle(bx + 14, y + 26, 14, over(bx, y + 12, 28) ? kAccent : 0x000000, over(bx, y + 12, 28) ? 230 : 140);
+        p.icon(key, svg, bx + 5, y + 17, 18, kWhite);
+        hits.push_back(Hit{bx, y + 12, 28, 28, part, pip_});
+    };
+    corner(x + w - 40, "m-close", kIconClose, Part::ClosePip);
+    corner(x + 12, "m-back", kIconBack, Part::BackFromPip);
+    // thin progress line along the bottom
+    double d = m.duration();
+    if (std::isfinite(d) && d > 0) {
+        float f = clampf(float(m.currentTime() / d), 0, 1);
+        p.rect(x, y + h - 3, w, 3, kWhite, 50);
+        p.rect(x, y + h - 3, w * f, 3, kAccentHi, 255);
+    }
+}
+
+void Controls::paintPip(const Painter& p, float w, float h) {
+    MediaElement* m = media(pip_);
+    if (!m) return;
+    // A background tab's players are not ticked: take the frame due now. What
+    // else happened (the end, a pause) waits for the tab to come back
+    if (pipRegistry_ != registry_) m->player().update();
+    pipHits_.clear();
+    paintPipContents(p, *m, 0, 0, w, h, pipX_, pipY_, pipHits_);
+}
+
+bool Controls::pipMouse(MouseAction action, float x, float y) {
+    pipX_ = x;
+    pipY_ = y;
+    if (action != MouseAction::Down) return false;
+    for (auto it = pipHits_.rbegin(); it != pipHits_.rend(); ++it) {
+        if (x < it->x || x >= it->x + it->w || y < it->y || y >= it->y + it->h) continue;
+        if (it->part == Part::Play) togglePlay(pip_);
+        else closePip(it->part == Part::ClosePip);
+        return true;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------ input
@@ -687,8 +804,7 @@ bool Controls::mouse(MouseAction action, float x, float y, float wheelDelta) {
         toggleFullscreen(el);
         return true;
     case Part::ClosePip:
-        m->pause();
-        togglePip(el);
+        closePip(true);
         return true;
     case Part::BackFromPip:
         togglePip(el);

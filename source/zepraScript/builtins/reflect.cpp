@@ -9,6 +9,7 @@
  */
 
 #include "builtins/reflect.hpp"
+#include "builtins/object_builtins.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
 #include <algorithm>
@@ -161,20 +162,7 @@ Runtime::Value ReflectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionC
         throw std::runtime_error("Reflect.getOwnPropertyDescriptor: target must be an object");
     }
 
-    Runtime::Object* obj = info.argument(0).asObject();
-    std::string key = reflectKey(info.argument(1));
-
-    auto desc = obj->getOwnPropertyDescriptor(key);
-    if (!desc.has_value()) {
-        return Runtime::Value::undefined();
-    }
-
-    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
-    result->set("value", desc->value);
-    result->set("writable", Runtime::Value::boolean(desc->isWritable()));
-    result->set("enumerable", Runtime::Value::boolean(desc->isEnumerable()));
-    result->set("configurable", Runtime::Value::boolean(desc->isConfigurable()));
-    return Runtime::Value::object(result);
+    return ObjectBuiltin::getOwnPropertyDescriptor(info);
 }
 
 // ES2024 §26.1.8 Reflect.getPrototypeOf(target)
@@ -215,7 +203,7 @@ Runtime::Value ReflectBuiltin::ownKeys(const Runtime::FunctionCallInfo& info) {
     Runtime::Object* obj = info.argument(0).asObject();
     std::vector<Runtime::Value> keys;
 
-    for (const auto& key : obj->getOwnPropertyNames()) {
+    for (const auto& key : obj->ownStringKeys()) {
         keys.push_back(Runtime::Value::string(Runtime::collectable(new Runtime::String(key))));
     }
     // Then the symbol keys (OrdinaryOwnPropertyKeys)
@@ -230,6 +218,7 @@ Runtime::Value ReflectBuiltin::preventExtensions(const Runtime::FunctionCallInfo
         throw std::runtime_error("Reflect.preventExtensions: target must be an object");
     }
 
+    info.argument(0).asObject()->storeLazyPrototype();
     info.argument(0).asObject()->preventExtensions();
     return Runtime::Value::boolean(true);
 }
@@ -240,7 +229,13 @@ Runtime::Value ReflectBuiltin::set(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Reflect.set: target must be an object");
     }
 
-    bool result = info.argument(0).asObject()->set(reflectKey(info.argument(1)), info.argument(2));
+    const Runtime::Value receiver = info.argumentCount() > 3 ? info.argument(3) : info.argument(0);
+    Runtime::Object* target = info.argument(0).asObject();
+    const std::string key = reflectKey(info.argument(1));
+    Runtime::VM* vm = Runtime::VM::current();
+    // Through the VM: a setter must run, and on the receiver
+    bool result = vm ? vm->setMember(target, key, info.argument(2), receiver)
+                     : target->set(key, info.argument(2));
     return Runtime::Value::boolean(result);
 }
 

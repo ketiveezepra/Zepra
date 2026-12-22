@@ -5,7 +5,9 @@
  * @brief JSON builtin implementation (JSON.parse, JSON.stringify)
  */
 
+#include "utils/native_stack.hpp"
 #include "builtins/json.hpp"
+#include "builtins/array.hpp"
 #include <cmath>
 #include "builtins/boolean.hpp"
 #include "builtins/number.hpp"
@@ -207,6 +209,7 @@ private:
     }
     
     Runtime::Value parseValue() {
+        if (Utils::nativeStackLow()) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
         switch (current_.type) {
             case JsonTokenType::LeftBrace:
                 return parseObject();
@@ -378,7 +381,7 @@ private:
             }
             if (stack_.size() > 5000) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
             stack_.push_back(obj);
-            if (obj->isArray()) serializeArray(value, out);
+            if (ArrayBuiltin::isArrayObject(obj)) serializeArray(value, out);
             else serializeObject(value, out);
             stack_.pop_back();
             return true;

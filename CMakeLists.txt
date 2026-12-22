@@ -240,9 +240,11 @@ if(USE_NXRENDER)
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp
         source/integration/user_data.cpp
+        source/integration/crash_log.cpp
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/page_selection.cpp
+        source/integration/page_find.cpp
         source/integration/site_info.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
@@ -340,9 +342,11 @@ else()
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp
         source/integration/user_data.cpp
+        source/integration/crash_log.cpp
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/page_selection.cpp
+        source/integration/page_find.cpp
         source/integration/site_info.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp
@@ -484,7 +488,7 @@ if(USE_NXRENDER)
         ${CMAKE_SOURCE_DIR}/UI
     )
     target_compile_definitions(${EXECUTABLE_NAME} PRIVATE USE_WEBCORE
-        RESOURCE_PATH="${CMAKE_SOURCE_DIR}/resources"
+        ZEPRA_SOURCE_RESOURCES="${CMAKE_SOURCE_DIR}/resources"
     )
     message(STATUS "Using NXRENDER native rendering (platform: ${CMAKE_SYSTEM_NAME})")
     message(STATUS "Using NXRENDER + REOX native rendering with X11/OpenGL/FreeType (NO SDL)")

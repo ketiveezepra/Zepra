@@ -20,6 +20,7 @@
 #include "css/css_style_declaration.hpp"
 #include "css/css_supports.hpp"
 #include "html/html_parser.hpp"
+#include "networking/cookie_manager.hpp"
 
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/execution/vm.hpp"
@@ -33,6 +34,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <set>
 #include <unordered_set>
 
 #include "css/media_query.hpp"
@@ -112,6 +115,7 @@ public:
     std::unique_ptr<DOMNode> owned;   // a removed subtree (rooted at `node`) kept alive for the script
     Object* style = nullptr;          // made on first use, then the same object
     Object* classList = nullptr;
+    std::map<std::string, Object*> tokenLists;  // relList, sandbox: by attribute
     Object* dataset = nullptr;
     /// on* attribute source and the function compiled from it
     std::unordered_map<std::string, std::pair<std::string, Value>> inlineHandlers;
@@ -136,6 +140,7 @@ public:
         EventTargetObject::trace(tracer);
         tracer.cell(style);
         tracer.cell(classList);
+        for (const auto& [_, list] : tokenLists) tracer.cell(list);
         tracer.cell(dataset);
         for (const auto& [_, handler] : inlineHandlers) tracer.value(handler.second);
         if (node) tracer.cell(keeperOf(node));
@@ -284,6 +289,14 @@ void constant(Object* obj, const std::string& name, double value) {
 
 std::string argString(const FunctionCallInfo& info, size_t index) {
     return info.argument(index).toString();
+}
+
+/// document.cookie on the page `url`: no HttpOnly cookies, in or out
+Zepra::Networking::CookieContext scriptCookies(const std::string& url) {
+    Zepra::Networking::CookieContext context;
+    context.initiator = url;
+    context.script = true;
+    return context;
 }
 
 /// WebIDL unsigned long: NaN and infinities are 0, the rest truncate and
@@ -804,23 +817,24 @@ private:
 };
 
 // ----------------------------------------------------------------------------
-// element.classList: a live view of the class attribute
+// DOMTokenList: a live view of an attribute that is a set of tokens
+// (element.classList, link.relList, iframe.sandbox)
 // ----------------------------------------------------------------------------
 
 class TokenListObject final : public Object {
 public:
-    explicit TokenListObject(NodeWrapper* owner) : owner(owner) {}
+    TokenListObject(NodeWrapper* owner, const char* attribute) : owner(owner), attribute(attribute) {}
 
     DOMElement* element() const { return asElement(owner->node); }
     std::vector<std::string> tokens() const {
         DOMElement* el = element();
-        return el ? splitTokens(el->getAttribute("class")) : std::vector<std::string>{};
+        return el ? splitTokens(el->getAttribute(attribute)) : std::vector<std::string>{};
     }
     void write(const std::vector<std::string>& tokens) {
         DOMElement* el = element();
         if (!el) return;
         std::string value = joinTokens(tokens);
-        if (value != el->getAttribute("class") || !el->hasAttribute("class")) el->setAttribute("class", value);
+        if (value != el->getAttribute(attribute) || !el->hasAttribute(attribute)) el->setAttribute(attribute, value);
     }
 
     void trace(Zepra::Runtime::Tracer& tracer) const override {
@@ -829,6 +843,7 @@ public:
     }
 
     NodeWrapper* owner;
+    const char* attribute;  // a string literal
 };
 
 TokenListObject* thisTokenList(const FunctionCallInfo& info, const char* name) {
@@ -1392,7 +1407,7 @@ void DOMBindings::installElement() {
     accessor(p, "classList", on<DOMElement>("classList", [this](DOMElement& e, const Info& info) {
         NodeWrapper* w = thisWrapper(info, "classList");
         if (!w->classList) {
-            w->classList = Zepra::Runtime::collectable(new TokenListObject(w));
+            w->classList = Zepra::Runtime::collectable(new TokenListObject(w, "class"));
             w->gcWrite(w->classList);
             w->classList->setPrototype(tokenListProto_);
         }
@@ -1903,9 +1918,10 @@ void DOMBindings::installElement() {
     accessor(t, "value", [](const FunctionCallInfo& info) -> Value {
         TokenListObject* l = thisTokenList(info, "value");
         DOMElement* el = l->element();
-        return str(el ? el->getAttribute("class") : "");
+        return str(el ? el->getAttribute(l->attribute) : "");
     }, [](const FunctionCallInfo& info) -> Value {
-        if (DOMElement* el = thisTokenList(info, "value")->element()) el->setAttribute("class", argString(info, 0));
+        TokenListObject* l = thisTokenList(info, "value");
+        if (DOMElement* el = l->element()) el->setAttribute(l->attribute, argString(info, 0));
         return Value::undefined();
     });
     method(t, "item", 1, [](const FunctionCallInfo& info) -> Value {
@@ -1937,7 +1953,7 @@ void DOMBindings::installElement() {
             tokens.erase(std::remove(tokens.begin(), tokens.end(), token), tokens.end());
         }
         DOMElement* el = l->element();
-        if (el && el->hasAttribute("class")) l->write(tokens);
+        if (el && el->hasAttribute(l->attribute)) l->write(tokens);
         return Value::undefined();
     });
     method(t, "toggle", 1, [](const FunctionCallInfo& info) -> Value {
@@ -1977,9 +1993,47 @@ void DOMBindings::installElement() {
         return Value::undefined();
     });
     method(t, "toString", 0, [](const FunctionCallInfo& info) -> Value {
-        DOMElement* el = thisTokenList(info, "toString")->element();
-        return str(el ? el->getAttribute("class") : "");
+        TokenListObject* l = thisTokenList(info, "toString");
+        DOMElement* el = l->element();
+        return str(el ? el->getAttribute(l->attribute) : "");
     });
+    // Only attributes with a fixed set of keywords can answer (DOM §7.1)
+    method(t, "supports", 1, [](const FunctionCallInfo& info) -> Value {
+        const std::string attribute = thisTokenList(info, "supports")->attribute;
+        static const std::set<std::string> sandbox = {
+            "allow-downloads", "allow-forms", "allow-modals", "allow-orientation-lock", "allow-pointer-lock",
+            "allow-popups", "allow-popups-to-escape-sandbox", "allow-presentation", "allow-same-origin",
+            "allow-scripts", "allow-storage-access-by-user-activation", "allow-top-navigation",
+            "allow-top-navigation-by-user-activation", "allow-top-navigation-to-custom-protocols"};
+        static const std::set<std::string> rel = {
+            "stylesheet", "preload", "modulepreload", "icon", "noopener", "noreferrer"};
+        if (attribute != "sandbox" && attribute != "rel") {
+            throw JSError("TypeError", "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.");
+        }
+        std::string token = argString(info, 0);
+        std::transform(token.begin(), token.end(), token.begin(), [](unsigned char c) { return std::tolower(c); });
+        return Value::boolean((attribute == "sandbox" ? sandbox : rel).count(token) != 0);
+    });
+    // The token lists of single interfaces; assigning one sets the attribute
+    auto tokenList = [this](Object* proto, const char* property, const char* attribute) {
+        accessor(proto, property, on<DOMElement>(property, [this, property, attribute](DOMElement&, const Info& info) {
+            NodeWrapper* w = thisWrapper(info, property);
+            Object*& list = w->tokenLists[attribute];
+            if (!list) {
+                list = Zepra::Runtime::collectable(new TokenListObject(w, attribute));
+                w->gcWrite(list);
+                list->setPrototype(tokenListProto_);
+            }
+            return Value::object(list);
+        }), on<DOMElement>(property, [attribute](DOMElement& e, const Info& info) {
+            e.setAttribute(attribute, info.argument(0).toString());
+            return Value::undefined();
+        }));
+    };
+    for (Object* proto : protosOf({"HTMLAnchorElement", "HTMLAreaElement", "HTMLLinkElement", "HTMLFormElement"})) {
+        tokenList(proto, "relList", "rel");
+    }
+    for (Object* proto : protosOf({"HTMLIFrameElement"})) tokenList(proto, "sandbox", "sandbox");
 }
 
 // ----------------------------------------------------------------------------
@@ -2563,6 +2617,18 @@ void DOMBindings::installDocumentInterface() {
         }
         return Value::null();
     }));
+    // The page's cookies in the browser's jar, minus HttpOnly ones; what a page
+    // may set is the jar's decision (RFC 6265bis). Only http(s) pages have any.
+    accessor(p, "cookie",
+        on<DOMDocument>("cookie", [this](DOMDocument&, const Info&) {
+            const std::string url = documentUrl();
+            return str(Zepra::Networking::getCookieManager().getCookiesForUrl(url, scriptCookies(url)));
+        }),
+        on<DOMDocument>("cookie", [this](DOMDocument&, const Info& info) {
+            const std::string url = documentUrl();
+            Zepra::Networking::getCookieManager().setCookie(argString(info, 0), url, scriptCookies(url));
+            return Value::undefined();
+        }));
     method(p, "getElementsByName", 1, on<DOMDocument>("getElementsByName", [this](DOMDocument& d, const Info& info) {
         std::string name = argString(info, 0);
         std::vector<DOMElement*> all, found;
@@ -2577,8 +2643,6 @@ void DOMBindings::installDocument(DOMDocument* document) {
     if (!document_) return;
     document_->setMutationSink(customElements_->sink(mutationObservers_.get()));
     Value doc = wrap(document_);
-    // A plain property (cookies are not stored yet)
-    doc.asObject()->set("cookie", str(""));
     vm_->setGlobal("document", doc);
     defineHidden(global_, "document", doc);
 }

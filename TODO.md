@@ -110,7 +110,7 @@ To ship a Stable Beta, run tests in this exact priority:
 
 ### 4. The "Crash Recovery" Test (Run Before Beta)
 - **Action:** Open 20 tabs, `kill -9 zepra_browser`, then restart.
-- **Goal:** Verify what state survives. (Currently fails due to stubbed storage).
+- **Goal:** Verify what state survives. `tools/beta-sweep/crash-recovery.sh` does this and passes (2026-12-22).
 
 ---
-> *Generated based on the new Neolyx OS engineering philosophy. Status and timeline last updated 2026-10-25.*
+> *Generated based on the new Neolyx OS engineering philosophy. Status and timeline last updated 2026-10-25; for the release see `docs/test-reports/2026-12-22-release-sweep.md`.*

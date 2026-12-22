@@ -138,6 +138,7 @@ void HTML5TreeConstructor::beginIncremental(const std::string& input, DOMDocumen
     pendingText_.clear();
     framesetOk_ = true;
     quirksMode_ = false;
+    scriptingEnabled_ = true;  // a page's own parse: its scripts run
     pausedScript_ = nullptr;
     ownedTokenizer_ = std::make_unique<HTML5Tokenizer>(input);
     ownedTokenizer_->setInputClosed(inputClosed);
@@ -883,14 +884,33 @@ void HTML5TreeConstructor::processInHead(HTML5Token& tok) {
 }
 
 void HTML5TreeConstructor::processInHeadNoscript(HTML5Token& tok) {
-    // Simplified — treat like InHead for now
-    if (tok.type == HTML5TokenType::EndTag && tok.tagName == "noscript") {
-        openElements_.pop_back();
-        mode_ = InsertionMode::InHead;
+    // HTML §13.2.6.4.5
+    if (tok.type == HTML5TokenType::DOCTYPE) return;
+    if (tok.type == HTML5TokenType::EndTag) {
+        if (tok.tagName == "noscript") {
+            openElements_.pop_back();
+            mode_ = InsertionMode::InHead;
+            return;
+        }
+        if (tok.tagName != "br") return;  // parse error, ignore
+    }
+    if (tok.type == HTML5TokenType::StartTag) {
+        if (tok.tagName == "html") { processInBody(tok); return; }
+        if (tok.tagName == "head" || tok.tagName == "noscript") return;  // parse error, ignore
+    }
+    const bool space = tok.type == HTML5TokenType::Character &&
+                       tok.data.find_first_not_of(" \t\n\r\f") == std::string::npos;
+    if (space || tok.type == HTML5TokenType::Comment ||
+        (tok.type == HTML5TokenType::StartTag &&
+         (tok.tagName == "basefont" || tok.tagName == "bgsound" || tok.tagName == "link" ||
+          tok.tagName == "meta" || tok.tagName == "noframes" || tok.tagName == "style"))) {
+        processInHead(tok);
         return;
     }
-    // All else: reprocess in InHead
-    processInHead(tok);
+    // Anything else ends the noscript; the head takes the token
+    openElements_.pop_back();
+    mode_ = InsertionMode::InHead;
+    processToken(std::move(tok));
 }
 
 // ============================================================================

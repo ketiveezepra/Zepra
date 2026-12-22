@@ -16,6 +16,8 @@
 #include "scripting/script_context.hpp"
 
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <string>
@@ -82,7 +84,7 @@ struct Page {
             if (eval(cond) == "true") return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        ADD_FAILURE() << "timed out waiting for " << cond;
+        ADD_FAILURE() << "timed out waiting for " << cond << "\n  events: " << eval("String(window.log)");
         return false;
     }
 };
@@ -197,4 +199,77 @@ TEST(Media, RegistryListsElementsForDevTools) {
     ASSERT_EQ(els.size(), 2u);
     EXPECT_TRUE(els[0].media->isVideo());
     EXPECT_FALSE(els[1].media->isVideo());
+}
+
+// ------------------------------------------------------------------ Media Source Extensions
+
+namespace {
+std::string bytesLiteral(const std::string& name) {
+    std::ifstream f(std::string(MEDIA_FIXTURES) + "/" + name, std::ios::binary);
+    std::string out = "new Uint8Array([";
+    for (std::istreambuf_iterator<char> it(f), end; it != end; ++it) out += std::to_string((unsigned char)*it) + ",";
+    return out + "])";
+}
+}  // namespace
+
+TEST(MediaSource, AppendsPlayAndEnd) {
+    Page page("<body><audio id=m></audio></body>");
+    page.eval(kLog);
+    page.eval("var bytes = " + bytesLiteral("sine_vorbis.webm") + ";");
+    page.eval(R"JS(
+      var m = document.getElementById('m'), ms = new MediaSource(), b;
+      watch(m);
+      ms.onsourceopen = function () { log.push('sourceopen'); };
+      ms.addEventListener('sourceended', function () { log.push('sourceended'); });
+      var url = URL.createObjectURL(ms);
+      m.src = url;
+      URL.revokeObjectURL(url);
+    )JS");
+    ASSERT_TRUE(page.until("ms.readyState === 'open'"));
+    EXPECT_EQ(page.eval("[isNaN(ms.duration), ms.sourceBuffers.length, m.readyState].join()"), "true,0,0");
+    page.eval(R"JS(
+      b = ms.addSourceBuffer('audio/webm; codecs="vorbis"');
+      ms.duration = 60;
+      var half = Math.floor(bytes.length * 0.9);   // the first 3 KB are codec headers
+      b.appendBuffer(bytes.subarray(0, half));
+      var busy = '';
+      try { b.appendBuffer(bytes); } catch (e) { busy = e.name; }
+      m.play();
+    )JS");
+    EXPECT_EQ(page.eval("[busy, b.updating, ms.sourceBuffers[0] === b].join()"), "InvalidStateError,true,true");
+    ASSERT_TRUE(page.until("!b.updating && log.indexOf('playing') >= 0"));
+    EXPECT_EQ(page.eval("[m.duration, b.buffered.length, m.buffered.length, b.buffered.end(0) < 0.9].join()"), "60,1,1,true");
+    // It stops where the data does, still playing as far as the page can tell
+    ASSERT_TRUE(page.until("log.lastIndexOf('waiting') > log.indexOf('playing')"));
+    EXPECT_EQ(page.eval("[m.paused, m.ended, m.currentTime <= b.buffered.end(0)].join()"), "false,false,true");
+    page.eval("log = []; b.addEventListener('updateend', function () { ms.endOfStream(); }); b.appendBuffer(bytes.buffer.slice(half));");
+    ASSERT_TRUE(page.until("m.ended"));
+    EXPECT_EQ(page.eval("log.join(' ')"), "sourceended durationchange canplay playing canplaythrough pause ended");
+    EXPECT_EQ(page.eval("m.duration < 1.2 && ms.readyState"), "ended");
+}
+
+TEST(MediaSource, SeekWaitsForDataAndErrorsAreReported) {
+    Page page("<body><audio id=m></audio></body>");
+    page.eval(kLog);
+    page.eval("var bytes = " + bytesLiteral("sine_vorbis.webm") + ";");
+    page.eval("var m = document.getElementById('m'), ms = new MediaSource(); watch(m); m.src = URL.createObjectURL(ms);");
+    ASSERT_TRUE(page.until("ms.readyState === 'open'"));
+    page.eval("var b = ms.addSourceBuffer('audio/webm; codecs=\"vorbis\"'); b.appendBuffer(bytes); ms.sourceBuffers.length");
+    ASSERT_TRUE(page.until("m.readyState >= 2"));
+    page.eval("ms.duration = 100; m.currentTime = 50;");
+    ASSERT_TRUE(page.until("m.seeking && m.readyState === 1"));
+    for (int i = 0; i < 20; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("log.indexOf('seeked')"), "-1");
+    page.eval("b.timestampOffset = 49.5; b.appendBuffer(bytes);");
+    ASSERT_TRUE(page.until("log.indexOf('seeked') >= 0"));
+    EXPECT_EQ(page.eval("[m.seeking, m.currentTime, b.buffered.length].join()"), "false,50,2");
+
+    page.eval("var bad = []; b.onerror = function () { bad.push('error'); }; b.onupdateend = function () { bad.push('updateend'); };"
+              "b.appendBuffer(new Uint8Array(300));");
+    ASSERT_TRUE(page.until("m.error !== null"));
+    EXPECT_EQ(page.eval("bad.join() + ' ' + m.error.code + ' ' + ms.readyState"), "error,updateend 3 ended");
+    page.eval("m.removeAttribute('src'); m.load();");
+    ASSERT_TRUE(page.until("ms.readyState === 'closed'"));
+    EXPECT_EQ(page.eval("try { b.appendBuffer(bytes); 'no' } catch (e) { e.name }"), "InvalidStateError");
+    EXPECT_EQ(page.eval("[MediaSource.isTypeSupported('audio/webm; codecs=\"vorbis\"'), MediaSource.isTypeSupported('audio/x-no')].join()"), "true,false");
 }

@@ -210,7 +210,7 @@ extern void onSelectTab(int tabId);
 extern void onNewTab();
 
 inline bool handleTopBarClick(float mx, float my) {
-    if (my >= TOPBAR_HEIGHT) return false; // Not in top bar
+    if (my >= chromeBottom()) return false; // Not in top bar
 
     float y = topBarRowY();
     // The toolbar buttons are chrome regions (browser_panels.hpp); the tabs start after them

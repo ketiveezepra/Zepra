@@ -132,6 +132,9 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_IMPORT: return "IMPORT";
         case Opcode::OP_EXPORT: return "EXPORT";
         case Opcode::OP_IMPORT_BINDING: return "IMPORT_BINDING";
+        case Opcode::OP_FRESH_BINDINGS: return "FRESH_BINDINGS";
+        case Opcode::OP_RESUMED: return "RESUMED";
+        case Opcode::OP_ITERATOR_CLOSE: return "ITERATOR_CLOSE";
         case Opcode::OP_END: return "END";
         default: return "UNKNOWN";
     }
@@ -178,6 +181,8 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_EXPORT:
         case Opcode::OP_IMPORT_BINDING:
         case Opcode::OP_LINE:
+        case Opcode::OP_FRESH_BINDINGS:
+        case Opcode::OP_RESUMED:
             return 2;
         // 4-byte jump offset
         case Opcode::OP_JUMP:
@@ -230,6 +235,7 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_IMPORT:
         case Opcode::OP_CATCH:
         case Opcode::OP_GET_CALLEE:
+        case Opcode::OP_RESUMED:
             return 1;
         case Opcode::OP_POP:
         case Opcode::OP_DEFINE_GLOBAL:
@@ -276,6 +282,7 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_OBJECT_SPREAD:
         case Opcode::OP_SET_FIELD_INIT:
         case Opcode::OP_INIT_FIELDS:
+        case Opcode::OP_ITERATOR_CLOSE:
             return -1;
         case Opcode::OP_INIT_PROPERTY:
         case Opcode::OP_DEFINE_MEMBER:

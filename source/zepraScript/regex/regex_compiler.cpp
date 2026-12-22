@@ -16,6 +16,7 @@
  *
  */
 
+#include "utils/native_stack.hpp"
 #include "regex/regex_compiler.h"
 #include <algorithm>
 #include <cstring>
@@ -62,6 +63,10 @@ bool RegexCompiler::compile(const std::string& pattern) {
 // (the split is inserted before the left side; all offsets are relative, so
 // the code it shifts stays valid)
 bool RegexCompiler::parseDisjunction() {
+    if (Utils::nativeStackLow()) {
+        setError("Regular expression too large");
+        return false;
+    }
     const size_t startPc = program_.code.size();
 
     if (!parseAlternative()) return false;

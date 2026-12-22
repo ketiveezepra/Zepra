@@ -874,3 +874,146 @@ TEST(NxMediaVendored, Mp3AndVorbisWithoutFfmpeg) {
     EXPECT_EQ(canPlayType("audio/mpeg"), "probably");
     EXPECT_EQ(canPlayType("audio/ogg; codecs=vorbis"), "probably");
 }
+
+// ------------------------------------------------------------------ streams
+
+// Appends in pieces of `step` bytes, as a page that streams does
+static StreamSource::Append appendIn(StreamSource& s, int id, const Bytes& b, size_t step) {
+    for (size_t at = 0; at < b->size(); at += step) {
+        auto r = s.append(id, b->data() + at, std::min(step, b->size() - at));
+        if (r != StreamSource::Append::Ok) return r;
+    }
+    return StreamSource::Append::Ok;
+}
+
+static std::vector<Packet> readAll(Demuxer& d) {
+    std::vector<Packet> out;
+    Packet p;
+    while (d.readPacket(p)) out.push_back(p);
+    return out;
+}
+
+TEST(NxMediaStream, FragmentedMp4InSmallPieces) {
+    auto file = readFixture("video_frag.mp4");
+    ASSERT_TRUE(file);
+    auto whole = createMp4Demuxer(file);
+    ASSERT_TRUE(whole->open());
+    auto expected = readAll(*whole);
+
+    auto s = std::make_shared<StreamSource>();
+    s->open();
+    int id = s->addBuffer(false);
+    EXPECT_FALSE(s->ready());
+    ASSERT_EQ(appendIn(*s, id, file, 977), StreamSource::Append::Ok);
+    ASSERT_TRUE(s->ready());
+    auto ranges = s->buffered(id);
+    ASSERT_EQ(ranges.size(), 1u);
+    EXPECT_NEAR(ranges[0].second - ranges[0].first, whole->duration(), 0.1);
+
+    auto d = s->demuxer();
+    ASSERT_TRUE(d->open());
+    auto got = readAll(*d);
+    EXPECT_TRUE(d->waiting());   // more may come
+    ASSERT_EQ(got.size(), expected.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+        EXPECT_NEAR(got[i].pts, expected[i].pts, 1e-6);
+        EXPECT_EQ(got[i].data, expected[i].data);
+    }
+    s->end();
+    Packet p;
+    EXPECT_FALSE(d->readPacket(p));
+    EXPECT_FALSE(d->waiting());
+    EXPECT_EQ(s->takeEvents(), (std::vector<std::string>{"sourceopen", "sourceended"}));
+}
+
+TEST(NxMediaStream, WebmSeekRemoveAndAppendAgain) {
+    auto file = readFixture("sine_vorbis.webm");
+    ASSERT_TRUE(file);
+    auto s = std::make_shared<StreamSource>();
+    s->open();
+    int id = s->addBuffer(true);
+    ASSERT_EQ(appendIn(*s, id, file, 500), StreamSource::Append::Ok);
+    auto all = s->buffered(id);
+    ASSERT_EQ(all.size(), 1u);
+    const double end = all[0].second;
+    ASSERT_GT(end, 0.9);
+
+    s->remove(id, 0.3, 0.6);
+    auto split = s->buffered(id);
+    ASSERT_EQ(split.size(), 2u);
+    EXPECT_NEAR(split[0].second, 0.3, 0.05);
+    EXPECT_NEAR(split[1].first, 0.6, 0.05);
+
+    auto d = s->demuxer();
+    ASSERT_TRUE(d->open());
+    Packet p;
+    d->seek(0.45);
+    EXPECT_FALSE(d->readPacket(p));
+    EXPECT_TRUE(d->waiting());
+    // The same data again fills the hole, and doubles nothing
+    ASSERT_EQ(appendIn(*s, id, file, 4096), StreamSource::Append::Ok);
+    EXPECT_EQ(s->buffered(id).size(), 1u);
+    ASSERT_TRUE(d->readPacket(p));
+    EXPECT_NEAR(p.pts, 0.45, 0.08);
+    d->seek(0);
+    EXPECT_EQ(readAll(*d).size(), readAll(*[&] { auto w = createMatroskaDemuxer(file); w->open(); return w; }()).size());
+}
+
+TEST(NxMediaStream, OffsetWindowAndSequenceMode) {
+    auto file = readFixture("sine_vorbis.webm");
+    auto s = std::make_shared<StreamSource>();
+    s->open();
+    int id = s->addBuffer(true);
+    StreamSource::Settings settings;
+    settings.timestampOffset = 10;
+    settings.windowEnd = 10.5;
+    s->setSettings(id, settings);
+    ASSERT_EQ(appendIn(*s, id, file, 1 << 20), StreamSource::Append::Ok);
+    auto r = s->buffered(id);
+    ASSERT_EQ(r.size(), 1u);
+    EXPECT_NEAR(r[0].first, 10, 0.05);
+    EXPECT_NEAR(r[0].second, 10.5, 0.05);
+
+    int next = s->addBuffer(true);
+    settings = {};
+    settings.sequence = true;
+    s->setSettings(next, settings);
+    ASSERT_EQ(appendIn(*s, next, file, 1 << 20), StreamSource::Append::Ok);
+    const double once = s->buffered(next).back().second;
+    s->resetParser(next);
+    ASSERT_EQ(appendIn(*s, next, file, 1 << 20), StreamSource::Append::Ok);
+    EXPECT_NEAR(s->buffered(next).back().second, 2 * once, 0.1);
+}
+
+TEST(NxMediaStream, BadDataAndTypes) {
+    auto s = std::make_shared<StreamSource>();
+    s->open();
+    std::vector<uint8_t> junk(4000);
+    for (size_t i = 0; i < junk.size(); ++i) junk[i] = uint8_t(i * 7 + 3);
+    EXPECT_EQ(s->append(s->addBuffer(false), junk.data(), junk.size()), StreamSource::Append::BadData);
+    std::fill(junk.begin(), junk.end(), 0);
+    EXPECT_EQ(s->append(s->addBuffer(true), junk.data(), junk.size()), StreamSource::Append::BadData);
+    EXPECT_TRUE(streamTypeSupported("audio/webm; codecs=\"vorbis\""));
+    EXPECT_FALSE(streamTypeSupported("audio/webm; codecs=\"vorbis\"; channels=99"));
+    EXPECT_FALSE(streamTypeSupported("video/webm; codecs=\"vp9\"; eotf=catavision"));
+    EXPECT_FALSE(streamTypeSupported("audio/wav"));
+}
+
+// Every appended prefix of a damaged file: no crash, no read past the end
+TEST(NxMediaStream, TruncatedAndCorruptedFiles) {
+    for (const char* name : {"video_frag.mp4", "sine_vorbis.webm", "video_vp9.webm"}) {
+        auto file = readFixture(name);
+        ASSERT_TRUE(file);
+        const bool webm = std::string(name).find("webm") != std::string::npos;
+        for (int seed = 0; seed < 40; ++seed) {
+            std::vector<uint8_t> bytes = *file;
+            for (size_t i = size_t(seed) * 13 + 5; i < bytes.size(); i += 211 + size_t(seed) * 17) bytes[i] ^= uint8_t(seed * 31 + 1);
+            auto s = std::make_shared<StreamSource>();
+            s->open();
+            int id = s->addBuffer(webm);
+            appendIn(*s, id, std::make_shared<std::vector<uint8_t>>(bytes), 3001);
+            auto d = s->demuxer();
+            if (d->open()) readAll(*d);
+        }
+    }
+}

@@ -95,6 +95,7 @@ tmp/
 *.cache
 
 # Package files
+/dist/
 *.pc
 
 #references

@@ -108,6 +108,18 @@ const std::vector<std::string>& Function::paramNames() const {
     return code_->debugNames ? code_->debugNames->params : none;
 }
 
+void Function::adoptCompiledBody(const Function& compiled) {
+    // Written to the shared code, not own(): the closures made before the
+    // first call share it, and each would otherwise compile its own copy
+    Code& code = *code_;
+    code.chunk = compiled.code_->chunk;
+    code.debugNames = compiled.code_->debugNames;
+    code.lazy.reset();
+    // Old closures of it now hold the body's new constants, through code
+    // they share: the next collection keeps them (and makes them old)
+    if (code.chunk) CellHeap::current().keepUntilOld(code.chunk->constants());
+}
+
 void Function::setDebugNames(std::vector<std::string> params, std::vector<std::string> locals) {
     own().debugNames = std::make_shared<const DebugNames>(DebugNames{std::move(params), std::move(locals)});
 }

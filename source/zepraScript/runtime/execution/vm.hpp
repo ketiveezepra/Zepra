@@ -122,6 +122,7 @@ struct GeneratorFrame {
     Value thisValue;                  // 'this' binding
     bool isCompleted = false;         // Generator finished
     bool isStarted = false;           // Has been called at least once
+    bool isRunning = false;           // Its body is on the stack now
 
     // An async function's body: `await` suspends it like `yield`
     bool isAsync = false;
@@ -139,6 +140,10 @@ struct GeneratorFrame {
     };
     std::vector<SavedHandler> savedHandlers;
     std::vector<std::pair<size_t, RuntimeUpvalue*>> savedUpvalues;
+    // yield*: the inner iterator that next/throw/return go to meanwhile
+    bool delegating = false;
+    Value delegate;
+    Value delegateNext;
     // The cell this frame is a member of (a generator object or an async
     // function's state): a suspension's writes go through its barrier
     const GCCell* owner = nullptr;
@@ -176,12 +181,15 @@ public:
      */
     Value callTask(Function* fn, Value thisValue, const std::vector<Value>& args);
     
+    enum class Resume { Next, Throw, Return };
+
     /**
-     * @brief Resume a suspended generator. With `isThrow` the value is thrown
-     * at the paused yield/await instead of becoming its result.
+     * @brief Resume a suspended generator: the value becomes the result of
+     * the paused yield/await, is thrown there, or is returned from there
+     * (the finally blocks around it run).
      */
     Value resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vector<Value>& args,
-                          bool isThrow = false);
+                          Resume kind = Resume::Next);
 
     /**
      * @brief Queue a job (promise reaction, queueMicrotask callback) on this
@@ -358,6 +366,8 @@ public:
         return getProperty(target, name, receiver);
     }
     void setMember(const Value& target, const std::string& name, const Value& value) { setProperty(target, name, value); }
+    /// [[Set]] for another receiver (Reflect.set, proxies); false when refused
+    bool setMember(Object* target, const std::string& name, const Value& value, const Value& receiver);
 
     /** ToPrimitive: objects run valueOf()/toString() (toString first when `preferString`). */
     Value toPrimitiveValue(const Value& value, bool preferString) { return toPrimitive(value, preferString); }
@@ -498,6 +508,10 @@ private:
     Value startAsyncFunction(Function* fn, Value thisValue, const std::vector<Value>& args);
     void asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow);
     void suspendGenerator(Value yielded);
+    bool startDelegate(GeneratorFrame* frame, const Value& iterable, Value& value);
+    bool stepDelegate(GeneratorFrame* frame, Resume& kind, Value& value);
+    void closeIterator(const Value& iterator);
+    void closeDroppedIterators(size_t stackSize);
 
     // Properties: one implementation of the semantics for obj.name, obj[key],
     // method calls, accessors and primitives
@@ -512,6 +526,7 @@ private:
     bool deleteProperty(const Value& target, const Value& key);
     Object* primitivePrototype(const Value& value);
     bool readProperty(Object* holder, const Value& receiver, const std::string& name, Value& out);
+    friend class Object;   // storeLazyPrototype()
     Object* ensurePrototypeObject(Function* fn);
 
     // Iteration (for-of, spread, array destructuring)
@@ -644,6 +659,7 @@ private:
     std::vector<GeneratorFrame*> runningGenerators_;  // Generator and async bodies running now, innermost last (roots)
     bool isYielding_ = false;                     // Set when yield suspends execution
     Value yieldedValue_;                          // Value passed to yield
+    bool pendingResumeReturn_ = false;            // OP_RESUMED takes the return path
     bool pendingResumeThrow_ = false;             // run() throws this first (throw into a resumed frame)
     Value pendingResumeValue_;
 
