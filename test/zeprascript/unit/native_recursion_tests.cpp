@@ -21,6 +21,18 @@ using namespace Zepra::Runtime;
 
 namespace {
 
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kSanitized = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+constexpr bool kSanitized = true;
+#else
+constexpr bool kSanitized = false;
+#endif
+#else
+constexpr bool kSanitized = false;
+#endif
+
 class NativeRecursion : public ::testing::Test {
 protected:
     NativeRecursion() : context_(&vm_) {
@@ -61,8 +73,11 @@ TEST_F(NativeRecursion, DeepDataIsARangeError) {
 TEST_F(NativeRecursion, OrdinaryDepthsStillWork) {
     EXPECT_EQ(run("r = JSON.parse('['.repeat(2000) + ']'.repeat(2000)).length"), "1");
     EXPECT_EQ(run("var a = [7]; for (var i = 0; i < 500; i++) a = [a]; r = a.flat(Infinity)[0] + String(a)"), "77");
-    EXPECT_EQ(run("r = eval('1' + '+1'.repeat(5000))"), "5001");
-    EXPECT_EQ(run("var o = {}; o.o = o; o.v = 3; r = eval('o' + '.o'.repeat(5000) + '.v')"), "3");
+    // The sanitizers' stack frames are several times larger, so the stack
+    // guard (rightly) stops a chain there that a normal build compiles
+    const std::string n = kSanitized ? "1000" : "5000";
+    EXPECT_EQ(run("r = eval('1' + '+1'.repeat(" + n + ")) - " + n), "1");
+    EXPECT_EQ(run("var o = {}; o.o = o; o.v = 3; r = eval('o' + '.o'.repeat(" + n + ") + '.v')"), "3");
 }
 
 TEST_F(NativeRecursion, LongChainsAreASyntaxError) {
