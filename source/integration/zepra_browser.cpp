@@ -1216,64 +1216,6 @@ std::string extractTitle(const std::string& html) {
 // Helper: Convert CSSColor to uint32
 // Helper: Convert CSSColor to uint32 - Moved to css_utils.cpp
 
-// Helper: Decode HTML entities (&#2361; &amp; &lt; etc.)
-static std::string decodeHtmlEntities(const std::string& input) {
-    std::string result;
-    result.reserve(input.size());
-    
-    for (size_t i = 0; i < input.size(); i++) {
-        if (input[i] == '&') {
-            // Find end of entity
-            size_t end = input.find(';', i);
-            if (end != std::string::npos && end - i < 12) {
-                std::string entity = input.substr(i + 1, end - i - 1);
-                
-                // Numeric entity
-                if (!entity.empty() && entity[0] == '#') {
-                    int codepoint = 0;
-                    if (entity.size() > 1 && (entity[1] == 'x' || entity[1] == 'X')) {
-                        // Hex: &#x1F600;
-                        codepoint = std::stoi(entity.substr(2), nullptr, 16);
-                    } else {
-                        // Decimal: &#2361;
-                        codepoint = std::stoi(entity.substr(1));
-                    }
-                    
-                    // Convert codepoint to UTF-8
-                    if (codepoint < 0x80) {
-                        result += (char)codepoint;
-                    } else if (codepoint < 0x800) {
-                        result += (char)(0xC0 | (codepoint >> 6));
-                        result += (char)(0x80 | (codepoint & 0x3F));
-                    } else if (codepoint < 0x10000) {
-                        result += (char)(0xE0 | (codepoint >> 12));
-                        result += (char)(0x80 | ((codepoint >> 6) & 0x3F));
-                        result += (char)(0x80 | (codepoint & 0x3F));
-                    } else {
-                        result += (char)(0xF0 | (codepoint >> 18));
-                        result += (char)(0x80 | ((codepoint >> 12) & 0x3F));
-                        result += (char)(0x80 | ((codepoint >> 6) & 0x3F));
-                        result += (char)(0x80 | (codepoint & 0x3F));
-                    }
-                    i = end;
-                    continue;
-                }
-                // Named entities
-                else if (entity == "amp") { result += '&'; i = end; continue; }
-                else if (entity == "lt") { result += '<'; i = end; continue; }
-                else if (entity == "gt") { result += '>'; i = end; continue; }
-                else if (entity == "quot") { result += '"'; i = end; continue; }
-                else if (entity == "apos") { result += '\''; i = end; continue; }
-                else if (entity == "nbsp") { result += ' '; i = end; continue; }
-                else if (entity == "copy") { result += "©"; i = end; continue; }
-                else if (entity == "reg") { result += "®"; i = end; continue; }
-            }
-        }
-        result += input[i];
-    }
-    return result;
-}
-
 // Forward declaration for buildLayoutFromDOM
 void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink = false, 
                         const std::string& linkHref = "", const std::string& linkTarget = "");
@@ -3339,8 +3281,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 continue;
             }
             
-            // Decode HTML entities (&nbsp; &amp; etc.)
-            normalized = decodeHtmlEntities(normalized);
             if (style && !style->textTransform.empty())
                 normalized = ZepraBrowser::applyTextTransform(normalized, style->textTransform);
             
@@ -3598,13 +3538,12 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         inputBox->color = cssColorToRGB(style->color);
                         inputBox->fontSize = style->fontSize > 0 ? style->fontSize : 14;
                         
-                        // Background — CSS value or UA default
-                        if (!style->backgroundColor.isTransparent()) {
+                        // White comes from the UA sheet; a page's `transparent` stays
+                        inputBox->hasBgColor = !style->backgroundColor.isTransparent();
+                        if (inputBox->hasBgColor) {
                             inputBox->bgColor = cssColorToRGB(style->backgroundColor);
-                        } else {
-                            inputBox->bgColor = 0xFFFFFF;
+                            inputBox->bgAlpha = style->backgroundColor.a;
                         }
-                        inputBox->hasBgColor = true;
                         
                         // Padding — always use CSS values (padding:0 from * reset is valid)
                         inputBox->paddingTop = style->paddingTop.value;
@@ -3800,9 +3739,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 const CSSComputedStyle* style = g_cssEngine->getComputedStyle(childElement);
                 selBox->fontSize = style && style->fontSize > 0 ? style->fontSize : 14;
                 selBox->color = style ? cssColorToRGB(style->color) : 0x1D2330;
-                selBox->bgColor = style && !style->backgroundColor.isTransparent() ? cssColorToRGB(style->backgroundColor)
-                                                                                 : 0xFFFFFF;
-                selBox->hasBgColor = true;
+                // White comes from the UA sheet; a page's `transparent` stays
+                selBox->hasBgColor = !style || !style->backgroundColor.isTransparent();
+                selBox->bgColor = style && selBox->hasBgColor ? cssColorToRGB(style->backgroundColor) : 0xFFFFFF;
+                if (style && selBox->hasBgColor) selBox->bgAlpha = style->backgroundColor.a;
                 selBox->paddingTop = style && style->paddingTop.value > 0 ? style->paddingTop.value : 3;
                 selBox->paddingBottom = style && style->paddingBottom.value > 0 ? style->paddingBottom.value : 3;
                 selBox->paddingLeft = style && style->paddingLeft.value > 0 ? style->paddingLeft.value : 6;
@@ -3832,7 +3772,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 line.fontSize = selBox->fontSize;
                 line.color = selBox->color;
                 line.bgColor = selBox->bgColor;
-                line.hasBgColor = true;
+                line.hasBgColor = selBox->hasBgColor;
                 g_styledLines.push_back(line);
                 continue;
             }
@@ -3853,22 +3793,25 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 if (style) {
                     taBox->fontSize = style->fontSize;
                     taBox->color = cssColorToRGB(style->color);
-                    if (!style->backgroundColor.isTransparent())
+                    taBox->hasBgColor = !style->backgroundColor.isTransparent();
+                    if (taBox->hasBgColor) {
                         taBox->bgColor = cssColorToRGB(style->backgroundColor);
-                    else
-                        taBox->bgColor = 0x1E1E1E;
-                    taBox->hasBgColor = true;
-                    taBox->paddingTop = style->paddingTop.value > 0 ? style->paddingTop.value : 8;
-                    taBox->paddingBottom = style->paddingBottom.value > 0 ? style->paddingBottom.value : 8;
-                    taBox->paddingLeft = style->paddingLeft.value > 0 ? style->paddingLeft.value : 8;
-                    taBox->paddingRight = style->paddingRight.value > 0 ? style->paddingRight.value : 8;
-                    taBox->borderRadius = style->borderTopLeftRadius > 0 ? style->borderTopLeftRadius : 4;
-                    taBox->borderTop = style->borderTopWidth > 0 ? style->borderTopWidth : 1;
+                        taBox->bgAlpha = style->backgroundColor.a;
+                    }
+                    taBox->paddingTop = style->paddingTop.value;
+                    taBox->paddingBottom = style->paddingBottom.value;
+                    taBox->paddingLeft = style->paddingLeft.value;
+                    taBox->paddingRight = style->paddingRight.value;
+                    taBox->borderRadius = style->borderTopLeftRadius;
+                    taBox->borderTop = style->borderTopWidth;
+                    taBox->borderRight = style->borderRightWidth;
+                    taBox->borderBottom = style->borderBottomWidth;
+                    taBox->borderLeft = style->borderLeftWidth;
                     taBox->borderColor = cssColorToRGB(style->borderTopColor);
                 } else {
                     taBox->fontSize = 14;
-                    taBox->color = 0xCCCCCC;
-                    taBox->bgColor = 0x1E1E1E;
+                    taBox->color = 0x333333;
+                    taBox->bgColor = 0xFFFFFF;
                     taBox->hasBgColor = true;
                     taBox->paddingTop = 8; taBox->paddingBottom = 8;
                     taBox->paddingLeft = 8; taBox->paddingRight = 8;
@@ -3883,7 +3826,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     try { rows = std::stoi(childElement->getAttribute("rows")); } catch (...) {}
                 }
                 taBox->width = 300;
-                taBox->height = rows * (taBox->fontSize + 4) + taBox->paddingTop + taBox->paddingBottom;
+                taBox->height = std::clamp(rows, 1, 1000) * (taBox->fontSize + 4) + taBox->paddingTop + taBox->paddingBottom;
+                // The page's own size wins over rows and the default width
+                if (style && !style->width.isAuto() && style->width.value > 0) taBox->cssWidth = cssToLayout(style->width);
+                if (style && !style->height.isAuto() && style->height.value > 0) taBox->cssHeight = cssToLayout(style->height);
                 
                 StyledTextLine line;
                 line.text = taBox->text;
@@ -3892,7 +3838,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 line.inputType = "textarea";
                 line.color = taBox->color;
                 line.bgColor = taBox->bgColor;
-                line.hasBgColor = true;
+                line.hasBgColor = taBox->hasBgColor;
                 g_styledLines.push_back(line);
                 continue;
             }

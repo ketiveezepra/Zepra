@@ -533,7 +533,7 @@ endif()
 # a private Xvfb display (skipped where Xvfb is not installed)
 # =============================================================================
 if(TARGET zepra_browser AND UNIX AND NOT APPLE)
-    foreach(page image_loads_across_rebuild)
+    foreach(page image_loads_across_rebuild malformed_values)
         add_test(NAME BrowserCrash.${page}
                  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/crashtest/run_page.sh
                          $<TARGET_FILE:zepra_browser> ${CMAKE_CURRENT_SOURCE_DIR}/crashtest/${page}.html 12)

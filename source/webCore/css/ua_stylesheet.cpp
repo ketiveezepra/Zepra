@@ -346,6 +346,10 @@ input[type="checkbox"], input[type="radio"] {
     background-color: transparent;
 }
 
+select {
+    background-color: #fff;
+}
+
 textarea {
     border: 1px solid #ccc;
     padding: 4px;
