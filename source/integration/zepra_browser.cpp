@@ -5527,19 +5527,23 @@ static void freeClosedPages() {
 // Background tabs not used for a while (sooner when the system runs low on
 // memory) give up their page, unless it holds something a reload would lose
 // (tab_unload.hpp). Selecting the tab loads it again (Tab::unloaded).
-static void unloadTab(Tab& tab) {
-    ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
-    ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
+static Tab::Unloaded pageToReload(const Tab& tab, ScriptContext* scripts) {
     Tab::Unloaded keep;
     keep.url = tab.url;
     keep.scrollY = tab.scrollY;
-    if (tab.scriptContext) {
-        keep.storageOrigin = tab.scriptContext->storageOrigin();
-        if (auto* area = tab.scriptContext->sessionStorageArea(); area && area->length() > 0) {
+    if (scripts) {
+        keep.storageOrigin = scripts->storageOrigin();
+        if (auto* area = scripts->sessionStorageArea(); area && area->length() > 0) {
             keep.sessionStorage = area->serialize();
         }
     }
-    tab.unloaded = std::move(keep);
+    return keep;
+}
+
+static void unloadTab(Tab& tab) {
+    ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
+    ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
+    tab.unloaded = pageToReload(tab, tab.scriptContext.get());
     tab.pendingLoad = true;
     tab.pendingUrl = tab.url;
     g_pageLoads.erase(tab.id);
@@ -6384,6 +6388,27 @@ void onNewTab() {
     g_addressInput.clear();
 }
 
+// The pages of closed tabs, the last closed at the end (Ctrl+Shift+T)
+static std::vector<Tab::Unloaded> g_closedTabs;
+constexpr size_t kMaxClosedTabs = 25;
+
+static void rememberClosedTab(const Tab& tab) {
+    if (tab.url.empty() || tab.url.rfind("zepra://", 0) == 0) return;
+    // The active tab's scripts are held by the page globals
+    ScriptContext* scripts = tab.id == g_activeTabId ? g_scriptContext.get() : tab.scriptContext.get();
+    g_closedTabs.push_back(tab.unloaded ? *tab.unloaded : pageToReload(tab, scripts));
+    if (g_closedTabs.size() > kMaxClosedTabs) g_closedTabs.erase(g_closedTabs.begin());
+}
+
+static void reopenClosedTab() {
+    if (g_closedTabs.empty()) return;
+    Tab::Unloaded page = std::move(g_closedTabs.back());
+    g_closedTabs.pop_back();
+    std::cout << "[Tab] Reopening " << page.url << std::endl;
+    openNewTab(page.url);
+    if (Tab* tab = activeTab()) tab->unloaded = std::move(page);   // its scroll position and session storage
+}
+
 void onCloseTab(int tabId) {
     // The tab's layout boxes are destroyed below
     ZepraBrowser::g_lazyImageLoader.cancelTab(tabId);
@@ -6392,6 +6417,7 @@ void onCloseTab(int tabId) {
     for (auto it = g_tabs.begin(); it != g_tabs.end(); ++it) {
         if (it->id == tabId) {
             closedIndex = it - g_tabs.begin();
+            rememberClosedTab(*it);
             g_tabs.erase(it);
             dropTabMonitor(tabId);
             break;
@@ -7034,8 +7060,9 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
             }
             return;
         } else if (key == NXRender::KeyCode::T) {
-            // Ctrl+T - New tab
-            onNewTab();
+            // Ctrl+T - New tab; Ctrl+Shift+T - the last closed one again
+            if (shift) reopenClosedTab();
+            else onNewTab();
             return;
         } else if (key == NXRender::KeyCode::W) {
             // Ctrl+W - Close tab (always allowed — onCloseTab handles last-tab case)
@@ -7124,12 +7151,9 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     syncBrowserTypedField(activeInput);
     // Global shortcuts (when no input focused)
     if (ctrl && key == KeyCode::T) {
-        onNewTab();
+        shift ? reopenClosedTab() : onNewTab();
     } else if (ctrl && key == KeyCode::W) {
         onCloseTab(g_activeTabId);
-    } else if (ctrl && shift && key == KeyCode::T) {
-        // Ctrl+Shift+T - Reopen last closed tab (TODO: implement closed tab history)
-        std::cout << "[Browser] Ctrl+Shift+T: Reopen last closed tab (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::Tab) {
         // Ctrl+Tab - Switch to next tab
         if (!g_tabs.empty()) {

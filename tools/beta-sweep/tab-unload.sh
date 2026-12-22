@@ -4,6 +4,7 @@
 #   2. past the idle limit the first and third are unloaded; the one with typed text is not
 #   3. kill -9 with unloaded tabs: the session file still lists every tab
 #   4. (a second run) going back to the first tab loads it with its sessionStorage and scroll position
+#   5. closing that tab and pressing Ctrl+Shift+T brings it back the same way
 #
 # Usage: tools/beta-sweep/tab-unload.sh [--bin PATH]
 # Needs Xvfb and python3. Exits 0 when every check passes, 1 on a failed check, 77 without Xvfb.
@@ -95,6 +96,11 @@ keys key ctrl+Tab     # from the last tab round to the first
 sleep 6
 check "going back loads the page with its sessionStorage"  told 'visit=2'
 check "...and scrolls to where it was"                     told 'visit=2&y=1500'
+: > "$work/requests"
+keys key ctrl+w; sleep 1
+keys key ctrl+shift+T; sleep 6
+check "Ctrl+Shift+T reopens the closed tab with its sessionStorage"  told 'visit=3'
+check "...and scrolls to where it was"                               told 'visit=3&y=1500'
 check "no crash"  bash -c "kill -0 $browser_pid && ! grep -aq '\[FATAL\]' '$log'"
 
 [ "$failures" = 0 ] && { echo "tab unloading: all checks passed"; exit 0; }
