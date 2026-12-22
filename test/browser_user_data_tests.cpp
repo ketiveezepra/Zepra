@@ -2,6 +2,7 @@
 // history and the download engine (with a fake network).
 #include <gtest/gtest.h>
 
+#include "platform/resource_path.h"
 #include "downloads.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
@@ -57,6 +58,20 @@ std::string readAll(const std::string& path) {
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// The browser's own files
+// ---------------------------------------------------------------------------
+
+TEST(ResourceDirectory, IsNextToTheInstalledBinary) {
+    TempDir dir;
+    const fs::path exe = dir.path / "bin" / "zepra_browser";
+    // A developer build: no resources folder there, so the source tree's is used
+    EXPECT_EQ(Zepra::Platform::resourceDirectoryFor(exe, "/src/resources"), "/src/resources");
+    fs::create_directories(dir.path / "resources" / "icons");
+    EXPECT_EQ(Zepra::Platform::resourceDirectoryFor(exe, "/src/resources"), (dir.path / "resources").string());
+    EXPECT_EQ(Zepra::Platform::resourceDirectoryFor("", "/src/resources"), "/src/resources");
+}
 
 // ---------------------------------------------------------------------------
 // Search engines

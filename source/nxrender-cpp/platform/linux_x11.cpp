@@ -74,7 +74,13 @@ public:
         window_ = XCreateWindow(display_, RootWindow(display_, screen), 0, 0, width, height, 0,
                                 vi->depth, InputOutput, vi->visual, 
                                 CWColormap | CWBorderPixel | CWEventMask, &swa);
-        
+
+        // Docks match the window to zepra-browser.desktop by this class
+        // (StartupWMClass there), and take its name and icon from it
+        char wmClass[] = "zepra-browser";
+        XClassHint classHint{wmClass, wmClass};
+        XSetClassHint(display_, window_, &classHint);
+
         XMapWindow(display_, window_);
         XStoreName(display_, window_, title.c_str());
         
