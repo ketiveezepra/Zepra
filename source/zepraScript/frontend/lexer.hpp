@@ -71,6 +71,21 @@ public:
         bool canFollowDivision;
     };
     
+    /// Starts again at `at` (a token's start or end, with its line and
+    /// column): a lazy compile reads one function of a script it parsed
+    /// before, and jumps over the functions inside it that it knows.
+    /// `afterOperand`: the token before `at` ends an operand (a `/` divides)
+    void resetTo(const SourceLocation& at, bool afterOperand = false) {
+        offset_ = at.offset < srcLen_ ? at.offset : srcLen_;
+        location_ = at;
+        location_.offset = static_cast<uint32_t>(offset_);
+        tokenStart_ = location_;
+        hasPeeked_ = false;
+        canFollowDivision_ = afterOperand;
+        lastTokenLine_ = afterOperand ? at.line : 0;
+        legacyOctalEscape_ = false;
+    }
+
     LexerState checkpoint() const {
         return {offset_, location_, peekedToken_, hasPeeked_, canFollowDivision_};
     }

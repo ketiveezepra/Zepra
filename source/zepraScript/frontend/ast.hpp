@@ -969,6 +969,11 @@ struct FunctionParam {
 struct SourceText {
     std::shared_ptr<const std::string> script;
     uint32_t start = 0, end = 0;
+    // A function's first token for a re-parse (its parameters, for a method):
+    // a lazily compiled function is parsed again from here on its first call
+    SourceLocation reparseAt;
+    SourceLocation endAt;      // where its last token ends
+    bool reparsable = false;
     bool valid() const { return script && end > start && end <= script->size(); }
 };
 
@@ -991,6 +996,11 @@ public:
     BlockStmt* body() const { return body_.get(); }
     bool isAsync() const { return async_; }
     bool isGenerator() const { return generator_; }
+    /// A lazy compile jumped over its body (Parser::SkippableFunction): it
+    /// has placeholder parameters and an empty body, and compiles from the
+    /// record its first compile kept
+    bool skipped() const { return skipped_; }
+    void setSkipped() { skipped_ = true; }
     
 private:
     SourceText sourceText_;
@@ -999,6 +1009,7 @@ private:
     std::unique_ptr<BlockStmt> body_;
     bool async_;
     bool generator_;
+    bool skipped_ = false;
 };
 
 /**
@@ -1027,6 +1038,13 @@ public:
     // A method whose body, or an arrow inside it, refers to super
     bool usesSuper() const { return usesSuper_; }
     void setUsesSuper(bool usesSuper) { usesSuper_ = usesSuper; }
+    /// Wrapped in parentheses or called where it is written: it runs at
+    /// once, so it is compiled with its script, not on its first call
+    bool runsSoon() const { return runsSoon_; }
+    void setRunsSoon() { runsSoon_ = true; }
+    /// As FunctionDecl::skipped
+    bool skipped() const { return skipped_; }
+    void setSkipped() { skipped_ = true; }
 
 private:
     SourceText sourceText_;
@@ -1036,6 +1054,8 @@ private:
     bool async_;
     bool generator_;
     bool usesSuper_ = false;
+    bool runsSoon_ = false;
+    bool skipped_ = false;
 };
 
 /**
@@ -1145,12 +1165,24 @@ public:
         return std::get<ExprPtr>(body_).get(); 
     }
     bool isAsync() const { return async_; }
+    /// As FunctionExpr::runsSoon
+    bool runsSoon() const { return runsSoon_; }
+    void setRunsSoon() { runsSoon_ = true; }
+    /// As FunctionDecl::skipped
+    bool skipped() const { return skipped_; }
+    void setSkipped() { skipped_ = true; }
+    /// Its body refers to the enclosing method's super
+    bool usesSuper() const { return usesSuper_; }
+    void setUsesSuper(bool usesSuper) { usesSuper_ = usesSuper; }
     
 private:
     SourceText sourceText_;
     std::vector<FunctionParam> params_;
     std::variant<std::unique_ptr<BlockStmt>, ExprPtr> body_;
     bool async_;
+    bool runsSoon_ = false;
+    bool skipped_ = false;
+    bool usesSuper_ = false;
 };
 
 // =============================================================================

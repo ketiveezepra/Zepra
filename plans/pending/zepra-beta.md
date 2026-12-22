@@ -356,6 +356,9 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   cells in one 35 ms pass), once to unlink it. Two changes follow: a list of their own for young pinned cells,
   which 1.4j makes unnecessary, and unlinking in slices or by whole list instead of cell by cell in the pause.
   Test: the 10-site minor p99 < 50 ms, and a minor of 500k dead cells costs about as much as one of 50k.
+  **Status (2026-12-18): the goal is met without this step.** 1.4j removed pinning and 1.4p made cells smaller:
+  over seven 10-site runs on the 1.4q build, minor p99 was 27.6–30.7 ms (one run 46.6), largest 46.6 ms. Left
+  for Phase 3: majors take 190–620 ms on a busy heap (incremental or concurrent marking).
 - **1.4l Background tabs: unload and reload (M).** A tab not used for a while gives up its page (script context,
   DOM, styles, layout, its images) and loads again when the user returns to it. Split from 1.4m because the whole
   is larger than M; 1.4l stays behind a setting that is off until 1.4m's rules are in.
@@ -406,6 +409,31 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   - Measure, before and after: holes with 10 sites open (1.0 GB today), RSS after closing (424 and 451 MB today,
     target about 260), minor p99 and allocation speed, neither worse than before. Expected after closing: up to
     about 80 MB less, which does not reach the target by itself.
+  - **What makes the holes (2026-12-18, 1.4q build).** Measured with memprof's page mode (#158: every live block's
+    start marked, every resident heap page scored by how full it is). With BBC News open (the run hit its
+    intermittent spike): 793 MB of resident pages hold no live block at all, 279 MB are under 25 % full (22 MB of
+    data on them), 880 MB are 25–100 % full. Before BBC News (9 sites) only 89 MB are free pages and almost none
+    are sparse. After closing all 10: 36 MB free pages, 86 MB under 25 % full (3.8 MB of data).
+    - The free pages are glibc's: `free()` returns memory only from the top of the heap, and the rest waits for
+      `malloc_trim`, which only closing a page called. BBC News builds a large live set inside a task (strings
+      from `split`, closures, errors with stack traces), then drops it: in use goes from 1.19 GB to 0.36 GB in
+      20 s and the freed pages stay resident.
+    - The sparse pages with BBC News open are held mostly by strings (`String::concatenate`, 146 of 250 MB
+      attributed) and property tables (31). After closing: OpenSSL (21 MB), closures, the selector cache, fonts.
+    - So the plan changes: **1.4o-a** gives free pages back during the session (S); **1.4o-b** is the blocks of
+      their own above, aimed at the 279 MB with BBC News open and the 86 MB after closing.
+  - **1.4o-a as built.** Two parts. The browser trims the heap (`malloc_trim`) once collections have freed
+    64 MB of cells since the last trim, at most every 5 s, after their destructors ran. The count is the
+    collector's (`CellHeap::sweptBytes()`), not live bytes seen at frames: BBC News builds and drops half a
+    gigabyte inside one task. And a page that drops a large live set and goes quiet allocates nothing, so no
+    trigger ever freed it: after 2 s with no input and under 1 MB of cells allocated, the browser calls
+    `CellHeap::collectWhenIdle()`, a major collection when a quarter of the major trigger was allocated since the
+    last one (its destructors in slices over the next frames). `ZEPRA_HEAP_TRIM=0` turns both off.
+    Checks: ctest 1,138 of 1,138 (a new test: an idle heap frees a live set a script dropped); the 25 sites in
+    GC check mode. A trim takes 0–21 ms on the 10 sites (20–21 a run) and 45–53 ms after a 1 GB drop.
+    A page that builds about 1 GB live and drops it: 1,219 MB while it stays open before, **152 MB** after.
+    10 sites, four runs: open 1,058–1,095 MB, closed 313–327, minor p99 27.6–30.7 ms, as before (1.4q: 1,099–1,132
+    and 288–348). None of these runs hit the BBC News spike, so the spike itself is shown only by the page above.
 - **1.4p Small objects (M), before 1.4k.** Every object carries four hash maps and two vectors, and stores each
   property's name up to three times. A string is a whole object around its text. Keep one compact table of
   properties per object, made on first use, with names shared by the whole engine; keep rare state (accessors,
@@ -422,6 +450,34 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   JSON.parse take about half the time.
   - **Left over:** `source/zepraScript/heap/` still has about 170 files (over 50,000 lines) of collectors no page
     uses; only `handle.hpp` is included from outside. Removing them is the owner's call.
+- **1.4q Compile functions on their first call (M), after 1.4p.** Source and bytecode were 192 MB with 10 sites
+  open, most of it bodies of functions no page ever calls. Keep a function's body only once it is called; report
+  early errors when the script loads, as before. Test: test262 does not drop; a check mode compares each body
+  compiled on first call with the one the script's compile made; 10 sites and BBC News are measured before and after.
+  As built: each plain function, arrow and object-literal method of at least 128 bytes of source is still compiled
+  once with its script, for its early errors and to settle what it captures, and then its body is dropped and a small
+  record kept (`Bytecode::LazyFunction`). Its first call parses it again from the script's one shared copy of the
+  source and compiles it with the same captures in the same order. Functions inside it that were deferred too are
+  jumped over, not parsed again, and their closures are made from their records (V8's skippable functions), so a
+  function's text is parsed twice in all however deep it is nested. Classes and modules compile as before, and so
+  do functions in parentheses or called where they are written (bundle wrappers, IIFEs). A body compiled on the
+  first call of an old closure keeps its new constants through the next minor collection (`CellHeap::keepUntilOld`).
+  `ZEPRA_LAZY=0` compiles everything with its script; `ZEPRA_LAZY_VERIFY=1` stores each dry run's code, lines and
+  constants and stops at the first call whose compiled body differs.
+  Checks: ctest 1,137 of 1,137 (9 new tests in `lazy_compile_tests.cpp`); test262 23,094 with lazy compilation on
+  and off; in check mode 0 differences over all of test262 and the 25 sites, with only the 20 crashes that are
+  there without it. The two sites with uncaught errors in the check sweep (Hindustan Times 5, Netflix 1) have the
+  same errors with it off.
+  10 sites, Release, without unloading, two runs each, on and off (MB): 9 open (BBC News not yet) 924 and 908
+  against 980 and 963; 10 open 1,132 and 1,099 against 1,168 (the other run off hit BBC News' intermittent spike,
+  2,176). The 10-open number moves by up to 60 MB between runs of one build. Script time over the 10 sites is the
+  same (2,843 against 2,778 and 2,839 ms; one run on took 3,494). Deferring small functions too saved about 90 MB
+  with 10 open but cost about 8 % script time, so they compile with their script. A 3.6 MB bundle all of whose
+  functions run is 10 MB smaller after its compile but takes 56–76 ms more to run, the price when everything runs.
+  - **Left over:** each function is still compiled once with its script, so loading is no faster; skipping that
+    needs the parser to report early errors and captures by itself (V8's preparser). Bodies are never dropped
+    again once compiled (bytecode flushing). BBC News sometimes leaves about 1 GB free inside malloc, with this on
+    or off (ops #493).
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
@@ -642,7 +698,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Phase | Status |
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
-| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b done (#128, landed through #129); 1.4c done (#130); 1.4d done (#131); 1.4e done (#132); 1.4e1 done (#134); 1.4e2 done (#135: safepoints in scripts and timer callbacks, destructors in slices, running frames on the native array are roots (a crash the safepoints exposed); 10-site minors median 13.4 → 5.3 ms, p99 300 → 134 ms (goal not met: pinned-cell bursts from native code, and long tasks with no safepoints, i.e. listeners and jobs); probe 99.4 MB; ASan and check-mode sweeps clean); 1.4f done (#136: builtin results, string and BigInt results, iterator states, and the objects `new` builds are collectable; `typeof` makes no string; the native bursts of young pinned cells are gone: 10-site minor median / p95 / p99 6.2 / 19.2 / 51.5 ms, 2 of 148 over 50 ms, RSS with all 10 open 5.8 → 3.5 GB; the slow minor left follows per-frame observer callbacks with no task boundary); 1.4g done (#141, landed through #146: promises, their resolving and combinator functions, async function states and generators are collectable, and running generator and async bodies are roots; 30 rounds of 10k awaits keep 37.8 MB live throughout; 10-site minor median / p95 6.2 / 18.4 ms, 2 of 150 over 50 ms (69 and 268 ms), RSS with all 10 open 3.5 GB; the 268 ms minor still follows the observer callbacks, so 1.4g1 was added); 1.4g1 done (#142, landed through #146: the observer deliverer runs as a task of its own, so every frame is a task boundary; the 268 ms minor is gone, the observer stretch now collects in minors of 5–18 ms; 10-site minor median / p95 6.5 / 17.9 ms, largest 72.6 ms, 2 of 164 over 50 ms, p99 as the sweep reports it 51.1 ms: the goal is missed by the safepoint minors of about 500k mostly dead young cells, whose time is all marking); 1.4h in review (webCore objects and DOM wrappers are collectable; the idle Wikipedia tab goes from 317 to 319 MB in an hour, +0.6 %, where it grew from 346 to 4192 MB before the collector; 10-site minor p99 48.1 and 52.8 ms in two runs, largest 53.0 ms; RSS with all 10 open 3.5 → 3.0 GB, but 3.1 GB after closing them, since a closed tab frees nothing until 1.4i; verify-mode and check-mode sweeps of the 25 sites with ASan are clean); 1.4i next; 1.4i in review: closed pages are freed, RSS after closing 10 sites about 3,080 → 424 and 451 MB (target about 260, not met) |
+| 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b done (#128, landed through #129); 1.4c done (#130); 1.4d done (#131); 1.4e done (#132); 1.4e1 done (#134); 1.4e2 done (#135: safepoints in scripts and timer callbacks, destructors in slices, running frames on the native array are roots (a crash the safepoints exposed); 10-site minors median 13.4 → 5.3 ms, p99 300 → 134 ms (goal not met: pinned-cell bursts from native code, and long tasks with no safepoints, i.e. listeners and jobs); probe 99.4 MB; ASan and check-mode sweeps clean); 1.4f done (#136: builtin results, string and BigInt results, iterator states, and the objects `new` builds are collectable; `typeof` makes no string; the native bursts of young pinned cells are gone: 10-site minor median / p95 / p99 6.2 / 19.2 / 51.5 ms, 2 of 148 over 50 ms, RSS with all 10 open 5.8 → 3.5 GB; the slow minor left follows per-frame observer callbacks with no task boundary); 1.4g done (#141, landed through #146: promises, their resolving and combinator functions, async function states and generators are collectable, and running generator and async bodies are roots; 30 rounds of 10k awaits keep 37.8 MB live throughout; 10-site minor median / p95 6.2 / 18.4 ms, 2 of 150 over 50 ms (69 and 268 ms), RSS with all 10 open 3.5 GB; the 268 ms minor still follows the observer callbacks, so 1.4g1 was added); 1.4g1 done (#142, landed through #146: the observer deliverer runs as a task of its own, so every frame is a task boundary; the 268 ms minor is gone, the observer stretch now collects in minors of 5–18 ms; 10-site minor median / p95 6.5 / 17.9 ms, largest 72.6 ms, 2 of 164 over 50 ms, p99 as the sweep reports it 51.1 ms: the goal is missed by the safepoint minors of about 500k mostly dead young cells, whose time is all marking); 1.4h in review (webCore objects and DOM wrappers are collectable; the idle Wikipedia tab goes from 317 to 319 MB in an hour, +0.6 %, where it grew from 346 to 4192 MB before the collector; 10-site minor p99 48.1 and 52.8 ms in two runs, largest 53.0 ms; RSS with all 10 open 3.5 → 3.0 GB, but 3.1 GB after closing them, since a closed tab frees nothing until 1.4i; verify-mode and check-mode sweeps of the 25 sites with ASan are clean); 1.4i next; 1.4i in review: closed pages are freed, RSS after closing 10 sites about 3,080 → 424 and 451 MB (target about 260, not met); 1.4q in review: functions compile on their first call, about 55 MB less with 9 sites open, script time unchanged; 1.4k goal met by 1.4j/1.4p (minor p99 28–31 ms); 1.4o-a in review: free heap pages go back during the session and an idle browser collects what a quiet page dropped (a page that drops 1 GB: 1,219 → 152 MB); 1.4o-b next |
 | 2. Site blockers | on `claude/universal-rendering`: 2.1 (one User-Agent; image requests send an image `Accept` and the page's cookies), 2.2 (`Object(symbol)` is a real wrapper, so core-js keeps the native `Symbol`), 2.6a–2.6c′; second sweep (2026-12-14): no crashes, Reddit and LinkedIn render, Hindi Wikipedia and Bhaskar shape correctly, Bhaskar's and Hindustan Times' images load; Google (captcha), Stack Overflow (Cloudflare check) and DuckDuckGo (duck captcha) still challenge Zepra with the single User-Agent, so their bot checks look at more than the UA; 45 of 91 render-compat cases match Chrome (27 at the start) |
 | 3. Speed | not started |
 | 4. Product polish | not started |

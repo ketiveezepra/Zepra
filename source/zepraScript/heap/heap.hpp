@@ -165,6 +165,20 @@ public:
     bool safepointsEnabled() const { return safepoints_on_; }
     void setSafepointsEnabled(bool on) { safepoints_on_ = on; }
 
+    /**
+     * @brief For a host that is idle: no script ran and no input came for a
+     * while. A major collection, its destructors left to finalizeSome, if a
+     * quarter of the major trigger (an eighth of the live bytes at the last
+     * major), and at least kMinTriggerBytes, were allocated since then: an idle
+     * page with a slow timer does not pay for a major every few seconds.
+     *
+     * The triggers count allocation, so a page that drops a large live set
+     * and goes quiet keeps it as garbage until it allocates again. Only at a
+     * task boundary. True if it collected.
+     */
+    bool collectWhenIdle();
+    size_t allocatedSinceMajor() const { return allocatedSinceMajor_; }
+
     /// Runs destructors of cells a deferred collection left, then frees
     /// them once all have run, for at most `budgetMs`. True when none is left.
     bool finalizeSome(double budgetMs = kFinalizeSliceMs);
@@ -204,6 +218,16 @@ public:
      */
     bool collectClosedRealms(double budgetMs = 4.0, bool* freed = nullptr);
 
+    /**
+     * @brief Young cells that old cells nobody can list came to reach, kept
+     * alive by the next collection (which makes them old)
+     *
+     * The barrier for a write into data that many cells share: a function
+     * compiled on its first call gives its body to every closure of it, and
+     * old ones among them hold the body's constants from then on.
+     */
+    void keepUntilOld(const std::vector<Value>& values);
+
     /// What the barrier and the remembered set look like now
     size_t rememberedCount() const { return remembered_.size(); }
     size_t youngCount() const { return listCount_[Young]; }
@@ -227,6 +251,9 @@ public:
     size_t collections() const { return collections_; }
     size_t allocatedTotal() const { return allocatedTotal_; }  // bytes
     size_t freedCells() const { return freedCells_; }
+    /// Cell bytes collections found dead, in all (freed once their
+    /// destructors ran: pendingFinalization() is 0)
+    size_t sweptBytes() const { return sweptBytes_; }
     size_t peakBytes() const { return peakBytes_; }
     void resetPeakBytes() { std::lock_guard<std::mutex> lock(mutex_); peakBytes_ = bytes_; }
 
@@ -272,9 +299,11 @@ private:
     size_t allocatedSinceMajor_ = 0;
     size_t byValueWrites_ = 0;
     std::unordered_set<const GCCell*> remembered_;      // written since the last collection
+    std::vector<const GCCell*> keptUntilOld_;           // keepUntilOld: roots of the next collection
     std::unordered_set<GCCell*> weakHolders_;  // old cells that hold weak entries
     size_t collections_ = 0;
     size_t freedCells_ = 0;
+    size_t sweptBytes_ = 0;
     size_t peakBytes_ = 0;
     std::map<const char*, std::pair<size_t, std::string>> swept_;  // start -> (size, kind)
 

@@ -23,6 +23,10 @@
 #include "runtime/objects/function.hpp"
 #include <iostream>
 #include <iomanip>
+#include <cstdio>
+#include <cstdlib>
+#include "frontend/parser.hpp"
+#include "frontend/source_code.hpp"
 
 namespace Zepra::Bytecode {
 
@@ -226,6 +230,10 @@ void BytecodeGenerator::setSource(const std::string& name, uint32_t firstLine) {
     sourceName_ = name.empty() ? nullptr : std::make_shared<const std::string>(name);
     lineOffset_ = firstLine > 0 ? firstLine - 1 : 0;
 }
+
+// Lazy compilation's check (the end of this file)
+static bool lazyVerifyEnabled();
+static std::shared_ptr<const LazyFunction::Fingerprint> fingerprintOf(const BytecodeChunk& chunk);
 
 // A directive prologue containing "use strict"
 static bool hasUseStrict(const std::vector<Frontend::StmtPtr>& body) {
@@ -476,21 +484,30 @@ int BytecodeGenerator::resolveUpvalue(const std::string& name) {
 // state's upvalue list.
 int BytecodeGenerator::resolveUpvalueIn(CompilerState* state, const std::string& name) {
     CompilerState* enclosing = state->enclosing;
-    if (!enclosing) return -1;
+    if (!enclosing) {
+        // A lazily compiled function: its captures were settled, by name,
+        // when its script compiled
+        if (!state->lazyUpvalues) return -1;
+        const auto& names = *state->lazyUpvalues;
+        for (size_t i = 0; i < names.size(); i++) {
+            if (names[i] == name) return static_cast<int>(i);
+        }
+        return -1;
+    }
 
     const int slot = enclosing->findLocal(name);
     if (slot >= 0) {
         enclosing->locals[slot].isCaptured = true;
         if (name == "arguments") enclosing->usesArguments = true;
-        return addUpvalue(state, static_cast<uint16_t>(slot), true);
+        return addUpvalue(state, static_cast<uint16_t>(slot), true, name);
     }
 
     int outer = resolveUpvalueIn(enclosing, name);
     if (outer == -1) return -1;
-    return addUpvalue(state, static_cast<uint16_t>(outer), false);
+    return addUpvalue(state, static_cast<uint16_t>(outer), false, name);
 }
 
-int BytecodeGenerator::addUpvalue(CompilerState* state, uint16_t index, bool isLocal) {
+int BytecodeGenerator::addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name) {
     const uint32_t key = static_cast<uint32_t>(index) | (isLocal ? 0x10000u : 0u);
     auto found = state->upvalueSlots.find(key);
     if (found != state->upvalueSlots.end()) return found->second;
@@ -500,6 +517,7 @@ int BytecodeGenerator::addUpvalue(CompilerState* state, uint16_t index, bool isL
     }
     const auto position = static_cast<uint16_t>(state->upvalues.size());
     state->upvalues.push_back({index, isLocal});
+    state->upvalueNames.push_back(name);
     state->upvalueSlots.emplace(key, position);
     return position;
 }
@@ -848,6 +866,9 @@ void BytecodeGenerator::compileFunctionDeclaration(const Frontend::FunctionDecl*
     source.text = &decl->sourceText();
     source.params = &decl->params();
     source.body = decl->body();
+    source.lazyKindSet = true;
+    source.lazyKind = LazyFunction::Kind::Declaration;
+    source.skipped = decl->skipped();
     compileFunction(source, fn);
 
     // A global at script level, the hoisted slot at a function's top level,
@@ -1371,11 +1392,31 @@ void BytecodeGenerator::compileSwitchStatement(const Frontend::SwitchStmt* stmt)
 // =============================================================================
 
 void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::Function* fn) {
+    // The lazy function compileLazy asked for: compiled with no enclosing
+    // state, capturing by name what its first compile captured
+    const LazyFunction* lazyRoot = lazyRoot_;
+    lazyRoot_ = nullptr;
+    // Its first bytes take the line of the code it is in
+    const uint32_t entryLine = currentLine_, entryColumn = currentColumn_;
     if (source.text && source.text->valid()) fn->setSourceText(source.text->script, source.text->start, source.text->end);
+    if (source.skipped) {
+        // The lazy compile of the function around it jumped over its source
+        std::shared_ptr<const LazyFunction> record;
+        if (lazyChildren_ && source.text) {
+            auto found = lazyChildren_->find(source.text->reparseAt.offset);
+            if (found != lazyChildren_->end() && found->second->script == source.text->script) record = found->second;
+        }
+        if (!record) throw std::runtime_error("Lazy compile: no record for a function it skipped");
+        compileSkippedFunction(record, fn);
+        return;
+    }
     CompilerState fnState;
-    fnState.enclosing = current_;
-    fnState.strict = (current_ && current_->strict) || classDepth_ > 0 || source.fieldClass || source.moduleBody ||
+    fnState.enclosing = lazyRoot ? nullptr : current_;
+    const bool outerStrict = lazyRoot ? lazyRoot->strict : (current_ && current_->strict);
+    fnState.strict = outerStrict || classDepth_ > 0 || source.fieldClass || source.moduleBody ||
                      (source.body && hasUseStrict(source.body->body()));
+    if (lazyRoot) fnState.lazyUpvalues = &lazyRoot->upvalues;
+    CompilerState* const outerState = current_;
     fnState.functionName = source.name.empty() ? "<anonymous>" : source.name;
     fnState.isMethod = source.isMethod;
     current_ = &fnState;
@@ -1504,22 +1545,54 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     layout.usesArguments = fnState.usesArguments;
     fn->setFrameLayout(layout);
 
-    std::vector<std::string> localNames;
-    localNames.reserve(fnState.locals.size());
-    for (const auto& local : fnState.locals) localNames.push_back(local.name);
-    fn->setDebugNames(std::move(paramNames), std::move(localNames));
-
     stampSource(fnState.chunk);
     fnState.chunk.finish();
-    // The function and its closures own the body and trace its constants: it
-    // is no root, or a page's functions would never go (they hold each other)
-    auto chunk = std::make_shared<BytecodeChunk>(std::move(fnState.chunk));
-    chunk->dropRoot();
-    fn->setBytecodeChunk(std::move(chunk));
+    current_ = outerState;
 
-    std::vector<Upvalue> upvalues = std::move(fnState.upvalues);
-    current_ = fnState.enclosing;
-    emitClosureOperands(fn, upvalues);
+    if (!lazyRoot && defersBody(source)) {
+        // Compiled for its early errors and its captures only: the body is
+        // dropped with fnState, and compiled again on the first call
+        auto lazy = std::make_shared<LazyFunction>();
+        lazy->script = source.text->script;
+        lazy->at = source.text->reparseAt;
+        lazy->sourceName = sourceName_;
+        lazy->upvalues = std::move(fnState.upvalueNames);
+        if (source.lazyKind == LazyFunction::Kind::Method) lazy->name = source.name;   // the others parse theirs
+        lazy->lineOffset = lineOffset_;
+        lazy->entryLine = entryLine;
+        lazy->entryColumn = entryColumn;
+        lazy->exitLine = currentLine_;
+        lazy->exitColumn = currentColumn_;
+        lazy->end = source.text->endAt;
+        lazy->arity = static_cast<uint16_t>(fn->arity());
+        lazy->parameterSlots = layout.parameterSlots;
+        lazy->hasRest = layout.hasRest;
+        lazy->hasArgumentsSlot = layout.hasArgumentsSlot;
+        lazy->usesArguments = layout.usesArguments;
+        lazy->isAsync = fn->isAsync();
+        lazy->usesSuper = source.isArrow ? source.arrowUsesSuper : source.usesSuper;
+        lazy->children = std::move(fnState.deferredChildren);
+        lazy->kind = source.lazyKind;
+        lazy->strict = outerStrict;
+        if (lazyVerifyEnabled()) lazy->fingerprint = fingerprintOf(fnState.chunk);
+        // Its enclosing function, if deferred too, compiles it from this record
+        if (outerState) outerState->deferredChildren.push_back(lazy);
+        fn->setLazySource(std::move(lazy));
+    } else {
+        std::vector<std::string> localNames;
+        localNames.reserve(fnState.locals.size());
+        for (const auto& local : fnState.locals) localNames.push_back(local.name);
+        fn->setDebugNames(std::move(paramNames), std::move(localNames));
+        // The function and its closures own the body and trace its constants: it
+        // is no root, or a page's functions would never go (they hold each other)
+        auto chunk = std::make_shared<BytecodeChunk>(std::move(fnState.chunk));
+        chunk->dropRoot();
+        fn->setBytecodeChunk(std::move(chunk));
+    }
+
+    // The function itself is compiled into no enclosing code
+    if (lazyRoot) return;
+    emitClosureOperands(fn, fnState.upvalues);
 }
 
 // Default values and destructured parameters, in parameter order.
@@ -2856,6 +2929,9 @@ void BytecodeGenerator::compileFunctionExpression(const Frontend::FunctionExpr* 
     source.params = &expr->params();
     source.body = expr->body();
     source.bindsOwnName = true;
+    source.lazyKindSet = !expr->runsSoon();
+    source.lazyKind = LazyFunction::Kind::Expression;
+    source.skipped = expr->skipped();
     compileFunction(source, fn);
 }
 
@@ -2871,6 +2947,10 @@ void BytecodeGenerator::compileArrowFunction(const Frontend::ArrowFunctionExpr* 
     } else {
         source.body = expr->blockBody();
     }
+    source.lazyKindSet = !expr->runsSoon();
+    source.lazyKind = LazyFunction::Kind::Arrow;
+    source.arrowUsesSuper = expr->usesSuper();
+    source.skipped = expr->skipped();
     compileFunction(source, fn);
 }
 
@@ -3300,6 +3380,9 @@ void BytecodeGenerator::compileMethod(const Frontend::FunctionExpr* fnExpr, cons
     source.body = fnExpr->body();
     source.isMethod = true;
     source.usesSuper = fnExpr->usesSuper();
+    source.lazyKindSet = true;
+    source.lazyKind = LazyFunction::Kind::Method;
+    source.skipped = fnExpr->skipped();
     compileFunction(source, fn);
 }
 
@@ -3414,6 +3497,232 @@ void BytecodeGenerator::emitSuperProperty(const Frontend::MemberExpr* expr) {
         emitNameOperand(Opcode::OP_SUPER_GET,
             static_cast<const Frontend::IdentifierExpr*>(expr->property())->name());
     }
+}
+
+// =============================================================================
+// Lazy compilation
+// =============================================================================
+
+static bool envSwitch(const char* name, bool fallback) {
+    const char* value = std::getenv(name);
+    if (!value || !*value) return fallback;
+    return *value != '0';
+}
+
+bool lazyCompilationEnabled() {
+    static const bool enabled = envSwitch("ZEPRA_LAZY", true);
+    return enabled;
+}
+
+static bool lazyVerifyEnabled() {
+    static const bool verify = envSwitch("ZEPRA_LAZY_VERIFY", false);
+    return verify;
+}
+
+// What a chunk compiled to, by value: its code, the line of each byte, and
+// each constant's kind and text (a private name's class id left out: each
+// parse of a class takes a new one)
+static std::shared_ptr<const LazyFunction::Fingerprint> fingerprintOf(const BytecodeChunk& chunk) {
+    auto print = std::make_shared<LazyFunction::Fingerprint>();
+    print->code = chunk.code();
+    print->lines.reserve(chunk.code().size());
+    for (size_t i = 0; i < chunk.code().size(); i++) print->lines.push_back(chunk.lineAt(i));
+    for (const Runtime::Value& value : chunk.constants()) {
+        std::string text;
+        if (value.isString()) {
+            text = "s:" + value.toString();
+            const std::string marker = "@@private:";
+            const size_t at = text.find(marker);
+            const size_t colon = at == std::string::npos ? at : text.find(':', at + marker.size());
+            if (colon != std::string::npos) text.replace(at + marker.size(), colon - at - marker.size(), "#");
+        } else if (value.isNumber()) {
+            const double number = value.asNumber();
+            text = number != number ? "n:NaN" : "n:" + std::to_string(number);
+        } else if (value.isObject()) {
+            text = "o";
+        } else {
+            text = "v:" + value.toString();
+        }
+        print->constants.push_back(std::move(text));
+    }
+    return print;
+}
+
+// A plain function, arrow or object-literal method whose source can be parsed
+// again on its own, and not a small one. Not in a class (its private names are
+// the class body's) or a module (its imports are bindings of the module's compile).
+bool BytecodeGenerator::defersBody(const FunctionSource& source) const {
+    if (!source.lazyKindSet || !lazyCompilationEnabled()) return false;
+    if (classDepth_ > 0 || moduleState_ || !moduleImports_.empty()) return false;
+    if (!source.text || !source.text->reparsable || !source.text->valid()) return false;
+    // A small body takes about the memory its record would: compiling it
+    // again on its first call would cost time for nothing
+    if (source.text->end - source.text->start < kSkippableBytes) return false;
+    return !source.implicitSuperCall && !source.initializesFields && !source.fieldClass &&
+           !source.namedClass && !source.moduleBody;
+}
+
+BytecodeGenerator::FunctionSource BytecodeGenerator::sourceOf(const Frontend::ASTNode* node, LazyFunction::Kind kind,
+                                                              const std::string& name) {
+    FunctionSource source;
+    switch (kind) {
+        case LazyFunction::Kind::Declaration: {
+            const auto* decl = static_cast<const Frontend::FunctionDecl*>(node);
+            source.name = decl->name();
+            source.text = &decl->sourceText();
+            source.params = &decl->params();
+            source.body = decl->body();
+            break;
+        }
+        case LazyFunction::Kind::Expression: {
+            const auto* expr = static_cast<const Frontend::FunctionExpr*>(node);
+            source.name = expr->name();
+            source.text = &expr->sourceText();
+            source.params = &expr->params();
+            source.body = expr->body();
+            source.bindsOwnName = true;
+            break;
+        }
+        case LazyFunction::Kind::Arrow: {
+            const auto* arrow = static_cast<const Frontend::ArrowFunctionExpr*>(node);
+            source.text = &arrow->sourceText();
+            source.params = &arrow->params();
+            source.isArrow = true;
+            source.arrowUsesSuper = arrow->usesSuper();
+            if (arrow->hasExpressionBody()) {
+                source.expressionBody = arrow->expressionBody();
+            } else {
+                source.body = arrow->blockBody();
+            }
+            break;
+        }
+        case LazyFunction::Kind::Method: {
+            const auto* method = static_cast<const Frontend::FunctionExpr*>(node);
+            source.name = name;
+            source.text = &method->sourceText();
+            source.params = &method->params();
+            source.body = method->body();
+            source.isMethod = true;
+            source.usesSuper = method->usesSuper();
+            break;
+        }
+    }
+    return source;
+}
+
+// A deferred function inside the one a lazy compile compiles: its closure is
+// made as its first compile made it, capturing the same names in the same
+// order, and it stays deferred
+void BytecodeGenerator::compileSkippedFunction(const std::shared_ptr<const LazyFunction>& lazy, Runtime::Function* fn) {
+    CompilerState probe;
+    probe.enclosing = current_;
+    for (size_t i = 0; i < lazy->upvalues.size(); i++) {
+        if (resolveUpvalueIn(&probe, lazy->upvalues[i]) != static_cast<int>(i)) {
+            throw std::runtime_error("Lazy compile: '" + lazy->upvalues[i] + "' is not captured as it was");
+        }
+    }
+    Runtime::Function::FrameLayout layout;
+    layout.parameterSlots = lazy->parameterSlots;
+    layout.hasRest = lazy->hasRest;
+    layout.hasArgumentsSlot = lazy->hasArgumentsSlot;
+    layout.usesArguments = lazy->usesArguments;
+    fn->setFrameLayout(layout);
+    fn->setLazySource(lazy);
+    currentLine_ = lazy->exitLine;
+    currentColumn_ = lazy->exitColumn;
+    emitClosureOperands(fn, probe.upvalues);
+}
+
+static Frontend::Parser::FunctionKind parserKind(LazyFunction::Kind kind) {
+    switch (kind) {
+        case LazyFunction::Kind::Declaration: return Frontend::Parser::FunctionKind::Declaration;
+        case LazyFunction::Kind::Expression: return Frontend::Parser::FunctionKind::Expression;
+        case LazyFunction::Kind::Arrow: return Frontend::Parser::FunctionKind::Arrow;
+        case LazyFunction::Kind::Method: return Frontend::Parser::FunctionKind::Method;
+    }
+    return Frontend::Parser::FunctionKind::Expression;
+}
+
+Runtime::Function* BytecodeGenerator::compileLazyBody(const LazyFunction& lazy, const Runtime::Function& like) {
+    auto source = Frontend::SourceCode::fromShared(lazy.script);
+    Frontend::Parser parser(source.get());
+    // The deferred functions inside it: jumped over, made from their records
+    Frontend::Parser::SkippableFunctions skippable;
+    std::unordered_map<uint32_t, std::shared_ptr<const LazyFunction>> children;
+    for (const auto& child : lazy.children) {
+        skippable[child->at.offset] = {child->end, child->arity, child->isAsync, child->usesSuper};
+        children[child->at.offset] = child;
+    }
+    Frontend::ASTNodePtr node = parser.parseFunctionAt(parserKind(lazy.kind), lazy.at, lazy.strict,
+                                                       like.isAsync(), like.isGenerator(), &skippable);
+
+    auto where = [&]() {
+        return "'" + like.name() + "' (" + (lazy.sourceName ? *lazy.sourceName : std::string("<script>")) + ":" +
+               std::to_string(lazy.at.line + lazy.lineOffset) + ")";
+    };
+    if (!node) {
+        throw std::runtime_error("Lazy compile of " + where() + ": its source no longer parses" +
+                                 (parser.hasErrors() ? ": " + parser.errors().front() : std::string()));
+    }
+    BytecodeGenerator generator;
+    generator.sourceName_ = lazy.sourceName;
+    generator.lineOffset_ = lazy.lineOffset;
+    generator.currentLine_ = lazy.entryLine;
+    generator.currentColumn_ = lazy.entryColumn;
+    auto* compiled = new Runtime::Function(like.name(), like.arity(), like.isArrow(), like.isGenerator(), like.isAsync());
+    FunctionSource functionSource = sourceOf(node.get(), lazy.kind, lazy.name);
+    generator.lazyRoot_ = &lazy;
+    generator.lazyChildren_ = &children;
+    generator.compileFunction(functionSource, compiled);
+    if (generator.hasErrors()) {
+        throw std::runtime_error("Lazy compile of " + where() + ": " + generator.errors().front());
+    }
+    return compiled;
+}
+
+// ZEPRA_LAZY_VERIFY: the body must compile to what the script's compile
+// made, byte for byte, line for line, constant for constant
+static void verifyLazyBody(const LazyFunction& lazy, const Runtime::Function& fn, const BytecodeChunk* chunk) {
+    std::string problem;
+    if (!chunk) {
+        problem = "no body";
+    } else {
+        const auto now = fingerprintOf(*chunk);
+        const auto& then = *lazy.fingerprint;
+        if (now->code != then.code) {
+            problem = "different code (" + std::to_string(then.code.size()) + " bytes against " +
+                      std::to_string(now->code.size()) + ")";
+        } else if (now->constants != then.constants) {
+            problem = "different constants";
+            for (size_t i = 0; i < std::min(now->constants.size(), then.constants.size()); i++) {
+                if (now->constants[i] != then.constants[i]) {
+                    problem += ": #" + std::to_string(i) + " " + then.constants[i] + " against " + now->constants[i];
+                    break;
+                }
+            }
+        } else if (now->lines != then.lines) {
+            for (size_t i = 0; i < then.lines.size(); i++) {
+                if (now->lines[i] != then.lines[i]) {
+                    problem = "line of byte " + std::to_string(i) + ": " + std::to_string(then.lines[i]) +
+                              " against " + std::to_string(now->lines[i]);
+                    break;
+                }
+            }
+        }
+    }
+    if (problem.empty()) return;
+    std::fprintf(stderr, "ZEPRA_LAZY_VERIFY: '%s' at %s:%u:%u: %s\n", fn.name().c_str(),
+                 lazy.sourceName ? lazy.sourceName->c_str() : "<script>", lazy.at.line + lazy.lineOffset, lazy.at.column,
+                 problem.c_str());
+    std::abort();
+}
+
+void compileLazy(Runtime::Function* fn) {
+    const LazyFunction* lazy = fn ? fn->lazySource() : nullptr;
+    if (!lazy) return;
+    Runtime::Function* compiled = BytecodeGenerator::compileLazyBody(*lazy, *fn);
+    if (lazy->fingerprint) verifyLazyBody(*lazy, *fn, compiled->bytecodeChunk());
+    fn->adoptCompiledBody(*compiled);   // the record goes with it
 }
 
 } // namespace Zepra::Bytecode

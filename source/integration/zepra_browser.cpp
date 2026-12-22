@@ -5459,6 +5459,74 @@ void renderSidebar() {
     }
 }
 
+static double g_lastInputMs = 0;          // steadyMs() of the last window event
+
+// Free heap pages back to the system. glibc's free() returns memory only from
+// the top of the heap: the pages a page's garbage leaves in the middle stay
+// resident until malloc_trim (BBC News: about 800 MB of whole free pages after
+// a burst of short-lived strings and errors). A trim costs up to about 80 ms
+// with 1 GB free, so it runs only after the collector freed a lot. The count
+// is the collector's, not live bytes seen at frames: a page can build and
+// drop half a gigabyte inside one task.
+static size_t g_sweptAtTrim = 0;       // CellHeap::sweptBytes() at the last trim
+static double g_trimmedAt = 0;
+
+static void trimHeap() {
+    static const bool log = std::getenv("ZEPRA_GC_LOG") && std::atoi(std::getenv("ZEPRA_GC_LOG")) != 0;
+    const double started = steadyMs();
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    const size_t swept = heap.sweptBytes() - g_sweptAtTrim;
+    g_sweptAtTrim = heap.sweptBytes();
+    g_trimmedAt = g_frameTimeMs;
+    if (log) {
+        std::fprintf(stderr, "[Memory] heap trimmed in %.1f ms (%zu KB of cells freed since the last trim, %zu KB live)\n",
+                     steadyMs() - started, swept / 1024, heap.bytes() / 1024);
+    }
+}
+
+// A page that drops a large live set and goes quiet allocates nothing, so no
+// trigger frees it: once nothing has happened for kIdleMs (no input, under
+// 1 MB of cells allocated), one major collection runs, its destructors in
+// slices over the next frames.
+static void collectWhenIdle() {
+    constexpr double kIdleMs = 2000;
+    constexpr size_t kQuietBytes = 1u << 20;
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    static size_t allocatedAt = 0;
+    static double quietSince = 0;
+    const double now = steadyMs();
+    const size_t allocated = heap.allocatedTotal();
+    if (allocated - allocatedAt > kQuietBytes || now - g_lastInputMs < kIdleMs) {
+        allocatedAt = allocated;
+        quietSince = now;
+        return;
+    }
+    if (now - quietSince < kIdleMs) return;
+    heap.collectWhenIdle();
+    allocatedAt = heap.allocatedTotal();
+    quietSince = now;
+}
+
+static void returnFreedMemory() {
+    constexpr size_t kSweptBytes = 64u << 20;   // of cells: their native memory goes with them
+    constexpr double kEveryMs = 5000;
+    // ZEPRA_HEAP_TRIM=0: neither this nor the idle collection (only closing pages trims)
+    static const bool enabled = !std::getenv("ZEPRA_HEAP_TRIM") || std::atoi(std::getenv("ZEPRA_HEAP_TRIM")) != 0;
+    if (!enabled) return;
+    auto& heap = Zepra::Runtime::CellHeap::current();
+    if (heap.pendingFinalization() != 0) {
+        heap.finalizeSome();
+        return;
+    }
+    collectWhenIdle();
+    if (heap.pendingFinalization() != 0) return;   // the idle collection's, freed in slices
+    if (heap.sweptBytes() - g_sweptAtTrim < kSweptBytes || g_frameTimeMs - g_trimmedAt < kEveryMs) return;
+    trimHeap();
+}
+
 // Main render
 // A closed tab or an abandoned page leaves its script objects behind: frees
 // them once no page has closed for a moment (a row of tabs closed one after
@@ -5474,9 +5542,7 @@ static void freeClosedPages() {
         fonts.dropUnusedFonts();
         ZepraBrowser::g_lazyImageLoader.dropUnused();
         Zepra::WebCore::MediaQueryList::dropExpired();
-#if defined(__GLIBC__)
-        malloc_trim(0);
-#endif
+        trimHeap();
     }
     if (heap.hasClosedRealm()) {
         if (collectAt == 0) collectAt = g_frameTimeMs + kQuietMs;
@@ -5809,6 +5875,7 @@ void render() {
     // localStorage changes reach the disk (at most once a second per origin)
     Zepra::WebCore::flushLocalStorage();
     freeClosedPages();
+    returnFreedMemory();
     // A form submitted during the last script task
     if (!g_pendingSubmission.url.empty()) {
         PendingSubmission submission = std::move(g_pendingSubmission);
@@ -7423,6 +7490,7 @@ static void markFocusedTextField() {
 }
 
 void handleNXEvent(const NXRender::Event& event) {
+    g_lastInputMs = steadyMs();
     if (event.type == NXRender::EventType::Close) {
         g_running = false;
     } else if (event.type == NXRender::EventType::Resize) {
