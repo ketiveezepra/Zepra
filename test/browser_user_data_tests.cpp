@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "platform/resource_path.h"
+#include "crash_log.hpp"
 #include "downloads.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
@@ -967,4 +968,47 @@ TEST(Session, OffersTabsOnlyAfterAnUncleanExit) {
     // Once the offer file is gone (restored, or a clean exit), nothing is offered
     fs::remove(restore);
     EXPECT_TRUE(UserData::takeCrashedSession(session, restore).tabs.empty());
+}
+
+// ---------------------------------------------------------------------------
+// Crash log and problem report
+// ---------------------------------------------------------------------------
+
+TEST(CrashLogTests, WritesTheLogAndReplacesTheOneBefore) {
+    TempDir dir;
+    const std::string path = (dir.path / "crash.log").string();
+    std::ofstream(path) << "an older and much longer crash log";
+    CrashLog::setPath(path);
+    CrashLog::begin();
+    CrashLog::write("[FATAL] Signal: SIGSEGV\n");
+    EXPECT_EQ(CrashLog::readLast(path), "[FATAL] Signal: SIGSEGV\n");
+    CrashLog::setPath("");
+}
+
+TEST(CrashLogTests, NoCrashNoLog) {
+    TempDir dir;
+    EXPECT_EQ(CrashLog::readLast((dir.path / "crash.log").string()), "");
+    CrashLog::Report report = CrashLog::problemReport("0.1.0-beta", "Ubuntu", "");
+    EXPECT_EQ(report.url.rfind("https://github.com/ketiveezepra/Zepra/issues/new?title=", 0), 0u);
+    EXPECT_NE(report.url.find("0.1.0-beta%20on%20Ubuntu"), std::string::npos);
+    EXPECT_EQ(report.url.find("crash"), std::string::npos);
+    EXPECT_TRUE(report.clipboard.empty());
+}
+
+TEST(CrashLogTests, ReportLeavesOutThePageAddressAndHomeFolder) {
+    setEnv("HOME", "/home/someone");
+    const std::string log = "[FATAL] Signal: SIGABRT\n[FATAL] Last URL: https://bank.example/?token=abc\n"
+                            "/home/someone/zepra(main+0x1)\n";
+    CrashLog::Report report = CrashLog::problemReport("0.1.0-beta", "Ubuntu", log);
+    EXPECT_NE(report.url.find("SIGABRT"), std::string::npos);
+    EXPECT_EQ(report.url.find("bank.example"), std::string::npos);
+    EXPECT_EQ(report.url.find("someone"), std::string::npos);
+}
+
+TEST(CrashLogTests, LongLogGoesToTheClipboard) {
+    const std::string log = "[FATAL] Last URL: https://private.example/\n" + std::string(20000, 'x') + "\n";
+    CrashLog::Report report = CrashLog::problemReport("0.1.0-beta", "Ubuntu", log);
+    EXPECT_LT(report.url.size(), 8000u);
+    EXPECT_GE(report.clipboard.size(), 20000u);
+    EXPECT_EQ(report.clipboard.find("private.example"), std::string::npos);
 }

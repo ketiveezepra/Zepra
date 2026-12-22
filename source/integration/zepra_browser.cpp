@@ -96,6 +96,7 @@
 #include "page_styles.hpp"
 #include "media_environment.hpp"
 #include "user_data.hpp"
+#include "crash_log.hpp"
 #include "downloads.hpp"
 #include "updater.hpp"
 #include "page_selection.hpp"
@@ -7721,26 +7722,39 @@ static void crash_signal_handler(int sig) {
         case SIGSEGV: name = "SIGSEGV"; break;
         case SIGABRT: name = "SIGABRT"; break;
         case SIGFPE:  name = "SIGFPE"; break;
+        case SIGILL:  name = "SIGILL"; break;
+#ifdef SIGBUS
+        case SIGBUS:  name = "SIGBUS"; break;
+#endif
     }
-    // Write directly to stderr (async-signal-safe)
-    write(STDERR_FILENO, "\n[FATAL] Signal: ", 17);
-    write(STDERR_FILENO, name, strlen(name));
-    write(STDERR_FILENO, "\n", 1);
+#ifndef _WIN32
+    // The crash may have left a lock held that the shutdown below waits for:
+    // end the process anyway, so a crash never becomes a frozen window
+    signal(SIGALRM, SIG_DFL);
+    alarm(2);
+#endif
+    // To stderr and the profile's crash.log (async-signal-safe)
+    namespace CrashLog = ZepraBrowser::CrashLog;
+    CrashLog::begin();
+    CrashLog::write("\n[FATAL] Signal: ");
+    CrashLog::write(name);
+    CrashLog::write("\n[FATAL] Version: " ZEPRA_VERSION_STRING "\n");
     if (g_crash_url) {
-        write(STDERR_FILENO, "[FATAL] Last URL: ", 18);
-        write(STDERR_FILENO, g_crash_url, strlen(g_crash_url));
-        write(STDERR_FILENO, "\n", 1);
+        CrashLog::write("[FATAL] Last URL: ");
+        CrashLog::write(g_crash_url);
+        CrashLog::write("\n");
     }
 #if defined(__linux__)
     // The stack, for the crash log (backtrace_symbols_fd writes without malloc)
     {
         void* frames[64];
         int n = backtrace(frames, 64);
-        write(STDERR_FILENO, "[FATAL] Stack:\n", 15);
+        CrashLog::write("[FATAL] Stack:\n");
         backtrace_symbols_fd(frames, n, STDERR_FILENO);
+        if (CrashLog::fd() >= 0) backtrace_symbols_fd(frames, n, CrashLog::fd());
     }
 #endif
-    write(STDERR_FILENO, "[FATAL] Attempting graceful shutdown...\n", 39);
+    CrashLog::write("[FATAL] Attempting graceful shutdown...\n");
 
     // Try to shut down NXRender cleanly
     NXRender::shutdown();
@@ -7787,9 +7801,27 @@ static bool validate_startup_resources() {
 
 int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // Install crash signal handlers
+    ZepraBrowser::CrashLog::setPath(ZepraBrowser::UserData::profileDir() + "/crash.log");
+#ifdef _WIN32
     signal(SIGSEGV, crash_signal_handler);
     signal(SIGABRT, crash_signal_handler);
     signal(SIGFPE, crash_signal_handler);
+#else
+    // On a stack of its own: a page that overflows the normal one leaves no
+    // room for the handler, and the crash would go unlogged
+    {
+        static char handlerStack[128 * 1024];
+        stack_t stack{};
+        stack.ss_sp = handlerStack;
+        stack.ss_size = sizeof(handlerStack);
+        sigaltstack(&stack, nullptr);
+        struct sigaction action{};
+        action.sa_handler = crash_signal_handler;
+        action.sa_flags = SA_ONSTACK;
+        sigemptyset(&action.sa_mask);
+        for (int sig : {SIGSEGV, SIGABRT, SIGFPE, SIGBUS, SIGILL}) sigaction(sig, &action, nullptr);
+    }
+#endif
 #if defined(__linux__)
     // backtrace() loads libgcc on first use: do it now, not in the crash handler
     { void* frame[1]; backtrace(frame, 1); }

@@ -240,6 +240,7 @@ if(USE_NXRENDER)
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp
         source/integration/user_data.cpp
+        source/integration/crash_log.cpp
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/page_selection.cpp
@@ -340,6 +341,7 @@ else()
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp
         source/integration/user_data.cpp
+        source/integration/crash_log.cpp
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/page_selection.cpp

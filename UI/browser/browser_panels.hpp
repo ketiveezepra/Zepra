@@ -798,6 +798,19 @@ static float drawSettingsPanel(float x, float y, float w) {
 
 // -- Help --------------------------------------------------------------------
 
+/// A new issue on GitHub, filled in with the version, the system and the last
+/// crash, in the system's browser. The tester reads it and submits it, or not.
+static void reportProblem() {
+    namespace CL = ZepraBrowser::CrashLog;
+    CL::Report report = CL::problemReport(ZEPRA_VERSION_STRING, CL::systemName(),
+                                          CL::readLast(UD::profileDir() + "/crash.log"));
+    if (!report.clipboard.empty()) {
+        ZepraBrowser::Clipboard::instance().copy(report.clipboard);
+        showNotice("The crash log is on your clipboard: paste it into the report");
+    }
+    openExternally(report.url);
+}
+
 static float drawHelpPanel(float x, float y, float w) {
     static const std::pair<const char*, const char*> keys[] = {
         {"Ctrl+L", "Address bar"},        {"Ctrl+T / Ctrl+W", "New / close tab"},
@@ -812,6 +825,8 @@ static float drawHelpPanel(float x, float y, float w) {
     float y0 = y;
     panelTextButton(x, y, "What's new in Zepra", []() { onNavigate(kWhatsNewUrl); }, true);
     y += 40;
+    panelTextButton(x, y, "Report a problem", []() { reportProblem(); });
+    y += 40;
     panelSectionLabel(x, y, "KEYBOARD SHORTCUTS");
     y += 24;
     for (const auto& [k, what] : keys) {
@@ -822,7 +837,7 @@ static float drawHelpPanel(float x, float y, float w) {
         y += 28;
     }
     y += 12;
-    text("Zepra Browser - NXRender, ZepraScript, NXNet", x, y + 10, PanelColor::faint, 11.0f);
+    text("Zepra Browser " ZEPRA_VERSION_STRING, x, y + 10, PanelColor::faint, 11.0f);
     return y + 20 - y0;
 }
 
