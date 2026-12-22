@@ -36,6 +36,7 @@
 #include "builtins/array.hpp"
 #include "runtime/async/promise.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
+#include "runtime/objects/symbol.hpp"
 #include "builtins/map.hpp"
 #include "builtins/set.hpp"
 #include "builtins/object_builtins.hpp"
@@ -182,6 +183,17 @@ std::vector<Value> argumentList(const Value& list) {
     return args;
 }
 
+// A function's name; one stored under a symbol is called "[Symbol.iterator]"
+// (SetFunctionName), not by the reserved key
+std::string functionName(const Function* fn) {
+    static const std::string prefix = "@@symbol:";
+    const std::string name = fn->name();
+    if (name.compare(0, prefix.size(), prefix) != 0) return name;
+    const auto id = static_cast<uint32_t>(std::strtoul(name.c_str() + prefix.size(), nullptr, 10));
+    const auto description = symbolDescription(id);
+    return description ? "[" + *description + "]" : "";
+}
+
 // Adds call, apply, bind and toString to a Function.prototype, which every
 // function inherits when it does not define the property itself
 void populateFunctionPrototype(Object* p) {
@@ -215,7 +227,7 @@ void populateFunctionPrototype(Object* p) {
         // read as native code.
         std::string text = fn->isBound() ? std::string() : fn->sourceText();
         if (!text.empty()) return Value::string(collectable(new String(text)));
-        return Value::string(collectable(new String("function " + fn->name() + "() { [native code] }")));
+        return Value::string(collectable(new String("function " + functionName(fn) + "() { [native code] }")));
     });
 }
 
@@ -1647,6 +1659,10 @@ void VM::dispatch(Opcode op) {
                     Value key = Value::string(collectable(new String(name)));
                     setElement(Value::object(rest), key, getElement(source, key));
                 }
+                for (uint32_t id : source.asObject()->enumerableSymbolKeys()) {
+                    if (excluded.count(symbolPropertyKey(id))) continue;
+                    setElement(Value::object(rest), Value::symbol(id), getElement(source, Value::symbol(id)));
+                }
             }
             push(Value::object(rest));
             break;
@@ -1766,6 +1782,9 @@ void VM::dispatch(Opcode op) {
                 for (const auto& name : from->keys()) {
                     Value key = Value::string(collectable(new String(name)));
                     setElement(target, key, getElement(source, key));
+                }
+                for (uint32_t id : from->enumerableSymbolKeys()) {
+                    setElement(target, Value::symbol(id), getElement(source, Value::symbol(id)));
                 }
             }
             break;
@@ -2248,6 +2267,22 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args) {
     return construct(constructor, args, nullptr);
 }
 
+// The language's own constructors make an object of their kind when `this` is
+// a fresh object inheriting from their prototype, which is how `new` calls
+// them. For a derived class or another newTarget they are called the same way
+// and the result gets its prototype afterwards. (DOM interfaces are not among
+// them: they look at the prototype of `this` to find the custom element.)
+static bool makesItsOwnObject(const Function* constructor) {
+    if (!constructor->isBuiltin()) return false;
+    static const std::unordered_set<std::string> names = {
+        "Array", "ArrayBuffer", "AggregateError", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date",
+        "Error", "EvalError", "FinalizationRegistry", "Float32Array", "Float64Array", "Int16Array", "Int32Array",
+        "Int8Array", "Map", "Number", "Object", "Promise", "RangeError", "ReferenceError", "RegExp", "Set",
+        "SharedArrayBuffer", "String", "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
+        "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet"};
+    return names.count(constructor->name()) != 0;
+}
+
 // Reflect.construct(target, args, newTarget): the instance inherits from
 // newTarget.prototype (custom-elements ES5 adapters construct HTMLElement
 // this way, with the subclass as newTarget)
@@ -2278,8 +2313,15 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
     if (constructor->isCompiled() && !constructor->isBuiltin() && !constructor->isNative()) {
         return runCompiled(constructor, Value::object(instance), callArgs, true);
     }
+    Object* own = proto && makesItsOwnObject(constructor) ? ensurePrototypeObject(constructor) : nullptr;
+    if (own) instance->setPrototype(own);
     Value result = executeCallback(constructor, Value::object(instance), callArgs);
-    return result.isObject() ? result : Value::object(instance);
+    if (!result.isObject()) result = Value::object(instance);
+    // Made here for another newTarget (a native constructor never saw it)
+    if (newTarget && newTarget != constructor && proto && (own || constructor->isNative())) {
+        result.asObject()->setPrototype(proto);
+    }
+    return result;
 }
 
 // Calls fn from the interpreter loop: native and builtin functions run now
@@ -2371,8 +2413,15 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
     if (parent->isBuiltin() || parent->isNative()) {
         Value result;
         if (parent->isBuiltin()) {
-            FunctionCallInfo info(context_, thisValue, args);
+            Value self = thisValue;
+            if (makesItsOwnObject(parent) && thisValue.isObject()) {
+                auto* fresh = new Object();
+                fresh->setPrototype(ensurePrototypeObject(parent));
+                self = Value::object(fresh);
+            }
+            FunctionCallInfo info(context_, self, args);
             result = parent->builtinFunction()(info);
+            if (!result.isObject()) result = self;
         } else {
             result = parent->nativeFunction()(context_, args);
         }
@@ -2718,7 +2767,7 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
                 return proto ? Value::object(proto) : Value::undefined();
             }
             if (name == "length") return Value::number(static_cast<double>(fn->arity()));
-            if (name == "name") return Value::string(collectable(new String(fn->name())));
+            if (name == "name") return Value::string(collectable(new String(functionName(fn))));
         }
         // An object whose chain passes through an array or function
         // (Object.create([]): selector-set, used by GitHub, keeps its index

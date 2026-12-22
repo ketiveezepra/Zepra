@@ -132,7 +132,8 @@ Runtime::Value ObjectBuiltin::assign(const Runtime::FunctionCallInfo& info) {
         
         Runtime::Object* source = info.argument(i).asObject();
         std::vector<std::string> keyNames = source->keys();
-        
+        for (uint32_t id : source->enumerableSymbolKeys()) keyNames.push_back(Runtime::symbolPropertyKey(id));
+
         // [[Get]] and [[Set]] (ES2024 §20.1.2.1): a getter on the source
         // runs (a module's "default" export getter copied onto its default
         // function, as bundlers do), a setter on the target is called
@@ -157,7 +158,9 @@ Runtime::Value ObjectBuiltin::freeze(const Runtime::FunctionCallInfo& info) {
     Runtime::Object* obj = info.argument(0).asObject();
     obj->preventExtensions();
 
-    for (const auto& key : obj->getOwnPropertyNames()) {
+    std::vector<std::string> names = obj->getOwnPropertyNames();
+    for (uint32_t id : obj->ownSymbolKeys()) names.push_back(Runtime::symbolPropertyKey(id));
+    for (const auto& key : names) {
         auto desc = obj->getOwnPropertyDescriptor(key);
         if (!desc.has_value()) continue;
 
@@ -188,7 +191,9 @@ Runtime::Value ObjectBuiltin::seal(const Runtime::FunctionCallInfo& info) {
     Runtime::Object* obj = info.argument(0).asObject();
     obj->preventExtensions();
 
-    for (const auto& key : obj->getOwnPropertyNames()) {
+    std::vector<std::string> names = obj->getOwnPropertyNames();
+    for (uint32_t id : obj->ownSymbolKeys()) names.push_back(Runtime::symbolPropertyKey(id));
+    for (const auto& key : names) {
         auto desc = obj->getOwnPropertyDescriptor(key);
         if (!desc.has_value()) continue;
 
@@ -474,6 +479,12 @@ Runtime::Value ObjectBuiltin::defineProperties(const Runtime::FunctionCallInfo& 
     std::vector<std::string> keys = props->keys();
     for (const auto& key : keys) {
         std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::string(Runtime::collectable(new Runtime::String(key))), props->get(key)};
+        Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
+        defineProperty(subInfo);
+    }
+    for (uint32_t id : props->enumerableSymbolKeys()) {
+        std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::symbol(id),
+                                               props->get(Runtime::symbolPropertyKey(id))};
         Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
         defineProperty(subInfo);
     }

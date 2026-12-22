@@ -198,6 +198,11 @@ void GlobalObject::initializeObjectConstructor() {
                                              {target, Value::string(collectable(new String(key)))});
             if (!desc.isUndefined()) result->set(key, desc);
         }
+        for (uint32_t id : target.asObject()->ownSymbolKeys()) {
+            Value desc = vm->executeCallback(static_cast<Function*>(getDescriptor.asObject()), Value::undefined(),
+                                             {target, Value::symbol(id)});
+            if (!desc.isUndefined()) result->set(symbolPropertyKey(id), desc);
+        }
         return Value::object(result);
     }, 1);
     Builtins::defineHidden(objectConstructor_, "getOwnPropertyDescriptors", Value::object(describe));
@@ -275,6 +280,16 @@ void GlobalObject::initializeStringConstructor() {
             !dynamic_cast<String*>(self.asObject())) {
             auto* wrapper = collectable(new String(text));
             wrapper->setPrototype(prototype);
+            // A String object owns its length and characters (ECMA-262 §10.4.3)
+            PropertyDescriptor own;
+            own.attributes = PropertyAttribute::Enumerable;
+            for (uint32_t i = 0; i < wrapper->length(); ++i) {
+                own.value = wrapper->charAt(i);
+                wrapper->defineProperty(std::to_string(i), own);
+            }
+            own.value = Value::number(static_cast<double>(wrapper->length()));
+            own.attributes = PropertyAttribute::None;
+            wrapper->defineProperty("length", own);
             return Value::object(wrapper);
         }
         return Value::string(collectable(new String(text)));

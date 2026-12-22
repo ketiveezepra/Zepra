@@ -10,6 +10,7 @@
 #include "runtime/objects/proxy.hpp"
 #include "runtime/objects/function.hpp"
 #include "builtins/array.hpp"
+#include <charconv>
 #include <algorithm>
 #include <memory>
 
@@ -318,6 +319,21 @@ std::vector<uint32_t> Object::ownSymbolKeys() const {
         unsigned long id = std::strtoul(key.c_str() + prefix.size(), &end, 10);
         if (end && *end == '\0') symbols.push_back(static_cast<uint32_t>(id));
     }
+    return symbols;
+}
+
+std::vector<uint32_t> Object::enumerableSymbolKeys() const {
+    std::vector<uint32_t> symbols;
+    if (objectType_ == ObjectType::Proxy) return symbols;
+    static constexpr std::string_view prefix = "@@symbol:";
+    properties_.forEach([&](const PropertyTable::Slot& slot) {
+        const std::string_view key = slot.name()->text();
+        if (key.size() <= prefix.size() || key.compare(0, prefix.size(), prefix) != 0) return;
+        if (!hasAttribute(attributesOf(slot), PropertyAttribute::Enumerable)) return;
+        uint32_t id = 0;
+        auto [end, error] = std::from_chars(key.data() + prefix.size(), key.data() + key.size(), id);
+        if (error == std::errc() && end == key.data() + key.size()) symbols.push_back(id);
+    });
     return symbols;
 }
 

@@ -485,3 +485,37 @@ TEST_F(LanguageGaps, ArraysDescribeTheirElementsAndLength) {
     EXPECT_EQ(run("var a=[1,2,3]; Object.defineProperty(a,'length',{value:1}); r=a.join();"), "1");
     EXPECT_EQ(run("r=typeof Reflect.getOwnPropertyDescriptor({get x(){return 1}},'x').get;"), "function");
 }
+
+// Fluent UI marks its slots with symbols and copies them with spread: every
+// Microsoft sign-in page lost the mark
+TEST_F(LanguageGaps, CopiesKeepSymbolKeys) {
+    const std::string o = "var s=Symbol('s'), t=Symbol('t'), u=Symbol('u'); var o={a:1,[s]:2,[t]:3};"
+                          "Object.defineProperty(o,u,{value:4});";
+    EXPECT_EQ(run(o + "var c={...o}; r=[c.a,c[s],c[t],c[u]].join();"), "1,2,3,");
+    EXPECT_EQ(run(o + "var c=Object.assign({},o); r=[c.a,c[s],c[t],c[u]].join();"), "1,2,3,");
+    EXPECT_EQ(run(o + "var {a,[s]:x,...c}=o; r=[x,c.a,c[s],c[t]].join();"), "2,,,3");
+    EXPECT_EQ(run(o + "var c=Object.defineProperties({},{[s]:{value:9}}); r=c[s];"), "9");
+    EXPECT_EQ(run(o + "var c=Object.create(null,Object.getOwnPropertyDescriptors(o)); r=[c[s],c[u]].join();"), "2,4");
+    EXPECT_EQ(run(o + "Object.freeze(o); o[s]=7; r=o[s];"), "2");
+}
+
+// Babel asks Reflect.construct(Boolean, [], f) whether it works before it
+// uses it for every derived class
+TEST_F(LanguageGaps, BuiltinsConstructForAnotherNewTarget) {
+    EXPECT_EQ(run("r=!Boolean.prototype.valueOf.call(Reflect.construct(Boolean,[],function(){}));"), "true");
+    EXPECT_EQ(run("function N(){} r=Number.prototype.valueOf.call(Reflect.construct(Number,[5],N));"), "5");
+    EXPECT_EQ(run("function N(){} r=Map.prototype.get.call(Reflect.construct(Map,[[[1,2]]],N),1);"), "2");
+    EXPECT_EQ(run("function N(){} r=[Boolean,Number,String,Array,Date,Map,Set,Error,RegExp,Object,Int8Array].map(function(C){"
+                  "return Reflect.construct(C,[],N) instanceof N ? '' : C.name}).join('');"), "");
+    EXPECT_EQ(run("class B extends Boolean{}; class M extends Map{ x=1 }; class E extends Error{}; class A extends Array{};"
+                  "class S extends String{}; var m=new M([[1,2]]), a=new A(); a.push(4);"
+                  "r=[new B(true).valueOf(),new B() instanceof B,m.get(1),m.x,m instanceof M,new E('q').message,"
+                  "new E('q') instanceof E,a.length,a instanceof A,new S('zz').length].join();"),
+              "true,true,2,1,true,q,true,1,true,2");
+}
+
+TEST_F(LanguageGaps, StringObjectsOwnTheirLengthAndCharacters) {
+    EXPECT_EQ(run("var s=new String('ab'); s.length=9; r=[s.length,s[1],Object.keys(s).join(''),typeof s,s+'!'].join();"),
+              "2,b,01,object,ab!");
+    EXPECT_EQ(run("r=[][Symbol.iterator].name.length>0 && !/@@/.test(String(Set.prototype[Symbol.iterator]));"), "true");
+}

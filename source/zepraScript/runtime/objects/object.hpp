@@ -191,6 +191,9 @@ public:
     std::vector<std::string> ownStringKeys() const;
     /// The ids of the symbols keying own properties, in insertion order
     std::vector<uint32_t> ownSymbolKeys() const;
+    /// Those of them that are enumerable: what { ...o }, rest and
+    /// Object.assign copy besides keys()
+    std::vector<uint32_t> enumerableSymbolKeys() const;
     std::vector<std::string> keys() const;  // Enumerable only
     /// Exotic objects (Proxy, element.dataset) list their own string keys
     /// themselves: true with `out` filled, all of them or the enumerable
