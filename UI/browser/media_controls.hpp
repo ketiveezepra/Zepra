@@ -66,8 +66,29 @@ public:
     bool fullscreenActive() const { return fullscreen_ != nullptr; }
     void leaveFullscreen() { if (fullscreen_) toggleFullscreen(fullscreen_); }
     bool pipActive() const { return pip_ != nullptr; }
-    /// The page went away (navigation, tab switch): drop overlays and state
+    bool pipIn(const Zepra::WebCore::MediaRegistry* page) const { return pip_ && pipRegistry_ == page; }
+    /// The page went away (navigation, tab switch): drop the state of its
+    /// players. A picture-in-picture video plays on
     void reset();
+
+    /// The media of every open page, the background tabs' too: ends
+    /// picture-in-picture when its video is gone. Call before anything below
+    void keepPip(const std::vector<Zepra::WebCore::MediaRegistry*>& open);
+    /// Picture-in-picture for the page's largest playing video, or back
+    void togglePipShortcut();
+    /// Width / height of the picture-in-picture video
+    float pipAspect();
+    /// It has a window of its own: paintOverlays() leaves it to paintPip()
+    void setPipWindow(bool own) { pipWindow_ = own; }
+    void paintPip(const Painter& p, float w, float h);
+    /// Mouse in that window; true when a press was on a control
+    bool pipMouse(MouseAction action, float x, float y);
+    void pipMouseLeft() { pipX_ = pipY_ = -1; }
+    void pipPlayPause() { togglePlay(pip_); }
+    /// Back to the page; `pause` when the user closed it
+    void closePip(bool pause);
+    /// Once after "back to the page": the page whose tab to show
+    Zepra::WebCore::MediaRegistry* takePipReturn();
 
     /// Wants the next frames painted (an animation is running)
     bool animating() const { return animating_; }
@@ -104,6 +125,12 @@ private:
     void paintStatus(const Painter& p, nxmedia::MediaElement& m, float x, float y, float w, float h);
     UiState& ui(Zepra::WebCore::DOMElement* el);
     nxmedia::MediaElement* media(Zepra::WebCore::DOMElement* el);
+    Zepra::WebCore::MediaRegistry* registryOf(Zepra::WebCore::DOMElement* el) const {
+        return el && el == pip_ ? pipRegistry_ : registry_;
+    }
+    void paintPipContents(const Painter& p, nxmedia::MediaElement& m, float x, float y, float w, float h,
+                          float mouseX, float mouseY, std::vector<Hit>& hits);
+    void paintPipToggle(const Painter& p, float topInset);
     void addHit(float x, float y, float w, float h, Part part, Zepra::WebCore::DOMElement* el, float a = 0, float b = 0);
     const Hit* hitAt(float x, float y) const;
     void togglePlay(Zepra::WebCore::DOMElement* el);
@@ -120,6 +147,15 @@ private:
     std::vector<UiState> ui_;
     Zepra::WebCore::DOMElement* fullscreen_ = nullptr;
     Zepra::WebCore::DOMElement* pip_ = nullptr;
+    Zepra::WebCore::MediaRegistry* pipRegistry_ = nullptr;   // its page, maybe in a background tab
+    Zepra::WebCore::MediaRegistry* pipReturn_ = nullptr;
+    bool pipLeft_ = false;                       // it ended in a background tab: tell the page later
+    Zepra::WebCore::DOMElement* pipLeftElement_ = nullptr;
+    bool pipWindow_ = false;
+    float pipX_ = -1, pipY_ = -1;                // the mouse in its window
+    std::vector<Hit> pipHits_;
+    struct VideoBox { Zepra::WebCore::DOMElement* element; float x, y, w, h; };
+    std::vector<VideoBox> videos_;               // painted this frame, without controls of their own
     Zepra::WebCore::DOMElement* hovered_ = nullptr;   // element under the mouse
     Zepra::WebCore::DOMElement* lastUsed_ = nullptr;  // element last clicked
     // dragging the seek or volume slider

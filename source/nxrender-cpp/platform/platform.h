@@ -7,10 +7,12 @@
 
 #pragma once
 
+#include "input/events.h"
 #include <functional>
 #include <string>
 
 namespace NXRender {
+
 
 class Platform {
 public:
@@ -66,6 +68,23 @@ public:
     /// Whether the window has the whole screen now (a window manager may
     /// refuse, or end it by itself)
     virtual bool isFullscreen() const { return false; }
+
+    /**
+     * @brief A second, borderless window that stays above other apps (the
+     *        picture-in-picture player). The user moves it by dragging it and
+     *        resizes it at its edges, keeping its shape; both are remembered
+     *        until the next one opens. False when the backend has none.
+     * @param aspect width / height
+     */
+    virtual bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input) {
+        (void)title; (void)aspect; (void)input;
+        return false;
+    }
+    virtual void closeFloatingWindow() {}
+    /// Drawing goes to the floating window until endFloatingFrame(); false
+    /// when it is not open
+    virtual bool beginFloatingFrame(int& width, int& height) { (void)width; (void)height; return false; }
+    virtual void endFloatingFrame() {}
 
     virtual void* nativeDisplay() const { return nullptr; }
     virtual unsigned long nativeWindow() const { return 0; }

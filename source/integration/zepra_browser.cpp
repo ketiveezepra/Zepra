@@ -4620,7 +4620,9 @@ static ZepraBrowser::Media::Painter mediaPainter() {
     return p;
 }
 
+static void keepPictureInPicture();   // picture_in_picture.hpp
 static void mediaFrameStart() {
+    keepPictureInPicture();
     auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
     if (media) media->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
     g_mediaControls.beginFrame(media, steadyMs() / 1000.0);
@@ -5160,6 +5162,7 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/page_text_selection.hpp"
 #include "../UI/browser/site_panel.hpp"
 #include "../UI/browser/page_zoom.hpp"
+#include "../UI/browser/picture_in_picture.hpp"
 #include "../UI/browser/find_bar.hpp"
 static DOMElement* pageFocusedElement();
 #include "../UI/browser/top_navigation.hpp"
@@ -5685,6 +5688,7 @@ static void unloadIdleTabs() {
             for (const auto& entry : media->elements()) {
                 if (entry.media && !entry.media->paused()) state.playingMedia = true;
             }
+            if (g_mediaControls.pipIn(media)) state.playingMedia = true;   // paused in its window
         }
         states.push_back(state);
     }
@@ -5699,7 +5703,6 @@ static void unloadIdleTabs() {
     }
 }
 
-// The page a tab came back to: scrolls to where it was once it is tall enough
 // A zoom level, or a taller window, can leave the page scrolled past its end
 static void clampPageScroll() {
     if (!std::exchange(g_clampScroll, false)) return;
@@ -5708,6 +5711,7 @@ static void clampPageScroll() {
     }
 }
 
+// The page a tab came back to: scrolls to where it was once it is tall enough
 static void restoreTabScroll() {
     Tab* tab = activeTab();
     if (!tab || tab->scrollTo <= 0 || !g_layoutRoot) return;
@@ -7152,7 +7156,10 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
 
     // Keyboard shortcuts (Ctrl+...)
     if (ctrl) {
-        if (key == NXRender::KeyCode::F) {
+        if (shift && key == NXRender::KeyCode::RightBracket) {
+            g_mediaControls.togglePipShortcut();
+            return;
+        } else if (key == NXRender::KeyCode::F) {
             openFindBar();
             return;
         } else if (key == NXRender::KeyCode::Plus || key == NXRender::KeyCode::Equals) {
@@ -8025,6 +8032,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     
     // Set Render Callback (Fixes blank screen)
     NXRender::setRenderCallback(render);
+    NXRender::setAfterFrameCallback(paintPictureInPicture);
     std::cout << "[Init] Render callback registered" << std::endl;
 
     // Initialize Components

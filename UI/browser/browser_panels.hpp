@@ -820,7 +820,7 @@ static float drawHelpPanel(float x, float y, float w) {
         {"Ctrl+J", "Downloads"},          {"Ctrl+B", "Show / hide sidebar"},
         {"F12", "Developer tools"},       {"Ctrl+ + / - / 0", "Zoom"},
         {"Ctrl+F, F3", "Find in page"},   {"F11", "Full screen"},
-        {"Ctrl+Shift+T", "Reopen closed tab"},
+        {"Ctrl+Shift+T", "Reopen closed tab"}, {"Ctrl+Shift+]", "Picture-in-picture"},
         {"Esc", "Close this panel"},      {"Ctrl+C / Ctrl+V", "Copy / paste"},
         {"Double click", "Select a word"}, {"Click the lock", "Site info and permissions"},
     };
