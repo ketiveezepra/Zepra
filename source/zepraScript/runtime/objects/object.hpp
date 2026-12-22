@@ -167,6 +167,10 @@ public:
     bool defineProperty(const std::string& key, const PropertyDescriptor& desc);
     std::optional<PropertyDescriptor> getOwnPropertyDescriptor(const std::string& key) const;
 
+    /// [[GetOwnProperty]] as a script sees it: also the elements of the
+    /// dense storage and an array's length, which are not named properties
+    std::optional<PropertyDescriptor> describeOwnProperty(const std::string& key) const;
+
     /**
      * @brief Finds a named property on this object or its prototype chain
      *
@@ -182,6 +186,9 @@ public:
 
     // Property enumeration
     std::vector<std::string> getOwnPropertyNames() const;
+    /// The own string keys as a script lists them (Reflect.ownKeys): those
+    /// of getOwnPropertyNames() and, for an array, "length"
+    std::vector<std::string> ownStringKeys() const;
     /// The ids of the symbols keying own properties, in insertion order
     std::vector<uint32_t> ownSymbolKeys() const;
     std::vector<std::string> keys() const;  // Enumerable only

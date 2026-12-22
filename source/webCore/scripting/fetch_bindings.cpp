@@ -14,6 +14,7 @@
 
 #include "scripting/script_context.hpp"
 #include "scripting/page_url.hpp"
+#include "scripting/request_body.hpp"
 
 #include "builtins/typed_array.hpp"
 
@@ -160,39 +161,6 @@ bool hasHeader(const std::vector<std::pair<std::string, std::string>>& headers, 
         if (equalsIgnoreCase(h.first, name)) return true;
     }
     return false;
-}
-
-/**
- * @brief A BodyInit's bytes and the Content-Type it implies (Fetch
- * "extract a body"): strings are UTF-8 text, ArrayBuffer and views give their
- * bytes, URLSearchParams its serialization; other objects their string.
- */
-void extractBody(VM* vm, const Value& body, std::string& bytes, std::string& contentType) {
-    contentType.clear();
-    if (body.isString()) {
-        bytes = body.toString();
-        contentType = "text/plain;charset=UTF-8";
-        return;
-    }
-    if (body.isObject()) {
-        Object* obj = body.asObject();
-        if (auto* view = dynamic_cast<Builtins::TypedArrayObject*>(obj)) {
-            bytes.assign(reinterpret_cast<const char*>(view->data()), view->byteLength());
-            return;
-        }
-        if (auto* buffer = dynamic_cast<Builtins::ArrayBufferObject*>(obj)) {
-            bytes.assign(reinterpret_cast<const char*>(buffer->data()), buffer->byteLength());
-            return;
-        }
-        Value ctor = obj->get("constructor");
-        if (ctor.isObject() && ctor.asObject()->get("name").toString() == "URLSearchParams") {
-            contentType = "application/x-www-form-urlencoded;charset=UTF-8";
-        }
-        bytes = vm ? vm->toPrimitiveValue(body, true).toString() : body.toString();
-        return;
-    }
-    bytes = body.toString();
-    contentType = "text/plain;charset=UTF-8";
 }
 
 /// The method a script gave, normalized as the Fetch Standard says: the six
@@ -658,7 +626,13 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 req.url = state->url;
                 req.headers = state->requestHeaders;
                 req.xhr = true;
-                if (!args.empty() && !args[0].isNullOrUndefined()) req.body = args[0].toString();
+                if (!args.empty() && !args[0].isNullOrUndefined() && req.method != "GET" && req.method != "HEAD") {
+                    std::string contentType;
+                    extractBody(vm_, args[0], req.body, contentType);
+                    if (!contentType.empty() && !hasHeader(req.headers, "Content-Type")) {
+                        req.headers.emplace_back("Content-Type", contentType);
+                    }
+                }
                 int id = nextFetchId_++;
                 state->id = id;
                 callbackStore_->set("X" + std::to_string(id), Value::object(xhr));  // keeps xhr alive
@@ -919,13 +893,20 @@ Object* ScriptContext::makeFetchResponse(const std::shared_ptr<const FetchRespon
         }, thrown);
         return Value::object(ok ? Promise::resolved(parsed) : Promise::rejected(thrown));
     });
-    method("arrayBuffer", [this, consume](Context*, const std::vector<Value>&) -> Value {
+    method("arrayBuffer", [this, consume, response](Context*, const std::vector<Value>&) -> Value {
         Value error;
         if (!consume(error)) return Value::object(Promise::rejected(error));
-        return Value::object(Promise::rejected(
-            makeScriptError("TypeError", "Response.arrayBuffer() is not supported yet")));
+        return Value::object(Promise::resolved(makeArrayBuffer(vm_, response->body)));
     });
-    res->set("blob", res->get("arrayBuffer"));
+    method("blob", [this, consume, response](Context*, const std::vector<Value>&) -> Value {
+        Value error;
+        if (!consume(error)) return Value::object(Promise::rejected(error));
+        std::string type;
+        for (const auto& [name, value] : response->headers) {
+            if (equalsIgnoreCase(name, "content-type")) type = value;
+        }
+        return Value::object(Promise::resolved(makeBlob(vm_, response->body, type)));
+    });
     method("clone", [this, response](Context*, const std::vector<Value>&) -> Value {
         return Value::object(makeFetchResponse(response));
     });
@@ -975,6 +956,14 @@ void ScriptContext::settleXhrNow(Object* xhr, const std::shared_ptr<XhrState>& s
             }
         }
         xhr->set("response", parsed);
+    } else if (responseType == "arraybuffer") {
+        xhr->set("response", makeArrayBuffer(vm_, response.body));
+    } else if (responseType == "blob") {
+        std::string type;
+        for (const auto& [name, value] : response.headers) {
+            if (equalsIgnoreCase(name, "content-type")) type = value;
+        }
+        xhr->set("response", makeBlob(vm_, response.body, type));
     } else {
         xhr->set("responseText", str(response.body));
         xhr->set("response", str(response.body));

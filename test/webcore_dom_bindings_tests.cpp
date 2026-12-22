@@ -21,7 +21,9 @@
 #include "heap/heap.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
+#include <algorithm>
 #include <cstdlib>
+#include <strings.h>
 #include <filesystem>
 #include <fstream>
 
@@ -2194,4 +2196,142 @@ TEST(DomWrapperGC, IdleMediaQueryListsAndObserversAreFreed) {
     CellHeap::current().collect(CellHeap::Kind::Major);
     page.eval("heldObserver.observe(document.body, {attributes: true}); document.body.setAttribute('b', '1');");
     EXPECT_EQ(page.eval("again"), "1");
+}
+
+// ---------------------------------------------------------------------------
+// What sign-in and shop pages failed on in the 25-site sweep
+// ---------------------------------------------------------------------------
+
+TEST(TokenLists, RelListAndSandboxAreLiveViewsOfTheirAttribute) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var f = document.createElement('iframe'); f.sandbox.add('allow-scripts'); f.sandbox.add('allow-forms');"
+                        "f.getAttribute('sandbox') + '|' + f.sandbox.length + '|' + (f.sandbox === f.sandbox)"),
+              "allow-scripts allow-forms|2|true");
+    EXPECT_EQ(page.eval("f.sandbox.supports('allow-same-origin') + ',' + f.sandbox.supports('allow-nothing')"), "true,false");
+    EXPECT_EQ(page.eval("f.sandbox = 'allow-popups'; f.sandbox.contains('allow-popups') + ' ' + f.className"), "true ");
+    EXPECT_EQ(page.eval("var l = document.createElement('link'); l.rel = 'preload x';"
+                        "l.relList.contains('x') + ',' + l.relList.supports('modulepreload')"), "true,true");
+    EXPECT_EQ(page.eval("try { document.body.classList.supports('a'); 'no' } catch (e) { e.name }"), "TypeError");
+}
+
+TEST(Blobs, KeepTheirBytes) {
+    Page page(kPage);
+    page.eval("var b = new Blob([new Uint8Array([0, 255, 128, 65]), 'é', new Blob(['z'])], { type: 'Image/PNG' });"
+              "b.arrayBuffer().then(function (a) { console.log(b.size + ' ' + b.type + ' ' + Array.from(new Uint8Array(a)).join()); });"
+              "b.slice(3, -1).text().then(function (t) { console.log('slice ' + t); });"
+              "new Blob(['héllo ', 5, ' €']).text().then(function (t) { console.log(t); });");
+    page.script->processTimers();
+    ASSERT_EQ(page.console.size(), 3u);
+    EXPECT_EQ(page.console[0], "log: 7 image/png 0,255,128,65,195,169,122");
+    EXPECT_EQ(page.console[1], "log: slice Aé");
+    EXPECT_EQ(page.console[2], "log: héllo 5 €");
+}
+
+TEST(FetchBindings, FormDataIsSentAsMultipart) {
+    Page page(kPage);
+    FakeNetwork net;
+    net.install(*page.script);
+    page.eval("var fd = new FormData(); fd.append('a\"b', 'one\\ntwo');"
+              "fd.append('pic', new Blob([new Uint8Array([1, 0, 200])], { type: 'image/x' }), 'p.bin');"
+              "fetch('/up', { method: 'POST', body: fd });"
+              "var x = new XMLHttpRequest(); x.open('POST', '/xhr'); x.send(fd);"
+              "var y = new XMLHttpRequest(); y.open('POST', '/own'); y.setRequestHeader('Content-Type', 'text/x'); y.send('hi');"
+              "fetch('/blob', { method: 'POST', body: new Blob(['{}'], { type: 'application/json' }) });");
+    ASSERT_EQ(net.requests.size(), 4u);
+    auto typeOf = [](const FetchRequest& r) {
+        std::string found;
+        for (const auto& [name, value] : r.headers) {
+            if (strcasecmp(name.c_str(), "content-type") == 0) found += value;
+        }
+        return found;
+    };
+    for (size_t i : {0u, 1u}) {
+        const std::string type = typeOf(net.requests[i]);
+        const std::string prefix = "multipart/form-data; boundary=";
+        ASSERT_EQ(type.compare(0, prefix.size(), prefix), 0) << type;
+        const std::string b = type.substr(prefix.size());
+        EXPECT_EQ(net.requests[i].body,
+                  "--" + b + "\r\nContent-Disposition: form-data; name=\"a%22b\"\r\n\r\none\r\ntwo\r\n"
+                  "--" + b + "\r\nContent-Disposition: form-data; name=\"pic\"; filename=\"p.bin\"\r\n"
+                  "Content-Type: image/x\r\n\r\n" + std::string("\x01\x00\xC8", 3) + "\r\n--" + b + "--\r\n");
+    }
+    EXPECT_EQ(typeOf(net.requests[2]), "text/x");
+    EXPECT_EQ(typeOf(net.requests[3]), "application/json");
+    EXPECT_EQ(net.requests[3].body, "{}");
+}
+
+TEST(FetchBindings, BinaryResponses) {
+    Page page(kPage);
+    FakeNetwork net;
+    net.install(*page.script);
+    page.eval("fetch('/a').then(function (r) { return r.arrayBuffer(); }).then(function (b) {"
+              "  console.log((b instanceof ArrayBuffer) + ' ' + Array.from(new Uint8Array(b)).join()); });"
+              "fetch('/b').then(function (r) { return r.blob(); }).then(function (b) {"
+              "  console.log((b instanceof Blob) + ' ' + b.type + ' ' + b.size); });"
+              "var x = new XMLHttpRequest(); x.open('GET', '/c'); x.responseType = 'arraybuffer';"
+              "x.onload = function () { console.log('xhr ' + new Uint8Array(x.response)[1]); }; x.send();");
+    ASSERT_EQ(net.requests.size(), 3u);
+    for (size_t i = 0; i < 3; ++i) net.answer(i, 200, std::string("\x00\xFF\x80", 3), "image/x");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    ASSERT_EQ(page.console.size(), 3u);
+    std::sort(page.console.begin(), page.console.end());
+    EXPECT_EQ(page.console[0], "log: true 0,255,128");
+    EXPECT_EQ(page.console[1], "log: true image/x 3");
+    EXPECT_EQ(page.console[2], "log: xhr 255");
+}
+
+TEST(FileReader, ReadsBlobsAndFiresEachEventOnce) {
+    Page page(kPage);
+    page.eval("var log = [], r = new FileReader();"
+              "['loadstart', 'load', 'loadend'].forEach(function (t) {"
+              "  r['on' + t] = function (e) { log.push('on' + t + (e.target === r)); };"
+              "  r.addEventListener(t, function () { log.push(t + r.readyState); }); });"
+              "r.readAsDataURL(new Blob([new Uint8Array([0, 255, 16])], { type: 'image/x' }));"
+              "try { r.readAsText(new Blob([])); } catch (e) { log.push(e.name); }"
+              "var t = new FileReader(); t.onload = function () { console.log('text ' + t.result); }; t.readAsText(new Blob(['né']));");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("r.result"), "data:image/x;base64,AP8Q");
+    EXPECT_EQ(page.eval("log.slice().sort().join()"),
+              "InvalidStateError,load2,loadend2,loadstart1,onloadendtrue,onloadstarttrue,onloadtrue");
+    ASSERT_EQ(page.console.size(), 1u);
+    EXPECT_EQ(page.console[0], "log: text né");
+}
+
+// login.live.com: comments around the doctype, a <noscript> in the head and
+// scripts that stop the parser; its loader appends to document.body
+TEST(DomBindings, BodyExistsWhileABodyScriptRuns) {
+    const std::string html =
+        "<!-- c --><!DOCTYPE html><!-- d --><html><head><base href=\"https://x.test\"/><script>1</script>"
+        "<noscript><meta http-equiv=\"Refresh\" content=\"0\"/>text<br /></noscript><title>t</title><style>a{}</style>"
+        "<noscript><style>b{}</style></noscript><script>2</script></head><body><div id=\"root\"></div>"
+        "<script>3</script><p>end</p></body></html>";
+    HTMLDocumentParser parser(html);
+    int scripts = 0;
+    while (parser.pump() == HTMLDocumentParser::Stop::Script) {
+        parser.takePausedScript();
+        if (++scripts == 3) {
+            EXPECT_NE(parser.document()->body(), nullptr);
+            EXPECT_NE(parser.document()->getElementById("root"), nullptr);
+        }
+    }
+    EXPECT_EQ(scripts, 3);
+}
+
+TEST(DomBindings, NoscriptIsTextWhereScriptsRunAndElementsWhereTheyDoNot) {
+    const std::string html = "<html><head><noscript><link rel=x><b>hi</b></noscript><title>t</title></head><body>b</body></html>";
+    HTMLParser parser;
+    auto page = parser.parse(html, true);
+    ASSERT_NE(page->body(), nullptr);
+    EXPECT_EQ(page->title(), "t");
+    EXPECT_TRUE(page->getElementsByTagName("link").empty());
+    EXPECT_EQ(page->getElementsByTagName("noscript").at(0)->innerHTML(), "<link rel=x><b>hi</b>");
+    // Without scripts the <b> ends the noscript and the head
+    auto inert = parser.parse(html);
+    ASSERT_NE(inert->body(), nullptr);
+    EXPECT_EQ(inert->getElementsByTagName("link").size(), 1u);
+    EXPECT_EQ(inert->body()->getElementsByTagName("b").size(), 1u);
+
+    Page live(kPage);
+    EXPECT_EQ(live.eval("var d = document.createElement('div'); d.innerHTML = '<noscript><img src=a></noscript>';"
+                        "d.querySelectorAll('img').length + d.innerHTML"), "0<noscript><img src=a></noscript>");
 }

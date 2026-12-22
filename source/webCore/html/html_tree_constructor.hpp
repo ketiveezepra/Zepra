@@ -114,6 +114,10 @@ public:
      * is in the tree when it returns.
      */
     HTML5Tokenizer::RunResult resume(size_t limit = std::string::npos);
+    /// The scripting flag (HTML §13.2.4.5): <noscript> content is text, not
+    /// elements. On for a page's incremental parse; construct() has it off
+    /// unless set, as for DOMParser's documents.
+    void setScriptingEnabled(bool enabled) { scriptingEnabled_ = enabled; }
     /// The script element whose end tag made resume() pause, once
     DOMElement* takePausedScript();
     /// The tokenizer of an incremental parse (null otherwise)
@@ -140,7 +144,7 @@ private:
     InsertionMode originalMode_ = InsertionMode::Initial; // saved for text mode
     bool quirksMode_ = false;
     bool framesetOk_ = true;
-    bool scriptingEnabled_ = false; // conservative default
+    bool scriptingEnabled_ = false; // see setScriptingEnabled
     bool fosterParenting_ = false;
 
     // ─── Tokenizer reference (set during construct()) ─────────────────────

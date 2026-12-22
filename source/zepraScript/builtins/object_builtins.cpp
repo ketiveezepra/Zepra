@@ -330,7 +330,7 @@ Runtime::Value ObjectBuiltin::getOwnPropertyNames(const Runtime::FunctionCallInf
     }
     
     Runtime::Object* obj = info.argument(0).asObject();
-    std::vector<std::string> names = obj->getOwnPropertyNames();
+    std::vector<std::string> names = obj->ownStringKeys();
     
     std::vector<Runtime::Value> result;
     for (const auto& name : names) {
@@ -362,7 +362,7 @@ Runtime::Value ObjectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionCa
     std::string key = info.argument(1).isSymbol() ? Runtime::symbolPropertyKey(info.argument(1).asSymbol())
                                                   : info.argument(1).toString();
     
-    auto desc = obj->getOwnPropertyDescriptor(key);
+    auto desc = obj->describeOwnProperty(key);
     if (!desc) {
         return Runtime::Value::undefined();
     }
@@ -409,7 +409,7 @@ Runtime::Value ObjectBuiltin::defineProperty(const Runtime::FunctionCallInfo& in
     // for a new property they default to undefined and false
     Runtime::PropertyDescriptor desc;
     desc.attributes = Runtime::PropertyAttribute::None;
-    if (auto current = obj->getOwnPropertyDescriptor(key)) desc = *current;
+    if (auto current = obj->describeOwnProperty(key)) desc = *current;
 
     auto accessorField = [descObj](const char* name) {
         const Runtime::Value fn = descObj->get(name);
@@ -438,6 +438,26 @@ Runtime::Value ObjectBuiltin::defineProperty(const Runtime::FunctionCallInfo& in
     applyFlag(descObj->has("enumerable"), "enumerable", Runtime::PropertyAttribute::Enumerable);
     applyFlag(descObj->has("configurable"), "configurable", Runtime::PropertyAttribute::Configurable);
 
+    // An array keeps its elements and length outside the named properties: a
+    // change that leaves an element an ordinary one is made there
+    if (obj->isArray() && !desc.isAccessorDescriptor() && !obj->getOwnPropertyDescriptor(key)) {
+        if (key == "length") {
+            if (hasValue) {
+                const double length = desc.value.toNumber();
+                if (length < 0 || length > 4294967295.0 || length != std::floor(length)) {
+                    throw Runtime::JSError("RangeError", "Invalid array length");
+                }
+                obj->setLength(static_cast<size_t>(length));
+            }
+            return info.argument(0);
+        }
+        const bool element = !key.empty() && key.size() < 10 && (key.size() == 1 || key[0] != '0') &&
+                             std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; });
+        if (element && desc.attributes == Runtime::PropertyAttribute::Default) {
+            obj->set(static_cast<uint32_t>(std::stoul(key)), desc.value);
+            return info.argument(0);
+        }
+    }
     obj->defineProperty(key, desc);
     
     return info.argument(0);
@@ -633,7 +653,7 @@ Runtime::Value ObjectBuiltin::propertyIsEnumerable(const Runtime::FunctionCallIn
     Runtime::Object* obj = thisVal.asObject();
     std::string key = objectKey(info.argument(0));
     
-    auto desc = obj->getOwnPropertyDescriptor(key);
+    auto desc = obj->describeOwnProperty(key);
     if (!desc) {
         return Runtime::Value::boolean(false);
     }

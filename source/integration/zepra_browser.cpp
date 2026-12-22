@@ -2133,7 +2133,7 @@ void parseWithWebCore(const std::string& html) {
     }();
     if (parseWhole) {
         HTMLParser parser;
-        load.document = parser.parse(html);
+        load.document = parser.parse(html, true);
     } else {
         load.parser = std::make_unique<Zepra::WebCore::HTMLDocumentParser>(html);
         load.parser->pump();
@@ -2144,7 +2144,7 @@ void parseWithWebCore(const std::string& html) {
             // The preload scan and the render-blocking sheets look at the
             // whole page, as a browser's preload scanner does
             HTMLParser lookahead;
-            load.lookahead = lookahead.parse(html);
+            load.lookahead = lookahead.parse(html, true);
         }
     }
     if (!load.document) {

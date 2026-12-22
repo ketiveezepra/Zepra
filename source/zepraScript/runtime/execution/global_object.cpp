@@ -193,7 +193,7 @@ void GlobalObject::initializeObjectConstructor() {
         if (!target.isObject()) throw JSError("TypeError", "Cannot convert undefined or null to object");
         Value getDescriptor = vm->getMember(vm->getGlobal("Object"), "getOwnPropertyDescriptor");
         auto* result = new Object();
-        for (const std::string& key : target.asObject()->getOwnPropertyNames()) {
+        for (const std::string& key : target.asObject()->ownStringKeys()) {
             Value desc = vm->executeCallback(static_cast<Function*>(getDescriptor.asObject()), Value::undefined(),
                                              {target, Value::string(collectable(new String(key)))});
             if (!desc.isUndefined()) result->set(key, desc);

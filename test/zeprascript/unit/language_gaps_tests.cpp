@@ -470,3 +470,18 @@ TEST_F(LanguageGaps, ADefaultValueTakesItsBindingsName) {
     // A default that is not reached leaves the value alone
     EXPECT_EQ(run("var [given = function(){}] = [function named(){}]; r=given.name;"), "named");
 }
+
+// An array's elements and length are own properties (ChatGPT copies arrays by
+// their descriptors)
+TEST_F(LanguageGaps, ArraysDescribeTheirElementsAndLength) {
+    EXPECT_EQ(run("r=JSON.stringify(Object.getOwnPropertyDescriptor([5],'0'));"),
+              "{\"value\":5,\"writable\":true,\"enumerable\":true,\"configurable\":true}");
+    EXPECT_EQ(run("r=JSON.stringify(Reflect.getOwnPropertyDescriptor([5],'length'));"),
+              "{\"value\":1,\"writable\":true,\"enumerable\":false,\"configurable\":false}");
+    EXPECT_EQ(run("var a=[1,2]; a.x=3; r=Reflect.ownKeys(a).join()+'|'+Object.getOwnPropertyNames(a).join()+'|'+Object.keys(a).join();"),
+              "0,1,length,x|0,1,length,x|0,1,x");
+    EXPECT_EQ(run("var c=Object.create(Array.prototype,Object.getOwnPropertyDescriptors([5,6])); r=c[1]+','+c.length;"), "6,2");
+    EXPECT_EQ(run("var a=[1,2,3]; Object.defineProperty(a,'1',{value:9}); r=a.join()+a.length;"), "1,9,33");
+    EXPECT_EQ(run("var a=[1,2,3]; Object.defineProperty(a,'length',{value:1}); r=a.join();"), "1");
+    EXPECT_EQ(run("r=typeof Reflect.getOwnPropertyDescriptor({get x(){return 1}},'x').get;"), "function");
+}

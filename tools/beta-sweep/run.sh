@@ -84,7 +84,7 @@ start_display() {
     local n
     for n in $(seq 81 120); do
         [ -e "/tmp/.X${n}-lock" ] || [ -e "/tmp/.X11-unix/X${n}" ] && continue
-        Xvfb ":$n" -screen 0 1440x900x24 -nolisten tcp >"$out/xvfb.log" 2>&1 &
+        Xvfb -noreset ":$n" -screen 0 1440x900x24 -nolisten tcp >"$out/xvfb.log" 2>&1 &
         xvfb_pid=$!
         local i
         for i in $(seq 1 50); do

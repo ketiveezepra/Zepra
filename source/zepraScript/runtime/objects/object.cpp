@@ -246,6 +246,25 @@ std::optional<PropertyDescriptor> Object::getOwnPropertyDescriptor(const std::st
     return desc;
 }
 
+std::optional<PropertyDescriptor> Object::describeOwnProperty(const std::string& key) const {
+    if (auto named = getOwnPropertyDescriptor(key)) return named;
+    PropertyDescriptor desc;
+    const size_t index = canonicalIndexOf(key);
+    const auto* array = dynamic_cast<const Array*>(this);
+    // A slot holding undefined is an element of an array unless it is a hole
+    if (index < elements_.size() && (array ? !array->isHole(index) : !elements_[index].isUndefined())) {
+        desc.value = elements_[index];
+        desc.attributes = static_cast<PropertyAttribute>(kDefaultAttributes);
+        return desc;
+    }
+    if (isArray() && key == "length") {
+        desc.value = Value::number(static_cast<double>(length()));
+        desc.attributes = PropertyAttribute::Writable;
+        return desc;
+    }
+    return std::nullopt;
+}
+
 // Symbol-keyed and class-private (#name) properties share the string key
 // space under reserved "@@" prefixes; they are never property names
 static bool isInternalPropertyKey(std::string_view key) {
@@ -277,6 +296,16 @@ std::vector<std::string> Object::getOwnPropertyNames() const {
     std::vector<std::string> exotic;
     if (exoticOwnKeys(exotic, false)) return exotic;
     return ordinaryOwnKeys(false);
+}
+
+std::vector<std::string> Object::ownStringKeys() const {
+    std::vector<std::string> names = getOwnPropertyNames();
+    if (!isArray() || properties_.find("length")) return names;
+    // Created with the array: after the indices, before any other name
+    auto at = std::find_if(names.begin(), names.end(),
+                           [](const std::string& name) { return canonicalIndexOf(name) == SIZE_MAX; });
+    names.insert(at, "length");
+    return names;
 }
 
 std::vector<uint32_t> Object::ownSymbolKeys() const {
