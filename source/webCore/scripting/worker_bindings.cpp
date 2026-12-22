@@ -967,11 +967,7 @@ const char* const kWorkerScopeScript = R"JS(
     }
   });
   Object.defineProperty(Response.prototype, 'body', { configurable: true, get: function () {
-    if (typeof ReadableStream !== 'function') return null;
-    var res = this;
-    return new ReadableStream({ start: function (c) {
-      res.arrayBuffer().then(function (b) { c.enqueue(new Uint8Array(b)); c.close(); }, function (e) { c.error(e); });
-    } });
+    return __zepraResponseBody(this);
   } });
   Response.error = function () { var r = makeResponse({ status: 0, statusText: '', headers: [], url: '', text: function () { return ''; }, buffer: function () { return new ArrayBuffer(0); } }); r.type = 'error'; return r; };
   Response.json = function (data, init) { init = init || {}; var h = new Headers(init.headers); if (!h.has('content-type')) h.set('content-type', 'application/json'); return new Response(JSON.stringify(data), { status: init.status, statusText: init.statusText, headers: h }); };

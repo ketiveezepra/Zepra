@@ -74,7 +74,26 @@ With the first three, YouTube's search and video pages render.
 - Memory, above.
 - Pauses while memory is cleaned up: with ten sites open the longest was 266 ms (goal: 99 % under 50 ms). The frequent
   small ones stay under 36 ms; the full ones do not.
-- Find in page, zoom and full screen: the keys are taken but nothing happens.
+- YouTube: a video plays for about a minute, then the player gives up. See below.
 - Cookies are not saved to disk, so closing Zepra signs the user out.
 - `Object.freeze` does not protect an array's elements.
 - X: blank page, a script error (unterminated template literal).
+
+## Added after this sweep
+
+Find in page, page zoom, full screen, picture-in-picture and Media Source streaming were added on the same day, after
+the figures above were taken.
+
+- Find in page, zoom and full screen: checked in the browser, full screen with and without a window manager (Openbox).
+- Picture-in-picture: the window stays above other windows, moves, resizes and keeps its shape. A local stream with only
+  6 s buffered played on for 35 s with its tab in the background, without a stall. Checked on X11 with Openbox; not on a
+  GNOME or Wayland desktop.
+- YouTube: one public video (Big Buck Bunny) was played, popped out and in the page. Both times about 60 s of video
+  arrived. After that each reply of YouTube's media server was about 130 bytes with no media in it, and the player stopped
+  when its buffer ran out. YouTube's integrity script had run by then, so the likely reason is that the server does not
+  recognise the browser. Zepra does not try to get around that check.
+- All 25 sites, loaded once more with these features: no crash. Two sites answered differently from the runs above: Bing
+  showed a challenge page ("One last step") for the search, and Amazon.in opened. The many automated loads from one
+  address that day may have caused the first.
+- AddressSanitizer and UBSan: the media, page binding, worker and network suites and the native recursion tests pass
+  with no memory error. UBSan names one signed shift in the bundled stb_vorbis decoder.

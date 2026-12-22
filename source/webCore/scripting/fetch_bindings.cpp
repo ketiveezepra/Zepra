@@ -507,6 +507,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
             }
         }
         Object* res = makeFetchResponse(response);
+        if (bodyValue.isNullOrUndefined()) res->set("body", Value::null());
         res->set("type", str(type));
         return res;
     };

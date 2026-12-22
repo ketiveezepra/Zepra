@@ -27,6 +27,7 @@ struct Sample {
     int64_t dts;        // in track timescale
     int32_t ctsOffset;  // pts = dts + ctsOffset
     bool key;
+    uint32_t duration = 0;   // in fragments
 };
 
 struct Track {
@@ -51,7 +52,7 @@ struct Box {
 
 class Mp4Demuxer : public Demuxer {
 public:
-    explicit Mp4Demuxer(Bytes d) : bytes_(std::move(d)) {}
+    explicit Mp4Demuxer(Bytes d, bool segment = false) : bytes_(std::move(d)), segment_(segment) {}
     Container container() const override { return Container::MP4; }
 
     bool open() override {
@@ -65,10 +66,10 @@ public:
         (void)d;
         if (!haveMoov) { error_ = "no moov box (not a complete MP4 file)"; return false; }
         for (auto& t : tracks) {
-            if ((!t.isVideo && !t.isAudio) || t.info.codec == Codec::Unknown || t.samples.empty()) continue;
+            if ((!t.isVideo && !t.isAudio) || t.info.codec == Codec::Unknown || (t.samples.empty() && !segment_)) continue;
             if (t.timescale == 0) continue;
             // duration from the samples (covers fragmented files) or mdhd
-            const Sample& last = t.samples.back();
+            const Sample last = t.samples.empty() ? Sample{} : t.samples.back();
             int64_t lastDur = t.samples.size() > 1 ? last.dts - t.samples[t.samples.size() - 2].dts : 0;
             double fromSamples = double(last.dts + lastDur - t.editOffset) / t.timescale;
             double fromHeader = double(int64_t(t.mediaDuration) - t.editOffset) / t.timescale;
@@ -107,7 +108,7 @@ public:
         out.track = best;
         out.dts = double(s.dts - t->editOffset) / t->timescale;
         out.pts = double(s.dts + s.ctsOffset - t->editOffset) / t->timescale;
-        int64_t dur = t->next + 1 < t->samples.size() ? t->samples[t->next + 1].dts - s.dts : 0;
+        int64_t dur = t->next + 1 < t->samples.size() ? t->samples[t->next + 1].dts - s.dts : s.duration;
         out.duration = double(dur) / t->timescale;
         out.keyframe = s.key;
         out.data.assign(bytes_->data() + s.offset, bytes_->data() + s.offset + s.size);
@@ -496,7 +497,10 @@ private:
                     t = trackById(r.u32());
                     if (!t) return;
                     dur = t->defDuration; size = t->defSize; flags = t->defFlags;
-                    if (vf & 0x01) base = r.u64();
+                    if (vf & 0x01) {
+                        uint64_t inFile = r.u64();
+                        if (!segment_) base = inFile;   // a segment only knows its own moof
+                    }
                     if (vf & 0x02) r.u32();
                     if (vf & 0x08) dur = r.u32();
                     if (vf & 0x10) size = r.u32();
@@ -522,7 +526,7 @@ private:
                         int32_t co = 0;
                         if (vf & 0x800) co = ver ? int32_t(r.u32()) : int32_t(r.u32());
                         bool key = !(sf & 0x00010000);   // sample_is_non_sync_sample
-                        t->samples.push_back({off, ss, t->fragDts, co, key});
+                        t->samples.push_back({off, ss, t->fragDts, co, key, sd});
                         t->fragDts += sd;
                         off += ss;
                     }
@@ -532,6 +536,7 @@ private:
     }
 
     Bytes bytes_;
+    bool segment_ = false;         // an MSE segment: tracks count without samples
     std::vector<Track> tracks;     // all traks, in file order
     std::vector<Track*> used_;     // tracks_ index -> Track
     int64_t pendingEdit_ = 0;
@@ -541,5 +546,7 @@ private:
 } // namespace
 
 std::unique_ptr<Demuxer> createMp4Demuxer(Bytes data) { return std::make_unique<Mp4Demuxer>(std::move(data)); }
+
+std::unique_ptr<Demuxer> createMp4SegmentDemuxer(Bytes data) { return std::make_unique<Mp4Demuxer>(std::move(data), true); }
 
 } // namespace nxmedia

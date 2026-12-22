@@ -18,6 +18,7 @@ add_library(nxmedia STATIC
     src/codec/mp3_decoder.cpp
     src/codec/vorbis_decoder.cpp
     src/codec/stb_vorbis_impl.c
+    src/stream_source.cpp
     src/player.cpp
     src/media_element.cpp
 )

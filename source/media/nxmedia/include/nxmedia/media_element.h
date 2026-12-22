@@ -10,6 +10,7 @@
 #pragma once
 
 #include "nxmedia/player.h"
+#include "nxmedia/stream_source.h"
 
 #include <cmath>
 #include <deque>
@@ -29,6 +30,7 @@ struct FetchResult {
     std::string mimeType;
     std::string url;               // final URL
     std::string error;             // network error text when !ok
+    std::shared_ptr<StreamSource> stream;   // the URL names a MediaSource: no data, attach this
 };
 
 // Fetch a resource. `done` may be called from any thread, exactly once.
@@ -82,7 +84,12 @@ public:
     bool muted() const { return muted_; }
     double playbackRate() const { return rate_; }
     double defaultPlaybackRate() const { return defaultRate_; }
-    double bufferedEnd() const;       // whole resource fetched: [0, bufferedEnd]
+    double bufferedEnd() const;       // end of the buffered range being played
+    TimeRangeList buffered() const;
+    TimeRangeList seekable() const;
+    StreamSource* stream() const { return stream_.get(); }
+    /// The page ended its stream with an error (endOfStream("decode"), ...)
+    void streamFailed(ErrorCode code, const std::string& message) { enterError(code, message, ready_ == HAVE_NOTHING); }
     const std::string& currentSrc() const { return currentSrc_; }
     ErrorCode errorCode() const { return errorCode_; }
     const std::string& errorMessage() const { return errorMessage_; }
@@ -112,6 +119,10 @@ private:
     void startPlayingIfReady();
     void notePlayed(double t);
     bool tryNextSource();
+    void tickStream();
+    void streamMetadata();
+    void detachStream();
+    ReadyState streamReadyState() const;
 
     bool isVideo_;
     MediaFetcher fetcher_;
@@ -146,6 +157,14 @@ private:
     size_t candidate_ = 0;            // index into sources_ being tried
     bool deferredFetch_ = false;      // preload=none: fetch on play()
     int pendingSeeks_ = 0;
+
+    // Media Source Extensions: data arrives while it plays
+    std::shared_ptr<StreamSource> stream_;
+    bool streamLoaded_ = false;       // the player reads it
+    bool streamSeekWaits_ = false;    // a seek went where there is no data yet
+    bool streamShown_ = false;        // 'loadeddata' was sent
+    double streamDuration_ = 0;
+    uint64_t streamAppends_ = 0;
 
     // fetch results arrive on any thread
     struct Inbox {

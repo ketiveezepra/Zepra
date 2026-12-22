@@ -574,6 +574,29 @@ TEST(FetchBindings, FetchResolvesWithJsonOnTheTimerPump) {
     EXPECT_EQ(page.script->pendingFetchCount(), 0);
 }
 
+TEST(FetchBindings, ResponseBodyStreams) {
+    Page page(kPage);
+    FakeNetwork net;
+    net.install(*page.script);
+    page.eval("var n = 0, chunks = 0, r;"
+              "fetch('/big').then(function(x) { r = x; var same = r.body === r.body, unused = !r.bodyUsed, rd = r.body.getReader();"
+              "  return (function go() { return rd.read().then(function(z) {"
+              "    if (z.done) return console.log([same, unused, n, chunks > 1, r.bodyUsed, r.body.locked].join());"
+              "    n += z.value.length; chunks++; return go(); }); })(); })"
+              ".catch(function(e) { console.log('fail ' + e); });"
+              "fetch('/text').then(function(x) { return x.body && x.text(); }).then(function(t) { console.log('text ' + t); });");
+    ASSERT_EQ(net.requests.size(), 2u);
+    net.answer(0, 200, std::string(200000, 'x'));
+    net.answer(1, 200, "hello");
+    for (int i = 0; i < 5; ++i) page.script->processTimers();
+    ASSERT_EQ(page.console.size(), 2u);
+    std::sort(page.console.begin(), page.console.end());
+    EXPECT_EQ(page.console[0], "log: text hello");
+    EXPECT_EQ(page.console[1], "log: true,true,200000,true,true,true");
+    page.eval("console.log(new Response().body === null, new Response('a').body instanceof ReadableStream)");
+    EXPECT_EQ(page.console.back(), "log: true true");
+}
+
 TEST(FetchBindings, FetchTextErrorsAndFailures) {
     Page page(kPage);
     FakeNetwork net;

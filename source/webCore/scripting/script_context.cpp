@@ -20,7 +20,9 @@
 #include "scripting/web_api_scripts.hpp"
 #include "scripting/web_storage.hpp"
 #include "scripting/worker_bindings.hpp"
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
@@ -783,6 +785,8 @@ void ScriptContext::setupGlobals() {
     }
     ScriptResult media = evaluate(MediaRegistry::shimSource(), "<zepra-media>");
     if (!media.success) std::cerr << "[ScriptContext] media API failed to install: " << media.error << std::endl;
+    ScriptResult streams = evaluate(MediaRegistry::streamShimSource(), "<zepra-media-source>");
+    if (!streams.success) std::cerr << "[ScriptContext] MediaSource failed to install: " << streams.error << std::endl;
 }
 
 void ScriptContext::setupWindowGlobals() {

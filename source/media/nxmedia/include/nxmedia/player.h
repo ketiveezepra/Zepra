@@ -54,6 +54,9 @@ public:
     // Start playing a whole resource held in memory. Parsing happens on the
     // worker thread; MetadataLoaded or Error follows.
     void load(Bytes data, const std::string& mimeType = {}, const std::string& url = {});
+    // ...or one read as it comes (its data may still be arriving)
+    void load(std::unique_ptr<Demuxer> source);
+    void setDuration(double seconds);   // 0: unknown
     void reset();   // back to Empty
 
     void play();

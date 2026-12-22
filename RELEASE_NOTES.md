@@ -38,7 +38,12 @@ chmod +x ZepraBrowser-0.1.0-beta-x86_64.AppImage
   2D canvas, shadow DOM and custom elements, and text in Indian and other scripts.
 - **JavaScript:** Zepra's own engine, with modules, classes, async functions, generators,
   proxies, web workers and WebAssembly.
-- **Media:** audio and video. H.264, HEVC and AAC need FFmpeg, which the `.deb` recommends.
+- **Media:** audio and video, also streamed by the page (Media Source). H.264, HEVC, AAC and AV1 need FFmpeg, which
+  the `.deb` recommends.
+- **Picture-in-picture:** point at a video and choose the pop-out button, or press Ctrl+Shift+]. The video moves to a
+  small window that stays above other apps. Drag it anywhere, resize it at its edges; it plays on when you change tabs.
+- **Reading:** find in page (Ctrl+F, then F3 for the next match), zoom (Ctrl and +, - or 0, remembered for each site)
+  and full screen (F11).
 - **Browsing:** tabs, history, bookmarks, downloads, a choice of search engines, site
   information and developer tools. Ctrl+Shift+T reopens the last closed tab.
 - **Safety:** HTTPS certificates are checked, and cookies follow the current rules
@@ -65,21 +70,20 @@ The full report is in [docs/test-reports](docs/test-reports/2026-12-22-release-s
 have checks that turn away browsers they do not know. Bing is the default search engine for
 this reason.
 
-**Sites that do not work yet.** X (Twitter) stays blank. YouTube opens and searches, but its
-videos do not play.
+**Sites that do not work yet.** X (Twitter) stays blank. YouTube videos play for about
+a minute, then stop with "Something went wrong": YouTube's servers send Zepra no more video after that.
 
 **Sign-ins end when you close Zepra.** Cookies are kept in memory only. Signing in to
 Google and Microsoft accounts has not been tested.
 
 **Not in this version**
 
-- Find in page, page zoom and full screen
-- WebSocket, IndexedDB, service workers, Web Crypto (`crypto.subtle`), Web Audio, WebRTC,
-  Media Source streaming
+- WebSocket, IndexedDB, service workers, Web Crypto (`crypto.subtle`), Web Audio, WebRTC
 - Notifications, location, camera and microphone
 - HTTP/2 and HTTP/3
 - Extensions, sync, a password manager, private windows
 - Protected video (Netflix playback, for example)
+- Picture-in-picture started by a page's own button (`requestPictureInPicture`)
 
 **Smaller things**
 

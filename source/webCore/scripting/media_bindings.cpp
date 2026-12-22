@@ -66,13 +66,6 @@ bool connected(const DOMNode* n) {
 
 } // namespace
 
-struct MediaRegistry::Item {
-    DOMElement* element = nullptr;
-    Object* wrapper = nullptr;
-    std::unique_ptr<nxmedia::MediaElement> media;
-    int id = 0;
-    PaintState paint;
-};
 
 // ------------------------------------------------------------------ setup
 
@@ -109,7 +102,13 @@ nxmedia::MediaElement* MediaRegistry::ensure(DOMElement* element) {
     root_->set("m" + std::to_string(item->id), w);
     item->media = std::make_unique<nxmedia::MediaElement>(
         isVideo, [this](const std::string& url, std::function<void(nxmedia::FetchResult)> done) {
-            if (fetcher_) {
+            if (auto stream = streamFor(url)) {
+                nxmedia::FetchResult r;
+                r.ok = true;
+                r.url = url;
+                r.stream = std::move(stream);
+                done(std::move(r));
+            } else if (fetcher_) {
                 fetcher_(url, std::move(done));
             } else {
                 nxmedia::FetchResult r;
@@ -223,6 +222,7 @@ void MediaRegistry::pump() {
         scannedVersion_ = v;
         scanDocument();
     }
+    pumpStreams(false);
     std::vector<const DOMElement*> elements = order_;
     for (const DOMElement* key : elements) {
         auto it = items_.find(key);
@@ -240,6 +240,7 @@ void MediaRegistry::pump() {
             dispatch(item->element, ev);
         }
     }
+    pumpStreams(true);
 }
 
 // ------------------------------------------------------------------ natives
@@ -252,6 +253,8 @@ void MediaRegistry::installNatives() {
     method(api, "canPlayType", 1, [](Context*, const Args& a) -> Value {
         return str(nxmedia::canPlayType(a.empty() ? std::string() : a[0].toString()));
     });
+
+    installStreamNatives(api);
 
     method(api, "setDispatcher", 1, [this](Context*, const Args& a) -> Value {
         if (!a.empty()) root_->set("dispatch", a[0]);
@@ -281,11 +284,11 @@ void MediaRegistry::installNatives() {
         if (name == "videoWidth") return Value::number(m.videoWidth());
         if (name == "videoHeight") return Value::number(m.videoHeight());
         if (name == "bufferedEnd") return Value::number(m.bufferedEnd());
-        if (name == "played" || name == "quality") {
+        if (name == "played" || name == "quality" || name == "buffered" || name == "seekable") {
             // flat [start0, end0, start1, end1, ...] / [total, dropped]
             std::vector<double> flat;
-            if (name == "played") {
-                for (auto& r : m.played()) { flat.push_back(r.first); flat.push_back(r.second); }
+            if (name != "quality") {
+                for (auto& r : name == "played" ? m.played() : name == "buffered" ? m.buffered() : m.seekable()) { flat.push_back(r.first); flat.push_back(r.second); }
             } else {
                 auto s = m.player().stats();
                 flat = {double(s.videoFramesDecoded), double(s.videoFramesDropped)};
@@ -450,8 +453,9 @@ const char* MediaRegistry::shimSource() {
     def(MP, k, { get: function () { return N.get(this, k); } });
   });
   def(MP, 'error', { get: function () { return mediaError(this); } });
-  def(MP, 'buffered', { get: function () { var e = N.get(this, 'bufferedEnd'); return ranges(e > 0 ? [0, e] : []); } });
-  def(MP, 'seekable', { get: function () { var e = N.get(this, 'bufferedEnd'); return ranges(e > 0 ? [0, e] : []); } });
+  def(MP, 'buffered', { get: function () { return ranges(N.get(this, 'buffered')); } });
+  def(MP, 'seekable', { get: function () { return ranges(N.get(this, 'seekable')); } });
+  N.ranges = ranges;   // for SourceBuffer.buffered
   def(MP, 'played', { get: function () { return ranges(N.get(this, 'played')); } });
   ['currentTime', 'playbackRate', 'defaultPlaybackRate'].forEach(function (k) {
     def(MP, k, {

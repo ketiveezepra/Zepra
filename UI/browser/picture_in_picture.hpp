@@ -15,6 +15,68 @@ static void keepPictureInPicture() {
     g_mediaControls.keepPip(open);
 }
 
+// A background tab's scripts are paused, but a page that streams its video
+// (Media Source) has to keep fetching it: the page of the video in the window
+// runs on, at the slower pace of a background tab, without animation frames.
+// Its globals stand in for the page in front meanwhile, so what its scripts
+// measure and style is its own.
+static void stepPictureInPicturePage() {
+    static double lastMs = 0;
+    keepPictureInPicture();
+    if (!g_mediaControls.pipActive() || steadyMs() - lastMs < 50) return;
+    size_t index = g_tabs.size();
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        const auto& scripts = g_tabs[i].scriptContext;
+        if (g_tabs[i].id != g_activeTabId && scripts && g_mediaControls.pipIn(scripts->media())) index = i;
+    }
+    if (index == g_tabs.size() || !g_tabs[index].document) return;
+    lastMs = steadyMs();
+
+    const int pageId = g_tabs[index].id;
+    auto swapPage = [pageId] {
+        for (Tab& tab : g_tabs) {
+            if (tab.id != pageId) continue;
+            std::swap(g_document, tab.document);
+            std::swap(g_cssEngine, tab.cssEngine);
+            std::swap(g_layoutRoot, tab.layoutRoot);
+            std::swap(g_scriptContext, tab.scriptContext);
+        }
+    };
+    const int frontId = g_activeTabId;
+    const uint64_t frontLaidOut = g_layoutDomVersion;
+    const bool frontClean = Zepra::WebCore::domMutationVersion() == frontLaidOut;
+    const std::string frontUrl = g_currentUrl, frontAddress = g_displayUrl, frontTyped = g_addressInput;
+    const auto frontInteraction = Zepra::WebCore::interactionState();
+    const auto frontLines = g_styledLines;
+    auto* frontFocus = g_focusedBox;
+    const auto frontCanvas = std::make_tuple(g_hasCanvasBg, g_canvasBgColor, g_canvasBgAlpha);
+
+    swapPage();
+    g_activeTabId = pageId;
+    g_currentUrl = g_tabs[index].url;
+    g_focusedBox = nullptr;
+    Zepra::WebCore::interactionState() = {};
+    if (g_tabs[index].changedInBackground) Zepra::WebCore::noteDomMutation();
+    g_layoutDomVersion = Zepra::WebCore::domMutationVersion() - (g_tabs[index].changedInBackground ? 1 : 0);
+    g_scriptContext->processTimers();
+    const bool changed = Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
+    // Nothing paints these boxes: removed nodes can go once they are laid out anew
+    if (!changed) g_scriptContext->releaseDetachedNodes();
+    swapPage();
+
+    for (Tab& tab : g_tabs) if (tab.id == pageId) tab.changedInBackground = changed;
+    g_activeTabId = frontId;
+    g_currentUrl = frontUrl;
+    g_displayUrl = frontAddress;
+    g_addressInput = frontTyped;
+    Zepra::WebCore::interactionState() = frontInteraction;
+    g_styledLines = frontLines;
+    g_focusedBox = frontFocus;
+    std::tie(g_hasCanvasBg, g_canvasBgColor, g_canvasBgAlpha) = frontCanvas;
+    // The changes were not the front page's
+    g_layoutDomVersion = frontClean ? Zepra::WebCore::domMutationVersion() : frontLaidOut;
+}
+
 static bool pictureInPictureInput(const NXRender::FloatingEvent& event) {
     using Type = NXRender::FloatingEvent::Type;
     keepPictureInPicture();   // its tab may have closed since the last frame

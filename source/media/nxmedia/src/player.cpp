@@ -88,6 +88,9 @@ struct MediaPlayer::Impl {
     std::string err;
     MediaInfo mediaInfo;
     std::unique_ptr<Demuxer> demux;       // worker only after open
+    std::unique_ptr<Demuxer> source, nextSource;   // load(source): becomes demux
+    TrackInfo audioConfig, videoConfig;   // what the decoders were made for
+    std::shared_ptr<const TrackInfo> audioSeen, videoSeen;
     std::unique_ptr<AudioDecoder> adec;
     std::unique_ptr<VideoDecoder> vdec;
     int audioTrack = -1, videoTrack = -1;
@@ -195,8 +198,9 @@ struct MediaPlayer::Impl {
                 uint64_t gen = generation;
                 Bytes bytes = data;
                 std::string mt = mime, u = url;
+                std::unique_ptr<Demuxer> given = std::move(source);
                 lk.unlock();
-                open(bytes, mt, u, gen);
+                open(std::move(given), bytes, mt, u, gen);
                 lk.lock();
                 continue;
             }
@@ -211,16 +215,21 @@ struct MediaPlayer::Impl {
         }
     }
 
-    void open(Bytes bytes, const std::string& mt, const std::string& u, uint64_t gen) {
+    void open(std::unique_ptr<Demuxer> given, Bytes bytes, const std::string& mt, const std::string& u, uint64_t gen) {
         std::string error;
-        auto d = createDemuxer(bytes, mt, u);
+        auto d = std::move(given);
+        if (d) {
+            if (!d->open()) { error = d->error(); d.reset(); }
+        } else {
+            d = createDemuxer(bytes, mt, u);
+        }
         MediaInfo mi;
         std::unique_ptr<AudioDecoder> a;
         std::unique_ptr<VideoDecoder> v;
         int at = -1, vt = -1;
         if (!d) {
-            Container c = bytes ? probeContainer(bytes->data(), bytes->size(), mt, u) : Container::Unknown;
-            error = c == Container::Unknown ? "unrecognised media format" : std::string("could not read ") + containerName(c) + " file";
+            Container c = bytes && error.empty() ? probeContainer(bytes->data(), bytes->size(), mt, u) : Container::Unknown;
+            if (error.empty()) error = c == Container::Unknown ? "unrecognised media format" : std::string("could not read ") + containerName(c) + " file";
         } else {
             mi.container = d->container();
             mi.duration = d->duration();
@@ -262,6 +271,10 @@ struct MediaPlayer::Impl {
         audioTrack = at;
         videoTrack = vt;
         mediaInfo = mi;
+        audioConfig = mi.audio;
+        videoConfig = mi.video;
+        audioSeen.reset();
+        videoSeen.reset();
         st = State::Ready;
         wallClock = true;
         freezeWall(0);
@@ -392,11 +405,13 @@ struct MediaPlayer::Impl {
             workerBusy = true;
             lk.unlock();
             bool got = demux->readPacket(p);
+            const bool waiting = !got && demux->waiting();
             std::vector<AudioFrame> afr;
             std::vector<VideoFrame> vfr;
             bool decodeFailed = false;
             std::string decodeError;
             if (got) {
+                followConfig(p, vfr);
                 if (p.track == audioTrack && adec) {
                     if (!adec->decode(p, afr)) { decodeError = adec->error(); }
                 } else if (p.track == videoTrack && vdec) {
@@ -407,6 +422,7 @@ struct MediaPlayer::Impl {
             workerBusy = false;
             cv.notify_all();
             if (gen != generation || seekRequested) return true;   // work is stale
+            if (waiting) return worked;   // the data is on its way
             if (!got) {
                 demuxEof = true;
             } else {
@@ -445,6 +461,27 @@ struct MediaPlayer::Impl {
             }
         }
         return worked;
+    }
+
+    /// A stream switched to another quality: its frames need new decoders.
+    /// Runs without the lock, like decoding
+    void followConfig(const Packet& p, std::vector<VideoFrame>& leftOver) {
+        const bool audio = p.track == audioTrack && adec, video = p.track == videoTrack && vdec;
+        auto& seen = audio ? audioSeen : videoSeen;
+        if (!p.config || !(audio || video) || p.config == seen) return;
+        seen = p.config;
+        TrackInfo& current = audio ? audioConfig : videoConfig;
+        const TrackInfo& c = *p.config;
+        if (c.codec == current.codec && c.extradata == current.extradata && c.width == current.width &&
+            c.height == current.height && c.sampleRate == current.sampleRate && c.channels == current.channels) return;
+        std::string why;
+        if (audio) {
+            if (auto d = createAudioDecoder(c, &why)) adec = std::move(d);
+        } else if (auto d = createVideoDecoder(c, &why)) {
+            vdec->drain(leftOver);
+            vdec = std::move(d);
+        }
+        current = c;
     }
 
     void pushVideo(std::vector<VideoFrame>& frames) {
@@ -496,6 +533,7 @@ void MediaPlayer::load(Bytes data, const std::string& mimeType, const std::strin
     I.clearPlayback();
     I.decodeErrors = 0;
     I.data = std::move(data);
+    I.source = std::move(I.nextSource);
     I.mime = mimeType;
     I.url = url;
     I.loadRequested = true;
@@ -505,6 +543,19 @@ void MediaPlayer::load(Bytes data, const std::string& mimeType, const std::strin
     I.stats = PlayerStats();
     I.events.clear();
     I.cv.notify_all();
+}
+
+void MediaPlayer::load(std::unique_ptr<Demuxer> source) {
+    {
+        std::lock_guard<std::mutex> g(impl_->m);
+        impl_->nextSource = std::move(source);
+    }
+    load(Bytes(), {}, {});
+}
+
+void MediaPlayer::setDuration(double seconds) {
+    std::lock_guard<std::mutex> g(impl_->m);
+    impl_->mediaInfo.duration = std::isfinite(seconds) ? std::max(0.0, seconds) : 0;
 }
 
 void MediaPlayer::reset() {

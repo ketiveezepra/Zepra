@@ -38,6 +38,8 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 #include "browser/user_agent.hpp"
 #include "browser/data_url.hpp"
@@ -330,6 +332,7 @@ struct Tab {
     std::unique_ptr<CSSEngine> cssEngine;
     std::unique_ptr<ZepraBrowser::LayoutBox> layoutRoot;
     std::unique_ptr<ScriptContext> scriptContext;  // paused while the tab is in the background
+    bool changedInBackground = false; // its scripts ran there (picture-in-picture): lay out again when shown
     bool hasRenderedContent = false;  // true if tab has been through parseWithWebCore
 
     // Unloading in the background (unloadIdleTabs)
@@ -5898,6 +5901,8 @@ void render() {
     pumpPageLoad();
     restoreTabScroll();
 
+    stepPictureInPicturePage();
+
     // === SCRIPT TIMERS AND ANIMATION FRAMES ===
     g_frameTimeMs = steadyMs();
     if (g_scriptContext) {
@@ -6471,6 +6476,8 @@ std::string parseSmartUrl(const std::string& input) {
 
 // Moves the active tab's page (DOM, CSS, layout, scripts) out of the globals into the tab
 static void saveActiveTabState() {
+    // Changes the page has not been laid out for since
+    const bool changed = g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
     for (Tab& t : g_tabs) {
         if (t.id == g_activeTabId) {
             t.document = std::move(g_document);
@@ -6478,6 +6485,7 @@ static void saveActiveTabState() {
             t.layoutRoot = std::move(g_layoutRoot);
             t.scriptContext = std::move(g_scriptContext);
             t.hasRenderedContent = true;
+            t.changedInBackground = changed;
             t.leftAtMs = steadyMs();
             g_tabContentCache[t.id] = g_styledLines;
             break;
@@ -6615,6 +6623,10 @@ void onSelectTab(int tabId) {
             g_currentUrl = tab.url;
             g_pageTitle = tab.title;
             g_isLoading = tab.isLoading;
+            // The address bar too: what was typed there belongs to the other tab
+            g_displayUrl = getDisplayUrl(tab.url);
+            g_addressInput = g_displayUrl;
+            g_addressFocused = false;
             
             // Restore per-tab DOM, CSS engine and scripts; hover/focus belong to the old page
             Zepra::WebCore::interactionState() = {};
@@ -6624,6 +6636,8 @@ void onSelectTab(int tabId) {
                 g_cssEngine = std::move(tab.cssEngine);
                 g_layoutRoot = std::move(tab.layoutRoot);
                 g_layoutDomVersion = Zepra::WebCore::domMutationVersion();
+                // Changed since its last layout: the next frame does it over
+                if (std::exchange(tab.changedInBackground, false)) Zepra::WebCore::noteDomMutation();
             } else {
                 g_document = nullptr;
                 g_cssEngine = nullptr;
