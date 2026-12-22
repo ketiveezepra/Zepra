@@ -154,7 +154,9 @@ void drawInputField(UIDrawContext& ctx,
                     bool passwordMode,
                     int cursorPos,
                     float fontSize,
-                    float cornerRadius) {
+                    float cornerRadius,
+                    int selectionStart,
+                    int selectionEnd) {
     if (!ctx.gpu) return;
 
     // Background
@@ -183,6 +185,13 @@ void drawInputField(UIDrawContext& ctx,
 
     float textX = rect.x + padX;
     float textY = rect.y + padY + fontSize;
+
+    if (!text.empty() && selectionEnd > selectionStart) {
+        float from = ctx.gpu->measureText(textBeforeCursor(text, selectionStart, passwordMode), fontSize).width;
+        float to   = ctx.gpu->measureText(textBeforeCursor(text, selectionEnd, passwordMode), fontSize).width;
+        ctx.gpu->fillRect(Rect(textX + from, rect.y + padY, to - from, rect.height - 2 * padY),
+                          Color(10, 132, 255, 80));
+    }
     ctx.gpu->drawText(display, textX, textY, textColor, fontSize);
 
     // Cursor

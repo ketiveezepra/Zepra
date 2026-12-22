@@ -14,6 +14,8 @@
 #include "nxgfx/ui_draw.h"
 // NXRender unified event system (replaces SDL_Event)
 #include "input/events.h"
+// Caret, selection and editing keys (shared with the DevTools fields)
+#include "devtools/text_field.hpp"
 #include <string>
 #include <vector>
 #include <functional>
@@ -113,16 +115,25 @@ public:
     void setOnTextChange(std::function<void(const std::string&)> callback);
     void setOnEnter(std::function<void()> callback);
 
-    const std::string& getText()        const { return m_text; }
+    const std::string& getText()        const { return m_field.text(); }
     bool               isPasswordMode() const { return m_passwordMode; }
 
+    /// The clipboard every field uses: the system's, unless a test replaces it
+    struct ClipboardAccess {
+        std::function<std::string()>            read;
+        std::function<void(const std::string&)> write;
+    };
+    static ClipboardAccess& clipboard();
+
 private:
-    std::string                             m_text;
+    bool handleKey(const NXEvent& event);
+    void notifyChange();
+
+    ZepraBrowser::DevTools::TextField       m_field;
     std::string                             m_placeholder;
     bool                                    m_passwordMode    = false;
     std::function<void(const std::string&)> m_onTextChange;
     std::function<void()>                   m_onEnter;
-    int                                     m_cursorPos       = 0;   // byte offset, between characters
     bool                                    m_showCursor      = true;
     uint32_t                                m_cursorBlinkTime = 0;
 };

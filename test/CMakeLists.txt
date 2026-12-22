@@ -167,11 +167,15 @@ else()
 endif()
 add_test(NAME NxRenderTests COMMAND nxrender_tests)
 
-# The text field of the sign-in dialogs: typing, Backspace and arrows over UTF-8 text
-add_executable(auth_ui_tests auth_ui_tests.cpp ${PROJECT_SOURCE_DIR}/UI/settings/auth_ui.cpp)
+# The text field of the sign-in dialogs: editing keys, selection, copy and paste
+add_executable(auth_ui_tests auth_ui_tests.cpp
+               ${PROJECT_SOURCE_DIR}/UI/settings/auth_ui.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/devtools/text_field.cpp)
 target_include_directories(auth_ui_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/UI
     ${PROJECT_SOURCE_DIR}/source/platform/include
+    ${PROJECT_SOURCE_DIR}/source/integration
+    ${PROJECT_SOURCE_DIR}/source/webCore
     ${PROJECT_SOURCE_DIR}/source/nxrender-cpp
 )
 target_link_libraries(auth_ui_tests nxrender GTest::gtest GTest::gtest_main Freetype::Freetype z)
