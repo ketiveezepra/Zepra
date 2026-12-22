@@ -187,9 +187,7 @@ void drawInputField(UIDrawContext& ctx,
 
     // Cursor
     if (focused && cursorPos >= 0 && !text.empty()) {
-        std::string before = passwordMode
-            ? std::string(cursorPos, 0x2022)
-            : text.substr(0, static_cast<size_t>(cursorPos));
+        std::string before = textBeforeCursor(text, cursorPos, passwordMode);
         Size measured = ctx.gpu->measureText(before, fontSize);
         float cursorX = textX + measured.width;
         ctx.gpu->drawLine(
@@ -254,14 +252,19 @@ void drawSeparator(UIDrawContext& ctx,
 // ----------------------------------------------------------------------------
 // Password mask
 // ----------------------------------------------------------------------------
-std::string maskText(const std::string& text, char maskChar) {
-    // Use bullet U+2022 (UTF-8: E2 80 A2) if maskChar == 0x2022 sentinel
-    const char bullet[] = {'\xe2', '\x80', '\xa2', '\0'};
+std::string maskText(const std::string& text) {
     std::string result;
     result.reserve(text.size() * 3);
-    for (size_t i = 0; i < text.size(); ++i)
-        result += bullet;
+    for (unsigned char c : text) {
+        // Continuation bytes belong to the character already counted.
+        if ((c & 0xC0) != 0x80) result += "\xE2\x80\xA2";
+    }
     return result;
+}
+
+std::string textBeforeCursor(const std::string& text, int cursorPos, bool passwordMode) {
+    std::string before = text.substr(0, static_cast<size_t>(std::max(0, cursorPos)));
+    return passwordMode ? maskText(before) : before;
 }
 
 // ----------------------------------------------------------------------------
