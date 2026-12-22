@@ -9,6 +9,7 @@
 #include "input/events.h"
 #include "nxrender_cpp.h"
 
+#include <cstdio>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -46,6 +47,14 @@ public:
     }
     
     bool init(int width, int height, const std::string& title) override {
+        // Xlib calls exit() when the connection to the display ends (the user
+        // logged out), from inside whatever drew last: static destructors then
+        // ran on pages in use and crashed. The session file is already saved.
+        XSetIOErrorHandler([](Display*) -> int {
+            std::fputs("[X11] The display closed; exiting\n", stderr);
+            std::fflush(nullptr);
+            std::_Exit(0);
+        });
         display_ = XOpenDisplay(nullptr);
         if (!display_) {
             std::cerr << "[Platform] Failed to open X display" << std::endl;
