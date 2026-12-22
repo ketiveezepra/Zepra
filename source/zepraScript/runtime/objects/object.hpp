@@ -177,8 +177,16 @@ public:
      * Returns false when absent. Otherwise sets either `value` (a data
      * property) or `accessor` (a getter/setter pair; `value` untouched).
      */
+    /// A proxy on the chain answers for everything above it: the walk stops
+    /// there, returns false and reports it in `proxy`.
     bool lookupProperty(const std::string& key, Value& value,
-                        const PropertyDescriptor*& accessor) const;
+                        const PropertyDescriptor*& accessor,
+                        Object** proxy = nullptr) const;
+
+    bool isAnyProxy() const { return objectType_ == ObjectType::Proxy || callableProxy_; }
+    /// True once any object got a proxy as its prototype (index writes, which
+    /// otherwise skip the chain, must then look for it)
+    static bool proxyPrototypesInUse() { return proxyPrototypes_; }
     
     /// Clears [[Enumerable]] on every own named property: built-in objects'
     /// members are non-enumerable (ECMA-262 §18)
@@ -214,7 +222,11 @@ public:
     
     // Prototype chain
     Object* prototype() const { return prototype_; }
-    void setPrototype(Object* proto) { prototype_ = proto; gcWrite(proto); }
+    void setPrototype(Object* proto) {
+        prototype_ = proto;
+        if (proto && proto->isAnyProxy()) proxyPrototypes_ = true;
+        gcWrite(proto);
+    }
     
     // Type checking
     bool isArray() const { return objectType_ == ObjectType::Array; }
@@ -252,6 +264,7 @@ protected:
 
     ObjectType objectType_;
     Object* prototype_ = nullptr;
+    static inline bool proxyPrototypes_ = false;
     PropertyTable properties_;      // named properties and internal slots
     std::vector<Value> elements_;   // indexed properties
     // Last, so the small members of a subclass fill the bytes after them

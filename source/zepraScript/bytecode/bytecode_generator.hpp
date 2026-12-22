@@ -113,6 +113,7 @@ struct Local {
     int depth = 0;       // Scope depth
     bool isCaptured = false;
     bool isConst = false;
+    bool isIterator = false;  // A for-of loop's iterator: leaving the loop early closes it
     bool reserved = false;  // Created before its declaration runs (classes, switch clauses)
 };
 
@@ -334,6 +335,8 @@ private:
     void compileThisExpression(const Frontend::ThisExpr* expr);
     void compileAwaitExpression(const Frontend::AwaitExpr* expr);
     void compileYieldExpression(const Frontend::YieldExpr* expr);
+    void emitReturnOfTop();   // `return` of the value on top of the stack
+    void emitFreshBindings(size_t firstLocal);
     void compileSpreadElement(const Frontend::SpreadExpr* expr);
     void compileRestElement(const Frontend::RestElem* expr);
 

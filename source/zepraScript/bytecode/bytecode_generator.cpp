@@ -446,7 +446,9 @@ void BytecodeGenerator::endScope() {
     // Pop locals that are going out of scope
     while (!current_->locals.empty() &&
            current_->locals.back().depth > current_->scopeDepth) {
-        if (current_->locals.back().isCaptured) {
+        if (current_->locals.back().isIterator) {
+            emit(Opcode::OP_ITERATOR_CLOSE);   // reached by break; a no-op at the end
+        } else if (current_->locals.back().isCaptured) {
             emit(Opcode::OP_CLOSE_UPVALUE);
         } else {
             emit(Opcode::OP_POP);
@@ -988,7 +990,19 @@ void BytecodeGenerator::emitExitScopes(int targetDepth, size_t targetTryDepth) {
     emitFinallyBlocks(targetTryDepth);
     for (int i = static_cast<int>(current_->locals.size()) - 1;
          i >= 0 && current_->locals[i].depth > targetDepth; --i) {
-        emit(current_->locals[i].isCaptured ? Opcode::OP_CLOSE_UPVALUE : Opcode::OP_POP);
+        emit(current_->locals[i].isIterator ? Opcode::OP_ITERATOR_CLOSE
+             : current_->locals[i].isCaptured ? Opcode::OP_CLOSE_UPVALUE : Opcode::OP_POP);
+    }
+}
+
+// Each turn of `for (let i ...)` has its own i (ECMA-262 14.7.4.4
+// CreatePerIterationEnvironment). Only closures can tell, so nothing is
+// emitted while no closure captured one of the loop's variables.
+void BytecodeGenerator::emitFreshBindings(size_t firstLocal) {
+    for (size_t i = firstLocal; i < current_->locals.size(); i++) {
+        if (!current_->locals[i].isCaptured) continue;
+        emitLocal(Opcode::OP_FRESH_BINDINGS, static_cast<int>(firstLocal));
+        return;
     }
 }
 
@@ -1039,6 +1053,7 @@ void BytecodeGenerator::compileDoWhileStatement(const Frontend::DoWhileStmt* stm
 
 void BytecodeGenerator::compileForStatement(const Frontend::ForStmt* stmt) {
     beginScope();  // let/const of the initializer
+    const size_t firstLocal = current_->locals.size();
 
     if (stmt->init()) {
         if (stmt->init()->type() == Frontend::NodeType::VariableDeclaration) {
@@ -1049,6 +1064,7 @@ void BytecodeGenerator::compileForStatement(const Frontend::ForStmt* stmt) {
         }
     }
 
+    emitFreshBindings(firstLocal);   // a closure in the initializer
     size_t loopStart = currentChunk()->currentOffset();
     size_t exitJump = SIZE_MAX;
     if (stmt->test()) {
@@ -1057,21 +1073,15 @@ void BytecodeGenerator::compileForStatement(const Frontend::ForStmt* stmt) {
         emit(Opcode::OP_POP);
     }
 
-    pushJumpContext(true, true);
-    size_t continueTarget = loopStart;
+    pushJumpContext(true, true);  // continue goes forward, to the update
+    compileStatement(stmt->body());
+    patchContinueJumps();
+    emitFreshBindings(firstLocal);
     if (stmt->update()) {
-        // The update runs after the body; the first iteration jumps over it
-        size_t bodyJump = emitJump(Opcode::OP_JUMP);
-        continueTarget = currentChunk()->currentOffset();
         compileExpression(stmt->update());
         emit(Opcode::OP_POP);
-        emitLoop(loopStart);
-        patchJump(bodyJump);
     }
-    current_->jumps.back().continueTarget = continueTarget;
-
-    compileStatement(stmt->body());
-    emitLoop(continueTarget);
+    emitLoop(loopStart);
 
     if (exitJump != SIZE_MAX) {
         patchJump(exitJump);
@@ -1154,6 +1164,7 @@ void BytecodeGenerator::compileForOfStatement(const Frontend::ForOfStmt* stmt) {
     compileExpression(stmt->right());
     emit(Opcode::OP_GET_ITERATOR);
     int iteratorSlot = addTemporary("iterator");
+    current_->locals.back().isIterator = true;
 
     size_t loopStart = currentChunk()->currentOffset();
     pushJumpContext(true, true).continueTarget = loopStart;
@@ -1175,14 +1186,27 @@ void BytecodeGenerator::compileReturnStatement(const Frontend::ReturnStmt* stmt)
     } else {
         emitConstant(Runtime::Value::undefined());
     }
-    if (current_->finallies.empty()) {
+    emitReturnOfTop();
+}
+
+void BytecodeGenerator::emitReturnOfTop() {
+    std::vector<int> iterators;   // of the for-of loops this leaves, innermost first
+    for (size_t i = current_->locals.size(); i-- > 0;) {
+        if (current_->locals[i].isIterator) iterators.push_back(static_cast<int>(i));
+    }
+    if (current_->finallies.empty() && iterators.empty()) {
         emit(Opcode::OP_RETURN);
         return;
     }
-    // Inside try/finally: keep the value in a slot while the finally blocks run
+    // Inside try/finally or for-of: keep the value in a slot while the
+    // finally blocks run and the iterators close
     beginScope();
     int slot = addTemporary("return value");
     emitFinallyBlocks(0);
+    for (int iterator : iterators) {
+        emitLocal(Opcode::OP_GET_LOCAL, iterator);
+        emit(Opcode::OP_ITERATOR_CLOSE);
+    }
     emitLocal(Opcode::OP_GET_LOCAL, slot);
     emit(Opcode::OP_RETURN);
     // Nothing after the return runs: drop the scope without emitting pops
@@ -2971,7 +2995,14 @@ void BytecodeGenerator::compileYieldExpression(const Frontend::YieldExpr* expr) 
     }
     emit(Opcode::OP_YIELD);
     emit(static_cast<uint8_t>(expr->delegate() ? 1 : 0));
-    // The value passed to next() is left on the stack
+    // The value passed to next() is left on the stack. Resumed by return(),
+    // the generator returns from here, through the finally blocks around
+    emitLocal(Opcode::OP_RESUMED, static_cast<int>(current_->locals.size()));
+    size_t goOn = emitJump(Opcode::OP_JUMP_IF_FALSE);
+    emit(Opcode::OP_POP);
+    emitReturnOfTop();
+    patchJump(goOn);
+    emit(Opcode::OP_POP);
 }
 
 void BytecodeGenerator::compileTemplateLiteral(const Frontend::TemplateLiteralExpr* expr) {

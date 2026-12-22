@@ -220,9 +220,13 @@ bool Object::defineProperty(const std::string& key, const PropertyDescriptor& de
 }
 
 bool Object::lookupProperty(const std::string& key, Value& value,
-                            const PropertyDescriptor*& accessor) const {
+                            const PropertyDescriptor*& accessor, Object** proxy) const {
     const size_t index = canonicalIndexOf(key);
     for (const Object* o = this; o; o = o->prototype_) {
+        if (o->isAnyProxy() && o != this) {
+            if (proxy) *proxy = const_cast<Object*>(o);
+            return false;
+        }
         if (const auto* own = o->properties_.find(key)) {
             accessor = own->accessor();
             if (!accessor) value = own->value();

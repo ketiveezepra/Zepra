@@ -78,16 +78,16 @@ Runtime::Value GeneratorBuiltin::return_(const Runtime::FunctionCallInfo& info) 
 
     Runtime::Value retVal = info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
 
-    if (genObj->frame.isRunning) throw Runtime::JSError("TypeError", "Generator is already running");
-
-    // If generator hasn't started or is already suspended, we can immediately
-    // close it and return the value (ES2024 §27.5.3.4 step 5-7)
-    genObj->frame.isCompleted = true;
-    genObj->frame.savedStack.clear();
+    Runtime::VM* vm = Runtime::VM::current();
+    if (!vm) throw std::runtime_error("Generator.prototype.return called outside a running script");
+    // The finally blocks around the paused yield run; one may yield or return
+    // another value
+    Runtime::Value result = vm->resumeGenerator(&genObj->frame, retVal, genObj->initialArgs,
+                                                Runtime::VM::Resume::Return);
 
     Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
-    iterResult->set("value", retVal);
-    iterResult->set("done", Runtime::Value::boolean(true));
+    iterResult->set("value", result);
+    iterResult->set("done", Runtime::Value::boolean(genObj->frame.isCompleted));
     return Runtime::Value::object(iterResult);
 }
 
@@ -108,7 +108,7 @@ Runtime::Value GeneratorBuiltin::throw_(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Generator.prototype.throw called outside a running script");
     }
     const Runtime::Value exception = info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
-    Runtime::Value result = vm->resumeGenerator(&genObj->frame, exception, genObj->initialArgs, /*isThrow=*/true);
+    Runtime::Value result = vm->resumeGenerator(&genObj->frame, exception, genObj->initialArgs, Runtime::VM::Resume::Throw);
 
     Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
     iterResult->set("value", result);

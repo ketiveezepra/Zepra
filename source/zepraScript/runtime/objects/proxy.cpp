@@ -50,21 +50,37 @@ static Value keyValue(const std::string& key) {
     return Value::string(new String(key));
 }
 
-Value Proxy::get(const std::string& key) const {
-    if (Function* fn = trap("get")) {
-        return callTrap(fn, {Value::object(target_), keyValue(key), Value::object(const_cast<Proxy*>(this))});
-    }
-    VM* vm = VM::current();
-    return vm ? vm->getMember(Value::object(target_), key) : target_->get(key);
+Proxy* Proxy::from(Object* object) {
+    if (object->isCallableProxy()) return static_cast<CallableProxy*>(object)->inner();
+    return dynamic_cast<Proxy*>(object);
 }
 
-bool Proxy::set(const std::string& key, Value value) {
-    if (Function* fn = trap("set")) {
-        return callTrap(fn, {Value::object(target_), keyValue(key), value, Value::object(this)}).toBoolean();
+Value Proxy::getThrough(Object* object, const std::string& key, const Value& receiver) {
+    Proxy* proxy = from(object);
+    return proxy ? proxy->getFor(key, receiver) : object->get(key);
+}
+
+bool Proxy::setThrough(Object* object, const std::string& key, const Value& value, const Value& receiver) {
+    Proxy* proxy = from(object);
+    return proxy ? proxy->setFor(key, value, receiver) : object->set(key, value);
+}
+
+Value Proxy::getFor(const std::string& key, const Value& receiver) const {
+    if (Function* fn = trap("get")) {
+        return callTrap(fn, {Value::object(target_), keyValue(key), receiver});
     }
-    if (VM* vm = VM::current()) vm->setMember(Value::object(target_), key, value);
-    else target_->set(key, value);
-    return true;
+    VM* vm = VM::current();
+    if (!vm) return target_->get(key);
+    // A getter found on the target runs on the receiver
+    return vm->getMember(Value::object(target_), key, receiver);
+}
+
+bool Proxy::setFor(const std::string& key, const Value& value, const Value& receiver) {
+    if (Function* fn = trap("set")) {
+        return callTrap(fn, {Value::object(target_), keyValue(key), value, receiver}).toBoolean();
+    }
+    if (VM* vm = VM::current()) return vm->setMember(target_, key, value, receiver);
+    return target_->set(key, value);
 }
 
 bool Proxy::has(const std::string& key) const {

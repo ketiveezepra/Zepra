@@ -229,7 +229,13 @@ Runtime::Value ReflectBuiltin::set(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Reflect.set: target must be an object");
     }
 
-    bool result = info.argument(0).asObject()->set(reflectKey(info.argument(1)), info.argument(2));
+    const Runtime::Value receiver = info.argumentCount() > 3 ? info.argument(3) : info.argument(0);
+    Runtime::Object* target = info.argument(0).asObject();
+    const std::string key = reflectKey(info.argument(1));
+    Runtime::VM* vm = Runtime::VM::current();
+    // Through the VM: a setter must run, and on the receiver
+    bool result = vm ? vm->setMember(target, key, info.argument(2), receiver)
+                     : target->set(key, info.argument(2));
     return Runtime::Value::boolean(result);
 }
 

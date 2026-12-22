@@ -183,6 +183,12 @@ enum class Opcode : uint8 {
     OP_SUPER_SET,         // [this, base, key, value] -> [value]: super[key] = value (a setter
                           // on base runs with this; otherwise the property is set on this)
 
+    OP_FRESH_BINDINGS,    // u16 slot: closures over the locals from slot on keep the current
+                          // values; later ones share new variables (each turn of for (let ...))
+    OP_RESUMED,           // u16 locals: [value] -> [value, false] after a yield; when return()
+                          // resumed the generator: [value, true], temporaries above locals dropped
+    OP_ITERATOR_CLOSE,    // [iterator] -> []: its return() runs unless it is done
+
     // End marker
     OP_END
 };

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/proxy.hpp"
 #include "runtime/async/async_function.hpp"
 #include "runtime/execution/global_object.hpp"
 #include "builtins/console.hpp"
@@ -390,6 +391,7 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
 // Drops everything a failed run left behind: frames, stack values (closing
 // any upvalues over them) and exception handlers.
 void VM::unwindTo(size_t depth, size_t stackSize, size_t handlerCount) {
+    if (!isYielding_ && !terminationRequested_) closeDroppedIterators(stackSize);
     while (callDepth() > depth) popCallFrame();
     if (stack_.size() > stackSize) {
         closeUpvalues(stack_.data() + stackSize);
@@ -497,6 +499,7 @@ void VM::throwValue(Value exception) {
         std::fprintf(stderr, "[JS caught] %s\n", text.substr(0, 1500).c_str());
     }
 
+    closeDroppedIterators(handler.stackLevel);
     while (callDepth() > handler.callStackLevel) popCallFrame();
     if (stack_.size() > handler.stackLevel) {
         closeUpvalues(stack_.data() + handler.stackLevel);
@@ -1183,14 +1186,18 @@ void VM::dispatch(Opcode op) {
             uint8_t delegate = readByte();  // 1 = yield*, 0 = yield
             
             if (currentGenerator_) {
+                if (delegate) {
+                    // yield*: the inner iterator's values pass through until
+                    // it is done; its result is the expression's value
+                    Value first;
+                    if (!startDelegate(currentGenerator_, yielded, first)) {
+                        push(first);
+                        break;
+                    }
+                    yielded = first;
+                }
                 // Exit run loop (will be resumed by next() call)
                 suspendGenerator(yielded);
-
-                if (delegate) {
-                    // yield* — yieldedValue_ already holds the inner iterator.
-                    // The generator's next() method detects this as an iterable
-                    // and drains it before resuming the outer generator.
-                }
             } else {
                 // Not in generator context - just push value back (fallback)
                 push(yielded);
@@ -1231,6 +1238,31 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_GET_ITERATOR: {
             Value iterable = pop();
             push(makeIterator(iterable));
+            break;
+        }
+
+        case Opcode::OP_ITERATOR_CLOSE: {
+            Value iterator = pop();
+            closeIterator(iterator);
+            break;
+        }
+
+        case Opcode::OP_FRESH_BINDINGS: {
+            const uint16_t slot = readShort();
+            if (!openUpvalues_.empty()) closeUpvalues(stack_.data() + currentFrame().slotBase + slot);
+            break;
+        }
+
+        case Opcode::OP_RESUMED: {
+            const uint16_t locals = readShort();
+            const bool returning = pendingResumeReturn_;
+            pendingResumeReturn_ = false;
+            if (returning) {
+                Value value = pop();
+                stack_.resize(currentFrame().slotBase + locals);
+                push(value);
+            }
+            push(Value::boolean(returning));
             break;
         }
 
@@ -2754,9 +2786,7 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
     }
     if (target.isObject()) {
         Object* obj = target.asObject();
-        if (obj->objectType() == ObjectType::Proxy || obj->isCallableProxy()) {
-            return obj->get(name);
-        }
+        if (obj->isAnyProxy()) return Proxy::getThrough(obj, name, receiver);
         if (obj->isArray() && name == "length") {
             return Value::number(static_cast<double>(obj->length()));
         }
@@ -2818,7 +2848,12 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
 // runs with the receiver as `this`. False when nothing on the chain has it.
 bool VM::readProperty(Object* holder, const Value& receiver, const std::string& name, Value& out) {
     const PropertyDescriptor* accessor = nullptr;
-    if (!holder->lookupProperty(name, out, accessor)) return false;
+    Object* proxy = nullptr;
+    if (!holder->lookupProperty(name, out, accessor, &proxy)) {
+        if (!proxy) return false;
+        out = Proxy::getThrough(proxy, name, receiver);
+        return true;
+    }
     if (!accessor) return true;
     out = accessor->getter.isObject() && accessor->getter.asObject()->isFunction()
         ? executeCallback(static_cast<Function*>(accessor->getter.asObject()), receiver, {})
@@ -2859,6 +2894,50 @@ Value VM::getElement(const Value& target, const Value& key) {
     setElement(thisValue, Value::string(collectable(new String(name))), value);
 }
 
+// OrdinarySet(target, name, value, receiver): what is found on `target` decides
+// (a proxy, a setter, a read-only property), the receiver gets the value
+bool VM::setMember(Object* target, const std::string& name, const Value& value, const Value& receiver) {
+    if (target->isAnyProxy()) return Proxy::setThrough(target, name, value, receiver);
+    Value existing;
+    const PropertyDescriptor* accessor = nullptr;
+    Object* proxy = nullptr;
+    if (target->lookupProperty(name, existing, accessor, &proxy)) {
+        if (accessor) {
+            if (!accessor->setter.isObject() || !accessor->setter.asObject()->isFunction()) return false;
+            executeCallback(static_cast<Function*>(accessor->setter.asObject()), receiver, {value});
+            return true;
+        }
+        for (Object* o = target; o; o = o->prototype()) {
+            auto own = o->getOwnPropertyDescriptor(name);
+            if (own && !own->isWritable()) return false;
+            if (own) break;
+        }
+    } else if (proxy) {
+        return Proxy::setThrough(proxy, name, value, receiver);
+    }
+    if (!receiver.isObject()) return false;
+    // A proxy as the receiver defines the property on what it stands for
+    Object* destination = receiver.asObject();
+    while (destination->isAnyProxy()) {
+        Proxy* standIn = Proxy::from(destination);
+        if (!standIn) return destination->set(name, value);
+        destination = standIn->target();
+        if (!destination) return false;
+    }
+    if (destination->isArray() && name == "length") {
+        setProperty(Value::object(destination), name, value);
+        return true;
+    }
+    auto own = destination->getOwnPropertyDescriptor(name);
+    if (own && own->isAccessorDescriptor()) return false;
+    uint32_t index;
+    if (!name.empty() && name[0] >= '0' && name[0] <= '9' &&
+        toArrayIndex(Value::string(collectable(new String(name))), index)) {
+        return destination->set(index, value);
+    }
+    return destination->set(name, value);
+}
+
 void VM::setProperty(const Value& target, const std::string& name, const Value& value) {
     if (!target.isObject() || target.isBigInt()) {
         if (target.isNull() || target.isUndefined()) {
@@ -2868,10 +2947,16 @@ void VM::setProperty(const Value& target, const std::string& name, const Value& 
         return;
     }
     Object* obj = target.asObject();
-    if (obj->objectType() != ObjectType::Proxy && !obj->isCallableProxy()) {
+    if (!obj->isAnyProxy()) {
         Value existing;
         const PropertyDescriptor* accessor = nullptr;
-        if (obj->lookupProperty(name, existing, accessor) && accessor) {
+        Object* proxy = nullptr;
+        const bool found = obj->lookupProperty(name, existing, accessor, &proxy);
+        if (proxy && !isPrivateKey(name) && !(obj->isArray() && name == "length")) {
+            Proxy::setThrough(proxy, name, value, target);
+            return;
+        }
+        if (found && accessor) {
             if (accessor->setter.isObject() && accessor->setter.asObject()->isFunction()) {
                 executeCallback(static_cast<Function*>(accessor->setter.asObject()), target, {value});
             }
@@ -2899,6 +2984,17 @@ void VM::setElement(const Value& target, const Value& key, const Value& value) {
     if (target.isObject() && target.asObject()->objectType() != ObjectType::Proxy &&
         toArrayIndex(key, index)) {
         Object* obj = target.asObject();
+        if (Object::proxyPrototypesInUse()) {
+            Value existing;
+            const PropertyDescriptor* accessor = nullptr;
+            Object* proxy = nullptr;
+            const std::string name = std::to_string(index);
+            obj->lookupProperty(name, existing, accessor, &proxy);
+            if (proxy) {
+                Proxy::setThrough(proxy, name, value, target);
+                return;
+            }
+        }
         obj->set(index, value);
         return;
     }
@@ -3011,6 +3107,8 @@ bool VM::iteratorStep(const Value& iterator, Value& value) {
             break;
         }
         case IteratorState::Kind::Protocol: {
+            // Done if next() throws: such an iterator is not closed
+            state->done_ = true;
             const Value& next = state->nextMethod_;
             if (!next.isObject() || !next.asObject()->isFunction()) {
                 throw std::runtime_error("Iterator has no next() method");
@@ -3021,6 +3119,7 @@ bool VM::iteratorStep(const Value& iterator, Value& value) {
             }
             if (getProperty(result, "done").isTruthy()) break;
             value = getProperty(result, "value");
+            state->done_ = false;
             return true;
         }
     }
@@ -3098,17 +3197,136 @@ void VM::shrinkHeapIfNeeded() {
     }
 }
 
+// IteratorClose: an iterator left before its end gets its return() called
+void VM::closeIterator(const Value& iterator) {
+    auto* state = iterator.isObject() ? dynamic_cast<IteratorState*>(iterator.asObject()) : nullptr;
+    if (!state || state->done_ || state->kind_ != IteratorState::Kind::Protocol) return;
+    state->done_ = true;
+    Value method = getProperty(state->source_, "return");
+    if (isNullish(method)) return;
+    if (!method.isObject() || !method.asObject()->isFunction()) {
+        throw std::runtime_error("iterator.return is not a function");
+    }
+    Value result = executeCallback(static_cast<Function*>(method.asObject()), state->source_, {});
+    if (!result.isObject()) throw std::runtime_error("Result of iterator.return() is not an object");
+}
+
+// An exception leaves the stack values from `stackSize` on behind: closes
+// the iterators of the loops among them. The exception itself goes on, so
+// errors of their return() methods are dropped.
+void VM::closeDroppedIterators(size_t stackSize) {
+    std::vector<Value> open;
+    for (size_t i = stack_.size(); i-- > stackSize;) {
+        if (!stack_[i].isObject() || stack_[i].asObject()->objectType() != ObjectType::Ordinary) continue;
+        auto* state = dynamic_cast<IteratorState*>(stack_[i].asObject());
+        if (state && !state->done_ && state->kind_ == IteratorState::Kind::Protocol) open.push_back(stack_[i]);
+    }
+    for (const Value& iterator : open) {
+        try {
+            closeIterator(iterator);
+        } catch (const SecurityError&) {
+            throw;
+        } catch (const std::exception&) {
+        }
+    }
+}
+
+// A result object of a delegate's method: true and its value while it goes
+// on. The iterators of async generators answer with settled promises.
+static Object* delegateResult(Value result) {
+    if (auto* promise = result.isObject() ? dynamic_cast<Promise*>(result.asObject()) : nullptr) {
+        if (promise->state() == PromiseState::Rejected) throw ThrownException(promise->result());
+        result = promise->result();
+    }
+    if (!result.isObject()) throw std::runtime_error("Iterator result " + describeForError(result) + " is not an object");
+    return result.asObject();
+}
+
+// Begins yield*: true with the first value to yield, false with the result
+// when the inner iterator was done at once
+bool VM::startDelegate(GeneratorFrame* frame, const Value& iterable, Value& value) {
+    if (isNullish(iterable)) throw std::runtime_error(describeForError(iterable) + " is not iterable");
+    Value factory = getProperty(iterable, symbolPropertyKey(WellKnownSymbols::Iterator));
+    if (isNullish(factory)) factory = getProperty(iterable, symbolPropertyKey(WellKnownSymbols::AsyncIterator));
+    if (!factory.isObject() || !factory.asObject()->isFunction()) {
+        throw std::runtime_error(describeForError(iterable) + " is not iterable");
+    }
+    Value iterator = executeCallback(static_cast<Function*>(factory.asObject()), iterable, {});
+    if (!iterator.isObject()) throw std::runtime_error("Result of the Symbol.iterator method is not an object");
+    frame->delegate = iterator;
+    frame->delegateNext = getProperty(iterator, "next");
+    frame->delegating = true;
+    if (frame->owner) {
+        frame->owner->gcWrite(frame->delegate);
+        frame->owner->gcWrite(frame->delegateNext);
+    }
+    Resume kind = Resume::Next;
+    if (stepDelegate(frame, kind, value)) return true;
+    if (kind == Resume::Throw) throw ThrownException(value);
+    return false;
+}
+
+// Passes a resumption of a generator paused in yield* to the inner iterator
+// (ECMA-262 15.5.5). True: `value` is what it yields next. False: the
+// generator itself resumes with `kind` and `value`.
+bool VM::stepDelegate(GeneratorFrame* frame, Resume& kind, Value& value) {
+    const Value inner = frame->delegate;
+    auto finish = [&] {
+        frame->delegating = false;
+        frame->delegate = Value::undefined();
+        frame->delegateNext = Value::undefined();
+    };
+    try {
+        Value method = kind == Resume::Next ? frame->delegateNext
+                       : getProperty(inner, kind == Resume::Throw ? "throw" : "return");
+        if (kind != Resume::Next && isNullish(method)) {
+            if (kind == Resume::Return) {
+                finish();
+                return false;
+            }
+            Value close = getProperty(inner, "return");
+            if (close.isObject() && close.asObject()->isFunction()) {
+                executeCallback(static_cast<Function*>(close.asObject()), inner, {});
+            }
+            throw std::runtime_error("The iterator does not provide a 'throw' method");
+        }
+        if (!method.isObject() || !method.asObject()->isFunction()) {
+            throw std::runtime_error("Iterator method is not a function");
+        }
+        Value result = Value::object(delegateResult(
+            executeCallback(static_cast<Function*>(method.asObject()), inner, {value})));
+        const bool done = getProperty(result, "done").toBoolean();
+        value = getProperty(result, "value");
+        if (!done) return true;
+        finish();
+        if (kind == Resume::Throw) kind = Resume::Next;   // caught inside
+        return false;
+    } catch (const SecurityError&) {
+        throw;
+    } catch (const ThrownException& e) {
+        value = e.value();
+    } catch (const JSError& e) {
+        value = makeError(e.type(), e.what());
+    } catch (const std::runtime_error& e) {
+        value = makeError("TypeError", e.what());
+    }
+    finish();
+    kind = Resume::Throw;
+    return false;
+}
+
 Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vector<Value>& args,
-                          bool isThrow) {
+                          Resume kind) {
     // Its own body (or something it called) resumes it: the frame is in use
     if (frame && frame->isRunning) throw JSError("TypeError", "Generator is already running");
     if (!frame || frame->isCompleted) {
-        if (isThrow) throw ThrownException(yieldVal);
-        return Value::undefined();
+        if (kind == Resume::Throw) throw ThrownException(yieldVal);
+        return kind == Resume::Return ? yieldVal : Value::undefined();
     }
-    if (isThrow && !frame->isStarted) {
-        // Thrown into before it ever ran: the body never starts
+    if (kind != Resume::Next && !frame->isStarted) {
+        // Ended before it ever ran: the body never starts
         frame->isCompleted = true;
+        if (kind == Resume::Return) return yieldVal;
         throw ThrownException(yieldVal);
     }
 
@@ -3117,6 +3335,8 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
         GeneratorFrame& frame;
         ~Running() { frame.isRunning = false; }
     } running{*frame};
+
+    if (frame->delegating && stepDelegate(frame, kind, yieldVal)) return yieldVal;
 
     VM* previousVM = currentVM_;
     currentVM_ = this;
@@ -3170,7 +3390,8 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
             exceptionHandlers_.push_back(handler);
         }
         frame->savedHandlers.clear();
-        if (isThrow) {
+        pendingResumeReturn_ = kind == Resume::Return;
+        if (kind == Resume::Throw) {
             pendingResumeThrow_ = true;
             pendingResumeValue_ = yieldVal;
         } else {
@@ -3189,6 +3410,7 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
         run();
     } catch (...) {
         pendingResumeThrow_ = false;
+        pendingResumeReturn_ = false;
         frame->isCompleted = true;
         frame->savedStack.clear();
         unwindTo(savedDepth, base, savedHandlers);
@@ -3320,7 +3542,7 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
     Promise* promise = state->promise;
     Value result;
     Value thrown;
-    if (!catchAsValue(this, [&] { result = resumeGenerator(&state->frame, value, state->args, isThrow); }, thrown)) {
+    if (!catchAsValue(this, [&] { result = resumeGenerator(&state->frame, value, state->args, isThrow ? Resume::Throw : Resume::Next); }, thrown)) {
         state->finish();
         promise->reject(thrown);
         return;
@@ -3352,6 +3574,8 @@ void GeneratorFrame::trace(Tracer& tracer) const {
     tracer.cell(function);
     tracer.values(savedStack);
     tracer.value(thisValue);
+    tracer.value(delegate);
+    tracer.value(delegateNext);
     for (const auto& u : savedUpvalues) tracer.cell(u.second);
 }
 

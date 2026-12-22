@@ -61,9 +61,21 @@ public:
     bool isRevoked() const { return revoked_; }
     void revoke() { revoked_ = true; target_ = nullptr; handler_ = nullptr; }
 
-    Value get(const std::string& key) const override;
+    Value get(const std::string& key) const override {
+        return getFor(key, Value::object(const_cast<Proxy*>(this)));
+    }
     Value get(uint32_t index) const override { return get(std::to_string(index)); }
-    bool set(const std::string& key, Value value) override;
+    bool set(const std::string& key, Value value) override { return setFor(key, value, Value::object(this)); }
+    // [[Get]]/[[Set]] on behalf of `receiver`: the object the script named,
+    // which inherits from this proxy or is the proxy itself
+    Value getFor(const std::string& key, const Value& receiver) const;
+    bool setFor(const std::string& key, const Value& value, const Value& receiver);
+    // The script proxy behind an object for which isAnyProxy() holds; null
+    // for the page's own live objects (dataset, style), which only answer
+    // get/set themselves
+    static Proxy* from(Object* object);
+    static Value getThrough(Object* object, const std::string& key, const Value& receiver);
+    static bool setThrough(Object* object, const std::string& key, const Value& value, const Value& receiver);
     bool set(uint32_t index, Value value) override { return set(std::to_string(index), value); }
     bool has(const std::string& key) const override;
     bool has(uint32_t index) const override { return has(std::to_string(index)); }

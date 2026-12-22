@@ -541,3 +541,42 @@ TEST_F(LanguageGaps, MethodsAreNotConstructors) {
                   "'prototype' in o.k,'prototype' in C.prototype.gen].join();"),
               "TypeError,TypeError,TypeError,TypeError,TypeError,made,made,false,true");
 }
+
+TEST_F(LanguageGaps, ProxyOnThePrototypeChain) {
+    EXPECT_EQ(run("var V={a:1,m(){return this.a}}, o=Object.create(new Proxy(V,{get:(t,k)=>t[k],"
+                  "set(t,k,v){t[k]=v;return true},has:(t,k)=>k in t}));"
+                  "o.b=5; o[3]=7; r=[o.a,o.m(),'a' in o,V.b,V[3],Object.keys(o).length].join();"),
+              "1,1,true,5,7,0");
+    EXPECT_EQ(run("class A{static s(){return 'S'}} class B extends (new Proxy(A,{})){}"
+                  "r=B.s()+(new B instanceof A);"), "Strue");
+    EXPECT_EQ(run("var l; var o={set x(v){l=v+','+(this===q)}}, q={}; Reflect.set(o,'x',5,q); r=l;"), "5,true");
+}
+
+TEST_F(LanguageGaps, ArrayMethodsChangeProxiedArrays) {
+    EXPECT_EQ(run("var a=[3,1,2], p=new Proxy(a,{}); p.push(9); p.sort(); p.shift(); p.unshift(0); p.splice(1,1);"
+                  "p.reverse(); r=a.join()+JSON.stringify(p)+p.pop()+a.length;"), "9,3,0[9,3,0]02");
+    EXPECT_EQ(run("var o={length:0}; Array.prototype.push.call(o,'a','b'); r=JSON.stringify(o);"),
+              "{\"0\":\"a\",\"1\":\"b\",\"length\":2}");
+}
+
+TEST_F(LanguageGaps, EachTurnOfALetLoopHasItsOwnVariable) {
+    EXPECT_EQ(run("var f=[]; for(let i=0;i<4;i++){ if(i==1) continue; f.push(()=>i); } r=f.map(g=>g()).join();"), "0,2,3");
+    EXPECT_EQ(run("var f=[]; for(let i=0;i<6;i++){ f.push(()=>i); i++; } r=f.map(g=>g()).join();"), "1,3,5");
+    EXPECT_EQ(run("var f=[]; a:for(let i=0;i<2;i++) for(let j=0;j<3;j++){ f.push(()=>i*10+j); if(j) continue a; }"
+                  "r=f.map(g=>g()).join();"), "0,1,10,11");
+}
+
+TEST_F(LanguageGaps, YieldStarDelegates) {
+    EXPECT_EQ(run("function* i(){ var x=yield 1; return x*2 } function* o(){ var v=yield* i(); yield* [v,5]; }"
+                  "var g=o(); r=[g.next().value,g.next(4).value,g.next().value,g.next().done].join();"), "1,8,5,true");
+    EXPECT_EQ(run("function* i(){ try{yield 1}catch(e){yield 'in '+e} } function* o(){ yield* i() }"
+                  "var g=o(); g.next(); r=g.throw('X').value;"), "in X");
+}
+
+TEST_F(LanguageGaps, ReturnRunsFinallyAndLoopsCloseIterators) {
+    EXPECT_EQ(run("var l=[]; function* g(){ try{ l.push(1+(yield 1)) }finally{ l.push('f') } }"
+                  "var i=g(); i.next(); r=JSON.stringify(i.return(9))+l.join();"), "{\"value\":9,\"done\":true}f");
+    EXPECT_EQ(run("var l=[]; var it={[Symbol.iterator]:()=>({next:()=>({value:1,done:false}),return(){l.push('c');return {}}})};"
+                  "for(var x of it) break; try{ for(x of it) throw 'e' }catch(e){ l.push(e) }"
+                  "(function(){ for(var y of it) return 5 })(); r=l.join();"), "c,c,e,c");
+}
