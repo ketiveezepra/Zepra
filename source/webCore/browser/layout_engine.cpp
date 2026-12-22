@@ -402,6 +402,11 @@ bool clipsContent(const LayoutBox& box) {
     return clipsAxis(box.overflowX) || clipsAxis(box.overflowY);
 }
 
+bool takesPointerAt(const LayoutBox& box, float x, float y) {
+    return !box.pointerEventsNone && !box.visibilityHidden && x >= box.screenX && x < box.screenX + box.width &&
+           y >= box.screenY && y < box.screenY + box.height;
+}
+
 bool isScrollContainer(const LayoutBox& box) {
     return clipsContent(box) && !(box.overflowX == kOverflowClip && box.overflowY == kOverflowClip);
 }
@@ -2022,6 +2027,73 @@ std::vector<const LayoutBox*> fixedBoxesInPaintOrder(const LayoutBox& root) {
     return out;
 }
 
+namespace {
+
+bool containsPoint(const LayoutBox& box, float x, float y) {
+    return x >= box.screenX && x < box.screenX + box.width && y >= box.screenY && y < box.screenY + box.height;
+}
+
+struct HitLayer {
+    const LayoutBox* box;
+    bool context;
+};
+
+// The layered descendants `box`'s stacking context holds (LayerWalk's, from
+// where they were last placed), less those clipped away at the point
+void collectHitLayers(const LayoutBox& box, float x, float y, std::vector<HitLayer>& out) {
+    if (clipsContent(box) && !containsPoint(box, x, y)) return;
+    const bool items = box.type == LayoutType::Flex || box.type == LayoutType::Grid;
+    for (const LayoutBox& child : box.children) {
+        if (child.type == LayoutType::None || child.positionType == 3) continue;
+        const bool context = startsContext(child, items);
+        if (isLayered(child, box)) out.push_back({&child, context});
+        if (!context) collectHitLayers(child, x, y, out);
+    }
+}
+
+void collectFixedLayers(const LayoutBox& box, std::vector<HitLayer>& out) {
+    for (const LayoutBox& child : box.children) {
+        if (child.type == LayoutType::None) continue;
+        if (child.positionType == 3) out.push_back({&child, true});
+        collectFixedLayers(child, out);
+    }
+}
+
+// paintChildBoxes backwards: what paints last is on top, and hit first
+const LayoutBox* hitBox(const LayoutBox& box, float x, float y, bool context, bool root) {
+    // A transformed box is hit where it appears: the point is taken back to
+    // where the box and its content were laid out
+    if (!toBoxSpace(box, x, y)) return nullptr;
+    std::vector<HitLayer> layers;
+    if (context) {
+        collectHitLayers(box, x, y, layers);
+        if (root) collectFixedLayers(box, layers);
+        std::stable_sort(layers.begin(), layers.end(),
+                         [](const HitLayer& a, const HitLayer& b) { return layerZ(*a.box) < layerZ(*b.box); });
+    }
+    auto layer = layers.rbegin();
+    for (; layer != layers.rend() && layerZ(*layer->box) >= 0; ++layer) {
+        if (const LayoutBox* hit = hitBox(*layer->box, x, y, layer->context, false)) return hit;
+    }
+    // A clipping box's content is only visible (and hit) inside it
+    if (!clipsContent(box) || containsPoint(box, x, y)) {
+        for (auto child = box.children.rbegin(); child != box.children.rend(); ++child) {
+            if (child->type == LayoutType::None || isLayered(*child, box)) continue;
+            if (const LayoutBox* hit = hitBox(*child, x, y, startsContext(*child, false), false)) return hit;
+        }
+    }
+    for (; layer != layers.rend(); ++layer) {
+        if (const LayoutBox* hit = hitBox(*layer->box, x, y, layer->context, false)) return hit;
+    }
+    return takesPointerAt(box, x, y) ? &box : nullptr;
+}
+
+} // namespace
+
+const LayoutBox* boxAtPoint(const LayoutBox& root, float x, float y) {
+    return hitBox(root, x, y, true, true);
+}
+
 static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY, float viewportHeight, float scrollY);
 
 namespace {
@@ -2522,7 +2594,7 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
                 drawLine(drawText.substr(tl.start, tl.length), screenX + tl.x,
                          screenY + tl.y + box.fontSize + box.halfLeadingShift(), tl.width);
                 // Each line is its own link area
-                if (box.isLink && !box.href.empty() && s_register_link) {
+                if (box.isLink && !box.pointerEventsNone && !box.href.empty() && s_register_link) {
                     float lx = screenX + tl.x, ly = screenY + tl.y, lw = tl.width, lh = box.lineBoxHeight();
                     if (insideClip(lx, ly, lw, lh)) s_register_link(lx, ly, lw, lh, box.href, box.target);
                 }
@@ -2532,7 +2604,7 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         }
         
         // Register link hit box
-        if (!wrapped && box.isLink && !box.href.empty() && s_register_link) {
+        if (!wrapped && box.isLink && !box.pointerEventsNone && !box.href.empty() && s_register_link) {
             float lx = screenX, ly = screenY, lw = box.width, lh = box.height;
             if (insideClip(lx, ly, lw, lh)) s_register_link(lx, ly, lw, lh, box.href, box.target);
         }

@@ -243,6 +243,7 @@ if(USE_NXRENDER)
         source/integration/crash_log.cpp
         source/integration/downloads.cpp
         source/integration/updater.cpp
+        source/integration/account.cpp
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
@@ -345,6 +346,7 @@ else()
         source/integration/crash_log.cpp
         source/integration/downloads.cpp
         source/integration/updater.cpp
+        source/integration/account.cpp
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp

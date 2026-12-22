@@ -211,6 +211,9 @@ struct LayoutBox {
     
     // Opacity (0.0 = transparent, 1.0 = opaque)
     float opacity = 1.0f;
+
+    // pointer-events: none: presses go to what is behind the box
+    bool pointerEventsNone = false;
     
     // The box's transform functions (CSS Transforms: the translate, rotate
     // and scale properties' first, then `transform`; "" for none) and its
@@ -442,6 +445,11 @@ enum : int { kOverflowVisible = 0, kOverflowHidden = 1, kOverflowScroll = 2, kOv
 /// Whether the box clips its content to its padding box: an element's block
 /// box whose overflow is not visible (text runs and inline boxes never clip)
 bool clipsContent(const LayoutBox& box);
+
+/// Whether a press at the point (in the box's own space, toBoxSpace) lands on
+/// the box itself: not with pointer-events: none or visibility: hidden. Its
+/// children are asked first, each with its own value.
+bool takesPointerAt(const LayoutBox& box, float x, float y);
 
 /// Whether the box is a scroll container (CSS Overflow 3, 2): it clips and
 /// is not `overflow: clip`. Scripts can scroll every one; the user only
@@ -790,9 +798,13 @@ void setTransformCallbacks(void (*push_transform)(const float matrix[6]), void (
 void setBackdropBlurCallback(void (*backdrop_blur)(float x, float y, float w, float h, float radius, float blur));
 
 /// The position: fixed boxes under `root`, in paint order (bottom first:
-/// by z-index, then tree order). Hit testing checks them, last first,
-/// before the rest of the tree, since they paint on top of it.
+/// by z-index, then tree order).
 std::vector<const LayoutBox*> fixedBoxesInPaintOrder(const LayoutBox& root);
+
+/// The topmost box a press at the point lands on, from where the boxes were
+/// last placed: paint order backwards (z-index, stacking contexts, clips and
+/// transforms as paintBox has them). Null where there is none.
+const LayoutBox* boxAtPoint(const LayoutBox& root, float x, float y);
 
 /**
  * @brief Calculate text width using current font

@@ -23,6 +23,7 @@ extern char** environ;
 namespace UD = ZepraBrowser::UserData;
 namespace DL = ZepraBrowser::Downloads;
 namespace UP = ZepraBrowser::Updates;
+namespace AC = ZepraBrowser::Account;
 
 void onNewTab();
 void onSelectTab(int tabId);
@@ -45,6 +46,7 @@ static uint64_t g_seenDownloadsVersion = 0;   // the downloads list as last seen
 static auto g_historySavedAt = std::chrono::steady_clock::now();
 static std::unique_ptr<UP::Updater> g_updater;   // null until initUserData
 static std::string g_updatesDir;
+static std::unique_ptr<AC::Account> g_account;   // null until initUserData
 static auto g_updateCheckedAt = std::chrono::steady_clock::now();
 
 static void saveSettings() {
@@ -104,6 +106,42 @@ static DL::RangeResponse fetchDownloadRange(const std::string& url, int64_t from
     return out;
 }
 
+// The account's requests: no cookies, since the tokens say who asks, and
+// never through httpRequest(), whose log and DevTools records would keep them
+static AC::Response sendAccountRequest(const std::string& url, const std::string& form, const std::string& bearer) {
+    AC::Response out;
+    try {
+        Zepra::Networking::HttpClientConfig config;
+        config.connectTimeoutMs = 15000;
+        config.readTimeoutMs = 30000;
+        config.followRedirects = false;   // a token goes to the account service only
+        config.verifySsl = true;
+        config.useCookies = false;
+        config.userAgent = Zepra::Networking::kUserAgent;
+        Zepra::Networking::HttpClient client(config);
+        Zepra::Networking::HttpRequest request(
+            form.empty() ? Zepra::Networking::HttpMethod::GET : Zepra::Networking::HttpMethod::POST, url);
+        request.setHeader("Accept", "application/json");
+        request.setHeader("Accept-Encoding", "identity");
+        if (!bearer.empty()) request.setHeader("Authorization", "Bearer " + bearer);
+        if (!form.empty()) {
+            request.setHeader("Content-Type", "application/x-www-form-urlencoded");
+            request.setBody(form);
+        }
+        auto response = client.send(request);
+        if (response.hasError()) {
+            out.error = response.error();
+            return out;
+        }
+        out.status = response.statusCode();
+        const auto& body = response.body();
+        out.body.assign(body.begin(), body.end());
+    } catch (const std::exception& e) {
+        out.error = e.what();
+    }
+    return out;
+}
+
 static void initUserData() {
     std::string dir = UD::profileDir();
     g_settingsPath = dir + "/settings.ini";
@@ -120,6 +158,13 @@ static void initUserData() {
     std::cout << "[Profile] " << dir << ": " << g_bookmarks.all().size() << " bookmarks, "
               << g_history.all().size() << " history entries, search with "
               << UD::searchEngineById(g_settings.searchEngine).name << std::endl;
+
+    // The Ketivee account (ZEPRA_AUTH_URL in the environment: another account
+    // service, https or on this machine, for development)
+    const char* authOverride = std::getenv("ZEPRA_AUTH_URL");
+    g_account = std::make_unique<AC::Account>(AC::serverUrl(authOverride ? authOverride : ""), dir + "/account.ini",
+                                              sendAccountRequest);
+    g_account->load();
 
     // Updates: the App Store on NeolyxOS, the update manifest elsewhere
     // (ZEPRA_UPDATE_URL in the environment overrides the built-in address)
@@ -843,6 +888,88 @@ static float drawHelpPanel(float x, float y, float w) {
     return y + 20 - y0;
 }
 
+// -- Account -------------------------------------------------------------------
+
+static void startAccountSignIn(bool signUp) {
+    if (!g_account) return;
+    std::string url = g_account->begin(signUp);
+    if (url.empty()) return;   // the panel says why
+    closePanel();              // it would cover the page to fill in
+    openNewTab(url);
+}
+
+/// zepra://auth/callback was opened; true when it answers the sign-in the user started
+static bool handleAccountCallback(const std::string& url) {
+    if (!g_account || !g_account->handleCallback(url)) return false;
+    g_leftSidebarVisible = true;
+    openPanel(SidebarPanel::Account);
+    return true;
+}
+
+static float drawAccountPanel(float x, float y, float w) {
+    float y0 = y;
+    AC::State account = g_account ? g_account->state() : AC::State{};
+    auto line = [&](const std::string& s, uint32_t color) {
+        text(fitText(s, w, 12.0f), x, y + 12, color, 12.0f);
+        y += 20;
+    };
+
+    if (account.phase == AC::Phase::SignedIn) {
+        const AC::Profile& who = account.profile;
+        std::string name = who.name.empty() ? who.email : who.name;
+        gfx::circle(x + 24, y + 26, 24, PanelColor::accent);
+        // The first letter, whole when it takes several bytes
+        size_t letterEnd = 1;
+        while (letterEnd < name.size() && ((unsigned char)name[letterEnd] & 0xC0) == 0x80) letterEnd++;
+        std::string letter = name.substr(0, letterEnd);
+        if (letter.size() == 1) letter[0] = (char)std::toupper((unsigned char)letter[0]);
+        text(letter, x + 24 - textWidth(letter, 20.0f) / 2, y + 33, 0xFFFFFF, 20.0f);
+        text(fitText(name, w - 62, 14.0f), x + 62, y + 22, PanelColor::text, 14.0f);
+        text(fitText(who.email, w - 62, 12.0f), x + 62, y + 42, PanelColor::sub, 12.0f);
+        y += 68;
+        float bx = x + panelTextButton(x, y, "Manage account", []() { openNewTab("https://account.ketivee.com"); }) + 8;
+        panelTextButton(bx, y, "Sign out", []() { g_account->signOut(); }, false, true);
+        y += 40;
+        line("Signing out here keeps you signed in on", PanelColor::faint);
+        line("Ketivee websites.", PanelColor::faint);
+        return y - y0;
+    }
+
+    if (account.phase == AC::Phase::SigningIn) {
+        line("Signing in...", PanelColor::sub);
+        return y - y0;
+    }
+    if (account.phase == AC::Phase::WaitingForBrowser) {
+        line("Finish in the Ketivee tab. Zepra signs you in", PanelColor::sub);
+        line("when you are done there.", PanelColor::sub);
+        y += 8;
+        panelTextButton(x, y, "Cancel", []() { g_account->cancel(); });
+        y += 40;
+        return y - y0;
+    }
+
+    line("Use your Ketivee account in Zepra.", PanelColor::text);
+    y += 8;
+    float bx = x + panelTextButton(x, y, "Create account", []() { startAccountSignIn(true); }, true) + 8;
+    panelTextButton(bx, y, "Sign in", []() { startAccountSignIn(false); });
+    y += 40;
+    if (!account.error.empty()) {
+        // Wrapped at spaces
+        std::istringstream words(account.error);
+        std::string word, row;
+        while (words >> word) {
+            std::string longer = row.empty() ? word : row + " " + word;
+            if (!row.empty() && textWidth(longer, 12.0f) > w) {
+                line(row, PanelColor::danger);
+                longer = word;
+            }
+            row = longer;
+        }
+        line(row, PanelColor::danger);
+    }
+    return y - y0;
+}
+
 // -- Panel frame ---------------------------------------------------------------
 
 static const char* panelTitle(SidebarPanel p) {
@@ -852,6 +979,7 @@ static const char* panelTitle(SidebarPanel p) {
         case SidebarPanel::Downloads: return "Downloads";
         case SidebarPanel::Settings: return "Settings";
         case SidebarPanel::Help: return "Help";
+        case SidebarPanel::Account: return "Account";
         default: return "";
     }
 }
@@ -911,6 +1039,7 @@ static void renderPanel() {
         case SidebarPanel::Downloads: g_panelContentHeight = drawDownloadsPanel(cx - 6, top, cw + 12); break;
         case SidebarPanel::Settings: g_panelContentHeight = drawSettingsPanel(cx, top, cw); break;
         case SidebarPanel::Help: g_panelContentHeight = drawHelpPanel(cx, top, cw); break;
+        case SidebarPanel::Account: g_panelContentHeight = drawAccountPanel(cx, top, cw); break;
         case SidebarPanel::SiteInfo: g_panelContentHeight = drawSiteInfoPanel(cx, top, cw); break;
         default: g_panelContentHeight = 0; break;
     }
@@ -1057,8 +1186,8 @@ static void renderRail() {
     if (fresh && !active) gfx::circle(8 + 34, y + 7, 4, PanelColor::accent);
     y += 52;
 
-    // Bottom group: settings, developer tools, help
-    float bottom = (float)g_height - 3 * 48 - 8;
+    // Bottom group: account, settings, developer tools, help
+    float bottom = (float)g_height - 4 * 48 - 8;
     // Web apps between, when there is room
     struct WebApp { const char* icon; const char* label; const char* url; uint32_t color; };
     static const WebApp apps[] = {
@@ -1086,6 +1215,9 @@ static void renderRail() {
         }
     }
     gfx::rect(14, bottom - 6, w - 28, 1, 0xB898AE);
+    railIcon(bottom, "avtar.svg", "Account", g_activeSidebarPanel == SidebarPanel::Account,
+             []() { togglePanel(SidebarPanel::Account); });
+    bottom += 48;
     railIcon(bottom, "settings.svg", "Settings", g_activeSidebarPanel == SidebarPanel::Settings,
              []() { togglePanel(SidebarPanel::Settings); });
     railIcon(bottom + 48, "devtool.svg", "Developer tools (F12)", g_devTools.visible(), []() { g_devTools.toggle(); });

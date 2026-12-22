@@ -482,11 +482,12 @@ if(TARGET webcore)
 endif()
 
 # The browser's own data: settings, search engines, bookmarks, history, downloads
-add_executable(browser_user_data_tests browser_user_data_tests.cpp
+add_executable(browser_user_data_tests browser_user_data_tests.cpp browser_account_tests.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/crash_log.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/downloads.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/updater.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/account.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/page_selection.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/page_find.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/site_info.cpp)
