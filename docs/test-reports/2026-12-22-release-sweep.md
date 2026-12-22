@@ -72,6 +72,8 @@ With the first three, YouTube's search and video pages render.
 ## Still open
 
 - Memory, above.
+- Pauses while memory is cleaned up: with ten sites open the longest was 266 ms (goal: 99 % under 50 ms). The frequent
+  small ones stay under 36 ms; the full ones do not.
 - Find in page, zoom and full screen: the keys are taken but nothing happens.
 - Cookies are not saved to disk, so closing Zepra signs the user out.
 - `Object.freeze` does not protect an array's elements.
