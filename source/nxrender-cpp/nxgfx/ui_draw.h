@@ -176,7 +176,11 @@ namespace UIDrawer {
     // -------------------------------------------------------------------------
     // Password mask helper
     // -------------------------------------------------------------------------
-    std::string maskText(const std::string& text, char maskChar = 0x2022);
+    // One bullet (U+2022) for each UTF-8 character of the text.
+    std::string maskText(const std::string& text);
+
+    // What is drawn left of the cursor; cursorPos is a byte offset into text.
+    std::string textBeforeCursor(const std::string& text, int cursorPos, bool passwordMode);
 
     // -------------------------------------------------------------------------
     // Focus ring (drawn around focused element)

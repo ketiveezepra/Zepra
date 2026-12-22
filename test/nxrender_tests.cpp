@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 #include "nxgfx/color.h"
 #include "nxgfx/primitives.h"
+#include "nxgfx/ui_draw.h"
 #include "core/compositor.h"
 #include "widgets/widget.h"
 #include "widgets/container.h"
@@ -21,6 +22,26 @@
 #include "web/paint/image_loader.h"
 
 using namespace NXRender;
+
+// =========================================================================
+// Password Field Tests
+// =========================================================================
+
+TEST(PasswordField, OneDotForEachCharacter) {
+    EXPECT_EQ(UIDrawer::maskText(""), "");
+    EXPECT_EQ(UIDrawer::maskText("abc"), "\u2022\u2022\u2022");
+    // Two, three and four byte characters are one dot each
+    EXPECT_EQ(UIDrawer::maskText("\u00E9\u20B9\U0001F600"), "\u2022\u2022\u2022");
+}
+
+TEST(PasswordField, CursorIsMeasuredOverTheDots) {
+    EXPECT_EQ(UIDrawer::textBeforeCursor("abc", 0, true), "");
+    EXPECT_EQ(UIDrawer::textBeforeCursor("abc", 2, true), "\u2022\u2022");
+    // Byte offset 2 is just after the two-byte character
+    EXPECT_EQ(UIDrawer::textBeforeCursor("\u00E9b", 2, true), "\u2022");
+    EXPECT_EQ(UIDrawer::textBeforeCursor("abc", 2, false), "ab");
+    EXPECT_EQ(UIDrawer::textBeforeCursor("abc", 9, true), "\u2022\u2022\u2022");
+}
 
 // =========================================================================
 // Color Tests
