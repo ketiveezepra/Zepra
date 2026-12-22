@@ -369,6 +369,7 @@ void ScriptContext::fetchMedia(const std::string& url, std::function<void(nxmedi
     }
     FetchRequest req;
     req.url = url;
+    req.initiator = pageUrl_;
     fetchHandler_(req, [done = std::move(done)](FetchResponse resp) {
         nxmedia::FetchResult r;
         r.status = resp.status;

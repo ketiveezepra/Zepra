@@ -153,7 +153,7 @@ void LazyImageLoader::showFailure(LayoutBox* box, bool background, bool mask, co
     box->color = color;
 }
 
-void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, int tabId) {
+void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, int tabId, const std::string& pageUrl) {
     if (!box || url.empty()) return;
     noteUse(url, tabId);
     CachedTexture cached;
@@ -168,6 +168,7 @@ void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, in
     pending.url = url;
     pending.priority = 0;
     pending.tabId = tabId;
+    pending.pageUrl = pageUrl;
     pending.generation = generation_.load();
     pending.tabGeneration = tabGeneration(tabId);
     pending.background = true;
@@ -177,7 +178,7 @@ void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, in
     pendingCount_++;
 }
 
-void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabId) {
+void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabId, const std::string& pageUrl) {
     if (!box || url.empty()) return;
     noteUse(url, tabId);
     CachedTexture cached;
@@ -192,6 +193,7 @@ void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabI
     pending.url = url;
     pending.priority = 0;
     pending.tabId = tabId;
+    pending.pageUrl = pageUrl;
     pending.generation = generation_.load();
     pending.tabGeneration = tabGeneration(tabId);
     pending.background = true;
@@ -203,7 +205,7 @@ void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabI
 }
 
 void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url, 
-                                  int priority, int tabId) {
+                                  int priority, int tabId, const std::string& pageUrl) {
     if (!box || url.empty()) return;
     noteUse(url, tabId);
     
@@ -226,6 +228,7 @@ void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url,
     pending.url = url;
     pending.priority = priority;
     pending.tabId = tabId;
+    pending.pageUrl = pageUrl;
     pending.generation = generation_.load();
     pending.tabGeneration = tabGeneration(tabId);
     
@@ -242,10 +245,10 @@ void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url,
 }
 
 void LazyImageLoader::queueImageWithViewport(LayoutBox* box, const std::string& url, 
-                                              bool inViewport, int tabId) {
+                                              bool inViewport, int tabId, const std::string& pageUrl) {
     // Viewport images get priority 100, others get 0
     int priority = inViewport ? 100 : 0;
-    queueImage(box, url, priority, tabId);
+    queueImage(box, url, priority, tabId, pageUrl);
 }
 
 uint64_t LazyImageLoader::tabGeneration(int tabId) {
@@ -651,6 +654,7 @@ ImageResult LazyImageLoader::loadImage(const PendingImage& pending) {
             config.verifySsl = true;
             // The page's cookies (a bot check's pass among them) go with it
             config.useCookies = true;
+            config.cookieContext.initiator = pending.pageUrl;
             config.userAgent = Zepra::Networking::kUserAgent;
 
             Zepra::Networking::HttpClient client(config);

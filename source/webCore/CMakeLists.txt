@@ -109,10 +109,9 @@ else()
             target_compile_definitions(webcore PUBLIC USE_ZEPRASCRIPT)
         endif()
         
-        # Link with Networking
-        if(TARGET networking)
-            target_link_libraries(webcore PUBLIC networking)
-        endif()
+        # Link with Networking (document.cookie reads its jar). By name: NXNet
+        # is added after this directory, so if(TARGET) would never see it
+        target_link_libraries(webcore PUBLIC networking)
 
         # NXRender: the Canvas 2D context behind <canvas> (scripting/canvas_bindings.cpp)
         target_link_libraries(webcore PUBLIC nxrender)

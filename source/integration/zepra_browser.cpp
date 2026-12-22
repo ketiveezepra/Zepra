@@ -202,7 +202,8 @@ struct NavigationPost {
     std::string body;
     std::string contentType;
 };
-void onNavigate(const std::string& input, const NavigationPost* post = nullptr);
+/// `initiator`: the URL of the page whose link, form or script asks; empty for the user
+void onNavigate(const std::string& input, const NavigationPost* post = nullptr, const std::string& initiator = {});
 static bool g_mouseDown = false;
 
 // X11 cursors
@@ -469,14 +470,16 @@ static struct PendingSubmission {
     int tabId = -1;
     bool isPost = false;
     NavigationPost post;
+    std::string initiator;   // the page the form is on
 } g_pendingSubmission;
 // A location.href/assign/replace/reload waiting for the end of the script task
 static struct PendingScriptNavigation {
     std::string url;
     int tabId = -1;
+    std::string initiator;   // the page the script is on
 } g_pendingScriptNavigation;
 static void syncPageFocus();
-void openNewTab(const std::string& url, const NavigationPost* post = nullptr);
+void openNewTab(const std::string& url, const NavigationPost* post = nullptr, const std::string& initiator = {});
 
 // Input cursor position (for visual feedback)
 static int g_cursorBlink = 0;
@@ -613,7 +616,13 @@ struct HttpRequestOptions {
     std::string body;
     Zepra::WebCore::ResourceKind kind = Zepra::WebCore::ResourceKind::Other;
     int tabId = -1;   // -1: the active tab
+    std::string initiator;   // the page that asks, empty for the user: decides which cookies go with it
 };
+
+/// The initiator for requests of the page shown now; the browser's own pages act for the user
+static std::string pageInitiator() {
+    return g_currentUrl.rfind("zepra:", 0) == 0 ? std::string() : g_currentUrl;
+}
 
 // Helper to configure client matching previous curl settings
 [[maybe_unused]] static NxHttpClient* createClient() {
@@ -873,6 +882,8 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         config.verifySsl = true;  // reject untrusted or mismatched certificates
         config.userAgent = Zepra::Networking::kUserAgent;
         config.useCookies = true;
+        config.cookieContext.initiator = options.initiator;
+        config.cookieContext.topLevelNavigation = options.kind == Zepra::WebCore::ResourceKind::Document;
         
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(httpMethodFromString(options.method), url);
@@ -956,6 +967,7 @@ static void prefetchResource(const std::string& url, Zepra::WebCore::ResourceKin
     HttpRequestOptions options;
     options.kind = kind;
     options.tabId = tabId;
+    options.initiator = pageInitiator();
     fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority, [url, options, entry] {
         bool skip;
         {
@@ -1025,13 +1037,14 @@ static void fetchAsync(const std::string& url, Zepra::WebCore::ResourceKind kind
     HttpRequestOptions options;
     options.kind = kind;
     options.tabId = tabId;
+    options.initiator = pageInitiator();
     fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority,
                      [url, options, done = std::move(done)] { done(httpRequest(url, options)); });
 }
 
 HttpResponse httpGet(const std::string& url,
                      Zepra::WebCore::ResourceKind kind = Zepra::WebCore::ResourceKind::Other,
-                     int tabId = -1) {
+                     int tabId = -1, const std::string& initiator = {}) {
     HttpResponse prefetched;
     if ((kind == Zepra::WebCore::ResourceKind::Stylesheet || kind == Zepra::WebCore::ResourceKind::Script) &&
         takePrefetched(url, prefetched)) {
@@ -1040,6 +1053,7 @@ HttpResponse httpGet(const std::string& url,
     HttpRequestOptions options;
     options.kind = kind;
     options.tabId = tabId;
+    options.initiator = initiator;
     return httpRequest(url, options);
 }
 
@@ -1472,7 +1486,7 @@ static void loadPageWebFonts() {
     // pumpPageFonts() downloaded the fonts in the background; a source it
     // did not foresee (a face's fallback src) is fetched here
     const std::unordered_map<std::string, HttpResponse>* downloaded = pageFontDownloads();
-    auto fetch = [tabId, downloaded](const std::vector<std::string>& urls) {
+    auto fetch = [tabId, downloaded, initiator = pageInitiator()](const std::vector<std::string>& urls) {
         std::vector<std::future<HttpResponse>> inFlight;
         for (const auto& url : urls) {
             const HttpResponse* have = nullptr;
@@ -1486,10 +1500,11 @@ static void loadPageWebFonts() {
                 inFlight.push_back(ready.get_future());
                 continue;
             }
-            inFlight.push_back(std::async(std::launch::async, [url, tabId] {
+            inFlight.push_back(std::async(std::launch::async, [url, tabId, initiator] {
                 HttpRequestOptions options;
                 options.kind = Zepra::WebCore::ResourceKind::Font;
                 options.tabId = tabId;
+                options.initiator = initiator;
                 return httpRequest(url, options);
             }));
         }
@@ -1523,7 +1538,7 @@ static void setBackgroundImage(LayoutBox* box, const CSSComputedStyle& style) {
     }
     std::string url = ZepraBrowser::cssUrl(style.backgroundImage);
     if (url.empty()) return;
-    ZepraBrowser::g_lazyImageLoader.queueBackground(box, resolveUrl(g_currentUrl, url), g_activeTabId);
+    ZepraBrowser::g_lazyImageLoader.queueBackground(box, resolveUrl(g_currentUrl, url), g_activeTabId, pageInitiator());
 }
 
 // The natural size an SVG states (width/height, else its viewBox), or 0
@@ -1582,7 +1597,7 @@ static void setMaskImage(LayoutBox* box, const CSSComputedStyle& style) {
         }
         return;
     }
-    ZepraBrowser::g_lazyImageLoader.queueMask(box, resolveUrl(g_currentUrl, url), g_activeTabId);
+    ZepraBrowser::g_lazyImageLoader.queueMask(box, resolveUrl(g_currentUrl, url), g_activeTabId, pageInitiator());
 }
 
 // Helper: Polyfill CSS shorthands (background -> background-color, etc.)
@@ -2330,6 +2345,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             options.body = request.body;
             options.kind = request.xhr ? Zepra::WebCore::ResourceKind::Xhr : Zepra::WebCore::ResourceKind::Fetch;
             options.tabId = pageTabId;
+            options.initiator = request.initiator;
             std::string url = resolveUrl(g_currentUrl, request.url);
             std::thread([url, options, done = std::move(done)]() mutable {
                 HttpResponse http = httpRequest(url, options);
@@ -2350,14 +2366,14 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         std::string action = resolveUrl(pageUrl, form.action.empty() ? pageUrl : form.action);
         if (form.method == "post") {
             // The action URL as it is (its query stays), the data in the body
-            g_pendingSubmission = {action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}};
+            g_pendingSubmission = {action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}, pageInitiator()};
             return;
         }
         if (form.method != "get") {
             std::cout << "[Form] " << form.method << " submissions are not supported yet: " << action << std::endl;
             return;
         }
-        g_pendingSubmission = {Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId};
+        g_pendingSubmission = {Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId, false, {}, pageInitiator()};
     });
 
     // location.href = ..., assign/replace/reload load once the script task is
@@ -2374,7 +2390,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             return;
         }
         // replace() has no history entry to replace yet: it loads like assign()
-        g_pendingScriptNavigation = {request.url, pageTabId};
+        g_pendingScriptNavigation = {request.url, pageTabId, pageInitiator()};
     });
 
     // Wire alert/confirm/prompt handlers
@@ -3899,7 +3915,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         imgBox->color = 0xAAAAAA;
                     }
 
-                    ZepraBrowser::g_lazyImageLoader.queueImage(imgBox, src, 0, g_activeTabId);
+                    ZepraBrowser::g_lazyImageLoader.queueImage(imgBox, src, 0, g_activeTabId, pageInitiator());
                 }
                 continue;
             }
@@ -5882,14 +5898,14 @@ void render() {
         PendingSubmission submission = std::move(g_pendingSubmission);
         g_pendingSubmission = {};
         const NavigationPost* post = submission.isPost ? &submission.post : nullptr;
-        if (submission.newTab) openNewTab(submission.url, post);
-        else if (submission.tabId == g_activeTabId) onNavigate(submission.url, post);
+        if (submission.newTab) openNewTab(submission.url, post, submission.initiator);
+        else if (submission.tabId == g_activeTabId) onNavigate(submission.url, post, submission.initiator);
     }
     // A navigation a script asked for during the last script task
     if (!g_pendingScriptNavigation.url.empty()) {
         PendingScriptNavigation navigation = std::move(g_pendingScriptNavigation);
         g_pendingScriptNavigation = {};
-        if (navigation.tabId == g_activeTabId) onNavigate(navigation.url);
+        if (navigation.tabId == g_activeTabId) onNavigate(navigation.url, nullptr, navigation.initiator);
     }
 
     // === LAZY IMAGE LOADER POLL ===
@@ -6383,7 +6399,7 @@ static void saveActiveTabState() {
 }
 
 // Opens a tab, makes it active and loads url in it
-void openNewTab(const std::string& url, const NavigationPost* post) {
+void openNewTab(const std::string& url, const NavigationPost* post, const std::string& initiator) {
     saveActiveTabState();
 
     Tab tab;
@@ -6406,7 +6422,7 @@ void openNewTab(const std::string& url, const NavigationPost* post) {
     g_focusedBox = nullptr;
     Zepra::WebCore::interactionState() = {};
 
-    onNavigate(url, post);
+    onNavigate(url, post, initiator);
 }
 
 void onNewTab() {
@@ -6573,7 +6589,7 @@ static void restoreCrashedSession() {
     saveSession(false, true);
 }
 
-void onNavigate(const std::string& input, const NavigationPost* post) {
+void onNavigate(const std::string& input, const NavigationPost* post, const std::string& initiator) {
     // Parse the input intelligently
     std::string url = parseSmartUrl(input);
     clearPageSelection();
@@ -6676,7 +6692,7 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
         int tabId = g_activeTabId;
         std::optional<NavigationPost> postData;
         if (post) postData = *post;
-        std::thread([url, tabId, postData]() {
+        std::thread([url, tabId, postData, initiator]() {
             // Fetch in background
             HttpResponse resp;
             if (postData) {
@@ -6684,11 +6700,12 @@ void onNavigate(const std::string& input, const NavigationPost* post) {
                 options.method = "POST";
                 options.kind = Zepra::WebCore::ResourceKind::Document;
                 options.tabId = tabId;
+                options.initiator = initiator;
                 options.body = postData->body;
                 options.headers.emplace_back("Content-Type", postData->contentType);
                 resp = httpRequest(url, options);
             } else {
-                resp = httpGet(url, Zepra::WebCore::ResourceKind::Document, tabId);
+                resp = httpGet(url, Zepra::WebCore::ResourceKind::Document, tabId, initiator);
             }
             
             // Prepare data
@@ -6842,10 +6859,10 @@ bool followLinkAt(float mx, float my, float pressX, float pressY) {
                 if (linkBox.target == "_blank") {
                     // Open in new tab
                     std::cout << "[Browser] Opening in new tab: " << targetUrl << std::endl;
-                    openNewTab(targetUrl);
+                    openNewTab(targetUrl, nullptr, pageInitiator());
                 } else {
                     // Open in same window (default or _self)
-                    onNavigate(targetUrl);
+                    onNavigate(targetUrl, nullptr, pageInitiator());
                 }
             }
             return true;
@@ -7926,7 +7943,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         return "";
     });
     ::g_mouseHandler.onNewTab([](const std::string& url) {
-        openNewTab(url.empty() ? ZepraBrowser::UI::kStartPageUrl : url);
+        if (url.empty()) openNewTab(ZepraBrowser::UI::kStartPageUrl);
+        else openNewTab(url, nullptr, pageInitiator());   // a link of the page
     });
     ::g_mouseHandler.onSearch([](const std::string& query) {
         onNavigate(getSearchUrl(query));   // with the chosen search engine

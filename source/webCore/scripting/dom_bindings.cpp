@@ -20,6 +20,7 @@
 #include "css/css_style_declaration.hpp"
 #include "css/css_supports.hpp"
 #include "html/html_parser.hpp"
+#include "networking/cookie_manager.hpp"
 
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/execution/vm.hpp"
@@ -288,6 +289,14 @@ void constant(Object* obj, const std::string& name, double value) {
 
 std::string argString(const FunctionCallInfo& info, size_t index) {
     return info.argument(index).toString();
+}
+
+/// document.cookie on the page `url`: no HttpOnly cookies, in or out
+Zepra::Networking::CookieContext scriptCookies(const std::string& url) {
+    Zepra::Networking::CookieContext context;
+    context.initiator = url;
+    context.script = true;
+    return context;
 }
 
 /// WebIDL unsigned long: NaN and infinities are 0, the rest truncate and
@@ -2608,6 +2617,18 @@ void DOMBindings::installDocumentInterface() {
         }
         return Value::null();
     }));
+    // The page's cookies in the browser's jar, minus HttpOnly ones; what a page
+    // may set is the jar's decision (RFC 6265bis). Only http(s) pages have any.
+    accessor(p, "cookie",
+        on<DOMDocument>("cookie", [this](DOMDocument&, const Info&) {
+            const std::string url = documentUrl();
+            return str(Zepra::Networking::getCookieManager().getCookiesForUrl(url, scriptCookies(url)));
+        }),
+        on<DOMDocument>("cookie", [this](DOMDocument&, const Info& info) {
+            const std::string url = documentUrl();
+            Zepra::Networking::getCookieManager().setCookie(argString(info, 0), url, scriptCookies(url));
+            return Value::undefined();
+        }));
     method(p, "getElementsByName", 1, on<DOMDocument>("getElementsByName", [this](DOMDocument& d, const Info& info) {
         std::string name = argString(info, 0);
         std::vector<DOMElement*> all, found;
@@ -2622,8 +2643,6 @@ void DOMBindings::installDocument(DOMDocument* document) {
     if (!document_) return;
     document_->setMutationSink(customElements_->sink(mutationObservers_.get()));
     Value doc = wrap(document_);
-    // A plain property (cookies are not stored yet)
-    doc.asObject()->set("cookie", str(""));
     vm_->setGlobal("document", doc);
     defineHidden(global_, "document", doc);
 }

@@ -103,6 +103,7 @@ struct FetchRequest {
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
     bool xhr = false;                ///< XMLHttpRequest rather than fetch()
+    std::string initiator;           ///< the page's URL: whose request this is
 };
 
 /**

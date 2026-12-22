@@ -139,6 +139,7 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
 
     FetchRequest fetch;
     fetch.url = url;
+    fetch.initiator = pageUrl_;
     // A data: URL is decoded here and no src fails; both are answered like
     // a load from the network: as a task, never before src= returns
     if (url.empty() || url.compare(0, 5, "data:") == 0) {

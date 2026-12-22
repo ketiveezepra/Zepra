@@ -109,6 +109,14 @@ if(NOT WIN32)
 endif()
 add_test(NAME NxHttpTests COMMAND nxhttp_tests)
 
+# Cookie rules (RFC 6265bis) and the sites they compare
+add_executable(cookie_policy_tests cookie_policy_tests.cpp)
+target_link_libraries(cookie_policy_tests networking GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(cookie_policy_tests pthread)
+endif()
+add_test(NAME CookiePolicyTests COMMAND cookie_policy_tests)
+
 # Test 8: nxcrypto Tests
 add_executable(nxcrypto_tests nxcrypto_tests.cpp)
 target_include_directories(nxcrypto_tests PRIVATE
@@ -530,5 +538,11 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
                  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/crashtest/run_page.sh
                          $<TARGET_FILE:zepra_browser> ${CMAKE_CURRENT_SOURCE_DIR}/crashtest/${page}.html 12)
         set_tests_properties(BrowserCrash.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    endforeach()
+    # Web security rules in the real browser against local servers (also needs python3)
+    foreach(rule cookies)
+        add_test(NAME BrowserSecurity.${rule}
+                 COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/securitytest/${rule}_test.py $<TARGET_FILE:zepra_browser>)
+        set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endforeach()
 endif()

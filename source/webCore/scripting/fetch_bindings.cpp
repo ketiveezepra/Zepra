@@ -382,6 +382,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
             bool ok = catchAsValue(vm_, [&] {
                 req = toFetchRequest(readRequest(vm_, pageUrl_, args[0],
                                                  args.size() > 1 ? args[1] : Value::undefined()));
+                req.initiator = pageUrl_;
             }, thrown);
             if (!ok) {
                 promise->reject(thrown);
@@ -626,6 +627,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 req.url = state->url;
                 req.headers = state->requestHeaders;
                 req.xhr = true;
+                req.initiator = pageUrl_;
                 if (!args.empty() && !args[0].isNullOrUndefined() && req.method != "GET" && req.method != "HEAD") {
                     std::string contentType;
                     extractBody(vm_, args[0], req.body, contentType);

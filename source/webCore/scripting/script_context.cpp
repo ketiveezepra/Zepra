@@ -885,6 +885,7 @@ void ScriptContext::setupWindowGlobals() {
     navObj->set("productSub", Value::string(new String("20030107")));
     navObj->set("vendor", Value::string(new String("")));
     navObj->set("language", Value::string(new String("en-US")));
+    navObj->set("cookieEnabled", Value::boolean(true));
     vm_->setGlobal("navigator", Value::object(navObj));
     
     // 'window' — self-referencing global scope alias
@@ -1138,7 +1139,16 @@ void ScriptContext::setupWindowGlobals() {
     installWebTaskApis(windowObj);
 
     // new Worker(url) (worker_bindings.cpp)
-    workerHost_ = installWorkers(*this, {[this] { return scriptFetcher_; }, [this] { return fetchHandler_; },
+    workerHost_ = installWorkers(*this, {[this] { return scriptFetcher_; },
+                                         [this]() -> FetchHandler {
+                                             // A worker's requests are its page's
+                                             if (!fetchHandler_) return {};
+                                             return [handler = fetchHandler_, page = pageUrl_](const FetchRequest& request, FetchDone done) {
+                                                 FetchRequest own = request;
+                                                 own.initiator = page;
+                                                 handler(own, std::move(done));
+                                             };
+                                         },
                                          [this](const std::function<void()>& task, const char* what) { runTask(task, what); },
                                          [this](ConsoleMessage message) { emitConsole(std::move(message)); }});
 
