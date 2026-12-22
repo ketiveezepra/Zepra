@@ -487,6 +487,7 @@ add_executable(browser_user_data_tests browser_user_data_tests.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/downloads.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/updater.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/page_selection.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/page_find.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/site_info.cpp)
 target_include_directories(browser_user_data_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
                            ${PROJECT_SOURCE_DIR}/source/webCore)

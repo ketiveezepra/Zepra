@@ -24,7 +24,9 @@
 #ifdef Always
 #undef Always
 #endif
+#include <algorithm>
 #include <clocale>
+#include <vector>
 #include <string>
 #include <cstdlib>
 #include <iostream>
@@ -78,7 +80,7 @@ public:
         swa.border_pixel = 0;  // Required for non-default visuals
         swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask | 
                          ButtonPressMask | ButtonReleaseMask | 
-                         PointerMotionMask | StructureNotifyMask;
+                         PointerMotionMask | StructureNotifyMask | PropertyChangeMask;
         
         window_ = XCreateWindow(display_, RootWindow(display_, screen), 0, 0, width, height, 0,
                                 vi->depth, InputOutput, vi->visual, 
@@ -97,6 +99,9 @@ public:
         wmDeleteMessage_ = XInternAtom(display_, "WM_DELETE_WINDOW", False);
         XSetWMProtocols(display_, window_, &wmDeleteMessage_, 1);
         
+        netWmState_ = XInternAtom(display_, "_NET_WM_STATE", False);
+        netWmFullscreen_ = XInternAtom(display_, "_NET_WM_STATE_FULLSCREEN", False);
+
         // XDnd atoms for drag-and-drop
         XdndAware_ = XInternAtom(display_, "XdndAware", False);
         XdndEnter_ = XInternAtom(display_, "XdndEnter", False);
@@ -126,7 +131,7 @@ public:
         // is insufficient with non-default visuals
         XSelectInput(display_, window_, ExposureMask | KeyPressMask | KeyReleaseMask |
                      ButtonPressMask | ButtonReleaseMask |
-                     PointerMotionMask | StructureNotifyMask);
+                     PointerMotionMask | StructureNotifyMask | PropertyChangeMask);
         
         openInputMethod();
 
@@ -197,6 +202,8 @@ public:
                 event.window.width = ev.xconfigure.width;
                 event.window.height = ev.xconfigure.height;
                 NXRender::dispatchEvent(event);
+            } else if (ev.type == PropertyNotify) {
+                if (ev.xproperty.atom == netWmState_) readFullscreen();
             } else if (ev.type == MotionNotify) {
                 Event event;
                 event.type = EventType::MouseMove;
@@ -388,6 +395,37 @@ public:
         }
     }
     
+    bool setFullscreen(bool enabled) override {
+        if (!display_ || !window_) return false;
+        Window root = DefaultRootWindow(display_);
+        if (windowManagerHas(netWmFullscreen_)) {
+            // The window manager does it (EWMH), and tells through _NET_WM_STATE
+            XEvent ask = {};
+            ask.xclient.type = ClientMessage;
+            ask.xclient.window = window_;
+            ask.xclient.message_type = netWmState_;
+            ask.xclient.format = 32;
+            ask.xclient.data.l[0] = enabled ? 1 : 0;   // _NET_WM_STATE_ADD / _REMOVE
+            ask.xclient.data.l[1] = (long)netWmFullscreen_;
+            ask.xclient.data.l[3] = 1;                 // from an application
+            XSendEvent(display_, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &ask);
+        } else {
+            // No window manager: the window takes the screen's size itself
+            XWindowAttributes now;
+            if (enabled && !fullscreen_ && XGetWindowAttributes(display_, window_, &now)) {
+                before_[0] = now.x; before_[1] = now.y; before_[2] = now.width; before_[3] = now.height;
+            }
+            int screen = DefaultScreen(display_);
+            if (enabled) XMoveResizeWindow(display_, window_, 0, 0, DisplayWidth(display_, screen), DisplayHeight(display_, screen));
+            else if (before_[2] > 0) XMoveResizeWindow(display_, window_, before_[0], before_[1], before_[2], before_[3]);
+            fullscreen_ = enabled;
+        }
+        XFlush(display_);
+        return true;
+    }
+
+    bool isFullscreen() const override { return fullscreen_; }
+
     void setTitle(const std::string& title) override {
         if (display_ && window_) {
             XStoreName(display_, window_, title.c_str());
@@ -408,6 +446,34 @@ public:
     }
 
 private:
+    /// The atoms in a window's list property
+    std::vector<Atom> atomsOf(Window window, Atom property) const {
+        std::vector<Atom> atoms;
+        Atom type = 0;
+        int format = 0;
+        unsigned long count = 0, left = 0;
+        unsigned char* data = nullptr;
+        if (XGetWindowProperty(display_, window, property, 0, 1024, False, XA_ATOM, &type, &format, &count, &left, &data) ==
+                Success && data && type == XA_ATOM && format == 32) {
+            const Atom* list = reinterpret_cast<const Atom*>(data);
+            atoms.assign(list, list + count);
+        }
+        if (data) XFree(data);
+        return atoms;
+    }
+    bool windowManagerHas(Atom feature) const {
+        std::vector<Atom> supported = atomsOf(DefaultRootWindow(display_), XInternAtom(display_, "_NET_SUPPORTED", False));
+        return std::find(supported.begin(), supported.end(), feature) != supported.end();
+    }
+    void readFullscreen() {
+        std::vector<Atom> states = atomsOf(window_, netWmState_);
+        fullscreen_ = std::find(states.begin(), states.end(), netWmFullscreen_) != states.end();
+    }
+
+    Atom netWmState_ = 0, netWmFullscreen_ = 0;
+    bool fullscreen_ = false;
+    int before_[4] = {};   // x, y, width, height before full screen, without a window manager
+
     Display* display_ = nullptr;
     Window window_ = 0;
     XIM inputMethod_ = nullptr;
@@ -460,6 +526,7 @@ private:
         // Simplified mapping for common keys
         if (key >= XK_a && key <= XK_z) return (KeyCode)((int)KeyCode::A + (key - XK_a));
         if (key >= XK_A && key <= XK_Z) return (KeyCode)((int)KeyCode::A + (key - XK_A)); // Normalize
+        if (key >= XK_KP_0 && key <= XK_KP_9) return (KeyCode)((int)KeyCode::Num0 + (key - XK_KP_0));
         if (key >= XK_0 && key <= XK_9) return (KeyCode)((int)KeyCode::Num0 + (key - XK_0));
         
         switch (key) {
@@ -510,8 +577,8 @@ private:
             case XK_apostrophe: case XK_quotedbl: return KeyCode::Quote;
             case XK_bracketleft: case XK_braceleft: return KeyCode::LeftBracket;
             case XK_bracketright: case XK_braceright: return KeyCode::RightBracket;
-            case XK_minus: case XK_underscore: return KeyCode::Minus;
-            case XK_equal: case XK_plus: return KeyCode::Equals;
+            case XK_minus: case XK_underscore: case XK_KP_Subtract: return KeyCode::Minus;
+            case XK_equal: case XK_plus: case XK_KP_Add: return KeyCode::Equals;
             case XK_grave: case XK_asciitilde: return KeyCode::Backtick;
             default:
                 return KeyCode::Unknown;

@@ -99,6 +99,7 @@
 #include "crash_log.hpp"
 #include "downloads.hpp"
 #include "updater.hpp"
+#include "page_find.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "version.h"
@@ -195,6 +196,21 @@ static bool g_running = true;
 int g_width = 1920;
 int g_height = 1080;
 static float g_mouseX = 0, g_mouseY = 0;
+
+// Page zoom. The page is laid out, painted and hit-tested in CSS pixels
+// around the content area's top left (x, y); the drawing callbacks turn those
+// into window pixels, and the mouse handlers turn the pointer into them.
+struct PageView {
+    float zoom = 1, x = 0, y = 0;
+    float toWindowX(float px) const { return x + (px - x) * zoom; }
+    float toWindowY(float py) const { return y + (py - y) * zoom; }
+    float toPageX(float wx) const { return x + (wx - x) / zoom; }
+    float toPageY(float wy) const { return y + (wy - y) / zoom; }
+};
+static PageView g_pageView;
+static bool g_clampScroll = false;      // the page may now be shorter than its scroll position
+static bool g_pageFullscreen = false;   // F11: the page has the whole window
+static bool g_topBarRevealed = false;   // ...and the top bar is shown over it
 
 // Forward Declarations
 /// The body of a POST navigation (a form with method="post")
@@ -293,7 +309,6 @@ struct Tab {
     std::string pageContent;
     std::string loadError;
     float scrollY = 0;  // Scroll position per tab
-    float zoomLevel = 1.0f;  // Zoom level (1.0 = 100%)
     
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
@@ -566,6 +581,7 @@ static DOMElement* g_layoutOwner = nullptr;
 
 // Helper to add child (using std::list for stable pointers)
 float textWidth(const std::string& str, float size, const LayoutBox* style);
+static float pageTextWidth(const std::string& str, float size, const LayoutBox* style);
 
 static LayoutBox* addChild(LayoutBox* parent) {
     if (!parent) return nullptr;
@@ -1237,7 +1253,7 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
         case CU::Vw:      return {css.value, LL::Unit::Vw};
         case CU::Vh:      return {css.value, LL::Unit::Vh};
         // Absolute units and the others (ch, ex, vmin, vmax) resolve here
-        default:          return LL::px(css.toPx(16.0f, 16.0f, (float)g_width, (float)g_height, 0));
+        default:          return LL::px(css.toPx(16.0f, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0));
     }
 }
 
@@ -1248,7 +1264,7 @@ static void applyClipRect(ZepraBrowser::LayoutBox* box, const Zepra::WebCore::CS
     if (!box->hasClipRect) return;
     auto px = [&](const Zepra::WebCore::CSSLength& l) {
         if (l.isAuto()) return std::numeric_limits<float>::quiet_NaN();
-        return l.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        return l.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
     };
     box->clipTop = px(style.clipTop);
     box->clipRight = px(style.clipRight);
@@ -2849,8 +2865,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
         box->flexWrap = style.flexWrap;
         box->wrapReverse = style.wrapReverse;
 
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
 
         // justify-content
         switch (style.justifyContent) {
@@ -2882,8 +2898,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
                style.display == DisplayValue::InlineGrid) {
         box->type = LayoutType::Grid;
         using namespace Zepra::WebCore;
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, (float)g_width, (float)g_height, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
         box->gridTemplateColumns = style.gridTemplateColumns;
         box->gridTemplateRows = style.gridTemplateRows;
         box->gridTemplateAreas = style.gridTemplateAreas;
@@ -3574,7 +3590,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->width.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->width = style->width.value;
                             else
-                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, g_width, g_height, 0);
+                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
                         } else {
                             std::string sizeAttr = childElement->getAttribute("size");
                             if (!sizeAttr.empty()) {
@@ -3593,7 +3609,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         // Max-width constraint (e.g. max-width: 90vw)
                         if (!style->maxWidth.isAuto() && style->maxWidth.value > 0) {
                             inputBox->cssMaxWidth = cssToLayout(style->maxWidth);
-                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, g_width, g_height, 0);
+                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
                             if (maxW > 0 && inputBox->width > maxW)
                                 inputBox->width = maxW;
                         }
@@ -3604,7 +3620,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->height.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->height = style->height.value;
                             else
-                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, g_width, g_height, 0);
+                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
                         } else {
                             inputBox->height = inputBox->fontSize + inputBox->paddingTop + inputBox->paddingBottom +
                                                inputBox->borderTop + inputBox->borderBottom;
@@ -3755,9 +3771,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 // As wide as its longest option, as tall as a line
                 float widest = 0;
                 for (DOMElement* option : Zepra::WebCore::selectOptions(childElement)) {
-                    widest = std::max(widest, textWidth(Zepra::WebCore::optionLabel(option), selBox->fontSize, selBox));
+                    widest = std::max(widest, pageTextWidth(Zepra::WebCore::optionLabel(option), selBox->fontSize, selBox));
                 }
-                widest = std::max(widest, textWidth(displayText, selBox->fontSize, selBox));
+                widest = std::max(widest, pageTextWidth(displayText, selBox->fontSize, selBox));
                 selBox->width = widest + selBox->paddingLeft + selBox->paddingRight + 2 * border;
                 if (style && !style->width.isAuto() && style->width.value > 0 &&
                     style->width.unit == Zepra::WebCore::CSSLength::Unit::Px) {
@@ -4274,20 +4290,22 @@ static void cachedRaster(const std::string& cacheKey, int pw, int ph, const NXRe
 }
 
 // A gradient background (gradient_raster.cpp)
-void gradientBackground(float x, float y, const ZepraBrowser::GradientBackground& bg) {
+void gradientBackground(float x, float y, const ZepraBrowser::GradientBackground& bg, float zoom = 1) {
     int pw = 0, ph = 0;
     ZepraBrowser::gradientPixelSize(bg.width, bg.height, pw, ph);
     cachedRaster("grad|" + ZepraBrowser::gradientBackgroundKey(bg, pw, ph), pw, ph,
-                 NXRender::Rect(x, y, bg.width, bg.height),
+                 NXRender::Rect(x, y, bg.width * zoom, bg.height * zoom),
                  [&](std::vector<uint8_t>& rgba) { return ZepraBrowser::rasterizeGradientBackground(bg, pw, ph, rgba); });
 }
 
 // One box-shadow (box_shadow.cpp)
-void boxShadow(float x, float y, const ZepraBrowser::ShadowBox& box, const ZepraBrowser::BoxShadow& shadow) {
+void boxShadow(float x, float y, const ZepraBrowser::ShadowBox& box, const ZepraBrowser::BoxShadow& shadow,
+               float zoom = 1) {
     ZepraBrowser::ShadowRect r = ZepraBrowser::shadowRect(box, shadow);
     int pw = 0, ph = 0;
     ZepraBrowser::shadowPixelSize(r, pw, ph);
-    cachedRaster(ZepraBrowser::shadowKey(box, shadow, pw, ph), pw, ph, NXRender::Rect(x + r.x, y + r.y, r.width, r.height),
+    cachedRaster(ZepraBrowser::shadowKey(box, shadow, pw, ph), pw, ph, 
+                 NXRender::Rect(x + r.x * zoom, y + r.y * zoom, r.width * zoom, r.height * zoom),
                  [&](std::vector<uint8_t>& rgba) { return ZepraBrowser::rasterizeShadow(box, shadow, pw, ph, rgba); });
 }
 
@@ -4510,6 +4528,47 @@ float textWidth(const std::string& str, float size = 14.0f, const LayoutBox* sty
     return str.length() * (size * 0.6f);
 }
 
+// Page text: drawn with glyphs of the zoomed size, and measured with the same
+// ones, so that lines break where they are drawn to end
+static float zoomedFontSize(float size) {
+    return g_pageView.zoom == 1 ? size : std::max(1.0f, std::round(size * g_pageView.zoom));
+}
+
+static void pageText(const std::string& str, float x, float y, uint32_t c, float size, const LayoutBox* style) {
+    const float zoom = g_pageView.zoom;
+    if (zoom == 1) return text(str, x, y, c, size, style);
+    x = g_pageView.toWindowX(x);
+    y = g_pageView.toWindowY(y);
+    auto* font = fontFor(zoomedFontSize(size), style);
+    if (!font) return;
+    if (!style) return text(str, x, y, c, zoomedFontSize(size));
+    const float letter = style->letterSpacing * zoom, word = style->wordSpacing * zoom;
+    const float opacity = std::clamp(style->paintOpacity, 0.0f, 1.0f);
+    const uint8_t fillAlpha = (uint8_t)std::lround(style->colorAlpha * opacity);
+    if (fillAlpha > 0) font->drawText(str, x, y, R(c), G(c), B(c), letter, word, fillAlpha);
+    if (style->textStrokeWidth > 0) {
+        const uint32_t sc = style->textStrokeColor;
+        font->drawTextStroke(str, x, y, R(sc), G(sc), B(sc), (uint8_t)std::lround(style->textStrokeAlpha * opacity),
+                             style->textStrokeWidth * zoom, letter, word);
+    }
+}
+
+static float pageTextWidth(const std::string& str, float size, const LayoutBox* style) {
+    const float zoom = g_pageView.zoom;
+    if (zoom == 1) return textWidth(str, size, style);
+    auto* font = fontFor(zoomedFontSize(size), style);
+    if (!font) return textWidth(str, size, style);
+    return font->measureText(str, style ? style->letterSpacing * zoom : 0, style ? style->wordSpacing * zoom : 0) / zoom;
+}
+
+// A rectangle given in page coordinates
+static NXRender::Rect zoomed(float x, float y, float w, float h) {
+    return NXRender::Rect(g_pageView.toWindowX(x), g_pageView.toWindowY(y), w * g_pageView.zoom, h * g_pageView.zoom);
+}
+static void pageRect(float x, float y, float w, float h, uint32_t color, uint8_t alpha = 255) {
+    g_nxGpu.fillRect(zoomed(x, y, w, h), NXRender::Color(color).withAlpha(alpha));
+}
+
 // ============================================================================
 // DEVTOOLS BRIDGE: the panel draws with the gfx helpers and reads the active page
 // ============================================================================
@@ -4600,31 +4659,34 @@ void svg(const std::string& name, float x, float y, float sz, uint32_t c) {
 
 // Setup layout engine callbacks
 static void layout_gfx_rect(float x, float y, float w, float h, uint32_t color) {
-    gfx::rect(x, y, w, h, color);
+    pageRect(x, y, w, h, color);
 }
 
 static void layout_gfx_border(float x, float y, float w, float h, uint32_t color, float thickness) {
-    gfx::border(x, y, w, h, thickness, color);
+    NXRender::Rect at = zoomed(x, y, w, h);
+    gfx::border(at.x, at.y, at.width, at.height, thickness * g_pageView.zoom, color);
 }
 
 static void layout_gfx_texture(float x, float y, float w, float h, uint32_t textureId) {
     // An animated GIF's box holds its first frame; draw the frame due now
-    gfx::texture(x, y, w, h, ZepraBrowser::g_lazyImageLoader.currentFrame(textureId));
+    g_nxGpu.drawTexture(ZepraBrowser::g_lazyImageLoader.currentFrame(textureId), zoomed(x, y, w, h));
 }
 
 static void layout_text_render(const std::string& str, float x, float y, uint32_t c, float fontSize,
                                const LayoutBox* font) {
-    text(str, x, y, c, fontSize, font);
+    pageText(str, x, y, c, fontSize, font);
 }
 
 static float layout_text_width(const std::string& str, float fontSize, const LayoutBox* font) {
-    return textWidth(str, fontSize, font);
+    return pageTextWidth(str, fontSize, font);
 }
 
 static void layout_register_link(float x, float y, float w, float h,
                                  const std::string& href, const std::string& target) {
     LinkHitBox box;
-    box.x = x; box.y = y; box.w = w; box.h = h;
+    // In window pixels, like the pointer they are compared with
+    NXRender::Rect at = zoomed(x, y, w, h);
+    box.x = at.x; box.y = at.y; box.w = at.width; box.h = at.height;
     box.href = href; box.target = target;
     g_linkHitBoxes.push_back(box);
 }
@@ -4632,22 +4694,24 @@ static void layout_register_link(float x, float y, float w, float h,
 // Line drawing for underlines
 static void layout_gfx_line(float x1, float y1, float x2, float y2, uint32_t color, float thickness) {
     float y = std::min(y1, y2);
-    float h = std::max(thickness, 1.0f);
-    gfx::rect(x1, y, x2 - x1, h, color);
+    float h = std::max(thickness, 1.0f / g_pageView.zoom);
+    pageRect(x1, y, x2 - x1, h, color);
 }
 
 // Rounded rect callback for border-radius
 static void layout_gfx_rrect(float x, float y, float w, float h, float radius, uint32_t color, uint8_t alpha) {
-    gfx::rrect(x, y, w, h, radius, color, alpha);
+    NXRender::Rect at = zoomed(x, y, w, h);
+    gfx::rrect(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, color, alpha);
 }
 
 // Gradient callback for background-image: linear-gradient(...)
 static void layout_gfx_gradient(float x, float y, float w, float h, uint32_t c1, uint32_t c2) {
-    gfx::gradient(x, y, w, h, c1, c2);
+    NXRender::Rect at = zoomed(x, y, w, h);
+    gfx::gradient(at.x, at.y, at.width, at.height, c1, c2);
 }
 
 static void layout_gfx_hgradient(float x, float y, float w, float h, uint32_t c1, uint32_t c2) {
-    g_nxGpu.fillRectGradient(NXRender::Rect(x, y, w, h),
+    g_nxGpu.fillRectGradient(zoomed(x, y, w, h),
                              NXRender::Color(c1).withAlpha(255), NXRender::Color(c2).withAlpha(255),
                              true);
 }
@@ -4655,6 +4719,9 @@ static void layout_gfx_hgradient(float x, float y, float w, float h, uint32_t c1
 // Paints a <canvas> of the active page. Its bitmap is uploaded to a texture
 // again only when the page has drawn into it since the last upload.
 static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* canvas) {
+    // From here on in window pixels (the players' controls are not zoomed)
+    NXRender::Rect at = zoomed(x, y, w, h);
+    x = at.x; y = at.y; w = at.width; h = at.height;
     if (canvas && (canvas->tagName() == "video" || canvas->tagName() == "VIDEO" ||
                    canvas->tagName() == "audio" || canvas->tagName() == "AUDIO")) {
         g_mediaControls.paintElement(mediaPainter(), canvas, x, y, w, h);
@@ -4713,29 +4780,46 @@ static void initLayoutEngine() {
         // SVG images (<img>, data: and inline <svg>), rasterized at the box size
         [](float x, float y, float w, float h, const std::string& svgData, const std::string& svgKey,
            uint32_t currentColor) {
-            gfx::svgImage(svgKey, svgData, x, y, w, h, currentColor, false);
+            NXRender::Rect at = zoomed(x, y, w, h);
+            gfx::svgImage(svgKey, svgData, at.x, at.y, at.width, at.height, currentColor, false);
         },
         layout_gfx_hgradient
     );
     ZepraBrowser::setLayoutMaskCallback([](float x, float y, float w, float h, const std::string& svgData,
                                            const std::string& svgKey, uint32_t color, uint8_t alpha) {
-        gfx::svgMaskImage(svgKey, svgData, x, y, w, h, color, alpha);
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::svgMaskImage(svgKey, svgData, at.x, at.y, at.width, at.height, color, alpha);
     });
     ZepraBrowser::setLayoutClipCallbacks(
-        [](float x, float y, float w, float h) { g_nxGpu.pushClip(NXRender::Rect(x, y, w, h)); },
+        [](float x, float y, float w, float h) { g_nxGpu.pushClip(zoomed(x, y, w, h)); },
         [] { g_nxGpu.popClip(); });
     ZepraBrowser::setCanvasPaintCallback(layout_gfx_canvas);
     ZepraBrowser::setPolygonCallback([](const float* xy, int count, uint32_t color, uint8_t alpha) {
         std::vector<NXRender::Point> points;
         points.reserve((size_t)count);
-        for (int i = 0; i < count; i++) points.push_back(NXRender::Point(xy[2 * i], xy[2 * i + 1]));
+        for (int i = 0; i < count; i++) points.push_back(NXRender::Point(g_pageView.toWindowX(xy[2 * i]), g_pageView.toWindowY(xy[2 * i + 1])));
         g_nxGpu.fillPath(points, NXRender::Color(color).withAlpha(alpha));
     });
-    ZepraBrowser::setGradientPaintCallback(gfx::gradientBackground);
-    ZepraBrowser::setRoundedClipCallbacks(gfx::saveCorners, gfx::restoreCorners);
-    ZepraBrowser::setBlendFillCallback(gfx::blendFill);
-    ZepraBrowser::setShadowPaintCallback(gfx::boxShadow);
-    ZepraBrowser::setBackdropBlurCallback(gfx::backdropBlur);
+    ZepraBrowser::setGradientPaintCallback([](float x, float y, const ZepraBrowser::GradientBackground& bg) {
+        gfx::gradientBackground(g_pageView.toWindowX(x), g_pageView.toWindowY(y), bg, g_pageView.zoom);
+    });
+    ZepraBrowser::setRoundedClipCallbacks([](float x, float y, float w, float h, float radius) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        return gfx::saveCorners(at.x, at.y, at.width, at.height, radius * g_pageView.zoom);
+    }, gfx::restoreCorners);
+    ZepraBrowser::setBlendFillCallback([](float x, float y, float w, float h, float radius, uint32_t color, uint8_t alpha,
+                                          uint8_t mode) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::blendFill(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, color, alpha, mode);
+    });
+    ZepraBrowser::setShadowPaintCallback([](float x, float y, const ZepraBrowser::ShadowBox& box,
+                                            const ZepraBrowser::BoxShadow& shadow) {
+        gfx::boxShadow(g_pageView.toWindowX(x), g_pageView.toWindowY(y), box, shadow, g_pageView.zoom);
+    });
+    ZepraBrowser::setBackdropBlurCallback([](float x, float y, float w, float h, float radius, float blur) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::backdropBlur(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, blur * g_pageView.zoom);
+    });
     // CSS transforms: the GL modelview matrix carries every primitive and
     // glyph through them (the scissor clips are mapped by the layout engine)
     // A paint-only style change (see applyPaintOnlyChanges) drops the
@@ -4752,7 +4836,11 @@ static void initLayoutEngine() {
     ZepraBrowser::setTransformCallbacks(
         [](const float m[6]) {
             g_nxGpu.pushTransform();
-            g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
+            // The matrix is for page coordinates, and what it carries comes in
+            // window ones: only the translation changes
+            const float z = g_pageView.zoom, tx = g_pageView.x * (1 - z), ty = g_pageView.y * (1 - z);
+            g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], z * m[4] + tx - m[0] * tx - m[2] * ty,
+                                      z * m[5] + ty - m[1] * tx - m[3] * ty);
         },
         [] { g_nxGpu.popTransform(); });
     
@@ -4761,7 +4849,8 @@ static void initLayoutEngine() {
     // Register MouseHandler callbacks for text selection
     g_mouseHandler.onGetText([](float x, float y, float w, float h) -> std::string {
         if (g_layoutRoot) {
-            return ZepraBrowser::getTextInRect(*g_layoutRoot, x, y, w, h);
+            return ZepraBrowser::getTextInRect(*g_layoutRoot, g_pageView.toPageX(x), g_pageView.toPageY(y),
+                                               w / g_pageView.zoom, h / g_pageView.zoom);
         }
         return "";
     });
@@ -4801,14 +4890,23 @@ static bool g_leftSidebarExpanded = false;
 // Helper: Get current sidebar offset (for content area positioning)
 // This unifies the old g_sidebarVisible with the new left sidebar system
 inline float getSidebarOffset() {
-    if (!g_leftSidebarVisible) return 0;
+    if (!g_leftSidebarVisible || g_pageFullscreen) return 0;
     return g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
 }
 
-// Height of the page's content area: below the top bar, above the docked DevTools
-static float pageViewportHeight() {
-    return (float)g_height - TOPBAR_HEIGHT - (g_devTools.visible() ? g_devTools.height() : 0.0f);
+// Where the page starts, and down to where the browser's own bar covers the
+// window (in full screen it is shown over the page, when it is)
+static float pageTop() { return g_pageFullscreen ? 0 : TOPBAR_HEIGHT; }
+static float chromeBottom() { return g_pageFullscreen && !g_topBarRevealed ? 0 : TOPBAR_HEIGHT; }
+
+// Height of the page's content area in the window: below the top bar, above the docked DevTools
+static float contentAreaHeight() {
+    return (float)g_height - pageTop() - (g_devTools.visible() ? g_devTools.height() : 0.0f);
 }
+
+// The page's viewport in CSS pixels: the content area, less for a zoomed page
+static float pageViewportHeight() { return contentAreaHeight() / g_pageView.zoom; }
+static float pageViewportWidth() { return (g_width - getSidebarOffset()) / g_pageView.zoom; }
 
 // How tall the page is for scrolling (pageContentHeight walks every box, so
 // once per layout pass, not on each of the frame's several reads)
@@ -4827,14 +4925,14 @@ static float pageHeight() {
 
 // The page's vertical scrollbar: shown while the page is taller than the
 // viewport, over the right edge of the content area. Like a classic
-// scrollbar it takes its width from the page's layout width (and from the
+// scrollbar (it is not zoomed) it takes its width from the page's layout width (and from the
 // containing block of fixed boxes). The height is the last layout's, which
 // runs every frame.
 static constexpr float kPageScrollbarWidth = 15;
 static float pageScrollbarWidth() {
     bool isStart = g_currentUrl == "zepra://start" || g_currentUrl.empty();
     if (isStart || !g_layoutRoot) return 0;
-    return pageHeight() > pageViewportHeight() + 0.5f ? kPageScrollbarWidth : 0;
+    return pageHeight() > pageViewportHeight() + 0.5f ? kPageScrollbarWidth / g_pageView.zoom : 0;
 }
 
 // Where the root box goes in the content area and the width it is laid out
@@ -4844,8 +4942,7 @@ struct PageFrame {
     float originX, originY, layoutWidth;
 };
 static PageFrame pageFrame() {
-    float contentW = g_width - getSidebarOffset();
-    return PageFrame{0, 0, std::max(0.0f, contentW - pageScrollbarWidth())};
+    return PageFrame{0, 0, std::max(0.0f, pageViewportWidth() - pageScrollbarWidth())};
 }
 
 // Tells media queries the page viewport's size (what window.innerWidth/innerHeight
@@ -4854,18 +4951,19 @@ static PageFrame pageFrame() {
 static void updateMediaViewport() {
     // Device pixels per CSS pixel: the GL framebuffer's scale over the window
     double dpr = g_width > 0 && g_nxGpu.width() > 0 ? (double)g_nxGpu.width() / (double)g_width : 1.0;
+    dpr *= g_pageView.zoom;
     static std::pair<double, double> screen = [] {
         NXRender::DisplayInfo& info = NXRender::DisplayInfo::instance();
         if (info.screenWidth() <= 0) info.queryFromOS();
         return std::make_pair((double)std::max(0, (int)info.screenWidth()), (double)std::max(0, (int)info.screenHeight()));
     }();
-    ZepraBrowser::updatePageMediaEnvironment(std::max(0.0f, (float)g_width - getSidebarOffset()),
+    ZepraBrowser::updatePageMediaEnvironment(std::max(0.0f, pageViewportWidth()),
                                              std::max(0.0f, pageViewportHeight()), dpr, screen.first, screen.second);
 }
 
 static void layoutPage() {
     PageFrame frame = pageFrame();
-    ZepraBrowser::setLayoutViewport(g_width - getSidebarOffset(), pageViewportHeight(), frame.originX, frame.originY,
+    ZepraBrowser::setLayoutViewport(pageViewportWidth(), pageViewportHeight(), frame.originX, frame.originY,
                                     pageScrollbarWidth());
     ZepraBrowser::layoutBlock(*g_layoutRoot, frame.layoutWidth, 0);
     g_layoutPending = false;
@@ -4890,7 +4988,7 @@ public:
         reindex();
         return index_.geometryOf(currentPage(), element, withScrollSize);
     }
-    double viewportWidth() override { return g_width - getSidebarOffset(); }
+    double viewportWidth() override { return pageViewportWidth(); }
     double viewportHeight() override { return pageViewportHeight(); }
     // The monitor's resolution, asked of the OS once (the window when unknown)
     double screenWidth() override { return screenSize().first; }
@@ -4957,7 +5055,7 @@ private:
         page.originY = frame.originY;
         Tab* tab = activeTab();
         page.scrollY = tab ? tab->scrollY : 0;
-        page.viewportWidth = g_width - getSidebarOffset();
+        page.viewportWidth = pageViewportWidth();
         page.viewportHeight = pageViewportHeight();
         return page;
     }
@@ -4976,7 +5074,7 @@ static void placeUnpaintedBoxes() {
     if (g_layoutPending) layoutPage();
     PageFrame frame = pageFrame();
     Tab* tab = activeTab();
-    ZepraBrowser::placeBoxes(*g_layoutRoot, getSidebarOffset() + frame.originX, TOPBAR_HEIGHT + frame.originY,
+    ZepraBrowser::placeBoxes(*g_layoutRoot, g_pageView.x + frame.originX, g_pageView.y + frame.originY,
                              tab ? tab->scrollY : 0);
     g_layoutPainted = true;
 }
@@ -4985,7 +5083,7 @@ static void placeUnpaintedBoxes() {
 static ZepraBrowser::SelectPopup g_selectPopup;
 
 // Where the page's content area is on screen (the popup stays inside it)
-static float pageViewportTop() { return TOPBAR_HEIGHT; }
+static float pageViewportTop() { return pageTop(); }
 static float pageViewportBottom() {
     return g_devTools.visible() ? g_height - g_devTools.height() : (float)g_height;
 }
@@ -4994,8 +5092,9 @@ static void openSelectPopup(DOMElement* select) {
     if (!g_layoutRoot || !Zepra::WebCore::isSingleSelect(select) || Zepra::WebCore::isDisabledControl(select)) return;
     LayoutBox* box = findBoxForElement(g_layoutRoot.get(), select);
     if (!box) return;
-    g_selectPopup.open(select, box->screenX, box->screenY, box->width, box->height, pageViewportTop(),
-                       pageViewportBottom(), box->fontSize > 0 ? box->fontSize : 14,
+    NXRender::Rect at = zoomed(box->screenX, box->screenY, box->width, box->height);
+    g_selectPopup.open(select, at.x, at.y, at.width, at.height, pageViewportTop(), pageViewportBottom(),
+                       zoomedFontSize(box->fontSize > 0 ? box->fontSize : 14),
                        [](const std::string& s, float size) { return textWidth(s, size); });
 }
 
@@ -5014,11 +5113,12 @@ static void pickFromSelectPopup() {
 static void paintSelectPopup() {
     if (!g_selectPopup.isOpen()) return;
     LayoutBox* box = g_layoutRoot ? findBoxForElement(g_layoutRoot.get(), g_selectPopup.select()) : nullptr;
-    if (!box || box->screenY + box->height < pageViewportTop() || box->screenY > pageViewportBottom()) {
+    NXRender::Rect at = box ? zoomed(box->screenX, box->screenY, box->width, box->height) : NXRender::Rect(0, 0, 0, 0);
+    if (!box || at.y + at.height < pageViewportTop() || at.y > pageViewportBottom()) {
         g_selectPopup.close();
         return;
     }
-    g_selectPopup.place(box->screenX, box->screenY, box->width, box->height, pageViewportTop(), pageViewportBottom());
+    g_selectPopup.place(at.x, at.y, at.width, at.height, pageViewportTop(), pageViewportBottom());
     g_selectPopup.paint(devToolsPainter());
 }
 
@@ -5055,9 +5155,12 @@ static std::vector<Shortcut> g_shortcuts;
 static std::vector<std::string> g_recentPages;  // Last 10 visited URLs
 
 std::string parseSmartUrl(const std::string& input);
+static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/browser_panels.hpp"
 #include "../UI/browser/page_text_selection.hpp"
 #include "../UI/browser/site_panel.hpp"
+#include "../UI/browser/page_zoom.hpp"
+#include "../UI/browser/find_bar.hpp"
 static DOMElement* pageFocusedElement();
 #include "../UI/browser/top_navigation.hpp"
 
@@ -5597,6 +5700,14 @@ static void unloadIdleTabs() {
 }
 
 // The page a tab came back to: scrolls to where it was once it is tall enough
+// A zoom level, or a taller window, can leave the page scrolled past its end
+static void clampPageScroll() {
+    if (!std::exchange(g_clampScroll, false)) return;
+    if (Tab* tab = activeTab()) {
+        tab->scrollY = std::clamp(tab->scrollY, 0.0f, std::max(0.0f, pageHeight() - pageViewportHeight()));
+    }
+}
+
 static void restoreTabScroll() {
     Tab* tab = activeTab();
     if (!tab || tab->scrollTo <= 0 || !g_layoutRoot) return;
@@ -5621,6 +5732,9 @@ void render() {
         saveSession(false, false);
         unloadIdleTabs();
     }
+
+    updateFullscreen();
+    updatePageView();
 
     // === ASYNC LOAD COMPLETION HANDLER ===
     if (g_asyncLoadComplete.exchange(false)) {
@@ -5832,6 +5946,8 @@ void render() {
         }
         syncPageFocus();
     }
+    // This frame may show another page, or have opened a panel
+    updatePageView();
     // A resized window (or opened DevTools) can change which @media rules apply
     updateMediaViewport();
     if (g_scriptContext) g_scriptContext->evaluateMediaQueries();
@@ -5888,9 +6004,10 @@ void render() {
     // Content area MUST start below the unified top bar
     // Use left sidebar offset for proper content positioning
     float contentX = getSidebarOffset();
-    float contentY = TOPBAR_HEIGHT;  // FIXED: Adjusted for unified Safari-style top bar
+    float contentY = pageTop();
     float contentW = g_width - contentX;
-    float contentH = pageViewportHeight();
+    float contentH = contentAreaHeight();
+    float viewH = pageViewportHeight();   // the same in CSS pixels, for the page
     
     // Render current page
     bool isStart = g_currentUrl == "zepra://start" || g_currentUrl.empty();
@@ -5903,17 +6020,19 @@ void render() {
         g_cursorIsPointer = false;
         // vh is the content area (body's min-height: 100vh fills it)
         layoutPage();
+        clampPageScroll();
         // The background covers the whole content area
-        if (g_layoutRoot->height < contentH)
-            g_layoutRoot->height = contentH;
+        if (g_layoutRoot->height < viewH)
+            g_layoutRoot->height = viewH;
         float scrollY = 0;
         for (const auto& tab : g_tabs) {
             if (tab.id == g_activeTabId) { scrollY = tab.scrollY; break; }
         }
         markFocusedTextField();
-        ZepraBrowser::paintBox(*g_layoutRoot, contentX, contentY, contentY + contentH, scrollY);
+        ZepraBrowser::paintBox(*g_layoutRoot, contentX, contentY, contentY + viewH, scrollY);
         g_layoutPainted = true;
-        paintPageSelection(contentY, contentY + contentH);
+        paintPageSelection(contentY, contentY + viewH);
+        paintFindMatches(contentY, contentY + viewH);
         for (const auto& hitBox : g_linkHitBoxes) {
             if (g_mouseX >= hitBox.x && g_mouseX < hitBox.x + hitBox.w &&
                 g_mouseY >= hitBox.y && g_mouseY < hitBox.y + hitBox.h) {
@@ -5945,7 +6064,7 @@ void render() {
         } else if (!g_pageContent.empty()) {
 #ifdef USE_WEBCORE
             // Render with Layout Engine
-            float maxY = contentY + contentH - 20;
+            float maxY = contentY + viewH;
             
             // Clear link hit boxes for this frame
             g_linkHitBoxes.clear();
@@ -5954,6 +6073,7 @@ void render() {
             if (g_layoutRoot) {
                 // Run layout algorithm (see pageFrame)
                 layoutPage();
+                clampPageScroll();
                 
                 // Paint the layout tree
                 float scrollY = 0;
@@ -5968,6 +6088,7 @@ void render() {
                 ZepraBrowser::paintBox(*g_layoutRoot, contentX + frame.originX, contentY + frame.originY, maxY, scrollY);
                 g_layoutPainted = true;
                 paintPageSelection(contentY, maxY);
+                paintFindMatches(contentY, maxY);
                 
                 // Check if mouse is over any link hit box for pointer cursor
                 for (const auto& hitBox : g_linkHitBoxes) {
@@ -6007,11 +6128,11 @@ void render() {
     for (const auto& t : g_tabs) { if (t.id == g_activeTabId) { activeTabPtr = &t; break; } }
     if (g_layoutRoot && activeTabPtr && activeTabPtr->url != "zepra://start") {
         float viewportHeight = contentH;
-        float pageHeight = ::pageHeight();
+        float pageHeight = ::pageHeight() * g_pageView.zoom;
         if (pageScrollbarWidth() > 0 && pageHeight > viewportHeight) {
             float scrollY = 0;
             for (const auto& tab : g_tabs) {
-                if (tab.id == g_activeTabId) { scrollY = tab.scrollY; break; }
+                if (tab.id == g_activeTabId) { scrollY = tab.scrollY * g_pageView.zoom; break; }
             }
             float thumbHeight = std::max(40.0f, (viewportHeight / pageHeight) * viewportHeight);
             float maxScroll = pageHeight - viewportHeight;
@@ -6030,14 +6151,22 @@ void render() {
     }
     
     // DevTools element highlight over the page (clipped to the content area)
-    g_devTools.drawPageOverlay(devToolsPainter(), devToolsPage(), contentX, contentY, contentW, contentH);
+    {
+        ZepraBrowser::DevTools::Painter page = devToolsPainter();
+        page.rect = [](float x, float y, float w, float h, uint32_t c, uint8_t a) { pageRect(x, y, w, h, c, a); };
+        page.text = [](const std::string& s, float x, float y, uint32_t c, float size) { pageText(s, x, y, c, size, nullptr); };
+        page.textWidth = [](const std::string& s, float size) { return pageTextWidth(s, size, nullptr); };
+        page.pushClip = [](float x, float y, float w, float h) { g_nxGpu.pushClip(zoomed(x, y, w, h)); };
+        g_devTools.drawPageOverlay(page, devToolsPage(), contentX, contentY, pageViewportWidth(), viewH);
+    }
 
     // Browser UI: the top bar and the left rail register their click regions as they draw
     userDataTick();
     sitePermissionsTick();
     beginChromeFrame();
-    renderTopBar();          // Tabs, toolbar buttons, bookmarks bar
+    if (chromeBottom() > 0) renderTopBar();   // Tabs, toolbar buttons, bookmarks bar
     renderRail();            // Left rail: home, bookmarks, history, downloads, apps, settings
+    renderFindBar();
     
     // Docked DevTools panel (F12)
     if (g_devTools.visible()) {
@@ -6054,7 +6183,7 @@ void render() {
     endChromeFrame();
 
     // Full-window and picture-in-picture players over everything
-    g_mediaControls.paintOverlays(mediaPainter(), (float)g_width, (float)g_height, (float)TOPBAR_HEIGHT);
+    g_mediaControls.paintOverlays(mediaPainter(), (float)g_width, (float)g_height, chromeBottom());
 
     // Render context menu (if visible)
     auto& ctxMenu = g_mouseHandler.getContextMenu();
@@ -6166,7 +6295,7 @@ void render() {
 #endif
     // Detect hover over any clickable UI element (buttons, tabs, sidebar items)
     // Top bar buttons area (y < TOPBAR_HEIGHT, outside address bar focus zone)
-    if (g_mouseY < TOPBAR_HEIGHT && !g_addressFocused) {
+    if (g_mouseY < chromeBottom() && !g_addressFocused) {
         float sidebarOffset = g_leftSidebarVisible ? 
             (g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH) : 0;
         // Left buttons (sidebar toggle, zepra logo)
@@ -6180,7 +6309,7 @@ void render() {
         }
     }
     // Left sidebar icons
-    if (g_leftSidebarVisible && g_mouseY > TOPBAR_HEIGHT) {
+    if (g_leftSidebarVisible && !g_pageFullscreen && g_mouseY > TOPBAR_HEIGHT) {
         float sidebarW = g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
         if (g_mouseX < sidebarW) {
             g_uiHoverHand = true;
@@ -6868,11 +6997,12 @@ void handleClick(float mx, float my) {
     
     // ====== BROWSER UI: rail, panels, toolbar buttons, bookmarks bar ======
     g_panelField = PanelField::NoField;   // a field's own region focuses it again
+    g_findFocused = false;
     if (handleChromeClick(mx, my)) return;
     if (panelOpen()) {
         // A click outside the panel closes it; on the page that is all it does
         closePanel();
-        if (my > TOPBAR_HEIGHT) return;
+        if (my > chromeBottom()) return;
     }
 
     // === UNIFIED TOP BAR CLICK HANDLING ===
@@ -6890,10 +7020,11 @@ void handleClick(float mx, float my) {
     // submit button submits). preventDefault() on the click keeps links from
     // navigating. Nodes a listener removes stay alive until the next
     // relayout, so the boxes below are safe.
-    if (my > TOPBAR_HEIGHT && g_layoutRoot && g_scriptContext) {
-        DOMElement* target = findElementAt(g_layoutRoot.get(), mx, my);
+    const float px = g_pageView.toPageX(mx), py = g_pageView.toPageY(my);
+    if (my > chromeBottom() && g_layoutRoot && g_scriptContext) {
+        DOMElement* target = findElementAt(g_layoutRoot.get(), px, py);
         bool pressed = false;
-        if (target) pressed = g_scriptContext->mouseDown(target, mx - getSidebarOffset(), my - TOPBAR_HEIGHT);
+        if (target) pressed = g_scriptContext->mouseDown(target, px - g_pageView.x, py - g_pageView.y);
         else g_scriptContext->focusElement(nullptr);
         // A drop-down opens on the press (unless a listener canceled it)
         DOMElement* control = pressed ? Zepra::WebCore::focusableSelfOrAncestor(target) : nullptr;
@@ -6905,14 +7036,14 @@ void handleClick(float mx, float my) {
         // tree that was never painted: place it for the hit-tests below
         placeUnpaintedBoxes();
         syncPageFocus();
-        placeCaretAt(mx, my);
+        placeCaretAt(px, py);
         // The click, and the link it may follow, wait for the release
         g_pagePress = {true, mx, my};
     }
     
     // Check web content layout tree for inputs (HTML-rendered search box)
-    if (my > TOPBAR_HEIGHT && g_layoutRoot) {
-        LayoutBox* clicked = g_scriptContext ? g_focusedBox : findBoxAt(g_layoutRoot.get(), mx, my);
+    if (my > chromeBottom() && g_layoutRoot) {
+        LayoutBox* clicked = g_scriptContext ? g_focusedBox : findBoxAt(g_layoutRoot.get(), px, py);
         if (clicked && clicked->isInput) {
             g_focusedBox = clicked;
             // The HTML start page acts as the main search driver (zepra://start)
@@ -6964,6 +7095,12 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         return;
     }
 
+    if (!g_addressFocused && findBarKey(key, text, ctrl, shift, alt)) return;
+    if (key == NXRender::KeyCode::F11) {   // the page cannot keep the user in full screen
+        toggleFullscreen();
+        return;
+    }
+
     // DevTools text fields (console input, Network filter) take the keys while focused
     if (g_devTools.onKey(key, text, ctrl, shift, devToolsPage())) return;
 
@@ -6981,7 +7118,8 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     // keydown/keypress, then typing into its focused field. A key the page
     // canceled or its field used goes no further, except the shortcuts the
     // browser keeps (new/close/switch tab, DevTools).
-    if (!g_addressFocused && !g_searchFocused && g_panelField == PanelField::NoField && g_scriptContext && g_layoutRoot) {
+    if (!g_addressFocused && !g_searchFocused && !g_findFocused && g_panelField == PanelField::NoField &&
+        g_scriptContext && g_layoutRoot) {
         Zepra::WebCore::KeyResult result;
         if (key == NXRender::KeyCode::Unknown) {
             // Text without a key (IME, characters outside ASCII)
@@ -7002,9 +7140,31 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         if ((result.canceled || result.consumed) && !reserved) return;
     }
 
+    if (key == NXRender::KeyCode::F3 || (ctrl && key == NXRender::KeyCode::G)) {
+        findStep(shift ? -1 : 1);
+        return;
+    }
+    // Escape also closes the find bar from the page
+    if (key == NXRender::KeyCode::Escape && g_findOpen && !g_addressFocused) {
+        closeFindBar();
+        return;
+    }
+
     // Keyboard shortcuts (Ctrl+...)
     if (ctrl) {
-        if (key == NXRender::KeyCode::C || key == NXRender::KeyCode::X) {
+        if (key == NXRender::KeyCode::F) {
+            openFindBar();
+            return;
+        } else if (key == NXRender::KeyCode::Plus || key == NXRender::KeyCode::Equals) {
+            zoomPage(1);
+            return;
+        } else if (key == NXRender::KeyCode::Minus) {
+            zoomPage(-1);
+            return;
+        } else if (key == NXRender::KeyCode::Num0) {
+            zoomPage(0);
+            return;
+        } else if (key == NXRender::KeyCode::C || key == NXRender::KeyCode::X) {
             // Ctrl+C copies (Ctrl+X cuts in the address bar): the address
             // bar's text, a page field's selection, or the page's selection
             bool cut = key == NXRender::KeyCode::X;
@@ -7198,9 +7358,6 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         // Ctrl+Shift+E - DevTools on the Network panel (as in Firefox)
         g_devTools.show();
         g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Network);
-    } else if (ctrl && key == KeyCode::F) {
-        // Ctrl+F - Find on page (TODO: implement find bar)
-        std::cout << "[Browser] Ctrl+F: Find on page (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::H) {
         // Ctrl+H - History panel
         g_leftSidebarVisible = true;
@@ -7212,36 +7369,6 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     } else if (ctrl && key == KeyCode::D) {
         // Ctrl+D - Bookmark the current page (again: remove it)
         toggleBookmarkForCurrentPage();
-    } else if (ctrl && (key == KeyCode::Plus || key == KeyCode::Equals)) {
-        // Ctrl+Plus - Zoom in
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.zoomLevel = std::min(tab.zoomLevel + 0.1f, 3.0f);
-                std::cout << "[Browser] Zoom: " << (int)(tab.zoomLevel * 100) << "%" << std::endl;
-                break;
-            }
-        }
-    } else if (ctrl && key == KeyCode::Minus) {
-        // Ctrl+Minus - Zoom out
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.zoomLevel = std::max(tab.zoomLevel - 0.1f, 0.5f);
-                std::cout << "[Browser] Zoom: " << (int)(tab.zoomLevel * 100) << "%" << std::endl;
-                break;
-            }
-        }
-    } else if (ctrl && key == KeyCode::Num0) {
-        // Ctrl+0 - Reset zoom
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.zoomLevel = 1.0f;
-                std::cout << "[Browser] Zoom reset: 100%" << std::endl;
-                break;
-            }
-        }
-    } else if (key == KeyCode::F11) {
-        // F11 - Toggle fullscreen (TODO: implement with NXRender)
-        std::cout << "[Browser] F11: Fullscreen toggle (TODO)" << std::endl;
     } else if (ctrl && key == KeyCode::A) {
         // Select all: the address bar's text while it has focus, else the page's text
         if (g_addressFocused) {
@@ -7467,7 +7594,7 @@ static void markFocusedTextField() {
     static const DOMElement* lastField = nullptr;
     static std::string lastState;
     static int blink = 0;
-    DOMElement* focused = (g_addressFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
+    DOMElement* focused = (g_addressFocused || g_findFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
     if (!Zepra::WebCore::isTextControl(focused)) focused = nullptr;
     std::string state;
     if (focused) {
@@ -7492,9 +7619,10 @@ void handleNXEvent(const NXRender::Event& event) {
         
         // Update GPU viewport
         g_nxGpu.setViewport(0, 0, g_width, g_height);
+        g_clampScroll = true;
     } else if (event.isKeyboard()) {
         bool down = (event.type == NXRender::EventType::KeyDown);
-        if (down && !g_addressFocused && !g_searchFocused && !g_devTools.textInputFocused() &&
+        if (down && !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused() &&
             (g_mediaControls.fullscreenActive() || !pageFocusedElement()) &&
             g_mediaControls.key(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, event.textInput, event.key.modifiers).key,
                                 event.key.modifiers.ctrl || event.key.modifiers.meta)) {
@@ -7508,7 +7636,7 @@ void handleNXEvent(const NXRender::Event& event) {
             // Text that came without a key (IME commits, characters outside ASCII)
             handleKeyPress(NXRender::KeyCode::Unknown, event.textInput, false, false);
         } else if (event.type == NXRender::EventType::KeyUp && g_scriptContext && g_layoutRoot &&
-                   !g_addressFocused && !g_searchFocused && !g_devTools.textInputFocused()) {
+                   !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused()) {
             g_scriptContext->keyUp(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, "", event.key.modifiers));
         }
     } else if (event.type == NXRender::EventType::FileDrop) {
@@ -7522,6 +7650,7 @@ void handleNXEvent(const NXRender::Event& event) {
     } else if (event.isMouse()) {
         float x = event.mouse.x;
         float y = event.mouse.y;
+        const float px = g_pageView.toPageX(x), py = g_pageView.toPageY(y);   // for the page
 
         // The media players' controls come first
         {
@@ -7541,28 +7670,28 @@ void handleNXEvent(const NXRender::Event& event) {
         if (event.type == NXRender::EventType::MouseMove) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);
              ::g_mouseHandler.handleMouseMove(x, y, g_mouseDown); 
-             if (g_mouseDown) pageSelectionMove(x, y);
+             if (g_mouseDown) pageSelectionMove(px, py);
              g_mouseX = x; 
              g_mouseY = y;
              
              // :hover state (content area only)
              if (g_layoutRoot && g_layoutPainted) {
                  const auto& state = Zepra::WebCore::interactionState();
-                 bool overPage = y > TOPBAR_HEIGHT && !g_devTools.contains(x, y);
-                 DOMElement* hovered = overPage ? findElementAt(g_layoutRoot.get(), x, y) : nullptr;
+                 bool overPage = y > chromeBottom() && !g_devTools.contains(x, y);
+                 DOMElement* hovered = overPage ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                  setInteractionState(hovered, state.active, state.focused);
                  // mouseover/out, mouseenter/leave and mousemove for the page
                  if (g_scriptContext) {
-                     g_scriptContext->mouseMove(hovered, x - getSidebarOffset(), y - TOPBAR_HEIGHT, g_mouseDown);
+                     g_scriptContext->mouseMove(hovered, px - g_pageView.x, py - g_pageView.y, g_mouseDown);
                      placeUnpaintedBoxes();
                  }
-                 if (g_mouseDown && g_fieldDrag.field) dragCaretTo(x, y);
+                 if (g_mouseDown && g_fieldDrag.field) dragCaretTo(px, py);
                  if (g_devTools.pickerActive()) g_devTools.pickerHover(hovered);
              }
 
              // Link hover detection - show URL in status bar
              if (g_layoutRoot && !g_devTools.contains(x, y)) {
-                 LayoutBox* hoverBox = findBoxAt(g_layoutRoot.get(), x, y);
+                 LayoutBox* hoverBox = findBoxAt(g_layoutRoot.get(), px, py);
                  if (hoverBox && hoverBox->isLink && !hoverBox->href.empty()) {
                      g_hoverUrl = hoverBox->href;
                      g_currentCursorIsHand = true;
@@ -7597,9 +7726,9 @@ void handleNXEvent(const NXRender::Event& event) {
                  if (g_devTools.onMouseDown(x, y, devToolsPage())) {
                      // Click inside the DevTools panel
                      g_mouseDown = true;
-                 } else if (g_devTools.pickerActive() && y > TOPBAR_HEIGHT) {
+                 } else if (g_devTools.pickerActive() && y > chromeBottom()) {
                      // Inspect-element picker: the click chooses the element
-                     g_devTools.pickerSelect(g_layoutRoot ? findElementAt(g_layoutRoot.get(), x, y) : nullptr);
+                     g_devTools.pickerSelect(g_layoutRoot ? findElementAt(g_layoutRoot.get(), px, py) : nullptr);
                      g_mouseDown = true;
                  } else {
                  g_devTools.blurInputs();
@@ -7610,16 +7739,16 @@ void handleNXEvent(const NXRender::Event& event) {
                  ::g_mouseHandler.handleLeftClick(x, y); 
                  g_mouseDown = true;
                  // Text selection starts on the page, not on a field or a panel over it
-                 bool onPage = y > TOPBAR_HEIGHT && x > getSidebarOffset() + (panelOpen() ? kPanelWidth : 0) &&
+                 bool onPage = y > chromeBottom() && x > getSidebarOffset() + (panelOpen() ? kPanelWidth : 0) &&
                                !g_devTools.contains(x, y) && !g_addressFocused &&
-                               !(g_focusedBox && g_focusedBox->isInput && hit(g_focusedBox->screenX, g_focusedBox->screenY, g_focusedBox->width, g_focusedBox->height));
-                 if (onPage) pageSelectionPress(x, y);
-                 else if (y > TOPBAR_HEIGHT) g_selPressed = false;
+                               !g_findFocused && !(g_focusedBox && g_focusedBox->isInput && boxContains(g_focusedBox, px, py));
+                 if (onPage) pageSelectionPress(px, py);
+                 else if (y > chromeBottom()) g_selPressed = false;
 
                  // :active on the pressed element; :focus follows the focused input
                  if (g_layoutRoot && g_layoutPainted) {
                      const auto& state = Zepra::WebCore::interactionState();
-                     DOMElement* pressed = (y > TOPBAR_HEIGHT) ? findElementAt(g_layoutRoot.get(), x, y) : nullptr;
+                     DOMElement* pressed = (y > chromeBottom()) ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                      setInteractionState(state.hovered, pressed, pageFocusedElement());
                  }
                  }
@@ -7629,7 +7758,7 @@ void handleNXEvent(const NXRender::Event& event) {
                      // The Inspector tree's own context menu
                  } else if (ctxMenu.visible) {
                      ctxMenu.hide();
-                 } else if (hasPageSelection() && y > TOPBAR_HEIGHT) {
+                 } else if (hasPageSelection() && y > chromeBottom()) {
                      // Copy the page's selection from the menu
                      g_mouseHandler.getSelection().selectedText = pageSelectionText();
                      g_mouseHandler.handleRightClickOnSelection(x, y, pageSelectionText());
@@ -7650,12 +7779,12 @@ void handleNXEvent(const NXRender::Event& event) {
                  if (g_pagePress.active) {
                      PagePress press = g_pagePress;
                      g_pagePress = {};
-                     bool overPage = y > TOPBAR_HEIGHT && !g_devTools.contains(x, y);
+                     bool overPage = y > chromeBottom() && !g_devTools.contains(x, y);
                      DOMElement* released = (overPage && g_layoutRoot && g_layoutPainted)
-                                                ? findElementAt(g_layoutRoot.get(), x, y) : nullptr;
+                                                ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                      Zepra::WebCore::MouseUpResult up;
                      if (g_scriptContext) {
-                         up = g_scriptContext->mouseUp(released, x - getSidebarOffset(), y - TOPBAR_HEIGHT);
+                         up = g_scriptContext->mouseUp(released, px - g_pageView.x, py - g_pageView.y);
                          placeUnpaintedBoxes();
                          syncPageFocus();
                      }
@@ -7675,11 +7804,15 @@ void handleNXEvent(const NXRender::Event& event) {
              }
              if (handlePanelWheel(x, y, event.mouse.wheelDelta)) return;
              if (g_devTools.onMouseWheel(x, y, event.mouse.wheelDelta)) return;
+             if (event.mouse.modifiers.ctrl) {
+                 zoomPage(event.mouse.wheelDelta > 0 ? 1 : -1);
+                 return;
+             }
              // The innermost scroll container under the pointer that can
              // still move that way scrolls; otherwise the page does
              if (g_layoutRoot && g_layoutPainted) {
-                 float dy = -event.mouse.wheelDelta * 40.0f;
-                 if (const LayoutBox* box = ZepraBrowser::userScrollContainerAt(*g_layoutRoot, x, y, 0, dy)) {
+                 float dy = -event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
+                 if (const LayoutBox* box = ZepraBrowser::userScrollContainerAt(*g_layoutRoot, px, py, 0, dy)) {
                      ZepraBrowser::ScrollOffset at = ZepraBrowser::scrollOffsetOf(*box);
                      ZepraBrowser::scrollContainerTo(*box, at.x, at.y + dy);
                      return;
@@ -7687,7 +7820,7 @@ void handleNXEvent(const NXRender::Event& event) {
              }
              for (auto& tab : g_tabs) {
                  if (tab.id == g_activeTabId) {
-                     tab.scrollY -= event.mouse.wheelDelta * 40.0f;
+                     tab.scrollY -= event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
                      if (tab.scrollY < 0) tab.scrollY = 0;
                      // Clamp to max scroll (page height - viewport height)
                      if (g_layoutRoot) {
@@ -7910,7 +8043,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     ::g_mouseHandler.onInspect([](float x, float y) {
         g_devTools.show();
         g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Inspector);
-        if (g_layoutRoot) g_devTools.pickerSelect(findElementAt(g_layoutRoot.get(), x, y));
+        if (g_layoutRoot) g_devTools.pickerSelect(findElementAt(g_layoutRoot.get(), g_pageView.toPageX(x), g_pageView.toPageY(y)));
     });
     ::g_mouseHandler.onGetText([](float x, float y, float w, float h) -> std::string {
         if (g_layoutRoot) return ZepraBrowser::getTextInRect(*g_layoutRoot, x, y, w, h);

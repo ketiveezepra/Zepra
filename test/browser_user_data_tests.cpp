@@ -5,6 +5,7 @@
 #include "platform/resource_path.h"
 #include "crash_log.hpp"
 #include "downloads.hpp"
+#include "page_find.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "updater.hpp"
@@ -790,6 +791,62 @@ LayoutBox textBox(const std::string& text, float x, float y) {
     return b;
 }
 }  // namespace
+
+TEST(PageFind, MatchesAcrossInlineElementsAndWrappedLines) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox p1;
+    p1.type = LayoutType::Block;
+    p1.children.push_back(textBox("The nee", 0, 0));
+    p1.children.push_back(textBox("dle, NEEDLE", 70, 0));   // touching: one word
+    LayoutBox p2;
+    p2.type = LayoutType::Block;
+    LayoutBox wrapped = textBox("second para here", 0, 100);
+    wrapped.textLines.push_back({0, 11, 0, 0, 110});
+    wrapped.textLines.push_back({12, 4, 0, 20, 40});
+    p2.children.push_back(wrapped);
+    root.children.push_back(p1);
+    root.children.push_back(p2);
+    auto runs = Selection::collectRuns(root, kTenPx);
+
+    auto needles = Find::findAll(runs, "Needle");
+    ASSERT_EQ(needles.size(), 2u);
+    EXPECT_EQ(needles[0].from, (Selection::Point{0, 4}));
+    EXPECT_EQ(needles[0].to, (Selection::Point{1, 3}));
+    EXPECT_EQ(Find::findAll(runs, "para  here").size(), 1u);     // over the line break
+    EXPECT_TRUE(Find::findAll(runs, "NEEDLE second").empty());   // not into another block
+    EXPECT_TRUE(Find::findAll(runs, "").empty());
+    EXPECT_TRUE(Find::findAll(runs, " ").empty());
+}
+
+TEST(PageFind, FoldsCaseBeyondAsciiAndDoesNotOverlap) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    root.children.push_back(textBox("\u00C9T\u00C9 \u041C\u0418\u0420 \u03A3\u039F\u03A6\u039F\u03A3 aaaa", 0, 0));
+    auto runs = Selection::collectRuns(root, kTenPx);
+    EXPECT_EQ(Find::findAll(runs, "\u00E9t\u00E9").size(), 1u);
+    EXPECT_EQ(Find::findAll(runs, "\u043C\u0438\u0440").size(), 1u);
+    EXPECT_EQ(Find::findAll(runs, "\u03C3\u03BF\u03C6\u03BF\u03C2").size(), 1u);
+    EXPECT_EQ(Find::findAll(runs, "aa").size(), 2u);
+}
+
+TEST(PageZoom, StepsAndRemembersPerSite) {
+    EXPECT_EQ(UserData::nextZoomLevel(100, 1), 110);
+    EXPECT_EQ(UserData::nextZoomLevel(100, -1), 90);
+    EXPECT_EQ(UserData::nextZoomLevel(300, 1), 300);
+    EXPECT_EQ(UserData::nextZoomLevel(30, -1), 30);
+    UserData::SiteZoomStore store;
+    store.set("a.com", 150);
+    store.set("b.org", 9000);
+    store.set("c.net", 100);   // the default is not kept
+    UserData::SiteZoomStore read;
+    read.parse(store.serialize() + "broken\nd.com\tx\n");
+    EXPECT_EQ(read.get("a.com"), 150);
+    EXPECT_EQ(read.get("b.org"), 300);
+    EXPECT_EQ(read.get("c.net"), 100);
+    EXPECT_EQ(read.get("d.com"), 100);
+    EXPECT_EQ(read.serialize(), store.serialize());
+}
 
 TEST(PageSelection, CollectsRunsAndHitTests) {
     LayoutBox root;

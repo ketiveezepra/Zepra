@@ -186,6 +186,13 @@ enum class CursorType { Arrow, Hand, Text };
 void setCursor(CursorType type);
 
 /**
+ * @brief Give the main window the whole screen, or take it back; false when
+ *        the platform cannot. isFullscreen() is what the window has now.
+ */
+bool setFullscreen(bool enabled);
+bool isFullscreen();
+
+/**
  * @brief Native window-system handles of the main window (X11: Display*,
  *        Window), for OS integrations such as the clipboard. Null/0 elsewhere.
  */

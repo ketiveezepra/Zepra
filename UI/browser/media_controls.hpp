@@ -64,6 +64,7 @@ public:
     bool key(const std::string& key, bool ctrlOrMeta);
 
     bool fullscreenActive() const { return fullscreen_ != nullptr; }
+    void leaveFullscreen() { if (fullscreen_) toggleFullscreen(fullscreen_); }
     bool pipActive() const { return pip_ != nullptr; }
     /// The page went away (navigation, tab switch): drop overlays and state
     void reset();

@@ -117,6 +117,16 @@ class X:
             codes.append(self.keycode("Shift_L")[0])
         self.press(codes + [code])
 
+    def click(self, x, y, button=1):
+        self.xtst.XTestFakeMotionEvent(self.dpy, -1, x, y, 0)
+        self.x11.XFlush(self.dpy)
+        time.sleep(0.05)
+        if button:
+            for down in (1, 0):
+                self.xtst.XTestFakeButtonEvent(self.dpy, button, down, 0)
+                self.x11.XFlush(self.dpy)
+                time.sleep(0.03)
+
     def type(self, text):
         for ch in text:
             if ch.isascii() and ch.isalnum():
@@ -132,14 +142,17 @@ class X:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--display", required=True)
-    parser.add_argument("action", choices=["key", "type", "check"])
+    parser.add_argument("action", choices=["key", "type", "check", "click", "move"])
     parser.add_argument("value", nargs="?", default="")
     args = parser.parse_args()
     x = X(args.display)
     if args.action == "check":
         return
     x.focus_browser()
-    if args.action == "key":
+    if args.action in ("click", "move"):   # "X,Y" on the screen, or "X,Y,BUTTON"
+        at = [int(n) for n in args.value.split(",")]
+        x.click(at[0], at[1], 0 if args.action == "move" else (at[2] if len(at) > 2 else 1))
+    elif args.action == "key":
         x.combo(args.value)
     else:
         x.type(args.value)

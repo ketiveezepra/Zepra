@@ -365,6 +365,9 @@ void setCursor(CursorType type) {
     }
 }
 
+bool setFullscreen(bool enabled) { return g_platform && g_platform->setFullscreen(enabled); }
+bool isFullscreen() { return g_platform && g_platform->isFullscreen(); }
+
 void* nativeDisplay() {
     return g_platform ? g_platform->nativeDisplay() : nullptr;
 }

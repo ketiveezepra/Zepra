@@ -58,6 +58,15 @@ public:
      */
     virtual void setVSync(bool enabled) { (void)enabled; }
 
+    /**
+     * @brief Gives the window the whole screen, or takes it back. False when
+     *        the backend cannot.
+     */
+    virtual bool setFullscreen(bool enabled) { (void)enabled; return false; }
+    /// Whether the window has the whole screen now (a window manager may
+    /// refuse, or end it by itself)
+    virtual bool isFullscreen() const { return false; }
+
     virtual void* nativeDisplay() const { return nullptr; }
     virtual unsigned long nativeWindow() const { return 0; }
 

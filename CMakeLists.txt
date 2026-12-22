@@ -244,6 +244,7 @@ if(USE_NXRENDER)
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/page_selection.cpp
+        source/integration/page_find.cpp
         source/integration/site_info.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
@@ -345,6 +346,7 @@ else()
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/page_selection.cpp
+        source/integration/page_find.cpp
         source/integration/site_info.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp

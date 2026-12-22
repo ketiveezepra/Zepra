@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <ctime>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -232,6 +233,30 @@ private:
     };
     std::string path_;
     std::vector<Entry> items_;
+};
+
+// ---------------------------------------------------------------------------
+// Page zoom
+// ---------------------------------------------------------------------------
+
+/// The next zoom level in percent, larger (direction > 0) or smaller; the
+/// same one at either end (30 to 300)
+int nextZoomLevel(int percent, int direction);
+
+/// Zoom levels per site, kept in site_zoom.tsv (site, percent)
+class SiteZoomStore {
+public:
+    explicit SiteZoomStore(std::string path = "") : path_(std::move(path)) {}
+    void load();
+    bool save() const;
+    int get(const std::string& site) const;   // 100 until changed
+    void set(const std::string& site, int percent);
+    std::string serialize() const;
+    void parse(const std::string& text);
+
+private:
+    std::string path_;
+    std::map<std::string, int> levels_;   // those that are not 100
 };
 
 // ---------------------------------------------------------------------------

@@ -819,6 +819,8 @@ static float drawHelpPanel(float x, float y, float w) {
         {"Ctrl+Shift+B", "Bookmarks bar"}, {"Ctrl+H", "History"},
         {"Ctrl+J", "Downloads"},          {"Ctrl+B", "Show / hide sidebar"},
         {"F12", "Developer tools"},       {"Ctrl+ + / - / 0", "Zoom"},
+        {"Ctrl+F, F3", "Find in page"},   {"F11", "Full screen"},
+        {"Ctrl+Shift+T", "Reopen closed tab"},
         {"Esc", "Close this panel"},      {"Ctrl+C / Ctrl+V", "Copy / paste"},
         {"Double click", "Select a word"}, {"Click the lock", "Site info and permissions"},
     };
@@ -1022,7 +1024,7 @@ static void railIcon(float y, const char* icon, const char* label, bool active, 
 
 static void renderRail() {
     g_railTooltip.clear();
-    if (!g_leftSidebarVisible) return;
+    if (!g_leftSidebarVisible || g_pageFullscreen) return;
     float w = LEFT_SIDEBAR_WIDTH, top = TOPBAR_HEIGHT, h = (float)g_height - top;
     gfx::gradient(0, top, w, h, 0xD4A5B5, 0xC6A6C8);
     gfx::rect(w - 1, top, 1, h, 0xB898AE);
