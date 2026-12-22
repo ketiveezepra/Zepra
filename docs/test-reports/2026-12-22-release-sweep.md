@@ -13,7 +13,7 @@ unloading and the test suites.
 | 2 | Sites usable | 19 of 25 open and can be read. 5 turn Zepra away; X is blank. Signing in was not tried anywhere |
 | 3 | 10 sites open under 300 MB | **Not met**: 1,157 to 1,218 MB (3,265 MB when the plan last measured it) |
 | 3 | After closing them, about 260 MB | **Not met**: 276 MB on the last build, 313 to 328 MB on earlier ones that day. About 100 MB is library files |
-| 4 | Idle for an hour, under 5 % growth | **Met**: -2.1 % (245 to 240 MB) on the build of `6e8f1cf7`; between 235 and 259 MB all hour |
+| 4 | Idle for an hour, under 5 % growth | **Met**: -2.1 % (245 to 240 MB) on the build of `6e8f1cf7`; between 235 and 259 MB all hour. Repeated on `2c186889`: no growth, never above 260 MB, 177 MB at the end (why it fell was not checked) |
 | 5 | Crash recovery | **Met**: all checks of `crash-recovery.sh` |
 | 6 | Packages install and start on a clean system | **Met**: the .deb on Ubuntu 24.04 and Debian 13, the AppImage on Ubuntu 24.04 |
 
