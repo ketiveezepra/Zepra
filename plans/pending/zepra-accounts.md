@@ -1,6 +1,6 @@
 # Zepra accounts: Online, Local, Guest, and private password sync
 
-Status: design, waiting for the owner's OK. Nothing here is built except where it says so.
+Status: step 1, the vault, is built (`source/vault`). The rest is design; nothing uses the vault yet.
 
 ## What the owner asked for
 
@@ -52,18 +52,22 @@ The existing vault (`source/zepraScript/browser/secure_storage.cpp`, `password_v
 - `unlock()` accepts any password; a wrong one is only noticed because the entries then read as empty.
 - Site names are stored in plain text, and a password containing `"` is cut off when it is read back.
 
-I found no way to reach it in today's browser, so there should be no user data to move. Replace it:
+I found no way to reach it in today's browser, so there should be no user data to move. The new vault in `source/vault`
+replaces it; remove the old one when step 2 lands:
 
 - One random 256-bit **vault key** per account. Entries are sealed with AES-256-GCM from OpenSSL, with site and username
   inside the sealed part. All random bytes come from the system.
 - The vault key is never stored bare. It is wrapped separately by:
   - the PIN or passphrase, through scrypt (OpenSSL has it on every platform we ship);
-  - the system key store (Secret Service, Keychain, DPAPI). A short PIN is only offered where this exists, because a
-    PIN alone can be guessed by someone who copies the file;
+  - the system key store. A short PIN is only offered where this exists, because a PIN alone can be guessed by someone
+    who copies the file. **Built for Linux** (Secret Service, loaded at run time); Keychain and DPAPI are still to do;
   - a recovery key shown once.
 - Guest: wrapped by the system key store only. Where there is none, the key is a file only the user can read, and the
   browser says that this protects much less.
-- Locks after idle time and when the screen locks. Nothing secret goes to a log.
+- A passphrase needs 12 characters, a PIN 6. One try costs 128 MB of memory and about 0.2 s on the development machine.
+- Every change is made to what the file holds at that moment, under a lock, so two browser windows lose nothing.
+- Still to do, in the browser: lock after idle time and when the screen locks. Nothing secret goes to a log.
+- Not covered: putting back an older copy of the file goes unnoticed on one device (sync will notice it).
 
 ## Linking a phone or another computer
 
@@ -100,7 +104,8 @@ older than the last one they saw, so the server cannot quietly bring back old da
 
 ## Order of work
 
-1. **Vault**: new module with tests (wrong PIN, damaged file, every byte changed, known test vectors). Conflicts with nothing.
+1. **Vault**: done. `test/vault_tests.cpp`, and `tools/vault/test-key-store.sh` for the system key store. Left: Keychain
+   and DPAPI.
 2. **Accounts**: separate folders, account picker, Local and Guest. After the Online session lands, as both change
    `zepra_browser.cpp`.
 3. **Save and fill passwords** on web pages, only on the exact site they were saved for and over HTTPS.
