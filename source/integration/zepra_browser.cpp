@@ -102,6 +102,7 @@
 #include "downloads.hpp"
 #include "updater.hpp"
 #include "account.hpp"
+#include "local_accounts.hpp"
 #include "page_find.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
@@ -5175,6 +5176,7 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/page_zoom.hpp"
 #include "../UI/browser/picture_in_picture.hpp"
 #include "../UI/browser/find_bar.hpp"
+#include "../UI/browser/accounts_ui.hpp"
 static DOMElement* pageFocusedElement();
 #include "../UI/browser/top_navigation.hpp"
 
@@ -5746,6 +5748,14 @@ void render() {
         secondFrames = 0;
         saveSession(false, false);
         unloadIdleTabs();
+    }
+
+    // A locked account shows, runs and loads nothing
+    accountsTick();
+    if (accountLocked()) {
+        gfx::set2D();
+        renderLockScreen();
+        return;
     }
 
     updateFullscreen();
@@ -6950,6 +6960,7 @@ struct PagePress {
     float x = 0, y = 0;
 };
 PagePress g_pagePress;
+static void dropPagePress() { g_pagePress = {}; }
 
 #ifdef USE_WEBCORE
 // Follows the link under (mx, my) when the press at (pressX, pressY) was on
@@ -7125,7 +7136,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     if (g_devTools.onKey(key, text, ctrl, shift, devToolsPage())) return;
 
     // The open panel: its search/home page field, Escape to close
-    if (!g_addressFocused && handlePanelKey(key, text, ctrl)) return;
+    if (!g_addressFocused && handlePanelKey(key, text, ctrl, shift)) return;
 
     // Back / forward
     if (alt && !ctrl && (key == NXRender::KeyCode::Left || key == NXRender::KeyCode::Right) &&
@@ -7222,7 +7233,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
             }
             
             if (!clipboardText.empty()) {
-                std::cout << "[Clipboard] Pasting: " << clipboardText.substr(0, 50) << "..." << std::endl;
+                std::cout << "[Clipboard] Pasting " << clipboardText.size() << " bytes" << std::endl;   // it may be a password
                 
                 // Insert into active input field
                 if (g_addressFocused) {
@@ -7624,6 +7635,7 @@ static void markFocusedTextField() {
 
 void handleNXEvent(const NXRender::Event& event) {
     g_lastInputMs = steadyMs();
+    noteAccountUse();
     if (event.type == NXRender::EventType::Close) {
         g_running = false;
     } else if (event.type == NXRender::EventType::Resize) {
@@ -7634,6 +7646,8 @@ void handleNXEvent(const NXRender::Event& event) {
         // Update GPU viewport
         g_nxGpu.setViewport(0, 0, g_width, g_height);
         g_clampScroll = true;
+    } else if (accountLocked()) {
+        lockScreenEvent(event);
     } else if (event.isKeyboard()) {
         bool down = (event.type == NXRender::EventType::KeyDown);
         if (down && !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused() &&
@@ -7939,6 +7953,7 @@ static bool validate_startup_resources() {
 
 int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // Install crash signal handlers
+    initAccounts(argc, argv);   // decides the profile folder
     ZepraBrowser::CrashLog::setPath(ZepraBrowser::UserData::profileDir() + "/crash.log");
 #ifdef _WIN32
     signal(SIGSEGV, crash_signal_handler);
@@ -7975,7 +7990,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
         std::string error;
         if (!ec && ZepraBrowser::Updates::applyPendingUpdate(
-                       ZepraBrowser::UserData::profileDir() + "/updates", exe.string(), &error)) {
+                       ZepraBrowser::UserData::baseProfileDir() + "/updates", exe.string(), &error)) {
             std::cout << "[Updates] Installed the downloaded update, restarting" << std::endl;
             execv(exe.c_str(), argv);
             std::cerr << "[Updates] Restart failed: " << std::strerror(errno) << std::endl;
@@ -8046,7 +8061,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << "[Init] Registering mouse handler callbacks..." << std::flush;
     ::g_mouseHandler.onCopy([](const std::string& text) {
         ZepraBrowser::Clipboard::instance().copy(text);
-        std::cout << "[Clipboard] Copied: " << text.substr(0, 50) << std::endl;
+        std::cout << "[Clipboard] Copied " << text.size() << " bytes" << std::endl;
     });
     ::g_mouseHandler.onPaste([]() -> std::string {
         return ZepraBrowser::Clipboard::instance().paste();
@@ -8111,8 +8126,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << " OK" << std::endl;
     
     // Start URL from the command line: zepra_browser [URL | file path]
-    if (argc > 1 && argv[1][0] != '-') {
-        std::string startArg = argv[1];
+    if (const char* page = ZepraBrowser::Accounts::pageArgument(argc, argv)) {
+        std::string startArg = page;
         std::error_code ec;
         if (startArg.find("://") == std::string::npos &&
             std::filesystem::is_regular_file(startArg, ec)) {
@@ -8124,9 +8139,15 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         // First run of this version (a new install or an update): What's New
         g_currentUrl = whatsNewFileUrl();
     }
+    if (accountLocked() && g_currentUrl != "zepra://start") {
+        g_openAfterUnlock = g_currentUrl;
+        g_currentUrl = "zepra://start";
+    }
 
-    // localStorage is kept per origin under the user's config directory
-    if (std::string config = Zepra::Platform::getUserConfigDirectory(); !config.empty()) {
+    // localStorage is kept per origin: Main's under the user's config directory, as
+    // it always was, another account's in its own folder
+    if (std::string config = isMainAccount() ? Zepra::Platform::getUserConfigDirectory()
+                                             : ZepraBrowser::UserData::profileDir(); !config.empty()) {
         Zepra::WebCore::setLocalStorageDirectory(
             (std::filesystem::path(config) / "localStorage").string());
     }
@@ -8209,5 +8230,11 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     }
     g_tabs.clear();
     NXRender::shutdown();
+    if (g_eraseAccountOnQuit) g_downloads.setHistoryPath("");   // a running download keeps no list
+    if (finishAccounts()) {
+        // Erased: leave now, before a background thread writes one of its files again
+        std::cout << "[Accounts] Erased" << std::endl;
+        std::_Exit(0);
+    }
     return 0;
 }

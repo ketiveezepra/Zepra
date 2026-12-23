@@ -19,8 +19,13 @@ namespace ZepraBrowser::UserData {
 // Profile folder and files
 // ---------------------------------------------------------------------------
 
-/// The profile folder (created if missing)
+/// The folder of the account this browser is for (see local_accounts.hpp)
 std::string profileDir();
+/// Chooses it, once, before anything is read. Until then it is baseProfileDir()
+void setProfileDir(const std::string& dir);
+
+/// The browser's own folder, which is also the Main account's (created if missing)
+std::string baseProfileDir();
 
 /// The user's downloads folder: $XDG_DOWNLOAD_DIR, else ~/Downloads
 std::string defaultDownloadDir();

@@ -24,7 +24,13 @@ static std::string homeDir() {
     return ".";
 }
 
-std::string profileDir() {
+static std::string g_accountDir;
+
+void setProfileDir(const std::string& dir) { g_accountDir = dir; }
+
+std::string profileDir() { return g_accountDir.empty() ? baseProfileDir() : g_accountDir; }
+
+std::string baseProfileDir() {
     std::string dir;
     if (const char* env = std::getenv("ZEPRA_PROFILE_DIR"); env && *env) {
         dir = env;
