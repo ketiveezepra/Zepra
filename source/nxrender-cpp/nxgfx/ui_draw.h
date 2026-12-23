@@ -146,7 +146,9 @@ namespace UIDrawer {
                         bool passwordMode = false,
                         int cursorPos = -1,
                         float fontSize = 14.0f,
-                        float cornerRadius = 8.0f);
+                        float cornerRadius = 8.0f,
+                        int selectionStart = 0,    // byte offsets, like cursorPos;
+                        int selectionEnd = 0);     // equal when nothing is selected
 
     // -------------------------------------------------------------------------
     // Label / Text

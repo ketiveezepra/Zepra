@@ -308,6 +308,7 @@ elseif(USE_UNIFIED_SYSTEM)
     set(SOURCES
         source/main.cpp
         source/zepraEngine/core/zepra_core.cpp
+        source/integration/devtools/text_field.cpp
         source/zepraEngine/core/ui_elements.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/download_manager.cpp

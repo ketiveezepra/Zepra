@@ -9,6 +9,7 @@
 #include "settings/auth_ui.h"
 #include "nxgfx/ui_draw.h"
 #include <algorithm>
+#include "browser/clipboard.h"   // last: brings in the X11 / Win32 macros
 
 // Helper: convert pixel coords to NXRender::Rect
 static NXRender::Rect toRect(int x, int y, int w, int h) {
@@ -26,19 +27,6 @@ static bool hitTest(const NXRender::Event& e, int x, int y, int w, int h) {
 
 static bool pointInRect(float px, float py, int x, int y, int w, int h) {
     return px >= x && px < x + w && py >= y && py < y + h;
-}
-
-// Byte offset of the UTF-8 character before / after pos.
-static size_t previousCharacter(const std::string& s, size_t pos) {
-    if (pos > 0) --pos;
-    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) --pos;
-    return pos;
-}
-
-static size_t nextCharacter(const std::string& s, size_t pos) {
-    if (pos < s.size()) ++pos;
-    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80) ++pos;
-    return pos;
 }
 
 namespace ZepraUI {
@@ -124,11 +112,15 @@ void TextInput::render(NXRenderCtx& ctx) {
     NXRender::UIDrawer::drawInputField(
         ctx,
         toRect(m_x, m_y, m_width, m_height),
-        m_text,
+        m_field.text(),
         m_placeholder,
         m_focused,
         m_passwordMode,
-        m_focused ? m_cursorPos : -1
+        m_focused ? static_cast<int>(m_field.caret()) : -1,
+        14.0f,
+        8.0f,
+        m_focused ? static_cast<int>(m_field.selectionStart()) : 0,
+        m_focused ? static_cast<int>(m_field.selectionEnd()) : 0
     );
 }
 
@@ -139,36 +131,89 @@ bool TextInput::handleEvent(const NXEvent& e) {
         m_focused = pointInRect(e.mouse.x, e.mouse.y, m_x, m_y, m_width, m_height);
         return m_focused;
     }
-    if (m_focused && e.type == NXRender::EventType::TextInput) {
-        m_text.insert(static_cast<size_t>(m_cursorPos), e.textInput);
-        m_cursorPos += static_cast<int>(e.textInput.size());
-        if (m_onTextChange) m_onTextChange(m_text);
+    if (!m_focused) return false;
+
+    if (e.type == NXRender::EventType::TextInput) {
+        m_field.insert(e.textInput);
+        notifyChange();
         return true;
     }
-    if (m_focused && e.type == NXRender::EventType::KeyDown) {
-        switch (e.key.key) {
-            case NXRender::KeyCode::Backspace:
-                if (m_cursorPos > 0) {
-                    size_t end   = static_cast<size_t>(m_cursorPos);
-                    size_t start = previousCharacter(m_text, end);
-                    m_text.erase(start, end - start);
-                    m_cursorPos = static_cast<int>(start);
-                    if (m_onTextChange) m_onTextChange(m_text);
-                }
-                return true;
-            case NXRender::KeyCode::Enter:
-                if (m_onEnter) m_onEnter();
-                return true;
-            case NXRender::KeyCode::Left:
-                m_cursorPos = static_cast<int>(previousCharacter(m_text, static_cast<size_t>(m_cursorPos)));
-                return true;
-            case NXRender::KeyCode::Right:
-                m_cursorPos = static_cast<int>(nextCharacter(m_text, static_cast<size_t>(m_cursorPos)));
-                return true;
-            default: break;
+    if (e.type == NXRender::EventType::KeyDown) return handleKey(e);
+    return false;
+}
+
+bool TextInput::handleKey(const NXEvent& e) {
+    using NXRender::KeyCode;
+    using Result = ZepraBrowser::DevTools::TextField::Result;
+
+    KeyCode key = e.key.key;
+    bool shift  = e.key.modifiers.shift;
+    // AltGr arrives as Ctrl+Alt: it types a character, it is not a shortcut
+    bool ctrl   = e.key.modifiers.ctrl && !(e.key.modifiers.alt && !e.textInput.empty());
+
+    // Ctrl+arrow, Ctrl+Backspace and Ctrl+Delete would show where a password's
+    // words end: there they go to the start or the end of the text
+    if (m_passwordMode && ctrl) {
+        if (key == KeyCode::Left)  key = KeyCode::Home;
+        if (key == KeyCode::Right) key = KeyCode::End;
+        if (!m_field.hasSelection()) {
+            if (key == KeyCode::Backspace) m_field.moveCaretTo(0, true);
+            if (key == KeyCode::Delete)    m_field.moveCaretTo(m_field.text().size(), true);
         }
     }
+
+    const auto before = m_field;
+    switch (m_field.onKey(key, e.textInput, ctrl, shift)) {
+        case Result::Changed:
+            notifyChange();
+            return true;
+        case Result::Moved:
+            return true;
+        case Result::Commit:
+            if (m_onEnter) m_onEnter();
+            return true;
+        case Result::Copy:
+            // A password never goes to the clipboard
+            if (!m_passwordMode && m_field.hasSelection()) clipboard().write(m_field.selectedText());
+            return true;
+        case Result::Cut:
+            if (m_passwordMode) {
+                m_field = before;
+            } else if (!m_field.lastCut().empty()) {
+                clipboard().write(m_field.lastCut());
+                notifyChange();
+            }
+            return true;
+        case Result::Paste: {
+            // As in a web page's field, line breaks are dropped: a password copied
+            // with its newline must not gain a space
+            std::string text = clipboard().read();
+            text.erase(std::remove_if(text.begin(), text.end(),
+                                      [](char c) { return c == '\n' || c == '\r'; }), text.end());
+            if (!text.empty()) {
+                m_field.insert(text);
+                notifyChange();
+            }
+            return true;
+        }
+        case Result::Ignored:
+        case Result::Cancel:
+        case Result::Next:
+        case Result::Previous:
+            return false;
+    }
     return false;
+}
+
+void TextInput::notifyChange() {
+    if (m_onTextChange) m_onTextChange(m_field.text());
+}
+
+TextInput::ClipboardAccess& TextInput::clipboard() {
+    static ClipboardAccess access{
+        [] { return ZepraBrowser::Clipboard::instance().paste(); },
+        [](const std::string& text) { ZepraBrowser::Clipboard::instance().copy(text); }};
+    return access;
 }
 
 void TextInput::update() {
@@ -178,8 +223,7 @@ void TextInput::update() {
 }
 
 void TextInput::setText(const std::string& t) {
-    m_text = t;
-    m_cursorPos = static_cast<int>(t.size());
+    m_field.setText(t, false);
 }
 void TextInput::setPlaceholder(const std::string& p) { m_placeholder = p; }
 void TextInput::setPasswordMode(bool pw) { m_passwordMode = pw; }
