@@ -152,6 +152,30 @@ TEST(SvgStructure, UseCopiesTheElementAndInheritsFill) {
     expectColor(img.at(25, 5), 0, 0, 255);
 }
 
+TEST(SvgStructure, NestedUseBombIsRefused) {
+    // Ten <use> of the level below on each of 8 levels: 10^8 copies asked for
+    std::string svg = "<svg width='10' height='10'><defs><rect id='l0' width='1' height='1'/>";
+    for (int level = 1; level <= 8; ++level) {
+        svg += "<g id='l" + std::to_string(level) + "'>";
+        for (int i = 0; i < 10; ++i) svg += "<use href='#l" + std::to_string(level - 1) + "'/>";
+        svg += "</g>";
+    }
+    svg += "</defs><use href='#l8'/></svg>";
+    SvgRaster::Options options;
+    std::vector<uint8_t> rgba;
+    EXPECT_FALSE(SvgRaster::rasterize(svg, 10, 10, options, rgba));
+    EXPECT_TRUE(SvgRaster::prepare(svg, options).empty());
+}
+
+TEST(SvgStructure, UseOfItsOwnAncestorIsSkipped) {
+    std::string svg = "<svg width='10' height='10'><g id='a' fill='#f00'><rect width='10' height='10'/>"
+                      "<use href='#a'/></g></svg>";
+    Image img = raster(svg, 10, 10);
+    expectColor(img.at(5, 5), 255, 0, 0);
+    const std::string prepared = SvgRaster::prepare(svg, SvgRaster::Options());
+    EXPECT_EQ(prepared.find("<rect", prepared.find("<rect") + 1), std::string::npos) << prepared;
+}
+
 TEST(SvgStructure, SymbolViewBoxMapsOntoTheUseSize) {
     std::string svg = "<svg width='40' height='40'><symbol id='s' viewBox='0 0 2 2'>"
                       "<rect width='1' height='1' fill='#0f0'/></symbol>"

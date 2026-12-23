@@ -375,6 +375,7 @@ struct Tab {
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
     std::string pendingUrl;         // URL to load when tab becomes active
+    std::string pendingInitiator;   // the page that asked for pendingUrl ("": the user, the browser)
     // A page that finished loading while the tab was in the background: it
     // is shown from these bytes when the tab is selected (no second fetch)
     std::shared_ptr<PageLoadResult> parked;
@@ -717,6 +718,9 @@ struct HttpRequestOptions {
     int tabId = -1;   // -1: the active tab
     std::string initiator;   // the page that asks, empty for the user: decides which cookies go with it
     bool useCookies = true;  // false: a cross-origin fetch() without credentials:'include'
+    /// The caller's rule for each redirect (fetch/XHR: CORS), after the
+    /// browser's own (scheme gate, mixed content); false stops it
+    std::function<bool(Zepra::Networking::RedirectHop&)> onRedirect;
 };
 
 /// The initiator for requests of the page shown now; the browser's own pages act for the user
@@ -1042,12 +1046,21 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         return finish();
     }
 
+    // The headers the request goes with: the page's, then the browser's
+    // Origin and Referer (a Vary: Origin answer is matched on these)
+    std::vector<std::pair<std::string, std::string>> headers = options.headers;
+    Sec::applyInitiatorHeaders(headers, options.method,
+                               options.kind == Zepra::WebCore::ResourceKind::Document ? options.initiator : pageUrl,
+                               url, requestKind);
+
     // The HTTP cache answers GETs it holds fresh, and revalidates stale ones.
     // Not for ranges and media (byte offsets), credentials, or a request
-    // that validates by itself (it wants to see the 304).
+    // that validates by itself (it wants to see the 304). Nor for a request
+    // sent without cookies (a cross-origin fetch): what is stored came with
+    // the user's cookies and may be personal, so it is not handed to another site.
     namespace HC = ZepraBrowser::HttpCache;
     const bool httpUrl = url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
-    const bool cacheable = httpUrl && options.method == "GET" && options.body.empty() &&
+    const bool cacheable = httpUrl && options.method == "GET" && options.body.empty() && options.useCookies &&
                            options.kind != Zepra::WebCore::ResourceKind::Media &&
                            !HC::hasHeader(options.headers, "Range") && !HC::hasHeader(options.headers, "Authorization") &&
                            !HC::hasHeader(options.headers, "If-None-Match") &&
@@ -1063,7 +1076,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         std::string pragma = HC::headerValue(options.headers, "Pragma");
         const bool revalidate = requestCacheControl.noCache || requestCacheControl.maxAge == 0 ||
                                 strcasestr(pragma.c_str(), "no-cache") != nullptr;
-        cached = HC::shared().lookup(url, options.headers, requestTime, revalidate);
+        cached = HC::shared().lookup(url, headers, requestTime, revalidate);
         if (cached.result == HC::Store::Result::Fresh) {
             fillFromCache(response, cached.response, url);
             response.details.fromCache = true;
@@ -1087,6 +1100,33 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         if (retriable) config.readTimeoutMs = 6000;
         config.followRedirects = true;
         config.maxRedirects = 10;
+        // Each hop is a new request of the page's: the scheme gate and the
+        // mixed-content rule apply to where it goes, not only to the first URL
+        config.onRedirect = [pageUrl, requestKind, pageTab, logNet,
+                             callerRule = options.onRedirect](Zepra::Networking::RedirectHop& hop) {
+            if (!pageUrl.empty()) {
+                if (!Sec::pageMayLoad(pageUrl, hop.toUrl, requestKind)) {
+                    hop.blockReason = "Not allowed to load local resource: " + hop.toUrl;
+                    std::cerr << "[Security] blocked a redirect to " << hop.toUrl << std::endl;
+                    return false;
+                }
+                switch (Sec::mixedContentCheck(pageUrl, hop.toUrl, requestKind)) {
+                    case Sec::MixedContent::Block:
+                        hop.blockReason = "Mixed content: the secure page's request was redirected to an insecure "
+                                          "resource, " + hop.toUrl;
+                        Sec::noteMixedContent(pageTab);
+                        std::cerr << "[Security] " << hop.blockReason << std::endl;
+                        return false;
+                    case Sec::MixedContent::Upgrade:
+                        hop.toUrl = Sec::upgradeToHttps(hop.toUrl);
+                        break;
+                    case Sec::MixedContent::Allow:
+                        break;
+                }
+            }
+            if (logNet) std::cout << "[Browser] " << hop.status << " -> " << hop.toUrl << std::endl;
+            return !callerRule || callerRule(hop);
+        };
         config.verifySsl = true;  // reject untrusted or mismatched certificates
         config.userAgent = Zepra::Networking::kUserAgent;
         config.useCookies = options.useCookies;
@@ -1095,11 +1135,6 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(httpMethodFromString(options.method), url);
-        std::vector<std::pair<std::string, std::string>> headers = options.headers;
-        Sec::applyInitiatorHeaders(headers, options.method,
-                                   options.kind == Zepra::WebCore::ResourceKind::Document ? options.initiator
-                                                                                         : pageUrl,
-                                   url, requestKind);
         for (const auto& [name, value] : headers) request.setHeader(name, value);
         if (!request.hasHeader("Accept-Encoding")) request.setHeader("Accept-Encoding", acceptEncodingFor(options));
         if (cacheDisabled || (cacheable && HC::tabBypass(options.tabId))) {   // "Disable cache", hard reload
@@ -1139,13 +1174,13 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
             if (response.statusCode == 304 && cached.result == HC::Store::Result::Validate) {
                 // Not modified: the stored answer, with its headers brought up to date
                 HC::StoredResponse full;
-                if (HC::shared().freshen(url, options.headers, response.headers, requestTime, HC::nowSeconds(), full)) {
+                if (HC::shared().freshen(url, headers, response.headers, requestTime, HC::nowSeconds(), full)) {
                     fillFromCache(response, full, url);
                 }
             } else if (cacheable && !cacheDisabled) {
                 // Stored under the URL that answered (a redirect is not)
                 const std::string& stored = response.finalUrl;
-                if (HC::isStorable("GET", options.headers, response.statusCode, response.headers) &&
+                if (HC::isStorable("GET", headers, response.statusCode, response.headers) &&
                     HC::cacheKey(stored) == HC::cacheKey(url)) {
                     HC::StoredResponse entry;
                     entry.status = response.statusCode;
@@ -1155,7 +1190,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
                     entry.finalUrl = stored;
                     entry.requestTime = requestTime;
                     entry.responseTime = HC::nowSeconds();
-                    HC::shared().store(stored, options.headers, std::move(entry));
+                    HC::shared().store(stored, headers, std::move(entry));
                 } else {
                     HC::shared().invalidate(url);
                 }
@@ -2520,6 +2555,44 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                 return fail("Failed to fetch: mode 'no-cors' allows only simple requests");
             }
             const bool preflight = crossOrigin && !noCors && !simple && !mediaLoad;
+            if (!mediaLoad) {
+                // Each redirect is judged as a request of its own (Fetch, HTTP-redirect
+                // fetch): it may not leave the origin in same-origin mode, nor carry
+                // a non-simple method or headers to another origin without a
+                // preflight there; and cookies stop once it leaves the page's
+                // origin unless the script asked for credentials: 'include'
+                struct Hops {
+                    std::vector<std::pair<std::string, std::string>> headers;   // the next request's
+                };
+                auto hops = std::make_shared<Hops>();
+                hops->headers = options.headers;
+                const std::string mode = request.mode, credentials = request.credentials;
+                options.onRedirect = [hops, fetchPageUrl, mode, credentials, noCors,
+                                      method = options.method](Zepra::Networking::RedirectHop& hop) {
+                    namespace Sec = ZepraBrowser::Security;
+                    if (!hop.keepsHeaders) hops->headers.clear();   // NXNet sends none of them on
+                    const bool hopCross = Sec::schemeOf(hop.toUrl) != "data" && !Sec::sameOrigin(fetchPageUrl, hop.toUrl);
+                    if (!hopCross) return true;
+                    if (mode == "same-origin") {
+                        hop.blockReason = "Failed to fetch: mode 'same-origin' does not allow the redirect to " + hop.toUrl;
+                        return false;
+                    }
+                    if (!noCors && Sec::hasUserinfo(hop.toUrl)) {
+                        hop.blockReason = "Failed to fetch: redirect to a URL with credentials, " + hop.toUrl;
+                        return false;
+                    }
+                    const std::string nextMethod = hop.method == Zepra::Networking::HttpMethod::GET ? "GET" : method;
+                    if (!Sec::isSimpleCorsRequest(nextMethod, hops->headers)) {
+                        std::cerr << "[Security] CORS: a " << nextMethod << " request was redirected to "
+                                  << hop.toUrl << " (no preflight there)" << std::endl;
+                        hop.blockReason = "CORS: the request was redirected to " + hop.toUrl +
+                                          ", which it may not reach without a preflight";
+                        return false;
+                    }
+                    if (credentials != "include") hop.sendCookies = false;
+                    return true;
+                };
+            }
 
             std::weak_ptr<char> alive = pageAlive;
             // A synchronous XHR holds the main thread: it goes first
@@ -2542,6 +2615,11 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                     check.tabId = options.tabId;
                     check.initiator = options.initiator;
                     check.useCookies = false;
+                    // A preflight is never redirected (Fetch, CORS-preflight fetch)
+                    check.onRedirect = [](Zepra::Networking::RedirectHop& hop) {
+                        hop.blockReason = "CORS preflight for " + hop.fromUrl + " was redirected";
+                        return false;
+                    };
                     std::string names;
                     for (const auto& [name, value] : options.headers) {
                         std::vector<std::pair<std::string, std::string>> one{{name, value}};
@@ -5666,6 +5744,7 @@ static void unloadTab(Tab& tab) {
     tab.unloaded = pageToReload(tab, tab.scriptContext.get());
     tab.pendingLoad = true;
     tab.pendingUrl = tab.url;
+    tab.pendingInitiator.clear();
     g_pageLoads.erase(tab.id);
     g_pageResources.erase(tab.id);
     dropTabMonitor(tab.id);  // its network log: the reload records a new one
@@ -5794,6 +5873,7 @@ void render() {
                 } else {
                     loadTab->pendingLoad = true;
                     loadTab->pendingUrl = loadTab->url;
+                    loadTab->pendingInitiator.clear();
                 }
                 continue;
             }
@@ -5858,6 +5938,7 @@ void render() {
                 // and show it when the tab is selected
                 loadTab->pendingLoad = false;
                 loadTab->pendingUrl.clear();
+                loadTab->pendingInitiator.clear();
                 loadTab->title = fullPageTitle(result.title);   // RELEASE-HOOK WP1: cut only when drawn
                 if (!result.error.empty()) loadTab->title = displayTitle("", result.url);
                 else faviconsPageParked(*loadTab, result.url, result.content, result.mimeType);   // RELEASE-HOOK WP1
@@ -6584,6 +6665,9 @@ static void reopenClosedTab() {
 }
 
 void onCloseTab(int tabId) {
+    // A page's dialog holds a script mid-call: no tab goes under it (the
+    // click or shortcut that asked is replayed once it closes)
+    if (jsDialogModalRunning()) return;
     // The page may ask the user to stay (beforeunload) (RELEASE-HOOK WP5)
     if (tabId == g_activeTabId && !confirmLeavingPage()) return;
     pageAskingTabChanged(tabId, true);
@@ -6622,11 +6706,36 @@ void onCloseTab(int tabId) {
     trimImageTextures(true);
 }
 
+// A background tab's previous page, dropped when another takes its place
+// before the tab is shown (a parked load, a deferred navigation): its
+// picture-in-picture closes while the page still exists, then the scripts
+// go first and the document they use last
+static void dropBackgroundPage(Tab& tab) {
+    if (!tab.document && !tab.scriptContext && !tab.layoutRoot && !tab.cssEngine) return;
+    ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
+    ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
+    std::unique_ptr<DOMDocument> document = std::move(tab.document);
+    auto cssEngine = std::move(tab.cssEngine);
+    auto layoutRoot = std::move(tab.layoutRoot);
+    std::unique_ptr<ScriptContext> scripts = std::move(tab.scriptContext);
+    keepPictureInPicture();   // its media is no longer listed: its window closes
+    tab.changedInBackground = false;
+    scripts.reset();
+    layoutRoot.reset();
+    cssEngine.reset();
+    document.reset();
+}
+
 void onSelectTab(int tabId) {
     if (tabId == g_activeTabId) return;  // Already on this tab
+    // Never under a script stopped in a page's dialog: the page globals are its own
+    if (jsDialogModalRunning()) return;
     g_contextMenu.hide();
     clearPageSelection();
     resetFindBar();
+    // Focus belongs to the page and the start page being left
+    g_searchFocused = false;
+    g_focusedBox = nullptr;
 
     // Save current tab's DOM/CSS/Layout/script state and styled lines
     saveActiveTabState();
@@ -6640,6 +6749,7 @@ void onSelectTab(int tabId) {
     for (Tab& tab : g_tabs) {
         if (tab.id != tabId || !tab.parked) continue;
         std::shared_ptr<PageLoadResult> parked = std::move(tab.parked);
+        dropBackgroundPage(tab);   // the page the parked one replaces
         g_scriptContext = nullptr;
         g_layoutRoot = nullptr;
         g_document = nullptr;
@@ -6671,6 +6781,7 @@ void onSelectTab(int tabId) {
                       << ": " << tab.pendingUrl << std::endl;
             tab.pendingLoad = false;
             // Nothing of the previous page stays live while this one loads
+            dropBackgroundPage(tab);
             g_scriptContext = nullptr;
             g_layoutRoot = nullptr;
             g_document = nullptr;
@@ -6678,8 +6789,13 @@ void onSelectTab(int tabId) {
             Zepra::WebCore::interactionState() = {};
             g_currentUrl = tab.pendingUrl;
             std::string url = tab.pendingUrl;
+            const std::string initiator = std::move(tab.pendingInitiator);
             tab.pendingUrl.clear();
-            onNavigate(url);
+            tab.pendingInitiator.clear();
+            // A page's navigation stays the page's (cookies, Referer, the
+            // download question); the user's own goes as typed
+            if (!initiator.empty()) navigateFromPage(url, initiator);
+            else onNavigate(url);
             return; // Navigation will handle the rest
         }
     }
@@ -7101,6 +7217,7 @@ int openBackgroundTab(const std::string& rawUrl, const std::string& initiator, i
         tab.title = displayTitle("", url);
         tab.pendingLoad = true;
         tab.pendingUrl = url;
+        tab.pendingInitiator = initiator;
     }
     const int id = tab.id;
     auto at = g_tabs.end();
@@ -7253,7 +7370,7 @@ static void paintExternalLinkPrompt() {
     if (g_externalLinkPrompt.empty()) return;
     const float w = 440, h = 150;
     const float x = (g_width - w) / 2, y = (g_height - h) / 3;
-    gfx::rect(0, 0, g_width, g_height, 0x00000066);
+    gfx::rect(0, 0, g_width, g_height, 0x000000, 0x66);
     gfx::rrect(x, y, w, h, 12, g_theme.bg_secondary);
     gfx::border(x, y, w, h, 1, g_theme.border);
     const std::string scheme = ZepraBrowser::Security::schemeOf(g_externalLinkPrompt);
@@ -7347,6 +7464,9 @@ double loadProgress(int tabId) {
     const Tab* tab = tabById(tabId);
     if (!tab) return -1;
     if (tab->isLoading) return 0.15;   // waiting for the document
+    // Only the tab in front moves its styles and scripts on (pumpPageLoad):
+    // a background tab's half-done page is not loading, and spins nothing
+    if (tabId != g_activeTabId) return -1;
     auto load = g_pageLoads.find(tabId);
     if (load == g_pageLoads.end()) return -1;
     if (load->second.phase == PageLoad::Phase::Styles) {

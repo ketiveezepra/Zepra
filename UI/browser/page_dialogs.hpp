@@ -80,6 +80,11 @@ static void deferAndCancelDialog(const NXRender::Event& event) {
 /// (every input event is: the page sees none of them)
 static bool jsDialogFilterEvent(const NXRender::Event& event) {
     if (!jsDialogModalRunning()) return false;
+    if (event.type == NXRender::EventType::FileDrop) {
+        // A drop opens the file in the tab: after the script that asked is done
+        g_deferredInput.push_back({event, false});
+        return true;
+    }
     JD::Controller& dialogs = JD::controller();
     JD::Dialog* dialog = dialogs.current();
     if (!dialog || dialog->done) return event.isKeyboard() || event.isMouse();
@@ -135,7 +140,7 @@ static bool jsDialogFilterEvent(const NXRender::Event& event) {
         NXRender::requestFrame();
         return true;
     }
-    return false;   // window events (resize, close, expose) as always
+    return false;   // window events (resize, close, focus) as always
 }
 
 /// What waited for the dialog to close; called between events, never inside a script
@@ -327,6 +332,7 @@ static void runQueuedWindowWork() {
                     tab->parked.reset();
                     tab->pendingLoad = true;
                     tab->pendingUrl = action.url;
+                    tab->pendingInitiator = action.initiator;
                     tab->url = action.url;
                 }
                 break;

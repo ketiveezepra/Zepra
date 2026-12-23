@@ -30,6 +30,7 @@
 #include <clocale>
 #include <cmath>
 #include <vector>
+#include <bitset>
 #include <string>
 #include <cstdlib>
 #include <iostream>
@@ -88,6 +89,12 @@ public:
         }
         
         int screen = DefaultScreen(display_);
+
+        // A held key: KeyPress after KeyPress, no release between them (the
+        // presses after the first are repeats). Without it, see KeyRelease.
+        Bool detectable = False;
+        XkbSetDetectableAutoRepeat(display_, True, &detectable);
+        detectableRepeat_ = detectable == True;
         
         // Try RGBA with multisampling
         int attribs[] = { GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 24, GLX_STENCIL_SIZE, 8, 0 };
@@ -104,7 +111,8 @@ public:
         swa.border_pixel = 0;  // Required for non-default visuals
         swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask | 
                          ButtonPressMask | ButtonReleaseMask | 
-                         PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask;
+                         PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask |
+                         FocusChangeMask;
         
         window_ = XCreateWindow(display_, RootWindow(display_, screen), 0, 0, width, height, 0,
                                 vi->depth, InputOutput, vi->visual, 
@@ -155,7 +163,8 @@ public:
         // is insufficient with non-default visuals
         XSelectInput(display_, window_, ExposureMask | KeyPressMask | KeyReleaseMask |
                      ButtonPressMask | ButtonReleaseMask |
-                     PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask);
+                     PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask |
+                     FocusChangeMask);
         
         openInputMethod();
 
@@ -264,6 +273,8 @@ public:
                 event.window.width = ev.xconfigure.width;
                 event.window.height = ev.xconfigure.height;
                 NXRender::dispatchEvent(event);
+            } else if (ev.type == FocusOut) {
+                keysDown_.reset();   // their releases go to another window
             } else if (ev.type == PropertyNotify) {
                 if (ev.xproperty.atom == netWmState_) readFullscreen();
             } else if (ev.type == MotionNotify) {
@@ -334,6 +345,10 @@ public:
                 keyEvent.type = EventType::KeyDown;
                 keyEvent.key.key = mapKey(keysym);
                 keyEvent.key.modifiers = getModifiers(ev.xkey.state);
+                // Still down since its last press: the key repeats
+                const unsigned keycode = ev.xkey.keycode & 0xFF;
+                keyEvent.key.repeat = keysDown_.test(keycode);
+                keysDown_.set(keycode);
                 
                 // Printable text only: Ctrl+letter gives control characters
                 if (!typed.empty() && static_cast<unsigned char>(typed[0]) >= 32 && typed[0] != 0x7F) {
@@ -343,10 +358,19 @@ public:
                 NXRender::dispatchEvent(keyEvent);
                 
             } else if (ev.type == KeyRelease) {
-                // Ignore auto-repeat release (if needed)
-                // X11 sends Release then immediate Press for repeat. 
-                // We'll just dispatch for now.
-                
+                const unsigned keycode = ev.xkey.keycode & 0xFF;
+                if (!detectableRepeat_ && XEventsQueued(display_, QueuedAfterReading) > 0) {
+                    // No detectable repeat: a repeat is a release and a press
+                    // of the same key at the same time. The key stays down.
+                    XEvent next;
+                    XPeekEvent(display_, &next);
+                    if (next.type == KeyPress && next.xkey.window == ev.xkey.window &&
+                        next.xkey.keycode == ev.xkey.keycode && next.xkey.time == ev.xkey.time) {
+                        continue;
+                    }
+                }
+                keysDown_.reset(keycode);
+
                 KeySym key = XLookupKeysym(&ev.xkey, 0);
                 Event event;
                 event.type = EventType::KeyUp;
@@ -630,6 +654,8 @@ private:
 
     Atom netWmState_ = 0, netWmFullscreen_ = 0;
     bool fullscreen_ = false;
+    bool detectableRepeat_ = false;   // XkbSetDetectableAutoRepeat took
+    std::bitset<256> keysDown_;       // keycodes pressed and not released (repeat detection)
     int before_[4] = {};   // x, y, width, height before full screen, without a window manager
 
     Display* display_ = nullptr;

@@ -357,19 +357,52 @@ std::string fmt(float v) {
     return buf;
 }
 
-// <use> -> <g transform="... translate(x y)"> + copy of the referenced element
-void expandUses(Node& node, const std::unordered_map<std::string, const Node*>& ids, int depth) {
+// How many nodes <use> may copy in one image, all levels together: a few
+// bytes of nested <use> can otherwise ask for a hundred million
+constexpr size_t kMaxUseNodes = 16384;
+
+struct UseExpansion {
+    const std::unordered_map<std::string, const Node*>& ids;
+    size_t copied = 0;                // nodes copied so far
+    std::vector<std::string> path;    // ids of the elements being expanded into (ancestors and targets)
+};
+
+// Nodes in the subtree, counted up to `limit` (more: limit + 1)
+size_t countNodes(const Node& node, size_t limit) {
+    size_t n = 1;
+    for (const Node& child : node.children) {
+        if (n > limit) break;
+        n += countNodes(child, limit - n);
+    }
+    return n;
+}
+
+// <use> -> <g transform="... translate(x y)"> + copy of the referenced element.
+// False: the copies would go past kMaxUseNodes (the image is not drawn).
+bool expandUses(Node& node, UseExpansion& state, int depth) {
+    const std::string* ownId = node.attr("id");
+    if (ownId && !ownId->empty()) state.path.push_back(*ownId);
+    struct Pop {
+        UseExpansion& state;
+        bool pushed;
+        ~Pop() { if (pushed) state.path.pop_back(); }
+    } pop{state, ownId && !ownId->empty()};
     for (auto& child : node.children) {
         if (child.name != "use") {
-            expandUses(child, ids, depth);
+            if (!expandUses(child, state, depth)) return false;
             continue;
         }
         const std::string* href = child.attr("href");
         if (!href) href = child.attr("xlink:href");
         const Node* target = nullptr;
+        std::string targetId;
         if (href && href->size() > 1 && (*href)[0] == '#') {
-            auto it = ids.find(href->substr(1));
-            if (it != ids.end()) target = it->second;
+            targetId = href->substr(1);
+            auto it = state.ids.find(targetId);
+            // Never an element the <use> is inside of (it would copy itself)
+            if (it != state.ids.end() &&
+                std::find(state.path.begin(), state.path.end(), targetId) == state.path.end())
+                target = it->second;
         }
         Node g;
         g.name = "g";
@@ -384,6 +417,10 @@ void expandUses(Node& node, const std::unordered_map<std::string, const Node*>& 
             g.attrs.push_back(a);
         }
         if (target && depth < 8 && target->name != "use") {
+            const size_t room = kMaxUseNodes - state.copied;
+            const size_t size = countNodes(*target, room);
+            if (size > room) return false;
+            state.copied += size;
             Node copy = *target;
             copy.removeAttr("id");
             float vb[4];
@@ -402,12 +439,16 @@ void expandUses(Node& node, const std::unordered_map<std::string, const Node*>& 
                 copy.removeAttr("x");
                 copy.removeAttr("y");
             }
-            expandUses(copy, ids, depth + 1);
+            state.path.push_back(targetId);
+            const bool ok = expandUses(copy, state, depth + 1);
+            state.path.pop_back();
+            if (!ok) return false;
             g.children.push_back(std::move(copy));
         }
         if (!transform.empty()) g.setAttr("transform", trim(transform));
         child = std::move(g);
     }
+    return true;
 }
 
 // The HTML parser ignores "/>" on SVG elements, so in an inline <svg> the
@@ -540,7 +581,8 @@ std::string prepare(const std::string& svg, const Options& options) {
     std::unordered_map<std::string, const Node*> ids;
     indexIds(*root, ids);
     Node expanded = *root;  // copies resolve against the unexpanded tree
-    expandUses(expanded, ids, 0);
+    UseExpansion uses{ids};
+    if (!expandUses(expanded, uses, 0)) return "";   // too many copies: not drawn
     dropUnpainted(expanded);
     if (options.whiteIsCurrentColor) whiteToCurrentColor(expanded);
 

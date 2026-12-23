@@ -104,6 +104,11 @@ static Layout layoutTabStrip() {
         r.w = r.active ? activeW : inactiveW;
         if (r.w >= kCloseMinWidth) {
             r.close = NXRender::Rect(x + r.w - 32, L.rowY, 24, 24);
+        } else if (!r.active) {
+            // A narrow background tab is all icon: a click there selects it
+            // (middle-click and the tab menu still close it)
+            r.close = NXRender::Rect(0, 0, 0, 0);
+            r.closeOverIcon = true;
         } else {
             r.close = NXRender::Rect(x + (r.w - 24) / 2, L.rowY + 2, 24, 24);
             r.closeOverIcon = true;

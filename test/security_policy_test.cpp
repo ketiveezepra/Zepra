@@ -322,6 +322,14 @@ TEST(SecurityAddressBar, DisplayUrl) {
     EXPECT_EQ(displayUrl("https://m\xC3\xBCnchen.de/"), "https://m\xC3\xBCnchen.de/");
     std::string mixed = displayUrl("https://\xD0\xB0pple.com/");   // Cyrillic a + Latin pple
     EXPECT_NE(mixed.find("xn--"), std::string::npos) << mixed;
+    // All-Cyrillic or all-Greek names that read as Latin stay xn-- (but not
+    // under a TLD of their own script); other one-script names show
+    EXPECT_EQ(displayUrl("https://xn--80a7ec7j.com/"), "https://xn--80a7ec7j.com/");   // "visa" in Cyrillic
+    EXPECT_EQ(displayUrl("https://xn--vxajf.com/"), "https://xn--vxajf.com/");         // "pok" in Greek
+    EXPECT_EQ(displayUrl("https://xn--80a7ec7j.xn--p1ai/"),
+              "https://\xD1\xB5\xD1\x96\xD1\x95\xD0\xB0.\xD1\x80\xD1\x84/");
+    EXPECT_EQ(displayUrl("https://xn--e1afmkfd.com/"),
+              "https://\xD0\xBF\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80.com/");   // "пример"
     // data: URLs are shortened on a UTF-8 boundary (96 bytes and an ellipsis)
     std::string data = "data:text/plain," + std::string(200, 'x');
     EXPECT_LE(displayUrl(data).size(), 96u + 3u);

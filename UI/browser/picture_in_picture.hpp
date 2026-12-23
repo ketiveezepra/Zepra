@@ -9,6 +9,8 @@
 // media_controls.cpp.
 
 // Every open page's media: a video ends with its page
+static bool jsDialogModalRunning();   // page_dialogs.hpp
+
 static void keepPictureInPicture() {
     std::vector<Zepra::WebCore::MediaRegistry*> open;
     if (g_scriptContext && g_scriptContext->media()) open.push_back(g_scriptContext->media());
@@ -128,6 +130,11 @@ static bool pictureInPictureInput(int window, const NXRender::FloatingEvent& eve
     const size_t i = g_mediaControls.pipIndexOfWindow(window);
     if (i >= g_mediaControls.pipCount()) return false;
     NXRender::requestFrame();
+    // A page's alert/confirm/prompt is waiting: its script is stopped in the
+    // middle of a call, so nothing may play, pause, close or switch tabs
+    // under it. The window's controls work again once the dialog closes.
+    if (jsDialogModalRunning() && (event.type == Type::Press || event.type == Type::Key || event.type == Type::Close))
+        return true;
     if (event.type == Type::Press || event.type == Type::Key) {
         // The user works the video's page through its window: a gesture there (it may play sound)
         Zepra::WebCore::MediaRegistry* page = g_mediaControls.pipRegistry(i);
@@ -156,7 +163,8 @@ static bool pictureInPictureInput(int window, const NXRender::FloatingEvent& eve
 // The end of a frame: opens, draws and closes the windows
 static void paintPictureInPicture() {
     static std::vector<int> open;   // the platform windows open now
-    if (auto* page = g_mediaControls.takePipReturn()) {
+    // Back to the video's tab: never while a dialog holds a script (it stays asked for)
+    if (auto* page = jsDialogModalRunning() ? nullptr : g_mediaControls.takePipReturn()) {
         for (const Tab& tab : g_tabs) {   // back to the video's tab
             if (tab.scriptContext && tab.scriptContext->media() == page) {
                 onSelectTab(tab.id);

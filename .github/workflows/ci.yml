@@ -55,7 +55,7 @@ jobs:
       # (editor, autocomplete, filter), console value formatting, and the Inspector's
       # edit field, DOM edits and search, and forced pseudo-classes
       - name: DevTools tests
-        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests|JsDialogTests|UserActivationTests" --output-on-failure
+        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests|SvgRasterTests|JsDialogTests|UserActivationTests" --output-on-failure
 
       # Sessions: the session file with Back/Forward stacks, closed tabs, start page data
       - name: Session tests
@@ -252,7 +252,7 @@ jobs:
       # (editor, autocomplete, filter), console value formatting, and the Inspector's
       # edit field, DOM edits and search, and forced pseudo-classes
       - name: DevTools tests
-        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests|JsDialogTests|UserActivationTests" --output-on-failure
+        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests|SvgRasterTests|JsDialogTests|UserActivationTests" --output-on-failure
 
       # Sessions: the session file with Back/Forward stacks, closed tabs, start page data
       - name: Session tests
@@ -336,7 +336,7 @@ jobs:
       # (editor, autocomplete, filter), console value formatting, and the Inspector's
       # edit field, DOM edits and search, and forced pseudo-classes
       - name: DevTools tests
-        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests|JsDialogTests|UserActivationTests" --output-on-failure
+        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests|SvgRasterTests|JsDialogTests|UserActivationTests" --output-on-failure
 
       # Sessions: the session file with Back/Forward stacks, closed tabs, start page data
       - name: Session tests

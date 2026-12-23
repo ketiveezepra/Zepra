@@ -123,7 +123,7 @@ static void renderTabStrip() {
 
         const bool editing = r.active && g_addressFocused;
         const bool closeShown = r.active || hover;
-        const bool closeInIcon = r.closeOverIcon && closeShown;
+        const bool closeInIcon = r.closeOverIcon && r.close.width > 0 && closeShown;
         const bool closeAtRight = !r.closeOverIcon && closeShown;
 
         // The icon: the site panel's button on the active web page, else the site icon
