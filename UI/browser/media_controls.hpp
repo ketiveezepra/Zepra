@@ -114,6 +114,8 @@ public:
     bool pipMouse(size_t i, MouseAction action, float x, float y);
     void pipMouseLeft(size_t i);
     void pipPlayPause(size_t i);
+    /// Every picture-in-picture window closes (a Local account locking)
+    void closeAllPip(PipClose how) { while (!pips_.empty()) closePipAt(pips_.size() - 1, how); }
     /// Once after "back to the page": the page whose tab to show
     Zepra::WebCore::MediaRegistry* takePipReturn();
 

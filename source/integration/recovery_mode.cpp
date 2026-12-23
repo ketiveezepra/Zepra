@@ -149,6 +149,8 @@ CommandLine parseCommandLine(int argc, const char* const* argv) {
             options = false;
         } else if (options && arg == kFlag) {
             out.recovery = true;
+        } else if (options && arg.rfind("--account=", 0) == 0) {
+            // read by local_accounts.cpp (accountArgument)
         } else if (options && !arg.empty() && arg[0] == '-') {
             out.ignored.push_back(std::move(arg));
         } else if (out.startArg.empty() && !arg.empty()) {

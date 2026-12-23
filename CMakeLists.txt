@@ -247,6 +247,7 @@ if(USE_NXRENDER)
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/account.cpp
+        source/integration/local_accounts.cpp
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
@@ -368,6 +369,7 @@ else()
         source/integration/downloads.cpp
         source/integration/updater.cpp
         source/integration/account.cpp
+        source/integration/local_accounts.cpp
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
@@ -442,6 +444,7 @@ set(HEADERS
 
 # Create main executable
 add_executable(${EXECUTABLE_NAME} ${SOURCES} ${HEADERS})
+target_link_libraries(${EXECUTABLE_NAME} zepra_vault)
 
 # On Windows Release builds, hide console window (use WinMain entry)
 if(WIN32 AND CMAKE_BUILD_TYPE STREQUAL "Release")

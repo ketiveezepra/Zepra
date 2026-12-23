@@ -1,6 +1,7 @@
 # Zepra accounts: Online, Local, Guest, and private password sync
 
-Status: step 1, the vault, is built (`source/vault`). The rest is design; nothing uses the vault yet.
+Status: steps 1 and 2 are built: the vault (`source/vault`) and Local and Guest accounts
+(`source/integration/local_accounts.*`, `UI/browser/accounts_ui.hpp`). Web pages cannot save passwords in it yet (step 3).
 
 ## What the owner asked for
 
@@ -66,7 +67,8 @@ replaces it; remove the old one when step 2 lands:
   browser says that this protects much less.
 - A passphrase needs 12 characters, a PIN 6. One try costs 128 MB of memory and about 0.2 s on the development machine.
 - Every change is made to what the file holds at that moment, under a lock, so two browser windows lose nothing.
-- Still to do, in the browser: lock after idle time and when the screen locks. Nothing secret goes to a log.
+- A Local account locks after 15 minutes without use, unless a video or sound plays. Still to do: when the screen locks.
+  Nothing secret goes to a log.
 - Not covered: putting back an older copy of the file goes unnoticed on one device (sync will notice it).
 
 ## Linking a phone or another computer
@@ -106,8 +108,15 @@ older than the last one they saw, so the server cannot quietly bring back old da
 
 1. **Vault**: done. `test/vault_tests.cpp`, and `tools/vault/test-key-store.sh` for the system key store. Left: Keychain
    and DPAPI.
-2. **Accounts**: separate folders, account picker, Local and Guest. After the Online session lands, as both change
-   `zepra_browser.cpp`.
+2. **Accounts**: done, Linux checked on screen. How it works:
+   - Every account has a folder (`accounts/<random id>` in the profile folder) and a **window and process of its own**, so
+     nothing in memory is shared. Cookies are only kept in memory, so replacing the window would also sign people out.
+   - The old profile stays where it was, as the Main account, with the Ketivee sign-in. It cannot be erased.
+   - The next start opens the account opened last. `--account=<id>` opens another.
+   - While a Local account is locked nothing is loaded, run or shown, and its videos pause.
+   - Only the vault is encrypted. History, bookmarks and settings are ordinary files, and the browser says so.
+   - Local and Guest never contact the account service and do not show the Ketivee apps.
+   - Not done: a limit on PIN tries (each takes about 0.2 s), and more than one Ketivee sign-in.
 3. **Save and fill passwords** on web pages, only on the exact site they were saved for and over HTTPS.
 4. **Sync service and linking** between computers.
 5. **Phone app**, then the relay for Local accounts.

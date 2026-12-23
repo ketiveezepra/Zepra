@@ -135,7 +135,10 @@ endif()
 add_test(NAME NxCryptoTests COMMAND nxcrypto_tests)
 
 # The encrypted password vault
-add_executable(vault_tests vault_tests.cpp)
+add_executable(vault_tests vault_tests.cpp local_accounts_tests.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/local_accounts.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp)
+target_include_directories(vault_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
 target_compile_definitions(vault_tests PRIVATE VAULT_TEST_RESOURCES="${CMAKE_CURRENT_SOURCE_DIR}/vault")
 target_link_libraries(vault_tests zepra_vault GTest::gtest GTest::gtest_main)
 if(NOT WIN32)

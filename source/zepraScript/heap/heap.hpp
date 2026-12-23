@@ -25,6 +25,7 @@
  *
  * The module, one job per file:
  *   cell.hpp/.cpp        GCCell: registration, the barrier's fast path
+ *   cell_blocks.hpp/.cpp memory for small cells: blocks of one size class
  *   tracer.hpp           Tracer, what trace() overrides call
  *   roots.hpp/.cpp       RootSource, RootTracer, KeptCells, GCRoot
  *   write_barrier.cpp    the barrier's slow path, the remembered set
@@ -37,6 +38,7 @@
  */
 
 #include "heap/cell.hpp"
+#include "heap/cell_blocks.hpp"
 #include "heap/roots.hpp"
 #include "heap/tracer.hpp"
 

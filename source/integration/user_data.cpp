@@ -38,7 +38,18 @@ void setTemporaryProfile(const std::string& dir) { temporaryProfileDir() = dir; 
 
 const std::string& temporaryProfile() { return temporaryProfileDir(); }
 
+static std::string g_accountDir;
+
+void setProfileDir(const std::string& dir) { g_accountDir = dir; }
+
+// Recovery mode's temporary profile wins over any account folder: nothing in a
+// rescue run reads or writes a real profile.
 std::string profileDir() {
+    if (!temporaryProfileDir().empty()) return baseProfileDir();
+    return g_accountDir.empty() ? baseProfileDir() : g_accountDir;
+}
+
+std::string baseProfileDir() {
     std::string dir;
     if (!temporaryProfileDir().empty()) {
         dir = temporaryProfileDir();

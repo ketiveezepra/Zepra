@@ -96,6 +96,14 @@ TEST(RecoveryCommandLine, DoubleDashEndsOptions) {
     EXPECT_EQ(c.ignored[0], "--unknown");
 }
 
+TEST(RecoveryCommandLine, AccountOptionIsKnown) {
+    const char* args[] = {"zepra_browser", "--account=0123456789abcdef", "--recovery"};
+    RM::CommandLine c = RM::parseCommandLine(3, args);
+    EXPECT_TRUE(c.recovery);
+    EXPECT_TRUE(c.startArg.empty());
+    EXPECT_TRUE(c.ignored.empty());
+}
+
 TEST(RecoveryCommandLine, NullArgumentsAreSkipped) {
     const char* args[] = {"zepra_browser", nullptr, "--recovery"};
     EXPECT_TRUE(RM::parseCommandLine(3, args).recovery);
@@ -187,6 +195,15 @@ TEST_F(RecoveryModeTest, WritesStayOutOfTheRealProfile) {
     EXPECT_EQ(UD::profileDir(), realProfile.string());
     EXPECT_TRUE(filesUnder(realProfile).empty());
     RM::leave();   // twice is harmless
+}
+
+TEST_F(RecoveryModeTest, TemporaryProfileWinsOverAnAccountFolder) {
+    ASSERT_TRUE(RM::enter(tempBase.string()));
+    const std::string temporary = UD::profileDir();
+    UD::setProfileDir((realProfile / "accounts" / "0123456789abcdef").string());
+    EXPECT_EQ(UD::profileDir(), temporary);
+    UD::setProfileDir("");
+    RM::leave();
 }
 
 TEST_F(RecoveryModeTest, EachRunGetsItsOwnFolder) {

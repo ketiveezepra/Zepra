@@ -24,6 +24,7 @@ namespace UD = ZepraBrowser::UserData;
 namespace DL = ZepraBrowser::Downloads;
 namespace UP = ZepraBrowser::Updates;
 namespace AC = ZepraBrowser::Account;
+namespace LA = ZepraBrowser::Accounts;
 
 void onNewTab();
 void onSelectTab(int tabId);
@@ -36,6 +37,15 @@ static float drawSiteSettingsSection(float x, float y, float w);
 // app_menu.hpp
 static void toggleAppMenu(float anchorRight, float anchorBottom);
 static bool appMenuOpen();
+// accounts_ui.hpp
+static bool isMainAccount();
+static const LA::Info& currentAccount();
+static float drawAccountForm(float x, float y, float w);
+static bool accountFormOpen();
+static void accountPanelClosed();
+static float drawOwnAccount(float x, float y, float w);
+static float drawAccountList(float x, float y, float w);
+static bool handleAccountKey(NXRender::KeyCode key, const std::string& typed, bool ctrl, bool shift);
 
 // ---------------------------------------------------------------------------
 // Stores
@@ -163,16 +173,19 @@ static void initUserData() {
               << UD::searchEngineById(g_settings.searchEngine).name << std::endl;
 
     // The Ketivee account (ZEPRA_AUTH_URL in the environment: another account
-    // service, https or on this machine, for development)
-    const char* authOverride = std::getenv("ZEPRA_AUTH_URL");
-    g_account = std::make_unique<AC::Account>(AC::serverUrl(authOverride ? authOverride : ""), dir + "/account.ini",
-                                              sendAccountRequest);
-    g_account->load();
+    // service, https or on this machine, for development). Main only: a Local
+    // account and Guest have none, and never ask the service anything
+    if (isMainAccount()) {
+        const char* authOverride = std::getenv("ZEPRA_AUTH_URL");
+        g_account = std::make_unique<AC::Account>(AC::serverUrl(authOverride ? authOverride : ""), dir + "/account.ini",
+                                                  sendAccountRequest);
+        g_account->load();
+    }
 
     // Updates: the App Store on NeolyxOS, the update manifest elsewhere
     // (ZEPRA_UPDATE_URL in the environment overrides the built-in address)
     // (none in recovery mode: g_updater stays null)
-    g_updatesDir = dir + "/updates";
+    g_updatesDir = UD::baseProfileDir() + "/updates";   // one browser, whatever the account
     const char* urlOverride = std::getenv("ZEPRA_UPDATE_URL");
     if (ZepraBrowser::Recovery::updatesAllowed()) {
         g_updater = std::make_unique<UP::Updater>(ZEPRA_VERSION_STRING, ZEPRA_BUILD_CHANNEL,
@@ -206,6 +219,7 @@ static std::string whatsNewFileUrl() {
 // True once per version: after the first install and after every update
 // (by the App Store or by the browser itself)
 static bool takeWhatsNewDue() {
+    if (!isMainAccount()) return false;
     if (g_settings.lastSeenVersion == ZEPRA_VERSION_STRING) return false;
     std::error_code ec;
     std::string page = (std::filesystem::path(RESOURCE_PATH) / "whatsnew" / "index.html").string();
@@ -430,7 +444,7 @@ static void toggleBookmarkForCurrentPage() {
 // Panels
 // ---------------------------------------------------------------------------
 
-enum class PanelField { NoField, HistorySearch, HomePage };
+enum class PanelField { NoField, HistorySearch, HomePage, Account };   // Account: accounts_ui.hpp has its fields
 static PanelField g_panelField = PanelField::NoField;
 static std::string g_historyQuery;
 static std::string g_homePageInput;
@@ -441,6 +455,7 @@ static const float kPanelWidth = 340;
 static bool panelOpen() { return g_activeSidebarPanel != SidebarPanel::NoPanel; }
 
 static void openPanel(SidebarPanel panel) {
+    accountPanelClosed();
     g_activeSidebarPanel = panel;
     g_panelScroll = 0;
     g_panelField = PanelField::NoField;
@@ -450,6 +465,7 @@ static void openPanel(SidebarPanel panel) {
 }
 
 static void closePanel() {
+    accountPanelClosed();
     g_activeSidebarPanel = SidebarPanel::NoPanel;
     g_panelField = PanelField::NoField;
 }
@@ -955,7 +971,7 @@ static bool handleAccountCallback(const std::string& url) {
     return true;
 }
 
-static float drawAccountPanel(float x, float y, float w) {
+static float drawKetiveeAccount(float x, float y, float w) {
     float y0 = y;
     AC::State account = g_account ? g_account->state() : AC::State{};
     auto line = [&](const std::string& s, uint32_t color) {
@@ -1042,6 +1058,14 @@ static float drawAboutPanel(float x, float y, float w) {
     text("Copyright KetiveeAI", x, y + 10, PanelColor::faint, 11.0f);
     y += 20;
     return y - y0;
+}
+
+static float drawAccountPanel(float x, float y, float w) {
+    // NeolyxOS Rescue runs in a temporary profile: no other account opens from it
+    if (ZepraBrowser::Recovery::active()) return drawKetiveeAccount(x, y, w);
+    if (accountFormOpen()) return drawAccountForm(x, y, w);
+    float h = isMainAccount() ? drawKetiveeAccount(x, y, w) : drawOwnAccount(x, y, w);
+    return h + drawAccountList(x, y + h, w);
 }
 
 // -- Panel frame ---------------------------------------------------------------
@@ -1145,8 +1169,9 @@ static bool handlePanelWheel(float mx, float my, float delta) {
 }
 
 /// Keys for a focused panel field and Escape; true when they were used
-static bool handlePanelKey(NXRender::KeyCode key, const std::string& txt, bool ctrl) {
+static bool handlePanelKey(NXRender::KeyCode key, const std::string& txt, bool ctrl, bool shift) {
     if (!panelOpen()) return false;
+    if (g_panelField == PanelField::Account) return handleAccountKey(key, txt, ctrl, shift);
     if (g_panelField != PanelField::NoField) {
         std::string& buf = g_panelField == PanelField::HistorySearch ? g_historyQuery : g_homePageInput;
         if (key == NXRender::KeyCode::Escape) {
@@ -1276,7 +1301,8 @@ static void renderRail() {
         {"DebitCard.svg", "Pay", "https://pay.ketivee.com", 0xFBBC05},
         {"KetiveeStudio.svg", "Studio", "https://studio.ketivee.com", 0x9B8BBB},
     };
-    if (y + 12 + 40 < bottom) {
+    // (they need a Ketivee account, so only Main shows them)
+    if (isMainAccount() && y + 12 + 40 < bottom) {
         gfx::rect(14, y, w - 28, 1, 0xB898AE);
         y += 12;
         for (const WebApp& app : apps) {
@@ -1293,8 +1319,11 @@ static void renderRail() {
         }
     }
     gfx::rect(14, bottom - 6, w - 28, 1, 0xB898AE);
-    railIcon(bottom, "avtar.svg", "Account", g_activeSidebarPanel == SidebarPanel::Account,
+    static std::string accountLabel;   // the tooltip outlives this call
+    accountLabel = isMainAccount() ? "Account" : "Account: " + currentAccount().name;
+    railIcon(bottom, "avtar.svg", accountLabel.c_str(), g_activeSidebarPanel == SidebarPanel::Account,
              []() { togglePanel(SidebarPanel::Account); });
+    if (!isMainAccount()) gfx::circle(8 + 33, bottom + 9, 5, currentAccount().kind == LA::Kind::Local ? 0x0E9F6E : 0x8A8090);
     bottom += 48;
     railIcon(bottom, "settings.svg", "Settings", g_activeSidebarPanel == SidebarPanel::Settings,
              []() { togglePanel(SidebarPanel::Settings); });

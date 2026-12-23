@@ -75,6 +75,7 @@ set(ZEPRA_CORE_SOURCES
 
     # Heap: the garbage collector (heap/heap.hpp)
     heap/cell.cpp
+    heap/cell_blocks.cpp
     heap/roots.cpp
     heap/write_barrier.cpp
     heap/marking.cpp
