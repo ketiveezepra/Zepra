@@ -5,6 +5,7 @@
  * @brief Registration of cells made with `new`, and their kind names
  */
 
+#include "heap/cell_blocks.hpp"
 #include "heap/heap_internal.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
@@ -92,8 +93,11 @@ void dropPending(const void* p) {
 
 } // namespace
 
+// A small cell comes from a block of its size class (cell_blocks.hpp), any
+// other from the general heap
 void* GCCell::operator new(std::size_t size) {
-    void* p = ::operator new(size);
+    void* p = CellBlocks::allocate(size);
+    if (!p) p = ::operator new(size);
     notePending(p, size);
     return p;
 }
@@ -108,7 +112,7 @@ void* GCCell::operator new(std::size_t size, std::align_val_t align) {
 
 void GCCell::operator delete(void* p) noexcept {
     dropPending(p);  // a constructor threw before the cell registered
-    ::operator delete(p);
+    if (!CellBlocks::release(p)) ::operator delete(p);
 }
 
 void GCCell::operator delete(void* p, std::align_val_t align) noexcept {
