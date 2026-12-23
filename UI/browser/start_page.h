@@ -21,6 +21,7 @@
 
 #include "platform/platform_compat.h"
 #include "platform/resource_path.h"
+#include "recovery_mode.hpp"
 
 namespace ZepraBrowser {
 namespace UI {
@@ -111,7 +112,9 @@ body {
 // Directories zepra://start files come from, highest priority first
 inline std::vector<std::filesystem::path> startPageDirs(const std::string& resourceDir) {
     std::vector<std::filesystem::path> dirs;
-    std::string userDir = Zepra::Platform::getUserConfigDirectory();
+    // Recovery mode reads nothing from the user's profile: the built-in page only
+    std::string userDir =
+        ZepraBrowser::Recovery::userStartPageAllowed() ? Zepra::Platform::getUserConfigDirectory() : std::string();
     if (!userDir.empty()) dirs.push_back(std::filesystem::path(userDir) / "start");
     std::error_code ec;
     dirs.push_back(std::filesystem::absolute(std::filesystem::path(resourceDir) / "start", ec));

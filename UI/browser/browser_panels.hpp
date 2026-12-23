@@ -171,15 +171,19 @@ static void initUserData() {
 
     // Updates: the App Store on NeolyxOS, the update manifest elsewhere
     // (ZEPRA_UPDATE_URL in the environment overrides the built-in address)
+    // (none in recovery mode: g_updater stays null)
     g_updatesDir = dir + "/updates";
     const char* urlOverride = std::getenv("ZEPRA_UPDATE_URL");
-    g_updater = std::make_unique<UP::Updater>(ZEPRA_VERSION_STRING, ZEPRA_BUILD_CHANNEL,
-                                              urlOverride ? urlOverride : ZEPRA_UPDATE_URL, g_updatesDir,
-                                              fetchDownloadRange);
-    if (g_settings.autoUpdate) g_updater->checkAsync();
+    if (ZepraBrowser::Recovery::updatesAllowed()) {
+        g_updater = std::make_unique<UP::Updater>(ZEPRA_VERSION_STRING, ZEPRA_BUILD_CHANNEL,
+                                                  urlOverride ? urlOverride : ZEPRA_UPDATE_URL, g_updatesDir,
+                                                  fetchDownloadRange);
+        if (g_settings.autoUpdate) g_updater->checkAsync();
+    }
     g_updateCheckedAt = std::chrono::steady_clock::now();
     std::cout << "[Updates] " << ZEPRA_VERSION_STRING << " (" << ZEPRA_BUILD_CHANNEL << "): "
-              << (UP::isNeolyxOS() ? "updated by the NeolyxOS App Store"
+              << (!g_updater ? std::string("off in recovery mode")
+                  : UP::isNeolyxOS() ? "updated by the NeolyxOS App Store"
                                    : g_settings.autoUpdate ? "checking " + UP::manifestUrl(
                                          urlOverride ? urlOverride : ZEPRA_UPDATE_URL, ZEPRA_BUILD_CHANNEL)
                                                            : std::string("automatic updates are off"))
@@ -832,44 +836,46 @@ static float drawSettingsPanel(float x, float y, float w) {
     text(fitText("After 10 minutes, or sooner when memory is low.", w, 11.0f), x, y + 6, PanelColor::faint, 11.0f);
     y += 18;
 
-    y += 14;
-    panelSectionLabel(x, y, "UPDATES");
-    y += 22;
-    text(std::string("Zepra ") + ZEPRA_VERSION_STRING + "  (" + ZEPRA_BUILD_CHANNEL + ")", x, y + 14,
-         PanelColor::text, 13.0f);
-    y += 22;
-    UP::State us = g_updater ? g_updater->state() : UP::State{};
-    if (us.status == UP::Phase::Idle && !g_settings.autoUpdate && !UP::isNeolyxOS()) us.status = UP::Phase::Disabled;
-    uint32_t statusColor = us.status == UP::Phase::Failed ? PanelColor::danger
-                         : us.status == UP::Phase::Ready  ? PanelColor::accent
-                                                           : PanelColor::sub;
-    text(fitText(UP::describe(us), w, 12.0f), x, y + 12, statusColor, 12.0f);
-    y += 20;
-    if (us.status == UP::Phase::Downloading && us.progress >= 0) {
-        gfx::rrect(x, y + 2, w, 4, 2, 0xE7DDF0);
-        gfx::rrect(x, y + 2, std::max(4.0f, (float)(w * us.progress)), 4, 2, PanelColor::accent);
-        y += 12;
+    if (ZepraBrowser::Recovery::updatesAllowed()) {
+        y += 14;
+        panelSectionLabel(x, y, "UPDATES");
+        y += 22;
+        text(std::string("Zepra ") + ZEPRA_VERSION_STRING + "  (" + ZEPRA_BUILD_CHANNEL + ")", x, y + 14,
+             PanelColor::text, 13.0f);
+        y += 22;
+        UP::State us = g_updater ? g_updater->state() : UP::State{};
+        if (us.status == UP::Phase::Idle && !g_settings.autoUpdate && !UP::isNeolyxOS()) us.status = UP::Phase::Disabled;
+        uint32_t statusColor = us.status == UP::Phase::Failed ? PanelColor::danger
+                             : us.status == UP::Phase::Ready  ? PanelColor::accent
+                                                               : PanelColor::sub;
+        text(fitText(UP::describe(us), w, 12.0f), x, y + 12, statusColor, 12.0f);
+        y += 20;
+        if (us.status == UP::Phase::Downloading && us.progress >= 0) {
+            gfx::rrect(x, y + 2, w, 4, 2, 0xE7DDF0);
+            gfx::rrect(x, y + 2, std::max(4.0f, (float)(w * us.progress)), 4, 2, PanelColor::accent);
+            y += 12;
+        }
+        if (!UP::isNeolyxOS()) {
+            y += drawToggleRow(x, y, w, "Update automatically", g_settings.autoUpdate, []() {
+                g_settings.autoUpdate = !g_settings.autoUpdate;
+                saveSettings();
+                if (g_settings.autoUpdate && g_updater) g_updater->checkAsync();
+            });
+        }
+        y += 4;
+        bx = x;
+        if (!UP::isNeolyxOS() && us.status != UP::Phase::Checking && us.status != UP::Phase::Downloading) {
+            bx += panelTextButton(bx, y, "Check now", []() {
+                if (g_updater) g_updater->checkAsync();
+            }, true) + 8;
+        }
+        bx += panelTextButton(bx, y, "What's new", []() { onNavigate(kWhatsNewUrl); }) + 8;
+        if (us.status == UP::Phase::Ready && !us.packagePath.empty()) {
+            std::string folder = std::filesystem::path(us.packagePath).parent_path().string();
+            panelTextButton(bx, y, "Show package", [folder]() { openExternally(folder); });
+        }
+        y += 40;
     }
-    if (!UP::isNeolyxOS()) {
-        y += drawToggleRow(x, y, w, "Update automatically", g_settings.autoUpdate, []() {
-            g_settings.autoUpdate = !g_settings.autoUpdate;
-            saveSettings();
-            if (g_settings.autoUpdate && g_updater) g_updater->checkAsync();
-        });
-    }
-    y += 4;
-    bx = x;
-    if (!UP::isNeolyxOS() && us.status != UP::Phase::Checking && us.status != UP::Phase::Downloading) {
-        bx += panelTextButton(bx, y, "Check now", []() {
-            if (g_updater) g_updater->checkAsync();
-        }, true) + 8;
-    }
-    bx += panelTextButton(bx, y, "What's new", []() { onNavigate(kWhatsNewUrl); }) + 8;
-    if (us.status == UP::Phase::Ready && !us.packagePath.empty()) {
-        std::string folder = std::filesystem::path(us.packagePath).parent_path().string();
-        panelTextButton(bx, y, "Show package", [folder]() { openExternally(folder); });
-    }
-    y += 40;
 
     y += 10;
     y += drawSiteSettingsSection(x, y, w);

@@ -100,6 +100,7 @@
 #include "page_styles.hpp"
 #include "media_environment.hpp"
 #include "user_data.hpp"
+#include "recovery_mode.hpp"
 #include "crash_log.hpp"
 #include "downloads.hpp"
 #include "updater.hpp"
@@ -482,6 +483,8 @@ static ZepraBrowser::UserData::SessionTab sessionTabOf(const Tab& tab) {
 }
 
 static void saveSession(bool cleanExit, bool force) {
+    // Recovery mode keeps no session to restore (RELEASE-HOOK recovery)
+    if (!ZepraBrowser::Recovery::sessionRestoreAllowed()) return;
     ZepraBrowser::UserData::Session session;
     session.cleanExit = cleanExit;
     session.windowWidth = g_width;
@@ -6411,7 +6414,32 @@ static void scheduleNextFrame() {
     else NXRender::scheduleFrameIn(delay);
 }
 
+// Recovery mode quits cleanly on SIGTERM/SIGINT, so its temporary profile is
+// deleted (NeolyxOS Rescue ends the browser this way). The handler only sets
+// the flag and wakes the loop; a second signal ends the process as usual.
+static std::atomic<bool> g_terminateRequested{false};
+
+#ifndef _WIN32
+static void terminate_signal_handler(int) {
+    g_terminateRequested.store(true);
+    NXRender::wake();   // a write() to the loop's eventfd
+}
+
+static void installTerminateHandlers() {
+    NXRender::wake();   // makes the eventfd now, not inside the handler
+    struct sigaction action{};
+    action.sa_handler = terminate_signal_handler;
+    action.sa_flags = SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    for (int sig : {SIGTERM, SIGINT, SIGHUP}) sigaction(sig, &action, nullptr);
+}
+#endif
+
 static void renderFrame() {
+    if (g_terminateRequested.load()) {
+        NXRender::requestQuit();
+        return;
+    }
     render();
     scheduleNextFrame();
 }
@@ -6876,10 +6904,13 @@ static std::string buildStartPage(std::string html) {
     data.afterCrash = g_restoreOfferAfterCrash;
     data.restoreUrl = kRestoreSessionUrl;
     const std::string iconDir = ZepraBrowser::UserData::profileDir() + "/favicons/";
-    return SS::injectStartPage(std::move(html), data, [&iconDir](const std::string& host) {
+    html = SS::injectStartPage(std::move(html), data, [&iconDir](const std::string& host) {
         std::error_code ec;
         return std::filesystem::is_regular_file(iconDir + FI::diskFileName(host), ec);
     });
+    // NeolyxOS Rescue: what this session is and where help is (RELEASE-HOOK recovery)
+    if (ZepraBrowser::Recovery::active()) html = ZepraBrowser::Recovery::injectBanner(std::move(html));
+    return html;
 }
 
 // Loads `url` in the active tab. `initiator` is the page that asked (empty:
@@ -8114,6 +8145,25 @@ static bool validate_startup_resources() {
 }
 
 int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
+    // zepra_browser [--recovery] [URL | file path]
+    const ZepraBrowser::Recovery::CommandLine commandLine = ZepraBrowser::Recovery::parseCommandLine(argc, argv);
+    if (commandLine.recovery) {
+        // NeolyxOS Rescue: the whole profile lives in a fresh temporary folder,
+        // deleted at exit. Without one the browser does not start, rather
+        // than touch the real profile.
+        std::string error;
+        if (!ZepraBrowser::Recovery::enter(ZepraBrowser::Recovery::temporaryBase(), &error)) {
+            std::cerr << "[Recovery] Cannot make a temporary profile: " << error << std::endl;
+            return 1;
+        }
+        std::atexit(ZepraBrowser::Recovery::leave);
+        std::cout << "[Recovery] NeolyxOS Rescue: temporary profile " << ZepraBrowser::Recovery::profilePath()
+                  << std::endl;
+    }
+    for (const std::string& ignored : commandLine.ignored) {
+        std::cerr << "[Startup] Ignoring argument: " << ignored << std::endl;
+    }
+
     // Install crash signal handlers
     ZepraBrowser::CrashLog::setPath(ZepraBrowser::UserData::profileDir() + "/crash.log");
 #ifdef _WIN32
@@ -8147,7 +8197,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
 #if defined(__linux__)
     // An update downloaded and verified by the last run is swapped in now
     // (only in builds made with ZEPRA_SELF_UPDATE), then the new build starts
-    {
+    if (ZepraBrowser::Recovery::updatesAllowed()) {
         std::error_code ec;
         std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
         std::string error;
@@ -8176,7 +8226,9 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
 
     // The tabs of the last run (session.tsv). Read before the window opens:
     // the window comes back at its size
-    const ZepraBrowser::UserData::Session lastSession = ZepraBrowser::UserData::Session::load(sessionPath());
+    const ZepraBrowser::UserData::Session lastSession = ZepraBrowser::Recovery::sessionRestoreAllowed()
+                                                            ? ZepraBrowser::UserData::Session::load(sessionPath())
+                                                            : ZepraBrowser::UserData::Session{};
     if (lastSession.windowWidth >= 480 && lastSession.windowHeight >= 360) {
         g_width = lastSession.windowWidth;
         g_height = lastSession.windowHeight;
@@ -8184,7 +8236,11 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
 
     // Initialize NXRender (creates Window & GL Context)
     std::cout << "[Init] Creating NXRender window..." << std::flush;
-    if (!NXRender::init(g_width, g_height)) {
+    NXRender::InitOptions windowOptions;
+    windowOptions.width = g_width;
+    windowOptions.height = g_height;
+    windowOptions.title = ZepraBrowser::Recovery::windowTitle();
+    if (!NXRender::initWithOptions(windowOptions)) {
         std::cerr << "Failed to init NXRender" << std::endl;
         return 1;
     }
@@ -8252,8 +8308,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << " OK" << std::endl;
     
     // Start URL from the command line: zepra_browser [URL | file path]
-    if (argc > 1 && argv[1][0] != '-') {
-        std::string startArg = argv[1];
+    if (!commandLine.startArg.empty()) {
+        std::string startArg = commandLine.startArg;
         std::error_code ec;
         if (startArg.find("://") == std::string::npos &&
             std::filesystem::is_regular_file(startArg, ec)) {
@@ -8261,13 +8317,17 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
             startArg = (path.front() == '/' ? "file://" : "file:///") + path;
         }
         g_currentUrl = startArg;
-    } else if (takeWhatsNewDue()) {
+    } else if (ZepraBrowser::Recovery::sessionRestoreAllowed() && takeWhatsNewDue()) {
         // First run of this version (a new install or an update): What's New
         g_currentUrl = whatsNewFileUrl();
     }
 
     // localStorage is kept per origin under the user's config directory
-    if (std::string config = Zepra::Platform::getUserConfigDirectory(); !config.empty()) {
+    // (in recovery mode: in the temporary profile)
+    if (ZepraBrowser::Recovery::active()) {
+        Zepra::WebCore::setLocalStorageDirectory(
+            (std::filesystem::path(ZepraBrowser::UserData::profileDir()) / "localStorage").string());
+    } else if (std::string config = Zepra::Platform::getUserConfigDirectory(); !config.empty()) {
         Zepra::WebCore::setLocalStorageDirectory(
             (std::filesystem::path(config) / "localStorage").string());
     }
@@ -8277,7 +8337,9 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // clean quit they are reopened (behind a URL from the command line or
     // What's New), or offered when restoreSession is off.
     bool restoreAtStart = false;
-    g_restoreOffer = ZepraBrowser::UserData::takeCrashedSession(sessionPath(), sessionRestorePath());
+    if (ZepraBrowser::Recovery::sessionRestoreAllowed()) {
+        g_restoreOffer = ZepraBrowser::UserData::takeCrashedSession(sessionPath(), sessionRestorePath());
+    }
     if (!g_restoreOffer.tabs.empty()) {
         g_restoreOfferAfterCrash = true;
         std::cout << "[Session] The last run did not quit normally: offering to restore "
@@ -8363,6 +8425,10 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
 
     // Start Main Loop via NXRender
     std::cout << "Entering main loop..." << std::endl;
+#ifndef _WIN32
+    static_assert(std::atomic<bool>::is_always_lock_free, "the signal handler needs a lock-free flag");
+    if (ZepraBrowser::Recovery::active()) installTerminateHandlers();   // RELEASE-HOOK recovery
+#endif
     NXRender::run();
     // A clean exit: the next start doesn't offer to restore
     saveSession(true, true);
@@ -8392,5 +8458,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     }
     g_tabs.clear();
     NXRender::shutdown();
+    // The temporary profile goes with the run (RELEASE-HOOK recovery)
+    ZepraBrowser::Recovery::leave();
     return 0;
 }

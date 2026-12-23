@@ -61,6 +61,10 @@ jobs:
       - name: Session tests
         run: ctest --test-dir build/test -R SessionStoreTests --output-on-failure
 
+      # Recovery mode (NeolyxOS Rescue): temporary profile, nothing written to the real one
+      - name: Recovery mode tests
+        run: ctest --test-dir build/test -R RecoveryModeTests --output-on-failure
+
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests
         run: ctest --test-dir build/test -R WebCoreUserInputTests --output-on-failure
@@ -337,6 +341,10 @@ jobs:
       # Sessions: the session file with Back/Forward stacks, closed tabs, start page data
       - name: Session tests
         run: ctest --test-dir build/test -R SessionStoreTests --output-on-failure
+
+      # Recovery mode (NeolyxOS Rescue): temporary profile, nothing written to the real one
+      - name: Recovery mode tests
+        run: ctest --test-dir build/test -R RecoveryModeTests --output-on-failure
 
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests

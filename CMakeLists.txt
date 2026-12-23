@@ -262,6 +262,7 @@ if(USE_NXRENDER)
         source/integration/text_fit.cpp
         source/integration/favicons.cpp
         source/integration/session_store.cpp
+        source/integration/recovery_mode.cpp
         source/integration/user_activation.cpp
         source/integration/js_dialogs.cpp
         source/integration/tab_audio.cpp
@@ -382,6 +383,7 @@ else()
         source/integration/text_fit.cpp
         source/integration/favicons.cpp
         source/integration/session_store.cpp
+        source/integration/recovery_mode.cpp
         source/integration/user_activation.cpp
         source/integration/js_dialogs.cpp
         source/integration/tab_audio.cpp

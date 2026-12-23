@@ -39,8 +39,10 @@ static void buildAppMenu(ZepraBrowser::ContextMenu& m) {
     m.add("Downloads", [] { showSidebarPanel(SidebarPanel::Downloads, false); }, true,
           shortcutKeysFor("panel.downloads"));
     m.add("Bookmarks", [] { showSidebarPanel(SidebarPanel::Bookmarks, false); });
-    m.addSeparator();
-    m.add("Extensions", [] { showSidebarPanel(SidebarPanel::Extensions, false); });
+    if (ZepraBrowser::Recovery::extensionsAllowed()) {   // not in NeolyxOS Rescue
+        m.addSeparator();
+        m.add("Extensions", [] { showSidebarPanel(SidebarPanel::Extensions, false); });
+    }
     m.addSeparator();
     m.add("Settings", [] { showSidebarPanel(SidebarPanel::Settings, false); }, true, shortcutKeysFor("panel.settings"));
     m.add("About Zepra", [] { showSidebarPanel(SidebarPanel::About, false); });

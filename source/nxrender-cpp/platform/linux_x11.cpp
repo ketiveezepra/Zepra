@@ -47,6 +47,23 @@ namespace NXRender {
 
 namespace NXRender {
 
+// A window's title in UTF-8: _NET_WM_NAME for current window managers, and
+// WM_NAME in the old encoding (XStoreName would show UTF-8 bytes as Latin-1)
+static void storeWindowTitle(Display* display, ::Window window, const std::string& title) {
+    if (!display || !window) return;
+    XChangeProperty(display, window, XInternAtom(display, "_NET_WM_NAME", False),
+                    XInternAtom(display, "UTF8_STRING", False), 8, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(title.data()), static_cast<int>(title.size()));
+    XTextProperty property{};
+    char* list[] = {const_cast<char*>(title.c_str())};
+    if (Xutf8TextListToTextProperty(display, list, 1, XStdICCTextStyle, &property) >= Success) {
+        XSetWMName(display, window, &property);
+        if (property.value) XFree(property.value);
+    } else {
+        XStoreName(display, window, title.c_str());
+    }
+}
+
 class LinuxX11Platform : public Platform {
 public:
     LinuxX11Platform() = default;
@@ -100,7 +117,7 @@ public:
         XSetClassHint(display_, window_, &classHint);
 
         XMapWindow(display_, window_);
-        XStoreName(display_, window_, title.c_str());
+        storeWindowTitle(display_, window_, title);
         
         // Handle close button
         wmDeleteMessage_ = XInternAtom(display_, "WM_DELETE_WINDOW", False);
@@ -468,7 +485,7 @@ public:
         char wmClass[] = "zepra-browser";
         XClassHint classHint{wmClass, wmClass};
         XSetClassHint(display_, fw->win, &classHint);
-        XStoreName(display_, fw->win, title.c_str());
+        storeWindowTitle(display_, fw->win, title);
         XSetWMProtocols(display_, fw->win, &wmDeleteMessage_, 1);
         XSizeHints hints = {};
         hints.flags = USPosition | USSize | PMinSize;
@@ -569,7 +586,7 @@ public:
 
     void setTitle(const std::string& title) override {
         if (display_ && window_) {
-            XStoreName(display_, window_, title.c_str());
+            storeWindowTitle(display_, window_, title);
         }
     }
     

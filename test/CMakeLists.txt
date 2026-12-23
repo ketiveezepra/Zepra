@@ -651,6 +651,16 @@ if(NOT WIN32)
 endif()
 add_test(NAME SessionStoreTests COMMAND session_store_tests)
 
+# Recovery mode (NeolyxOS Rescue): the temporary profile and the start page banner
+if(NOT WIN32)
+    add_executable(recovery_mode_tests recovery_mode_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/recovery_mode.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp)
+    target_include_directories(recovery_mode_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+    target_link_libraries(recovery_mode_tests GTest::gtest GTest::gtest_main pthread)
+    add_test(NAME RecoveryModeTests COMMAND recovery_mode_tests)
+endif()
+
 # The browser's image loader: one fetch per URL, failures remembered, cancelled boxes left alone
 if(TARGET webcore AND TARGET nxrender AND TARGET networking)
     add_executable(lazy_image_loader_tests lazy_image_loader_tests.cpp

@@ -29,9 +29,20 @@ static std::string homeDir() {
     return ".";
 }
 
+static std::string& temporaryProfileDir() {
+    static std::string dir;
+    return dir;
+}
+
+void setTemporaryProfile(const std::string& dir) { temporaryProfileDir() = dir; }
+
+const std::string& temporaryProfile() { return temporaryProfileDir(); }
+
 std::string profileDir() {
     std::string dir;
-    if (const char* env = std::getenv("ZEPRA_PROFILE_DIR"); env && *env) {
+    if (!temporaryProfileDir().empty()) {
+        dir = temporaryProfileDir();
+    } else if (const char* env = std::getenv("ZEPRA_PROFILE_DIR"); env && *env) {
         dir = env;
     } else if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
         dir = std::string(xdg) + "/zepra";
@@ -50,6 +61,7 @@ std::string profileDir() {
 }
 
 std::string defaultDownloadDir() {
+    if (!temporaryProfileDir().empty()) return temporaryProfileDir() + "/Downloads";
     if (const char* env = std::getenv("XDG_DOWNLOAD_DIR"); env && *env) return env;
     return homeDir() + "/Downloads";
 }

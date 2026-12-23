@@ -22,7 +22,17 @@ namespace ZepraBrowser::UserData {
 /// The profile folder (created if missing)
 std::string profileDir();
 
+/// Puts the whole profile in `dir` for this run (recovery mode's temporary
+/// profile): profileDir() returns it, whatever the environment says, and
+/// defaultDownloadDir() is its Downloads folder. An empty dir goes back to
+/// the normal profile.
+void setTemporaryProfile(const std::string& dir);
+
+/// The folder setTemporaryProfile() set, or "" for the normal profile
+const std::string& temporaryProfile();
+
 /// The user's downloads folder: $XDG_DOWNLOAD_DIR, else ~/Downloads
+/// (in a temporary profile: its Downloads folder)
 std::string defaultDownloadDir();
 
 /// Escapes tab, newline, carriage return and backslash for a one-line field
