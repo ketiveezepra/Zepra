@@ -70,21 +70,38 @@ public:
     virtual bool isFullscreen() const { return false; }
 
     /**
-     * @brief A second, borderless window that stays above other apps (the
-     *        picture-in-picture player). The user moves it by dragging it and
-     *        resizes it at its edges, keeping its shape; both are remembered
-     *        until the next one opens. False when the backend has none.
+     * @brief A borderless window that stays above other apps (a
+     *        picture-in-picture player); several may be open. The user moves
+     *        one by dragging it (let go, it settles in the nearest screen
+     *        corner) and resizes it at its edges, keeping its shape. A new one
+     *        opens at the bottom right of the main window, above those open
+     *        already, at the size the last one had.
      * @param aspect width / height
+     * @return its id (> 0), or 0 when the backend has none
      */
-    virtual bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input) {
+    virtual int openFloatingWindow(const std::string& title, float aspect, FloatingInput input) {
         (void)title; (void)aspect; (void)input;
-        return false;
+        return 0;
     }
-    virtual void closeFloatingWindow() {}
-    /// Drawing goes to the floating window until endFloatingFrame(); false
+    virtual void closeFloatingWindow(int id) { (void)id; }
+    /// Drawing goes to that floating window until endFloatingFrame(); false
     /// when it is not open
-    virtual bool beginFloatingFrame(int& width, int& height) { (void)width; (void)height; return false; }
-    virtual void endFloatingFrame() {}
+    virtual bool beginFloatingFrame(int id, int& width, int& height) { (void)id; (void)width; (void)height; return false; }
+    virtual void endFloatingFrame(int id) { (void)id; }
+
+    /**
+     * @brief Blocks until an OS event is pending, `wakeFd` becomes readable
+     *        (it is then drained), or `timeoutMs` passes (negative: no limit).
+     *        Returns false when the platform cannot wait for events, in which
+     *        case it returned at once.
+     */
+    virtual bool waitForEvents(int timeoutMs, int wakeFd) { (void)timeoutMs; (void)wakeFd; return false; }
+    /// Whether waitForEvents works here
+    virtual bool canWaitForEvents() const { return false; }
+    /// Whether the window is mapped and not fully covered
+    virtual bool windowVisible() const { return true; }
+    /// Whether a floating (picture-in-picture) window is open
+    virtual bool floatingWindowOpen() const { return false; }
 
     virtual void* nativeDisplay() const { return nullptr; }
     virtual unsigned long nativeWindow() const { return 0; }

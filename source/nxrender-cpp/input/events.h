@@ -63,7 +63,9 @@ enum class KeyCode {
     // Punctuation
     Comma, Period, Slash, Backslash,
     Semicolon, Quote, LeftBracket, RightBracket,
-    Minus, Equals, Backtick, Plus
+    Minus, Equals, Backtick, Plus,
+    // The Menu (Application) key that opens the context menu
+    ContextMenu
 };
 
 /**

@@ -197,6 +197,8 @@ struct LayoutBox {
     float letterSpacing = 0;     // px added after each character (text runs)
     float wordSpacing = 0;       // px added to each space
     bool hasBgColor = false;
+    bool bgFromStyle = false;    // bgColor/bgAlpha/hasBgColor are the style's background-color as is
+                                 // (a paint-only background change may update them in place)
     
     // Outline (CSS UI 4 §5): drawn outside the border box, over the content
     float outlineWidth = 0;      // 0: none

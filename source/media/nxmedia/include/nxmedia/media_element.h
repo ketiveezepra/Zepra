@@ -54,6 +54,14 @@ public:
     void setLoop(bool on);
     void setDefaultMuted(bool on);   // the muted attribute, read at creation
     void setPreloadNone(bool on) { preloadNone_ = on; }
+    // The autoplay policy: whether the autoplay attribute may start playback
+    // now (the bindings decide; true by default). A blocked element stays
+    // paused until play() is called.
+    void setAutoplayAllowed(bool on) { autoplayAllowed_ = on; }
+    bool autoplayAllowed() const { return autoplayAllowed_; }
+    // The tab's gain (a muted tab: 0); muted() and volume() do not change
+    void setTabGain(double gain) { tabGain_ = gain; player_->setTabGain(gain); }
+    double tabGain() const { return tabGain_; }
 
     // ---- methods
     void load();
@@ -137,6 +145,8 @@ private:
     bool paused_ = true;
     bool seeking_ = false;
     bool autoplay_ = false;
+    bool autoplayAllowed_ = true;
+    double tabGain_ = 1.0;
     bool loop_ = false;
     bool preloadNone_ = false;
     bool inDocument_ = true;

@@ -73,7 +73,7 @@ bool ZepraAuthManager::initialize(const std::string& authServerUrl) {
         config.read_timeout_ms = 10000;
         config.follow_redirects = true;
         config.max_redirects = 10;
-        config.verify_ssl = false; // Match previous behavior
+        config.verify_ssl = true;  // Certificates are always verified
         config.user_agent = "Zepra Core Browser/1.0";
         
         m_httpClient = nx_http_client_create(&config);

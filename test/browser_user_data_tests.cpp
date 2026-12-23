@@ -465,6 +465,54 @@ TEST(DownloadEngine, SaveResponseAndPersistedList) {
     EXPECT_TRUE(third.list().empty());
 }
 
+// A program or script stays "<name>.part" until the user keeps it
+TEST(Downloads, DangerousFileWaitsForKeep) {
+    EXPECT_TRUE(Downloads::isDangerousFile("setup.EXE"));
+    EXPECT_TRUE(Downloads::isDangerousFile("install.sh"));
+    EXPECT_TRUE(Downloads::isDangerousFile("app.AppImage"));
+    EXPECT_TRUE(Downloads::isDangerousFile("tool.desktop"));
+    EXPECT_TRUE(Downloads::isDangerousFile("evil.exe."));
+    EXPECT_FALSE(Downloads::isDangerousFile("photo.png"));
+    EXPECT_FALSE(Downloads::isDangerousFile("report.pdf"));
+    EXPECT_FALSE(Downloads::isDangerousFile("exe"));
+
+    TempDir dir;
+    {
+        Downloads::Manager m;
+        m.setDownloadDir(dir.path.string());
+        m.setHistoryPath(dir.file("downloads.tsv"));
+        m.saveResponse("https://h.com/get", "application/octet-stream", "attachment; filename=run.sh", "echo hi\n");
+        ASSERT_TRUE(m.waitIdle(5000));
+        auto info = m.list()[0];
+        EXPECT_EQ(info.state, Downloads::State::Completed);
+        EXPECT_TRUE(info.awaitingKeep);
+        EXPECT_FALSE(std::filesystem::exists(dir.file("run.sh")));
+        EXPECT_EQ(readAll(dir.file("run.sh.part")), "echo hi\n");
+    }
+    // Still waiting after a restart
+    Downloads::Manager again;
+    again.setDownloadDir(dir.path.string());
+    again.setHistoryPath(dir.file("downloads.tsv"));
+    auto list = again.list();
+    ASSERT_EQ(list.size(), 1u);
+    EXPECT_TRUE(list[0].awaitingKeep);
+    EXPECT_TRUE(again.keep(list[0].id));
+    EXPECT_FALSE(again.list()[0].awaitingKeep);
+    EXPECT_EQ(readAll(dir.file("run.sh")), "echo hi\n");
+    EXPECT_FALSE(std::filesystem::exists(dir.file("run.sh.part")));
+    EXPECT_FALSE(again.keep(list[0].id));   // only once
+
+    // Discard deletes it
+    again.saveResponse("https://h.com/get2", "application/octet-stream", "attachment; filename=x.exe", "MZ");
+    ASSERT_TRUE(again.waitIdle(5000));
+    auto second = again.list()[0];
+    ASSERT_TRUE(second.awaitingKeep);
+    again.discard(second.id);
+    EXPECT_EQ(again.list()[0].state, Downloads::State::Cancelled);
+    EXPECT_FALSE(std::filesystem::exists(dir.file("x.exe.part")));
+    EXPECT_FALSE(std::filesystem::exists(dir.file("x.exe")));
+}
+
 // ---------------------------------------------------------------------------
 // Fast downloads (several connections)
 // ---------------------------------------------------------------------------
@@ -474,6 +522,23 @@ TEST(UserDataSettings, UnloadTabs) {
     auto s = UserData::Settings::parse("unload_tabs=false\n");
     EXPECT_FALSE(s.unloadTabs);
     EXPECT_FALSE(UserData::Settings::parse(s.serialize()).unloadTabs);
+}
+
+TEST(UserDataSettings, AutoplayBlocksSoundByDefault) {
+    EXPECT_EQ(UserData::Settings{}.autoplay, "block-audio");
+    UserData::Settings s = UserData::Settings::parse("autoplay=allow\n");
+    EXPECT_EQ(s.autoplay, "allow");
+    EXPECT_EQ(UserData::Settings::parse(s.serialize()).autoplay, "allow");
+    EXPECT_EQ(UserData::Settings::parse("autoplay=sometimes\n").autoplay, "block-audio");
+    // Sites can be allowed one by one; until then they are blocked
+    EXPECT_EQ(UserData::defaultSetting(UserData::SitePermission::Autoplay), UserData::PermissionSetting::Block);
+    EXPECT_TRUE(UserData::permissionEnforced(UserData::SitePermission::Autoplay));
+    UserData::SitePermissionStore store;
+    store.set("example.com", UserData::SitePermission::Autoplay, UserData::PermissionSetting::Allow);
+    UserData::SitePermissionStore again;
+    again.parse(store.serialize());
+    EXPECT_EQ(again.get("example.com", UserData::SitePermission::Autoplay), UserData::PermissionSetting::Allow);
+    EXPECT_EQ(again.get("other.org", UserData::SitePermission::Autoplay), UserData::PermissionSetting::Block);
 }
 
 TEST(UserDataSettings, FastDownloadSettings) {

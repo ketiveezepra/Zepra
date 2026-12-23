@@ -9,6 +9,11 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -24,27 +29,50 @@ static std::string homeDir() {
     return ".";
 }
 
+static std::string& temporaryProfileDir() {
+    static std::string dir;
+    return dir;
+}
+
+void setTemporaryProfile(const std::string& dir) { temporaryProfileDir() = dir; }
+
+const std::string& temporaryProfile() { return temporaryProfileDir(); }
+
 static std::string g_accountDir;
 
 void setProfileDir(const std::string& dir) { g_accountDir = dir; }
 
-std::string profileDir() { return g_accountDir.empty() ? baseProfileDir() : g_accountDir; }
+// Recovery mode's temporary profile wins over any account folder: nothing in a
+// rescue run reads or writes a real profile.
+std::string profileDir() {
+    if (!temporaryProfileDir().empty()) return baseProfileDir();
+    return g_accountDir.empty() ? baseProfileDir() : g_accountDir;
+}
 
 std::string baseProfileDir() {
     std::string dir;
-    if (const char* env = std::getenv("ZEPRA_PROFILE_DIR"); env && *env) {
+    if (!temporaryProfileDir().empty()) {
+        dir = temporaryProfileDir();
+    } else if (const char* env = std::getenv("ZEPRA_PROFILE_DIR"); env && *env) {
         dir = env;
     } else if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
         dir = std::string(xdg) + "/zepra";
     } else {
         dir = homeDir() + "/.config/zepra";
     }
-    std::error_code ec;
-    fs::create_directories(dir, ec);
+    // History, cookies and site data: the profile is the user's alone (0700)
+    static std::string secured;
+    if (secured != dir) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+        if (!ec) secured = dir;
+    }
     return dir;
 }
 
 std::string defaultDownloadDir() {
+    if (!temporaryProfileDir().empty()) return temporaryProfileDir() + "/Downloads";
     if (const char* env = std::getenv("XDG_DOWNLOAD_DIR"); env && *env) return env;
     return homeDir() + "/Downloads";
 }
@@ -97,12 +125,32 @@ bool writeFileAtomic(const std::string& path, const std::string& text) {
     fs::path target(path);
     if (target.has_parent_path()) fs::create_directories(target.parent_path(), ec);
     std::string temp = path + ".tmp";
+#ifdef _WIN32
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out << text;
         if (!out.flush()) return false;
     }
+#else
+    {
+        // Created readable by the user only (history, bookmarks, settings)
+        int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        ::fchmod(fd, 0600);
+        size_t off = 0;
+        while (off < text.size()) {
+            ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+            if (n <= 0) {
+                ::close(fd);
+                fs::remove(temp, ec);
+                return false;
+            }
+            off += static_cast<size_t>(n);
+        }
+        ::close(fd);
+    }
+#endif
     fs::rename(temp, target, ec);
     if (ec) {
         fs::remove(temp, ec);
@@ -242,6 +290,8 @@ Settings Settings::parse(const std::string& text) {
         }
         else if (key == "auto_update") settings.autoUpdate = parseBool(value, settings.autoUpdate);
         else if (key == "unload_tabs") settings.unloadTabs = parseBool(value, settings.unloadTabs);
+        else if (key == "restore_session") settings.restoreSession = parseBool(value, settings.restoreSession);
+        else if (key == "autoplay") settings.autoplay = value == "allow" ? "allow" : "block-audio";
         else if (key == "last_seen_version") settings.lastSeenVersion = value;
     }
     return settings;
@@ -259,6 +309,8 @@ std::string Settings::serialize() const {
     out << "download_connections=" << downloadConnections << "\n";
     out << "auto_update=" << (autoUpdate ? "true" : "false") << "\n";
     out << "unload_tabs=" << (unloadTabs ? "true" : "false") << "\n";
+    out << "restore_session=" << (restoreSession ? "true" : "false") << "\n";
+    out << "autoplay=" << (autoplay == "allow" ? "allow" : "block-audio") << "\n";
     out << "last_seen_version=" << escapeField(lastSeenVersion) << "\n";
     return out.str();
 }
@@ -463,6 +515,7 @@ const std::vector<SitePermission>& allSitePermissions() {
     static const std::vector<SitePermission> all = {
         SitePermission::Cookies,  SitePermission::Downloads,  SitePermission::Location,
         SitePermission::Camera,   SitePermission::Microphone, SitePermission::Notifications,
+        SitePermission::Popups,   SitePermission::Autoplay,
     };
     return all;
 }
@@ -475,6 +528,8 @@ const char* permissionId(SitePermission p) {
         case SitePermission::Camera: return "camera";
         case SitePermission::Microphone: return "microphone";
         case SitePermission::Notifications: return "notifications";
+        case SitePermission::Popups: return "popups";
+        case SitePermission::Autoplay: return "autoplay";
     }
     return "";
 }
@@ -487,6 +542,8 @@ const char* permissionLabel(SitePermission p) {
         case SitePermission::Camera: return "Camera";
         case SitePermission::Microphone: return "Microphone";
         case SitePermission::Notifications: return "Notifications";
+        case SitePermission::Popups: return "Pop-ups";
+        case SitePermission::Autoplay: return "Autoplay with sound";
     }
     return "";
 }
@@ -501,12 +558,15 @@ const char* settingLabel(PermissionSetting s) {
 }
 
 PermissionSetting defaultSetting(SitePermission p) {
+    if (p == SitePermission::Popups) return PermissionSetting::Block;   // a pop-up needs a click
+    if (p == SitePermission::Autoplay) return PermissionSetting::Block;   // sound needs a click (Settings::autoplay)
     return (p == SitePermission::Cookies || p == SitePermission::Downloads) ? PermissionSetting::Allow
                                                                            : PermissionSetting::Ask;
 }
 
 bool permissionEnforced(SitePermission p) {
-    return p == SitePermission::Cookies || p == SitePermission::Downloads;
+    return p == SitePermission::Cookies || p == SitePermission::Downloads || p == SitePermission::Popups ||
+           p == SitePermission::Autoplay;
 }
 
 std::vector<PermissionSetting> settingChoices(SitePermission p) {
@@ -647,7 +707,10 @@ void SiteZoomStore::parse(const std::string& text) {
 // Session
 // ---------------------------------------------------------------------------
 
-static constexpr const char* kSessionHeader = "zepra-session\t1";
+// Version 1 had only "tab <url> <title>" lines; version 2 adds the scroll
+// position, the Back/Forward pages after each tab line and the window size.
+static constexpr const char* kSessionHeaderV1 = "zepra-session\t1";
+static constexpr const char* kSessionHeader = "zepra-session\t2";
 
 static bool worthRestoring(const std::string& url) {
     return !url.empty() && url != "zepra://start" && url != "about:blank";
@@ -656,6 +719,8 @@ static bool worthRestoring(const std::string& url) {
 Session Session::restorable() const {
     Session out;
     out.cleanExit = cleanExit;
+    out.windowWidth = windowWidth;
+    out.windowHeight = windowHeight;
     for (size_t i = 0; i < tabs.size(); ++i) {
         if (!worthRestoring(tabs[i].url)) continue;
         if (i == activeIndex) out.activeIndex = out.tabs.size();
@@ -664,12 +729,40 @@ Session Session::restorable() const {
     return out;
 }
 
+static std::string scrollField(float y) {
+    if (!(y > 0) || y > 1e7f) return "0";   // NaN, negative or absurd: the top
+    return std::to_string(static_cast<long>(y));
+}
+
+static float parseScroll(const std::string& s) {
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || !(v > 0) || v > 1e7) return 0;
+    return static_cast<float>(v);
+}
+
+static void writePages(std::string& out, const char* kind, const std::vector<SessionPage>& pages) {
+    // The nearest pages are at the end of the stack
+    size_t from = pages.size() > Session::kMaxStack ? pages.size() - Session::kMaxStack : 0;
+    for (size_t i = from; i < pages.size(); ++i) {
+        if (pages[i].url.empty()) continue;
+        out += std::string(kind) + "\t" + escapeField(pages[i].url) + "\t" + escapeField(cleanTitle(pages[i].title)) +
+               "\t" + scrollField(pages[i].scrollY) + "\n";
+    }
+}
+
 std::string Session::serialize() const {
     std::string out = std::string(kSessionHeader) + "\n";
     out += std::string("clean\t") + (cleanExit ? "1" : "0") + "\n";
     out += "active\t" + std::to_string(activeIndex) + "\n";
+    if (windowWidth > 0 && windowHeight > 0) {
+        out += "window\t" + std::to_string(windowWidth) + "\t" + std::to_string(windowHeight) + "\n";
+    }
     for (const SessionTab& tab : tabs) {
-        out += "tab\t" + escapeField(tab.url) + "\t" + escapeField(cleanTitle(tab.title)) + "\n";
+        out += "tab\t" + escapeField(tab.url) + "\t" + escapeField(cleanTitle(tab.title)) + "\t" +
+               scrollField(tab.scrollY) + "\n";
+        writePages(out, "back", tab.back);
+        writePages(out, "fwd", tab.forward);
     }
     return out;
 }
@@ -679,7 +772,7 @@ Session Session::parse(const std::string& text) {
     session.cleanExit = true;
     std::istringstream in(text);
     std::string line;
-    if (!std::getline(in, line) || line != kSessionHeader) return session;
+    if (!std::getline(in, line) || (line != kSessionHeader && line != kSessionHeaderV1)) return session;
     session.cleanExit = false;  // a session without its clean line did not finish
     while (std::getline(in, line)) {
         auto f = splitFields(line);
@@ -687,8 +780,22 @@ Session Session::parse(const std::string& text) {
             session.cleanExit = f[1] == "1";
         } else if (f.size() >= 2 && f[0] == "active") {
             session.activeIndex = static_cast<size_t>(std::strtoull(f[1].c_str(), nullptr, 10));
+        } else if (f.size() >= 3 && f[0] == "window") {
+            long w = std::strtol(f[1].c_str(), nullptr, 10), h = std::strtol(f[2].c_str(), nullptr, 10);
+            if (w > 0 && h > 0 && w <= 32768 && h <= 32768) {
+                session.windowWidth = static_cast<int>(w);
+                session.windowHeight = static_cast<int>(h);
+            }
         } else if (f.size() >= 2 && f[0] == "tab" && !f[1].empty()) {
-            session.tabs.push_back({f[1], f.size() > 2 ? f[2] : ""});
+            SessionTab tab;
+            tab.url = f[1];
+            if (f.size() > 2) tab.title = f[2];
+            if (f.size() > 3) tab.scrollY = parseScroll(f[3]);
+            session.tabs.push_back(std::move(tab));
+        } else if (f.size() >= 2 && (f[0] == "back" || f[0] == "fwd") && !f[1].empty() && !session.tabs.empty()) {
+            auto& pages = f[0] == "back" ? session.tabs.back().back : session.tabs.back().forward;
+            if (pages.size() >= kMaxStack) pages.erase(pages.begin());
+            pages.push_back({f[1], f.size() > 2 ? f[2] : "", f.size() > 3 ? parseScroll(f[3]) : 0.0f});
         }
     }
     if (session.activeIndex >= session.tabs.size()) session.activeIndex = 0;

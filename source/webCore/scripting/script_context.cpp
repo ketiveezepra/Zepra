@@ -10,6 +10,7 @@
 
 #include "scripting/script_context.hpp"
 #include "browser/user_agent.hpp"
+#include <limits>
 #include "css/media_query.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/canvas_bindings.hpp"
@@ -72,7 +73,9 @@ public:
 private:
     static Zepra::Runtime::ExecutionLimits limits() {
         Zepra::Runtime::ExecutionLimits l;
-        l.maxExecutionTime = std::chrono::seconds(10);
+        // One script run holds the UI thread (the browser's chrome too): a
+        // runaway loop is stopped after 3 s
+        l.maxExecutionTime = std::chrono::seconds(3);
         l.maxMemoryGrowthBytes = size_t(1024) * 1024 * 1024;  // 1 GB per run
         l.maxHeapBytes = SIZE_MAX;  // heap counters are not maintained; RSS growth is
         return l;
@@ -154,6 +157,7 @@ Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, std::function<Sto
 } // namespace
 
 extern const char* const kPlatformShims;
+extern const char* const kPermissionShims;   // window_open.cpp
 
 ScriptContext::ScriptContext() : vm_(nullptr), vmReady_(false) {
     timeOriginMs_ = std::chrono::duration<double, std::milli>(
@@ -588,6 +592,32 @@ void ScriptContext::processTimers() {
     if (mediaRegistry_) mediaRegistry_->pump();
 }
 
+void ScriptContext::backgroundTick(bool runTimers) {
+    if (runTimers) {
+        processTimers();
+        return;
+    }
+    processNetworkResponses();
+    settleDynamicImports();
+    runMessageTasks();
+    if (mediaRegistry_) mediaRegistry_->pump();
+}
+
+bool ScriptContext::visible() const { return !domBindings_ || !domBindings_->pageHidden(); }
+
+void ScriptContext::setVisible(bool visible) {
+    if (!domBindings_ || domBindings_->pageHidden() == !visible) return;
+    domBindings_->setPageHidden(!visible);
+    if (!vm_ || !document_) return;
+    runTask([&] { domBindings_->fireEvent(document_, "visibilitychange", true, false); }, "visibilitychange listener");
+}
+
+double ScriptContext::nextTimerDeadlineMs() const {
+    double earliest = std::numeric_limits<double>::infinity();
+    for (const auto& t : timers_) earliest = std::min(earliest, t.scheduledTime);
+    return earliest;
+}
+
 void ScriptContext::runAnimationFrames() {
     // Intersection/resize observations are taken once per frame
     deliverObservations();
@@ -730,19 +760,36 @@ void ScriptContext::addEventListener(const std::string& eventType, std::function
     }
 }
 
+template <typename Fn>
+auto ScriptContext::waitingForUser(Fn&& fn) -> decltype(fn()) {
+    // The script is stopped while the user reads: that time is not the script's
+    struct Pause {
+        Zepra::Runtime::VM* vm;
+        std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+        ~Pause() {
+            if (!vm) return;
+            if (Zepra::Runtime::ResourceMonitor* monitor = vm->resourceMonitor())
+                monitor->excludeTime(std::chrono::steady_clock::now() - started);
+        }
+    } pause{vm_};
+    return fn();
+}
+
 void ScriptContext::alert(const std::string& message) {
-    if (alertHandler_) alertHandler_(message);
+    if (alertHandler_) waitingForUser([&] { alertHandler_(message); });
     else std::cout << "[alert] " << message << std::endl;
 }
 
+// Without a browser to ask, the page gets the answers of a dialog nobody
+// accepted (HTML: when dialogs cannot be shown, confirm() is false and prompt() null)
 bool ScriptContext::confirm(const std::string& message) {
-    if (confirmHandler_) return confirmHandler_(message);
-    return true;
+    if (!confirmHandler_) return false;
+    return waitingForUser([&] { return confirmHandler_(message); });
 }
 
-std::string ScriptContext::prompt(const std::string& message, const std::string& defaultValue) {
-    if (promptHandler_) return promptHandler_(message, defaultValue);
-    return defaultValue;
+std::optional<std::string> ScriptContext::prompt(const std::string& message, const std::string& defaultValue) {
+    if (!promptHandler_) return std::nullopt;
+    return waitingForUser([&] { return promptHandler_(message, defaultValue); });
 }
 
 void ScriptContext::setComputedStyleSource(std::function<const CSSComputedStyle*(DOMElement*)> source) {
@@ -783,6 +830,10 @@ void ScriptContext::setupGlobals() {
     if (!shims.success) {
         std::cerr << "[ScriptContext] platform shims failed to install: " << shims.error << std::endl;
     }
+    ScriptResult permissions = evaluate(kPermissionShims, "<zepra-permissions>");
+    if (!permissions.success) {
+        std::cerr << "[ScriptContext] permission APIs failed to install: " << permissions.error << std::endl;
+    }
     ScriptResult media = evaluate(MediaRegistry::shimSource(), "<zepra-media>");
     if (!media.success) std::cerr << "[ScriptContext] media API failed to install: " << media.error << std::endl;
     ScriptResult streams = evaluate(MediaRegistry::streamShimSource(), "<zepra-media-source>");
@@ -797,7 +848,7 @@ void ScriptContext::setupWindowGlobals() {
     // window.alert(message)
     auto* alertFn = createNativeFunction("alert",
         [this](Context*, const std::vector<Value>& args) -> Value {
-            std::string msg = args.empty() ? "" : args[0].toString();
+            std::string msg = args.empty() || args[0].isUndefined() ? "" : args[0].toString();
             alert(msg);
             return Value::undefined();
         }, 1);
@@ -806,7 +857,7 @@ void ScriptContext::setupWindowGlobals() {
     // window.confirm(message)
     auto* confirmFn = createNativeFunction("confirm",
         [this](Context*, const std::vector<Value>& args) -> Value {
-            std::string msg = args.empty() ? "" : args[0].toString();
+            std::string msg = args.empty() || args[0].isUndefined() ? "" : args[0].toString();
             return Value::boolean(confirm(msg));
         }, 1);
     vm_->setGlobal("confirm", Value::object(confirmFn));
@@ -814,9 +865,11 @@ void ScriptContext::setupWindowGlobals() {
     // window.prompt(message, default)
     auto* promptFn = createNativeFunction("prompt",
         [this](Context*, const std::vector<Value>& args) -> Value {
-            std::string msg = args.empty() ? "" : args[0].toString();
-            std::string def = args.size() > 1 ? args[1].toString() : "";
-            return Value::string(Zepra::Runtime::collectable(new String(prompt(msg, def))));
+            std::string msg = args.empty() || args[0].isUndefined() ? "" : args[0].toString();
+            std::string def = args.size() > 1 && !args[1].isUndefined() ? args[1].toString() : "";
+            std::optional<std::string> answer = prompt(msg, def);
+            if (!answer) return Value::null();
+            return Value::string(Zepra::Runtime::collectable(new String(*answer)));
         }, 2);
     vm_->setGlobal("prompt", Value::object(promptFn));
     
@@ -906,6 +959,10 @@ void ScriptContext::setupWindowGlobals() {
     windowObj->set("setInterval", Value::object(setIntervalFn));
     windowObj->set("clearTimeout", Value::object(clearTimeoutFn));
     windowObj->set("clearInterval", Value::object(clearTimeoutFn));
+
+    // window.open, navigator.userActivation, and the permission APIs that
+    // answer "denied" until the browser can ask (window_open.cpp)
+    setupWindowOpenAndPermissions(windowObj, navObj);
     
     // window.getComputedStyle comes with the DOM bindings (setComputedStyleSource)
     

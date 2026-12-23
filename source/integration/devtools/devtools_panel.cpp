@@ -291,7 +291,10 @@ void DevToolsPanel::draw(const Painter& p, const Page& page, float x, float y, f
                          float mouseX, float mouseY, bool mouseDown) {
     if (!visible_) return;
     syncWithDocument(page);
-    caretBlink_++;
+    // Caret blink from the clock (30 ticks of 1/60 s per phase): frames are
+    // drawn only when something changes, so a frame count would not blink
+    caretBlink_ = (int)(std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count() / (1000.0 / 60.0));
     Zepra::WebCore::setCacheDisabled(disableCache_);
 
     // Resize by dragging the top edge
@@ -1592,6 +1595,7 @@ zepra::NetworkEntry listCopy(const zepra::NetworkEntry& e) {
     r.response.content_type = e.response.content_type;
     r.response.content_length = e.response.content_length;
     r.response.transferred_bytes = e.response.transferred_bytes;
+    r.response.from_cache = e.response.from_cache;
     r.response.end_time = e.response.end_time;
     r.response.duration_ms = e.response.duration_ms;
     r.response.timings = e.response.timings;
@@ -1659,7 +1663,8 @@ void DevToolsPanel::drawNetwork(const Painter& p, const Page& page, const Rect& 
     std::chrono::system_clock::time_point first, last;
     if (page.network) {
         page.network->forEachEntry([&](const zepra::NetworkEntry& e) {
-            bytes += e.response.transferred_bytes ? e.response.transferred_bytes : e.response.content_length;
+            if (!e.response.from_cache)
+                bytes += e.response.transferred_bytes ? e.response.transferred_bytes : e.response.content_length;
             if (e.failed) failed++;
             auto start = e.request.start_time;
             auto end = e.completed ? e.response.end_time : now;
@@ -1819,7 +1824,9 @@ void DevToolsPanel::drawNetwork(const Painter& p, const Page& page, const Rect& 
         }
         p.text(fitText(p, urlHost(e.request.url), kSmallFont, cols[3].w - 10), colX[3], baseline, kMuted, kSmallFont);
         p.text(resourceTypeStr(e.type), colX[4], baseline, kMuted, kSmallFont);
-        p.text(e.response.content_length ? zepra::formatSize(e.response.content_length) : "-", colX[5], baseline, kMuted, kSmallFont);
+        p.text(e.response.from_cache ? "(cache)"
+               : e.response.content_length ? zepra::formatSize(e.response.content_length) : "-",
+               colX[5], baseline, kMuted, kSmallFont);
         p.text(timeStr, colX[6], baseline, kMuted, kSmallFont);
 
         // Waterfall: where the request sits in the page load, split into its phases

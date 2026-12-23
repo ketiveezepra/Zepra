@@ -934,6 +934,52 @@ TEST(HttpTimings, RedirectHopsCountAsRedirectTime) {
     EXPECT_GE(r.timingMs(), r.timings().redirectMs + r.timings().waitMs);
     EXPECT_EQ(r.requestHeaders()[0].first, "Host");
 }
+
+TEST(HttpRedirectHook, SeesEachHopAndCanStopIt) {
+    TestHttpServer server;
+    ASSERT_TRUE(server.ok());
+    const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+    auto config = localConfig();
+    config.followRedirects = true;
+    std::vector<Zepra::Networking::RedirectHop> hops;
+    config.onRedirect = [&hops](Zepra::Networking::RedirectHop& hop) {
+        hops.push_back(hop);
+        return true;
+    };
+    {
+        Zepra::Networking::HttpClient client(config);
+        auto r = client.get(base + "/redirect");
+        ASSERT_FALSE(r.hasError()) << r.error();
+        EXPECT_EQ(r.bodyString(), "slow");
+        ASSERT_EQ(hops.size(), 1u);
+        EXPECT_EQ(hops[0].fromUrl, base + "/redirect");
+        EXPECT_EQ(hops[0].toUrl, base + "/slow");
+        EXPECT_EQ(hops[0].status, 302);
+        EXPECT_EQ(hops[0].method, Zepra::Networking::HttpMethod::GET);
+        EXPECT_FALSE(hops[0].keepsHeaders);
+    }
+    // Refused: an error with no status, and the target is never asked
+    config.onRedirect = [](Zepra::Networking::RedirectHop& hop) {
+        hop.blockReason = "blocked " + hop.toUrl;
+        return false;
+    };
+    const int before = server.requests();
+    Zepra::Networking::HttpClient client(config);
+    auto r = client.get(base + "/redirect");
+    EXPECT_TRUE(r.hasError());
+    EXPECT_EQ(r.error(), "blocked " + base + "/slow");
+    EXPECT_EQ(r.statusCode(), 0);
+    EXPECT_EQ(server.requests() - before, 1);
+    // Rewritten: the hook sends the hop elsewhere
+    config.onRedirect = [&base](Zepra::Networking::RedirectHop& hop) {
+        hop.toUrl = base + "/elsewhere";
+        return true;
+    };
+    Zepra::Networking::HttpClient rewritten(config);
+    auto moved = rewritten.get(base + "/redirect");
+    ASSERT_FALSE(moved.hasError()) << moved.error();
+    EXPECT_EQ(moved.bodyString(), "hello /elsewhere");
+}
 #endif // !_WIN32
 
 // =============================================================================

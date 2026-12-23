@@ -64,6 +64,9 @@ public:
     void seek(double seconds);
     void setVolume(double v);          // 0..1
     void setMuted(bool m);
+    // The browser's own gain on top of volume/muted (a muted tab: 0). The
+    // page's volume and muted stay as the page set them.
+    void setTabGain(double gain);      // 0..1
     void setRate(double r);            // 0.0625..16; audio pitch follows the rate
     void setLoop(bool loop);
 

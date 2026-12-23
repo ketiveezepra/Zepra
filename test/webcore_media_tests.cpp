@@ -14,6 +14,7 @@
 #include "nxmedia/player.h"
 #include "scripting/media_bindings.hpp"
 #include "scripting/script_context.hpp"
+#include "media_controls.hpp"
 
 #include <chrono>
 #include <fstream>
@@ -76,11 +77,13 @@ struct Page {
         return r.success ? r.value : "<error: " + r.error + ">";
     }
 
-    // Run the event loop until `cond` (a JS expression) is true.
-    bool until(const std::string& cond, double seconds = 3) {
+    // Run the event loop until `cond` (a JS expression) is true. A
+    // background tab's loop (`background`) runs no timers.
+    bool until(const std::string& cond, double seconds = 3, bool background = false) {
         auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
         while (std::chrono::steady_clock::now() < end) {
-            script->processTimers();
+            if (background) script->backgroundTick(false);
+            else script->processTimers();
             if (eval(cond) == "true") return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -199,6 +202,264 @@ TEST(Media, RegistryListsElementsForDevTools) {
     ASSERT_EQ(els.size(), 2u);
     EXPECT_TRUE(els[0].media->isVideo());
     EXPECT_FALSE(els[1].media->isVideo());
+}
+
+// ------------------------------------------------------------------ background tabs, tab mute, autoplay
+
+TEST(MediaBackground, BackgroundTickFiresEndedWithoutTimers) {
+    Page page("<body></body>");
+    page.eval(kLog);
+    page.eval("window.timerRan = false; setTimeout(function () { timerRan = true; }, 0);"
+              "var a = new Audio('a.wav'); watch(a); a.play();");
+    ASSERT_TRUE(page.until("log.indexOf('ended') >= 0", 3, true));
+    EXPECT_EQ(page.eval("timerRan"), "false");   // timers wait for the browser's once-a-second turn
+    page.script->backgroundTick(true);
+    EXPECT_EQ(page.eval("timerRan"), "true");
+}
+
+TEST(MediaBackground, LoopRestartsInTheBackground) {
+    Page page("<body><audio id=m loop src='a.wav'></audio></body>");
+    page.eval(kLog);
+    page.eval("var m = document.getElementById('m'); watch(m); window.last = 0; window.wrapped = false;"
+              "m.addEventListener('timeupdate', function () { if (m.currentTime < last) wrapped = true; last = m.currentTime; });"
+              "m.play();");
+    ASSERT_TRUE(page.until("wrapped", 3, true));
+    EXPECT_EQ(page.eval("[m.paused, m.ended, log.indexOf('ended')].join()"), "false,false,-1");
+}
+
+TEST(MediaBackground, TabMuteLeavesThePageVolumeAlone) {
+    Page page("<body></body>");
+    page.eval("var a = new Audio('long.wav'); a.volume = 0.5; a.play();");
+    ASSERT_TRUE(page.until("!a.paused && a.readyState === 4"));
+    auto* reg = page.script->media();
+    ASSERT_TRUE(reg);
+    EXPECT_TRUE(reg->audible());
+    reg->setTabMuted(true);
+    EXPECT_TRUE(reg->tabMuted());
+    ASSERT_EQ(reg->elements().size(), 1u);
+    EXPECT_EQ(reg->elements()[0].media->tabGain(), 0.0);
+    EXPECT_EQ(page.eval("[a.muted, a.volume].join()"), "false,0.5");
+    EXPECT_TRUE(reg->audible());   // the page plays sound; the tab silences it
+    // An element made later in a muted tab is silent too
+    page.eval("var b = new Audio('a.wav'); b.load();");
+    page.script->processTimers();
+    ASSERT_EQ(reg->elements().size(), 2u);
+    EXPECT_EQ(reg->elements()[1].media->tabGain(), 0.0);
+    reg->setTabMuted(false);
+    EXPECT_EQ(reg->elements()[0].media->tabGain(), 1.0);
+    page.eval("a.muted = true;");
+    EXPECT_FALSE(reg->audible());
+}
+
+TEST(MediaAutoplay, SoundWithoutAGestureIsRefused) {
+    Page page("<body><audio id=m autoplay src='a.wav'></audio><audio id=q autoplay muted src='a.wav'></audio></body>");
+    bool gesture = false;
+    page.script->media()->setAudiblePlaybackPolicy([&gesture] { return gesture; });
+    page.eval("var m = document.getElementById('m'), q = document.getElementById('q'); window.result = 'pending';");
+    ASSERT_TRUE(page.until("m.readyState === 4 && q.readyState === 4 && !q.paused"));
+    EXPECT_EQ(page.eval("m.paused"), "true");   // the audible one stays paused
+    page.eval("m.play().then(function () { result = 'resolved'; }, function (e) { result = e.name + ': ' + e.message; });");
+    ASSERT_TRUE(page.until("result !== 'pending'"));
+    EXPECT_EQ(page.eval("result.split(':')[0]"), "NotAllowedError");
+    // Muted, or at volume 0, it may play
+    page.eval("result = 'pending'; m.volume = 0; m.play().then(function () { result = 'resolved'; }, function (e) { result = e.name; });");
+    ASSERT_TRUE(page.until("result !== 'pending'"));
+    EXPECT_EQ(page.eval("result"), "resolved");
+    // Turning the sound up without a gesture stops it
+    page.eval("m.volume = 1;");
+    ASSERT_TRUE(page.until("m.paused"));
+    // After a gesture it plays with sound
+    gesture = true;
+    page.eval("result = 'pending'; m.play().then(function () { result = 'resolved'; }, function (e) { result = e.name; });");
+    ASSERT_TRUE(page.until("result !== 'pending'"));
+    EXPECT_EQ(page.eval("result + ' ' + m.paused"), "resolved false");
+}
+
+TEST(MediaAutoplay, AllowedPagesAutoplay) {
+    Page page("<body><audio id=m autoplay src='a.wav'></audio></body>");
+    page.script->media()->setAudiblePlaybackPolicy([] { return true; });
+    ASSERT_TRUE(page.until("!document.getElementById('m').paused"));
+}
+
+// ------------------------------------------------------------------ document visibility
+
+TEST(PageVisibility, HiddenAndVisibilityChange) {
+    Page page("<body></body>");
+    page.eval("window.changes = []; document.addEventListener('visibilitychange', function () {"
+              " changes.push(document.visibilityState + '/' + document.hidden); });");
+    EXPECT_EQ(page.eval("document.visibilityState + ' ' + document.hidden"), "visible false");
+    EXPECT_TRUE(page.script->visible());
+    page.script->setVisible(false);
+    page.script->setVisible(false);   // no change: no event
+    EXPECT_FALSE(page.script->visible());
+    EXPECT_EQ(page.eval("document.visibilityState + ' ' + document.hidden"), "hidden true");
+    page.script->setVisible(true);
+    EXPECT_EQ(page.eval("changes.join()"), "hidden/true,visible/false");
+}
+
+// ------------------------------------------------------------------ picture-in-picture API
+
+namespace {
+struct PipPage : Page {
+    std::string answer;   // what the browser answers
+    std::vector<std::pair<bool, Zepra::WebCore::DOMElement*>> asked;
+    explicit PipPage(const std::string& html) : Page(html) {
+        script->media()->setPipHandler([this](Zepra::WebCore::DOMElement* el, bool enter) {
+            asked.push_back({enter, el});
+            MediaRegistry::PipAnswer a;
+            a.error = enter ? answer : "";
+            a.width = 400;
+            a.height = 225;
+            return a;
+        });
+        eval("window.events = []; ['enterpictureinpicture', 'leavepictureinpicture'].forEach(function (t) {"
+             " document.addEventListener(t, function (e) { events.push(t + ':' + e.target.id + ':' + !!e.pictureInPictureWindow); }); });");
+    }
+};
+}  // namespace
+
+TEST(PictureInPicture, RequestAndExit) {
+    PipPage page("<body><video id=v src='a.wav'></video><video id=w src='a.wav'></video></body>");
+    page.eval("var v = document.getElementById('v'), w = document.getElementById('w');");
+    EXPECT_EQ(page.eval("document.pictureInPictureEnabled + ' ' + document.pictureInPictureElement"), "true null");
+    ASSERT_TRUE(page.until("v.readyState === 4 && w.readyState === 4"));
+    page.eval("window.r = 'pending'; v.requestPictureInPicture().then(function (win) { r = win.width + 'x' + win.height; },"
+              " function (e) { r = e.name; });");
+    ASSERT_TRUE(page.until("r !== 'pending'"));
+    EXPECT_EQ(page.eval("r"), "400x225");
+    EXPECT_EQ(page.eval("document.pictureInPictureElement === v"), "true");
+    EXPECT_EQ(page.eval("events.join()"), "enterpictureinpicture:v:true");
+    ASSERT_EQ(page.asked.size(), 1u);
+    EXPECT_TRUE(page.asked[0].first);
+
+    page.eval("r = 'pending'; document.exitPictureInPicture().then(function () { r = 'exited'; }, function (e) { r = e.name; });");
+    ASSERT_TRUE(page.until("r !== 'pending'"));
+    EXPECT_EQ(page.eval("r + ' ' + document.pictureInPictureElement"), "exited null");
+    EXPECT_EQ(page.eval("events.join()"), "enterpictureinpicture:v:true,leavepictureinpicture:v:true");
+    page.eval("r = 'pending'; document.exitPictureInPicture().catch(function (e) { r = e.name; });");
+    ASSERT_TRUE(page.until("r !== 'pending'"));
+    EXPECT_EQ(page.eval("r"), "InvalidStateError");
+}
+
+TEST(PictureInPicture, RefusalsAndTheBrowsersOwnWindow) {
+    PipPage page("<body><video id=v src='a.wav'></video><video id=d disablepictureinpicture src='a.wav'></video></body>");
+    page.eval("var v = document.getElementById('v'), d = document.getElementById('d'); window.r = 'pending';");
+    // Not loaded yet: nothing to show
+    page.eval("v.requestPictureInPicture().catch(function (e) { r = e.name; });");
+    ASSERT_TRUE(page.until("r !== 'pending'"));
+    EXPECT_EQ(page.eval("r"), "InvalidStateError");
+    ASSERT_TRUE(page.until("v.readyState === 4 && d.readyState === 4"));
+    page.eval("r = 'pending'; d.requestPictureInPicture().catch(function (e) { r = e.name; });");
+    ASSERT_TRUE(page.until("r !== 'pending'"));
+    EXPECT_EQ(page.eval("r"), "InvalidStateError");
+    // The browser refuses (no user gesture)
+    page.answer = "NotAllowedError";
+    page.eval("r = 'pending'; v.requestPictureInPicture().catch(function (e) { r = e.name; });");
+    ASSERT_TRUE(page.until("r !== 'pending'"));
+    EXPECT_EQ(page.eval("r + ' ' + document.pictureInPictureElement"), "NotAllowedError null");
+    EXPECT_EQ(page.eval("events.length"), "0");
+
+    // The user opens and closes the window from the browser: the page hears of it with its next turn
+    Zepra::WebCore::DOMElement* v = nullptr;
+    for (auto& e : page.script->media()->elements()) {
+        if (e.element->getAttribute("id") == "v") v = e.element;
+    }
+    ASSERT_TRUE(v);
+    page.script->media()->notePictureInPicture(v, true, 320, 180);
+    EXPECT_EQ(page.eval("document.pictureInPictureElement === v"), "true");
+    EXPECT_EQ(page.eval("events.length"), "0");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("events.join()"), "enterpictureinpicture:v:true");
+    page.script->media()->notePictureInPicture(v, false);
+    page.script->backgroundTick(false);   // also from a background tab's turn
+    EXPECT_EQ(page.eval("events.join() + ' ' + document.pictureInPictureElement"),
+              "enterpictureinpicture:v:true,leavepictureinpicture:v:true null");
+}
+
+// ------------------------------------------------------------------ picture-in-picture windows
+
+namespace {
+DOMElement* elementById(Page& page, const std::string& id) {
+    for (auto& e : page.script->media()->elements()) {
+        if (e.element->getAttribute("id") == id) return e.element;
+    }
+    return nullptr;
+}
+}  // namespace
+
+TEST(PipWindows, OnePerPageSeveralAcrossTabs) {
+    using ZepraBrowser::Media::Controls;
+    Page one("<body><video id=v src='long.wav'></video><video id=w src='long.wav'></video><audio id=a src='a.wav'></audio></body>");
+    Page two("<body><video id=v src='long.wav'></video></body>");
+    one.script->processTimers();
+    two.script->processTimers();
+    MediaRegistry* r1 = one.script->media();
+    MediaRegistry* r2 = two.script->media();
+    DOMElement* v1 = elementById(one, "v");
+    DOMElement* w1 = elementById(one, "w");
+    DOMElement* a1 = elementById(one, "a");
+    DOMElement* v2 = elementById(two, "v");
+    ASSERT_TRUE(v1 && w1 && a1 && v2);
+
+    Controls c;
+    c.beginFrame(r1, 0);
+    EXPECT_FALSE(c.enterPip(a1));   // audio has no picture
+    EXPECT_TRUE(c.enterPip(v1));
+    EXPECT_EQ(r1->pictureInPictureElement(), v1);
+    EXPECT_TRUE(c.enterPip(w1));    // the page's other video takes its place
+    EXPECT_EQ(c.pipCount(), 1u);
+    EXPECT_TRUE(c.isPip(w1));
+    EXPECT_FALSE(c.isPip(v1));
+    EXPECT_EQ(r1->pictureInPictureElement(), w1);
+
+    c.beginFrame(r2, 1);            // another tab in front: the first window stays
+    EXPECT_TRUE(c.pipIn(r1));
+    EXPECT_TRUE(c.enterPip(v2));
+    EXPECT_EQ(c.pipCount(), 2u);
+    EXPECT_EQ(c.pipRegistry(0), r1);
+    EXPECT_EQ(c.pipRegistry(1), r2);
+    c.setPipWindow(1, 7);
+    EXPECT_EQ(c.pipIndexOfWindow(7), 1u);
+    EXPECT_EQ(c.pipIndexOfWindow(8), c.pipCount());
+
+    // Closing from the window pauses the video; "back to the page" names its page
+    nxmedia::MediaElement* m2 = r2->find(v2);
+    ASSERT_TRUE(m2);
+    m2->play();
+    c.closePip(v2, Controls::PipClose::Pause);
+    EXPECT_TRUE(m2->paused());
+    EXPECT_EQ(r2->pictureInPictureElement(), nullptr);
+    c.closePip(w1, Controls::PipClose::BackToTab);
+    EXPECT_EQ(c.takePipReturn(), r1);
+    EXPECT_EQ(c.takePipReturn(), nullptr);
+    EXPECT_FALSE(c.pipActive());
+
+    // The page hears of all this with its next turn
+    one.eval("window.events = []; ['enterpictureinpicture', 'leavepictureinpicture'].forEach(function (t) {"
+             " document.addEventListener(t, function (e) { events.push(t.slice(0, 5) + ':' + e.target.id); }); });");
+    one.script->processTimers();
+    EXPECT_EQ(one.eval("events.join()"), "enter:v,leave:v,enter:w,leave:w");
+
+    // A page that goes away takes its window with it
+    c.beginFrame(r1, 2);
+    EXPECT_TRUE(c.enterPip(v1));
+    c.keepPip({r2});
+    EXPECT_FALSE(c.pipActive());
+}
+
+TEST(PipWindows, TheOldestClosesPastTheLimit) {
+    using ZepraBrowser::Media::Controls;
+    std::vector<std::unique_ptr<Page>> pages;
+    Controls c;
+    for (size_t i = 0; i <= Controls::kMaxPip; ++i) {
+        pages.push_back(std::make_unique<Page>("<body><video id=v src='long.wav'></video></body>"));
+        pages.back()->script->processTimers();
+        c.beginFrame(pages.back()->script->media(), double(i));
+        ASSERT_TRUE(c.enterPip(elementById(*pages.back(), "v")));
+    }
+    EXPECT_EQ(c.pipCount(), Controls::kMaxPip);
+    EXPECT_FALSE(c.pipIn(pages[0]->script->media()));
+    EXPECT_TRUE(c.pipIn(pages.back()->script->media()));
 }
 
 // ------------------------------------------------------------------ Media Source Extensions

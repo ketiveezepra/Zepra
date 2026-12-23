@@ -75,6 +75,43 @@ public:
     /// Dispatch an event to a media element's page listeners now (the
     /// player controls use it for user actions such as fullscreen)
     void dispatch(DOMElement* element, const std::string& type);
+    /// ...or with the next pump(): safe while another page is in front
+    void queueEvent(DOMElement* element, const std::string& type);
+
+    // ---- autoplay policy
+    /// Whether the page may start playback with sound now (it had a user
+    /// gesture, or the site is allowed). Unset: always. Muted elements and
+    /// those at volume 0 may always play.
+    void setAudiblePlaybackPolicy(std::function<bool()> mayPlayAudible) { audiblePolicy_ = std::move(mayPlayAudible); }
+    /// Whether this element may play now under the policy
+    bool mayPlay(const nxmedia::MediaElement& media) const;
+
+    // ---- picture-in-picture
+    /// What the browser answers requestPictureInPicture() (enter) and
+    /// exitPictureInPicture(): "" when done, else a DOMException name
+    /// (NotAllowedError without a user gesture). `width`/`height` receive
+    /// the window's size on entering.
+    struct PipAnswer { std::string error; int width = 0, height = 0; };
+    using PipHandler = std::function<PipAnswer(DOMElement* element, bool enter)>;
+    /// Unset: document.pictureInPictureEnabled is false
+    void setPipHandler(PipHandler handler) { pipHandler_ = std::move(handler); }
+    /// The browser put `element` into picture-in-picture (entered) or took
+    /// it out: pictureInPictureElement follows, and the page gets
+    /// enter/leavepictureinpicture with its next pump()
+    void notePictureInPicture(DOMElement* element, bool entered, int width = 0, int height = 0);
+    DOMElement* pictureInPictureElement() const { return pipElement_; }
+    /// The size of its window now (PictureInPictureWindow width/height)
+    void notePipSize(int width, int height) { if (width > 0 && height > 0) { pipWidth_ = width; pipHeight_ = height; } }
+
+    // ---- the tab's sound
+    /// A muted tab: every element's output is silent; the page still sees
+    /// its own muted and volume
+    void setTabMuted(bool muted);
+    bool tabMuted() const { return tabMuted_; }
+    /// An element plays sound now (playing, not muted, volume above 0)
+    bool audible();
+    /// An element is playing (not paused, not ended)
+    bool playing();
 
 private:
     struct Item {
@@ -98,6 +135,15 @@ private:
     std::unordered_map<std::string, int> streamUrls_;
     std::vector<std::string> revokedStreamUrls_;   // go after the next pump()
     int nextStream_ = 1;
+    std::function<bool()> audiblePolicy_;
+    int policyDuringPump_ = -1;   // the policy's answer while pump() runs (-1: ask it)
+    PipHandler pipHandler_;
+    DOMElement* pipElement_ = nullptr;
+    int pipWidth_ = 0, pipHeight_ = 0;
+    const DOMElement* answering_ = nullptr;   // inside the page's own request for it: the page fires its event
+    bool tabMuted_ = false;
+    struct QueuedEvent { const DOMElement* element; std::string type; };
+    std::vector<QueuedEvent> queued_;
 
     void installNatives();
     void installStreamNatives(Zepra::Runtime::Object* api);   // media_source.cpp

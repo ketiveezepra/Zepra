@@ -58,8 +58,8 @@ private:
 };
 
 /// The origin localStorage uses for a page URL: "scheme://host[:port]" with
-/// the scheme and host lowercased and a default port left out; "file://" for
-/// every local file (as other browsers share it); empty for URLs without one
+/// the scheme and host lowercased and a default port left out; for a local
+/// file "file://" plus its path (each file is its own origin); empty for URLs without one
 /// (about:blank, data:), whose pages get a storage that is not kept
 std::string storageOriginOf(const std::string& url);
 

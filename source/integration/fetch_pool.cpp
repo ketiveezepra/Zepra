@@ -82,6 +82,7 @@ void FetchPool::work() {
         lock.unlock();
         job.run();
         job.run = nullptr;   // its captures go before the lock is taken again
+        if (auto hook = jobDone_.load()) hook();
         lock.lock();
         running_--;
         if (--runningPerHost_[job.host] == 0) runningPerHost_.erase(job.host);

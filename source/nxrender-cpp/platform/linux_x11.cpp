@@ -8,6 +8,7 @@
 #include "platform.h"
 #include "input/events.h"
 #include "nxrender_cpp.h"
+#include "floating_layout.h"
 
 #include <cstdio>
 #include <X11/Xlib.h>
@@ -25,14 +26,20 @@
 #undef Always
 #endif
 #include <algorithm>
+#include <memory>
 #include <clocale>
 #include <cmath>
 #include <vector>
+#include <bitset>
 #include <string>
 #include <cstdlib>
 #include <iostream>
 #include <cstring>
 #include <sstream>
+#include <cerrno>
+#include <cstdint>
+#include <poll.h>
+#include <unistd.h>
 
 // Internal event dispatcher function defined in nxrender.cpp
 namespace NXRender {
@@ -40,6 +47,23 @@ namespace NXRender {
 }
 
 namespace NXRender {
+
+// A window's title in UTF-8: _NET_WM_NAME for current window managers, and
+// WM_NAME in the old encoding (XStoreName would show UTF-8 bytes as Latin-1)
+static void storeWindowTitle(Display* display, ::Window window, const std::string& title) {
+    if (!display || !window) return;
+    XChangeProperty(display, window, XInternAtom(display, "_NET_WM_NAME", False),
+                    XInternAtom(display, "UTF8_STRING", False), 8, PropModeReplace,
+                    reinterpret_cast<const unsigned char*>(title.data()), static_cast<int>(title.size()));
+    XTextProperty property{};
+    char* list[] = {const_cast<char*>(title.c_str())};
+    if (Xutf8TextListToTextProperty(display, list, 1, XStdICCTextStyle, &property) >= Success) {
+        XSetWMName(display, window, &property);
+        if (property.value) XFree(property.value);
+    } else {
+        XStoreName(display, window, title.c_str());
+    }
+}
 
 class LinuxX11Platform : public Platform {
 public:
@@ -65,6 +89,12 @@ public:
         }
         
         int screen = DefaultScreen(display_);
+
+        // A held key: KeyPress after KeyPress, no release between them (the
+        // presses after the first are repeats). Without it, see KeyRelease.
+        Bool detectable = False;
+        XkbSetDetectableAutoRepeat(display_, True, &detectable);
+        detectableRepeat_ = detectable == True;
         
         // Try RGBA with multisampling
         int attribs[] = { GLX_RGBA, GLX_DOUBLEBUFFER, GLX_DEPTH_SIZE, 24, GLX_STENCIL_SIZE, 8, 0 };
@@ -81,7 +111,8 @@ public:
         swa.border_pixel = 0;  // Required for non-default visuals
         swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask | 
                          ButtonPressMask | ButtonReleaseMask | 
-                         PointerMotionMask | StructureNotifyMask | PropertyChangeMask;
+                         PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask |
+                         FocusChangeMask;
         
         window_ = XCreateWindow(display_, RootWindow(display_, screen), 0, 0, width, height, 0,
                                 vi->depth, InputOutput, vi->visual, 
@@ -94,7 +125,7 @@ public:
         XSetClassHint(display_, window_, &classHint);
 
         XMapWindow(display_, window_);
-        XStoreName(display_, window_, title.c_str());
+        storeWindowTitle(display_, window_, title);
         
         // Handle close button
         wmDeleteMessage_ = XInternAtom(display_, "WM_DELETE_WINDOW", False);
@@ -132,7 +163,8 @@ public:
         // is insufficient with non-default visuals
         XSelectInput(display_, window_, ExposureMask | KeyPressMask | KeyReleaseMask |
                      ButtonPressMask | ButtonReleaseMask |
-                     PointerMotionMask | StructureNotifyMask | PropertyChangeMask);
+                     PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask |
+                     FocusChangeMask);
         
         openInputMethod();
 
@@ -152,7 +184,7 @@ public:
             if (inputMethod_) XCloseIM(inputMethod_);
             inputContext_ = nullptr;
             inputMethod_ = nullptr;
-            closeFloatingWindow();
+            while (!floats_.empty()) closeFloatingWindow(floats_.back()->id);
             glXMakeCurrent(display_, 0, nullptr);
             if (glContext_) glXDestroyContext(display_, glContext_);
             if (window_) XDestroyWindow(display_, window_);
@@ -161,15 +193,48 @@ public:
         }
     }
     
+    bool canWaitForEvents() const override { return display_ != nullptr; }
+
+    bool waitForEvents(int timeoutMs, int wakeFd) override {
+        if (!display_) return false;
+        // Requests still in Xlib's buffer go out first; events it already
+        // read need no wait
+        if (XPending(display_) > 0) return true;
+        pollfd fds[2];
+        nfds_t count = 0;
+        fds[count++] = pollfd{ConnectionNumber(display_), POLLIN, 0};
+        if (wakeFd >= 0) fds[count++] = pollfd{wakeFd, POLLIN, 0};
+        int rc;
+        do {
+            rc = ::poll(fds, count, timeoutMs < 0 ? -1 : timeoutMs);
+        } while (rc < 0 && errno == EINTR);
+        if (wakeFd >= 0 && count > 1 && (fds[1].revents & POLLIN)) {
+            uint64_t counter;
+            ssize_t got = ::read(wakeFd, &counter, sizeof counter);
+            (void)got;
+        }
+        return true;
+    }
+
+    bool windowVisible() const override { return mapped_ && !obscured_; }
+    bool floatingWindowOpen() const override { return !floats_.empty(); }
+
     void pollEvents() override {
         while (XPending(display_) > 0) {
             XEvent ev;
             XNextEvent(display_, &ev);
+            // Every event may change what is on screen (Expose, a map, input)
+            NXRender::requestFrame();
+            if (ev.xany.window == window_) {   // not the picture-in-picture window's
+                if (ev.type == MapNotify) mapped_ = true;
+                else if (ev.type == UnmapNotify) mapped_ = false;
+                else if (ev.type == VisibilityNotify) obscured_ = ev.xvisibility.state == VisibilityFullyObscured;
+            }
             // The input method takes the keys of dead-key and compose
             // sequences, and sends back the character they make
             if (XFilterEvent(&ev, 0)) continue;
-            if (floating_ && ev.xany.window == floating_) {
-                floatingEvent(ev);
+            if (FloatWin* fw = floatOf(ev.xany.window)) {
+                floatingEvent(*fw, ev);
                 continue;
             }
             
@@ -208,6 +273,8 @@ public:
                 event.window.width = ev.xconfigure.width;
                 event.window.height = ev.xconfigure.height;
                 NXRender::dispatchEvent(event);
+            } else if (ev.type == FocusOut) {
+                keysDown_.reset();   // their releases go to another window
             } else if (ev.type == PropertyNotify) {
                 if (ev.xproperty.atom == netWmState_) readFullscreen();
             } else if (ev.type == MotionNotify) {
@@ -218,6 +285,7 @@ public:
                 event.mouse.modifiers = getModifiers(ev.xmotion.state);
                 NXRender::dispatchEvent(event);
             } else if (ev.type == ButtonPress) {
+                if (ev.xbutton.button == 6 || ev.xbutton.button == 7) continue;  // horizontal wheel
                 Event event;
                 event.type = EventType::MouseDown;
                 event.mouse.x = (float)ev.xbutton.x;
@@ -236,7 +304,7 @@ public:
                 
                 NXRender::dispatchEvent(event);
             } else if (ev.type == ButtonRelease) {
-                if (ev.xbutton.button == 4 || ev.xbutton.button == 5) continue; // Ignore wheel release
+                if (ev.xbutton.button >= 4 && ev.xbutton.button <= 7) continue; // Ignore wheel release
                 
                 Event event;
                 event.type = EventType::MouseUp;
@@ -277,6 +345,10 @@ public:
                 keyEvent.type = EventType::KeyDown;
                 keyEvent.key.key = mapKey(keysym);
                 keyEvent.key.modifiers = getModifiers(ev.xkey.state);
+                // Still down since its last press: the key repeats
+                const unsigned keycode = ev.xkey.keycode & 0xFF;
+                keyEvent.key.repeat = keysDown_.test(keycode);
+                keysDown_.set(keycode);
                 
                 // Printable text only: Ctrl+letter gives control characters
                 if (!typed.empty() && static_cast<unsigned char>(typed[0]) >= 32 && typed[0] != 0x7F) {
@@ -286,10 +358,19 @@ public:
                 NXRender::dispatchEvent(keyEvent);
                 
             } else if (ev.type == KeyRelease) {
-                // Ignore auto-repeat release (if needed)
-                // X11 sends Release then immediate Press for repeat. 
-                // We'll just dispatch for now.
-                
+                const unsigned keycode = ev.xkey.keycode & 0xFF;
+                if (!detectableRepeat_ && XEventsQueued(display_, QueuedAfterReading) > 0) {
+                    // No detectable repeat: a repeat is a release and a press
+                    // of the same key at the same time. The key stays down.
+                    XEvent next;
+                    XPeekEvent(display_, &next);
+                    if (next.type == KeyPress && next.xkey.window == ev.xkey.window &&
+                        next.xkey.keycode == ev.xkey.keycode && next.xkey.time == ev.xkey.time) {
+                        continue;
+                    }
+                }
+                keysDown_.reset(keycode);
+
                 KeySym key = XLookupKeysym(&ev.xkey, 0);
                 Event event;
                 event.type = EventType::KeyUp;
@@ -395,95 +476,95 @@ public:
         return mesa && extensions.find("GLX_MESA_swap_control") != std::string::npos && mesa(interval) == 0;
     }
 
-    bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input) override {
-        if (!display_ || !window_) return false;
-        closeFloatingWindow();
+    int openFloatingWindow(const std::string& title, float aspect, FloatingInput input) override {
+        if (!display_ || !window_) return 0;
         if (!(aspect > 0.2f && aspect < 5.0f)) aspect = 16.0f / 9.0f;
-        const int screen = DefaultScreen(display_);
-        const int screenW = DisplayWidth(display_, screen), screenH = DisplayHeight(display_, screen);
         Window root = DefaultRootWindow(display_), child;
         XWindowAttributes main;
-        if (!XGetWindowAttributes(display_, window_, &main)) return false;
-        FloatRect at = floatAt_;
-        if (at.w <= 0) {   // the first one: at the bottom right of the browser
-            int x = 0, y = 0;
-            XTranslateCoordinates(display_, window_, root, 0, 0, &x, &y, &child);
-            at.w = std::clamp(main.width / 3, 320, 640);
-            at.x = x + main.width - at.w - 24;
-            at.y = y + main.height - (int)std::lround(at.w / aspect) - 24;
-        }
-        at.h = std::max(1, (int)std::lround(at.w / aspect));
-        at.x = std::clamp(at.x, 0, std::max(0, screenW - at.w));
-        at.y = std::clamp(at.y, 0, std::max(0, screenH - at.h));
-        floatAt_ = at;
-        floatAspect_ = aspect;
+        if (!XGetWindowAttributes(display_, window_, &main)) return 0;
+        const FloatingLayout::Box screen = screenBox();
+        FloatingLayout::Box browser{0, 0, main.width, main.height};
+        XTranslateCoordinates(display_, window_, root, 0, 0, &browser.x, &browser.y, &child);
+        // The size the last one had (the first: a third of the browser)
+        const int w = std::min(lastFloatW_ > 0 ? lastFloatW_ : std::clamp(main.width / 3, 320, 640),
+                               std::max(kFloatMinWidth, screen.w - 48));
+        const int h = std::max(1, (int)std::lround(w / aspect));
+        FloatingLayout::Box at = FloatingLayout::place(screen, browser, w, h, floatBoxes(nullptr));
 
-        // The page's context draws both windows, so both need its visual
+        auto fw = std::make_unique<FloatWin>();
+        fw->id = nextFloatId_++;
+        fw->at = FloatRect{at.x, at.y, at.w, at.h};
+        fw->aspect = aspect;
+
+        // The page's context draws every window, so they need its visual
         XSetWindowAttributes swa = {};
         swa.colormap = main.colormap;
         swa.border_pixel = 0;
         swa.background_pixel = 0;
         swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
                          LeaveWindowMask | StructureNotifyMask;
-        floating_ = XCreateWindow(display_, root, at.x, at.y, at.w, at.h, 0, main.depth, InputOutput, main.visual,
-                                  CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
-        if (!floating_) return false;
+        fw->win = XCreateWindow(display_, root, at.x, at.y, at.w, at.h, 0, main.depth, InputOutput, main.visual,
+                                CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
+        if (!fw->win) return 0;
         char wmClass[] = "zepra-browser";
         XClassHint classHint{wmClass, wmClass};
-        XSetClassHint(display_, floating_, &classHint);
-        XStoreName(display_, floating_, title.c_str());
-        XSetWMProtocols(display_, floating_, &wmDeleteMessage_, 1);
+        XSetClassHint(display_, fw->win, &classHint);
+        storeWindowTitle(display_, fw->win, title);
+        XSetWMProtocols(display_, fw->win, &wmDeleteMessage_, 1);
         XSizeHints hints = {};
         hints.flags = USPosition | USSize | PMinSize;
         hints.x = at.x; hints.y = at.y; hints.width = at.w; hints.height = at.h;
         hints.min_width = kFloatMinWidth;
         hints.min_height = std::max(1, (int)(kFloatMinWidth / aspect));
-        XSetWMNormalHints(display_, floating_, &hints);
+        XSetWMNormalHints(display_, fw->win, &hints);
         // No title bar; above other windows, on every workspace, not in the dock
         long motif[5] = {2, 0, 0, 0, 0};
         Atom motifHints = XInternAtom(display_, "_MOTIF_WM_HINTS", False);
-        XChangeProperty(display_, floating_, motifHints, motifHints, 32, PropModeReplace, (unsigned char*)motif, 5);
+        XChangeProperty(display_, fw->win, motifHints, motifHints, 32, PropModeReplace, (unsigned char*)motif, 5);
         Atom states[] = {XInternAtom(display_, "_NET_WM_STATE_ABOVE", False),
                          XInternAtom(display_, "_NET_WM_STATE_STICKY", False),
                          XInternAtom(display_, "_NET_WM_STATE_SKIP_TASKBAR", False),
                          XInternAtom(display_, "_NET_WM_STATE_SKIP_PAGER", False)};
-        XChangeProperty(display_, floating_, netWmState_, XA_ATOM, 32, PropModeReplace, (unsigned char*)states, 4);
+        XChangeProperty(display_, fw->win, netWmState_, XA_ATOM, 32, PropModeReplace, (unsigned char*)states, 4);
         Atom type = XInternAtom(display_, "_NET_WM_WINDOW_TYPE_UTILITY", False);
-        XChangeProperty(display_, floating_, XInternAtom(display_, "_NET_WM_WINDOW_TYPE", False), XA_ATOM, 32,
+        XChangeProperty(display_, fw->win, XInternAtom(display_, "_NET_WM_WINDOW_TYPE", False), XA_ATOM, 32,
                         PropModeReplace, (unsigned char*)&type, 1);
-        XMapRaised(display_, floating_);
-        floatingInput_ = std::move(input);
-        floatEdges_ = floatDrag_ = 0;
-        floatMoving_ = false;
-        // Waiting for the display twice a frame would halve the frame rate,
-        // and a hidden browser window would hold up the video
-        glXMakeCurrent(display_, floating_, glContext_);
-        setSwapInterval(floating_, 0);
+        XMapRaised(display_, fw->win);
+        fw->input = std::move(input);
+        // Waiting for the display once per window a frame would divide the
+        // frame rate, and a hidden browser window would hold up the video
+        glXMakeCurrent(display_, fw->win, glContext_);
+        setSwapInterval(fw->win, 0);
         glXMakeCurrent(display_, window_, glContext_);
-        if (!unthrottled_) setSwapInterval(window_, 0);
+        if (!unthrottled_ && floats_.empty()) setSwapInterval(window_, 0);
+        const int id = fw->id;
+        floats_.push_back(std::move(fw));
+        return id;
+    }
+
+    void closeFloatingWindow(int id) override {
+        auto it = std::find_if(floats_.begin(), floats_.end(), [id](const auto& f) { return f->id == id; });
+        if (it == floats_.end()) return;
+        glXMakeCurrent(display_, window_, glContext_);
+        lastFloatW_ = (*it)->at.w;
+        XDestroyWindow(display_, (*it)->win);
+        floats_.erase(it);
+        if (!unthrottled_ && floats_.empty()) setSwapInterval(window_, 1);
+    }
+
+    bool beginFloatingFrame(int id, int& width, int& height) override {
+        FloatWin* fw = floatById(id);
+        if (!fw) return false;
+        glXMakeCurrent(display_, fw->win, glContext_);
+        width = fw->at.w;
+        height = fw->at.h;
         return true;
     }
 
-    void closeFloatingWindow() override {
-        if (!floating_) return;
-        glXMakeCurrent(display_, window_, glContext_);
-        XDestroyWindow(display_, floating_);
-        floating_ = 0;
-        floatingInput_ = nullptr;
-        if (!unthrottled_) setSwapInterval(window_, 1);
-    }
-
-    bool beginFloatingFrame(int& width, int& height) override {
-        if (!floating_) return false;
-        glXMakeCurrent(display_, floating_, glContext_);
-        width = floatAt_.w;
-        height = floatAt_.h;
-        return true;
-    }
-
-    void endFloatingFrame() override {
-        if (!floating_) return;
-        glXSwapBuffers(display_, floating_);
+    void endFloatingFrame(int id) override {
+        FloatWin* fw = floatById(id);
+        if (!fw) return;
+        glXSwapBuffers(display_, fw->win);
         glXMakeCurrent(display_, window_, glContext_);
     }
 
@@ -529,7 +610,7 @@ public:
 
     void setTitle(const std::string& title) override {
         if (display_ && window_) {
-            XStoreName(display_, window_, title.c_str());
+            storeWindowTitle(display_, window_, title);
         }
     }
     
@@ -573,10 +654,14 @@ private:
 
     Atom netWmState_ = 0, netWmFullscreen_ = 0;
     bool fullscreen_ = false;
+    bool detectableRepeat_ = false;   // XkbSetDetectableAutoRepeat took
+    std::bitset<256> keysDown_;       // keycodes pressed and not released (repeat detection)
     int before_[4] = {};   // x, y, width, height before full screen, without a window manager
 
     Display* display_ = nullptr;
     Window window_ = 0;
+    bool mapped_ = true;     // MapNotify/UnmapNotify (minimised windows are unmapped)
+    bool obscured_ = false;  // VisibilityNotify: fully covered by other windows
     XIM inputMethod_ = nullptr;
     XIC inputContext_ = nullptr;
     GLXContext glContext_ = nullptr;
@@ -603,6 +688,8 @@ private:
             case 1: return MouseButton::Left;
             case 2: return MouseButton::Middle;
             case 3: return MouseButton::Right;
+            case 8: return MouseButton::X1;   // back
+            case 9: return MouseButton::X2;   // forward
             default: return MouseButton::None;
         }
     }
@@ -623,78 +710,112 @@ private:
         if (inputContext_) XSetICFocus(inputContext_);
     }
 
-    // -- The floating window: moved and resized here, so that it works the
+    // -- The floating windows: moved and resized here, so that it works the
     //    same with and without a window manager
     enum { kLeft = 1, kRight = 2, kTop = 4, kBottom = 8 };
     static constexpr int kFloatMinWidth = 200, kFloatEdge = 9;
     struct FloatRect { int x = 0, y = 0, w = 0, h = 0; };
+    struct FloatWin {
+        int id = 0;
+        Window win = 0;
+        FloatingInput input;
+        FloatRect at, start;          // now, and when a drag began
+        float aspect = 16.0f / 9.0f;
+        int pressX = 0, pressY = 0;   // on the screen
+        int drag = 0;                 // the edges being dragged
+        int edges = 0;                // the edges the cursor shows
+        bool moving = false;
+        bool moved = false;           // the pointer moved it since the press
+    };
 
-    int edgesAt(int x, int y) const {
-        const int corner = kFloatEdge * 2;
-        const bool l = x < kFloatEdge, t = y < kFloatEdge;
-        const bool rt = x >= floatAt_.w - kFloatEdge, b = y >= floatAt_.h - kFloatEdge;
-        if (!(l || t || rt || b)) return 0;
-        return (x < corner ? kLeft : x >= floatAt_.w - corner ? kRight : 0) |
-               (y < corner ? kTop : y >= floatAt_.h - corner ? kBottom : 0);
+    FloatWin* floatOf(Window w) {
+        for (auto& f : floats_) if (w && f->win == w) return f.get();
+        return nullptr;
+    }
+    FloatWin* floatById(int id) {
+        for (auto& f : floats_) if (f->id == id) return f.get();
+        return nullptr;
+    }
+    FloatingLayout::Box screenBox() const {
+        const int screen = DefaultScreen(display_);
+        return FloatingLayout::Box{0, 0, DisplayWidth(display_, screen), DisplayHeight(display_, screen)};
+    }
+    /// Every floating window's place but `except`'s
+    std::vector<FloatingLayout::Box> floatBoxes(const FloatWin* except) const {
+        std::vector<FloatingLayout::Box> boxes;
+        for (const auto& f : floats_) {
+            if (f.get() != except) boxes.push_back(FloatingLayout::Box{f->at.x, f->at.y, f->at.w, f->at.h});
+        }
+        return boxes;
     }
 
-    void showFloatCursor(int edges) {
-        if (edges == floatEdges_) return;
-        floatEdges_ = edges;
+    static int edgesAt(const FloatWin& fw, int x, int y) {
+        const int corner = kFloatEdge * 2;
+        const bool l = x < kFloatEdge, t = y < kFloatEdge;
+        const bool rt = x >= fw.at.w - kFloatEdge, b = y >= fw.at.h - kFloatEdge;
+        if (!(l || t || rt || b)) return 0;
+        return (x < corner ? kLeft : x >= fw.at.w - corner ? kRight : 0) |
+               (y < corner ? kTop : y >= fw.at.h - corner ? kBottom : 0);
+    }
+
+    void showFloatCursor(FloatWin& fw, int edges) {
+        if (edges == fw.edges) return;
+        fw.edges = edges;
         unsigned shape = edges == (kLeft | kTop) ? XC_top_left_corner : edges == (kRight | kTop) ? XC_top_right_corner
                        : edges == (kLeft | kBottom) ? XC_bottom_left_corner
                        : edges == (kRight | kBottom) ? XC_bottom_right_corner
                        : edges & (kLeft | kRight) ? XC_sb_h_double_arrow : XC_sb_v_double_arrow;
-        if (!edges) { XDefineCursor(display_, floating_, cursorArrow_); return; }
+        if (!edges) { XDefineCursor(display_, fw.win, cursorArrow_); return; }
         Cursor c = XCreateFontCursor(display_, shape);
-        XDefineCursor(display_, floating_, c);
+        XDefineCursor(display_, fw.win, c);
         XFreeCursor(display_, c);   // the window keeps it while it shows
     }
 
     /// The window resized by a pointer moved (dx, dy) since the press: it
     /// keeps its shape, and the edges not dragged stay where they are
-    FloatRect resizedFloat(int dx, int dy) const {
-        const FloatRect& s = floatStart_;
+    FloatRect resizedFloat(const FloatWin& fw, int dx, int dy) const {
+        const FloatRect& s = fw.start;
         float wanted = 0;
-        if (floatDrag_ & (kLeft | kRight)) wanted = s.w + ((floatDrag_ & kLeft) ? -dx : dx);
-        if (floatDrag_ & (kTop | kBottom))
-            wanted = std::max(wanted, (s.h + ((floatDrag_ & kTop) ? -dy : dy)) * floatAspect_);
+        if (fw.drag & (kLeft | kRight)) wanted = s.w + ((fw.drag & kLeft) ? -dx : dx);
+        if (fw.drag & (kTop | kBottom))
+            wanted = std::max(wanted, (s.h + ((fw.drag & kTop) ? -dy : dy)) * fw.aspect);
         const int screen = DefaultScreen(display_);
-        const float most = std::min((float)DisplayWidth(display_, screen), DisplayHeight(display_, screen) * floatAspect_);
+        const float most = std::min((float)DisplayWidth(display_, screen), DisplayHeight(display_, screen) * fw.aspect);
         FloatRect out;
         out.w = (int)std::lround(std::clamp(wanted, std::min((float)kFloatMinWidth, most), most));
-        out.h = std::max(1, (int)std::lround(out.w / floatAspect_));
-        out.x = (floatDrag_ & kLeft) ? s.x + s.w - out.w : s.x;
-        out.y = (floatDrag_ & kTop) ? s.y + s.h - out.h : s.y;
+        out.h = std::max(1, (int)std::lround(out.w / fw.aspect));
+        out.x = (fw.drag & kLeft) ? s.x + s.w - out.w : s.x;
+        out.y = (fw.drag & kTop) ? s.y + s.h - out.h : s.y;
         return out;
     }
 
-    void floatingEvent(XEvent& ev) {
-        FloatingInput input = floatingInput_;   // it may close the window
+    void floatingEvent(FloatWin& fw, XEvent& ev) {
+        FloatingInput input = fw.input;   // it may close the window: fw is not used after a call
         if (!input) return;
         FloatingEvent out;
         switch (ev.type) {
         case ConfigureNotify: {
             Window child;
-            floatAt_.w = ev.xconfigure.width;
-            floatAt_.h = ev.xconfigure.height;
-            XTranslateCoordinates(display_, floating_, DefaultRootWindow(display_), 0, 0, &floatAt_.x, &floatAt_.y, &child);
+            fw.at.w = ev.xconfigure.width;
+            fw.at.h = ev.xconfigure.height;
+            XTranslateCoordinates(display_, fw.win, DefaultRootWindow(display_), 0, 0, &fw.at.x, &fw.at.y, &child);
             break;
         }
         case MotionNotify: {
             // Only where the pointer is now matters
-            while (XCheckTypedWindowEvent(display_, floating_, MotionNotify, &ev)) {}
-            const int dx = ev.xmotion.x_root - floatPressX_, dy = ev.xmotion.y_root - floatPressY_;
-            if (floatDrag_) {
-                FloatRect to = resizedFloat(dx, dy);
-                XMoveResizeWindow(display_, floating_, to.x, to.y, to.w, to.h);
+            while (XCheckTypedWindowEvent(display_, fw.win, MotionNotify, &ev)) {}
+            const int dx = ev.xmotion.x_root - fw.pressX, dy = ev.xmotion.y_root - fw.pressY;
+            if (fw.drag) {
+                FloatRect to = resizedFloat(fw, dx, dy);
+                XMoveResizeWindow(display_, fw.win, to.x, to.y, to.w, to.h);
                 break;
             }
-            if (floatMoving_) {
-                XMoveWindow(display_, floating_, floatStart_.x + dx, floatStart_.y + dy);
+            if (fw.moving) {
+                if (std::abs(dx) + std::abs(dy) > 3) fw.moved = true;
+                XMoveWindow(display_, fw.win, fw.start.x + dx, fw.start.y + dy);
                 break;
             }
-            showFloatCursor(edgesAt(ev.xmotion.x, ev.xmotion.y));
+            showFloatCursor(fw, edgesAt(fw, ev.xmotion.x, ev.xmotion.y));
             out.type = FloatingEvent::Type::Move;
             out.x = (float)ev.xmotion.x;
             out.y = (float)ev.xmotion.y;
@@ -703,29 +824,45 @@ private:
         }
         case ButtonPress:
             if (ev.xbutton.button != 1) break;
-            floatStart_ = floatAt_;
-            floatPressX_ = ev.xbutton.x_root;
-            floatPressY_ = ev.xbutton.y_root;
-            floatDrag_ = edgesAt(ev.xbutton.x, ev.xbutton.y);
-            if (floatDrag_) break;
+            fw.start = fw.at;
+            fw.pressX = ev.xbutton.x_root;
+            fw.pressY = ev.xbutton.y_root;
+            fw.drag = edgesAt(fw, ev.xbutton.x, ev.xbutton.y);
+            fw.moved = false;
+            if (fw.drag) break;
             out.type = FloatingEvent::Type::Press;
             out.x = (float)ev.xbutton.x;
             out.y = (float)ev.xbutton.y;
-            floatMoving_ = !input(out);
+            {
+                const int id = fw.id;
+                const bool control = input(out);
+                if (FloatWin* still = floatById(id)) still->moving = !control;
+            }
             break;
-        case ButtonRelease:
+        case ButtonRelease: {
             if (ev.xbutton.button != 1) break;
-            if (!floatDrag_ && !floatMoving_) {
+            const bool wasMoved = fw.moving && fw.moved;
+            const bool plain = !fw.drag && !fw.moving;
+            fw.drag = 0;
+            fw.moving = false;
+            fw.moved = false;
+            if (wasMoved) {
+                // Let go after a move: into the nearest corner, next to the others there
+                const int dx = ev.xbutton.x_root - fw.pressX, dy = ev.xbutton.y_root - fw.pressY;
+                FloatingLayout::Box dropped{fw.start.x + dx, fw.start.y + dy, fw.at.w, fw.at.h};
+                FloatingLayout::Box to = FloatingLayout::snap(screenBox(), dropped, floatBoxes(&fw));
+                XMoveWindow(display_, fw.win, to.x, to.y);
+            }
+            if (plain) {
                 out.type = FloatingEvent::Type::Release;
                 out.x = (float)ev.xbutton.x;
                 out.y = (float)ev.xbutton.y;
                 input(out);
             }
-            floatDrag_ = 0;
-            floatMoving_ = false;
             break;
+        }
         case LeaveNotify:
-            if (floatDrag_ || floatMoving_ || ev.xcrossing.mode != NotifyNormal) break;
+            if (fw.drag || fw.moving || ev.xcrossing.mode != NotifyNormal) break;
             out.type = FloatingEvent::Type::Leave;
             input(out);
             break;
@@ -744,14 +881,9 @@ private:
         }
     }
 
-    Window floating_ = 0;
-    FloatingInput floatingInput_;
-    FloatRect floatAt_, floatStart_;            // now, and when a drag began
-    float floatAspect_ = 16.0f / 9.0f;
-    int floatPressX_ = 0, floatPressY_ = 0;     // on the screen
-    int floatDrag_ = 0;                         // the edges being dragged
-    int floatEdges_ = 0;                        // the edges the cursor shows
-    bool floatMoving_ = false;
+    std::vector<std::unique_ptr<FloatWin>> floats_;
+    int nextFloatId_ = 1;
+    int lastFloatW_ = 0;                        // the size the last one closed at
     bool unthrottled_ = false;                  // vsync is off for the main window
 
     KeyCode mapKey(KeySym key) {
@@ -798,6 +930,7 @@ private:
             case XK_F8: return KeyCode::F8;
             case XK_F9: return KeyCode::F9;
             case XK_F10: return KeyCode::F10;
+            case XK_Menu: return KeyCode::ContextMenu;
             case XK_F11: return KeyCode::F11;
             case XK_F12: return KeyCode::F12;
             // Punctuation, shifted or not (XLookupString gives the shifted keysym)

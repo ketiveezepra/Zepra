@@ -45,6 +45,7 @@ struct ResourceResponseInfo {
     std::string mimeType;           ///< Content-Type as sent
     size_t bodySize = 0;            ///< decoded body bytes
     size_t transferredBytes = 0;    ///< bytes read off the connection, 0 when unknown
+    bool fromCache = false;         ///< answered by the HTTP cache without a request
     std::string error;              ///< non-empty when the request failed
     HeaderList requestHeaders;      ///< as sent on the final hop
     HeaderList responseHeaders;     ///< as received

@@ -32,7 +32,8 @@ static bool accountLocked() { return g_accountSession && g_accountSession->locke
 static void initAccounts(int argc, char** argv) {
     g_accountStore = std::make_unique<LA::Store>(UD::baseProfileDir());
     g_accountStore->eraseRequested();
-    std::string asked = LA::accountArgument(argc, argv);
+    // NeolyxOS Rescue: always Main, in the temporary profile (RELEASE-HOOK recovery)
+    std::string asked = ZepraBrowser::Recovery::active() ? std::string(LA::kMainId) : LA::accountArgument(argc, argv);
     LA::Info info;   // Main, unless another one can be had
     for (const std::string& id : {asked, g_accountStore->lastUsed()}) {
         if (id.empty() || id == LA::kMainId) {
@@ -605,12 +606,12 @@ static void dropPagePress();
 static void lockAccount() {
     if (currentAccount().kind != LA::Kind::Local || g_accountSession->locked()) return;
     g_mediaControls.leaveFullscreen();
-    g_mediaControls.closePip(true);
+    g_mediaControls.closeAllPip(ZepraBrowser::Media::Controls::PipClose::Pause);
     for (auto* media : openMedia()) if (!media->paused()) media->pause();
     closePanel();
     closeAccountForm();
     g_selectPopup.close();
-    g_mouseHandler.getContextMenu().hide();
+    g_contextMenu.hide();
     g_mouseDown = false;
     g_selPressed = false;
     dropPagePress();

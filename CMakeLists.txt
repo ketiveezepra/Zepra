@@ -251,6 +251,23 @@ if(USE_NXRENDER)
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
+        # release-1 modules
+        source/integration/zepra_log.cpp
+        source/integration/frame_scheduler.cpp
+        source/integration/http_cache_glue.cpp
+        source/integration/security_policy.cpp
+        source/integration/shortcuts.cpp
+        source/integration/address_field.cpp
+        source/integration/address_suggest.cpp
+        source/integration/context_menu_builder.cpp
+        source/integration/text_fit.cpp
+        source/integration/favicons.cpp
+        source/integration/session_store.cpp
+        source/integration/recovery_mode.cpp
+        source/integration/user_activation.cpp
+        source/integration/js_dialogs.cpp
+        source/integration/tab_audio.cpp
+        source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
         source/zepraEngine/media/audio_equalizer.cpp
@@ -356,6 +373,23 @@ else()
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
+        # release-1 modules
+        source/integration/zepra_log.cpp
+        source/integration/frame_scheduler.cpp
+        source/integration/http_cache_glue.cpp
+        source/integration/security_policy.cpp
+        source/integration/shortcuts.cpp
+        source/integration/address_field.cpp
+        source/integration/address_suggest.cpp
+        source/integration/context_menu_builder.cpp
+        source/integration/text_fit.cpp
+        source/integration/favicons.cpp
+        source/integration/session_store.cpp
+        source/integration/recovery_mode.cpp
+        source/integration/user_activation.cpp
+        source/integration/js_dialogs.cpp
+        source/integration/tab_audio.cpp
+        source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp
         source/zepraEngine/media/browser_audio.cpp
@@ -375,6 +409,7 @@ else()
         UI/settings/settings_ui.cpp
         source/sandbox/src/sandbox_manager.cpp
         source/platform/src/config/config_manager.cpp
+        source/webCore/browser/mouse_handler.cpp
     )
 
 
@@ -715,6 +750,24 @@ message(STATUS "  HTTP Client: nxhttp (libcurl removed)")
 message(STATUS "  Platform: ${CMAKE_SYSTEM_NAME}")
 
 
+
+# Hardening for Linux release builds: buffer overflow checks in libc calls,
+# stack canaries, a position-independent executable and read-only relocations
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_BUILD_TYPE STREQUAL "Release"
+   AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag(-D_FORTIFY_SOURCE=3 ZEPRA_HAS_FORTIFY3)
+    set(ZEPRA_HARDENING_COMPILE -fstack-protector-strong -fPIE)
+    if(ZEPRA_HAS_FORTIFY3)
+        list(APPEND ZEPRA_HARDENING_COMPILE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3)
+    else()
+        list(APPEND ZEPRA_HARDENING_COMPILE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+    endif()
+    target_compile_options(${EXECUTABLE_NAME} PRIVATE ${ZEPRA_HARDENING_COMPILE})
+    set_target_properties(${EXECUTABLE_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_options(${EXECUTABLE_NAME} PRIVATE -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+    message(STATUS "  Hardening: FORTIFY_SOURCE, stack protector, PIE, full RELRO")
+endif()
 
 # Tests
 add_subdirectory(test)
