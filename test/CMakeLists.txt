@@ -579,3 +579,16 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     endforeach()
 endif()
+
+# Release 1 performance: frame scheduling, ZEPRA_LOG, the fetch pool's done hook
+add_executable(browser_perf_tests browser_perf_tests.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/frame_scheduler.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/zepra_log.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/fetch_pool.cpp)
+target_include_directories(browser_perf_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
+                           ${PROJECT_SOURCE_DIR}/source/webCore)
+target_link_libraries(browser_perf_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(browser_perf_tests pthread)
+endif()
+add_test(NAME BrowserPerfTests COMMAND browser_perf_tests)

@@ -250,6 +250,9 @@ if(USE_NXRENDER)
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
+        # release-1 modules
+        source/integration/zepra_log.cpp
+        source/integration/frame_scheduler.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
         source/zepraEngine/media/audio_equalizer.cpp
@@ -354,6 +357,9 @@ else()
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
+        # release-1 modules
+        source/integration/zepra_log.cpp
+        source/integration/frame_scheduler.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp
         source/zepraEngine/media/browser_audio.cpp

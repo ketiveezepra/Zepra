@@ -109,6 +109,10 @@ jobs:
       - name: Parser robustness and DOM binding tests
         run: ctest --test-dir build/test -R "ParserRobustnessTests|WebCoreDomBindingsTests" --output-on-failure
 
+      # Frame scheduling, ZEPRA_LOG, the fetch pool hook
+      - name: Browser performance tests
+        run: ctest --test-dir build/test -R BrowserPerfTests --output-on-failure
+
   # ============================================================================
   # Linux — Debug with AddressSanitizer and UndefinedBehaviorSanitizer
   # Release builds hid a crash on every DNS lookup, use-after-frees in the focus

@@ -33,6 +33,10 @@
 #include <iostream>
 #include <cstring>
 #include <sstream>
+#include <cerrno>
+#include <cstdint>
+#include <poll.h>
+#include <unistd.h>
 
 // Internal event dispatcher function defined in nxrender.cpp
 namespace NXRender {
@@ -81,7 +85,7 @@ public:
         swa.border_pixel = 0;  // Required for non-default visuals
         swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask | 
                          ButtonPressMask | ButtonReleaseMask | 
-                         PointerMotionMask | StructureNotifyMask | PropertyChangeMask;
+                         PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask;
         
         window_ = XCreateWindow(display_, RootWindow(display_, screen), 0, 0, width, height, 0,
                                 vi->depth, InputOutput, vi->visual, 
@@ -132,7 +136,7 @@ public:
         // is insufficient with non-default visuals
         XSelectInput(display_, window_, ExposureMask | KeyPressMask | KeyReleaseMask |
                      ButtonPressMask | ButtonReleaseMask |
-                     PointerMotionMask | StructureNotifyMask | PropertyChangeMask);
+                     PointerMotionMask | StructureNotifyMask | PropertyChangeMask | VisibilityChangeMask);
         
         openInputMethod();
 
@@ -161,10 +165,43 @@ public:
         }
     }
     
+    bool canWaitForEvents() const override { return display_ != nullptr; }
+
+    bool waitForEvents(int timeoutMs, int wakeFd) override {
+        if (!display_) return false;
+        // Requests still in Xlib's buffer go out first; events it already
+        // read need no wait
+        if (XPending(display_) > 0) return true;
+        pollfd fds[2];
+        nfds_t count = 0;
+        fds[count++] = pollfd{ConnectionNumber(display_), POLLIN, 0};
+        if (wakeFd >= 0) fds[count++] = pollfd{wakeFd, POLLIN, 0};
+        int rc;
+        do {
+            rc = ::poll(fds, count, timeoutMs < 0 ? -1 : timeoutMs);
+        } while (rc < 0 && errno == EINTR);
+        if (wakeFd >= 0 && count > 1 && (fds[1].revents & POLLIN)) {
+            uint64_t counter;
+            ssize_t got = ::read(wakeFd, &counter, sizeof counter);
+            (void)got;
+        }
+        return true;
+    }
+
+    bool windowVisible() const override { return mapped_ && !obscured_; }
+    bool floatingWindowOpen() const override { return floating_ != 0; }
+
     void pollEvents() override {
         while (XPending(display_) > 0) {
             XEvent ev;
             XNextEvent(display_, &ev);
+            // Every event may change what is on screen (Expose, a map, input)
+            NXRender::requestFrame();
+            if (ev.xany.window == window_) {   // not the picture-in-picture window's
+                if (ev.type == MapNotify) mapped_ = true;
+                else if (ev.type == UnmapNotify) mapped_ = false;
+                else if (ev.type == VisibilityNotify) obscured_ = ev.xvisibility.state == VisibilityFullyObscured;
+            }
             // The input method takes the keys of dead-key and compose
             // sequences, and sends back the character they make
             if (XFilterEvent(&ev, 0)) continue;
@@ -577,6 +614,8 @@ private:
 
     Display* display_ = nullptr;
     Window window_ = 0;
+    bool mapped_ = true;     // MapNotify/UnmapNotify (minimised windows are unmapped)
+    bool obscured_ = false;  // VisibilityNotify: fully covered by other windows
     XIM inputMethod_ = nullptr;
     XIC inputContext_ = nullptr;
     GLXContext glContext_ = nullptr;

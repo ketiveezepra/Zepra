@@ -291,7 +291,10 @@ void DevToolsPanel::draw(const Painter& p, const Page& page, float x, float y, f
                          float mouseX, float mouseY, bool mouseDown) {
     if (!visible_) return;
     syncWithDocument(page);
-    caretBlink_++;
+    // Caret blink from the clock (30 ticks of 1/60 s per phase): frames are
+    // drawn only when something changes, so a frame count would not blink
+    caretBlink_ = (int)(std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count() / (1000.0 / 60.0));
     Zepra::WebCore::setCacheDisabled(disableCache_);
 
     // Resize by dragging the top edge

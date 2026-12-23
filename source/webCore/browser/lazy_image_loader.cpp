@@ -72,6 +72,7 @@ void LazyImageLoader::stop() {
         // Clear queue
         while (!pendingQueue_.empty()) pendingQueue_.pop();
     }
+    pendingReady_.notify_all();
     
     for (auto& worker : workers_) {
         if (worker.joinable()) {
@@ -175,6 +176,7 @@ void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, in
     std::lock_guard<std::mutex> lock(pendingMutex_);
     pending.sequence = nextSequence_++;
     pendingQueue_.push(pending);
+    pendingReady_.notify_one();
     pendingCount_++;
 }
 
@@ -201,6 +203,7 @@ void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabI
     std::lock_guard<std::mutex> lock(pendingMutex_);
     pending.sequence = nextSequence_++;
     pendingQueue_.push(pending);
+    pendingReady_.notify_one();
     pendingCount_++;
 }
 
@@ -236,6 +239,7 @@ void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url,
         std::lock_guard<std::mutex> lock(pendingMutex_);
         pending.sequence = nextSequence_++;
     pendingQueue_.push(pending);
+    pendingReady_.notify_one();
         pendingCount_++;
     }
     
@@ -326,7 +330,8 @@ void LazyImageLoader::cancelAll() {
     std::cout << "[LazyImageLoader] All pending images cancelled" << std::endl;
 }
 
-void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxResults) {
+int LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxResults) {
+    int boxesChanged = 0;
     // First, process raw images that need texture creation (main thread only)
     {
         std::lock_guard<std::mutex> lock(rawMutex_);
@@ -337,6 +342,7 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
             bool boxAlive = raw.box && raw.generation == currentGeneration &&
                             raw.tabGeneration == tabGeneration(raw.tabId);
             if (!raw.errorText.empty()) {
+                if (boxAlive && !raw.background && !raw.mask) boxesChanged++;
                 if (boxAlive) showFailure(raw.box, raw.background, raw.mask, raw.errorText, raw.errorColor);
                 continue;
             }
@@ -388,6 +394,7 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
                 }
                 if (!entry.textureId) {
                     rememberFailure(raw.url, "[IMG: GPU Error]", 0xFF0000);
+                    if (boxAlive && !raw.background && !raw.mask) boxesChanged++;
                     if (boxAlive) showFailure(raw.box, raw.background, raw.mask, "[IMG: GPU Error]", 0xFF0000);
                     continue;
                 }
@@ -402,6 +409,7 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
             if (!boxAlive) continue;
             if (!raw.background && !raw.mask) invalidateIntrinsicWidths();  // sizes change; table columns measured the placeholder
             applyImage(raw.box, raw.background, entry.textureId, entry.svgData, entry.width, entry.height, raw.mask);
+            boxesChanged++;
         }
 
         rawImages_.clear();
@@ -448,11 +456,13 @@ void LazyImageLoader::pollCompleted(std::vector<ImageResult>& results, int maxRe
         results.push_back(completedQueue_.back());
         completedQueue_.pop_back();
     }
+    return boxesChanged;
 }
 
 uint32_t LazyImageLoader::currentFrame(uint32_t textureId) const {
     auto it = animations_.find(textureId);
     if (it == animations_.end()) return textureId;
+    animationPainted_ = true;
     const Animation& anim = it->second;
     int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -468,9 +478,11 @@ void LazyImageLoader::workerThread() {
         PendingImage pending;
         bool hasPending = false;
         
-        // Get next image from queue
+        // Get next image from queue, sleeping until one is queued
         {
-            std::lock_guard<std::mutex> lock(pendingMutex_);
+            std::unique_lock<std::mutex> lock(pendingMutex_);
+            pendingReady_.wait_for(lock, std::chrono::seconds(1),
+                                   [this] { return !running_ || !pendingQueue_.empty(); });
             if (!pendingQueue_.empty()) {
                 pending = pendingQueue_.top();
                 pendingQueue_.pop();
@@ -517,9 +529,8 @@ void LazyImageLoader::workerThread() {
                 std::lock_guard<std::mutex> lock(completedMutex_);
                 completedQueue_.push_back(result);
             }
-        } else {
-            // No work - sleep briefly
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            // The main loop may be asleep: it applies the image on its next frame
+            if (auto notify = resultNotifier_.load()) notify();
         }
     }
     

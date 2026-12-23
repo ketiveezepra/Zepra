@@ -83,8 +83,10 @@
 #include "css/media_query.hpp"
 #include "html/responsive_image.hpp"
 #include "scripting/script_context.hpp"
+#include "scripting/main_thread_wake.hpp"
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/media_bindings.hpp"
+#include "nxmedia/media_element.h"
 #include "../UI/browser/media_controls.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/web_storage.hpp"
@@ -106,6 +108,8 @@
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "version.h"
+#include "zepra_log.hpp"
+#include "frame_scheduler.hpp"
 #include "nxgfx/canvas2d/canvas_context.h"
 #include "nxgfx/webgl/webgl_context.h"
 using namespace Zepra::WebCore;
@@ -312,6 +316,11 @@ struct Tab {
     std::string pageContent;
     std::string loadError;
     float scrollY = 0;  // Scroll position per tab
+
+    // The navigation under way: a newer one (or stopLoading) bumps the id and
+    // flips the old token, so a late result is dropped
+    uint64_t navigationId = 0;
+    std::shared_ptr<std::atomic<bool>> loadCancel;
     
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
@@ -500,8 +509,19 @@ static struct PendingScriptNavigation {
 static void syncPageFocus();
 void openNewTab(const std::string& url, const NavigationPost* post = nullptr, const std::string& initiator = {});
 
-// Input cursor position (for visual feedback)
+// Loading commands (defined with the tab handlers)
+void stopLoading();
+/// The active load's progress in the tab, 0..1, or -1 when it is not loading
+double loadProgress(int tabId);
+static Tab* activeTab();
+
+// Caret blink clock, in 1/60 s ticks: the chrome's carets are lit while
+// (g_cursorBlink / 30) is even. Set from the time at the start of each frame.
 static int g_cursorBlink = 0;
+// The page's focused text field: whether it shows a caret, and when its
+// blink last restarted (an edit or a caret move keeps it lit)
+static bool g_pageCaretShown = false;
+static double g_pageCaretEpochMs = 0;
 
 // WebCore state (DOM, CSS, JS)
 #ifdef USE_WEBCORE
@@ -558,6 +578,7 @@ static std::atomic<bool> g_asyncLoadComplete{false}; // True when g_loadResults 
 // A finished background page load, waiting for the main loop to apply it
 struct PageLoadResult {
     int tabId = 0;          // Tab that started the load
+    uint64_t navigationId = 0;  // Tab::navigationId when it started
     std::string url;        // as requested
     std::string finalUrl;   // after redirects (a POST answered with 303 lands on a GET)
     std::string title;
@@ -753,10 +774,10 @@ static Zepra::Networking::HttpMethod httpMethodFromString(const std::string& met
 
 // One HTTP(S) or file:// request, recorded in the tab's Network panel from
 // start to finish. Safe to call from any thread.
-// A body sent with Content-Encoding gzip, deflate or br, decoded. We ask
-// for identity, but CDNs compress anyway (Spotify's scripts arrived as
-// gzip bytes and failed to parse). A stream that does not decode is kept
-// as it came. Bodies are capped at 256 MB decoded.
+// A body sent with Content-Encoding gzip, deflate or br, decoded. httpRequest
+// asks for those encodings (see acceptEncodingFor), and CDNs compress even
+// when asked for identity. A stream that does not decode is kept as it
+// came. Bodies are capped at 256 MB decoded.
 static void decodeContentEncoding(std::string& data, std::string encoding) {
     std::transform(encoding.begin(), encoding.end(), encoding.begin(), ::tolower);
     while (!encoding.empty() && std::isspace(static_cast<unsigned char>(encoding.back()))) encoding.pop_back();
@@ -785,10 +806,23 @@ static void decodeContentEncoding(std::string& data, std::string encoding) {
     }
 }
 
+// The Accept-Encoding a request sends. Everything httpRequest fetches is
+// decoded by decodeContentEncoding, so compressed transfers are welcome,
+// except for byte ranges and media: a Range applies to the encoded bytes,
+// and audio/video do not compress anyway.
+static const char* acceptEncodingFor(const HttpRequestOptions& options) {
+    if (options.kind == Zepra::WebCore::ResourceKind::Media) return "identity";
+    for (const auto& [name, value] : options.headers) {
+        if (strcasecmp(name.c_str(), "Range") == 0) return "identity";
+    }
+    return "gzip, deflate, br";
+}
+
 HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& options) {
     HttpResponse response;
+    const bool logNet = ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net);
     
-    std::cout << "[Browser] " << options.method << " " << url << std::endl;
+    if (logNet) std::cout << "[Browser] " << options.method << " " << url << std::endl;
     
     Zepra::WebCore::ResourceRequestInfo info;
     info.tabId = options.tabId;
@@ -800,8 +834,10 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
     auto finish = [&]() {
         double elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         if (response.error.empty()) {
-            std::cout << "[Browser] " << response.statusCode << " " << url << " (" << response.data.size()
-                      << " bytes, " << (int)elapsedMs << " ms)" << std::endl;
+            if (logNet) {
+                std::cout << "[Browser] " << response.statusCode << " " << url << " (" << response.data.size()
+                          << " bytes, " << (int)elapsedMs << " ms)" << std::endl;
+            }
         } else {
             std::cerr << "[Browser] FAILED " << url << ": " << response.error << " (" << (int)elapsedMs << " ms)" << std::endl;
         }
@@ -876,7 +912,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
             response.contentType = getContentType(path);
             response.finalUrl = url;
             response.transferred = response.data.size();
-            std::cout << "[Browser] loaded local file (text) " << response.data.size() << " bytes" << std::endl;
+            if (logNet) std::cout << "[Browser] loaded local file (text) " << response.data.size() << " bytes" << std::endl;
         } else {
             response.success = false;
             response.statusCode = 0;
@@ -910,6 +946,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(httpMethodFromString(options.method), url);
         for (const auto& [name, value] : options.headers) request.setHeader(name, value);
+        if (!request.hasHeader("Accept-Encoding")) request.setHeader("Accept-Encoding", acceptEncodingFor(options));
         if (Zepra::WebCore::cacheDisabled()) {   // DevTools "Disable cache"
             request.setHeader("Cache-Control", "no-cache");
             request.setHeader("Pragma", "no-cache");
@@ -1116,7 +1153,9 @@ std::vector<uint8_t> httpGetBinary(const std::string& url) {
         
         if (response.isSuccess()) {
             data = response.body();
-            std::cout << "[Browser] fetched " << data.size() << " bytes for image" << std::endl;
+            if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net)) {
+                std::cout << "[Browser] fetched " << data.size() << " bytes for image" << std::endl;
+            }
         }
     } catch (...) {
         // Return empty on error
@@ -4974,15 +5013,43 @@ static void updateMediaViewport() {
                                              std::max(0.0f, pageViewportHeight()), dpr, screen.first, screen.second);
 }
 
+// What a layout pass depends on besides the box tree: when none of it
+// changed and the tree was not rebuilt, the last layout still holds
+struct LayoutInputs {
+    float width = -1, height = -1, scrollbar = -1;
+    bool operator==(const LayoutInputs& o) const {
+        return width == o.width && height == o.height && scrollbar == o.scrollbar;
+    }
+};
+static LayoutInputs currentLayoutInputs() {
+    return LayoutInputs{pageViewportWidth(), pageViewportHeight(), pageScrollbarWidth()};
+}
+static LayoutInputs g_laidOutWith;
+
 static void layoutPage() {
     PageFrame frame = pageFrame();
+    g_laidOutWith = currentLayoutInputs();
     ZepraBrowser::setLayoutViewport(pageViewportWidth(), pageViewportHeight(), frame.originX, frame.originY,
                                     pageScrollbarWidth());
     ZepraBrowser::layoutBlock(*g_layoutRoot, frame.layoutWidth, 0);
     g_layoutPending = false;
     g_layoutPass++;
+    if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Perf)) {
+        std::cout << "[Perf] layout pass " << g_layoutPass << " at " << frame.layoutWidth << "px" << std::endl;
+    }
     // Container queries see the containers' new sizes (restyling next frame)
     ZepraBrowser::reportPageContainers(*g_layoutRoot, [](DOMElement* e) { return g_cssEngine ? g_cssEngine->getComputedStyle(e) : nullptr; });
+}
+
+// Lays the page out when its tree was rebuilt (or a box changed size: an
+// image arrived) or the viewport, scrollbar or zoom changed; an unchanged
+// page keeps its layout from frame to frame
+static void layoutPageIfNeeded() {
+    if (!g_layoutRoot) return;
+    if (!g_layoutPending && currentLayoutInputs() == g_laidOutWith) return;
+    layoutPage();
+    // The page's new height can show or hide the scrollbar, which changes the width
+    if (!(currentLayoutInputs() == g_laidOutWith)) layoutPage();
 }
 
 static Tab* activeTab() {
@@ -5054,7 +5121,7 @@ private:
         if (!g_layoutRoot || !g_document || !g_cssEngine) return false;
         if (Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) relayoutDocument(false);
         else applyPaintOnlyChanges();
-        if (g_layoutPending) layoutPage();
+        layoutPageIfNeeded();
         return g_layoutRoot != nullptr;
     }
 
@@ -5084,7 +5151,7 @@ static Zepra::WebCore::PageGeometry* pageGeometry() {
 // the next frame
 static void placeUnpaintedBoxes() {
     if (!g_layoutRoot || g_layoutPainted) return;
-    if (g_layoutPending) layoutPage();
+    layoutPageIfNeeded();
     PageFrame frame = pageFrame();
     Tab* tab = activeTab();
     ZepraBrowser::placeBoxes(*g_layoutRoot, g_pageView.x + frame.originX, g_pageView.y + frame.originY,
@@ -5611,6 +5678,17 @@ static void returnFreedMemory() {
     trimHeap();
 }
 
+// Whether a tab's page plays audio or video (it keeps running in the background)
+static bool tabPlaysMedia(Tab& tab) {
+    ScriptContext* context = tab.id == g_activeTabId ? g_scriptContext.get() : tab.scriptContext.get();
+    Zepra::WebCore::MediaRegistry* media = context ? context->media() : nullptr;
+    if (!media) return false;
+    for (const auto& entry : media->elements()) {
+        if (entry.media && !entry.media->paused() && !entry.media->ended()) return true;
+    }
+    return false;
+}
+
 // Main render
 // A closed tab or an abandoned page leaves its script objects behind: frees
 // them once no page has closed for a moment (a row of tabs closed one after
@@ -5736,14 +5814,16 @@ static void restoreTabScroll() {
 void render() {
   try {
     ZepraBrowser::LoadTrace::frameStart();
+    g_cursorBlink = (int)(steadyMs() / (1000.0 / 60.0));
+    g_pageCaretShown = false;   // markFocusedTextField sets it when it paints a caret
     mediaFrameStart();
     // Track last URL for crash context
     g_crash_url = g_currentUrl.c_str();
 
-    // === ABOUT ONCE A SECOND (at 60 fps) ===
-    static int secondFrames = 0;
-    if (++secondFrames >= 60) {
-        secondFrames = 0;
+    // === ABOUT ONCE A SECOND (by the clock: idle frames come less often) ===
+    static double secondAt = 0;
+    if (steadyMs() - secondAt >= 1000) {
+        secondAt = steadyMs();
         saveSession(false, false);
         unloadIdleTabs();
     }
@@ -5763,8 +5843,8 @@ void render() {
             for (Tab& tab : g_tabs) {
                 if (tab.id == result.tabId) { loadTab = &tab; break; }
             }
-            // The tab was closed, or navigated somewhere else while this loaded
-            if (!loadTab || loadTab->url != result.url) continue;
+            // The tab was closed, navigated somewhere else or stopped while this loaded
+            if (!loadTab || result.navigationId != loadTab->navigationId) continue;
             if (!result.finalUrl.empty()) {
                 result.url = result.finalUrl;
                 loadTab->url = result.url;
@@ -6014,25 +6094,20 @@ void render() {
     // === LAZY IMAGE LOADER POLL ===
     // Process completed background image loads and create textures
     {
-        std::vector<ZepraBrowser::ImageResult> completed;
-        ZepraBrowser::g_lazyImageLoader.pollCompleted(completed, 5); // Process up to 5 per frame
-        // Note: pollCompleted also handles raw image -> texture conversion internally
+        static std::vector<ZepraBrowser::ImageResult> completed;   // reused frame to frame
+        completed.clear();
+        // Images that arrived change their boxes' sizes: lay the page out again
+        if (ZepraBrowser::g_lazyImageLoader.pollCompleted(completed, 5) > 0) g_layoutPending = true;
+    }
+
+    // A hidden window does its frame's work but paints nothing (RELEASE-HOOK WP8)
+    if (!NXRender::windowVisible()) {
+        userDataTick();
+        return;
     }
     
     gfx::set2D();
     gfx::clear(g_theme.bg_primary);
-    
-    // Inner window shadow for depth (subtle)
-    const float shadowSize = 8.0f;
-    const uint32_t shadowColor = 0x000000;
-    // Top shadow
-    gfx::gradient(0, 0, g_width, shadowSize, shadowColor, 0x00000000);
-    // Left shadow
-    gfx::gradient(0, 0, shadowSize, g_height, shadowColor, 0x00000000);
-    // Right shadow  
-    gfx::gradient(g_width - shadowSize, 0, shadowSize, g_height, 0x00000000, shadowColor);
-    // Bottom shadow
-    gfx::gradient(0, g_height - shadowSize, g_width, shadowSize, 0x00000000, shadowColor);
     
     // Content area MUST start below the unified top bar
     // Use left sidebar offset for proper content positioning
@@ -6052,7 +6127,7 @@ void render() {
         g_linkHitBoxes.clear();
         g_cursorIsPointer = false;
         // vh is the content area (body's min-height: 100vh fills it)
-        layoutPage();
+        layoutPageIfNeeded();
         clampPageScroll();
         // The background covers the whole content area
         if (g_layoutRoot->height < viewH)
@@ -6078,7 +6153,8 @@ void render() {
         // propagates to the canvas (CSS Backgrounds 3 §2.11.2): it covers the
         // whole viewport, so a dark page has no white gutter or tail.
         uint32_t canvasColor = 0xFFFFFF;
-        if (g_layoutRoot && g_hasCanvasBg && !g_isLoading && g_loadError.empty()) {
+        // (while the next page loads, the current one stays on screen)
+        if (g_layoutRoot && g_hasCanvasBg && g_loadError.empty() && !g_pageContent.empty()) {
             uint32_t c = g_canvasBgColor & 0xFFFFFF;
             unsigned a = g_canvasBgAlpha;
             auto blend = [&](unsigned ch) { return (ch * a + 255 * (255 - a)) / 255; };
@@ -6086,8 +6162,8 @@ void render() {
         }
         gfx::rect(contentX, contentY, contentW, contentH, canvasColor);
         
-        if (g_isLoading) {
-            // Loading indicator
+        if (g_isLoading && (g_pageContent.empty() || !g_layoutRoot)) {
+            // Nothing to show until the first page arrives
             text("Loading...", contentX + 20, contentY + 40, 0x666666);
         } else if (!g_loadError.empty()) {
             // Error display
@@ -6105,7 +6181,7 @@ void render() {
             
             if (g_layoutRoot) {
                 // Run layout algorithm (see pageFrame)
-                layoutPage();
+                layoutPageIfNeeded();
                 clampPageScroll();
                 
                 // Paint the layout tree
@@ -6160,6 +6236,7 @@ void render() {
     const Tab* activeTabPtr = nullptr;
     for (const auto& t : g_tabs) { if (t.id == g_activeTabId) { activeTabPtr = &t; break; } }
     if (g_layoutRoot && activeTabPtr && activeTabPtr->url != "zepra://start") {
+        // On screen, in device pixels: the page's height and scroll are zoomed
         float viewportHeight = contentH;
         float pageHeight = ::pageHeight() * g_pageView.zoom;
         if (pageScrollbarWidth() > 0 && pageHeight > viewportHeight) {
@@ -6348,13 +6425,17 @@ void render() {
             g_uiHoverHand = true;
         }
     }
-    // Cursor switching based on UI state
+    // Cursor switching based on UI state (the window system is told only on a change)
+    NXRender::CursorType cursor = NXRender::CursorType::Arrow;
     if (g_addressFocused || g_searchFocused || g_devTools.textInputFocused()) {
-        NXRender::setCursor(NXRender::CursorType::Text);
+        cursor = NXRender::CursorType::Text;
     } else if (g_currentCursorIsHand || isOverLink || g_cursorIsPointer || g_uiHoverHand) {
-        NXRender::setCursor(NXRender::CursorType::Hand);
-    } else {
-        NXRender::setCursor(NXRender::CursorType::Arrow);
+        cursor = NXRender::CursorType::Hand;
+    }
+    static int shownCursor = -1;
+    if ((int)cursor != shownCursor) {
+        shownCursor = (int)cursor;
+        NXRender::setCursor(cursor);
     }
     g_uiHoverHand = false;  // Reset per frame — set by UI hit-tests
   } catch (const std::exception& e) {
@@ -6362,6 +6443,60 @@ void render() {
   } catch (...) {
     std::cerr << "[CRASH] render() unknown exception — skipping frame" << std::endl;
   }
+}
+
+// ============================================================================
+// FRAME SCHEDULING
+// ============================================================================
+// After each frame: ask NXRender for the next one now (something moves) or
+// at the next deadline (a script timer, a caret blink, a notice going
+// away). Input and background results (NXRender::wake) bring one sooner.
+static void scheduleNextFrame() {
+    using namespace ZepraBrowser::FrameSchedule;
+    const double now = steadyMs();
+    static const bool captureRun = std::getenv("ZEPRA_CAPTURE") != nullptr;
+    Demand demand;
+    demand.animating = captureRun || g_isLoading || g_pageLoads.count(g_activeTabId) > 0 ||
+                       g_downloads.hasActive() || g_mouseDown || g_mediaControls.animating() ||
+                       g_mediaControls.pipActive() ||
+                       // a collection's destructors run in slices over the next frames
+                       Zepra::Runtime::CellHeap::current().pendingFinalization() != 0 ||
+                       !g_pendingSubmission.url.empty() || !g_pendingScriptNavigation.url.empty() ||
+                       ZepraBrowser::g_lazyImageLoader.takeAnimationPainted();
+    if (g_scriptContext) {
+        demand.animating = demand.animating || g_scriptContext->wantsFrame() ||
+                           (g_layoutRoot && g_cssAnimations.active());
+        if (Tab* tab = activeTab()) demand.animating = demand.animating || tabPlaysMedia(*tab);
+        demand.nextDeadlineMs = g_scriptContext->nextTimerDeadlineMs();
+    }
+    // A notice (site_panel.hpp) goes away on its own
+    if (!g_notice.empty()) {
+        double hideAt = now + std::chrono::duration<double, std::milli>(g_noticeUntil - std::chrono::steady_clock::now()).count();
+        if (hideAt > now) demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, hideAt + 1);
+    }
+    double delay = delayUntilNextFrame(demand, now);
+    // The chrome's carets blink on the clock (see g_cursorBlink), the page's
+    // from its last edit
+    const bool chromeCaret = g_addressFocused || g_searchFocused || g_findFocused || g_devTools.textInputFocused() ||
+                             g_panelField != PanelField::NoField;
+    if (chromeCaret) {
+        Demand caret;
+        caret.caretShown = true;
+        delay = std::min(delay, delayUntilNextFrame(caret, now));
+    }
+    if (g_pageCaretShown) {
+        Demand caret;
+        caret.caretShown = true;
+        caret.caretEpochMs = g_pageCaretEpochMs;
+        delay = std::min(delay, delayUntilNextFrame(caret, now));
+    }
+    if (delay <= 0) NXRender::requestFrame();
+    else NXRender::scheduleFrameIn(delay);
+}
+
+static void renderFrame() {
+    render();
+    scheduleNextFrame();
 }
 
 // ============================================================================
@@ -6581,6 +6716,7 @@ void onCloseTab(int tabId) {
     size_t closedIndex = 0;
     for (auto it = g_tabs.begin(); it != g_tabs.end(); ++it) {
         if (it->id == tabId) {
+            if (it->loadCancel) it->loadCancel->store(true);   // its load is not wanted any more
             closedIndex = it - g_tabs.begin();
             rememberClosedTab(*it);
             g_tabs.erase(it);
@@ -6736,6 +6872,14 @@ static void restoreCrashedSession() {
     saveSession(false, true);
 }
 
+// A new navigation in `tab`: the one under way (if any) is cancelled, and
+// its result will not match the new id
+static uint64_t beginTabNavigation(Tab& tab) {
+    if (tab.loadCancel) tab.loadCancel->store(true);
+    tab.loadCancel = std::make_shared<std::atomic<bool>>(false);
+    return ++tab.navigationId;
+}
+
 void onNavigate(const std::string& input, const NavigationPost* post, const std::string& initiator) {
     // Parse the input intelligently
     std::string url = parseSmartUrl(input);
@@ -6788,7 +6932,10 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
     bool isInternal = (url.find("zepra://") == 0);
     
     if (isInternal) {
-        if (Tab* t = activeTab()) noteNavigation(*t, url);
+        if (Tab* t = activeTab()) {
+            noteNavigation(*t, url);
+            beginTabNavigation(*t);   // a load still under way in the tab is dropped
+        }
         g_currentUrl = url;
         g_displayUrl = "";
         g_pageContent = "";
@@ -6818,7 +6965,13 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
         // Async load for external URLs
         // Normalize (auto-add index.html for directories) synchronously
         url = normalizeUrl(url);
-        if (Tab* t = activeTab()) noteNavigation(*t, url);
+        uint64_t navigationId = 0;
+        std::shared_ptr<std::atomic<bool>> cancelled;
+        if (Tab* t = activeTab()) {
+            noteNavigation(*t, url);
+            navigationId = beginTabNavigation(*t);
+            cancelled = t->loadCancel;
+        }
         
         g_isLoading = true;
         g_loadError = "";
@@ -6845,7 +6998,7 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
         int tabId = g_activeTabId;
         std::optional<NavigationPost> postData;
         if (post) postData = *post;
-        std::thread([url, tabId, postData, initiator]() {
+        std::thread([url, tabId, postData, initiator, navigationId, cancelled]() {
             // Fetch in background
             HttpResponse resp;
             if (postData) {
@@ -6869,6 +7022,8 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
             // the site's own error page (Google's /sorry, php.net's 404 lookup),
             // which browsers render. Only a failed connection is an error.
             bool success = resp.success || (resp.error.empty() && resp.statusCode > 0);
+            // Stopped, or another navigation started meanwhile: nobody wants it
+            if (cancelled && cancelled->load()) return;
 
             if (success) {
                 pendingContent = resp.data;
@@ -6894,6 +7049,7 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
                 std::lock_guard<std::mutex> lock(g_loadMutex);
                 PageLoadResult result;
                 result.tabId = tabId;
+                result.navigationId = navigationId;
                 result.url = url;
                 if (resp.finalUrl != url) result.finalUrl = resp.finalUrl;
                 result.title = std::move(pendingTitle);
@@ -6921,9 +7077,65 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
             
             // Signal completion
             g_asyncLoadComplete = true;
+            NXRender::wake();
             
         }).detach();
     }
+}
+
+// ============================================================================
+// STOP AND PROGRESS
+// ============================================================================
+
+static Tab* tabById(int tabId) {
+    for (Tab& tab : g_tabs) {
+        if (tab.id == tabId) return &tab;
+    }
+    return nullptr;
+}
+
+// Stops the active tab's load: a document still on its way is dropped and
+// the page shown before stays (with its address and title); a document that
+// arrived but waits for its style sheets is shown with the sheets it has
+void stopLoading() {
+    Tab* tab = activeTab();
+    if (!tab) return;
+    if (tab->isLoading) {
+        if (tab->loadCancel) tab->loadCancel->store(true);
+        tab->navigationId++;   // a result that still arrives matches no navigation
+        tab->isLoading = false;
+        if (tab->pushedBack && !tab->backStack.empty()) tab->backStack.pop_back();
+        tab->pushedBack = false;
+        if (!tab->previousUrl.empty()) {
+            tab->url = tab->previousUrl;
+            tab->title = tab->previousTitle;
+        }
+    } else {
+        auto load = g_pageLoads.find(tab->id);
+        if (load != g_pageLoads.end() && load->second.phase == PageLoad::Phase::Styles) {
+            commitPageLoad(tab->id, load->second);
+        }
+    }
+    g_isLoading = false;
+    g_asyncLoadPending = false;
+    NXRender::requestFrame();
+}
+
+double loadProgress(int tabId) {
+    const Tab* tab = tabById(tabId);
+    if (!tab) return -1;
+    if (tab->isLoading) return 0.15;   // waiting for the document
+    auto load = g_pageLoads.find(tabId);
+    if (load == g_pageLoads.end()) return -1;
+    if (load->second.phase == PageLoad::Phase::Styles) {
+        // Its render-blocking sheets are on their way
+        auto res = g_pageResources.find(tabId);
+        size_t pending = res != g_pageResources.end() && res->second.styles ? res->second.styles->pendingFetches() : 0;
+        return 0.3 + 0.3 / (1.0 + (double)pending);
+    }
+    // Its scripts run as their sources arrive
+    size_t scripts = tabId == g_activeTabId && g_scriptContext ? g_scriptContext->pendingScriptCount() : 0;
+    return 0.6 + 0.35 / (1.0 + (double)scripts);
 }
 
 // Find LayoutBox at screen coordinates
@@ -7607,7 +7819,6 @@ static void dragCaretTo(float mx, float my) {
 static void markFocusedTextField() {
     static const DOMElement* lastField = nullptr;
     static std::string lastState;
-    static int blink = 0;
     DOMElement* focused = (g_addressFocused || g_findFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
     if (!Zepra::WebCore::isTextControl(focused)) focused = nullptr;
     std::string state;
@@ -7616,10 +7827,12 @@ static void markFocusedTextField() {
         state = std::to_string(selection.start) + ":" + std::to_string(selection.end) + ":" +
                 Zepra::WebCore::formControlValue(focused);
     }
-    if (focused != lastField || state != lastState) blink = 0;
+    const double now = steadyMs();
+    if (focused != lastField || state != lastState) g_pageCaretEpochMs = now;
     lastField = focused;
     lastState = state;
-    ZepraBrowser::setFocusedTextField(focused, (blink++ / 30) % 2 == 0);
+    g_pageCaretShown = focused != nullptr;
+    ZepraBrowser::setFocusedTextField(focused, ZepraBrowser::FrameSchedule::caretLit(now, g_pageCaretEpochMs));
 }
 
 void handleNXEvent(const NXRender::Event& event) {
@@ -8038,8 +8251,12 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << "[Init] Event handler registered" << std::endl;
     
     // Set Render Callback (Fixes blank screen)
-    NXRender::setRenderCallback(render);
+    NXRender::setRenderCallback(renderFrame);
     NXRender::setAfterFrameCallback(paintPictureInPicture);
+    // Background results wake the main loop, which sleeps while nothing changes
+    Zepra::WebCore::setMainThreadWaker(&NXRender::wake);
+    fetchPool().setJobDoneHook(&NXRender::wake);
+    ZepraBrowser::g_lazyImageLoader.setResultNotifier(&NXRender::wake);
     std::cout << "[Init] Render callback registered" << std::endl;
 
     // Initialize Components

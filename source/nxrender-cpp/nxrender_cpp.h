@@ -169,8 +169,44 @@ void render();
 
 /**
  * @brief Run the main loop (blocking). Calls processEvents + render each iteration.
+ *
+ * Where the platform can wait for events (X11), a frame is drawn only when
+ * one was asked for: an input or window event, requestFrame(), wake(), or
+ * the time given to scheduleFrameIn() passing; in between the loop sleeps.
+ * Elsewhere every iteration draws, at most 60 frames a second.
  */
 void run();
+
+/**
+ * @brief Ask for another frame as soon as the frame rate allows (main thread;
+ *        call it from the render callback while something animates)
+ */
+void requestFrame();
+
+/**
+ * @brief Ask for a frame within `ms` milliseconds at the latest (main thread).
+ *        The earliest of the times asked for since the last frame wins.
+ */
+void scheduleFrameIn(double ms);
+
+/**
+ * @brief Ask for a frame from any thread, waking the loop if it sleeps
+ *        (a download, decode or script result is ready for the main thread)
+ */
+void wake();
+
+/**
+ * @brief Whether the window can be seen (false while minimised or fully
+ *        covered, where the platform reports it). A hidden window gets at
+ *        most 4 frames a second.
+ */
+bool windowVisible();
+
+/**
+ * @brief Whether run() sleeps between requested frames on this platform
+ *        (false: it draws continuously at 60 frames a second)
+ */
+bool idleWaitSupported();
 
 /**
  * @brief Signal the main loop to stop

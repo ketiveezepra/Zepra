@@ -291,6 +291,12 @@ public:
     void clearTimeout(int id);
     void clearInterval(int id);
     void processTimers();
+    /// The steady-clock time (ms, as std::chrono::steady_clock counts it) at
+    /// which the earliest timer comes due; +infinity when there is none
+    double nextTimerDeadlineMs() const;
+    /// Work queued for the next frame: requestAnimationFrame callbacks or
+    /// message tasks that did not fit in the last one
+    bool wantsFrame() const { return !animationFrameQueue_.empty() || !messageTasks_.empty(); }
 
     // ====== fetch / XMLHttpRequest ======
 

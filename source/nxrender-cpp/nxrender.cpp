@@ -12,7 +12,14 @@
 #include <chrono>
 #include <thread>
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <iostream>
+#include <limits>
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#include <unistd.h>
+#endif
 
 namespace NXRender {
 
@@ -101,7 +108,63 @@ static void renderDebugOverlay() {
     g_gpu->drawText(buf, 10, 70, Color(200, 200, 200), 12.0f);
 }
 
+// =========================================================================
+// Frame requests (see run())
+// =========================================================================
+
+// Set by input, window events, requestFrame() and wake() (any thread)
+static std::atomic<bool> g_frameWanted{true};
+// Steady-clock ms by which a frame is due (main thread only)
+static double g_frameDeadlineMs = std::numeric_limits<double>::infinity();
+
+static double steadyNowMs() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+// The descriptor wake() writes to so a sleeping loop returns: created once and
+// never closed, so threads still running at exit can write to it safely
+static int wakeDescriptor() {
+#if defined(__linux__)
+    static const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    return fd;
+#else
+    return -1;
+#endif
+}
+
+void requestFrame() {
+    g_frameWanted.store(true, std::memory_order_relaxed);
+}
+
+void scheduleFrameIn(double ms) {
+    if (!(ms >= 0)) ms = 0;   // also NaN
+    double at = steadyNowMs() + ms;
+    if (at < g_frameDeadlineMs) g_frameDeadlineMs = at;
+}
+
+void wake() {
+    g_frameWanted.store(true, std::memory_order_release);
+#if defined(__linux__)
+    int fd = wakeDescriptor();
+    if (fd >= 0) {
+        uint64_t one = 1;
+        ssize_t written = ::write(fd, &one, sizeof one);
+        (void)written;   // a full counter already wakes the loop
+    }
+#endif
+}
+
+bool windowVisible() {
+    return !g_platform || g_platform->windowVisible();
+}
+
+bool idleWaitSupported() {
+    return g_platform && g_platform->canWaitForEvents() && wakeDescriptor() >= 0;
+}
+
 void dispatchEvent(const Event& event) {
+    requestFrame();
     if (event.type == EventType::Close) {
         g_quitRequested = true;
         g_running = false;
@@ -319,6 +382,14 @@ void processEvents() {
 void render() {
     if (!g_compositor || !g_initialized) return;
 
+    // A hidden window does its frame's work (timers, loads, media) but
+    // draws and presents nothing
+    if (!windowVisible()) {
+        if (g_renderCallback) g_renderCallback();
+        if (g_afterFrameCallback) g_afterFrameCallback();   // the picture-in-picture window still paints
+        return;
+    }
+
     updateFrameStats();
 
     g_compositor->beginFrame();
@@ -339,17 +410,46 @@ void render() {
 }
 
 void run() {
-    // Without vsync, swapBuffers returns immediately and the loop would spin a
-    // whole CPU core; cap it at ~60 frames per second.
-    constexpr auto kFrameBudget = std::chrono::microseconds(16667);
+    // Frames are paced to at most 60 a second (vsync is off, so swapBuffers
+    // returns at once), 4 a second while the window is hidden. Where the
+    // platform can wait for events, the loop then sleeps until a frame is
+    // wanted (input, requestFrame, wake) or due (scheduleFrameIn).
+    constexpr double kVisibleBudgetMs = 1000.0 / 60.0;
+    constexpr double kHiddenBudgetMs = 250.0;
+    const bool canWait = idleWaitSupported();
+    double lastFrameMs = -1e18;
     while (g_running && !g_quitRequested) {
-        auto frameStart = std::chrono::steady_clock::now();
         processEvents();
-        render();
-        auto elapsed = std::chrono::steady_clock::now() - frameStart;
-        if (elapsed < kFrameBudget) {
-            std::this_thread::sleep_for(kFrameBudget - elapsed);
+        if (!g_running || g_quitRequested) break;
+        double now = steadyNowMs();
+        bool due = !canWait || g_frameWanted.load(std::memory_order_acquire) || now >= g_frameDeadlineMs;
+        if (due) {
+            // (a picture-in-picture window plays at the full rate)
+            bool painting = windowVisible() || (g_platform && g_platform->floatingWindowOpen());
+            double budget = painting ? kVisibleBudgetMs : kHiddenBudgetMs;
+            double since = now - lastFrameMs;
+            if (since < budget) {
+                // Too soon after the last frame: wait for the rest of the
+                // budget (input arriving meanwhile is handled first)
+                if (canWait) {
+                    g_platform->waitForEvents((int)std::ceil(budget - since), wakeDescriptor());
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds((long long)((budget - since) * 1000.0)));
+                }
+                continue;
+            }
+            g_frameWanted.store(false, std::memory_order_relaxed);
+            g_frameDeadlineMs = std::numeric_limits<double>::infinity();
+            lastFrameMs = now;
+            render();
+            continue;
         }
+        // Nothing to draw: sleep until an event, a wake() or the deadline
+        int timeoutMs = -1;
+        if (g_frameDeadlineMs != std::numeric_limits<double>::infinity()) {
+            timeoutMs = (int)std::ceil(std::max(0.0, g_frameDeadlineMs - now));
+        }
+        g_platform->waitForEvents(timeoutMs, wakeDescriptor());
     }
 }
 

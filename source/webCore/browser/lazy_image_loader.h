@@ -15,6 +15,7 @@
 #include <vector>
 #include <queue>
 #include <mutex>
+#include <condition_variable>
 #include <thread>
 #include <atomic>
 #include <cstdint>
@@ -137,8 +138,22 @@ public:
      * @brief Get completed images (call from main/render thread)
      * @param results Output vector for completed images
      * @param maxResults Maximum results to return (0 = all)
+     * @return How many layout boxes took an image (or an error placeholder):
+     *         their sizes may have changed, so the page needs a layout pass
      */
-    void pollCompleted(std::vector<ImageResult>& results, int maxResults = 10);
+    int pollCompleted(std::vector<ImageResult>& results, int maxResults = 10);
+
+    /**
+     * @brief Called on a worker thread whenever an image is ready for the main
+     * thread (the browser wakes its main loop with it)
+     */
+    void setResultNotifier(void (*notify)()) { resultNotifier_ = notify; }
+
+    /**
+     * @brief Whether currentFrame() was asked for an animated image since the
+     * last call (one was painted, so its next frame needs a repaint); resets
+     */
+    bool takeAnimationPainted() { bool painted = animationPainted_; animationPainted_ = false; return painted; }
     
     /**
      * @brief Check if there are pending images
@@ -191,6 +206,9 @@ private:
     // Thread-safe queues
     std::priority_queue<PendingImage> pendingQueue_;
     std::mutex pendingMutex_;
+    std::condition_variable pendingReady_;   // a queue push wakes a worker
+    std::atomic<void (*)()> resultNotifier_{nullptr};
+    mutable bool animationPainted_ = false;   // main thread (see takeAnimationPainted)
     uint64_t nextSequence_ = 0;  // guarded by pendingMutex_
     
     std::vector<ImageResult> completedQueue_;

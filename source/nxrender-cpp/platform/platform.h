@@ -86,6 +86,20 @@ public:
     virtual bool beginFloatingFrame(int& width, int& height) { (void)width; (void)height; return false; }
     virtual void endFloatingFrame() {}
 
+    /**
+     * @brief Blocks until an OS event is pending, `wakeFd` becomes readable
+     *        (it is then drained), or `timeoutMs` passes (negative: no limit).
+     *        Returns false when the platform cannot wait for events, in which
+     *        case it returned at once.
+     */
+    virtual bool waitForEvents(int timeoutMs, int wakeFd) { (void)timeoutMs; (void)wakeFd; return false; }
+    /// Whether waitForEvents works here
+    virtual bool canWaitForEvents() const { return false; }
+    /// Whether the window is mapped and not fully covered
+    virtual bool windowVisible() const { return true; }
+    /// Whether the floating (picture-in-picture) window is open
+    virtual bool floatingWindowOpen() const { return false; }
+
     virtual void* nativeDisplay() const { return nullptr; }
     virtual unsigned long nativeWindow() const { return 0; }
 

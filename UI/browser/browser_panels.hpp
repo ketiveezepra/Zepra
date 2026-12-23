@@ -1291,8 +1291,12 @@ static float renderToolbarLeft(float x, float y) {
     x += 32;
     toolbarIcon(x, y - 1, "arrow-forward.svg", canGoForward(), false, 0x3A2838, []() { goForward(); });
     x += 32;
-    toolbarIcon(x, y - 1, g_isLoading ? "close.svg" : "refresh.svg", !g_currentUrl.empty(), false, 0x3A2838,
-                []() { if (!g_currentUrl.empty()) onNavigate(g_currentUrl); });
+    // Reload, or stop while the page loads
+    toolbarIcon(x, y - 1, g_isLoading ? "close.svg" : "refresh.svg", g_isLoading || !g_currentUrl.empty(), false,
+                0x3A2838, []() {
+                    if (g_isLoading) stopLoading();
+                    else if (!g_currentUrl.empty()) onNavigate(g_currentUrl);
+                });
     x += 32;
     toolbarIcon(x, y - 1, "home.svg", true, false, 0x3A2838, []() { onNavigate(g_settings.homePage); });
     return x + 40;

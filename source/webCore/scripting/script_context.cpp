@@ -10,6 +10,7 @@
 
 #include "scripting/script_context.hpp"
 #include "browser/user_agent.hpp"
+#include <limits>
 #include "css/media_query.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/canvas_bindings.hpp"
@@ -586,6 +587,12 @@ void ScriptContext::processTimers() {
     }
     runMessageTasks();
     if (mediaRegistry_) mediaRegistry_->pump();
+}
+
+double ScriptContext::nextTimerDeadlineMs() const {
+    double earliest = std::numeric_limits<double>::infinity();
+    for (const auto& t : timers_) earliest = std::min(earliest, t.scheduledTime);
+    return earliest;
 }
 
 void ScriptContext::runAnimationFrames() {

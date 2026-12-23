@@ -13,6 +13,7 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/main_thread_wake.hpp"
 #include "scripting/page_url.hpp"
 #include "scripting/request_body.hpp"
 
@@ -748,6 +749,7 @@ void ScriptContext::startFetch(int id, bool xhr, const FetchRequest& request) {
         box->done.push_back({id, xhr, std::move(response)});
         box->inFlight--;
         box->arrived.notify_all();
+        wakeMainThread();
     };
     if (!fetchHandler_) {
         FetchResponse response;
