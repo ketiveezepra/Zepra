@@ -152,17 +152,15 @@ inline void renderTopBar() {
             }
             
             float textX = drawX + 36;
-            bool selectedAll = tActive && g_addressFocused && g_addressAllSelected && !showPlaceholder;
-            if (selectedAll) gfx::rrect(textX - 3, y + 3, textWidth(tTitle, 13.0f) + 6, 22, 4, 0x8B5CF6);
-            text(tTitle, textX, y + 15, textColor, 13.0f);
-            
-            // Draw blinking cursor if active and focused
-            if (tActive && g_addressFocused && !selectedAll) {
-                extern int g_cursorBlink;
-                g_cursorBlink++;
-                if ((g_cursorBlink / 30) % 2 == 0) {
-                    float cursorX = textX + (showPlaceholder ? 0 : textWidth(tTitle, 13.0f));
-                    gfx::rect(cursorX, y + 6, 2, 16, 0xFFFFFF); // White cursor
+            if (tActive) g_addressPill = NXRender::Rect(drawX, y - 4, drawW, 36);
+            if (tActive && g_addressFocused && !showPlaceholder) {
+                // The edited address: caret, selection, completion (address_bar.hpp)
+                paintAddressText(textX, y + 15, std::max(0.0f, textAvailableW - 8), textColor);
+            } else {
+                text(tTitle, textX, y + 15, textColor, 13.0f);
+                if (tActive && g_addressFocused && (g_cursorBlink / 30) % 2 == 0) {
+                    g_addressTextX = textX;
+                    gfx::rect(textX, y + 6, 2, 16, 0xFFFFFF);
                 }
             }
         }
@@ -276,12 +274,9 @@ inline bool handleTopBarClick(float mx, float my) {
             // Tab select / URL focus
             if (mx >= std::max(tabStartX, leftX) && mx <= std::min(tabStartX + maxAvailableW, leftX + tabW) && my >= y - 4 && my <= y + 36) {
                 if (tActive) {
-                    // The first click selects the whole address; later clicks keep editing
-                    if (!g_addressFocused) {
-                        g_addressInput = g_currentUrl != "zepra://start" ? g_currentUrl : "";
-                        g_addressAllSelected = !g_addressInput.empty();
-                    }
-                    g_addressFocused = true;
+                    // The first click selects the whole address; later clicks place the caret
+                    if (!g_addressFocused) focusAddressBar();
+                    else clickAddressText(mx, g_mouseModifiers.shift);
                 } else {
                     onSelectTab(tab.id);
                 }

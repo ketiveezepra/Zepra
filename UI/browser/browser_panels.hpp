@@ -858,19 +858,11 @@ static void reportProblem() {
     openExternally(report.url);
 }
 
+// The shortcut table's rows (browser_shortcuts.hpp): keys, what they do
+static std::vector<std::pair<std::string, std::string>> shortcutHelpRows();
+
 static float drawHelpPanel(float x, float y, float w) {
-    static const std::pair<const char*, const char*> keys[] = {
-        {"Ctrl+L", "Address bar"},        {"Ctrl+T / Ctrl+W", "New / close tab"},
-        {"Ctrl+Tab", "Next tab"},         {"Alt+Left / Alt+Right", "Back / forward"},
-        {"Ctrl+R, F5", "Reload"},         {"Ctrl+D", "Bookmark this page"},
-        {"Ctrl+Shift+B", "Bookmarks bar"}, {"Ctrl+H", "History"},
-        {"Ctrl+J", "Downloads"},          {"Ctrl+B", "Show / hide sidebar"},
-        {"F12", "Developer tools"},       {"Ctrl+ + / - / 0", "Zoom"},
-        {"Ctrl+F, F3", "Find in page"},   {"F11", "Full screen"},
-        {"Ctrl+Shift+T", "Reopen closed tab"}, {"Ctrl+Shift+]", "Picture-in-picture"},
-        {"Esc", "Close this panel"},      {"Ctrl+C / Ctrl+V", "Copy / paste"},
-        {"Double click", "Select a word"}, {"Click the lock", "Site info and permissions"},
-    };
+    static const std::vector<std::pair<std::string, std::string>> keys = shortcutHelpRows();
     float y0 = y;
     panelTextButton(x, y, "What's new in Zepra", []() { onNavigate(kWhatsNewUrl); }, true);
     y += 40;
@@ -879,10 +871,10 @@ static float drawHelpPanel(float x, float y, float w) {
     panelSectionLabel(x, y, "KEYBOARD SHORTCUTS");
     y += 24;
     for (const auto& [k, what] : keys) {
-        text(what, x, y + 14, PanelColor::text, 12.0f);
-        float kw = textWidth(k, 11.0f) + 12;
+        float kw = std::min(textWidth(k, 11.0f) + 12, w * 0.6f);
+        text(fitText(what, w - kw - 8, 12.0f), x, y + 14, PanelColor::text, 12.0f);
         gfx::rrect(x + w - kw, y, kw, 20, 5, 0xEFE8F1);
-        text(k, x + w - kw + 6, y + 14, PanelColor::sub, 11.0f);
+        text(fitText(k, kw - 12, 11.0f), x + w - kw + 6, y + 14, PanelColor::sub, 11.0f);
         y += 28;
     }
     y += 12;

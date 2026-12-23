@@ -255,6 +255,9 @@ if(USE_NXRENDER)
         source/integration/frame_scheduler.cpp
         source/integration/http_cache_glue.cpp
         source/integration/security_policy.cpp
+        source/integration/shortcuts.cpp
+        source/integration/address_field.cpp
+        source/integration/address_suggest.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
@@ -365,6 +368,9 @@ else()
         source/integration/frame_scheduler.cpp
         source/integration/http_cache_glue.cpp
         source/integration/security_policy.cpp
+        source/integration/shortcuts.cpp
+        source/integration/address_field.cpp
+        source/integration/address_suggest.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp

@@ -420,6 +420,32 @@ if(TARGET webcore)
     endif()
     add_test(NAME DevToolsTextFieldTests COMMAND devtools_text_field_tests)
 
+    # The keyboard shortcut table: exact modifiers, reserved/repeat rules, Cmd on macOS
+    add_executable(shortcuts_tests shortcuts_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/shortcuts.cpp)
+    target_include_directories(shortcuts_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(shortcuts_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(shortcuts_tests pthread)
+    endif()
+    add_test(NAME ShortcutsTests COMMAND shortcuts_tests)
+
+    # The address bar: caret, selection, undo, Escape, inline completion, drop-down rows
+    add_executable(address_field_tests address_field_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/address_field.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/address_suggest.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/devtools/text_field.cpp)
+    target_include_directories(address_field_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(address_field_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(address_field_tests pthread)
+    endif()
+    add_test(NAME AddressFieldTests COMMAND address_field_tests)
+
     # The DevTools markup view: attribute, text and HTML edits with undo, delete, duplicate,
     # Copy CSS Selector, Copy outerHTML, markup search, and the lifetime of removed nodes
     add_executable(devtools_dom_edit_tests devtools_dom_edit_tests.cpp

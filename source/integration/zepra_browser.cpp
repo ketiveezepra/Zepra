@@ -105,6 +105,9 @@
 #include "updater.hpp"
 #include "account.hpp"
 #include "page_find.hpp"
+#include "address_field.hpp"
+#include "address_suggest.hpp"
+#include "shortcuts.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "version.h"
@@ -467,7 +470,6 @@ static std::string g_addressInput = "";          // Address bar input buffer
 static bool g_sidebarVisible = false;
 static bool g_addressFocused = false;
 // The whole address is selected (just focused): typing or pasting replaces it
-static bool g_addressAllSelected = false;
 static bool g_searchFocused = false;
 
 // Page content state
@@ -2546,7 +2548,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             if (!ZepraBrowser::Security::sameOrigin(pageUrl, request.url)) return;
             g_currentUrl = request.url;
             g_displayUrl = getDisplayUrl(request.url);
-            g_addressInput = g_displayUrl;
+            if (!g_addressFocused) g_addressInput = g_displayUrl;
             for (Tab& tab : g_tabs) {
                 if (tab.id == pageTabId) tab.url = request.url;
             }
@@ -5366,6 +5368,7 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/page_zoom.hpp"
 #include "../UI/browser/picture_in_picture.hpp"
 #include "../UI/browser/find_bar.hpp"
+#include "../UI/browser/address_bar.hpp"
 static DOMElement* pageFocusedElement();
 #include "../UI/browser/top_navigation.hpp"
 
@@ -6092,7 +6095,7 @@ void render() {
             // Apply loaded content to globals
             g_currentUrl = loadedUrl;
             g_displayUrl = getDisplayUrl(loadedUrl);
-            g_addressInput = g_displayUrl;
+            if (!g_addressFocused) g_addressInput = g_displayUrl;   // keep what is being typed
         
             if (loadedError.empty()) {
                 g_pageTitle = loadedTitle;
@@ -6488,6 +6491,7 @@ void render() {
     // The rail's panel slides over the page (and DevTools)
     renderPanel();
     renderRailTooltip();
+    renderAddressSuggestions();   // the address bar's drop-down over everything
     renderNotice();
     endChromeFrame();
 
@@ -6848,6 +6852,7 @@ void onCloseTab(int tabId) {
 void onSelectTab(int tabId) {
     if (tabId == g_activeTabId) return;  // Already on this tab
     clearPageSelection();
+    resetFindBar();
 
     // Save current tab's DOM/CSS/Layout/script state and styled lines
     saveActiveTabState();
@@ -6975,6 +6980,7 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     // The browser's own pages act for the user (see pageInitiator)
     const std::string initiator = asker.rfind("zepra:", 0) == 0 ? std::string() : asker;
     clearPageSelection();
+    resetFindBar();
 
     if (url == kRestoreSessionUrl) {
         restoreCrashedSession();
@@ -7605,27 +7611,65 @@ static void syncBrowserTypedField(const std::string* buffer) {
     }
 }
 
+#include "../UI/browser/browser_shortcuts.hpp"
+
+/// A field the browser types into itself (the start page's search box, a
+/// field of a page without scripts): Enter, Backspace, Escape and text
+static bool browserTypedFieldKey(NXRender::KeyCode key, const std::string& text, bool typing) {
+    std::string* buffer = browserTypedBuffer();
+    if (!buffer) return false;
+    if (key == NXRender::KeyCode::Enter) {
+        if (g_searchFocused) {
+            std::string query = *buffer;
+            g_searchFocused = false;
+            if (query.find_first_not_of(" \t") != std::string::npos) onNavigate(query);
+        } else {
+            g_focusedBox = nullptr;   // a page field without scripts: done editing
+        }
+        return true;
+    }
+    if (key == NXRender::KeyCode::Escape) {
+        g_searchFocused = false;
+        buffer->clear();
+        syncBrowserTypedField(buffer);
+        return true;
+    }
+    if (key == NXRender::KeyCode::Backspace && typing) {
+        if (!buffer->empty()) Zepra::WebCore::eraseLastCharacter(*buffer);
+    } else if (typing && !text.empty()) {
+        *buffer += text;
+    } else if (typing && key == NXRender::KeyCode::Space) {
+        *buffer += " ";
+    } else {
+        return false;
+    }
+    syncBrowserTypedField(buffer);
+    return true;
+}
+
+// The keyboard, in this order: the open drop-down and prompts, the context
+// menu, the find bar, the shortcuts pages cannot cancel, DevTools and panel
+// fields, the page, the address bar (or a field the browser types into),
+// the other shortcuts, and last scrolling.
 void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, bool shift,
                     bool alt = false, bool meta = false, bool repeat = false) {
-    
+    using SC::Phase;
+    const SC::Table& shortcuts = shortcutTable();
+    const bool mac = shortcuts.mac();
+    const bool primary = mac ? meta : ctrl;
+    NXRender::Modifiers mods;
+    mods.ctrl = ctrl; mods.shift = shift; mods.alt = alt; mods.meta = meta;
+    // Text is typed only by unmodified or Shift-only keys (Option too on macOS)
+    const bool typing = !ctrl && !meta && (!alt || mac);
+
     // The external-link prompt: Escape cancels, Enter opens
     if (!g_externalLinkPrompt.empty()) {
         if (key == NXRender::KeyCode::Enter) openExternally(g_externalLinkPrompt);
         if (key == NXRender::KeyCode::Enter || key == NXRender::KeyCode::Escape) g_externalLinkPrompt.clear();
         return;
     }
-    // Alert dialog intercepts keyboard
-    if (g_alertVisible) {
-        if (key == NXRender::KeyCode::Enter || key == NXRender::KeyCode::Escape) {
-            g_alertVisible = false;
-        }
-        return;
-    }
-    
     // An open drop-down takes the keys: arrows move, Enter picks, Escape closes
     if (g_selectPopup.isOpen()) {
-        NXRender::Modifiers mods;
-        mods.ctrl = ctrl; mods.shift = shift; mods.alt = alt; mods.meta = meta;
         std::string domKey = ZepraBrowser::domKeyFor(key, text, mods, repeat).key;
         if (alt && (domKey == "ArrowUp" || domKey == "ArrowDown")) domKey = "Enter";
         switch (g_selectPopup.key(domKey)) {
@@ -7635,343 +7679,55 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         }
         return;
     }
-
-    if (!g_addressFocused && findBarKey(key, text, ctrl, shift, alt)) return;
-    if (key == NXRender::KeyCode::F11) {   // the page cannot keep the user in full screen
-        toggleFullscreen();
+    // The context menu: Escape closes it, any other key closes it and goes on
+    if (auto& menu = g_mouseHandler.getContextMenu(); menu.visible) {
+        menu.hide();
+        if (key == NXRender::KeyCode::Escape) return;
+    }
+    // Alert dialog intercepts keyboard
+    if (g_alertVisible) {
+        if (key == NXRender::KeyCode::Enter || key == NXRender::KeyCode::Escape) g_alertVisible = false;
         return;
     }
 
-    // DevTools text fields (console input, Network filter) take the keys while focused
-    if (g_devTools.onKey(key, text, ctrl, shift, devToolsPage())) return;
+    if (!g_addressFocused && findBarKey(key, text, primary || ctrl, shift, alt)) return;
 
-    // The open panel: its search/home page field, Escape to close
-    if (!g_addressFocused && handlePanelKey(key, text, ctrl)) return;
+    // Shortcuts a page cannot cancel: new/close/switch tab, address bar, full screen, quit
+    if (shortcuts.dispatch(key, mods, repeat, Phase::PrePage)) return;
 
-    // Back / forward
-    if (alt && !ctrl && (key == NXRender::KeyCode::Left || key == NXRender::KeyCode::Right) &&
-        !g_addressFocused && !g_searchFocused) {
-        if (key == NXRender::KeyCode::Left) goBack(); else goForward();
-        return;
-    }
+    // DevTools text fields (console input, Network filter) and the open panel's field
+    if (g_devTools.onKey(key, text, primary, shift, devToolsPage())) return;
+    if (!g_addressFocused && handlePanelKey(key, text, primary)) return;
 
     // Then the page, while nothing in the browser's own UI has focus:
     // keydown/keypress, then typing into its focused field. A key the page
-    // canceled or its field used goes no further, except the shortcuts the
-    // browser keeps (new/close/switch tab, DevTools).
+    // canceled or its field used goes no further.
     if (!g_addressFocused && !g_searchFocused && !g_findFocused && g_panelField == PanelField::NoField &&
-        g_scriptContext && g_layoutRoot) {
+        !g_devTools.textInputFocused() && g_scriptContext && g_layoutRoot) {
         Zepra::WebCore::KeyResult result;
         if (key == NXRender::KeyCode::Unknown) {
             // Text without a key (IME, characters outside ASCII)
             result.consumed = g_scriptContext->insertText(text);
         } else {
-            NXRender::Modifiers mods;
-            mods.ctrl = ctrl; mods.shift = shift; mods.alt = alt; mods.meta = meta;
-            result = g_scriptContext->keyDown(ZepraBrowser::domKeyFor(key, text, mods, repeat), text);
+            result = g_scriptContext->keyDown(ZepraBrowser::domKeyFor(key, text, mods, repeat), typing ? text : "");
         }
-        if (result.canceled && !ctrl && !alt && !text.empty()) {
+        if (result.canceled && typing && !text.empty()) {
             if (Tab* tab = activeTab()) tab->pageTookTyping = true;
         }
         syncPageFocus();
         if (result.openPicker) openSelectPopup(g_scriptContext->focusedElement());
-        bool reserved = (ctrl && (key == NXRender::KeyCode::T || key == NXRender::KeyCode::W ||
-                                  key == NXRender::KeyCode::Tab)) ||
-                        key == NXRender::KeyCode::F12 || (ctrl && shift && key == NXRender::KeyCode::I);
-        if ((result.canceled || result.consumed) && !reserved) return;
+        if (result.canceled || result.consumed) return;
     }
 
-    if (key == NXRender::KeyCode::F3 || (ctrl && key == NXRender::KeyCode::G)) {
-        findStep(shift ? -1 : 1);
-        return;
-    }
-    // Escape also closes the find bar from the page
-    if (key == NXRender::KeyCode::Escape && g_findOpen && !g_addressFocused) {
-        closeFindBar();
-        return;
-    }
-
-    // Keyboard shortcuts (Ctrl+...)
-    if (ctrl) {
-        if (shift && key == NXRender::KeyCode::RightBracket) {
-            g_mediaControls.togglePipShortcut();
-            return;
-        } else if (key == NXRender::KeyCode::F) {
-            openFindBar();
-            return;
-        } else if (key == NXRender::KeyCode::Plus || key == NXRender::KeyCode::Equals) {
-            zoomPage(1);
-            return;
-        } else if (key == NXRender::KeyCode::Minus) {
-            zoomPage(-1);
-            return;
-        } else if (key == NXRender::KeyCode::Num0) {
-            zoomPage(0);
-            return;
-        } else if (key == NXRender::KeyCode::C || key == NXRender::KeyCode::X) {
-            // Ctrl+C copies (Ctrl+X cuts in the address bar): the address
-            // bar's text, a page field's selection, or the page's selection
-            bool cut = key == NXRender::KeyCode::X;
-            std::string text;
-            DOMElement* field = (g_addressFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
-            if (g_addressFocused) {
-                text = g_addressInput;
-                if (cut) {
-                    g_addressInput.clear();
-                    g_addressAllSelected = false;
-                }
-            } else if (field && Zepra::WebCore::isTextControl(field)) {
-                Zepra::WebCore::TextSelection sel = Zepra::WebCore::formControlSelection(field);
-                std::string value = Zepra::WebCore::formControlValue(field);
-                if (sel.end > sel.start && sel.end <= value.size()) text = value.substr(sel.start, sel.end - sel.start);
-                if (cut && !text.empty() && g_scriptContext) g_scriptContext->insertText("", "deleteByCut");
-            } else if (!cut) {
-                text = pageSelectionText();
-            }
-            if (!text.empty()) {
-                ZepraBrowser::Clipboard::instance().copy(text);
-                std::cout << "[Clipboard] Copied " << text.size() << " bytes" << std::endl;
-            }
-            return;
-        } else if (key == NXRender::KeyCode::V) {
-            // Ctrl+V - Paste from clipboard (native)
-            std::string clipboardText = ZepraBrowser::Clipboard::instance().paste();
-            
-            // Remove trailing newline
-            while (!clipboardText.empty() && (clipboardText.back() == '\n' || clipboardText.back() == '\r')) {
-                clipboardText.pop_back();
-            }
-            
-            if (!clipboardText.empty()) {
-                std::cout << "[Clipboard] Pasting: " << clipboardText.substr(0, 50) << "..." << std::endl;
-                
-                // Insert into active input field
-                if (g_addressFocused) {
-                    if (g_addressAllSelected) g_addressInput.clear();
-                    g_addressAllSelected = false;
-                    g_addressInput += clipboardText;
-                } else if (g_searchFocused) {
-                    (g_focusedBox ? g_focusedBox->text : g_searchQuery) += clipboardText;
-                } else if (g_devTools.textInputFocused()) {
-                    g_devTools.insertText(clipboardText);
-                } else if (g_scriptContext) {
-                    g_scriptContext->insertText(clipboardText, "insertFromPaste");
-                    syncPageFocus();
-                } else if (g_focusedBox) {
-                    g_focusedBox->text += clipboardText;
-                }
-                if (g_focusedBox && !g_addressFocused) syncBrowserTypedField(&g_focusedBox->text);
-            }
-            return;
-        } else if (key == NXRender::KeyCode::T) {
-            // Ctrl+T - New tab; Ctrl+Shift+T - the last closed one again
-            if (shift) reopenClosedTab();
-            else onNewTab();
-            return;
-        } else if (key == NXRender::KeyCode::W) {
-            // Ctrl+W - Close tab (always allowed — onCloseTab handles last-tab case)
-            onCloseTab(g_activeTabId);
-            return;
-        } else if (key == NXRender::KeyCode::Q) {
-            // Ctrl+Q - Quit (a clean exit: the next start doesn't offer to restore)
-            NXRender::requestQuit();
-            return;
-        } else if (key == NXRender::KeyCode::L) {
-            // Ctrl+L - Focus address bar
-            g_addressFocused = true;
-            g_searchFocused = false;
-            g_addressInput = g_displayUrl.empty() ? g_currentUrl : g_displayUrl;
-            if (g_addressInput == "zepra://start") g_addressInput.clear();
-            g_addressAllSelected = !g_addressInput.empty();
-            return;
-        }
-    }
-    
-    // Determine active input buffer
-    std::string* activeInput = nullptr;
+    // The address bar, or a field the browser types into itself
     if (g_addressFocused) {
-        activeInput = &g_addressInput;
-    } else if (g_searchFocused) {
-        // The start page's <input> shows its box's text, so type into that
-        activeInput = g_focusedBox ? &g_focusedBox->text : &g_searchQuery;
-    } else if (g_focusedBox && !g_scriptContext) {
-        // A page without scripts: its field keeps the text itself
-        activeInput = &g_focusedBox->text;
+        if (addressBarKey(key, text, primary, shift, alt, ctrl, mac)) return;
+    } else if (browserTypedFieldKey(key, text, typing)) {
+        return;
     }
-    
-    if (activeInput) {
-        // A selected address: editing keys replace it, moving keys just deselect
-        bool modifierOnly = key == NXRender::KeyCode::Shift || key == NXRender::KeyCode::Ctrl ||
-                            key == NXRender::KeyCode::Alt || key == NXRender::KeyCode::Meta ||
-                            key == NXRender::KeyCode::CapsLock || key == NXRender::KeyCode::NumLock ||
-                            (key == NXRender::KeyCode::Unknown && text.empty());
-        if (g_addressFocused && g_addressAllSelected && !modifierOnly && key != NXRender::KeyCode::Enter &&
-            key != NXRender::KeyCode::Escape) {
-            g_addressAllSelected = false;
-            if (key == NXRender::KeyCode::Backspace || key == NXRender::KeyCode::Delete || !text.empty() ||
-                key == NXRender::KeyCode::Space)
-                activeInput->clear();
-        }
-        if (key == NXRender::KeyCode::Enter) {
-            {
-                // Handle Enter key for specific inputs
-                if (g_addressFocused || g_searchFocused) {
-                    std::cout << "[KEY] Enter pressed - navigating to: " << *activeInput << std::endl;
-                    
-                    // Navigate
-                    onNavigate(*activeInput);
-                    
-                    // Just unfocus
-                    g_addressFocused = false;
-                    g_searchFocused = false;
-                } else if (g_focusedBox) {
-                    // Page input: Don't navigate! Just log or potentially submit form (future)
-                    std::cout << "[Page Input] Enter pressed: " << *activeInput << std::endl;
-                    // g_focusedBox->text is already updated
-                    g_focusedBox = nullptr; // Unfocus on Enter? Or keep focus? Keeping focus makes sense for mutilinea but for search box usually submits.
-                    // For now, just unfocus to indicate "done"
-                }
-                
-                return;
-            }
-        } else if (key == NXRender::KeyCode::Backspace) {
-            if (!activeInput->empty()) {
-                Zepra::WebCore::eraseLastCharacter(*activeInput);  // a whole UTF-8 character
-            }
-        } else if (key == NXRender::KeyCode::Escape) {
-            // Cancel editing
-            g_addressFocused = false;
-            g_searchFocused = false;
-            *activeInput = ""; // Clear the input buffer
-        } else if (!text.empty()) {
-            // Regular character input (includes space if text is " ")
-            *activeInput += text;
-        } else if (key == KeyCode::Space) { // Explicitly handle space if text.empty() doesn't cover it
-            *activeInput += " ";
-        }
-    }
-    // A field the browser types into itself (a page without scripts, the
-    // start page's search box) keeps its value in the DOM, which paints it
-    syncBrowserTypedField(activeInput);
-    // Global shortcuts (when no input focused)
-    if (ctrl && key == KeyCode::T) {
-        shift ? reopenClosedTab() : onNewTab();
-    } else if (ctrl && key == KeyCode::W) {
-        onCloseTab(g_activeTabId);
-    } else if (ctrl && key == KeyCode::Tab) {
-        // Ctrl+Tab - Switch to next tab
-        if (!g_tabs.empty()) {
-            int currentIdx = 0;
-            for (size_t i = 0; i < g_tabs.size(); i++) {
-                if (g_tabs[i].id == g_activeTabId) { currentIdx = i; break; }
-            }
-            int nextIdx = shift ? (currentIdx - 1 + g_tabs.size()) % g_tabs.size() 
-                                : (currentIdx + 1) % g_tabs.size();
-            onSelectTab(g_tabs[nextIdx].id);
-        }
-    } else if (ctrl && key == KeyCode::L) {
-        // Focus address bar
-        g_addressFocused = true;
-        g_searchFocused = false;
-        g_addressInput = (g_currentUrl == "zepra://start") ? "" : g_currentUrl;
-        g_addressAllSelected = !g_addressInput.empty();
-    } else if (ctrl && shift && key == KeyCode::B) {
-        // Ctrl+Shift+B - Show / hide the bookmarks bar
-        g_settings.showBookmarksBar = !g_settings.showBookmarksBar;
-        saveSettings();
-    } else if ((ctrl && key == KeyCode::B) || key == KeyCode::F2) {
-        // Ctrl+B / F2 - Show / hide the left rail
-        g_leftSidebarVisible = !g_leftSidebarVisible;
-        if (!g_leftSidebarVisible) closePanel();
-    } else if ((ctrl && shift && key == KeyCode::R) || (key == KeyCode::F5 && (ctrl || shift))) {
-        // Ctrl+Shift+R / Ctrl+F5 / Shift+F5 - Hard reload, skipping the cache
-        reload(true);
-    } else if (key == KeyCode::F5 || (ctrl && key == KeyCode::R)) {
-        // F5 / Ctrl+R - Reload (on the start page this re-reads its files)
-        reload(false);
-    } else if (key == KeyCode::F12 || (ctrl && shift && key == KeyCode::I) || (ctrl && key == KeyCode::I)) {
-        // F12 / Ctrl+Shift+I (Ctrl+I: legacy) - Toggle DevTools
-        g_devTools.toggle();
-    } else if (ctrl && shift && key == KeyCode::E) {
-        // Ctrl+Shift+E - DevTools on the Network panel (as in Firefox)
-        g_devTools.show();
-        g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Network);
-    } else if (ctrl && key == KeyCode::H) {
-        // Ctrl+H - History panel
-        g_leftSidebarVisible = true;
-        togglePanel(SidebarPanel::History);
-    } else if (ctrl && key == KeyCode::J) {
-        // Ctrl+J - Downloads panel
-        g_leftSidebarVisible = true;
-        togglePanel(SidebarPanel::Downloads);
-    } else if (ctrl && key == KeyCode::D) {
-        // Ctrl+D - Bookmark the current page (again: remove it)
-        toggleBookmarkForCurrentPage();
-    } else if (ctrl && key == KeyCode::A) {
-        // Select all: the address bar's text while it has focus, else the page's text
-        if (g_addressFocused) {
-            g_addressAllSelected = !g_addressInput.empty();
-        } else if (g_layoutRoot) {
-            selectAllPageText();
-            std::cout << "[Browser] Ctrl+A: selected " << pageSelectionText().size() << " bytes" << std::endl;
-        }
-    } else if (key == KeyCode::Space && !g_addressFocused && !g_searchFocused) {
-        // Space - Scroll down (when not in input)
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.scrollY += shift ? -100 : 100;
-                if (tab.scrollY < 0) tab.scrollY = 0;
-                if (g_layoutRoot) {
-                    float maxS = std::max(0.0f, pageHeight() - (pageViewportHeight()));
-                    if (tab.scrollY > maxS) tab.scrollY = maxS;
-                }
-                break;
-            }
-        }
-    } else if (key == KeyCode::PageDown) {
-        // Page Down - Scroll down by viewport
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                tab.scrollY += g_height - 100;
-                if (g_layoutRoot) {
-                    float maxS = std::max(0.0f, pageHeight() - (pageViewportHeight()));
-                    if (tab.scrollY > maxS) tab.scrollY = maxS;
-                }
-                break;
-            }
-        }
-    } else if (key == KeyCode::PageUp) {
-        // Page Up - Scroll up by viewport
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) { tab.scrollY = std::max(0.0f, tab.scrollY - g_height + 100); break; }
-        }
-    } else if (key == KeyCode::Home && ctrl) {
-        // Ctrl+Home - Scroll to top
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) { tab.scrollY = 0; break; }
-        }
-    } else if (key == KeyCode::End && ctrl) {
-        // Ctrl+End - Scroll to bottom
-        for (Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) {
-                if (g_layoutRoot) tab.scrollY = std::max(0.0f, pageHeight() - (pageViewportHeight()));
-                break;
-            }
-        }
-    } else if (key == KeyCode::Escape) {
-        // Close context menu first, then console
-        if (g_mouseHandler.getContextMenu().visible) {
-            g_mouseHandler.getContextMenu().hide();
-        } else if (g_devTools.pickerActive()) {
-            g_devTools.setPickerActive(false);
-        } else if (g_devTools.visible()) {
-            g_devTools.hide();
-        } else {
-            // Don't exit on Escape - just cancel any operation
-            g_addressFocused = false;
-            g_searchFocused = false;
-        }
-    }
+
+    if (shortcuts.dispatch(key, mods, repeat, Phase::PostPage)) return;
+    keyboardScroll(key, shift, primary, alt, ctrl, mac);
 }
 
 // ============================================================================
@@ -8180,6 +7936,7 @@ void handleNXEvent(const NXRender::Event& event) {
     } else if (event.isMouse()) {
         float x = event.mouse.x;
         float y = event.mouse.y;
+        g_mouseModifiers = event.mouse.modifiers;
         const float px = g_pageView.toPageX(x), py = g_pageView.toPageY(y);   // for the page
 
         // The media players' controls come first
@@ -8334,7 +8091,7 @@ void handleNXEvent(const NXRender::Event& event) {
              }
              if (handlePanelWheel(x, y, event.mouse.wheelDelta)) return;
              if (g_devTools.onMouseWheel(x, y, event.mouse.wheelDelta)) return;
-             if (event.mouse.modifiers.ctrl) {
+             if (event.mouse.modifiers.ctrl || (ZepraBrowser::Shortcuts::kMac && event.mouse.modifiers.meta)) {
                  zoomPage(event.mouse.wheelDelta > 0 ? 1 : -1);
                  return;
              }
