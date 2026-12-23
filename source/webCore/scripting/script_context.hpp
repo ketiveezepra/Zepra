@@ -106,6 +106,8 @@ struct FetchRequest {
     bool xhr = false;                ///< XMLHttpRequest rather than fetch()
     std::string initiator;           ///< the page's URL: whose request this is
     bool synchronous = false;        ///< a synchronous XHR: the main thread waits for it
+    std::string mode = "cors";       ///< fetch() RequestMode: cors, no-cors, same-origin, navigate
+    std::string credentials = "same-origin";   ///< omit, same-origin, include (XHR: withCredentials)
     /// Set when the page gives the request up (XMLHttpRequest.abort): a
     /// request that has not started yet is not sent
     std::shared_ptr<std::atomic<bool>> aborted;

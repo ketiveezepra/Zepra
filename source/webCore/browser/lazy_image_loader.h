@@ -144,6 +144,14 @@ public:
                                        std::function<bool()> wanted, std::function<void(ImageFetch)> done)>;
     void setFetcher(Fetcher fetcher) { fetcher_ = std::move(fetcher); }
 
+    /**
+     * @brief Whether the page in `tabId` may show the local file `url`
+     * (file:// images are read by the loader itself). Web pages may not;
+     * without a check every file:// image is refused.
+     */
+    using LocalFileCheck = std::function<bool(const std::string& url, int tabId)>;
+    void setLocalFileCheck(LocalFileCheck check) { localFileCheck_ = std::move(check); }
+
     /// GPU texture callbacks (main thread)
     using TextureCreator = std::function<uint32_t(int width, int height, const uint8_t* pixels)>;
     void setTextureCreator(TextureCreator creator) { textureCreator_ = std::move(creator); }
@@ -262,6 +270,7 @@ private:
     std::atomic<bool> running_{false};
 
     Fetcher fetcher_;
+    LocalFileCheck localFileCheck_;
     TextureCreator textureCreator_;
     TextureUpdater textureUpdater_;
     TextureDestroyer textureDestroyer_;

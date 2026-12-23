@@ -663,6 +663,11 @@ void LazyImageLoader::loadPending(const PendingImage& pending) {
         return;
     }
     if (url.compare(0, 7, "file://") == 0) {
+        // The scheme gate: a web page's <img src="file:///..."> reads nothing
+        if (!localFileCheck_ || !localFileCheck_(url, pending.tabId)) {
+            finishError(url, "Not allowed to load local resource", "[IMG: Blocked]", 0xFF6600);
+            return;
+        }
         std::string filePath = percentDecode(url.substr(7));
         std::ifstream file(filePath, std::ios::binary);
         if (!file.is_open()) {

@@ -606,3 +606,22 @@ if(NOT WIN32)
     target_link_libraries(http_cache_test pthread)
 endif()
 add_test(NAME HttpCacheTests COMMAND http_cache_test)
+
+# Release 1 security: URL resolution, origins, the scheme gate, mixed content,
+# forbidden headers, CORS, Referer/Origin, the address bar and error pages
+add_executable(security_policy_test security_policy_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
+target_include_directories(security_policy_test PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(security_policy_test networking GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(security_policy_test pthread)
+endif()
+add_test(NAME SecurityPolicyTests COMMAND security_policy_test)
+
+# The persistent cookie file (attributes kept, 0600, atomic) and the HSTS store
+add_executable(cookie_store_hsts_test cookie_store_hsts_test.cpp)
+target_link_libraries(cookie_store_hsts_test networking GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(cookie_store_hsts_test pthread)
+endif()
+add_test(NAME CookieStoreHstsTests COMMAND cookie_store_hsts_test)

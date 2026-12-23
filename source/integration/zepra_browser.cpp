@@ -111,6 +111,9 @@
 #include "zepra_log.hpp"
 #include "frame_scheduler.hpp"
 #include "http_cache_glue.hpp"
+#include "security_policy.hpp"
+#include "hsts_store.hpp"
+#include "idn.hpp"
 #include "nxgfx/canvas2d/canvas_context.h"
 #include "nxgfx/webgl/webgl_context.h"
 using namespace Zepra::WebCore;
@@ -228,6 +231,10 @@ struct NavigationPost {
 };
 /// `initiator`: the URL of the page whose link, form or script asks; empty for the user
 void onNavigate(const std::string& input, const NavigationPost* post = nullptr, const std::string& initiator = {});
+/// A navigation a page asked for (link, form, location.href): `absUrl` is
+/// already resolved; never treated as typed text, and refused for local and
+/// internal schemes from web pages (see Security::pageMayLoad)
+void navigateFromPage(const std::string& absUrl, const std::string& initiator, const NavigationPost* post = nullptr);
 static bool g_mouseDown = false;
 
 // X11 cursors
@@ -321,6 +328,8 @@ struct Tab {
     // flips the old token, so a late result is dropped
     uint64_t navigationId = 0;
     std::shared_ptr<std::atomic<bool>> loadCancel;
+    int securityState = 0;    // Security::SecurityState of the page shown (the lock icon)
+    bool showingErrorPage = false;  // the page is the browser's error page for `url`
     bool keepScrollOnCommit = false;  // a reload: the next page committed keeps scrollY
     
     // Deferred loading (for background tabs)
@@ -507,8 +516,14 @@ static struct PendingScriptNavigation {
     int tabId = -1;
     std::string initiator;   // the page the script is on
 } g_pendingScriptNavigation;
+// A mailto:/tel: link waiting for the user to allow opening another app
+static std::string g_externalLinkPrompt;
+static void paintExternalLinkPrompt();
+static bool handleExternalLinkPromptClick(float mx, float my);
 static void syncPageFocus();
-void openNewTab(const std::string& url, const NavigationPost* post = nullptr, const std::string& initiator = {});
+/// Opens a tab and loads `url` in it; `initiator` is the page that asked
+/// (target=_blank links and forms), empty for the browser's own requests
+void openNewTab(const std::string& url, const NavigationPost* post = nullptr, const std::string& initiator = "");
 
 // Loading commands (defined with the tab handlers)
 void stopLoading();
@@ -559,6 +574,8 @@ struct PageLoadResult {
     int tabId = 0;          // Tab that started the load
     uint64_t navigationId = 0;  // Tab::navigationId when it started
     std::string url;        // as requested
+    // Why it failed (no HTTP answer at all): the error page explains it
+    ZepraBrowser::Security::ErrorKind errorKind = ZepraBrowser::Security::ErrorKind::Other;
     std::string finalUrl;   // after redirects (a POST answered with 303 lands on a GET)
     std::string title;
     std::string content;
@@ -628,6 +645,8 @@ struct HttpResponse {
     std::string finalUrl;                                          // after redirects
     std::vector<std::pair<std::string, std::string>> headers;      // response headers
     size_t transferred = 0;                                        // bytes off the wire
+    Zepra::Networking::NetErrorKind errorKind{};   // NetErrorKind::None (X11 defines None) until no answer came
+    bool blocked = false;                                          // refused by the security policy
     Zepra::WebCore::ResourceResponseInfo details;                  // headers, timings, body preview (Network panel)
 };
 
@@ -639,23 +658,12 @@ struct HttpRequestOptions {
     Zepra::WebCore::ResourceKind kind = Zepra::WebCore::ResourceKind::Other;
     int tabId = -1;   // -1: the active tab
     std::string initiator;   // the page that asks, empty for the user: decides which cookies go with it
+    bool useCookies = true;  // false: a cross-origin fetch() without credentials:'include'
 };
 
 /// The initiator for requests of the page shown now; the browser's own pages act for the user
 static std::string pageInitiator() {
     return g_currentUrl.rfind("zepra:", 0) == 0 ? std::string() : g_currentUrl;
-}
-
-// Helper to configure client matching previous curl settings
-[[maybe_unused]] static NxHttpClient* createClient() {
-    NxHttpClientConfig config = {0};
-    config.connect_timeout_ms = 10000; // 10s
-    config.read_timeout_ms = 10000;
-    config.follow_redirects = true;
-    config.max_redirects = 10;
-    config.verify_ssl = false; // Match previous behavior
-    config.user_agent = Zepra::Networking::kUserAgent;
-    return nx_http_client_create(&config);
 }
 
 // Records every request of every tab into that tab's monitor. WebCore's
@@ -812,9 +820,56 @@ static void fillFromCache(HttpResponse& response, const ZepraBrowser::HttpCache:
     response.details.responseHeaders = stored.headers;
 }
 
-HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& options) {
+// What the security policy calls a request of each kind
+static ZepraBrowser::Security::RequestKind securityKind(Zepra::WebCore::ResourceKind kind) {
+    using K = Zepra::WebCore::ResourceKind;
+    using R = ZepraBrowser::Security::RequestKind;
+    switch (kind) {
+        case K::Document: return R::Navigation;
+        case K::Stylesheet: return R::Stylesheet;
+        case K::Script: return R::Script;
+        case K::Image: return R::Image;
+        case K::Font: return R::Font;
+        case K::Fetch: return R::Fetch;
+        case K::Xhr: return R::Xhr;
+        case K::Media: return R::Media;
+        default: return R::Other;
+    }
+}
+
+HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptions& options) {
     HttpResponse response;
     const bool logNet = ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net);
+    namespace Sec = ZepraBrowser::Security;
+
+    // A page's subresources: the scheme gate (no file:// or zepra:// from the
+    // web) and mixed content (an https page's http scripts are blocked, its
+    // images and media asked for over https). The page is the tab's.
+    std::string url = requestedUrl;
+    const Sec::RequestKind requestKind = securityKind(options.kind);
+    const int pageTab = options.tabId >= 0 ? options.tabId : g_activeTabId;
+    std::string pageUrl;
+    std::string blockedReason;
+    if (options.kind != Zepra::WebCore::ResourceKind::Document) {
+        pageUrl = options.initiator.empty() ? Sec::tabPage(pageTab) : options.initiator;
+        if (!pageUrl.empty()) {
+            if (!Sec::pageMayLoad(pageUrl, url, requestKind)) {
+                blockedReason = "Not allowed to load local resource: " + url;
+            } else {
+                switch (Sec::mixedContentCheck(pageUrl, url, requestKind)) {
+                    case Sec::MixedContent::Block:
+                        blockedReason = "Mixed content: the secure page asked for an insecure resource, " + url;
+                        Sec::noteMixedContent(pageTab);
+                        break;
+                    case Sec::MixedContent::Upgrade:
+                        url = Sec::upgradeToHttps(url);
+                        break;
+                    case Sec::MixedContent::Allow:
+                        break;
+                }
+            }
+        }
+    }
     
     if (logNet) std::cout << "[Browser] " << options.method << " " << url << std::endl;
     
@@ -825,6 +880,16 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
     info.kind = options.kind;
     const uint64_t recordId = g_tabNetworkRecorder.willSendRequest(info);
     const auto started = std::chrono::steady_clock::now();
+    if (!blockedReason.empty()) {
+        // Shown in the page's console the way other browsers report it
+        response.error = blockedReason;
+        response.blocked = true;
+        Zepra::WebCore::ResourceResponseInfo done;
+        done.error = blockedReason;
+        g_tabNetworkRecorder.didFinishRequest(recordId, done);
+        std::cerr << "[Security] " << blockedReason << std::endl;
+        return response;
+    }
     auto finish = [&]() {
         double elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         if (response.error.empty()) {
@@ -850,9 +915,11 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         return response;
     };
     
+#ifndef NDEBUG
     // ZEPRA_LOCAL_OVERRIDES="<url substring>=<file>;..." (debugging, like
     // DevTools local overrides): a matching request is answered from the file,
-    // e.g. an instrumented copy of a site's script
+    // e.g. an instrumented copy of a site's script. Debug builds only: in a
+    // release an environment variable must not be able to swap site code.
     if (const char* overrides = std::getenv("ZEPRA_LOCAL_OVERRIDES")) {
         std::stringstream list(overrides);
         std::string entry;
@@ -873,6 +940,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
             return finish();
         }
     }
+#endif
 
     // data: URLs carry their body (Reddit loads a module from one)
     if (url.compare(0, 5, "data:") == 0) {
@@ -963,13 +1031,18 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         config.maxRedirects = 10;
         config.verifySsl = true;  // reject untrusted or mismatched certificates
         config.userAgent = Zepra::Networking::kUserAgent;
-        config.useCookies = true;
+        config.useCookies = options.useCookies;
         config.cookieContext.initiator = options.initiator;
         config.cookieContext.topLevelNavigation = options.kind == Zepra::WebCore::ResourceKind::Document;
         
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(httpMethodFromString(options.method), url);
-        for (const auto& [name, value] : options.headers) request.setHeader(name, value);
+        std::vector<std::pair<std::string, std::string>> headers = options.headers;
+        Sec::applyInitiatorHeaders(headers, options.method,
+                                   options.kind == Zepra::WebCore::ResourceKind::Document ? options.initiator
+                                                                                         : pageUrl,
+                                   url, requestKind);
+        for (const auto& [name, value] : headers) request.setHeader(name, value);
         if (!request.hasHeader("Accept-Encoding")) request.setHeader("Accept-Encoding", acceptEncodingFor(options));
         if (cacheDisabled || (cacheable && HC::tabBypass(options.tabId))) {   // "Disable cache", hard reload
             request.setHeader("Cache-Control", "no-cache");
@@ -1000,6 +1073,7 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         if (netResponse.hasError()) {
             response.success = false;
             response.error = netResponse.error();
+            response.errorKind = netResponse.errorKind();
         } else {
             const auto& body = netResponse.body();
             response.data = std::string(body.begin(), body.end());
@@ -1180,53 +1254,6 @@ HttpResponse httpGet(const std::string& url,
 }
 
 
-// Binary fetch for images
-std::vector<uint8_t> httpGetBinary(const std::string& url) {
-    std::cout << "[Browser] fetching image: " << url << std::endl;
-    std::vector<uint8_t> data;
-    
-    // Check if file:// protocol
-    if (url.substr(0, 7) == "file://") {
-        std::string path = Zepra::Platform::fileUrlToPath(url);
-        
-        std::ifstream file(path, std::ios::binary);
-        if (file.is_open()) {
-            data = std::vector<uint8_t>((std::istreambuf_iterator<char>(file)),
-                                         std::istreambuf_iterator<char>());
-            std::cout << "[Browser] loaded local file " << data.size() << " bytes" << std::endl;
-        } else {
-             std::cerr << "[Browser] Failed to open local file: " << path << std::endl;
-        }
-        return data;
-    }
-    
-    try {
-        Zepra::Networking::HttpClientConfig config;
-        config.connectTimeoutMs = 10000;
-        config.readTimeoutMs = 30000;
-        config.followRedirects = true;
-        config.maxRedirects = 10;
-        config.verifySsl = true;
-        config.userAgent = Zepra::Networking::kUserAgent;
-        
-        Zepra::Networking::HttpClient client(config);
-        Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, url);
-        
-        auto response = client.send(request);
-        
-        if (response.isSuccess()) {
-            data = response.body();
-            if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net)) {
-                std::cout << "[Browser] fetched " << data.size() << " bytes for image" << std::endl;
-            }
-        }
-    } catch (...) {
-        // Return empty on error
-    }
-    
-    return data;
-}
-
 // Helper function to determine MIME type from file extension
 std::string getContentType(const std::string& path) {
     size_t dotPos = path.rfind('.');
@@ -1299,26 +1326,10 @@ std::string normalizeUrl(const std::string& input) {
     return url;
 }
 
+// The address bar's form of a URL: no userinfo, a lookalike international
+// host in its xn-- form (see Security::displayUrl)
 std::string getDisplayUrl(const std::string& url) {
-    // Clean URL for display in address bar
-    std::string display = url;
-    
-    // Remove trailing /index.html for cleaner display
-    if (display.length() > 11 && 
-        display.substr(display.length() - 11) == "/index.html") {
-        display = display.substr(0, display.length() - 10); // Keep one /
-    }
-    
-    // Remove trailing slash for display
-    if (!display.empty() && display.back() == '/' && display.length() > 1) {
-        // But keep it for root like http://example.com/
-        size_t slashCount = std::count(display.begin(), display.end(), '/');
-        if (slashCount > 3) {
-            display.pop_back();
-        }
-    }
-    
-    return display;
+    return ZepraBrowser::Security::displayUrl(url);
 }
 
 std::string extractTitle(const std::string& html) {
@@ -1411,114 +1422,18 @@ static void deferBoxModelLengths(ZepraBrowser::LayoutBox* box, const Zepra::WebC
     }
 }
 
-// RFC 3986 5.2.4 remove_dot_segments on the path of `url` (origin + path
-// [+ ?query][#fragment]): "chunks/../media/x.woff2" names "media/x.woff2"
-// (Vercel's fonts 404ed with the dots left in)
-static std::string removeDotSegments(const std::string& origin, const std::string& rest) {
-    size_t pathEnd = rest.find_first_of("?#");
-    std::string path = rest.substr(0, pathEnd);
-    std::string tail = pathEnd == std::string::npos ? "" : rest.substr(pathEnd);
-    if (path.find("/.") == std::string::npos) return origin + rest;
-    std::vector<std::string> out;
-    size_t i = 0;
-    bool trailingSlash = false;
-    while (i <= path.size()) {
-        size_t next = path.find('/', i);
-        if (next == std::string::npos) next = path.size();
-        std::string seg = path.substr(i, next - i);
-        bool last = next >= path.size();
-        if (seg == "..") {
-            if (out.size() > 1) out.pop_back();
-            trailingSlash = last;
-        } else if (seg == ".") {
-            trailingSlash = last;
-        } else if (!(i == 0 && seg.empty())) {
-            out.push_back(seg);
-            trailingSlash = false;
-        } else {
-            out.push_back("");  // the leading "/"
-        }
-        i = next + 1;
-    }
-    std::string result;
-    for (size_t k = 0; k < out.size(); k++) {
-        if (k > 0) result += '/';
-        result += out[k];
-    }
-    if (result.empty() || result[0] != '/') result = "/" + result;
-    if (trailingSlash && result.back() != '/') result += '/';
-    return origin + result + tail;
-}
-
-// URL resolution helper - resolve relative URLs against base URL
+// URL resolution: relative URLs against a base (Security::resolveUrl). The
+// start page's own files live on disk (user start dir, then resources/start).
 std::string resolveUrl(const std::string& base, const std::string& href) {
-    if (href.empty()) return "";
-    
-    // Already absolute
-    if (href.find("://") != std::string::npos) return href;
-    // data:, blob:, mailto: ... (a scheme is 2+ letters before ':'; "C:/x" is a path)
-    size_t colon = href.find(':');
-    if (colon >= 2 && colon != std::string::npos && href.find_first_of("/?#") > colon &&
-        std::all_of(href.begin(), href.begin() + colon, [](char c) {
-            return std::isalnum((unsigned char)c) || c == '+' || c == '-' || c == '.';
-        }))
-        return href;
-
-    bool protocolRelative = href.length() >= 2 && href[0] == '/' && href[1] == '/';
-
-    // The start page's own files live on disk (user start dir, then resources/start)
-    if (!protocolRelative && base.compare(0, 13, ZepraBrowser::UI::kStartPageUrl) == 0) {
-        std::string path = ZepraBrowser::UI::findStartPageFile(RESOURCE_PATH, href);
-        return (path.front() == '/' ? "file://" : "file:///") + path;
+    using ZepraBrowser::Security::hasScheme;
+    std::string trimmed = href;
+    while (!trimmed.empty() && static_cast<unsigned char>(trimmed.front()) <= 0x20) trimmed.erase(trimmed.begin());
+    if (!trimmed.empty() && !hasScheme(trimmed) && trimmed.rfind("//", 0) != 0 && trimmed[0] != '#' &&
+        base.compare(0, 13, ZepraBrowser::UI::kStartPageUrl) == 0) {
+        std::string path = ZepraBrowser::UI::findStartPageFile(RESOURCE_PATH, trimmed);
+        if (!path.empty()) return (path.front() == '/' ? "file://" : "file:///") + path;
     }
-
-    // Protocol-relative (//example.com/path)
-    if (protocolRelative) {
-        // Extract protocol from base
-        size_t protoEnd = base.find("://");
-        if (protoEnd != std::string::npos) {
-            return base.substr(0, protoEnd + 1) + href;
-        }
-        return "https:" + href;
-    }
-    
-    // Parse base URL
-    size_t protoEnd = base.find("://");
-    if (protoEnd == std::string::npos) return href;
-    
-    std::string protocol = base.substr(0, protoEnd + 3);  // "https://"
-    
-    size_t hostStart = protoEnd + 3;
-    size_t hostEnd = base.find('/', hostStart);
-    if (hostEnd == std::string::npos) hostEnd = base.length();
-    
-    std::string host = base.substr(hostStart, hostEnd - hostStart);
-    std::string origin = protocol + host;
-    
-    // Root-relative ("/path")
-    if (href[0] == '/') {
-        return removeDotSegments(origin, href);
-    }
-
-    // "#frag" and "?query" keep the base's path
-    std::string baseRest = base.substr(hostEnd);
-    if (href[0] == '#') {
-        return origin + baseRest.substr(0, baseRest.find('#')) + href;
-    }
-    if (href[0] == '?') {
-        return origin + baseRest.substr(0, baseRest.find_first_of("?#")) + href;
-    }
-
-    // Relative path - resolve against base directory
-    std::string basePath = baseRest.substr(0, baseRest.find_first_of("?#"));
-    size_t lastSlash = basePath.rfind('/');
-    if (lastSlash != std::string::npos) {
-        basePath = basePath.substr(0, lastSlash + 1);
-    } else {
-        basePath = "/";
-    }
-
-    return removeDotSegments(origin, basePath + href);
+    return ZepraBrowser::Security::resolveUrl(base, href);
 }
 
 // The page's @font-face fonts, downloaded in parallel before the first
@@ -2490,36 +2405,118 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     // as the page's script context holds this handler: a request still
     // queued when the page goes (closed, navigated, asleep) is not sent.
     auto pageAlive = std::make_shared<char>(0);
+    // Requests are judged by the page that made them (its origin), not by
+    // whatever the tab shows when they run
+    const std::string fetchPageUrl = g_currentUrl;
     g_scriptContext->setFetchHandler(
-        [pageTabId, pageAlive](const Zepra::WebCore::FetchRequest& request, Zepra::WebCore::FetchDone done) {
+        [pageTabId, pageAlive, fetchPageUrl](const Zepra::WebCore::FetchRequest& request, Zepra::WebCore::FetchDone done) {
+            namespace Sec = ZepraBrowser::Security;
+            auto fail = [&done](const std::string& why) {
+                Zepra::WebCore::FetchResponse response;
+                response.error = why;
+                done(std::move(response));
+            };
+            const std::string url = resolveUrl(fetchPageUrl, request.url);
+            if (url.empty()) return fail("Failed to fetch: invalid URL " + request.url);
+            const Sec::RequestKind kind = request.xhr ? Sec::RequestKind::Xhr : Sec::RequestKind::Fetch;
+            if (!Sec::pageMayLoad(fetchPageUrl, url, kind)) {
+                std::cerr << "[Security] blocked " << (request.xhr ? "XHR" : "fetch") << " of " << url << std::endl;
+                return fail("Failed to fetch: not allowed to load " + url);
+            }
+            const bool dataUrl = Sec::schemeOf(url) == "data";
+            const bool crossOrigin = !dataUrl && !Sec::sameOrigin(fetchPageUrl, url);
+            if (crossOrigin && request.mode == "same-origin") {
+                return fail("Failed to fetch: mode 'same-origin' does not allow " + url);
+            }
+            const bool noCors = request.mode == "no-cors";
+            const bool withCredentials =
+                request.credentials == "include" || (!crossOrigin && request.credentials != "omit");
+            const std::string pageOrigin = Sec::originOf(fetchPageUrl).serialize();
+
             HttpRequestOptions options;
             options.method = request.method;
-            options.headers = request.headers;
+            // Cookie, Host, Origin, Referer, Proxy-*, Sec-* are the browser's to set
+            options.headers = Sec::withoutForbiddenHeaders(request.headers);
             options.body = request.body;
             options.kind = request.xhr ? Zepra::WebCore::ResourceKind::Xhr : Zepra::WebCore::ResourceKind::Fetch;
             options.tabId = pageTabId;
-            options.initiator = request.initiator;
-            std::string url = resolveUrl(g_currentUrl, request.url);
+            options.initiator = request.initiator.empty() ? fetchPageUrl : request.initiator;
+            options.useCookies = withCredentials;
+            const bool simple = Sec::isSimpleCorsRequest(options.method, options.headers);
+            if (crossOrigin && noCors && !simple) {
+                return fail("Failed to fetch: mode 'no-cors' allows only simple requests");
+            }
+            const bool preflight = crossOrigin && !noCors && !simple;
+
             std::weak_ptr<char> alive = pageAlive;
             // A synchronous XHR holds the main thread: it goes first
             const auto priority = request.synchronous ? ZepraBrowser::FetchPool::Priority::High
                                                       : ZepraBrowser::FetchPool::Priority::Normal;
             fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority,
-                             [url, options, alive, aborted = request.aborted, done = std::move(done)]() mutable {
+                             [url, options, alive, aborted = request.aborted, done = std::move(done), crossOrigin,
+                              noCors, withCredentials, pageOrigin, preflight, fetchPageUrl]() mutable {
+                Zepra::WebCore::FetchResponse response;
                 if (alive.expired() || (aborted && aborted->load())) {
-                    Zepra::WebCore::FetchResponse response;
                     response.error = "Request cancelled";
                     done(std::move(response));
                     return;
                 }
+                if (preflight) {
+                    // CORS preflight: may this origin send this method and these headers?
+                    HttpRequestOptions check;
+                    check.method = "OPTIONS";
+                    check.kind = options.kind;
+                    check.tabId = options.tabId;
+                    check.initiator = options.initiator;
+                    check.useCookies = false;
+                    std::string names;
+                    for (const auto& [name, value] : options.headers) {
+                        std::vector<std::pair<std::string, std::string>> one{{name, value}};
+                        if (ZepraBrowser::Security::isSimpleCorsRequest("GET", one)) continue;
+                        std::string lowered = name;
+                        std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+                        names += (names.empty() ? "" : ",") + lowered;
+                    }
+                    check.headers.emplace_back("Access-Control-Request-Method", options.method);
+                    if (!names.empty()) check.headers.emplace_back("Access-Control-Request-Headers", names);
+                    HttpResponse answer = httpRequest(url, check);
+                    if (answer.statusCode < 200 || answer.statusCode >= 300 ||
+                        !ZepraBrowser::Security::preflightAllows(answer.headers, pageOrigin, withCredentials,
+                                                                 options.method, options.headers)) {
+                        std::cerr << "[Security] CORS preflight refused for " << url << " from " << pageOrigin
+                                  << std::endl;
+                        response.error = "CORS preflight for " + url + " did not allow the request";
+                        done(std::move(response));
+                        return;
+                    }
+                }
                 HttpResponse http = httpRequest(url, options);
-                Zepra::WebCore::FetchResponse response;
+                response.url = http.finalUrl.empty() ? url : http.finalUrl;
+                if (http.statusCode == 0) {
+                    response.error = http.error.empty() ? std::string("No response") : http.error;
+                    done(std::move(response));
+                    return;
+                }
+                // A redirect can leave the page's origin
+                const bool finalCrossOrigin = crossOrigin || (!ZepraBrowser::Security::sameOrigin(fetchPageUrl, response.url) &&
+                                                             ZepraBrowser::Security::schemeOf(response.url) != "data");
+                if (finalCrossOrigin && noCors) {
+                    // An opaque response: the page learns nothing about it
+                    response.url.clear();
+                    done(std::move(response));
+                    return;
+                }
+                if (finalCrossOrigin && !ZepraBrowser::Security::corsAllows(http.headers, pageOrigin, withCredentials)) {
+                    std::cerr << "[Security] CORS: " << response.url << " does not allow " << pageOrigin << std::endl;
+                    response.error = "CORS: " + response.url + " has no Access-Control-Allow-Origin for " + pageOrigin;
+                    response.url.clear();
+                    done(std::move(response));
+                    return;
+                }
                 response.status = http.statusCode;
                 response.statusText = http.statusText;
-                response.url = http.finalUrl.empty() ? url : http.finalUrl;
-                response.headers = http.headers;
+                response.headers = ZepraBrowser::Security::responseHeadersForScript(http.headers, finalCrossOrigin);
                 response.body = std::move(http.data);
-                response.error = http.statusCode == 0 ? http.error : std::string();
                 done(std::move(response));
             });
         });
@@ -2542,9 +2539,11 @@ static void commitPageLoad(int tabId, PageLoad& load) {
 
     // location.href = ..., assign/replace/reload load once the script task is
     // over; a fragment change or history.pushState only changes the address
-    g_scriptContext->setNavigationHandler([pageTabId](const Zepra::WebCore::NavigationRequest& request) {
+    g_scriptContext->setNavigationHandler([pageTabId, pageUrl = g_currentUrl](const Zepra::WebCore::NavigationRequest& request) {
         if (request.kind == Zepra::WebCore::NavigationKind::SameDocument) {
             if (pageTabId != g_activeTabId) return;
+            // pushState stays within the page's origin (the bindings check it too)
+            if (!ZepraBrowser::Security::sameOrigin(pageUrl, request.url)) return;
             g_currentUrl = request.url;
             g_displayUrl = getDisplayUrl(request.url);
             g_addressInput = g_displayUrl;
@@ -5639,9 +5638,21 @@ void renderTopBar() {
         gfx::border(lx, barTop, barW, barH, 1, 0x3A3F4A);
     }
 
-    // Shield / lock icon inside bar
-    bool isSecure = g_currentUrl.substr(0,5) == "https";
-    uint32_t lockCol = isSecure ? 0x34D399 : 0x9DA3AE;
+    // Shield / lock icon inside bar: the page's security state, not its URL prefix
+    int securityState = ZepraBrowser::Security::NoState;
+    if (Tab* tab = activeTab()) {
+        if (tab->securityState == ZepraBrowser::Security::Secure && ZepraBrowser::Security::tabHadMixedContent(tab->id))
+            tab->securityState = ZepraBrowser::Security::Mixed;
+        securityState = tab->securityState;
+    }
+    uint32_t lockCol = 0x9DA3AE;
+    switch (securityState) {
+        case ZepraBrowser::Security::Secure: lockCol = 0x34D399; break;
+        case ZepraBrowser::Security::Mixed: lockCol = 0xF5B841; break;
+        case ZepraBrowser::Security::Insecure: lockCol = 0xC9A0A0; break;
+        case ZepraBrowser::Security::CertError: lockCol = 0xEF4444; break;
+        default: break;
+    }
     svg("shield.svg", lx + 6, barTop + 5, 20, lockCol);
 
     // URL / placeholder text
@@ -5651,9 +5662,14 @@ void renderTopBar() {
     } else if (g_currentUrl.empty() || g_currentUrl == "zepra://start") {
         urlText = "Search or type a URL";
     } else {
-        urlText = g_currentUrl;
+        urlText = getDisplayUrl(g_currentUrl);
     }
-    if (urlText.length() > 70) urlText = urlText.substr(0, 68) + "...";
+    if (urlText.length() > 70) {
+        // Cut on a character boundary (UTF-8 hosts and paths)
+        size_t cut = 68;
+        while (cut > 0 && (static_cast<unsigned char>(urlText[cut]) & 0xC0) == 0x80) --cut;
+        urlText = urlText.substr(0, cut) + "...";
+    }
     uint32_t urlCol = g_addressFocused ? 0xE8E9EA :
                       (g_currentUrl.empty() || g_currentUrl == "zepra://start") ? 0x555B66 : 0xCDD1D8;
     text(urlText, lx + 32, barTop + barH / 2 + 5, urlCol, 12.0f);
@@ -5812,6 +5828,39 @@ static bool tabPlaysMedia(Tab& tab) {
         if (entry.media && !entry.media->paused() && !entry.media->ended()) return true;
     }
     return false;
+}
+
+// ----------------------------------------------------------------------------
+// Cookies and HSTS in the profile
+// ----------------------------------------------------------------------------
+
+static std::string cookieFilePath() { return ZepraBrowser::UserData::profileDir() + "/cookies.txt"; }
+static std::string hstsFilePath() { return ZepraBrowser::UserData::profileDir() + "/hsts.txt"; }
+static uint64_t g_savedCookieChanges = 0;
+static uint64_t g_savedHstsChanges = 0;
+
+static void loadNetworkState() {
+    auto& cookies = Zepra::Networking::getCookieManager();
+    cookies.setStore(std::make_unique<Zepra::Networking::FileCookieStore>(cookieFilePath()));
+    g_savedCookieChanges = cookies.changeCount();
+    auto& hsts = Zepra::Networking::getHstsStore();
+    hsts.load(hstsFilePath());
+    g_savedHstsChanges = hsts.changeCount();
+}
+
+// Writes the cookie jar and the HSTS hosts when they changed: at most every
+// 30 s while browsing, and at exit (`force`)
+static void saveNetworkState(bool force) {
+    static double lastSaveMs = 0;
+    const double now = steadyMs();
+    if (!force && now - lastSaveMs < 30000) return;
+    lastSaveMs = now;
+    auto& cookies = Zepra::Networking::getCookieManager();
+    uint64_t cookieChanges = cookies.changeCount();
+    if (cookieChanges != g_savedCookieChanges && cookies.saveToDisk()) g_savedCookieChanges = cookieChanges;
+    auto& hsts = Zepra::Networking::getHstsStore();
+    uint64_t hstsChanges = hsts.changeCount();
+    if (hstsChanges != g_savedHstsChanges && hsts.save(hstsFilePath())) g_savedHstsChanges = hstsChanges;
 }
 
 // Main render
@@ -6014,6 +6063,17 @@ void render() {
                 continue;
             }
             if (result.error.empty()) recordHistoryVisit(result.url, result.title);
+            // The page's origin for its subresources, and the lock icon
+            loadTab->showingErrorPage = !result.error.empty();
+            if (result.error.empty()) {
+                ZepraBrowser::Security::setTabPage(loadTab->id, result.url);
+                loadTab->securityState = ZepraBrowser::Security::securityStateFor(result.url, false);
+            } else {
+                ZepraBrowser::Security::setTabPage(loadTab->id, "");
+                loadTab->securityState = result.errorKind == ZepraBrowser::Security::ErrorKind::Certificate
+                                             ? ZepraBrowser::Security::CertError
+                                             : ZepraBrowser::Security::NoState;
+            }
             if (loadTab->id != g_activeTabId) {
                 // The page globals belong to the active tab; load this one when it is selected
                 loadTab->pendingLoad = true;
@@ -6104,8 +6164,18 @@ void render() {
                 }
                 std::cout << "[Browser] Async load complete: " << loadedUrl << " (" << loadedContent.size() << " bytes)" << std::endl;
             } else {
-                g_pageContent = "";
                 std::cerr << "[Browser] Async load error: " << loadedError << std::endl;
+#ifdef USE_WEBCORE
+                // The browser's error page, with Try Again and Go Back
+                std::string errorHtml = ZepraBrowser::Security::buildErrorPageHtml(result.errorKind, loadedUrl, loadedError);
+                g_pageContent = errorHtml;
+                g_pageTitle = extractTitle(errorHtml);
+                result.title = g_pageTitle;
+                g_loadError.clear();
+                parseWithWebCore(errorHtml);
+#else
+                g_pageContent = "";
+#endif
             }
         
             // Update tab state (the page's scripts may have moved the URL
@@ -6199,19 +6269,21 @@ void render() {
     Zepra::WebCore::flushLocalStorage();
     freeClosedPages();
     returnFreedMemory();
+    // Cookies and HSTS hosts that changed (at most every 30 s)
+    saveNetworkState(false);
     // A form submitted during the last script task
     if (!g_pendingSubmission.url.empty()) {
         PendingSubmission submission = std::move(g_pendingSubmission);
         g_pendingSubmission = {};
         const NavigationPost* post = submission.isPost ? &submission.post : nullptr;
         if (submission.newTab) openNewTab(submission.url, post, submission.initiator);
-        else if (submission.tabId == g_activeTabId) onNavigate(submission.url, post, submission.initiator);
+        else if (submission.tabId == g_activeTabId) navigateFromPage(submission.url, submission.initiator, post);
     }
     // A navigation a script asked for during the last script task
     if (!g_pendingScriptNavigation.url.empty()) {
         PendingScriptNavigation navigation = std::move(g_pendingScriptNavigation);
         g_pendingScriptNavigation = {};
-        if (navigation.tabId == g_activeTabId) onNavigate(navigation.url, nullptr, navigation.initiator);
+        if (navigation.tabId == g_activeTabId) navigateFromPage(navigation.url, navigation.initiator);
     }
 
     // === LAZY IMAGE LOADER POLL ===
@@ -6468,6 +6540,9 @@ void render() {
         }
     }
     
+    // "Open in another app?" for a mailto:/tel: link the page followed
+    paintExternalLinkPrompt();
+
     // ===========================================================================
     // Alert/Confirm Modal Dialog Overlay
     // ===========================================================================
@@ -6630,130 +6705,18 @@ static void renderFrame() {
 // SMART URL PARSING
 // ============================================================================
 
+// Typed text as a URL to load, or a search (Security::fixupUserInput):
+// paths and "~/..." are local files (only the user can type those),
+// "localhost:3000", IPv4 and "host:port/path" are http, domains are https
 std::string parseSmartUrl(const std::string& input) {
-    if (input.empty()) return "zepra://start";
-    
-    std::string trimmed = input;
-    size_t start = trimmed.find_first_not_of(" \t\n\r");
-    size_t end = trimmed.find_last_not_of(" \t\n\r");
-    if (start != std::string::npos && end != std::string::npos) {
-        trimmed = trimmed.substr(start, end - start + 1);
-    }
-    
-    // file:// protocol
-    if (trimmed.find("file://") == 0) return trimmed;
-    
-    // Absolute path (starts with / or ~)
-    if (!trimmed.empty() && (trimmed[0] == '/' || trimmed[0] == '~')) {
-        return "file://" + trimmed;
-    }
-    
-    // Already has protocol
-    if (trimmed.find("://") != std::string::npos) {
-        return trimmed;
-    }
-    
-    // Internal protocols
-    if (trimmed.find("zepra://") == 0) return trimmed;
-    
-    // Check if it looks like a LOCAL FILE PATH (has file extension)
-    // Common file extensions that indicate a file, not a domain
-    static const std::vector<std::string> fileExtensions = {
-        ".html", ".htm", ".css", ".js", ".json", ".xml", ".txt", ".md",
-        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
-        ".pdf", ".zip", ".tar", ".gz", ".mp3", ".mp4", ".webm",
-        ".c", ".cpp", ".h", ".hpp", ".py", ".rs", ".go"
-    };
-    
-    // Check if it ends with a file extension (after the last dot)
-    size_t lastDot = trimmed.rfind('.');
-    size_t lastSlash = trimmed.rfind('/');
-    bool hasFileExtension = false;
-    
-    if (lastDot != std::string::npos) {
-        // Make sure the dot is after the last slash (part of filename, not directory)
-        if (lastSlash == std::string::npos || lastDot > lastSlash) {
-            std::string ext = trimmed.substr(lastDot);
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-            for (const auto& fe : fileExtensions) {
-                if (ext == fe) {
-                    hasFileExtension = true;
-                    break;
-                }
-            }
-        }
-    }
-    
-    // If it has a file extension and contains a slash, it's likely a relative path
-    // Examples: "kernel/syscalls.html", "docs/index.html", "../style.css"
-    if (hasFileExtension && (trimmed.find('/') != std::string::npos || trimmed.find("..") == 0)) {
-        // Treat as relative file path - resolve against current working directory
-        char cwdBuf[4096];
-        char* cwd = getcwd(cwdBuf, sizeof(cwdBuf));
-        if (cwd) {
-            std::string sep(1, Zepra::Platform::pathSeparator());
-            std::string fullPath = std::string(cwd) + sep + trimmed;
-            // Check if file exists
-            std::ifstream f(fullPath);
-            if (f.good()) {
-                return "file://" + fullPath;
-            }
-        }
-        // Also check common documentation paths
-        std::string homeDir = Zepra::Platform::getHomeDirectory();
-        std::string sep(1, Zepra::Platform::pathSeparator());
-        std::vector<std::string> searchPaths;
-        if (!homeDir.empty()) {
-            searchPaths.push_back(homeDir + sep + "Documents" + sep + "NEOLYXOS" + sep + "neolyx-os" + sep + "docs" + sep);
-            searchPaths.push_back(homeDir + sep + "Documents" + sep + "NEOLYXOS" + sep + "neolyx-os" + sep);
-        }
-        for (const auto& base : searchPaths) {
-            std::string testPath = base + trimmed;
-            std::ifstream f(testPath);
-            if (f.good()) {
-                return "file://" + testPath;
-            }
-        }
-    }
-    
-    // localhost or IP with port (localhost:9050, 127.0.0.1:5565, 192.168.1.1:8080)
-    size_t colonPos = trimmed.find(':');
-    if (colonPos != std::string::npos) {
-        std::string beforeColon = trimmed.substr(0, colonPos);
-        std::string afterColon = trimmed.substr(colonPos + 1);
-        
-        // Check if port is numeric
-        bool isPort = !afterColon.empty() && 
-                      std::all_of(afterColon.begin(), afterColon.end(), ::isdigit);
-        
-        if (isPort) {
-            // localhost:PORT or IP:PORT
-            return "http://" + trimmed;
-        }
-    }
-    
-    // Check if it looks like a REAL domain (not just any string with a dot)
-    // Real domains have at least 2 parts separated by dots (e.g., google.com)
-    // And the TLD part should NOT be a file extension
-    bool hasDot = trimmed.find('.') != std::string::npos;
-    bool hasSpaces = trimmed.find(' ') != std::string::npos;
-    bool hasSlash = trimmed.find('/') != std::string::npos;
-    
-    if (hasDot && !hasSpaces && !hasFileExtension) {
-        // Additional check: if it has a slash before the dot, it's probably a path
-        size_t firstDot = trimmed.find('.');
-        size_t firstSlash = trimmed.find('/');
-        if (firstSlash != std::string::npos && firstSlash < firstDot) {
-            // Path like "kernel/syscalls.html" - but we already checked extension
-            // Fallthrough to search
-        } else {
-            // Treat as domain - browser will try to fetch it
-            return "https://" + trimmed;
-        }
-    }
-    
-    // Otherwise, it's a search query
-    return getSearchUrl(trimmed);
+    bool blank = std::all_of(input.begin(), input.end(), [](unsigned char c) { return c <= 0x20; });
+    if (blank) return ZepraBrowser::UI::kStartPageUrl;
+    std::string url = ZepraBrowser::Security::fixupUserInput(input, Zepra::Platform::getHomeDirectory());
+    if (!url.empty()) return url;
+    std::string query = input;
+    while (!query.empty() && static_cast<unsigned char>(query.front()) <= 0x20) query.erase(query.begin());
+    while (!query.empty() && static_cast<unsigned char>(query.back()) <= 0x20) query.pop_back();
+    return getSearchUrl(query);
 }
 
 // ============================================================================
@@ -6780,6 +6743,17 @@ static void saveActiveTabState() {
 
 // Opens a tab, makes it active and loads url in it
 void openNewTab(const std::string& url, const NavigationPost* post, const std::string& initiator) {
+    // A page may not open a tab on a URL it may not navigate to
+    if (!initiator.empty() && !ZepraBrowser::Security::pageMayLoad(initiator, url,
+                                                                  ZepraBrowser::Security::RequestKind::Navigation)) {
+        std::cerr << "[Security] blocked a new tab for " << url << " from " << initiator << std::endl;
+        return;
+    }
+    const std::string scheme = ZepraBrowser::Security::schemeOf(url);
+    if (!initiator.empty() && (scheme == "mailto" || scheme == "tel" || scheme == "javascript")) {
+        navigateFromPage(url, initiator, post);   // no tab: an external app, or script in the page
+        return;
+    }
     saveActiveTabState();
 
     Tab tab;
@@ -6801,7 +6775,8 @@ void openNewTab(const std::string& url, const NavigationPost* post, const std::s
     g_focusedBox = nullptr;
     Zepra::WebCore::interactionState() = {};
 
-    onNavigate(url, post, initiator);
+    if (initiator.empty()) onNavigate(url, post);
+    else navigateFromPage(url, initiator, post);
 }
 
 void onNewTab() {
@@ -6852,6 +6827,7 @@ void onCloseTab(int tabId) {
     g_pageLoads.erase(tabId);
     g_pageResources.erase(tabId);
     ZepraBrowser::HttpCache::setTabBypass(tabId, false);
+    ZepraBrowser::Security::forgetTab(tabId);
     // The images only this tab showed are freed once no box shows them (released above)
     if (g_activeTabId != tabId) {
         trimImageTextures(true);
@@ -6984,9 +6960,20 @@ static uint64_t beginTabNavigation(Tab& tab) {
     return ++tab.navigationId;
 }
 
+static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker);
+
+// A navigation: typed text, bookmarks, history and the toolbar (no
+// initiator), or the browser acting for a page (`initiator`). Pages' own
+// links, forms and scripts go through navigateFromPage.
 void onNavigate(const std::string& input, const NavigationPost* post, const std::string& initiator) {
-    // Parse the input intelligently
-    std::string url = parseSmartUrl(input);
+    navigateTab(parseSmartUrl(input), post, initiator);
+}
+
+// Loads `url` in the active tab. `initiator` is the page that asked (empty:
+// the user): it sends the Referer/Origin and decides the SameSite cookies.
+static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker) {
+    // The browser's own pages act for the user (see pageInitiator)
+    const std::string initiator = asker.rfind("zepra:", 0) == 0 ? std::string() : asker;
     clearPageSelection();
 
     if (url == kRestoreSessionUrl) {
@@ -7008,6 +6995,8 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
     }
     // What's New is a local HTML page
     if (url == kWhatsNewUrl) url = whatsNewFileUrl();
+    // Userinfo is never sent from the address bar (and pages' links lose it)
+    if (ZepraBrowser::Security::hasUserinfo(url)) url = ZepraBrowser::Security::withoutUserinfo(url);
     
     // The browser's own pages open as panels
     {
@@ -7039,6 +7028,9 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
         if (Tab* t = activeTab()) {
             noteNavigation(*t, url);
             beginTabNavigation(*t);   // a load still under way in the tab is dropped
+            t->showingErrorPage = false;
+            t->securityState = ZepraBrowser::Security::NoState;
+            ZepraBrowser::Security::setTabPage(t->id, url);
         }
         g_currentUrl = url;
         g_displayUrl = "";
@@ -7111,25 +7103,17 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
             // Stopped, or another navigation started, before it began
             if (cancelled && cancelled->load()) return;
             HttpResponse resp;
+            HttpRequestOptions options;
+            options.kind = Zepra::WebCore::ResourceKind::Document;
+            options.tabId = tabId;
+            options.initiator = initiator;
             if (postData) {
-                HttpRequestOptions options;
                 options.method = "POST";
-                options.kind = Zepra::WebCore::ResourceKind::Document;
-                options.tabId = tabId;
-                options.initiator = initiator;
                 options.body = postData->body;
                 options.headers.emplace_back("Content-Type", postData->contentType);
-                resp = httpRequest(url, options);
             } else if (revalidateDocument) {
-                HttpRequestOptions options;
-                options.kind = Zepra::WebCore::ResourceKind::Document;
-                options.tabId = tabId;
-                options.initiator = initiator;
-                options.headers.emplace_back("Cache-Control", "max-age=0");
-                resp = httpRequest(url, options);
-            } else {
-                resp = httpGet(url, Zepra::WebCore::ResourceKind::Document, tabId, initiator);
             }
+            resp = httpRequest(url, options);
             
             // Prepare data
             std::string pendingTitle;
@@ -7158,7 +7142,7 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
                     }
                 }
             } else {
-                pendingError = resp.error;
+                pendingError = resp.error.empty() ? std::string("The page could not be loaded") : resp.error;
             }
             
             // Store results atomically
@@ -7172,6 +7156,18 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
                 result.title = std::move(pendingTitle);
                 result.content = std::move(pendingContent);
                 result.error = std::move(pendingError);
+                {
+                    using NK = Zepra::Networking::NetErrorKind;
+                    using EK = ZepraBrowser::Security::ErrorKind;
+                    switch (resp.errorKind) {
+                        case NK::Dns: result.errorKind = EK::Dns; break;
+                        case NK::Connect: result.errorKind = EK::Connect; break;
+                        case NK::Timeout: result.errorKind = EK::Timeout; break;
+                        case NK::Tls: result.errorKind = EK::Tls; break;
+                        case NK::Certificate: result.errorKind = EK::Certificate; break;
+                        default: result.errorKind = resp.blocked ? EK::Blocked : EK::Other; break;
+                    }
+                }
                 if (success && !postData) {
                     std::string disposition;
                     for (const auto& [name, value] : resp.headers) {
@@ -7197,6 +7193,181 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
             NXRender::wake();
         });
     }
+}
+
+// ============================================================================
+// PAGE-INITIATED NAVIGATION
+// ============================================================================
+
+// The document's base URL: its first <base href>, resolved against the page URL
+static std::string documentBaseUrl() {
+#ifdef USE_WEBCORE
+    if (g_document) {
+        for (DOMElement* base : g_document->getElementsByTagName("base")) {
+            std::string href = base->getAttribute("href");
+            if (href.empty()) continue;
+            std::string resolved = ZepraBrowser::Security::resolveUrl(g_currentUrl, href);
+            // A base may not point the page's links at a privileged scheme
+            if (!resolved.empty() && !ZepraBrowser::Security::isPrivilegedScheme(resolved) &&
+                ZepraBrowser::Security::schemeOf(resolved) != "javascript" &&
+                ZepraBrowser::Security::schemeOf(resolved) != "data") {
+                return resolved;
+            }
+            break;
+        }
+    }
+#endif
+    return g_currentUrl;
+}
+
+// Scrolls the active page to the element a #fragment names (an id, or an
+// <a name>); "#" and "#top" go to the top. False when nothing matches.
+static bool scrollToFragment(const std::string& fragment) {
+#ifdef USE_WEBCORE
+    Tab* tab = activeTab();
+    if (!tab) return false;
+    if (fragment.empty() || strcasecmp(fragment.c_str(), "top") == 0) {
+        tab->scrollY = 0;
+        return true;
+    }
+    if (!g_document || !g_layoutRoot) return false;
+    DOMElement* target = g_document->getElementById(fragment);
+    if (!target) {
+        for (DOMElement* anchor : g_document->getElementsByTagName("a")) {
+            if (anchor->getAttribute("name") == fragment) {
+                target = anchor;
+                break;
+            }
+        }
+    }
+    if (!target) return false;
+    Zepra::WebCore::PageGeometry* geometry = pageGeometry();
+    Zepra::WebCore::ElementGeometry box = geometry->elementGeometry(target, false);
+    if (!box.hasBox) return false;
+    geometry->scrollTo(0, geometry->scrollY() + box.bounds().y);
+    return true;
+#else
+    (void)fragment;
+    return false;
+#endif
+}
+
+// A javascript: URL from a link or location: its code runs in the page, and
+// nothing navigates
+static void runJavascriptUrl(const std::string& url, const std::string& initiator) {
+#ifdef USE_WEBCORE
+    if (!g_scriptContext || initiator != g_currentUrl) return;
+    std::string code;
+    const std::string raw = url.substr(url.find(':') + 1);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        auto hex = [](char c) {
+            return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                                  : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        };
+        if (raw[i] == '%' && i + 2 < raw.size() && hex(raw[i + 1]) >= 0 && hex(raw[i + 2]) >= 0) {
+            code += static_cast<char>(hex(raw[i + 1]) * 16 + hex(raw[i + 2]));
+            i += 2;
+        } else {
+            code += raw[i];
+        }
+    }
+    if (!code.empty()) g_scriptContext->evaluate(code, "javascript:");
+#else
+    (void)url;
+    (void)initiator;
+#endif
+}
+
+void navigateFromPage(const std::string& absUrl, const std::string& initiator, const NavigationPost* post) {
+    namespace Sec = ZepraBrowser::Security;
+    const std::string scheme = Sec::schemeOf(absUrl);
+    if (scheme.empty()) return;
+    if (scheme == "javascript") {
+        runJavascriptUrl(absUrl, initiator);
+        return;
+    }
+    if (scheme == "mailto" || scheme == "tel") {
+        // Another application opens it, once the user says so
+        g_externalLinkPrompt = absUrl;
+        return;
+    }
+    if (!Sec::pageMayLoad(initiator, absUrl, Sec::RequestKind::Navigation)) {
+        std::cerr << "[Security] " << initiator << " may not navigate to " << absUrl << std::endl;
+#ifdef USE_WEBCORE
+        if (g_scriptContext && initiator == g_currentUrl) {
+            Zepra::WebCore::ConsoleMessage message;
+            message.level = "error";
+            message.text = "Not allowed to load local resource: " + absUrl;
+            if (Tab* tab = activeTab()) tab->logConsole(message);
+        }
+#endif
+        return;
+    }
+    // A link to #fragment of the page itself scrolls; nothing loads. A new
+    // tab (no document yet) still loads its page.
+    bool pageShown = false;
+#ifdef USE_WEBCORE
+    pageShown = g_document != nullptr;
+#endif
+    if (!post && pageShown && Sec::withoutFragment(absUrl) == Sec::withoutFragment(g_currentUrl) &&
+        absUrl.find('#') != std::string::npos) {
+        scrollToFragment(Sec::fragmentOf(absUrl));
+        if (absUrl != g_currentUrl) {
+            if (Tab* tab = activeTab()) {
+                if (tab->backStack.empty() || tab->backStack.back() != tab->url) tab->backStack.push_back(tab->url);
+                tab->forwardStack.clear();
+                tab->url = absUrl;
+            }
+            g_currentUrl = absUrl;
+            g_displayUrl = getDisplayUrl(absUrl);
+            if (!g_addressFocused) g_addressInput = g_displayUrl;
+#ifdef USE_WEBCORE
+            if (g_scriptContext) g_scriptContext->setPageUrl(absUrl);
+#endif
+        }
+        return;
+    }
+    navigateTab(absUrl, post, initiator);
+}
+
+// The "open in another app" prompt for mailto:/tel: links (drawn over the page)
+static void paintExternalLinkPrompt() {
+    if (g_externalLinkPrompt.empty()) return;
+    const float w = 440, h = 150;
+    const float x = (g_width - w) / 2, y = (g_height - h) / 3;
+    gfx::rect(0, 0, g_width, g_height, 0x00000066);
+    gfx::rrect(x, y, w, h, 12, g_theme.bg_secondary);
+    gfx::border(x, y, w, h, 1, g_theme.border);
+    const std::string scheme = ZepraBrowser::Security::schemeOf(g_externalLinkPrompt);
+    text(scheme == "tel" ? "Call this number with another app?" : "Open this email link in another app?",
+         x + 20, y + 34, g_theme.text_primary, 14.0f);
+    std::string target = g_externalLinkPrompt.substr(g_externalLinkPrompt.find(':') + 1);
+    target = target.substr(0, target.find('?'));
+    if (target.size() > 48) {
+        size_t cut = 48;
+        while (cut > 0 && (static_cast<unsigned char>(target[cut]) & 0xC0) == 0x80) --cut;
+        target = target.substr(0, cut) + "...";
+    }
+    text(target, x + 20, y + 62, g_theme.text_secondary, 13.0f);
+    const float bw = 96, bh = 32, by = y + h - bh - 18;
+    const float openX = x + w - bw - 20, cancelX = openX - bw - 12;
+    bool overCancel = hit(cancelX, by, bw, bh), overOpen = hit(openX, by, bw, bh);
+    gfx::rrect(cancelX, by, bw, bh, 6, overCancel ? g_theme.bg_elevated : g_theme.bg_tertiary);
+    text("Cancel", cancelX + 26, by + 21, g_theme.text_primary, 13.0f);
+    gfx::rrect(openX, by, bw, bh, 6, g_theme.accent);
+    text("Open", openX + 32, by + 21, 0xFFFFFF, 13.0f);
+    if (overCancel || overOpen) g_uiHoverHand = true;
+}
+
+// A click while the prompt shows: Open hands the link to the desktop, anything else cancels
+static bool handleExternalLinkPromptClick(float mx, float my) {
+    if (g_externalLinkPrompt.empty()) return false;
+    const float w = 440, h = 150;
+    const float x = (g_width - w) / 2, y = (g_height - h) / 3;
+    const float bw = 96, bh = 32, by = y + h - bh - 18, openX = x + w - bw - 20;
+    if (mx >= openX && mx <= openX + bw && my >= by && my <= by + bh) openExternally(g_externalLinkPrompt);
+    g_externalLinkPrompt.clear();
+    return true;
 }
 
 // ============================================================================
@@ -7305,43 +7476,43 @@ bool followLinkAt(float mx, float my, float pressX, float pressY) {
         auto inside = [&](float x, float y) {
             return x >= linkBox.x && x <= linkBox.x + linkBox.w && y >= linkBox.y && y <= linkBox.y + linkBox.h;
         };
-        if (inside(mx, my) && inside(pressX, pressY)) {
-            // Clicked on a link!
-            std::cout << "[Browser] Link clicked: " << linkBox.href 
-                      << " (target=" << linkBox.target << ")" << std::endl;
-            
-            // Navigate to link href
-            std::string targetUrl = linkBox.href;
-            
-            // Handle relative URLs
-            if (!targetUrl.empty() && targetUrl[0] == '/') {
-                // Convert relative to absolute using current URL base
-                size_t pos = g_currentUrl.find("://");
-                if (pos != std::string::npos) {
-                    size_t slashPos = g_currentUrl.find('/', pos + 3);
-                    targetUrl = g_currentUrl.substr(0, slashPos) + targetUrl;
-                }
+        if (!inside(mx, my) || !inside(pressX, pressY)) continue;
+
+        // The error page's own buttons (only on a page the browser generated)
+        Tab* tab = activeTab();
+        if (tab && tab->showingErrorPage) {
+            if (linkBox.href == ZepraBrowser::Security::kErrorRetryUrl) {
+                reload(false);
+                return true;
             }
-            
-            if (!targetUrl.empty()) {
-                // Check target attribute
-                if (linkBox.target == "_blank") {
-                    // Open in new tab
-                    std::cout << "[Browser] Opening in new tab: " << targetUrl << std::endl;
-                    openNewTab(targetUrl, nullptr, pageInitiator());
-                } else {
-                    // Open in same window (default or _self)
-                    onNavigate(targetUrl, nullptr, pageInitiator());
-                }
+            if (linkBox.href == ZepraBrowser::Security::kErrorBackUrl) {
+                if (canGoBack()) goBack();
+                else onNavigate(ZepraBrowser::UI::kStartPageUrl);
+                return true;
             }
-            return true;
         }
+
+        // Resolved against the document's base URL (<base href>, else the page's)
+        std::string targetUrl = resolveUrl(documentBaseUrl(), linkBox.href);
+        if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net)) {
+            std::cout << "[Browser] link " << targetUrl << " (target=" << linkBox.target << ")" << std::endl;
+        }
+        if (targetUrl.empty()) return true;   // nothing to go to (an href relative to about:blank)
+        const std::string initiator = g_currentUrl;
+        if (strcasecmp(linkBox.target.c_str(), "_blank") == 0 &&
+            ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
+            openNewTab(targetUrl, nullptr, initiator);
+        } else {
+            navigateFromPage(targetUrl, initiator);
+        }
+        return true;
     }
     return false;
 }
 #endif
 
 void handleClick(float mx, float my) {
+    if (handleExternalLinkPromptClick(mx, my)) return;
     // Alert dialog intercepts all clicks
     if (g_alertVisible) {
         g_alertVisible = false;
@@ -7437,6 +7608,12 @@ static void syncBrowserTypedField(const std::string* buffer) {
 void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, bool shift,
                     bool alt = false, bool meta = false, bool repeat = false) {
     
+    // The external-link prompt: Escape cancels, Enter opens
+    if (!g_externalLinkPrompt.empty()) {
+        if (key == NXRender::KeyCode::Enter) openExternally(g_externalLinkPrompt);
+        if (key == NXRender::KeyCode::Enter || key == NXRender::KeyCode::Escape) g_externalLinkPrompt.clear();
+        return;
+    }
     // Alert dialog intercepts keyboard
     if (g_alertVisible) {
         if (key == NXRender::KeyCode::Enter || key == NXRender::KeyCode::Escape) {
@@ -8333,6 +8510,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         cacheConfig.diskDir = ZepraBrowser::UserData::profileDir() + "/cache/http";
         ZepraBrowser::HttpCache::configure(cacheConfig);
     }
+    // Cookies and HSTS hosts live in the profile (both files 0600)
+    loadNetworkState();
 
     // Initialize NXRender (creates Window & GL Context)
     std::cout << "[Init] Creating NXRender window..." << std::flush;
@@ -8551,6 +8730,12 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
             done(std::move(fetch));
         });
     });
+    // file:// images only for local pages and the browser's own (Security::pageMayLoad)
+    ZepraBrowser::g_lazyImageLoader.setLocalFileCheck([](const std::string& url, int tabId) {
+        std::string page = ZepraBrowser::Security::tabPage(tabId >= 0 ? tabId : g_activeTabId);
+        return !page.empty() &&
+               ZepraBrowser::Security::pageMayLoad(page, url, ZepraBrowser::Security::RequestKind::Image);
+    });
     Zepra::WebCore::setNetworkRecorder(&g_tabNetworkRecorder);  // before any loader thread runs
     ZepraBrowser::g_lazyImageLoader.start(ZepraBrowser::LazyImageLoader::defaultThreadCount());
 
@@ -8566,6 +8751,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << "[Session] Saved (clean exit)" << std::endl;
     saveHistoryNow();
     Zepra::WebCore::flushLocalStorage(true);
+    saveNetworkState(true);
 
     // Cleanup: the pages go first, while everything they use still exists.
     // Left to the end of the program, globals and statics are destroyed in

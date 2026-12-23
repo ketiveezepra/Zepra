@@ -117,6 +117,15 @@ jobs:
       - name: HTTP and image cache tests
         run: ctest --test-dir build/test -R HttpCacheTests --output-on-failure
 
+      # Scheme gate, CORS, forbidden headers, Referer/Origin, URL resolution,
+      # the address bar, error pages; the cookie file and the HSTS store
+      - name: Security policy tests
+        run: ctest --test-dir build/test -R "SecurityPolicyTests|CookieStoreHstsTests|CookiePolicyTests" --output-on-failure
+
+      # No source file may turn TLS certificate verification off
+      - name: TLS verification check
+        run: tools/ci_security_grep.sh
+
   # ============================================================================
   # Linux — Debug with AddressSanitizer and UndefinedBehaviorSanitizer
   # Release builds hid a crash on every DNS lookup, use-after-frees in the focus
@@ -155,6 +164,7 @@ jobs:
         run: >
           cmake --build build --parallel $(nproc) -- -k 0
           nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests
+          security_policy_test cookie_store_hsts_test
           webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests
           webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests
           webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests
@@ -172,6 +182,7 @@ jobs:
           set -e
           cd build/bin
           for t in nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests \
+                   security_policy_test cookie_store_hsts_test \
                    webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests \
                    webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests \
                    webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests \

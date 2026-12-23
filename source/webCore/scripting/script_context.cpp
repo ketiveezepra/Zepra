@@ -73,7 +73,9 @@ public:
 private:
     static Zepra::Runtime::ExecutionLimits limits() {
         Zepra::Runtime::ExecutionLimits l;
-        l.maxExecutionTime = std::chrono::seconds(10);
+        // One script run holds the UI thread (the browser's chrome too): a
+        // runaway loop is stopped after 3 s
+        l.maxExecutionTime = std::chrono::seconds(3);
         l.maxMemoryGrowthBytes = size_t(1024) * 1024 * 1024;  // 1 GB per run
         l.maxHeapBytes = SIZE_MAX;  // heap counters are not maintained; RSS growth is
         return l;

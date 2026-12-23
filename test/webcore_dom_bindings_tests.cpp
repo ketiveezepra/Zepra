@@ -836,7 +836,9 @@ TEST(WebStorage, Origins) {
     EXPECT_EQ(storageOriginOf("https://user:pw@example.com/"), "https://example.com");
     EXPECT_EQ(storageOriginOf("http://[::1]:8000/"), "http://[::1]:8000");
     EXPECT_EQ(storageOriginOf("http://[::1]/"), "http://[::1]");
-    EXPECT_EQ(storageOriginOf("file:///home/a/page.html"), "file://");
+    EXPECT_EQ(storageOriginOf("file:///home/a/page.html"), "file:///home/a/page.html");
+    EXPECT_EQ(storageOriginOf("file:///home/a/page.html?x#y"), "file:///home/a/page.html");
+    EXPECT_NE(storageOriginOf("file:///home/a/other.html"), storageOriginOf("file:///home/a/page.html"));
     EXPECT_EQ(storageOriginOf("zepra://start"), "zepra://start");
     EXPECT_EQ(storageOriginOf("about:blank"), "");
     EXPECT_EQ(storageOriginOf("data:text/html,hi"), "");

@@ -9,6 +9,11 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -33,8 +38,14 @@ std::string profileDir() {
     } else {
         dir = homeDir() + "/.config/zepra";
     }
-    std::error_code ec;
-    fs::create_directories(dir, ec);
+    // History, cookies and site data: the profile is the user's alone (0700)
+    static std::string secured;
+    if (secured != dir) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+        if (!ec) secured = dir;
+    }
     return dir;
 }
 
@@ -91,12 +102,32 @@ bool writeFileAtomic(const std::string& path, const std::string& text) {
     fs::path target(path);
     if (target.has_parent_path()) fs::create_directories(target.parent_path(), ec);
     std::string temp = path + ".tmp";
+#ifdef _WIN32
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out << text;
         if (!out.flush()) return false;
     }
+#else
+    {
+        // Created readable by the user only (history, bookmarks, settings)
+        int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        ::fchmod(fd, 0600);
+        size_t off = 0;
+        while (off < text.size()) {
+            ssize_t n = ::write(fd, text.data() + off, text.size() - off);
+            if (n <= 0) {
+                ::close(fd);
+                fs::remove(temp, ec);
+                return false;
+            }
+            off += static_cast<size_t>(n);
+        }
+        ::close(fd);
+    }
+#endif
     fs::rename(temp, target, ec);
     if (ec) {
         fs::remove(temp, ec);

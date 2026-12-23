@@ -307,6 +307,8 @@ FetchRequest toFetchRequest(const RequestData& data) {
     req.method = data.method;
     req.headers = data.headers;
     if (data.hasBody) req.body = data.body;
+    req.mode = data.mode;
+    req.credentials = data.credentials;
     return req;
 }
 
@@ -662,6 +664,8 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 return Value::undefined();
             });
             method("setRequestHeader", 2, [state](Context*, const std::vector<Value>& args) -> Value {
+                // Forbidden names (Cookie, Host, Origin, Referer, Proxy-*, Sec-*) are
+                // dropped by the browser's fetch handler before anything is sent
                 if (args.size() >= 2) state->requestHeaders.emplace_back(args[0].toString(), args[1].toString());
                 return Value::undefined();
             });
@@ -677,6 +681,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 req.xhr = true;
                 req.initiator = pageUrl_;
                 req.synchronous = !state->async;
+                req.credentials = xhr->get("withCredentials").toBoolean() ? "include" : "same-origin";
                 req.aborted = state->aborted = std::make_shared<std::atomic<bool>>(false);
                 if (!args.empty() && !args[0].isNullOrUndefined() && req.method != "GET" && req.method != "HEAD") {
                     std::string contentType;
@@ -692,9 +697,10 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 fireXhrEvent(vm_, xhr, "loadstart", 0);
                 startFetch(id, true, req);
                 if (!state->async) {
-                    // Synchronous XHR: wait for the handler here, then settle in place
+                    // Synchronous XHR: wait for the handler here, then settle in
+                    // place. The UI thread waits with it, so not for long.
                     FetchResponse response;
-                    if (!waitForFetch(id, response, 30000)) {
+                    if (!waitForFetch(id, response, 5000)) {
                         response = FetchResponse{};
                         response.error = "Synchronous request timed out";
                     }

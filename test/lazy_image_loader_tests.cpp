@@ -53,6 +53,8 @@ protected:
                                             ::testing::UnitTest::GetInstance()->current_test_info()->name());
         fs::create_directories(dir_);
         loader_.setTextureCreator([this](int, int, const uint8_t*) { return ++textures_; });
+        // The images are local files: without a check the loader refuses them
+        loader_.setLocalFileCheck([](const std::string&, int) { return true; });
     }
     void TearDown() override {
         loader_.stop();
