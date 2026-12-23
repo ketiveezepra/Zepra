@@ -21,7 +21,7 @@ NeolyxOS (a C++ runtime and a few kernel and SDK additions).
 | Toolchain file, `ZEPRA_TARGET_NEOLYXOS`, feature switches | Done | `cmake/toolchains/neolyxos-x86_64.cmake` (`neolyxos.cmake` includes it), `cmake/neolyx/ZepraFeatures.cmake` |
 | Linker script for C++ apps | Done, link-tested with the host toolchain | `cmake/neolyx/zepra_nxapp.ld` |
 | ELF checker, app bundle generator | Done, tested | `tools/neolyx/check_elf.sh`, `tools/neolyx/package_app.sh` |
-| OS isolation lint | Done (83 files allowlisted, the list only shrinks) | `tools/neolyx/check_os_isolation.sh` |
+| OS isolation lint | Done (70 files allowlisted, the list only shrinks) | `tools/neolyx/check_os_isolation.sh` |
 | The browser itself (HTML, CSS, JS) on NeolyxOS | **Not yet** | see "Next steps in Zepra" |
 
 What runs on NeolyxOS once phase 2 item N1 exists: `zepra-soft-smoke` (installed
