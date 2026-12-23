@@ -308,17 +308,9 @@ static bool handleChromeClick(float mx, float my) {
 // Text helpers
 // ---------------------------------------------------------------------------
 
-/// The string cut (at a UTF-8 boundary) with ".." so it fits maxW
+/// The string cut (at a UTF-8 boundary, by measured width) with ".." so it fits maxW
 static std::string fitText(const std::string& s, float maxW, float size) {
-    if (maxW <= 0) return "";
-    if (textWidth(s, size) <= maxW) return s;
-    std::string cut = s;
-    while (!cut.empty()) {
-        do { cut.pop_back(); } while (!cut.empty() && ((unsigned char)cut.back() & 0xC0) == 0x80);
-        if (!cut.empty() && ((unsigned char)cut.back() & 0xC0) == 0xC0) cut.pop_back();
-        if (textWidth(cut + "..", size) <= maxW) return cut + "..";
-    }
-    return "";
+    return ZepraBrowser::TextFit::fit(s, maxW, [size](const std::string& t) { return textWidth(t, size); });
 }
 
 static std::string displayTitle(const std::string& rawTitle, const std::string& url) {
@@ -488,17 +480,8 @@ static void panelTextField(float x, float y, float w, PanelField field, const st
     if (focused && (g_cursorBlink++ / 30) % 2 == 0) gfx::rect(value.empty() ? x + 10 : tx + 1, y + 7, 1.5f, 16, PanelColor::text);
 }
 
-// A round "letter" icon for a site
-static void siteIcon(float x, float y, const std::string& url) {
-    std::string host = UD::hostOf(url);
-    if (host.rfind("www.", 0) == 0) host = host.substr(4);
-    uint32_t h = 0;
-    for (char c : host) h = h * 31 + (unsigned char)c;
-    static const uint32_t colors[] = {0x8B5CF6, 0xEC4899, 0x3B82F6, 0x10B981, 0xF59E0B, 0xEF4444, 0x14B8A6, 0x6366F1};
-    gfx::circle(x + 12, y + 12, 12, colors[h % 8]);
-    std::string letter = host.empty() ? "#" : std::string(1, (char)std::toupper((unsigned char)host[0]));
-    text(letter, x + 12 - textWidth(letter, 12.0f) / 2, y + 16.5f, 0xFFFFFF, 12.0f);
-}
+// A site's icon (its favicon, else a round letter icon), 24px
+static void siteIcon(float x, float y, const std::string& url) { drawSiteIcon(url, x, y, 24); }
 
 // A list row: icon, title, a second line, and a remove button on hover. Returns the row height.
 static float panelRow(float x, float y, float w, const std::string& url, const std::string& title,
@@ -1304,11 +1287,14 @@ static void renderBookmarksBar() {
         bool over = chromeButton(x, y, w, h, [url]() { onNavigate(url); });
         g_bookmarkChips.push_back({x, y, w, h, url});
         gfx::rrect(x, y, w, h, 12, 0xFFFFFF, over ? 110 : 45);
-        std::string host = UD::hostOf(b.url);
-        if (host.rfind("www.", 0) == 0) host = host.substr(4);
-        gfx::circle(x + 13, y + 12, 7, PanelColor::accent);
-        std::string letter = host.empty() ? "#" : std::string(1, (char)std::toupper((unsigned char)host[0]));
-        text(letter, x + 13 - textWidth(letter, 9.0f) / 2, y + 15.5f, 0xFFFFFF, 9.0f);
+        if (!drawFavicon(b.url, x + 6, y + 5, 14)) {
+            std::string host = UD::hostOf(b.url);
+            if (host.rfind("www.", 0) == 0) host = host.substr(4);
+            gfx::circle(x + 13, y + 12, 7, PanelColor::accent);
+            std::string letter = host.empty() ? "#" : host.substr(0, ZepraBrowser::TextFit::nextBoundary(host, 0));
+            if (letter.size() == 1) letter[0] = (char)std::toupper((unsigned char)letter[0]);
+            text(letter, x + 13 - textWidth(letter, 9.0f) / 2, y + 15.5f, 0xFFFFFF, 9.0f);
+        }
         text(title, x + 26, y + 16.5f, 0x2A2233, 12.0f);
         x += w + 6;
     }

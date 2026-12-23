@@ -109,6 +109,8 @@
 #include "address_suggest.hpp"
 #include "shortcuts.hpp"
 #include "context_menu_builder.hpp"
+#include "favicons.hpp"
+#include "text_fit.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "version.h"
@@ -251,16 +253,29 @@ static bool g_currentCursorIsHand = false;
 static std::string g_hoverUrl = "";
 static const char* g_crash_url = nullptr;  // Last URL for crash context
 
-// Resources: browser icons, by file name (SVG text; drawn through the SVG texture cache)
+// Resources: browser icons, by file name (SVG text; drawn through the SVG
+// texture cache). Read from <resources>/icons on first use; a missing one is
+// remembered as "" (warned about once) so it is not looked for every frame.
 static std::unordered_map<std::string, std::string> g_icons;
 
-static bool loadIcon(const std::string& name, const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return false;
-    std::stringstream text;
-    text << file.rdbuf();
-    g_icons[name] = text.str();
-    return true;
+static const std::string& iconSource(const std::string& name) {
+    auto it = g_icons.find(name);
+    if (it != g_icons.end()) return it->second;
+    std::string svgText;
+    // Plain file names only: an icon name never leaves the icons folder
+    const bool plainName = !name.empty() && name.find('/') == std::string::npos &&
+                           name.find('\\') == std::string::npos && name.find("..") == std::string::npos;
+    if (plainName) {
+        std::ifstream file(std::string(RESOURCE_PATH) + "/icons/" + name, std::ios::binary);
+        if (file) {
+            std::stringstream text;
+            text << file.rdbuf();
+            svgText = text.str();
+            if (svgText.size() > (1u << 20)) svgText.clear();   // not an icon
+        }
+    }
+    if (svgText.empty()) std::cerr << "[Icons] missing icon: " << name << " (in " << RESOURCE_PATH << "/icons)" << std::endl;
+    return g_icons.emplace(name, std::move(svgText)).first->second;
 }
 
 // ============================================================================
@@ -4834,8 +4849,8 @@ static ZepraBrowser::DevTools::Page devToolsPage() {
 
 // Browser icons: white and currentColor paint take the tint
 void svg(const std::string& name, float x, float y, float sz, uint32_t c) {
-    auto it = g_icons.find(name);
-    if (it != g_icons.end()) gfx::svgImage("icon:" + name, it->second, x, y, sz, sz, c, true);
+    const std::string& source = iconSource(name);
+    if (!source.empty()) gfx::svgImage("icon:" + name, source, x, y, sz, sz, c, true);
 }
 
 // ============================================================================
@@ -5365,6 +5380,7 @@ static std::vector<std::string> g_recentPages;  // Last 10 visited URLs
 
 std::string parseSmartUrl(const std::string& input);
 static float g_findWidth = 0;   // the page width find in page last looked at
+#include "../UI/browser/favicon_view.hpp"
 #include "../UI/browser/browser_panels.hpp"
 #include "../UI/browser/page_text_selection.hpp"
 #include "../UI/browser/site_panel.hpp"
@@ -5373,6 +5389,7 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/find_bar.hpp"
 #include "../UI/browser/address_bar.hpp"
 static DOMElement* pageFocusedElement();
+#include "../UI/browser/tab_strip.hpp"
 #include "../UI/browser/top_navigation.hpp"
 
 // The context menus and the app menu (browser_menus.hpp, included before handleKeyPress)
@@ -5380,342 +5397,6 @@ static void renderBrowserMenu();
 static bool menuTakesPress(float mx, float my);
 static bool browserMenuKey(NXRender::KeyCode key, const std::string& text);
 
-#if 0 // Old UI implementation extracted to UI/browser/top_navigation.hpp
-// Tab Item
-void renderTab(const Tab& tab, float x, float y, float w, bool active) {
-    bool hover = hit(x, y, w, TAB_HEIGHT - 4);
-    
-    if (active) {
-        gfx::rrect(x, y + 4, w, TAB_HEIGHT - 4, 8, g_theme.bg_tertiary);
-    } else if (hover) {
-        gfx::rrect(x, y + 4, w, TAB_HEIGHT - 4, 8, g_theme.bg_elevated, 180);
-    }
-    
-    // Title
-    text(tab.title, x + 12, y + 24, active ? g_theme.text_primary : g_theme.text_secondary);
-    
-    // Close button
-    float closeX = x + w - 24;
-    if (hit(closeX, y + 10, 16, 16)) {
-        gfx::rrect(closeX, y + 10, 16, 16, 4, g_theme.bg_elevated);
-    }
-    svg("close.svg", closeX, y + 10, 16, g_theme.text_secondary);
-}
-
-// Tab Bar
-void renderTabBar() {
-    gfx::rect(0, 0, g_width, TAB_HEIGHT, g_theme.bg_secondary);
-    
-    float x = g_sidebarVisible ? SIDEBAR_WIDTH + 8 : 50;
-    float tabW = 180;
-    
-    for (const Tab& tab : g_tabs) {
-        if (x > g_width - 100) break;
-        renderTab(tab, x, 0, tabW, tab.id == g_activeTabId);
-        x += tabW + 4;
-    }
-    
-    // New tab button
-    bool addHover = hit(x, 6, 28, 28);
-    gfx::rrect(x, 6, 28, 28, 6, addHover ? g_theme.bg_elevated : g_theme.bg_tertiary);
-    svg("plus.svg", x + 6, 10, 16, g_theme.text_primary);
-}
-
-// Navigation Bar
-void renderNavBar() {
-    float y = TAB_HEIGHT;
-    gfx::rect(0, y, g_width, NAV_HEIGHT, g_theme.bg_secondary);
-    
-    float x = g_sidebarVisible ? SIDEBAR_WIDTH + 12 : 12;
-    
-    // Sidebar toggle
-    bool sbHover = hit(x, y + 10, 28, 28);
-    gfx::rrect(x, y + 10, 28, 28, 4, sbHover ? g_theme.bg_elevated : g_theme.bg_tertiary);
-    svg("sidebar.svg", x + 4, y + 14, 20, g_sidebarVisible ? g_theme.accent : g_theme.text_primary);
-    x += 36;
-    
-    // Back
-    gfx::rrect(x, y + 10, 28, 28, 4, g_theme.bg_tertiary);
-    svg("arrow-back.svg", x + 6, y + 14, 16, g_theme.text_secondary);
-    x += 36;
-    
-    // Forward
-    gfx::rrect(x, y + 10, 28, 28, 4, g_theme.bg_tertiary);
-    svg("arrow-forward.svg", x + 6, y + 14, 16, g_theme.text_secondary);
-    x += 36;
-    
-    // Refresh
-    bool refHover = hit(x, y + 10, 28, 28);
-    gfx::rrect(x, y + 10, 28, 28, 4, refHover ? g_theme.bg_elevated : g_theme.bg_tertiary);
-    svg("refresh.svg", x + 4, y + 12, 20, g_theme.text_primary);
-    x += 44;
-    
-    // Address Bar
-    float barW = g_width - x - 100;
-    bool addrHover = hit(x, y + 8, barW, 32);
-    gfx::rrect(x, y + 8, barW, 32, 8, g_addressFocused ? g_theme.bg_elevated : g_theme.bg_tertiary);
-    if (g_addressFocused) {
-        gfx::border(x, y + 8, barW, 32, 2, g_theme.accent);
-    }
-    
-    // URL text - show input buffer when focused, otherwise show current URL
-    std::string displayText;
-    uint32_t displayColor;
-    
-    if (g_addressFocused) {
-        // Show input buffer when editing
-        displayText = g_addressInput;
-        displayColor = g_theme.text_primary;
-    } else if (g_currentUrl == "zepra://start" || g_currentUrl.empty()) {
-        displayText = "Search or enter address";
-        displayColor = g_theme.text_placeholder;
-    } else {
-        displayText = g_currentUrl;
-        displayColor = g_theme.text_secondary;
-    }
-    
-    // Check if browsing local file
-    bool isLocalFile = (g_currentUrl.substr(0, 7) == "file://");
-    
-    // Security/file icon - show folder icon for local files
-    if (isLocalFile) {
-        svg("folder.svg", x + 8, y + 12, 24, 0xFFA500);  // Orange for local file
-    } else {
-        svg("shield.svg", x + 8, y + 12, 24, g_theme.success);  // Green for secure
-    }
-    
-    text(displayText, x + 38, y + 28, displayColor);
-    
-    // Local file indicator tooltip on hover
-    if (isLocalFile && addrHover) {
-        // Draw tooltip above address bar
-        std::string tooltip = "Browsing local file";
-        float tooltipW = textWidth(tooltip) + 16;
-        float tooltipX = x + barW / 2 - tooltipW / 2;
-        float tooltipY = y - 28;
-        
-        gfx::rrect(tooltipX, tooltipY, tooltipW, 24, 6, 0x333333);
-        text(tooltip, tooltipX + 8, tooltipY + 17, 0xFFFFFF, 12.0f);
-    }
-    
-    // Cursor when focused
-    if (g_addressFocused) {
-        g_cursorBlink++;
-        if ((g_cursorBlink / 30) % 2 == 0) {  // Blink every ~0.5s at 60fps
-            float cursorX = x + 38 + textWidth(g_addressInput);
-            gfx::rect(cursorX, y + 14, 2, 20, g_theme.text_primary);
-        }
-    }
-    
-    // Right buttons
-    float rightX = g_width - 80;
-    
-    // Downloads
-    bool dlHover = hit(rightX, y + 10, 28, 28);
-    gfx::rrect(rightX, y + 10, 28, 28, 4, dlHover ? g_theme.bg_elevated : g_theme.bg_tertiary);
-    svg("download.svg", rightX + 4, y + 12, 20, g_theme.text_primary);
-    rightX += 36;
-    
-    // Menu
-    gfx::rrect(rightX, y + 10, 28, 28, 4, g_theme.bg_tertiary);
-    svg("menu.svg", rightX + 4, y + 12, 20, g_theme.text_primary);
-}
-
-// ============================================================================
-// SAFARI-STYLE UNIFIED TOP BAR
-// ============================================================================
-
-void renderTopBar() {
-    float W = g_width;
-    float sidebarOff = getSidebarOffset();
-
-    // =========================================================
-    // ROW 1: Tab Strip  (y=0 .. TAB_STRIP_H)
-    // =========================================================
-    // Background - dark chrome like Chromium
-    gfx::rect(0, 0, W, TAB_STRIP_H, 0x23272E);
-
-    float tabX = sidebarOff + 8;
-    float tabY = 4;
-    float tabH = TAB_STRIP_H - 6;   // ~30px tall tabs
-    float tabMaxW = 200.0f;
-
-    // Render each tab chip
-    for (int i = 0; i < (int)g_tabs.size(); i++) {
-        const auto& tab = g_tabs[i];
-        bool active = (tab.id == g_activeTabId);
-        float tabW = std::min(tabMaxW, (W - sidebarOff - 80) / (float)std::max(1, (int)g_tabs.size()));
-        tabW = std::max(tabW, 80.0f);
-
-        // Tab background
-        uint32_t tabBg = active ? 0x1E2229 : 0x2C313A;
-        if (!active && hit(tabX, tabY, tabW, tabH)) tabBg = 0x353A44;
-        gfx::rrect(tabX, tabY, tabW, tabH, 6, tabBg);
-
-        // Active tab indicator bar at top
-        if (active) gfx::rect(tabX + 2, tabY, tabW - 4, 2, 0x8B5CF6);
-
-        // Favicon placeholder circle
-        gfx::circle(tabX + 14, tabY + tabH / 2, 7, active ? 0x8B5CF6 : 0x555B66);
-
-        // Tab title (truncated)
-        std::string title = tab.title.empty() ? "New Tab" : tab.title;
-        if (title.length() > 18) title = title.substr(0, 16) + "..";
-        text(title, tabX + 26, tabY + tabH / 2 + 5,
-             active ? 0xE8E9EA : 0x9DA3AE, 11.0f);
-
-        // Close button "×" - only show on active tab or hover
-        float cx = tabX + tabW - 20;
-        float cy = tabY + (tabH - 16) / 2;
-        if (active || hit(tabX, tabY, tabW, tabH)) {
-            bool closeHov = hit(cx, cy, 16, 16);
-            if (closeHov) gfx::rrect(cx - 2, cy - 2, 20, 20, 4, 0x3E4452);
-            text("\xC3\x97", cx + 3, cy + 12, closeHov ? 0xFF6B6B : 0x9DA3AE, 12.0f);
-        }
-
-        tabX += tabW + 2;
-    }
-
-    // New Tab "+" button
-    bool addHov = hit(tabX + 2, tabY + 2, 26, 26);
-    gfx::rrect(tabX + 2, tabY + 2, 26, 26, 6, addHov ? 0x353A44 : 0x2C313A);
-    text("+", tabX + 9, tabY + 19, 0x9DA3AE, 14.0f);
-
-    // Window control dots (top-right, macOS-style color)
-    float dotX = W - 90;
-    float dotY = TAB_STRIP_H / 2;
-    // Close (red)
-    bool rClose = hit(dotX, dotY - 7, 14, 14);
-    gfx::circle(dotX + 7, dotY, 7, rClose ? 0xFF5F57 : 0xE74C3C);
-    dotX += 22;
-    // Minimize (yellow)
-    bool rMin = hit(dotX, dotY - 7, 14, 14);
-    gfx::circle(dotX + 7, dotY, 7, rMin ? 0xFFBD2E : 0xF39C12);
-    dotX += 22;
-    // Maximize (green)
-    bool rMax = hit(dotX, dotY - 7, 14, 14);
-    gfx::circle(dotX + 7, dotY, 7, rMax ? 0x28CA42 : 0x27AE60);
-
-    // =========================================================
-    // ROW 2: Toolbar  (y=TAB_STRIP_H .. TAB_STRIP_H+TOOLBAR_H)
-    // =========================================================
-    float tY = TAB_STRIP_H;
-
-    // Toolbar background - slightly lighter than tab strip
-    gfx::rect(0, tY, W, TOOLBAR_H, 0x1E2229);
-    // Bottom border separator
-    gfx::rect(0, tY + TOOLBAR_H - 1, W, 1, 0x3A3F4A);
-
-    float btnY = tY + (TOOLBAR_H - 28) / 2;
-    float lx = sidebarOff + 8;
-
-    // --- Back button ---
-    bool backHov = hit(lx, btnY, 28, 28);
-    gfx::rrect(lx, btnY, 28, 28, 6, backHov ? 0x2C313A : 0x23272E);
-    svg("arrow-back.svg", lx + 4, btnY + 4, 20, 0xCDD1D8);
-    lx += 34;
-
-    // --- Forward button ---
-    bool fwdHov = hit(lx, btnY, 28, 28);
-    gfx::rrect(lx, btnY, 28, 28, 6, fwdHov ? 0x2C313A : 0x23272E);
-    svg("arrow-forward.svg", lx + 4, btnY + 4, 20, 0xCDD1D8);
-    lx += 34;
-
-    // --- Refresh button ---
-    bool refHov = hit(lx, btnY, 28, 28);
-    gfx::rrect(lx, btnY, 28, 28, 6, refHov ? 0x2C313A : 0x23272E);
-    svg(g_isLoading ? "close.svg" : "refresh.svg", lx + 4, btnY + 4, 20,
-        g_isLoading ? 0xF87171 : 0xCDD1D8);
-    lx += 34;
-
-    // --- Home button ---
-    bool homeHov = hit(lx, btnY, 28, 28);
-    gfx::rrect(lx, btnY, 28, 28, 6, homeHov ? 0x2C313A : 0x23272E);
-    svg("home.svg", lx + 4, btnY + 4, 20, 0xCDD1D8);
-    lx += 40;
-
-    // --- Address / Search Bar (centre, pill shape) ---
-    float barRight = W - 140;
-    float barW = barRight - lx;
-    float barH = 30;
-    float barTop = tY + (TOOLBAR_H - barH) / 2;
-
-    // Bar background
-    uint32_t barBg = g_addressFocused ? 0x2C313A : 0x16191F;
-    gfx::rrect(lx, barTop, barW, barH, 15, barBg);
-    if (g_addressFocused) {
-        gfx::border(lx, barTop, barW, barH, 2, 0x8B5CF6);
-    } else {
-        gfx::border(lx, barTop, barW, barH, 1, 0x3A3F4A);
-    }
-
-    // Shield / lock icon inside bar: the page's security state, not its URL prefix
-    int securityState = ZepraBrowser::Security::NoState;
-    if (Tab* tab = activeTab()) {
-        if (tab->securityState == ZepraBrowser::Security::Secure && ZepraBrowser::Security::tabHadMixedContent(tab->id))
-            tab->securityState = ZepraBrowser::Security::Mixed;
-        securityState = tab->securityState;
-    }
-    uint32_t lockCol = 0x9DA3AE;
-    switch (securityState) {
-        case ZepraBrowser::Security::Secure: lockCol = 0x34D399; break;
-        case ZepraBrowser::Security::Mixed: lockCol = 0xF5B841; break;
-        case ZepraBrowser::Security::Insecure: lockCol = 0xC9A0A0; break;
-        case ZepraBrowser::Security::CertError: lockCol = 0xEF4444; break;
-        default: break;
-    }
-    svg("shield.svg", lx + 6, barTop + 5, 20, lockCol);
-
-    // URL / placeholder text
-    std::string urlText;
-    if (g_addressFocused) {
-        urlText = g_addressInput;
-    } else if (g_currentUrl.empty() || g_currentUrl == "zepra://start") {
-        urlText = "Search or type a URL";
-    } else {
-        urlText = getDisplayUrl(g_currentUrl);
-    }
-    if (urlText.length() > 70) {
-        // Cut on a character boundary (UTF-8 hosts and paths)
-        size_t cut = 68;
-        while (cut > 0 && (static_cast<unsigned char>(urlText[cut]) & 0xC0) == 0x80) --cut;
-        urlText = urlText.substr(0, cut) + "...";
-    }
-    uint32_t urlCol = g_addressFocused ? 0xE8E9EA :
-                      (g_currentUrl.empty() || g_currentUrl == "zepra://start") ? 0x555B66 : 0xCDD1D8;
-    text(urlText, lx + 32, barTop + barH / 2 + 5, urlCol, 12.0f);
-
-    // Cursor blink when focused
-    if (g_addressFocused) {
-        g_cursorBlink++;
-        if ((g_cursorBlink / 30) % 2 == 0) {
-            float cx2 = lx + 32 + textWidth(g_addressInput);
-            gfx::rect(cx2, barTop + 5, 2, barH - 10, 0xE8E9EA);
-        }
-    }
-
-    // --- Right toolbar buttons ---
-    float rx = barRight + 8;
-
-    // Bookmarks star
-    bool bkHov = hit(rx, btnY, 28, 28);
-    gfx::rrect(rx, btnY, 28, 28, 6, bkHov ? 0x2C313A : 0x23272E);
-    svg("bookmark.svg", rx + 4, btnY + 4, 20, 0xCDD1D8);
-    rx += 34;
-
-    // Extensions
-    bool extHov = hit(rx, btnY, 28, 28);
-    gfx::rrect(rx, btnY, 28, 28, 6, extHov ? 0x2C313A : 0x23272E);
-    svg("extention.svg", rx + 4, btnY + 4, 20, 0xCDD1D8);
-    rx += 34;
-
-    // Menu (three dots)
-    bool menuHov = hit(rx, btnY, 28, 28);
-    gfx::rrect(rx, btnY, 28, 28, 6, menuHov ? 0x2C313A : 0x23272E);
-    svg("menu.svg", rx + 4, btnY + 4, 20, 0xCDD1D8);
-}
-
-#endif // Old UI implementation extracted to UI/browser/top_navigation.hpp
 
 // ============================================================================
 // FLOATING RIGHT SIDEBAR
@@ -6079,7 +5760,7 @@ void render() {
                 }
                 continue;
             }
-            if (result.error.empty() && !result.replayed) recordHistoryVisit(result.url, result.title);
+            if (result.error.empty() && !result.replayed) recordHistoryVisit(result.url, fullPageTitle(result.title));
             // The page's origin for its subresources, and the lock icon
             loadTab->showingErrorPage = !result.error.empty();
             if (result.error.empty()) {
@@ -6096,8 +5777,9 @@ void render() {
                 // and show it when the tab is selected
                 loadTab->pendingLoad = false;
                 loadTab->pendingUrl.clear();
-                loadTab->title = result.title.length() > 25 ? result.title.substr(0, 25) + "..." : result.title;
+                loadTab->title = fullPageTitle(result.title);   // RELEASE-HOOK WP1: cut only when drawn
                 if (!result.error.empty()) loadTab->title = displayTitle("", result.url);
+                else faviconsPageParked(*loadTab, result.url, result.content, result.mimeType);   // RELEASE-HOOK WP1
                 loadTab->parked = std::make_shared<PageLoadResult>(std::move(result));
                 continue;
             }
@@ -6203,7 +5885,8 @@ void render() {
             for (Tab& tab : g_tabs) {
                 if (tab.id == g_activeTabId) {
                     tab.url = g_currentUrl;
-                    tab.title = loadedTitle.length() > 25 ? loadedTitle.substr(0, 25) + "..." : loadedTitle;
+                    tab.title = fullPageTitle(loadedTitle);   // RELEASE-HOOK WP1: cut only when drawn
+                    if (loadedError.empty()) faviconsPageCommitted(tab);   // RELEASE-HOOK WP1
                 }
             }
         
@@ -6220,6 +5903,10 @@ void render() {
     restoreTabScroll();
 
     stepPictureInPicturePage();
+
+    // Site icons that arrived; the active tab's title as its scripts set it
+    ZepraBrowser::Favicons::service().pump();   // RELEASE-HOOK WP1
+    syncActiveTabTitle();                       // RELEASE-HOOK WP1
 
     // === SCRIPT TIMERS AND ANIMATION FRAMES ===
     g_frameTimeMs = steadyMs();
@@ -6509,6 +6196,7 @@ void render() {
     // The rail's panel slides over the page (and DevTools)
     renderPanel();
     renderRailTooltip();
+    renderTabTooltip();           // RELEASE-HOOK WP1
     renderAddressSuggestions();   // the address bar's drop-down over everything
     renderNotice();
     endChromeFrame();
@@ -6643,7 +6331,8 @@ static void scheduleNextFrame() {
                        // a collection's destructors run in slices over the next frames
                        Zepra::Runtime::CellHeap::current().pendingFinalization() != 0 ||
                        !g_pendingSubmission.url.empty() || !g_pendingScriptNavigation.url.empty() ||
-                       ZepraBrowser::g_lazyImageLoader.takeAnimationPainted();
+                       ZepraBrowser::g_lazyImageLoader.takeAnimationPainted() ||
+                       TabStrip::wantsAnimation();   // RELEASE-HOOK WP1: a tab's spinner
     if (g_scriptContext) {
         demand.animating = demand.animating || g_scriptContext->wantsFrame() ||
                            (g_layoutRoot && g_cssAnimations.active());
@@ -6655,6 +6344,7 @@ static void scheduleNextFrame() {
         double hideAt = now + std::chrono::duration<double, std::milli>(g_noticeUntil - std::chrono::steady_clock::now()).count();
         if (hideAt > now) demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, hideAt + 1);
     }
+    demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, TabStrip::nextDeadlineMs());   // RELEASE-HOOK WP1: tab tooltip
     double delay = delayUntilNextFrame(demand, now);
     // The chrome's carets blink on the clock (see g_cursorBlink), the page's
     // from its last edit
@@ -7808,32 +7498,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
 // Legacy window/event functions removed (handled by NXRender Platform)
 
 bool loadResources() {
-    std::string iconPath = std::string(RESOURCE_PATH) + "/icons/";
-    
-    // All icons used in UI - must be loaded before rendering
-    const char* icons[] = {
-        // Top bar / Navigation
-        "zepralogo.svg", "sidebar.svg", "settings.svg", "search.svg", "shield.svg",
-        "close.svg", "plus.svg", "refresh.svg", "download.svg", "menu.svg",
-        "home.svg", "history.svg", "bookmark.svg", "extention.svg",
-        "arrow-back.svg", "arrow-forward.svg", "share.svg",
-        // Additional top bar
-        "grid.svg", "tablet.svg", "ringingBell.svg", "notification.svg",
-        // Sidebar icons
-        "avtar.svg", "globe.svg", "devtool.svg", "help.svg", "star.svg",
-        // Web Apps icons
-        "Calendar.svg", "MialInbox.svg", "creative.svg", "docs.svg",
-        "DebitCard.svg", "KetiveeStudio.svg", "3dSpace.svg",
-        // Start page
-        "zepra.svg", "film.svg", "Picture.svg", "krtivee.svg",
-        // End marker
-        nullptr
-    };
-    
-    for (int i = 0; icons[i]; i++) {
-        loadIcon(icons[i], iconPath + icons[i]);
-    }
-    
+    // Icons load on first use (svg())
     if (!nxfont::FontManager::instance().loadSystemFont(14)) {
         std::cerr << "[Error] Failed to load system font\n";
         return false;
@@ -8406,33 +8071,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << "[Init] Render callback registered" << std::endl;
 
 
-    // Initialize Graphics Resources - load ALL icons used in UI
-    std::cout << "[Init] Loading SVG icons from: " << RESOURCE_PATH << std::endl;
-    std::string iconPath = std::string(RESOURCE_PATH) + "/icons/";
-    const char* icons[] = {
-        "zepralogo.svg", "sidebar.svg", "settings.svg", "search.svg", "shield.svg",
-        "close.svg", "plus.svg", "refresh.svg", "download.svg", "menu.svg",
-        "home.svg", "history.svg", "bookmark.svg", "extention.svg",
-        "arrow-back.svg", "arrow-forward.svg", "share.svg",
-        "grid.svg", "tablet.svg", "ringingBell.svg", "notification.svg",
-        "avtar.svg", "globe.svg", "devtool.svg", "help.svg", "star.svg",
-        "Calendar.svg", "MialInbox.svg", "creative.svg", "docs.svg",
-        "DebitCard.svg", "KetiveeStudio.svg", "3dSpace.svg",
-        "zepra.svg", "film.svg", "Picture.svg", "krtivee.svg",
-        nullptr
-    };
-    for (int i = 0; icons[i]; i++) {
-        std::cout << "[Init] SVG: " << icons[i] << std::flush;
-        try {
-            bool ok = loadIcon(icons[i], iconPath + icons[i]);
-            std::cout << (ok ? " OK" : " (not found)") << std::endl;
-        } catch (const std::exception& e) {
-            std::cout << " CRASH: " << e.what() << std::endl;
-        } catch (...) {
-            std::cout << " CRASH: unknown exception" << std::endl;
-        }
-    }
-    std::cout << "[Init] SVG icons loaded" << std::endl;
+    // Icons load on first use (svg()); site icons have their network and folder
+    initFavicons();   // RELEASE-HOOK WP1
 
 
     // Init layout engine

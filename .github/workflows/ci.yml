@@ -55,7 +55,7 @@ jobs:
       # (editor, autocomplete, filter), console value formatting, and the Inspector's
       # edit field, DOM edits and search, and forced pseudo-classes
       - name: DevTools tests
-        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests" --output-on-failure
+        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests" --output-on-failure
 
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests
@@ -125,6 +125,10 @@ jobs:
       # No source file may turn TLS certificate verification off
       - name: TLS verification check
         run: tools/ci_security_grep.sh
+
+      # Every icon the browser's code names exists in resources/icons
+      - name: Icon check
+        run: tools/check_icons.sh
 
   # ============================================================================
   # Linux — Debug with AddressSanitizer and UndefinedBehaviorSanitizer
@@ -237,7 +241,7 @@ jobs:
       # (editor, autocomplete, filter), console value formatting, and the Inspector's
       # edit field, DOM edits and search, and forced pseudo-classes
       - name: DevTools tests
-        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests" --output-on-failure
+        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests" --output-on-failure
 
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests
@@ -314,7 +318,7 @@ jobs:
       # (editor, autocomplete, filter), console value formatting, and the Inspector's
       # edit field, DOM edits and search, and forced pseudo-classes
       - name: DevTools tests
-        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests" --output-on-failure
+        run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests" --output-on-failure
 
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests

@@ -37,6 +37,8 @@ struct ContextMenuItem {
     bool enabled = true;
     bool separator = false;
     bool keepOpen = false;              ///< choosing it leaves the menu open
+    bool current = false;               ///< marked as the one in use (the tab list's active tab)
+    std::string icon;                   ///< a page URL whose site icon is drawn before the label
     std::function<void()> run;
     std::vector<MenuSegment> segments;  ///< an inline row of buttons right of the label
     std::vector<float> segmentWidths;   ///< measured by layout()
@@ -59,6 +61,7 @@ public:
     static constexpr float kShortcutGap = 32;     ///< between the label and the shortcut column
     static constexpr float kSegmentMinWidth = 34;
     static constexpr float kSegmentGap = 4;
+    static constexpr float kIconSpace = 24;       ///< a row's site icon and the gap after it
 
     bool visible = false;
     float x = 0, y = 0, width = kMinWidth, height = 0;

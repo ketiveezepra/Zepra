@@ -461,6 +461,21 @@ if(TARGET webcore)
     endif()
     add_test(NAME ContextMenuTests COMMAND context_menu_tests)
 
+    # Site icons (ICO directories, embedded PNGs, BMP/DIB with masks, choosing
+    # a <link rel=icon>, the cache) and UTF-8-safe cutting of titles
+    add_executable(favicon_tests favicon_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/favicons.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/text_fit.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/svg_raster.cpp)
+    target_include_directories(favicon_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/webCore)
+    target_link_libraries(favicon_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(favicon_tests pthread)
+    endif()
+    add_test(NAME FaviconTests COMMAND favicon_tests)
+
     # The DevTools markup view: attribute, text and HTML edits with undo, delete, duplicate,
     # Copy CSS Selector, Copy outerHTML, markup search, and the lifetime of removed nodes
     add_executable(devtools_dom_edit_tests devtools_dom_edit_tests.cpp

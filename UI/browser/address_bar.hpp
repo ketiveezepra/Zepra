@@ -269,7 +269,8 @@ static void renderAddressSuggestions() {
         bool over = chromeButton(x + 4, ry, w - 8, rowH, [row]() { openAddressRow(row); });
         if ((int)i == g_addressRow || over) gfx::rrect(x + 4, ry + 1, w - 8, rowH - 2, 7, PanelColor::hover);
         const char* icon = row.kind == Kind::Search ? "search.svg" : row.kind == Kind::Bookmark ? "star.svg" : "history.svg";
-        svg(icon, x + 14, ry + 9, 16, PanelColor::sub);
+        // A page's own icon when the site has one
+        if (row.kind == Kind::Search || !drawFavicon(row.url, x + 14, ry + 9, 16)) svg(icon, x + 14, ry + 9, 16, PanelColor::sub);
         const float tx = x + 40, avail = w - 52;
         if (row.kind == Kind::Search) {
             std::string label = "Search " + engine + " for \"" + row.title + "\"";

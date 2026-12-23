@@ -9,7 +9,7 @@
 
 namespace CM = ZepraBrowser::ContextMenus;
 
-enum class MenuKind { Page, Tab, Address, Bookmark, App };
+enum class MenuKind { Page, Tab, Address, Bookmark, App, TabList };
 static MenuKind g_menuKind = MenuKind::Page;
 static bool g_menuPressInside = false;   // the left button went down on the open menu
 static constexpr float kMenuTextSize = 13.0f;
@@ -470,12 +470,11 @@ static void middleButtonUp(float x, float y) {
 #endif
 }
 
-/// The wheel over the tab strip moves to the previous or next tab
+/// The wheel over the tab strip scrolls it while the tabs overflow, and
+/// otherwise moves to the previous or next tab
 static bool tabStripWheel(float x, float y, float delta) {
-    const NXRender::Rect& r = g_tabStripRect;
-    if (y >= chromeBottom() || r.width <= 0 || x < r.x || x >= r.x + r.width || y < r.y || y >= r.y + r.height) {
-        return false;
-    }
+    if (!TabStrip::overStrip(x, y)) return false;
+    if (TabStrip::onWheel(delta)) return true;
     // Trackpads send small steps: one tab per notch's worth
     static float pending = 0;
     pending += delta;
@@ -488,6 +487,87 @@ static bool tabStripWheel(float x, float y, float delta) {
         selectTabBy(1);
     }
     return true;
+}
+
+// -- The tab list (the strip's chevron) ---------------------------------------------------
+
+static int g_tabListFirst = 0;          // the first tab listed when they do not all fit
+static int g_tabListReopenFirst = -1;   // a "more tabs" row asked for this window of the list
+static float g_tabListAnchorRight = 0, g_tabListAnchorBottom = 0;
+
+static void buildTabList(int first) {
+    ZepraBrowser::ContextMenu& m = g_contextMenu;
+    m.clear();
+    const int n = (int)g_tabs.size();
+    // As many rows as the window holds below the chevron
+    const float room = (float)g_height - g_tabListAnchorBottom - 4 - ZepraBrowser::ContextMenu::kEdgeMargin -
+                       2 * ZepraBrowser::ContextMenu::kPadding;
+    const int fit = std::max(3, (int)(room / ZepraBrowser::ContextMenu::kRowHeight));
+    int count = n;
+    if (n > fit) {
+        count = fit - 2;   // the rest for the "earlier" and "later" rows
+        first = std::clamp(first, 0, n - count);
+    } else {
+        first = 0;
+    }
+    g_tabListFirst = first;
+    if (first > 0) {
+        int to = std::max(0, first - count);
+        m.add(std::to_string(first) + (first == 1 ? " earlier tab" : " earlier tabs"),
+              [to] { g_tabListReopenFirst = to; }).keepOpen = true;
+    }
+    for (int i = first; i < first + count && i < n; i++) {
+        const Tab& tab = g_tabs[i];
+        const int id = tab.id;
+        std::string label = isStartTab(tab) ? std::string("New Tab") : displayTitle(tab.title, tab.url);
+        ZepraBrowser::ContextMenuItem& item = m.add(label, [id] { onSelectTab(id); });
+        item.icon = tab.url.empty() ? std::string("zepra://start") : tab.url;
+        item.current = id == g_activeTabId;
+    }
+    if (first + count < n) {
+        int later = n - first - count;
+        int to = first + count;
+        m.add(std::to_string(later) + (later == 1 ? " later tab" : " later tabs"),
+              [to] { g_tabListReopenFirst = to; }).keepOpen = true;
+    }
+}
+
+/// The chevron: every tab with its icon and title (the active one marked)
+static void openTabListMenu(float anchorRight, float anchorBottom) {
+    if (g_contextMenu.visible && g_menuKind == MenuKind::TabList) {
+        g_contextMenu.hide();
+        return;
+    }
+    g_tabListAnchorRight = anchorRight;
+    g_tabListAnchorBottom = anchorBottom;
+    // The window of the list holds the active tab
+    int activeIndex = 0;
+    for (int i = 0; i < (int)g_tabs.size(); i++) {
+        if (g_tabs[i].id == g_activeTabId) activeIndex = i;
+    }
+    buildTabList(activeIndex - 3);
+    g_menuKind = MenuKind::TabList;
+    g_menuPressInside = false;
+    g_contextMenu.openBelow(anchorRight, anchorBottom + 4, (float)g_width, (float)g_height, menuMeasure());
+}
+
+/// A "more tabs" row was chosen: the list again, moved (after the row ran, so
+/// its function is not destroyed while it runs)
+static void tabListFollowUp() {
+    if (g_tabListReopenFirst < 0) return;
+    int first = g_tabListReopenFirst;
+    g_tabListReopenFirst = -1;
+    if (!g_contextMenu.visible || g_menuKind != MenuKind::TabList) return;
+    buildTabList(first);
+    g_contextMenu.openBelow(g_tabListAnchorRight, g_tabListAnchorBottom + 4, (float)g_width, (float)g_height,
+                            menuMeasure());
+    // Keyboard users stay on the list
+    for (int i = 0; i < (int)g_contextMenu.items.size(); i++) {
+        if (g_contextMenu.items[i].selectable()) {
+            g_contextMenu.hoveredIndex = i;
+            break;
+        }
+    }
 }
 
 // -- Drawing --------------------------------------------------------------------------
@@ -507,6 +587,7 @@ static MenuColors menuColors() {
 }
 
 static void renderBrowserMenu() {
+    tabListFollowUp();
     ZepraBrowser::ContextMenu& m = g_contextMenu;
     if (!m.visible) return;
     const MenuColors c = menuColors();
@@ -535,8 +616,20 @@ static void renderBrowserMenu() {
         float labelRoom = m.width - 2 * ZepraBrowser::ContextMenu::kTextInset;
         if (!item.shortcut.empty()) labelRoom -= textWidth(item.shortcut, kMenuTextSize) + 16;
         if (!item.segmentWidths.empty()) labelRoom = m.segmentLeft(i, 0) - m.x - 2 * ZepraBrowser::ContextMenu::kTextInset;
-        text(fitText(item.label, labelRoom, kMenuTextSize), m.x + ZepraBrowser::ContextMenu::kTextInset, baseline, fg,
-             kMenuTextSize);
+        float labelX = m.x + ZepraBrowser::ContextMenu::kTextInset;
+        if (!item.icon.empty()) {
+            const std::string& u = item.icon;
+            if (u.rfind("zepra:", 0) == 0) svg("zepra.svg", labelX, top + (h - 16) / 2, 16, hovered ? 0xFFFFFF : PanelColor::accent);
+            else drawSiteIcon(u, labelX, top + (h - 16) / 2, 16);
+            labelX += ZepraBrowser::ContextMenu::kIconSpace;
+            labelRoom -= ZepraBrowser::ContextMenu::kIconSpace;
+        }
+        if (item.current) {
+            labelRoom -= 14;
+            gfx::circle(m.x + m.width - ZepraBrowser::ContextMenu::kTextInset - 3, top + h / 2, 3,
+                        hovered ? c.hoverText : PanelColor::accent);
+        }
+        text(fitText(item.label, labelRoom, kMenuTextSize), labelX, baseline, fg, kMenuTextSize);
         if (!item.shortcut.empty()) {
             float sw = textWidth(item.shortcut, kMenuTextSize);
             text(item.shortcut, m.x + m.width - ZepraBrowser::ContextMenu::kTextInset - sw, baseline,

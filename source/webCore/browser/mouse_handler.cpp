@@ -59,6 +59,7 @@ void ContextMenu::layout(const Measure& measure) {
     for (ContextMenuItem& item : items) {
         if (item.separator) continue;
         float w = measure ? measure(item.label) : 0;
+        if (!item.icon.empty()) w += kIconSpace;
         if (!item.shortcut.empty()) w += kShortcutGap + (measure ? measure(item.shortcut) : 0);
         item.segmentWidths.clear();
         if (!item.segments.empty()) {
