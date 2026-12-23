@@ -475,12 +475,14 @@ void setCursor(CursorType type) {
 bool setFullscreen(bool enabled) { return g_platform && g_platform->setFullscreen(enabled); }
 bool isFullscreen() { return g_platform && g_platform->isFullscreen(); }
 
-bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input) {
-    return g_platform && g_platform->openFloatingWindow(title, aspect, std::move(input));
+int openFloatingWindow(const std::string& title, float aspect, FloatingInput input) {
+    return g_platform ? g_platform->openFloatingWindow(title, aspect, std::move(input)) : 0;
 }
-void closeFloatingWindow() { if (g_platform) g_platform->closeFloatingWindow(); }
-bool beginFloatingFrame(int& width, int& height) { return g_platform && g_platform->beginFloatingFrame(width, height); }
-void endFloatingFrame() { if (g_platform) g_platform->endFloatingFrame(); }
+void closeFloatingWindow(int id) { if (g_platform) g_platform->closeFloatingWindow(id); }
+bool beginFloatingFrame(int id, int& width, int& height) {
+    return g_platform && g_platform->beginFloatingFrame(id, width, height);
+}
+void endFloatingFrame(int id) { if (g_platform) g_platform->endFloatingFrame(id); }
 
 void* nativeDisplay() {
     return g_platform ? g_platform->nativeDisplay() : nullptr;

@@ -110,6 +110,9 @@ struct FetchRequest {
     bool synchronous = false;        ///< a synchronous XHR: the main thread waits for it
     std::string mode = "cors";       ///< fetch() RequestMode: cors, no-cors, same-origin, navigate
     std::string credentials = "same-origin";   ///< omit, same-origin, include (XHR: withCredentials)
+    /// An <audio>/<video> resource: the player gets the bytes, the page's
+    /// script never sees them, so no CORS check applies (as for an image)
+    bool media = false;
     /// Set when the page gives the request up (XMLHttpRequest.abort): a
     /// request that has not started yet is not sent
     std::shared_ptr<std::atomic<bool>> aborted;
@@ -320,6 +323,14 @@ public:
     void clearTimeout(int id);
     void clearInterval(int id);
     void processTimers();
+    /// A background tab's turn (its page is put in front for the call):
+    /// network results, posted tasks and media events, and the timers too
+    /// when `runTimers` (the browser lets them run once a second)
+    void backgroundTick(bool runTimers);
+    /// The tab is shown (true) or hidden: document.hidden and
+    /// visibilityState follow, and `visibilitychange` fires when it changed
+    void setVisible(bool visible);
+    bool visible() const;
     /// The steady-clock time (ms, as std::chrono::steady_clock counts it) at
     /// which the earliest timer comes due; +infinity when there is none
     double nextTimerDeadlineMs() const;

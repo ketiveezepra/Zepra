@@ -84,6 +84,9 @@ jobs:
       # Media queries: @media rules as the viewport changes, window.matchMedia()
       - name: Media query tests
         run: ctest --test-dir build/test -R WebCoreMediaQueryTests --output-on-failure
+      # <video>/<audio>: background playback, tab mute, autoplay, picture-in-picture
+      - name: Media tests
+        run: ctest --test-dir build/test -R "WebCoreMediaTests|TabAudioTests" --output-on-failure
 
       # @font-face rules: descriptors, and the faces handed to the font loader
       - name: Font face rule tests
@@ -274,6 +277,9 @@ jobs:
       # Media queries: @media rules as the viewport changes, window.matchMedia()
       - name: Media query tests
         run: ctest --test-dir build/test -R WebCoreMediaQueryTests --output-on-failure
+      # <video>/<audio>: background playback, tab mute, autoplay, picture-in-picture
+      - name: Media tests
+        run: ctest --test-dir build/test -R "WebCoreMediaTests|TabAudioTests" --output-on-failure
 
       # @font-face rules: descriptors, and the faces handed to the font loader
       - name: Font face rule tests
@@ -355,6 +361,9 @@ jobs:
       # Media queries: @media rules as the viewport changes, window.matchMedia()
       - name: Media query tests
         run: ctest --test-dir build/test -R WebCoreMediaQueryTests --output-on-failure
+      # <video>/<audio>: background playback, tab mute, autoplay, picture-in-picture
+      - name: Media tests
+        run: ctest --test-dir build/test -R "WebCoreMediaTests|TabAudioTests" --output-on-failure
 
       # @font-face rules: descriptors, and the faces handed to the font loader
       - name: Font face rule tests

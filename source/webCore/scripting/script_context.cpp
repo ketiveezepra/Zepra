@@ -592,6 +592,26 @@ void ScriptContext::processTimers() {
     if (mediaRegistry_) mediaRegistry_->pump();
 }
 
+void ScriptContext::backgroundTick(bool runTimers) {
+    if (runTimers) {
+        processTimers();
+        return;
+    }
+    processNetworkResponses();
+    settleDynamicImports();
+    runMessageTasks();
+    if (mediaRegistry_) mediaRegistry_->pump();
+}
+
+bool ScriptContext::visible() const { return !domBindings_ || !domBindings_->pageHidden(); }
+
+void ScriptContext::setVisible(bool visible) {
+    if (!domBindings_ || domBindings_->pageHidden() == !visible) return;
+    domBindings_->setPageHidden(!visible);
+    if (!vm_ || !document_) return;
+    runTask([&] { domBindings_->fireEvent(document_, "visibilitychange", true, false); }, "visibilitychange listener");
+}
+
 double ScriptContext::nextTimerDeadlineMs() const {
     double earliest = std::numeric_limits<double>::infinity();
     for (const auto& t : timers_) earliest = std::min(earliest, t.scheduledTime);

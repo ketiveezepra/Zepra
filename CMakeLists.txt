@@ -264,6 +264,7 @@ if(USE_NXRENDER)
         source/integration/session_store.cpp
         source/integration/user_activation.cpp
         source/integration/js_dialogs.cpp
+        source/integration/tab_audio.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
@@ -383,6 +384,7 @@ else()
         source/integration/session_store.cpp
         source/integration/user_activation.cpp
         source/integration/js_dialogs.cpp
+        source/integration/tab_audio.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp

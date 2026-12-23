@@ -239,11 +239,11 @@ void setCursor(CursorType type);
 bool setFullscreen(bool enabled);
 bool isFullscreen();
 
-/// The floating window: see Platform::openFloatingWindow
-bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input);
-void closeFloatingWindow();
-bool beginFloatingFrame(int& width, int& height);
-void endFloatingFrame();
+/// Floating windows: see Platform::openFloatingWindow (0: none here)
+int openFloatingWindow(const std::string& title, float aspect, FloatingInput input);
+void closeFloatingWindow(int id);
+bool beginFloatingFrame(int id, int& width, int& height);
+void endFloatingFrame(int id);
 
 /**
  * @brief Native window-system handles of the main window (X11: Display*,

@@ -624,7 +624,11 @@ static void renderBrowserMenu() {
             labelX += ZepraBrowser::ContextMenu::kIconSpace;
             labelRoom -= ZepraBrowser::ContextMenu::kIconSpace;
         }
-        if (item.current) {
+        if (item.checked) {
+            labelRoom -= 20;
+            svg("check.svg", m.x + m.width - ZepraBrowser::ContextMenu::kTextInset - 14, top + (h - 14) / 2, 14,
+                hovered ? c.hoverText : PanelColor::accent);
+        } else if (item.current) {
             labelRoom -= 14;
             gfx::circle(m.x + m.width - ZepraBrowser::ContextMenu::kTextInset - 3, top + h / 2, 3,
                         hovered ? c.hoverText : PanelColor::accent);

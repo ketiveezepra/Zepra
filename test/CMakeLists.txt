@@ -255,7 +255,9 @@ if(TARGET webcore)
     add_test(NAME CssLanguageTests COMMAND css_language_tests)
 
     # <audio>/<video> for page scripts (NXMedia behind HTMLMediaElement)
-    add_executable(webcore_media_tests webcore_media_tests.cpp)
+    # (with the browser's player for its picture-in-picture windows)
+    add_executable(webcore_media_tests webcore_media_tests.cpp ${PROJECT_SOURCE_DIR}/UI/browser/media_controls.cpp)
+    target_include_directories(webcore_media_tests PRIVATE ${PROJECT_SOURCE_DIR}/UI/browser)
     target_link_libraries(webcore_media_tests webcore GTest::gtest GTest::gtest_main)
     target_compile_definitions(webcore_media_tests PRIVATE MEDIA_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/media")
     if(NOT WIN32)
@@ -618,6 +620,16 @@ if(NOT WIN32)
     target_link_libraries(user_activation_tests pthread)
 endif()
 add_test(NAME UserActivationTests COMMAND user_activation_tests)
+
+# The tab strip's speaker, the autoplay policy, where picture-in-picture windows go
+add_executable(tab_audio_tests tab_audio_tests.cpp ${PROJECT_SOURCE_DIR}/source/integration/tab_audio.cpp)
+target_include_directories(tab_audio_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
+                           ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+target_link_libraries(tab_audio_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(tab_audio_tests pthread)
+endif()
+add_test(NAME TabAudioTests COMMAND tab_audio_tests)
 
 # Which background tabs are unloaded to free memory
 add_executable(tab_unload_tests tab_unload_tests.cpp ${PROJECT_SOURCE_DIR}/source/integration/tab_unload.cpp)

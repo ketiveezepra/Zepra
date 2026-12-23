@@ -153,6 +153,7 @@ extern "C" {
 #include "browser/layout_engine.h"
 #include "browser/layout_geometry.h"
 #include "tab_unload.hpp"
+#include "tab_audio.hpp"
 #include "session_store.hpp"
 #include "browser/mouse_handler.h"
 #include "browser/lazy_image_loader.h"
@@ -395,6 +396,7 @@ struct Tab {
     std::unique_ptr<ZepraBrowser::LayoutBox> layoutRoot;
     std::unique_ptr<ScriptContext> scriptContext;  // paused while the tab is in the background
     bool changedInBackground = false; // its scripts ran there (picture-in-picture): lay out again when shown
+    bool muted = false;               // the user muted the tab: its pages play silently (tab_media.hpp)
     bool hasRenderedContent = false;  // true if tab has been through parseWithWebCore
 
     // Unloading in the background (unloadIdleTabs)
@@ -561,6 +563,11 @@ static bool handleExternalLinkPromptClick(float mx, float my);
 // What pages ask of the user: dialogs, pop-ups, downloads (UI/browser/page_dialogs.hpp)
 static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl);
 static void pageAskingTabChanged(int tabId, bool closed);
+static void installPageMedia(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl);   // tab_media.hpp
+// A background tab whose page runs in the page globals for a moment
+// (picture_in_picture.hpp): it is not the tab in front, whatever g_activeTabId says
+static int g_backgroundTurnTabId = 0;
+static bool tabInFront(int tabId);
 static bool mayOpenPopup(int tabId, const std::string& pageUrl);
 static void notePopupBlocked(int tabId, const std::string& url);
 static bool confirmLeavingPage();
@@ -2476,9 +2483,11 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             };
             const std::string url = resolveUrl(fetchPageUrl, request.url);
             if (url.empty()) return fail("Failed to fetch: invalid URL " + request.url);
-            const Sec::RequestKind kind = request.xhr ? Sec::RequestKind::Xhr : Sec::RequestKind::Fetch;
+            const Sec::RequestKind kind = request.media ? Sec::RequestKind::Media
+                                        : request.xhr ? Sec::RequestKind::Xhr : Sec::RequestKind::Fetch;
             if (!Sec::pageMayLoad(fetchPageUrl, url, kind)) {
-                std::cerr << "[Security] blocked " << (request.xhr ? "XHR" : "fetch") << " of " << url << std::endl;
+                std::cerr << "[Security] blocked " << (request.media ? "media" : request.xhr ? "XHR" : "fetch") << " of "
+                          << url << std::endl;
                 return fail("Failed to fetch: not allowed to load " + url);
             }
             const bool dataUrl = Sec::schemeOf(url) == "data";
@@ -2486,7 +2495,9 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             if (crossOrigin && request.mode == "same-origin") {
                 return fail("Failed to fetch: mode 'same-origin' does not allow " + url);
             }
-            const bool noCors = request.mode == "no-cors";
+            // A media element's resource is the browser's to play, like an image's (RELEASE-HOOK WP6)
+            const bool mediaLoad = request.media;
+            const bool noCors = request.mode == "no-cors" && !mediaLoad;
             const bool withCredentials =
                 request.credentials == "include" || (!crossOrigin && request.credentials != "omit");
             const std::string pageOrigin = Sec::originOf(fetchPageUrl).serialize();
@@ -2496,7 +2507,8 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             // Cookie, Host, Origin, Referer, Proxy-*, Sec-* are the browser's to set
             options.headers = Sec::withoutForbiddenHeaders(request.headers);
             options.body = request.body;
-            options.kind = request.xhr ? Zepra::WebCore::ResourceKind::Xhr : Zepra::WebCore::ResourceKind::Fetch;
+            options.kind = mediaLoad ? Zepra::WebCore::ResourceKind::Media
+                         : request.xhr ? Zepra::WebCore::ResourceKind::Xhr : Zepra::WebCore::ResourceKind::Fetch;
             options.tabId = pageTabId;
             options.initiator = request.initiator.empty() ? fetchPageUrl : request.initiator;
             options.useCookies = withCredentials;
@@ -2504,7 +2516,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             if (crossOrigin && noCors && !simple) {
                 return fail("Failed to fetch: mode 'no-cors' allows only simple requests");
             }
-            const bool preflight = crossOrigin && !noCors && !simple;
+            const bool preflight = crossOrigin && !noCors && !simple && !mediaLoad;
 
             std::weak_ptr<char> alive = pageAlive;
             // A synchronous XHR holds the main thread: it goes first
@@ -2512,7 +2524,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                                                       : ZepraBrowser::FetchPool::Priority::Normal;
             fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority,
                              [url, options, alive, aborted = request.aborted, done = std::move(done), crossOrigin,
-                              noCors, withCredentials, pageOrigin, preflight, fetchPageUrl]() mutable {
+                              noCors, mediaLoad, withCredentials, pageOrigin, preflight, fetchPageUrl]() mutable {
                 Zepra::WebCore::FetchResponse response;
                 if (alive.expired() || (aborted && aborted->load())) {
                     response.error = "Request cancelled";
@@ -2558,6 +2570,15 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                 // A redirect can leave the page's origin
                 const bool finalCrossOrigin = crossOrigin || (!ZepraBrowser::Security::sameOrigin(fetchPageUrl, response.url) &&
                                                              ZepraBrowser::Security::schemeOf(response.url) != "data");
+                if (mediaLoad) {
+                    // For the player only: its type, status and bytes
+                    response.status = http.statusCode;
+                    response.statusText = http.statusText;
+                    response.headers = ZepraBrowser::Security::responseHeadersForScript(http.headers, true);
+                    response.body = std::move(http.data);
+                    done(std::move(response));
+                    return;
+                }
                 if (finalCrossOrigin && noCors) {
                     // An opaque response: the page learns nothing about it
                     response.url.clear();
@@ -2632,6 +2653,8 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     // alert/confirm/prompt, window.open, navigator.userActivation (RELEASE-HOOK WP5)
     pageAskingTabChanged(pageTabId, false);
     installPageDialogs(*g_scriptContext, pageTabId, g_currentUrl);
+    // The tab's mute, autoplay policy, picture-in-picture requests (RELEASE-HOOK WP6)
+    installPageMedia(*g_scriptContext, pageTabId, g_currentUrl);
     
     // Set location globals from current URL
     g_scriptContext->setPageUrl(g_currentUrl);
@@ -4862,8 +4885,10 @@ static ZepraBrowser::Media::Painter mediaPainter() {
 }
 
 static void keepPictureInPicture();   // picture_in_picture.hpp
+static void syncPageVisibility();     // tab_media.hpp
 static void mediaFrameStart() {
     keepPictureInPicture();
+    syncPageVisibility();
     auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
     if (media) media->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
     g_mediaControls.beginFrame(media, steadyMs() / 1000.0);
@@ -5415,6 +5440,10 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/find_bar.hpp"
 #include "../UI/browser/address_bar.hpp"
 static DOMElement* pageFocusedElement();
+// The speaker in a tab and its click (tab_media.hpp) (RELEASE-HOOK WP6)
+static ZepraBrowser::TabAudio::Icon tabAudioIcon(int tabId);
+static void toggleTabMuted(int tabId);
+static double nextTabAudioCheckMs();
 #include "../UI/browser/tab_strip.hpp"
 #include "../UI/browser/top_navigation.hpp"
 #include "../UI/browser/page_dialogs.hpp"
@@ -5951,7 +5980,8 @@ void render() {
     pumpPageLoad();
     restoreTabScroll();
 
-    stepPictureInPicturePage();
+    // Background tabs that play media or show it in picture-in-picture run at their own pace
+    stepBackgroundPages();
 
     // Site icons that arrived; the active tab's title as its scripts set it
     ZepraBrowser::Favicons::service().pump();   // RELEASE-HOOK WP1
@@ -6358,6 +6388,9 @@ static void scheduleNextFrame() {
         if (hideAt > now) demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, hideAt + 1);
     }
     demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, TabStrip::nextDeadlineMs());   // RELEASE-HOOK WP1: tab tooltip
+    // Background pages that play, a tab's speaker going away (RELEASE-HOOK WP6)
+    demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, nextBackgroundStepMs());
+    demand.nextDeadlineMs = std::min(demand.nextDeadlineMs, nextTabAudioCheckMs());
     double delay = delayUntilNextFrame(demand, now);
     // The chrome's carets blink on the clock (see g_cursorBlink), the page's
     // from its last edit
@@ -6407,6 +6440,8 @@ std::string parseSmartUrl(const std::string& input) {
 
 // Moves the active tab's page (DOM, CSS, layout, scripts) out of the globals into the tab
 static void saveActiveTabState() {
+    // The page goes to the background: visibilitychange while it is still in front
+    if (g_scriptContext) g_scriptContext->setVisible(false);
     // Changes the page has not been laid out for since
     const bool changed = g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
     for (Tab& t : g_tabs) {
@@ -7465,6 +7500,7 @@ static void syncBrowserTypedField(const std::string* buffer) {
 
 #include "../UI/browser/browser_shortcuts.hpp"
 #include "../UI/browser/browser_menus.hpp"
+#include "../UI/browser/tab_media.hpp"
 #include "../UI/browser/app_menu.hpp"
 
 /// A field the browser types into itself (the start page's search box, a
@@ -7772,7 +7808,8 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
             (g_mediaControls.fullscreenActive() || !pageFocusedElement()) &&
             g_mediaControls.key(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, event.textInput, event.key.modifiers).key,
                                 event.key.modifiers.ctrl || event.key.modifiers.meta)) {
-            // the player took it
+            // the player took it: a user gesture on the page (RELEASE-HOOK WP6)
+            ZepraBrowser::UA::notifyActivation(g_activeTabId);
         } else if (down) {
             std::string text = event.textInput;
             handleKeyPress((NXRender::KeyCode)event.key.key, text, 
@@ -7807,6 +7844,8 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
             if (event.type == NXRender::EventType::MouseMove) used = g_mediaControls.mouse(MouseAction::Move, x, y);
             else if (event.type == NXRender::EventType::MouseDown && left) used = g_mediaControls.mouse(MouseAction::Down, x, y);
             else if (event.type == NXRender::EventType::MouseUp && left) used = g_mediaControls.mouse(MouseAction::Up, x, y);
+            // A click on the page's player is a user gesture there (it may play sound) (RELEASE-HOOK WP6)
+            if (used && event.type == NXRender::EventType::MouseDown) ZepraBrowser::UA::notifyActivation(g_activeTabId);
             if (used || (g_mediaControls.fullscreenActive() && event.type != NXRender::EventType::MouseMove)) {
                 g_mouseX = x;
                 g_mouseY = y;

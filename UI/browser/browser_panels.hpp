@@ -812,6 +812,17 @@ static float drawSettingsPanel(float x, float y, float w) {
     y += 18;
 
     y += 14;
+    panelSectionLabel(x, y, "MEDIA");
+    y += 22;
+    y += drawToggleRow(x, y, w, "Let sites play sound by themselves", g_settings.autoplay == "allow", []() {
+        g_settings.autoplay = g_settings.autoplay == "allow" ? "block-audio" : "allow";
+        saveSettings();
+    });
+    text(fitText("Otherwise sound waits for a click; allow sites one by one in the site panel.", w, 11.0f), x, y + 6,
+         PanelColor::faint, 11.0f);
+    y += 18;
+
+    y += 14;
     panelSectionLabel(x, y, "MEMORY");
     y += 22;
     y += drawToggleRow(x, y, w, "Unload unused tabs", g_settings.unloadTabs, []() {

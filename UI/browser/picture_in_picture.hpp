@@ -1,11 +1,14 @@
 #pragma once
 
-// Picture-in-picture: a video in a small window of its own that stays above
-// other apps, moved by dragging and resized at its edges. It plays on while
-// its tab is in the background. Included once into zepra_browser.cpp, after
-// the panels; the player itself is media_controls.cpp.
+// Picture-in-picture: videos in small windows of their own that stay above
+// other apps, moved by dragging (let go, they settle in a screen corner) and
+// resized at their edges. Several can be open, one per page; each plays on
+// while its tab is in the background. Background tabs that play media keep
+// running at a background pace, so a playlist moves on and `loop` restarts.
+// Included once into zepra_browser.cpp, after the panels; the player itself is
+// media_controls.cpp.
 
-// Every open page's media: the video ends with its page
+// Every open page's media: a video ends with its page
 static void keepPictureInPicture() {
     std::vector<Zepra::WebCore::MediaRegistry*> open;
     if (g_scriptContext && g_scriptContext->media()) open.push_back(g_scriptContext->media());
@@ -15,23 +18,9 @@ static void keepPictureInPicture() {
     g_mediaControls.keepPip(open);
 }
 
-// A background tab's scripts are paused, but a page that streams its video
-// (Media Source) has to keep fetching it: the page of the video in the window
-// runs on, at the slower pace of a background tab, without animation frames.
-// Its globals stand in for the page in front meanwhile, so what its scripts
-// measure and style is its own.
-static void stepPictureInPicturePage() {
-    static double lastMs = 0;
-    keepPictureInPicture();
-    if (!g_mediaControls.pipActive() || steadyMs() - lastMs < 50) return;
-    size_t index = g_tabs.size();
-    for (size_t i = 0; i < g_tabs.size(); ++i) {
-        const auto& scripts = g_tabs[i].scriptContext;
-        if (g_tabs[i].id != g_activeTabId && scripts && g_mediaControls.pipIn(scripts->media())) index = i;
-    }
-    if (index == g_tabs.size() || !g_tabs[index].document) return;
-    lastMs = steadyMs();
-
+// Runs `work` with a background tab's page in the page globals, so what its
+// scripts measure and style is its own; the page in front comes back after.
+static void runInBackgroundPage(size_t index, const std::function<void()>& work) {
     const int pageId = g_tabs[index].id;
     auto swapPage = [pageId] {
         for (Tab& tab : g_tabs) {
@@ -57,10 +46,12 @@ static void stepPictureInPicturePage() {
     Zepra::WebCore::interactionState() = {};
     if (g_tabs[index].changedInBackground) Zepra::WebCore::noteDomMutation();
     g_layoutDomVersion = Zepra::WebCore::domMutationVersion() - (g_tabs[index].changedInBackground ? 1 : 0);
-    g_scriptContext->processTimers();
+    g_backgroundTurnTabId = pageId;
+    work();
+    g_backgroundTurnTabId = 0;
     const bool changed = Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
     // Nothing paints these boxes: removed nodes can go once they are laid out anew
-    if (!changed) g_scriptContext->releaseDetachedNodes();
+    if (!changed && g_scriptContext) g_scriptContext->releaseDetachedNodes();
     swapPage();
 
     for (Tab& tab : g_tabs) if (tab.id == pageId) tab.changedInBackground = changed;
@@ -75,52 +66,133 @@ static void stepPictureInPicturePage() {
     g_layoutDomVersion = frontClean ? Zepra::WebCore::domMutationVersion() : frontLaidOut;
 }
 
-static bool pictureInPictureInput(const NXRender::FloatingEvent& event) {
+static bool tabInFront(int tabId) { return tabId == g_activeTabId && tabId != g_backgroundTurnTabId; }
+
+// How often a background page runs: one in a picture-in-picture window often
+// enough to keep a streamed video fed (Media Source), one playing sound often
+// enough for its media events, with its timers once a second
+constexpr double kPipPageStepMs = 50;
+constexpr double kPlayingPageStepMs = 250;
+constexpr double kBackgroundTimersMs = 1000;
+
+struct BackgroundPageClock { double stepAt = 0, timersAt = 0; };
+static std::unordered_map<int, BackgroundPageClock> g_backgroundPages;
+
+/// Whether a background tab's page runs now and then (it plays, or is in a window)
+static bool backgroundPageRuns(const Tab& tab, bool* inPip = nullptr) {
+    if (tab.id == g_activeTabId || !tab.scriptContext || !tab.document) return false;
+    Zepra::WebCore::MediaRegistry* media = tab.scriptContext->media();
+    if (!media) return false;
+    const bool pip = g_mediaControls.pipIn(media);
+    if (inPip) *inPip = pip;
+    return pip || media->playing();
+}
+
+static void stepBackgroundPages() {
+    keepPictureInPicture();
+    const double now = steadyMs();
+    for (auto it = g_backgroundPages.begin(); it != g_backgroundPages.end();) {   // closed tabs
+        const bool open = std::any_of(g_tabs.begin(), g_tabs.end(), [&](const Tab& t) { return t.id == it->first; });
+        it = open ? std::next(it) : g_backgroundPages.erase(it);
+    }
+    for (size_t i = 0; i < g_tabs.size(); ++i) {
+        bool pip = false;
+        if (!backgroundPageRuns(g_tabs[i], &pip)) {
+            g_backgroundPages.erase(g_tabs[i].id);
+            continue;
+        }
+        BackgroundPageClock& clock = g_backgroundPages[g_tabs[i].id];
+        if (now < clock.stepAt) continue;
+        clock.stepAt = now + (pip ? kPipPageStepMs : kPlayingPageStepMs);
+        const bool timers = pip || now >= clock.timersAt;
+        if (timers) clock.timersAt = now + kBackgroundTimersMs;
+        runInBackgroundPage(i, [timers] { g_scriptContext->backgroundTick(timers); });
+    }
+}
+
+/// When a background page runs next (+infinity: none does)
+static double nextBackgroundStepMs() {
+    double next = std::numeric_limits<double>::infinity();
+    for (const Tab& tab : g_tabs) {
+        if (!backgroundPageRuns(tab)) continue;
+        auto it = g_backgroundPages.find(tab.id);
+        next = std::min(next, it == g_backgroundPages.end() ? steadyMs() : it->second.stepAt);
+    }
+    return next;
+}
+
+static bool pictureInPictureInput(int window, const NXRender::FloatingEvent& event) {
     using Type = NXRender::FloatingEvent::Type;
+    using ZepraBrowser::Media::MouseAction;
     keepPictureInPicture();   // its tab may have closed since the last frame
-    if (!g_mediaControls.pipActive()) return false;
+    const size_t i = g_mediaControls.pipIndexOfWindow(window);
+    if (i >= g_mediaControls.pipCount()) return false;
+    NXRender::requestFrame();
+    if (event.type == Type::Press || event.type == Type::Key) {
+        // The user works the video's page through its window: a gesture there (it may play sound)
+        Zepra::WebCore::MediaRegistry* page = g_mediaControls.pipRegistry(i);
+        for (const Tab& tab : g_tabs) {
+            ScriptContext* scripts = tab.id == g_activeTabId ? g_scriptContext.get() : tab.scriptContext.get();
+            if (scripts && scripts->media() == page) ZepraBrowser::UA::notifyActivation(tab.id);
+        }
+    }
     switch (event.type) {
-    case Type::Move: g_mediaControls.pipMouse(ZepraBrowser::Media::MouseAction::Move, event.x, event.y); break;
-    case Type::Press: return g_mediaControls.pipMouse(ZepraBrowser::Media::MouseAction::Down, event.x, event.y);
-    case Type::Leave: g_mediaControls.pipMouseLeft(); break;
-    case Type::Close: g_mediaControls.closePip(true); break;
+    case Type::Move: g_mediaControls.pipMouse(i, MouseAction::Move, event.x, event.y); break;
+    case Type::Press: return g_mediaControls.pipMouse(i, MouseAction::Down, event.x, event.y);
+    case Type::Leave: g_mediaControls.pipMouseLeft(i); break;
+    case Type::Close:
+        g_mediaControls.closePip(g_mediaControls.pipElement(i), ZepraBrowser::Media::Controls::PipClose::Pause);
+        break;
     case Type::Key:
-        if (event.key == NXRender::KeyCode::Space) g_mediaControls.pipPlayPause();
-        else if (event.key == NXRender::KeyCode::Escape) g_mediaControls.closePip(false);
+        if (event.key == NXRender::KeyCode::Space) g_mediaControls.pipPlayPause(i);
+        else if (event.key == NXRender::KeyCode::Escape)
+            g_mediaControls.closePip(g_mediaControls.pipElement(i), ZepraBrowser::Media::Controls::PipClose::BackToTab);
         break;
     case Type::Release: break;
     }
     return false;
 }
 
-// The end of a frame: opens, draws or closes the window
+// The end of a frame: opens, draws and closes the windows
 static void paintPictureInPicture() {
-    static bool open = false;
-    static bool refused = false;   // no such window here: the player stays in the page's corner
+    static std::vector<int> open;   // the platform windows open now
     if (auto* page = g_mediaControls.takePipReturn()) {
         for (const Tab& tab : g_tabs) {   // back to the video's tab
             if (tab.scriptContext && tab.scriptContext->media() == page) {
                 onSelectTab(tab.id);
                 break;
             }
+            if (tab.id == g_activeTabId && g_scriptContext && g_scriptContext->media() == page) break;
         }
     }
-    if (!g_mediaControls.pipActive()) {
-        if (open) NXRender::closeFloatingWindow();
-        open = refused = false;
-        return;
+    keepPictureInPicture();
+    // Windows whose video left
+    for (auto it = open.begin(); it != open.end();) {
+        if (g_mediaControls.pipIndexOfWindow(*it) < g_mediaControls.pipCount()) { ++it; continue; }
+        NXRender::closeFloatingWindow(*it);
+        it = open.erase(it);
     }
-    if (!open && !refused) {
-        open = NXRender::openFloatingWindow("Picture-in-Picture", g_mediaControls.pipAspect(), pictureInPictureInput);
-        refused = !open;
-        g_mediaControls.setPipWindow(open);
-        std::cout << "[Media] Picture-in-picture " << (open ? "window opened" : "in the page: no floating window here") << std::endl;
+    for (size_t i = 0; i < g_mediaControls.pipCount(); ++i) {
+        if (g_mediaControls.pipWindow(i) != 0) continue;
+        auto window = std::make_shared<int>(0);
+        int id = NXRender::openFloatingWindow("Picture-in-Picture", g_mediaControls.pipAspect(i),
+                                              [window](const NXRender::FloatingEvent& e) {
+                                                  return pictureInPictureInput(*window, e);
+                                              });
+        *window = id;
+        g_mediaControls.setPipWindow(i, id > 0 ? id : -1);   // none here: drawn in the page's corner
+        if (id > 0) open.push_back(id);
+        else std::cerr << "[Media] Picture-in-picture: no floating window here, shown in the page" << std::endl;
     }
-    int w = 0, h = 0;
-    if (!open || !NXRender::beginFloatingFrame(w, h)) return;
-    g_nxGpu.setViewport(0, 0, w, h);
-    g_nxGpu.beginFrame();
-    g_mediaControls.paintPip(mediaPainter(), (float)w, (float)h);
-    NXRender::endFloatingFrame();
+    for (size_t i = 0; i < g_mediaControls.pipCount(); ++i) {
+        const int id = g_mediaControls.pipWindow(i);
+        int w = 0, h = 0;
+        if (id <= 0 || !NXRender::beginFloatingFrame(id, w, h)) continue;
+        if (auto* page = g_mediaControls.pipRegistry(i)) page->notePipSize(w, h);
+        g_nxGpu.setViewport(0, 0, w, h);
+        g_nxGpu.beginFrame();
+        g_mediaControls.paintPip(i, mediaPainter(), (float)w, (float)h);
+        NXRender::endFloatingFrame(id);
+    }
     g_nxGpu.setViewport(0, 0, g_width, g_height);
 }

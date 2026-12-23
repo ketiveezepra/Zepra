@@ -524,6 +524,23 @@ TEST(UserDataSettings, UnloadTabs) {
     EXPECT_FALSE(UserData::Settings::parse(s.serialize()).unloadTabs);
 }
 
+TEST(UserDataSettings, AutoplayBlocksSoundByDefault) {
+    EXPECT_EQ(UserData::Settings{}.autoplay, "block-audio");
+    UserData::Settings s = UserData::Settings::parse("autoplay=allow\n");
+    EXPECT_EQ(s.autoplay, "allow");
+    EXPECT_EQ(UserData::Settings::parse(s.serialize()).autoplay, "allow");
+    EXPECT_EQ(UserData::Settings::parse("autoplay=sometimes\n").autoplay, "block-audio");
+    // Sites can be allowed one by one; until then they are blocked
+    EXPECT_EQ(UserData::defaultSetting(UserData::SitePermission::Autoplay), UserData::PermissionSetting::Block);
+    EXPECT_TRUE(UserData::permissionEnforced(UserData::SitePermission::Autoplay));
+    UserData::SitePermissionStore store;
+    store.set("example.com", UserData::SitePermission::Autoplay, UserData::PermissionSetting::Allow);
+    UserData::SitePermissionStore again;
+    again.parse(store.serialize());
+    EXPECT_EQ(again.get("example.com", UserData::SitePermission::Autoplay), UserData::PermissionSetting::Allow);
+    EXPECT_EQ(again.get("other.org", UserData::SitePermission::Autoplay), UserData::PermissionSetting::Block);
+}
+
 TEST(UserDataSettings, FastDownloadSettings) {
     UserData::Settings d;
     EXPECT_FALSE(d.fastDownloads);   // off unless the user turns it on

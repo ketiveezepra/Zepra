@@ -38,6 +38,7 @@ struct ContextMenuItem {
     bool separator = false;
     bool keepOpen = false;              ///< choosing it leaves the menu open
     bool current = false;               ///< marked as the one in use (the tab list's active tab)
+    bool checked = false;               ///< a setting that is on (a video's Loop): a check mark at the right
     std::string icon;                   ///< a page URL whose site icon is drawn before the label
     std::function<void()> run;
     std::vector<MenuSegment> segments;  ///< an inline row of buttons right of the label

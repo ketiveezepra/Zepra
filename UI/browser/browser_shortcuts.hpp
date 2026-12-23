@@ -275,6 +275,8 @@ static void registerReleaseShortcuts(SC::Table& t) {
         did([] { g_mediaControls.togglePipShortcut(); }), false, false, P::NotMac);
     add("media.pip", {{K::RightBracket, (uint8_t)(Pr | Ct)}}, "Picture-in-picture",
         did([] { g_mediaControls.togglePipShortcut(); }), false, false, P::MacOnly);
+    add("tab.mute", {{K::M, (uint8_t)(Pr | Sh)}}, "Mute or unmute the tab", did([] { toggleTabMuted(g_activeTabId); }),
+        false, false);
     add("window.fullscreen", {{K::F11, SC::NoMod}}, "Full screen", did([] { toggleFullscreen(); }), true, false);
     add("window.fullscreen", {{K::F, (uint8_t)(Pr | Ct)}}, "", did([] { toggleFullscreen(); }), true, false,
         P::MacOnly);

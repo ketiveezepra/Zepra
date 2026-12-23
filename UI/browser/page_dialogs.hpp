@@ -253,7 +253,7 @@ static void logToTab(int tabId, const std::string& level, const std::string& mes
 
 static JD::Answer askUser(JD::Kind kind, int tabId, const std::string& pageUrl, Zepra::WebCore::DialogHistory* history,
                           const std::string& message, const std::string& defaultValue = {}) {
-    if (tabId != g_activeTabId) {
+    if (!tabInFront(tabId)) {
         logToTab(tabId, "warning", "A dialog from this tab was dismissed: the tab is in the background");
         return {};
     }

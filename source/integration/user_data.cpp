@@ -268,6 +268,7 @@ Settings Settings::parse(const std::string& text) {
         else if (key == "auto_update") settings.autoUpdate = parseBool(value, settings.autoUpdate);
         else if (key == "unload_tabs") settings.unloadTabs = parseBool(value, settings.unloadTabs);
         else if (key == "restore_session") settings.restoreSession = parseBool(value, settings.restoreSession);
+        else if (key == "autoplay") settings.autoplay = value == "allow" ? "allow" : "block-audio";
         else if (key == "last_seen_version") settings.lastSeenVersion = value;
     }
     return settings;
@@ -286,6 +287,7 @@ std::string Settings::serialize() const {
     out << "auto_update=" << (autoUpdate ? "true" : "false") << "\n";
     out << "unload_tabs=" << (unloadTabs ? "true" : "false") << "\n";
     out << "restore_session=" << (restoreSession ? "true" : "false") << "\n";
+    out << "autoplay=" << (autoplay == "allow" ? "allow" : "block-audio") << "\n";
     out << "last_seen_version=" << escapeField(lastSeenVersion) << "\n";
     return out.str();
 }
@@ -490,7 +492,7 @@ const std::vector<SitePermission>& allSitePermissions() {
     static const std::vector<SitePermission> all = {
         SitePermission::Cookies,  SitePermission::Downloads,  SitePermission::Location,
         SitePermission::Camera,   SitePermission::Microphone, SitePermission::Notifications,
-        SitePermission::Popups,
+        SitePermission::Popups,   SitePermission::Autoplay,
     };
     return all;
 }
@@ -504,6 +506,7 @@ const char* permissionId(SitePermission p) {
         case SitePermission::Microphone: return "microphone";
         case SitePermission::Notifications: return "notifications";
         case SitePermission::Popups: return "popups";
+        case SitePermission::Autoplay: return "autoplay";
     }
     return "";
 }
@@ -517,6 +520,7 @@ const char* permissionLabel(SitePermission p) {
         case SitePermission::Microphone: return "Microphone";
         case SitePermission::Notifications: return "Notifications";
         case SitePermission::Popups: return "Pop-ups";
+        case SitePermission::Autoplay: return "Autoplay with sound";
     }
     return "";
 }
@@ -532,12 +536,14 @@ const char* settingLabel(PermissionSetting s) {
 
 PermissionSetting defaultSetting(SitePermission p) {
     if (p == SitePermission::Popups) return PermissionSetting::Block;   // a pop-up needs a click
+    if (p == SitePermission::Autoplay) return PermissionSetting::Block;   // sound needs a click (Settings::autoplay)
     return (p == SitePermission::Cookies || p == SitePermission::Downloads) ? PermissionSetting::Allow
                                                                            : PermissionSetting::Ask;
 }
 
 bool permissionEnforced(SitePermission p) {
-    return p == SitePermission::Cookies || p == SitePermission::Downloads || p == SitePermission::Popups;
+    return p == SitePermission::Cookies || p == SitePermission::Downloads || p == SitePermission::Popups ||
+           p == SitePermission::Autoplay;
 }
 
 std::vector<PermissionSetting> settingChoices(SitePermission p) {

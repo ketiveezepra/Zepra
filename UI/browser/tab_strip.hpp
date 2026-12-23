@@ -18,6 +18,7 @@ constexpr float kTabHeight = 36;
 constexpr float kInactiveWidth = 140;
 constexpr float kMinTabWidth = 40;
 constexpr float kCloseMinWidth = 60;  // narrower: the close button takes the icon's place on hover
+constexpr float kAudioMinWidth = 100; // narrower: the speaker takes the site icon's place
 constexpr float kPlusWidth = 40;
 constexpr float kChevronWidth = 32;
 constexpr double kTooltipDelayMs = 600;
@@ -28,6 +29,9 @@ struct TabRect {
     bool active = false;
     NXRender::Rect close;          // where its close button is (shown on the active tab and on hover)
     bool closeOverIcon = false;    // a narrow tab: the button replaces the icon
+    ZepraBrowser::TabAudio::Icon audio = ZepraBrowser::TabAudio::Icon::Quiet;   // the speaker it shows
+    NXRender::Rect audioRect;      // where (zero width: none); a click mutes or unmutes
+    bool audioOverIcon = false;    // a narrow tab: the speaker replaces the site icon
 };
 
 struct Layout {
@@ -104,6 +108,15 @@ static Layout layoutTabStrip() {
             r.close = NXRender::Rect(x + (r.w - 24) / 2, L.rowY + 2, 24, 24);
             r.closeOverIcon = true;
         }
+        r.audio = tabAudioIcon(tab.id);
+        if (r.audio != ZepraBrowser::TabAudio::Icon::Quiet) {
+            if (r.w >= kAudioMinWidth) {
+                r.audioRect = NXRender::Rect(x + r.w - 58, L.rowY + 2, 24, 24);   // left of the close button
+            } else {
+                r.audioRect = NXRender::Rect(x + 8, L.rowY + 2, 24, 24);         // in the site icon's place
+                r.audioOverIcon = true;
+            }
+        }
         L.tabs.push_back(r);
         x += r.w + kGap;
     }
@@ -133,6 +146,17 @@ static int tabAt(const Layout& L, float x, float y, bool* onClose = nullptr) {
 static int tabAt(float x, float y, bool* onClose = nullptr) {
     if (chromeBottom() <= 0) return 0;
     return tabAt(layoutTabStrip(), x, y, onClose);
+}
+
+/// The tab whose speaker is under the point (0 for none). A tab too narrow
+/// for its close button shows that there on hover, so its speaker is not a button.
+static int audioAt(const Layout& L, float x, float y) {
+    if (y < L.y || y >= L.y + L.h || x < L.viewX || x >= L.viewX + L.viewW) return 0;
+    for (const TabRect& r : L.tabs) {
+        if (r.closeOverIcon || !inRect(r.audioRect, x, y)) continue;
+        return r.id;
+    }
+    return 0;
 }
 
 /// The whole strip (tabs, +, chevron): where the wheel works on it

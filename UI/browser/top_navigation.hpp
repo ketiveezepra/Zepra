@@ -73,6 +73,18 @@ static void drawTabIcon(const Tab& tab, float x, float y) {
     svg(scheme == "file" ? "file.svg" : "globe.svg", x, y, 16, 0xEEEEEE);
 }
 
+/// The speaker of a tab that plays sound, crossed out when the tab is muted
+static void drawAudioButton(const TabStrip::TabRect& r, bool clickable) {
+    const NXRender::Rect& a = r.audioRect;
+    const bool over = clickable && hit(a.x, a.y, a.width, a.height) && !g_contextMenu.visible;
+    if (over) {
+        g_uiHoverHand = true;
+        gfx::circle(a.x + 12, a.y + 12, 12, 0xFFFFFF, 90);
+    }
+    const bool muted = r.audio == ZepraBrowser::TabAudio::Icon::Muted;
+    svg(muted ? "speaker-muted.svg" : "speaker.svg", a.x + 4, a.y + 4, 16, 0xFFFFFF);
+}
+
 static void drawCloseButton(const NXRender::Rect& c) {
     bool over = hit(c.x, c.y, c.width, c.height);
     if (over) g_uiHoverHand = true;
@@ -119,6 +131,8 @@ static void renderTabStrip() {
         const bool web = scheme == "http" || scheme == "https";
         if (closeInIcon) {
             drawCloseButton(r.close);
+        } else if (r.audioOverIcon) {
+            drawAudioButton(r, !r.closeOverIcon);
         } else if (r.active && web && !(editing && !g_addressInput.empty() && g_addressInput != tab.url)) {
             if (r.x >= L.viewX && r.x + 36 <= L.viewX + L.viewW) {
                 bool over = chromeButton(r.x + 4, y - 2, 32, 32, []() {
@@ -136,6 +150,7 @@ static void renderTabStrip() {
         // The text
         const float textX = r.x + 36;
         float textW = r.w - 36 - (closeAtRight ? 36 : 12);
+        if (r.audioRect.width > 0 && !r.audioOverIcon) textW = r.audioRect.x - 4 - textX;
         if (r.closeOverIcon) textW = 0;   // a narrow tab is its icon
         bool placeholder = false;
         std::string label;
@@ -164,6 +179,7 @@ static void renderTabStrip() {
             }
         }
 
+        if (r.audioRect.width > 0 && !r.audioOverIcon) drawAudioButton(r, true);
         if (closeAtRight) drawCloseButton(r.close);
 
         // How far the active tab's page has loaded: a line under the pill
@@ -242,6 +258,11 @@ inline bool handleTopBarClick(float mx, float my) {
     if (my >= chromeBottom()) return false; // Not in top bar
 
     TabStrip::Layout L = TabStrip::layoutTabStrip();
+    // The speaker mutes or unmutes the tab (RELEASE-HOOK WP6)
+    if (int id = TabStrip::audioAt(L, mx, my)) {
+        toggleTabMuted(id);
+        return true;
+    }
     bool onClose = false;
     if (int id = TabStrip::tabAt(L, mx, my, &onClose)) {
         if (onClose) {

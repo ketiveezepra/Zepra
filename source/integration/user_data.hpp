@@ -84,6 +84,9 @@ struct Settings {
     bool unloadTabs = true;
     /// At start, reopen the tabs that were open when the browser last quit
     bool restoreSession = true;
+    /// May pages start playing sound by themselves: "block-audio" (only
+    /// after a click or key on the page; muted video may) or "allow"
+    std::string autoplay = "block-audio";
     /// The version whose What's New page was last shown ("" before the first run)
     std::string lastSeenVersion;
 
@@ -188,7 +191,7 @@ private:
 // Site permissions
 // ---------------------------------------------------------------------------
 
-enum class SitePermission { Cookies, Downloads, Location, Camera, Microphone, Notifications, Popups };
+enum class SitePermission { Cookies, Downloads, Location, Camera, Microphone, Notifications, Popups, Autoplay };
 enum class PermissionSetting { Ask, Allow, Block };
 
 /// Every permission, in the order the site panel lists them
@@ -197,7 +200,7 @@ const char* permissionId(SitePermission p);      // "cookies"
 const char* permissionLabel(SitePermission p);   // "Cookies and site data"
 const char* settingLabel(PermissionSetting s);   // "Allow"
 /// What a site gets until the user chooses: cookies and downloads are
-/// allowed, pop-ups without a click blocked, the rest ask
+/// allowed, pop-ups without a click and autoplaying sound blocked, the rest ask
 PermissionSetting defaultSetting(SitePermission p);
 /// Whether the browser itself applies this permission today (cookies,
 /// downloads, pop-ups); the others are kept for when pages can ask for them
