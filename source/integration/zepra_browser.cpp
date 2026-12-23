@@ -19,6 +19,7 @@
 // Group: Core language features, containers, I/O, threading
 // ===========================================================================
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1075,8 +1076,9 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
     HC::Store::Lookup cached;
     if (readCache) {
         std::string pragma = HC::headerValue(options.headers, "Pragma");
+        for (char& c : pragma) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));   // no strcasestr on Windows
         const bool revalidate = requestCacheControl.noCache || requestCacheControl.maxAge == 0 ||
-                                strcasestr(pragma.c_str(), "no-cache") != nullptr;
+                                pragma.find("no-cache") != std::string::npos;
         cached = HC::shared().lookup(url, headers, requestTime, revalidate);
         if (cached.result == HC::Store::Result::Fresh) {
             fillFromCache(response, cached.response, url);
