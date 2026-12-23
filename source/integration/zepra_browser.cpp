@@ -101,6 +101,7 @@
 #include "crash_log.hpp"
 #include "downloads.hpp"
 #include "updater.hpp"
+#include "account.hpp"
 #include "page_find.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
@@ -590,6 +591,8 @@ static LayoutBox* addChild(LayoutBox* parent) {
     if (!parent) return nullptr;
     parent->children.emplace_back();
     parent->children.back().domElement = g_layoutOwner;
+    // Inherited; an element's own style replaces it (applyBoxStyle)
+    parent->children.back().pointerEventsNone = parent->pointerEventsNone;
     return &parent->children.back();  // Pointer stays valid with std::list
 }
 
@@ -2514,6 +2517,8 @@ static void applyControlStyle(LayoutBox* box, DOMElement* element) {
     if (!style) return;
     box->opacity = style->opacity;
     box->visibilityHidden = style->visibility == Visibility::Hidden;
+    box->pointerEventsNone = style->pointerEvents == "none";
+    box->boxSizing = (style->boxSizing == Zepra::WebCore::BoxSizing::BorderBox) ? 1 : 0;
     switch (style->position) {
         case PositionValue::Static:   box->positionType = 0; break;
         case PositionValue::Relative: box->positionType = 1; break;
@@ -2612,6 +2617,7 @@ static LayoutBox* wrapInAnonymousBox(LayoutBox* parent, std::list<LayoutBox>::it
     box.type = type;
     box.anonymous = true;
     box.domElement = parent->domElement;
+    box.pointerEventsNone = parent->pointerEventsNone;
     box.fontSize = parent->fontSize;
     box.lineHeight = parent->lineHeight;
     box.color = parent->color;
@@ -2813,6 +2819,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     
     // Visual
     box->opacity = style.opacity;
+    box->pointerEventsNone = style.pointerEvents == "none";
     setTransform(box, style);
     box->backdropBlur = backdropBlurOf(style.backdropFilter);
     box->overflowHidden = (style.overflowX == OverflowValue::Hidden || 
@@ -3165,6 +3172,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     LayoutBox* run = addChild(box);
     *run = LayoutBox();
     run->domElement = element;
+    run->pointerEventsNone = box->pointerEventsNone;
     run->type = LayoutType::Inline;
     run->text = *text;
     run->fontSize = box->fontSize;
@@ -5130,7 +5138,7 @@ static void paintSelectPopup() {
 // Sidebar panel enum (matches reference image)
 enum class SidebarPanel {
     NoPanel = 0,    // Renamed from None to avoid X11 #define None conflict
-    Dashboard,      // User profile + quick access
+    Account,        // Ketivee account: sign up, sign in, sign out
     Bookmarks,      // Saved bookmarks
     History,        // Browsing history
     Downloads,      // Downloads
@@ -5762,6 +5770,22 @@ void render() {
                 loadTab->url = result.url;
             }
             loadTab->isLoading = false;
+            if (ZepraBrowser::Account::isCallbackUrl(result.url)) {
+                // The account service answered with a redirect to the browser
+                // (the client reports it as an error, with the address). It
+                // holds a sign-in code, so tab and history do not keep it
+                handleAccountCallback(result.url);
+                loadTab->url = "zepra://start";
+                loadTab->title = "New Tab";
+                if (loadTab->id == g_activeTabId) {
+                    g_asyncLoadPending = false;
+                    onNavigate("zepra://start");
+                } else {
+                    loadTab->pendingLoad = true;
+                    loadTab->pendingUrl = loadTab->url;
+                }
+                continue;
+            }
             if (result.download) {
                 // A file, not a page: save it (unless the site may not
                 // download), and the tab stays on the page it showed
@@ -6722,6 +6746,12 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
         return;
     }
 
+    // The account service sends the sign-in tab back here
+    if (ZepraBrowser::Account::isCallbackUrl(url)) {
+        if (handleAccountCallback(url)) onNavigate("zepra://start");
+        return;
+    }
+
     // Links on the browser's own pages that change a setting (What's New)
     if (handleSettingsLink(url, g_currentUrl)) {
         g_leftSidebarVisible = true;
@@ -6736,7 +6766,7 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
         static const std::pair<const char*, SidebarPanel> panelUrls[] = {
             {"zepra://settings", SidebarPanel::Settings}, {"zepra://history", SidebarPanel::History},
             {"zepra://bookmarks", SidebarPanel::Bookmarks}, {"zepra://downloads", SidebarPanel::Downloads},
-            {"zepra://help", SidebarPanel::Help},
+            {"zepra://help", SidebarPanel::Help}, {"zepra://account", SidebarPanel::Account},
         };
         for (const auto& [panelUrl, panel] : panelUrls) {
             if (url == panelUrl) {
@@ -6896,7 +6926,7 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
     }
 }
 
-// Find LayoutBox at screen coordinates (recursive)
+// Find LayoutBox at screen coordinates
 static DOMElement* findElementAt(LayoutBox* box, float x, float y);
 
 // Whether the point is inside the box as last placed on screen
@@ -6906,35 +6936,7 @@ static bool boxContains(const LayoutBox* box, float x, float y) {
 }
 
 LayoutBox* findBoxAt(LayoutBox* box, float x, float y) {
-    if (!box) return nullptr;
-    // position: fixed boxes paint over the rest of the page, so they are hit
-    // first, topmost first
-    if (box == g_layoutRoot.get()) {
-        auto fixed = ZepraBrowser::fixedBoxesInPaintOrder(*box);
-        for (auto it = fixed.rbegin(); it != fixed.rend(); ++it) {
-            if (*it == box) continue;
-            if (LayoutBox* found = findBoxAt(const_cast<LayoutBox*>(*it), x, y)) return found;
-        }
-    }
-    // A transformed box is hit where it appears: the point is taken back to
-    // where the box and its content were laid out
-    if (!ZepraBrowser::toBoxSpace(*box, x, y)) return nullptr;
-    // A clipping box's content is only visible (and hit) inside it
-    if (ZepraBrowser::clipsContent(*box) && !boxContains(box, x, y)) return nullptr;
-    
-    // Check children first (top-most) in reverse order
-    for (auto it = box->children.rbegin(); it != box->children.rend(); ++it) {
-        LayoutBox* found = findBoxAt(&(*it), x, y);
-        if (found) return found;
-    }
-    
-    // Check self
-    if (x >= box->screenX && x < box->screenX + box->width &&
-        y >= box->screenY && y < box->screenY + box->height) {
-        return box;
-    }
-    
-    return nullptr;
+    return box ? const_cast<LayoutBox*>(ZepraBrowser::boxAtPoint(*box, x, y)) : nullptr;
 }
 
 void onSearch(const std::string& query) {
@@ -7512,19 +7514,10 @@ bool loadResources() {
 // Event Handler bridge (Correctly placed)
 // extern removal
 
-// Deepest DOM element whose box contains the point (screen coordinates)
+// The DOM element a press at the point lands on (screen coordinates)
 static DOMElement* findElementAt(LayoutBox* box, float x, float y) {
-    if (!box) return nullptr;
-    if (!ZepraBrowser::toBoxSpace(*box, x, y)) return nullptr;
-    if (ZepraBrowser::clipsContent(*box) && !boxContains(box, x, y)) return nullptr;
-    for (auto it = box->children.rbegin(); it != box->children.rend(); ++it) {
-        if (DOMElement* el = findElementAt(&(*it), x, y)) return el;
-    }
-    if (x >= box->screenX && x < box->screenX + box->width &&
-        y >= box->screenY && y < box->screenY + box->height) {
-        return box->domElement;
-    }
-    return nullptr;
+    LayoutBox* hit = findBoxAt(box, x, y);
+    return hit ? hit->domElement : nullptr;
 }
 
 // Records the hovered / pressed / focused elements and, when that changes a

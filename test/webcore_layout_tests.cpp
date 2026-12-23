@@ -2788,6 +2788,73 @@ TEST(PaintTransform, HitTestingMapsThePointIntoTheBox) {
     EXPECT_FALSE(ZepraBrowser::toBoxSpace(box, x, y));
 }
 
+TEST(HitTesting, PointerEventsNoneLetsPressesThrough) {
+    LayoutBox box;
+    box.width = 100; box.height = 50;
+    box.screenX = 10; box.screenY = 10;
+    EXPECT_TRUE(ZepraBrowser::takesPointerAt(box, 10, 10));
+    EXPECT_FALSE(ZepraBrowser::takesPointerAt(box, 110, 10));
+    box.pointerEventsNone = true;
+    EXPECT_FALSE(ZepraBrowser::takesPointerAt(box, 10, 10));
+}
+
+TEST(HitTesting, FollowsThePaintOrder) {
+    // A picker that opens over the field after it: the field is later in the
+    // tree, but the picker's z-index puts it on top
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox& row = coloured(root, 0x1, 20, 1);    // position: relative
+    LayoutBox& picker = coloured(row, 0x2, 100, 2);
+    picker.cssTop = px(20);
+    picker.zIndex = 50;
+    picker.zIndexAuto = false;
+    LayoutBox& field = coloured(root, 0x3, 60);
+    LayoutBox& under = coloured(root, 0x4, 10, 2);
+    under.cssTop = px(150);
+    under.zIndex = -1;
+    under.zIndexAuto = false;
+    ZepraBrowser::layoutBlock(root, 1280, 0);
+    for (LayoutBox* box : {&picker, &under}) box->width = 200;
+    root.height = 300;
+    paintRects(root);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 40), &picker);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 500, 40), &field);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 10), &row);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 155), &under);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 500, 250), &root);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 400), nullptr);
+
+    // Closed (visibility: hidden) or let through, the field gets the press
+    picker.visibilityHidden = true;
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 40), &field);
+    picker.visibilityHidden = false;
+    picker.pointerEventsNone = true;
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 40), &field);
+}
+
+TEST(HitTesting, FixedBoxesAndClips) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    // A full-page layer that lets presses through, with a toast that does not
+    LayoutBox& layer = coloured(root, 0x1, 300, 3);
+    layer.cssTop = px(0);
+    layer.cssLeft = px(0);
+    layer.pointerEventsNone = true;
+    LayoutBox& toast = coloured(layer, 0x2, 30);
+    LayoutBox& clip = coloured(root, 0x3, 100);
+    DOMElement owner("div");
+    clip.domElement = &owner;
+    clip.overflowX = clip.overflowY = ZepraBrowser::kOverflowHidden;
+    LayoutBox& tall = coloured(clip, 0x4, 200);
+    clip.cssHeight = px(100);
+    ZepraBrowser::layoutBlock(root, 1280, 0);
+    layer.width = toast.width = 1280;   // fixed boxes shrink to fit
+    paintRects(root);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 10), &toast);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 60), &tall);
+    EXPECT_NE(ZepraBrowser::boxAtPoint(root, 50, 150), &tall);   // clipped away
+}
+
 // ---------------------------------------------------------------------------
 // clear, escaping floats, shrink-to-fit floats, percentages through inlines
 // ---------------------------------------------------------------------------
