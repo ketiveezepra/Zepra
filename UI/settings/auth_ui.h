@@ -122,7 +122,7 @@ private:
     bool                                    m_passwordMode    = false;
     std::function<void(const std::string&)> m_onTextChange;
     std::function<void()>                   m_onEnter;
-    int                                     m_cursorPos       = 0;
+    int                                     m_cursorPos       = 0;   // byte offset, between characters
     bool                                    m_showCursor      = true;
     uint32_t                                m_cursorBlinkTime = 0;
 };

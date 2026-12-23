@@ -158,6 +158,23 @@ else()
 endif()
 add_test(NAME NxRenderTests COMMAND nxrender_tests)
 
+# The text field of the sign-in dialogs: typing, Backspace and arrows over UTF-8 text
+add_executable(auth_ui_tests auth_ui_tests.cpp ${PROJECT_SOURCE_DIR}/UI/settings/auth_ui.cpp)
+target_include_directories(auth_ui_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/UI
+    ${PROJECT_SOURCE_DIR}/source/platform/include
+    ${PROJECT_SOURCE_DIR}/source/nxrender-cpp
+)
+target_link_libraries(auth_ui_tests nxrender GTest::gtest GTest::gtest_main Freetype::Freetype z)
+if(WIN32)
+    target_link_libraries(auth_ui_tests opengl32 gdi32)
+elseif(APPLE)
+    target_link_libraries(auth_ui_tests pthread)
+else()
+    target_link_libraries(auth_ui_tests GL X11 pthread)
+endif()
+add_test(NAME AuthUiTests COMMAND auth_ui_tests)
+
 # =============================================================================
 # NxPdf Test Runner
 # =============================================================================
