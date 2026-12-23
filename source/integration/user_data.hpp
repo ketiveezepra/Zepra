@@ -82,6 +82,8 @@ struct Settings {
     bool autoUpdate = true;
     /// Background tabs give up their page when not used for a while (tab_unload.hpp)
     bool unloadTabs = true;
+    /// At start, reopen the tabs that were open when the browser last quit
+    bool restoreSession = true;
     /// The version whose What's New page was last shown ("" before the first run)
     std::string lastSeenVersion;
 
@@ -263,16 +265,32 @@ private:
 // Session: the open tabs, saved while the browser runs so a crash loses none
 // ---------------------------------------------------------------------------
 
+/// One page of a tab's Back/Forward history
+struct SessionPage {
+    std::string url;
+    std::string title;
+    float scrollY = 0;
+};
+
 struct SessionTab {
     std::string url;
     std::string title;
+    float scrollY = 0;
+    std::vector<SessionPage> back;      // oldest first; back.back() is what Back goes to
+    std::vector<SessionPage> forward;   // forward.back() is what Forward goes to
 };
 
 struct Session {
+    /// Back/Forward pages kept per tab in the file (the nearest ones)
+    static constexpr size_t kMaxStack = 50;
+
     /// True only when the run that wrote it quit normally
     bool cleanExit = false;
     size_t activeIndex = 0;
     std::vector<SessionTab> tabs;
+    /// The window's size when it was saved (0: not known)
+    int windowWidth = 0;
+    int windowHeight = 0;
 
     /// The tabs worth reopening: not the start page or blank tabs. The active
     /// index follows its tab (or falls back to the first one)

@@ -27,8 +27,9 @@ namespace UI {
 
 constexpr const char* kStartPageUrl = "zepra://start";
 
-// Built-in copy of resources/start (same layout as style.css, no icons), used
-// when no start directory has an index.html
+// Built-in copy of resources/start (same layout as style.css), used when no
+// start directory has an index.html. The logo is the browser's own icon
+// (../icons/ reaches <resources>/icons from either start directory).
 inline std::string getStartPageHTML() {
     return R"(
 <!DOCTYPE html>
@@ -43,27 +44,30 @@ body {
   font-family: sans-serif;
   color: #1B1B1F;
   min-height: 100vh;
+  padding: 48px 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
 }
 .logo-row { display: flex; justify-content: center; margin-bottom: 40px; }
+.logo { height: 113px; }
 .search-pill {
   display: flex;
   justify-content: center;
   align-items: flex-start;
   background: #F7E6FA;
   border-radius: 32px;
-  width: 920px;
+  width: calc(100% - 32px);
+  max-width: 920px;
   height: 64px;
-  padding: 20px 28px;
+  padding: 18px 28px;
   margin-left: auto;
   margin-right: auto;
 }
 .search-input {
-  width: 600px;
+  flex: 1;
+  min-width: 0;
   height: 28px;
-  flex-shrink: 0;
   border: none;
   outline: none;
   background: #F7E6FA;
@@ -72,6 +76,23 @@ body {
   color: #1B1B1F;
   text-align: center;
 }
+.restore-row { display: flex; justify-content: center; gap: 12px; margin: 24px auto 0 auto; }
+.restore-note { padding-top: 8px; font-size: 14px; }
+.restore-link { padding: 8px 18px; background: #8A54DE; color: #FFFFFF; border-radius: 18px; text-decoration: none; }
+.tiles-section { width: calc(100% - 32px); max-width: 920px; margin: 32px auto 0 auto; }
+.tiles-heading { font-size: 15px; font-weight: 700; margin-bottom: 12px; padding-left: 8px; }
+.tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+.tile { display: flex; flex-direction: column; width: 104px; padding: 10px 4px; color: #1B1B1F; text-decoration: none; }
+.tile-icon { display: flex; width: 56px; height: 56px; margin: 0 auto; padding: 12px; border-radius: 14px; background: #FFFFFF; }
+.tile-favicon { width: 32px; height: 32px; }
+.tile-letter { justify-content: center; padding: 14px 0 0 0; color: #FFFFFF; font-size: 22px; font-weight: 700; }
+.tile-title { margin-top: 8px; font-size: 12px; text-align: center; overflow: hidden; white-space: nowrap; }
+@media (prefers-color-scheme: dark) {
+  body { background: linear-gradient(to bottom, #2A1F3D, #0F0B17); color: #EDEAF5; }
+  .search-pill, .search-input { background: #2A2640; color: #EDEAF5; }
+  .tile { color: #EDEAF5; }
+  .tile-icon { background: #3A3552; }
+}
 </style>
 </head>
 <body>
@@ -79,8 +100,9 @@ body {
   <img class="logo" src="../icons/zepralogo.svg" alt="Zepra">
 </div>
 <div class="search-pill">
-  <input class="search-input" type="text" placeholder="Let's give your dream life. What you create today?" autofocus>
+  <input class="search-input" type="text" placeholder="Search or enter website" autofocus>
 </div>
+<!--zepra:sections-->
 </body>
 </html>
 )";

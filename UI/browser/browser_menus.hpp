@@ -202,7 +202,7 @@ static void duplicateTab(int id) {
     if (i < 0) return;
     std::string url = tabAddress(g_tabs[i]);
     if (!duplicableAddress(url)) return;
-    std::vector<std::string> back = g_tabs[i].backStack, forward = g_tabs[i].forwardStack;
+    auto back = g_tabs[i].backStack, forward = g_tabs[i].forwardStack;
     int copy = openBackgroundTab(url, "", id);
     if (!copy) return;
     if (int j = tabIndexOf(copy); j >= 0) {

@@ -602,6 +602,17 @@ if(NOT WIN32)
 endif()
 add_test(NAME TabUnloadTests COMMAND tab_unload_tests)
 
+# Sessions: the session file with Back/Forward stacks, closed tabs, the start page data
+add_executable(session_store_tests session_store_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/session_store.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp)
+target_include_directories(session_store_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(session_store_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(session_store_tests pthread)
+endif()
+add_test(NAME SessionStoreTests COMMAND session_store_tests)
+
 # The browser's image loader: one fetch per URL, failures remembered, cancelled boxes left alone
 if(TARGET webcore AND TARGET nxrender AND TARGET networking)
     add_executable(lazy_image_loader_tests lazy_image_loader_tests.cpp

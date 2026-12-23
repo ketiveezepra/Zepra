@@ -23,6 +23,20 @@ directory has `index.html`, the browser uses the copy built into
 
 Press F5 on the start page to reload it after editing a file.
 
+## What the browser adds
+
+When it serves the page, the browser fills in what it knows about the user:
+
+- `<!--zepra:sections-->` in `index.html` is replaced by a "Reopen last session"
+  link (when there is a session to reopen) and the **Favorites** (bookmarks) and
+  **Frequently Visited** (the most visited sites in history) tile grids. A page
+  without the marker gets them at the end of `<body>`. The classes are listed at
+  the top of `style.css`.
+- `window.__zepra` holds the same data for scripts, set in `<head>`:
+  `{favorites:[{url,title,host}], frequent:[...], canRestore, restoreTabs, afterCrash}`.
+- `zepra://favicon/<host>` is the site's icon as the browser keeps it (32x32
+  PNG). Only the start page can load these addresses.
+
 ## Theming
 
 Put a `theme.css` in your start directory. The built-in `index.html` links

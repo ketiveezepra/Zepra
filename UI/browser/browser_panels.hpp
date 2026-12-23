@@ -341,26 +341,39 @@ static bool g_sessionHistoryNavigation = false;   // onNavigate is going back or
 static bool canGoBack() { Tab* t = activeTab(); return t && !t->backStack.empty(); }
 static bool canGoForward() { Tab* t = activeTab(); return t && !t->forwardStack.empty(); }
 
+/// The page a tab shows now, as a Back/Forward entry
+static ZepraBrowser::UserData::SessionPage currentHistoryPage(const Tab& tab) {
+    return {tab.url, tab.title, tab.scrollY};
+}
+
+/// Loads a Back/Forward entry in the active tab; the page goes back to where
+/// it was scrolled once it is tall enough (Tab::unloaded, at commit)
+static void goToHistoryPage(Tab& t, const ZepraBrowser::UserData::SessionPage& page) {
+    Tab::Unloaded where;
+    where.url = page.url;
+    where.scrollY = page.scrollY;
+    t.unloaded = std::move(where);
+    g_sessionHistoryNavigation = true;
+    onNavigate(page.url);
+    g_sessionHistoryNavigation = false;
+}
+
 static void goBack() {
     Tab* t = activeTab();
     if (!t || t->backStack.empty()) return;
-    std::string url = t->backStack.back();
+    ZepraBrowser::UserData::SessionPage page = std::move(t->backStack.back());
     t->backStack.pop_back();
-    t->forwardStack.push_back(t->url);
-    g_sessionHistoryNavigation = true;
-    onNavigate(url);
-    g_sessionHistoryNavigation = false;
+    t->forwardStack.push_back(currentHistoryPage(*t));
+    goToHistoryPage(*t, page);
 }
 
 static void goForward() {
     Tab* t = activeTab();
     if (!t || t->forwardStack.empty()) return;
-    std::string url = t->forwardStack.back();
+    ZepraBrowser::UserData::SessionPage page = std::move(t->forwardStack.back());
     t->forwardStack.pop_back();
-    t->backStack.push_back(t->url);
-    g_sessionHistoryNavigation = true;
-    onNavigate(url);
-    g_sessionHistoryNavigation = false;
+    t->backStack.push_back(currentHistoryPage(*t));
+    goToHistoryPage(*t, page);
 }
 
 /// Called by onNavigate before the tab's URL changes
@@ -369,7 +382,7 @@ static void noteNavigation(Tab& tab, const std::string& url) {
     tab.previousTitle = tab.title;
     tab.pushedBack = false;
     if (g_sessionHistoryNavigation || tab.url.empty() || tab.url == url) return;
-    tab.backStack.push_back(tab.url);
+    tab.backStack.push_back(currentHistoryPage(tab));
     if (tab.backStack.size() > 100) tab.backStack.erase(tab.backStack.begin());
     tab.forwardStack.clear();
     tab.pushedBack = true;
@@ -758,6 +771,16 @@ static float drawSettingsPanel(float x, float y, float w) {
         }
         y += 32;
     }
+
+    y += 14;
+    panelSectionLabel(x, y, "STARTUP");
+    y += 22;
+    y += drawToggleRow(x, y, w, "Reopen tabs from last time", g_settings.restoreSession, []() {
+        g_settings.restoreSession = !g_settings.restoreSession;
+        saveSettings();
+    });
+    text(fitText("Otherwise the start page offers them.", w, 11.0f), x, y + 6, PanelColor::faint, 11.0f);
+    y += 18;
 
     y += 14;
     panelSectionLabel(x, y, "MEMORY");

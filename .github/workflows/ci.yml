@@ -57,6 +57,10 @@ jobs:
       - name: DevTools tests
         run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests" --output-on-failure
 
+      # Sessions: the session file with Back/Forward stacks, closed tabs, start page data
+      - name: Session tests
+        run: ctest --test-dir build/test -R SessionStoreTests --output-on-failure
+
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests
         run: ctest --test-dir build/test -R WebCoreUserInputTests --output-on-failure
@@ -243,6 +247,10 @@ jobs:
       - name: DevTools tests
         run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests" --output-on-failure
 
+      # Sessions: the session file with Back/Forward stacks, closed tabs, start page data
+      - name: Session tests
+        run: ctest --test-dir build/test -R SessionStoreTests --output-on-failure
+
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests
         run: ctest --test-dir build/test -R WebCoreUserInputTests --output-on-failure
@@ -319,6 +327,10 @@ jobs:
       # edit field, DOM edits and search, and forced pseudo-classes
       - name: DevTools tests
         run: ctest --test-dir build/test -R "DevToolsStyleRulesTests|DevToolsNetworkTests|DevToolsConsoleInputTests|WebCoreConsoleFormatTests|DevToolsTextFieldTests|DevToolsDomEditTests|WebCoreForcedPseudoTests|ShortcutsTests|AddressFieldTests|ContextMenuTests|FaviconTests" --output-on-failure
+
+      # Sessions: the session file with Back/Forward stacks, closed tabs, start page data
+      - name: Session tests
+        run: ctest --test-dir build/test -R SessionStoreTests --output-on-failure
 
       # Keys, typing, focus and forms on the live DOM
       - name: User input tests

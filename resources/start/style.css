@@ -1,16 +1,17 @@
 /* Zepra start page (zepra://start).
  *
- * Written for what the Zepra renderer lays out correctly today, which is why
- * it looks plainer than it could:
+ * Written for what the Zepra renderer lays out correctly today:
  *  - a column flex body with justify-content: center centres vertically, but
- *    align-items: center does not centre horizontally, so the pill uses
- *    margin: 0 auto and the logo row uses justify-content: center;
- *  - in the pill (a flex row) align-items: center does nothing, so padding
- *    places the items vertically;
- *  - <img> only paints inside a flex container; the neolyx icons have only a
- *    viewBox, so their size comes from .pill-icon;
- *  - colors are plain values, not var(): the cascade only reads a var()
- *    fallback, so custom properties set in theme.css would have no effect.
+ *    align-items: center does not centre horizontally, so boxes use
+ *    margin: 0 auto and rows use justify-content: center;
+ *  - in a flex row align-items: center does nothing, so padding places items
+ *    vertically;
+ *  - <img> only paints inside a flex container (hence .tile-icon);
+ *  - colors are plain values, not var(): theme.css overrides selectors.
+ * The browser fills <!--zepra:sections--> in index.html with:
+ *   .restore-row > .restore-note, a.restore-link
+ *   section.tiles-section > h2.tiles-heading + .tiles > a.tile >
+ *       .tile-icon (img.tile-favicon, or .tile-letter) + .tile-title
  * theme.css loads after this file and overrides these rules. */
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -20,6 +21,7 @@ body {
   font-family: sans-serif;
   color: #1B1B1F;
   min-height: 100vh;
+  padding: 48px 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -37,24 +39,18 @@ body {
   align-items: flex-start;
   background: #F7E6FA;
   border-radius: 32px;
-  width: 920px;
+  width: calc(100% - 32px);
+  max-width: 920px;
   height: 64px;
-  padding: 20px 28px;
-  gap: 20px;
+  padding: 18px 28px;
   margin-left: auto;
   margin-right: auto;
 }
 
-.pill-icon {
-  height: 24px;
-  margin-top: 2px;
-  flex-shrink: 0;
-}
-
 .search-input {
-  width: 600px;
+  flex: 1;
+  min-width: 0;
   height: 28px;
-  flex-shrink: 0;
   border: none;
   outline: none;
   background: #F7E6FA;
@@ -65,6 +61,111 @@ body {
 }
 
 .search-input::placeholder {
-  color: #1B1B1F;
+  color: #6B5C74;
   font-weight: 700;
+}
+
+.restore-row {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  width: calc(100% - 32px);
+  max-width: 920px;
+  margin: 24px auto 0 auto;
+}
+
+.restore-note {
+  padding-top: 8px;
+  font-size: 14px;
+}
+
+.restore-link {
+  padding: 8px 18px;
+  background: #8A54DE;
+  color: #FFFFFF;
+  border-radius: 18px;
+  font-size: 14px;
+  text-decoration: none;
+}
+
+.tiles-section {
+  width: calc(100% - 32px);
+  max-width: 920px;
+  margin: 32px auto 0 auto;
+}
+
+.tiles-heading {
+  font-size: 15px;
+  font-weight: 700;
+  margin-bottom: 12px;
+  padding-left: 8px;
+}
+
+.tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  width: 104px;
+  padding: 10px 4px;
+  border-radius: 12px;
+  color: #1B1B1F;
+  text-decoration: none;
+}
+
+.tile:hover {
+  background: #F7E6FA;
+}
+
+.tile-icon {
+  display: flex;
+  width: 56px;
+  height: 56px;
+  margin-left: auto;
+  margin-right: auto;
+  padding: 12px;
+  border-radius: 14px;
+  background: #FFFFFF;
+}
+
+.tile-favicon {
+  width: 32px;
+  height: 32px;
+}
+
+.tile-letter {
+  justify-content: center;
+  padding: 14px 0 0 0;
+  color: #FFFFFF;
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.tile-title {
+  margin-top: 8px;
+  font-size: 12px;
+  text-align: center;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+@media (prefers-color-scheme: dark) {
+  body { background: linear-gradient(to bottom, #2A1F3D, #0F0B17); color: #EDEAF5; }
+  .search-pill { background: #2A2640; }
+  .search-input { background: #2A2640; color: #EDEAF5; }
+  .search-input::placeholder { color: #A79FB8; }
+  .tile { color: #EDEAF5; }
+  .tile:hover { background: #2A2640; }
+  .tile-icon { background: #3A3552; }
+}
+
+@media (max-width: 520px) {
+  .logo-row { margin-bottom: 24px; }
+  .search-pill { padding: 18px 16px; }
+  .tile { width: 88px; }
 }
