@@ -550,7 +550,8 @@ add_test(NAME TabUnloadTests COMMAND tab_unload_tests)
 if(TARGET webcore AND TARGET nxrender AND TARGET networking)
     add_executable(lazy_image_loader_tests lazy_image_loader_tests.cpp
                    ${PROJECT_SOURCE_DIR}/source/webCore/browser/lazy_image_loader.cpp
-                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/svg_raster.cpp)
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/svg_raster.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/image_texture_cache.cpp)
     target_include_directories(lazy_image_loader_tests PRIVATE
         ${PROJECT_SOURCE_DIR}/source/webCore/browser
         ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
@@ -592,3 +593,16 @@ if(NOT WIN32)
     target_link_libraries(browser_perf_tests pthread)
 endif()
 add_test(NAME BrowserPerfTests COMMAND browser_perf_tests)
+
+# Release 1 caches: the HTTP cache (freshness, revalidation, no-store, disk)
+# and the image texture cache (budget, closed tabs, downscaling)
+add_executable(http_cache_test http_cache_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/http_cache_glue.cpp
+               ${PROJECT_SOURCE_DIR}/source/webCore/browser/image_texture_cache.cpp)
+target_include_directories(http_cache_test PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
+                           ${PROJECT_SOURCE_DIR}/source/webCore)
+target_link_libraries(http_cache_test GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(http_cache_test pthread)
+endif()
+add_test(NAME HttpCacheTests COMMAND http_cache_test)

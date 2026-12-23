@@ -832,7 +832,9 @@ static float drawSettingsPanel(float x, float y, float w) {
     bx += panelTextButton(bx, y, "Clear history", []() { g_history.clear(); saveHistoryNow(); }, false, true) + 8;
     panelTextButton(bx, y, "Clear downloads list", []() { g_downloads.clearFinished(); }, false, true);
     y += 34;
-    panelTextButton(x, y, "Remove all bookmarks", []() { g_bookmarks.clear(); g_bookmarks.save(); }, false, true);
+    bx = x;
+    bx += panelTextButton(x, y, "Remove all bookmarks", []() { g_bookmarks.clear(); g_bookmarks.save(); }, false, true) + 8;
+    panelTextButton(bx, y, "Clear cached files", []() { ZepraBrowser::HttpCache::shared().clear(); }, false, true);
     y += 44;
 
     text("Settings are saved in", x, y + 10, PanelColor::faint, 11.0f);
@@ -1295,7 +1297,7 @@ static float renderToolbarLeft(float x, float y) {
     toolbarIcon(x, y - 1, g_isLoading ? "close.svg" : "refresh.svg", g_isLoading || !g_currentUrl.empty(), false,
                 0x3A2838, []() {
                     if (g_isLoading) stopLoading();
-                    else if (!g_currentUrl.empty()) onNavigate(g_currentUrl);
+                    else if (!g_currentUrl.empty()) reload(false);
                 });
     x += 32;
     toolbarIcon(x, y - 1, "home.svg", true, false, 0x3A2838, []() { onNavigate(g_settings.homePage); });

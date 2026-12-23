@@ -253,6 +253,8 @@ if(USE_NXRENDER)
         # release-1 modules
         source/integration/zepra_log.cpp
         source/integration/frame_scheduler.cpp
+        source/integration/http_cache_glue.cpp
+        source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
         source/zepraEngine/media/audio_equalizer.cpp
@@ -360,6 +362,8 @@ else()
         # release-1 modules
         source/integration/zepra_log.cpp
         source/integration/frame_scheduler.cpp
+        source/integration/http_cache_glue.cpp
+        source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp
         source/zepraEngine/media/browser_audio.cpp

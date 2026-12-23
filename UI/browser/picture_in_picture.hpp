@@ -47,7 +47,6 @@ static void stepPictureInPicturePage() {
     const bool frontClean = Zepra::WebCore::domMutationVersion() == frontLaidOut;
     const std::string frontUrl = g_currentUrl, frontAddress = g_displayUrl, frontTyped = g_addressInput;
     const auto frontInteraction = Zepra::WebCore::interactionState();
-    const auto frontLines = g_styledLines;
     auto* frontFocus = g_focusedBox;
     const auto frontCanvas = std::make_tuple(g_hasCanvasBg, g_canvasBgColor, g_canvasBgAlpha);
 
@@ -70,7 +69,6 @@ static void stepPictureInPicturePage() {
     g_displayUrl = frontAddress;
     g_addressInput = frontTyped;
     Zepra::WebCore::interactionState() = frontInteraction;
-    g_styledLines = frontLines;
     g_focusedBox = frontFocus;
     std::tie(g_hasCanvasBg, g_canvasBgColor, g_canvasBgAlpha) = frontCanvas;
     // The changes were not the front page's

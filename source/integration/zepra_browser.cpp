@@ -110,6 +110,7 @@
 #include "version.h"
 #include "zepra_log.hpp"
 #include "frame_scheduler.hpp"
+#include "http_cache_glue.hpp"
 #include "nxgfx/canvas2d/canvas_context.h"
 #include "nxgfx/webgl/webgl_context.h"
 using namespace Zepra::WebCore;
@@ -313,7 +314,6 @@ struct Tab {
     bool isStart = true;
     
     // Per-tab content (layout rebuilt on tab switch)
-    std::string pageContent;
     std::string loadError;
     float scrollY = 0;  // Scroll position per tab
 
@@ -321,6 +321,7 @@ struct Tab {
     // flips the old token, so a late result is dropped
     uint64_t navigationId = 0;
     std::shared_ptr<std::atomic<bool>> loadCancel;
+    bool keepScrollOnCommit = false;  // a reload: the next page committed keeps scrollY
     
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
@@ -511,6 +512,10 @@ void openNewTab(const std::string& url, const NavigationPost* post = nullptr, co
 
 // Loading commands (defined with the tab handlers)
 void stopLoading();
+/// Loads the current page again in place (no new history entry). A normal
+/// reload keeps the scroll position and may use the HTTP cache; with
+/// `bypassCache` (hard reload) every request of the page skips it.
+void reload(bool bypassCache);
 /// The active load's progress in the tab, 0..1, or -1 when it is not loading
 double loadProgress(int tabId);
 static Tab* activeTab();
@@ -529,35 +534,9 @@ static std::unique_ptr<DOMDocument> g_document;
 static std::unique_ptr<CSSEngine> g_cssEngine;
 static std::unique_ptr<ScriptContext> g_scriptContext;
 
-// Styled text line for rendering
-struct StyledTextLine {
-    std::string text;
-    std::string href;                // Link URL (for <a> tags)
-    std::string target;              // Link target (_blank, _self, etc.)
-    float fontSize = 16.0f;
-    uint32_t color = 0x1F2328;
-    uint32_t bgColor = 0xFFFFFF;    // Background color
-    bool hasBgColor = false;         // Whether to draw background
-    bool bold = false;
-    bool italic = false;
-    bool isLink = false;             // Is this a link?
-    bool isBlock = false;            // Is this a block element?
-    bool isInput = false;            // Is this an input box?
-    std::string inputType;           // Input type (text, password, etc.)
-    std::string placeholder;         // Input placeholder
-    float marginTop = 0;
-    float marginBottom = 0;
-    // Screen position (set during render)
-    float screenX = 0, screenY = 0, screenW = 0, screenH = 0;
-};
-static std::vector<StyledTextLine> g_styledLines;
-
-// Per-tab content cache (tab ID -> styled lines)
-#include <map>
 #if defined(__GLIBC__)
 #include <malloc.h>   // malloc_trim
 #endif
-static std::map<int, std::vector<StyledTextLine>> g_tabContentCache;
 
 // Link hit boxes for click detection
 struct LinkHitBox {
@@ -729,6 +708,7 @@ public:
         res.content_type = response.mimeType;
         res.content_length = response.bodySize;
         res.transferred_bytes = response.transferredBytes;
+        res.from_cache = response.fromCache;
         res.is_secure = entry.secure;
         entry.monitor->recordResponse(entry.id, res);
     }
@@ -816,6 +796,20 @@ static const char* acceptEncodingFor(const HttpRequestOptions& options) {
         if (strcasecmp(name.c_str(), "Range") == 0) return "identity";
     }
     return "gzip, deflate, br";
+}
+
+// A stored answer as the response to a request
+static void fillFromCache(HttpResponse& response, const ZepraBrowser::HttpCache::StoredResponse& stored,
+                          const std::string& url) {
+    response.statusCode = stored.status;
+    response.statusText = stored.statusText;
+    response.success = stored.status >= 200 && stored.status < 300;
+    response.contentType = ZepraBrowser::HttpCache::headerValue(stored.headers, "Content-Type");
+    response.finalUrl = stored.finalUrl.empty() ? url : stored.finalUrl;
+    response.headers = stored.headers;
+    response.data = stored.body;
+    response.details.mimeType = response.contentType;
+    response.details.responseHeaders = stored.headers;
 }
 
 HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& options) {
@@ -922,6 +916,36 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         return finish();
     }
 
+    // The HTTP cache answers GETs it holds fresh, and revalidates stale ones.
+    // Not for ranges and media (byte offsets), credentials, or a request
+    // that validates by itself (it wants to see the 304).
+    namespace HC = ZepraBrowser::HttpCache;
+    const bool httpUrl = url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
+    const bool cacheable = httpUrl && options.method == "GET" && options.body.empty() &&
+                           options.kind != Zepra::WebCore::ResourceKind::Media &&
+                           !HC::hasHeader(options.headers, "Range") && !HC::hasHeader(options.headers, "Authorization") &&
+                           !HC::hasHeader(options.headers, "If-None-Match") &&
+                           !HC::hasHeader(options.headers, "If-Modified-Since");
+    const HC::CacheControl requestCacheControl = HC::parseCacheControl(HC::headerValue(options.headers, "Cache-Control"));
+    // DevTools "Disable cache" skips it altogether; a hard reload skips
+    // reading it but stores the fresh answers
+    const bool cacheDisabled = Zepra::WebCore::cacheDisabled();
+    const bool readCache = cacheable && !cacheDisabled && !requestCacheControl.noStore && !HC::tabBypass(options.tabId);
+    const int64_t requestTime = HC::nowSeconds();
+    HC::Store::Lookup cached;
+    if (readCache) {
+        std::string pragma = HC::headerValue(options.headers, "Pragma");
+        const bool revalidate = requestCacheControl.noCache || requestCacheControl.maxAge == 0 ||
+                                strcasestr(pragma.c_str(), "no-cache") != nullptr;
+        cached = HC::shared().lookup(url, options.headers, requestTime, revalidate);
+        if (cached.result == HC::Store::Result::Fresh) {
+            fillFromCache(response, cached.response, url);
+            response.details.fromCache = true;
+            if (logNet) std::cout << "[Browser] (cache) " << url << std::endl;
+            return finish();
+        }
+    }
+
     try {
         // Use the networking library's HttpClient (complete implementation)
         Zepra::Networking::HttpClientConfig config;
@@ -947,9 +971,12 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
         Zepra::Networking::HttpRequest request(httpMethodFromString(options.method), url);
         for (const auto& [name, value] : options.headers) request.setHeader(name, value);
         if (!request.hasHeader("Accept-Encoding")) request.setHeader("Accept-Encoding", acceptEncodingFor(options));
-        if (Zepra::WebCore::cacheDisabled()) {   // DevTools "Disable cache"
+        if (cacheDisabled || (cacheable && HC::tabBypass(options.tabId))) {   // "Disable cache", hard reload
             request.setHeader("Cache-Control", "no-cache");
             request.setHeader("Pragma", "no-cache");
+        }
+        if (cached.result == HC::Store::Result::Validate) {
+            for (const auto& [name, value] : cached.conditionalHeaders) request.setHeader(name, value);
         }
         if (!options.body.empty()) request.setBody(options.body);
         
@@ -977,6 +1004,35 @@ HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& optio
             const auto& body = netResponse.body();
             response.data = std::string(body.begin(), body.end());
             decodeContentEncoding(response.data, netResponse.header("Content-Encoding"));
+            if (response.statusCode == 304 && cached.result == HC::Store::Result::Validate) {
+                // Not modified: the stored answer, with its headers brought up to date
+                HC::StoredResponse full;
+                if (HC::shared().freshen(url, options.headers, response.headers, requestTime, HC::nowSeconds(), full)) {
+                    fillFromCache(response, full, url);
+                }
+            } else if (cacheable && !cacheDisabled) {
+                // Stored under the URL that answered (a redirect is not)
+                const std::string& stored = response.finalUrl;
+                if (HC::isStorable("GET", options.headers, response.statusCode, response.headers) &&
+                    HC::cacheKey(stored) == HC::cacheKey(url)) {
+                    HC::StoredResponse entry;
+                    entry.status = response.statusCode;
+                    entry.statusText = response.statusText;
+                    entry.headers = response.headers;
+                    entry.body = response.data;
+                    entry.finalUrl = stored;
+                    entry.requestTime = requestTime;
+                    entry.responseTime = HC::nowSeconds();
+                    HC::shared().store(stored, options.headers, std::move(entry));
+                } else {
+                    HC::shared().invalidate(url);
+                }
+            } else if (httpUrl && options.method != "GET" && options.method != "HEAD" && options.method != "OPTIONS" &&
+                       response.statusCode >= 200 && response.statusCode < 400) {
+                // What a POST/PUT/DELETE changed is not served from the cache again
+                HC::shared().invalidate(url);
+                if (response.finalUrl != url) HC::shared().invalidate(response.finalUrl);
+            }
         }
         
     } catch (const std::exception& e) {
@@ -1008,10 +1064,17 @@ static std::unordered_map<std::string, std::shared_ptr<Prefetch>> g_prefetched;
 
 HttpResponse httpRequest(const std::string& url, const HttpRequestOptions& options);
 
-// The pool for page subresources (never destroyed: its threads may be in a
-// request when the browser exits)
+// The pool for page subresources, fetch()/XHR and images (never destroyed:
+// its threads may be in a request when the browser exits)
 static ZepraBrowser::FetchPool& fetchPool() {
     static ZepraBrowser::FetchPool* pool = new ZepraBrowser::FetchPool(16, 6);
+    return *pool;
+}
+
+// Page documents load on a small pool of their own, so subresources and
+// long-polling requests of open pages never hold a navigation back
+static ZepraBrowser::FetchPool& navigationPool() {
+    static ZepraBrowser::FetchPool* pool = new ZepraBrowser::FetchPool(4, 4);
     return *pool;
 }
 
@@ -1634,44 +1697,54 @@ static bool g_layoutPending = true;  // the tree was rebuilt and not laid out si
 static void syncPageStyleSheets();
 static float pageViewportHeight();
 
-static void rebuildLayoutTreeOnce();
 static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style);
+static void buildLayoutBoxes();
+static void forgetPaintOnlyBackgrounds();
 
-// Restyles and rebuilds the box tree. CSS animations and transitions follow
-// the new styles; when that changes values other than opacity and
-// transforms (a transition just started, an animation's first frame), the
-// tree is built once more with them, so no frame shows the unanimated style.
-static void rebuildLayoutTree() {
-    rebuildLayoutTreeOnce();
-    if (!g_document || !g_cssEngine) return;
-    // (a page load restyles before the frame's time is taken)
-    const double now = std::max(g_frameTimeMs, steadyMs());
-    g_cssAnimations.update(g_document.get(), g_cssEngine->resolver(), now);
-    g_cssAnimations.tick(now);
-    if (Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) {
-        rebuildLayoutTreeOnce();
-        g_cssAnimations.update(g_document.get(), g_cssEngine->resolver(), now);
-    }
-}
+// What the last style pass cost (ZEPRA_STYLE_STATS)
+static std::chrono::steady_clock::time_point g_styleStart;
+static uint64_t g_stylesComputedBefore = 0;
 
-static void rebuildLayoutTreeOnce() {
-    g_layoutPainted = false;
+// Computes every element's style (shadow trees bring their own <style> sheets)
+static void restyleDocument() {
     // The new boxes take every element's current style
     Zepra::WebCore::takePaintOnlyChanges();
-    g_layoutPending = true;
+    forgetPaintOnlyBackgrounds();
     syncPageStyleSheets();
-    // Compute styles (shadow trees bring their own <style> sheets)
     g_cssEngine->syncShadowStyles(g_document.get());
-    const auto styleStart = std::chrono::steady_clock::now();
-    const uint64_t computedBefore = g_cssEngine->styleStats().stylesComputed;
+    g_styleStart = std::chrono::steady_clock::now();
+    g_stylesComputedBefore = g_cssEngine->styleStats().stylesComputed;
     g_cssEngine->computeStyles();
-    // std::cout << "[CSS] Styles computed" << std::endl;
-    
-    // Create layout root (Modular LayoutBox). The old tree's boxes are freed
-    // here, so image loads queued for them are dropped first: rebuildLayoutTree
-    // can build twice in a row (an animation's first frame), and the second
-    // build frees the boxes the first one queued images for
-    ZepraBrowser::g_lazyImageLoader.cancelTab(g_activeTabId);
+}
+
+// Restyles and rebuilds the box tree, once. CSS animations and transitions
+// follow the new styles; when that changes values other than opacity and
+// transforms (a transition just started, an animation's first frame), the
+// styles are computed once more before the boxes are built, so no frame
+// shows the unanimated style.
+static void rebuildLayoutTree() {
+    if (!g_document || !g_cssEngine) return;
+    // The boxes waiting for images are replaced (their loads go on)
+    ZepraBrowser::g_lazyImageLoader.layoutTreeReplaced(g_activeTabId);
+    // (a page load restyles before the frame's time is taken)
+    const double now = std::max(g_frameTimeMs, steadyMs());
+    restyleDocument();
+    const uint64_t styledVersion = Zepra::WebCore::domMutationVersion();
+    g_cssAnimations.update(g_document.get(), g_cssEngine->resolver(), now);
+    g_cssAnimations.tick(now);
+    const bool animatedLayout = Zepra::WebCore::domMutationVersion() != styledVersion;
+    if (animatedLayout) restyleDocument();
+    buildLayoutBoxes();
+    if (animatedLayout) g_cssAnimations.update(g_document.get(), g_cssEngine->resolver(), now);
+}
+
+static void buildLayoutBoxes() {
+    g_layoutPainted = false;
+    g_layoutPending = true;
+    const auto& styleStart = g_styleStart;
+    const uint64_t computedBefore = g_stylesComputedBefore;
+
+    // Create layout root (Modular LayoutBox)
     g_focusedBox = nullptr;
     g_layoutRoot = std::make_unique<LayoutBox>();
     g_layoutRoot->type = LayoutType::Block;
@@ -1745,15 +1818,15 @@ static void rebuildLayoutTreeOnce() {
     const auto buildMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - buildStart).count();
     
-    // Count all boxes recursively
-    std::function<int(const LayoutBox&)> countBoxes = [&](const LayoutBox& b) -> int {
-        int n = 1;
-        for (const auto& c : b.children) n += countBoxes(c);
-        return n;
-    };
-    int totalBoxes = countBoxes(*g_layoutRoot);
-    std::cout << "[Layout] Built layout tree: " << totalBoxes << " total boxes, "
-              << g_layoutRoot->children.size() << " direct children (" << buildMs << " ms)" << std::endl;
+    if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Perf)) {
+        std::function<int(const LayoutBox&)> countBoxes = [&](const LayoutBox& b) -> int {
+            int n = 1;
+            for (const auto& c : b.children) n += countBoxes(c);
+            return n;
+        };
+        std::cout << "[Layout] Built layout tree: " << countBoxes(*g_layoutRoot) << " total boxes, "
+                  << g_layoutRoot->children.size() << " direct children (" << buildMs << " ms)" << std::endl;
+    }
     // ZEPRA_STYLE_STATS=1: what the style pass of this rebuild cost
     if (CSSEngine::styleStatsEnabled()) {
         const auto& st = g_cssEngine->styleStats();
@@ -1780,10 +1853,28 @@ static void setTransform(LayoutBox* box, const CSSComputedStyle& style);
 // the browser started; a full restyle and rebuild is "Built layout tree"
 static uint64_t g_paintOnlyUpdates = 0;
 
-// Elements whose opacity or transform properties changed, and nothing else
-// (Zepra::WebCore::notePaintOnlyChange): their boxes take the new values
-// in place. Nothing is restyled or rebuilt; the next paint shows them.
-// When the DOM changed too, the rebuild that follows covers them.
+// The background-color an element had before a paint-only change dropped
+// its style (see the paint-only listener); compared with the new one
+struct PaintOnlyBackground {
+    uint32_t rgb = 0;
+    uint8_t alpha = 0;
+};
+static std::unordered_map<const DOMElement*, PaintOnlyBackground> g_paintOnlyBgBefore;
+
+static void notePaintOnlyBackground(DOMElement* element, const CSSComputedStyle* style) {
+    if (!element || !style) return;
+    g_paintOnlyBgBefore.emplace(element, PaintOnlyBackground{cssColorToRGB(style->backgroundColor),
+                                                             style->backgroundColor.a});
+}
+
+static void forgetPaintOnlyBackgrounds() { g_paintOnlyBgBefore.clear(); }
+
+// Elements whose opacity, transform or background-color properties changed,
+// and nothing else (Zepra::WebCore::notePaintOnlyChange): their boxes take
+// the new values in place. Nothing is restyled or rebuilt; the next paint
+// shows them. When the DOM changed too, the rebuild that follows covers
+// them. A background change on a box built with other rules (form controls,
+// the root) restyles the page on the next frame instead.
 static void applyPaintOnlyChanges() {
     std::vector<DOMElement*> changed = Zepra::WebCore::takePaintOnlyChanges();
     if (changed.empty() || !g_layoutRoot || !g_cssEngine) return;
@@ -1799,6 +1890,23 @@ static void applyPaintOnlyChanges() {
     if (Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) return;
     std::unordered_map<const DOMElement*, const CSSComputedStyle*> styles;
     for (DOMElement* element : changed) styles.emplace(element, nullptr);
+    // Elements whose background-color changed
+    std::unordered_set<const DOMElement*> newBackground;
+    bool restyle = false;
+    for (DOMElement* element : changed) {
+        auto before = g_paintOnlyBgBefore.find(element);
+        if (before == g_paintOnlyBgBefore.end()) continue;
+        const CSSComputedStyle* style = g_cssEngine->getComputedStyle(element);
+        styles[element] = style;
+        if (!style) continue;
+        if (before->second.alpha == style->backgroundColor.a &&
+            (style->backgroundColor.a == 0 || before->second.rgb == cssColorToRGB(style->backgroundColor)))
+            continue;
+        newBackground.insert(element);
+        // The canvas takes <html>'s or <body>'s background
+        if (g_document && (element == g_document->documentElement() || element == g_document->body())) restyle = true;
+    }
+    g_paintOnlyBgBefore.clear();
     std::vector<LayoutBox*> stack{g_layoutRoot.get()};
     while (!stack.empty()) {
         LayoutBox* box = stack.back();
@@ -1817,8 +1925,18 @@ static void applyPaintOnlyChanges() {
             box->transformOrigin.clear();
             setTransform(box, *style);
         }
+        if (newBackground.count(box->domElement)) {
+            if (!box->bgFromStyle) {
+                restyle = true;
+            } else {
+                box->hasBgColor = !style->backgroundColor.isTransparent();
+                box->bgColor = box->hasBgColor ? cssColorToRGB(style->backgroundColor) : box->bgColor;
+                box->bgAlpha = box->hasBgColor ? style->backgroundColor.a : box->bgAlpha;
+            }
+        }
         g_paintOnlyUpdates++;
     }
+    if (restyle) Zepra::WebCore::noteDomMutation();
     // Script geometry follows transforms: its index is built again
     g_layoutPass++;
 }
@@ -1839,15 +1957,39 @@ static LayoutBox* findBoxForElement(LayoutBox* box, DOMElement* element) {
 static void relayoutDocument(bool releaseNodes = true) {
     if (!g_document || !g_cssEngine) return;
     DOMElement* focusedElement = g_focusedBox ? g_focusedBox->domElement : nullptr;
-    // Queued image loads point at boxes of the tree being replaced
-    ZepraBrowser::g_lazyImageLoader.cancelTab(g_activeTabId);
-    g_styledLines.clear();
     rebuildLayoutTree();
     g_focusedBox = findBoxForElement(g_layoutRoot.get(), focusedElement);
     // No box points at the nodes scripts removed any more
     // (Script reads of geometry lay the page out while scripts are running, see
     // BrowserPageGeometry: they leave the removed nodes for the next frame)
     if (releaseNodes && g_scriptContext) g_scriptContext->releaseDetachedNodes();
+}
+
+// The image textures the boxes of a tree show
+static void collectLiveTextures(const LayoutBox* root, std::unordered_set<uint32_t>& live) {
+    std::vector<const LayoutBox*> stack;
+    if (root) stack.push_back(root);
+    while (!stack.empty()) {
+        const LayoutBox* box = stack.back();
+        stack.pop_back();
+        if (box->textureId) live.insert(box->textureId);
+        if (box->bgTextureId) live.insert(box->bgTextureId);
+        for (const auto& child : box->children) stack.push_back(&child);
+    }
+}
+
+// Frees cached image textures that no tab's boxes show: those of closed
+// tabs (`dropOrphans`) and, over the budget, the least recently used
+static void trimImageTextures(bool dropOrphans) {
+    std::unordered_set<uint32_t> live;
+    collectLiveTextures(g_layoutRoot.get(), live);
+    for (const Tab& tab : g_tabs) collectLiveTextures(tab.layoutRoot.get(), live);
+    const size_t freed = ZepraBrowser::g_lazyImageLoader.trimTextures(
+        [&live](uint32_t texture) { return live.count(texture) > 0; }, dropOrphans);
+    if (freed && ZepraBrowser::Log::enabled(ZepraBrowser::Log::Perf)) {
+        std::cout << "[Images] freed " << (freed >> 10) << " KB of textures, "
+                  << (ZepraBrowser::g_lazyImageLoader.textureBytes() >> 20) << " MB kept" << std::endl;
+    }
 }
 
 // Element geometry, viewport and scrolling for page scripts (defined below)
@@ -2255,10 +2397,15 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     ZepraBrowser::g_lazyImageLoader.cancelTab(tabId);
     ZepraBrowser::g_lazyImageLoader.releaseTab(tabId);
     ZepraBrowser::g_lazyImageLoader.newPageLoad();
-    g_styledLines.clear();
     // The old document's elements are about to be destroyed
     Zepra::WebCore::interactionState() = {};
     g_cssAnimations.clear();
+    // A new page starts at the top; a reload stays where it was
+    for (Tab& t : g_tabs) {
+        if (t.id != tabId) continue;
+        if (!t.keepScrollOnCommit) t.scrollY = 0;
+        t.keepScrollOnCommit = false;
+    }
     g_document = std::move(load.document);
     const std::string& html = *load.html;
 
@@ -2337,11 +2484,14 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             return pageCss->getPseudoElementStyle(element, pseudo);
         });
 
-    // fetch()/XMLHttpRequest: the request runs on its own thread and is
+    // fetch()/XMLHttpRequest: the request runs on the fetch pool and is
     // recorded in this tab's Network panel; the script context settles the
-    // promise on the main thread (processTimers)
+    // promise on the main thread (processTimers). `pageAlive` lives as long
+    // as the page's script context holds this handler: a request still
+    // queued when the page goes (closed, navigated, asleep) is not sent.
+    auto pageAlive = std::make_shared<char>(0);
     g_scriptContext->setFetchHandler(
-        [pageTabId](const Zepra::WebCore::FetchRequest& request, Zepra::WebCore::FetchDone done) {
+        [pageTabId, pageAlive](const Zepra::WebCore::FetchRequest& request, Zepra::WebCore::FetchDone done) {
             HttpRequestOptions options;
             options.method = request.method;
             options.headers = request.headers;
@@ -2350,7 +2500,18 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             options.tabId = pageTabId;
             options.initiator = request.initiator;
             std::string url = resolveUrl(g_currentUrl, request.url);
-            std::thread([url, options, done = std::move(done)]() mutable {
+            std::weak_ptr<char> alive = pageAlive;
+            // A synchronous XHR holds the main thread: it goes first
+            const auto priority = request.synchronous ? ZepraBrowser::FetchPool::Priority::High
+                                                      : ZepraBrowser::FetchPool::Priority::Normal;
+            fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority,
+                             [url, options, alive, aborted = request.aborted, done = std::move(done)]() mutable {
+                if (alive.expired() || (aborted && aborted->load())) {
+                    Zepra::WebCore::FetchResponse response;
+                    response.error = "Request cancelled";
+                    done(std::move(response));
+                    return;
+                }
                 HttpResponse http = httpRequest(url, options);
                 Zepra::WebCore::FetchResponse response;
                 response.status = http.statusCode;
@@ -2360,7 +2521,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                 response.body = std::move(http.data);
                 response.error = http.statusCode == 0 ? http.error : std::string();
                 done(std::move(response));
-            }).detach();
+            });
         });
     
     // Form submissions no listener canceled navigate this tab (or open a new
@@ -3431,20 +3592,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 else if (tag == "li") { box->marginTop = 4; box->marginBottom = 4; }
             }
             
-            // Also add to g_styledLines for tab caching compatibility
-            StyledTextLine line;
-            line.text = normalized;
-            line.fontSize = box->fontSize;
-            line.color = box->color;
-            line.bold = box->bold;
-            line.italic = box->italic;
-            line.isLink = box->isLink;
-            line.href = box->href;
-            line.target = box->target;
-            line.marginTop = box->marginTop;
-            line.marginBottom = box->marginBottom;
-            g_styledLines.push_back(line);
-            
         } else if (auto* childElement = dynamic_cast<DOMElement*>(child)) {
             // ELEMENT NODE → Recurse
             std::string childTag = childElement->tagName();
@@ -3699,17 +3846,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     inputBox->inputType = inputType;
                     applyControlStyle(inputBox, childElement);
                     
-                    StyledTextLine line;
-                    line.text = inputBox->text.empty() ? inputBox->placeholder : inputBox->text;
-                    line.isInput = true;
-                    line.inputType = inputType;
-                    line.placeholder = inputBox->placeholder;
-                    line.fontSize = inputBox->fontSize;
-                    line.color = inputBox->color;
-                    line.bgColor = inputBox->bgColor;
-                    line.hasBgColor = true;
-                    g_styledLines.push_back(line);
-                    
                     continue;
                 }
             }
@@ -3774,15 +3910,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 btnBox->width = textW + btnBox->paddingLeft + btnBox->paddingRight;
                 btnBox->height = btnBox->fontSize + btnBox->paddingTop + btnBox->paddingBottom;
                 
-                StyledTextLine line;
-                line.text = btnBox->text;
-                line.fontSize = btnBox->fontSize;
-                line.color = btnBox->color;
-                line.bgColor = btnBox->bgColor;
-                line.hasBgColor = true;
-                line.bold = btnBox->bold;
-                g_styledLines.push_back(line);
-                
                 continue;
             }
 
@@ -3832,14 +3959,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 selBox->height = selBox->fontSize + 4 + selBox->paddingTop + selBox->paddingBottom + 2 * border;
                 selBox->isSelect = true;
                 applyControlStyle(selBox, childElement);
-                
-                StyledTextLine line;
-                line.text = selBox->text;
-                line.fontSize = selBox->fontSize;
-                line.color = selBox->color;
-                line.bgColor = selBox->bgColor;
-                line.hasBgColor = selBox->hasBgColor;
-                g_styledLines.push_back(line);
                 continue;
             }
 
@@ -3896,16 +4015,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 // The page's own size wins over rows and the default width
                 if (style && !style->width.isAuto() && style->width.value > 0) taBox->cssWidth = cssToLayout(style->width);
                 if (style && !style->height.isAuto() && style->height.value > 0) taBox->cssHeight = cssToLayout(style->height);
-                
-                StyledTextLine line;
-                line.text = taBox->text;
-                line.fontSize = taBox->fontSize;
-                line.isInput = true;
-                line.inputType = "textarea";
-                line.color = taBox->color;
-                line.bgColor = taBox->bgColor;
-                line.hasBgColor = taBox->hasBgColor;
-                g_styledLines.push_back(line);
+
                 continue;
             }
             if (childTag == "img") {
@@ -3931,7 +4041,17 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         imgBox->color = 0xAAAAAA;
                     }
 
-                    ZepraBrowser::g_lazyImageLoader.queueImage(imgBox, src, 0, g_activeTabId, pageInitiator());
+                    // The most CSS px the box can be, when its style fixes it: a
+                    // much larger image is decoded smaller
+                    auto pxLimit = [](const ZepraBrowser::LayoutLength& size, const ZepraBrowser::LayoutLength& max) {
+                        using U = ZepraBrowser::LayoutLength::Unit;
+                        float limit = size.unit == U::Px ? size.value : 0;
+                        if (max.unit == U::Px && max.value > 0 && (limit <= 0 || max.value < limit)) limit = max.value;
+                        return limit;
+                    };
+                    ZepraBrowser::g_lazyImageLoader.queueImage(imgBox, src, 0, g_activeTabId, pageInitiator(),
+                                                               pxLimit(imgBox->cssWidth, imgBox->cssMaxWidth),
+                                                               pxLimit(imgBox->cssHeight, imgBox->cssMaxHeight));
                 }
                 continue;
             }
@@ -4070,6 +4190,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 // Apply CSS styles to this block container
                 if (childStyle) {
                     applyBoxStyle(blockBox, *childStyle);
+                    blockBox->bgFromStyle = true;   // see applyPaintOnlyChanges
                     switch (childStyle->display) {
                         case DisplayValue::Flex: case DisplayValue::InlineFlex:
                         case DisplayValue::Grid: case DisplayValue::InlineGrid:
@@ -4098,6 +4219,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 
                 if (childStyle) {
                     applyBoxStyle(inlineBox, *childStyle);
+                    inlineBox->bgFromStyle = true;   // see applyPaintOnlyChanges
                     makeInlineBox(inlineBox);
                 }
                 
@@ -4883,7 +5005,10 @@ static void initLayoutEngine() {
         ZepraBrowser::elementScrollOffsets().forget(element);
     });
     Zepra::WebCore::setPaintOnlyChangeListener([](DOMElement* element) {
-        if (g_cssEngine) g_cssEngine->invalidate(element);
+        if (!g_cssEngine) return;
+        // Its background before the change, to tell whether that changed
+        notePaintOnlyBackground(element, g_cssEngine->getComputedStyle(element));
+        g_cssEngine->invalidate(element);
     });
     ZepraBrowser::setTransformCallbacks(
         [](const float m[6]) {
@@ -5743,7 +5868,6 @@ static void unloadTab(Tab& tab) {
     tab.pendingUrl = tab.url;
     g_pageLoads.erase(tab.id);
     g_pageResources.erase(tab.id);
-    g_tabContentCache.erase(tab.id);
     dropTabMonitor(tab.id);  // its network log: the reload records a new one
     // As when a tab closes: scripts first, the document they use last
     tab.scriptContext.reset();
@@ -5751,7 +5875,6 @@ static void unloadTab(Tab& tab) {
     tab.cssEngine.reset();
     tab.document.reset();
     tab.hasRenderedContent = false;
-    std::string().swap(tab.pageContent);
     std::cout << "[Tab] Unloaded tab " << tab.id << ": " << tab.url << std::endl;
 }
 
@@ -6094,10 +6217,14 @@ void render() {
     // === LAZY IMAGE LOADER POLL ===
     // Process completed background image loads and create textures
     {
-        static std::vector<ZepraBrowser::ImageResult> completed;   // reused frame to frame
-        completed.clear();
         // Images that arrived change their boxes' sizes: lay the page out again
-        if (ZepraBrowser::g_lazyImageLoader.pollCompleted(completed, 5) > 0) g_layoutPending = true;
+        if (ZepraBrowser::g_lazyImageLoader.pollCompleted() > 0) g_layoutPending = true;
+        // Over the texture budget: free images no box shows (at most once a second)
+        static double lastTrimMs = 0;
+        if (ZepraBrowser::g_lazyImageLoader.texturesOverBudget() && g_frameTimeMs - lastTrimMs > 1000) {
+            lastTrimMs = g_frameTimeMs;
+            trimImageTextures(false);
+        }
     }
 
     // A hidden window does its frame's work but paints nothing (RELEASE-HOOK WP8)
@@ -6646,7 +6773,6 @@ static void saveActiveTabState() {
             t.hasRenderedContent = true;
             t.changedInBackground = changed;
             t.leftAtMs = steadyMs();
-            g_tabContentCache[t.id] = g_styledLines;
             break;
         }
     }
@@ -6672,7 +6798,6 @@ void openNewTab(const std::string& url, const NavigationPost* post, const std::s
     g_document = nullptr;
     g_cssEngine = nullptr;
     g_scriptContext = nullptr;
-    g_styledLines.clear();
     g_focusedBox = nullptr;
     Zepra::WebCore::interactionState() = {};
 
@@ -6724,10 +6849,14 @@ void onCloseTab(int tabId) {
             break;
         }
     }
-    g_tabContentCache.erase(tabId);
     g_pageLoads.erase(tabId);
     g_pageResources.erase(tabId);
-    if (g_activeTabId != tabId) return;
+    ZepraBrowser::HttpCache::setTabBypass(tabId, false);
+    // The images only this tab showed are freed once no box shows them (released above)
+    if (g_activeTabId != tabId) {
+        trimImageTextures(true);
+        return;
+    }
 
     // The globals still hold the closed tab's page; nothing may save it back
     g_activeTabId = 0;
@@ -6737,6 +6866,7 @@ void onCloseTab(int tabId) {
     } else {
         onSelectTab(g_tabs[std::min(closedIndex, g_tabs.size() - 1)].id);
     }
+    trimImageTextures(true);
 }
 
 void onSelectTab(int tabId) {
@@ -6749,13 +6879,6 @@ void onSelectTab(int tabId) {
     // Switch to new tab
     int oldTabId = g_activeTabId;
     g_activeTabId = tabId;
-    
-    // Restore new tab's styled lines from cache
-    if (g_tabContentCache.find(tabId) != g_tabContentCache.end()) {
-        g_styledLines = g_tabContentCache[tabId];
-    } else {
-        g_styledLines.clear();
-    }
     
     // Check if tab has pending load (background tab that wasn't loaded yet)
     for (Tab& tab : g_tabs) {
@@ -6814,36 +6937,10 @@ void onSelectTab(int tabId) {
         return;
     }
     
-    // Fallback: Rebuild layout root from cached styled lines
+    // A tab without a page (its load failed) loads its address again; one
+    // whose document waits for its style sheets shows when they are in
     g_focusedBox = nullptr;
-    g_layoutRoot = std::make_unique<LayoutBox>();
-    g_layoutRoot->type = LayoutType::Block;
-    g_layoutRoot->width = g_width;
-    
-    for (const auto& line : g_styledLines) {
-        LayoutBox* child = addChild(g_layoutRoot.get());
-        child->type = (line.isBlock || line.marginTop > 0 || line.marginBottom > 0) ? LayoutType::Block : LayoutType::Inline;
-        child->text = line.text;
-        child->color = line.color;
-        child->fontSize = line.fontSize;
-        child->bold = line.bold;
-        child->bgColor = line.bgColor;
-        child->hasBgColor = line.hasBgColor;
-        child->isLink = line.isLink;
-        child->href = line.href;
-        
-        child->isInput = line.isInput;
-        child->inputType = line.inputType;
-        child->placeholder = line.placeholder;
-        
-        if (child->isInput) {
-            child->type = LayoutType::InlineBlock;
-        }
-    }
-    
-    if (g_layoutRoot) layoutPage();
-    
-    std::cout << "[Tab] Switched to tab " << tabId << " with " << g_styledLines.size() << " lines" << std::endl;
+    if (!g_currentUrl.empty() && !g_isLoading && !g_pageLoads.count(tabId)) onNavigate(g_currentUrl);
 }
 
 // Reopens the tabs of the run that did not quit normally: the tab showing the
@@ -6874,7 +6971,14 @@ static void restoreCrashedSession() {
 
 // A new navigation in `tab`: the one under way (if any) is cancelled, and
 // its result will not match the new id
+// Set by reload() for the navigation it starts (see beginTabNavigation)
+static bool g_reloadKeepsScroll = false;
+static bool g_reloadBypassesCache = false;
+
 static uint64_t beginTabNavigation(Tab& tab) {
+    // A hard reload skips the HTTP cache until the tab goes somewhere else
+    ZepraBrowser::HttpCache::setTabBypass(tab.id, g_reloadBypassesCache);
+    tab.keepScrollOnCommit = g_reloadKeepsScroll;
     if (tab.loadCancel) tab.loadCancel->store(true);
     tab.loadCancel = std::make_shared<std::atomic<bool>>(false);
     return ++tab.navigationId;
@@ -6998,8 +7102,14 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
         int tabId = g_activeTabId;
         std::optional<NavigationPost> postData;
         if (post) postData = *post;
-        std::thread([url, tabId, postData, initiator, navigationId, cancelled]() {
-            // Fetch in background
+        // A normal reload asks the server whether the document changed (its
+        // subresources may still come from the cache); a hard reload skips
+        // the cache for everything (see beginTabNavigation)
+        const bool revalidateDocument = g_reloadKeepsScroll;
+        navigationPool().post(ZepraBrowser::FetchPool::hostOf(url), ZepraBrowser::FetchPool::Priority::High,
+                              [url, tabId, postData, initiator, navigationId, cancelled, revalidateDocument]() {
+            // Stopped, or another navigation started, before it began
+            if (cancelled && cancelled->load()) return;
             HttpResponse resp;
             if (postData) {
                 HttpRequestOptions options;
@@ -7009,6 +7119,13 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
                 options.initiator = initiator;
                 options.body = postData->body;
                 options.headers.emplace_back("Content-Type", postData->contentType);
+                resp = httpRequest(url, options);
+            } else if (revalidateDocument) {
+                HttpRequestOptions options;
+                options.kind = Zepra::WebCore::ResourceKind::Document;
+                options.tabId = tabId;
+                options.initiator = initiator;
+                options.headers.emplace_back("Cache-Control", "max-age=0");
                 resp = httpRequest(url, options);
             } else {
                 resp = httpGet(url, Zepra::WebCore::ResourceKind::Document, tabId, initiator);
@@ -7078,8 +7195,7 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
             // Signal completion
             g_asyncLoadComplete = true;
             NXRender::wake();
-            
-        }).detach();
+        });
     }
 }
 
@@ -7092,6 +7208,22 @@ static Tab* tabById(int tabId) {
         if (tab.id == tabId) return &tab;
     }
     return nullptr;
+}
+
+void reload(bool bypassCache) {
+    if (g_currentUrl.empty()) return;
+    if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net))
+        std::cout << "[Browser] " << (bypassCache ? "hard reload: " : "reload: ") << g_currentUrl << std::endl;
+    g_reloadKeepsScroll = !bypassCache;
+    g_reloadBypassesCache = bypassCache;
+    // The same history entry: nothing is pushed on the back stack
+    const bool wasHistoryNavigation = g_sessionHistoryNavigation;
+    g_sessionHistoryNavigation = true;
+    const std::string url = g_currentUrl;
+    onNavigate(url);
+    g_sessionHistoryNavigation = wasHistoryNavigation;
+    g_reloadKeepsScroll = false;
+    g_reloadBypassesCache = false;
 }
 
 // Stops the active tab's load: a document still on its way is dropped and
@@ -7574,18 +7706,12 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         // Ctrl+B / F2 - Show / hide the left rail
         g_leftSidebarVisible = !g_leftSidebarVisible;
         if (!g_leftSidebarVisible) closePanel();
+    } else if ((ctrl && shift && key == KeyCode::R) || (key == KeyCode::F5 && (ctrl || shift))) {
+        // Ctrl+Shift+R / Ctrl+F5 / Shift+F5 - Hard reload, skipping the cache
+        reload(true);
     } else if (key == KeyCode::F5 || (ctrl && key == KeyCode::R)) {
-        // F5 / Ctrl+R - Refresh page (on the start page this re-reads its files)
-        if (!g_currentUrl.empty()) {
-            std::cout << "[Browser] Refresh: " << g_currentUrl << std::endl;
-            onNavigate(g_currentUrl);
-        }
-    } else if (ctrl && shift && key == KeyCode::R) {
-        // Ctrl+Shift+R - Hard refresh (same as normal refresh for now)
-        if (!g_currentUrl.empty()) {
-            std::cout << "[Browser] Hard Refresh: " << g_currentUrl << std::endl;
-            onNavigate(g_currentUrl);
-        }
+        // F5 / Ctrl+R - Reload (on the start page this re-reads its files)
+        reload(false);
     } else if (key == KeyCode::F12 || (ctrl && shift && key == KeyCode::I) || (ctrl && key == KeyCode::I)) {
         // F12 / Ctrl+Shift+I (Ctrl+I: legacy) - Toggle DevTools
         g_devTools.toggle();
@@ -8201,6 +8327,12 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // The profile: settings, bookmarks, history, downloads list, site permissions
     initUserData();
     initSitePermissions();
+    {
+        // The HTTP cache: 64 MB in memory, 256 MB on disk in the profile
+        ZepraBrowser::HttpCache::Store::Config cacheConfig;
+        cacheConfig.diskDir = ZepraBrowser::UserData::profileDir() + "/cache/http";
+        ZepraBrowser::HttpCache::configure(cacheConfig);
+    }
 
     // Initialize NXRender (creates Window & GL Context)
     std::cout << "[Init] Creating NXRender window..." << std::flush;
@@ -8269,9 +8401,9 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         return ZepraBrowser::Clipboard::instance().paste();
     });
     ::g_mouseHandler.onNavigate([](int direction) {
-        if (direction == 0) { onNavigate(g_currentUrl); }
+        if (direction == 0) reload(false);
     });
-    ::g_mouseHandler.onReload([]() { onNavigate(g_currentUrl); });
+    ::g_mouseHandler.onReload([]() { reload(false); });
     ::g_mouseHandler.onInspect([](float x, float y) {
         g_devTools.show();
         g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Inspector);
@@ -8392,9 +8524,35 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     ZepraBrowser::g_lazyImageLoader.setTextureDestroyer([](uint32_t texture) {
         if (NXRender::gpu()) NXRender::gpu()->destroyTexture(texture);
     });
+    // Images come through httpRequest on the fetch pool (HTTP cache, cookies,
+    // Network panel); the loader's threads only decode
+    ZepraBrowser::g_lazyImageLoader.setFetcher([](const std::string& url, int tabId, const std::string& pageUrl, bool visible,
+                                                  std::function<bool()> wanted,
+                                                  std::function<void(ZepraBrowser::ImageFetch)> done) {
+        const auto priority = visible ? ZepraBrowser::FetchPool::Priority::Normal : ZepraBrowser::FetchPool::Priority::Low;
+        fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority,
+                         [url, tabId, pageUrl, wanted = std::move(wanted), done = std::move(done)] {
+            ZepraBrowser::ImageFetch fetch;
+            if (!wanted()) {
+                fetch.cancelled = true;
+                done(std::move(fetch));
+                return;
+            }
+            HttpRequestOptions options;
+            options.kind = Zepra::WebCore::ResourceKind::Image;
+            options.tabId = tabId;
+            options.initiator = pageUrl;   // which cookies go with it
+            options.headers.emplace_back("Accept", Zepra::Networking::kImageAccept);
+            HttpResponse http = httpRequest(url, options);
+            fetch.status = http.statusCode;
+            fetch.contentType = http.contentType;
+            fetch.error = http.statusCode == 0 ? (http.error.empty() ? std::string("No response") : http.error) : "";
+            fetch.body = std::move(http.data);
+            done(std::move(fetch));
+        });
+    });
     Zepra::WebCore::setNetworkRecorder(&g_tabNetworkRecorder);  // before any loader thread runs
-    ZepraBrowser::g_lazyImageLoader.start(2); // 2 worker threads
-    std::cout << "[LazyImageLoader] Started with 2 workers" << std::endl;
+    ZepraBrowser::g_lazyImageLoader.start(ZepraBrowser::LazyImageLoader::defaultThreadCount());
 
     // Start Main Loop via NXRender
     std::cout << "Entering main loop..." << std::endl;

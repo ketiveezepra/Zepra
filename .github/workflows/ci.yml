@@ -113,6 +113,10 @@ jobs:
       - name: Browser performance tests
         run: ctest --test-dir build/test -R BrowserPerfTests --output-on-failure
 
+      # HTTP cache freshness, revalidation, no-store, disk; image texture budget
+      - name: HTTP and image cache tests
+        run: ctest --test-dir build/test -R HttpCacheTests --output-on-failure
+
   # ============================================================================
   # Linux — Debug with AddressSanitizer and UndefinedBehaviorSanitizer
   # Release builds hid a crash on every DNS lookup, use-after-frees in the focus

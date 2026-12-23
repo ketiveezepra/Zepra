@@ -15,6 +15,7 @@
 #include <deque>
 #include <unordered_map>
 #include <future>
+#include <atomic>
 #include <memory>
 #include <chrono>
 
@@ -104,6 +105,10 @@ struct FetchRequest {
     std::string body;
     bool xhr = false;                ///< XMLHttpRequest rather than fetch()
     std::string initiator;           ///< the page's URL: whose request this is
+    bool synchronous = false;        ///< a synchronous XHR: the main thread waits for it
+    /// Set when the page gives the request up (XMLHttpRequest.abort): a
+    /// request that has not started yet is not sent
+    std::shared_ptr<std::atomic<bool>> aborted;
 };
 
 /**
