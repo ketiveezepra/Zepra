@@ -201,6 +201,9 @@ include_directories(${CMAKE_SOURCE_DIR}/source/media/nxaudio/include)
 # NXMedia: demuxers, decoders and the media player behind <video>/<audio>
 add_subdirectory(source/media/nxmedia)
 
+# The encrypted password vault
+add_subdirectory(source/vault)
+
 # ============================================================================
 # Custom Zepra Stack (optional - replace system libs)
 # ============================================================================

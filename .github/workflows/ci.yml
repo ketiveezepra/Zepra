@@ -103,7 +103,7 @@ jobs:
       # NXNet: URL parsing, HTTP framing, keep-alive and timings against a local
       # server, the DNS cache, request validation, crypto
       - name: Networking tests
-        run: ctest --test-dir build/test -R "NxHttpTests|NxHttpSecurityTest|NxCryptoTests" --output-on-failure
+        run: ctest --test-dir build/test -R "NxHttpTests|NxHttpSecurityTest|NxCryptoTests|VaultTests" --output-on-failure
 
       # Hostile HTML/CSS/JS input (hangs, stack overflows) and the live DOM bindings
       - name: Parser robustness and DOM binding tests
@@ -263,6 +263,9 @@ jobs:
       - name: Brotli tests
         run: ctest --test-dir build/test -R WebCoreBrotliTests --output-on-failure
 
+      - name: Password vault tests
+        run: ctest --test-dir build/test -R VaultTests --output-on-failure
+
   # ============================================================================
   # macOS — Apple Silicon, AppleClang, Cocoa/NSOpenGL backend
   # ============================================================================
@@ -336,3 +339,6 @@ jobs:
       # Brotli: own decoder against the reference encoder
       - name: Brotli tests
         run: ctest --test-dir build/test -R WebCoreBrotliTests --output-on-failure
+
+      - name: Password vault tests
+        run: ctest --test-dir build/test -R VaultTests --output-on-failure

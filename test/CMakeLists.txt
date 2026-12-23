@@ -134,6 +134,15 @@ else()
 endif()
 add_test(NAME NxCryptoTests COMMAND nxcrypto_tests)
 
+# The encrypted password vault
+add_executable(vault_tests vault_tests.cpp)
+target_compile_definitions(vault_tests PRIVATE VAULT_TEST_RESOURCES="${CMAKE_CURRENT_SOURCE_DIR}/vault")
+target_link_libraries(vault_tests zepra_vault GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(vault_tests pthread)
+endif()
+add_test(NAME VaultTests COMMAND vault_tests)
+
 # =============================================================================
 # NXRender-cpp Tests
 # =============================================================================
