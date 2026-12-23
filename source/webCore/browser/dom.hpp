@@ -11,6 +11,7 @@
 #include <memory>
 #include <unordered_map>
 #include <functional>
+#include "attribute_list.hpp"
 #include "event_target.hpp"
 
 namespace Zepra::WebCore {
@@ -269,9 +270,10 @@ public:
     void setAttribute(const std::string& name, const std::string& value);
     void removeAttribute(const std::string& name);
     bool hasAttribute(const std::string& name) const;
-    const std::unordered_map<std::string, std::string>& attributes() const { return attributes_; }
+    /// In the order they were added (source order for parsed elements)
+    const AttributeList& attributes() const { return attributes_; }
     /// An attribute's value without copying it ("" when absent); valid until
-    /// the attribute changes. Selector matching reads class and id this way.
+    /// any of the element's attributes changes. Selector matching reads class and id this way.
     const std::string& attributeRef(const std::string& name) const {
         static const std::string empty;
         auto it = attributes_.find(name);
@@ -420,7 +422,7 @@ public:
 
 private:
     std::string tagName_;
-    std::unordered_map<std::string, std::string> attributes_;
+    AttributeList attributes_;
     std::unordered_map<std::string, std::string> styleMap_;
     std::string animationStyle_;   // not cloned: animations stay with their element
     std::string cssAnimationStyle_;
