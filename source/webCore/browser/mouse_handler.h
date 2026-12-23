@@ -2,168 +2,129 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file mouse_handler.h
- * @brief Mouse input handling for ZepraBrowser
- * 
- * Handles:
- * - Right-click context menu (Copy, Paste, Inspect, Select All)
- * - Text selection
- * - Clipboard operations
+ * @brief The browser's pop-up menu: the context menus (page, link, image,
+ *        selection, field, tab, address bar, bookmark) and the app menu.
+ *
+ * The menu holds rows that run a function when chosen. It measures itself
+ * from its labels, places itself inside the window (flipping at the right
+ * and bottom edges), tracks the hovered row and takes the keyboard while it
+ * is open. Drawing is the browser's (zepra_browser.cpp, browser_menus.hpp):
+ * one renderer reads the geometry kept here, so what is drawn and what is
+ * clicked never drift apart.
  */
 
 #pragma once
 
-#include <string>
-#include <functional>
-#include <vector>
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "input/events.h"
 
 namespace ZepraBrowser {
 
-// Context menu actions
-enum class ContextMenuAction {
-    None,
-    // Text actions
-    Copy,
-    Cut,
-    Paste,
-    SelectAll,
-    // Browser actions
-    Inspect,
-    ViewSource,
-    Back,
-    Forward,
-    Reload,
-    // Link actions
-    OpenInNewTab,
-    CopyLink,
-    // Search action
-    SearchKetivee,
-    // Image actions
-    SaveImage,
-    CopyImage,
-    OpenImageInPreview,
-    // Video actions
-    OpenVideoInNewTab,
-    DownloadVideo,
-    OpenVideoInPreview
+/// A button inside a row (the app menu's Zoom - 100% +)
+struct MenuSegment {
+    std::string label;
+    std::function<void()> run;
+    bool enabled = true;
 };
 
-// Context menu item
 struct ContextMenuItem {
     std::string label;
-    ContextMenuAction action;
+    std::string shortcut;               ///< keys shown at the right ("Ctrl+C"); may be empty
     bool enabled = true;
-    std::string shortcut;  // e.g., "Ctrl+C"
+    bool separator = false;
+    bool keepOpen = false;              ///< choosing it leaves the menu open
+    std::function<void()> run;
+    std::vector<MenuSegment> segments;  ///< an inline row of buttons right of the label
+    std::vector<float> segmentWidths;   ///< measured by layout()
+
+    /// The row can be hovered and chosen
+    bool selectable() const { return !separator && enabled && (run || !segments.empty()); }
 };
 
-// Context menu state
 class ContextMenu {
 public:
+    using Measure = std::function<float(const std::string&)>;
+
+    static constexpr float kRowHeight = 26;
+    static constexpr float kSeparatorHeight = 9;
+    static constexpr float kPadding = 6;          ///< above the first row and below the last
+    static constexpr float kMinWidth = 220;
+    static constexpr float kMaxWidth = 360;
+    static constexpr float kEdgeMargin = 8;       ///< kept free between the menu and the window edge
+    static constexpr float kTextInset = 14;       ///< label start from the menu's left edge
+    static constexpr float kShortcutGap = 32;     ///< between the label and the shortcut column
+    static constexpr float kSegmentMinWidth = 34;
+    static constexpr float kSegmentGap = 4;
+
     bool visible = false;
-    float x = 0, y = 0;
-    float width = 180;
-    float itemHeight = 32;
-    
+    float x = 0, y = 0, width = kMinWidth, height = 0;
     std::vector<ContextMenuItem> items;
     int hoveredIndex = -1;
-    
-    void show(float posX, float posY);
-    void hide();
-    int getItemAt(float mouseX, float mouseY);
-    ContextMenuAction handleClick(float mouseX, float mouseY);
-};
+    int hoveredSegment = -1;
 
-// Text selection state
-struct TextSelection {
-    bool active = false;
-    float startX = 0, startY = 0;
-    float endX = 0, endY = 0;
-    std::string selectedText;
-    
-    void start(float x, float y);
-    void update(float x, float y);
-    void end();
+    // -- Building ------------------------------------------------------------
+
+    /// Hides the menu and drops its rows
     void clear();
-};
+    ContextMenuItem& add(const std::string& label, std::function<void()> run, bool enabled = true,
+                         const std::string& shortcut = "");
+    /// A separator; none at the start and never two in a row
+    void addSeparator();
+    /// A row of buttons (they leave the menu open)
+    ContextMenuItem& addSegments(const std::string& label, std::vector<MenuSegment> segments);
+    /// Drops a separator left at the end
+    void trimSeparators();
 
-// Mouse handler class
-class MouseHandler {
-public:
-    // Callbacks
-    using CopyCallback = std::function<void(const std::string&)>;
-    using PasteCallback = std::function<std::string()>;
-    using InspectCallback = std::function<void(float x, float y)>;
-    using NavigateCallback = std::function<void(int direction)>;  // -1=back, 1=forward
-    using ReloadCallback = std::function<void()>;
-    // Text Selection Callback
-    using GetTextCallback = std::function<std::string(float, float, float, float)>;
-    // New callbacks for enhanced context menu
-    using NewTabCallback = std::function<void(const std::string& url)>;
-    using SearchCallback = std::function<void(const std::string& query)>;
-    using DownloadCallback = std::function<void(const std::string& url)>;
-    
-    MouseHandler();
-    
-    // Set callbacks
-    void onCopy(CopyCallback cb) { copyCallback = cb; }
-    void onPaste(PasteCallback cb) { pasteCallback = cb; }
-    void onInspect(InspectCallback cb) { inspectCallback = cb; }
-    void onNavigate(NavigateCallback cb) { navigateCallback = cb; }
-    void onReload(ReloadCallback cb) { reloadCallback = cb; }
-    void onGetText(GetTextCallback cb) { getTextCallback = cb; }
-    // New callback setters
-    void onNewTab(NewTabCallback cb) { newTabCallback = cb; }
-    void onSearch(SearchCallback cb) { searchCallback = cb; }
-    void onDownload(DownloadCallback cb) { downloadCallback = cb; }
-    
-    // Handle mouse events
-    void handleLeftClick(float x, float y);
-    void handleRightClick(float x, float y);
-    void handleRightClickOnLink(float x, float y, const std::string& url);
-    void handleRightClickOnImage(float x, float y, const std::string& imageUrl);
-    void handleRightClickOnVideo(float x, float y, const std::string& videoUrl);
-    void handleRightClickOnSelection(float x, float y, const std::string& selectedText);
-    void handleMouseMove(float x, float y, bool leftDown);
-    void handleLeftRelease(float x, float y);
-    
-    // Get state
-    ContextMenu& getContextMenu() { return contextMenu; }
-    TextSelection& getSelection() { return selection; }
-    
-    // Execute action
-    void executeAction(ContextMenuAction action);
-    
+    // -- Placing -------------------------------------------------------------
+
+    /// Measures the rows (width from the widest label plus the shortcut
+    /// column, clamped to kMinWidth..kMaxWidth) and the height
+    void layout(const Measure& measure);
+    /// Puts the measured menu at the point, flipped left of it at the right
+    /// edge and above it at the bottom, and kept kEdgeMargin inside the view
+    void place(float px, float py, float viewW, float viewH);
+    /// layout(), place() and show: the context menu at the pointer
+    void open(float px, float py, float viewW, float viewH, const Measure& measure);
+    /// layout() and show with the right edge at anchorRight, below anchorBottom
+    /// (the app menu under its button)
+    void openBelow(float anchorRight, float anchorBottom, float viewW, float viewH, const Measure& measure);
+    void hide();
+
+    // -- Using ---------------------------------------------------------------
+
+    bool contains(float px, float py) const;
+    /// The row under the point (separators and disabled rows included), or -1
+    int itemAt(float px, float py) const;
+    /// The segment of row `item` under x, or -1
+    int segmentAt(int item, float px) const;
+    float rowTop(int item) const;
+    float rowHeight(int item) const;
+    /// The left x of segment `seg` of row `item`
+    float segmentLeft(int item, int seg) const;
+
+    void hover(float px, float py);
+    /// Runs the row (or segment) under the point. True when the point was in the menu.
+    bool activateAt(float px, float py);
+    /// Runs row `item` (segment `seg` of it when it has segments)
+    void activate(int item, int seg = -1);
+
+    enum class KeyResult {
+        Ignored,   ///< not a key the menu uses (the menu stays open)
+        Handled,   ///< moved, or ran a row
+        Closed,    ///< Escape or Tab closed it
+    };
+    /// Up/Down move over the rows that can be chosen, Home/End to the first
+    /// and last, Left/Right over a row's buttons, Enter/Space run, Escape/Tab
+    /// close, a letter goes to the next row starting with it
+    KeyResult handleKey(NXRender::KeyCode key, const std::string& text);
+
 private:
-    ContextMenu contextMenu;
-    TextSelection selection;
-    
-    CopyCallback copyCallback;
-    PasteCallback pasteCallback;
-    InspectCallback inspectCallback;
-    NavigateCallback navigateCallback;
-    ReloadCallback reloadCallback;
-    GetTextCallback getTextCallback;
-    // New callbacks
-    NewTabCallback newTabCallback;
-    SearchCallback searchCallback;
-    DownloadCallback downloadCallback;
-    
-    // Current context for actions
-    std::string currentLinkUrl_;
-    std::string currentImageUrl_;
-    std::string currentVideoUrl_;
-    std::string currentSelectedText_;
-    
-    void buildContextMenu(float x, float y);
+    void moveHover(int step);
+    void jumpToLetter(char letter);
 };
-
-// Render context menu (called from main render function)
-void renderContextMenu(const ContextMenu& menu,
-                       void (*drawRect)(float x, float y, float w, float h, uint32_t color),
-                       void (*drawText)(const std::string& text, float x, float y, uint32_t color));
-
-// Render text selection highlight
-void renderSelection(const TextSelection& selection,
-                     void (*drawRect)(float x, float y, float w, float h, uint32_t color));
 
 } // namespace ZepraBrowser

@@ -3,6 +3,23 @@
 // Inline Top Navigation rendering logic
 // Matches exactly to Figma design reference (Image 5)
 
+// Where each tab was drawn in the last frame (the tab menu, middle-click and
+// the wheel find the tab under the pointer from it)
+struct TabHitRect {
+    int id;
+    float x, y, w, h;
+};
+static std::vector<TabHitRect> g_tabRects;
+static NXRender::Rect g_tabStripRect;   // the row the tabs and the + button take
+
+/// The id of the tab drawn under the point, or 0
+static int tabAt(float mx, float my) {
+    for (const TabHitRect& r : g_tabRects) {
+        if (mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h) return r.id;
+    }
+    return 0;
+}
+
 inline void renderTopBar() {
     float barX = 0;
     float barWidth = g_width;
@@ -54,6 +71,8 @@ inline void renderTopBar() {
     }
     
     leftX = tabStartX - scrollOffset;
+    g_tabRects.clear();
+    g_tabStripRect = NXRender::Rect(tabStartX, y - 4, maxAvailableW + 48, 36);
     
     for (const Tab& tab : g_tabs) {
         bool tActive = (tab.id == g_activeTabId);
@@ -76,6 +95,7 @@ inline void renderTopBar() {
             continue; 
         }
         
+        g_tabRects.push_back({tab.id, drawX, y - 4, drawW, 36});
         bool tHover = hit(leftX, y - 4, tabW, 36);
         
         if (tHover) g_uiHoverHand = true;

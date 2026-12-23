@@ -6,6 +6,9 @@
 
 namespace SC = ZepraBrowser::Shortcuts;
 
+// browser_menus.hpp: the context menu for what has focus (Menu key, Shift+F10)
+static bool openContextMenuAtFocus();
+
 // -- Clipboard by focus owner -------------------------------------------------
 
 /// The start page's search box, or a field of a page without scripts: the
@@ -236,6 +239,8 @@ static void registerReleaseShortcuts(SC::Table& t) {
     add("edit.paste", {{K::V, Pr}, {K::Insert, Sh}}, "",
         did([] { pasteIntoFocused(ZepraBrowser::Clipboard::instance().paste()); }));
     add("edit.selectAll", {{K::A, Pr}}, "Select all", did([] { selectAllInFocus(); }));
+    add("menu.context", {{K::ContextMenu, SC::NoMod}, {K::F10, Sh}}, "Context menu", [] { return openContextMenuAtFocus(); },
+        false, false);
 
     // Browser
     add("bookmark.toggle", {{K::D, Pr}}, "Bookmark this page", did([] { toggleBookmarkForCurrentPage(); }), false,

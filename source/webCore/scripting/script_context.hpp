@@ -391,6 +391,17 @@ public:
      */
     MouseUpResult mouseUp(DOMElement* target, double clientX, double clientY);
     /**
+     * @brief The secondary button going down on a page element: mousedown
+     * (button 2), then, unless canceled, focus moves to a text control
+     * under it, then the cancelable contextmenu event
+     * @return false when a listener canceled contextmenu (the page shows
+     * its own menu)
+     */
+    bool secondaryPress(DOMElement* target, double clientX, double clientY);
+    /// The secondary or middle button coming up: mouseup with that button
+    /// (`button` 1 middle, 2 secondary), then auxclick
+    void auxRelease(DOMElement* target, double clientX, double clientY, int button);
+    /**
      * @brief The pointer moving over `target` (null off the page): when the
      * element under it changed, mouseout/mouseleave on the old one and
      * mouseover/mouseenter on the new one; then mousemove

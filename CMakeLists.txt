@@ -258,6 +258,7 @@ if(USE_NXRENDER)
         source/integration/shortcuts.cpp
         source/integration/address_field.cpp
         source/integration/address_suggest.cpp
+        source/integration/context_menu_builder.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
@@ -371,6 +372,7 @@ else()
         source/integration/shortcuts.cpp
         source/integration/address_field.cpp
         source/integration/address_suggest.cpp
+        source/integration/context_menu_builder.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp
@@ -391,6 +393,7 @@ else()
         UI/settings/settings_ui.cpp
         source/sandbox/src/sandbox_manager.cpp
         source/platform/src/config/config_manager.cpp
+        source/webCore/browser/mouse_handler.cpp
     )
 
 

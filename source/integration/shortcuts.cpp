@@ -74,6 +74,7 @@ std::string keyName(KeyCode key, bool mac) {
     case KeyCode::Backspace: return "Backspace";
     case KeyCode::Delete: return "Delete";
     case KeyCode::Insert: return "Insert";
+    case KeyCode::ContextMenu: return "Menu";
     case KeyCode::Enter: return mac ? "Return" : "Enter";
     case KeyCode::Tab: return "Tab";
     case KeyCode::Escape: return "Esc";

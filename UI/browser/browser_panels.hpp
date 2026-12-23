@@ -33,6 +33,9 @@ static bool siteAllowsDownloads(const std::string& pageUrl);
 static void showNotice(const std::string& message);
 static float drawSiteInfoPanel(float x, float y, float w);
 static float drawSiteSettingsSection(float x, float y, float w);
+// app_menu.hpp
+static void toggleAppMenu(float anchorRight, float anchorBottom);
+static bool appMenuOpen();
 
 // ---------------------------------------------------------------------------
 // Stores
@@ -964,6 +967,31 @@ static float drawAccountPanel(float x, float y, float w) {
     return y - y0;
 }
 
+// -- Extensions and About (the app menu opens them) ----------------------------
+
+static float drawExtensionsPanel(float x, float y, float w) {
+    float y0 = y;
+    text("Extension marketplace coming soon", x, y + 16, PanelColor::text, 14.0f);
+    y += 30;
+    text(fitText("Extensions will install from the Zepra marketplace.", w, 12.0f), x, y + 12, PanelColor::sub, 12.0f);
+    y += 20;
+    return y - y0;
+}
+
+static float drawAboutPanel(float x, float y, float w) {
+    float y0 = y;
+    svg("zepralogo.svg", x, y, 40, PanelColor::accent);
+    text("Zepra Browser", x + 52, y + 18, PanelColor::text, 16.0f);
+    text(fitText(std::string("Version ") + ZEPRA_VERSION_STRING + " (" + ZEPRA_BUILD_CHANNEL + ")", w - 52, 12.0f),
+         x + 52, y + 36, PanelColor::sub, 12.0f);
+    y += 56;
+    panelTextButton(x, y, "What's new in Zepra", []() { onNavigate(kWhatsNewUrl); });
+    y += 40;
+    text("Copyright KetiveeAI", x, y + 10, PanelColor::faint, 11.0f);
+    y += 20;
+    return y - y0;
+}
+
 // -- Panel frame ---------------------------------------------------------------
 
 static const char* panelTitle(SidebarPanel p) {
@@ -974,6 +1002,8 @@ static const char* panelTitle(SidebarPanel p) {
         case SidebarPanel::Settings: return "Settings";
         case SidebarPanel::Help: return "Help";
         case SidebarPanel::Account: return "Account";
+        case SidebarPanel::Extensions: return "Extensions";
+        case SidebarPanel::About: return "About Zepra";
         default: return "";
     }
 }
@@ -1035,6 +1065,8 @@ static void renderPanel() {
         case SidebarPanel::Help: g_panelContentHeight = drawHelpPanel(cx, top, cw); break;
         case SidebarPanel::Account: g_panelContentHeight = drawAccountPanel(cx, top, cw); break;
         case SidebarPanel::SiteInfo: g_panelContentHeight = drawSiteInfoPanel(cx, top, cw); break;
+        case SidebarPanel::Extensions: g_panelContentHeight = drawExtensionsPanel(cx, top, cw); break;
+        case SidebarPanel::About: g_panelContentHeight = drawAboutPanel(cx, top, cw); break;
         default: g_panelContentHeight = 0; break;
     }
     g_nxGpu.popClip();
@@ -1234,10 +1266,25 @@ static void renderRailTooltip() {
 
 static bool bookmarksBarShown() { return g_settings.showBookmarksBar; }
 
+// The bookmarks bar's chips as drawn in the last frame (their context menu)
+struct BookmarkChipRect {
+    float x, y, w, h;
+    std::string url;
+};
+static std::vector<BookmarkChipRect> g_bookmarkChips;
+
+static std::string bookmarkChipAt(float mx, float my) {
+    for (const BookmarkChipRect& c : g_bookmarkChips) {
+        if (mx >= c.x && mx < c.x + c.w && my >= c.y && my < c.y + c.h) return c.url;
+    }
+    return {};
+}
+
 /// The y of the tab row (it moves up when the bookmarks bar shares the top bar)
 static float topBarRowY() { return bookmarksBarShown() ? 8.0f : (TOPBAR_HEIGHT - 28) / 2; }
 
 static void renderBookmarksBar() {
+    g_bookmarkChips.clear();
     if (!bookmarksBarShown()) return;
     float y = 50, h = 24;
     float x = (g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH : 0) + 20;
@@ -1255,6 +1302,7 @@ static void renderBookmarksBar() {
         }
         std::string url = b.url;
         bool over = chromeButton(x, y, w, h, [url]() { onNavigate(url); });
+        g_bookmarkChips.push_back({x, y, w, h, url});
         gfx::rrect(x, y, w, h, 12, 0xFFFFFF, over ? 110 : 45);
         std::string host = UD::hostOf(b.url);
         if (host.rfind("www.", 0) == 0) host = host.substr(4);
@@ -1296,7 +1344,7 @@ static float renderToolbarLeft(float x, float y) {
     return x + 40;
 }
 
-static constexpr float kToolbarRightWidth = 3 * 34 + 12;
+static constexpr float kToolbarRightWidth = 4 * 34 + 12;
 
 static void renderToolbarRight(float y) {
     float x = (float)g_width - kToolbarRightWidth;
@@ -1310,4 +1358,9 @@ static void renderToolbarRight(float y) {
     x += 34;
     toolbarIcon(x, y - 1, "settings.svg", true, g_activeSidebarPanel == SidebarPanel::Settings, 0x3A2838,
                 []() { togglePanel(SidebarPanel::Settings); });
+    x += 34;
+    // The app menu: new tab, zoom, find, panels, extensions, settings, about
+    float menuRight = x + 30, menuBottom = y + 31;
+    toolbarIcon(x, y - 1, "menu.svg", true, appMenuOpen(), 0x3A2838,
+                [menuRight, menuBottom]() { toggleAppMenu(menuRight, menuBottom); });
 }

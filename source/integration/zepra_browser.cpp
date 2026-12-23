@@ -108,6 +108,7 @@
 #include "address_field.hpp"
 #include "address_suggest.hpp"
 #include "shortcuts.hpp"
+#include "context_menu_builder.hpp"
 #include "page_selection.hpp"
 #include "site_info.hpp"
 #include "version.h"
@@ -316,6 +317,8 @@ static void dropTabMonitor(int tabId) {
     g_tabMonitors.erase(tabId);  // a recording thread's shared_ptr keeps it until it is done
 }
 
+struct PageLoadResult;
+
 struct Tab {
     int id = 0;
     std::string title;
@@ -338,6 +341,9 @@ struct Tab {
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
     std::string pendingUrl;         // URL to load when tab becomes active
+    // A page that finished loading while the tab was in the background: it
+    // is shown from these bytes when the tab is selected (no second fetch)
+    std::shared_ptr<PageLoadResult> parked;
 
     // Session history: the pages Back and Forward go to
     std::vector<std::string> backStack;
@@ -488,8 +494,8 @@ static bool g_uiHoverHand = false;                // UI element hover (buttons, 
 // Docked developer tools (F12): source/integration/devtools/
 static ZepraBrowser::DevTools::DevToolsPanel g_devTools;
 
-// Mouse handler instance
-ZepraBrowser::MouseHandler g_mouseHandler;
+// The pop-up menu: context menus and the app menu (browser_menus.hpp draws it)
+static ZepraBrowser::ContextMenu g_contextMenu;
 
 // Tab suspender (multi-level: ACTIVE → SLEEP → LIGHT_SLEEP → DEEP_SLEEP)
 
@@ -526,6 +532,9 @@ static void syncPageFocus();
 /// Opens a tab and loads `url` in it; `initiator` is the page that asked
 /// (target=_blank links and forms), empty for the browser's own requests
 void openNewTab(const std::string& url, const NavigationPost* post = nullptr, const std::string& initiator = "");
+/// Opens a tab behind the active one (after afterTabId, else at the end) and
+/// loads url in it there; returns its id (0 when the page may not open it)
+int openBackgroundTab(const std::string& url, const std::string& initiator = "", int afterTabId = 0);
 
 // Loading commands (defined with the tab handlers)
 void stopLoading();
@@ -586,6 +595,7 @@ struct PageLoadResult {
     bool download = false;
     std::string mimeType;
     std::string contentDisposition;
+    bool replayed = false;  // a parked background-tab page, shown now (history already has it)
 };
 static std::vector<PageLoadResult> g_loadResults;
 
@@ -5023,15 +5033,6 @@ static void initLayoutEngine() {
         [] { g_nxGpu.popTransform(); });
     
     std::cout << "[Layout] Layout engine initialized (rounded rect + gradient support)" << std::endl;
-    
-    // Register MouseHandler callbacks for text selection
-    g_mouseHandler.onGetText([](float x, float y, float w, float h) -> std::string {
-        if (g_layoutRoot) {
-            return ZepraBrowser::getTextInRect(*g_layoutRoot, g_pageView.toPageX(x), g_pageView.toPageY(y),
-                                               w / g_pageView.zoom, h / g_pageView.zoom);
-        }
-        return "";
-    });
 }
 
 // Legacy layout implementation removed - using modular layout_engine.cpp
@@ -5339,7 +5340,9 @@ enum class SidebarPanel {
     Settings,       // Browser settings
     WebView,        // Developer WebView tools
     Help,           // Help & support
-    SiteInfo        // The open site: connection, certificate, cookies, permissions
+    SiteInfo,       // The open site: connection, certificate, cookies, permissions
+    Extensions,     // Extensions (the marketplace is not open yet)
+    About           // Version and build
 };
 static SidebarPanel g_activeSidebarPanel = SidebarPanel::NoPanel;
 
@@ -5371,6 +5374,11 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/address_bar.hpp"
 static DOMElement* pageFocusedElement();
 #include "../UI/browser/top_navigation.hpp"
+
+// The context menus and the app menu (browser_menus.hpp, included before handleKeyPress)
+static void renderBrowserMenu();
+static bool menuTakesPress(float mx, float my);
+static bool browserMenuKey(NXRender::KeyCode key, const std::string& text);
 
 #if 0 // Old UI implementation extracted to UI/browser/top_navigation.hpp
 // Tab Item
@@ -6008,6 +6016,7 @@ void render() {
 
     // === ASYNC LOAD COMPLETION HANDLER ===
     if (g_asyncLoadComplete.exchange(false)) {
+        std::vector<int> closeAfterLoads;
         std::vector<PageLoadResult> results;
         {
             std::lock_guard<std::mutex> lock(g_loadMutex);
@@ -6055,6 +6064,11 @@ void render() {
                 loadTab->pushedBack = false;
                 loadTab->url = loadTab->previousUrl;
                 loadTab->title = loadTab->previousTitle;
+                // A link opened in a background tab that turned out to be a
+                // file: the tab has nothing to show, so it goes
+                if (loadTab->id != g_activeTabId && loadTab->url.empty() && !loadTab->document) {
+                    closeAfterLoads.push_back(loadTab->id);
+                }
                 if (loadTab->id == g_activeTabId) {
                     g_isLoading = false;
                     g_asyncLoadPending = false;
@@ -6065,7 +6079,7 @@ void render() {
                 }
                 continue;
             }
-            if (result.error.empty()) recordHistoryVisit(result.url, result.title);
+            if (result.error.empty() && !result.replayed) recordHistoryVisit(result.url, result.title);
             // The page's origin for its subresources, and the lock icon
             loadTab->showingErrorPage = !result.error.empty();
             if (result.error.empty()) {
@@ -6078,10 +6092,13 @@ void render() {
                                              : ZepraBrowser::Security::NoState;
             }
             if (loadTab->id != g_activeTabId) {
-                // The page globals belong to the active tab; load this one when it is selected
-                loadTab->pendingLoad = true;
-                loadTab->pendingUrl = result.url;
+                // The page globals belong to the active tab: keep the page
+                // and show it when the tab is selected
+                loadTab->pendingLoad = false;
+                loadTab->pendingUrl.clear();
                 loadTab->title = result.title.length() > 25 ? result.title.substr(0, 25) + "..." : result.title;
+                if (!result.error.empty()) loadTab->title = displayTitle("", result.url);
+                loadTab->parked = std::make_shared<PageLoadResult>(std::move(result));
                 continue;
             }
 
@@ -6194,6 +6211,7 @@ void render() {
             g_isLoading = false;
             g_asyncLoadPending = false;
         }
+        for (int id : closeAfterLoads) onCloseTab(id);
     }
     
     // === PAGE LOADING: arrived sheets and fonts, the next load step ===
@@ -6498,51 +6516,8 @@ void render() {
     // Full-window and picture-in-picture players over everything
     g_mediaControls.paintOverlays(mediaPainter(), (float)g_width, (float)g_height, chromeBottom());
 
-    // Render context menu (if visible)
-    auto& ctxMenu = g_mouseHandler.getContextMenu();
-    if (ctxMenu.visible) {
-        // Calculate total height
-        float totalHeight = 0;
-        for (const auto& item : ctxMenu.items) {
-            totalHeight += item.label.empty() ? 8 : ctxMenu.itemHeight;
-        }
-        // Draw shadow (omitted)
-        gfx::rect(ctxMenu.x, ctxMenu.y, ctxMenu.width, totalHeight, 0xFAFAFA);
-        
-        // Draw border
-        gfx::rect(ctxMenu.x, ctxMenu.y, ctxMenu.width, 1, 0xDDDDDD);
-        gfx::rect(ctxMenu.x, ctxMenu.y + totalHeight - 1, ctxMenu.width, 1, 0xDDDDDD);
-        gfx::rect(ctxMenu.x, ctxMenu.y, 1, totalHeight, 0xDDDDDD);
-        gfx::rect(ctxMenu.x + ctxMenu.width - 1, ctxMenu.y, 1, totalHeight, 0xDDDDDD);
-        
-        // Draw items
-        float itemY = ctxMenu.y;
-        for (size_t i = 0; i < ctxMenu.items.size(); i++) {
-            const auto& item = ctxMenu.items[i];
-            
-            if (item.label.empty()) {
-                gfx::rect(ctxMenu.x + 8, itemY + 3, ctxMenu.width - 16, 1, 0xDDDDDD);
-                itemY += 8;
-                continue;
-            }
-            
-            // Hover highlight
-            if ((int)i == ctxMenu.hoveredIndex) {
-                gfx::rect(ctxMenu.x + 2, itemY + 2, ctxMenu.width - 4, ctxMenu.itemHeight - 4, 0xE8F0FE);
-            }
-            
-            // Item text
-            uint32_t textColor = item.enabled ? 0x333333 : 0xAAAAAA;
-            text(item.label, ctxMenu.x + 12, itemY + 22, textColor);
-            
-            // Shortcut
-            if (!item.shortcut.empty()) {
-                text(item.shortcut, ctxMenu.x + ctxMenu.width - 65, itemY + 22, 0x888888);
-            }
-            
-            itemY += ctxMenu.itemHeight;
-        }
-    }
+    // The context menu or app menu over everything (browser_menus.hpp)
+    renderBrowserMenu();
     
     // "Open in another app?" for a mailto:/tel: link the page followed
     paintExternalLinkPrompt();
@@ -6851,6 +6826,7 @@ void onCloseTab(int tabId) {
 
 void onSelectTab(int tabId) {
     if (tabId == g_activeTabId) return;  // Already on this tab
+    g_contextMenu.hide();
     clearPageSelection();
     resetFindBar();
 
@@ -6861,6 +6837,35 @@ void onSelectTab(int tabId) {
     int oldTabId = g_activeTabId;
     g_activeTabId = tabId;
     
+    // A page that loaded while the tab was in the background: shown from
+    // the bytes it already has, through the load completion (next frame)
+    for (Tab& tab : g_tabs) {
+        if (tab.id != tabId || !tab.parked) continue;
+        std::shared_ptr<PageLoadResult> parked = std::move(tab.parked);
+        g_scriptContext = nullptr;
+        g_layoutRoot = nullptr;
+        g_document = nullptr;
+        g_cssEngine = nullptr;
+        g_focusedBox = nullptr;
+        Zepra::WebCore::interactionState() = {};
+        g_currentUrl = parked->url;
+        g_pageTitle = tab.title;
+        g_displayUrl = getDisplayUrl(parked->url);
+        g_addressInput = g_displayUrl;
+        g_addressFocused = false;
+        g_isLoading = true;   // until the next frame commits it
+        g_asyncLoadPending = true;
+        parked->replayed = true;
+        parked->navigationId = tab.navigationId;
+        {
+            std::lock_guard<std::mutex> lock(g_loadMutex);
+            g_loadResults.push_back(std::move(*parked));
+        }
+        g_asyncLoadComplete = true;
+        NXRender::wake();
+        return;
+    }
+
     // Check if tab has pending load (background tab that wasn't loaded yet)
     for (Tab& tab : g_tabs) {
         if (tab.id == tabId && tab.pendingLoad && !tab.pendingUrl.empty()) {
@@ -6967,6 +6972,108 @@ static uint64_t beginTabNavigation(Tab& tab) {
 
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker);
 
+// Fetches the document of a navigation on the navigation pool; the result
+// goes to g_loadResults for tab `tabId` (the frame loop shows or parks it)
+static void startDocumentFetch(const std::string& url, int tabId, std::optional<NavigationPost> postData,
+                               const std::string& initiator, uint64_t navigationId,
+                               std::shared_ptr<std::atomic<bool>> cancelled, bool revalidateDocument) {
+    navigationPool().post(ZepraBrowser::FetchPool::hostOf(url), ZepraBrowser::FetchPool::Priority::High,
+                          [url, tabId, postData, initiator, navigationId, cancelled, revalidateDocument]() {
+        // Stopped, or another navigation started, before it began
+        if (cancelled && cancelled->load()) return;
+        HttpResponse resp;
+        HttpRequestOptions options;
+        options.kind = Zepra::WebCore::ResourceKind::Document;
+        options.tabId = tabId;
+        options.initiator = initiator;
+        if (postData) {
+            options.method = "POST";
+            options.body = postData->body;
+            options.headers.emplace_back("Content-Type", postData->contentType);
+        } else if (revalidateDocument) {
+        }
+        resp = httpRequest(url, options);
+        
+        // Prepare data
+        std::string pendingTitle;
+        std::string pendingContent;
+        std::string pendingError;
+        // Any HTTP answer is a page to show: a 404, a 429 or a 500 carries
+        // the site's own error page (Google's /sorry, php.net's 404 lookup),
+        // which browsers render. Only a failed connection is an error.
+        bool success = resp.success || (resp.error.empty() && resp.statusCode > 0);
+        // Stopped, or another navigation started meanwhile: nobody wants it
+        if (cancelled && cancelled->load()) return;
+
+        if (success) {
+            pendingContent = resp.data;
+            pendingTitle = extractTitle(resp.data);
+            if (pendingTitle.empty()) {
+                // No <title>: name the tab after the file, not a cut-off URL
+                std::string path = url.substr(0, url.find_first_of("?#"));
+                size_t slash = path.find_last_of('/');
+                size_t schemeEnd = path.find("://");
+                if (slash != std::string::npos && slash + 1 < path.size() &&
+                    (schemeEnd == std::string::npos || slash > schemeEnd + 2)) {
+                    pendingTitle = path.substr(slash + 1);
+                } else {
+                    pendingTitle = getDisplayUrl(url);
+                }
+            }
+        } else {
+            pendingError = resp.error.empty() ? std::string("The page could not be loaded") : resp.error;
+        }
+        
+        // Store results atomically
+        {
+            std::lock_guard<std::mutex> lock(g_loadMutex);
+            PageLoadResult result;
+            result.tabId = tabId;
+            result.navigationId = navigationId;
+            result.url = url;
+            if (resp.finalUrl != url) result.finalUrl = resp.finalUrl;
+            result.title = std::move(pendingTitle);
+            result.content = std::move(pendingContent);
+            result.error = std::move(pendingError);
+            {
+                using NK = Zepra::Networking::NetErrorKind;
+                using EK = ZepraBrowser::Security::ErrorKind;
+                switch (resp.errorKind) {
+                    case NK::Dns: result.errorKind = EK::Dns; break;
+                    case NK::Connect: result.errorKind = EK::Connect; break;
+                    case NK::Timeout: result.errorKind = EK::Timeout; break;
+                    case NK::Tls: result.errorKind = EK::Tls; break;
+                    case NK::Certificate: result.errorKind = EK::Certificate; break;
+                    default: result.errorKind = resp.blocked ? EK::Blocked : EK::Other; break;
+                }
+            }
+            if (success && !postData) {
+                std::string disposition;
+                for (const auto& [name, value] : resp.headers) {
+                    if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
+                }
+                std::string dispLower = disposition;
+                for (auto& ch : dispLower) ch = (char)std::tolower((unsigned char)ch);
+                bool attachment = dispLower.find("attachment") != std::string::npos;
+                if (!attachment && ZepraBrowser::Media::isPlayableMedia(url, resp.contentType)) {
+                    result.mimeType = resp.contentType;   // a video or audio file: Zepra's player shows it
+                } else if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {
+                    result.download = true;
+                    result.mimeType = resp.contentType;
+                    result.contentDisposition = disposition;
+                    result.content = std::move(resp.data);
+                }
+            }
+            g_loadResults.push_back(std::move(result));
+        }
+        
+        // Signal completion
+        g_asyncLoadComplete = true;
+        NXRender::wake();
+    });
+}
+
+
 // A navigation: typed text, bookmarks, history and the toolbar (no
 // initiator), or the browser acting for a page (`initiator`). Pages' own
 // links, forms and scripts go through navigateFromPage.
@@ -6979,6 +7086,7 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker) {
     // The browser's own pages act for the user (see pageInitiator)
     const std::string initiator = asker.rfind("zepra:", 0) == 0 ? std::string() : asker;
+    g_contextMenu.hide();
     clearPageSelection();
     resetFindBar();
 
@@ -7097,108 +7205,64 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
         }
         
         // Spawn background thread; the result goes to the tab that asked for it
-        int tabId = g_activeTabId;
         std::optional<NavigationPost> postData;
         if (post) postData = *post;
         // A normal reload asks the server whether the document changed (its
         // subresources may still come from the cache); a hard reload skips
         // the cache for everything (see beginTabNavigation)
-        const bool revalidateDocument = g_reloadKeepsScroll;
-        navigationPool().post(ZepraBrowser::FetchPool::hostOf(url), ZepraBrowser::FetchPool::Priority::High,
-                              [url, tabId, postData, initiator, navigationId, cancelled, revalidateDocument]() {
-            // Stopped, or another navigation started, before it began
-            if (cancelled && cancelled->load()) return;
-            HttpResponse resp;
-            HttpRequestOptions options;
-            options.kind = Zepra::WebCore::ResourceKind::Document;
-            options.tabId = tabId;
-            options.initiator = initiator;
-            if (postData) {
-                options.method = "POST";
-                options.body = postData->body;
-                options.headers.emplace_back("Content-Type", postData->contentType);
-            } else if (revalidateDocument) {
-            }
-            resp = httpRequest(url, options);
-            
-            // Prepare data
-            std::string pendingTitle;
-            std::string pendingContent;
-            std::string pendingError;
-            // Any HTTP answer is a page to show: a 404, a 429 or a 500 carries
-            // the site's own error page (Google's /sorry, php.net's 404 lookup),
-            // which browsers render. Only a failed connection is an error.
-            bool success = resp.success || (resp.error.empty() && resp.statusCode > 0);
-            // Stopped, or another navigation started meanwhile: nobody wants it
-            if (cancelled && cancelled->load()) return;
-
-            if (success) {
-                pendingContent = resp.data;
-                pendingTitle = extractTitle(resp.data);
-                if (pendingTitle.empty()) {
-                    // No <title>: name the tab after the file, not a cut-off URL
-                    std::string path = url.substr(0, url.find_first_of("?#"));
-                    size_t slash = path.find_last_of('/');
-                    size_t schemeEnd = path.find("://");
-                    if (slash != std::string::npos && slash + 1 < path.size() &&
-                        (schemeEnd == std::string::npos || slash > schemeEnd + 2)) {
-                        pendingTitle = path.substr(slash + 1);
-                    } else {
-                        pendingTitle = getDisplayUrl(url);
-                    }
-                }
-            } else {
-                pendingError = resp.error.empty() ? std::string("The page could not be loaded") : resp.error;
-            }
-            
-            // Store results atomically
-            {
-                std::lock_guard<std::mutex> lock(g_loadMutex);
-                PageLoadResult result;
-                result.tabId = tabId;
-                result.navigationId = navigationId;
-                result.url = url;
-                if (resp.finalUrl != url) result.finalUrl = resp.finalUrl;
-                result.title = std::move(pendingTitle);
-                result.content = std::move(pendingContent);
-                result.error = std::move(pendingError);
-                {
-                    using NK = Zepra::Networking::NetErrorKind;
-                    using EK = ZepraBrowser::Security::ErrorKind;
-                    switch (resp.errorKind) {
-                        case NK::Dns: result.errorKind = EK::Dns; break;
-                        case NK::Connect: result.errorKind = EK::Connect; break;
-                        case NK::Timeout: result.errorKind = EK::Timeout; break;
-                        case NK::Tls: result.errorKind = EK::Tls; break;
-                        case NK::Certificate: result.errorKind = EK::Certificate; break;
-                        default: result.errorKind = resp.blocked ? EK::Blocked : EK::Other; break;
-                    }
-                }
-                if (success && !postData) {
-                    std::string disposition;
-                    for (const auto& [name, value] : resp.headers) {
-                        if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
-                    }
-                    std::string dispLower = disposition;
-                    for (auto& ch : dispLower) ch = (char)std::tolower((unsigned char)ch);
-                    bool attachment = dispLower.find("attachment") != std::string::npos;
-                    if (!attachment && ZepraBrowser::Media::isPlayableMedia(url, resp.contentType)) {
-                        result.mimeType = resp.contentType;   // a video or audio file: Zepra's player shows it
-                    } else if (ZepraBrowser::Downloads::isDownloadResponse(resp.contentType, disposition)) {
-                        result.download = true;
-                        result.mimeType = resp.contentType;
-                        result.contentDisposition = disposition;
-                        result.content = std::move(resp.data);
-                    }
-                }
-                g_loadResults.push_back(std::move(result));
-            }
-            
-            // Signal completion
-            g_asyncLoadComplete = true;
-            NXRender::wake();
-        });
+        startDocumentFetch(url, g_activeTabId, postData, initiator, navigationId, cancelled, g_reloadKeepsScroll);
     }
+}
+
+int openBackgroundTab(const std::string& rawUrl, const std::string& initiator, int afterTabId) {
+    namespace Sec = ZepraBrowser::Security;
+    std::string url = rawUrl;
+    if (url.empty()) return 0;
+    // A page may only open what it may navigate to; mailto:, tel: and
+    // javascript: open no tab (another app, or script in the page)
+    if (!initiator.empty() && !Sec::pageMayLoad(initiator, url, Sec::RequestKind::Navigation)) {
+        std::cerr << "[Security] blocked a background tab for " << url << " from " << initiator << std::endl;
+        return 0;
+    }
+    const std::string scheme = Sec::schemeOf(url);
+    if (scheme == "mailto" || scheme == "tel" || scheme == "javascript") {
+        if (!initiator.empty()) navigateFromPage(url, initiator);
+        return 0;
+    }
+    if (Sec::hasUserinfo(url)) url = Sec::withoutUserinfo(url);
+
+    Tab tab;
+    tab.id = g_nextTabId++;
+    tab.isStart = false;
+    tab.leftAtMs = steadyMs();
+    const bool web = scheme == "http" || scheme == "https";
+    if (web && ZepraBrowser::Downloads::hasDownloadExtension(url) && !ZepraBrowser::Media::isPlayableMedia(url, "")) {
+        startDownload(url);   // a file: no tab to show it in
+        return 0;
+    }
+    if (web) {
+        // Fetched now, shown from the parked result when selected
+        url = normalizeUrl(url);
+        tab.url = url;
+        tab.title = "Loading...";
+        tab.isLoading = true;
+        uint64_t navigationId = beginTabNavigation(tab);
+        startDocumentFetch(url, tab.id, std::nullopt, initiator, navigationId, tab.loadCancel, false);
+    } else {
+        // The browser's own pages, files and downloads: when selected
+        tab.url = url;
+        tab.title = displayTitle("", url);
+        tab.pendingLoad = true;
+        tab.pendingUrl = url;
+    }
+    const int id = tab.id;
+    auto at = g_tabs.end();
+    if (afterTabId) {
+        at = std::find_if(g_tabs.begin(), g_tabs.end(), [afterTabId](const Tab& t) { return t.id == afterTabId; });
+        if (at != g_tabs.end()) ++at;
+    }
+    g_tabs.insert(at, std::move(tab));
+    return id;
 }
 
 // ============================================================================
@@ -7474,8 +7538,9 @@ PagePress g_pagePress;
 
 #ifdef USE_WEBCORE
 // Follows the link under (mx, my) when the press at (pressX, pressY) was on
-// that same link; true when one was followed
-bool followLinkAt(float mx, float my, float pressX, float pressY) {
+// that same link; true when one was followed. With Ctrl (Cmd on macOS) held
+// the link opens in a background tab, with Shift too in a foreground tab.
+bool followLinkAt(float mx, float my, float pressX, float pressY, const NXRender::Modifiers& mods = {}) {
     // Last painted is on top (fixed headers and overlays paint last)
     for (auto it = g_linkHitBoxes.rbegin(); it != g_linkHitBoxes.rend(); ++it) {
         const auto& linkBox = *it;
@@ -7505,7 +7570,11 @@ bool followLinkAt(float mx, float my, float pressX, float pressY) {
         }
         if (targetUrl.empty()) return true;   // nothing to go to (an href relative to about:blank)
         const std::string initiator = g_currentUrl;
-        if (strcasecmp(linkBox.target.c_str(), "_blank") == 0 &&
+        const bool newTabKey = ZepraBrowser::Shortcuts::kMac ? mods.meta : mods.ctrl;
+        if (newTabKey && ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
+            if (mods.shift) openNewTab(targetUrl, nullptr, initiator);
+            else openBackgroundTab(targetUrl, initiator, g_activeTabId);
+        } else if (strcasecmp(linkBox.target.c_str(), "_blank") == 0 &&
             ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
             openNewTab(targetUrl, nullptr, initiator);
         } else {
@@ -7514,6 +7583,16 @@ bool followLinkAt(float mx, float my, float pressX, float pressY) {
         return true;
     }
     return false;
+}
+
+/// The link painted on top at (mx, my) in window pixels, resolved; empty when none
+static std::string linkUrlAt(float mx, float my) {
+    for (auto it = g_linkHitBoxes.rbegin(); it != g_linkHitBoxes.rend(); ++it) {
+        if (mx >= it->x && mx <= it->x + it->w && my >= it->y && my <= it->y + it->h) {
+            return resolveUrl(documentBaseUrl(), it->href);
+        }
+    }
+    return {};
 }
 #endif
 
@@ -7525,16 +7604,9 @@ void handleClick(float mx, float my) {
         return;
     }
     
-    // Handle MouseHandler context menu clicks first
-    auto& ctxMenu = g_mouseHandler.getContextMenu();
-    if (ctxMenu.visible) {
-        auto action = ctxMenu.handleClick(mx, my);
-        if (action != static_cast<ZepraBrowser::ContextMenuAction>(0)) {
-            g_mouseHandler.executeAction(action);
-        }
-        ctxMenu.hide();
-        return;
-    }
+    // An open menu takes the press: its row runs on the release, and a
+    // press anywhere else only closes it
+    if (menuTakesPress(mx, my)) return;
     
     // ====== BROWSER UI: rail, panels, toolbar buttons, bookmarks bar ======
     g_panelField = PanelField::NoField;   // a field's own region focuses it again
@@ -7597,7 +7669,7 @@ void handleClick(float mx, float my) {
     }
 #ifdef USE_WEBCORE
     // Without page scripts a press on a link follows it right away
-    if (!g_scriptContext) followLinkAt(mx, my, mx, my);
+    if (!g_scriptContext) followLinkAt(mx, my, mx, my, g_mouseModifiers);
 #endif
 }
 
@@ -7612,6 +7684,8 @@ static void syncBrowserTypedField(const std::string* buffer) {
 }
 
 #include "../UI/browser/browser_shortcuts.hpp"
+#include "../UI/browser/browser_menus.hpp"
+#include "../UI/browser/app_menu.hpp"
 
 /// A field the browser types into itself (the start page's search box, a
 /// field of a page without scripts): Enter, Backspace, Escape and text
@@ -7679,11 +7753,8 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
         }
         return;
     }
-    // The context menu: Escape closes it, any other key closes it and goes on
-    if (auto& menu = g_mouseHandler.getContextMenu(); menu.visible) {
-        menu.hide();
-        if (key == NXRender::KeyCode::Escape) return;
-    }
+    // The open menu: arrows, Enter, Escape, letters (other keys close it and go on)
+    if (browserMenuKey(key, text)) return;
     // Alert dialog intercepts keyboard
     if (g_alertVisible) {
         if (key == NXRender::KeyCode::Enter || key == NXRender::KeyCode::Escape) g_alertVisible = false;
@@ -7906,6 +7977,7 @@ void handleNXEvent(const NXRender::Event& event) {
         // Update GPU viewport
         g_nxGpu.setViewport(0, 0, g_width, g_height);
         g_clampScroll = true;
+        g_contextMenu.hide();   // it was placed for the old size
     } else if (event.isKeyboard()) {
         bool down = (event.type == NXRender::EventType::KeyDown);
         if (down && !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused() &&
@@ -7956,7 +8028,7 @@ void handleNXEvent(const NXRender::Event& event) {
         
         if (event.type == NXRender::EventType::MouseMove) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);
-             ::g_mouseHandler.handleMouseMove(x, y, g_mouseDown); 
+             if (g_contextMenu.visible) g_contextMenu.hover(x, y);
              if (g_mouseDown) pageSelectionMove(px, py);
              g_mouseX = x; 
              g_mouseY = y;
@@ -8009,6 +8081,8 @@ void handleNXEvent(const NXRender::Event& event) {
              }
              if (pickedFromPopup) {
                  // the press stays with the list
+             } else if (menuTakesMouseDown(x, y, event.mouse.button)) {
+                 // the open menu has it: a row runs on the release, a press elsewhere closes it
              } else if (event.mouse.button == NXRender::MouseButton::Left) {
                  if (g_devTools.onMouseDown(x, y, devToolsPage())) {
                      // Click inside the DevTools panel
@@ -8022,8 +8096,6 @@ void handleNXEvent(const NXRender::Event& event) {
                  // Call main click handler (handles address bar, search, tabs, etc.)
                  extern void handleClick(float, float);
                  handleClick(x, y);
-                 
-                 ::g_mouseHandler.handleLeftClick(x, y); 
                  g_mouseDown = true;
                  // Text selection starts on the page, not on a field or a panel over it
                  bool onPage = y > chromeBottom() && x > getSidebarOffset() + (panelOpen() ? kPanelWidth : 0) &&
@@ -8040,23 +8112,26 @@ void handleNXEvent(const NXRender::Event& event) {
                  }
                  }
              } else if (event.mouse.button == NXRender::MouseButton::Right) {
-                 auto& ctxMenu = g_mouseHandler.getContextMenu();
                  if (g_devTools.onRightMouseDown(x, y, devToolsPage())) {
                      // The Inspector tree's own context menu
-                 } else if (ctxMenu.visible) {
-                     ctxMenu.hide();
-                 } else if (hasPageSelection() && y > chromeBottom()) {
-                     // Copy the page's selection from the menu
-                     g_mouseHandler.getSelection().selectedText = pageSelectionText();
-                     g_mouseHandler.handleRightClickOnSelection(x, y, pageSelectionText());
                  } else {
-                     g_mouseHandler.handleRightClick(x, y);
+                     // Tab, address bar, bookmark or page menu (Shift: the browser's even if the page cancels)
+                     openContextMenuAt(x, y, event.mouse.modifiers.shift);
                  }
+             } else if (event.mouse.button == NXRender::MouseButton::Middle) {
+                 middleButtonDown(x, y);
+             } else if (event.mouse.button == NXRender::MouseButton::X1) {
+                 goBack();
+             } else if (event.mouse.button == NXRender::MouseButton::X2) {
+                 goForward();
              }
         } else if (event.type == NXRender::EventType::MouseUp) {
-             if (event.mouse.button == NXRender::MouseButton::Left) {
+             if (event.mouse.button == NXRender::MouseButton::Left && menuTakesMouseUp(x, y)) {
+                 g_mouseDown = false;   // a row of the menu ran
+             } else if (event.mouse.button == NXRender::MouseButton::Middle) {
+                 middleButtonUp(x, y);
+             } else if (event.mouse.button == NXRender::MouseButton::Left) {
                  g_devTools.onMouseUp(x, y);
-                 ::g_mouseHandler.handleLeftRelease(x, y); 
                  g_mouseDown = false;
                  bool selectedByDrag = pageSelectionRelease();
                  g_fieldDrag = {};
@@ -8076,7 +8151,8 @@ void handleNXEvent(const NXRender::Event& event) {
                          syncPageFocus();
                      }
 #ifdef USE_WEBCORE
-                     if (overPage && up.clicked && !up.canceled && !selectedByDrag) followLinkAt(x, y, press.x, press.y);
+                     if (overPage && up.clicked && !up.canceled && !selectedByDrag)
+                         followLinkAt(x, y, press.x, press.y, event.mouse.modifiers);
 #endif
                  }
                  if (g_layoutRoot) {
@@ -8085,6 +8161,8 @@ void handleNXEvent(const NXRender::Event& event) {
                  }
              }
         } else if (event.type == NXRender::EventType::MouseWheel) {
+             if (g_contextMenu.visible) g_contextMenu.hide();   // the page moves under it
+             if (tabStripWheel(x, y, event.mouse.wheelDelta)) return;
              if (g_selectPopup.contains(x, y)) {
                  g_selectPopup.wheel(-event.mouse.wheelDelta);
                  return;
@@ -8327,39 +8405,6 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     ZepraBrowser::g_lazyImageLoader.setResultNotifier(&NXRender::wake);
     std::cout << "[Init] Render callback registered" << std::endl;
 
-    // Initialize Components
-    std::cout << "[Init] Registering mouse handler callbacks..." << std::flush;
-    ::g_mouseHandler.onCopy([](const std::string& text) {
-        ZepraBrowser::Clipboard::instance().copy(text);
-        std::cout << "[Clipboard] Copied: " << text.substr(0, 50) << std::endl;
-    });
-    ::g_mouseHandler.onPaste([]() -> std::string {
-        return ZepraBrowser::Clipboard::instance().paste();
-    });
-    ::g_mouseHandler.onNavigate([](int direction) {
-        if (direction == 0) reload(false);
-    });
-    ::g_mouseHandler.onReload([]() { reload(false); });
-    ::g_mouseHandler.onInspect([](float x, float y) {
-        g_devTools.show();
-        g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Inspector);
-        if (g_layoutRoot) g_devTools.pickerSelect(findElementAt(g_layoutRoot.get(), g_pageView.toPageX(x), g_pageView.toPageY(y)));
-    });
-    ::g_mouseHandler.onGetText([](float x, float y, float w, float h) -> std::string {
-        if (g_layoutRoot) return ZepraBrowser::getTextInRect(*g_layoutRoot, x, y, w, h);
-        return "";
-    });
-    ::g_mouseHandler.onNewTab([](const std::string& url) {
-        if (url.empty()) openNewTab(ZepraBrowser::UI::kStartPageUrl);
-        else openNewTab(url, nullptr, pageInitiator());   // a link of the page
-    });
-    ::g_mouseHandler.onSearch([](const std::string& query) {
-        onNavigate(getSearchUrl(query));   // with the chosen search engine
-    });
-    ::g_mouseHandler.onDownload([](const std::string& url) {
-        startDownload(url);
-    });
-    std::cout << " OK" << std::endl;
 
     // Initialize Graphics Resources - load ALL icons used in UI
     std::cout << "[Init] Loading SVG icons from: " << RESOURCE_PATH << std::endl;

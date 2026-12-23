@@ -39,6 +39,7 @@ bool lookup(KeyCode k, KeyInfo& out) {
     case KeyCode::Backspace:    out = {"Backspace", nullptr, "Backspace", 8, 0}; return true;
     case KeyCode::Delete:       out = {"Delete", nullptr, "Delete", 46, 0}; return true;
     case KeyCode::Insert:       out = {"Insert", nullptr, "Insert", 45, 0}; return true;
+    case KeyCode::ContextMenu:  out = {"ContextMenu", nullptr, "ContextMenu", 93, 0}; return true;
     case KeyCode::Enter:        out = {"Enter", nullptr, "Enter", 13, 0}; return true;
     case KeyCode::Tab:          out = {"Tab", nullptr, "Tab", 9, 0}; return true;
     case KeyCode::Escape:       out = {"Escape", nullptr, "Escape", 27, 0}; return true;

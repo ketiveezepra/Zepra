@@ -446,6 +446,21 @@ if(TARGET webcore)
     endif()
     add_test(NAME AddressFieldTests COMMAND address_field_tests)
 
+    # The pop-up menu (placement at the window edges, keyboard, rows that run)
+    # and what the page, tab, address bar and bookmark menus hold
+    add_executable(context_menu_tests context_menu_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/mouse_handler.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/context_menu_builder.cpp)
+    target_include_directories(context_menu_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/webCore
+                               ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(context_menu_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(context_menu_tests pthread)
+    endif()
+    add_test(NAME ContextMenuTests COMMAND context_menu_tests)
+
     # The DevTools markup view: attribute, text and HTML edits with undo, delete, duplicate,
     # Copy CSS Selector, Copy outerHTML, markup search, and the lifetime of removed nodes
     add_executable(devtools_dom_edit_tests devtools_dom_edit_tests.cpp

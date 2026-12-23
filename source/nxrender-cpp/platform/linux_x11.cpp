@@ -255,6 +255,7 @@ public:
                 event.mouse.modifiers = getModifiers(ev.xmotion.state);
                 NXRender::dispatchEvent(event);
             } else if (ev.type == ButtonPress) {
+                if (ev.xbutton.button == 6 || ev.xbutton.button == 7) continue;  // horizontal wheel
                 Event event;
                 event.type = EventType::MouseDown;
                 event.mouse.x = (float)ev.xbutton.x;
@@ -273,7 +274,7 @@ public:
                 
                 NXRender::dispatchEvent(event);
             } else if (ev.type == ButtonRelease) {
-                if (ev.xbutton.button == 4 || ev.xbutton.button == 5) continue; // Ignore wheel release
+                if (ev.xbutton.button >= 4 && ev.xbutton.button <= 7) continue; // Ignore wheel release
                 
                 Event event;
                 event.type = EventType::MouseUp;
@@ -642,6 +643,8 @@ private:
             case 1: return MouseButton::Left;
             case 2: return MouseButton::Middle;
             case 3: return MouseButton::Right;
+            case 8: return MouseButton::X1;   // back
+            case 9: return MouseButton::X2;   // forward
             default: return MouseButton::None;
         }
     }
@@ -837,6 +840,7 @@ private:
             case XK_F8: return KeyCode::F8;
             case XK_F9: return KeyCode::F9;
             case XK_F10: return KeyCode::F10;
+            case XK_Menu: return KeyCode::ContextMenu;
             case XK_F11: return KeyCode::F11;
             case XK_F12: return KeyCode::F12;
             // Punctuation, shifted or not (XLookupString gives the shifted keysym)

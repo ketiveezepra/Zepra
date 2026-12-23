@@ -126,8 +126,8 @@ static void pasteIntoAddressBar(const std::string& text) {
     refreshAddressSuggestions(false);
 }
 
-// The address menu's "Paste and Go" (WP2 wires the menu item)
-[[maybe_unused]] static void pasteAndGoAddressBar() {
+// The address menu's "Paste and Go"
+static void pasteAndGoAddressBar() {
     std::string text = clipboardText();
     if (text.find_first_not_of(" \t\r\n") == std::string::npos) return;
     if (!g_addressFocused) focusAddressBar();
