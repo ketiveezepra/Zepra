@@ -60,6 +60,12 @@ bool isDownloadResponse(const std::string& mimeType, const std::string& contentD
 /// (.zip, .exe, .iso, .mp4, …): those go straight to the download engine
 bool hasDownloadExtension(const std::string& url);
 
+/// Whether a file of this name can run code when opened: programs,
+/// installers, scripts and launchers (.exe .msi .dmg .pkg .deb .rpm
+/// .appimage .sh .bat .jar .desktop .command, ...). Such a download stays
+/// "<name>.part" until the user keeps it, and opening it asks first.
+bool isDangerousFile(const std::string& filename);
+
 /// "1.4 MB", "820 KB", "12 B"
 std::string formatBytes(int64_t bytes);
 
@@ -97,6 +103,9 @@ struct Info {
     std::string error;
     std::time_t started = 0;
     std::time_t finished = 0;
+    /// A dangerous file (isDangerousFile) that is complete but still
+    /// "<path>.part": keep() gives it its name, discard() deletes it
+    bool awaitingKeep = false;
 
     bool active() const { return state == State::Starting || state == State::InProgress; }
     /// 0..1, or -1 while the size is unknown
@@ -132,6 +141,12 @@ public:
                      std::string body);
 
     void cancel(int id);
+    /// A completed dangerous download the user keeps: the .part file takes
+    /// its name (another name when that one was taken meanwhile). False when
+    /// the download does not wait for that or the file cannot be renamed.
+    bool keep(int id);
+    /// ...or does not keep: the .part file is deleted and the download cancelled
+    void discard(int id);
     /// Removes a finished download from the list (the file stays)
     void remove(int id);
     /// Removes every finished download from the list

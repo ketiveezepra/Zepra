@@ -380,6 +380,22 @@ if(TARGET webcore)
     endif()
     add_test(NAME WebCoreUserInputTests COMMAND webcore_user_input_tests)
 
+    # alert/confirm/prompt answered by a test driver, pop-up bookkeeping,
+    # window.open and its WindowProxy, navigator.userActivation, the denied
+    # permission APIs and beforeunload
+    add_executable(js_dialog_tests js_dialog_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/js_dialogs.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/user_activation.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/text_fit.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/devtools/text_field.cpp)
+    target_include_directories(js_dialog_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/source/integration ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(js_dialog_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(js_dialog_tests pthread)
+    endif()
+    add_test(NAME JsDialogTests COMMAND js_dialog_tests)
+
     # The DevTools Console: value previews, console methods, console helpers
     add_executable(webcore_console_format_tests webcore_console_format_tests.cpp)
     target_link_libraries(webcore_console_format_tests webcore GTest::gtest GTest::gtest_main)
@@ -592,6 +608,16 @@ if(NOT WIN32)
     target_link_libraries(browser_user_data_tests pthread)
 endif()
 add_test(NAME BrowserUserDataTests COMMAND browser_user_data_tests)
+
+# Transient and sticky user activation, the script navigation rate limit
+add_executable(user_activation_tests user_activation_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/user_activation.cpp)
+target_include_directories(user_activation_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(user_activation_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(user_activation_tests pthread)
+endif()
+add_test(NAME UserActivationTests COMMAND user_activation_tests)
 
 # Which background tabs are unloaded to free memory
 add_executable(tab_unload_tests tab_unload_tests.cpp ${PROJECT_SOURCE_DIR}/source/integration/tab_unload.cpp)

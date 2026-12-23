@@ -108,6 +108,8 @@
 #include "address_field.hpp"
 #include "address_suggest.hpp"
 #include "shortcuts.hpp"
+#include "user_activation.hpp"
+#include "js_dialogs.hpp"
 #include "context_menu_builder.hpp"
 #include "favicons.hpp"
 #include "text_fit.hpp"
@@ -364,6 +366,9 @@ struct Tab {
     int securityState = 0;    // Security::SecurityState of the page shown (the lock icon)
     bool showingErrorPage = false;  // the page is the browser's error page for `url`
     bool keepScrollOnCommit = false;  // a reload: the next page committed keeps scrollY
+    // The navigation under way was a page's own, with no click or key from
+    // the user: a file it turns out to be is not saved until the user allows it
+    bool navigationGestureless = false;
     
     // Deferred loading (for background tabs)
     bool pendingLoad = false;       // True if tab was created but not loaded
@@ -514,11 +519,6 @@ static std::string g_pageTitle = "New Tab";      // Page title
 static bool g_isLoading = false;                 // Loading indicator
 static std::string g_loadError = "";             // Error message
 
-// Alert/Confirm/Prompt modal state
-static bool g_alertVisible = false;
-static std::string g_alertMessage;
-static bool g_alertIsConfirm = false;
-// static bool g_alertResult = false; // Reserved for confirm dialog
 static bool g_uiHoverHand = false;                // UI element hover (buttons, tabs, links)
 
 // Docked developer tools (F12): source/integration/devtools/
@@ -558,6 +558,12 @@ static struct PendingScriptNavigation {
 static std::string g_externalLinkPrompt;
 static void paintExternalLinkPrompt();
 static bool handleExternalLinkPromptClick(float mx, float my);
+// What pages ask of the user: dialogs, pop-ups, downloads (UI/browser/page_dialogs.hpp)
+static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl);
+static void pageAskingTabChanged(int tabId, bool closed);
+static bool mayOpenPopup(int tabId, const std::string& pageUrl);
+static void notePopupBlocked(int tabId, const std::string& url);
+static bool confirmLeavingPage();
 static void syncPageFocus();
 /// Opens a tab and loads `url` in it; `initiator` is the page that asked
 /// (target=_blank links and forms), empty for the browser's own requests
@@ -2577,6 +2583,12 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     // one for target=_blank) once the script task that made them is over
     g_scriptContext->setSubmitHandler([pageTabId, pageUrl = g_currentUrl](const Zepra::WebCore::FormSubmission& form) {
         std::string action = resolveUrl(pageUrl, form.action.empty() ? pageUrl : form.action);
+        // A new tab needs a click or key press, as window.open does (RELEASE-HOOK WP5)
+        if (form.target == "_blank" && !mayOpenPopup(pageTabId, pageUrl)) {
+            if (form.method != "post") notePopupBlocked(pageTabId, Zepra::WebCore::formSubmissionUrl(action, form.body));
+            else notePopupBlocked(pageTabId, {});
+            return;
+        }
         if (form.method == "post") {
             // The action URL as it is (its query stays), the data in the body
             g_pendingSubmission = {action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}, pageInitiator()};
@@ -2604,16 +2616,22 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             }
             return;
         }
+        // A page that navigates in a loop is stopped (RELEASE-HOOK WP5)
+        if (!ZepraBrowser::UA::allowScriptNavigation(pageTabId)) {
+            static double warnedAt = -1e18;
+            if (ZepraBrowser::UA::nowMs() - warnedAt > 10000) {
+                warnedAt = ZepraBrowser::UA::nowMs();
+                std::cerr << "[Navigation] Throttled script navigations of tab " << pageTabId << std::endl;
+            }
+            return;
+        }
         // replace() has no history entry to replace yet: it loads like assign()
         g_pendingScriptNavigation = {request.url, pageTabId, pageInitiator()};
     });
 
-    // Wire alert/confirm/prompt handlers
-    g_scriptContext->setAlertHandler([](const std::string& msg) {
-        g_alertMessage = msg;
-        g_alertIsConfirm = false;
-        g_alertVisible = true;
-    });
+    // alert/confirm/prompt, window.open, navigator.userActivation (RELEASE-HOOK WP5)
+    pageAskingTabChanged(pageTabId, false);
+    installPageDialogs(*g_scriptContext, pageTabId, g_currentUrl);
     
     // Set location globals from current URL
     g_scriptContext->setPageUrl(g_currentUrl);
@@ -5399,6 +5417,7 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 static DOMElement* pageFocusedElement();
 #include "../UI/browser/tab_strip.hpp"
 #include "../UI/browser/top_navigation.hpp"
+#include "../UI/browser/page_dialogs.hpp"
 
 // The context menus and the app menu (browser_menus.hpp, included before handleKeyPress)
 static void renderBrowserMenu();
@@ -5688,8 +5707,16 @@ void render() {
     ZepraBrowser::LoadTrace::frameStart();
     g_cursorBlink = (int)(steadyMs() / (1000.0 / 60.0));
     g_pageCaretShown = false;   // markFocusedTextField sets it when it paints a caret
-    mediaFrameStart();
     noteCrashUrl(g_currentUrl);   // for the crash log
+    // Input that waited for a dialog to close (RELEASE-HOOK WP5)
+    replayDeferredInput();
+
+    // While a page's alert/confirm/prompt waits for the user, its script is
+    // stopped inside the call: the frame only paints. No loads commit, no
+    // timers or media events run, nothing is laid out again from the DOM.
+    // (RELEASE-HOOK WP5)
+    if (!jsDialogModalRunning()) {
+    mediaFrameStart();
 
     // === ABOUT ONCE A SECOND (by the clock: idle frames come less often) ===
     static double secondAt = 0;
@@ -5740,14 +5767,29 @@ void render() {
             }
             if (result.download) {
                 // A file, not a page: save it (unless the site may not
-                // download), and the tab stays on the page it showed
+                // download), and the tab stays on the page it showed. One a
+                // page started with no click or key waits for the user's
+                // Allow (RELEASE-HOOK WP5).
                 bool allowed = siteAllowsDownloads(result.url);
-                if (allowed) {
+                const bool ask = allowed && loadTab->navigationGestureless;
+                if (ask) {
+                    DownloadRequest request;
+                    request.tabId = loadTab->id;
+                    request.url = result.url;
+                    request.pageUrl = loadTab->previousUrl;
+                    request.haveBody = true;
+                    request.mimeType = result.mimeType;
+                    request.contentDisposition = result.contentDisposition;
+                    request.body = std::make_shared<std::string>(std::move(result.content));
+                    askToDownload(std::move(request));
+                    allowed = false;
+                } else if (allowed) {
                     g_downloads.saveResponse(result.url, result.mimeType, result.contentDisposition,
                                              std::move(result.content));
-                } else {
+                } else if (!ask) {
                     showNotice("Download blocked: " + siteOfUrl(result.url) + " may not download files");
                 }
+                loadTab->navigationGestureless = false;
                 if (loadTab->pushedBack && !loadTab->backStack.empty()) loadTab->backStack.pop_back();
                 loadTab->pushedBack = false;
                 loadTab->url = loadTab->previousUrl;
@@ -6000,6 +6042,8 @@ void render() {
         g_pendingScriptNavigation = {};
         if (navigation.tabId == g_activeTabId) navigateFromPage(navigation.url, navigation.initiator);
     }
+    // window.open and what WindowProxies asked for (RELEASE-HOOK WP5)
+    runQueuedWindowWork();
 
     // === LAZY IMAGE LOADER POLL ===
     // Process completed background image loads and create textures
@@ -6013,6 +6057,8 @@ void render() {
             trimImageTextures(false);
         }
     }
+
+    }   // !jsDialogModalRunning() (RELEASE-HOOK WP5)
 
     // A hidden window does its frame's work but paints nothing (RELEASE-HOOK WP8)
     if (!NXRender::windowVisible()) {
@@ -6190,6 +6236,7 @@ void render() {
     beginChromeFrame();
     if (chromeBottom() > 0) renderTopBar();   // Tabs, toolbar buttons, bookmarks bar
     renderRail();            // Left rail: home, bookmarks, history, downloads, apps, settings
+    renderPageBars();        // pop-ups blocked, a download to allow (RELEASE-HOOK WP5)
     renderFindBar();
     
     // Docked DevTools panel (F12)
@@ -6217,53 +6264,11 @@ void render() {
     // "Open in another app?" for a mailto:/tel: link the page followed
     paintExternalLinkPrompt();
 
-    // ===========================================================================
-    // Alert/Confirm Modal Dialog Overlay
-    // ===========================================================================
-    if (g_alertVisible) {
-        // Semi-transparent backdrop
-        gfx::rect(0, 0, g_width, g_height, 0x00000088);
-        
-        // Dialog dimensions
-        float dlgW = 400;
-        float msgLines = 1 + (float)g_alertMessage.size() / 45;
-        float dlgH = 120 + msgLines * 18;
-        float dlgX = (g_width - dlgW) / 2;
-        float dlgY = (g_height - dlgH) / 2;
-        
-        // Dialog shadow + background
-        gfx::rrect(dlgX + 4, dlgY + 4, dlgW, dlgH, 12, 0x00000040);
-        gfx::rrect(dlgX, dlgY, dlgW, dlgH, 12, g_theme.bg_primary);
-        gfx::border(dlgX, dlgY, dlgW, dlgH, 1, g_theme.border);
-        
-        // Title bar
-        text("Zepra Browser", dlgX + 20, dlgY + 28, g_theme.text_secondary, 11.0f);
-        gfx::rect(dlgX + 16, dlgY + 38, dlgW - 32, 1, g_theme.border);
-        
-        // Message text (word-wrap approximation)
-        float textY = dlgY + 62;
-        std::string remaining = g_alertMessage;
-        while (!remaining.empty()) {
-            std::string line = remaining.substr(0, 50);
-            if (remaining.size() > 50) {
-                size_t sp = line.rfind(' ');
-                if (sp != std::string::npos) line = remaining.substr(0, sp + 1);
-            }
-            text(line, dlgX + 24, textY, g_theme.text_primary, 13.0f);
-            textY += 20;
-            remaining = remaining.substr(std::min(line.size(), remaining.size()));
-        }
-        
-        // OK button
-        float btnW = 80, btnH = 32;
-        float btnX = dlgX + dlgW - btnW - 20;
-        float btnY = dlgY + dlgH - btnH - 16;
-        bool btnHover = hit(btnX, btnY, btnW, btnH);
-        
-        gfx::rrect(btnX, btnY, btnW, btnH, 6, btnHover ? g_theme.accent : g_theme.bg_elevated);
-        text("OK", btnX + btnW/2 - 10, btnY + 21, btnHover ? 0xFFFFFF : g_theme.text_primary, 13.0f);
-        if (btnHover) g_uiHoverHand = true;
-    }
+    // "Open this downloaded program?"
+    paintOpenFileConfirm();
+
+    // A page's alert/confirm/prompt over its tab's content (RELEASE-HOOK WP5)
+    paintJsDialog();
     
     gfx::present();
     ZepraBrowser::LoadTrace::framePresented(g_layoutRoot && g_layoutPainted);
@@ -6338,6 +6343,7 @@ static void scheduleNextFrame() {
                        // a collection's destructors run in slices over the next frames
                        Zepra::Runtime::CellHeap::current().pendingFinalization() != 0 ||
                        !g_pendingSubmission.url.empty() || !g_pendingScriptNavigation.url.empty() ||
+                       hasQueuedWindowWork() ||   // RELEASE-HOOK WP5
                        ZepraBrowser::g_lazyImageLoader.takeAnimationPainted() ||
                        TabStrip::wantsAnimation();   // RELEASE-HOOK WP1: a tab's spinner
     if (g_scriptContext) {
@@ -6515,6 +6521,9 @@ static void reopenClosedTab() {
 }
 
 void onCloseTab(int tabId) {
+    // The page may ask the user to stay (beforeunload) (RELEASE-HOOK WP5)
+    if (tabId == g_activeTabId && !confirmLeavingPage()) return;
+    pageAskingTabChanged(tabId, true);
     // The tab's layout boxes are destroyed below
     ZepraBrowser::g_lazyImageLoader.cancelTab(tabId);
     ZepraBrowser::g_lazyImageLoader.releaseTab(tabId);
@@ -6843,6 +6852,12 @@ static std::string buildStartPage(std::string html) {
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker) {
     // The browser's own pages act for the user (see pageInitiator)
     const std::string initiator = asker.rfind("zepra:", 0) == 0 ? std::string() : asker;
+    // The page may ask the user to stay (beforeunload); Back, Forward and
+    // reload asked before they changed the history (RELEASE-HOOK WP5)
+    if (!g_sessionHistoryNavigation && !confirmLeavingPage()) return;
+    // A download this navigation turns into needs a gesture when a page started it
+    const bool gestureless = downloadNeedsConsent(initiator);
+    if (Tab* t = activeTab()) t->navigationGestureless = gestureless;
     g_contextMenu.hide();
     clearPageSelection();
     resetFindBar();
@@ -6888,6 +6903,15 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     // (media Zepra can play opens in its player instead)
     if (!post && (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) &&
         ZepraBrowser::Downloads::hasDownloadExtension(url) && !ZepraBrowser::Media::isPlayableMedia(url, "")) {
+        // A page's script, meta refresh or timer: the user allows it first (RELEASE-HOOK WP5)
+        if (gestureless) {
+            DownloadRequest request;
+            request.tabId = g_activeTabId;
+            request.url = url;
+            request.pageUrl = initiator;
+            askToDownload(std::move(request));
+            return;
+        }
         startDownload(url);
         return;
     }
@@ -7211,6 +7235,7 @@ static Tab* tabById(int tabId) {
 
 void reload(bool bypassCache) {
     if (g_currentUrl.empty()) return;
+    if (!confirmLeavingPage()) return;   // RELEASE-HOOK WP5
     if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net))
         std::cout << "[Browser] " << (bypassCache ? "hard reload: " : "reload: ") << g_currentUrl << std::endl;
     g_reloadKeepsScroll = !bypassCache;
@@ -7356,11 +7381,7 @@ static std::string linkUrlAt(float mx, float my) {
 
 void handleClick(float mx, float my) {
     if (handleExternalLinkPromptClick(mx, my)) return;
-    // Alert dialog intercepts all clicks
-    if (g_alertVisible) {
-        g_alertVisible = false;
-        return;
-    }
+    if (openFileConfirmClick(mx, my)) return;   // RELEASE-HOOK WP5
     
     // An open menu takes the press: its row runs on the release, and a
     // press anywhere else only closes it
@@ -7395,6 +7416,7 @@ void handleClick(float mx, float my) {
     if (my > chromeBottom() && g_layoutRoot && g_scriptContext) {
         DOMElement* target = findElementAt(g_layoutRoot.get(), px, py);
         bool pressed = false;
+        ZepraBrowser::UA::notifyActivation(g_activeTabId);   // a trusted press (RELEASE-HOOK WP5)
         if (target) pressed = g_scriptContext->mouseDown(target, px - g_pageView.x, py - g_pageView.y);
         else g_scriptContext->focusElement(nullptr);
         // A drop-down opens on the press (unless a listener canceled it)
@@ -7513,11 +7535,8 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     }
     // The open menu: arrows, Enter, Escape, letters (other keys close it and go on)
     if (browserMenuKey(key, text)) return;
-    // Alert dialog intercepts keyboard
-    if (g_alertVisible) {
-        if (key == NXRender::KeyCode::Enter || key == NXRender::KeyCode::Escape) g_alertVisible = false;
-        return;
-    }
+    // "Open this downloaded program?": Enter opens, Escape cancels (RELEASE-HOOK WP5)
+    if (openFileConfirmKey(key)) return;
 
     if (!g_addressFocused && findBarKey(key, text, primary || ctrl, shift, alt)) return;
 
@@ -7538,6 +7557,11 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
             // Text without a key (IME, characters outside ASCII)
             result.consumed = g_scriptContext->insertText(text);
         } else {
+            // A key the user pressed activates the page, except Escape and bare modifiers (RELEASE-HOOK WP5)
+            const bool modifierOnly = key == NXRender::KeyCode::Shift || key == NXRender::KeyCode::Ctrl ||
+                                      key == NXRender::KeyCode::Alt || key == NXRender::KeyCode::Meta;
+            if (!repeat && !modifierOnly && key != NXRender::KeyCode::Escape)
+                ZepraBrowser::UA::notifyActivation(g_activeTabId);
             result = g_scriptContext->keyDown(ZepraBrowser::domKeyFor(key, text, mods, repeat), typing ? text : "");
         }
         if (result.canceled && typing && !text.empty()) {
@@ -7653,6 +7677,19 @@ struct FieldDrag {
 };
 static FieldDrag g_fieldDrag;
 
+// A button released while a page's dialog was open: the press it ended
+// neither drags nor clicks (RELEASE-HOOK WP5)
+static void resetPagePressAfterDialog() {
+    g_mouseDown = false;
+    g_pagePress = {};
+    g_fieldDrag = {};
+    g_selPressed = false;
+    if (g_layoutRoot) {
+        const auto& state = Zepra::WebCore::interactionState();
+        setInteractionState(state.hovered, nullptr, state.focused);
+    }
+}
+
 static LayoutBox* focusedTextFieldBox() {
     DOMElement* focused = pageFocusedElement();
     if (!g_layoutRoot || !Zepra::WebCore::isTextControl(focused)) return nullptr;
@@ -7714,6 +7751,10 @@ void handleNXEvent(const NXRender::Event& event) {
 
 static void handleNXEventUnguarded(const NXRender::Event& event) {
     g_lastInputMs = steadyMs();
+    // A page's dialog takes the input while it is open; what it left for
+    // the browser (a tab click, Ctrl+W) comes first afterwards (RELEASE-HOOK WP5)
+    if (jsDialogFilterEvent(event)) return;
+    replayDeferredInput();
     if (event.type == NXRender::EventType::Close) {
         g_running = false;
     } else if (event.type == NXRender::EventType::Resize) {
@@ -7893,6 +7934,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                                                 ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                      Zepra::WebCore::MouseUpResult up;
                      if (g_scriptContext) {
+                         ZepraBrowser::UA::notifyActivation(g_activeTabId);   // pointerup (RELEASE-HOOK WP5)
                          up = g_scriptContext->mouseUp(released, px - g_pageView.x, py - g_pageView.y);
                          placeUnpaintedBoxes();
                          syncPageFocus();
@@ -8147,6 +8189,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
 
     // Set Up Event Handler
     NXRender::setEventHandler(handleNXEvent);
+    // A page's alert/confirm/prompt waits in a nested event loop (RELEASE-HOOK WP5)
+    JD::controller().setRunner(runJsDialogModal);
     std::cout << "[Init] Event handler registered" << std::endl;
     
     // Set Render Callback (Fixes blank screen)

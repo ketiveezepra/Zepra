@@ -262,6 +262,8 @@ if(USE_NXRENDER)
         source/integration/text_fit.cpp
         source/integration/favicons.cpp
         source/integration/session_store.cpp
+        source/integration/user_activation.cpp
+        source/integration/js_dialogs.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/engine/html_parser_stub.cpp
@@ -379,6 +381,8 @@ else()
         source/integration/text_fit.cpp
         source/integration/favicons.cpp
         source/integration/session_store.cpp
+        source/integration/user_activation.cpp
+        source/integration/js_dialogs.cpp
         source/webCore/browser/image_texture_cache.cpp
         source/zepraEngine/engine/dev_tools.cpp
         source/zepraEngine/media/audio_equalizer.cpp

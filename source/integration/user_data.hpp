@@ -188,7 +188,7 @@ private:
 // Site permissions
 // ---------------------------------------------------------------------------
 
-enum class SitePermission { Cookies, Downloads, Location, Camera, Microphone, Notifications };
+enum class SitePermission { Cookies, Downloads, Location, Camera, Microphone, Notifications, Popups };
 enum class PermissionSetting { Ask, Allow, Block };
 
 /// Every permission, in the order the site panel lists them
@@ -197,10 +197,10 @@ const char* permissionId(SitePermission p);      // "cookies"
 const char* permissionLabel(SitePermission p);   // "Cookies and site data"
 const char* settingLabel(PermissionSetting s);   // "Allow"
 /// What a site gets until the user chooses: cookies and downloads are
-/// allowed, the rest ask
+/// allowed, pop-ups without a click blocked, the rest ask
 PermissionSetting defaultSetting(SitePermission p);
-/// Whether the browser itself applies this permission today (cookies and
-/// downloads); the others are kept for when pages can ask for them
+/// Whether the browser itself applies this permission today (cookies,
+/// downloads, pop-ups); the others are kept for when pages can ask for them
 bool permissionEnforced(SitePermission p);
 /// The settings a permission offers: Allow/Block, or Ask/Allow/Block
 std::vector<PermissionSetting> settingChoices(SitePermission p);

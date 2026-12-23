@@ -409,7 +409,9 @@ void render() {
     if (g_afterFrameCallback) g_afterFrameCallback();
 }
 
-void run() {
+void run() { runWhile(nullptr); }
+
+void runWhile(const std::function<bool()>& keepRunning) {
     // Frames are paced to at most 60 a second (vsync is off, so swapBuffers
     // returns at once), 4 a second while the window is hidden. Where the
     // platform can wait for events, the loop then sleeps until a frame is
@@ -418,9 +420,9 @@ void run() {
     constexpr double kHiddenBudgetMs = 250.0;
     const bool canWait = idleWaitSupported();
     double lastFrameMs = -1e18;
-    while (g_running && !g_quitRequested) {
+    while (g_running && !g_quitRequested && (!keepRunning || keepRunning())) {
         processEvents();
-        if (!g_running || g_quitRequested) break;
+        if (!g_running || g_quitRequested || (keepRunning && !keepRunning())) break;
         double now = steadyNowMs();
         bool due = !canWait || g_frameWanted.load(std::memory_order_acquire) || now >= g_frameDeadlineMs;
         if (due) {

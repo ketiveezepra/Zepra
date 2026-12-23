@@ -243,8 +243,11 @@ static void recordHistoryVisit(const std::string& url, const std::string& title)
     g_historyDirty = true;
 }
 
-/// Opens a file or folder with the desktop's default application
-static void openExternally(const std::string& path) {
+/// A downloaded program or script waiting for the user's yes before it opens (page_dialogs.hpp)
+static std::string g_openFileConfirm;
+
+/// Opens a file, folder or link with the desktop's default application, now
+static void launchExternally(const std::string& path) {
     std::thread([path]() {
 #ifdef _WIN32
         // Explorer opens a folder, or a file with its default application.
@@ -268,6 +271,18 @@ static void openExternally(const std::string& path) {
         }
 #endif
     }).detach();
+}
+
+/// Opens a file, folder or link with the desktop's default application; a
+/// program or script (Downloads::isDangerousFile) asks first
+static void openExternally(const std::string& path) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec) &&
+        ZepraBrowser::Downloads::isDangerousFile(std::filesystem::path(path).filename().string())) {
+        g_openFileConfirm = path;
+        return;
+    }
+    launchExternally(path);
 }
 
 // ---------------------------------------------------------------------------
@@ -361,6 +376,7 @@ static void goToHistoryPage(Tab& t, const ZepraBrowser::UserData::SessionPage& p
 static void goBack() {
     Tab* t = activeTab();
     if (!t || t->backStack.empty()) return;
+    if (!confirmLeavingPage() || !(t = activeTab()) || t->backStack.empty()) return;   // RELEASE-HOOK WP5
     ZepraBrowser::UserData::SessionPage page = std::move(t->backStack.back());
     t->backStack.pop_back();
     t->forwardStack.push_back(currentHistoryPage(*t));
@@ -370,6 +386,7 @@ static void goBack() {
 static void goForward() {
     Tab* t = activeTab();
     if (!t || t->forwardStack.empty()) return;
+    if (!confirmLeavingPage() || !(t = activeTab()) || t->forwardStack.empty()) return;   // RELEASE-HOOK WP5
     ZepraBrowser::UserData::SessionPage page = std::move(t->forwardStack.back());
     t->forwardStack.pop_back();
     t->backStack.push_back(currentHistoryPage(*t));
@@ -607,11 +624,15 @@ static float drawDownloadsPanel(float x, float y, float w) {
                 if (d.bytesPerSecond > 0) status += "  -  " + DL::formatBytes((int64_t)d.bytesPerSecond) + "/s";
                 if (d.connections > 1) status += "  -  " + std::to_string(d.connections) + " at once";
                 break;
-            case DL::State::Completed: status = DL::formatBytes(d.received) + "  -  " + UD::hostOf(d.url); break;
+            case DL::State::Completed:
+                status = d.awaitingKeep ? "This type of file can harm your computer"
+                                        : DL::formatBytes(d.received) + "  -  " + UD::hostOf(d.url);
+                break;
             case DL::State::Failed: status = "Failed: " + d.error; break;
             case DL::State::Cancelled: status = "Cancelled"; break;
         }
-        text(fitText(status, tw, 11.0f), tx, y + 40, d.state == DL::State::Failed ? PanelColor::danger : PanelColor::sub, 11.0f);
+        text(fitText(status, tw, 11.0f), tx, y + 40,
+             d.state == DL::State::Failed || d.awaitingKeep ? PanelColor::danger : PanelColor::sub, 11.0f);
 
         if (d.active()) {
             // Progress bar; a sliding stripe while the size is unknown
@@ -638,7 +659,15 @@ static float drawDownloadsPanel(float x, float y, float w) {
                 if (overX) gfx::circle(bx + 12, y + 18, 12, 0xE7DAEA);
                 svg("close.svg", bx + 5, y + 11, 14, overX ? PanelColor::danger : PanelColor::faint);
             }
-            if (d.state == DL::State::Completed) {
+            if (d.state == DL::State::Completed && d.awaitingKeep) {
+                // A program or script: saved as "<name>.part" until the user keeps it
+                float kx = tx;
+                bool overKeep = chromeButton(kx - 2, y + 44, textWidth("Keep", 11.0f) + 6, 18, [id]() { g_downloads.keep(id); });
+                text("Keep", kx, y + 57, overKeep ? PanelColor::accent : PanelColor::text, 11.0f);
+                kx += textWidth("Keep", 11.0f) + 18;
+                bool overDiscard = chromeButton(kx - 2, y + 44, textWidth("Discard", 11.0f) + 6, 18, [id]() { g_downloads.discard(id); });
+                text("Discard", kx, y + 57, overDiscard ? PanelColor::danger : PanelColor::sub, 11.0f);
+            } else if (d.state == DL::State::Completed) {
                 // The row opens the file; "Show in folder" opens its folder
                 float lx = tx + tw - textWidth("Show in folder", 11.0f);
                 bool overFolder = chromeButton(lx - 4, y + 44, textWidth("Show in folder", 11.0f) + 8, 18, [path]() {

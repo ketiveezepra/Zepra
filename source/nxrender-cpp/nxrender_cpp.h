@@ -178,6 +178,14 @@ void render();
 void run();
 
 /**
+ * @brief The same loop as run(), for as long as keepRunning() says so (or
+ *        until quit): a nested loop that keeps the window alive while the
+ *        caller waits for the user (a page's alert() blocks its script).
+ *        keepRunning is asked before and after each round of events.
+ */
+void runWhile(const std::function<bool()>& keepRunning);
+
+/**
  * @brief Ask for another frame as soon as the frame rate allows (main thread;
  *        call it from the render callback while something animates)
  */

@@ -8,6 +8,7 @@
 #include "browser/dom.hpp"
 #include "browser/event.hpp"
 #include "scripting/console_format.hpp"
+#include "scripting/dialog_history.hpp"
 #include "heap/heap.hpp"
 #include <string>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <memory>
 #include <chrono>
+#include <optional>
 
 namespace nxmedia { struct FetchResult; }
 
@@ -155,7 +157,27 @@ struct DragState;   // drag_drop.cpp
 
 using AlertHandler = std::function<void(const std::string& message)>;
 using ConfirmHandler = std::function<bool(const std::string& message)>;
-using PromptHandler = std::function<std::string(const std::string& message, const std::string& defaultValue)>;
+/// The text the user entered, or nullopt when the prompt was cancelled (null in script)
+using PromptHandler =
+    std::function<std::optional<std::string>(const std::string& message, const std::string& defaultValue)>;
+
+/// window.open(url, target, features), url already resolved against the page ("" for about:blank)
+struct WindowOpenRequest {
+    std::string url;
+    std::string target;     ///< "_blank" when the script gave none
+    std::string features;
+};
+/// Opens (or queues) the window and returns its handle (> 0), or 0 when the
+/// browser refused (no user gesture: the pop-up blocker); the script gets null then
+using WindowOpenHandler = std::function<int(const WindowOpenRequest& request)>;
+/// What a WindowProxy asks about the window with `handle`
+enum class WindowControl { IsClosed, Close, Focus, Navigate };
+/// IsClosed answers in the result; the rest return true when done. `url` is
+/// Navigate's (absolute).
+using WindowControlHandler = std::function<bool(int handle, WindowControl control, const std::string& url)>;
+/// Whether the page has transient activation (sticky=false) or has ever been
+/// activated (sticky=true): navigator.userActivation
+using ActivationQuery = std::function<bool(bool sticky)>;
 
 class ScriptContext {
 public:
@@ -488,10 +510,28 @@ public:
      */
     void setPromptHandler(PromptHandler handler) { promptHandler_ = handler; }
     
-    // Dialog functions (called by JS alert/confirm/prompt)
+    // Dialog functions (called by JS alert/confirm/prompt). The time a
+    // dialog waits for the user does not count against the script's run limit.
     void alert(const std::string& message);
     bool confirm(const std::string& message);
-    std::string prompt(const std::string& message, const std::string& defaultValue = "");
+    std::optional<std::string> prompt(const std::string& message, const std::string& defaultValue = "");
+    /// This page's dialogs so far (the browser's dialog code keeps it)
+    DialogHistory& dialogHistory() { return dialogHistory_; }
+
+    /// window.open: without a handler it always returns null
+    void setWindowOpenHandler(WindowOpenHandler handler) { windowOpenHandler_ = std::move(handler); }
+    /// A returned WindowProxy's closed, close(), focus() and location
+    void setWindowControlHandler(WindowControlHandler handler) { windowControlHandler_ = std::move(handler); }
+    /// navigator.userActivation (without one the page is never active)
+    void setActivationQuery(ActivationQuery query) { activationQuery_ = std::move(query); }
+
+    /**
+     * @brief Fires `beforeunload` at the window (a task under the run limits).
+     * @return true when the page asks the user to confirm leaving: a listener
+     * called preventDefault(), set a non-empty returnValue, or an
+     * onbeforeunload handler returned a value
+     */
+    bool beforeUnloadWantsConfirm();
     
 private:
     /// The viewport size the last `resize` event step saw (-1: none yet)
@@ -694,6 +734,16 @@ private:
     AlertHandler alertHandler_;
     ConfirmHandler confirmHandler_;
     PromptHandler promptHandler_;
+    DialogHistory dialogHistory_;
+    /// Runs a dialog handler with its waiting time left out of the run limit
+    template <typename Fn> auto waitingForUser(Fn&& fn) -> decltype(fn());
+
+    // window.open, navigator.userActivation, Notification, permissions,
+    // geolocation (window_open.cpp)
+    WindowOpenHandler windowOpenHandler_;
+    WindowControlHandler windowControlHandler_;
+    ActivationQuery activationQuery_;
+    void setupWindowOpenAndPermissions(Zepra::Runtime::Object* windowObj, Zepra::Runtime::Object* navObj);
 
     // Go before the VM whose objects point into them
     std::unique_ptr<DOMBindings> domBindings_;

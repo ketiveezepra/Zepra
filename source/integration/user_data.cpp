@@ -490,6 +490,7 @@ const std::vector<SitePermission>& allSitePermissions() {
     static const std::vector<SitePermission> all = {
         SitePermission::Cookies,  SitePermission::Downloads,  SitePermission::Location,
         SitePermission::Camera,   SitePermission::Microphone, SitePermission::Notifications,
+        SitePermission::Popups,
     };
     return all;
 }
@@ -502,6 +503,7 @@ const char* permissionId(SitePermission p) {
         case SitePermission::Camera: return "camera";
         case SitePermission::Microphone: return "microphone";
         case SitePermission::Notifications: return "notifications";
+        case SitePermission::Popups: return "popups";
     }
     return "";
 }
@@ -514,6 +516,7 @@ const char* permissionLabel(SitePermission p) {
         case SitePermission::Camera: return "Camera";
         case SitePermission::Microphone: return "Microphone";
         case SitePermission::Notifications: return "Notifications";
+        case SitePermission::Popups: return "Pop-ups";
     }
     return "";
 }
@@ -528,12 +531,13 @@ const char* settingLabel(PermissionSetting s) {
 }
 
 PermissionSetting defaultSetting(SitePermission p) {
+    if (p == SitePermission::Popups) return PermissionSetting::Block;   // a pop-up needs a click
     return (p == SitePermission::Cookies || p == SitePermission::Downloads) ? PermissionSetting::Allow
                                                                            : PermissionSetting::Ask;
 }
 
 bool permissionEnforced(SitePermission p) {
-    return p == SitePermission::Cookies || p == SitePermission::Downloads;
+    return p == SitePermission::Cookies || p == SitePermission::Downloads || p == SitePermission::Popups;
 }
 
 std::vector<PermissionSetting> settingChoices(SitePermission p) {
