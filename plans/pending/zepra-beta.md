@@ -434,6 +434,27 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     A page that builds about 1 GB live and drops it: 1,219 MB while it stays open before, **152 MB** after.
     10 sites, four runs: open 1,058–1,095 MB, closed 313–327, minor p99 27.6–30.7 ms, as before (1.4q: 1,099–1,132
     and 288–348). None of these runs hit the BBC News spike, so the spike itself is shown only by the page above.
+  - **1.4o-b as built (2026-12-23, not merged yet).** `heap/cell_blocks.*`: a cell of up to 512 bytes comes from a
+    64 KB block of its size class (16-byte steps), inside one reserved address range, so a pointer check tells a
+    block cell from a general-heap one. New cells go to the fullest block of their class; an empty block gives its
+    pages back (16 are kept for reuse, and the heap trim returns those too). One lock for the process, since a cell
+    may be freed on another thread. Off in ASan builds and outside Linux; `ZEPRA_CELL_BLOCKS=0` turns it off. The
+    cell header is still 32 bytes, and small buffers that cells own are still in the general heap.
+    - **Measured first, on `bc033c4f`:** with 10 sites open the heap is live data, not holes. Of about 820 MB,
+      688 MB is on pages 75–100 % full, 24 MB on pages under 25 % full, 130 MB free pages the trim returns.
+      Live by owner (MB): cells 108, selectors, style and custom properties about 165, strings 56, GL and video
+      drivers about 83, bytecode about 60, elements and property tables 78, VM stacks 40.
+    - **Result, Release, 10 sites (MB), blocks on against off.** With unloading at 20 s (`--unload 20`), three
+      runs each: open 271, 512, 513 against 526, 523, 499; after closing 225, 240, 252 against 268, 285, 252.
+      The 271 is a run where Reddit and BBC News served less, not a saving. Without unloading, one run each: open
+      1,048 against 1,066, closed 312 against 337. So: **about 25 MB less after closing, which meets the target of
+      about 260; nothing with pages open.** BBC News' intermittent spike (peak 2.4–2.9 GB) came with blocks on and
+      off. Pauses did not change (p99 111–148 ms in these runs, all majors).
+    - Checks: ctest 1,178 of 1,178, 6 new tests in `cell_blocks_tests.cpp`. Not run: the 25-site check-mode sweep
+      and the ASan sweep (ASan builds do not use the blocks).
+    - **What the 300 MB still needs:** with nine tabs unloaded, the active BBC News page is about 370 MB over a
+      new tab, all of it live. Next, largest first: style (one parse per selector, shared computed style), the
+      page's cells and strings, bytecode flushing, a smaller VM stack.
 - **1.4p Small objects (M), before 1.4k.** Every object carries four hash maps and two vectors, and stores each
   property's name up to three times. A string is a whole object around its text. Keep one compact table of
   properties per object, made on first use, with names shared by the whole engine; keep rare state (accessors,

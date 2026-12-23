@@ -5561,6 +5561,7 @@ static void trimHeap() {
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
+    Zepra::Runtime::CellBlocks::returnEmptyBlocks();   // small cells have blocks of their own
     auto& heap = Zepra::Runtime::CellHeap::current();
     const size_t swept = heap.sweptBytes() - g_sweptAtTrim;
     g_sweptAtTrim = heap.sweptBytes();

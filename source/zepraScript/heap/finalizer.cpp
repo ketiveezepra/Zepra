@@ -5,6 +5,7 @@
  * @brief Running dead cells' destructors and freeing them, in time slices
  */
 
+#include "heap/cell_blocks.hpp"
 #include "heap/heap_internal.hpp"
 
 namespace Zepra::Runtime {
@@ -31,7 +32,7 @@ bool CellHeap::finalizeSome(double budgetMs) {
     while (doomedFreed_ < doomed_.size()) {
         const Doomed& d = doomed_[doomedFreed_++];
         if (d.alignLog2) ::operator delete(d.start, std::align_val_t{size_t{1} << d.alignLog2});
-        else ::operator delete(d.start);
+        else if (!CellBlocks::release(d.start)) ::operator delete(d.start);
         ++freedCells_;
         if (over()) {
             finalizing_ = false;
