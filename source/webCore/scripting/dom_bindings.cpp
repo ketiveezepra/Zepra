@@ -799,8 +799,6 @@ private:
                 }
                 names.push_back(std::move(name));
             }
-            // Attribute order is not kept: sorted, as getAttributeNames is
-            std::sort(names.begin(), names.end());
         }
         for (auto& key : own) {
             if (std::find(names.begin(), names.end(), key) == names.end()) names.push_back(std::move(key));
@@ -1419,9 +1417,7 @@ void DOMBindings::installElement() {
     }));
     accessor(p, "attributes", on<DOMElement>("attributes", [this](DOMElement& e, const Info&) {
         auto* list = Zepra::Runtime::collectable(new Array());
-        std::vector<std::pair<std::string, std::string>> attrs(e.attributes().begin(), e.attributes().end());
-        std::sort(attrs.begin(), attrs.end());
-        for (const auto& [name, value] : attrs) {
+        for (const auto& [name, value] : e.attributes()) {
             auto* attr = Zepra::Runtime::collectable(new Object());
             attr->setPrototype(vm_->intrinsic(VM::Intrinsic::Object));
             attr->set("name", str(name));
@@ -1483,11 +1479,8 @@ void DOMBindings::installElement() {
         return Value::boolean(want);
     }));
     method(p, "getAttributeNames", 0, on<DOMElement>("getAttributeNames", [](DOMElement& e, const Info&) {
-        std::vector<std::string> names;
-        for (const auto& kv : e.attributes()) names.push_back(kv.first);
-        std::sort(names.begin(), names.end());
         auto* list = Zepra::Runtime::collectable(new Array());
-        for (const auto& n : names) list->push(str(n));
+        for (const auto& kv : e.attributes()) list->push(str(kv.first));
         return Value::object(list);
     }));
 

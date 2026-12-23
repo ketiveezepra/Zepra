@@ -148,7 +148,7 @@ struct EditHistory::Record {
 
     // Attributes: the element's attributes before the edit
     DOMElement* element = nullptr;
-    std::unordered_map<std::string, std::string> attributes;
+    AttributeList attributes;
 
     // Text: the node's data before the edit
     DOMNode* textNode = nullptr;
@@ -364,11 +364,15 @@ DOMNode* EditHistory::undo() {
             // The pointer is only followed once the tree (or the history) is known to hold it
             if (!isLive(record->element)) return nullptr;
             DOMElement* e = record->element;
-            std::vector<std::string> current;
-            for (const auto& attribute : e->attributes()) current.push_back(attribute.first);
-            for (const auto& name : current) {
-                if (!record->attributes.count(name)) e->removeAttribute(name);
+            // Attributes go back to their old places too: from the first one out
+            // of place on, all are removed and then added again in order
+            std::vector<std::string> misplaced;
+            auto before = record->attributes.begin();
+            for (const auto& attribute : e->attributes()) {
+                if (misplaced.empty() && before != record->attributes.end() && before->first == attribute.first) ++before;
+                else misplaced.push_back(attribute.first);
             }
+            for (const auto& name : misplaced) e->removeAttribute(name);
             for (const auto& [name, value] : record->attributes) {
                 if (!e->hasAttribute(name) || e->getAttribute(name) != value) e->setAttribute(name, value);
             }

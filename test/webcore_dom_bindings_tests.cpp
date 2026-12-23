@@ -348,13 +348,13 @@ TEST(DomBindings, HostObjectsAreNotProxies) {
     Page page(kPage);
     page.eval("var r = document.getElementById('root'); r.setAttribute('data-user-id', '7');"
               "r.setAttribute('data-x', 'y'); r.dataset.fooBar = 'baz'");
-    EXPECT_EQ(page.eval("Object.keys(r.dataset).join()"), "fooBar,userId,x");
+    EXPECT_EQ(page.eval("Object.keys(r.dataset).join()"), "userId,x,fooBar");
     EXPECT_EQ(page.eval("Object.keys.call(null, r.dataset).length"), "3");
-    EXPECT_EQ(page.eval("var seen = []; for (var k in r.dataset) seen.push(k); seen.join()"), "fooBar,userId,x");
+    EXPECT_EQ(page.eval("var seen = []; for (var k in r.dataset) seen.push(k); seen.join()"), "userId,x,fooBar");
     EXPECT_EQ(page.eval("Object.entries(r.dataset).map(function (e) { return e.join('='); }).join()"),
-              "fooBar=baz,userId=7,x=y");
+              "userId=7,x=y,fooBar=baz");
     EXPECT_EQ(page.eval("Object.getOwnPropertyNames(r.dataset).indexOf('userId') >= 0"), "true");
-    EXPECT_EQ(page.eval("delete r.dataset.x; Object.keys(r.dataset).join()"), "fooBar,userId");
+    EXPECT_EQ(page.eval("delete r.dataset.x; Object.keys(r.dataset).join()"), "userId,fooBar");
     EXPECT_EQ(page.eval("[Array.isArray(r.dataset), Array.isArray(r.style), Array.isArray(getComputedStyle(r))].join()"),
               "false,false,false");
     EXPECT_EQ(page.eval("Array.isArray(new Proxy([], {}))"), "true");
@@ -1951,13 +1951,48 @@ TEST(DomBindings, AttributesIsLiveNamedNodeMap) {
     Page page("<html style='color: red' lang=en><body><div id=d a=1 b=2></div></body></html>");
     EXPECT_EQ(page.eval(R"JS(
         var d = document.getElementById('d'), attrs = d.attributes, r = [];
-        r.push(attrs === d.attributes, attrs.length, attrs[0] === attrs[0], attrs.getNamedItem('a') === attrs[0], attrs.a && attrs.a.value);
+        r.push(attrs === d.attributes, attrs.length, attrs[0] === attrs[0], attrs.getNamedItem('a') === attrs[1], attrs.a && attrs.a.value);
         d.setAttribute('c', '3'); r.push(attrs.length, attrs.getNamedItem('c').value, [...attrs].map(x => x.name).join(''));
         var h = document.documentElement, n = 0;
         for (var a = h.attributes; a.length && n < 10; n++) h.removeAttributeNode(a[0]);
         r.push(n, h.attributes.length, 0 in attrs, Object.keys(attrs).length, attrs.item(99));
         r.join('|'))JS"),
-              "true|3|true|true|1|4|3|abcid|2|0|true|4|");
+              "true|3|true|true|1|4|3|idabc|2|0|true|4|");
+}
+
+// Attributes keep the order of the source and of setAttribute(): a changed
+// value stays in place, a removed and re-added one goes last
+TEST(DomBindings, AttributesKeepSourceOrder) {
+    Page page("<body><p title=t id=p class='b a' data-z=1 data-a=2>x</p></body>");
+    EXPECT_EQ(page.eval("var p = document.getElementById('p'); p.outerHTML"),
+              "<p title=\"t\" id=\"p\" class=\"b a\" data-z=\"1\" data-a=\"2\">x</p>");
+    EXPECT_EQ(page.eval("p.cloneNode(true).outerHTML === p.outerHTML"), "true");
+    EXPECT_EQ(page.eval("p.getAttributeNames().join()"), "title,id,class,data-z,data-a");
+    EXPECT_EQ(page.eval("[...p.attributes].map(a => a.name).join()"), "title,id,class,data-z,data-a");
+    EXPECT_EQ(page.eval("Object.keys(p.dataset).join()"), "z,a");
+    EXPECT_EQ(page.eval("p.setAttribute('id', 'q'); p.removeAttribute('title'); p.setAttribute('title', 'u');"
+                        "p.getAttributeNames().join()"),
+              "id,class,data-z,data-a,title");
+}
+
+// Long lists keep an index by name; it follows removals and copies
+TEST(DomBindings, ManyAttributesOnOneElement) {
+    Page page("<body><p id=p>x</p></body>");
+    EXPECT_EQ(page.eval(R"JS(
+        var p = document.getElementById('p'), n = 1000;
+        for (var i = 0; i < n; i++) p.setAttribute('a' + i, i);
+        p.removeAttribute('a0'); p.removeAttribute('a500'); p.setAttribute('a7', 'seven');
+        var c = p.cloneNode(false); c.removeAttribute('a1');
+        var names = p.getAttributeNames();
+        [names.length, names[0], names[1], names[499], names[500], p.getAttribute("a999"), p.getAttribute('a7'),
+         p.hasAttribute('a500'), c.hasAttribute('a1'), p.getAttribute('a1'), c.getAttribute('a501')].join())JS"),
+              "999,id,a1,a499,a501,999,seven,false,false,1,501");
+    for (int left = 40; left > 28; left--) {   // across the size where the index goes away
+        page.eval("var q = document.createElement('q'); for (var i = 0; i < 40; i++) q.setAttribute('b' + i, i);"
+                  "for (var i = 0; i < " + std::to_string(40 - left) + "; i++) q.removeAttribute('b' + i);");
+        EXPECT_EQ(page.eval("[q.attributes.length, q.getAttribute('b39'), q.getAttribute('b0')].join()"),
+                  std::to_string(left) + ",39," + (left == 40 ? "0" : ""));
+    }
 }
 
 // A <template> in <head> (Nuxt's prefetch list): after </template> the
