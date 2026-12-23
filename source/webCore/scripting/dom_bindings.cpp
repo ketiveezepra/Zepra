@@ -2444,8 +2444,12 @@ void DOMBindings::installDocumentInterface() {
     accessor(p, "characterSet", on<DOMDocument>("characterSet", [](DOMDocument&, const Info&) { return str("UTF-8"); }));
     defineHidden(p, "charset", str("UTF-8"));
     defineHidden(p, "contentType", str("text/html"));
-    defineHidden(p, "hidden", Value::boolean(false));
-    defineHidden(p, "visibilityState", str("visible"));
+    accessor(p, "hidden", on<DOMDocument>("hidden", [this](DOMDocument&, const Info&) {
+        return Value::boolean(pageHidden_);
+    }));
+    accessor(p, "visibilityState", on<DOMDocument>("visibilityState", [this](DOMDocument&, const Info&) {
+        return str(pageHidden_ ? "hidden" : "visible");
+    }));
     defineHidden(p, "doctype", Value::null());
     // The <script> whose classic script is running (null in callbacks,
     // events and module scripts)

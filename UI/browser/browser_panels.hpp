@@ -34,6 +34,9 @@ static bool siteAllowsDownloads(const std::string& pageUrl);
 static void showNotice(const std::string& message);
 static float drawSiteInfoPanel(float x, float y, float w);
 static float drawSiteSettingsSection(float x, float y, float w);
+// app_menu.hpp
+static void toggleAppMenu(float anchorRight, float anchorBottom);
+static bool appMenuOpen();
 // accounts_ui.hpp
 static bool isMainAccount();
 static const LA::Info& currentAccount();
@@ -181,15 +184,19 @@ static void initUserData() {
 
     // Updates: the App Store on NeolyxOS, the update manifest elsewhere
     // (ZEPRA_UPDATE_URL in the environment overrides the built-in address)
+    // (none in recovery mode: g_updater stays null)
     g_updatesDir = UD::baseProfileDir() + "/updates";   // one browser, whatever the account
     const char* urlOverride = std::getenv("ZEPRA_UPDATE_URL");
-    g_updater = std::make_unique<UP::Updater>(ZEPRA_VERSION_STRING, ZEPRA_BUILD_CHANNEL,
-                                              urlOverride ? urlOverride : ZEPRA_UPDATE_URL, g_updatesDir,
-                                              fetchDownloadRange);
-    if (g_settings.autoUpdate) g_updater->checkAsync();
+    if (ZepraBrowser::Recovery::updatesAllowed()) {
+        g_updater = std::make_unique<UP::Updater>(ZEPRA_VERSION_STRING, ZEPRA_BUILD_CHANNEL,
+                                                  urlOverride ? urlOverride : ZEPRA_UPDATE_URL, g_updatesDir,
+                                                  fetchDownloadRange);
+        if (g_settings.autoUpdate) g_updater->checkAsync();
+    }
     g_updateCheckedAt = std::chrono::steady_clock::now();
     std::cout << "[Updates] " << ZEPRA_VERSION_STRING << " (" << ZEPRA_BUILD_CHANNEL << "): "
-              << (UP::isNeolyxOS() ? "updated by the NeolyxOS App Store"
+              << (!g_updater ? std::string("off in recovery mode")
+                  : UP::isNeolyxOS() ? "updated by the NeolyxOS App Store"
                                    : g_settings.autoUpdate ? "checking " + UP::manifestUrl(
                                          urlOverride ? urlOverride : ZEPRA_UPDATE_URL, ZEPRA_BUILD_CHANNEL)
                                                            : std::string("automatic updates are off"))
@@ -254,8 +261,11 @@ static void recordHistoryVisit(const std::string& url, const std::string& title)
     g_historyDirty = true;
 }
 
-/// Opens a file or folder with the desktop's default application
-static void openExternally(const std::string& path) {
+/// A downloaded program or script waiting for the user's yes before it opens (page_dialogs.hpp)
+static std::string g_openFileConfirm;
+
+/// Opens a file, folder or link with the desktop's default application, now
+static void launchExternally(const std::string& path) {
     std::thread([path]() {
 #ifdef _WIN32
         // Explorer opens a folder, or a file with its default application.
@@ -279,6 +289,18 @@ static void openExternally(const std::string& path) {
         }
 #endif
     }).detach();
+}
+
+/// Opens a file, folder or link with the desktop's default application; a
+/// program or script (Downloads::isDangerousFile) asks first
+static void openExternally(const std::string& path) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec) &&
+        ZepraBrowser::Downloads::isDangerousFile(std::filesystem::path(path).filename().string())) {
+        g_openFileConfirm = path;
+        return;
+    }
+    launchExternally(path);
 }
 
 // ---------------------------------------------------------------------------
@@ -319,17 +341,9 @@ static bool handleChromeClick(float mx, float my) {
 // Text helpers
 // ---------------------------------------------------------------------------
 
-/// The string cut (at a UTF-8 boundary) with ".." so it fits maxW
+/// The string cut (at a UTF-8 boundary, by measured width) with ".." so it fits maxW
 static std::string fitText(const std::string& s, float maxW, float size) {
-    if (maxW <= 0) return "";
-    if (textWidth(s, size) <= maxW) return s;
-    std::string cut = s;
-    while (!cut.empty()) {
-        do { cut.pop_back(); } while (!cut.empty() && ((unsigned char)cut.back() & 0xC0) == 0x80);
-        if (!cut.empty() && ((unsigned char)cut.back() & 0xC0) == 0xC0) cut.pop_back();
-        if (textWidth(cut + "..", size) <= maxW) return cut + "..";
-    }
-    return "";
+    return ZepraBrowser::TextFit::fit(s, maxW, [size](const std::string& t) { return textWidth(t, size); });
 }
 
 static std::string displayTitle(const std::string& rawTitle, const std::string& url) {
@@ -360,26 +374,41 @@ static bool g_sessionHistoryNavigation = false;   // onNavigate is going back or
 static bool canGoBack() { Tab* t = activeTab(); return t && !t->backStack.empty(); }
 static bool canGoForward() { Tab* t = activeTab(); return t && !t->forwardStack.empty(); }
 
+/// The page a tab shows now, as a Back/Forward entry
+static ZepraBrowser::UserData::SessionPage currentHistoryPage(const Tab& tab) {
+    return {tab.url, tab.title, tab.scrollY};
+}
+
+/// Loads a Back/Forward entry in the active tab; the page goes back to where
+/// it was scrolled once it is tall enough (Tab::unloaded, at commit)
+static void goToHistoryPage(Tab& t, const ZepraBrowser::UserData::SessionPage& page) {
+    Tab::Unloaded where;
+    where.url = page.url;
+    where.scrollY = page.scrollY;
+    t.unloaded = std::move(where);
+    g_sessionHistoryNavigation = true;
+    onNavigate(page.url);
+    g_sessionHistoryNavigation = false;
+}
+
 static void goBack() {
     Tab* t = activeTab();
     if (!t || t->backStack.empty()) return;
-    std::string url = t->backStack.back();
+    if (!confirmLeavingPage() || !(t = activeTab()) || t->backStack.empty()) return;   // RELEASE-HOOK WP5
+    ZepraBrowser::UserData::SessionPage page = std::move(t->backStack.back());
     t->backStack.pop_back();
-    t->forwardStack.push_back(t->url);
-    g_sessionHistoryNavigation = true;
-    onNavigate(url);
-    g_sessionHistoryNavigation = false;
+    t->forwardStack.push_back(currentHistoryPage(*t));
+    goToHistoryPage(*t, page);
 }
 
 static void goForward() {
     Tab* t = activeTab();
     if (!t || t->forwardStack.empty()) return;
-    std::string url = t->forwardStack.back();
+    if (!confirmLeavingPage() || !(t = activeTab()) || t->forwardStack.empty()) return;   // RELEASE-HOOK WP5
+    ZepraBrowser::UserData::SessionPage page = std::move(t->forwardStack.back());
     t->forwardStack.pop_back();
-    t->backStack.push_back(t->url);
-    g_sessionHistoryNavigation = true;
-    onNavigate(url);
-    g_sessionHistoryNavigation = false;
+    t->backStack.push_back(currentHistoryPage(*t));
+    goToHistoryPage(*t, page);
 }
 
 /// Called by onNavigate before the tab's URL changes
@@ -388,7 +417,7 @@ static void noteNavigation(Tab& tab, const std::string& url) {
     tab.previousTitle = tab.title;
     tab.pushedBack = false;
     if (g_sessionHistoryNavigation || tab.url.empty() || tab.url == url) return;
-    tab.backStack.push_back(tab.url);
+    tab.backStack.push_back(currentHistoryPage(tab));
     if (tab.backStack.size() > 100) tab.backStack.erase(tab.backStack.begin());
     tab.forwardStack.clear();
     tab.pushedBack = true;
@@ -501,17 +530,8 @@ static void panelTextField(float x, float y, float w, PanelField field, const st
     if (focused && (g_cursorBlink++ / 30) % 2 == 0) gfx::rect(value.empty() ? x + 10 : tx + 1, y + 7, 1.5f, 16, PanelColor::text);
 }
 
-// A round "letter" icon for a site
-static void siteIcon(float x, float y, const std::string& url) {
-    std::string host = UD::hostOf(url);
-    if (host.rfind("www.", 0) == 0) host = host.substr(4);
-    uint32_t h = 0;
-    for (char c : host) h = h * 31 + (unsigned char)c;
-    static const uint32_t colors[] = {0x8B5CF6, 0xEC4899, 0x3B82F6, 0x10B981, 0xF59E0B, 0xEF4444, 0x14B8A6, 0x6366F1};
-    gfx::circle(x + 12, y + 12, 12, colors[h % 8]);
-    std::string letter = host.empty() ? "#" : std::string(1, (char)std::toupper((unsigned char)host[0]));
-    text(letter, x + 12 - textWidth(letter, 12.0f) / 2, y + 16.5f, 0xFFFFFF, 12.0f);
-}
+// A site's icon (its favicon, else a round letter icon), 24px
+static void siteIcon(float x, float y, const std::string& url) { drawSiteIcon(url, x, y, 24); }
 
 // A list row: icon, title, a second line, and a remove button on hover. Returns the row height.
 static float panelRow(float x, float y, float w, const std::string& url, const std::string& title,
@@ -624,11 +644,15 @@ static float drawDownloadsPanel(float x, float y, float w) {
                 if (d.bytesPerSecond > 0) status += "  -  " + DL::formatBytes((int64_t)d.bytesPerSecond) + "/s";
                 if (d.connections > 1) status += "  -  " + std::to_string(d.connections) + " at once";
                 break;
-            case DL::State::Completed: status = DL::formatBytes(d.received) + "  -  " + UD::hostOf(d.url); break;
+            case DL::State::Completed:
+                status = d.awaitingKeep ? "This type of file can harm your computer"
+                                        : DL::formatBytes(d.received) + "  -  " + UD::hostOf(d.url);
+                break;
             case DL::State::Failed: status = "Failed: " + d.error; break;
             case DL::State::Cancelled: status = "Cancelled"; break;
         }
-        text(fitText(status, tw, 11.0f), tx, y + 40, d.state == DL::State::Failed ? PanelColor::danger : PanelColor::sub, 11.0f);
+        text(fitText(status, tw, 11.0f), tx, y + 40,
+             d.state == DL::State::Failed || d.awaitingKeep ? PanelColor::danger : PanelColor::sub, 11.0f);
 
         if (d.active()) {
             // Progress bar; a sliding stripe while the size is unknown
@@ -655,7 +679,15 @@ static float drawDownloadsPanel(float x, float y, float w) {
                 if (overX) gfx::circle(bx + 12, y + 18, 12, 0xE7DAEA);
                 svg("close.svg", bx + 5, y + 11, 14, overX ? PanelColor::danger : PanelColor::faint);
             }
-            if (d.state == DL::State::Completed) {
+            if (d.state == DL::State::Completed && d.awaitingKeep) {
+                // A program or script: saved as "<name>.part" until the user keeps it
+                float kx = tx;
+                bool overKeep = chromeButton(kx - 2, y + 44, textWidth("Keep", 11.0f) + 6, 18, [id]() { g_downloads.keep(id); });
+                text("Keep", kx, y + 57, overKeep ? PanelColor::accent : PanelColor::text, 11.0f);
+                kx += textWidth("Keep", 11.0f) + 18;
+                bool overDiscard = chromeButton(kx - 2, y + 44, textWidth("Discard", 11.0f) + 6, 18, [id]() { g_downloads.discard(id); });
+                text("Discard", kx, y + 57, overDiscard ? PanelColor::danger : PanelColor::sub, 11.0f);
+            } else if (d.state == DL::State::Completed) {
                 // The row opens the file; "Show in folder" opens its folder
                 float lx = tx + tw - textWidth("Show in folder", 11.0f);
                 bool overFolder = chromeButton(lx - 4, y + 44, textWidth("Show in folder", 11.0f) + 8, 18, [path]() {
@@ -790,6 +822,27 @@ static float drawSettingsPanel(float x, float y, float w) {
     }
 
     y += 14;
+    panelSectionLabel(x, y, "STARTUP");
+    y += 22;
+    y += drawToggleRow(x, y, w, "Reopen tabs from last time", g_settings.restoreSession, []() {
+        g_settings.restoreSession = !g_settings.restoreSession;
+        saveSettings();
+    });
+    text(fitText("Otherwise the start page offers them.", w, 11.0f), x, y + 6, PanelColor::faint, 11.0f);
+    y += 18;
+
+    y += 14;
+    panelSectionLabel(x, y, "MEDIA");
+    y += 22;
+    y += drawToggleRow(x, y, w, "Let sites play sound by themselves", g_settings.autoplay == "allow", []() {
+        g_settings.autoplay = g_settings.autoplay == "allow" ? "block-audio" : "allow";
+        saveSettings();
+    });
+    text(fitText("Otherwise sound waits for a click; allow sites one by one in the site panel.", w, 11.0f), x, y + 6,
+         PanelColor::faint, 11.0f);
+    y += 18;
+
+    y += 14;
     panelSectionLabel(x, y, "MEMORY");
     y += 22;
     y += drawToggleRow(x, y, w, "Unload unused tabs", g_settings.unloadTabs, []() {
@@ -799,44 +852,46 @@ static float drawSettingsPanel(float x, float y, float w) {
     text(fitText("After 10 minutes, or sooner when memory is low.", w, 11.0f), x, y + 6, PanelColor::faint, 11.0f);
     y += 18;
 
-    y += 14;
-    panelSectionLabel(x, y, "UPDATES");
-    y += 22;
-    text(std::string("Zepra ") + ZEPRA_VERSION_STRING + "  (" + ZEPRA_BUILD_CHANNEL + ")", x, y + 14,
-         PanelColor::text, 13.0f);
-    y += 22;
-    UP::State us = g_updater ? g_updater->state() : UP::State{};
-    if (us.status == UP::Phase::Idle && !g_settings.autoUpdate && !UP::isNeolyxOS()) us.status = UP::Phase::Disabled;
-    uint32_t statusColor = us.status == UP::Phase::Failed ? PanelColor::danger
-                         : us.status == UP::Phase::Ready  ? PanelColor::accent
-                                                           : PanelColor::sub;
-    text(fitText(UP::describe(us), w, 12.0f), x, y + 12, statusColor, 12.0f);
-    y += 20;
-    if (us.status == UP::Phase::Downloading && us.progress >= 0) {
-        gfx::rrect(x, y + 2, w, 4, 2, 0xE7DDF0);
-        gfx::rrect(x, y + 2, std::max(4.0f, (float)(w * us.progress)), 4, 2, PanelColor::accent);
-        y += 12;
+    if (ZepraBrowser::Recovery::updatesAllowed()) {
+        y += 14;
+        panelSectionLabel(x, y, "UPDATES");
+        y += 22;
+        text(std::string("Zepra ") + ZEPRA_VERSION_STRING + "  (" + ZEPRA_BUILD_CHANNEL + ")", x, y + 14,
+             PanelColor::text, 13.0f);
+        y += 22;
+        UP::State us = g_updater ? g_updater->state() : UP::State{};
+        if (us.status == UP::Phase::Idle && !g_settings.autoUpdate && !UP::isNeolyxOS()) us.status = UP::Phase::Disabled;
+        uint32_t statusColor = us.status == UP::Phase::Failed ? PanelColor::danger
+                             : us.status == UP::Phase::Ready  ? PanelColor::accent
+                                                               : PanelColor::sub;
+        text(fitText(UP::describe(us), w, 12.0f), x, y + 12, statusColor, 12.0f);
+        y += 20;
+        if (us.status == UP::Phase::Downloading && us.progress >= 0) {
+            gfx::rrect(x, y + 2, w, 4, 2, 0xE7DDF0);
+            gfx::rrect(x, y + 2, std::max(4.0f, (float)(w * us.progress)), 4, 2, PanelColor::accent);
+            y += 12;
+        }
+        if (!UP::isNeolyxOS()) {
+            y += drawToggleRow(x, y, w, "Update automatically", g_settings.autoUpdate, []() {
+                g_settings.autoUpdate = !g_settings.autoUpdate;
+                saveSettings();
+                if (g_settings.autoUpdate && g_updater) g_updater->checkAsync();
+            });
+        }
+        y += 4;
+        bx = x;
+        if (!UP::isNeolyxOS() && us.status != UP::Phase::Checking && us.status != UP::Phase::Downloading) {
+            bx += panelTextButton(bx, y, "Check now", []() {
+                if (g_updater) g_updater->checkAsync();
+            }, true) + 8;
+        }
+        bx += panelTextButton(bx, y, "What's new", []() { onNavigate(kWhatsNewUrl); }) + 8;
+        if (us.status == UP::Phase::Ready && !us.packagePath.empty()) {
+            std::string folder = std::filesystem::path(us.packagePath).parent_path().string();
+            panelTextButton(bx, y, "Show package", [folder]() { openExternally(folder); });
+        }
+        y += 40;
     }
-    if (!UP::isNeolyxOS()) {
-        y += drawToggleRow(x, y, w, "Update automatically", g_settings.autoUpdate, []() {
-            g_settings.autoUpdate = !g_settings.autoUpdate;
-            saveSettings();
-            if (g_settings.autoUpdate && g_updater) g_updater->checkAsync();
-        });
-    }
-    y += 4;
-    bx = x;
-    if (!UP::isNeolyxOS() && us.status != UP::Phase::Checking && us.status != UP::Phase::Downloading) {
-        bx += panelTextButton(bx, y, "Check now", []() {
-            if (g_updater) g_updater->checkAsync();
-        }, true) + 8;
-    }
-    bx += panelTextButton(bx, y, "What's new", []() { onNavigate(kWhatsNewUrl); }) + 8;
-    if (us.status == UP::Phase::Ready && !us.packagePath.empty()) {
-        std::string folder = std::filesystem::path(us.packagePath).parent_path().string();
-        panelTextButton(bx, y, "Show package", [folder]() { openExternally(folder); });
-    }
-    y += 40;
 
     y += 10;
     y += drawSiteSettingsSection(x, y, w);
@@ -848,7 +903,9 @@ static float drawSettingsPanel(float x, float y, float w) {
     bx += panelTextButton(bx, y, "Clear history", []() { g_history.clear(); saveHistoryNow(); }, false, true) + 8;
     panelTextButton(bx, y, "Clear downloads list", []() { g_downloads.clearFinished(); }, false, true);
     y += 34;
-    panelTextButton(x, y, "Remove all bookmarks", []() { g_bookmarks.clear(); g_bookmarks.save(); }, false, true);
+    bx = x;
+    bx += panelTextButton(x, y, "Remove all bookmarks", []() { g_bookmarks.clear(); g_bookmarks.save(); }, false, true) + 8;
+    panelTextButton(bx, y, "Clear cached files", []() { ZepraBrowser::HttpCache::shared().clear(); }, false, true);
     y += 44;
 
     text("Settings are saved in", x, y + 10, PanelColor::faint, 11.0f);
@@ -872,19 +929,11 @@ static void reportProblem() {
     openExternally(report.url);
 }
 
+// The shortcut table's rows (browser_shortcuts.hpp): keys, what they do
+static std::vector<std::pair<std::string, std::string>> shortcutHelpRows();
+
 static float drawHelpPanel(float x, float y, float w) {
-    static const std::pair<const char*, const char*> keys[] = {
-        {"Ctrl+L", "Address bar"},        {"Ctrl+T / Ctrl+W", "New / close tab"},
-        {"Ctrl+Tab", "Next tab"},         {"Alt+Left / Alt+Right", "Back / forward"},
-        {"Ctrl+R, F5", "Reload"},         {"Ctrl+D", "Bookmark this page"},
-        {"Ctrl+Shift+B", "Bookmarks bar"}, {"Ctrl+H", "History"},
-        {"Ctrl+J", "Downloads"},          {"Ctrl+B", "Show / hide sidebar"},
-        {"F12", "Developer tools"},       {"Ctrl+ + / - / 0", "Zoom"},
-        {"Ctrl+F, F3", "Find in page"},   {"F11", "Full screen"},
-        {"Ctrl+Shift+T", "Reopen closed tab"}, {"Ctrl+Shift+]", "Picture-in-picture"},
-        {"Esc", "Close this panel"},      {"Ctrl+C / Ctrl+V", "Copy / paste"},
-        {"Double click", "Select a word"}, {"Click the lock", "Site info and permissions"},
-    };
+    static const std::vector<std::pair<std::string, std::string>> keys = shortcutHelpRows();
     float y0 = y;
     panelTextButton(x, y, "What's new in Zepra", []() { onNavigate(kWhatsNewUrl); }, true);
     y += 40;
@@ -893,10 +942,10 @@ static float drawHelpPanel(float x, float y, float w) {
     panelSectionLabel(x, y, "KEYBOARD SHORTCUTS");
     y += 24;
     for (const auto& [k, what] : keys) {
-        text(what, x, y + 14, PanelColor::text, 12.0f);
-        float kw = textWidth(k, 11.0f) + 12;
+        float kw = std::min(textWidth(k, 11.0f) + 12, w * 0.6f);
+        text(fitText(what, w - kw - 8, 12.0f), x, y + 14, PanelColor::text, 12.0f);
         gfx::rrect(x + w - kw, y, kw, 20, 5, 0xEFE8F1);
-        text(k, x + w - kw + 6, y + 14, PanelColor::sub, 11.0f);
+        text(fitText(k, kw - 12, 11.0f), x + w - kw + 6, y + 14, PanelColor::sub, 11.0f);
         y += 28;
     }
     y += 12;
@@ -986,7 +1035,34 @@ static float drawKetiveeAccount(float x, float y, float w) {
     return y - y0;
 }
 
+// -- Extensions and About (the app menu opens them) ----------------------------
+
+static float drawExtensionsPanel(float x, float y, float w) {
+    float y0 = y;
+    text("Extension marketplace coming soon", x, y + 16, PanelColor::text, 14.0f);
+    y += 30;
+    text(fitText("Extensions will install from the Zepra marketplace.", w, 12.0f), x, y + 12, PanelColor::sub, 12.0f);
+    y += 20;
+    return y - y0;
+}
+
+static float drawAboutPanel(float x, float y, float w) {
+    float y0 = y;
+    svg("zepralogo.svg", x, y, 40, PanelColor::accent);
+    text("Zepra Browser", x + 52, y + 18, PanelColor::text, 16.0f);
+    text(fitText(std::string("Version ") + ZEPRA_VERSION_STRING + " (" + ZEPRA_BUILD_CHANNEL + ")", w - 52, 12.0f),
+         x + 52, y + 36, PanelColor::sub, 12.0f);
+    y += 56;
+    panelTextButton(x, y, "What's new in Zepra", []() { onNavigate(kWhatsNewUrl); });
+    y += 40;
+    text("Copyright KetiveeAI", x, y + 10, PanelColor::faint, 11.0f);
+    y += 20;
+    return y - y0;
+}
+
 static float drawAccountPanel(float x, float y, float w) {
+    // NeolyxOS Rescue runs in a temporary profile: no other account opens from it
+    if (ZepraBrowser::Recovery::active()) return drawKetiveeAccount(x, y, w);
     if (accountFormOpen()) return drawAccountForm(x, y, w);
     float h = isMainAccount() ? drawKetiveeAccount(x, y, w) : drawOwnAccount(x, y, w);
     return h + drawAccountList(x, y + h, w);
@@ -1002,6 +1078,8 @@ static const char* panelTitle(SidebarPanel p) {
         case SidebarPanel::Settings: return "Settings";
         case SidebarPanel::Help: return "Help";
         case SidebarPanel::Account: return "Account";
+        case SidebarPanel::Extensions: return "Extensions";
+        case SidebarPanel::About: return "About Zepra";
         default: return "";
     }
 }
@@ -1063,6 +1141,8 @@ static void renderPanel() {
         case SidebarPanel::Help: g_panelContentHeight = drawHelpPanel(cx, top, cw); break;
         case SidebarPanel::Account: g_panelContentHeight = drawAccountPanel(cx, top, cw); break;
         case SidebarPanel::SiteInfo: g_panelContentHeight = drawSiteInfoPanel(cx, top, cw); break;
+        case SidebarPanel::Extensions: g_panelContentHeight = drawExtensionsPanel(cx, top, cw); break;
+        case SidebarPanel::About: g_panelContentHeight = drawAboutPanel(cx, top, cw); break;
         default: g_panelContentHeight = 0; break;
     }
     g_nxGpu.popClip();
@@ -1267,10 +1347,25 @@ static void renderRailTooltip() {
 
 static bool bookmarksBarShown() { return g_settings.showBookmarksBar; }
 
+// The bookmarks bar's chips as drawn in the last frame (their context menu)
+struct BookmarkChipRect {
+    float x, y, w, h;
+    std::string url;
+};
+static std::vector<BookmarkChipRect> g_bookmarkChips;
+
+static std::string bookmarkChipAt(float mx, float my) {
+    for (const BookmarkChipRect& c : g_bookmarkChips) {
+        if (mx >= c.x && mx < c.x + c.w && my >= c.y && my < c.y + c.h) return c.url;
+    }
+    return {};
+}
+
 /// The y of the tab row (it moves up when the bookmarks bar shares the top bar)
 static float topBarRowY() { return bookmarksBarShown() ? 8.0f : (TOPBAR_HEIGHT - 28) / 2; }
 
 static void renderBookmarksBar() {
+    g_bookmarkChips.clear();
     if (!bookmarksBarShown()) return;
     float y = 50, h = 24;
     float x = (g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH : 0) + 20;
@@ -1288,12 +1383,16 @@ static void renderBookmarksBar() {
         }
         std::string url = b.url;
         bool over = chromeButton(x, y, w, h, [url]() { onNavigate(url); });
+        g_bookmarkChips.push_back({x, y, w, h, url});
         gfx::rrect(x, y, w, h, 12, 0xFFFFFF, over ? 110 : 45);
-        std::string host = UD::hostOf(b.url);
-        if (host.rfind("www.", 0) == 0) host = host.substr(4);
-        gfx::circle(x + 13, y + 12, 7, PanelColor::accent);
-        std::string letter = host.empty() ? "#" : std::string(1, (char)std::toupper((unsigned char)host[0]));
-        text(letter, x + 13 - textWidth(letter, 9.0f) / 2, y + 15.5f, 0xFFFFFF, 9.0f);
+        if (!drawFavicon(b.url, x + 6, y + 5, 14)) {
+            std::string host = UD::hostOf(b.url);
+            if (host.rfind("www.", 0) == 0) host = host.substr(4);
+            gfx::circle(x + 13, y + 12, 7, PanelColor::accent);
+            std::string letter = host.empty() ? "#" : host.substr(0, ZepraBrowser::TextFit::nextBoundary(host, 0));
+            if (letter.size() == 1) letter[0] = (char)std::toupper((unsigned char)letter[0]);
+            text(letter, x + 13 - textWidth(letter, 9.0f) / 2, y + 15.5f, 0xFFFFFF, 9.0f);
+        }
         text(title, x + 26, y + 16.5f, 0x2A2233, 12.0f);
         x += w + 6;
     }
@@ -1318,14 +1417,18 @@ static float renderToolbarLeft(float x, float y) {
     x += 32;
     toolbarIcon(x, y - 1, "arrow-forward.svg", canGoForward(), false, 0x3A2838, []() { goForward(); });
     x += 32;
-    toolbarIcon(x, y - 1, g_isLoading ? "close.svg" : "refresh.svg", !g_currentUrl.empty(), false, 0x3A2838,
-                []() { if (!g_currentUrl.empty()) onNavigate(g_currentUrl); });
+    // Reload, or stop while the page loads
+    toolbarIcon(x, y - 1, g_isLoading ? "close.svg" : "refresh.svg", g_isLoading || !g_currentUrl.empty(), false,
+                0x3A2838, []() {
+                    if (g_isLoading) stopLoading();
+                    else if (!g_currentUrl.empty()) reload(false);
+                });
     x += 32;
     toolbarIcon(x, y - 1, "home.svg", true, false, 0x3A2838, []() { onNavigate(g_settings.homePage); });
     return x + 40;
 }
 
-static constexpr float kToolbarRightWidth = 3 * 34 + 12;
+static constexpr float kToolbarRightWidth = 4 * 34 + 12;
 
 static void renderToolbarRight(float y) {
     float x = (float)g_width - kToolbarRightWidth;
@@ -1339,4 +1442,9 @@ static void renderToolbarRight(float y) {
     x += 34;
     toolbarIcon(x, y - 1, "settings.svg", true, g_activeSidebarPanel == SidebarPanel::Settings, 0x3A2838,
                 []() { togglePanel(SidebarPanel::Settings); });
+    x += 34;
+    // The app menu: new tab, zoom, find, panels, extensions, settings, about
+    float menuRight = x + 30, menuBottom = y + 31;
+    toolbarIcon(x, y - 1, "menu.svg", true, appMenuOpen(), 0x3A2838,
+                [menuRight, menuBottom]() { toggleAppMenu(menuRight, menuBottom); });
 }

@@ -53,6 +53,8 @@ protected:
                                             ::testing::UnitTest::GetInstance()->current_test_info()->name());
         fs::create_directories(dir_);
         loader_.setTextureCreator([this](int, int, const uint8_t*) { return ++textures_; });
+        // The images are local files: without a check the loader refuses them
+        loader_.setLocalFileCheck([](const std::string&, int) { return true; });
     }
     void TearDown() override {
         loader_.stop();
@@ -63,9 +65,8 @@ protected:
     template <typename Done>
     bool pollUntil(Done done) {
         auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        std::vector<ZepraBrowser::ImageResult> results;
         while (std::chrono::steady_clock::now() < end) {
-            loader_.pollCompleted(results, 0);
+            loader_.pollCompleted();
             if (done()) return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -74,9 +75,8 @@ protected:
 
     // Lets the workers drain the queue, then one more poll
     void settle() {
-        std::vector<ZepraBrowser::ImageResult> results;
         for (int i = 0; i < 40; i++) {
-            loader_.pollCompleted(results, 0);
+            loader_.pollCompleted();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }

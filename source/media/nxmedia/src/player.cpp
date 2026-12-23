@@ -106,6 +106,7 @@ struct MediaPlayer::Impl {
     bool loop = false;
     double volume = 1.0;
     bool muted = false;
+    double tabGain = 1.0;
     double rate = 1.0;
 
     // audio output
@@ -161,7 +162,7 @@ struct MediaPlayer::Impl {
     }
 
     void applyGain() {
-        if (stream != NXAUDIO_INVALID_HANDLE) nxaudio_stream_set_gain(stream, muted ? 0.0f : float(volume));
+        if (stream != NXAUDIO_INVALID_HANDLE) nxaudio_stream_set_gain(stream, muted ? 0.0f : float(volume * tabGain));
     }
 
     void destroyStream() {
@@ -625,6 +626,13 @@ void MediaPlayer::setMuted(bool mu) {
     auto& I = *impl_;
     std::lock_guard<std::mutex> g(I.m);
     I.muted = mu;
+    I.applyGain();
+}
+
+void MediaPlayer::setTabGain(double gain) {
+    auto& I = *impl_;
+    std::lock_guard<std::mutex> g(I.m);
+    I.tabGain = std::isfinite(gain) ? std::clamp(gain, 0.0, 1.0) : 1.0;
     I.applyGain();
 }
 

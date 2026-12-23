@@ -118,6 +118,7 @@ nxmedia::MediaElement* MediaRegistry::ensure(DOMElement* element) {
         });
     item->media->setDefaultMuted(element->hasAttribute("muted"));
     item->media->setInDocument(connected(element));
+    if (tabMuted_) item->media->setTabGain(0.0);
     nxmedia::MediaElement* m = item->media.get();
     Item& ref = *item;
     items_[element] = std::move(item);
@@ -131,6 +132,10 @@ void MediaRegistry::forget(const DOMElement* element) {
     if (it == items_.end()) return;
     if (releaseTexture_ && it->second->paint.textureId) releaseTexture_(it->second->paint.textureId);
     root_->set("m" + std::to_string(it->second->id), Value::undefined());
+    if (pipElement_ == element) pipElement_ = nullptr;
+    queued_.erase(std::remove_if(queued_.begin(), queued_.end(),
+                                 [element](const QueuedEvent& e) { return e.element == element; }),
+                  queued_.end());
     items_.erase(it);
     order_.erase(std::remove(order_.begin(), order_.end(), element), order_.end());
 }
@@ -174,6 +179,7 @@ void MediaRegistry::syncMarkup(Item& item) {
         }
     }
     item.media->setAutoplay(el->hasAttribute("autoplay"));
+    item.media->setAutoplayAllowed(mayPlay(*item.media));
     item.media->setLoop(el->hasAttribute("loop"));
     item.media->setPreloadNone(lower(trim(el->getAttribute("preload"))) == "none");
     item.media->setSources(sources, fromSrc);
@@ -216,12 +222,69 @@ void MediaRegistry::dispatch(DOMElement* element, const std::string& type) {
     runTask_([&] { vm_->call(f, Value::undefined(), {Value::object(wrapper), str(type)}); }, "media event");
 }
 
+void MediaRegistry::queueEvent(DOMElement* element, const std::string& type) {
+    if (items_.count(element)) queued_.push_back({element, type});
+}
+
+namespace {
+bool soundOn(const nxmedia::MediaElement& m) { return !m.muted() && m.volume() > 0; }
+}
+
+bool MediaRegistry::mayPlay(const nxmedia::MediaElement& media) const {
+    if (!audiblePolicy_ || !soundOn(media)) return true;
+    return policyDuringPump_ >= 0 ? policyDuringPump_ == 1 : audiblePolicy_();
+}
+
+bool MediaRegistry::audible() {
+    for (auto& [el, item] : items_) {
+        const nxmedia::MediaElement& m = *item->media;
+        if (m.paused() || m.ended() || !soundOn(m)) continue;
+        if (m.readyState() >= nxmedia::MediaElement::HAVE_METADATA && !m.player().info().hasAudio) continue;
+        return true;
+    }
+    return false;
+}
+
+bool MediaRegistry::playing() {
+    for (auto& [el, item] : items_) {
+        if (!item->media->paused() && !item->media->ended()) return true;
+    }
+    return false;
+}
+
+void MediaRegistry::setTabMuted(bool muted) {
+    if (muted == tabMuted_) return;
+    tabMuted_ = muted;
+    for (auto& [el, item] : items_) item->media->setTabGain(muted ? 0.0 : 1.0);
+}
+
+void MediaRegistry::notePictureInPicture(DOMElement* element, bool entered, int width, int height) {
+    if (entered) {
+        if (pipElement_ && pipElement_ != element && pipElement_ != answering_) queueEvent(pipElement_, "leavepictureinpicture");
+        pipElement_ = element;
+        notePipSize(width, height);
+    } else {
+        if (pipElement_ != element) return;   // it was not (or no longer is) the page's
+        pipElement_ = nullptr;
+    }
+    if (element != answering_) queueEvent(element, entered ? "enterpictureinpicture" : "leavepictureinpicture");
+}
+
 void MediaRegistry::pump() {
     uint64_t v = domMutationVersion();
     if (v != scannedVersion_) {
         scannedVersion_ = v;
         scanDocument();
     }
+    std::vector<QueuedEvent> queued;
+    queued.swap(queued_);
+    for (const QueuedEvent& e : queued) {
+        auto it = items_.find(e.element);
+        if (it != items_.end()) dispatch(it->second->element, e.type);
+    }
+    // Sound needs a user gesture: an element the page unmutes without one stops
+    const bool soundAllowed = !audiblePolicy_ || audiblePolicy_();
+    policyDuringPump_ = soundAllowed ? 1 : 0;   // asked once per pump, not per element
     pumpStreams(false);
     std::vector<const DOMElement*> elements = order_;
     for (const DOMElement* key : elements) {
@@ -233,6 +296,7 @@ void MediaRegistry::pump() {
             continue;
         }
         syncMarkup(*item);
+        if (!soundAllowed && !item->media->paused() && soundOn(*item->media)) item->media->pause();
         std::vector<std::string> events = item->media->tick();
         for (const auto& ev : events) {
             if (items_.find(key) == items_.end()) break;   // a listener removed it
@@ -241,6 +305,7 @@ void MediaRegistry::pump() {
         }
     }
     pumpStreams(true);
+    policyDuringPump_ = -1;
 }
 
 // ------------------------------------------------------------------ natives
@@ -324,10 +389,37 @@ void MediaRegistry::installNatives() {
         const std::string name = a[1].toString();
         syncMarkup(*item);   // a src set just now counts
         if (name == "load") m.load();
-        else if (name == "play") return str(m.play());
+        else if (name == "play") return str(mayPlay(m) ? m.play() : std::string("NotAllowedError"));
         else if (name == "pause") m.pause();
+        else if (name == "requestPip" || name == "exitPip") {
+            const bool enter = name == "requestPip";
+            if (!pipHandler_) return str("NotSupportedError");
+            if (enter && item->element->hasAttribute("disablepictureinpicture")) return str("InvalidStateError");
+            if (enter && m.readyState() == nxmedia::MediaElement::HAVE_NOTHING) return str("InvalidStateError");
+            if (enter && pipElement_ == item->element) return str("");
+            answering_ = item->element;
+            PipAnswer answer = pipHandler_(item->element, enter);
+            answering_ = nullptr;
+            if (answer.error.empty() && enter) {
+                // the page's previous one, if the browser did not say so
+                if (pipElement_ && pipElement_ != item->element) queueEvent(pipElement_, "leavepictureinpicture");
+                pipElement_ = item->element;
+                notePipSize(answer.width, answer.height);
+            } else if (answer.error.empty() && pipElement_ == item->element) {
+                pipElement_ = nullptr;
+            }
+            return str(answer.error);
+        }
         return str("");
     });
+
+    method(api, "pipEnabled", 0, [this](Context*, const Args&) -> Value { return Value::boolean((bool)pipHandler_); });
+    method(api, "pipElement", 0, [this](Context*, const Args&) -> Value {
+        auto it = pipElement_ ? items_.find(pipElement_) : items_.end();
+        return it == items_.end() ? Value::null() : Value::object(it->second->wrapper);
+    });
+    method(api, "pipWidth", 0, [this](Context*, const Args&) -> Value { return Value::number(pipWidth_); });
+    method(api, "pipHeight", 0, [this](Context*, const Args&) -> Value { return Value::number(pipHeight_); });
 }
 
 // ------------------------------------------------------------------ fetching
@@ -373,6 +465,9 @@ void ScriptContext::fetchMedia(const std::string& url, std::function<void(nxmedi
     FetchRequest req;
     req.url = url;
     req.initiator = pageUrl_;
+    req.media = true;
+    req.mode = "no-cors";
+    req.credentials = "include";
     fetchHandler_(req, [done = std::move(done)](FetchResponse resp) {
         nxmedia::FetchResult r;
         r.status = resp.status;
@@ -528,7 +623,10 @@ const char* MediaRegistry::shimSource() {
     var el = this;
     var wasPaused = N.get(el, 'paused');
     var r = N.call(el, 'play');
-    if (r) return Promise.reject(new DOMException(r === 'NotSupportedError' ? 'The element has no supported sources.' : 'play() failed.', r));
+    if (r) return Promise.reject(new DOMException(
+      r === 'NotSupportedError' ? 'The element has no supported sources.'
+      : r === 'NotAllowedError' ? "play() failed because the user didn't interact with the document first."
+      : 'play() failed.', r));
     if (!wasPaused) return Promise.resolve();
     return new Promise(function (resolve, reject) {
       if (!el.__zepraPlayPromises) hidden(el, '__zepraPlayPromises', []);
@@ -546,6 +644,41 @@ const char* MediaRegistry::shimSource() {
               addEventListener: function () {}, removeEventListener: function () {} };
     this.textTracks.push(t);
     return t;
+  });
+
+  // Picture-in-picture: one window per page, opened by the browser
+  var pipMessages = {
+    NotAllowedError: 'Picture-in-Picture requires a user gesture.',
+    NotSupportedError: 'Picture-in-Picture is not available.',
+    InvalidStateError: 'The video cannot enter Picture-in-Picture now.'
+  };
+  var PictureInPictureWindow = function PictureInPictureWindow() { throw new TypeError('Illegal constructor'); };
+  def(PictureInPictureWindow.prototype, 'width', { get: function () { return N.pipElement() ? N.pipWidth() : 0; } });
+  def(PictureInPictureWindow.prototype, 'height', { get: function () { return N.pipElement() ? N.pipHeight() : 0; } });
+  hidden(PictureInPictureWindow.prototype, 'onresize', null);
+  fn(PictureInPictureWindow.prototype, 'addEventListener', function () {});
+  fn(PictureInPictureWindow.prototype, 'removeEventListener', function () {});
+  var currentPipWindow = null;
+  var pipWindow = function () {
+    if (!currentPipWindow) currentPipWindow = Object.create(PictureInPictureWindow.prototype);
+    return currentPipWindow;
+  };
+  var pipEvent = function (el, type, win) {
+    var e = new Event(type, { bubbles: true });
+    Object.defineProperty(e, 'pictureInPictureWindow', { value: win, enumerable: true });
+    el.dispatchEvent(e);
+  };
+  if (typeof window.PictureInPictureWindow === 'undefined') __zepraDefineGlobal('PictureInPictureWindow', PictureInPictureWindow);
+  var DP = typeof Document !== 'undefined' ? Document.prototype : Object.getPrototypeOf(document);
+  def(DP, 'pictureInPictureEnabled', { get: function () { return N.pipEnabled(); } });
+  def(DP, 'pictureInPictureElement', { get: function () { return N.pipElement(); } });
+  fn(DP, 'exitPictureInPicture', function () {
+    var el = N.pipElement();
+    if (!el) return Promise.reject(new DOMException('There is no Picture-in-Picture element in this document.', 'InvalidStateError'));
+    var r = N.call(el, 'exitPip');
+    if (r) return Promise.reject(new DOMException(pipMessages[r] || 'Picture-in-Picture failed.', r));
+    pipEvent(el, 'leavepictureinpicture', pipWindow());
+    return Promise.resolve();
   });
 
   if (typeof HTMLVideoElement !== 'undefined') {
@@ -568,7 +701,11 @@ const char* MediaRegistry::shimSource() {
       return { creationTime: performance.now(), totalVideoFrames: q[0], droppedVideoFrames: q[1], corruptedVideoFrames: 0 };
     });
     fn(VP, 'requestPictureInPicture', function () {
-      return Promise.reject(new DOMException('Picture-in-Picture is not available for this page', 'NotSupportedError'));
+      var r = N.call(this, 'requestPip');
+      if (r) return Promise.reject(new DOMException(pipMessages[r] || 'Picture-in-Picture failed.', r));
+      var win = pipWindow();
+      pipEvent(this, 'enterpictureinpicture', win);
+      return Promise.resolve(win);
     });
     fn(VP, 'requestVideoFrameCallback', function (cb) {
       var el = this;
@@ -588,6 +725,7 @@ const char* MediaRegistry::shimSource() {
     list.forEach(function (p) { if (ok) p[0](); else p[1](new DOMException(message, name)); });
   };
   N.setDispatcher(function (el, type) {
+    if (type === 'enterpictureinpicture' || type === 'leavepictureinpicture') { pipEvent(el, type, pipWindow()); return; }
     el.dispatchEvent(new Event(type));
     if (type === 'playing') settle(el, true);
     else if (type === 'pause') settle(el, false, 'AbortError', 'The play() request was interrupted by a call to pause().');

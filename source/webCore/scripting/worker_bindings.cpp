@@ -19,6 +19,7 @@
  */
 
 #include "scripting/worker_bindings.hpp"
+#include "scripting/main_thread_wake.hpp"
 #include "scripting/console_format.hpp"
 #include "scripting/page_url.hpp"
 #include "scripting/request_body.hpp"
@@ -1872,8 +1873,11 @@ void WorkerHost::installNatives(WorkerInstance& w) {
         }
         std::shared_ptr<NetworkInbox> inbox = worker->network;
         handler(req, [inbox, id](FetchResponse response) {
-            std::lock_guard<std::mutex> lock(inbox->mutex);
-            inbox->responses.emplace_back(id, std::move(response));
+            {
+                std::lock_guard<std::mutex> lock(inbox->mutex);
+                inbox->responses.emplace_back(id, std::move(response));
+            }
+            wakeMainThread();
         });
         return Value::undefined();
     });

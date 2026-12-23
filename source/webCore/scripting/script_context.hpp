@@ -8,6 +8,7 @@
 #include "browser/dom.hpp"
 #include "browser/event.hpp"
 #include "scripting/console_format.hpp"
+#include "scripting/dialog_history.hpp"
 #include "heap/heap.hpp"
 #include <string>
 #include <functional>
@@ -15,8 +16,10 @@
 #include <deque>
 #include <unordered_map>
 #include <future>
+#include <atomic>
 #include <memory>
 #include <chrono>
+#include <optional>
 
 namespace nxmedia { struct FetchResult; }
 
@@ -104,6 +107,15 @@ struct FetchRequest {
     std::string body;
     bool xhr = false;                ///< XMLHttpRequest rather than fetch()
     std::string initiator;           ///< the page's URL: whose request this is
+    bool synchronous = false;        ///< a synchronous XHR: the main thread waits for it
+    std::string mode = "cors";       ///< fetch() RequestMode: cors, no-cors, same-origin, navigate
+    std::string credentials = "same-origin";   ///< omit, same-origin, include (XHR: withCredentials)
+    /// An <audio>/<video> resource: the player gets the bytes, the page's
+    /// script never sees them, so no CORS check applies (as for an image)
+    bool media = false;
+    /// Set when the page gives the request up (XMLHttpRequest.abort): a
+    /// request that has not started yet is not sent
+    std::shared_ptr<std::atomic<bool>> aborted;
 };
 
 /**
@@ -148,7 +160,27 @@ struct DragState;   // drag_drop.cpp
 
 using AlertHandler = std::function<void(const std::string& message)>;
 using ConfirmHandler = std::function<bool(const std::string& message)>;
-using PromptHandler = std::function<std::string(const std::string& message, const std::string& defaultValue)>;
+/// The text the user entered, or nullopt when the prompt was cancelled (null in script)
+using PromptHandler =
+    std::function<std::optional<std::string>(const std::string& message, const std::string& defaultValue)>;
+
+/// window.open(url, target, features), url already resolved against the page ("" for about:blank)
+struct WindowOpenRequest {
+    std::string url;
+    std::string target;     ///< "_blank" when the script gave none
+    std::string features;
+};
+/// Opens (or queues) the window and returns its handle (> 0), or 0 when the
+/// browser refused (no user gesture: the pop-up blocker); the script gets null then
+using WindowOpenHandler = std::function<int(const WindowOpenRequest& request)>;
+/// What a WindowProxy asks about the window with `handle`
+enum class WindowControl { IsClosed, Close, Focus, Navigate };
+/// IsClosed answers in the result; the rest return true when done. `url` is
+/// Navigate's (absolute).
+using WindowControlHandler = std::function<bool(int handle, WindowControl control, const std::string& url)>;
+/// Whether the page has transient activation (sticky=false) or has ever been
+/// activated (sticky=true): navigator.userActivation
+using ActivationQuery = std::function<bool(bool sticky)>;
 
 class ScriptContext {
 public:
@@ -291,6 +323,20 @@ public:
     void clearTimeout(int id);
     void clearInterval(int id);
     void processTimers();
+    /// A background tab's turn (its page is put in front for the call):
+    /// network results, posted tasks and media events, and the timers too
+    /// when `runTimers` (the browser lets them run once a second)
+    void backgroundTick(bool runTimers);
+    /// The tab is shown (true) or hidden: document.hidden and
+    /// visibilityState follow, and `visibilitychange` fires when it changed
+    void setVisible(bool visible);
+    bool visible() const;
+    /// The steady-clock time (ms, as std::chrono::steady_clock counts it) at
+    /// which the earliest timer comes due; +infinity when there is none
+    double nextTimerDeadlineMs() const;
+    /// Work queued for the next frame: requestAnimationFrame callbacks or
+    /// message tasks that did not fit in the last one
+    bool wantsFrame() const { return !animationFrameQueue_.empty() || !messageTasks_.empty(); }
 
     // ====== fetch / XMLHttpRequest ======
 
@@ -378,6 +424,17 @@ public:
      */
     MouseUpResult mouseUp(DOMElement* target, double clientX, double clientY);
     /**
+     * @brief The secondary button going down on a page element: mousedown
+     * (button 2), then, unless canceled, focus moves to a text control
+     * under it, then the cancelable contextmenu event
+     * @return false when a listener canceled contextmenu (the page shows
+     * its own menu)
+     */
+    bool secondaryPress(DOMElement* target, double clientX, double clientY);
+    /// The secondary or middle button coming up: mouseup with that button
+    /// (`button` 1 middle, 2 secondary), then auxclick
+    void auxRelease(DOMElement* target, double clientX, double clientY, int button);
+    /**
      * @brief The pointer moving over `target` (null off the page): when the
      * element under it changed, mouseout/mouseleave on the old one and
      * mouseover/mouseenter on the new one; then mousemove
@@ -464,10 +521,28 @@ public:
      */
     void setPromptHandler(PromptHandler handler) { promptHandler_ = handler; }
     
-    // Dialog functions (called by JS alert/confirm/prompt)
+    // Dialog functions (called by JS alert/confirm/prompt). The time a
+    // dialog waits for the user does not count against the script's run limit.
     void alert(const std::string& message);
     bool confirm(const std::string& message);
-    std::string prompt(const std::string& message, const std::string& defaultValue = "");
+    std::optional<std::string> prompt(const std::string& message, const std::string& defaultValue = "");
+    /// This page's dialogs so far (the browser's dialog code keeps it)
+    DialogHistory& dialogHistory() { return dialogHistory_; }
+
+    /// window.open: without a handler it always returns null
+    void setWindowOpenHandler(WindowOpenHandler handler) { windowOpenHandler_ = std::move(handler); }
+    /// A returned WindowProxy's closed, close(), focus() and location
+    void setWindowControlHandler(WindowControlHandler handler) { windowControlHandler_ = std::move(handler); }
+    /// navigator.userActivation (without one the page is never active)
+    void setActivationQuery(ActivationQuery query) { activationQuery_ = std::move(query); }
+
+    /**
+     * @brief Fires `beforeunload` at the window (a task under the run limits).
+     * @return true when the page asks the user to confirm leaving: a listener
+     * called preventDefault(), set a non-empty returnValue, or an
+     * onbeforeunload handler returned a value
+     */
+    bool beforeUnloadWantsConfirm();
     
 private:
     /// The viewport size the last `resize` event step saw (-1: none yet)
@@ -670,6 +745,16 @@ private:
     AlertHandler alertHandler_;
     ConfirmHandler confirmHandler_;
     PromptHandler promptHandler_;
+    DialogHistory dialogHistory_;
+    /// Runs a dialog handler with its waiting time left out of the run limit
+    template <typename Fn> auto waitingForUser(Fn&& fn) -> decltype(fn());
+
+    // window.open, navigator.userActivation, Notification, permissions,
+    // geolocation (window_open.cpp)
+    WindowOpenHandler windowOpenHandler_;
+    WindowControlHandler windowControlHandler_;
+    ActivationQuery activationQuery_;
+    void setupWindowOpenAndPermissions(Zepra::Runtime::Object* windowObj, Zepra::Runtime::Object* navObj);
 
     // Go before the VM whose objects point into them
     std::unique_ptr<DOMBindings> domBindings_;

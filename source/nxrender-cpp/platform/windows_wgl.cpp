@@ -76,6 +76,7 @@ static KeyCode mapVKey(WPARAM vk) {
         case VK_F8:        return KeyCode::F8;
         case VK_F9:        return KeyCode::F9;
         case VK_F10:       return KeyCode::F10;
+        case VK_APPS:      return KeyCode::ContextMenu;
         case VK_F11:       return KeyCode::F11;
         case VK_F12:       return KeyCode::F12;
         case VK_SHIFT:
@@ -336,6 +337,19 @@ static LRESULT CALLBACK ZepraWndProc(HWND hwnd, UINT msg,
             NXRender::dispatchEvent(event);
             ReleaseCapture();
             return 0;
+        }
+
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP: {
+            // The back (X1) and forward (X2) side buttons
+            Event event;
+            event.type         = msg == WM_XBUTTONDOWN ? EventType::MouseDown : EventType::MouseUp;
+            event.mouse.x      = static_cast<float>(GET_X_LPARAM(lParam));
+            event.mouse.y      = static_cast<float>(GET_Y_LPARAM(lParam));
+            event.mouse.button = GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? MouseButton::X1 : MouseButton::X2;
+            event.mouse.modifiers = getModifiers();
+            NXRender::dispatchEvent(event);
+            return TRUE;   // XBUTTON messages want TRUE when handled
         }
 
         case WM_MOUSEWHEEL: {

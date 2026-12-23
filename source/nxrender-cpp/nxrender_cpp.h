@@ -169,8 +169,52 @@ void render();
 
 /**
  * @brief Run the main loop (blocking). Calls processEvents + render each iteration.
+ *
+ * Where the platform can wait for events (X11), a frame is drawn only when
+ * one was asked for: an input or window event, requestFrame(), wake(), or
+ * the time given to scheduleFrameIn() passing; in between the loop sleeps.
+ * Elsewhere every iteration draws, at most 60 frames a second.
  */
 void run();
+
+/**
+ * @brief The same loop as run(), for as long as keepRunning() says so (or
+ *        until quit): a nested loop that keeps the window alive while the
+ *        caller waits for the user (a page's alert() blocks its script).
+ *        keepRunning is asked before and after each round of events.
+ */
+void runWhile(const std::function<bool()>& keepRunning);
+
+/**
+ * @brief Ask for another frame as soon as the frame rate allows (main thread;
+ *        call it from the render callback while something animates)
+ */
+void requestFrame();
+
+/**
+ * @brief Ask for a frame within `ms` milliseconds at the latest (main thread).
+ *        The earliest of the times asked for since the last frame wins.
+ */
+void scheduleFrameIn(double ms);
+
+/**
+ * @brief Ask for a frame from any thread, waking the loop if it sleeps
+ *        (a download, decode or script result is ready for the main thread)
+ */
+void wake();
+
+/**
+ * @brief Whether the window can be seen (false while minimised or fully
+ *        covered, where the platform reports it). A hidden window gets at
+ *        most 4 frames a second.
+ */
+bool windowVisible();
+
+/**
+ * @brief Whether run() sleeps between requested frames on this platform
+ *        (false: it draws continuously at 60 frames a second)
+ */
+bool idleWaitSupported();
 
 /**
  * @brief Signal the main loop to stop
@@ -195,11 +239,11 @@ void setCursor(CursorType type);
 bool setFullscreen(bool enabled);
 bool isFullscreen();
 
-/// The floating window: see Platform::openFloatingWindow
-bool openFloatingWindow(const std::string& title, float aspect, FloatingInput input);
-void closeFloatingWindow();
-bool beginFloatingFrame(int& width, int& height);
-void endFloatingFrame();
+/// Floating windows: see Platform::openFloatingWindow (0: none here)
+int openFloatingWindow(const std::string& title, float aspect, FloatingInput input);
+void closeFloatingWindow(int id);
+bool beginFloatingFrame(int id, int& width, int& height);
+void endFloatingFrame(int id);
 
 /**
  * @brief Native window-system handles of the main window (X11: Display*,

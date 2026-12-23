@@ -15,6 +15,11 @@
 #include <iostream>
 #include <sstream>
 #include <system_error>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace Zepra::WebCore {
 
@@ -132,7 +137,13 @@ std::string storageOriginOf(const std::string& url) {
     for (char c : scheme) {
         if (!std::isalnum(static_cast<unsigned char>(c)) && c != '+' && c != '-' && c != '.') return "";
     }
-    if (scheme == "file") return "file://";
+    // Each local file is an origin of its own (an opaque origin per path): a
+    // downloaded page must not read what other local pages stored
+    if (scheme == "file") {
+        size_t pathStart = url.compare(colon, 3, "://") == 0 ? colon + 3 : colon + 1;
+        size_t end = url.find_first_of("?#", pathStart);
+        return "file://" + url.substr(pathStart, end == std::string::npos ? std::string::npos : end - pathStart);
+    }
     if (url.compare(colon, 3, "://") != 0) return "";   // about:, data:, javascript:, blob:
     size_t start = colon + 3;
     size_t end = url.find_first_of("/?#", start);
@@ -195,16 +206,34 @@ std::string fileNameFor(const std::string& origin) {
 bool writeArea(const std::string& origin, LocalArea& entry) {
     const std::string& dir = state().directory;
     std::error_code ec;
-    fs::create_directories(dir, ec);
+    if (fs::create_directories(dir, ec)) fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
     fs::path path = fs::path(dir) / fileNameFor(origin);
     fs::path temp = path;
     temp += ".tmp";
     {
+        const std::string bytes = entry.area.serialize();
+#ifdef _WIN32
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-        const std::string bytes = entry.area.serialize();
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
         if (!out) return false;
+#else
+        // Readable by the user only: other local accounts must not see site data
+        int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        ::fchmod(fd, 0600);
+        size_t off = 0;
+        while (off < bytes.size()) {
+            ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
+            if (n <= 0) {
+                ::close(fd);
+                fs::remove(temp, ec);
+                return false;
+            }
+            off += static_cast<size_t>(n);
+        }
+        ::close(fd);
+#endif
     }
     // Replace in one step: a crash mid-write leaves the old file
     fs::rename(temp, path, ec);

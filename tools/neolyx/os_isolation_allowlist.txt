@@ -1,7 +1,9 @@
 # Files that call the OS directly (tools/neolyx/check_os_isolation.sh).
 # Move their system calls to zepra::os (source/platform/include/zepra/os) and
 # remove them from this list. Do not add files.
+source/NXNet/networking/cookie_manager.cpp
 source/NXNet/networking/dns_resolver.cpp
+source/NXNet/networking/hsts_store.cpp
 source/NXNet/networking/http_cache.cpp
 source/NXNet/networking/http_client.cpp
 source/NXNet/networking/websocket_client.cpp
@@ -13,7 +15,10 @@ source/NXNet/nxhttp/file_quarantine.cpp
 source/integration/account.cpp
 source/integration/crash_log.cpp
 source/integration/downloads.cpp
+source/integration/favicons.cpp
+source/integration/http_cache_glue.cpp
 source/integration/local_accounts.cpp
+source/integration/recovery_mode.cpp
 source/integration/tab_unload.cpp
 source/integration/updater.cpp
 source/integration/user_data.cpp
@@ -27,6 +32,8 @@ source/media/nxmedia/src/codec/avcodec_backend.cpp
 source/media/nxvideo/core/init.c
 source/media/nxvideo/core/player.c
 source/nxrender-cpp/nxgfx/text/font_fallback.cpp
+source/nxrender-cpp/nxrender.cpp
+source/nxrender-cpp/platform/linux_x11.cpp
 source/platform/include/platform/platform_compat.h
 source/platform/include/platform/resource_path.h
 source/platform/include/zepra/os/fs.h

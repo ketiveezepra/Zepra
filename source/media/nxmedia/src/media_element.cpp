@@ -343,7 +343,7 @@ void MediaElement::becameReady() {
     network_ = NETWORK_IDLE;
     queue("progress");
     queue("suspend");
-    if (paused_ && autoplay_ && inDocument_) {
+    if (paused_ && autoplay_ && autoplayAllowed_ && inDocument_) {
         paused_ = false;
         playRequested_ = true;
         queue("play");
@@ -423,7 +423,7 @@ void MediaElement::tickStream() {
     }
     if (ready_ >= HAVE_FUTURE_DATA && before < HAVE_FUTURE_DATA) {
         queue("canplay");
-        if (paused_ && autoplay_ && inDocument_) {
+        if (paused_ && autoplay_ && autoplayAllowed_ && inDocument_) {
             paused_ = false;
             queue("play");
         }

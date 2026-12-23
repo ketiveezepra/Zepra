@@ -180,9 +180,9 @@ std::vector<HeaderLine> headerLines(const zepra::NetworkEntry& e) {
     if (e.completed && !e.failed) {
         if (!e.response.content_type.empty()) field("Content Type", e.response.content_type);
         std::string size = zepra::formatSize(e.response.content_length);
-        field("Transferred", e.response.transferred_bytes
-                                 ? zepra::formatSize(e.response.transferred_bytes) + " (" + size + " size)"
-                                 : size);
+        field("Transferred", e.response.from_cache          ? "from cache (" + size + " size)"
+                             : e.response.transferred_bytes ? zepra::formatSize(e.response.transferred_bytes) + " (" + size + " size)"
+                                                            : size);
         if (e.response.timings.known) {
             field("Connection", e.response.timings.dns < 0 ? "kept alive (reused)" : "new");
         }

@@ -34,6 +34,14 @@ static void closeFindBar() {
     g_findCurrent = -1;
 }
 
+// Another page (navigation, tab switch): the bar closes, nothing selected
+static void resetFindBar() {
+    g_findOpen = g_findFocused = false;
+    g_findMatches.clear();
+    g_findCurrent = -1;
+    g_findStep = 0;
+}
+
 static void findStep(int direction) {
     if (!g_findOpen) openFindBar();
     else g_findStep = direction;

@@ -29,6 +29,7 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/main_thread_wake.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/page_url.hpp"
 #include "html/html_parser.hpp"
@@ -452,6 +453,7 @@ void ScriptContext::startScriptFetch(const std::shared_ptr<PendingScript>& scrip
         std::lock_guard<std::mutex> lock(box->mutex);
         box->done.emplace_back(id, std::move(result));
         box->arrived.notify_all();
+        wakeMainThread();
     };
     std::cout << "[JS] Fetching " << (script->element->scriptForceAsync() ? "script-inserted " : "")
               << "script: " << script->url << std::endl;

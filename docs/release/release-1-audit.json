@@ -1,0 +1,1392 @@
+[
+ {
+  "area": "tabs-newtab-favicons",
+  "findings": [
+   {
+    "title": "Site favicons are never fetched or drawn: every tab shows a generic globe icon",
+    "severity": "high",
+    "evidence": "There is no favicon pipeline anywhere. grep -i favicon finds only unused fields: zepra::Tab::favicon (UI/browser/tab_manager.h:128), PinnedPage::favicon (zepra_browser.cpp:4979), TabSnapshot::favicon. The live tab strip hardcodes the icon at UI/browser/top_navigation.hpp:131: `iconName = (url empty || zepra://start) ? \"zepra.svg\" : \"globe.svg\"`. The bookmarks bar (browser_panels.hpp:938-942) and the history/bookmark rows (siteIcon, browser_panels.hpp:354-363) draw a coloured circle with a letter. Nothing reads <link rel=icon> and nothing requests /favicon.ico. The ::Tab struct (zepra_browser.cpp:273) has no icon field. image/x-icon is mapped at zepra_browser.cpp:1041, but there is no ICO decoder.",
+    "fix": "Add a FaviconService, for example source/integration/favicons.{h,cpp}. (1) Discover: after parseWithWebCore completes in the async-load completion block (zepra_browser.cpp around 5502-5521), walk g_document for <link rel~=\"icon\"|\"shortcut icon\"|\"apple-touch-icon\"> and pick the size closest to 32px. If there is none, use origin + \"/favicon.ico\". (2) Fetch it through the existing resource path (the same loader takeArrivedResources uses) with the page's tab id. (3) Decode it: PNG/JPEG/GIF with stb_image; SVG through svgImage(); ICO by parsing the ICONDIR, picking the best entry, and decoding embedded PNG with stb or BMP/DIB by hand. Data: URLs go through decodeDataUrl. (4) Cache: keep an in-memory map from host to texture key, and persist 32px PNGs under <userConfig>/favicons/<host>.png so bookmarks and history get icons offline. (5) Add a faviconKey string to ::Tab and draw it at top_navigation.hpp:131 through a gfx image call. Fall back to the letter circle, not globe.svg. Change siteIcon() and renderBookmarksBar() to look up the host cache first. (6) Show a spinner in place of the favicon while tab.isLoading.",
+    "size": "large",
+    "files": [
+     "UI/browser/top_navigation.hpp",
+     "UI/browser/browser_panels.hpp",
+     "source/integration/zepra_browser.cpp",
+     "source/integration/user_data.hpp"
+    ]
+   },
+   {
+    "title": "Ctrl+Shift+T opens a new tab instead of reopening the closed tab, and there is no closed-tab history",
+    "severity": "high",
+    "evidence": "In handleKeyPress (zepra_browser.cpp:6781-6785), `if (ctrl && key == KeyCode::T) onNewTab();` is tested before `else if (ctrl && shift && key == KeyCode::T)`, so the Shift branch can never run. That branch is also only a stub: `// TODO: implement closed tab history` with a cout. onCloseTab (zepra_browser.cpp:6127-6152) erases the Tab, its content cache, page loads and resources without recording anything. The same shift-masking pattern exists for Ctrl+R before Ctrl+Shift+R (around 6811 vs 6816).",
+    "fix": "Reorder the checks so every `ctrl && shift && X` branch comes before `ctrl && X`, or require `!shift` on the plain branches. Add `struct ClosedTab { std::string url, title; std::vector<std::string> backStack, forwardStack; float scrollY; size_t index; }` and a `static std::deque<ClosedTab> g_closedTabs` capped at about 25. In onCloseTab, before g_tabs.erase, push the tab's url/title/backStack/forwardStack/scrollY/index, skipping zepra://start tabs with no history. Add reopenClosedTab(): pop the newest entry, create the tab through openNewTab(url) at the saved index, then restore its stacks and scrollY. Also expose it in the main menu and as \"Reopen Closed Tab\" in a tab context menu.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "TabSuspender reinterpret_casts the browser's ::Tab to the unrelated zepra::Tab, causing memory corruption after background tabs idle",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:5374-5380 runs every 60 frames: `tabPtrs.push_back(reinterpret_cast<ZepraBrowser::Tab*>(&tab)); g_tabSuspender.checkAllTabs(tabPtrs, g_activeTabId);`. ZepraBrowser::Tab is `using Tab = zepra::Tab` (tab_suspender.h:20), a different class (UI/browser/tab_manager.h:68-160) with a different layout: id, url, title, favicon, TabEntry, ..., isSuspended_, pageContent. checkTab calls tab->isActive(), which reads isSuspended_ at a foreign offset (tab_suspender.cpp:136). transitionToSleep writes tab->setSuspended(true) (cpp:59), and LIGHT/DEEP sleep call tab->pageContent.clear()/shrink_to_fit() (cpp:76-77, 98-99). All of these touch arbitrary bytes inside ::Tab: its strings, unique_ptrs and back/forward vectors. Only getId() works, by accident (int id is at offset 0 in both). A user who leaves tabs in the background for the sleep threshold gets random crashes or corrupted titles and history.",
+    "fix": "Short term (small): stop calling checkAllTabs with cast pointers. Remove the block at zepra_browser.cpp:5371-5381, or guard it behind a flag that is off. Proper fix (medium): give TabSuspender an id-based interface, for example checkAllTabs(const std::vector<int>& ids, int active, callbacks{ suspend(id), restore(id) }). Then implement suspend in zepra_browser.cpp by moving the tab's document/cssEngine/layoutRoot/scriptContext out and setting pendingLoad=true with pendingUrl=url, which already reloads on select in onSelectTab (6170-6187).",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/tab_suspender.cpp",
+     "source/webCore/browser/tab_suspender.h",
+     "UI/browser/tab_manager.h"
+    ]
+   },
+   {
+    "title": "Tab overflow: tabs scroll out of view with no way to reach them (no wheel scroll, arrows or tab list)",
+    "severity": "high",
+    "evidence": "In renderTopBar (top_navigation.hpp:28-77), inactive tabs shrink to a 40px minimum. scrollOffset is computed only so the active tab stays visible (lines 43-54). Tabs left of it are skipped by `if (leftX + tabW < tabStartX) continue;`, and tabs past maxAvailableW are skipped too. No wheel handler targets the tab strip: MouseScroll in the event loop only scrolls the page, and there is no overflow chevron or 'all tabs' menu. The hit-test in handleTopBarClick (lines 190-281) duplicates the entire layout math by hand, so any visual tweak puts drawing and clicking out of sync. With about 12 or more tabs, the user can reach hidden tabs only with Ctrl+Tab.",
+    "fix": "Factor the layout into one function, `std::vector<TabRect> layoutTabStrip()`, with x, w and closeRect per tab id, used by both renderTopBar and handleTopBarClick. Add a g_tabStripScroll offset that wheel events adjust when y < TOPBAR_HEIGHT. Clamp it, and auto-scroll to keep the active tab visible only when the active tab changes. When the tabs overflow, draw a chevron button at the right end that opens a dropdown (UI/browser/dropdown.cpp) listing every tab with its favicon and title, as Safari's tab overview / Chrome's tab search does. Optionally fade the clipped edges.",
+    "size": "medium",
+    "files": [
+     "UI/browser/top_navigation.hpp",
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/dropdown.cpp"
+    ]
+   },
+   {
+    "title": "No middle-click: middle-clicking a tab doesn't close it and middle- or Ctrl-clicking a link doesn't open a background tab",
+    "severity": "high",
+    "evidence": "The mouse event loop (zepra_browser.cpp:7205-7260) handles only MouseButton::Left and MouseButton::Right. MouseButton::Middle, X1 and X2 exist in source/nxrender-cpp/input/events.h:19-26 but are ignored, so the back/forward mouse buttons do nothing either. The link-follow code (zepra_browser.cpp:6500-6509) opens a new tab only for target=\"_blank\" and ignores event.mouse.modifiers (MouseEventData::modifiers exists, events.h:102). openNewTab always activates the new tab (6092-6116). Background loading is not supported: a background tab that finishes loading throws its content away and refetches on select (5420-5425).",
+    "fix": "In the MouseDown branch, add `else if (button == Middle)`: when y < TOPBAR_HEIGHT, close the tab under the cursor using the shared layoutTabStrip(); otherwise, if findBoxAt hits a link, call openBackgroundTab(href). Map X1/X2 to goBack()/goForward(). Pass modifiers into followLinkAt so Ctrl/Cmd+click opens a background tab and Ctrl+Shift+click opens a foreground tab. Implement openBackgroundTab(url) as: push a Tab with pendingLoad=true, pendingUrl=url and title=host, without changing g_activeTabId. Insert it right after the opener, as Safari does. This reuses the existing deferred-load path in onSelectTab.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/top_navigation.hpp"
+    ]
+   },
+   {
+    "title": "No tab context menu: right-clicking a tab shows the page menu (Back/Forward/Reload)",
+    "severity": "medium",
+    "evidence": "The right-button handler (zepra_browser.cpp:7250-7258) calls g_mouseHandler.handleRightClick(x, y) wherever the click lands. MouseHandler::handleRightClick (source/webCore/browser/mouse_handler.cpp:117-121) just shows the generic page context menu. handleTopBarClick is never consulted for right clicks. So there is no Close Other Tabs, Close Tabs to the Right, Duplicate, Pin, Mute, Reload Tab, Reopen Closed Tab or Move to New Window.",
+    "fix": "Before calling handleRightClick, check `y < TOPBAR_HEIGHT` and find the tab id with layoutTabStrip(). Then fill contextMenu.items with tab actions: New Tab, Reload, Duplicate (openNewTab(tab.url)), Pin/Unpin, Mute (once audio exists), Close Tab, Close Other Tabs, Close Tabs to the Right, Reopen Closed Tab. Add ContextMenuAction enum values for them and dispatch through a callback set from zepra_browser.cpp (as onNewTab is wired at 7476-7478).",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/mouse_handler.h"
+    ]
+   },
+   {
+    "title": "Tabs cannot be dragged to reorder, and pinned tabs don't exist",
+    "severity": "medium",
+    "evidence": "handleTopBarClick (top_navigation.hpp:190-281) acts on press: it selects or closes immediately, with no press/move/release state for the strip. g_tabs is a std::vector<Tab>, and no code reorders it. Pinned-tab data structures exist but are dead: g_pinnedPages, g_shortcuts and g_recentPages (zepra_browser.cpp:4988-4990) are declared and never read or written anywhere, and zepra::Tab::setPinned (tab_manager.h:104) is unused by the live ::Tab.",
+    "fix": "Add a `struct TabDrag { int id; float startX, grabOffset; bool dragging; }` state. On left press in the strip, record it. On MouseMove past a 4px threshold, set dragging and draw the dragged tab at the mouse x. Compute the drop index from the layoutTabStrip() midpoints and std::rotate it inside g_tabs; activate the tab on release if there was no drag. For pinned tabs, add `bool pinned` to ::Tab, keep pinned tabs at the front of g_tabs, and draw them as icon-only 36px squares with no close button. Persist them with the session (see the session-restore finding). Delete the unused g_pinnedPages/g_shortcuts/g_recentPages or wire them to the start page.",
+    "size": "medium",
+    "files": [
+     "UI/browser/top_navigation.hpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "New tab page is a static logo and search pill: no favourites, frequently visited or recent sites, and decorative icons that do nothing",
+    "severity": "medium",
+    "evidence": "resources/start/index.html contains only a logo, an <input> and four <img class=\"pill-icon\"> elements (document, edit, voice, send) with no handlers or links. The placeholder reads \"Let's give your dream life. What you create today?\". style.css fixes the width (`width: 920px` at line 40, the input at 600px at line 55), so it overflows narrow windows. The built-in fallback (start_page.h:31-86) points at \"../icons/zepralogo.svg\" while index.html uses img/logo.svg. Nothing feeds bookmarks/history into the page, even though g_bookmarks and g_history exist (browser_panels.hpp:396, 412).",
+    "fix": "Make the start page data-driven. When serving zepra://start (findStartPageFile/loadStartPageHTML in start_page.h), inject a `<script>window.__zepra = {favorites:[...], frequent:[...]}</script>`, or expose a zepra://start/data.json endpoint built from g_bookmarks.all() and g_history.search(\"\",N) sorted by visitCount. Render a Safari-style grid: a Favorites row (bookmarks) and a Frequently Visited row (top history hosts), each a tile with the cached favicon (zepra://favicon/<host>) and its title. Remove the non-functional pill icons, or make send submit the search. Use max-width:920px; width:calc(100% - 32px) and a plain placeholder such as \"Search or enter website\". Optionally add a background picker using the existing wallpaper.png.",
+    "size": "medium",
+    "files": [
+     "resources/start/index.html",
+     "resources/start/style.css",
+     "UI/browser/start_page.h",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Tab titles are cut by byte count (breaking UTF-8) and stored pre-truncated, so the full title is lost",
+    "severity": "medium",
+    "evidence": "Load completion stores the title already truncated: `tab.title = loadedTitle.length() > 25 ? loadedTitle.substr(0, 25) + \"...\" : loadedTitle;` (zepra_browser.cpp:5519, and 5424 for background tabs). The renderer then truncates again by an assumed 8px per byte: `maxChars = textAvailableW / 8.0f; tTitle.substr(0, maxChars - 2) + \"..\"` (top_navigation.hpp:119-124). Byte substr splits multi-byte UTF-8 (CJK, emoji, accents), which renders garbage glyphs, and widths are wrong for proportional fonts. Titles set by script after load (document.title = ...) are never propagated: g_pageTitle is set only at 5441/5470/6195. There is also no hover tooltip with the full title.",
+    "fix": "Store the full title in Tab::title. Truncate only when drawing, with the existing fitText(title, width, 13.0f) from browser_panels.hpp, made UTF-8-safe: step back to a codepoint boundary using the same logic as Zepra::WebCore::eraseLastCharacter. Fall back to the URL host when the title is empty, not \"New Tab\". Add a document.title setter hook in the script context that updates the active Tab::title and g_pageTitle. Show a tooltip with the full title and URL after about 600ms hovering over a tab.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/top_navigation.hpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   },
+   {
+    "title": "No loading indicator on tabs, and the active tab shows the raw URL instead of the page title",
+    "severity": "medium",
+    "evidence": "renderTopBar (top_navigation.hpp:58-164) never reads tab.isLoading. The only load feedback is the reload icon becoming close.svg in renderToolbarLeft (browser_panels.hpp:967). For the active tab, `tTitle = tab.url` (top_navigation.hpp:104), so an unfocused active tab shows a long https:// string instead of the site title or host. Safari shows the host (with a padlock) in the address area and the title in the tab.",
+    "fix": "In renderTopBar, when tab.isLoading, replace the favicon with a rotating arc (gfx::circle segments driven by g_cursorBlink or a frame clock), and draw a thin progress bar along the bottom of the active pill. For the unfocused active tab, show the host (UD::hostOf(url) without www.) plus the padlock, or the title, and show the full URL only once the field has focus (already handled at lines 92-98).",
+    "size": "small",
+    "files": [
+     "UI/browser/top_navigation.hpp"
+    ]
+   },
+   {
+    "title": "Inactive tabs lose their close button once there are more than 5 tabs",
+    "severity": "low",
+    "evidence": "top_navigation.hpp:109-114: `if (tActive) showClose = true; else if (totalTabs <= 5 && tHover) showClose = true;`. The hit-test repeats this rule (lines 236-241). With 6 or more tabs, closing a background tab means selecting it first and then closing it, so two clicks plus a page restore (onSelectTab rebuilds its layout).",
+    "fix": "Always show the close button on hover when the tab is at least about 60px wide. At narrower widths, as Safari and Chrome do, replace the favicon with the close button on hover. Use the shared layoutTabStrip() closeRect so drawing and hit-testing agree.",
+    "size": "small",
+    "files": [
+     "UI/browser/top_navigation.hpp"
+    ]
+   },
+   {
+    "title": "Missing standard tab keyboard shortcuts (Ctrl/Cmd+1..9, Ctrl+PageUp/PageDown, Cmd+Shift+[ ])",
+    "severity": "medium",
+    "evidence": "handleKeyPress (zepra_browser.cpp:6780-6900) handles Ctrl+T/W/Tab/L/B/R/F/H/J/D/zoom only. Num1..Num9 and PageUp/PageDown with Ctrl are not mapped to tabs: PageUp/PageDown at 6898/6910 only scroll the page. On macOS, Cmd (`meta`) is not treated as the primary modifier for tab shortcuts.",
+    "fix": "Add a primary = (isMac ? meta : ctrl) helper and route all tab shortcuts through it. Add Ctrl+1..8 (select tab n), Ctrl+9 (last tab), Ctrl+PageDown/PageUp and Cmd+Shift+]/[ (next/previous tab), Ctrl+Shift+PageUp/PageDown (move tab left/right, reusing the reorder code), and Ctrl+Shift+T (reopen). Put these branches before the plain-ctrl ones so Shift variants are not swallowed.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Background tabs that finish loading throw away the downloaded page and fetch it again on select",
+    "severity": "medium",
+    "evidence": "In the load result loop (zepra_browser.cpp:5420-5425), when loadTab->id != g_activeTabId the code sets pendingLoad=true and pendingUrl=result.url and `continue`s, discarding result.content. onSelectTab (6170-6187) then calls onNavigate(url), which performs a full network fetch again. Every link opened in a new tab while the user stays on the current page costs two downloads, the tab switch is slow, and POST results are lost.",
+    "fix": "Keep the fetched document: add `std::string pendingContent; std::string pendingMime;` to ::Tab and store result.content there. In onSelectTab, if pendingContent is non-empty, call parseWithWebCore(pendingContent) directly with g_currentUrl set, instead of onNavigate. Longer term, move the per-tab page globals (g_document, g_layoutRoot, g_scriptContext) fully into Tab so background tabs can parse in place.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "No session restore: all tabs are lost on quit or crash",
+    "severity": "medium",
+    "evidence": "Startup always creates a single tab at g_currentUrl (zepra_browser.cpp:7543-7555), with a duplicate at 6985-6988. user_data.hpp has Settings/Bookmark/History stores but no session store, and grep finds no save/restore of tabs. Safari and every mainstream browser reopen the last session, or at least offer 'Reopen all windows from last session'.",
+    "fix": "Add a SessionStore to user_data.{hpp,cpp} using the same key=value/line format as BookmarkStore. For each tab, record id order, url, title, pinned, scrollY, and backStack/forwardStack (capped at about 50). Write <config>/session.txt on tab open/close/navigation, debounced about 2s, and at shutdown. At startup, if Settings.restoreSession is set (the default) or the last run crashed, rebuild g_tabs from it. Background tabs get pendingLoad=true so only the active one fetches. Add a 'Reopen last session' item to the start page and main menu when the setting is off.",
+    "size": "medium",
+    "files": [
+     "source/integration/user_data.hpp",
+     "source/integration/user_data.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "UI icons: loaded from hardcoded lists in two places with failures silently invisible, and the live UI uses about 20 of the 100+ SVGs",
+    "severity": "low",
+    "evidence": "The icon name list is duplicated at zepra_browser.cpp:6955-6975 and 7495-7516. Any svg(\"name.svg\") not in that list draws nothing (svg() at 4546-4549 just returns when g_icons has no entry); folder.svg, for example, is referenced (in the #if 0 block) but neither loaded nor present in resources/icons. RESOURCE_PATH is a compile-time absolute path, so an installed or relocated build finds no icons and shows a blank toolbar with no fallback; the only output is the '(not found)' cout. The bookmarks bar and panels draw letter circles instead of icons (browser_panels.hpp:938-942).",
+    "fix": "Replace both arrays with lazy loading inside svg(): on a miss, try loadIcon(name, resourceDir()/\"icons\"/name) once, cache negative results, and log a single warning. Resolve resourceDir at runtime: relative to the executable via /proc/self/exe or _NSGetExecutablePath, then the install prefix, with RESOURCE_PATH as a dev fallback. Add a CI check (a small script over UI/browser and source/integration) that every svg(\"x.svg\") literal exists in resources/icons. Delete the second, duplicated init list.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "context-menu-menus",
+  "findings": [
+   {
+    "title": "Right-click always shows the generic page menu: the link, image, video and selection menus are never used",
+    "severity": "critical",
+    "evidence": "source/integration/zepra_browser.cpp:7250-7258: the right MouseDown branch only calls g_mouseHandler.handleRightClick(x, y), and that calls ContextMenu::show(), which always builds the same list (mouse_handler.cpp:18-36: Back/Forward/Reload/Copy/Paste/Select All/Inspect/View Source). MouseHandler::handleRightClickOnLink/OnImage/OnVideo/OnSelection (mouse_handler.cpp:123-203) are never called anywhere in the repo. A user who right-clicks a link never gets Open Link in New Tab or Copy Link Address, and a user who right-clicks an image never gets Save Image or Copy Image.",
+    "fix": "In the Right MouseDown branch, hit-test before opening the menu. Call LayoutBox* b = findBoxAt(g_layoutRoot.get(), x, y) and walk up through the parents and domElement. If an ancestor isLink with an href, call handleRightClickOnLink(x, y, resolveUrl(href)). If isImage, read the img src from b->domElement and call handleRightClickOnImage. If it is a <video>, call handleRightClickOnVideo. If g_mouseHandler.getSelection().selectedText is not empty and the point is inside the selection, call handleRightClickOnSelection. If the element is a text control, use a new handleRightClickOnInput. Otherwise call handleRightClick. Better still, merge these into one MouseHandler::openContextMenu(x, y, const ContextInfo&) that builds a combined menu (link + image + selection), like Safari does.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/mouse_handler.h"
+    ]
+   },
+   {
+    "title": "Back and Forward in the context menu do nothing",
+    "severity": "critical",
+    "evidence": "zepra_browser.cpp:7463-7465 wires onNavigate as `[](int direction){ if (direction == 0) { onNavigate(g_currentUrl); } }`. MouseHandler::executeAction passes -1 or 1 (mouse_handler.cpp:283-291), so neither direction does anything. Working goBack(), goForward(), canGoBack() and canGoForward() already exist in UI/browser/browser_panels.hpp:217-235. Back and Forward are also always shown as enabled (mouse_handler.cpp:26-27).",
+    "fix": "Change the callback to `if (direction < 0) goBack(); else if (direction > 0) goForward();`. In ContextMenu::show() (or the new builder), set the items' enabled field from canGoBack() and canGoForward(), which need to be passed in or reached through a query callback. Hide Back, Forward and Reload when the menu is on a link or image, as Safari does.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/mouse_handler.cpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   },
+   {
+    "title": "Several menu items are stubs that only log: View Source, Select All, Paste, Cut",
+    "severity": "high",
+    "evidence": "mouse_handler.cpp:279-281 ViewSource just runs std::cout. Lines 268-270 SelectAll only logs. Lines 261-266 Paste reads the clipboard into a local and throws it away. Lines 334-340 Cut copies but has `// TODO: Delete the selected text`. A working paste path already exists in handleKeyPress Ctrl+V (zepra_browser.cpp:~6678-6700), covering the address bar, search, DevTools and g_scriptContext->insertText(..., \"insertFromPaste\"). Select All exists under Ctrl+A (~6870-6882). The repo has no view-source handling at all (grep finds no matches).",
+    "fix": "Move the Ctrl+V body into a function, pasteIntoFocused(const std::string&), and the Ctrl+A body into selectAllInFocus(). Add MouseHandler callbacks onPaste(insert), onSelectAll and onCut (cut deletes through g_scriptContext->insertText(\"\", \"deleteByCut\") when an editable element has focus). For View Source, open a new tab at `view-source:<g_currentUrl>`. Handle that scheme in onNavigate by fetching the cached response body (it is already kept for the Network panel, see network_recorder body_preview) or refetching it, then render it as escaped text in <pre> with monospace and line numbers. Until that is done, remove the item rather than leaving a dead control.",
+    "size": "medium",
+    "files": [
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Search for selection does not navigate, names the wrong engine, and replaces the current page",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:7479-7482: onSearch only sets g_currentUrl and g_addressInput and never calls onNavigate, so nothing loads (it also corrupts the URL state of the tab that is showing). mouse_handler.cpp:189 hard-codes the label \"Search Ketivee for ...\", but the user picks the engine in settings (UD::searchEngineById(g_settings.searchEngine) is used in top_navigation.hpp:93).",
+    "fix": "Make the callback `openNewTab(getSearchUrl(query));` so it opens a new tab next to the current one, as Safari does. Build the label from UD::searchEngineById(g_settings.searchEngine).name, for example \"Search with Google for \\\"\u2026\\\"\". Truncate by measured text width rather than by byte count (substr(0,22) can cut a UTF-8 sequence in half).",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/mouse_handler.cpp"
+    ]
+   },
+   {
+    "title": "Stale link and image URL state: an action can use the URL from an earlier menu",
+    "severity": "high",
+    "evidence": "mouse_handler.cpp keeps currentLinkUrl_, currentImageUrl_, currentVideoUrl_ and currentSelectedText_ but never clears them. OpenInNewTab (line 301) prefers currentLinkUrl_ over currentImageUrl_, and CopyLink (325-326) does the same. Once the per-type menus are wired up (finding 1), a user who right-clicks a link and then an image gets the old link from 'Open Image in New Tab' and 'Copy Image Address'. The image menu also reuses ContextMenuAction::OpenInNewTab and CopyLink, which is why this happens.",
+    "fix": "Clear all four fields at the start of every handleRightClick* and ContextMenu::show(). Add separate actions: OpenLinkInNewTab, OpenImageInNewTab, CopyLinkAddress, CopyImageAddress and CopyVideoAddress, so each uses its own URL.",
+    "size": "small",
+    "files": [
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/mouse_handler.h"
+    ]
+   },
+   {
+    "title": "Important link items are missing: New Window, Private Window, Background Tab, Download Linked File, Share",
+    "severity": "high",
+    "evidence": "Even the unused link menu (mouse_handler.cpp:127-134) only has Open in New Tab and Copy Link Address. There is no Open Link (same tab), Open Link in New Window, Open in Private Window, Download Linked File, Add Link to Bookmarks, or Copy Link Text. newTabCallback calls openNewTab(url) (zepra_browser.cpp:7476), which switches to the new tab, whereas Safari opens new tabs from links in the background. ContextMenuAction (mouse_handler.h:23-50) has none of these.",
+    "fix": "Add ContextMenuAction values OpenLink, OpenLinkInBackgroundTab, OpenLinkInNewWindow, OpenLinkInPrivateWindow, DownloadLinkedFile (wire to startDownload), BookmarkLink and CopyLinkText. Give openNewTab a `bool activate` parameter. For windows, use NXRender multi-window support if it exists. If it does not, leave the item out for this release rather than showing it disabled.",
+    "size": "medium",
+    "files": [
+     "source/webCore/browser/mouse_handler.h",
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Copy Image copies the URL, and Open Image Preview goes to a zepra://preview page that does not exist",
+    "severity": "medium",
+    "evidence": "mouse_handler.cpp:342-348: CopyImage calls copyCallback(currentImageUrl_) with the comment 'for now just copy URL', so pasting into another app gives text, not an image. Lines 353 and 375 navigate to \"zepra://preview?type=image&url=\" + url without URL-encoding it, and nothing handles zepra://preview: every zepra:// URL is treated as the start page (zepra_browser.cpp:6282-6300, tab.isStart = true; title 'New Tab'). The user lands on a blank start page.",
+    "fix": "Copy Image: decode the cached image bytes (the texture is already loaded, see LayoutBox::textureId) and put image/png on the clipboard. That needs a Clipboard::copyImage(const uint8_t*, w, h) in source/webCore/browser/clipboard.h (X11 or Wayland image/png target). Until that works, label the item 'Copy Image Address' only. Remove the Preview items, or have 'Open Image in New Tab' load the image URL directly (the renderer can show a bare image).",
+    "size": "medium",
+    "files": [
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/clipboard.h",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "No tab or address-bar context menu: right-clicking the chrome opens the page menu",
+    "severity": "high",
+    "evidence": "The Right MouseDown branch (zepra_browser.cpp:7250-7258) does not check y < TOPBAR_HEIGHT, so right-clicking a tab, the address pill, the bookmarks bar or the toolbar shows Back/Forward/Copy/Inspect. Inspect then runs findElementAt on chrome coordinates. A tab menu (New Tab, Duplicate, Pin, Mute, Close, Close Others, Close Tabs to the Right, Reopen Closed Tab) exists only in UI/browser/context_menu.cpp:139-149, which is dead code: UI/CMakeLists.txt says 'This is a source list, not a library target yet', and browser_components.h, the only file that includes it, is not included by any .cpp. The address bar has no Cut/Copy/Paste/Paste and Go, and bookmarks have no Open in New Tab/Edit/Delete.",
+    "fix": "Factor out the tab geometry loop that handleTopBarClick and renderTopBar both duplicate (UI/browser/top_navigation.hpp:190-280) into a tabAt(mx,my) helper. On right press in the top bar, open a TabMenu if the pointer is over a tab, an AddressMenu (Cut/Copy/Paste/Paste and Go/Select All) if it is over the focused address pill, and a BookmarkMenu if it is over a bookmarks-bar chip in renderBookmarksBar. Generalize ContextMenuItem to carry a std::function<void()> instead of the closed enum, so each context can supply its own actions without growing executeAction.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/top_navigation.hpp",
+     "UI/browser/browser_panels.hpp",
+     "UI/browser/context_menu.cpp"
+    ]
+   },
+   {
+    "title": "The menu is not kept on screen at the window edges",
+    "severity": "high",
+    "evidence": "MouseHandler::handleRightClick and ContextMenu::show set x and y to the raw pointer position (mouse_handler.cpp:18-21, 136-138), and nothing compares them with g_width or g_height. The render code in zepra_browser.cpp:5797-5838 draws at ctxMenu.x/y as given. A right-click near the bottom or right edge, which is common, leaves the lower items off screen and unreachable. The width is fixed at 180px (mouse_handler.h:65), so longer labels such as \"Search Ketivee for \\\"...22 chars...\\\"\" overflow the box, and shortcuts drawn at x+width-65 overlap them.",
+    "fix": "Add ContextMenu::place(float px, float py, float viewW, float viewH). It measures width as the widest label (textWidth) plus the shortcut column plus padding, clamped to 220-360px. It flips to x = px - w when px + w > viewW and to y = py - h when py + h > viewH, then clamps to an 8px margin. SelectPopup::open already flips above when there is no room (source/integration/select_popup.hpp:34-36). Call it from every handleRightClick* with g_width and g_height, through a callback or by passing the viewport in.",
+    "size": "small",
+    "files": [
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/mouse_handler.h",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "No keyboard navigation in the menu, and Escape can be swallowed by the page",
+    "severity": "medium",
+    "evidence": "handleKeyPress (zepra_browser.cpp) has no check for ctxMenu.visible near the top, unlike g_selectPopup, which takes the keys first (lines ~6620-6632). Up, Down, Enter, Home, End and type-ahead do nothing and fall through to the page, which scrolls under the open menu. Escape is handled only deep in the else-if chain (6928-6931), after the page keydown dispatch (~6651-6667), so a page that cancels Escape keeps the menu open. The Menu key and Shift+F10 do not open a context menu, so keyboard-only and accessibility users cannot reach it.",
+    "fix": "Near the top of handleKeyPress, right after the g_selectPopup block, add: if (ctxMenu.visible) { Up/Down move hoveredIndex and skip separators and disabled items; Enter/Space runs executeAction(items[hoveredIndex].action); Escape/Tab hide the menu; letters jump to the next item starting with that letter; return; }. Map KeyCode::Menu and Shift+F10 to open the menu at the focused element's box, or at the caret.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/mouse_handler.cpp"
+    ]
+   },
+   {
+    "title": "The page's contextmenu event is never fired, so sites cannot override the menu",
+    "severity": "medium",
+    "evidence": "Searching source for \"contextmenu\" and \"auxclick\" finds nothing. The right press goes straight to the browser menu (zepra_browser.cpp:7250-7258). Sites with their own menus (Google Docs/Sheets, Figma, Maps, web IDEs, games) show the browser menu on top of theirs, and preventDefault() has no effect. mousedown and mouseup for button 2 do not reach page scripts either: g_scriptContext->mouseDown is called only from the left-click handleClick path.",
+    "fix": "On right press over the page, dispatch mousedown with button=2 through g_scriptContext and then a `contextmenu` MouseEvent (cancelable, bubbling, clientX/Y = x - getSidebarOffset(), y - TOPBAR_HEIGHT) on findElementAt. Show the browser menu only if the event was not canceled. Fire mouseup and auxclick on release. Keep the Shift+right-click bypass, as Firefox does, so users can always reach the native menu.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/dom_bridge.cpp"
+    ]
+   },
+   {
+    "title": "No main app menu: no New Window, Private Window, Zoom, Find, Print, History, Extensions or About entries",
+    "severity": "high",
+    "evidence": "The live toolbar (UI/browser/browser_panels.hpp:974-986, renderToolbarRight) has only Star, Downloads and Settings. The menu.svg 'three dots' buttons appear only inside `#if 0 // Old UI` (zepra_browser.cpp:4996-5314, at 5134 and 5311), and they had no click handler there either. Nothing exposes Zoom In/Out/Reset, Find in Page, Print, Save Page As, History, Reopen Closed Tab, Private Window, Extensions (the user wants marketplace support next) or About ZepraBrowser, and there is no native menubar.",
+    "fix": "Add a 4th toolbar icon (menu.svg) in renderToolbarRight, bump kToolbarRightWidth to 4*34+12, and give it a chromeButton that toggles an AppMenu. Draw the AppMenu with the same popup renderer as the context menu (rounded panel, shadow, sections). Items: New Tab, New Window, New Private Window | Zoom \u2212/100%/+ (inline row) | Find\u2026, Print\u2026, Save Page As\u2026 | History, Downloads, Bookmarks (open the existing panels via togglePanel) | Extensions (placeholder panel for the marketplace) | Settings, About. Anchor it below the button, right-aligned, and reuse the edge clamping from the positioning finding.",
+    "size": "medium",
+    "files": [
+     "UI/browser/browser_panels.hpp",
+     "UI/browser/top_navigation.hpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Ctrl+C does nothing after a mouse drag-select, and the selection highlight disappears on release",
+    "severity": "medium",
+    "evidence": "MouseHandler::handleLeftRelease calls selection.end(), which sets active=false (mouse_handler.cpp:228-229, 89-91), and then fills selectedText. Ctrl+C (zepra_browser.cpp:6673) requires getSelection().active && !selectedText.empty(), so a normal select-then-Ctrl+C copies nothing. Only Ctrl+A, which forces active=true at ~6877, works. renderSelection also returns early when !active (mouse_handler.cpp:444), so the user cannot see what is selected when they right-click to Copy. The context-menu Copy and Copy enabled state therefore have nothing reliable to work from.",
+    "fix": "Separate 'dragging' from 'has selection': add TextSelection::dragging, and treat !selectedText.empty() as the selection. In Ctrl+C, check !selectedText.empty(). In renderSelection, draw while dragging or while selectedText is not empty, and clear it on the next left press. Use this state to enable or disable Copy, Cut and Search in the menu.",
+    "size": "small",
+    "files": [
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/mouse_handler.h",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Item enabled states ignore context: Paste, Copy and Cut are always enabled",
+    "severity": "medium",
+    "evidence": "Every item is pushed with enabled=true (mouse_handler.cpp:26-35, 191-197). Copy is offered with no selection, Paste and Cut on non-editable content, Back with no history. ContextData in the dead UI/browser/context_menu.h:36-48 has isEditable, canCopy, canPaste and canCut flags, but the live code has no equivalent. A right-click on an <input> does not focus it either (the right branch never calls g_scriptContext->focusElement), so Paste could not target it anyway.",
+    "fix": "Port the ContextData idea into ZepraBrowser::ContextMenu. Compute hasSelection, isEditable (Zepra::WebCore::isTextControl(focusableSelfOrAncestor(target)) or contenteditable), clipboardHasText (Clipboard::instance().paste() not empty, cached per open) and canGoBack/canGoForward. Disabled items already render gray and are already skipped by getItemAt. Focus the text control on right press before building an Input menu with Undo/Redo, Cut/Copy/Paste, Select All, and spelling items later.",
+    "size": "small",
+    "files": [
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/mouse_handler.h",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "The menu looks unfinished next to Safari and has dismissal gaps (no shadow or dark mode; scroll, resize, tab switch and right-click don't close or reopen it)",
+    "severity": "low",
+    "evidence": "Render code (zepra_browser.cpp:5797-5838) draws a flat 0xFAFAFA rect with 1px borders and the comment 'Draw shadow (omitted)', with no rounded corners, no icons, hard-coded light colors (ignores g_theme) and 32px rows. It duplicates ZepraBrowser::renderContextMenu (mouse_handler.cpp:389-440), which is never called. A right-click while the menu is open only hides it (7254-7255) instead of reopening it at the new point. MouseWheel (7290+), Resize (7119) and tab switching or navigation never hide it, so it floats over content that has moved. Shortcut labels use Ctrl/Alt+\u2190 even on macOS, and the \u2190 glyph may not be in the UI font.",
+    "fix": "Draw the menu with gfx::rrect radius 8, a soft shadow (two or three offset alpha rrects), g_theme colors (bg_elevated/text_primary) with dark-mode variants, 24-26px rows, a 4px inset rounded hover pill in the accent color, and optional 16px svg icons. Delete the duplicate renderContextMenu, or make it the single renderer. Hide the menu on wheel, resize, onSelectTab, onNavigate and window focus loss. On right press while it is open, rebuild it at the new point. Use \u2318/\u2325 symbols on macOS through a platform shortcut formatter.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/mouse_handler.cpp"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "shortcuts",
+  "findings": [
+   {
+    "title": "Ctrl+Shift+T opens a new tab; the reopen-closed-tab shortcut cannot run and is a TODO anyway",
+    "severity": "high",
+    "evidence": "source/integration/zepra_browser.cpp:6707-6710: the first `if (ctrl)` block runs `key == T -> onNewTab(); return;` without checking `!shift`, so Ctrl+Shift+T opens a new tab and returns. Even when that is fixed, the handler at 6783-6785 only logs \"Reopen last closed tab (TODO)\". Nothing records closed tabs: grep for closedTab or reopen finds only that TODO.",
+    "fix": "Add a `std::vector<ClosedTab{url, title, history, scrollY}>` capped at 25, filled in onCloseTab() (zepra_browser.cpp ~6127) before the tab is erased. Add reopenClosedTab(), which calls openNewTab(url) and restores the history and scroll. Guard the early Ctrl+T/W/L handlers with `!shift`. Also add a 'Reopen Closed Tab' item to the tab-strip context menu (UI/browser/context_menu.cpp:141-147).",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/context_menu.cpp"
+    ]
+   },
+   {
+    "title": "Zoom shortcuts change tab.zoomLevel, but nothing reads it, so Ctrl +/-/0 do nothing",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:6843-6869 sets `tab.zoomLevel` and only prints to stdout. grep shows zoomLevel only at the declaration (line 284) and in those three handlers. Layout and paint never use it, and nothing on screen shows the zoom level. The Help panel still advertises the shortcut (UI/browser/browser_panels.hpp:638).",
+    "fix": "Apply zoom as a device-scale factor in the layout pass: divide the viewport width by the zoom, scale the paint transform in the content draw (~line 5760), and divide hit-test coordinates in findElementAt/findBoxAt. Remember zoom per host in user_data (Safari behaviour). Show a 'Zoom 110%' pill in the navbar for 1.5s and when zoom is not 100%. Use Safari/Chrome steps (50,67,75,80,90,100,110,125,150,175,200,250,300) rather than +0.1.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/user_data.cpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   },
+   {
+    "title": "Ctrl+L and click-to-focus keep the old URL with no selection, so typing appends to it",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:6715-6719 sets `g_addressInput = g_displayUrl` when focusing the address bar. The text-entry path at 6768-6770 does `*activeInput += text`, and grep finds no select-all, caret or selection state for the address field (no g_addressSel or g_addressCaret). So Ctrl+L then typing 'github.com' gives 'https://current.site/pathgithub.com'. Ctrl+A falls through to the global handler (6873), which selects the page text instead. The address field also has no Left/Right/Home/End caret movement, no Ctrl+Backspace and no Ctrl+X/Z.",
+    "fix": "Add an AddressField struct {text, caret, selStart, selEnd}, or reuse the searchbox logic in UI/browser/searchbox.cpp:220-245, which already handles Ctrl+A/C/V/X. On focus (Ctrl+L, a click at ~6122, F6, Alt+D) select all. Typing replaces the selection. Route Ctrl+A/C/X/V and the arrow keys to the field while g_addressFocused, before the global block.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/searchbox.cpp"
+    ]
+   },
+   {
+    "title": "Ctrl+F find-in-page is only a TODO",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:6829-6831: `// Ctrl+F - Find on page (TODO: implement find bar)` and only a std::cout. There is also no Ctrl+G / Shift+Ctrl+G / F3 / Esc-to-close handling. This is one of the most-used shortcuts.",
+    "fix": "Add a FindBar component (UI/browser/find_bar.{h,cpp}) drawn under the navbar: a text field, an 'n of m' count, prev/next buttons and a close button. Search the layout text runs with ZepraBrowser::getAllText or a box walk, collect the hit rects, paint highlights in the content pass and scroll the active match into view. Handle Enter/Shift+Enter, F3/Ctrl+G and Esc in handleKeyPress before the page dispatch (as handlePanelKey does). Add Ctrl+F to the reserved list at 6663.",
+    "size": "large",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/"
+    ]
+   },
+   {
+    "title": "No central shortcut table: three ShortcutManager versions exist, none is used, and handleKeyPress is a hand-written if/else chain",
+    "severity": "medium",
+    "evidence": "source/webCore/browser/shortcut_manager.hpp (33 lines, no .cpp), source/nxrender-cpp/input/shortcut_manager.{h,cpp}, source/platform/include/input/shortcut_manager.h with two identical 288-line .cpp copies (source/platform/input and source/platform/src/input). Only source/integration/browser_components.h calls registerBrowserDefaults(), and no .cpp includes browser_components.h. zepra_browser.cpp:6609-6941 duplicates Ctrl+T, Ctrl+W and Ctrl+L (6707-6719 and again at 6779-6800, where the second copy is dead because the first returns). The two Ctrl+L copies also set different text (g_displayUrl vs g_currentUrl). Labels are hard-coded in three more places: context_menu.cpp:84-147, browser_panels.hpp:633-639 and the platform defaults.",
+    "fix": "Keep one table, the platform ShortcutManager (it already has ids, categories and registerBrowserDefaults), and delete the other two versions and the duplicate .cpp. In zepra_browser.cpp, bind each BrowserShortcuts id to a lambda (onNewTab, goBack, ...) at startup. In handleKeyPress, after the page dispatch, call `if (g_shortcuts.handleKeyEvent(...)) return;`. Mark entries `reserved` so they skip the page. Build the Help panel and the context-menu accelerator labels from the table, with platform formatting (Cmd/Option glyphs on macOS).",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/platform/include/input/shortcut_manager.h",
+     "source/platform/src/input/shortcut_manager.cpp",
+     "source/platform/input/shortcut_manager.cpp",
+     "source/webCore/browser/shortcut_manager.hpp",
+     "source/nxrender-cpp/input/shortcut_manager.cpp",
+     "source/integration/browser_components.h",
+     "UI/browser/browser_panels.hpp",
+     "UI/browser/context_menu.cpp"
+    ]
+   },
+   {
+    "title": "Standard shortcuts missing: Ctrl+1..9, Ctrl+PgUp/PgDn, Ctrl+N, Ctrl+Shift+N, Ctrl+P, Ctrl+U, Ctrl+S, Ctrl+K/E, Alt+Home, F6/Alt+D, Ctrl+Shift+W, Ctrl+Shift+Delete",
+    "severity": "medium",
+    "evidence": "None of these appear in handleKeyPress (zepra_browser.cpp:6670-6941). The context menu still shows 'Ctrl+S', 'Ctrl+P' and 'Ctrl+U' accelerators (UI/browser/context_menu.cpp:86-89), and the platform defaults register Print/Save/ViewSource, but no handler exists for them.",
+    "fix": "Add table entries. Ctrl+1..8 selects tab N, and Ctrl+9 selects the last tab (onSelectTab(g_tabs[i].id)). Ctrl+PgUp/PgDn work like Ctrl+Shift+Tab/Ctrl+Tab. Alt+Home goes to the home page. F6, Alt+D and Ctrl+K/E focus the address bar (or search). Ctrl+U opens a 'view-source:' tab that shows the raw response. Ctrl+N/Ctrl+Shift+N open a window or a private window; until multi-window exists, map Ctrl+Shift+N to a private tab with no history or cookies saved. Ctrl+P and Ctrl+S: hide their menu labels until implemented, rather than advertising dead keys.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/context_menu.cpp"
+    ]
+   },
+   {
+    "title": "F11 fullscreen is only a TODO",
+    "severity": "medium",
+    "evidence": "zepra_browser.cpp:6870-6872: `// F11 - Toggle fullscreen (TODO: implement with NXRender)` and only a std::cout. Only the media player has fullscreen (g_mediaControls.fullscreenActive(), line 7130). macOS Ctrl+Cmd+F is also absent.",
+    "fix": "Add NXRender::Window::setFullscreen(bool): _NET_WM_STATE_FULLSCREEN on X11 (linux_x11.cpp), xdg_toplevel_set_fullscreen on Wayland, toggleFullScreen: in macos_cocoa.mm, and a SetWindowLong/monitor rect on windows_wgl.cpp. In browser fullscreen, hide the topbar (TOPBAR_HEIGHT -> 0) and reveal it when the mouse is near the top. Esc or F11 exits. Map F11, plus Ctrl+Cmd+F on macOS.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/nxrender-cpp/platform/linux_x11.cpp",
+     "source/nxrender-cpp/platform/linux_wayland.cpp",
+     "source/nxrender-cpp/platform/macos_cocoa.mm",
+     "source/nxrender-cpp/platform/windows_wgl.cpp"
+    ]
+   },
+   {
+    "title": "macOS sets ctrl for Command, so Command shortcuts work, but pages see ctrlKey, real Control is mixed up with Command, and Safari's own keys are missing",
+    "severity": "medium",
+    "evidence": "source/nxrender-cpp/platform/macos_cocoa.mm:114-120: `m.ctrl = (flags & Control) != 0 || m.meta;`. domKeyFor (source/integration/page_keys.cpp:76-80) then sends ctrlKey=true and metaKey=true for every Cmd press, which breaks web apps that check `e.metaKey && !e.ctrlKey` on Mac (Docs, Figma, VS Code web). A real Control press (Ctrl+Tab, emacs Ctrl+A/E in fields) fires the same browser shortcuts as Cmd. The app menu binds Cmd+H to Hide (macos_cocoa.mm:467), while Safari uses Cmd+Y for History. Cmd+[ / Cmd+] back/forward, Cmd+Shift+[ / ] tab switching, Cmd+Option+I, Cmd+, (settings), Cmd+Shift+\\ (tab overview) and Cmd+Left/Right are all missing. Alt(Option)+Left/Right is taken for back/forward at zepra_browser.cpp:6641, but on Mac that is word-jump in text fields.",
+    "fix": "Stop putting meta into ctrl in mapModifiers. Add a `primary` modifier (meta on macOS, ctrl elsewhere) to NXRender::Modifiers. Write the shortcut table against `primary`, with per-platform overrides: macOS Cmd+[ ] for back/forward and no Option+arrows, Cmd+Y for History, Cmd+, for Settings, Cmd+Shift+[ ] for tabs. Populate a real NSMenu (File/Edit/View/History/Bookmarks/Window) from the same table, so key equivalents and menu labels match.",
+    "size": "medium",
+    "files": [
+     "source/nxrender-cpp/platform/macos_cocoa.mm",
+     "source/integration/page_keys.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Ctrl+= / Ctrl+- / Ctrl+digit and Alt+letter type characters into the focused address or search field",
+    "severity": "medium",
+    "evidence": "X11 keeps printable text when Ctrl is held and only drops control characters (linux_x11.cpp:253-255), so Ctrl+= arrives with text \"=\". In handleKeyPress, the activeInput branch (zepra_browser.cpp:6768-6770) appends any non-empty text without checking ctrl or alt, then the global block also runs zoom. Result: Ctrl+= while editing the URL adds '=' and zooms. Ctrl+1 will add '1' once tab switching exists. Separately, X11 maps both XK_equal and XK_plus to KeyCode::Equals (linux_x11.cpp:499), so KeyCode::Plus only ever comes from the numpad.",
+    "fix": "In handleKeyPress, skip text insertion when `ctrl || meta`, and when alt on Windows/Linux. Insert text only for unmodified or Shift-only keys. Better still, run the shortcut table before the field-typing step so a matched shortcut consumes the key.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/nxrender-cpp/platform/linux_x11.cpp"
+    ]
+   },
+   {
+    "title": "Pages can cancel browser-critical shortcuts, and the reserved list is too short",
+    "severity": "medium",
+    "evidence": "zepra_browser.cpp:6663-6666 reserves only Ctrl+T, Ctrl+W, Ctrl+Tab, F12 and Ctrl+Shift+I. A page that calls preventDefault on keydown therefore blocks Ctrl+L, Ctrl+Shift+Tab (shift is not checked but Tab is covered), Ctrl+PgUp/PgDn, Ctrl+N/Shift+N, F11, Ctrl+Shift+T and Esc-to-exit-fullscreen. Chrome and Safari never let content cancel these. Conversely, Alt+Left/Right (6641) is taken before the page ever sees it, so web apps cannot use Alt+arrows even inside a focused text field.",
+    "fix": "Add a `reserved` flag to the shortcut table. Reserved entries (new/close/switch tab, reopen tab, new window/private window, quit, fullscreen exit) run before g_scriptContext->keyDown. Everything else runs after the page and only when !result.canceled. Move Alt+Left/Right after the page dispatch and skip it when a page text control is focused (Zepra::WebCore::isTextControl(pageFocusedElement())).",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Keyboard scrolling is incomplete: no arrow keys, Space scrolls 100px, Home/End need Ctrl, and Shift+Space runs after the page",
+    "severity": "medium",
+    "evidence": "zepra_browser.cpp:6885-6927: Space moves only \u00b1100px, where browsers move about one viewport. There is no KeyCode::Up/Down/Left/Right scrolling anywhere (grep finds none). Plain Home/End do nothing because they require ctrl (6915, 6920). PageDown uses g_height-100 while the clamp uses pageViewportHeight(). Scrolling ignores nested scroll containers and the focused scroller.",
+    "fix": "Add a scrollActiveTab(dy) helper: arrows \u00b140px, Space/PageDown about 0.875\u00d7pageViewportHeight(), Shift+Space reversed, plain Home/End jump to top or bottom. Run it only when the page did not cancel the key and no text control is focused. Route it to the scroll container under the last click if one exists. Add smooth animation, interpolated in the frame loop.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Esc does not stop page loading, and the address bar's Esc clears the field instead of restoring the URL",
+    "severity": "low",
+    "evidence": "zepra_browser.cpp:6763-6766: Escape in the address bar sets `*activeInput = \"\"` and drops focus, so the user loses the URL text rather than getting the current URL back (Safari/Chrome revert). The global Escape (6928-6939) closes the context menu and DevTools but never stops a load, even though g_isLoading exists (line 369) and the toolbar already turns refresh into stop (5240).",
+    "fix": "Address-bar Esc: first press reverts g_addressInput to g_displayUrl and selects all; second press drops focus. Global Esc while g_isLoading: call a stopLoading() that cancels the NXNet request for the active tab (the same path as the stop button's click handler) and clears isLoading.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Ctrl+Shift+R hard reload is the same as a normal reload, and its branch is dead",
+    "severity": "low",
+    "evidence": "zepra_browser.cpp:6810 `key == F5 || (ctrl && key == R)` matches before the `ctrl && shift && R` branch at 6816, so the hard-refresh branch never runs. Both just call onNavigate(g_currentUrl), which also pushes a new history entry instead of reloading in place and drops the scroll position. Ctrl+F5 and Shift+F5 are not handled.",
+    "fix": "Add reload(bool bypassCache): reload the current history entry without pushing a new one, keep scrollY for a normal reload, and for hard reload pass a no-cache flag to the NXNet fetch (Cache-Control: no-cache and skip the HTTP cache). Order the checks so shift variants come first.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Shortcuts fire on key auto-repeat (holding Ctrl+T or Ctrl+W opens or closes many tabs)",
+    "severity": "low",
+    "evidence": "handleKeyPress receives `repeat` (zepra_browser.cpp:6610) but only passes it to the DOM. None of the shortcut branches check it, so holding Ctrl+W closes every tab quickly and holding Ctrl+T opens dozens.",
+    "fix": "In the shortcut table, mark non-repeating actions (tab open/close, reopen, bookmark, devtools toggle, fullscreen) and skip them when `repeat` is true. Allow repeat for zoom, Ctrl+Tab and scrolling.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Ctrl+C/Ctrl+V ignore the focused field in places; there is no Ctrl+X or Ctrl+Z, and Ctrl+A in a page field selects the whole page",
+    "severity": "low",
+    "evidence": "zepra_browser.cpp:6671-6678: Ctrl+C always copies the mouse selection and returns, even when the address bar is focused, so the URL cannot be copied with the keyboard. Ctrl+X and Ctrl+Z/Shift+Z have no browser handling for the address or search fields. Ctrl+A (6873-6883) builds a full-window 'selection' of all the page text even when a scripted page's text control is focused but did not consume the key.",
+    "fix": "Dispatch clipboard and editing keys by focus owner: address field (with the selection model from the address-field finding), panel field, DevTools field, page text control (forward to the script context as execCommand-like edits), and only otherwise the page selection. Give the address and search fields a small undo stack.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "dialogs-popups-permissions",
+  "findings": [
+   {
+    "title": "confirm() and prompt() are silently auto-answered: confirm always returns true, prompt returns the default value",
+    "severity": "critical",
+    "evidence": "source/webCore/scripting/script_context.cpp:721-729: `bool ScriptContext::confirm(...) { if (confirmHandler_) return confirmHandler_(message); return true; }` and prompt returns defaultValue. The shell never calls setConfirmHandler/setPromptHandler (they exist at script_context.hpp:453,458 but have no callers; grep finds only zepraScript/browser/window.cpp's unrelated Window class). zepra_browser.cpp:2361-2366 wires only setAlertHandler. Result: 'Delete this item? [OK/Cancel]' on any site deletes without asking the user; prompt() inputs come back empty or default. g_alertIsConfirm (zepra_browser.cpp:375) is set but never read, and g_alertResult is commented out (line 376).",
+    "fix": "Make the JS call actually block on a modal. The engine is synchronous, so do what WebKit does: inside confirmHandler_/promptHandler_, run a nested UI loop (pump NXRender events and draw frames, but no page tasks for this tab) until the dialog closes, then return the result. Add a DialogState struct {kind Alert|Confirm|Prompt, message, origin, input buffer, result, done} in place of the g_alert* globals. Wire setConfirmHandler/setPromptHandler next to setAlertHandler in the commit path (zepra_browser.cpp ~2362). Extend the overlay at ~5845 with Cancel/OK buttons and a text field for prompt that reuses the existing field editing code. Esc means Cancel/null and Enter means OK.",
+    "size": "medium",
+    "files": [
+     "source/webCore/scripting/script_context.cpp",
+     "source/webCore/scripting/script_context.hpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "alert() does not block: the script keeps running, and later alerts overwrite earlier ones",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:2362-2366: the alert handler only sets g_alertMessage/g_alertVisible and returns at once, so `alert('a'); alert('b'); location='/x'` shows only 'b', then navigates away while the dialog is still up. There is no queue and no way to stop a page that loops on alerts. The dialog is not cleared on navigation or tab change: g_alertVisible appears only at lines 373, 2365, 5845, 6520 and 6613, and openNewTab (6092) and onNavigate never reset it.",
+    "fix": "Use the same nested modal loop as for confirm/prompt so alert returns only after the user dismisses it. After 3 or more dialogs from one page in a short time, add a Safari/Chrome-style 'Prevent this page from creating more dialogs' checkbox (store a per-document flag on the ScriptContext so later alert/confirm/prompt calls return at once). Clear the dialog state in onNavigate, closeTab and tab switching.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/scripting/script_context.cpp"
+    ]
+   },
+   {
+    "title": "Dialog is window-modal, can be spoofed, and closes on any click anywhere",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:5847 draws the backdrop over the whole window (0,0,g_width,g_height), which also blocks the tab strip and address bar. The title says 'Zepra Browser' (line 5862) instead of the page origin, so a page can pass off its text as a browser message (phishing). handleClick (6520-6523) closes the dialog on a click anywhere, even the backdrop, so the OK button is decorative. The mouse-down path (~7240, g_mouseHandler.handleLeftClick, :active state) and the wheel path (~7290) are not blocked, so the page behind still gets mousedown events and scrolls. Word wrap at 5866-5876 ignores '\\n' and the height (5851) has no cap, so a long message draws off screen.",
+    "fix": "Limit the backdrop to the content rect of the dialog's own tab (contentX/contentY), leaving the tab strip, address bar and other tabs usable, with a per-Tab pendingDialog. Draw the heading as '<origin> says' (Safari: 'The page at example.com says'). Close only on button hits or Enter/Esc, and treat a backdrop click as a no-op. Return early in the MouseDown, MouseWheel and right-click branches of handleNXEvent while a dialog is open. Split lines on '\\n', cap the height at about 60% of the viewport, and scroll or clip the message.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "window.open is missing, and there is no popup blocker or user-gesture tracking",
+    "severity": "high",
+    "evidence": "There is no window.open binding anywhere: grep finds only document.open (dom_bindings.cpp:2234) and XHR open. script_context.cpp:1708 sets window.opener = null and window.closed = false only. Sites that use window.open (OAuth sign-in with Google/GitHub/Apple, 'share' buttons, payment popups) throw TypeError and break. Script-driven form.submit() with target=_blank opens a foreground tab with no gesture check (zepra_browser.cpp:2334/2341 -> 5596 openNewTab). No userActivation or transient-activation concept exists (grep finds only the Event.isTrusted accessor).",
+    "fix": "Add transient user activation: set a timestamp on the ScriptContext when trusted click/keydown/pointerup events are dispatched (fireLinkEvents/handleClick dispatch path), valid for about 1s and consumed by popup opening. Implement window.open(url, target, features) in setupWindowGlobals. With activation, queue a PendingScriptNavigation{newTab=true, opener tab id} handled where g_pendingSubmission is (5592). Without activation, block it and show a 'Popup blocked' address-bar badge with 'Allow popups from <site>' (store this in storage/site_settings). Return a WindowProxy stub with closed/close()/focus()/location and postMessage, which OAuth flows need. Apply the same gesture gate to target=_blank form submits and anchor.click() from script.",
+    "size": "large",
+    "files": [
+     "source/webCore/scripting/script_context.cpp",
+     "source/integration/zepra_browser.cpp",
+     "source/storage/src/site_settings.cpp"
+    ]
+   },
+   {
+    "title": "No certificate-error interstitial: TLS failures show the same raw 'SSL handshake failed' text as any network error",
+    "severity": "high",
+    "evidence": "source/NXNet/networking/http_client.cpp:518-521 turns every failed handshake into the string 'SSL handshake failed' and drops the detailed CertVerifyResult that ssl_context.cpp:510-535 computes (SELF_SIGNED, UNTRUSTED_ROOT, EXPIRED, hostname mismatch). zepra_browser.cpp:5680-5684 draws three lines of plain text ('Failed to load page' / 'Error: ...' / 'URL: ...'). There is no explanation, no 'Go back' and no 'view certificate', so users cannot tell an attack from a network problem.",
+    "fix": "Carry a structured error out of HttpClient::send (an errorCode enum plus CertVerifyResult and the peer certificate's subject, issuer and expiry from SSLSocket) into HttpResponse and PageLoadResult. Add an internal zepra://error page (or a native panel drawn in the error branch at 5680) with variants for DNS, connection refused, timeout, TLS cert (red, Safari-style 'This connection is not private') and HTTP 5xx. Give it Back/Reload buttons and, for cert errors only, 'Show details' plus a guarded 'visit this website' that adds a per-host, per-session exception. Never allow that exception for HSTS hosts.",
+    "size": "medium",
+    "files": [
+     "source/NXNet/networking/http_client.cpp",
+     "source/NXNet/networking/ssl_context.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Account auth and the legacy HTTP client turn off TLS verification",
+    "severity": "high",
+    "evidence": "source/platform/src/auth/zepra_auth.cpp:125 and source/platform/auth/zepra_auth.cpp:76: `config.verify_ssl = false; // Match previous behavior`. zepra_auth.cpp is compiled into the app (CMakeLists.txt:236,283,327), so Zepra account sign-in traffic accepts any certificate (a man-in-the-middle can steal credentials). zepra_browser.cpp:555 createClient() also uses verify_ssl=false; it is marked [[maybe_unused]] but is a trap. source/NXNet/networking/resource_loader.cpp:76-77 sets CURLOPT_SSL_VERIFYPEER/VERIFYHOST to 0 and is in NXNet's CMakeLists:21.",
+    "fix": "Set verify_ssl = true in both zepra_auth.cpp files and in createClient (or delete createClient). Remove the VERIFYPEER=0 lines from resource_loader.cpp, or remove that file from the build if nothing uses it. Add a CI grep that fails on 'verify_ssl = false' or 'VERIFYPEER, 0'.",
+    "size": "small",
+    "files": [
+     "source/platform/src/auth/zepra_auth.cpp",
+     "source/platform/auth/zepra_auth.cpp",
+     "source/integration/zepra_browser.cpp",
+     "source/NXNet/networking/resource_loader.cpp"
+    ]
+   },
+   {
+    "title": "Downloads start with no prompt and no dangerous-file warning, even when a script starts them",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:5403-5416: a result marked download (from 6402, where isDownloadResponse is true for any non-renderable MIME type) is written straight to disk by g_downloads.saveResponse, and the Downloads panel opens. onNavigate (6274-6278) downloads any URL ending in .exe/.msi/.dmg/.deb/.appimage etc. (downloads.cpp:224-236). Script navigation (g_pendingScriptNavigation, 5600-5604) and meta refresh reach the same path, so any page can drop executables into ~/Downloads with no user action (drive-by download). Nothing limits several automatic downloads per site.",
+    "fix": "In the result.download branch, gate on user activation: script- or redirect-initiated downloads without a gesture get a bar asking 'example.com wants to download file.zip (12 MB) \u2014 Allow / Cancel'. For executable or script types (.exe .msi .dmg .pkg .deb .rpm .appimage .sh .bat .jar), always show a 'This type of file can harm your computer \u2014 Keep / Discard' row in the Downloads panel and keep the file as a .part until the user confirms. Add a per-site 'multiple automatic downloads' permission in site_settings. Optional: a Settings 'Ask where to save each file' toggle.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/downloads.cpp",
+     "UI/browser/browser_panels.cpp"
+    ]
+   },
+   {
+    "title": "No beforeunload: closing a tab or navigating away throws away unsaved form or editor work without a warning",
+    "severity": "medium",
+    "evidence": "grep for 'beforeunload|unload|pagehide' in zepra_browser.cpp and script_context.cpp finds nothing. Close-tab, onNavigate, openNewTab (6092-6115, which sets g_scriptContext = nullptr) and window close drop the page at once. Gmail, Google Docs, CMS editors and checkout forms rely on beforeunload to stop accidental data loss.",
+    "fix": "Before any user-initiated navigation, reload, tab close or app quit, dispatch a cancelable 'beforeunload' event on window via DOMBindings (honour preventDefault() and a non-empty returnValue) only if the page registered a listener and had sticky user activation. If it is cancelled, show the tab-modal dialog 'This page is asking you to confirm that you want to leave \u2014 Leave / Stay' (fixed text, not page text). Then fire pagehide/unload without a prompt. Hook in onNavigate (before saveActiveTabState), the close-tab handler and the window-close event in handleNXEvent.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/scripting/dom_bindings.cpp"
+    ]
+   },
+   {
+    "title": "No permission system is wired up: Notification, geolocation, camera/microphone and the Permissions API are missing, and the existing PermissionManager is dead code",
+    "severity": "medium",
+    "evidence": "script_context.cpp:858-863 makes navigator a plain object with only userAgent/platform/language; there is no Notification constructor, navigator.geolocation, navigator.permissions or mediaDevices (grep across webCore/scripting finds none). source/storage/src/permission_manager.cpp and site_settings.cpp implement grant/deny/'prompt' state (permission_manager.cpp:228), and content_policy.hpp:106-109 plans notification limits, but nothing in source/integration or UI/browser references PermissionManager or SiteSettings. Feature detection on sites fails ('Notification' in window is false), and if an API is added later there is no prompt UI to gate it.",
+    "fix": "Phase 1 for release: install spec-shaped stubs that fail closed so sites degrade cleanly: Notification.permission='denied' and requestPermission() resolving 'denied'; navigator.permissions.query resolving {state:'denied'}; geolocation.getCurrentPosition calling its error callback with PERMISSION_DENIED. Phase 2: one permission prompt anchored under the address bar ('example.com wants to: Show notifications \u2014 Allow / Don't Allow'), backed by storage::PermissionManager (persisted per origin), requiring a secure context and a user gesture. Show a site-info popover from the lock icon to view or revoke permissions. Map Notification to desktop notifications through the platform layer.",
+    "size": "large",
+    "files": [
+     "source/webCore/scripting/script_context.cpp",
+     "source/storage/src/permission_manager.cpp",
+     "source/storage/src/site_settings.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "No HTTP authentication (401/407) prompt",
+    "severity": "medium",
+    "evidence": "grep for '401|WWW-Authenticate|Authorization' in source/NXNet/networking/http_client.cpp and source/integration/*.cpp finds nothing. A 401 response's body (often empty or 'Unauthorized') is shown as the page, so routers, intranet sites, staging servers and Jenkins-style tools that use Basic/Digest auth cannot be opened.",
+    "fix": "In the page-load worker (where resp.statusCode is known, ~6380), on 401 with WWW-Authenticate: Basic/Digest, post an AuthChallenge{tabId, url, realm, scheme} to the main thread instead of a normal result. Show a tab-modal sheet 'Log in to <host> \u2014 realm' with username/password fields and Cancel/Log In, plus a warning when the connection is plain http. Retry with an Authorization header and cache credentials per (origin, realm) for the session. Optionally offer to save them to the password store in user_data. Digest can come later; Basic covers most cases.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/NXNet/networking/http_client.cpp"
+    ]
+   },
+   {
+    "title": "<dialog>.showModal() and form method=dialog do nothing",
+    "severity": "medium",
+    "evidence": "dom_bindings.cpp:4106: `if (plan.method == \"dialog\") return;   // closes a <dialog>: there are none yet`. html_dialog_element.hpp:156 declares showModal(), but it is not exposed through the bindings (only the reflected 'open' attribute at dom_bindings.cpp:1651). Modern sites now use the native <dialog> for cookie banners, login and confirm modals, so these either never appear or cannot be closed.",
+    "fix": "Bind HTMLDialogElement.show/showModal/close/returnValue in dom_bindings. showModal puts the element in a top-layer list that the layout bridge paints last, centred with a ::backdrop. It makes the rest of the document inert for hit-testing in findElementAt, and Esc fires 'cancel' then 'close'. Make form method=dialog set returnValue and call close().",
+    "size": "medium",
+    "files": [
+     "source/webCore/scripting/dom_bindings.cpp",
+     "source/webCore/html/html_dialog_element.hpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Fullscreen API always rejects, so the video fullscreen button on most players fails",
+    "severity": "medium",
+    "evidence": "script_context.cpp:1751: `E.requestFullscreen = function () { return Promise.reject(new TypeError('Fullscreen is not supported')); }`, and document.fullscreenEnabled = false (1732). Fullscreen buttons on YouTube/Vimeo-style players and in web games do nothing. There is also no 'Press Esc to exit full screen' notice, which is needed for anti-spoofing once the API works.",
+    "fix": "Implement requestFullscreen with a user-activation check. The shell hides the top bar and sidebar, sizes the content rect to the window (NXRender window fullscreen) and fires fullscreenchange. Show a 2-second '<origin> is now full screen \u2014 press Esc to exit' toast. Esc in handleKeyPress always exits and cannot be overridden by the page.",
+    "size": "medium",
+    "files": [
+     "source/webCore/scripting/script_context.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Script navigation and popups are never attributed to an origin or a gesture, so a page can redirect or open tabs in a loop with nothing to stop it",
+    "severity": "medium",
+    "evidence": "zepra_browser.cpp:5592-5604 handles g_pendingSubmission/g_pendingScriptNavigation every frame with no throttle. A page doing setInterval(()=>form.submit()) with target=_blank opens a new foreground tab every few frames (openNewTab also switches g_activeTabId at 6102). There is no per-tab limit and no 'This site is trying to open multiple tabs' notice.",
+    "fix": "Add a per-tab rate limiter (for example at most one script-initiated new tab per user activation, and at most 200 script navigations per 10s, as Chromium does). Show blocked attempts in the same popup-blocked badge as the window.open fix. Open background tabs for non-gesture target=_blank links instead of switching focus.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "The modal dialog has no accessibility or keyboard focus model",
+    "severity": "low",
+    "evidence": "zepra_browser.cpp:6612-6618 treats only Enter/Escape and swallows every other key (so there is no Tab between buttons and no Cmd/Ctrl+W to close the tab). The overlay (5845-5885) is drawn immediate-mode, with no a11y role even though NXRender has AccessibleRole::Alert (source/nxrender-cpp/accessibility/a11y_bridge.cpp:126). There is no default-button focus ring.",
+    "fix": "When the dialog is rebuilt, expose it through the a11y bridge with role alertdialog, message as the description, and focusable buttons. Support Tab/Shift+Tab to move between buttons, Space to activate, and keep browser shortcuts (close tab, switch tab) working since the dialog becomes tab-modal.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/nxrender-cpp/accessibility/a11y_bridge.cpp"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "media-pip-bgplay",
+  "findings": [
+   {
+    "title": "Picture-in-picture closes as soon as you switch tabs, so it is only a small player inside the same tab",
+    "severity": "critical",
+    "evidence": "PiP is a single pointer `pip_` in Controls (UI/browser/media_controls.hpp:121). `mediaFrameStart()` (source/integration/zepra_browser.cpp:4518-4522) passes `g_scriptContext->media()` of the ACTIVE tab to `Controls::beginFrame`. When the registry changes it calls `reset()` (media_controls.cpp:120-123), which clears `pip_` (line 141). `onSelectTab` (zepra_browser.cpp:6165+) and `openNewTab` (6092) swap `g_scriptContext`, so changing tabs or pressing Cmd+T closes PiP. `paintOverlays` (zepra_browser.cpp:5794) only ever draws the active tab's overlay. Safari's main reason for PiP (keep watching while you browse elsewhere) does not work.",
+    "fix": "Move PiP ownership out of the per-page Controls into a browser-level `PipManager` (new file UI/browser/pip_manager.{hpp,cpp}). Each entry holds {tabId, DOMElement*, MediaRegistry*, rect}. `beginFrame` must stop calling reset() for PiP state; only fullscreen/hover should reset. In `render()`, after `paintOverlays`, call `g_pip.paint(painter)`, which loops over all entries and calls `MediaRegistry::find()` + `MediaPlayer::update()` for registries of background tabs (look them up in `g_tabs[i].scriptContext->media()`). Drop an entry in `onCloseTab` and on navigation of its tab. Hit-testing for PiP windows must run before page and media hit tests in the MouseDown/Move handlers (zepra_browser.cpp:7160-7166).",
+    "size": "large",
+    "files": [
+     "UI/browser/media_controls.hpp",
+     "UI/browser/media_controls.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Only one PiP at a time, fixed in the bottom-right corner, cannot be dragged or resized, and lives inside the browser window",
+    "severity": "high",
+    "evidence": "`Controls::togglePip` (media_controls.cpp:211-215) replaces `pip_`, so opening a second video closes the first. `paintOverlays` (media_controls.cpp:534-570) hard-codes `x = W - pw - 18, y = H - ph - 18` and `pw = min(360, W*0.4)`. There is no drag or resize handling in `Controls::mouse` (580+). The overlay is drawn into the main window, so it disappears when the window is minimised or covered. The owner explicitly asked for multiple PiP windows.",
+    "fix": "In the PipManager above, keep a `std::vector<PipWindow>` with per-window rect, z-order and corner snapping: drag on Part::Surface moves it, a 12px corner handle resizes it with the aspect ratio kept, and on release it snaps to the nearest corner. Stack new windows upward from the bottom-right. Phase 2 (Safari parity): render each PiP into its own always-on-top borderless NXRender platform window (add `Platform::createChildWindow(alwaysOnTop)` in source/nxrender-cpp) so it survives minimising.",
+    "size": "large",
+    "files": [
+     "UI/browser/media_controls.cpp",
+     "UI/browser/media_controls.hpp",
+     "source/nxrender-cpp/nxrender.cpp"
+    ]
+   },
+   {
+    "title": "requestPictureInPicture() always rejects and the PiP API is missing, so sites with their own player (YouTube, Vimeo, most news sites) can never enter PiP",
+    "severity": "high",
+    "evidence": "source/webCore/scripting/media_bindings.cpp:565-567 always returns `Promise.reject(new DOMException('Picture-in-Picture is not available for this page','NotSupportedError'))`. `document.pictureInPictureEnabled`, `document.pictureInPictureElement`, `document.exitPictureInPicture` and `PictureInPictureWindow` are not defined anywhere (grep finds nothing). The native PiP button only shows when the element has the `controls` attribute and the bar is at least 380px wide (media_controls.cpp:397). Custom-control players never set `controls`, so users of those sites have no PiP at all.",
+    "fix": "Add a native `N.call(el,'requestPip')` in MediaRegistry::installNatives that calls a browser callback (`MediaRegistry::setPipHandler(std::function<bool(DOMElement*)>)`), wired in zepra_browser.cpp to PipManager::open. Resolve with a `PictureInPictureWindow {width,height,onresize}`. Reject with NotAllowedError when there is no transient user activation or `disablePictureInPicture` is set. Define `document.pictureInPictureEnabled = true`, a `pictureInPictureElement` getter, and `exitPictureInPicture()`. Dispatch `enterpictureinpicture`/`leavepictureinpicture` as already done in togglePip.",
+    "size": "medium",
+    "files": [
+     "source/webCore/scripting/media_bindings.cpp",
+     "source/webCore/scripting/media_bindings.hpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Right-clicking a video shows the generic menu: the video menu exists but is never used, and has no PiP, Loop, Mute or Show Controls items",
+    "severity": "high",
+    "evidence": "`MouseHandler::handleRightClickOnVideo` (source/webCore/browser/mouse_handler.cpp:161-174) builds 'Open Video in New Tab / Download Video / Copy Video Address'. The only right-click path, zepra_browser.cpp:7257, calls `g_mouseHandler.handleRightClick(x, y)` (mouse_handler.cpp:117-121), which shows the default menu without checking what is under the mouse. `ContextMenuAction` (mouse_handler.h:23-49) has no PiP, Loop, Mute, Show Controls, Play/Pause or Fullscreen entries. Safari's video right-click menu is the main way people find PiP.",
+    "fix": "At zepra_browser.cpp:7257, do `findElementAt(g_layoutRoot.get(), x, y)`, walk up to a <video>/<audio>, and call `handleRightClickOnVideo(x, y, currentSrc)`. Add actions `TogglePlay`, `ToggleMute`, `ToggleLoop`, `ToggleControls`, `EnterPictureInPicture`, `EnterFullScreen` to the enum, with checkmarks reflecting state through `MediaRegistry::find(el)`. Handle them in the context-menu action dispatch near zepra_browser.cpp:6526-6530 by calling new public `Controls::togglePip/toggleFullscreen` (make them public) or PipManager. Hide PiP when `disablepictureinpicture` is set.",
+    "size": "small",
+    "files": [
+     "source/webCore/browser/mouse_handler.cpp",
+     "source/webCore/browser/mouse_handler.h",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Tab suspender reinterpret_casts the browser's ::Tab to an unrelated zepra::Tab class and writes into it (memory corruption, can kill background tabs that are playing)",
+    "severity": "critical",
+    "evidence": "zepra_browser.cpp:5374-5380: `tabPtrs.push_back(reinterpret_cast<ZepraBrowser::Tab*>(&tab));` then `g_tabSuspender.checkAllTabs(tabPtrs, g_activeTabId)` every 60 frames. TabSuspender works on `zepra::Tab` (UI/browser/tab_manager.h:68, which has `isSuspended_` and `String pageContent` at different offsets). After 10s/30s in the background, `transitionToSleep`/`transitionToLightSleep` (source/webCore/browser/tab_suspender.cpp:55-80) call `tab->setSuspended(true)` and `tab->pageContent.clear(); shrink_to_fit()` on the wrong layout, which is undefined behaviour that can corrupt the background Tab (including the unique_ptr<ScriptContext> that owns the playing MediaPlayer). The video and audio detectors are stubbed to always return false (zepra_browser.cpp:7486-7487), so the 60-minute grace for media tabs (tab_suspender.h:82-83) never applies.",
+    "fix": "Make TabSuspender take an interface or callbacks: `checkAllTabs(const std::vector<TabInfo>&)` where `TabInfo{int id; bool active; bool audible; bool hasVideo;}`, and give it a `std::function<void(int id, TabSuspendState)> onTransition` that zepra_browser.cpp implements on its own `::Tab` (for example drop `scriptContext` only in DEEP_SLEEP). Implement the detectors with a helper `tabIsAudible(int tabId)` that looks at `tab.scriptContext->media()->elements()` for any `!paused() && !muted() && volume()>0`. Never suspend an audible tab or a tab that has a PiP window open.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/tab_suspender.cpp",
+     "source/webCore/browser/tab_suspender.h"
+    ]
+   },
+   {
+    "title": "Background tabs: audio keeps playing but ended, loop and timeupdate events never fire, so playlists stop and looping clips play once",
+    "severity": "high",
+    "evidence": "A background tab's ScriptContext is parked in `Tab::scriptContext` (zepra_browser.cpp:6083) and is never ticked, so `MediaRegistry::pump()` (script_context.cpp:577) and `MediaPlayer::update()` do not run. The worker thread keeps feeding audio (player.cpp:369-374 even says a background tab doesn't call update()), but end-of-stream, `loop` restart and the `Ended` event are only handled inside `MediaPlayer::update()` (player.cpp:641-666). Results: <audio loop> stops after one play; YouTube/SoundCloud/podcast 'next track' (driven by `ended`) never advances; `paused` stays false after the end, so a tab stays 'playing' forever. `document.hidden`/`visibilityState` are hard-coded `false`/'visible' (source/webCore/scripting/dom_bindings.cpp:2174-2175), so pages cannot adapt either.",
+    "fix": "Add `ScriptContext::backgroundTick()` that runs `mediaRegistry_->pump()` (and the timer/task queue, throttled to about 1Hz for timers) and call it from `render()` for every non-active `Tab` whose `scriptContext->media()` has a playing element (same `tabIsAudible` helper). Make `MediaPlayer::update()` safe to call without painting (it already is). Make `document.hidden`/`visibilityState` live accessors backed by a `ScriptContext::setVisible(bool)` called in `saveActiveTabState()`/`onSelectTab()` and on window minimise, and dispatch `visibilitychange`.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/scripting/script_context.cpp",
+     "source/webCore/scripting/dom_bindings.cpp",
+     "source/media/nxmedia/src/player.cpp"
+    ]
+   },
+   {
+    "title": "No 'playing audio' icon on tabs and no way to mute a tab",
+    "severity": "high",
+    "evidence": "The tab strip in UI/browser/top_navigation.hpp:128-130 draws only `zepra.svg`/`globe.svg` as the favicon and a close pill (146-160). There is no speaker indicator. `::Tab` (zepra_browser.cpp:273-306) has no `muted` field. `zepra::TabManager::muteTab` (UI/browser/tab_manager.cpp:312-317) and the 'Mute Tab' item in UI/browser/context_menu.cpp:145 belong to an unused UI layer and only print to stdout. The only mute switch, `MediaPlayer::setAudioOutputEnabled` (player.cpp:22, 474), is a process-wide global and is never called. A user who opens a noisy tab cannot find which tab it is or silence it, which is a basic Safari feature.",
+    "fix": "Add `bool muted=false;` to `::Tab`, plus a per-frame helper `tabAudible(const Tab&)` (active tab: `g_scriptContext->media()`; others: `tab.scriptContext->media()`), cached once per second. In top_navigation.hpp, when audible or muted, draw `speaker.svg`/`speaker-muted.svg` to the left of the title (shift `textX` by 20). Clicking it toggles `tab.muted` and applies it with `MediaRegistry::setAllMuted(bool)`, a new method that calls `nxmedia::MediaElement::setMuted` on every item and makes `ensure()` mute new elements. Add 'Mute Tab'/'Unmute Tab' to the tab right-click menu and the `Cmd+Shift+M` shortcut in page_keys.cpp.",
+    "size": "medium",
+    "files": [
+     "UI/browser/top_navigation.hpp",
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/scripting/media_bindings.hpp",
+     "source/webCore/scripting/media_bindings.cpp"
+    ]
+   },
+   {
+    "title": "No autoplay policy: any page autoplays video with sound, and play() never requires a user gesture",
+    "severity": "high",
+    "evidence": "`MediaRegistry::syncMarkup` copies the attribute directly: `item.media->setAutoplay(el->hasAttribute(\"autoplay\"))` (media_bindings.cpp:177). `MediaElement` starts playback when data arrives: `if (paused_ && autoplay_ && inDocument_) { paused_ = false; playRequested_ = true; ...}` (source/media/nxmedia/src/media_element.cpp:322-326). The JS `play()` (media_bindings.cpp:521-531) never rejects with NotAllowedError, and there is no user-activation tracking anywhere (grep for userActivation/transientActivation finds nothing). Safari blocks autoplay with sound by default; news and ad pages will blast audio in the first minutes of use.",
+    "fix": "Add a per-document `userActivated` flag (set on the trusted mousedown/keydown/touch paths in zepra_browser.cpp that already dispatch to the page) and expose `navigator.userActivation`. In MediaRegistry, before honouring autoplay or a script `play()`: allow when the element is muted/volume 0, when the document has been activated, or when the site is allowed in user_data settings (`autoplay: allow|block-audio|block-all`, default block-audio). Otherwise keep it paused and reject the play promise with `NotAllowedError` (the existing `settle()` path). Add a per-site 'Auto-Play' choice in the site-info panel, as Safari does.",
+    "size": "medium",
+    "files": [
+     "source/webCore/scripting/media_bindings.cpp",
+     "source/media/nxmedia/src/media_element.cpp",
+     "source/integration/user_data.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "No Media Session and no OS media keys or now-playing integration (MPRIS on Linux, MPNowPlayingInfoCenter on macOS)",
+    "severity": "medium",
+    "evidence": "`navigator.mediaSession` and `MediaMetadata` are not defined (grep finds nothing in source/webCore/scripting). There is no MPRIS/D-Bus or XF86AudioPlay handling anywhere in source/ or UI/. Media keys only work in `Controls::key` when the mouse is over a player with `controls` or that player was last clicked (`keyTarget`, media_controls.cpp:577-583). The play/pause keyboard key and headset buttons do nothing for background playback.",
+    "fix": "Define `navigator.mediaSession` in the media shim (metadata, playbackState, setActionHandler for play/pause/seekto/previoustrack/nexttrack, setPositionState) and store it per ScriptContext. Add source/integration/now_playing.{hpp,cpp} with a Linux MPRIS implementation over sd-bus/libdbus (`org.mpris.MediaPlayer2.zepra`) fed by the most recently started audible element across all tabs. Route PlayPause/Next/Prev into the page's action handler, or fall back to `MediaElement::play/pause`. Also handle XF86AudioPlay/Pause in the browser key handler (zepra_browser.cpp:7125+) for the active audible tab.",
+    "size": "large",
+    "files": [
+     "source/webCore/scripting/media_bindings.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Element Fullscreen API rejects, so custom players' fullscreen buttons (YouTube 'f', Vimeo) do nothing",
+    "severity": "medium",
+    "evidence": "source/webCore/scripting/script_context.cpp:1751: `E.requestFullscreen = function () { return Promise.reject(new TypeError('Fullscreen is not supported')); }`. Line 1728 has `fullscreenElement: function(){ return null; }` and line 1733 has `d.fullscreenEnabled = false`. The browser does have a full-window player (`Controls::toggleFullscreen`, media_controls.cpp:204-209), but only the native controls bar can reach it.",
+    "fix": "Implement `requestFullscreen` as a native that, for a <video>, calls `Controls::toggleFullscreen(el)` (make it public), and for other elements enters a 'page element fullscreen' mode in zepra_browser.cpp: hide the chrome (TOPBAR_HEIGHT to 0), lay out that element at window size, and call the platform window fullscreen. Track `fullscreenElement`, dispatch `fullscreenchange`, and exit on Escape (the Escape path at zepra_browser.cpp:6930 already exists). Require user activation.",
+    "size": "medium",
+    "files": [
+     "source/webCore/scripting/script_context.cpp",
+     "UI/browser/media_controls.hpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Media is downloaded whole before playing, and there is no MSE/HLS, so most streaming sites cannot play or take a long time to start",
+    "severity": "high",
+    "evidence": "source/media/nxmedia/src/media_element.cpp:312-321: 'The whole resource is here: everything up to HAVE_ENOUGH_DATA at once', so playback starts only after the full fetch through `ScriptContext::fetchMedia` (script_context.cpp:2718-2720). A 1GB video is held entirely in RAM per element. Range requests exist only for downloads (`downloads::Manager::setFetcher(RangeFetcher)`, downloads.cpp:476). `srcObject`/MediaSource are explicitly unsupported (media_bindings.cpp:495-498), and there is no MediaSource or HLS anywhere. YouTube, Twitch, Netflix and most news video use MSE or HLS.",
+    "fix": "Step 1 (medium): progressive playback. Give nxmedia a `ByteSource` interface with `read(offset,len)` backed by HTTP Range requests (reuse the RangeFetcher from downloads.cpp), demux from it, and move to HAVE_METADATA/HAVE_FUTURE_DATA after the moov/first clusters arrive. Step 2 (large): a minimal `MediaSource`/`SourceBuffer` (appendBuffer into a growing fMP4/WebM byte stream for the existing demuxers) plus native HLS (.m3u8 playlist and TS/fMP4 segments) as Safari has. Until then, show a clear in-player 'This video format isn't supported yet' message instead of a black box.",
+    "size": "large",
+    "files": [
+     "source/media/nxmedia/src/media_element.cpp",
+     "source/webCore/scripting/script_context.cpp",
+     "source/webCore/scripting/media_bindings.cpp",
+     "source/integration/downloads.cpp"
+    ]
+   },
+   {
+    "title": "Native PiP button ignores disablePictureInPicture and is hidden on players narrower than 380px",
+    "severity": "low",
+    "evidence": "media_controls.cpp:397: `if (wide && !overlay) iconButton(\"m-pip\", kIconPip, Part::Pip);` with `wide = bw >= 380` (line 394). It never checks `el->hasAttribute(\"disablepictureinpicture\")`, though the JS reflects that attribute (media_bindings.cpp:557-560). Phone-sized embeds (often 320-360px) never show PiP, while sites that opt out still get it.",
+    "fix": "In `paintVideoControls`, set `bool pipAllowed = !el->hasAttribute(\"disablepictureinpicture\") && m.videoWidth() > 0;`. When the bar is narrow, drop the speed pill before the PiP button (or move PiP into an overflow menu). Apply the same check in `Controls::mouse` case Part::Pip (line 683) and in the new context-menu item.",
+    "size": "small",
+    "files": [
+     "UI/browser/media_controls.cpp"
+    ]
+   },
+   {
+    "title": "Main loop always runs at 60fps even when minimised, idle or occluded, so video playback uploads full RGBA frames to the GPU while nobody sees them",
+    "severity": "medium",
+    "evidence": "source/nxrender-cpp/nxrender.cpp:336-349 calls `processEvents(); render();` in a loop capped at 60fps, with no minimise, occlusion or idle check. `render()` (zepra_browser.cpp:5362) runs `mediaFrameStart` and paints every frame. `paintVideoFrame` (media_controls.cpp:222-232) re-uploads the whole RGBA frame (`gpu->updateTexture`) whenever the version changes. The Painter `upload` lambda (zepra_browser.cpp:4503-4509) does a CPU-converted RGBA upload with no YUV path. Background music with a minimised window costs much more battery than it should, and on battery a video tab drains noticeably faster than in Safari.",
+    "fix": "Add `NXRender::windowVisible()` from the platform layer (X11 MapNotify/UnmapNotify, `_NET_WM_STATE_HIDDEN`; Cocoa occlusionState). When hidden, skip painting in `render()` but still run `mediaFrameStart` + the background media tick at about 4Hz so `update()` handles ended/loop. When visible and idle (no `g_mediaControls.animating()`, no CSS animations, no input), block on events with a timeout instead of sleeping 16ms. Later, upload YUV planes and convert in a shader.",
+    "size": "medium",
+    "files": [
+     "source/nxrender-cpp/nxrender.cpp",
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/media_controls.cpp"
+    ]
+   },
+   {
+    "title": "Global audio-output switch is shared by all players, so a per-tab or per-element mute cannot be built on it",
+    "severity": "low",
+    "evidence": "source/media/nxmedia/src/player.cpp:22 `std::atomic<bool> g_audioOutputEnabled{true};` with `MediaPlayer::setAudioOutputEnabled` (474) changing it for every player in the process. When it is false, decoded audio is dropped and the clock falls back to wall time (player.cpp:381-385). It is the only 'mute' control below the element level, and using it for a tab mute would silence every tab and change A/V sync.",
+    "fix": "Keep the global flag for headless tests only. Implement tab mute through the per-element gain (`nxaudio_stream_set_gain`, player.cpp:161) by adding `MediaPlayer::setTabGain(float)` multiplied into the existing `muted ? 0 : volume`, so muting a tab does not change the page-visible `muted`/`volume` properties (as Safari does).",
+    "size": "small",
+    "files": [
+     "source/media/nxmedia/src/player.cpp",
+     "source/media/nxmedia/include/nxmedia/player.h"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "security",
+  "findings": [
+   {
+    "title": "Any web page can read local files and cross-origin responses with the user's cookies: fetch/XHR have no same-origin, CORS or scheme check",
+    "severity": "critical",
+    "evidence": "source/integration/zepra_browser.cpp:2306-2325 (setFetchHandler) resolves request.url and calls httpRequest() directly. It never looks at the page origin, request.mode or request.credentials (those fields are parsed in fetch_bindings.cpp:235-236 but nothing reads them). httpRequest() at zepra_browser.cpp:763-786 serves any file:// URL with std::ifstream. Network requests use config.useCookies = true (line 806), so the shared cookie jar goes with every cross-site request. No Origin header is sent and no Access-Control-Allow-Origin check exists anywhere in webCore or integration: grep finds it only in nxrender-cpp/web/resource_loader.cpp, which this path does not use. As a result, on any https site `fetch('file:///home/u/.ssh/id_rsa').then(r=>r.text())` returns the file, and `fetch('https://mail.example.com/api')` returns the logged-in response to the attacker page.",
+    "fix": "Add a SecurityOrigin helper, reusing storageOriginOf() from webCore/scripting/web_storage.cpp:128. In the setFetchHandler lambda, capture the page URL (pageUrl = g_currentUrl at creation, as setSubmitHandler already does) and before httpRequest: (1) refuse file:, zepra: and chrome-internal schemes unless the page itself is file:/zepra:, and return a network error; (2) send an `Origin` header on cross-origin and on non-GET requests; (3) for cross-origin requests, only send cookies when credentials=='include', and after the response check Access-Control-Allow-Origin (and -Credentials) against the page origin; on failure return status 0 with error 'CORS'; (4) add a preflight (OPTIONS) for non-simple methods and headers. Apply the same scheme gate in httpGetBinary (zepra_browser.cpp:983) and lazy_image_loader.cpp:492 so <img src=file://...> from web pages is refused.",
+    "size": "large",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/scripting/fetch_bindings.cpp",
+     "source/webCore/browser/lazy_image_loader.cpp",
+     "source/webCore/scripting/web_storage.cpp"
+    ]
+   },
+   {
+    "title": "XHR lets scripts set forbidden request headers and read Set-Cookie, which bypasses HttpOnly",
+    "severity": "high",
+    "evidence": "fetch_bindings.cpp:645-648: setRequestHeader adds any header, including Cookie, Host, Origin, Referer, Content-Length and Proxy-*. fetch_bindings.cpp:690-707: getResponseHeader and getAllResponseHeaders return every response header. The handler copies all of netResponse.headers() (zepra_browser.cpp:829, then 2321), so Set-Cookie values, HttpOnly ones included, reach page JavaScript. document.cookie is just a blank string (dom_bindings.cpp:2355), so HttpOnly is never enforced anywhere.",
+    "fix": "In fetch_bindings.cpp, add an isForbiddenRequestHeader(name) check (Fetch spec list plus the Proxy- and Sec- prefixes) and drop those headers in setRequestHeader and in the fetch() Headers path. In the setFetchHandler lambda (zepra_browser.cpp:2321), filter out Set-Cookie and Set-Cookie2 before response.headers = http.headers. For cross-origin responses, also limit exposure to the CORS-safelisted headers plus Access-Control-Expose-Headers.",
+    "size": "small",
+    "files": [
+     "source/webCore/scripting/fetch_bindings.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Any site can set cookies for any other domain: Domain attribute not checked, no SameSite enforcement",
+    "severity": "high",
+    "evidence": "NXNet/networking/cookie_manager.cpp:216-217 accepts `Domain=` as given (`cookie.domain = val`). It never checks that the value domain-matches the request host and has no public-suffix check, so evil.com can send `Set-Cookie: session=x; Domain=bank.com` (session fixation), or set Domain=com. SameSite is parsed (lines 244-249) but getCookiesForUrl(url, isSecure) at 387-416 takes no site-for-cookies context and sends Strict and Lax cookies on every cross-site subrequest and form POST, so there is no CSRF protection. A Secure cookie can also be set from plain http (no check at line 238).",
+    "fix": "In parseCookie or CookieManager::setCookie(header, requestUrl): reject the cookie when the Domain attribute does not domain-match the request host, or when it is a public suffix. Embed a small PSL, or at least reject single-label domains and known TLDs. Reject Secure cookies set from http, and enforce the __Host-/__Secure- prefixes. Change getCookiesForUrl to take (url, isSecure, topLevelSite, isTopLevelNavigation, method). Skip Strict cookies on cross-site requests, skip Lax except on top-level GET navigations, and treat no SameSite as Lax. Pass the page's site from httpRequest via HttpRequestOptions, adding a new field `initiatorOrigin`.",
+    "size": "medium",
+    "files": [
+     "source/NXNet/networking/cookie_manager.cpp",
+     "source/NXNet/networking/http_client.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Web pages can navigate the top frame to file://, zepra:// and local paths; script and form navigations go through the same smart-URL parser as typed input",
+    "severity": "high",
+    "evidence": "Script navigations (zepra_browser.cpp:2344-2358, run at 5600-5604) and form submissions (5592-5598) call onNavigate(url) (6254), which runs parseSmartUrl() (5946). That accepts file:// as-is (5957), turns any '/...' or '~...' into file:// (5960-5962), and probes the filesystem for relative paths, including cwd and ~/Documents/NEOLYXOS (6000-6030). A page doing `location.href='file:///etc/passwd'`, or a link to zepra://settings, is honoured. Once the tab is on file://, the shared 'file://' storage origin (web_storage.cpp:135) and the missing fetch scheme check give it access to the whole disk.",
+    "fix": "Split onNavigate into onNavigateFromUser(input), which keeps parseSmartUrl, and navigateFromPage(url, initiatorUrl). Use the second for g_pendingScriptNavigation, g_pendingSubmission, followLinkAt and openNewTab-from-page. It must take only an already-resolved absolute URL, never run parseSmartUrl, refuse file: and zepra: unless the initiator is the same scheme, and treat javascript: specially (see the link finding). Also remove the hard-coded NEOLYXOS search paths from parseSmartUrl before release.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Link clicks are not resolved against the page URL: relative links and javascript: hrefs go to the search engine or the wrong host",
+    "severity": "high",
+    "evidence": "layout_register_link (zepra_browser.cpp:4579-4584) stores the raw href attribute. followLinkAt (6475-6512) only fixes up hrefs that start with '/'. It mishandles protocol-relative '//cdn.x/y' (it builds 'https://site//cdn.x/y'), and passes 'page.html', '../a', '?q=1' and 'javascript:void(0)' to onNavigate, where parseSmartUrl sends them to getSearchUrl() (6069). That leaks the href to the search provider and leaves the page. It ignores <base href>. resolveUrl (1289) also treats any href containing '://' as absolute, so '/out?u=https://x' is wrong. Users hit this within seconds on most sites.",
+    "fix": "In followLinkAt, compute targetUrl = resolveUrl(pageUrl, linkBox.href), using the document base URL. Fix resolveUrl to detect a scheme only as the leading `[A-Za-z][A-Za-z0-9+.-]*:` before any '/?#', not via find(\"://\"). Before navigating: if the scheme is javascript:, either run it in the page's script context (g_scriptContext->evaluate) or ignore it, and never navigate. Do not navigate to data: at top level from a page. Then call the navigateFromPage() described above.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "No mixed-content blocking, and the lock icon depends only on the URL prefix",
+    "severity": "high",
+    "evidence": "The address bar shows the secure state with `bool isSecure = g_currentUrl.substr(0,5) == \"https\"` (zepra_browser.cpp:5266-5268). httpRequest() and the script fetcher (2372-2385) load http:// scripts, stylesheets, fetch/XHR and images into https pages without any check, so a network attacker can inject script into an https page that still shows the green shield. There is no HSTS support in the HTTP/1.1 client (Strict-Transport-Security only appears in nxhttp/http2.cpp).",
+    "fix": "Add a per-tab `securityState` (Secure / Mixed / Insecure / CertError) to Tab. In httpRequest (or the per-kind wrappers), when the initiator page is https and the subresource URL is http: block Script, Stylesheet, Fetch, Xhr, Worker and iframe loads (active mixed content), and upgrade images and media to https, falling back to block. Mark the tab Mixed when anything was downgraded. Drive the shield colour and a click-for-details popover from securityState, not the URL prefix. Add a simple HSTS store in NXNet (parse Strict-Transport-Security on https responses, rewrite http to https in HttpClient::send) and persist it in profileDir().",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/NXNet/networking/http_client.cpp"
+    ]
+   },
+   {
+    "title": "TLS failures show a generic 'SSL handshake failed' error with no certificate reason or warning page",
+    "severity": "medium",
+    "evidence": "Verification itself is correct (ssl_context.cpp:178 SSL_VERIFY_PEER, 487 SSL_set1_host; zepra_browser.cpp:803 verifySsl = true). However, SSLSocket::connect (ssl_context.cpp:500-509) returns false and sets verifyResult_ = UNKNOWN_ERROR before reading SSL_get_verify_result, so the reason (expired, self-signed, hostname mismatch) is lost. http_client.cpp:519-521 then reports only \"SSL handshake failed\", which becomes g_loadError. Users see a raw error string instead of a Safari-style 'This connection is not private' page, and cannot tell a clock problem from an attack.",
+    "fix": "In SSLSocket::connect, on failure call SSL_get_verify_result(ssl) and map it to CertVerifyResult before returning. Expose it through HttpResponse (e.g. a `certError` field) from HttpClientImpl::connect. In the navigation completion path (where g_loadError is set, about zepra_browser.cpp:5433), render a zepra://cert-error interstitial with the host, the reason and 'Go back'. A per-host 'proceed anyway' exception can be kept in memory only, with the tab marked CertError. Never auto-retry with verify off.",
+    "size": "medium",
+    "files": [
+     "source/NXNet/networking/ssl_context.cpp",
+     "source/NXNet/networking/http_client.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Address bar shows the raw URL with no userinfo stripping, host emphasis or IDN homograph handling",
+    "severity": "medium",
+    "evidence": "getDisplayUrl (zepra_browser.cpp:1094-1114) only trims '/index.html' and a trailing slash. `https://accounts.google.com@evil.example/login` is shown as-is, and a long URL is cut at the bar width, which can hide the real host. Punycode code exists (NXNet/nxhttp/punycode.cpp) but neither the display path nor the HttpClient path uses it, so mixed-script lookalike hosts are neither shown as xn-- nor encoded for DNS.",
+    "fix": "Rewrite getDisplayUrl to parse the URL. Drop the userinfo entirely (and warn or block navigation to URLs with userinfo, as Safari does). When the address bar is not focused, show only the registrable host in full contrast, Safari-style, with the path dimmed or hidden. Convert non-ASCII hosts to ASCII with the existing punycode encoder before DNS (HttpRequest::setUrl). For display, show Unicode only if the label is single-script, otherwise show the xn-- form. Elide in the middle of the path, never the host.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/NXNet/nxhttp/punycode.cpp",
+     "source/NXNet/networking/http_request.cpp"
+    ]
+   },
+   {
+    "title": "The sandbox is a stub: every page runs in the browser process with full user privileges",
+    "severity": "medium",
+    "evidence": "source/sandbox/src/sandbox_manager.cpp:71-78: enforceProcessIsolation, enforceMemoryProtection and the others are empty, verifyCodeIntegrity and verifyCodeSignature `return true`, and encryptData returns its input. CMakeLists.txt:239 compiles it, but grep finds no SandboxManager or SecurityChecker use outside source/sandbox. The JS engine, HTML/CSS parsers, image decoders (stb_image.h) and media code all share one process with the user's files, cookies and history, so any memory-safety bug is full user-level code execution.",
+    "fix": "For this release, do not advertise sandboxing. Add OS-level hardening to the single process cheaply: on Linux, after startup, apply a Landlock ruleset restricting writes to profileDir(), the download dir and /tmp, and set PR_SET_NO_NEW_PRIVS. On macOS, ship with the hardened runtime and App Sandbox entitlements (user-selected files and downloads). Build with -D_FORTIFY_SOURCE=3, -fstack-protector-strong, -fPIE/-pie and -Wl,-z,relro,-z,now in CMakeLists. Later (large), move image decoding into a helper process.",
+    "size": "medium",
+    "files": [
+     "source/sandbox/src/sandbox_manager.cpp",
+     "CMakeLists.txt",
+     "source/main.cpp"
+    ]
+   },
+   {
+    "title": "Background tabs can raise alert dialogs over the active tab, and the alert does not name the site",
+    "severity": "medium",
+    "evidence": "setAlertHandler (zepra_browser.cpp:2362-2366) captures nothing and sets the global g_alertMessage and g_alertVisible for whichever tab's script calls alert(). A background tab's timer can therefore draw a dialog over the page the user is looking at (phishing, e.g. 'Your bank session expired'). The dialog (drawn about 5851) shows only the message. Any click anywhere dismisses it (handleClick 6518-6522), and no 'prevent this page from creating more dialogs' guard exists, so alert loops lock the UI. confirm() and prompt() are not wired.",
+    "fix": "Capture pageTabId and the page origin in the handler. If pageTabId != g_activeTabId, queue the dialog on the Tab and show a badge on the tab instead of drawing it. Draw the origin ('example.com says') as the dialog title. After 3 dialogs within a few seconds, add a 'Block dialogs from this page' checkbox. Make the dialog modal: only its OK and Cancel buttons and Esc/Enter dismiss it. Wire confirm and prompt through the same struct.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Runaway scripts freeze the whole browser UI for 10 to 30 seconds with no 'page unresponsive' prompt",
+    "severity": "medium",
+    "evidence": "ScriptRunGuard::limits (webCore/scripting/script_context.cpp:70-75) allows maxExecutionTime = 10 s per run, on the UI thread that also draws the chrome. A `setInterval(()=>{for(;;);},0)` page freezes tabs, the address bar and window close for 10 s per tick. Synchronous XHR (fetch_bindings.cpp:666-669) blocks the UI thread for up to 30000 ms waiting on the network.",
+    "fix": "Lower the per-task budget to about 2-3 s. Once a page hits the limit twice, mark the tab 'unresponsive', stop running its timers (ScriptContext::suspend), and show a banner with 'Stop page' / 'Wait'. For sync XHR, cap the wait at about 5 s, or drop sync XHR on the main thread outside of unload, matching modern engines.",
+    "size": "small",
+    "files": [
+     "source/webCore/scripting/script_context.cpp",
+     "source/webCore/scripting/fetch_bindings.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Downloads start with no confirmation, any page can trigger them, and finished files open with no warning",
+    "severity": "medium",
+    "evidence": "onNavigate (zepra_browser.cpp:6273-6278) calls startDownload(url) as soon as the URL has a download extension. The same happens when a page script sets location.href, so a site can drop .exe, .deb, .sh or .desktop files into ~/Downloads repeatedly with no click. openExternally (UI/browser/browser_panels.hpp:115-138) runs xdg-open/open on the file from the downloads panel, with no check for executables or scripts (.desktop, .sh, .AppImage, .command), and no quarantine attribute is set on macOS. Filename sanitisation itself looks solid (downloads.cpp:121-140).",
+    "fix": "Require a user gesture for page-initiated downloads: track 'last user click time' and refuse script-initiated downloads without one, or show a 'site wants to download X \u2014 Allow?' bar. After 1 automatic download per site, ask. In Downloads::Manager finish, set com.apple.quarantine on macOS (setxattr) and the Zone.Identifier ADS on Windows. In openExternally, for an executable or script extension, show a confirm ('X is an application downloaded from host. Open?'), and never chmod +x.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/downloads.cpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   },
+   {
+    "title": "No Origin or Referer headers are sent, so POST logins on CSRF-protected sites fail; cookies are lost on restart",
+    "severity": "medium",
+    "evidence": "grep finds no code setting Origin or Referer in zepra_browser.cpp or NXNet/http_client.cpp. Form posts (setSubmitHandler at 2329, then onNavigate with post) carry neither header. Frameworks that check Origin/Referer on HTTPS POST (Django, Rails, GitHub, many banks) reject the login, which looks like a broken browser in the first 10 minutes. FileCookieStore (cookie_manager.cpp:262-327) exists but nothing in source/integration uses it, so every session cookie and persistent login disappears on restart.",
+    "fix": "Add an `initiatorUrl` field to HttpRequestOptions and NavigationPost. In httpRequest, set `Origin: <page origin>` for POST and for cross-origin fetches, and `Referer` per the default strict-origin-when-cross-origin policy (full URL same-origin, origin only cross-origin, none on https to http). Wire CookieManager to FileCookieStore(profileDir()+\"/cookies.txt\"): load at startup, save on exit and periodically. Write the file with mode 0600, and make sure HttpOnly and SameSite are also written, since save() currently drops both.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/NXNet/networking/cookie_manager.cpp",
+     "source/NXNet/networking/http_client.cpp"
+    ]
+   },
+   {
+    "title": "Profile data (history, bookmarks, localStorage, and cookies once persisted) is written with default permissions",
+    "severity": "low",
+    "evidence": "user_data.cpp:26-37 uses fs::create_directories(dir), and 92-100 writes through std::ofstream, both under the default umask (usually 0755 dirs and 0644 files), so other local users can read the history and per-origin localStorage files. web_storage.cpp:198-213 does the same. All file:// pages share one storage origin \"file://\" (web_storage.cpp:135), so any local HTML file can read localStorage written by every other local file.",
+    "fix": "After create_directories in profileDir(), call fs::permissions(dir, owner_all, replace). In the atomic write helper (user_data.cpp:90-100) and web_storage writeArea, create the temp file with open(O_CREAT|O_EXCL, 0600) (_wopen with matching flags on Windows) before streaming. Treat each file:// URL as an opaque origin for storage (return \"\" from storageOriginOf for file, or key it by the full path).",
+    "size": "small",
+    "files": [
+     "source/integration/user_data.cpp",
+     "source/webCore/scripting/web_storage.cpp"
+    ]
+   },
+   {
+    "title": "Dead insecure code still compiled and linked: curl loader with TLS verification off, SRI check that always passes, debug override env var",
+    "severity": "low",
+    "evidence": "NXNet/networking/resource_loader.cpp:76-77 sets CURLOPT_SSL_VERIFYPEER/VERIFYHOST to 0, and it is built into libnetworking (networking/CMakeLists.txt:21, links CURL::libcurl), so any future caller silently gets unverified TLS. nxrender-cpp/web/resource_loader.cpp:574-578 SRIChecker::verify `return true`, and the main script path never checks the integrity attribute at all (no grep hits in zepra_browser.cpp or script_context.cpp). zepra_browser.cpp:724-743 serves any URL from an arbitrary local file when ZEPRA_LOCAL_OVERRIDES is set in the environment. createClient (zepra_browser.cpp:549-558) with verify_ssl=false is marked [[maybe_unused]].",
+    "fix": "Remove resource_loader.cpp (and the libcurl dependency) from NXNet's CMake target, or flip it to verify. Delete createClient. Put the ZEPRA_LOCAL_OVERRIDES block behind #ifndef NDEBUG or a DevTools-only flag. Implement SRI in the script and stylesheet fetchers: read the integrity attribute where scripts are prepared (zepra_browser.cpp about 2160-2175, script_context prepareScript), hash the body with OpenSSL EVP (sha256/384/512, base64), and fail the load on mismatch.",
+    "size": "small",
+    "files": [
+     "source/NXNet/networking/resource_loader.cpp",
+     "source/NXNet/networking/CMakeLists.txt",
+     "source/nxrender-cpp/web/resource_loader.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "performance",
+  "findings": [
+   {
+    "title": "The whole page is laid out again on every frame (60 times a second), even when nothing changed",
+    "severity": "critical",
+    "evidence": "render() calls layoutPage() on every frame for the start page (source/integration/zepra_browser.cpp:5646) and for web pages (zepra_browser.cpp:5696). It does not check g_layoutPending, although that flag exists and is checked at 4882/4912. layoutPage() (zepra_browser.cpp:4802-4811) runs ZepraBrowser::layoutBlock(*g_layoutRoot, ...) and then reportPageContainers() over the whole tree. At depth 1, layoutBlock (source/webCore/browser/layout_engine.cpp:980-983) calls resetLayoutState(box) and resolveBoxModelLengths(), so every box is reset and measured again, with text width calculated through layout_text_width -> nxfont measureText. On a large page (the code itself mentions github.com with 1800+ boxes) this keeps a CPU core busy while the page sits still.",
+    "fix": "Only lay out when needed. Set g_layoutPending = true on resize (setResizeCallback), on zoom, when the sidebar or DevTools width changes, on font arrival (pumpPageFonts), on image size arrival (LazyImageLoader applyImage), and in rebuildLayoutTreeOnce. Then use `if (g_layoutPending) layoutPage();` at 5646 and 5696. Keep the last viewport width and origin from pageFrame() and lay out again when they change. Later, add per-box dirty bits so only a changed subtree is laid out.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/layout_engine.cpp"
+    ]
+   },
+   {
+    "title": "The main loop draws the full window at 60 fps with no dirty tracking, so an idle browser keeps using CPU and GPU",
+    "severity": "critical",
+    "evidence": "NXRender::run() (source/nxrender-cpp/nxrender.cpp:336-348) runs processEvents(); render(); sleep_for(16.6ms) forever. Platform pollEvents only drains XPending (linux_x11.cpp:143) and never blocks. Every frame the app's render() (zepra_browser.cpp:5362) clears the screen, draws 4 gradient shadows (5609-5617), lays out the page and runs paintBox over the full tree (5676-5700), and the tab suspender counts frames (5370). A window left on a static page, or minimised, still does all this work 60 times a second: battery drain and fan noise, the opposite of how Safari feels.",
+    "fix": "Add NXRender::requestFrame() and a g_needsFrame flag. In run(), when no frame was requested and no timers, animations (g_cssAnimations, runAnimationFrames, media playback, a loading spinner) or async results are pending, block in the platform wait instead of polling: XNextEvent with a ConnectionNumber/poll() timeout set to the next script timer (ScriptContext::processTimers can expose the next deadline). Request a frame from input events, from g_asyncLoadComplete, from LazyImageLoader completions (have its worker call a wake-up callback) and from fetch completions. Skip render() completely while the window is minimised or unmapped.",
+    "size": "medium",
+    "files": [
+     "source/nxrender-cpp/nxrender.cpp",
+     "source/nxrender-cpp/platform/linux_x11.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "The tab suspender casts the browser's ::Tab to an unrelated ZepraBrowser::Tab class: undefined behaviour, and suspension never happens",
+    "severity": "critical",
+    "evidence": "zepra_browser.cpp:5370-5381 builds `reinterpret_cast<ZepraBrowser::Tab*>(&tab)` from the file's own `struct Tab` (zepra_browser.cpp:273: id, title, url, pageContent, document...) and passes it to g_tabSuspender.checkAllTabs(). ZepraBrowser::Tab (UI/browser/tab_manager.h:68-160) has a completely different layout: the String members url, title and favicon, then TabEntry state, isSuspended_ and so on. TabSuspender::checkTab calls tab->isActive(), which reads isSuspended_ at the wrong offset, inside ::Tab's std::string storage. transitionToSleep calls setSuspended(true), which writes a bool into that memory. transitionToDeepSleep calls tab->pageContent.clear() on the wrong field (tab_suspender.cpp:59, 98). The only reason it does not corrupt memory today: setState is never called for a new tab, so shouldTransition (tab_suspender.cpp:304-306) finds no stateEntryTime_ and returns false. Net effect: every background tab keeps its full DOM, CSSEngine, layout tree and ScriptContext alive indefinitely (saveActiveTabState, zepra_browser.cpp:6076-6088), and the startup line `[TabSuspender] Enabled` (7567) is misleading.",
+    "fix": "Delete the reinterpret_cast. Give TabSuspender a small interface that works on ::Tab: either make it a template, or have it call std::function hooks (getId, isActive = id == g_activeTabId, lastActiveTime, suspend(tabId), restore(tabId)). Store a lastActive timestamp in ::Tab in onSelectTab. suspend() should drop tab.scriptContext, layoutRoot, cssEngine and document (keeping url, title, scrollY, backStack and a screenshot texture if one is available) and set tab.pendingLoad = true with pendingUrl = url. The existing deferred-load path in onSelectTab (zepra_browser.cpp:6170-6186) then reloads the tab when it is clicked. Never suspend tabs playing media (MediaRegistry) or with an active download. Time the suspender with steadyMs() instead of counting frames.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/tab_suspender.cpp",
+     "source/webCore/browser/tab_suspender.h",
+     "UI/browser/tab_manager.h"
+    ]
+   },
+   {
+    "title": "Every DOM change, and every animated layout property, restyles the whole document and rebuilds every layout box",
+    "severity": "high",
+    "evidence": "render() calls relayoutDocument() whenever domMutationVersion() != g_layoutDomVersion (zepra_browser.cpp:5570-5571, 5582-5583). relayoutDocument (1800-1815) cancels all of the tab's image loads (g_lazyImageLoader.cancelTab), then rebuildLayoutTree -> rebuildLayoutTreeOnce (1549-1569) runs computeStyles() over the whole document and creates a new g_layoutRoot from scratch. rebuildLayoutTree can do this twice in one frame (1543-1545). Pages with a ticking clock, a carousel, React state updates or a CSS transition on width/top/height do a full restyle plus box rebuild on every frame. Cancelling image loads on each rebuild can also starve images on such pages.",
+    "fix": "Short term: batch mutations so the rebuild runs at most once per frame, and do not cancel image loads that the new tree still needs (re-point them by DOMElement* instead of LayoutBox*). Medium term: incremental style invalidation (record mutated elements in the DOM bridge, restyle only those subtrees with CSSEngine::computeStylesFor(element)) and rebuild boxes only below the nearest mutated ancestor, then mark layout dirty. Widen applyPaintOnlyChanges (1744) to cover color and background-color changes, which also need no relayout.",
+    "size": "large",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Rounded overflow clips, mix-blend-mode and backdrop-filter read pixels back from the GPU every frame, stalling the pipeline",
+    "severity": "high",
+    "evidence": "For every rounded clip box painted, gfx::saveCorners (zepra_browser.cpp:4371-4390) calls g_nxGpu.readPixels four times. restoreCorners (4392-4420) then creates and destroys a texture for each corner on every frame. blendFill (4249-4290) and backdropBlur (4292-4361) read the area under the box, blur it on the CPU with 3x2 box passes over float buffers, and upload a temporary texture on every frame. Each glReadPixels makes the CPU wait for the GPU to finish. Modern sites use border-radius with overflow:hidden on cards and avatars everywhere, and backdrop-filter on sticky headers, so scrolling such pages stutters.",
+    "fix": "Build the rounded clip with the stencil buffer (draw the rounded rect into stencil, paint the children with the stencil test on, then pop), or with a shader that applies an SDF rounded-rect mask, inside NXRender's GpuContext::pushClip. That removes saveCorners/restoreCorners entirely. Do backdrop blur on the GPU: copy the region to a texture with glCopyTexSubImage2D and blur it in a two-pass shader at half resolution. Until then, cache the blur result keyed by rect and scrollY and skip the readback when nothing under it changed.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/nxrender-cpp/nxgfx"
+    ]
+   },
+   {
+    "title": "Text is drawn one OpenGL immediate-mode quad and one texture bind per glyph, with no glyph atlas",
+    "severity": "high",
+    "evidence": "nxfont::Font::drawText (source/integration/nxfont.h:139-195) calls glGetBooleanv twice for each string. Then for each glyph it calls glBindTexture(glyph.textureId) and glBegin(GL_QUADS)...glEnd(). Each cached glyph is its own GL texture (cacheGlyph and getGlyph; the same pattern is in source/nxrender-cpp/nxgfx/text.cpp:84-123). A page with about 5,000 visible glyphs therefore makes about 5,000 texture binds and begin/end pairs per frame, and the full-frame repaint above makes that 60 times a second. An atlas-based GlyphCache already exists in source/nxrender-cpp/nxgfx/text/glyph_cache.{h,cpp}, but the browser's text() helper (zepra_browser.cpp:4443) does not use it.",
+    "fix": "Pack glyphs into one or a few atlas textures (one 1024x1024 R8 texture per font size class, shelf packing), store UV rectangles in Glyph, and gather each drawText into a vertex array. Flush once per atlas and colour per frame through g_nxGpu's batched quad path. Drop the glGetBooleanv save and restore by tracking state in the GpuContext. Also add a key=(font,size,string)->width LRU cache in front of measureText for layout.",
+    "size": "medium",
+    "files": [
+     "source/integration/nxfont.h",
+     "source/nxrender-cpp/nxgfx/text/glyph_cache.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "The browser has no HTTP cache, so every navigation, Back and reload downloads everything again",
+    "severity": "high",
+    "evidence": "httpRequest (zepra_browser.cpp:787-840) builds Zepra::Networking::HttpClient and sends the request directly. No cache is consulted, and no If-None-Match or If-Modified-Since revalidation is sent. NXNet has an HttpCache class (source/NXNet/networking/http_cache.hpp:38) and an nx_http_cache with LRU and a disk directory (source/NXNet/nxhttp/cache.cpp:60-196), but nothing in source/integration or source/webCore references either. LazyImageLoader fetches images itself with its own HttpClient (lazy_image_loader.cpp:505-520), so it bypasses any cache too. Back navigation and opening a second page on the same site download all CSS, JS and fonts again, which is a large first-10-minutes slowness.",
+    "fix": "Create one process-wide HttpCache, with a memory LRU (about 64 MB) and a disk directory under the profile (initUserData's directory, about 256 MB), inside httpRequest. Honour Cache-Control max-age, no-store and private, plus Expires. Serve fresh entries directly. For stale entries with an ETag or Last-Modified, revalidate with a conditional GET and treat a 304 as a hit. Skip the cache when Zepra::WebCore::cacheDisabled() is set. Send LazyImageLoader's HTTP branch through the same httpRequest(), with kind=Image, so it also gets the cache, cookies, content decoding and Network panel records.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/NXNet/networking/http_cache.cpp",
+     "source/webCore/browser/lazy_image_loader.cpp"
+    ]
+   },
+   {
+    "title": "Requests ask for `Accept-Encoding: identity`, so pages download uncompressed even though gzip and br decoders already exist",
+    "severity": "high",
+    "evidence": "source/NXNet/networking/http_client.cpp:383-385 sends `Accept-Encoding: identity  // No compression for now` unless the caller set the header, and httpRequest never sets it (zepra_browser.cpp:808). The decoders are already present: decodeContentEncoding (zepra_browser.cpp:659-685) handles gzip, deflate and br through Zepra::Compress. Text resources are typically 3-10x larger uncompressed, so HTML, JS and CSS take noticeably longer to arrive. The auth client also asks for identity (source/platform/auth/zepra_auth.cpp:496).",
+    "fix": "Change the default to `Accept-Encoding: gzip, deflate, br` in HttpClient::send, or set it in httpRequest. Check that decodeContentEncoding runs on every path that reads bodies: subresource fetches through fetchPool (zepra_browser.cpp:873-890), and LazyImageLoader once it uses httpRequest (images usually come uncompressed anyway). Keep identity for Range and media requests, because byte offsets must refer to the uncompressed body.",
+    "size": "small",
+    "files": [
+     "source/NXNet/networking/http_client.cpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "The network stack only speaks HTTP/1.1; the HTTP/2 code is never used",
+    "severity": "medium",
+    "evidence": "ssl_context.cpp:181-186 says `ALPN (HTTP/1.1 only for now)` and advertises only http/1.1. source/NXNet/nxhttp/http2.cpp exists but the Zepra::Networking::HttpClient that the browser uses never calls it. The fetch pool caps concurrency at 6 per host (FetchPool(16, 6), zepra_browser.cpp:874), so pages with 100+ assets queue up behind head-of-line blocking.",
+    "fix": "Phase 1 (release): keep HTTP/1.1 but make sure the connection pool reuses TLS sessions (SSL_CTX_set_session_cache_mode with client session resumption) to save handshakes. Phase 2: advertise h2,http/1.1 in ALPN and, when the server picks h2, send requests over nxhttp/http2.cpp with one multiplexed connection per origin, all through the same ConnectionPool key. Gate this behind a setting until it is fuzzed.",
+    "size": "large",
+    "files": [
+     "source/NXNet/networking/ssl_context.cpp",
+     "source/NXNet/networking/http_client.cpp",
+     "source/NXNet/nxhttp/http2.cpp"
+    ]
+   },
+   {
+    "title": "The image texture cache is never evicted, so GPU memory grows without limit while browsing",
+    "severity": "high",
+    "evidence": "LazyImageLoader::textureCache_ is filled at lazy_image_loader.cpp:320 (`textureCache_[raw.url] = entry;`). Nothing in the file erases entries or calls destroyTexture: grep shows only find and insert, and no eviction. onCloseTab only calls cancelTab(tabId) (zepra_browser.cpp:6127). Every image from every page visited stays as a full-resolution GL texture for the life of the process. Images are also decoded at full intrinsic size (stbi_load_from_memory at lazy_image_loader.cpp:640) even when shown as thumbnails.",
+    "fix": "Turn textureCache_ into an LRU with a byte budget (for example 256 MB, counting w*h*4). Track a per-entry last-used frame, updated in applyImage and findCached, and add a refcount of live boxes. Evict unreferenced entries over budget with gpu->destroyTexture. Evict entries owned only by a tab when it closes. Downscale at decode time when the intrinsic size is more than 2x the box size times the device scale factor.",
+    "size": "medium",
+    "files": [
+     "source/webCore/browser/lazy_image_loader.cpp",
+     "source/webCore/browser/lazy_image_loader.h",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Images fetch and decode on only 2 worker threads, outside the shared fetch pool",
+    "severity": "medium",
+    "evidence": "main() calls g_lazyImageLoader.start(2) (zepra_browser.cpp:7579). Each worker downloads the image over the network itself (lazy_image_loader.cpp:505-520, a new HttpClient with a 30s read timeout) before decoding, so at most 2 images are in flight at once. Meanwhile stylesheets and scripts use the 16-thread, 6-per-host FetchPool (zepra_browser.cpp:874). An image-heavy page (news, shopping, image search) fills in two at a time, and one slow image server blocks the queue for up to 30 s.",
+    "fix": "Split fetching from decoding: send image requests through fetchPool().post(hostOf(url), viewport ? High : Low, ...) with kind=Image, then hand the bytes to the decoder workers. Size the decoder pool at hardware_concurrency()/2, between 2 and 4. Keep the viewport priority of 100 already computed at lazy_image_loader.cpp:204-206, and re-prioritise on scroll.",
+    "size": "medium",
+    "files": [
+     "source/webCore/browser/lazy_image_loader.cpp",
+     "source/integration/zepra_browser.cpp",
+     "source/integration/fetch_pool.cpp"
+    ]
+   },
+   {
+    "title": "Every fetch() or XMLHttpRequest starts its own detached OS thread, with no limit and no cancellation",
+    "severity": "medium",
+    "evidence": "setFetchHandler (zepra_browser.cpp:2306-2326) runs `std::thread([url, options, done]{ httpRequest(...); done(...); }).detach();` for every request. Page navigations also spawn a detached thread each (zepra_browser.cpp:6341-6415). Analytics-heavy or polling pages can create hundreds of threads. A navigation that was abandoned, or a tab that was closed, still downloads to the end. `done` is called after the page's ScriptContext may have been destroyed (the tab closed or navigated away), which wastes work and risks touching freed state.",
+    "fix": "Send fetch and XHR through fetchPool() at Priority::Normal, and navigations at Priority::High. Pass a std::shared_ptr<std::atomic<bool>> cancelled token, set when the tab closes (onCloseTab), navigates (onNavigate) or the script context is destroyed, and check it before calling done and between reads in HttpClient. Support AbortController by flipping the same token.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/fetch_pool.cpp"
+    ]
+   },
+   {
+    "title": "Scrolling jumps 40 px at a time with no smoothing, and touchpad and horizontal scroll are ignored on Linux",
+    "severity": "medium",
+    "evidence": "The MouseWheel handler (zepra_browser.cpp:7290-7318) does `tab.scrollY -= event.mouse.wheelDelta * 40.0f` immediately. There is no animation, no deltaX, and no fractional deltas. The X11 backend sets wheelDelta only from core buttons 4 and 5 as +/-1.0 (source/nxrender-cpp/platform/linux_x11.cpp:201-206). Buttons 6 and 7 (horizontal) and XInput2 smooth-scroll valuators are not handled. Touchpads scroll in coarse jumps and wide content cannot be scrolled sideways, which feels very different from Safari.",
+    "fix": "In linux_x11.cpp, select XI2 XI_Motion on the scroll valuators (XIScrollClass) to get fractional deltaX/deltaY, and map buttons 6 and 7 to horizontal scrolling. Add wheelDeltaX to the event. In the browser, keep a per-tab scrollTargetY/X and step tab.scrollY toward it each frame in render() (an exponential approach of about 120 ms, requesting frames until it settles). Apply touchpad deltas 1:1 without smoothing. Add a horizontal tab.scrollX, pageGeometry scrollX (it currently returns 0 at zepra_browser.cpp:4834), and paint offsets.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/nxrender-cpp/platform/linux_x11.cpp"
+    ]
+   },
+   {
+    "title": "Background tabs keep their page fully in memory, and each tab stores extra copies of its content",
+    "severity": "medium",
+    "evidence": "saveActiveTabState (zepra_browser.cpp:6076-6088) moves the whole document, cssEngine, layoutRoot and scriptContext into the Tab, and also copies g_styledLines into g_tabContentCache[t.id]. Tab::pageContent stores the raw HTML string as well (zepra_browser.cpp:281), and g_pageContent stores another copy for the active tab. With 15-20 tabs open, memory grows linearly with no ceiling, and the suspender that should cap it does nothing (see the TabSuspender finding). onSelectTab also runs a full layoutPage() on every switch (6217).",
+    "fix": "Once the suspender is real, drop g_tabContentCache (the styled-lines fallback, 6222-6249, is a legacy path) and stop keeping Tab::pageContent after parsing. Discard tabs that are LIGHT_SLEEP or older under memory pressure (read /proc/meminfo MemAvailable in the memoryCallback_ already polled in checkAllTabs). Add a per-tab memory estimate (DOM node count and texture bytes) to the tab hover tooltip for debugging.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/tab_suspender.cpp"
+    ]
+   },
+   {
+    "title": "Fixed per-frame overhead in render(): four gradient shadows, per-frame vector allocations, and stdout logging on hot paths",
+    "severity": "low",
+    "evidence": "Every frame, render() draws 4 full-length gradient strips for a fake inner window shadow (zepra_browser.cpp:5609-5617) and builds a std::vector of tab pointers every 60 frames (5374-5377). It also clears g_linkHitBoxes and checks the mouse against every link (5679-5708), and calls pollCompleted with a fresh vector each frame (5596-5600). httpRequest logs `[Browser] GET url` to std::cout for every request (zepra_browser.cpp:690), and zepra_browser.cpp has 72 std::cout calls in total; LazyImageLoader logs every failure. With synchronous iostreams this adds latency on the network threads.",
+    "fix": "Remove the decorative inner shadows; the window manager provides them, and Safari does not draw them. Reuse static scratch vectors. Rebuild link hit boxes only when painting actually happened, and find the link under the pointer from the layout tree on mouse move. Put logging behind a ZEPRA_LOG level (env var or setting) and call std::ios::sync_with_stdio(false) at startup.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/lazy_image_loader.cpp"
+    ]
+   }
+  ]
+ },
+ {
+  "area": "core-ux-bugs",
+  "findings": [
+   {
+    "title": "Relative links are not resolved: clicking href=\"about.html\", \"#top\", \"?page=2\", \"../x\" or \"//cdn/x\" runs a web search or opens the wrong URL",
+    "severity": "critical",
+    "evidence": "buildLayoutFromDOM stores the raw attribute: zepra_browser.cpp:2842 `std::string href = isAnchor ? element->getAttribute(\"href\") : linkHref;` and copies it to box->href (3006-3008, 3997-3998). followLinkAt (zepra_browser.cpp:6475-6513) only rewrites hrefs that start with '/' (6491-6497), so '//cdn.x/y' becomes 'https://host//cdn.x/y'. Every other relative form goes straight to onNavigate -> parseSmartUrl (5946-6071): 'about.html' has a file extension and no slash, so it fails the domain test and becomes getSearchUrl('about.html'); '#section' and '?q=1' also become searches; 'mailto:a@b.com' becomes 'https://mailto:a@b.com'. A correct resolveUrl(base, href) already exists at zepra_browser.cpp:1285, but link clicks never call it.",
+    "fix": "In followLinkAt, replace the hand-written '/' handling with `targetUrl = resolveUrl(g_currentUrl, linkBox.href)` (better: resolve against the document's <base href> too). Fragment-only links ('#id') on the same document should scroll to the element and update the URL without calling onNavigate. Send javascript: to the script context, hand mailto:/tel: to openExternally, and pass resolved absolute URLs to a navigateToUrl() that skips parseSmartUrl (parseSmartUrl is for typed address-bar input only). Do the same resolving in the context menu's OpenInNewTab/CopyLink (mouse_handler.cpp:298, 323).",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/mouse_handler.cpp"
+    ]
+   },
+   {
+    "title": "Navigating blanks the page to plain 'Loading...' text, there is no progress indicator, and Stop actually reloads",
+    "severity": "high",
+    "evidence": "onNavigate sets g_isLoading = true (zepra_browser.cpp:6316). render() then paints a white rect plus `text(\"Loading...\", ...)` in place of the current page while loading is true (5679-5681). With Hacker News taking 8-17 s (TODO.md:60), the user stares at a white screen. The tab only gets the title 'Loading...' (6331), with no spinner. The reload button turns into close.svg while loading, but its action is still `onNavigate(g_currentUrl)` (UI/browser/browser_panels.hpp:966-967), so pressing Stop starts another load. Each navigation starts a detached std::thread (6340) that cannot be cancelled. Esc does not stop a load, and F5 / Ctrl+R during a load (6810) start a duplicate fetch.",
+    "fix": "Keep painting the old layout until commitPageLoad replaces it, as Safari does. Draw a thin progress bar under the top bar driven by g_pageLoads state (document received, then sheets/fonts pumped in pumpPageLoad), and a spinner instead of the favicon in renderTopBar for tabs with isLoading. Add a per-tab `uint64_t navigationId` and a `std::shared_ptr<std::atomic<bool>> cancel` captured by the fetch thread. stopLoading() sets the cancel flag, clears isLoading, and makes the render() result loop (5385-5397) drop results whose navigationId is stale. Wire the toolbar button and Esc to stopLoading() when g_isLoading.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/browser_panels.hpp",
+     "UI/browser/top_navigation.hpp"
+    ]
+   },
+   {
+    "title": "Find in page (Ctrl+F) does not exist",
+    "severity": "high",
+    "evidence": "zepra_browser.cpp:6829-6831: `// Ctrl+F - Find on page (TODO: implement find bar)` only prints to stdout. No find bar code exists anywhere in source/ or UI/ (no FindBar/find_in_page symbols).",
+    "fix": "Add a FindBar (UI/browser/find_bar.hpp) shown under the top bar: a text field reusing the PanelField pattern from browser_panels.hpp, an 'n of m' match count, Prev/Next, and Esc to close. Matching: walk g_layoutRoot text boxes (getAllText already walks them, see the Ctrl+A path at 6874), case-insensitive on UTF-8, collecting box and offset ranges. Paint highlight rects in the layout paint pass, scroll tab.scrollY so the current match is visible, and bind Enter/Shift+Enter and Ctrl+G/Ctrl+Shift+G. Route keys to it from handleKeyPress before the page gets them, as handlePanelKey does.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   },
+   {
+    "title": "Zoom shortcuts change a value nothing reads",
+    "severity": "high",
+    "evidence": "Ctrl+Plus/Minus/0 update Tab::zoomLevel (zepra_browser.cpp:6844-6869) and log it. A repo-wide grep shows zoomLevel is never read outside those lines (layoutPage, pageFrame and painting ignore it). The Help panel still advertises 'Ctrl+ + / - / 0 Zoom' (browser_panels.hpp:631-643).",
+    "fix": "Apply zoom in layoutPage()/pageFrame(): lay out at viewport width / zoom, and scale paint and hit-test coordinates (gfx calls, g_linkHitBoxes, findElementAt, placeCaretAt) by zoom around the content origin. A CSS-pixel scale factor in PageGeometry is the cleanest place. Persist zoom per host in Settings (Safari remembers it per site), and show a '125%' pill in the top bar that resets to 100% when clicked. Also bind Ctrl+wheel.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/user_data.cpp"
+    ]
+   },
+   {
+    "title": "Address bar is a bare append-only buffer: no caret movement, no selection, no select-all on focus, no autocomplete, and Esc throws away the URL",
+    "severity": "high",
+    "evidence": "Clicking the active tab pill or pressing Ctrl+L copies g_currentUrl into g_addressInput (top_navigation.hpp:256-262, zepra_browser.cpp:6716-6719). Nothing is selected, so typing appends to the old URL instead of replacing it (Safari selects all on focus). handleKeyPress only handles Enter, Backspace (deletes the last char), Esc and character append (6749-6773); Left/Right/Home/End, Shift-selection, Ctrl+A, Ctrl+Backspace and Delete are missing, and the caret is always drawn at the end (top_navigation.hpp:142). Ctrl+A falls through to page select-all (6873-6883), and Ctrl+C copies the page selection rather than address text (6683-6690). Esc sets `*activeInput = \"\"` (6764-6767). No suggestions are drawn: HistoryStore/BookmarkStore are only used by the panels. parseSmartUrl also turns 'localhost:3000/app' into a search (the port check at ~6036 requires an all-digit tail) and always guesses https:// with no http fallback. It also probes ~/Documents/NEOLYXOS paths, which is developer leftover code (6026-6031).",
+    "fix": "Make a small AddressField struct {text, caret, anchor} with insert/erase/moveWord/selectAll, used by handleKeyPress when g_addressFocused. Select all on focus. Esc first restores g_displayUrl, a second Esc blurs. Add an autocomplete dropdown under the active tab pill (draw after renderTopBar; Up/Down/Enter keys) fed by g_history.search(prefix) and g_bookmarks, plus a 'Search <engine> for ...' row and inline completion of the best host match. In parseSmartUrl, accept host:port/path, 'localhost' and IPv4, and on a connect error for a guessed https:// retry http://.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/top_navigation.hpp",
+     "source/integration/user_data.cpp"
+    ]
+   },
+   {
+    "title": "No HTTPS lock or site-info indicator in the live UI, and certificate or connection failures show a plain-text error",
+    "severity": "high",
+    "evidence": "The shield/lock drawing in renderNavBar/renderTopBar (zepra_browser.cpp:5100-5106, 5235-5238) sits inside `#if 0 // Old UI` (4996-5314). The live UI/browser/top_navigation.hpp draws only the raw URL and a fixed favicon (131-135), so an http:// page looks the same as an https:// one. HttpClient verifies certificates (803), but a failure just sets result.error, and render() shows `text(\"Failed to load page\")` / `\"Error: \" + g_loadError` / URL (5680-5684). There is no explanation, no Try Again button, and no different handling for DNS, offline, timeout or certificate errors. UI/browser/error_pages.h (NothingFoundLayout) is included but never used.",
+    "fix": "In renderTopBar, draw a lock (https, cert valid), a 'Not Secure' label (http, or a form on http), or a warning (mixed content) at the start of the active tab pill. Clicking it opens a site-info popover: host, the certificate subject/issuer from fillResponseDetails, cookies/localStorage clear, and per-site permissions later. Carry an error kind (dns/connect/timeout/tls/offline) in HttpResponse/PageLoadResult and render an HTML error page through parseWithWebCore: a title, an explanation, a 'Try Again' button that runs onNavigate(url), and for TLS errors a 'Go Back' button. Never auto-proceed past a TLS error.",
+    "size": "medium",
+    "files": [
+     "UI/browser/top_navigation.hpp",
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/error_pages.h",
+     "source/NXNet"
+    ]
+   },
+   {
+    "title": "window.confirm() silently returns true and prompt() returns the default; alert() does not block, and any click anywhere dismisses it",
+    "severity": "high",
+    "evidence": "Only setAlertHandler is wired (zepra_browser.cpp:2362-2366). No setConfirmHandler or setPromptHandler is set anywhere in source/integration, so ScriptContext::confirm returns true (script_context.cpp:720-723) and prompt returns defaultValue (726-728). A 'Delete your account?' confirm is accepted with no UI shown. alert sets a flag and the script continues. handleClick dismisses the dialog on a click anywhere, not just on OK (6520-6523). The dialog overlay (5845-5885) wraps the message by bytes (substr(0,50)), which can split UTF-8, and has no Cancel button or input field.",
+    "fix": "Add a modal dialog model {kind: alert|confirm|prompt, message, input, origin, result}. For confirm/prompt, the native handler must wait for the answer: either run a nested event pump (NXRender poll + render until answered), or switch the binding to an async-resume model. Painting needs OK/Cancel and a text field. Only clicks on the buttons count, Enter means OK and Esc means Cancel. Show the page origin in the title ('example.com says'), add a 'Prevent this page from creating more dialogs' checkbox after 3 dialogs, and suppress dialogs from background tabs.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/scripting/script_context.cpp"
+    ]
+   },
+   {
+    "title": "No session restore, window state or reopen-closed-tab; Ctrl+Shift+T opens a blank tab",
+    "severity": "high",
+    "evidence": "There is no session file: the only 'restore_session' is a string in the unused UI/settings/settings_ui.cpp:310. zepra_main always creates a single tab (zepra_browser.cpp:7539-7550), and the window is always 1920x1080 (184-185) with size and position never saved. Ctrl+Shift+T: the first `if (ctrl)` block matches KeyCode::T without checking shift and calls onNewTab (6707-6710), so the dedicated branch at 6783-6785 (itself only a TODO log) is unreachable. onCloseTab (6127-6152) keeps nothing of the closed tab.",
+    "fix": "Add SessionStore in user_data.cpp: every N seconds and on Close, write the tabs (url, title, back/forward stacks, scrollY, active index) plus window geometry to session.json atomically, reusing the .tmp+rename helper at user_data.cpp:93-100. On startup, open the restored tabs as pendingLoad tabs so only the active one loads. Keep a closedTabs stack (max 20) of {url, back/forward, index} in onCloseTab. Fix the shortcut order in handleKeyPress so ctrl+shift combinations are tested before plain ctrl ones, and implement reopenClosedTab().",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/user_data.cpp"
+    ]
+   },
+   {
+    "title": "Background-tab loads are thrown away and fetched again when the tab is selected; Back/Forward refetch and lose scroll position",
+    "severity": "medium",
+    "evidence": "When a load finishes for a tab that is not active, render() keeps only the URL: `loadTab->pendingLoad = true; loadTab->pendingUrl = result.url;` and drops result.content (5419-5425). onSelectTab then calls onNavigate(url) again (6168-6185), so a link opened in the background loads twice and the user waits again on switching. Tab::backStack/forwardStack are plain std::vector<std::string> (zepra_browser.cpp:291-292), and goBack/goForward call onNavigate (browser_panels.hpp:220-240). Back therefore refetches over the network, scrollY is not restored, a POST result page cannot be returned to, and JS state is lost (no back/forward cache).",
+    "fix": "Store the finished PageLoadResult on the Tab (std::optional<PageLoadResult> parked) and in onSelectTab commit it with the same code path as the active-tab branch instead of calling onNavigate. Make history entries structs {url, title, scrollY, post?}: save scrollY in noteNavigation and restore it after commit. Optionally keep the last 1-2 committed pages' document/layout/script context per tab as a simple bfcache, frozen like a background tab. Serve back/forward from the HTTP cache (stale OK) before the network.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   },
+   {
+    "title": "Crash safety: input handlers are not exception-guarded, the crash handler reads a dangling pointer, and a crash loses all tabs",
+    "severity": "medium",
+    "evidence": "render() is wrapped in try/catch (5363, 5935-5939), but handleNXEvent (7116) and everything it calls (handleKeyPress, handleClick, script mouseDown/mouseUp, onNavigate, parseWithWebCore when called from input) are not, so an exception thrown from a page event listener or the DOM ends the process. `g_crash_url = g_currentUrl.c_str()` (5367) keeps a pointer into a std::string that is reassigned on every navigation, so crash_signal_handler reads freed memory with strlen/write (7340-7343). The handler also calls NXRender::shutdown() (7347), which is not async-signal-safe and can deadlock. There is no session file, so a crash loses every tab. The Close event sets a local g_running (183, 7118) that is never read.",
+    "fix": "Wrap the body of handleNXEvent in try/catch (log it and drop the event). Inside the page-event calls, catch per call and report to the tab console. Copy the URL into a static char[2048] buffer on navigation (strncpy) for the signal handler, and drop NXRender::shutdown from the handler (use sigaction with SA_RESETHAND and re-raise). Pair this with the session-restore file so a relaunch offers 'Restore tabs from last session'. Remove the dead g_running, or make Close call NXRender::requestQuit after saving.",
+    "size": "small",
+    "files": [
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Tabs show the URL instead of the page title, use the same globe icon for every site, and cut non-ASCII titles in the middle of a UTF-8 character",
+    "severity": "medium",
+    "evidence": "The active tab pill shows tab.url, not the title (top_navigation.hpp:99-105). Every non-start page gets `globe.svg` (131-132), and the favicon field (zepra_browser.cpp:4979) is unused: <link rel=icon> and /favicon.ico are never fetched. Titles are cut by bytes: `result.title.substr(0, 25) + \"...\"` (5424, 5544) and `tTitle.substr(0, maxChars - 2)` with maxChars = width/8 (top_navigation.hpp:121-123), so Hindi/CJK/emoji titles render as broken glyphs. fitText already exists for pixel-width fitting (browser_panels.hpp:180).",
+    "fix": "Show the title in the tab and the host (plus the lock) in the address pill when it is not focused, as Safari's compact layout does. Fetch favicons after commit: take <link rel=icon|apple-touch-icon> from g_document, else origin/favicon.ico, through fetchAsync. Decode with stb_image/svg_raster into a texture cached per host (in memory and in the profile dir). Use the same texture in tabs, the history/bookmarks panels (replacing siteIcon's letter circle) and the bookmarks bar. Stop cutting titles at fixed byte counts and use fitText (made UTF-8 aware) everywhere.",
+    "size": "medium",
+    "files": [
+     "UI/browser/top_navigation.hpp",
+     "UI/browser/browser_panels.hpp",
+     "source/integration/zepra_browser.cpp"
+    ]
+   },
+   {
+    "title": "Several shortcuts are dead or broken: F11 fullscreen, Ctrl+Shift+R hard reload, Ctrl+U, Cmd on macOS, Ctrl+1..9, Ctrl+PageUp/Down",
+    "severity": "medium",
+    "evidence": "F11 is a TODO log (zepra_browser.cpp:6870-6872). Ctrl+Shift+R is shadowed by the earlier `F5 || ctrl && R` branch (6810 before 6816) and would only re-navigate anyway, with no cache bypass. The context menu advertises Ctrl+U View Source (mouse_handler.cpp:35), but handleKeyPress has no U binding. handleKeyPress only checks `ctrl`, so on macOS Cmd+T/W/L/R do nothing. Ctrl+1..9, Ctrl+PageUp/PageDown, Ctrl+N and Ctrl+Shift+N are missing. Ctrl+L is handled twice (6715-6720 and 6797-6801, the second unreachable). Space/PageDown scroll by fixed amounts using g_height instead of pageViewportHeight() (6886-6905).",
+    "fix": "Replace the if/else chain with a table-driven shortcut map: source/webCore/browser/shortcut_manager.hpp exists, register {key, mods} -> action there with a platform 'primary' modifier (Cmd on macOS, Ctrl elsewhere), and check it before page dispatch for reserved actions. Implement fullscreen through an NXRender::setFullscreen (X11 _NET_WM_STATE_FULLSCREEN, Cocoa toggleFullScreen, Win32 style swap). Hard reload sets Cache-Control: no-cache on the document and subresources (cacheDisabled path at 809). Add view-source:, a zepra:// page that renders escaped g_pageContent. Keep the Help panel generated from the same table so it stays accurate.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/webCore/browser/shortcut_manager.hpp",
+     "source/nxrender-cpp/nxrender.cpp"
+    ]
+   },
+   {
+    "title": "Downloads start without asking, and Content-Disposition downloads buffer the whole file in RAM through the page loader",
+    "severity": "medium",
+    "evidence": "onNavigate starts startDownload(url) for any http(s) URL whose extension looks like a file (zepra_browser.cpp:6276-6281). An attachment response found by the page loader is passed with its full body (`result.content = std::move(resp.data)`, 6403-6405) to g_downloads.saveResponse (5403-5404), so a multi-GB file is held in memory, shows no progress, and cannot be cancelled until it finishes. The panel then pops open on its own (5412-5414). There is no 'Ask where to save' option and no 'dangerous file type' warning (.exe/.sh/.desktop/.AppImage).",
+    "fix": "When isDownloadResponse is detected from headers, stop reading the body: add a headers-only callback or a HEAD request in the fetch thread, then hand the URL to the range-based Downloads::Manager (fetchDownloadRange, browser_panels.hpp:58) so it streams to disk with progress, pause and cancel. Show a small download popover anchored to the toolbar download button (Safari-style) instead of opening the full panel. Add a Settings toggle for 'Ask where to save each file' and a confirmation for executable types.",
+    "size": "medium",
+    "files": [
+     "source/integration/zepra_browser.cpp",
+     "source/integration/downloads.cpp",
+     "UI/browser/browser_panels.hpp"
+    ]
+   },
+   {
+    "title": "Settings, History and Bookmarks panels are thin for a release",
+    "severity": "low",
+    "evidence": "drawSettingsPanel (browser_panels.hpp:537-628) offers only search engine, home page, the bookmarks-bar toggle, history on/off, downloads folder and three clear buttons. There is no 'On startup: restore tabs', default zoom, block pop-ups, cookie/site-data clear, privacy (Do Not Track, HTTPS-only), font size, or default-browser setting. 'Clear history' / 'Remove all bookmarks' act right away with no confirmation (622-625). Bookmarks have no folders, rename, reorder or import (drawBookmarksPanel 390-412). History has search but no grouping by date or 'clear last hour'. zepra://settings etc. open as side panels (6258-6271), so they cannot be put in a tab or bookmarked.",
+    "fix": "Add sections for Startup (restore session), Privacy (clear cookies and site data, including the localStorage dir and the cookie jar, HTTPS-only, block third-party cookies), Content (default zoom, block pop-ups) and Appearance. Put a two-step confirm on the destructive buttons. Add bookmark rename/delete through a row context menu, and Import from Chrome/Firefox (bookmarks HTML). Group history by Today/Yesterday/Earlier with 'Clear last hour/day/all'.",
+    "size": "medium",
+    "files": [
+     "UI/browser/browser_panels.hpp",
+     "source/integration/user_data.cpp"
+    ]
+   }
+  ]
+ }
+]

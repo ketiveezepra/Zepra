@@ -13,6 +13,7 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/main_thread_wake.hpp"
 #include "scripting/page_url.hpp"
 #include "scripting/request_body.hpp"
 
@@ -306,6 +307,8 @@ FetchRequest toFetchRequest(const RequestData& data) {
     req.method = data.method;
     req.headers = data.headers;
     if (data.hasBody) req.body = data.body;
+    req.mode = data.mode;
+    req.credentials = data.credentials;
     return req;
 }
 
@@ -355,6 +358,7 @@ struct XhrState {
     std::vector<std::pair<std::string, std::string>> responseHeaders;
     int id = 0;          // request id while sent, 0 otherwise
     bool failed = false; // the last response was a network failure
+    std::shared_ptr<std::atomic<bool>> aborted;   // the request under way (see FetchRequest::aborted)
 };
 
 // ============================================================================
@@ -378,18 +382,63 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
             }
             // The Request constructor's steps; their errors reject the promise
             FetchRequest req;
+            Value signal = Value::undefined();
             Value thrown;
             bool ok = catchAsValue(vm_, [&] {
-                req = toFetchRequest(readRequest(vm_, pageUrl_, args[0],
-                                                 args.size() > 1 ? args[1] : Value::undefined()));
+                RequestData data = readRequest(vm_, pageUrl_, args[0],
+                                               args.size() > 1 ? args[1] : Value::undefined());
+                signal = data.signal;
+                req = toFetchRequest(data);
                 req.initiator = pageUrl_;
             }, thrown);
             if (!ok) {
                 promise->reject(thrown);
                 return result;
             }
+            // An error named AbortError (signals made here always carry a reason)
+            auto makeAbortError = [this]() {
+                Value error = makeScriptError("Error", "The operation was aborted.");
+                if (error.isObject()) error.asObject()->set("name", str("AbortError"));
+                return error;
+            };
+            // An AbortSignal: aborted already, the promise rejects with its
+            // reason; aborted later, it rejects then and a request that has
+            // not been sent yet is not sent
+            Object* signalObj = signal.isObject() ? signal.asObject() : nullptr;
+            if (signalObj && signalObj->get("aborted").toBoolean()) {
+                Value reason = signalObj->get("reason");
+                promise->reject(reason.isUndefined() ? makeAbortError() : reason);
+                return result;
+            }
             int id = nextFetchId_++;
             callbackStore_->set("F" + std::to_string(id), result);
+            Value addListener = signalObj ? signalObj->get("addEventListener") : Value::undefined();
+            if (isFunction(addListener)) {
+                auto aborted = std::make_shared<std::atomic<bool>>(false);
+                req.aborted = aborted;
+                auto* onAbort = createNativeFunction("onabort",
+                    [this, id, aborted, makeAbortError](Context*, const std::vector<Value>& eventArgs) -> Value {
+                        aborted->store(true);
+                        const std::string key = "F" + std::to_string(id);
+                        if (!callbackStore_ || !callbackStore_->has(key)) return Value::undefined();  // settled
+                        Value stored = callbackStore_->get(key);
+                        callbackStore_->deleteProperty(key);
+                        Promise* pending = stored.isObject() ? dynamic_cast<Promise*>(stored.asObject()) : nullptr;
+                        if (!pending) return Value::undefined();
+                        // The event's target is the signal; its reason is the rejection
+                        Value reason = Value::undefined();
+                        if (!eventArgs.empty() && eventArgs[0].isObject()) {
+                            Value target = eventArgs[0].asObject()->get("target");
+                            if (target.isObject()) reason = target.asObject()->get("reason");
+                        }
+                        pending->reject(reason.isUndefined() ? makeAbortError() : reason);
+                        return Value::undefined();
+                    }, 1);
+                Value ignored;
+                catchAsValue(vm_, [&] {
+                    callValue(vm_, addListener, signal, {str("abort"), Value::object(onAbort)});
+                }, ignored);
+            }
             startFetch(id, false, req);
             return result;
         }, 1);
@@ -615,6 +664,8 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 return Value::undefined();
             });
             method("setRequestHeader", 2, [state](Context*, const std::vector<Value>& args) -> Value {
+                // Forbidden names (Cookie, Host, Origin, Referer, Proxy-*, Sec-*) are
+                // dropped by the browser's fetch handler before anything is sent
                 if (args.size() >= 2) state->requestHeaders.emplace_back(args[0].toString(), args[1].toString());
                 return Value::undefined();
             });
@@ -629,6 +680,9 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 req.headers = state->requestHeaders;
                 req.xhr = true;
                 req.initiator = pageUrl_;
+                req.synchronous = !state->async;
+                req.credentials = xhr->get("withCredentials").toBoolean() ? "include" : "same-origin";
+                req.aborted = state->aborted = std::make_shared<std::atomic<bool>>(false);
                 if (!args.empty() && !args[0].isNullOrUndefined() && req.method != "GET" && req.method != "HEAD") {
                     std::string contentType;
                     extractBody(vm_, args[0], req.body, contentType);
@@ -643,9 +697,10 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 fireXhrEvent(vm_, xhr, "loadstart", 0);
                 startFetch(id, true, req);
                 if (!state->async) {
-                    // Synchronous XHR: wait for the handler here, then settle in place
+                    // Synchronous XHR: wait for the handler here, then settle in
+                    // place. The UI thread waits with it, so not for long.
                     FetchResponse response;
-                    if (!waitForFetch(id, response, 30000)) {
+                    if (!waitForFetch(id, response, 5000)) {
                         response = FetchResponse{};
                         response.error = "Synchronous request timed out";
                     }
@@ -657,6 +712,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 return Value::undefined();
             });
             method("abort", 0, [this, xhr, state](Context*, const std::vector<Value>&) -> Value {
+                if (state->aborted) state->aborted->store(true);
                 if (state->id) {
                     callbackStore_->deleteProperty("X" + std::to_string(state->id));
                     xhrInFlight_.erase(state->id);
@@ -748,6 +804,7 @@ void ScriptContext::startFetch(int id, bool xhr, const FetchRequest& request) {
         box->done.push_back({id, xhr, std::move(response)});
         box->inFlight--;
         box->arrived.notify_all();
+        wakeMainThread();
     };
     if (!fetchHandler_) {
         FetchResponse response;

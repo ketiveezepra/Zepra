@@ -289,6 +289,39 @@ MouseUpResult ScriptContext::mouseUp(DOMElement* target, double clientX, double 
     return result;
 }
 
+bool ScriptContext::secondaryPress(DOMElement* target, double clientX, double clientY) {
+    if (!vm_ || !domBindings_ || !target) return true;
+    bool showMenu = true;
+    runTask([&] {
+        MouseEventInit init;
+        init.button = 2;
+        init.buttons = 2;
+        init.detail = 1;
+        bool notCanceled = domBindings_->fireMouseEvent(target, "mousedown", clientX, clientY, init);
+        // A right press on a text field focuses it (its menu edits it)
+        if (notCanceled && domBindings_->isConnected(target)) {
+            DOMElement* focusable = focusableSelfOrAncestor(target);
+            if (focusable && isTextControl(focusable)) domBindings_->setFocus(focusable);
+        }
+        if (!domBindings_->isConnected(target)) return;
+        MouseEventInit menu;
+        menu.button = 2;
+        menu.buttons = 2;
+        showMenu = domBindings_->fireMouseEvent(target, "contextmenu", clientX, clientY, menu);
+    }, "event listener");
+    return showMenu;
+}
+
+void ScriptContext::auxRelease(DOMElement* target, double clientX, double clientY, int button) {
+    if (!vm_ || !domBindings_ || !target) return;
+    runTask([&] {
+        MouseEventInit init;
+        init.button = button;
+        domBindings_->fireMouseEvent(target, "mouseup", clientX, clientY, init);
+        if (domBindings_->isConnected(target)) domBindings_->fireMouseEvent(target, "auxclick", clientX, clientY, init);
+    }, "event listener");
+}
+
 void ScriptContext::mouseMove(DOMElement* target, double clientX, double clientY, bool buttonDown) {
     if (!vm_ || !domBindings_) return;
     if (drag_ && dragMove(target, clientX, clientY, buttonDown)) return;

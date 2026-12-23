@@ -107,6 +107,9 @@ public:
     /// document.readyState: "loading", "interactive" or "complete"
     void setReadyState(const std::string& state) { readyState_ = state; }
     const std::string& readyState() const { return readyState_; }
+    /// document.hidden / visibilityState (ScriptContext::setVisible)
+    void setPageHidden(bool hidden) { pageHidden_ = hidden; }
+    bool pageHidden() const { return pageHidden_; }
     /// document.write()/writeln() (the text, writeln's newline included),
     /// document.open() and document.close(): the page's parser
     /// (ScriptContext). Without hooks they do nothing.
@@ -267,6 +270,7 @@ private:
     PseudoElementStyleSource pseudoStyleSource_;
     PageGeometry* geometry_ = nullptr;
     std::string readyState_ = "loading";
+    bool pageHidden_ = false;
     SubmitHandler submitHandler_;
     ScriptElementHook scriptHook_;
     DocumentStreamHooks streamHooks_;

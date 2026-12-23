@@ -615,6 +615,27 @@ TEST(FetchBindings, FetchTextErrorsAndFailures) {
     EXPECT_EQ(page.console[2], "log: used Failed to execute 'text' on 'Response': body stream already read");
 }
 
+TEST(FetchBindings, AbortSignalRejectsAndFlagsTheRequest) {
+    Page page(kPage);
+    FakeNetwork net;
+    net.install(*page.script);
+    page.eval("var c = new AbortController();"
+              "fetch('/slow', {signal: c.signal}).then(function() { console.log('resolved'); })"
+              ".catch(function(e) { console.log('aborted ' + e.name); });"
+              "fetch('/early', {signal: AbortSignal.abort()}).catch(function(e) { console.log('early ' + e.name); });");
+    ASSERT_EQ(net.requests.size(), 1u) << "an already aborted signal sends nothing";
+    ASSERT_TRUE(net.requests[0].aborted);
+    EXPECT_FALSE(net.requests[0].aborted->load());
+    page.eval("c.abort()");
+    EXPECT_TRUE(net.requests[0].aborted->load()) << "the network side sees the abort";
+    page.script->processTimers();
+    net.answer(0, 200, "late", "text/plain");   // arrives after the abort: ignored
+    page.script->processTimers();
+    ASSERT_EQ(page.console.size(), 2u);
+    EXPECT_EQ(page.console[0], "log: early AbortError");
+    EXPECT_EQ(page.console[1], "log: aborted AbortError");
+}
+
 TEST(FetchBindings, XmlHttpRequestEventsAndHeaders) {
     Page page(kPage);
     FakeNetwork net;
@@ -815,7 +836,9 @@ TEST(WebStorage, Origins) {
     EXPECT_EQ(storageOriginOf("https://user:pw@example.com/"), "https://example.com");
     EXPECT_EQ(storageOriginOf("http://[::1]:8000/"), "http://[::1]:8000");
     EXPECT_EQ(storageOriginOf("http://[::1]/"), "http://[::1]");
-    EXPECT_EQ(storageOriginOf("file:///home/a/page.html"), "file://");
+    EXPECT_EQ(storageOriginOf("file:///home/a/page.html"), "file:///home/a/page.html");
+    EXPECT_EQ(storageOriginOf("file:///home/a/page.html?x#y"), "file:///home/a/page.html");
+    EXPECT_NE(storageOriginOf("file:///home/a/other.html"), storageOriginOf("file:///home/a/page.html"));
     EXPECT_EQ(storageOriginOf("zepra://start"), "zepra://start");
     EXPECT_EQ(storageOriginOf("about:blank"), "");
     EXPECT_EQ(storageOriginOf("data:text/html,hi"), "");

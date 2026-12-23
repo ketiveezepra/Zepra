@@ -258,7 +258,9 @@ if(TARGET webcore)
     add_test(NAME CssLanguageTests COMMAND css_language_tests)
 
     # <audio>/<video> for page scripts (NXMedia behind HTMLMediaElement)
-    add_executable(webcore_media_tests webcore_media_tests.cpp)
+    # (with the browser's player for its picture-in-picture windows)
+    add_executable(webcore_media_tests webcore_media_tests.cpp ${PROJECT_SOURCE_DIR}/UI/browser/media_controls.cpp)
+    target_include_directories(webcore_media_tests PRIVATE ${PROJECT_SOURCE_DIR}/UI/browser)
     target_link_libraries(webcore_media_tests webcore GTest::gtest GTest::gtest_main)
     target_compile_definitions(webcore_media_tests PRIVATE MEDIA_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/media")
     if(NOT WIN32)
@@ -383,6 +385,22 @@ if(TARGET webcore)
     endif()
     add_test(NAME WebCoreUserInputTests COMMAND webcore_user_input_tests)
 
+    # alert/confirm/prompt answered by a test driver, pop-up bookkeeping,
+    # window.open and its WindowProxy, navigator.userActivation, the denied
+    # permission APIs and beforeunload
+    add_executable(js_dialog_tests js_dialog_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/js_dialogs.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/user_activation.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/text_fit.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/devtools/text_field.cpp)
+    target_include_directories(js_dialog_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/source/integration ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(js_dialog_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(js_dialog_tests pthread)
+    endif()
+    add_test(NAME JsDialogTests COMMAND js_dialog_tests)
+
     # The DevTools Console: value previews, console methods, console helpers
     add_executable(webcore_console_format_tests webcore_console_format_tests.cpp)
     target_link_libraries(webcore_console_format_tests webcore GTest::gtest GTest::gtest_main)
@@ -422,6 +440,62 @@ if(TARGET webcore)
         target_link_libraries(devtools_text_field_tests pthread)
     endif()
     add_test(NAME DevToolsTextFieldTests COMMAND devtools_text_field_tests)
+
+    # The keyboard shortcut table: exact modifiers, reserved/repeat rules, Cmd on macOS
+    add_executable(shortcuts_tests shortcuts_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/shortcuts.cpp)
+    target_include_directories(shortcuts_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(shortcuts_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(shortcuts_tests pthread)
+    endif()
+    add_test(NAME ShortcutsTests COMMAND shortcuts_tests)
+
+    # The address bar: caret, selection, undo, Escape, inline completion, drop-down rows
+    add_executable(address_field_tests address_field_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/address_field.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/address_suggest.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/devtools/text_field.cpp)
+    target_include_directories(address_field_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(address_field_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(address_field_tests pthread)
+    endif()
+    add_test(NAME AddressFieldTests COMMAND address_field_tests)
+
+    # The pop-up menu (placement at the window edges, keyboard, rows that run)
+    # and what the page, tab, address bar and bookmark menus hold
+    add_executable(context_menu_tests context_menu_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/mouse_handler.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/context_menu_builder.cpp)
+    target_include_directories(context_menu_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/webCore
+                               ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(context_menu_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(context_menu_tests pthread)
+    endif()
+    add_test(NAME ContextMenuTests COMMAND context_menu_tests)
+
+    # Site icons (ICO directories, embedded PNGs, BMP/DIB with masks, choosing
+    # a <link rel=icon>, the cache) and UTF-8-safe cutting of titles
+    add_executable(favicon_tests favicon_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/favicons.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/text_fit.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/svg_raster.cpp)
+    target_include_directories(favicon_tests PRIVATE
+                               ${PROJECT_SOURCE_DIR}/source/integration
+                               ${PROJECT_SOURCE_DIR}/source/webCore)
+    target_link_libraries(favicon_tests GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(favicon_tests pthread)
+    endif()
+    add_test(NAME FaviconTests COMMAND favicon_tests)
 
     # The DevTools markup view: attribute, text and HTML edits with undo, delete, duplicate,
     # Copy CSS Selector, Copy outerHTML, markup search, and the lifetime of removed nodes
@@ -540,6 +614,26 @@ if(NOT WIN32)
 endif()
 add_test(NAME BrowserUserDataTests COMMAND browser_user_data_tests)
 
+# Transient and sticky user activation, the script navigation rate limit
+add_executable(user_activation_tests user_activation_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/user_activation.cpp)
+target_include_directories(user_activation_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(user_activation_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(user_activation_tests pthread)
+endif()
+add_test(NAME UserActivationTests COMMAND user_activation_tests)
+
+# The tab strip's speaker, the autoplay policy, where picture-in-picture windows go
+add_executable(tab_audio_tests tab_audio_tests.cpp ${PROJECT_SOURCE_DIR}/source/integration/tab_audio.cpp)
+target_include_directories(tab_audio_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
+                           ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+target_link_libraries(tab_audio_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(tab_audio_tests pthread)
+endif()
+add_test(NAME TabAudioTests COMMAND tab_audio_tests)
+
 # Which background tabs are unloaded to free memory
 add_executable(tab_unload_tests tab_unload_tests.cpp ${PROJECT_SOURCE_DIR}/source/integration/tab_unload.cpp)
 target_include_directories(tab_unload_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
@@ -549,11 +643,33 @@ if(NOT WIN32)
 endif()
 add_test(NAME TabUnloadTests COMMAND tab_unload_tests)
 
+# Sessions: the session file with Back/Forward stacks, closed tabs, the start page data
+add_executable(session_store_tests session_store_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/session_store.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp)
+target_include_directories(session_store_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(session_store_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(session_store_tests pthread)
+endif()
+add_test(NAME SessionStoreTests COMMAND session_store_tests)
+
+# Recovery mode (NeolyxOS Rescue): the temporary profile and the start page banner
+if(NOT WIN32)
+    add_executable(recovery_mode_tests recovery_mode_test.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/recovery_mode.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp)
+    target_include_directories(recovery_mode_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+    target_link_libraries(recovery_mode_tests GTest::gtest GTest::gtest_main pthread)
+    add_test(NAME RecoveryModeTests COMMAND recovery_mode_tests)
+endif()
+
 # The browser's image loader: one fetch per URL, failures remembered, cancelled boxes left alone
 if(TARGET webcore AND TARGET nxrender AND TARGET networking)
     add_executable(lazy_image_loader_tests lazy_image_loader_tests.cpp
                    ${PROJECT_SOURCE_DIR}/source/webCore/browser/lazy_image_loader.cpp
-                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/svg_raster.cpp)
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/svg_raster.cpp
+                   ${PROJECT_SOURCE_DIR}/source/webCore/browser/image_texture_cache.cpp)
     target_include_directories(lazy_image_loader_tests PRIVATE
         ${PROJECT_SOURCE_DIR}/source/webCore/browser
         ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
@@ -627,3 +743,48 @@ if(TARGET nxsoft_neolyx)
                          ${CMAKE_CURRENT_BINARY_DIR}/neolyx-abi)
     endif()
 endif()
+
+# Release 1 performance: frame scheduling, ZEPRA_LOG, the fetch pool's done hook
+add_executable(browser_perf_tests browser_perf_tests.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/frame_scheduler.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/zepra_log.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/fetch_pool.cpp)
+target_include_directories(browser_perf_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
+                           ${PROJECT_SOURCE_DIR}/source/webCore)
+target_link_libraries(browser_perf_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(browser_perf_tests pthread)
+endif()
+add_test(NAME BrowserPerfTests COMMAND browser_perf_tests)
+
+# Release 1 caches: the HTTP cache (freshness, revalidation, no-store, disk)
+# and the image texture cache (budget, closed tabs, downscaling)
+add_executable(http_cache_test http_cache_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/http_cache_glue.cpp
+               ${PROJECT_SOURCE_DIR}/source/webCore/browser/image_texture_cache.cpp)
+target_include_directories(http_cache_test PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
+                           ${PROJECT_SOURCE_DIR}/source/webCore)
+target_link_libraries(http_cache_test GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(http_cache_test pthread)
+endif()
+add_test(NAME HttpCacheTests COMMAND http_cache_test)
+
+# Release 1 security: URL resolution, origins, the scheme gate, mixed content,
+# forbidden headers, CORS, Referer/Origin, the address bar and error pages
+add_executable(security_policy_test security_policy_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
+target_include_directories(security_policy_test PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(security_policy_test networking GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(security_policy_test pthread)
+endif()
+add_test(NAME SecurityPolicyTests COMMAND security_policy_test)
+
+# The persistent cookie file (attributes kept, 0600, atomic) and the HSTS store
+add_executable(cookie_store_hsts_test cookie_store_hsts_test.cpp)
+target_link_libraries(cookie_store_hsts_test networking GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(cookie_store_hsts_test pthread)
+endif()
+add_test(NAME CookieStoreHstsTests COMMAND cookie_store_hsts_test)

@@ -17,6 +17,10 @@
 #include <thread>
 #include <unordered_map>
 
+#if defined(__APPLE__)
+#include <sys/xattr.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace ZepraBrowser::Downloads {
@@ -237,6 +241,33 @@ bool hasDownloadExtension(const std::string& url) {
     return false;
 }
 
+bool isDangerousFile(const std::string& filename) {
+    std::string name = lower(filename);
+    while (!name.empty() && (name.back() == '.' || name.back() == ' ')) name.pop_back();   // "setup.exe."
+    static const char* exts[] = {
+        ".exe", ".msi", ".msix", ".com", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".hta",
+        ".lnk", ".reg", ".dmg", ".pkg", ".mpkg", ".app", ".command", ".deb", ".rpm", ".appimage", ".flatpak",
+        ".flatpakref", ".snap", ".run", ".sh", ".bash", ".zsh", ".csh", ".ksh", ".py", ".pl", ".rb", ".jar",
+        ".desktop", ".apk",
+    };
+    for (const char* ext : exts) {
+        size_t n = std::char_traits<char>::length(ext);
+        if (name.size() > n && name.compare(name.size() - n, n, ext) == 0) return true;
+    }
+    return false;
+}
+
+#if defined(__APPLE__)
+// Gatekeeper checks a file marked as downloaded before it first opens
+static void markQuarantined(const std::string& path, const std::string& url) {
+    std::string value = "0081;" + std::to_string((long long)std::time(nullptr)) + ";ZepraBrowser;";
+    (void)url;
+    setxattr(path.c_str(), "com.apple.quarantine", value.data(), value.size(), 0, 0);
+}
+#else
+static void markQuarantined(const std::string&, const std::string&) {}
+#endif
+
 std::string formatBytes(int64_t bytes) {
     if (bytes < 0) return "?";
     char buf[32];
@@ -311,7 +342,7 @@ struct Manager::Impl {
         int kept = 0;
         for (auto it = items.rbegin(); it != items.rend() && kept < 200; ++it) {
             if (it->active()) continue;
-            const char* state = it->state == State::Completed ? "completed"
+            const char* state = it->state == State::Completed ? (it->awaitingKeep ? "unconfirmed" : "completed")
                               : it->state == State::Cancelled ? "cancelled" : "failed";
             out = UserData::escapeField(it->url) + "\t" + UserData::escapeField(it->path) + "\t" +
                   UserData::escapeField(it->mimeType) + "\t" + state + "\t" + std::to_string(it->received) + "\t" +
@@ -335,7 +366,12 @@ struct Manager::Impl {
             info.path = f[1];
             info.filename = fs::path(f[1]).filename().string();
             info.mimeType = f[2];
-            info.state = f[3] == "completed" ? State::Completed : f[3] == "cancelled" ? State::Cancelled : State::Failed;
+            info.state = f[3] == "completed" || f[3] == "unconfirmed" ? State::Completed
+                       : f[3] == "cancelled" ? State::Cancelled : State::Failed;
+            // Kept as "<name>.part" until the user says (only while that file is still there)
+            std::error_code ec;
+            info.awaitingKeep = f[3] == "unconfirmed" && fs::exists(info.path + ".part", ec);
+            if (f[3] == "unconfirmed" && !info.awaitingKeep) info.state = State::Cancelled;
             info.received = std::atoll(f[4].c_str());
             info.total = info.state == State::Completed ? info.received : -1;
             info.started = (std::time_t)std::atoll(f[5].c_str());
@@ -545,9 +581,19 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
 
     out.close();
     if (cancelled->load()) return fail(State::Cancelled, "");
+    if (isDangerousFile(name) || isDangerousFile(path)) {
+        // A program or script: it keeps its .part name until the user keeps it
+        {
+            std::lock_guard<std::mutex> lock(impl->mutex);
+            if (Info* info = impl->find(id)) info->awaitingKeep = true;
+        }
+        impl->finish(id, State::Completed, "");
+        return;
+    }
     std::error_code ec;
     fs::rename(partPath, path, ec);
     if (ec) return fail(State::Failed, "Cannot rename " + partPath);
+    markQuarantined(path, url);
     impl->finish(id, State::Completed, "");
 }
 
@@ -657,10 +703,49 @@ void Manager::cancel(int id) {
     if (it != impl_->cancelFlags.end()) it->second->store(true);
 }
 
+bool Manager::keep(int id) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    Info* info = impl_->find(id);
+    if (!info || !info->awaitingKeep || info->state != State::Completed) return false;
+    const std::string part = info->path + ".part";
+    std::error_code ec;
+    if (!fs::exists(part, ec)) return false;
+    // The name may have been taken since (uniquePath counts .part files as taken, so not by this one)
+    std::string target = info->path;
+    if (fs::exists(target, ec)) {
+        fs::path p(target);
+        target = uniquePath(p.parent_path().string(), p.filename().string());
+    }
+    fs::rename(part, target, ec);
+    if (ec) return false;
+    markQuarantined(target, info->url);
+    info->path = target;
+    info->filename = fs::path(target).filename().string();
+    info->awaitingKeep = false;
+    impl_->saveHistoryLocked();
+    impl_->bump();
+    return true;
+}
+
+void Manager::discard(int id) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    Info* info = impl_->find(id);
+    if (!info || !info->awaitingKeep) return;
+    std::error_code ec;
+    fs::remove(info->path + ".part", ec);
+    info->awaitingKeep = false;
+    info->state = State::Cancelled;
+    info->error = "Discarded";
+    impl_->saveHistoryLocked();
+    impl_->bump();
+}
+
 void Manager::remove(int id) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto it = std::find_if(impl_->items.begin(), impl_->items.end(), [&](const Info& i) { return i.id == id; });
     if (it == impl_->items.end() || it->active()) return;
+    std::error_code ec;
+    if (it->awaitingKeep) fs::remove(it->path + ".part", ec);   // never kept: nothing stays behind
     impl_->items.erase(it);
     impl_->saveHistoryLocked();
     impl_->bump();
@@ -668,6 +753,10 @@ void Manager::remove(int id) {
 
 void Manager::clearFinished() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    for (const Info& i : impl_->items) {
+        std::error_code ec;
+        if (i.awaitingKeep) fs::remove(i.path + ".part", ec);
+    }
     impl_->items.erase(std::remove_if(impl_->items.begin(), impl_->items.end(),
                                       [](const Info& i) { return !i.active(); }),
                        impl_->items.end());

@@ -117,7 +117,9 @@ static Modifiers mapModifiers(NSEventModifierFlags flags) {
     m.shift = (flags & NSEventModifierFlagShift) != 0;
     m.alt   = (flags & NSEventModifierFlagOption) != 0;
     m.meta  = (flags & NSEventModifierFlagCommand) != 0;
-    m.ctrl  = (flags & NSEventModifierFlagControl) != 0 || m.meta;
+    // Control and Command stay apart: the browser's shortcuts use Command,
+    // and pages see ctrlKey and metaKey as they are
+    m.ctrl  = (flags & NSEventModifierFlagControl) != 0;
     return m;
 }
 

@@ -188,7 +188,8 @@ bool styleAttributeSelectorsInUse() { return s_styleAttributeSelectors; }
 
 bool isPaintOnlyProperty(const std::string& property) {
     return property == "opacity" || property == "transform" || property == "transform-origin" ||
-           property == "translate" || property == "rotate" || property == "scale";
+           property == "translate" || property == "rotate" || property == "scale" ||
+           property == "background-color";
 }
 
 // A destroyed element is no longer waiting for its boxes to be updated

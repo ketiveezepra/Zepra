@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -46,6 +47,10 @@ public:
     /// (lowercased), "" for a URL without an authority (file:, data:)
     static std::string hostOf(const std::string& url);
 
+    /// Called on the worker thread after each job finishes (the browser wakes
+    /// its main loop to pick the result up). Set it before posting jobs.
+    void setJobDoneHook(void (*hook)()) { jobDone_ = hook; }
+
     size_t queued() const;
     size_t running() const;
     /// The most jobs that ran at once for `host` so far (for tests)
@@ -71,6 +76,7 @@ private:
     size_t running_ = 0;
     size_t idle_ = 0;
     bool stopping_ = false;
+    std::atomic<void (*)()> jobDone_{nullptr};
     std::vector<std::thread> threads_;
 };
 

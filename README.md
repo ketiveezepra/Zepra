@@ -33,6 +33,9 @@ libssl-dev libcurl4-openssl-dev zlib1g-dev`). `./build.sh` fetches the NXNet sub
 without `--recursive`, and works from any folder. `./build.sh rebuild` starts from an empty build folder;
 `./build.sh --help` lists every option.
 
+`zepra_browser --recovery` starts the browser for NeolyxOS Rescue: a temporary profile that is deleted on quit,
+with no session restore, extensions or updates. See [`docs/neolyxos/recovery-mode.md`](docs/neolyxos/recovery-mode.md).
+
 ## Documentation
 
 For architectural details, development guides, and deeper dives into the engine's subsystems, please refer to the files in the [`docs/`](docs/) directory. We highly recommend reviewing the architecture overview for details on the engine's multi-tier JIT, GC, and memory layouts.

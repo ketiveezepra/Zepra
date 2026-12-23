@@ -124,7 +124,9 @@ Report fetchCertificate(const std::string& host, int port, int timeoutMs) {
         return report;
     }
     SSL_CTX_set_default_verify_paths(ctx.get());
-    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);   // verify below, so a bad chain is still shown
+    // Only reads the certificate for the Site Info panel (no page data goes
+    // over it): verified below, so a bad chain is still shown
+    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);   // ci-security-grep: allow
 
     std::string target = host + ":" + std::to_string(port);
     std::unique_ptr<BIO, void (*)(BIO*)> bio(BIO_new_ssl_connect(ctx.get()), BIO_free_all);

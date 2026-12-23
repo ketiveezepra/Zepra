@@ -27,7 +27,17 @@ void setProfileDir(const std::string& dir);
 /// The browser's own folder, which is also the Main account's (created if missing)
 std::string baseProfileDir();
 
+/// Puts the whole profile in `dir` for this run (recovery mode's temporary
+/// profile): profileDir() returns it, whatever the environment says, and
+/// defaultDownloadDir() is its Downloads folder. An empty dir goes back to
+/// the normal profile.
+void setTemporaryProfile(const std::string& dir);
+
+/// The folder setTemporaryProfile() set, or "" for the normal profile
+const std::string& temporaryProfile();
+
 /// The user's downloads folder: $XDG_DOWNLOAD_DIR, else ~/Downloads
+/// (in a temporary profile: its Downloads folder)
 std::string defaultDownloadDir();
 
 /// Escapes tab, newline, carriage return and backslash for a one-line field
@@ -87,6 +97,11 @@ struct Settings {
     bool autoUpdate = true;
     /// Background tabs give up their page when not used for a while (tab_unload.hpp)
     bool unloadTabs = true;
+    /// At start, reopen the tabs that were open when the browser last quit
+    bool restoreSession = true;
+    /// May pages start playing sound by themselves: "block-audio" (only
+    /// after a click or key on the page; muted video may) or "allow"
+    std::string autoplay = "block-audio";
     /// The version whose What's New page was last shown ("" before the first run)
     std::string lastSeenVersion;
 
@@ -191,7 +206,7 @@ private:
 // Site permissions
 // ---------------------------------------------------------------------------
 
-enum class SitePermission { Cookies, Downloads, Location, Camera, Microphone, Notifications };
+enum class SitePermission { Cookies, Downloads, Location, Camera, Microphone, Notifications, Popups, Autoplay };
 enum class PermissionSetting { Ask, Allow, Block };
 
 /// Every permission, in the order the site panel lists them
@@ -200,10 +215,10 @@ const char* permissionId(SitePermission p);      // "cookies"
 const char* permissionLabel(SitePermission p);   // "Cookies and site data"
 const char* settingLabel(PermissionSetting s);   // "Allow"
 /// What a site gets until the user chooses: cookies and downloads are
-/// allowed, the rest ask
+/// allowed, pop-ups without a click and autoplaying sound blocked, the rest ask
 PermissionSetting defaultSetting(SitePermission p);
-/// Whether the browser itself applies this permission today (cookies and
-/// downloads); the others are kept for when pages can ask for them
+/// Whether the browser itself applies this permission today (cookies,
+/// downloads, pop-ups); the others are kept for when pages can ask for them
 bool permissionEnforced(SitePermission p);
 /// The settings a permission offers: Allow/Block, or Ask/Allow/Block
 std::vector<PermissionSetting> settingChoices(SitePermission p);
@@ -268,16 +283,32 @@ private:
 // Session: the open tabs, saved while the browser runs so a crash loses none
 // ---------------------------------------------------------------------------
 
+/// One page of a tab's Back/Forward history
+struct SessionPage {
+    std::string url;
+    std::string title;
+    float scrollY = 0;
+};
+
 struct SessionTab {
     std::string url;
     std::string title;
+    float scrollY = 0;
+    std::vector<SessionPage> back;      // oldest first; back.back() is what Back goes to
+    std::vector<SessionPage> forward;   // forward.back() is what Forward goes to
 };
 
 struct Session {
+    /// Back/Forward pages kept per tab in the file (the nearest ones)
+    static constexpr size_t kMaxStack = 50;
+
     /// True only when the run that wrote it quit normally
     bool cleanExit = false;
     size_t activeIndex = 0;
     std::vector<SessionTab> tabs;
+    /// The window's size when it was saved (0: not known)
+    int windowWidth = 0;
+    int windowHeight = 0;
 
     /// The tabs worth reopening: not the start page or blank tabs. The active
     /// index follows its tab (or falls back to the first one)
