@@ -6,6 +6,7 @@ build_*/
 /err*.txt
 /gcc_err*.txt
 /ZepraConfigVersion.cmake
+build-neolyx/
 */build/
 **/build/
 **/CMakeFiles/

@@ -30,7 +30,12 @@
 // =============================================================================
 // Platform Detection
 // =============================================================================
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(__neolyx__)
+    // Before __linux__: the NeolyxOS toolchain uses the host's Linux compiler
+    // (see platform/include/zepra/os/os.h)
+    #define ZEPRA_PLATFORM_NEOLYX 1
+    #define ZEPRA_PLATFORM_POSIX 0
+#elif defined(_WIN32) || defined(_WIN64)
     #define ZEPRA_PLATFORM_WINDOWS 1
     #define ZEPRA_PLATFORM_POSIX 0
 #elif defined(__linux__)

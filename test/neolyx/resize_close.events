@@ -1,0 +1,6 @@
+# Event script for zepra-soft-smoke --backend=headless (platform/headless_soft.h)
+0   move 100 100
+50  resize 800 500
+100 key Down
+150 resize 640 400
+200 close

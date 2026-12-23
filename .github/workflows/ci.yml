@@ -120,6 +120,12 @@ jobs:
       - name: Parser robustness and DOM binding tests
         run: ctest --test-dir build/test -R "ParserRobustnessTests|WebCoreDomBindingsTests" --output-on-failure
 
+      # NeolyxOS port (docs/neolyxos/PORTING.md): OS layer, DNS packets, the
+      # software renderer, the NeolyxOS window backend against a fake
+      # libnxwindow, the headless smoke program, packaging and the linker script
+      - name: NeolyxOS port tests
+        run: ctest --test-dir build/test -R "Neolyx" --output-on-failure
+
       # Frame scheduling, ZEPRA_LOG, the fetch pool hook
       - name: Browser performance tests
         run: ctest --test-dir build/test -R BrowserPerfTests --output-on-failure
@@ -185,7 +191,7 @@ jobs:
           webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests
           devtools_style_rules_tests devtools_network_tests devtools_console_input_tests
           devtools_text_field_tests devtools_dom_edit_tests webcore_css_import_tests webcore_font_matching_tests
-          zeprascript-unit-tests zeprascript-integration-tests
+          zeprascript-unit-tests zeprascript-integration-tests neolyx_port_tests
 
       # Leak reports are off for now: the engine's GC heap is torn down at exit only
       # in part, so every suite would fail on leaks before reaching real errors
@@ -202,7 +208,8 @@ jobs:
                    webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests \
                    webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests \
                    devtools_style_rules_tests devtools_network_tests devtools_console_input_tests \
-                   devtools_text_field_tests devtools_dom_edit_tests webcore_css_import_tests webcore_font_matching_tests zeprascript-integration-tests; do
+                   devtools_text_field_tests devtools_dom_edit_tests webcore_css_import_tests webcore_font_matching_tests zeprascript-integration-tests \
+                   neolyx_port_tests; do
             echo "::group::$t"
             timeout 900 ./$t
             echo "::endgroup::"
