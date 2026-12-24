@@ -10,6 +10,7 @@
 #include "opcode.hpp"
 #include "runtime/objects/value.hpp"
 #include "heap/heap.hpp"
+#include "runtime/objects/function.hpp"
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -67,6 +68,8 @@ public:
     // Compiling is done: drop the constant de-duplication tables (they copy
     // every string constant) and spare vector capacity
     void finish();
+    /// The memory it holds, without its constants' cells
+    size_t memoryBytes() const;
 
     /// What a call instruction calls, as source text ("e.define", "this.#x"):
     /// the VM names it when the callee is not a function
@@ -168,7 +171,30 @@ struct LazyFunction {
 /// Compiles a lazy function's body for it and every closure sharing its
 /// code; nothing for a function compiled already. Throws when it fails,
 /// which its first compile rules out.
-void compileLazy(Runtime::Function* fn);
+void compileLazyBody(Runtime::Function* fn);
+/// Before a function runs: marks its body used, and compiles it if it has none
+inline void compileLazy(Runtime::Function* fn) {
+    if (fn && !fn->noteCall()) compileLazyBody(fn);
+}
+
+/// Bytecode flushing: a body compiled on its first call that was not called
+/// during `bytecodeFlushAge()` major collections, and that no frame holds,
+/// is dropped; its next call compiles it again. On unless
+/// ZEPRA_BYTECODE_FLUSH=0; ZEPRA_BYTECODE_FLUSH_AGE sets the age (default
+/// kBytecodeFlushAge, at least 2). ZEPRA_BYTECODE_FLUSH_LOG=1 prints, after
+/// each major collection, the bodies by age and what was flushed.
+bool bytecodeFlushEnabled();
+unsigned bytecodeFlushAge();
+static constexpr unsigned kBytecodeFlushAge = 4;
+/// For tests: switches flushing and sets the age
+void setBytecodeFlushing(bool enabled, unsigned age = kBytecodeFlushAge);
+/// A compiled function keeps its record (flushing or its log is on)
+bool keepsLazyRecords();
+bool flushLogEnabled();
+/// Has this thread's heap call the flusher after each major collection
+void watchMajorCollections();
+/// Bodies flushed on this thread so far
+size_t flushedBodies();
 
 /// Functions compile lazily unless ZEPRA_LAZY=0. With ZEPRA_LAZY_VERIFY=1 a
 /// function's first call aborts when its compile differs from the first one.
@@ -377,11 +403,13 @@ private:
         // How its body can be compiled on its first call instead (not
         // with any of the class, field or module bodies above)
         bool lazyKindSet = false;
+        bool runsSoon = false;   // in parentheses or called where it is written
         LazyFunction::Kind lazyKind = LazyFunction::Kind::Expression;
         bool arrowUsesSuper = false;
         bool skipped = false;   // a placeholder: compiled from its record (lazyChildren_)
     };
     static FunctionSource sourceOf(const Frontend::ASTNode* node, LazyFunction::Kind kind, const std::string& name);
+    bool canCompileAgain(const FunctionSource& source) const;
     bool defersBody(const FunctionSource& source) const;
 
     // The lazy function the next compileFunction compiles (compileLazy), and
@@ -393,8 +421,8 @@ private:
     // compiled with its script)
     static constexpr uint32_t kSkippableBytes = 128;
     // Parses and compiles a lazy function into a new function like `like`
-    static Runtime::Function* compileLazyBody(const LazyFunction& lazy, const Runtime::Function& like);
-    friend void compileLazy(Runtime::Function* fn);
+    static Runtime::Function* compileLazyFrom(const LazyFunction& lazy, const Runtime::Function& like);
+    friend void compileLazyBody(Runtime::Function* fn);
     void compileFunction(const FunctionSource& source, Runtime::Function* fn);
     void compileFinalizerOutside(const Frontend::BlockStmt* block, size_t visibleLocals);
     // ES modules: the module function's state while its body compiles, and

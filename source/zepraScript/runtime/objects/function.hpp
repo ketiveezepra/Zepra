@@ -221,7 +221,7 @@ public:
     const Bytecode::BytecodeChunk* bytecodeChunk() const { return code_->chunk.get(); }
     /// The compiled body, shared by the function in its script's constants
     /// and every closure made from it: it is freed with the last of them
-    void setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> chunk) { own().chunk = std::move(chunk); }
+    void setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> chunk);
     /// A script function: compiled, or compiled on its first call
     bool isCompiled() const { return code_->chunk != nullptr || code_->lazy != nullptr; }
 
@@ -230,6 +230,43 @@ public:
     /// (Bytecode::compileLazy). Its frame layout is set from the start.
     const Bytecode::LazyFunction* lazySource() const { return code_->chunk ? nullptr : code_->lazy.get(); }
     void setLazySource(std::shared_ptr<const Bytecode::LazyFunction> lazy) { own().lazy = std::move(lazy); }
+
+    /// Bytecode flushing: a body compiled on its first call that no call
+    /// has used for a few major collections is dropped, and its next call
+    /// compiles it again from its record (Bytecode::compileLazy).
+    /// A call: its body is in use. False when it has no body yet.
+    bool noteCall() {
+        Code& code = *code_;
+        code.idleMajors = 0;
+        return code.chunk != nullptr;
+    }
+    /// A frame holds it (a running call, a suspended generator or async
+    /// body): every collection says so as it traces the frame, so a body
+    /// with a frame never grows old
+    void noteFrame() const { code_->idleMajors = 0; }
+    /// The record is kept with a compiled body, so that it can be flushed
+    bool isFlushable() const { return code_->chunk != nullptr && code_->lazy != nullptr; }
+    /// Its body was flushed at least once
+    bool wasFlushed() const { return code_->flushedBefore; }
+
+    struct FlushStats {
+        static constexpr unsigned kAges = 9;   // idle for 1..8 majors, and for more
+        // Sizes are counted only with ZEPRA_BYTECODE_FLUSH_LOG
+        size_t bodies = 0, bytes = 0;          // flushable bodies before this call
+        size_t byAge[kAges] = {}, bytesByAge[kAges] = {};
+        size_t flushed = 0, flushedBytes = 0;
+        // With ZEPRA_BYTECODE_FLUSH_LOG: the bodies compiled with their
+        // script, which have no record to go back to ([1]: 128 bytes of
+        // source or more), and the cells (strings, nested functions) that
+        // every body's constants hold, all bodies and those idle for 4 majors
+        size_t eager[2] = {}, eagerBytes[2] = {}, eagerIdle4[2] = {}, eagerIdle4Bytes[2] = {};
+        size_t constantBytes = 0, constantIdle4Bytes = 0;
+    };
+    /// After a major collection: every flushable body on this thread is one
+    /// collection older, and (with `flush`) those idle for `limit` of them
+    /// go back to their records. `limit` is at least 2: a frame made since
+    /// the collection before this one was traced by this one.
+    static FlushStats ageBodies(unsigned limit, bool flush);
     /// Takes the body and debug names `compiled` was given, for this function
     /// and every closure that shares its code
     void adoptCompiledBody(const Function& compiled);
@@ -298,6 +335,17 @@ private:
         std::vector<std::string> params;
         std::vector<std::string> locals;
     };
+    struct Code;
+    /// A flushable body's place in its thread's list. A copy of the code
+    /// starts outside the list.
+    struct FlushLink {
+        Code* prev = nullptr;
+        Code* next = nullptr;
+        bool listed = false;
+        FlushLink() = default;
+        FlushLink(const FlushLink&) {}
+        FlushLink& operator=(const FlushLink&) { return *this; }
+    };
     /// What the closures of one compiled function have in common, or a native
     /// function's code: made once, held by each of them
     struct Code {
@@ -322,7 +370,19 @@ private:
         const Frontend::FunctionDecl* functionDecl = nullptr;
         const Frontend::FunctionExpr* functionExpr = nullptr;
         const Frontend::ArrowFunctionExpr* arrowExpr = nullptr;
+        // Bytecode flushing: major collections since its last call
+        mutable uint8_t idleMajors = 0;
+        bool flushedBefore = false;
+        FlushLink flushLink;
+
+        Code() = default;
+        Code(const Code&) = default;
+        ~Code() { if (flushLink.listed) unlistFlushable(this); }
     };
+    static Code*& flushableHead();
+    static void listFlushable(Code* code);
+    static void unlistFlushable(Code* code);
+    Code& ownCopy();
     /// What few functions have
     struct Rare {
         Function* boundTarget = nullptr;
@@ -335,7 +395,7 @@ private:
 
     /// The code to change: a copy if other closures hold it too
     Code& own() {
-        if (code_.use_count() > 1) code_ = std::make_shared<Code>(*code_);
+        if (code_.use_count() > 1) return ownCopy();
         return *code_;
     }
     Rare& ownRare() {

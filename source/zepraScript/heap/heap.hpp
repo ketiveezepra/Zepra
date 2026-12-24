@@ -299,6 +299,11 @@ public:
      */
     void keepUntilOld(const std::vector<Value>& values);
 
+    /// Called at the end of each major collection that frees (not in verify
+    /// mode), after its sweep: the roots and every live cell were traced.
+    /// It must not allocate cells. Bytecode flushing ages function bodies here.
+    void setAfterMajor(void (*hook)()) { afterMajor_ = hook; }
+
     /// What the barrier and the remembered set look like now
     size_t rememberedCount() const { return remembered_.size(); }
     size_t youngCount() const { return listCount_[Young]; }
@@ -375,6 +380,7 @@ private:
     bool realmClosed_ = false;      // a closed realm's cells are to be freed
     bool realmNurseryDone_ = false; // the minor before its major ran
     bool realmFinalizing_ = false;  // it ran; its destructors are not done
+    void (*afterMajor_)() = nullptr;
     bool needMajor_ = false;  // marks were cleared, or a by-value cell was written
 
     // A major that marks in steps (incremental.cpp)

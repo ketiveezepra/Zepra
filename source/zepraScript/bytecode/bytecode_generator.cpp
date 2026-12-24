@@ -19,6 +19,7 @@
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "bytecode/bytecode_generator.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include "runtime/objects/object.hpp"
@@ -56,6 +57,15 @@ void BytecodeChunk::finish() {
     code_.shrink_to_fit();
     constants_.shrink_to_fit();
     lineRuns_.shrink_to_fit();
+}
+
+size_t BytecodeChunk::memoryBytes() const {
+    size_t bytes = sizeof(*this) + code_.capacity() + constants_.capacity() * sizeof(Runtime::Value) +
+                   lineRuns_.capacity() * sizeof(LineRun) + calleeNames_.capacity() * sizeof(calleeNames_[0]);
+    for (const auto& entry : calleeNames_) {
+        if (entry.second.capacity() > 15) bytes += entry.second.capacity() + 1;   // not in the string itself
+    }
+    return bytes;
 }
 
 size_t BytecodeChunk::addConstant(Runtime::Value value) {
@@ -1575,9 +1585,10 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     fnState.chunk.finish();
     current_ = outerState;
 
-    if (!lazyRoot && defersBody(source)) {
-        // Compiled for its early errors and its captures only: the body is
-        // dropped with fnState, and compiled again on the first call
+    const bool deferred = !lazyRoot && defersBody(source);
+    // One called where it is written keeps the body it runs now, with a
+    // record too: it mostly runs once, and is flushed when it is idle
+    if (deferred || (!lazyRoot && source.runsSoon && keepsLazyRecords() && canCompileAgain(source))) {
         auto lazy = std::make_shared<LazyFunction>();
         lazy->script = source.text->script;
         lazy->at = source.text->reparseAt;
@@ -1602,9 +1613,12 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         lazy->strict = outerStrict;
         if (lazyVerifyEnabled()) lazy->fingerprint = fingerprintOf(fnState.chunk);
         // Its enclosing function, if deferred too, compiles it from this record
-        if (outerState) outerState->deferredChildren.push_back(lazy);
+        if (deferred && outerState) outerState->deferredChildren.push_back(lazy);
         fn->setLazySource(std::move(lazy));
-    } else {
+    }
+    // A deferred one was compiled for its early errors and its captures only:
+    // the body is dropped with fnState, and compiled again on the first call
+    if (!deferred) {
         std::vector<std::string> localNames;
         localNames.reserve(fnState.locals.size());
         for (const auto& local : fnState.locals) localNames.push_back(local.name);
@@ -3016,7 +3030,8 @@ void BytecodeGenerator::compileFunctionExpression(const Frontend::FunctionExpr* 
     source.params = &expr->params();
     source.body = expr->body();
     source.bindsOwnName = true;
-    source.lazyKindSet = !expr->runsSoon();
+    source.lazyKindSet = true;
+    source.runsSoon = expr->runsSoon();
     source.lazyKind = LazyFunction::Kind::Expression;
     source.skipped = expr->skipped();
     compileFunction(source, fn);
@@ -3034,7 +3049,8 @@ void BytecodeGenerator::compileArrowFunction(const Frontend::ArrowFunctionExpr* 
     } else {
         source.body = expr->blockBody();
     }
-    source.lazyKindSet = !expr->runsSoon();
+    source.lazyKindSet = true;
+    source.runsSoon = expr->runsSoon();
     source.lazyKind = LazyFunction::Kind::Arrow;
     source.arrowUsesSuper = expr->usesSuper();
     source.skipped = expr->skipped();
@@ -3646,7 +3662,7 @@ static std::shared_ptr<const LazyFunction::Fingerprint> fingerprintOf(const Byte
 // A plain function, arrow or object-literal method whose source can be parsed
 // again on its own, and not a small one. Not in a class (its private names are
 // the class body's) or a module (its imports are bindings of the module's compile).
-bool BytecodeGenerator::defersBody(const FunctionSource& source) const {
+bool BytecodeGenerator::canCompileAgain(const FunctionSource& source) const {
     if (!source.lazyKindSet || !lazyCompilationEnabled()) return false;
     if (classDepth_ > 0 || moduleState_ || !moduleImports_.empty()) return false;
     if (!source.text || !source.text->reparsable || !source.text->valid()) return false;
@@ -3655,6 +3671,12 @@ bool BytecodeGenerator::defersBody(const FunctionSource& source) const {
     if (source.text->end - source.text->start < kSkippableBytes) return false;
     return !source.implicitSuperCall && !source.initializesFields && !source.fieldClass &&
            !source.namedClass && !source.moduleBody;
+}
+
+// One called where it is written runs at once: compiling it twice would only
+// cost time
+bool BytecodeGenerator::defersBody(const FunctionSource& source) const {
+    return !source.runsSoon && canCompileAgain(source);
 }
 
 BytecodeGenerator::FunctionSource BytecodeGenerator::sourceOf(const Frontend::ASTNode* node, LazyFunction::Kind kind,
@@ -3738,7 +3760,7 @@ static Frontend::Parser::FunctionKind parserKind(LazyFunction::Kind kind) {
     return Frontend::Parser::FunctionKind::Expression;
 }
 
-Runtime::Function* BytecodeGenerator::compileLazyBody(const LazyFunction& lazy, const Runtime::Function& like) {
+Runtime::Function* BytecodeGenerator::compileLazyFrom(const LazyFunction& lazy, const Runtime::Function& like) {
     auto source = Frontend::SourceCode::fromShared(lazy.script);
     Frontend::Parser parser(source.get());
     // The deferred functions inside it: jumped over, made from their records
@@ -3812,12 +3834,100 @@ static void verifyLazyBody(const LazyFunction& lazy, const Runtime::Function& fn
     std::abort();
 }
 
-void compileLazy(Runtime::Function* fn) {
+namespace {
+// ZEPRA_BYTECODE_FLUSH_LOG: what compiling on a call costs, first calls and
+// calls after a flush
+struct LazyCompileTimes {
+    size_t first = 0, again = 0;
+    double firstMs = 0, againMs = 0;
+};
+thread_local LazyCompileTimes lazyCompileTimes;
+}  // namespace
+
+void compileLazyBody(Runtime::Function* fn) {
     const LazyFunction* lazy = fn ? fn->lazySource() : nullptr;
     if (!lazy) return;
-    Runtime::Function* compiled = BytecodeGenerator::compileLazyBody(*lazy, *fn);
+    struct Timed {
+        const bool on = flushLogEnabled();
+        const bool again;
+        const std::chrono::steady_clock::time_point started = on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+        explicit Timed(bool wasFlushed) : again(wasFlushed) {}
+        ~Timed() {
+            if (!on) return;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            (again ? lazyCompileTimes.again : lazyCompileTimes.first)++;
+            (again ? lazyCompileTimes.againMs : lazyCompileTimes.firstMs) += ms;
+        }
+    } timed(fn->wasFlushed());
+    Runtime::Function* compiled = BytecodeGenerator::compileLazyFrom(*lazy, *fn);
+    // A first call and a call after a flush alike
     if (lazy->fingerprint) verifyLazyBody(*lazy, *fn, compiled->bytecodeChunk());
-    fn->adoptCompiledBody(*compiled);   // the record goes with it
+    fn->adoptCompiledBody(*compiled);   // without flushing the record goes with it
+}
+
+// =============================================================================
+// Bytecode flushing
+// =============================================================================
+
+namespace {
+struct FlushSettings {
+    bool enabled = envSwitch("ZEPRA_BYTECODE_FLUSH", true);
+    bool log = envSwitch("ZEPRA_BYTECODE_FLUSH_LOG", false);
+    unsigned age = kBytecodeFlushAge;
+    FlushSettings() {
+        const char* value = std::getenv("ZEPRA_BYTECODE_FLUSH_AGE");
+        if (value && *value) age = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
+        age = std::max(age, 2u);
+    }
+};
+FlushSettings& flushSettings() {
+    static FlushSettings settings;
+    return settings;
+}
+thread_local size_t flushedOnThread = 0;
+
+void afterMajorCollection() {
+    const FlushSettings& settings = flushSettings();
+    if (!settings.enabled && !settings.log) return;
+    const auto stats = Runtime::Function::ageBodies(settings.age, settings.enabled);
+    flushedOnThread += stats.flushed;
+    if (!settings.log) return;
+    // Bodies not called during at least N major collections, N = 1..8 and more
+    std::vector<std::string> parts;
+    size_t count = 0, bytes = 0;
+    for (unsigned i = Runtime::Function::FlushStats::kAges; i-- > 0;) {
+        count += stats.byAge[i];
+        bytes += stats.bytesByAge[i];
+        parts.push_back(" " + std::to_string(i + 1) + ":" + std::to_string(count) + "/" + std::to_string(bytes / 1024));
+    }
+    std::string ages;
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) ages += *it;
+    std::fprintf(stderr, "[flush] %zu bodies %zu KB; idle>=N majors (bodies/KB):%s; flushed %zu, %zu KB; "
+                 "compiled on a call %zu in %.1f ms, again after a flush %zu in %.1f ms\n",
+                 stats.bodies, stats.bytes / 1024, ages.c_str(), stats.flushed, stats.flushedBytes / 1024,
+                 lazyCompileTimes.first, lazyCompileTimes.firstMs, lazyCompileTimes.again, lazyCompileTimes.againMs);
+    std::fprintf(stderr, "[flush-eager] small %zu/%zu KB (idle>=4 %zu/%zu KB); large %zu/%zu KB (idle>=4 %zu/%zu KB); "
+                 "constants' cells %zu KB (idle>=4 %zu KB)\n",
+                 stats.eager[0], stats.eagerBytes[0] / 1024, stats.eagerIdle4[0], stats.eagerIdle4Bytes[0] / 1024,
+                 stats.eager[1], stats.eagerBytes[1] / 1024, stats.eagerIdle4[1], stats.eagerIdle4Bytes[1] / 1024,
+                 stats.constantBytes / 1024, stats.constantIdle4Bytes / 1024);
+}
+}  // namespace
+
+bool flushLogEnabled() { return flushSettings().log; }
+
+bool bytecodeFlushEnabled() { return flushSettings().enabled; }
+unsigned bytecodeFlushAge() { return flushSettings().age; }
+bool keepsLazyRecords() { return flushSettings().enabled || flushSettings().log; }
+size_t flushedBodies() { return flushedOnThread; }
+
+void setBytecodeFlushing(bool enabled, unsigned age) {
+    flushSettings().enabled = enabled;
+    flushSettings().age = std::max(age, 2u);
+}
+
+void watchMajorCollections() {
+    Runtime::CellHeap::current().setAfterMajor(&afterMajorCollection);
 }
 
 } // namespace Zepra::Bytecode

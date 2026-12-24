@@ -56,6 +56,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/native_recursion_tests.cpp
     unit/engine_memory_tests.cpp
     unit/lazy_compile_tests.cpp
+    unit/bytecode_flush_tests.cpp
     unit/vm_stack_tests.cpp
 )
 

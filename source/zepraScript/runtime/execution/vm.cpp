@@ -3619,6 +3619,9 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
 // unhandled rejections. Compiled chunks root their own constants.
 void GeneratorFrame::trace(Tracer& tracer) const {
     tracer.cell(function);
+    // A body that may resume keeps its code: suspendedIP and the saved
+    // handlers point into it (bytecode flushing)
+    if (function && !isCompleted) function->noteFrame();
     tracer.values(savedStack);
     tracer.value(thisValue);
     tracer.value(delegate);
@@ -3632,10 +3635,12 @@ void VM::traceRoots(Tracer& tracer) const {
     // stack: at a safepoint a running function may be held by nothing else
     for (size_t i = 0; i < nativeDepth_; ++i) {
         tracer.cell(nativeStack_[i].function);
+        if (nativeStack_[i].function) nativeStack_[i].function->noteFrame();   // not flushed while it runs
         tracer.value(nativeStack_[i].thisValue);
     }
     for (size_t i = 0; i < heapDepth_; ++i) {
         tracer.cell(heapStack_[i].function);
+        if (heapStack_[i].function) heapStack_[i].function->noteFrame();
         tracer.value(heapStack_[i].thisValue);
     }
     for (const String* name : typeofNames_) tracer.cell(name);

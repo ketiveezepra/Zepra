@@ -233,6 +233,7 @@ CellHeap::Collection CellHeap::run(Kind kind, bool deferFinalize, bool finishMar
         result.swept = doomed_.size() - doomedBefore;
         ++collections_;
     }
+    if (result.kind == Kind::Major && afterMajor_) afterMajor_();
     auto marked = Clock::now();
 
     // Finalize all, then free all: a destructor may read another dead cell.
