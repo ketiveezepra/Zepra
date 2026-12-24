@@ -81,6 +81,7 @@ set(ZEPRA_CORE_SOURCES
     heap/marking.cpp
     heap/heap.cpp
     heap/collector.cpp
+    heap/incremental.cpp
     heap/finalizer.cpp
     heap/verifier.cpp
     heap/heap_census.cpp
