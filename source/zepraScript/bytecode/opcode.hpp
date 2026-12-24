@@ -188,6 +188,7 @@ enum class Opcode : uint8 {
     OP_RESUMED,           // u16 locals: [value] -> [value, false] after a yield; when return()
                           // resumed the generator: [value, true], temporaries above locals dropped
     OP_ITERATOR_CLOSE,    // [iterator] -> []: its return() runs unless it is done
+    OP_ITERATOR_VALUE,    // [iterator] -> [its next value, or undefined when done]
 
     // End marker
     OP_END

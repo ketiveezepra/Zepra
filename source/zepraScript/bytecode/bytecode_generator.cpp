@@ -1754,8 +1754,64 @@ void BytecodeGenerator::emitPattern(const Frontend::Expression* pattern, Binding
     emit(Opcode::OP_POP);
 }
 
+// Binds one element of an array pattern to the next value of the iterator (in
+// iteratorSlot, or on top of the stack when that is -1), or to an array of all
+// the values left when `rest`. The object and key of a member target are
+// evaluated before the value is taken (ECMA-262 13.15.5.5).
+void BytecodeGenerator::emitIteratorElement(const Frontend::Expression* element, BindingKind kind,
+                                            int iteratorSlot, bool rest) {
+    // Pushes the value; `above` stack values lie over the iterator
+    auto emitValue = [&](uint8_t above) {
+        if (rest) {
+            emit(Opcode::OP_CREATE_ARRAY);
+            emitShort(0);
+            above++;
+        }
+        if (iteratorSlot >= 0) {
+            emitLocal(Opcode::OP_GET_LOCAL, iteratorSlot);
+        } else {
+            emit(Opcode::OP_PICK);
+            emit(above);
+        }
+        emit(rest ? Opcode::OP_SPREAD : Opcode::OP_ITERATOR_VALUE);
+    };
+
+    const Frontend::Expression* target = element;
+    const Frontend::Expression* defaultValue = nullptr;
+    if (element->type() == Frontend::NodeType::AssignmentExpression) {
+        const auto* assign = static_cast<const Frontend::AssignmentExpr*>(element);
+        if (assign->op() == Frontend::TokenType::Assign) {
+            target = assign->left();
+            defaultValue = assign->right();
+        }
+    } else if (element->type() == Frontend::NodeType::AssignmentPattern) {
+        const auto* pattern = static_cast<const Frontend::AssignmentPatternExpr*>(element);
+        target = pattern->left();
+        defaultValue = pattern->right();
+    }
+    if (kind != BindingKind::Assign || target->type() != Frontend::NodeType::MemberExpression) {
+        emitValue(0);
+        emitBinding(element, kind);
+        return;
+    }
+
+    const auto* member = static_cast<const Frontend::MemberExpr*>(target);
+    compileExpression(member->object());
+    if (member->isComputed()) compileExpression(member->property());
+    emitValue(member->isComputed() ? 2 : 1);
+    if (defaultValue) emitDefaultValue(defaultValue, target);
+    if (member->isComputed()) {
+        emit(Opcode::OP_SET_ELEMENT);
+    } else {
+        emitNameOperand(Opcode::OP_SET_PROPERTY,
+            static_cast<const Frontend::IdentifierExpr*>(member->property())->name());
+    }
+    emit(Opcode::OP_POP);
+}
+
 // Extracts each element of the source (in sourceSlot, or on top of the stack
-// when sourceSlot is -1) and binds it. Leaves the source in place.
+// when sourceSlot is -1) and binds it. Leaves a value in the source's place:
+// the source, or its iterator for an array pattern.
 void BytecodeGenerator::emitPatternElements(const Frontend::Expression* pattern, BindingKind kind, int sourceSlot) {
     auto fetchSource = [&]() {
         if (sourceSlot >= 0) {
@@ -1787,39 +1843,40 @@ void BytecodeGenerator::emitPatternElements(const Frontend::Expression* pattern,
             rest = static_cast<const Frontend::RestElem*>(rest)->argument();
         }
 
-        // Read the source through the iteration protocol, into an array
+        // The source's iterator takes the source's place, and each element
+        // takes one value from it: the source may never end. While the
+        // elements bind, a return() out of a generator closes it (isIterator),
+        // and so does a throw (VM::closeDroppedIterators).
         if (sourceSlot >= 0) {
-            emit(Opcode::OP_CREATE_ARRAY);
-            emitShort(0);
             emitLocal(Opcode::OP_GET_LOCAL, sourceSlot);
-            emit(Opcode::OP_SPREAD);
+            emit(Opcode::OP_GET_ITERATOR);
             emitLocal(Opcode::OP_SET_LOCAL, sourceSlot);
             emit(Opcode::OP_POP);
+            current_->locals[static_cast<size_t>(sourceSlot)].isIterator = true;
         } else {
-            emit(Opcode::OP_CREATE_ARRAY);
-            emitShort(0);
-            emit(Opcode::OP_SWAP);
-            emit(Opcode::OP_SPREAD);
+            emit(Opcode::OP_GET_ITERATOR);
         }
 
-        for (size_t i = 0; i < elements.size(); i++) {
-            if (!elements[i]) continue;  // Hole
-            if (elements[i]->type() == Frontend::NodeType::SpreadElement) {
-                error(elements[i], "Rest element must be last");
+        for (const Frontend::Expression* element : elements) {
+            if (!element) {  // Hole: takes a value, binds nothing
+                fetchSource();
+                emit(Opcode::OP_ITERATOR_VALUE);
+                emit(Opcode::OP_POP);
                 continue;
             }
-            fetchSource();
-            emitConstant(Runtime::Value::number(static_cast<double>(i)));
-            emit(Opcode::OP_GET_ELEMENT);
-            emitBinding(elements[i], kind);
+            if (element->type() == Frontend::NodeType::SpreadElement) {
+                error(element, "Rest element must be last");
+                continue;
+            }
+            emitIteratorElement(element, kind, sourceSlot, false);
         }
         if (rest) {
+            emitIteratorElement(rest, kind, sourceSlot, true);   // runs it to its end
+        } else {
             fetchSource();
-            emitConstant(Runtime::Value::number(static_cast<double>(elements.size())));
-            emitIndexed(Opcode::OP_CALL_METHOD, nameConstant("slice"));
-            emitArgCount(1);
-            emitBinding(rest, kind);
+            emit(Opcode::OP_ITERATOR_CLOSE);
         }
+        if (sourceSlot >= 0) current_->locals[static_cast<size_t>(sourceSlot)].isIterator = false;
         return;
     }
 
@@ -2339,8 +2396,11 @@ void BytecodeGenerator::compileAssignmentExpression(const Frontend::AssignmentEx
             error(expr, "Invalid left-hand side in assignment");
             return;
         }
+        // The value of the assignment is the source itself
         compileExpression(expr->right());
-        emitPatternElements(left, BindingKind::Assign, -1);  // Leaves the source as the value
+        emit(Opcode::OP_DUP);
+        emitPatternElements(left, BindingKind::Assign, -1);
+        emit(Opcode::OP_POP);
         return;
     }
 

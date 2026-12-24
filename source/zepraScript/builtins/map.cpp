@@ -7,6 +7,7 @@
 
 #include "builtins/map.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/collection_fill.hpp"
 #include "builtins/list_iterator.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
@@ -234,7 +235,8 @@ Object* MapBuiltin::createMapPrototype() {
 }
 
 Function* MapBuiltin::createMapConstructor(Object* prototype) {
-    auto* constructor = Zepra::Runtime::retaining(new Function("Map", [prototype](const FunctionCallInfo& info) -> Value {
+    const Value builtinSet = prototype->get("set");
+    auto* constructor = Zepra::Runtime::retaining(new Function("Map", [prototype, builtinSet](const FunctionCallInfo& info) -> Value {
         // `new Map()` arrives with a fresh object inheriting from Map.prototype; a plain call does not
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
@@ -245,16 +247,15 @@ Function* MapBuiltin::createMapConstructor(Object* prototype) {
 
         const Value iterable = info.argument(0);
         if (!iterable.isUndefined() && !iterable.isNull()) {
-            runningVM().forOf(iterable, [&](const Value& entry) {
-                if (!entry.isObject()) {
-                    throw JSError("TypeError", "Iterator value " + entry.toString() + " is not an entry object");
-                }
-                map->set(entry.asObject()->get(static_cast<uint32_t>(0)), entry.asObject()->get(static_cast<uint32_t>(1)));
-                return true;
+            VM& vm = runningVM();
+            Function* adder = replacedAdder(vm, Value::object(map), "set", builtinSet);
+            forEachEntry(vm, iterable, [&](const Value& key, const Value& value) {
+                if (adder) vm.executeCallback(adder, Value::object(map), {key, value});
+                else map->set(key, value);
             });
         }
         return Value::object(map);
-    }, 0), prototype);
+    }, 0), prototype, builtinSet);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));

@@ -1257,7 +1257,14 @@ void VM::dispatch(Opcode op) {
             pendingResumeReturn_ = false;
             if (returning) {
                 Value value = pop();
-                stack_.resize(currentFrame().slotBase + locals);
+                // Iterators among the temporaries (`[a = yield] = source`)
+                // are left early here
+                const size_t end = currentFrame().slotBase + locals;
+                for (size_t i = stack_.size(); i-- > end;) {
+                    const Value temporary = stack_[i];
+                    closeIterator(temporary);
+                }
+                stack_.resize(end);
                 push(value);
             }
             push(Value::boolean(returning));
@@ -1276,11 +1283,21 @@ void VM::dispatch(Opcode op) {
             break;
         }
 
+        case Opcode::OP_ITERATOR_VALUE: {
+            Value iterator = pop();
+            Value value;
+            push(iteratorStep(iterator, value) ? value : Value::undefined());
+            break;
+        }
+
         case Opcode::OP_SPREAD: {
             // [array, iterable] -> [array]: appends every item
             Value iterable = pop();
             auto* target = dynamic_cast<Array*>(peek().asObject());
-            Value iterator = makeIterator(iterable);
+            // The rest element of an array pattern goes on with the iterator
+            // the elements before it used
+            const bool started = iterable.isObject() && dynamic_cast<IteratorState*>(iterable.asObject());
+            Value iterator = started ? iterable : makeIterator(iterable);
             Value value;
             while (iteratorStep(iterator, value)) {
                 if (target) target->push(value);
@@ -3079,7 +3096,19 @@ void VM::forOf(const Value& iterable, const std::function<bool(const Value&)>& e
     const Value iterator = makeIterator(iterable);
     Value value;
     while (iteratorStep(iterator, value)) {
-        if (!each(value)) break;
+        bool more = false;
+        try {
+            more = each(value);
+        } catch (const SecurityError&) {
+            throw;  // The script is being stopped: none of its code runs
+        } catch (const std::exception&) {
+            closeIteratorAfterThrow(iterator);
+            throw;
+        }
+        if (!more) {
+            closeIterator(iterator);
+            return;
+        }
     }
 }
 
@@ -3235,13 +3264,17 @@ void VM::closeDroppedIterators(size_t stackSize) {
         auto* state = dynamic_cast<IteratorState*>(stack_[i].asObject());
         if (state && !state->done_ && state->kind_ == IteratorState::Kind::Protocol) open.push_back(stack_[i]);
     }
-    for (const Value& iterator : open) {
-        try {
-            closeIterator(iterator);
-        } catch (const SecurityError&) {
-            throw;
-        } catch (const std::exception&) {
-        }
+    for (const Value& iterator : open) closeIteratorAfterThrow(iterator);
+}
+
+// Closes an iterator left by an exception, which goes on: an error of the
+// iterator's return() is dropped
+void VM::closeIteratorAfterThrow(const Value& iterator) {
+    try {
+        closeIterator(iterator);
+    } catch (const SecurityError&) {
+        throw;
+    } catch (const std::exception&) {
     }
 }
 

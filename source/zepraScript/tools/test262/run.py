@@ -152,6 +152,21 @@ def judge(output, flags, negative):
     return DONE_MARKER in output
 
 
+def default_jobs():
+    """One job per two CPUs, fewer when that many tests at the address-space
+    limit would take more than half of the memory available now. The rest is
+    for the desktop and for other work on the machine."""
+    jobs = max(1, (os.cpu_count() or 2) // 2)
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            available = re.search(r"^MemAvailable:\s+(\d+) kB", f.read(), re.M)
+    except OSError:
+        available = None  # not Linux
+    if not available:
+        return min(jobs, 4)
+    return max(1, min(jobs, int(available.group(1)) * 1024 // 2 // ADDRESS_SPACE_LIMIT))
+
+
 def apply_limits():
     resource.setrlimit(resource.RLIMIT_AS, (ADDRESS_SPACE_LIMIT, ADDRESS_SPACE_LIMIT))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # no core dumps from crashes
@@ -296,7 +311,9 @@ def main():
     p.add_argument("--filter", help="only tests whose path contains this text")
     p.add_argument("--sample", type=int, default=0,
                    help="run only N tests, chosen with a fixed seed")
-    p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    p.add_argument("--jobs", type=int, default=default_jobs(),
+                   help="tests run at the same time (default: %(default)s here; one per"
+                        " two CPUs, within half of the memory available)")
     p.add_argument("--results", help="write every test's result as JSON here")
     p.add_argument("--summary", help="write the summary as JSON here")
     p.add_argument("--baseline", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "baseline.json"),

@@ -135,6 +135,7 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_FRESH_BINDINGS: return "FRESH_BINDINGS";
         case Opcode::OP_RESUMED: return "RESUMED";
         case Opcode::OP_ITERATOR_CLOSE: return "ITERATOR_CLOSE";
+        case Opcode::OP_ITERATOR_VALUE: return "ITERATOR_VALUE";
         case Opcode::OP_END: return "END";
         default: return "UNKNOWN";
     }
