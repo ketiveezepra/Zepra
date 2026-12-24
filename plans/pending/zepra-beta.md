@@ -551,6 +551,46 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   with 10 open but cost about 8 % script time, so they compile with their script. A 3.6 MB bundle all of whose
   functions run is 10 MB smaller after its compile but takes 56–76 ms more to run, the price when everything runs.
   - **Left over:** each function is still compiled once with its script, so loading is no faster; skipping that
+    needs the parser to report early errors and captures by itself (V8's preparser). BBC News sometimes leaves
+    about 1 GB free inside malloc, with this on or off (ops #493).
+  - **Bytecode flushing (2026-12-24).** Measured first: bodies not called during the last 4 major collections, MB
+    (code, line tables, constant arrays and debug names, without the strings the constants point at):
+
+    | | Compiled on a call | With their script, 128 bytes of source or more | With their script, smaller | All cold |
+    |:--|--:|--:|--:|--:|
+    | BBC News alone | 7.5 | 3.1 | 11.4 | 22 |
+    | 10 sites open | 8.2 | 30.3 | 30.2 | 69 |
+    | 10 sites, `--unload 20` (BBC News active) | 6.3 | 2.9 | 10.6 | 20 |
+
+    As built: a call resets its body's age and each finished major collection raises it. A body idle for 4 of them
+    is dropped and its next call compiles it again from its `LazyFunction` record, which is now kept. Every frame
+    that may run it (a call on the stack, a suspended generator or async body) resets the age when the collector
+    traces it, so such a body never goes. Functions in parentheses or called where they are written keep a record
+    too and are flushed once idle. No inline cache is keyed on a body (`inline_cache.hpp` has no user).
+    `ZEPRA_BYTECODE_FLUSH=0` turns it off, `ZEPRA_BYTECODE_FLUSH_AGE=N` sets the age (at least 2), and
+    `ZEPRA_BYTECODE_FLUSH_LOG=1` prints the bodies by age after each major. `ZEPRA_LAZY_VERIFY=1` compares
+    recompiled bodies too.
+    Result, Release, the same build with flushing off and on, MB, every run:
+
+    | | Off | On |
+    |:--|:--|:--|
+    | 10 open, RSS | 1,116 1,094 1,095 1,095 1,116 1,054 | 1,065 1,085 1,076 1,023 1,084 1,091 |
+    | 10 open, malloc in use | 686 690 681 | 671 672 682 |
+    | `--unload 20`, RSS | 559 546 553 | 558 546 475 (¹) |
+    | `--unload 20`, malloc in use, BBC News just opened | 386 378 388 | 378 365 370 |
+    | Script CPU over the 10 sites, ms | 22,540 22,733 24,693 | 22,736 22,245 26,510 |
+
+    ¹ That run was already 75 MB lower at the seventh tab, with the same malloc in use: not flushing.
+    About 8,700 bodies (12 MB) are flushed in a run and about 450 of them compiled again, in 32 ms. **It saves about
+    11–13 MB of live memory, and the exit check (10 sites, background tabs unloaded) does not move measurably.**
+    Script time is the same within its noise. These runs are from before #174 and #176 were merged in; one pair
+    after them (`--unload 20`) shows no saving: RSS 569 off and 580 on, malloc in use 381 and 383.
+    Checks, after that merge: ctest 1,234 of 1,234, also in GC check mode (15 new tests in
+    `bytecode_flush_tests.cpp`); test262 25,231, as the baseline; 10 sites with `ZEPRA_LAZY_VERIFY=1`,
+    `ZEPRA_GC_CHECK=1` and an age of 2: 695 bodies compiled again, no difference.
+    - **Left over:** most cold code has no record to go back to: small functions (10–30 MB; a record is about as
+      large as the body) and, with all tabs loaded, larger ones in classes and modules (up to 30 MB), which cannot be
+      compiled apart from their class or module. Unloading background tabs removes most of the latter already.
     needs the parser to report early errors and captures by itself (V8's preparser). Bodies are never dropped
     again once compiled (bytecode flushing). BBC News sometimes leaves about 1 GB free inside malloc, with this on
     or off (ops #493).
