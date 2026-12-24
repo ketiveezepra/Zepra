@@ -9,7 +9,8 @@
  *  - a stale entry with an ETag or Last-Modified is revalidated with
  *    If-None-Match / If-Modified-Since, and a 304 makes it the answer again;
  *  - an answer that may be stored is kept in a memory LRU (64 MB) and on
- *    disk (256 MB, one file per entry in the profile).
+ *    disk (256 MB, one file per entry in the profile). The memory copies of
+ *    what is on disk go when pages close (releaseMemoryCopies).
  *
  * Freshness follows Cache-Control max-age (no-cache: always revalidate),
  * Expires and Date, with the usual heuristic (10% of the time since
@@ -128,6 +129,11 @@ public:
     void invalidate(const std::string& url);
     void clear();
 
+    /// Drops the answers in memory that the disk has too: the next request
+    /// for one reads the file. The others stay (private ones, and any whose
+    /// file is not written yet). Returns the bytes dropped.
+    size_t releaseMemoryCopies();
+
     size_t memoryBytes() const;
     size_t diskBytes() const;
     size_t memoryEntries() const;
@@ -138,6 +144,7 @@ private:
         std::shared_ptr<const StoredResponse> response;
         size_t bytes = 0;
         std::list<std::string>::iterator lru;
+        bool onDisk = false;   // this very answer has been written to its file
     };
     struct DiskEntry {
         size_t bytes = 0;
@@ -147,11 +154,12 @@ private:
     std::shared_ptr<const StoredResponse> findLocked(const std::string& key);
     void putMemoryLocked(const std::string& key, std::shared_ptr<const StoredResponse> response);
     void eraseMemoryLocked(const std::string& key);
+    void markOnDiskLocked(const std::string& key, const std::shared_ptr<const StoredResponse>& response);
     void ensureDiskIndexLocked();
     void evictDiskLocked();
     std::string diskPath(const std::string& key) const;
     std::shared_ptr<const StoredResponse> readDisk(const std::string& key);
-    void writeDisk(const std::string& key, const StoredResponse& response);
+    bool writeDisk(const std::string& key, const StoredResponse& response);
     void removeDiskLocked(const std::string& key);
 
     const Config config_;

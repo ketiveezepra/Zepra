@@ -432,6 +432,30 @@ void Store::putMemoryLocked(const std::string& key, std::shared_ptr<const Stored
     memoryBytes_ += bytes;
 }
 
+void Store::markOnDiskLocked(const std::string& key, const std::shared_ptr<const StoredResponse>& response) {
+    auto it = memory_.find(key);
+    // A newer answer may have taken its place meanwhile
+    if (it != memory_.end() && it->second.response == response) it->second.onDisk = true;
+}
+
+size_t Store::releaseMemoryCopies() {
+    std::vector<std::shared_ptr<const StoredResponse>> dropped;   // freed after the lock
+    std::lock_guard<std::mutex> lock(mutex_);
+    const size_t before = memoryBytes_;
+    for (auto it = memory_.begin(); it != memory_.end();) {
+        const bool readable = it->second.onDisk && disk_.count(fs::path(diskPath(it->first)).filename().string()) > 0;
+        if (!readable) {
+            ++it;
+            continue;
+        }
+        memoryBytes_ -= it->second.bytes;
+        lru_.erase(it->second.lru);
+        dropped.push_back(std::move(it->second.response));
+        it = memory_.erase(it);
+    }
+    return before - memoryBytes_;
+}
+
 void Store::ensureDiskIndexLocked() {
     if (diskIndexed_ || config_.diskDir.empty()) return;
     diskIndexed_ = true;
@@ -493,7 +517,7 @@ std::shared_ptr<const StoredResponse> Store::readDisk(const std::string& key) {
     return response;
 }
 
-void Store::writeDisk(const std::string& key, const StoredResponse& response) {
+bool Store::writeDisk(const std::string& key, const StoredResponse& response) {
     const std::string path = diskPath(key);
     std::string tmp;
     {
@@ -503,20 +527,20 @@ void Store::writeDisk(const std::string& key, const StoredResponse& response) {
     const std::string data = serialize(key, response);
     {
         std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
-        if (!file.is_open()) return;
+        if (!file.is_open()) return false;
         file.write(data.data(), (std::streamsize)data.size());
+        file.close();   // a full disk may only show here
         if (!file) {
-            file.close();
             std::error_code ec;
             fs::remove(tmp, ec);
-            return;
+            return false;
         }
     }
     std::error_code ec;
     fs::rename(tmp, path, ec);
     if (ec) {
         fs::remove(tmp, ec);
-        return;
+        return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string name = fs::path(path).filename().string();
@@ -525,6 +549,7 @@ void Store::writeDisk(const std::string& key, const StoredResponse& response) {
     disk_[name] = {data.size(), nowMicros()};
     diskBytes_ += data.size();
     evictDiskLocked();
+    return true;
 }
 
 std::shared_ptr<const StoredResponse> Store::findLocked(const std::string& key) {
@@ -552,6 +577,7 @@ Store::Lookup Store::lookup(const std::string& url, const Headers& requestHeader
         std::lock_guard<std::mutex> lock(mutex_);
         if (found) {
             putMemoryLocked(key, found);
+            markOnDiskLocked(key, found);
             auto it = disk_.find(fs::path(diskPath(key)).filename().string());
             if (it != disk_.end()) it->second.lastUse = nowMicros();
         } else {
@@ -610,7 +636,10 @@ void Store::store(const std::string& url, const Headers& requestHeaders, StoredR
             std::lock_guard<std::mutex> lock(mutex_);
             ensureDiskIndexLocked();
         }
-        writeDisk(key, *shared);
+        if (writeDisk(key, *shared)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            markOnDiskLocked(key, shared);
+        }
     }
 }
 
