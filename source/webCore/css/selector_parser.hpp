@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -55,7 +56,6 @@ struct ComplexSelector {
     std::vector<char> combinators;       // ' ', '>', '+', '~'
     char leading = 0;                    // a relative selector's (":has(> a)") combinator
     std::string pseudoElement;           // the one it ends in, lower case
-    std::string pseudoElementArgument;   // ::part(x), ::slotted(x)
     Selector::Specificity specificity;
     /// Hashes of the tags, ids and classes the element's ancestors must have
     std::vector<uint64_t> ancestorHashes;
@@ -71,6 +71,30 @@ enum class SelectorListKind {
 /// `relative` selectors may start with a combinator.
 bool parseSelectorList(const std::string& text, ComplexSelectorList& out,
                        SelectorListKind kind = SelectorListKind::Strict, bool relative = false);
+
+/// A style rule's selector: its text, and what it parses to. Rules with the
+/// same text (in any sheet, shadow tree or tab) hold one of these, and it is
+/// parsed once, when the first cascade needs it.
+class SharedSelector {
+public:
+    /// The one selector with this text
+    static std::shared_ptr<const SharedSelector> of(const std::string& text);
+    ~SharedSelector();
+    SharedSelector(const SharedSelector&) = delete;
+    SharedSelector& operator=(const SharedSelector&) = delete;
+
+    const std::string& text() const { return text_; }
+    /// The parsed list; null when it is invalid
+    const ComplexSelectorList* list() const;
+
+private:
+    explicit SharedSelector(const std::string& text) : text_(text) {}
+    std::string text_;
+    mutable std::once_flag parsed_;
+    mutable bool valid_ = false;
+    mutable ComplexSelectorList list_;
+    std::weak_ptr<const SharedSelector> self_;
+};
 
 /// The parts of a selector list between its top-level commas, trimmed
 std::vector<std::string> splitSelectorText(const std::string& text);

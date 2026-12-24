@@ -16,10 +16,15 @@ namespace Zepra::WebCore {
 CSSStyleRule::CSSStyleRule() : style_(std::make_unique<CSSStyleDeclaration>()) {}
 CSSStyleRule::~CSSStyleRule() = default;
 
-void CSSStyleRule::setSelectorText(const std::string& text) { selectorText_ = text; }
+void CSSStyleRule::setSelectorText(const std::string& text) { selector_ = SharedSelector::of(text); }
+
+const std::string& CSSStyleRule::selectorText() const {
+    static const std::string none;
+    return selector_ ? selector_->text() : none;
+}
 
 std::string CSSStyleRule::cssText() const { 
-    return selectorText_ + " { " + (style_ ? style_->cssText() : "") + " }"; 
+    return selectorText() + " { " + (style_ ? style_->cssText() : "") + " }"; 
 }
 void CSSStyleRule::setCssText(const std::string& text) { /* stub */ }
 
