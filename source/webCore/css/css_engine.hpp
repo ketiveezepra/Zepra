@@ -338,6 +338,8 @@ public:
     /// Drops the cached styles of elements not in `live`
     void pruneStyles(const std::unordered_set<const DOMElement*>& live);
     size_t cachedStyleCount() const { return styleCache_.size(); }
+    /// How many distinct style objects the cached element styles are
+    size_t distinctStyleCount() const;
     StyleRecalcStats& stats() { return stats_; }
 
     /// The style sheets of each shadow tree (its <style> elements), which
@@ -371,8 +373,44 @@ private:
     RegisteredPropertyMap registered_;             // @property rules of every sheet
 
     std::vector<StyleSheetEntry> stylesheets_;
-    std::unordered_map<DOMElement*, CSSComputedStyle> styleCache_;
-    std::unordered_map<DOMElement*, std::unordered_map<std::string, CSSComputedStyle>> pseudoStyleCache_;
+    using SharedStyle = std::shared_ptr<const CSSComputedStyle>;
+    std::unordered_map<DOMElement*, SharedStyle> styleCache_;
+    /// Each element's pseudo-element styles, by the pseudo-element's index
+    std::unordered_map<DOMElement*, std::vector<std::pair<uint8_t, SharedStyle>>> pseudoStyleCache_;
+
+    // ─── Style sharing ───────────────────────────────────────────────────
+    // A computed style is a function of the style it inherits from, the
+    // matched rules in cascade order and the lengths rem and viewport units
+    // resolve against, unless the element adds something of its own (a style
+    // attribute, presentational hints, animations, being the root). Elements
+    // (and pseudo-elements) for which all of these are the same hold one
+    // style object: the rows of a list or table, and everything under them.
+    // A style is never changed once cached; an element whose style changes
+    // gets another object.
+    struct SharedStyleEntry {
+        /// 0: an element; 1: ::before/::after that generates no box;
+        /// 2 and up: the pseudo-element with that index
+        unsigned kind = 0;
+        SharedStyle inherited;              // held, so its address stays its own
+        std::vector<MatchedRule> rules;     // in cascade order
+        float rootFontSize = 0;
+        int viewportWidth = 0, viewportHeight = 0;
+        std::weak_ptr<const CSSComputedStyle> style;
+        bool sameKey(const SharedStyleEntry& other) const;
+        size_t hash() const;
+    };
+    std::unordered_multimap<size_t, SharedStyleEntry> sharedStyles_;
+    size_t sharedStylesSweepAt_ = 1024;
+    /// The live style cached under `key`'s inputs, or null
+    SharedStyle findSharedStyle(const SharedStyleEntry& key, size_t hash) const;
+    void addSharedStyle(SharedStyleEntry key, size_t hash, const SharedStyle& style);
+    /// Fills in what every key has besides its kind, rules and inherited style
+    SharedStyleEntry sharedStyleKey(unsigned kind, SharedStyle inherited, std::vector<MatchedRule> rules) const;
+    /// The element's cached style (computed on a miss), as the cache holds it
+    const SharedStyle& styleOf(DOMElement* element);
+    /// computeStyle() with the element's matched rules already collected and sorted
+    CSSComputedStyle computeStyleWith(DOMElement* element, const CSSComputedStyle* parentStyle,
+                                      std::vector<MatchedRule> matchedRules);
     /// The sheet list the cached styles were computed with
     /// (held, so a removed sheet can still be read, and no new sheet takes its address)
     std::vector<StyleSheetEntry> styledSheets_;

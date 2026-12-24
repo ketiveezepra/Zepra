@@ -521,6 +521,7 @@ void StyleResolver::addStyleSheet(std::shared_ptr<CSSStyleSheet> sheet, StyleOri
     }
     stylesheets_.push_back({std::move(sheet), origin});
     cascade_.invalidateIndex();
+    sharedStyles_.clear();  // keyed by the rules of the sheets so far
 }
 
 void StyleResolver::setStyleSheets(std::vector<StyleSheetEntry> sheets) {
@@ -531,6 +532,7 @@ void StyleResolver::setStyleSheets(std::vector<StyleSheetEntry> sheets) {
     }
     stylesheets_ = std::move(sheets);
     cascade_.invalidateIndex();
+    sharedStyles_.clear();  // keyed by the rules of the sheets so far
 }
 
 namespace {
@@ -587,9 +589,15 @@ static void blockifyDisplay(CSSComputedStyle& style, const CSSComputedStyle* par
 }
 
 CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSComputedStyle* parentStyle) {
+    if (!element) return CSSComputedStyle();
+    auto matchedRules = collectRules(element, "");
+    cascade_.sortByCascade(matchedRules);
+    return computeStyleWith(element, parentStyle, std::move(matchedRules));
+}
+
+CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSComputedStyle* parentStyle,
+                                                 std::vector<MatchedRule> matchedRules) {
     CSSComputedStyle computed;
-    
-    if (!element) return computed;
 
     // The root element: its rem lengths use the initial font size, and its
     // font size is what every other element's rem means (CSS Values 4 §6.1.1).
@@ -604,12 +612,9 @@ CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSCompu
         computed = CSSComputedStyle::inherit(*parentStyle);
     }
     
-    // Step 2: Collect all matching rules WITH correct per-sheet origins
-    auto matchedRules = collectRules(element, "");
-    
-    // Step 3: Sort by cascade order
-    cascade_.sortByCascade(matchedRules);
-    
+    // Steps 2 and 3 (the matching rules with their sheets' origins, sorted
+    // by cascade order) are the caller's: `matchedRules`
+
     // The element's presentational hints (bgcolor, width, align...) and its
     // inline style, parsed once for both cascade passes
     std::unique_ptr<CSSStyleDeclaration> hintDecl;
@@ -737,46 +742,161 @@ CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSCompu
     return computed;
 }
 
+// ============================================================================
+// Style sharing
+// ============================================================================
+
+bool StyleResolver::SharedStyleEntry::sameKey(const SharedStyleEntry& o) const {
+    if (kind != o.kind || inherited != o.inherited || rootFontSize != o.rootFontSize ||
+        viewportWidth != o.viewportWidth || viewportHeight != o.viewportHeight || rules.size() != o.rules.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < rules.size(); i++) {
+        const MatchedRule& a = rules[i];
+        const MatchedRule& b = o.rules[i];
+        if (a.rule != b.rule || a.origin != b.origin || a.order != b.order || a.layer != b.layer ||
+            !(a.specificity == b.specificity)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t StyleResolver::SharedStyleEntry::hash() const {
+    size_t h = std::hash<const void*>()(inherited.get()) ^ (kind * 0x9e3779b97f4a7c15ull);
+    auto mix = [&h](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    mix(std::hash<float>()(rootFontSize));
+    mix(static_cast<size_t>(viewportWidth) * 65537u + static_cast<size_t>(viewportHeight));
+    for (const MatchedRule& m : rules) {
+        mix(std::hash<const void*>()(m.rule));
+        mix(m.order * 31 + m.layer);
+    }
+    return h;
+}
+
+StyleResolver::SharedStyleEntry StyleResolver::sharedStyleKey(unsigned kind, SharedStyle inherited,
+                                                              std::vector<MatchedRule> rules) const {
+    SharedStyleEntry key;
+    key.kind = kind;
+    key.inherited = std::move(inherited);
+    key.rules = std::move(rules);
+    key.rootFontSize = rootFontSize_;
+    key.viewportWidth = static_cast<int>(mediaEnvironment().width);
+    key.viewportHeight = static_cast<int>(mediaEnvironment().height);
+    return key;
+}
+
+StyleResolver::SharedStyle StyleResolver::findSharedStyle(const SharedStyleEntry& key, size_t hash) const {
+    auto range = sharedStyles_.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (!it->second.sameKey(key)) continue;
+        if (SharedStyle style = it->second.style.lock()) return style;
+    }
+    return nullptr;
+}
+
+void StyleResolver::addSharedStyle(SharedStyleEntry key, size_t hash, const SharedStyle& style) {
+    // Entries whose style no element holds any more go now and then (each
+    // still holds the style it inherited from)
+    if (sharedStyles_.size() >= sharedStylesSweepAt_) {
+        for (auto it = sharedStyles_.begin(); it != sharedStyles_.end();) {
+            it = it->second.style.expired() ? sharedStyles_.erase(it) : std::next(it);
+        }
+        sharedStylesSweepAt_ = std::max<size_t>(1024, sharedStyles_.size() * 2);
+    }
+    auto range = sharedStyles_.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.sameKey(key)) {
+            it->second.style = style;
+            return;
+        }
+    }
+    key.style = style;
+    sharedStyles_.emplace(hash, std::move(key));
+}
+
+size_t StyleResolver::distinctStyleCount() const {
+    std::unordered_set<const CSSComputedStyle*> distinct;
+    for (const auto& [element, style] : styleCache_) distinct.insert(style.get());
+    return distinct.size();
+}
+
 const CSSComputedStyle* StyleResolver::getComputedStyle(DOMElement* element) {
     if (!element) return nullptr;
-    
+    return styleOf(element).get();
+}
+
+const StyleResolver::SharedStyle& StyleResolver::styleOf(DOMElement* element) {
     // Check cache
     auto it = styleCache_.find(element);
     if (it != styleCache_.end()) {
-        return &it->second;
+        return it->second;
     }
     
     // Compute parent style first (for inheritance)
-    const CSSComputedStyle* parentStyle = nullptr;
+    SharedStyle parentStyle;
     // The flat tree parent: a slotted child inherits from its slot, a
     // shadow root's children from the host
     if (DOMElement* parent = flatTreeParentElement(element)) {
-        parentStyle = getComputedStyle(parent);
+        parentStyle = styleOf(parent);
     }
     
-    // Compute and cache
     stats_.stylesComputed++;
-    CSSComputedStyle style = computeStyle(element, parentStyle);
-    styleCache_[element] = std::move(style);
-    
-    return &styleCache_[element];
+    auto matchedRules = collectRules(element, "");
+    cascade_.sortByCascade(matchedRules);
+
+    // Nothing of the element's own goes into the style: it can be another
+    // element's, and other elements can take it
+    DOMDocument* document = element->ownerDocument();
+    const bool shareable = parentStyle && !(document && document->documentElement() == element) &&
+                           !element->hasAttribute("style") && element->cssAnimationStyle().empty() &&
+                           element->animationStyle().empty() && presentationalHintStyle(element).empty();
+    if (!shareable) {
+        auto style = std::make_shared<const CSSComputedStyle>(
+            computeStyleWith(element, parentStyle.get(), std::move(matchedRules)));
+        return styleCache_[element] = std::move(style);
+    }
+    SharedStyleEntry key = sharedStyleKey(0, parentStyle, std::move(matchedRules));
+    const size_t hash = key.hash();
+    if (SharedStyle shared = findSharedStyle(key, hash)) {
+        stats_.stylesShared++;
+        return styleCache_[element] = std::move(shared);
+    }
+    auto style = std::make_shared<const CSSComputedStyle>(computeStyleWith(element, parentStyle.get(), key.rules));
+    addSharedStyle(std::move(key), hash, style);
+    return styleCache_[element] = std::move(style);
 }
 
 const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element, const std::string& pseudo) {
-    static const std::unordered_set<std::string> kPseudoElements = {
+    static const char* const kPseudoElements[] = {
         "before", "after", "marker", "first-line", "first-letter", "placeholder", "selection",
     };
-    if (!element || !kPseudoElements.count(pseudo)) return nullptr;
+    if (!element) return nullptr;
+    unsigned which = 0;
+    while (which < std::size(kPseudoElements) && pseudo != kPseudoElements[which]) which++;
+    if (which == std::size(kPseudoElements)) return nullptr;
 
-    auto& perElement = pseudoStyleCache_[element];
-    auto cached = perElement.find(pseudo);
-    if (cached != perElement.end()) return &cached->second;
+    if (auto cached = pseudoStyleCache_.find(element); cached != pseudoStyleCache_.end()) {
+        for (const auto& [index, style] : cached->second) {
+            if (index == which) return style.get();
+        }
+    }
+    auto cache = [&](SharedStyle style) {
+        auto& styles = pseudoStyleCache_[element];
+        styles.reserve(styles.size() + 1);  // one or two per element: no slack
+        styles.emplace_back(static_cast<uint8_t>(which), std::move(style));
+        return styles.back().second.get();
+    };
 
     // A pseudo-element inherits from its element (CSS Pseudo 4, 4.1); its
     // own initial display is inline
-    const CSSComputedStyle* elementStyle = getComputedStyle(element);
-    CSSComputedStyle computed = elementStyle ? CSSComputedStyle::inherit(*elementStyle) : CSSComputedStyle();
-    computed.display = DisplayValue::Inline;
+    const SharedStyle elementShared = styleOf(element);
+    const CSSComputedStyle* elementStyle = elementShared.get();
+    auto start = [&]() {
+        CSSComputedStyle computed = elementStyle ? CSSComputedStyle::inherit(*elementStyle) : CSSComputedStyle();
+        computed.display = DisplayValue::Inline;
+        return computed;
+    };
 
     auto matched = collectRules(element, pseudo);
 
@@ -794,12 +914,28 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
             }
         }
         if (!declaresContent) {
-            computed.content = "none";
-            auto [it, inserted] = perElement.emplace(pseudo, std::move(computed));
-            return &it->second;
+            // The same style for ::before and ::after, and for every
+            // element with this element's style: one object for all
+            SharedStyleEntry key = sharedStyleKey(1, elementShared, {});
+            const size_t hash = key.hash();
+            SharedStyle style = findSharedStyle(key, hash);
+            if (!style) {
+                CSSComputedStyle computed = start();
+                computed.content = "none";
+                style = std::make_shared<const CSSComputedStyle>(std::move(computed));
+                addSharedStyle(std::move(key), hash, style);
+            }
+            return cache(std::move(style));
         }
     }
     cascade_.sortByCascade(matched);
+
+    // Only the element's style and the matched rules go into a
+    // pseudo-element's style, so elements with both the same share it
+    SharedStyleEntry key = sharedStyleKey(2 + which, elementShared, matched);
+    const size_t hash = key.hash();
+    if (SharedStyle shared = findSharedStyle(key, hash)) return cache(std::move(shared));
+    CSSComputedStyle computed = start();
 
     // Normal declarations, then !important ones in reverse origin order (no
     // style attribute or presentational hints reach a pseudo-element).
@@ -849,8 +985,9 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
         computed.content = "none";
     }
 
-    auto [it, inserted] = perElement.emplace(pseudo, std::move(computed));
-    return &it->second;
+    auto style = std::make_shared<const CSSComputedStyle>(std::move(computed));
+    addSharedStyle(std::move(key), hash, style);
+    return cache(std::move(style));
 }
 
 std::vector<MatchedRule> StyleResolver::matchedRules(DOMElement* element) {
@@ -946,6 +1083,7 @@ void StyleResolver::invalidateElement(DOMElement* element) {
 void StyleResolver::invalidateAll() {
     styleCache_.clear();
     pseudoStyleCache_.clear();
+    sharedStyles_.clear();
 }
 
 // ============================================================================
@@ -960,12 +1098,11 @@ void StyleResolver::applyDeclarations(CSSComputedStyle& style,
     
     // Apply each property in the declaration
     for (size_t i = 0; i < decl->length(); i++) {
-        std::string property = decl->item(i);
+        const std::string& property = decl->propertyAt(i);
         if (importance != Importance::Any) {
-            bool important = !decl->getPropertyPriority(property).empty();
-            if (important != (importance == Importance::Important)) continue;
+            if (decl->importantAt(i) != (importance == Importance::Important)) continue;
         }
-        std::string value = decl->getPropertyValue(property);
+        const std::string& value = decl->valueAt(i);
         if (value.empty()) continue;
 
         if (isCustomPropertyName(property)) {
