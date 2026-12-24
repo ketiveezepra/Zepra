@@ -243,6 +243,23 @@ TEST_F(StyleSharingTest, DeclarationsThatChangeNothingShareTheInheritedMap) {
     EXPECT_EQ(style("outer")->customProperties->at("--ring"), "0");
 }
 
+TEST_F(StyleSharingTest, TheSameDeclarationsOverTheSameMapShareTheResult) {
+    load(":root { --a: 1px; } .btn { --pad: 2px; --x: var(--a); } .wide { width: 9px; }",
+         "<p id='p1' class='btn'>x</p><p id='p2' class='btn wide'>x</p>"
+         "<div id='d' style='--a: 7px'><p id='p3' class='btn'>x</p></div>");
+    // Two different styles, one map
+    EXPECT_NE(style("p1"), style("p2"));
+    EXPECT_EQ(style("p1")->customProperties, style("p2")->customProperties);
+    EXPECT_EQ(style("p1")->customProperties->at("--x"), "1px");
+    // The same declarations over another inherited map
+    EXPECT_EQ(style("p3")->customProperties->at("--x"), "7px");
+
+    el("p2")->setAttribute("style", "--pad: 5px");
+    css->computeStyles();
+    EXPECT_EQ(style("p2")->customProperties->at("--pad"), "5px");
+    EXPECT_EQ(style("p1")->customProperties->at("--pad"), "2px");
+}
+
 TEST(ResolveCustomPropertiesSharing, ReturnsTheInheritedMapWhenNothingChanges) {
     auto inherited = std::make_shared<const CustomPropertyMap>(CustomPropertyMap{{"--a", "1px"}, {"--b", "red"}});
     EXPECT_EQ(resolveCustomProperties(inherited, {{"--a", "1px"}}), inherited);

@@ -521,7 +521,7 @@ void StyleResolver::addStyleSheet(std::shared_ptr<CSSStyleSheet> sheet, StyleOri
     }
     stylesheets_.push_back({std::move(sheet), origin});
     cascade_.invalidateIndex();
-    sharedStyles_.clear();  // keyed by the rules of the sheets so far
+    clearShared();  // keyed by the rules of the sheets so far
 }
 
 void StyleResolver::setStyleSheets(std::vector<StyleSheetEntry> sheets) {
@@ -537,7 +537,7 @@ void StyleResolver::setStyleSheets(std::vector<StyleSheetEntry> sheets) {
                                  });
     stylesheets_ = std::move(sheets);
     cascade_.invalidateIndex();
-    if (!same) sharedStyles_.clear();  // keyed by the rules of the sheets so far
+    if (!same) clearShared();  // keyed by the rules of the sheets so far
 }
 
 namespace {
@@ -700,7 +700,7 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
         declaredCustom_ = &declared;
         runCascade();
         declaredCustom_ = nullptr;
-        computed.customProperties = resolveCustomProperties(computed.customProperties, declared, &registered_);
+        computed.customProperties = customPropertiesFor(computed.customProperties, std::move(declared));
         // Then every other property, with var() substituted from them
         pass_ = Pass::SkipCustom;
         runCascade();
@@ -818,6 +818,39 @@ void StyleResolver::addSharedStyle(SharedStyleEntry key, size_t hash, const Shar
     }
     key.style = style;
     sharedStyles_.emplace(hash, std::move(key));
+}
+
+std::shared_ptr<const CustomPropertyMap> StyleResolver::customPropertiesFor(
+    const std::shared_ptr<const CustomPropertyMap>& inherited, CustomPropertyMap declared) {
+    if (declared.empty()) return resolveCustomProperties(inherited, declared, &registered_);
+    size_t hash = std::hash<const void*>()(inherited.get());
+    for (const auto& [name, value] : declared) {
+        hash = hash * 31 + std::hash<std::string>()(name);
+        hash = hash * 31 + std::hash<std::string>()(value);
+    }
+    auto range = sharedCustomMaps_.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.inherited != inherited || it->second.declared != declared) continue;
+        if (auto result = it->second.result.lock()) return result;
+        sharedCustomMaps_.erase(it);
+        break;
+    }
+    auto result = resolveCustomProperties(inherited, declared, &registered_);
+    // Nothing changed: the inherited map itself, found again as quickly
+    if (!result || result == inherited) return result;
+    if (sharedCustomMaps_.size() >= sharedCustomMapsSweepAt_) {
+        for (auto it = sharedCustomMaps_.begin(); it != sharedCustomMaps_.end();) {
+            it = it->second.result.expired() ? sharedCustomMaps_.erase(it) : std::next(it);
+        }
+        sharedCustomMapsSweepAt_ = std::max<size_t>(256, sharedCustomMaps_.size() * 2);
+    }
+    sharedCustomMaps_.emplace(hash, SharedCustomMap{inherited, std::move(declared), result});
+    return result;
+}
+
+void StyleResolver::clearShared() {
+    sharedStyles_.clear();
+    sharedCustomMaps_.clear();
 }
 
 size_t StyleResolver::distinctStyleCount() const {
@@ -966,7 +999,7 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
         declaredCustom_ = &declared;
         runCascade();
         declaredCustom_ = savedDeclared;
-        computed.customProperties = resolveCustomProperties(computed.customProperties, declared, &registered_);
+        computed.customProperties = customPropertiesFor(computed.customProperties, std::move(declared));
         pass_ = Pass::SkipCustom;
         runCascade();
         pass_ = savedPass;
@@ -1088,7 +1121,7 @@ void StyleResolver::invalidateElement(DOMElement* element) {
 void StyleResolver::invalidateAll() {
     styleCache_.clear();
     pseudoStyleCache_.clear();
-    sharedStyles_.clear();
+    clearShared();
 }
 
 // ============================================================================

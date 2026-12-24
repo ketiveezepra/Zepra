@@ -405,6 +405,21 @@ private:
     void addSharedStyle(SharedStyleEntry key, size_t hash, const SharedStyle& style);
     /// Fills in what every key has besides its kind, rules and inherited style
     SharedStyleEntry sharedStyleKey(unsigned kind, SharedStyle inherited, std::vector<MatchedRule> rules) const;
+    /// Custom-property maps by what they were resolved from: a component's
+    /// elements declare the same values over the same inherited map, though
+    /// their styles differ, and design systems' maps have hundreds of entries
+    struct SharedCustomMap {
+        std::shared_ptr<const CustomPropertyMap> inherited;  // held, so its address stays its own
+        CustomPropertyMap declared;
+        std::weak_ptr<const CustomPropertyMap> result;
+    };
+    std::unordered_multimap<size_t, SharedCustomMap> sharedCustomMaps_;
+    size_t sharedCustomMapsSweepAt_ = 256;
+    /// resolveCustomProperties() with this resolver's registrations, shared
+    std::shared_ptr<const CustomPropertyMap> customPropertiesFor(
+        const std::shared_ptr<const CustomPropertyMap>& inherited, CustomPropertyMap declared);
+    /// Forgets what is shared: the sheets it was made from changed
+    void clearShared();
     /// The element's cached style (computed on a miss), as the cache holds it
     const SharedStyle& styleOf(DOMElement* element);
     /// computeStyle() with the element's matched rules already collected and sorted

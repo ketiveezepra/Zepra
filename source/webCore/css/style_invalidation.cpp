@@ -545,7 +545,7 @@ StyleResolver::SheetChange StyleResolver::takeSheetChange() {
     };
     if (same(stylesheets_, styledSheets_)) return change;
     change.any = true;
-    sharedStyles_.clear();  // keyed by the rules of the sheets before
+    clearShared();  // keyed by the rules of the sheets before
     featuresValid_ = false;
     std::vector<StyleSheetEntry> before = std::move(styledSheets_);
     styledSheets_ = stylesheets_;
