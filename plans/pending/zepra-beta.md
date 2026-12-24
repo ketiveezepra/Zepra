@@ -546,6 +546,50 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     needs the parser to report early errors and captures by itself (V8's preparser). Bodies are never dropped
     again once compiled (bytecode flushing). BBC News sometimes leaves about 1 GB free inside malloc, with this on
     or off (ops #493).
+- **1.4r Shared styles (M).** Style (selectors, declarations, computed styles, custom properties) was 210 MB of the live
+  data with 10 sites loaded: Reddit about 72, GitHub 55, YouTube 34, the two Wikipedias 33, BBC News 12.
+  - **As built (2026-12-24, in review).** Elements (and pseudo-elements) with the same matched rules and the same
+    inherited style hold one computed style object, unless they have a `style` attribute, presentational hints or
+    animations of their own. ::before/::after that generate no box share one style per element style. Rules with
+    the same selector text share one parsed selector, across sheets, shadow trees and tabs. Elements that declare the
+    same custom properties over the same inherited map share the resulting map. A declaration is a name shared by all
+    declarations of that property plus its value, in one array, instead of a hash map and a second list of names.
+  - **Live style bytes by owner** (memprof, sampled; one run before, one after; MB), with 10 sites loaded:
+
+    | Owner | Before | After |
+    | :-- | --: | --: |
+    | Selectors parsed (`parseSelectorList`, `ComplexParser`) | 54 | 25 |
+    | `getPseudoElementStyle` | 35 | 8 |
+    | `resolveCustomProperties` | 28 | 14 |
+    | `getComputedStyle` (now `styleOf`) | 26 | 13 |
+    | `CSSStyleDeclaration::setProperty` | 25 | 16 |
+    | `buildIndex`, `indexSelector` | 19 | 13 |
+    | Rules (`newStyleRule`, `CSSStyleRule`) | 15 | 10 |
+    | All style owners | 210 | 112 |
+
+    BBC News alone: 12.3 before, 4.7 after.
+  - **RSS, Release, three alternating runs each (MB), before against after:**
+
+    | Run | Before | After |
+    | :-- | :-- | :-- |
+    | 10 sites open, all loaded | 1,077, 1,090, 1,097 | 964, 956, 948 |
+    | then all closed | 348, 343, 336 | 346, 351, 338 |
+    | 10 sites open, `--unload 20` | 554, 544, 553 | 527, 546, 544 |
+    | then all closed | 310, 317, 296 | 317, 328, 323 |
+    | BBC News alone, open | 410, 419, 429 | 413, 418, 426 |
+    | then closed | 235, 234, 232 | 214, 244, 233 |
+    | New tab | 141–143 | 144–145 |
+
+    So: **about 130 MB less with 10 loaded sites; no measurable change with background tabs unloaded** (11 MB
+    less on average, inside the spread) or on BBC News alone, which has little style to share. A new tab is 2 MB
+    larger; closing after `--unload 20` averaged 15 MB more, cause not found. BBC News' spike (peak 2.2–2.5 GB)
+    came once before and twice after.
+  - Checks: `tools/render-compat` 51 of 91, as in the baseline; `ZEPRA_STYLE_VERIFY=1` (each targeted restyle against a
+    full one) found no stale style on GitHub, Reddit, YouTube and BBC News; tests in `style_sharing_tests.cpp`.
+    Not run: the 25-site sweep and an ASan build. The numbers are from before the VM stacks and stepped major
+    collections were merged in.
+  - Left with 10 loaded sites, largest first: selectors 25 MB, declaration values 16, custom-property maps 14.
+    **The 300 MB does not come from style**: with nine tabs unloaded the open page is BBC News.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
