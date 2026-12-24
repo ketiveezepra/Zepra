@@ -44,15 +44,37 @@ public:
     /// A WeakMap entry: `value` is reached only once `key` is reached
     void ephemeron(const GCCell* key, const Value& value);
 
+    /// Whether this marking has reached `cell` so far. For roots with edges
+    /// no write barrier sees (DOM trees); isGCOld() does not say it, since an
+    /// old cell keeps its mark bit during a major.
+    bool hasReached(const GCCell* cell) const { return cell && reached(cell); }
+
 private:
     friend class CellHeap;
     Tracer() = default;
     void drain();
+    /// Marks for about `budgetMs`; true once nothing is left to trace
+    bool drainFor(double budgetMs);
+    void traceOne(const GCCell* c);
+    void traceByValue();
     bool reached(const GCCell* c) const;
+    bool survives(const GCCell* c) const;
     void checkCell(const GCCell* c);
+    void majorCell(const GCCell* c);
     void scan(const GCCell* c);  // traces an old cell again (remembered)
 
     CellHeap* heap_ = nullptr;   // a collection's: keeps the remembered set
+
+    // A major collection's marking (heap.hpp, "Marking in steps"): old
+    // cells are marked with the collection's epoch. In a step before the
+    // final one (`oldOnly_`) young cells are left alone and cells by value
+    // are traced before the step ends, so the worklist that lasts between
+    // steps holds old cells only.
+    bool major_ = false;
+    bool oldOnly_ = false;
+    uint8_t epoch_ = 0;
+    bool sawByValueWeak_ = false;  // a step reached a weak holder that no heap knows
+    std::vector<const GCCell*> byValueWork_;
 
     // Check mode (ZEPRA_GC_CHECK=1): a full mark into its own set that
     // aborts on a cell the collection's own mark missed

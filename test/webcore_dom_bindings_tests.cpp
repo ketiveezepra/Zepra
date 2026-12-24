@@ -2236,6 +2236,56 @@ TEST(DomWrapperGC, MinorCollectionsKeepTheWrappersOfAHeldTree) {
     EXPECT_EQ(page.eval("leaf.parentNode.parentNode ? leaf.parentNode.parentNode.tag : 'owner lost'"), "new owner");
 }
 
+// An old wrapper keeps its mark bit during a major: that alone must not make
+// a dropped tree a root (it would never be freed)
+TEST(DomWrapperGC, AMajorFreesOldTreesNothingHolds) {
+    if (!CellHeap::current().freeingEnabled() || CellHeap::verifyMode()) GTEST_SKIP();
+    Page page(kPage);
+    page.eval("var tree = document.createElement('div'); tree.innerHTML = '<i><b>x</b></i>';"
+              "var inner = tree.firstChild.firstChild;");
+    CellHeap::current().collect(CellHeap::Kind::Major);   // old now
+    const GCCell* treeCell = globalCell(page, "tree");
+    const GCCell* innerCell = globalCell(page, "inner");
+    page.eval("tree = null; inner = null;");
+    CellHeap::current().collect(CellHeap::Kind::Major);
+    EXPECT_FALSE(CellHeap::current().contains(treeCell));
+    EXPECT_FALSE(CellHeap::current().contains(innerCell));
+    page.script->releaseDetachedNodes();
+}
+
+// The DOM moves nodes between trees while a major marks in steps, with no
+// write barrier: the final step follows the trees again
+TEST(DomWrapperGC, TreesThatChangeDuringAMajorInSteps) {
+    CellHeap& heap = CellHeap::current();
+    if (!heap.freeingEnabled() || CellHeap::verifyMode() || CellHeap::stressInterval() != 0) GTEST_SKIP();
+    Page page(kPage);
+    const bool check = heap.checkEnabled();
+    const bool incremental = heap.incrementalEnabled();
+    heap.setCheckEnabled(true);
+    heap.setIncrementalEnabled(true);
+    heap.setMajorStepsAtBoundaries(false);
+    page.eval("var owner = document.createElement('section'); owner.tag = 'owner';"
+              "var from = document.createElement('div'); from.innerHTML = '<u><s>y</s></u>';"
+              "from.firstChild.tag = 'moved'; from.firstChild.firstChild.tag = 'leaf';"
+              "var leaf = from.firstChild.firstChild;"
+              "var other = document.createElement('p'); other.tag = 'new owner';");
+    heap.collect(CellHeap::Kind::Major);   // all old
+    ASSERT_TRUE(heap.startMajor());
+    while (!heap.markSome(1000)) {}
+    // Only trees keep these now: `moved` through owner, `new owner` through leaf
+    page.eval("owner.appendChild(from.firstChild); from = null; leaf = null;"
+              "(function () { var t = document.createElement('div'); t.innerHTML = '<em></em>';"
+              "  other.appendChild(t.firstChild); })(); var em = other.firstChild; other = null;");
+    CellHeap::Collection major = heap.finishMajor();
+    EXPECT_GT(major.steps, 0u);
+    page.script->releaseDetachedNodes();
+    EXPECT_EQ(page.eval("owner.firstChild.tag + ' ' + owner.firstChild.firstChild.tag + ' ' + em.parentNode.tag"),
+              "moved leaf new owner");
+    heap.setMajorStepsAtBoundaries(true);
+    heap.setIncrementalEnabled(incremental);
+    heap.setCheckEnabled(check);
+}
+
 // Destructors may run in slices after the collection (deferFinalize): a node
 // must not hand out its dying wrapper meanwhile
 TEST(DomWrapperGC, ADyingWrapperIsNeverHandedOutAgain) {

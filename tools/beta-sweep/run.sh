@@ -14,7 +14,7 @@
 # and runs on a virtual display this script starts and stops. It writes report.md and a
 # contact sheet into the output folder, and exits 1 if the browser crashed anywhere.
 # Each collection's pause is logged (ZEPRA_GC_LOG=1) and summed up in the report; other
-# ZEPRA_GC* variables (ZEPRA_GC=0, ZEPRA_GC_MINOR=0, ZEPRA_GC_SAFEPOINTS=0, ZEPRA_GC_CHECK, ZEPRA_GC_STRESS, ZEPRA_GC_VERIFY) pass through.
+# ZEPRA_GC* variables (ZEPRA_GC=0, ZEPRA_GC_MINOR=0, ZEPRA_GC_INCREMENTAL=0, ZEPRA_GC_SAFEPOINTS=0, ZEPRA_GC_CHECK, ZEPRA_GC_STRESS, ZEPRA_GC_VERIFY) pass through.
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -251,6 +251,12 @@ memory() {
     sleep 30
     record "tabs closed (+30 s)" "New tab"
     local peak; peak="$(rss_kb VmHWM)"
+    # CPU seconds of the UI thread (where scripts and collections run) and of the whole
+    # browser: the run's length is fixed, so they compare the work two builds did
+    local ticks; ticks="$(getconf CLK_TCK)"
+    cpu_s() { sed 's/.*) //' "$1" 2>/dev/null | awk -v t="$ticks" '{ printf "%.1f", ($12 + $13) / t }'; }
+    printf 'UI thread CPU %s s, process CPU %s s\n' "$(cpu_s "/proc/$browser_pid/task/$browser_pid/stat")" \
+        "$(cpu_s "/proc/$browser_pid/stat")" | tee "$out/cpu.txt"
     kill "$browser_tpid" 2>/dev/null
     finish
     rm -rf "$profile"

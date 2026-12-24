@@ -5617,6 +5617,7 @@ static void trimHeap() {
 // trigger frees it: once nothing has happened for kIdleMs (no input, under
 // 1 MB of cells allocated), one major collection runs, its destructors in
 // slices over the next frames.
+constexpr double kIdleMarkMs = 4.0;   // a slice of the idle collection's marking
 static void collectWhenIdle() {
     constexpr double kIdleMs = 2000;
     constexpr size_t kQuietBytes = 1u << 20;
@@ -5631,7 +5632,7 @@ static void collectWhenIdle() {
         return;
     }
     if (now - quietSince < kIdleMs) return;
-    heap.collectWhenIdle();
+    heap.collectWhenIdle(kIdleMarkMs);
     allocatedAt = heap.allocatedTotal();
     quietSince = now;
 }
@@ -5647,8 +5648,12 @@ static void returnFreedMemory() {
         heap.finalizeSome();
         return;
     }
+    if (heap.majorInProgress()) {
+        heap.collectWhenIdle(kIdleMarkMs);   // the next slice of its marking
+        return;
+    }
     collectWhenIdle();
-    if (heap.pendingFinalization() != 0) return;   // the idle collection's, freed in slices
+    if (heap.majorInProgress() || heap.pendingFinalization() != 0) return;   // goes on in slices
     if (heap.sweptBytes() - g_sweptAtTrim < kSweptBytes || g_frameTimeMs - g_trimmedAt < kEveryMs) return;
     trimHeap();
 }
@@ -5714,13 +5719,19 @@ static void freeClosedPages() {
         Zepra::WebCore::MediaQueryList::dropExpired();
         trimHeap();
     }
-    if (heap.hasClosedRealm()) {
+    static bool collecting = false;   // the wait is over: its slices run every frame
+    if (heap.hasClosedRealm() && !collecting) {
         if (collectAt == 0) collectAt = g_frameTimeMs + kQuietMs;
         if (g_frameTimeMs < collectAt) return;
         collectAt = 0;
+        collecting = true;
     }
     bool freed = false;
-    heap.collectClosedRealms(4.0, &freed);
+    // Marking takes longer slices than elsewhere: closing the next tab drops
+    // what is marked, and garbage held until the last one is closed leaves
+    // more pages that cannot be given back
+    constexpr double kMarkMs = 8.0;
+    if (heap.collectClosedRealms(4.0, &freed, kMarkMs)) collecting = false;
     if (!freed) return;
     // Only now are all the closed pages done drawing
     fonts.markFonts();
@@ -6469,6 +6480,7 @@ static void scheduleNextFrame() {
                        g_mediaControls.pipActive() ||
                        // a collection's destructors run in slices over the next frames
                        Zepra::Runtime::CellHeap::current().pendingFinalization() != 0 ||
+                       Zepra::Runtime::CellHeap::current().majorInProgress() ||   // and its marking
                        !g_pendingSubmission.url.empty() || !g_pendingScriptNavigation.url.empty() ||
                        hasQueuedWindowWork() ||   // RELEASE-HOOK WP5
                        ZepraBrowser::g_lazyImageLoader.takeAnimationPainted() ||
