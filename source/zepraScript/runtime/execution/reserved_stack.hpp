@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 
 namespace Zepra::Runtime {
@@ -72,7 +73,7 @@ public:
     /// New slots are undefined, as std::vector::resize makes them
     void resize(size_t count) {
         if (count > size_) {
-            ensure(count);
+            if (!ensure(count)) throw std::runtime_error("Stack overflow");   // a RangeError in script
             for (size_t i = size_; i < count; ++i) data_[i] = Value();
         }
         size_ = count;

@@ -18,6 +18,7 @@
 #include "runtime/execution/reserved_stack.hpp"
 #include "runtime/execution/vm.hpp"
 
+#include <stdexcept>
 #include <string>
 
 using namespace Zepra::Runtime;
@@ -95,6 +96,8 @@ TEST(ValueStackMemory, PagesComeWithUseAndGoBack) {
     EXPECT_EQ(stack[9].asNumber(), 9.0);
     EXPECT_FALSE(stack.ensure(stack.capacity() + 1));
     EXPECT_TRUE(stack.ensure(stack.capacity()));
+    EXPECT_THROW(stack.resize(stack.capacity() + 1), std::runtime_error);
+    EXPECT_EQ(stack.size(), 50000u);
 }
 
 // --- Memory of a VM ------------------------------------------------------------
