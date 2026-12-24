@@ -214,6 +214,8 @@ public:
             for (const std::string& id : c.ids) need('#', id);
             for (const std::string& name : c.classes) need('.', name);
         }
+        out.compounds.shrink_to_fit();
+        out.ancestorHashes.shrink_to_fit();
         return true;
     }
 
@@ -375,7 +377,6 @@ private:
                 whole.pseudoElement += "::" + pseudo;
             } else {
                 whole.pseudoElement = pseudo;
-                whole.pseudoElementArgument = argument;
             }
             whole.specificity.c++;
             return true;
@@ -480,7 +481,63 @@ bool parseSelectorList(const std::string& text, ComplexSelectorList& out, Select
             return false;
         }
     }
+    // Sheets keep these for as long as they live: no spare room
+    out.shrink_to_fit();
     return true;
+}
+
+namespace {
+
+// Every live SharedSelector by its text. It holds none of them alive: each
+// takes itself out when the last rule with that text goes.
+struct SelectorTable {
+    struct Hash {
+        using is_transparent = void;
+        size_t operator()(const SharedSelector* s) const { return std::hash<std::string>()(s->text()); }
+        size_t operator()(const std::string& t) const { return std::hash<std::string>()(t); }
+    };
+    struct Equal {
+        using is_transparent = void;
+        bool operator()(const SharedSelector* a, const SharedSelector* b) const { return a->text() == b->text(); }
+        bool operator()(const std::string& a, const SharedSelector* b) const { return a == b->text(); }
+        bool operator()(const SharedSelector* a, const std::string& b) const { return a->text() == b; }
+    };
+    std::mutex mutex;
+    std::unordered_set<const SharedSelector*, Hash, Equal> selectors;
+};
+
+SelectorTable& selectorTable() {
+    static SelectorTable* table = new SelectorTable();  // rules may outlive static destruction
+    return *table;
+}
+
+}  // namespace
+
+std::shared_ptr<const SharedSelector> SharedSelector::of(const std::string& text) {
+    SelectorTable& table = selectorTable();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    auto it = table.selectors.find(text);
+    if (it != table.selectors.end()) {
+        if (auto live = (*it)->self_.lock()) return live;
+        // Its last holder is letting go of it on another thread right now
+        table.selectors.erase(it);
+    }
+    std::shared_ptr<SharedSelector> made(new SharedSelector(text));
+    made->self_ = made;
+    table.selectors.insert(made.get());
+    return made;
+}
+
+SharedSelector::~SharedSelector() {
+    SelectorTable& table = selectorTable();
+    std::lock_guard<std::mutex> lock(table.mutex);
+    auto it = table.selectors.find(text_);
+    if (it != table.selectors.end() && *it == this) table.selectors.erase(it);
+}
+
+const ComplexSelectorList* SharedSelector::list() const {
+    std::call_once(parsed_, [this] { valid_ = parseSelectorList(text_, list_); });
+    return valid_ ? &list_ : nullptr;
 }
 
 std::string resolveNestedSelector(const std::string& nested, const std::string& parent) {

@@ -114,8 +114,8 @@ engine, and correct Indian-language text. No claim goes in release notes without
 
 1. **No crash on the beta site list** (Phase 0) across 3 runs each, Release build.
 2. **Every site on the list is usable.** It renders its main content and passes any bot check, which needs no more than an ordinary click.
-3. **Memory** (changed by the owner 2026-12-16, see the decision log):
-   - 10 sites open: < 300 MB, measured with background tab unloading on (steps 1.4l and 1.4m).
+3. **Memory** (changed by the owner 2026-12-16 and 2026-12-24, see the decision log):
+   - 10 sites open: < 550 MB, measured with background tab unloading on (steps 1.4l and 1.4m).
    - After closing all tabs: within 100 MB of the same build freshly started with a new tab (157–159 MB today, so about 260 MB).
    - Idle new tab: to be set from the breakdown of the 157–159 MB baseline (step 1.4n; the owner approves the number).
    - Idle soak: < 5 % growth over 1 hour.
@@ -481,7 +481,7 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     A page that builds about 1 GB live and drops it: 1,219 MB while it stays open before, **152 MB** after.
     10 sites, four runs: open 1,058–1,095 MB, closed 313–327, minor p99 27.6–30.7 ms, as before (1.4q: 1,099–1,132
     and 288–348). None of these runs hit the BBC News spike, so the spike itself is shown only by the page above.
-  - **1.4o-b as built (2026-12-23, not merged yet).** `heap/cell_blocks.*`: a cell of up to 512 bytes comes from a
+  - **1.4o-b as built (2026-12-23, #171).** `heap/cell_blocks.*`: a cell of up to 512 bytes comes from a
     64 KB block of its size class (16-byte steps), inside one reserved address range, so a pointer check tells a
     block cell from a general-heap one. New cells go to the fullest block of their class; an empty block gives its
     pages back (16 are kept for reuse, and the heap trim returns those too). One lock for the process, since a cell
@@ -502,6 +502,14 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     - **What the 300 MB still needs:** with nine tabs unloaded, the active BBC News page is about 370 MB over a
       new tab, all of it live. Next, largest first: style (one parse per selector, shared computed style), the
       page's cells and strings, bytecode flushing. (Not the VM stack: see 1.4n.)
+  - **HTTP cache copies go when pages close (2026-12-24, not merged yet).** Release 1's HTTP cache (#172) kept up to
+    64 MB of answers in memory, and nothing emptied it: memprof found 45 MB of them after closing 10 tabs. Now the
+    tidy-up after a closed or unloaded page drops the copies the disk also has (`Store::releaseMemoryCopies`);
+    private answers and any not yet on disk stay. 2.8 MB is left. Also: a cache file cut short by a full disk is no
+    longer taken as written.
+    - **Result, Release, 10 sites, `--unload 20`, seven runs each (MB).** After closing: 279, 284, 280, 254, 273,
+      261, 222 (median 274) against 279, 283, 333, 320, 319, 343, 315 (median 319). 10 open: median 507 against 548.
+      Lower in 5 of 7 pairs for both. Runs of one build differ by up to 60 MB after closing and 125 MB with 10 open.
 - **1.4p Small objects (M), before 1.4k.** Every object carries four hash maps and two vectors, and stores each
   property's name up to three times. A string is a whole object around its text. Keep one compact table of
   properties per object, made on first use, with names shared by the whole engine; keep rare state (accessors,
@@ -583,6 +591,53 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     - **Left over:** most cold code has no record to go back to: small functions (10–30 MB; a record is about as
       large as the body) and, with all tabs loaded, larger ones in classes and modules (up to 30 MB), which cannot be
       compiled apart from their class or module. Unloading background tabs removes most of the latter already.
+    needs the parser to report early errors and captures by itself (V8's preparser). Bodies are never dropped
+    again once compiled (bytecode flushing). BBC News sometimes leaves about 1 GB free inside malloc, with this on
+    or off (ops #493).
+- **1.4r Shared styles (M).** Style (selectors, declarations, computed styles, custom properties) was 210 MB of the live
+  data with 10 sites loaded: Reddit about 72, GitHub 55, YouTube 34, the two Wikipedias 33, BBC News 12.
+  - **As built (2026-12-24, in review).** Elements (and pseudo-elements) with the same matched rules and the same
+    inherited style hold one computed style object, unless they have a `style` attribute, presentational hints or
+    animations of their own. ::before/::after that generate no box share one style per element style. Rules with
+    the same selector text share one parsed selector, across sheets, shadow trees and tabs. Elements that declare the
+    same custom properties over the same inherited map share the resulting map. A declaration is a name shared by all
+    declarations of that property plus its value, in one array, instead of a hash map and a second list of names.
+  - **Live style bytes by owner** (memprof, sampled; one run before, one after; MB), with 10 sites loaded:
+
+    | Owner | Before | After |
+    | :-- | --: | --: |
+    | Selectors parsed (`parseSelectorList`, `ComplexParser`) | 54 | 25 |
+    | `getPseudoElementStyle` | 35 | 8 |
+    | `resolveCustomProperties` | 28 | 14 |
+    | `getComputedStyle` (now `styleOf`) | 26 | 13 |
+    | `CSSStyleDeclaration::setProperty` | 25 | 16 |
+    | `buildIndex`, `indexSelector` | 19 | 13 |
+    | Rules (`newStyleRule`, `CSSStyleRule`) | 15 | 10 |
+    | All style owners | 210 | 112 |
+
+    BBC News alone: 12.3 before, 4.7 after.
+  - **RSS, Release, three alternating runs each (MB), before against after:**
+
+    | Run | Before | After |
+    | :-- | :-- | :-- |
+    | 10 sites open, all loaded | 1,077, 1,090, 1,097 | 964, 956, 948 |
+    | then all closed | 348, 343, 336 | 346, 351, 338 |
+    | 10 sites open, `--unload 20` | 554, 544, 553 | 527, 546, 544 |
+    | then all closed | 310, 317, 296 | 317, 328, 323 |
+    | BBC News alone, open | 410, 419, 429 | 413, 418, 426 |
+    | then closed | 235, 234, 232 | 214, 244, 233 |
+    | New tab | 141–143 | 144–145 |
+
+    So: **about 130 MB less with 10 loaded sites; no measurable change with background tabs unloaded** (11 MB
+    less on average, inside the spread) or on BBC News alone, which has little style to share. A new tab is 2 MB
+    larger; closing after `--unload 20` averaged 15 MB more, cause not found. BBC News' spike (peak 2.2–2.5 GB)
+    came once before and twice after.
+  - Checks: `tools/render-compat` 51 of 91, as in the baseline; `ZEPRA_STYLE_VERIFY=1` (each targeted restyle against a
+    full one) found no stale style on GitHub, Reddit, YouTube and BBC News; tests in `style_sharing_tests.cpp`.
+    Not run: the 25-site sweep and an ASan build. The numbers are from before the VM stacks and stepped major
+    collections were merged in.
+  - Left with 10 loaded sites, largest first: selectors 25 MB, declaration values 16, custom-property maps 14.
+    **The 300 MB does not come from style**: with nine tabs unloaded the open page is BBC News.
 
 - Verification command: `ctest --test-dir build_ninja -j 12 -E NxHttpTests`; `tools/beta-sweep/run.sh --memory` and `--soak 60`; the verify-mode sweep
 - Files likely touched: `source/zepraScript/runtime/objects/`, `runtime/execution/vm.*`, `heap/`, `builtins/`,
@@ -785,6 +840,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Memory targets after closing and idle (2026-12-16) | After closing all tabs: within 100 MB of a fresh start with a new tab (about 260 MB), instead of < 100 MB. Idle new tab: set from the breakdown in step 1.4n, instead of < 80 MB. Idle growth < 5 % an hour is unchanged | Owner's choice. A fresh start is 157–159 MB today, so neither old number could be met by freeing pages |
 | Packing small heap blocks (2026-12-16) | Add as step 1.4o, after 1.4k and before 1.4l | Owner's choice. Nearly empty heap pages are about 105 MB after closing 10 sites and 1.0 GB with them open |
 | Parallel chats (2026-12-17) | Networking speed (3.1), web security (cookies, CORS, HSTS, mixed content; new, not in the phases above), regex and Wasm (2.4) and Linux packages (5.1, 5.3) run beside the GC steps, each in its own chat and PRs | Owner's choice: time is short. Files are split between the chats; heavy builds take turns because memory ran out on 2026-12-16 |
+| 10-site memory target (2026-12-24) | 10 sites open: < 550 MB for this beta, instead of < 300 MB, still measured with background tab unloading on. 300 MB stays a goal for a later version | Owner's choice. The check ends with BBC News active, and that page alone is about 420 MB (three runs of #177's base and three of #177), so it cannot pass at 300. The latest two runs were 489 and 534 MB; earlier ones reached 570 |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
@@ -807,4 +863,4 @@ Verified when: exit criterion 5 holds for each beta platform.
 | 2. Site blockers | on `claude/universal-rendering`: 2.1 (one User-Agent; image requests send an image `Accept` and the page's cookies), 2.2 (`Object(symbol)` is a real wrapper, so core-js keeps the native `Symbol`), 2.6a–2.6c′; second sweep (2026-12-14): no crashes, Reddit and LinkedIn render, Hindi Wikipedia and Bhaskar shape correctly, Bhaskar's and Hindustan Times' images load; Google (captcha), Stack Overflow (Cloudflare check) and DuckDuckGo (duck captcha) still challenge Zepra with the single User-Agent, so their bot checks look at more than the UA; 45 of 91 render-compat cases match Chrome (27 at the start) |
 | 3. Speed | no work of its own; in the 2026-12-22 sweep every site that loads paints within 2.5 s (median of 3 runs), only Hindustan Times takes over 10 s to load |
 | 4. Product polish | Ctrl+Shift+T, cookies by the standard, release notes and guide rewritten; find in page, zoom, full screen, picture-in-picture and Media Source done. YouTube videos stop after about a minute (its server sends no more media) |
-| 5. Packaging and release | .deb and AppImage build and pass `test-packages.sh` (Ubuntu 24.04; the .deb also on Debian 13). Exit checks: `docs/test-reports/2026-12-22-release-sweep.md`. All met except memory: 10 sites 1.2 GB (target 300 MB), 276 MB after closing (target about 260). The pause goal is missed too (p99 266 ms, goal 50). Left: the 7-day freeze with testers, then the owner pushes the tag |
+| 5. Packaging and release | .deb and AppImage build and pass `test-packages.sh` (Ubuntu 24.04; the .deb also on Debian 13). Exit checks: `docs/test-reports/2026-12-22-release-sweep.md`. All met except memory: 10 sites 1.2 GB (target 300 MB), 276 MB after closing (target about 260). The pause goal is missed too (p99 266 ms, goal 50). **Since then (2026-12-24):** the 10-site target is 550 MB, and with unloading on two runs gave 489 and 534 MB; 278 and 305 after closing (still over); pauses p99 22 and 21 ms, met since #176. Left: the 7-day freeze with testers, then the owner pushes the tag |

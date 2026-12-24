@@ -5717,6 +5717,7 @@ static void freeClosedPages() {
         fonts.dropUnusedFonts();
         ZepraBrowser::g_lazyImageLoader.dropUnused();
         Zepra::WebCore::MediaQueryList::dropExpired();
+        ZepraBrowser::HttpCache::shared().releaseMemoryCopies();   // the disk still has them
         trimHeap();
     }
     static bool collecting = false;   // the wait is over: its slices run every frame

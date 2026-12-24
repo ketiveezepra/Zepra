@@ -119,6 +119,7 @@ struct StyleRecalcStats {
     uint64_t targetedPasses = 0;    ///< ... that dropped only some
     uint64_t stylesDropped = 0;     ///< cached element styles dropped by targeted passes
     uint64_t stylesComputed = 0;    ///< element styles computed (cache misses)
+    uint64_t stylesShared = 0;      ///< ... of which another element's style object was taken
     double invalidationMs = 0;      ///< time spent deciding what to drop
 };
 

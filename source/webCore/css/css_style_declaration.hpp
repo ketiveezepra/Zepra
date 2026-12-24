@@ -37,7 +37,13 @@ public:
     CSSRule* parentRule() const { return parentRule_; }
 
     /// Number of properties
-    size_t length() const { return propertyOrder_.size(); }
+    size_t length() const { return declarations_.size(); }
+
+    /// The declaration at `index` (< length()), in declaration order,
+    /// without a lookup by name
+    const std::string& propertyAt(size_t index) const { return *declarations_[index].name; }
+    const std::string& valueAt(size_t index) const { return declarations_[index].value; }
+    bool importantAt(size_t index) const { return declarations_[index].important; }
 
     /// Get property name at index
     std::string item(size_t index) const;
@@ -283,10 +289,28 @@ public:
     void setPointerEvents(const std::string& v) { setProperty("pointer-events", v); }
 
 private:
-    CSSRule* parentRule_ = nullptr;
-    std::unordered_map<std::string, CSSPropertyValue> properties_;
-    std::vector<std::string> propertyOrder_;  // Maintain declaration order
+    /// One declaration. A sheet holds very many, so it is kept small: the
+    /// name of an ordinary property is shared by every declaration of it
+    /// (a table of names that lives as long as the program); a custom
+    /// property's name (page-chosen, unbounded) is the declaration's own.
+    struct Declaration {
+        const std::string* name = nullptr;
+        std::string value;
+        bool important = false;
+        bool ownsName = false;
 
+        Declaration(const std::string& normalizedName, std::string value, bool important);
+        Declaration(const Declaration& other);
+        Declaration(Declaration&& other) noexcept;
+        Declaration& operator=(Declaration other) noexcept;
+        ~Declaration();
+    };
+
+    CSSRule* parentRule_ = nullptr;
+    std::vector<Declaration> declarations_;  // in declaration order
+
+    /// The declaration of a (normalized) property, or null
+    const Declaration* find(const std::string& normalized) const;
     std::string normalizeProperty(const std::string& property) const;
 };
 
