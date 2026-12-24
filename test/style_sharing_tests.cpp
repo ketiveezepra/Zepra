@@ -187,7 +187,8 @@ TEST_F(StyleSharingTest, FontRelativeLengthsFollowTheSharedParent) {
 TEST_F(StyleSharingTest, PseudoElementsWithoutContentShareOneStyle) {
     // The rule makes ::before/::after match every element, as Tailwind's
     // reset does, but generates no box
-    load("*, ::before, ::after { box-sizing: border-box; } .row { color: rgb(0, 128, 0); }", kList);
+    load("*, ::before, ::after { box-sizing: border-box; } .row { color: rgb(0, 128, 0); }"
+         ".other { color: rgb(255, 0, 0); }", kList);
     const CSSComputedStyle* before = pseudo("a", "before");
     ASSERT_NE(before, nullptr);
     EXPECT_EQ(before->content, "none");
@@ -248,7 +249,9 @@ TEST(ResolveCustomPropertiesSharing, ReturnsTheInheritedMapWhenNothingChanges) {
     EXPECT_EQ(resolveCustomProperties(inherited, {{"--a", " 1px "}, {"--b", "red"}}), inherited);
     EXPECT_EQ(resolveCustomProperties(inherited, {{"--c", "var(--b)"}, {"--a", "inherit"}})->at("--c"), "red");
     // var() resolving to the value already there
-    EXPECT_EQ(resolveCustomProperties(inherited, {{"--b", "var(--b, blue)"}}), inherited);
+    EXPECT_EQ(resolveCustomProperties(inherited, {{"--b", "var(--none, red)"}}), inherited);
+    // A property that names itself is a cycle, so invalid: not the inherited value
+    EXPECT_EQ(resolveCustomProperties(inherited, {{"--b", "var(--b, blue)"}})->count("--b"), 0u);
     // Removing what is not there
     EXPECT_EQ(resolveCustomProperties(inherited, {{"--zz", "initial"}}), inherited);
 
@@ -321,4 +324,43 @@ TEST(CompactDeclarations, CopiesAreIndependent) {
     EXPECT_EQ(a.cssText(), "--x: 2; width: 3px; ");
     CSSStyleDeclaration moved = std::move(b);
     EXPECT_EQ(moved.cssText(), "--x: 2; width: 3px; ");
+}
+
+// ---------------------------------------------------------------------------
+// Selectors
+// ---------------------------------------------------------------------------
+
+TEST(SharedSelectors, RulesWithTheSameTextShareOneParse) {
+    CSSParser parser;
+    auto first = parser.parse(".row > .cell, #x { color: red } .other { color: red }");
+    auto second = parser.parse(".row > .cell, #x { width: 1px }");
+    auto rule = [](CSSStyleSheet& sheet, size_t i) { return dynamic_cast<CSSStyleRule*>(sheet.cssRules()->item(i)); };
+    CSSStyleRule* a = rule(*first, 0);
+    CSSStyleRule* b = rule(*second, 0);
+    CSSStyleRule* c = rule(*first, 1);
+    ASSERT_TRUE(a && b && c);
+    EXPECT_EQ(a->selector(), b->selector());
+    EXPECT_NE(a->selector(), c->selector());
+    ASSERT_NE(a->selector()->list(), nullptr);
+    EXPECT_EQ(a->selector()->list()->size(), 2u);
+    EXPECT_EQ(a->selector()->list(), b->selector()->list());
+
+    // One rule's selector changes: the other keeps its own
+    b->setSelectorText(".new");
+    EXPECT_EQ(b->selectorText(), ".new");
+    EXPECT_EQ(a->selectorText(), ".row > .cell, #x");
+    EXPECT_EQ(a->selector()->list()->size(), 2u);
+    b->setSelectorText(".row > .cell, #x");
+    EXPECT_EQ(a->selector(), b->selector());
+}
+
+TEST(SharedSelectors, InvalidOnesHaveNoListAndUnusedOnesGo) {
+    auto invalid = SharedSelector::of(".a, :no-such-pseudo-class");
+    EXPECT_EQ(invalid->list(), nullptr);
+    std::weak_ptr<const SharedSelector> gone = invalid;
+    invalid.reset();
+    EXPECT_TRUE(gone.expired());
+    auto again = SharedSelector::of(".a, :no-such-pseudo-class");
+    EXPECT_EQ(again->text(), ".a, :no-such-pseudo-class");
+    EXPECT_EQ(again->list(), nullptr);
 }

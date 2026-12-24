@@ -530,9 +530,14 @@ void StyleResolver::setStyleSheets(std::vector<StyleSheetEntry> sheets) {
         if (!entry.sheet) continue;
         for (const auto& [name, reg] : entry.sheet->propertyRegistrations()) registered_[name] = reg;
     }
+    // The page's list is set again on every sync, mostly the same one
+    const bool same = std::equal(sheets.begin(), sheets.end(), stylesheets_.begin(), stylesheets_.end(),
+                                 [](const StyleSheetEntry& a, const StyleSheetEntry& b) {
+                                     return a.sheet == b.sheet && a.origin == b.origin;
+                                 });
     stylesheets_ = std::move(sheets);
     cascade_.invalidateIndex();
-    sharedStyles_.clear();  // keyed by the rules of the sheets so far
+    if (!same) sharedStyles_.clear();  // keyed by the rules of the sheets so far
 }
 
 namespace {

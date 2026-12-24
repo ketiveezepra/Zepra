@@ -183,13 +183,12 @@ public:
     void setScopeRoot(DOMElement* root) { scopeRoot_ = root; }
 
 private:
-    /// Per-rule entry for the selector index: its selectors, parsed once
+    /// Per-rule entry for the selector index
     struct IndexedRule {
-        const CSSStyleRule* rule;
+        const CSSStyleRule* rule;      // its place here is its source order
         StyleOrigin origin;
-        size_t order;
         unsigned layer = MatchedRule::kUnlayered;
-        std::shared_ptr<const ComplexSelectorList> selectors;
+        std::shared_ptr<const SharedSelector> selector;
     };
     
     /// Selector index: maps class/tag/id tokens to the selector groups

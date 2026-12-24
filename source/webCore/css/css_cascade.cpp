@@ -175,7 +175,7 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
         int at = ruleSlots[ref.rule];
         if (at == -2) return;
         const auto& ir = indexedRules_[ref.rule];
-        const ComplexSelector& group = (*ir.selectors)[ref.group];
+        const ComplexSelector& group = (*ir.selector->list())[ref.group];
         if (at >= 0 && !(matched[at].specificity < group.specificity)) return;
         if (!groupMatches(element, group)) return;
         if (at >= 0) {
@@ -193,7 +193,7 @@ std::vector<MatchedRule> CSSCascade::collectMatchingRulesWithOrigins(
         match.rule = ir.rule;
         match.origin = ir.origin;
         match.specificity = group.specificity;
-        match.order = ir.order;
+        match.order = ref.rule;
         match.layer = ir.layer;
         ruleSlots[ref.rule] = static_cast<int>(matched.size());
         matched.push_back(match);
@@ -252,7 +252,6 @@ void CSSCascade::buildIndex(
     pseudoIndex_.clear();
     indexedRules_.clear();
     
-    size_t ruleOrder = 0;
     auto ranks = layerRanks(sheets);
     
     for (const auto& [sheet, origin] : sheets) {
@@ -272,20 +271,20 @@ void CSSCascade::buildIndex(
                 auto rank = ranks.find(styleRule->layer());
                 if (rank != ranks.end()) layer = rank->second;
             }
-            indexedRules_.push_back({styleRule, origin, ruleOrder++, layer, {}});
+            indexedRules_.push_back({styleRule, origin, layer, styleRule->selector()});
             // One unreadable selector drops the whole rule (Selectors 4 §3.9)
-            auto list = std::make_shared<ComplexSelectorList>();
-            if (!parseSelectorList(styleRule->selectorText(), *list)) continue;
+            const ComplexSelectorList* list = styleRule->selector() ? styleRule->selector()->list() : nullptr;
+            if (!list) continue;
             for (const ComplexSelector& selector : *list) {
                 // A selector ending in a pseudo-element styles only that: it
                 // is looked up when that pseudo-element is matched
                 indexSelector(selector, {static_cast<uint32_t>(ruleIdx), static_cast<uint32_t>(&selector - list->data())},
                               selector.pseudoElement.empty() ? index_ : pseudoIndex_[selector.pseudoElement]);
             }
-            indexedRules_[ruleIdx].selectors = std::move(list);
         }
     }
     
+    indexedRules_.shrink_to_fit();
     indexed_ = true;
 }
 
