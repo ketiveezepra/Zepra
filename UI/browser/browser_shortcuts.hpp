@@ -161,7 +161,6 @@ static bool selectTabBy(int step) {
 }
 
 static void showSidebarPanel(SidebarPanel panel, bool toggle) {
-    g_leftSidebarVisible = true;
     if (toggle) togglePanel(panel);
     else openPanel(panel);
 }
@@ -201,6 +200,11 @@ static void registerReleaseShortcuts(SC::Table& t) {
         true);
     add("tab.previous", {{K::LeftBracket, (uint8_t)(Pr | Sh)}, {K::Left, (uint8_t)(Pr | Al)}}, "",
         [] { return selectTabBy(-1); }, true, true, P::MacOnly);
+
+    add("tab.moveLeft", {{K::PageUp, (uint8_t)(Ct | Sh)}}, "Move tab left", did([] { moveActiveTab(-1); }), true);
+    add("tab.moveRight", {{K::PageDown, (uint8_t)(Ct | Sh)}}, "Move tab right", did([] { moveActiveTab(1); }), true);
+    add("panel.tabs", {{K::A, (uint8_t)(Pr | Sh)}}, "Search tabs",
+        did([] { showSidebarPanel(SidebarPanel::Tabs, true); }), false, false);
 
     // The address bar
     add("address.focus", {{K::L, Pr}}, "Address bar", did([] { focusAddressBar(); }), true);
@@ -245,14 +249,15 @@ static void registerReleaseShortcuts(SC::Table& t) {
     // Browser
     add("bookmark.toggle", {{K::D, Pr}}, "Bookmark this page", did([] { toggleBookmarkForCurrentPage(); }), false,
         false);
+    add("panel.bookmarks", {{K::O, (uint8_t)(Pr | Sh)}}, "Bookmarks",
+        did([] { showSidebarPanel(SidebarPanel::Bookmarks, true); }), false, false, P::NotMac);
+    add("panel.bookmarks", {{K::B, (uint8_t)(Pr | Al)}}, "Bookmarks",
+        did([] { showSidebarPanel(SidebarPanel::Bookmarks, true); }), false, false, P::MacOnly);
     add("bookmarks.bar", {{K::B, (uint8_t)(Pr | Sh)}}, "Show / hide bookmarks bar", did([] {
             g_settings.showBookmarksBar = !g_settings.showBookmarksBar;
             saveSettings();
         }), false, false);
-    add("sidebar.toggle", {{K::B, Pr}, {K::F2, SC::NoMod}}, "Show / hide sidebar", did([] {
-            g_leftSidebarVisible = !g_leftSidebarVisible;
-            if (!g_leftSidebarVisible) closePanel();
-        }), false, false);
+    add("sidebar.toggle", {{K::B, Pr}, {K::F2, SC::NoMod}}, "Show / hide sidebar", did([] { toggleSidebar(); }), false, false);
     add("panel.history", {{K::H, Pr}}, "History", did([] { showSidebarPanel(SidebarPanel::History, true); }), false,
         false, P::NotMac);
     add("panel.history", {{K::Y, Pr}}, "History", did([] { showSidebarPanel(SidebarPanel::History, true); }), false,
@@ -285,12 +290,15 @@ static void registerReleaseShortcuts(SC::Table& t) {
 
 static SC::Table& shortcutTable() {
     static SC::Table table = [] {
-        SC::Table t;
+        SC::Table t(SC::systemFor(UP::isNeolyxOS()));
         registerReleaseShortcuts(t);
         return t;
     }();
     return table;
 }
+
+/// The keys of a shortcut on this system, as labels and hints show them
+static std::string shortcutKeysFor(const std::string& id) { return shortcutTable().keysFor(id); }
 
 /// The Help panel's list: each labelled shortcut once, with its keys
 static std::vector<std::pair<std::string, std::string>> shortcutHelpRows() {
@@ -319,5 +327,10 @@ static std::vector<std::pair<std::string, std::string>> shortcutHelpRows() {
     rows.push_back({"Space, PgDn / Shift+Space, PgUp", "Scroll a screen"});
     rows.push_back({"Double click", "Select a word"});
     rows.push_back({"Click the lock", "Site info and permissions"});
+    if (t.system() == SC::System::Neolyx) {
+        // The desktop's own, for the browser's window
+        rows.push_back({"NX+W", "Close the window (NeolyxOS)"});
+        rows.push_back({"NX+Tab", "Switch apps (NeolyxOS)"});
+    }
     return rows;
 }

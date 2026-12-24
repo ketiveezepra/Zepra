@@ -88,6 +88,10 @@ struct Settings {
     std::string homePage = "zepra://start";
     std::string downloadDir;          // empty: defaultDownloadDir()
     bool showBookmarksBar = true;
+    /// Frosted, see-through panels (off: solid ones)
+    bool glassEffects = true;
+    /// Highlights, tabs and panels glide to their place (off: they jump)
+    bool smoothMotion = true;
     bool recordHistory = true;
     /// Fast downloads: a file is fetched over several connections at once
     /// (like a download accelerator). Off by default: one connection.
@@ -294,6 +298,7 @@ struct SessionTab {
     std::string url;
     std::string title;
     float scrollY = 0;
+    bool pinned = false;
     std::vector<SessionPage> back;      // oldest first; back.back() is what Back goes to
     std::vector<SessionPage> forward;   // forward.back() is what Forward goes to
 };

@@ -498,7 +498,7 @@ static float drawPageBar(float y, const std::string& message, const std::vector<
         const bool primary = it == buttons.rbegin();
         const bool over = chromeButton(right, y + 7, bw, 26, it->second);
         gfx::rrect(right, y + 7, bw, 26, 6, primary ? (over ? 0x7C4DEB : 0x8B5CF6) : (over ? 0xEDE5F1 : 0xFFFFFF));
-        if (!primary) gfx::border(right, y + 7, bw, 26, 1, 0xE0D6E3);
+        if (!primary) Glass::outline(right, y + 7, bw, 26, 6, 0xE0D6E3);
         text(it->first, right + 11, y + 24, primary ? 0xFFFFFF : 0x2A2233, 12.0f);
         right -= 8;
     }

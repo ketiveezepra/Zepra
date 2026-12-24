@@ -9,6 +9,11 @@
  * elsewhere; `Ctrl` and `Meta` are those keys themselves. A chord matches
  * only the exact modifiers it names, so Ctrl+T never takes Ctrl+Shift+T.
  *
+ * On NeolyxOS the primary key is Ctrl too: the desktop keeps the NX key for
+ * itself (NX+W closes the window, NX+M minimizes it, NX+S is Stage, NX+Tab,
+ * NX+Space and NX+arrows move between and place windows), so no chord here
+ * may use Meta there. Its key names follow the NeolyxOS keyboard: "NX".
+ *
  * Reserved shortcuts run before the page sees the key (pages cannot cancel
  * them); the others run after it, only when the page did not cancel the key.
  * A shortcut that does not repeat ignores the key's auto-repeat (holding
@@ -31,7 +36,7 @@ enum Mod : uint8_t {
     Shift = 2,
     Alt = 4,       ///< Option on macOS
     Ctrl = 8,      ///< the Control key itself (on macOS too)
-    Meta = 16,     ///< the Cmd / Windows key itself
+    Meta = 16,     ///< the Cmd / Windows / NX key itself
 };
 
 struct Chord {
@@ -41,6 +46,9 @@ struct Chord {
 
 /// Where a shortcut exists
 enum class Platforms { All, MacOnly, NotMac };
+
+/// The system whose keys and key names the table uses
+enum class System { Windows, Linux, Mac, Neolyx };
 
 struct Shortcut {
     std::string id;
@@ -60,10 +68,26 @@ inline constexpr bool kMac = true;
 inline constexpr bool kMac = false;
 #endif
 
+/// The system this build is for. A Linux build may still run on NeolyxOS:
+/// the browser asks at run time (systemFor).
+inline constexpr System kSystem =
+#if defined(__APPLE__)
+    System::Mac;
+#elif defined(PLATFORM_NEOLYX)
+    System::Neolyx;
+#elif defined(_WIN32)
+    System::Windows;
+#else
+    System::Linux;
+#endif
+
+inline constexpr System systemFor(bool onNeolyxOS) { return onNeolyxOS ? System::Neolyx : kSystem; }
+
 class Table {
 public:
-    explicit Table(bool mac = kMac) : mac_(mac) {}
+    explicit Table(System system = kSystem) : system_(system), mac_(system == System::Mac) {}
 
+    System system() const { return system_; }
     bool mac() const { return mac_; }
     void add(Shortcut shortcut) { entries_.push_back(std::move(shortcut)); }
     void clear() { entries_.clear(); }
@@ -85,12 +109,15 @@ public:
      */
     bool dispatch(NXRender::KeyCode key, const NXRender::Modifiers& held, bool repeat, Phase phase) const;
 
+    /// The keys of the shortcut with this id here, "" when there is none
+    std::string keysFor(const std::string& id) const;
     /// "Ctrl+Shift+T" (macOS: the ⌃⌥⇧⌘ glyphs, then the key)
     std::string chordText(const Chord& chord) const;
     /// The first `maxChords` chords, ", " between them
     std::string keysText(const Shortcut& s, size_t maxChords = 2) const;
 
 private:
+    System system_;
     bool mac_;
     std::vector<Shortcut> entries_;
 };

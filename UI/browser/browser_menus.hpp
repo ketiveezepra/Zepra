@@ -25,15 +25,6 @@ static ZepraBrowser::ContextMenu::Measure menuMeasure() {
     return [](const std::string& s) { return textWidth(s, kMenuTextSize); };
 }
 
-/// The keys of a shortcut of the table, as the Help panel shows them
-static std::string shortcutKeysFor(const std::string& id) {
-    const SC::Table& t = shortcutTable();
-    for (const SC::Shortcut& s : t.entries()) {
-        if (s.id == id && t.applies(s) && !s.chords.empty()) return t.chordText(s.chords.front());
-    }
-    return {};
-}
-
 static bool clipboardHasText() {
     return ZepraBrowser::Clipboard::instance().paste().find_first_not_of(" \t\r\n") != std::string::npos;
 }
@@ -182,13 +173,6 @@ static void openPageMenu(float x, float y, const CM::ContextInfo& info) {
 
 // -- Tabs -------------------------------------------------------------------------
 
-static int tabIndexOf(int id) {
-    for (size_t i = 0; i < g_tabs.size(); i++) {
-        if (g_tabs[i].id == id) return (int)i;
-    }
-    return -1;
-}
-
 static std::string tabAddress(const Tab& tab) {
     return tab.pendingLoad && !tab.pendingUrl.empty() ? tab.pendingUrl : tab.url;
 }
@@ -221,7 +205,7 @@ static void closeTabs(const std::vector<int>& ids, int keep) {
 static void closeOtherTabs(int id) {
     std::vector<int> ids;
     for (const Tab& t : g_tabs) {
-        if (t.id != id) ids.push_back(t.id);
+        if (t.id != id && !t.pinned) ids.push_back(t.id);   // pinned tabs stay
     }
     closeTabs(ids, id);
 }
@@ -230,7 +214,9 @@ static void closeTabsToTheRight(int id) {
     int i = tabIndexOf(id);
     if (i < 0) return;
     std::vector<int> ids;
-    for (size_t k = i + 1; k < g_tabs.size(); k++) ids.push_back(g_tabs[k].id);
+    for (size_t k = i + 1; k < g_tabs.size(); k++) {
+        if (!g_tabs[k].pinned) ids.push_back(g_tabs[k].id);
+    }
     closeTabs(ids, id);
 }
 
@@ -245,6 +231,7 @@ static void openTabMenu(int id, float x, float y) {
     info.canReopenClosed = !g_closedTabs.empty();
     info.canMute = g_tabIsMuted && g_setTabMuted;
     info.muted = info.canMute && g_tabIsMuted(id);
+    info.pinned = g_tabs[i].pinned;
     CM::TabActions a;
     a.newTab = [] { onNewTab(); };
     a.reload = [](int tab) {
@@ -252,6 +239,7 @@ static void openTabMenu(int id, float x, float y) {
         reload(false);
     };
     a.duplicate = duplicateTab;
+    a.setPinned = setTabPinned;
     a.close = [](int tab) { onCloseTab(tab); };
     a.closeOthers = closeOtherTabs;
     a.closeToRight = closeTabsToTheRight;
@@ -319,14 +307,22 @@ static void openContextMenuAt(float x, float y, bool shift) {
     if (y < chromeBottom()) {
         if (std::string url = bookmarkChipAt(x, y); !url.empty()) {
             openBookmarkMenu(url, x, y);
+        } else if (overAddressPill(x, y)) {
+            openAddressMenu(x, y);
         } else if (int id = tabAt(x, y)) {
-            if (id == g_activeTabId && overAddressPill(x, y)) openAddressMenu(x, y);
-            else openTabMenu(id, x, y);
+            openTabMenu(id, x, y);
         }
         return;   // the rest of the bar has no menu
     }
-    // The rail and an open panel have none either
-    if (x < getSidebarOffset() || (panelOpen() && x < panelX() + kPanelWidth)) return;
+    // A row of the Bookmarks or Tabs panel has its own; the rest of a panel
+    // and the rail have none
+    if (panelOpen() && x < panelX() + kPanelWidth) {
+        const PanelRowRect row = panelRowAt(x, y);
+        if (row.tabId) openTabMenu(row.tabId, x, y);
+        else if (!row.bookmark.empty()) openBookmarkMenu(row.bookmark, x, y);
+        return;
+    }
+    if (x < getSidebarOffset()) return;
     if (g_devTools.contains(x, y)) return;
 
 #ifdef USE_WEBCORE
@@ -346,7 +342,7 @@ static void openContextMenuAt(float x, float y, bool shift) {
 /// The Menu key or Shift+F10: the menu for what has focus, at the focus
 static bool openContextMenuAtFocus() {
     if (g_addressFocused && g_addressPill.width > 0) {
-        openAddressMenu(g_addressPill.x + 36, g_addressPill.y + g_addressPill.height);
+        openAddressMenu(g_addressTextX, g_addressPill.y + g_addressPill.height);
         return true;
     }
     float x = getSidebarOffset() + 24, y = chromeBottom() + 24;
@@ -574,16 +570,16 @@ static void tabListFollowUp() {
 
 struct MenuColors {
     uint32_t bg, border, text, disabled, shortcut, separator, hover, hoverText, segment;
-    uint8_t shadowNear, shadowFar;
+    uint8_t tint;
 };
 
 static MenuColors menuColors() {
     if (Zepra::WebCore::mediaEnvironment().prefersDark) {
-        return {0x2B2730, 0x433D4A, 0xEDE7F2, 0x7D7484, 0xA399AB, 0x433D4A, PanelColor::accent, 0xFFFFFF,
-                0x3A3440, 90, 45};
+        return {0x2B2730, 0x433D4A, 0xEDE7F2, 0x7D7484, 0xB6ACBE, 0x433D4A, PanelColor::accent, 0xFFFFFF,
+                0x3A3440, 224};
     }
     return {0xFFFFFF, 0xE4D8E6, PanelColor::text, 0xB4AAB9, PanelColor::sub, 0xEAE0EC, PanelColor::accent, 0xFFFFFF,
-            0xF3EDF5, 34, 16};
+            0xF3EDF5, 222};
 }
 
 static void renderBrowserMenu() {
@@ -591,15 +587,7 @@ static void renderBrowserMenu() {
     ZepraBrowser::ContextMenu& m = g_contextMenu;
     if (!m.visible) return;
     const MenuColors c = menuColors();
-    // Two-layer shadow: a wide soft one (faded out in rings), then a tight one
-    for (int ring = 3; ring >= 1; ring--) {
-        float spread = 3.0f * ring;
-        gfx::rrect(m.x - spread, m.y - spread + 3, m.width + 2 * spread, m.height + 2 * spread, 8 + spread, 0x000000,
-                   (uint8_t)(c.shadowFar / ring));
-    }
-    gfx::rrect(m.x - 1, m.y, m.width + 2, m.height + 2, 9, 0x000000, c.shadowNear);
-    gfx::rrect(m.x - 1, m.y - 1, m.width + 2, m.height + 2, 9, c.border);
-    gfx::rrect(m.x, m.y, m.width, m.height, 8, c.bg);
+    Glass::panel("menu", m.x, m.y, m.width, m.height, 12, c.bg, c.tint);
 
     for (int i = 0; i < (int)m.items.size(); i++) {
         const ZepraBrowser::ContextMenuItem& item = m.items[i];
@@ -610,7 +598,7 @@ static void renderBrowserMenu() {
         }
         const bool usable = item.selectable();
         const bool hovered = usable && i == m.hoveredIndex && item.segments.empty();
-        if (hovered) gfx::rrect(m.x + 5, top + 1, m.width - 10, h - 2, 6, c.hover);
+        if (hovered) gfx::rrect(m.x + 5, top + 1, m.width - 10, h - 2, 8, c.hover);
         const uint32_t fg = !usable ? c.disabled : hovered ? c.hoverText : c.text;
         const float baseline = top + h / 2 + 4.5f;
         float labelRoom = m.width - 2 * ZepraBrowser::ContextMenu::kTextInset;

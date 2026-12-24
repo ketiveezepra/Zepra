@@ -183,7 +183,7 @@ static void accountTextField(float x, float y, float w, AccountField field, cons
         edited.moveCaretTo(to);
     });
     gfx::rrect(x, y, w, h, 7, PanelColor::field);
-    gfx::border(x, y, w, h, focused ? 2 : 1, focused ? PanelColor::accent : PanelColor::border);
+    Glass::outline(x, y, w, h, 7, focused ? PanelColor::accent : PanelColor::border, 255, focused ? 1.5f : 1);
     if (edit.text().empty()) {
         text(fitText(placeholder, inner, 12.0f), x + 11, y + 21, PanelColor::faint, 12.0f);
     }

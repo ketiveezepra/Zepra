@@ -44,6 +44,10 @@ public:
     bool push(ClosedTab tab);
     /// The most recently closed tab, taken off the stack
     std::optional<ClosedTab> pop();
+    /// The closed tab at `at`, 0 the most recent, taken off the stack
+    std::optional<ClosedTab> take(size_t at);
+    /// The closed tab at `at`, 0 the most recent (at < size())
+    const ClosedTab& recent(size_t at) const { return tabs_[tabs_.size() - 1 - at]; }
 
     bool empty() const { return tabs_.empty(); }
     size_t size() const { return tabs_.size(); }

@@ -28,10 +28,13 @@ bool ClosedTabs::push(ClosedTab tab) {
     return true;
 }
 
-std::optional<ClosedTab> ClosedTabs::pop() {
-    if (tabs_.empty()) return std::nullopt;
-    ClosedTab tab = std::move(tabs_.back());
-    tabs_.pop_back();
+std::optional<ClosedTab> ClosedTabs::pop() { return take(0); }
+
+std::optional<ClosedTab> ClosedTabs::take(size_t at) {
+    if (at >= tabs_.size()) return std::nullopt;
+    auto it = tabs_.end() - 1 - static_cast<std::ptrdiff_t>(at);
+    ClosedTab tab = std::move(*it);
+    tabs_.erase(it);
     return tab;
 }
 

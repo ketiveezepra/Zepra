@@ -400,6 +400,7 @@ struct Tab {
     std::unique_ptr<ZepraBrowser::LayoutBox> layoutRoot;
     std::unique_ptr<ScriptContext> scriptContext;  // paused while the tab is in the background
     bool changedInBackground = false; // its scripts ran there (picture-in-picture): lay out again when shown
+    bool pinned = false;              // kept small at the start of the strip (tab_strip.hpp)
     bool muted = false;               // the user muted the tab: its pages play silently (tab_media.hpp)
     bool hasRenderedContent = false;  // true if tab has been through parseWithWebCore
 
@@ -478,6 +479,7 @@ static ZepraBrowser::UserData::SessionTab sessionTabOf(const Tab& tab) {
     ZepraBrowser::UserData::SessionTab saved;
     saved.url = tab.pendingLoad && !tab.pendingUrl.empty() ? tab.pendingUrl : tab.url;
     saved.title = tab.title;
+    saved.pinned = tab.pinned;
     // A tab that waits to load (restored, or unloaded) still goes back to its place
     saved.scrollY = tab.unloaded && tab.unloaded->url == saved.url ? tab.unloaded->scrollY : tab.scrollY;
     saved.back = ZepraBrowser::SessionStore::trimStack(tab.backStack);
@@ -5223,9 +5225,11 @@ const float SIDEBAR_WIDTH = 220;
 
 // LEFT floating sidebar layout (per reference design)
 // Chrome/Safari-style browser chrome: Tab strip + Toolbar
-const float TOPBAR_HEIGHT  = 80;             // Tab strip (36) + Toolbar (44)
-const float TAB_STRIP_H    = 36;             // Chrome-style tab strip height
-const float TOOLBAR_H      = 44;             // Address bar row height
+// The browser's own bar: the tabs, the toolbar with the address field, and
+// (Settings > Show bookmarks bar) the bookmarks
+const float TAB_STRIP_H     = 42;
+const float TOOLBAR_H       = 42;
+const float BOOKMARKS_BAR_H = 32;
 const float LEFT_SIDEBAR_WIDTH = 56;         // Collapsed (icons + labels)
 const float LEFT_SIDEBAR_EXPANDED = 240;     // Expanded with content
 
@@ -5240,10 +5244,12 @@ inline float getSidebarOffset() {
     return g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
 }
 
+static float topBarHeight() { return TAB_STRIP_H + TOOLBAR_H + (g_settings.showBookmarksBar ? BOOKMARKS_BAR_H : 0); }
+
 // Where the page starts, and down to where the browser's own bar covers the
 // window (in full screen it is shown over the page, when it is)
-static float pageTop() { return g_pageFullscreen ? 0 : TOPBAR_HEIGHT; }
-static float chromeBottom() { return g_pageFullscreen && !g_topBarRevealed ? 0 : TOPBAR_HEIGHT; }
+static float pageTop() { return g_pageFullscreen ? 0 : topBarHeight(); }
+static float chromeBottom() { return g_pageFullscreen && !g_topBarRevealed ? 0 : topBarHeight(); }
 
 // Height of the page's content area in the window: below the top bar, above the docked DevTools
 static float contentAreaHeight() {
@@ -5502,6 +5508,7 @@ enum class SidebarPanel {
     Account,        // Ketivee account: sign up, sign in, sign out
     Bookmarks,      // Saved bookmarks
     History,        // Browsing history
+    Tabs,           // Open tabs and recently closed ones
     Downloads,      // Downloads
     Shortcuts,      // Pin pages, add shortcuts
     Settings,       // Browser settings
@@ -5515,6 +5522,7 @@ static SidebarPanel g_activeSidebarPanel = SidebarPanel::NoPanel;
 
 std::string parseSmartUrl(const std::string& input);
 static float g_findWidth = 0;   // the page width find in page last looked at
+#include "../UI/browser/glass.hpp"
 #include "../UI/browser/favicon_view.hpp"
 #include "../UI/browser/browser_panels.hpp"
 #include "../UI/browser/page_text_selection.hpp"
@@ -6361,6 +6369,7 @@ void render() {
     userDataTick();
     sitePermissionsTick();
     beginChromeFrame();
+    Glass::beginFrame();
     if (chromeBottom() > 0) renderTopBar();   // Tabs, toolbar buttons, bookmarks bar
     renderRail();            // Left rail: home, bookmarks, history, downloads, apps, settings
     renderPageBars();        // pop-ups blocked, a download to allow (RELEASE-HOOK WP5)
@@ -6411,31 +6420,9 @@ void render() {
         }
     }
 #endif
-    // Detect hover over any clickable UI element (buttons, tabs, sidebar items)
-    // Top bar buttons area (y < TOPBAR_HEIGHT, outside address bar focus zone)
-    if (g_mouseY < chromeBottom() && !g_addressFocused) {
-        float sidebarOffset = g_leftSidebarVisible ? 
-            (g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH) : 0;
-        // Left buttons (sidebar toggle, zepra logo)
-        if (g_mouseX > sidebarOffset && g_mouseX < sidebarOffset + 80) {
-            g_uiHoverHand = true;
-        }
-        // Right buttons (refresh, close, new tab, menu, share)
-        float rightEdge = g_width;
-        if (g_mouseX > rightEdge - 180) {
-            g_uiHoverHand = true;
-        }
-    }
-    // Left sidebar icons
-    if (g_leftSidebarVisible && !g_pageFullscreen && g_mouseY > TOPBAR_HEIGHT) {
-        float sidebarW = g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
-        if (g_mouseX < sidebarW) {
-            g_uiHoverHand = true;
-        }
-    }
     // Cursor switching based on UI state (the window system is told only on a change)
     NXRender::CursorType cursor = NXRender::CursorType::Arrow;
-    if (g_addressFocused || g_searchFocused || g_devTools.textInputFocused()) {
+    if (addressTextHovered() || g_searchFocused || g_devTools.textInputFocused()) {
         cursor = NXRender::CursorType::Text;
     } else if (g_currentCursorIsHand || isOverLink || g_cursorIsPointer || g_uiHoverHand) {
         cursor = NXRender::CursorType::Hand;
@@ -6472,7 +6459,8 @@ static void scheduleNextFrame() {
                        !g_pendingSubmission.url.empty() || !g_pendingScriptNavigation.url.empty() ||
                        hasQueuedWindowWork() ||   // RELEASE-HOOK WP5
                        ZepraBrowser::g_lazyImageLoader.takeAnimationPainted() ||
-                       TabStrip::wantsAnimation();   // RELEASE-HOOK WP1: a tab's spinner
+                       TabStrip::wantsAnimation() ||   // RELEASE-HOOK WP1: a tab's spinner
+                       Glass::moving();
     if (g_scriptContext) {
         demand.animating = demand.animating || g_scriptContext->wantsFrame() ||
                            (g_layoutRoot && g_cssAnimations.active());
@@ -6663,8 +6651,13 @@ static Tab pendingTab(const ZepraBrowser::UserData::SessionPage& page) {
     return tab;
 }
 
-static void reopenClosedTab() {
-    auto closed = g_closedTabs.pop();
+static size_t closedTabCount() { return g_closedTabs.size(); }
+static const ZepraBrowser::UserData::SessionPage& closedTabPage(size_t at) { return g_closedTabs.recent(at).page; }
+
+static void reopenClosedTab() { reopenClosedTabAt(0); }
+
+static void reopenClosedTabAt(size_t at) {
+    auto closed = g_closedTabs.take(at);
     if (!closed) return;
     std::cout << "[Tab] Reopening " << closed->page.url << std::endl;
     Tab tab = pendingTab(closed->page);
@@ -6868,6 +6861,7 @@ static void restoreSessionTabs(const ZepraBrowser::UserData::Session& session) {
     std::vector<Tab> restored;
     for (const auto& saved : session.tabs) {
         Tab tab = pendingTab({saved.url, saved.title, saved.scrollY});
+        tab.pinned = saved.pinned;
         tab.backStack = saved.back;
         tab.forwardStack = saved.forward;
         ids.push_back(tab.id);
@@ -8027,6 +8021,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
         if (event.type == NXRender::EventType::MouseMove) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);
              if (g_contextMenu.visible) g_contextMenu.hover(x, y);
+             if (tabDragMove(x, y)) return;   // a tab being moved has the pointer
              if (g_mouseDown) pageSelectionMove(px, py);
              g_mouseX = x; 
              g_mouseY = y;
@@ -8096,7 +8091,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                  handleClick(x, y);
                  g_mouseDown = true;
                  // Text selection starts on the page, not on a field or a panel over it
-                 bool onPage = y > chromeBottom() && x > getSidebarOffset() + (panelOpen() ? kPanelWidth : 0) &&
+                 bool onPage = y > chromeBottom() && x > (panelOpen() ? panelX() + kPanelWidth : getSidebarOffset()) &&
                                !g_devTools.contains(x, y) && !g_addressFocused &&
                                !g_findFocused && !(g_focusedBox && g_focusedBox->isInput && boxContains(g_focusedBox, px, py));
                  if (onPage) pageSelectionPress(px, py);
@@ -8124,6 +8119,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                  goForward();
              }
         } else if (event.type == NXRender::EventType::MouseUp) {
+             if (event.mouse.button == NXRender::MouseButton::Left) tabDragEnd();
              if (event.mouse.button == NXRender::MouseButton::Left && menuTakesMouseUp(x, y)) {
                  g_mouseDown = false;   // a row of the menu ran
              } else if (event.mouse.button == NXRender::MouseButton::Middle) {

@@ -495,6 +495,17 @@ TEST(TabMenu, RowsAndWhenTheyApply) {
     run(m, "Unmute Tab");
     run(m, "Reopen Closed Tab");
     EXPECT_EQ(calls, (std::vector<std::string>{"others 7", "dup 7", "mute 7 off", "reopen"}));
+
+    // Pinning, when the strip can
+    calls.clear();
+    EXPECT_FALSE(has(m, "Pin Tab"));
+    a.setPinned = [&](int id, bool pinned) { calls.push_back("pin " + std::to_string(id) + (pinned ? " on" : " off")); };
+    CM::buildTabMenu(m, tab, a);
+    run(m, "Pin Tab");
+    tab.pinned = true;
+    CM::buildTabMenu(m, tab, a);
+    run(m, "Unpin Tab");
+    EXPECT_EQ(calls, (std::vector<std::string>{"pin 7 on", "pin 7 off"}));
 }
 
 TEST(AddressMenu, PasteAndGoNeedsClipboardText) {

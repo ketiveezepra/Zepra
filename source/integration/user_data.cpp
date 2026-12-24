@@ -280,6 +280,8 @@ Settings Settings::parse(const std::string& text) {
         else if (key == "home_page") settings.homePage = value.empty() ? "zepra://start" : value;
         else if (key == "download_dir") settings.downloadDir = value;
         else if (key == "show_bookmarks_bar") settings.showBookmarksBar = parseBool(value, settings.showBookmarksBar);
+        else if (key == "glass_effects") settings.glassEffects = parseBool(value, settings.glassEffects);
+        else if (key == "smooth_motion") settings.smoothMotion = parseBool(value, settings.smoothMotion);
         else if (key == "record_history") settings.recordHistory = parseBool(value, settings.recordHistory);
         else if (key == "fast_downloads") settings.fastDownloads = parseBool(value, settings.fastDownloads);
         else if (key == "download_connections") {
@@ -304,6 +306,8 @@ std::string Settings::serialize() const {
     out << "home_page=" << escapeField(homePage) << "\n";
     out << "download_dir=" << escapeField(downloadDir) << "\n";
     out << "show_bookmarks_bar=" << (showBookmarksBar ? "true" : "false") << "\n";
+    out << "glass_effects=" << (glassEffects ? "true" : "false") << "\n";
+    out << "smooth_motion=" << (smoothMotion ? "true" : "false") << "\n";
     out << "record_history=" << (recordHistory ? "true" : "false") << "\n";
     out << "fast_downloads=" << (fastDownloads ? "true" : "false") << "\n";
     out << "download_connections=" << downloadConnections << "\n";
@@ -760,7 +764,7 @@ std::string Session::serialize() const {
     }
     for (const SessionTab& tab : tabs) {
         out += "tab\t" + escapeField(tab.url) + "\t" + escapeField(cleanTitle(tab.title)) + "\t" +
-               scrollField(tab.scrollY) + "\n";
+               scrollField(tab.scrollY) + (tab.pinned ? "\tpinned" : "") + "\n";
         writePages(out, "back", tab.back);
         writePages(out, "fwd", tab.forward);
     }
@@ -791,6 +795,7 @@ Session Session::parse(const std::string& text) {
             tab.url = f[1];
             if (f.size() > 2) tab.title = f[2];
             if (f.size() > 3) tab.scrollY = parseScroll(f[3]);
+            tab.pinned = f.size() > 4 && f[4] == "pinned";
             session.tabs.push_back(std::move(tab));
         } else if (f.size() >= 2 && (f[0] == "back" || f[0] == "fwd") && !f[1].empty() && !session.tabs.empty()) {
             auto& pages = f[0] == "back" ? session.tabs.back().back : session.tabs.back().forward;

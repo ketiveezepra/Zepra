@@ -1034,6 +1034,30 @@ TEST(Session, RoundTripsTabsTitlesAndTheCleanFlag) {
     EXPECT_TRUE(UserData::Session::parse(s.serialize()).cleanExit);
 }
 
+TEST(Session, KeepsWhichTabsArePinned) {
+    UserData::Session s;
+    s.tabs.resize(2);
+    s.tabs[0].url = "https://pinned.example/";
+    s.tabs[0].pinned = true;
+    s.tabs[1].url = "https://plain.example/";
+    UserData::Session back = UserData::Session::parse(s.serialize());
+    ASSERT_EQ(back.tabs.size(), 2u);
+    EXPECT_TRUE(back.tabs[0].pinned);
+    EXPECT_FALSE(back.tabs[1].pinned);
+    EXPECT_TRUE(back.restorable().tabs[0].pinned);
+}
+
+TEST(Settings, GlassAndMotionAreOnUntilTurnedOff) {
+    EXPECT_TRUE(UserData::Settings::parse("").glassEffects);
+    EXPECT_TRUE(UserData::Settings::parse("").smoothMotion);
+    UserData::Settings s;
+    s.glassEffects = false;
+    s.smoothMotion = false;
+    UserData::Settings back = UserData::Settings::parse(s.serialize());
+    EXPECT_FALSE(back.glassEffects);
+    EXPECT_FALSE(back.smoothMotion);
+}
+
 TEST(Session, MissingOrForeignFileIsCleanAndEmpty) {
     for (const char* text : {"", "garbage\n", "tab\thttps://x/\tx\n"}) {
         UserData::Session s = UserData::Session::parse(text);
