@@ -114,8 +114,8 @@ engine, and correct Indian-language text. No claim goes in release notes without
 
 1. **No crash on the beta site list** (Phase 0) across 3 runs each, Release build.
 2. **Every site on the list is usable.** It renders its main content and passes any bot check, which needs no more than an ordinary click.
-3. **Memory** (changed by the owner 2026-12-16, see the decision log):
-   - 10 sites open: < 300 MB, measured with background tab unloading on (steps 1.4l and 1.4m).
+3. **Memory** (changed by the owner 2026-12-16 and 2026-12-24, see the decision log):
+   - 10 sites open: < 550 MB, measured with background tab unloading on (steps 1.4l and 1.4m).
    - After closing all tabs: within 100 MB of the same build freshly started with a new tab (157–159 MB today, so about 260 MB).
    - Idle new tab: to be set from the breakdown of the 157–159 MB baseline (step 1.4n; the owner approves the number).
    - Idle soak: < 5 % growth over 1 hour.
@@ -481,7 +481,7 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     A page that builds about 1 GB live and drops it: 1,219 MB while it stays open before, **152 MB** after.
     10 sites, four runs: open 1,058–1,095 MB, closed 313–327, minor p99 27.6–30.7 ms, as before (1.4q: 1,099–1,132
     and 288–348). None of these runs hit the BBC News spike, so the spike itself is shown only by the page above.
-  - **1.4o-b as built (2026-12-23, not merged yet).** `heap/cell_blocks.*`: a cell of up to 512 bytes comes from a
+  - **1.4o-b as built (2026-12-23, #171).** `heap/cell_blocks.*`: a cell of up to 512 bytes comes from a
     64 KB block of its size class (16-byte steps), inside one reserved address range, so a pointer check tells a
     block cell from a general-heap one. New cells go to the fullest block of their class; an empty block gives its
     pages back (16 are kept for reuse, and the heap trim returns those too). One lock for the process, since a cell
@@ -502,6 +502,14 @@ Each step below is one PR, green on its own, with a test that frees objects and 
     - **What the 300 MB still needs:** with nine tabs unloaded, the active BBC News page is about 370 MB over a
       new tab, all of it live. Next, largest first: style (one parse per selector, shared computed style), the
       page's cells and strings, bytecode flushing. (Not the VM stack: see 1.4n.)
+  - **HTTP cache copies go when pages close (2026-12-24, not merged yet).** Release 1's HTTP cache (#172) kept up to
+    64 MB of answers in memory, and nothing emptied it: memprof found 45 MB of them after closing 10 tabs. Now the
+    tidy-up after a closed or unloaded page drops the copies the disk also has (`Store::releaseMemoryCopies`);
+    private answers and any not yet on disk stay. 2.8 MB is left. Also: a cache file cut short by a full disk is no
+    longer taken as written.
+    - **Result, Release, 10 sites, `--unload 20`, seven runs each (MB).** After closing: 279, 284, 280, 254, 273,
+      261, 222 (median 274) against 279, 283, 333, 320, 319, 343, 315 (median 319). 10 open: median 507 against 548.
+      Lower in 5 of 7 pairs for both. Runs of one build differ by up to 60 MB after closing and 125 MB with 10 open.
 - **1.4p Small objects (M), before 1.4k.** Every object carries four hash maps and two vectors, and stores each
   property's name up to three times. A string is a whole object around its text. Keep one compact table of
   properties per object, made on first use, with names shared by the whole engine; keep rare state (accessors,
@@ -748,6 +756,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | Memory targets after closing and idle (2026-12-16) | After closing all tabs: within 100 MB of a fresh start with a new tab (about 260 MB), instead of < 100 MB. Idle new tab: set from the breakdown in step 1.4n, instead of < 80 MB. Idle growth < 5 % an hour is unchanged | Owner's choice. A fresh start is 157–159 MB today, so neither old number could be met by freeing pages |
 | Packing small heap blocks (2026-12-16) | Add as step 1.4o, after 1.4k and before 1.4l | Owner's choice. Nearly empty heap pages are about 105 MB after closing 10 sites and 1.0 GB with them open |
 | Parallel chats (2026-12-17) | Networking speed (3.1), web security (cookies, CORS, HSTS, mixed content; new, not in the phases above), regex and Wasm (2.4) and Linux packages (5.1, 5.3) run beside the GC steps, each in its own chat and PRs | Owner's choice: time is short. Files are split between the chats; heavy builds take turns because memory ran out on 2026-12-16 |
+| 10-site memory target (2026-12-24) | 10 sites open: < 550 MB for this beta, instead of < 300 MB, still measured with background tab unloading on. 300 MB stays a goal for a later version | Owner's choice. The check ends with BBC News active, and that page alone is about 420 MB (three runs of #177's base and three of #177), so it cannot pass at 300. The latest two runs were 489 and 534 MB; earlier ones reached 570 |
 | GC rollout | Expand (tracing, roots, verify mode) → migrate object kinds in batches, pinned until migrated → contract | Each PR is green on its own; a missing root shows up as a verify-mode abort, not as a use-after-free |
 | NeolyxOS | Ordinary userspace app; `--recovery` mode belongs to NeolyxOS Rescue (2026-11-30) | Already decided; the Linux beta does not depend on it |
 
@@ -770,4 +779,4 @@ Verified when: exit criterion 5 holds for each beta platform.
 | 2. Site blockers | on `claude/universal-rendering`: 2.1 (one User-Agent; image requests send an image `Accept` and the page's cookies), 2.2 (`Object(symbol)` is a real wrapper, so core-js keeps the native `Symbol`), 2.6a–2.6c′; second sweep (2026-12-14): no crashes, Reddit and LinkedIn render, Hindi Wikipedia and Bhaskar shape correctly, Bhaskar's and Hindustan Times' images load; Google (captcha), Stack Overflow (Cloudflare check) and DuckDuckGo (duck captcha) still challenge Zepra with the single User-Agent, so their bot checks look at more than the UA; 45 of 91 render-compat cases match Chrome (27 at the start) |
 | 3. Speed | no work of its own; in the 2026-12-22 sweep every site that loads paints within 2.5 s (median of 3 runs), only Hindustan Times takes over 10 s to load |
 | 4. Product polish | Ctrl+Shift+T, cookies by the standard, release notes and guide rewritten; find in page, zoom, full screen, picture-in-picture and Media Source done. YouTube videos stop after about a minute (its server sends no more media) |
-| 5. Packaging and release | .deb and AppImage build and pass `test-packages.sh` (Ubuntu 24.04; the .deb also on Debian 13). Exit checks: `docs/test-reports/2026-12-22-release-sweep.md`. All met except memory: 10 sites 1.2 GB (target 300 MB), 276 MB after closing (target about 260). The pause goal is missed too (p99 266 ms, goal 50). Left: the 7-day freeze with testers, then the owner pushes the tag |
+| 5. Packaging and release | .deb and AppImage build and pass `test-packages.sh` (Ubuntu 24.04; the .deb also on Debian 13). Exit checks: `docs/test-reports/2026-12-22-release-sweep.md`. All met except memory: 10 sites 1.2 GB (target 300 MB), 276 MB after closing (target about 260). The pause goal is missed too (p99 266 ms, goal 50). **Since then (2026-12-24):** the 10-site target is 550 MB, and with unloading on two runs gave 489 and 534 MB; 278 and 305 after closing (still over); pauses p99 22 and 21 ms, met since #176. Left: the 7-day freeze with testers, then the owner pushes the tag |

@@ -322,6 +322,48 @@ TEST(HttpCacheDisk, PrivateStaysInMemory) {
     EXPECT_EQ(reopened.lookup("https://a.test/me", {}, kNow).result, Store::Result::Miss);
 }
 
+TEST(HttpCacheDisk, ReleasedMemoryIsReadBackFromDisk) {
+    TempDir dir;
+    Store::Config config;
+    config.diskDir = dir.path();
+    Store store(config);
+    const std::string body(5000, 'x');
+    store.store("https://a.example/app.js", {}, response({{"Cache-Control", "max-age=600"}}, body));
+    store.store("https://a.example/me", {}, response({{"Cache-Control", "private, max-age=600"}}, "mine"));
+    ASSERT_EQ(store.memoryEntries(), 2u);
+
+    EXPECT_GE(store.releaseMemoryCopies(), body.size());
+    EXPECT_EQ(store.memoryEntries(), 1u);   // the private one has no other copy
+    EXPECT_LT(store.memoryBytes(), body.size());
+    EXPECT_EQ(store.lookup("https://a.example/me", {}, kNow).response.body, "mine");
+
+    // Read back from its file, and released again
+    for (int i = 0; i < 2; i++) {
+        const auto hit = store.lookup("https://a.example/app.js", {}, kNow);
+        EXPECT_EQ(hit.result, Store::Result::Fresh);
+        EXPECT_EQ(hit.response.body, body);
+        EXPECT_EQ(store.memoryEntries(), 2u);
+        EXPECT_GE(store.releaseMemoryCopies(), body.size());
+    }
+}
+
+TEST(HttpCacheDisk, ReleaseKeepsWhatTheDiskDoesNotHave) {
+    Store memoryStore(memoryOnly());
+    memoryStore.store("https://a.example/", {}, response({{"Cache-Control", "max-age=600"}}));
+    EXPECT_EQ(memoryStore.releaseMemoryCopies(), 0u);
+    EXPECT_EQ(memoryStore.memoryEntries(), 1u);
+
+    // The file cannot be written: the directory's path is a file
+    TempDir dir;
+    { std::ofstream(dir.path()) << "x"; }
+    Store::Config config;
+    config.diskDir = dir.path();
+    Store store(config);
+    store.store("https://a.example/", {}, response({{"Cache-Control", "max-age=600"}}));
+    EXPECT_EQ(store.releaseMemoryCopies(), 0u);
+    EXPECT_EQ(store.lookup("https://a.example/", {}, kNow).result, Store::Result::Fresh);
+}
+
 TEST(HttpCacheDisk, BudgetEvictsOldFiles) {
     TempDir dir;
     Store::Config config;

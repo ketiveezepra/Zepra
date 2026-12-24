@@ -15,7 +15,7 @@ import subprocess
 
 # Memory targets (TODO.md, plans/pending/zepra-beta.md exit criterion 3), in MB
 IDLE_TAB_MB = 80
-TEN_SITES_MB = 300
+TEN_SITES_MB = 550  # this beta, background tabs unloaded (owner, 2026-12-24); later: 300
 AFTER_CLOSE_MB = 100
 SOAK_GROWTH_PCT = 5.0
 
