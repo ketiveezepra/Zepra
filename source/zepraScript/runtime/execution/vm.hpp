@@ -383,6 +383,7 @@ public:
      * @brief Calls `each` with every value `iterable` yields (arrays, strings,
      * Map and Set, or any object with [Symbol.iterator]); `each` returns false
      * to stop early. Throws a TypeError when the value is not iterable.
+     * Stopping early or throwing from `each` closes the iterator (return()).
      */
     void forOf(const Value& iterable, const std::function<bool(const Value&)>& each);
 
@@ -511,6 +512,7 @@ private:
     bool startDelegate(GeneratorFrame* frame, const Value& iterable, Value& value);
     bool stepDelegate(GeneratorFrame* frame, Resume& kind, Value& value);
     void closeIterator(const Value& iterator);
+    void closeIteratorAfterThrow(const Value& iterator);
     void closeDroppedIterators(size_t stackSize);
 
     // Properties: one implementation of the semantics for obj.name, obj[key],
