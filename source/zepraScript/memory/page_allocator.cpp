@@ -9,10 +9,12 @@
  */
 
 #include "config.hpp"
+#include "memory/reserved_memory.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <mutex>
+#include <new>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -185,5 +187,74 @@ void freePages(void* pages, size_t count) {
 size_t getPageSize() {
     return PageAllocator::pageSize();
 }
+
+// =============================================================================
+// ReservedMemory - address space whose pages come with first use
+// (memory/reserved_memory.hpp; the VM's stacks)
+// =============================================================================
+
+#if defined(__linux__)
+
+namespace {
+size_t systemPageSize() {
+    static const size_t page = [] {
+        long v = sysconf(_SC_PAGESIZE);
+        return v > 0 ? static_cast<size_t>(v) : static_cast<size_t>(4096);
+    }();
+    return page;
+}
+}
+
+ReservedMemory::ReservedMemory(size_t bytes) : size_(bytes) {
+    // Address space only: a page is taken from the system when it is first
+    // written, and not counted against the commit limit before
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) throw std::bad_alloc();
+    data_ = p;
+}
+
+ReservedMemory::~ReservedMemory() {
+    munmap(data_, size_);
+}
+
+void ReservedMemory::release(size_t from, size_t to) {
+    const size_t page = systemPageSize();
+    from = (from + page - 1) / page * page;
+    if (to > size_) to = size_;
+    to = to / page * page;
+    if (from < to) madvise(static_cast<char*>(data_) + from, to - from, MADV_DONTNEED);
+}
+
+size_t ReservedMemory::residentBytes() const {
+    const size_t page = systemPageSize();
+    const size_t pages = (size_ + page - 1) / page;
+    unsigned char* seen = static_cast<unsigned char*>(std::malloc(pages));
+    if (!seen) return 0;
+    size_t resident = 0;
+    if (mincore(data_, size_, seen) == 0) {
+        for (size_t i = 0; i < pages; ++i) resident += (seen[i] & 1) ? page : 0;
+    }
+    std::free(seen);
+    return resident;
+}
+
+#else
+
+// No mapping calls here: a block that is not written up front, as the
+// vector's reserve() this replaced was
+ReservedMemory::ReservedMemory(size_t bytes) : size_(bytes) {
+    data_ = std::malloc(bytes);
+    if (!data_) throw std::bad_alloc();
+}
+
+ReservedMemory::~ReservedMemory() {
+    std::free(data_);
+}
+
+void ReservedMemory::release(size_t, size_t) {}
+
+size_t ReservedMemory::residentBytes() const { return 0; }
+
+#endif
 
 } // namespace Zepra::Memory

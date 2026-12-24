@@ -395,6 +395,24 @@ Each step below is one PR, green on its own, with a test that frees objects and 
 - **1.4n New-tab baseline (S).** Break down the 157–159 MB of a fresh start by the method of "Where the memory is",
   without the profiler's own share and on a real GPU driver as well as software GL, then propose the idle target.
   The owner approves the number. Known so far: about 100 MB mapped libraries and fonts, 50 GL, 8 the VM's stack.
+  - **VM stacks as built (2026-12-24, in review).** The 8 MB here, and the 40 MB with 10 sites open, were address
+    space, not memory: the profiler counts the bytes malloc is asked for, and the 4 MB a VM reserved for its operand
+    stack was never written. What a VM did cost was 122 KB, 113 of it the frame array its constructor filled. Both
+    stacks are now reserved once (`memory/reserved_memory.hpp`, `reserved_stack.hpp`): pages come with use, and go
+    back when a deep call chain ends. The stack does not move, since open upvalues point into it. Same limit.
+
+    | Resident per VM (50 VMs, KB) | Before | After |
+    |:--|--:|--:|
+    | Created | 122 | 2 |
+    | After a small script | 126 | 15 |
+    | After a recursion 60,000 deep | 2,054 | 131 |
+
+    - **The browser's memory does not change measurably.** Three runs each with `--unload 20` (MB), before against
+      after: new tab 144, 145, 145 against 145, 145, 145; 10 sites open 568, 551, 551 against 565, 551, 552; closed
+      318, 323, 317 against 337, 319, 305. Script time on the 117 scripts all six runs share, best of three for
+      each: 1,257 against 1,252 ms.
+    - So a smaller VM stack does nothing for the 300 MB target. Check large single blocks in a memprof report
+      against `Rss` in `/proc/PID/smaps` before planning a step on them.
 - **1.4o Pack small heap blocks together (M).** Today cells and their small native blocks come from the general
   heap, so a few live ones keep whole 4 KB pages that `malloc_trim` cannot return. Runs after 1.4k and before 1.4l:
   1.4j changes the cell header, and so the sizes, and 1.4m's 300 MB needs BBC News smaller.
@@ -454,7 +472,7 @@ Each step below is one PR, green on its own, with a test that frees objects and 
       and the ASan sweep (ASan builds do not use the blocks).
     - **What the 300 MB still needs:** with nine tabs unloaded, the active BBC News page is about 370 MB over a
       new tab, all of it live. Next, largest first: style (one parse per selector, shared computed style), the
-      page's cells and strings, bytecode flushing, a smaller VM stack.
+      page's cells and strings, bytecode flushing. (Not the VM stack: see 1.4n.)
 - **1.4p Small objects (M), before 1.4k.** Every object carries four hash maps and two vectors, and stores each
   property's name up to three times. A string is a whole object around its text. Keep one compact table of
   properties per object, made on first use, with names shared by the whole engine; keep rare state (accessors,

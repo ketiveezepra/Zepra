@@ -273,9 +273,6 @@ public:
 } // namespace
 
 VM::VM(Context* context) : context_(context), jit_(this) {
-    stack_.reserve(ZEPRA_MAX_CALL_STACK_DEPTH * 256);
-    heapStack_.reserve(HEAP_STACK_PREALLOC);
-    
     // Register JS spec globals so they're always available
     setGlobal("undefined", Value::undefined());
     setGlobal("NaN", Value::number(std::nan("")));
@@ -385,6 +382,7 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
     // Restore previous VM
     currentVM_ = previousVM;
 
+    releaseIdleStack();
     return result;
 }
 
@@ -2077,10 +2075,24 @@ void VM::dispatch(Opcode op) {
 
 // Stack operations
 void VM::push(Value value) {
-    if (__builtin_expect(stack_.size() >= ZEPRA_MAX_CALL_STACK_DEPTH * 256, 0)) {
-        throw std::runtime_error("Stack overflow");
-    }
+    if (__builtin_expect(stack_.size() >= stack_.softLimit(), 0)) growStack();
     stack_.push_back(value);
+}
+
+// The stack reached its soft limit: allow twice as much (the memory is
+// reserved; the pages come as they are written), up to the hard limit of
+// ZEPRA_MAX_CALL_STACK_DEPTH * 256 values, where recursion ends
+void VM::growStack() {
+    if (!stack_.ensure(stack_.size() + 1)) throw std::runtime_error("Stack overflow");
+}
+
+// Called where a run ends. After a deep call chain the stack's pages above
+// the values still in use go back to the system, and so do the frame
+// array's; an ordinary run never grew the stack and returns at once.
+void VM::releaseIdleStack() {
+    if (__builtin_expect(!stack_.grown(), 1)) return;
+    stack_.shrink();
+    nativeFrames_.release(nativeDepth_ * sizeof(VMCallFrame), nativeFrames_.size());
 }
 
 Value VM::pop() {
@@ -2288,11 +2300,13 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
         chunk_ = savedChunk;
         ip_ = savedIP;
         currentVM_ = previousVM;
+        if (nestedRuns_ == 1) releaseIdleStack();
         throw;
     }
     chunk_ = savedChunk;
     ip_ = savedIP;
     currentVM_ = previousVM;
+    if (nestedRuns_ == 1) releaseIdleStack();   // the outermost call from native code is over
     return result;
 }
 
@@ -3625,6 +3639,7 @@ void VM::runMicrotasks() {
         ~Restore() {
             vm->drainingJobs_ = false;
             currentVM_ = previous;
+            vm->releaseIdleStack();   // a job (an async body) may have gone deep
         }
     } restore{this, currentVM_};
     currentVM_ = this;
