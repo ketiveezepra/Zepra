@@ -9,6 +9,7 @@
 #include "runtime/objects/value.hpp"
 #include "runtime/objects/object.hpp"
 #include "environment.hpp"
+#include "reserved_stack.hpp"
 #include "bytecode/opcode.hpp"
 #include <vector>
 #include <unordered_set>
@@ -251,6 +252,13 @@ public:
      * @brief Get stack size
      */
     size_t stackSize() const { return stack_.size(); }
+
+    /**
+     * @brief Memory the operand stack and the frame array hold now (0 where
+     * the platform cannot tell). Their address space is reserved once; pages
+     * come with use and go back when a deep call chain is over.
+     */
+    size_t stackResidentBytes() const { return stack_.residentBytes() + nativeFrames_.residentBytes(); }
     
     /**
      * @brief Get current call depth (for debugger)
@@ -552,8 +560,12 @@ private:
     std::string describeCallee(const Value& callee) const;
     uint16_t currentLine_ = 0;
     
-    // Operand stack
-    std::vector<Value> stack_;
+    // Operand stack. Its limit is its capacity, reserved as address space
+    // only: it never moves (open upvalues point into it), and VM::push
+    // raises its soft limit as a call chain deepens
+    ValueStack stack_{ZEPRA_MAX_CALL_STACK_DEPTH * 256};
+    void growStack();          // push past the soft limit: raise it, or "Stack overflow"
+    void releaseIdleStack();   // a run ended: pages above the values in use go back
     
     // ==========================================================================
     // HYBRID TWO-STACK ARCHITECTURE
@@ -567,8 +579,11 @@ private:
     static constexpr size_t HEAP_STACK_PREALLOC = 1024;    // Pre-allocate frames
     static constexpr size_t HEAP_STACK_MAX = 262144;       // Max ~7MB heap stack
     
-    // Native stack (FAST PATH - zero allocation)
-    VMCallFrame nativeStack_[NATIVE_STACK_SIZE];
+    // Native stack (FAST PATH - zero allocation). Reserved, not written:
+    // a frame's page is first touched when a call chain reaches it
+    static_assert(std::is_trivially_copyable<VMCallFrame>::value, "frames live in raw memory");
+    ReservedMemory nativeFrames_{NATIVE_STACK_SIZE * sizeof(VMCallFrame)};
+    VMCallFrame* const nativeStack_ = static_cast<VMCallFrame*>(nativeFrames_.data());
     size_t nativeDepth_ = 0;
     size_t nestedRuns_ = 0;                  // runCompiled re-entries on the C++ stack
     static constexpr size_t kMaxNestedRuns = 1000;
