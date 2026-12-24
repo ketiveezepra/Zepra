@@ -113,7 +113,7 @@ struct Local {
     int depth = 0;       // Scope depth
     bool isCaptured = false;
     bool isConst = false;
-    bool isIterator = false;  // A for-of loop's iterator: leaving the loop early closes it
+    bool isIterator = false;  // An iterator in use (for-of, array pattern): leaving early closes it
     bool reserved = false;  // Created before its declaration runs (classes, switch clauses)
 };
 
@@ -437,6 +437,7 @@ private:
     void emitBinding(const Frontend::Expression* target, BindingKind kind);
     void emitPattern(const Frontend::Expression* pattern, BindingKind kind);
     void emitPatternElements(const Frontend::Expression* pattern, BindingKind kind, int sourceSlot);
+    void emitIteratorElement(const Frontend::Expression* element, BindingKind kind, int iteratorSlot, bool rest);
     void emitDefaultValue(const Frontend::Expression* defaultValue,
                           const Frontend::Expression* target = nullptr);
     void emitVarStore(const std::string& name);

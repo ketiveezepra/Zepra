@@ -273,9 +273,6 @@ public:
 } // namespace
 
 VM::VM(Context* context) : context_(context), jit_(this) {
-    stack_.reserve(ZEPRA_MAX_CALL_STACK_DEPTH * 256);
-    heapStack_.reserve(HEAP_STACK_PREALLOC);
-    
     // Register JS spec globals so they're always available
     setGlobal("undefined", Value::undefined());
     setGlobal("NaN", Value::number(std::nan("")));
@@ -385,6 +382,7 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
     // Restore previous VM
     currentVM_ = previousVM;
 
+    releaseIdleStack();
     return result;
 }
 
@@ -1259,7 +1257,14 @@ void VM::dispatch(Opcode op) {
             pendingResumeReturn_ = false;
             if (returning) {
                 Value value = pop();
-                stack_.resize(currentFrame().slotBase + locals);
+                // Iterators among the temporaries (`[a = yield] = source`)
+                // are left early here
+                const size_t end = currentFrame().slotBase + locals;
+                for (size_t i = stack_.size(); i-- > end;) {
+                    const Value temporary = stack_[i];
+                    closeIterator(temporary);
+                }
+                stack_.resize(end);
                 push(value);
             }
             push(Value::boolean(returning));
@@ -1278,11 +1283,21 @@ void VM::dispatch(Opcode op) {
             break;
         }
 
+        case Opcode::OP_ITERATOR_VALUE: {
+            Value iterator = pop();
+            Value value;
+            push(iteratorStep(iterator, value) ? value : Value::undefined());
+            break;
+        }
+
         case Opcode::OP_SPREAD: {
             // [array, iterable] -> [array]: appends every item
             Value iterable = pop();
             auto* target = dynamic_cast<Array*>(peek().asObject());
-            Value iterator = makeIterator(iterable);
+            // The rest element of an array pattern goes on with the iterator
+            // the elements before it used
+            const bool started = iterable.isObject() && dynamic_cast<IteratorState*>(iterable.asObject());
+            Value iterator = started ? iterable : makeIterator(iterable);
             Value value;
             while (iteratorStep(iterator, value)) {
                 if (target) target->push(value);
@@ -2077,10 +2092,24 @@ void VM::dispatch(Opcode op) {
 
 // Stack operations
 void VM::push(Value value) {
-    if (__builtin_expect(stack_.size() >= ZEPRA_MAX_CALL_STACK_DEPTH * 256, 0)) {
-        throw std::runtime_error("Stack overflow");
-    }
+    if (__builtin_expect(stack_.size() >= stack_.softLimit(), 0)) growStack();
     stack_.push_back(value);
+}
+
+// The stack reached its soft limit: allow twice as much (the memory is
+// reserved; the pages come as they are written), up to the hard limit of
+// ZEPRA_MAX_CALL_STACK_DEPTH * 256 values, where recursion ends
+void VM::growStack() {
+    if (!stack_.ensure(stack_.size() + 1)) throw std::runtime_error("Stack overflow");
+}
+
+// Called where a run ends. After a deep call chain the stack's pages above
+// the values still in use go back to the system, and so do the frame
+// array's; an ordinary run never grew the stack and returns at once.
+void VM::releaseIdleStack() {
+    if (__builtin_expect(!stack_.grown(), 1)) return;
+    stack_.shrink();
+    nativeFrames_.release(nativeDepth_ * sizeof(VMCallFrame), nativeFrames_.size());
 }
 
 Value VM::pop() {
@@ -2288,11 +2317,13 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
         chunk_ = savedChunk;
         ip_ = savedIP;
         currentVM_ = previousVM;
+        if (nestedRuns_ == 1) releaseIdleStack();
         throw;
     }
     chunk_ = savedChunk;
     ip_ = savedIP;
     currentVM_ = previousVM;
+    if (nestedRuns_ == 1) releaseIdleStack();   // the outermost call from native code is over
     return result;
 }
 
@@ -3065,7 +3096,19 @@ void VM::forOf(const Value& iterable, const std::function<bool(const Value&)>& e
     const Value iterator = makeIterator(iterable);
     Value value;
     while (iteratorStep(iterator, value)) {
-        if (!each(value)) break;
+        bool more = false;
+        try {
+            more = each(value);
+        } catch (const SecurityError&) {
+            throw;  // The script is being stopped: none of its code runs
+        } catch (const std::exception&) {
+            closeIteratorAfterThrow(iterator);
+            throw;
+        }
+        if (!more) {
+            closeIterator(iterator);
+            return;
+        }
     }
 }
 
@@ -3221,13 +3264,17 @@ void VM::closeDroppedIterators(size_t stackSize) {
         auto* state = dynamic_cast<IteratorState*>(stack_[i].asObject());
         if (state && !state->done_ && state->kind_ == IteratorState::Kind::Protocol) open.push_back(stack_[i]);
     }
-    for (const Value& iterator : open) {
-        try {
-            closeIterator(iterator);
-        } catch (const SecurityError&) {
-            throw;
-        } catch (const std::exception&) {
-        }
+    for (const Value& iterator : open) closeIteratorAfterThrow(iterator);
+}
+
+// Closes an iterator left by an exception, which goes on: an error of the
+// iterator's return() is dropped
+void VM::closeIteratorAfterThrow(const Value& iterator) {
+    try {
+        closeIterator(iterator);
+    } catch (const SecurityError&) {
+        throw;
+    } catch (const std::exception&) {
     }
 }
 
@@ -3625,6 +3672,7 @@ void VM::runMicrotasks() {
         ~Restore() {
             vm->drainingJobs_ = false;
             currentVM_ = previous;
+            vm->releaseIdleStack();   // a job (an async body) may have gone deep
         }
     } restore{this, currentVM_};
     currentVM_ = this;

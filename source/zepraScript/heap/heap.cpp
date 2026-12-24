@@ -21,6 +21,8 @@ CellHeap& CellHeap::current() {
         h->minor_ = !(minor && std::strcmp(minor, "0") == 0);
         const char* safepoints = std::getenv("ZEPRA_GC_SAFEPOINTS");
         h->safepoints_on_ = !(safepoints && std::strcmp(safepoints, "0") == 0);
+        const char* incremental = std::getenv("ZEPRA_GC_INCREMENTAL");
+        h->incremental_ = !(incremental && std::strcmp(incremental, "0") == 0);
         const char* check = std::getenv("ZEPRA_GC_CHECK");
         h->check_ = check && *check && std::strcmp(check, "0") != 0;
         return h;
@@ -66,12 +68,18 @@ void CellHeap::unlink(GCCell* cell) {
         weakHolders_.erase(cell);
         cell->gcWeakHolder_ = false;
     }
+    if (cell->gcQueued_) {
+        // Its owner destroys it while a major's worklist holds it
+        ++deadQueued_[cell];
+        cell->gcQueued_ = false;
+    }
     cell->heap_ = nullptr;
     --count_;
     bytes_ -= cell->gcSize_;
 }
 
 void CellHeap::unstick() {
+    if (marking_) abandonMajorLocked();
     forEachCell([](GCCell* c) { c->gcMarked_ = false; });
     needMajor_ = true;
 }
@@ -131,17 +139,49 @@ void CellHeap::boundary(bool atSafepoint) {
     if (every != 0) {
         if (++boundaries_ % every != 0) return;
         bool major = (boundaries_ / every) % 4 == 0;
-        collect(major || !minor_ ? Kind::Major : Kind::Minor, atSafepoint);
+        if (marking_) {
+            // A minor in the middle of the major, then a short step of it;
+            // the final step after a few, so every stressed major ends
+            collect(Kind::Minor, atSafepoint);
+            if (!marking_ || !stepsAtBoundaries_) return;
+            if (markSome(++stressSteps_ >= kStressMarkSteps ? 1e18 : 0.2)) finishMajor(atSafepoint);
+        } else if (major && stepsAtBoundaries_ && startMajor()) {
+            collect(Kind::Minor, atSafepoint);
+        } else {
+            collect(major || !minor_ ? Kind::Major : Kind::Minor, atSafepoint);
+        }
         return;
     }
-    if (allocatedSinceMajor_ >= trigger_) collect(Kind::Major, atSafepoint);
-    else if (minor_ && allocatedSince_ >= kNurseryBytes) collect(Kind::Minor, atSafepoint);
+    if (marking_) {
+        // Minor collections go on while a major marks in steps
+        const bool minor = allocatedSince_ >= kNurseryBytes && !needMajor_;
+        if (minor) collect(Kind::Minor, atSafepoint);
+        if (marking_ && stepsAtBoundaries_ && !minor) advanceMajor(atSafepoint, kMarkSliceMs);
+        return;
+    }
+    if (allocatedSinceMajor_ >= trigger_) {
+        if (stepsAtBoundaries_ && startMajor()) {
+            // A full nursery is collected now, as ever; the marking starts
+            // at the next boundary, so the two are not one pause
+            if (allocatedSince_ >= kNurseryBytes) collect(Kind::Minor, atSafepoint);
+            else advanceMajor(atSafepoint, kMarkSliceMs);
+        } else {
+            collect(Kind::Major, atSafepoint);
+        }
+    } else if (minor_ && allocatedSince_ >= kNurseryBytes) {
+        collect(Kind::Minor, atSafepoint);
+    }
 }
 
-bool CellHeap::collectWhenIdle() {
+bool CellHeap::collectWhenIdle(double budgetMs) {
     if (!freeing_ || verifyMode() || stressInterval() != 0) return false;
+    if (marking_ && budgetMs > 0) {
+        advanceMajor(true, budgetMs);
+        return true;
+    }
     if (allocatedSinceMajor_ < std::max(kMinTriggerBytes, trigger_ / 4)) return false;
-    collect(Kind::Major, true);
+    if (budgetMs > 0 && startMajor()) advanceMajor(true, budgetMs);
+    else collect(Kind::Major, true);
     return true;
 }
 

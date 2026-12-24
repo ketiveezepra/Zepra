@@ -580,3 +580,69 @@ TEST_F(LanguageGaps, ReturnRunsFinallyAndLoopsCloseIterators) {
                   "for(var x of it) break; try{ for(x of it) throw 'e' }catch(e){ l.push(e) }"
                   "(function(){ for(var y of it) return 5 })(); r=l.join();"), "c,c,e,c");
 }
+
+// An endless iterable that logs next() as n and return() as r
+static const char* const kEndless =
+    "var l=[]; function src(v){ return {[Symbol.iterator]:()=>({next(){ if(l.length>50) throw 'drained'; l.push('n');"
+    " return {value:v,done:false}}, return(){ l.push('r'); return {}}})} }"
+    "function thrown(f){ try{ f(); return 'none' }catch(e){ return e.name||String(e) } }";
+
+TEST_F(LanguageGaps, ArrayPatternsTakeOnlyTheirValues) {
+    const std::string endless = kEndless;
+    EXPECT_EQ(run(endless + "{ const [a,,b]=src(1); r=l.join('')+a+b; }"), "nnnr11");
+    EXPECT_EQ(run(endless + "var a,o={}; [a,o.x,o['y']]=src(2); r=l.join('')+a+o.x+o.y;"), "nnnr222");
+    EXPECT_EQ(run(endless + "const []=src(1); r=l.join('');"), "r");
+    EXPECT_EQ(run(endless + "class C{ *g([x]){ yield x+l.join('') } m([x]){ return x+l.join('') } static s([x]=src(3)){ return x } }"
+                  "r=new C().g(src(1)).next().value; l=[]; r+=new C().m(src(2))+C.s();"), "1nr2nr3");
+    EXPECT_EQ(run(endless + "for(const [x] of [src(4)]) r=x+l.join('');"), "4nr");
+    // A source that ends is not closed, and is not asked again after its end
+    EXPECT_EQ(run("var n=0,c=0; var s={[Symbol.iterator]:()=>({next(){ n++; return {done:n>1,value:7}}, return(){ c++; return {}}})};"
+                  "var [a,b=8,d]=s; r=[a,b,d,n,c].join();"), "7,8,,2,0");
+    EXPECT_EQ(run("var n=0,c=0; var s={[Symbol.iterator]:()=>({next(){ n++; return {done:n>4,value:n}}, return(){ c++; return {}}})};"
+                  "var [a,...b]=s; r=JSON.stringify([a,b,n,c]);"), "[1,[2,3,4],5,0]");
+}
+
+TEST_F(LanguageGaps, ArrayPatternsCloseTheIteratorOnThrowAndReturn) {
+    const std::string endless = kEndless;
+    EXPECT_EQ(run(endless + "r=thrown(()=>{ const [a=(()=>{throw 'E'})()]=src(undefined) })+l.join('');"), "Enr");
+    EXPECT_EQ(run(endless + "r=thrown(()=>{ var o={set x(v){throw 'S'}}; [o.x]=src(1) })+l.join('');"), "Snr");
+    // The target is evaluated before a value is taken
+    EXPECT_EQ(run(endless + "r=thrown(()=>{ [(()=>{throw 'T'})().x]=src(1) })+l.join('');"), "Tr");
+    // return() out of a generator waiting inside the pattern
+    EXPECT_EQ(run(endless + "function* g(){ const [a=yield 0]=src(undefined) } var i=g(); i.next();"
+                  "r=i.return(5).value+l.join('');"), "5nr");
+    EXPECT_EQ(run(endless + "function* g(){ var a; try{ [a=yield 0]=src(undefined) }finally{ l.push('f') } } var i=g(); i.next();"
+                  "r=i.return(6).value+l.join('');"), "6nrf");
+    // An error of next() does not close; one of return() is thrown
+    EXPECT_EQ(run("var c=0; var s={[Symbol.iterator]:()=>({next(){throw 'N'}, return(){ c++ }})};"
+                  "try{ var [a]=s }catch(e){ r=e+c }"), "N0");
+    EXPECT_EQ(run("var s={[Symbol.iterator]:()=>({next:()=>({done:false}), return:()=>1})};"
+                  "try{ var [a]=s }catch(e){ r=e.name }"), "TypeError");
+}
+
+TEST_F(LanguageGaps, DestructuringAssignmentIsItsSource) {
+    EXPECT_EQ(run("var a,b,s=[1,2]; r=String(([a,b]=s)===s)+a+b;"), "true12");
+    EXPECT_EQ(run("var a=1,b=2; [a,b]=[b,a]; r=''+a+b;"), "21");
+}
+
+TEST_F(LanguageGaps, CollectionConstructorsCloseTheIterator) {
+    const std::string endless = kEndless;
+    EXPECT_EQ(run(endless + "r=thrown(()=>new Map(src(1)))+l.join('');"), "TypeErrornr");
+    EXPECT_EQ(run(endless + "r=thrown(()=>new WeakMap(src([1,2])))+l.join('');"), "TypeErrornr");
+    EXPECT_EQ(run(endless + "r=thrown(()=>new WeakSet(src(1)))+l.join('');"), "TypeErrornr");
+    EXPECT_EQ(run(endless + "var e=[1,2]; Object.defineProperty(e,1,{get(){throw 'G'}}); r=thrown(()=>new Map(src(e)))+l.join('');"), "Gnr");
+    EXPECT_EQ(run(endless + "r=thrown(()=>Array.from(src(1),()=>{throw 'F'}))+l.join('');"), "Fnr");
+    EXPECT_EQ(run(endless + "r=thrown(()=>Map.groupBy(src(1),()=>{throw 'K'}))+l.join('');"), "Knr");
+    // The first error is the one thrown, not one of return()
+    EXPECT_EQ(run("var s={[Symbol.iterator]:()=>({next:()=>({value:1,done:false}), return(){throw 'R'}})};"
+                  "try{ new Map(s) }catch(e){ r=e.name }"), "TypeError");
+}
+
+TEST_F(LanguageGaps, CollectionConstructorsCallAReplacedAdder) {
+    const std::string endless = kEndless;
+    EXPECT_EQ(run(endless + "var add=Set.prototype.add; Set.prototype.add=()=>{throw 'A'};"
+                  "r=thrown(()=>new Set(src(1)))+l.join(''); Set.prototype.add=add;"), "Anr");
+    EXPECT_EQ(run(endless + "var set=Map.prototype.set; Map.prototype.set=function(k,v){ return set.call(this,k,v*2) };"
+                  "r=new Map([[1,2]]).get(1); Map.prototype.set=1; r+=thrown(()=>new Map([]))+new Map().size; Map.prototype.set=set;"),
+              "4TypeError0");
+}

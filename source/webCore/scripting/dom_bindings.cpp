@@ -988,14 +988,15 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
     // only by a wrapper (that wrapper's trace covers it)
     // A removed tree lives whole while any wrapper in it does. The DOM makes
     // those edges (a node wrapped, appended or removed), not a JS write, so
-    // no write barrier sees them: a tree with a wrapper already marked (an
-    // old one, in a minor collection) is traced from here.
+    // no write barrier sees them: a tree with a wrapper already reached (an
+    // old one in a minor collection; one an earlier step of a major marked)
+    // is traced from here.
     std::unordered_set<const NodeWrapper*> keepers;
     for (const NodeWrapper* w : wrappers_) {
         if (w->gcSwept() || !w->node) continue;
         const NodeWrapper* keeper = NodeWrapper::keeperOf(w->node);
         if (!keeper) tracer.cell(w);
-        else if (w->isGCOld()) keepers.insert(keeper);
+        else if (tracer.hasReached(w)) keepers.insert(keeper);
     }
     for (const NodeWrapper* keeper : keepers) {
         tracer.cell(keeper);

@@ -20,7 +20,15 @@ void CellHeap::keepUntilOld(const std::vector<Value>& values) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const Value& value : values) {
         const GCCell* cell = cellOf(value);
-        if (cell && cell->heap_ == this && !cell->gcMarked_) keptUntilOld_.push_back(cell);
+        if (!cell || cell->heap_ != this) continue;
+        if (!cell->gcMarked_) {
+            keptUntilOld_.push_back(cell);
+        } else if (marking_ && cell->gcEpoch_ != epoch_) {
+            // Old already, and the major in progress may have traced its holders
+            cell->gcEpoch_ = epoch_;
+            cell->gcQueued_ = true;
+            major_.worklist_.push_back(cell);
+        }
     }
 }
 
@@ -32,9 +40,16 @@ void CellHeap::forget(const GCCell* cell) {
 }
 
 void GCCell::gcWriteSlow(const GCCell* target) const {
-    // Only a young target has to be found through its holder; a cell no heap
-    // knows is never freed
-    if (!target || !target->heap_ || target->gcMarked_) return;
+    // A cell no heap knows is never freed
+    if (!target || !target->heap_) return;
+    if (target->gcMarked_) {
+        // An old target is found by a minor without its holder. A major that
+        // marks in steps may have traced the holder already: the target is
+        // marked now (heap.hpp, "Marking in steps").
+        CellHeap& heap = *target->heap_;
+        if (heap.marking_ && target->gcEpoch_ != heap.epoch_) heap.markFromBarrier(target);
+        return;
+    }
     if (!heap_) {
         // A cell by value (or swept): whoever holds it is unknown, so the next
         // collection traces everything

@@ -359,6 +359,35 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   **Status (2026-12-18): the goal is met without this step.** 1.4j removed pinning and 1.4p made cells smaller:
   over seven 10-site runs on the 1.4q build, minor p99 was 27.6–30.7 ms (one run 46.6), largest 46.6 ms. Left
   for Phase 3: majors take 190–620 ms on a busy heap (incremental or concurrent marking).
+  **Majors mark in steps (2026-12-24): the goal is met for all pauses.** Measured first, on the build before the
+  change: the slowest majors of the 10-site run were 94–108 ms (820–890k old cells). Marking was 57–63 % of them,
+  clearing the marks 17–20 %, the sweep 16–22 %, roots 2 %, the weak step 1–2 %.
+  As built: a major marks old cells with an epoch number instead of a bit, so no pass clears marks. A major that
+  is due marks old cells for 5 ms at a time, at boundaries and safepoints, and ends with a final step: roots again,
+  young cells, weak step, sweep. While it marks, the write barrier marks and queues any old target not reached yet,
+  minors go on, and a young cell a minor makes old is queued. The invariant is in `heap/heap.hpp` ("Marking in
+  steps"), the steps in `heap/incremental.cpp`. A store into a cell by value or a page closing drops the marking,
+  and the next major starts over. The idle collection marks in 4 ms slices, the one after a page closes in 8 ms
+  slices (at 4 ms, closing tabs one after another kept restarting it, and 384–402 MB stayed after closing).
+  `ZEPRA_GC_INCREMENTAL=0` keeps the one-pause major; `ZEPRA_GC_CHECK=1` checks the final step too.
+
+  | 10 sites, Release | Before, runs 1 / 2 / 3 | After, runs 1 / 2 / 3 |
+  | --- | --- | --- |
+  | All pauses: p99 | 116.4 / 99.7 / 102.8 ms | 29.7 / 35.1 / 25.3 ms |
+  | All pauses: largest | 116.4 / 99.7 / 102.8 ms | 39.5 / 69.9 / 34.4 ms |
+  | Pauses over 50 ms | 17 / 20 / 14 | 0 / 1 / 0 |
+  | Major p99 (after: the final step) | 116.4 / 99.7 / 102.8 ms | 39.5 / 69.9 / 34.4 ms |
+  | Marking step p99 | none | 9.5 / 13.7 / 10.2 ms |
+  | Minor p99 | 79.6 / 13.9 / 13.5 ms | 39.1 / 22.8 / 32.9 ms |
+  | GC time, total | 2,381 / 2,258 / 2,002 ms | 2,015 / 1,924 / 1,851 ms |
+  | UI thread CPU | 70.9 / 79.1 / 69.8 s | 76.9 / 74.3 / 73.7 s |
+  | RSS, 10 open | 1,123 / 1,090 / 1,088 MB | 1,077 / 1,112 / 1,167 MB |
+  | RSS, closed | 355 / 348 / 333 MB | 312 / 327 / 350 MB |
+
+  GC time fell by 13 %. UI thread CPU is 2 % higher on average (75.0 and 73.3 s), less than the runs differ
+  among themselves. What is left in the pauses: the sweep, 17–23 ms of the longest final steps because it visits
+  every old cell, and destructors, which a collection at a task boundary runs in its pause (50 of the 69.9 ms).
+  Next, if needed: sweep in slices, and defer the destructors at task boundaries as safepoints already do.
 - **1.4l Background tabs: unload and reload (M).** A tab not used for a while gives up its page (script context,
   DOM, styles, layout, its images) and loads again when the user returns to it. Split from 1.4m because the whole
   is larger than M; 1.4l stays behind a setting that is off until 1.4m's rules are in.
@@ -395,6 +424,24 @@ Each step below is one PR, green on its own, with a test that frees objects and 
 - **1.4n New-tab baseline (S).** Break down the 157–159 MB of a fresh start by the method of "Where the memory is",
   without the profiler's own share and on a real GPU driver as well as software GL, then propose the idle target.
   The owner approves the number. Known so far: about 100 MB mapped libraries and fonts, 50 GL, 8 the VM's stack.
+  - **VM stacks as built (2026-12-24, in review).** The 8 MB here, and the 40 MB with 10 sites open, were address
+    space, not memory: the profiler counts the bytes malloc is asked for, and the 4 MB a VM reserved for its operand
+    stack was never written. What a VM did cost was 122 KB, 113 of it the frame array its constructor filled. Both
+    stacks are now reserved once (`memory/reserved_memory.hpp`, `reserved_stack.hpp`): pages come with use, and go
+    back when a deep call chain ends. The stack does not move, since open upvalues point into it. Same limit.
+
+    | Resident per VM (50 VMs, KB) | Before | After |
+    |:--|--:|--:|
+    | Created | 122 | 2 |
+    | After a small script | 126 | 15 |
+    | After a recursion 60,000 deep | 2,054 | 131 |
+
+    - **The browser's memory does not change measurably.** Three runs each with `--unload 20` (MB), before against
+      after: new tab 144, 145, 145 against 145, 145, 145; 10 sites open 568, 551, 551 against 565, 551, 552; closed
+      318, 323, 317 against 337, 319, 305. Script time on the 117 scripts all six runs share, best of three for
+      each: 1,257 against 1,252 ms.
+    - So a smaller VM stack does nothing for the 300 MB target. Check large single blocks in a memprof report
+      against `Rss` in `/proc/PID/smaps` before planning a step on them.
 - **1.4o Pack small heap blocks together (M).** Today cells and their small native blocks come from the general
   heap, so a few live ones keep whole 4 KB pages that `malloc_trim` cannot return. Runs after 1.4k and before 1.4l:
   1.4j changes the cell header, and so the sizes, and 1.4m's 300 MB needs BBC News smaller.
@@ -454,7 +501,7 @@ Each step below is one PR, green on its own, with a test that frees objects and 
       and the ASan sweep (ASan builds do not use the blocks).
     - **What the 300 MB still needs:** with nine tabs unloaded, the active BBC News page is about 370 MB over a
       new tab, all of it live. Next, largest first: style (one parse per selector, shared computed style), the
-      page's cells and strings, bytecode flushing, a smaller VM stack.
+      page's cells and strings, bytecode flushing. (Not the VM stack: see 1.4n.)
 - **1.4p Small objects (M), before 1.4k.** Every object carries four hash maps and two vectors, and stores each
   property's name up to three times. A string is a whole object around its text. Keep one compact table of
   properties per object, made on first use, with names shared by the whole engine; keep rare state (accessors,
@@ -691,7 +738,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | JS memory (Step 1.4) | Full tracing GC in the beta (option B); exit criterion 3 unchanged | Owner's choice 2026-12-13. Per-context ownership (A) and idle cuts (C) alone could not reach the memory targets |
 | GC design | Non-moving mark-sweep; objects register at construction; one heap per thread; collect only at task boundaries | No allocation site has to change, no pointers move, and the C++ stack holds no JS values when the GC runs |
 | GC details (peer review, 2026-12-13) | Register through `operator new`, never by-value objects; trace every cell kind (strings, upvalue cells); allocation-scaled trigger with pause p99 < 50 ms; safepoints inside long tasks (1.4e2); finalize all, then free | One heavy script must not grow without bound; finalizers must not see freed cells |
-| GC pauses on big heaps (2026-12-14) | Write barrier and minor collections as step 1.4e1, before 1.4e2; major collections stay stop-the-world in the beta | 1.4e paused up to 1.5 s with 10 sites open, because every collection traces every pinned cell; owner's session chose to plan the barrier first |
+| GC pauses on big heaps (2026-12-14) | Write barrier and minor collections as step 1.4e1, before 1.4e2; major collections stay stop-the-world in the beta (changed 2026-12-24: they mark in steps, see 1.4k) | 1.4e paused up to 1.5 s with 10 sites open, because every collection traces every pinned cell; owner's session chose to plan the barrier first |
 | Minor pauses after 1.4e2 (2026-12-14) | Ship 1.4e2 with the 10-site minor goal not met (p99 134 ms, 4 of 168 over 50 ms); the rest is expected from 1.4f/1.4g (builtin, promise and generator results become collectable, so fewer young pinned cells), plus safepoints in listeners and jobs and idle-time destructors | The remaining long minors trace 1.1–1.4M young pinned cells made in one native burst, or follow a listener or job task with no safepoints |
 | Observer callbacks (2026-12-14) | Measure again after 1.4g; add a step for observer delivery if a minor after it is still over 50 ms | After 1.4f the slowest minor (224 ms) follows about 1,200 observer callbacks that `ScriptContext::deliverObservations()` runs from `runAnimationFrames()` each frame, with no task boundary or safepoint between them (118–164 MB); not event listeners or microtask jobs |
 | Observer delivery after 1.4g (2026-12-15) | Add step 1.4g1 (observer callbacks as tasks of their own) and do it before 1.4h | After 1.4g the slowest minor is still 268 ms, in the same place (after the tenth tab opens, about 775k young cells, nearly all dead, no task boundary since the observer callbacks began) |
