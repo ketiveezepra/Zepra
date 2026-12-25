@@ -472,7 +472,7 @@ public:
 
     /// The debugger attached to this VM, or null
     Debug::Debugger* debugger() const { return debugger_; }
-    
+
     // Runs an expression in the global scope (frameIdx is not used)
     Value evaluateInFrame(size_t frameIdx, const std::string& expression);
     
