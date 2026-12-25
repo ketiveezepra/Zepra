@@ -646,3 +646,71 @@ TEST_F(LanguageGaps, CollectionConstructorsCallAReplacedAdder) {
                   "r=new Map([[1,2]]).get(1); Map.prototype.set=1; r+=thrown(()=>new Map([]))+new Map().size; Map.prototype.set=set;"),
               "4TypeError0");
 }
+
+// run() drains the promise jobs, so r may be set from one
+TEST_F(LanguageGaps, AsyncGeneratorsAnswerWithPromises) {
+    EXPECT_EQ(run("async function* g(){} r=''+(g().next() instanceof Promise)+g();"), "true[object AsyncGenerator]");
+    // Requests made at once are answered in order, and a yielded promise is awaited
+    EXPECT_EQ(run("async function* g(){ var x=yield 1; yield Promise.resolve(x) }"
+                  "var i=g(); Promise.all([i.next(),i.next(5),i.next(),i.next()])"
+                  ".then(a=>r=a.map(o=>o.value+':'+o.done).join());"),
+              "1:false,5:false,undefined:true,undefined:true");
+    EXPECT_EQ(run("async function* g(){} g().next.call({}).catch(e=>r=e.name);"), "TypeError");
+}
+
+TEST_F(LanguageGaps, AsyncGeneratorReturnAndThrow) {
+    EXPECT_EQ(run("var l=[]; async function* g(){ try{ yield 1 }finally{ await null; l.push('f') } }"
+                  "(async()=>{ var i=g(); await i.next(); var o=await i.return(Promise.resolve(9));"
+                  "r=l+':'+o.value+o.done })();"), "f:9true");
+    EXPECT_EQ(run("async function* g(){ try{ yield 1 }catch(e){ yield 'c'+e } }"
+                  "(async()=>{ var i=g(); await i.next(); r=(await i.throw(3)).value })();"), "c3");
+    EXPECT_EQ(run("async function* g(){ yield 1 } var i=g(); i.throw(4).catch(e=>i.next().then(o=>r=e+':'+o.done));"), "4:true");
+}
+
+TEST_F(LanguageGaps, AsyncYieldStarPassesRequestsOn) {
+    EXPECT_EQ(run("async function* a(){ try{ yield 1; yield 2 }finally{ yield 'f' } }"
+                  "async function* g(){ yield* a() }"
+                  "(async()=>{ var i=g(); await i.next(); var o=await i.return(8), p=await i.next();"
+                  "r=[o.value,o.done,p.value,p.done].join() })();"), "f,false,,true");
+    EXPECT_EQ(run("async function* g(){ return yield* [Promise.resolve(1),2] } var l=[];"
+                  "(async()=>{ for await(const v of g()) l.push(v); r=l.join() })();"), "1,2");
+}
+
+TEST_F(LanguageGaps, ForAwaitAwaitsAndCloses) {
+    const std::string source =
+        "var n=0, it={[Symbol.asyncIterator]:()=>({next:()=>Promise.resolve({value:1,done:false}),"
+        "return(){ return Promise.resolve().then(()=>{ n++; return {} }) }})};";
+    EXPECT_EQ(run("var l=[]; (async()=>{ for await(const v of [Promise.resolve(5),6]) l.push(v); r=l.join() })();"), "5,6");
+    EXPECT_EQ(run(source + "(async()=>{ for await(const v of it) break; r=n })();"), "1");
+    EXPECT_EQ(run(source + "(async()=>{ for await(const v of it) return 7 })().then(v=>r=v+':'+n);"), "7:1");
+    EXPECT_EQ(run(source + "(async()=>{ for await(const v of it) throw 7 })().catch(v=>r=v+':'+n);"), "7:1");
+    EXPECT_EQ(run(source + "(async()=>{ o: for(;;){ for await(const v of it) break o } r=n })();"), "1");
+    EXPECT_EQ(run("(async()=>{ for await(const v of [Promise.reject(4)]); })().catch(e=>r=e);"), "4");
+}
+
+TEST_F(LanguageGaps, GeneratorParametersRunAtTheCall) {
+    EXPECT_EQ(run("try{ (function*(a=(()=>{throw 5})()){})(); r='no' }catch(e){ r=e }"), "5");
+    EXPECT_EQ(run("try{ (async function*([a]){})(null); r='no' }catch(e){ r=e.name }"), "TypeError");
+    EXPECT_EQ(run("var l=[]; function* g(a=l.push('p'),{b}={b:2}){ l.push('b'); yield a+b }"
+                  "var i=g(); l.push('c'); r=i.next().value+l.join('');"), "3pcb");
+    EXPECT_EQ(run("var i=(function*(a=1){ yield a })(); var o=i.return(3); r=o.value+''+o.done+i.next().done;"), "3truetrue");
+}
+
+TEST_F(LanguageGaps, ReturnClosesInnerLoopsBeforeOuterFinally) {
+    const std::string source = "var l=[]; var it={[Symbol.iterator]:()=>({next:()=>({done:false}), return(){ l.push('c'); return {} }})};";
+    EXPECT_EQ(run(source + "(function(){ try{ for(const v of it) return 1 }finally{ l.push('f') } })(); r=l.join('');"), "cf");
+    EXPECT_EQ(run("var it={[Symbol.iterator]:()=>({next:()=>({done:false}), return(){ throw 6 }})};"
+                  "r=(function(){ try{ for(const v of it) return 1 }catch(e){ return e } })();"), "6");
+}
+
+TEST_F(LanguageGaps, SlashAfterAContextualNameDivides) {
+    // Minifiers name variables `of`: YouTube's script has concat(of/b.k), f(of/c.k)
+    EXPECT_EQ(run("var of=8,k=2; r=[of/k, of/k/2].concat(of/k).join();"), "4,2,4");
+    EXPECT_EQ(run("var let=8,k=2; r=[let/k,let/k].join();"), "4,4");
+    EXPECT_EQ(run("r=''; for(var x of /a,b/.source.split(',')) r+=x;"), "ab");
+    EXPECT_EQ(run("r=''; for(var x of/a,b/.source.split(',')) r+=x;"), "ab");
+    // A keyword after a dot is a property's name
+    EXPECT_EQ(run("var o={default:8,in:8,case:8,delete:8,return:8,typeof:8,of:8},k=2;"
+                  "r=[o.default/k,o.in/k,o.case/k,o.delete/k,o.return/k,o.typeof/k,o.of/k,o?.new/k].join();"), "4,4,4,4,4,4,4,NaN");
+    EXPECT_EQ(run("class A{ #n=8; half(k){ return [this.#n/k,this.#n/k].join() } } r=new A().half(2);"), "4,4");
+}

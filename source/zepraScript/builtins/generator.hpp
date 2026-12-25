@@ -10,6 +10,7 @@
 #include "runtime/objects/value.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
+#include <deque>
 
 namespace Zepra::Builtins {
 
@@ -38,6 +39,33 @@ public:
 };
 
 /**
+ * @brief What calling an async generator function returns (ECMA-262 27.6)
+ *
+ * Each next(), throw() and return() is a request with a promise. The body
+ * answers them in order, one per yield; VM::asyncGeneratorStep runs it.
+ */
+class AsyncGeneratorObject : public Runtime::Object {
+public:
+    enum class State { SuspendedStart, SuspendedYield, Executing, AwaitingReturn, Completed };
+    struct Request {
+        Runtime::VM::Resume kind;
+        Runtime::Value value;
+        Runtime::Promise* promise;
+    };
+
+    AsyncGeneratorObject(Runtime::Function* function, Runtime::Value thisBinding, const std::vector<Runtime::Value>& args);
+
+    void add(const Request& request);
+
+    Runtime::GeneratorFrame frame;
+    std::vector<Runtime::Value> initialArgs;
+    std::deque<Request> requests;
+    State state = State::SuspendedStart;
+
+    void trace(Runtime::Tracer& tracer) const override;
+};
+
+/**
  * @brief Generator builtin methods (Generator.prototype)
  */
 class GeneratorBuiltin {
@@ -53,6 +81,10 @@ public:
     
     // Create the Generator.prototype object
     static Runtime::Object* createGeneratorPrototype();
+
+    // %AsyncIteratorPrototype% and %AsyncGeneratorPrototype%
+    static Runtime::Object* createAsyncIteratorPrototype();
+    static Runtime::Object* createAsyncGeneratorPrototype();
 };
 
 } // namespace Zepra::Builtins

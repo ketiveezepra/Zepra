@@ -15,6 +15,7 @@
 #include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
+#include "runtime/async/promise.hpp"
 #include <stdexcept>
 
 namespace Zepra::Builtins {
@@ -28,6 +29,31 @@ GeneratorObject::GeneratorObject(Runtime::Function* function, Runtime::Value thi
     frame.stackBase = 0;
     frame.isCompleted = false;
     frame.isStarted = false;
+}
+
+AsyncGeneratorObject::AsyncGeneratorObject(Runtime::Function* function, Runtime::Value thisBinding,
+                                           const std::vector<Runtime::Value>& args)
+    : Object(Runtime::ObjectType::Ordinary), initialArgs(args) {
+    frame.function = function;
+    frame.thisValue = thisBinding;
+    frame.owner = this;
+    frame.isAsync = true;
+}
+
+void AsyncGeneratorObject::add(const Request& request) {
+    requests.push_back(request);
+    gcWrite(request.value);
+    gcWrite(request.promise);
+}
+
+void AsyncGeneratorObject::trace(Runtime::Tracer& tracer) const {
+    Runtime::Object::trace(tracer);
+    frame.trace(tracer);
+    tracer.values(initialArgs);
+    for (const Request& request : requests) {
+        tracer.value(request.value);
+        tracer.cell(request.promise);
+    }
 }
 
 // ES2024 §27.5.3.2 Generator.prototype.next(value)
@@ -137,6 +163,33 @@ Runtime::Object* GeneratorBuiltin::createGeneratorPrototype() {
     proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
                Runtime::Value::string(new Runtime::String("Generator")));
 
+    return proto;
+}
+
+Runtime::Object* GeneratorBuiltin::createAsyncIteratorPrototype() {
+    auto* proto = new Runtime::Object();
+    proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::AsyncIterator), Runtime::Value::object(
+        new Runtime::Function("[Symbol.asyncIterator]",
+            [](const Runtime::FunctionCallInfo& info) -> Runtime::Value { return info.thisValue(); }, 0)));
+    return proto;
+}
+
+template <Runtime::VM::Resume Kind>
+static Runtime::Value asyncGeneratorMethod(const Runtime::FunctionCallInfo& info) {
+    Runtime::VM* vm = Runtime::VM::current();
+    if (!vm) throw std::runtime_error("Async generator resumed outside a running script");
+    return vm->asyncGeneratorRequest(info.thisValue(), Kind,
+                                     info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined());
+}
+
+Runtime::Object* GeneratorBuiltin::createAsyncGeneratorPrototype() {
+    using Resume = Runtime::VM::Resume;
+    auto* proto = new Runtime::Object();
+    proto->set("next", Runtime::Value::object(new Runtime::Function("next", asyncGeneratorMethod<Resume::Next>, 1)));
+    proto->set("return", Runtime::Value::object(new Runtime::Function("return", asyncGeneratorMethod<Resume::Return>, 1)));
+    proto->set("throw", Runtime::Value::object(new Runtime::Function("throw", asyncGeneratorMethod<Resume::Throw>, 1)));
+    proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
+               Runtime::Value::string(new Runtime::String("AsyncGenerator")));
     return proto;
 }
 
