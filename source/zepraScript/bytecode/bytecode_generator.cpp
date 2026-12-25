@@ -467,7 +467,7 @@ void BytecodeGenerator::endScope() {
     while (!current_->locals.empty() &&
            current_->locals.back().depth > current_->scopeDepth) {
         if (current_->locals.back().isIterator) {
-            emit(Opcode::OP_ITERATOR_CLOSE);   // reached by break; a no-op at the end
+            emitIteratorClose(current_->locals.back().isAsyncIterator);   // reached by break; a no-op at the end
         } else if (current_->locals.back().isCaptured) {
             emit(Opcode::OP_CLOSE_UPVALUE);
         } else {
@@ -1050,8 +1050,11 @@ void BytecodeGenerator::emitExitScopes(int targetDepth, size_t targetTryDepth) {
     emitFinallyBlocks(targetTryDepth);
     for (int i = static_cast<int>(current_->locals.size()) - 1;
          i >= 0 && current_->locals[i].depth > targetDepth; --i) {
-        emit(current_->locals[i].isIterator ? Opcode::OP_ITERATOR_CLOSE
-             : current_->locals[i].isCaptured ? Opcode::OP_CLOSE_UPVALUE : Opcode::OP_POP);
+        if (current_->locals[i].isIterator) {
+            emitIteratorClose(current_->locals[i].isAsyncIterator);
+        } else {
+            emit(current_->locals[i].isCaptured ? Opcode::OP_CLOSE_UPVALUE : Opcode::OP_POP);
+        }
     }
 }
 
@@ -1224,13 +1227,107 @@ void BytecodeGenerator::compileForInStatement(const Frontend::ForInStmt* stmt) {
     endScope();
 }
 
+void BytecodeGenerator::emitAwait() {
+    current_->usesAwait = true;
+    emit(Opcode::OP_AWAIT);  // Leaves the settled value
+}
+
+void BytecodeGenerator::emitIteratorClose(bool isAsync) {
+    if (!isAsync) {
+        emit(Opcode::OP_ITERATOR_CLOSE);
+        return;
+    }
+    // AsyncIteratorClose: what return() answers is awaited, and has to be an object
+    emit(Opcode::OP_ASYNC_ITERATOR_RETURN);
+    size_t none = emitJump(Opcode::OP_JUMP_IF_FALSE);
+    emit(Opcode::OP_POP);
+    emitAwait();
+    emit(Opcode::OP_CHECK_ITERATOR_RESULT);
+    emit(Opcode::OP_TRUE);
+    patchJump(none);
+    emit(Opcode::OP_POP);
+    emit(Opcode::OP_POP);
+}
+
+void BytecodeGenerator::dropScope() {
+    while (!current_->locals.empty() && current_->locals.back().depth >= current_->scopeDepth) {
+        current_->popLocal();
+    }
+    current_->scopeDepth--;
+}
+
+// for await (x of source): like for-of, with every result awaited. The VM
+// closes the iterators an exception leaves, but cannot await while it
+// unwinds, so an exception in the loop is caught here to close this one.
+void BytecodeGenerator::compileForAwaitStatement(const Frontend::ForOfStmt* stmt) {
+    beginScope();
+
+    compileExpression(stmt->right());
+    emit(Opcode::OP_GET_ASYNC_ITERATOR);
+    int iteratorSlot = addTemporary("iterator");
+    current_->locals.back().isIterator = true;
+    current_->locals.back().isAsyncIterator = true;
+    current_->locals.back().tryDepth = current_->tryDepth;
+
+    size_t handler = emitJump(Opcode::OP_TRY_BEGIN);
+    current_->tryDepth++;
+
+    size_t loopStart = currentChunk()->currentOffset();
+    pushJumpContext(true, true).continueTarget = loopStart;
+
+    markStop(DebugTable::Kind::Point, stmt->left());
+    emitLocal(Opcode::OP_GET_LOCAL, iteratorSlot);
+    emit(Opcode::OP_ASYNC_ITERATOR_NEXT);
+    emitAwait();
+    emitLocal(Opcode::OP_GET_LOCAL, iteratorSlot);
+    size_t exitJump = emitJump(Opcode::OP_ASYNC_ITERATOR_DONE);
+
+    compileLoopBody(stmt->left(), stmt->body());
+    emitLoop(loopStart);
+
+    patchJump(exitJump);
+    popJumpContext();
+    current_->tryDepth--;
+    emit(Opcode::OP_TRY_END);
+    size_t end = emitJump(Opcode::OP_JUMP);
+
+    // The exception goes on once the iterator is closed; an error of its
+    // return() is dropped. One that is done already (next() threw) is left
+    patchJump(handler);
+    emit(Opcode::OP_CATCH);
+    beginScope();
+    int errorSlot = addTemporary("error");
+    size_t closeHandler = emitJump(Opcode::OP_TRY_BEGIN);
+    current_->tryDepth++;
+    emitLocal(Opcode::OP_GET_LOCAL, iteratorSlot);
+    emitIteratorClose(true);
+    current_->tryDepth--;
+    emit(Opcode::OP_TRY_END);
+    size_t rethrow = emitJump(Opcode::OP_JUMP);
+    patchJump(closeHandler);
+    emit(Opcode::OP_CATCH);
+    emit(Opcode::OP_POP);
+    patchJump(rethrow);
+    emitLocal(Opcode::OP_GET_LOCAL, errorSlot);
+    emit(Opcode::OP_THROW);
+    dropScope();
+
+    patchJump(end);
+    endScope();
+}
+
 void BytecodeGenerator::compileForOfStatement(const Frontend::ForOfStmt* stmt) {
+    if (stmt->isAwait()) {
+        compileForAwaitStatement(stmt);
+        return;
+    }
     beginScope();
 
     compileExpression(stmt->right());
     emit(Opcode::OP_GET_ITERATOR);
     int iteratorSlot = addTemporary("iterator");
     current_->locals.back().isIterator = true;
+    current_->locals.back().tryDepth = current_->tryDepth;
 
     size_t loopStart = currentChunk()->currentOffset();
     pushJumpContext(true, true).continueTarget = loopStart;
@@ -1253,6 +1350,7 @@ void BytecodeGenerator::compileReturnStatement(const Frontend::ReturnStmt* stmt)
     } else {
         emitConstant(Runtime::Value::undefined());
     }
+    if (stmt->argument() && current_->isAsyncGenerator) emitAwait();
     emitReturnOfTop();
 }
 
@@ -1266,21 +1364,31 @@ void BytecodeGenerator::emitReturnOfTop() {
         return;
     }
     // Inside try/finally or for-of: keep the value in a slot while the
-    // finally blocks run and the iterators close
+    // finally blocks run and the iterators close, from the inside out. A try
+    // around a loop still catches what closing its iterator throws
     beginScope();
     int slot = addTemporary("return value");
-    emitFinallyBlocks(0);
+    const auto finallies = current_->finallies;
+    const size_t tryDepth = current_->tryDepth;
+    auto leaveTo = [&](size_t depth) {
+        emitFinallyBlocks(depth);
+        while (!current_->finallies.empty() && current_->finallies.back().outerTryDepth >= depth) {
+            current_->finallies.pop_back();
+        }
+        current_->tryDepth = depth;
+    };
     for (int iterator : iterators) {
+        const bool isAsync = current_->locals[iterator].isAsyncIterator;
+        leaveTo(std::min(current_->tryDepth, current_->locals[iterator].tryDepth));
         emitLocal(Opcode::OP_GET_LOCAL, iterator);
-        emit(Opcode::OP_ITERATOR_CLOSE);
+        emitIteratorClose(isAsync);
     }
+    leaveTo(0);
+    current_->finallies = finallies;
+    current_->tryDepth = tryDepth;
     emitLocal(Opcode::OP_GET_LOCAL, slot);
     emit(Opcode::OP_RETURN);
-    // Nothing after the return runs: drop the scope without emitting pops
-    while (!current_->locals.empty() && current_->locals.back().depth >= current_->scopeDepth) {
-        current_->popLocal();
-    }
-    current_->scopeDepth--;
+    dropScope();   // Nothing after the return runs
 }
 
 void BytecodeGenerator::compileBreakStatement(const Frontend::BreakStmt* stmt) {
@@ -1513,6 +1621,7 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     CompilerState* const outerState = current_;
     fnState.functionName = source.name.empty() ? "<anonymous>" : source.name;
     fnState.isMethod = source.isMethod;
+    fnState.isAsyncGenerator = fn->isAsync() && fn->isGenerator();
     current_ = &fnState;
 
     static const std::vector<Frontend::FunctionParam> noParams;
@@ -1541,6 +1650,15 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     // Everything below lives in the function's body scope
     fnState.scopeDepth = 1;
     emitParameterPrologue(params);
+    // Calling a generator evaluates its parameters; only the body waits
+    const bool yieldsAfterParameters = fn->isGenerator() &&
+        std::any_of(params.begin(), params.end(), [](const Frontend::FunctionParam& param) {
+            return param.defaultValue || !identifierName(param.pattern.get());
+        });
+    if (yieldsAfterParameters) {
+        emit(Opcode::OP_INITIAL_YIELD);
+        emit(Opcode::OP_POP);
+    }
 
     // Hoisted bindings: var names and the body's function declarations
     std::vector<std::string> hoisted;
@@ -1637,6 +1755,7 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     layout.hasRest = hasRest;
     layout.hasArgumentsSlot = !source.isArrow && !source.moduleBody;
     layout.usesArguments = fnState.usesArguments;
+    layout.yieldsAfterParameters = yieldsAfterParameters;
     fn->setFrameLayout(layout);
 
     stampSource(fnState.chunk);
@@ -1665,6 +1784,7 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         lazy->hasRest = layout.hasRest;
         lazy->hasArgumentsSlot = layout.hasArgumentsSlot;
         lazy->usesArguments = layout.usesArguments;
+        lazy->yieldsAfterParameters = layout.yieldsAfterParameters;
         lazy->isAsync = fn->isAsync();
         lazy->usesSuper = source.isArrow ? source.arrowUsesSuper : source.usesSuper;
         lazy->children = std::move(fnState.deferredChildren);
@@ -1922,6 +2042,7 @@ void BytecodeGenerator::emitPatternElements(const Frontend::Expression* pattern,
             emitLocal(Opcode::OP_SET_LOCAL, sourceSlot);
             emit(Opcode::OP_POP);
             current_->locals[static_cast<size_t>(sourceSlot)].isIterator = true;
+            current_->locals[static_cast<size_t>(sourceSlot)].tryDepth = current_->tryDepth;
         } else {
             emit(Opcode::OP_GET_ITERATOR);
         }
@@ -3126,8 +3247,35 @@ void BytecodeGenerator::compileArrowFunction(const Frontend::ArrowFunctionExpr* 
 
 void BytecodeGenerator::compileAwaitExpression(const Frontend::AwaitExpr* expr) {
     compileExpression(expr->argument());
-    current_->usesAwait = true;
-    emit(Opcode::OP_AWAIT);  // Leaves the settled value
+    emitAwait();
+}
+
+// yield* in an async generator (ECMA-262 15.5.5): [iterable] -> [result].
+// The inner iterator is kept in the generator's frame. Every answer of it is
+// awaited; what next(), throw() or return() send meanwhile goes to it.
+void BytecodeGenerator::compileAsyncDelegate() {
+    emit(Opcode::OP_ASYNC_DELEGATE_START);
+    size_t loopStart = currentChunk()->currentOffset();
+    emit(Opcode::OP_ASYNC_DELEGATE_CALL);
+    emitAwait();
+    emit(Opcode::OP_ASYNC_DELEGATE_RESULT);
+    size_t goesOn = emitJump(Opcode::OP_JUMP_IF_FALSE);
+    emit(Opcode::OP_POP);
+    // Done: by return(), the generator returns too
+    emitLocal(Opcode::OP_RESUMED, static_cast<int>(current_->locals.size()));
+    size_t normal = emitJump(Opcode::OP_JUMP_IF_FALSE);
+    emit(Opcode::OP_POP);
+    emitReturnOfTop();
+    patchJump(normal);
+    emit(Opcode::OP_POP);
+    size_t end = emitJump(Opcode::OP_JUMP);
+
+    patchJump(goesOn);
+    emit(Opcode::OP_POP);
+    emit(Opcode::OP_YIELD);
+    emit(static_cast<uint8_t>(2));
+    emitLoop(loopStart);
+    patchJump(end);
 }
 
 void BytecodeGenerator::compileYieldExpression(const Frontend::YieldExpr* expr) {
@@ -3136,6 +3284,13 @@ void BytecodeGenerator::compileYieldExpression(const Frontend::YieldExpr* expr) 
     } else {
         emitConstant(Runtime::Value::undefined());
     }
+    if (current_->isAsyncGenerator) {
+        if (expr->delegate()) {
+            compileAsyncDelegate();
+            return;
+        }
+        emitAwait();
+    }
     emit(Opcode::OP_YIELD);
     emit(static_cast<uint8_t>(expr->delegate() ? 1 : 0));
     // The value passed to next() is left on the stack. Resumed by return(),
@@ -3143,6 +3298,7 @@ void BytecodeGenerator::compileYieldExpression(const Frontend::YieldExpr* expr) 
     emitLocal(Opcode::OP_RESUMED, static_cast<int>(current_->locals.size()));
     size_t goOn = emitJump(Opcode::OP_JUMP_IF_FALSE);
     emit(Opcode::OP_POP);
+    if (current_->isAsyncGenerator) emitAwait();
     emitReturnOfTop();
     patchJump(goOn);
     emit(Opcode::OP_POP);
@@ -3811,6 +3967,7 @@ void BytecodeGenerator::compileSkippedFunction(const std::shared_ptr<const LazyF
     layout.hasRest = lazy->hasRest;
     layout.hasArgumentsSlot = lazy->hasArgumentsSlot;
     layout.usesArguments = lazy->usesArguments;
+    layout.yieldsAfterParameters = lazy->yieldsAfterParameters;
     fn->setFrameLayout(layout);
     fn->setLazySource(lazy);
     currentLine_ = lazy->exitLine;

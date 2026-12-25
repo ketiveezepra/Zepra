@@ -334,6 +334,34 @@ TEST_F(DebuggerTest, SteppingOverAnAwait) {
     EXPECT_EQ(log_, "sync other 3 done");
 }
 
+TEST_F(DebuggerTest, SteppingThroughForAwait) {
+    steps_ = {kOver, kOver, kOver, kOver, kOver, kOver, kGo};
+    std::string local;
+    onPause_ = [&] {
+        CellHeap::current().taskBoundary();
+        if (stops_.size() == 4) local = scope(Kind::Local);
+    };
+    run("async function f(list) {\n  debugger;\n  for await (const x of list)\n    log(x);\n  log('done');\n}\n"
+        "f([Promise.resolve(1), 2]);");
+    EXPECT_EQ(stops(), "f:2 f:3 f:3 f:4 f:3 f:4 f:3");   // the statement, then the loop's head each round
+    EXPECT_NE(local.find("x=1"), std::string::npos) << local;
+    EXPECT_EQ(log_, "1 2 done");
+}
+
+TEST_F(DebuggerTest, AsyncGenerators) {
+    steps_ = {kOver, kOver, kOver, kOver, kGo};
+    std::string local;
+    onPause_ = [&] {
+        CellHeap::current().taskBoundary();
+        if (stops_.size() == 3) local = scope(Kind::Local);
+    };
+    run("async function* g(n) {\n  debugger;\n  const a = await n;\n  yield a;\n  log('end');\n}\n"
+        "async function f() {\n  for await (const x of g(5)) log(x);\n}\nf();");
+    EXPECT_EQ(stops(), "g:2 g:3 g:4 g:5 f:8");   // over its yield: on with the next request; at its end: the loop
+    EXPECT_NE(local.find("a=5"), std::string::npos) << local;
+    EXPECT_EQ(log_, "5 end");
+}
+
 TEST_F(DebuggerTest, ABreakpointAfterAnAwait) {
     debugger_.setBreakpoint(kFile, 4);
     run("async function f() {\n  let a = 1;\n  await null;\n  log(a);\n}\nf();");

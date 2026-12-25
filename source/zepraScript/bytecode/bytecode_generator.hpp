@@ -127,6 +127,8 @@ struct Local {
     bool isCaptured = false;
     bool isConst = false;
     bool isIterator = false;  // An iterator in use (for-of, array pattern): leaving early closes it
+    bool isAsyncIterator = false;  // That of a for await: what its return() answers is awaited
+    size_t tryDepth = 0;      // An iterator: the try blocks open where its loop is
     bool reserved = false;  // Created before its declaration runs (classes, switch clauses)
 };
 
@@ -159,7 +161,7 @@ struct LazyFunction {
     uint32_t exitLine = 0, exitColumn = 0;       // and as it finished
     uint16_t arity = 0;
     uint16_t parameterSlots = 0;                 // its frame layout
-    bool hasRest = false, hasArgumentsSlot = false, usesArguments = false;
+    bool hasRest = false, hasArgumentsSlot = false, usesArguments = false, yieldsAfterParameters = false;
     Kind kind = Kind::Expression;
     bool strict = false;                         // the code around it is strict
     bool isAsync = false;
@@ -230,6 +232,7 @@ struct JumpContext {
 struct CompilerState {
     CompilerState* enclosing = nullptr;
     bool usesAwait = false;   // an await in this function's own body
+    bool isAsyncGenerator = false;
     BytecodeChunk chunk;
     // Locals in slot order. Push and pop them only through pushLocal() and
     // popLocal(), which keep localSlots in step.
@@ -352,6 +355,13 @@ private:
     void compileExportDeclaration(const Frontend::ExportDecl* decl);
     void compileClassDeclaration(const Frontend::ClassDecl* decl);
     void compileForOfStatement(const Frontend::ForOfStmt* stmt);
+    void compileForAwaitStatement(const Frontend::ForOfStmt* stmt);
+    void emitAwait();
+    /// Drops the iterator on top of the stack; one left early is closed
+    void emitIteratorClose(bool isAsync);
+    /// Ends a scope whose end is never reached: no code for its locals
+    void dropScope();
+    void compileAsyncDelegate();
     void compileForInStatement(const Frontend::ForInStmt* stmt);
     void compileTemplateLiteral(const Frontend::TemplateLiteralExpr* expr);
     void compileSwitchStatement(const Frontend::SwitchStmt* stmt);

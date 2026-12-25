@@ -174,6 +174,7 @@ public:
         bool hasRest = false;
         bool hasArgumentsSlot = false;
         bool usesArguments = false;
+        bool yieldsAfterParameters = false;   // a generator that begins with OP_INITIAL_YIELD
     };
     void setFrameLayout(const FrameLayout& layout) { Code& code = own(); code.layout = layout; code.hasLayout = true; }
     const FrameLayout* frameLayout() const { return code_->hasLayout ? &code_->layout : nullptr; }

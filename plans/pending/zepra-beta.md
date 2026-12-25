@@ -89,7 +89,9 @@ The first unfinished row comes first; rows with no open blocker may run in paral
 | R5a | 1.4k and 1.4o, then smaller objects, shared styles and lazy function compilation | M each | Exit criterion 3 | R3 |
 | R6 | Fix what R4 finds. Already known: Flipkart, Gmail and Outlook sign-in pages, ChatGPT, X | S–M each | The site is usable in the sweep, with a reduced test | R4 |
 | R7 | The 20 test262 tests that crash the engine | S–M | 0 crashes in `baseline.json` | R1 |
-| R8 | Render-compat: text flow, paint and grid (2.6d–2.6f), most common on real pages first | M each | 70 of 91 cases match | none |
+| R8 | Render-compat: grid, inline text and boxes (2.8a–2.8c) | M each | 70 of 91 cases match | none |
+| R8a | JavaScript: 2.7b–2.7e | M each | 70 % of test262 passes, no site worse in the sweep | none |
+| R8b | Dev tools: breakpoints (2.9a), then 2.9b and 2.9c | L, S, S | A script can be paused, stepped and inspected | none |
 | R9 | Speed (3.1) | M | First content < 3 s, loaded < 10 s, median of 3 runs | R4 |
 | R10 | Polish: 4.1, 4.2, 4.3. The beta guide says not to use Zepra for banking or other sensitive accounts, because pages are not isolated | S each | Checklist done on a Release build | 4.3: R6 |
 | R11 | Packages: install, start, update and uninstall on a clean Ubuntu 24.04 | M | 5.1's check | R2 |
@@ -773,6 +775,63 @@ compared box by box and pixel by pixel. 27 matched at the start.
 - Test seams: `webcore_layout_tests`, `css_language_tests`, render-compat cases
 - Blocked by: 0.1
 
+#### Step 2.7: The JavaScript engine against the standard (Size: L, as the S/M steps below)
+The yardstick is `source/zepraScript/tools/test262/run.sh --check`. On 2026-12-25 it stood at 25,231 passes (53.9 %)
+before 2.7a. Counts are the tests that fail today; one fix often reaches several rows. Ordered by what pages use, so
+Temporal (4,628) is not in the beta.
+- 2.7a Async generators, `for await`, async `yield*`; a generator's parameters are evaluated at the call. **Done** (2026-12-25): 29,056 pass (62.0 %), 3,825 more with 2.7a′, none lost.
+- 2.7a′ `/` after a variable named `of` or `let`, or after a property named like a keyword (`o.default / 2`), divides; it was read as a regular expression. **Done** (2026-12-25). YouTube's main script did not parse because of it, so its home page stayed on grey placeholders.
+- 2.7b (M) Scripts the standard rejects are rejected: about 1,270 invalid scripts run today, most in class bodies, regular expression literals and redeclarations. `eval` and `new Function` report them too (about 330).
+- 2.7c (M) Bindings: reading `let`, `const` or a parameter before it is set throws; assigning an undeclared name throws in strict code; a direct `eval` sees the local variables; `arguments` follows the parameters.
+- 2.7d (M) Typed arrays, `ArrayBuffer` and `DataView` (about 2,180): the shared `%TypedArray%`, `BigInt64Array`, `findLast`, `toSorted`, `with`, `transfer`, resizable buffers.
+- 2.7e (M) `Array` and `Object` (about 2,230): `Symbol.species`, spreadable `concat`, frozen and read-only elements, property attributes of functions.
+- 2.7f (M) `RegExp` (about 1,300): `Symbol.replace` and the other protocol methods, `v` flag, modifiers, `RegExp.escape`, property escapes.
+- 2.7g (S) Iterator helpers and `Iterator.from` (671); then `Array.fromAsync`, `Map.getOrInsert`, `Math.sumPrecise`, base64 on `Uint8Array`.
+- 2.7h (S) `Intl.NumberFormat` with Indian digit grouping (`12,34,567`), which shops and news sites here use.
+- Verification command: `run.sh --check`, `ctest`, and the 25-site sweep for 2.7b and 2.7c (they can stop a page that ran before)
+- Blocked by: none. 2.7b and 2.7c touch the same compiler files, so one after the other; the rest can run in parallel.
+
+#### Step 2.8: Rendering, the 40 cases left (Size: L, as the S/M steps below)
+51 of 91 cases match Chrome. This replaces the open parts of 2.6d-2.6f, in the order real pages meet them.
+- 2.8a (M) Grid: `grid-areas`, `grid-auto-content`, `grid-dense`, `card-grid`, `minmax-box`, `sizing-keywords`.
+- 2.8b (M) Inline text: `br-wbr`, `vertical-align`, `inline-box`, `overflow-wrap`, `line-clamp`, `justify`, `text-indent`, `pre-tabs`, `inline-flex`.
+- 2.8c (M) Boxes: `border-sides`, `border-radius-sides`, `radius-corners`, `bg-multi`, `border-image`, `img-cover`, `colors`.
+- 2.8d (M) Layers: `transforms`, `group-opacity`, `clip-path`, `filters`, `mask`.
+- 2.8e (M) Page structure: `table`, `sticky-fixed`, `form-controls`, `container-query`, `deep-nesting`, `direction-rtl`.
+- 2.8f (M) Last: `multicol`, `multicol-width`, `subgrid`, `vertical-writing`, `counters`, `first-letter`, `complex-scripts`.
+- Done when: 70 of 91 for the beta (row R8), which 2.8a-2.8c reach if every case in them passes.
+- Verification command: `tools/render-compat/compare.py`
+- Blocked by: none
+
+#### Step 2.9: Developer tools (Size: L, as the S/M steps below)
+Working today: Inspector (edit the page, rules, computed styles, picker), Console, Network, Sources (with
+breakpoints), Media and Storage.
+- 2.9a (L) Breakpoints: `debugger;` and a click on a line number pause the script; step over, into and out; call stack; local variables. The rest of the browser stays usable while a page is paused.
+  As built (2026-12-25, not merged yet): `Debug::Debugger` stops the VM between two instructions; the generator notes
+  where statements start and which variables are in scope (`DebugTable`). A pause is a nested event loop inside the
+  paused script, as for `alert()` (`UI/browser/script_debugger.hpp`): other tabs go on, the paused page runs nothing
+  (`ScriptContext::scriptsHeld`), and closing, reloading or leaving it ends its script first. Pages are debugged only
+  while DevTools is open. Without a breakpoint the VM tests one word per instruction, as it did before for three flags.
+  Checks: `debugger_tests.cpp`, `devtools_debugger_tests.cpp`, `tools/beta-sweep/debugger-pause.sh`,
+  `test/manualtest/devtools_debugger.html`.
+  - **Left over:** variables of a frame in the Console, watch expressions, conditional breakpoints, pausing on
+    exceptions, and the old files of `source/zepraScript/debugger/` that nothing uses.
+- 2.9b (S) Sources: search in a file and in all files, coloured code, pretty-print for minified scripts.
+- 2.9c (S) Network: copy as cURL, keep the log across page loads, slow-connection mode, WebSocket messages.
+- 2.9d (M) Performance: record what scripts, style, layout and paint cost, and show it as a timeline.
+- 2.9e (S) Phone view: a page at a chosen width, height and pixel ratio.
+- 2.9f (M) Memory: what a page holds by type, two moments compared (the engine already has `tools/memprof`).
+- 2.9g (S) Source maps; event listeners of an element; IndexedDB in Storage.
+- 2.9h (XS) Remove `source/devtools/`: an older copy no build uses, with 20 files of build output in git. The owner confirms first.
+- Test seams: the `devtools_*_tests`, manual pages in `test/manualtest/`
+- Blocked by: none. 2.9a comes first; the others can run in parallel, one chat at a time in `devtools_panel.cpp`.
+
+#### Step 2.10: BBC News takes about 2 GB on some loads (Size: S-M, until the cause is known)
+Peak memory was 1.9-2.2 GB in four loads on 2026-12-25 (the same on `main` and with 2.7a), and 425 MB in another.
+Seen too as a 2.4 GB peak in one of three 10-site runs, whose cause was not checked.
+- Acceptance criteria: the cause is named from a `tools/memprof` profile and fixed; ten loads in a row stay under 600 MB.
+- Blocked by: none
+
 ### Phase 3: Speed
 Verified when: on a Release build, each site on the list paints its first content within 3 s and finishes loading within 10 s, measured on this machine's connection (median of 3 runs).
 
@@ -860,7 +919,7 @@ Verified when: exit criterion 5 holds for each beta platform.
 | --- | --- |
 | 0. Beta sweep | script and first report in review (#121); 2 crashes (IRCTC, Netflix), memory far over targets |
 | 1. Crashes and stability | 1.1 in review (#122: IRCTC and Netflix, one cause); 1.2 done: ASan sweep clean on all 25 sites with #123, #125, #126 (`docs/test-reports/2026-12-13-asan-sweep.md`); 1.3 in review (#124); 1.4 GC: 1.4a in review (#127: registry, tracing, dry run; cell list confirmed, `Environment` is never allocated and the async state is `AsyncExecutionContext`); 1.4b done (#128, landed through #129); 1.4c done (#130); 1.4d done (#131); 1.4e done (#132); 1.4e1 done (#134); 1.4e2 done (#135: safepoints in scripts and timer callbacks, destructors in slices, running frames on the native array are roots (a crash the safepoints exposed); 10-site minors median 13.4 → 5.3 ms, p99 300 → 134 ms (goal not met: pinned-cell bursts from native code, and long tasks with no safepoints, i.e. listeners and jobs); probe 99.4 MB; ASan and check-mode sweeps clean); 1.4f done (#136: builtin results, string and BigInt results, iterator states, and the objects `new` builds are collectable; `typeof` makes no string; the native bursts of young pinned cells are gone: 10-site minor median / p95 / p99 6.2 / 19.2 / 51.5 ms, 2 of 148 over 50 ms, RSS with all 10 open 5.8 → 3.5 GB; the slow minor left follows per-frame observer callbacks with no task boundary); 1.4g done (#141, landed through #146: promises, their resolving and combinator functions, async function states and generators are collectable, and running generator and async bodies are roots; 30 rounds of 10k awaits keep 37.8 MB live throughout; 10-site minor median / p95 6.2 / 18.4 ms, 2 of 150 over 50 ms (69 and 268 ms), RSS with all 10 open 3.5 GB; the 268 ms minor still follows the observer callbacks, so 1.4g1 was added); 1.4g1 done (#142, landed through #146: the observer deliverer runs as a task of its own, so every frame is a task boundary; the 268 ms minor is gone, the observer stretch now collects in minors of 5–18 ms; 10-site minor median / p95 6.5 / 17.9 ms, largest 72.6 ms, 2 of 164 over 50 ms, p99 as the sweep reports it 51.1 ms: the goal is missed by the safepoint minors of about 500k mostly dead young cells, whose time is all marking); 1.4h in review (webCore objects and DOM wrappers are collectable; the idle Wikipedia tab goes from 317 to 319 MB in an hour, +0.6 %, where it grew from 346 to 4192 MB before the collector; 10-site minor p99 48.1 and 52.8 ms in two runs, largest 53.0 ms; RSS with all 10 open 3.5 → 3.0 GB, but 3.1 GB after closing them, since a closed tab frees nothing until 1.4i; verify-mode and check-mode sweeps of the 25 sites with ASan are clean); 1.4i next; 1.4i in review: closed pages are freed, RSS after closing 10 sites about 3,080 → 424 and 451 MB (target about 260, not met); 1.4q in review: functions compile on their first call, about 55 MB less with 9 sites open, script time unchanged; 1.4k goal met by 1.4j/1.4p (minor p99 28–31 ms); 1.4o-a in review: free heap pages go back during the session and an idle browser collects what a quiet page dropped (a page that drops 1 GB: 1,219 → 152 MB); 1.4o-b next |
-| 2. Site blockers | on `claude/universal-rendering`: 2.1 (one User-Agent; image requests send an image `Accept` and the page's cookies), 2.2 (`Object(symbol)` is a real wrapper, so core-js keeps the native `Symbol`), 2.6a–2.6c′; second sweep (2026-12-14): no crashes, Reddit and LinkedIn render, Hindi Wikipedia and Bhaskar shape correctly, Bhaskar's and Hindustan Times' images load; Google (captcha), Stack Overflow (Cloudflare check) and DuckDuckGo (duck captcha) still challenge Zepra with the single User-Agent, so their bot checks look at more than the UA; 45 of 91 render-compat cases match Chrome (27 at the start) |
+| 2. Site blockers | on `claude/universal-rendering`: 2.1 (one User-Agent; image requests send an image `Accept` and the page's cookies), 2.2 (`Object(symbol)` is a real wrapper, so core-js keeps the native `Symbol`), 2.6a–2.6c′; second sweep (2026-12-14): no crashes, Reddit and LinkedIn render, Hindi Wikipedia and Bhaskar shape correctly, Bhaskar's and Hindustan Times' images load; Google (captcha), Stack Overflow (Cloudflare check) and DuckDuckGo (duck captcha) still challenge Zepra with the single User-Agent, so their bot checks look at more than the UA; 51 of 91 render-compat cases match Chrome (27 at the start) |
 | 3. Speed | no work of its own; in the 2026-12-22 sweep every site that loads paints within 2.5 s (median of 3 runs), only Hindustan Times takes over 10 s to load |
 | 4. Product polish | Ctrl+Shift+T, cookies by the standard, release notes and guide rewritten; find in page, zoom, full screen, picture-in-picture and Media Source done. YouTube videos stop after about a minute (its server sends no more media) |
 | 5. Packaging and release | .deb and AppImage build and pass `test-packages.sh` (Ubuntu 24.04; the .deb also on Debian 13). Exit checks: `docs/test-reports/2026-12-22-release-sweep.md`. All met except memory: 10 sites 1.2 GB (target 300 MB), 276 MB after closing (target about 260). The pause goal is missed too (p99 266 ms, goal 50). **Since then (2026-12-24):** the 10-site target is 550 MB, and with unloading on two runs gave 489 and 534 MB; 278 and 305 after closing (still over); pauses p99 22 and 21 ms, met since #176. Left: the 7-day freeze with testers, then the owner pushes the tag |
