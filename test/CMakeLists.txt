@@ -429,6 +429,16 @@ if(TARGET webcore)
     endif()
     add_test(NAME DevToolsStorageTests COMMAND devtools_storage_tests)
 
+    # The DevTools debugger: breakpoints, a paused script's stack and variables, and a page that waits
+    add_executable(devtools_debugger_tests devtools_debugger_tests.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/devtools/debugger_view.cpp)
+    target_include_directories(devtools_debugger_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+    target_link_libraries(devtools_debugger_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(devtools_debugger_tests pthread)
+    endif()
+    add_test(NAME DevToolsDebuggerTests COMMAND devtools_debugger_tests)
+
     # The DevTools text field: caret, selection and editing keys over UTF-8 text
     add_executable(devtools_text_field_tests devtools_text_field_tests.cpp
                    ${PROJECT_SOURCE_DIR}/source/integration/devtools/text_field.cpp)

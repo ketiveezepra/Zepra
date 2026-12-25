@@ -111,9 +111,10 @@ const Debugger::ChunkInfo& Debugger::infoFor(const BytecodeChunk& chunk) {
     if (id == lastChunk_) return *lastInfo_;
     auto [it, added] = chunks_.try_emplace(id);
     if (added) {
+        it->second.ignored = !ignored_.empty() && chunk.sourceName().rfind(ignored_, 0) == 0;
         // Without a step only chunks of a source with breakpoints matter
         auto lines = breakpoints_.find(chunk.sourceName());
-        if (step_ != StepMode::None || lines != breakpoints_.end()) {
+        if (!it->second.ignored && (step_ != StepMode::None || lines != breakpoints_.end())) {
             bool any = false;
             std::vector<uint8_t> flags(chunk.code().size(), 0);
             for (const auto& stop : chunk.debugTable().stops()) {
@@ -165,6 +166,12 @@ void Debugger::onInstruction() {
         if (static_cast<Bytecode::Opcode>(chunk.at(at)) == Bytecode::Opcode::OP_CATCH) {
             stepDepth_ = depth;
             step_ = StepMode::StepOver;
+            return;
+        }
+        if (info.ignored) {
+            // Back in the host's code: on to whatever of the page runs next
+            stepDepth_ = depth;
+            step_ = StepMode::StepInto;
             return;
         }
         return pause(Reason::Step, flags & kStop ? at : at > 0 ? at - 1 : 0);

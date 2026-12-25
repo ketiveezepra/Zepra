@@ -309,6 +309,10 @@ static std::vector<WindowAction> g_windowActions;
 /// window.open, location on a WindowProxy, the bars' buttons: run once the script task is over
 static void runQueuedWindowWork() {
     for (JD::OpenedWindows::Pending& open : g_openedWindows.takePending()) {
+        if (scriptPausedIn(open.openerTabId)) {   // its page asked before it was paused: opens once it goes on
+            g_openedWindows.queue(std::move(open));
+            continue;
+        }
         if (open.openerTabId != g_activeTabId || !tabById(open.openerTabId)) continue;
         if (open.url.empty()) openNewTab(ZepraBrowser::UI::kStartPageUrl);
         else openNewTab(open.url, nullptr, open.initiator);
@@ -325,6 +329,7 @@ static void runQueuedWindowWork() {
             case WindowAction::Close: onCloseTab(action.tabId); break;
             case WindowAction::Focus: onSelectTab(action.tabId); break;
             case WindowAction::Navigate:
+                if (afterPausedScript(action.tabId, [action] { g_windowActions.push_back(action); })) break;
                 if (action.tabId == g_activeTabId) {
                     navigateFromPage(action.url, action.initiator);
                 } else {
@@ -402,6 +407,7 @@ static bool confirmLeavingPage() {
     if (jsDialogModalRunning() || !g_scriptContext) return true;
     Tab* tab = activeTab();
     if (!tab || !ZepraBrowser::UA::hasBeenActive(tab->id)) return true;
+    NoScriptPause noPause;   // the caller is halfway through leaving the page
     if (!g_scriptContext->beforeUnloadWantsConfirm()) return true;
     if (!g_scriptContext) return true;   // a handler cannot take the page away, but be sure
     return askUser(JD::Kind::LeavePage, tab->id, g_currentUrl, nullptr, {}).accepted;

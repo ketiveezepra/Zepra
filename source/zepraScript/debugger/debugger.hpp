@@ -96,6 +96,10 @@ public:
     static std::vector<uint32_t> breakableLines(const std::string& source, uint32_t firstLine = 1,
                                                 bool module = false);
 
+    /// Sources whose name starts with `prefix` are the host's own: no
+    /// breakpoint or step stops in them, a step goes on to the page's code
+    void ignoreSources(std::string prefix) { ignored_ = std::move(prefix); forgetChunks(); }
+
     // ---- While paused ----
 
     bool paused() const { return paused_; }
@@ -144,7 +148,10 @@ private:
     std::vector<Position> positions(size_t limit) const;
 
     enum StopFlag : uint8_t { kStop = 1, kBreak = 2 };
-    struct ChunkInfo { std::vector<uint8_t> flags; };   // by code offset; empty: nothing to stop at
+    struct ChunkInfo {
+        std::vector<uint8_t> flags;   // by code offset; empty: nothing to stop at
+        bool ignored = false;         // the host's own code (ignoreSources)
+    };
     const ChunkInfo& infoFor(const Bytecode::BytecodeChunk& chunk);
     void forgetChunks();
     void rearm();
@@ -153,6 +160,7 @@ private:
 
     Runtime::VM* vm_;
     PauseHandler handler_;
+    std::string ignored_;
     std::map<std::string, std::set<uint32_t>> breakpoints_;
     std::unordered_map<uint32_t, ChunkInfo> chunks_;   // by BytecodeChunk::debugId
     uint32_t lastChunk_ = 0;
