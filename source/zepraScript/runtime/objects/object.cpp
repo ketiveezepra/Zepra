@@ -541,11 +541,19 @@ static Object* getStringPrototype() {
     return root->get();
 }
 
+// What a std::string or std::u16string allocated; 0 while its text fits inside it
+template<typename Text>
+static size_t heapBytes(const Text& text) {
+    static const size_t inside = Text().capacity();
+    return text.capacity() > inside ? (text.capacity() + 1) * sizeof(typename Text::value_type) : 0;
+}
+
 String::String(std::string value)
     : Object(ObjectType::String)
     , text_(std::move(value))
 {
     setPrototype(getStringPrototype());
+    gcAddOwned(heapBytes(text_.flat));
 }
 
 
@@ -558,6 +566,11 @@ String::String(const String* left, const String* right)
     ascii_ = left->isAscii() && right->isAscii() ? 1 : 0;
     ropeEdges_ = static_cast<int8_t>((right->endsWithLeadSurrogate() ? 1 : 0) |
                                      (left->startsWithTrailSurrogate() ? 2 : 0));
+}
+
+size_t String::gcOwnedBytes() const {
+    return (rope_ ? 0 : heapBytes(text_.flat)) +
+           (utf16_ ? sizeof(std::u16string) + heapBytes(*utf16_) : 0);
 }
 
 String::~String() {
@@ -617,6 +630,7 @@ void String::flatten() const {
     }
     std::construct_at(&text_.flat, std::move(text));
     rope_ = false;
+    gcAddOwned(heapBytes(text_.flat));
 }
 
 bool String::asciiText(const std::string& text) {
@@ -624,7 +638,10 @@ bool String::asciiText(const std::string& text) {
 }
 
 const std::u16string& String::utf16() const {
-    if (!utf16_) utf16_ = std::make_unique<std::u16string>(Utf16::toUtf16(value()));
+    if (!utf16_) {
+        utf16_ = std::make_unique<std::u16string>(Utf16::toUtf16(value()));
+        gcAddOwned(sizeof(std::u16string) + heapBytes(*utf16_));
+    }
     return *utf16_;
 }
 

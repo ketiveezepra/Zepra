@@ -36,6 +36,8 @@ public:
 
     void slice(size_t begin, size_t end, ArrayBufferObject* target) const;
 
+    size_t gcOwnedBytes() const override { return data_.capacity(); }
+
 private:
     std::vector<uint8_t> data_;
 };

@@ -53,12 +53,26 @@ void CellHeap::link(GCCell* cell, size_t size) {
     cell->gcSize_ = static_cast<uint32_t>(std::min<size_t>(size, UINT32_MAX));
     pushOn(cell, Young);
     ++count_;
-    bytes_ += size;
-    allocatedSince_ += size;
-    allocatedTotal_ += size;
-    allocatedSinceMajor_ += size;
+    countAllocated(cell->gcSize_);
+}
+
+void CellHeap::countAllocated(size_t bytes) {
+    bytes_ += bytes;
+    allocatedSince_ += bytes;
+    allocatedTotal_ += bytes;
+    allocatedSinceMajor_ += bytes;
     if (bytes_ > peakBytes_) peakBytes_ = bytes_;
 }
+
+// Kept in the cell's size, so a sweep takes both away without asking the cell
+void CellHeap::addOwned(const GCCell* cell, size_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto counted = static_cast<uint32_t>(std::min<size_t>(bytes, UINT32_MAX - cell->gcSize_));
+    cell->gcSize_ += counted;
+    countAllocated(counted);
+}
+
+void GCCell::gcAddOwnedSlow(size_t bytes) const { heap_->addOwned(this, bytes); }
 
 void CellHeap::unlink(GCCell* cell) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -154,10 +168,14 @@ void CellHeap::boundary(bool atSafepoint) {
         return;
     }
     if (marking_) {
-        // Minor collections go on while a major marks in steps
+        // Minor collections go on while a major marks in steps. The two are
+        // not one pause, unless the last boundary was a minor too: large
+        // strings fill the nursery at every one, and the major must go on.
         const bool minor = allocatedSince_ >= kNurseryBytes && !needMajor_;
         if (minor) collect(Kind::Minor, atSafepoint);
-        if (marking_ && stepsAtBoundaries_ && !minor) advanceMajor(atSafepoint, kMarkSliceMs);
+        const bool step = !minor || stepSkipped_;
+        stepSkipped_ = !step;
+        if (marking_ && stepsAtBoundaries_ && step) advanceMajor(atSafepoint, kMarkSliceMs);
         return;
     }
     if (allocatedSinceMajor_ >= trigger_) {

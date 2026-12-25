@@ -12,6 +12,7 @@
 #include "runtime/execution/global_object.hpp"
 #include "runtime/execution/vm.hpp"
 #include "builtins/set.hpp"
+#include "builtins/typed_array.hpp"
 #include "builtins/weakmap.hpp"
 #include "runtime/objects/function.hpp"
 #include "heap/heap.hpp"
@@ -509,6 +510,83 @@ TEST_F(GCCellScript, ShortLivedCellsAreFreedBetweenTasks) {
     // tasks until 1.4e2
     EXPECT_LT(heap.peakBytes() - start, heap.triggerBytes() + (32u << 20))
         << "peak " << (heap.peakBytes() >> 20) << " MB from " << (start >> 20) << " MB";
+}
+
+// What a cell owns outside itself counts from when it is made until it is
+// freed: a string's text, also when a rope builds it later, its cached UTF-16
+// form, and an array buffer's data
+TEST(GCFreeing, OwnedTextAndDataCountAsAllocated) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    delete new String("warm-up");
+    heap.collect();
+    const size_t start = heap.bytes();
+    constexpr size_t kText = 1000000;
+    constexpr size_t kSlack = 4096;  // cells, terminators
+    auto expectAdded = [&, last = start](size_t bytes, const char* what) mutable {
+        EXPECT_GE(heap.bytes(), last + bytes) << what;
+        EXPECT_LE(heap.bytes(), last + bytes + kSlack) << what;
+        EXPECT_EQ(heap.bytes() - start, heap.allocatedSinceCollection()) << what;
+        EXPECT_EQ(heap.bytes() - start, heap.allocatedSinceMajor()) << what;
+        last = heap.bytes();
+    };
+
+    new String("short");  // inside the cell
+    expectAdded(0, "a short string");
+    auto* ascii = new String(std::string(kText, 'a'));
+    expectAdded(kText, "a flat string");
+    std::string text(kText / 2, 'b');
+    text.replace(text.size() - 2, 2, "\xC3\xA9");  // in place: it stays as large
+    auto* accented = new String(std::move(text));
+    expectAdded(kText / 2, "a non-ASCII string");
+
+    String* rope = String::concatenate(ascii, accented);
+    expectAdded(0, "a rope");
+    rope->value();
+    expectAdded(kText + kText / 2, "its text");
+    rope->utf16();
+    expectAdded(2 * (kText + kText / 2), "its UTF-16 form");
+    rope->value();
+    rope->utf16();
+    expectAdded(0, "reading them again");
+
+    String byValue(std::string(kText, 'c'));  // no heap knows it
+    expectAdded(0, "a string by value");
+    new Zepra::Builtins::ArrayBufferObject(kText);
+    expectAdded(kText, "an array buffer");
+
+    // A cell its owner destroys takes them away too
+    size_t before = heap.bytes();
+    delete new String(std::string(kText, 'd'));
+    EXPECT_EQ(heap.bytes(), before);
+
+    const size_t counted = heap.bytes() - start;
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).sweptBytes, counted);
+    EXPECT_EQ(heap.bytes(), start);
+}
+
+// A task that makes and drops large strings collects at its safepoints: 720 MB
+// of text in about 4,000 cells
+TEST_F(GCCellScript, LargeDroppedStringsBringCollections) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    if (!heap.safepointsEnabled()) GTEST_SKIP();
+    heap.collect();
+    heap.resetPeakBytes();
+    const size_t start = heap.bytes();
+    run("var piece = 'abcdefghij'.repeat(18000), total = 0;"
+        "for (var i = 0; i < 4000; i++) { var s = piece + i; total += s.charCodeAt(180000); }");
+    EXPECT_GT(vm_.getGlobal("total").asNumber(), 0);
+    EXPECT_LT(heap.peakBytes() - start, heap.triggerBytes() + (64u << 20))
+        << "peak " << (heap.peakBytes() >> 20) << " MB from " << (start >> 20) << " MB";
+
+    // Strings that live through a few collections die old. A nursery full at
+    // every safepoint must not keep the major that frees them from its steps.
+    heap.collect();
+    heap.resetPeakBytes();
+    run("var ring = [];"
+        "for (var i = 0; i < 12000; i++) { var s = piece + i; total += s.charCodeAt(5); ring[i % 100] = s; }");
+    EXPECT_LT(heap.peakBytes() - start, 400u << 20) << "of 2 GB made, 18 MB live";
 }
 
 // =============================================================================

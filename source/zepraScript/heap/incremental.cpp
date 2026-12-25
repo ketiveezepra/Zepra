@@ -43,7 +43,8 @@ void CellHeap::beginMajorLocked() {
     majorSteps_ = 0;
     majorStepMs_ = 0;
     stressSteps_ = 0;
-    majorStartAllocated_ = allocatedSinceMajor_;
+    stepSkipped_ = false;
+    majorStartBytes_ = bytes_;
     allocatedAtStep_ = allocatedTotal_;
     lastStepEndMs_ = 0;
 }
@@ -125,8 +126,9 @@ void CellHeap::advanceMajor(bool atSafepoint, double budgetMs) {
         collect(Kind::Major, atSafepoint);
         return;
     }
-    // The script allocated as much again as brought this major: finish now
-    const bool overrun = allocatedSinceMajor_ - majorStartAllocated_ >= trigger_;
+    // The heap grew by as much again as brought this major: finish now. (Not
+    // by what was allocated: minors free large strings as fast as they come.)
+    const bool overrun = bytes_ >= majorStartBytes_ + trigger_;
     if (!overrun && nowMs() - lastStepEndMs_ < budgetMs &&
         allocatedTotal_ - allocatedAtStep_ < kMarkStepBytes) {
         return;

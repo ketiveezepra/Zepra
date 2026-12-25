@@ -91,6 +91,8 @@ public:
     static CellHeap& current();
 
     size_t cellCount() const;
+    /// Live cells and what they own outside themselves (GCCell::gcOwnedBytes);
+    /// so do all the byte counts and triggers below
     size_t bytes() const;
     /// Whether `cell` is a live cell of this heap. It compares addresses
     /// only, never reading `cell`, so it may be given one already freed;
@@ -362,6 +364,8 @@ private:
     enum List : uint8_t { Young = 0, Old = 1, kLists = 2 };
 
     void link(GCCell* cell, size_t size);
+    void addOwned(const GCCell* cell, size_t bytes);
+    void countAllocated(size_t bytes);
     void unlink(GCCell* cell);
     void pushOn(GCCell* cell, List list);
     void takeOff(GCCell* cell);
@@ -410,7 +414,8 @@ private:
     Tracer major_;               // its worklist lasts between steps
     size_t majorSteps_ = 0;
     double majorStepMs_ = 0;
-    size_t majorStartAllocated_ = 0;
+    bool stepSkipped_ = false;   // the last boundary ran a minor instead of a step
+    size_t majorStartBytes_ = 0;
     size_t allocatedAtStep_ = 0;
     double lastStepEndMs_ = 0;
     unsigned stressSteps_ = 0;
