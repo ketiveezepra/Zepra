@@ -21,6 +21,7 @@
 #include <iostream>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <unordered_set>
 
@@ -260,6 +261,106 @@ static std::string trimGridText(const std::string& s) {
 static bool isGridIdent(const std::string& s) {
     if (s.empty() || s == "auto" || s.rfind("span", 0) == 0) return false;
     return !(std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '-' || s[0] == '+');
+}
+
+// rem in a grid track list becomes px (computed values are absolute, and
+// layout does not know the root's font size). Strings and [line names] stay
+static std::string absoluteGridTracks(const std::string& text, float rootFontSize) {
+    std::string out;
+    auto identifier = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-'; };
+    for (size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        if (c == '"' || c == '\'' || c == '[') {
+            const size_t end = std::min(text.find(c == '[' ? ']' : c, i + 1), text.size() - 1);
+            out.append(text, i, end + 1 - i);
+            i = end + 1;
+            continue;
+        }
+        const bool digit = std::isdigit(static_cast<unsigned char>(c)) || c == '.';
+        if (digit && (i == 0 || !identifier(text[i - 1]) || text[i - 1] == '-')) {
+            char* after = nullptr;
+            const float value = std::strtof(text.c_str() + i, &after);
+            const size_t end = static_cast<size_t>(after - text.c_str());
+            if (end > i && lowerAscii(text.substr(end, 3)) == "rem" && (end + 3 >= text.size() || !identifier(text[end + 3]))) {
+                char px[32];
+                std::snprintf(px, sizeof px, "%gpx", value * rootFontSize);
+                out += px;
+                i = end + 3;
+                continue;
+            }
+            if (end > i) {
+                out.append(text, i, end - i);
+                i = end;
+                continue;
+            }
+        }
+        out += c;
+        i++;
+    }
+    return out;
+}
+
+// Splits a grid shorthand at its "/", outside strings and brackets; false
+// without one
+static bool splitGridSlash(const std::string& value, std::string& before, std::string& after) {
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (quote) { if (c == quote) quote = 0; continue; }
+        if (c == '"' || c == '\'') quote = c;
+        else if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') depth--;
+        else if (c == '/' && depth == 0) {
+            before = trimGridText(value.substr(0, i));
+            after = trimGridText(value.substr(i + 1));
+            return true;
+        }
+    }
+    before = trimGridText(value);
+    after.clear();
+    return false;
+}
+
+// The strings form of grid-template (CSS Grid 1 §7.4): [names]? "areas"
+// <row size>? [names]? ...; a row without a size is auto
+static void splitGridStrings(const std::string& head, std::string& areas, std::string& rows) {
+    areas.clear();
+    rows.clear();
+    bool open = false;  // the last string still has no row size
+    auto closeRow = [&] {
+        if (open) rows += "auto ";
+        open = false;
+    };
+    for (size_t i = 0; i < head.size();) {
+        const char c = head[i];
+        if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+        size_t end = i;
+        if (c == '"' || c == '\'') {
+            closeRow();
+            end = std::min(head.find(c, i + 1), head.size() - 1) + 1;
+            areas += head.substr(i, end - i) + " ";
+            open = true;
+        } else if (c == '[') {
+            closeRow();
+            end = std::min(head.find(']', i), head.size() - 1) + 1;
+            rows += head.substr(i, end - i) + " ";
+        } else {
+            int depth = 0;
+            for (; end < head.size(); ++end) {
+                const char d = head[end];
+                if (d == '(') depth++;
+                else if (d == ')') depth--;
+                else if (depth == 0 && (std::isspace(static_cast<unsigned char>(d)) || d == '"' || d == '\'' || d == '[')) break;
+            }
+            rows += head.substr(i, end - i) + " ";
+            open = false;
+        }
+        i = end;
+    }
+    closeRow();
+    areas = trimGridText(areas);
+    rows = trimGridText(rows);
 }
 
 // grid-row / grid-column: <start> [/ <end>]; a lone name is also the end
@@ -1775,47 +1876,55 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // =====================================================================
     // Grid
     // =====================================================================
-    else if (property == "grid-template-columns") { style.gridTemplateColumns = value; }
-    else if (property == "grid-template-rows") { style.gridTemplateRows = value; }
+    else if (property == "grid-template-columns") { style.gridTemplateColumns = absoluteGridTracks(value, rootFontSize_); }
+    else if (property == "grid-template-rows") { style.gridTemplateRows = absoluteGridTracks(value, rootFontSize_); }
     else if (property == "grid-template-areas") { style.gridTemplateAreas = value; }
     else if (property == "grid-template" || property == "grid") {
-        // <rows> / <columns> (the area-string form keeps only its tracks)
-        if (value == "none") {
-            style.gridTemplateRows = style.gridTemplateColumns = style.gridTemplateAreas = "";
-        } else if (value.find('"') == std::string::npos && value.find('\'') == std::string::npos) {
-            auto slash = value.find('/');
-            if (slash != std::string::npos) {
-                style.gridTemplateRows = trimGridText(value.substr(0, slash));
-                style.gridTemplateColumns = trimGridText(value.substr(slash + 1));
+        // none | <rows> / <columns> | [ "areas" <row size>? ]+ [ / <columns> ]?,
+        // and for grid also auto-flow on either side of the slash (§7.4, §7.8)
+        std::string rows, columns, areas, autoRows, autoColumns;
+        const bool slash = splitGridSlash(value, rows, columns);
+        bool flowColumn = false, dense = false, valid = slash;
+        // "auto-flow dense? <tracks>?": true when this side has it
+        auto autoFlow = [&](std::string& side, std::string& tracks) {
+            std::istringstream words(side);
+            std::string word, rest;
+            bool flow = false, packed = false;
+            while (words >> word) {
+                if (word == "auto-flow") flow = true;
+                else if (word == "dense") packed = true;
+                else rest += word + " ";
             }
-        } else {
-            // "a a" 40px "b c" 1fr / 1fr 2fr: areas, row sizes after each string
-            std::string areas, rows;
-            auto slash = value.rfind('/');
-            std::string head = slash != std::string::npos && slash > value.rfind('"') ? value.substr(0, slash) : value;
-            size_t i = 0;
-            while (i < head.size()) {
-                char q = head[i];
-                if (q == '"' || q == '\'') {
-                    size_t end = head.find(q, i + 1);
-                    if (end == std::string::npos) break;
-                    areas += head.substr(i, end - i + 1) + " ";
-                    i = end + 1;
-                    size_t next = head.find_first_of("\"'", i);
-                    std::string size = trimGridText(head.substr(i, next == std::string::npos ? std::string::npos : next - i));
-                    rows += (size.empty() ? "auto" : size) + " ";
-                    i = next == std::string::npos ? head.size() : next;
-                } else {
-                    ++i;
-                }
+            if (!flow) return false;
+            dense = packed;
+            tracks = trimGridText(rest);
+            side.clear();
+            return true;
+        };
+        if (rows.find_first_of("\"'") != std::string::npos) {
+            const std::string head = rows;
+            splitGridStrings(head, areas, rows);
+            valid = true;
+        } else if (value == "none") {
+            rows.clear();
+            valid = true;
+        } else if (property == "grid" && !autoFlow(rows, autoRows)) {
+            flowColumn = autoFlow(columns, autoColumns);
+        }
+        if (valid) {
+            style.gridTemplateRows = absoluteGridTracks(rows, rootFontSize_);
+            style.gridTemplateColumns = absoluteGridTracks(columns, rootFontSize_);
+            style.gridTemplateAreas = areas;
+            if (property == "grid") {
+                style.gridAutoRows = absoluteGridTracks(autoRows, rootFontSize_);
+                style.gridAutoColumns = absoluteGridTracks(autoColumns, rootFontSize_);
+                style.gridAutoFlowColumn = flowColumn;
+                style.gridAutoFlowDense = dense;
             }
-            style.gridTemplateAreas = trimGridText(areas);
-            style.gridTemplateRows = trimGridText(rows);
-            if (head.size() < value.size()) style.gridTemplateColumns = trimGridText(value.substr(head.size() + 1));
         }
     }
-    else if (property == "grid-auto-columns") { style.gridAutoColumns = value; }
-    else if (property == "grid-auto-rows") { style.gridAutoRows = value; }
+    else if (property == "grid-auto-columns") { style.gridAutoColumns = absoluteGridTracks(value, rootFontSize_); }
+    else if (property == "grid-auto-rows") { style.gridAutoRows = absoluteGridTracks(value, rootFontSize_); }
     else if (property == "grid-auto-flow") {
         style.gridAutoFlowColumn = value.find("column") != std::string::npos;
         style.gridAutoFlowDense = value.find("dense") != std::string::npos;

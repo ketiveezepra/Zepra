@@ -359,6 +359,9 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
         float h;
         imageSize(box, 0, minW, h);
         maxW = minW;
+        // Compressible (CSS Sizing 3 §5.2.2): a percentage width or max-width
+        // lets it shrink with its container, so it does not hold that open
+        if (box.cssWidth.isPercent() || box.cssMaxWidth.isPercent()) minW = edges;
     } else if (box.isInput || box.isSelect) {
         float w = fixedBorderBoxWidth(box, box.cssWidth);
         minW = maxW = w < 0 ? box.width : w;

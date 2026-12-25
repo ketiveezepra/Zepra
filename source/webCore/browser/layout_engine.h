@@ -327,7 +327,7 @@ struct LayoutBox {
     std::string gridTemplateColumns, gridTemplateRows, gridTemplateAreas;
     std::string gridAutoColumns, gridAutoRows;
     bool gridAutoFlowColumn = false;  // grid-auto-flow: column
-    bool gridAutoFlowDense = false;   // dense (placed like sparse for now)
+    bool gridAutoFlowDense = false;   // dense: items go back to fill holes
     int justifyItems = 0;             // 0=stretch (normal), 1=start, 2=end, 3=center
 
     // Grid item properties: grid-row/column-start/end as CSS text
