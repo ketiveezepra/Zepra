@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "bidi.h"
 #include "layout_flow.h"
 
 #include <functional>
@@ -48,6 +49,7 @@ private:
         float space = 0;           // collapsible space before it, dropped at a line start
         bool breakBefore = false;  // a line may end before it
         bool tab = false;          // a preserved tab: as wide as to the next tab stop
+        BidiClass bidi = BidiClass::Neutral;  // its direction, where the block mixes them
         float hang = 0;            // of its width: preserved spaces that may stick out of the line's end
     };
     struct Inline {                // an inline box with content
@@ -63,6 +65,8 @@ private:
     struct Placed {                // a piece on the current line
         Piece piece;
         float x;                   // from the line's start
+        bool rtl = false;          // ordered right to left
+        float spaceLeft = 0, spaceRight = 0;  // of the space before it, what ended up on each side
     };
     struct Run {                   // a text run, with its lines in the container's border box
         LayoutBox* box;
@@ -84,6 +88,9 @@ private:
     /// `last`: a forced break or the end of the content follows
     void endLine(bool last);
     void justifyLine();
+    /// Puts the line's pieces in visual order (UAX #9)
+    void reorderLine();
+    void pushWord(Piece word);
     void place(const Piece& piece, bool dropSpace);
     void placeSplit(Piece piece);
     void layoutBlockChild(LayoutBox& box, int parent);
@@ -118,6 +125,8 @@ private:
     int lineCount_ = 0;
     float indent_ = 0;               // text-indent, of the first line
     bool firstLine_ = true;
+    bool bidi_ = false;              // the block's lines may need reordering
+    bool afterMarker_ = false;       // nothing since a marker inside: white space collapses away
     float extraSpace_ = 0;           // what justifying adds to each space of the current line
 };
 

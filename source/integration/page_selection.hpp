@@ -30,6 +30,7 @@ struct Run {
     float x = 0, y = 0, w = 0, h = 0;   // its line box on screen
     float fontSize = 16;
     float wordSpacing = 0;              // what justifying adds to each space
+    bool spaceBefore = false;           // white space of the text before it, on the same line
     int newlines = 0;                   // preserved newlines (white-space: pre) right before it
 };
 

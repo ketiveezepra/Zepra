@@ -12,7 +12,7 @@ in baseline.txt fails. Needs Xvfb, google-chrome (or --chrome PATH) and Pillow.
 import argparse, functools, http.server, json, os, re, shutil, signal, subprocess, sys
 import tempfile, threading, time
 from pathlib import Path
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 
 HERE = Path(__file__).resolve().parent
 CASES = HERE / "cases"
@@ -23,6 +23,10 @@ TEXT_TOLERANCE = 3.0          # px, pages whose boxes are sized by glyphs
 PIXEL_DELTA = 48              # a channel further off than this is a different pixel
 PIXEL_SHARE = 0.012           # of the case's area (antialiased edges stay below it)
 TEXT_PIXEL_SHARE = 0.06       # the two browsers rasterise glyphs differently
+STRAY_BLUR = 1.5              # px: evens out how each browser antialiases a glyph
+STRAY_REACH = 2               # px: glyphs move less than this between the two
+STRAY_DELTA = 48              # a channel further off than this is another colour
+STRAY_PIXELS = 34             # a missing 5 px bullet leaves 37, the worst good case 31
 
 
 def start_xvfb():
@@ -91,6 +95,23 @@ def origin(img):
     return None
 
 
+def stray_pixels(a, b):
+    """A mask of what one frame shows and the other has nowhere near: pixels
+    whose colour, in slightly blurred frames, isn't within STRAY_REACH px of
+    the same place in the other. Glyphs rasterised differently leave next to none; a bullet, a
+    shadow or a line that is missing, or is another colour, leaves its shape."""
+    a, b = (im.filter(ImageFilter.GaussianBlur(STRAY_BLUR)) for im in (a, b))
+    mask = Image.new("L", a.size, 0)
+    for one, other in ((a, b), (b, a)):
+        nearest = Image.new("L", a.size, 255)
+        for dx in range(-STRAY_REACH, STRAY_REACH + 1):
+            for dy in range(-STRAY_REACH, STRAY_REACH + 1):
+                off = functools.reduce(ImageChops.lighter, ImageChops.difference(one, ImageChops.offset(other, dx, dy)).split())
+                nearest = ImageChops.darker(nearest, off)
+        mask = ImageChops.lighter(mask, nearest.point(lambda v: 255 if v > STRAY_DELTA else 0))
+    return mask
+
+
 def geometry_diff(z, c, tol):
     out = []
     if len(z["m"]) != len(c["m"]):
@@ -112,7 +133,7 @@ def main():
     if not os.access(a.bin, os.X_OK): sys.exit(f"compare.py: no browser at {a.bin}")
     out = Path(a.out or tempfile.mkdtemp(prefix="render-compat-out-")); out.mkdir(parents=True, exist_ok=True)
 
-    results, rows = {}, []
+    results, rows, strays = {}, [], {}
     srv = serve(results); base = f"http://127.0.0.1:{srv.server_port}"
     xvfb, display = start_xvfb()
     try:
@@ -145,6 +166,13 @@ def main():
                     share = mask.histogram()[255] / (CASE_W * CASE_H)
                     if share > (TEXT_PIXEL_SHARE if text else PIXEL_SHARE):
                         why.append(f"{share:.1%} of pixels differ")
+                    if text:
+                        stray = stray_pixels(za, ca)
+                        count = stray.histogram()[255]
+                        strays[f"{area}.{name}"] = count
+                        if count > STRAY_PIXELS:
+                            why.append(f"{count} px of something only one of them paints")
+                            mask = Image.merge("RGB", (mask, ImageChops.subtract(mask, stray), ImageChops.subtract(mask, stray)))
                     if why:
                         strip = Image.new("RGB", (CASE_W * 3 + 20, CASE_H), "#888")
                         for k, im in enumerate((za, ca, mask.convert("RGB"))): strip.paste(im, (k * (CASE_W + 10), 0))
@@ -159,9 +187,10 @@ def main():
     seen = {f"{r[0]}.{r[1]}" for r in rows}
     lost = sorted((want & seen) - good)
     lines = [f"# Render comparison with Chrome: {len(good)} of {len(rows)} cases match", "",
-             "| Case | Result | Pixels off |", "| :-- | :-- | --: |"]
+             "| Case | Result | Pixels off | Stray px |", "| :-- | :-- | --: | --: |"]
     for area, name, why, share in rows:
-        lines.append(f"| {area}.{name} | {'match' if not why else '; '.join(why)[:400]} | {share:.1%} |")
+        lines.append(f"| {area}.{name} | {'match' if not why else '; '.join(why)[:400]} | {share:.1%} | "
+                     f"{strays.get(f'{area}.{name}', '')} |")
     (out / "report.md").write_text("\n".join(lines) + "\n")
     if a.update_baseline and not (a.only or a.case): BASELINE.write_text("\n".join(sorted(good)) + "\n")
     print(f"{len(good)}/{len(rows)} cases match; report: {out}/report.md")

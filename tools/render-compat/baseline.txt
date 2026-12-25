@@ -25,6 +25,7 @@ flex-grid.grid-named-lines
 layout.abs-centering
 layout.aspect-ratio
 layout.contents
+layout.direction-rtl
 layout.floats
 layout.inline-block
 layout.margin-collapse

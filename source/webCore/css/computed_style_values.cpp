@@ -336,7 +336,40 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     // The resolved value: normal, else px (CSSOM resolves numbers too)
     add("line-height", s.lineHeightNormal ? std::string("normal") : formatComputedNumber(s.usedLineHeight()) + "px");
     add("text-align", textAlignStr(s.textAlign));
-    if (everything || !s.textDecoration.empty()) add("text-decoration", s.textDecoration);
+    {
+        static const char* kStyles[] = {"solid", "double", "dotted", "dashed", "wavy"};
+        const std::string line = s.textDecoration.empty() ? "none" : s.textDecoration;
+        const std::string lineStyle = kStyles[(int)s.textDecorationStyle];
+        const std::string lineColor = colorStr(s.textDecorationCurrentColor ? s.color : s.textDecorationColor);
+        const std::string thickness = lengthStr(s.textDecorationThickness);
+        // The shorthand leaves out the parts that are initial
+        std::string all = line;
+        if (thickness != "auto") all += " " + thickness;
+        if (s.textDecorationStyle != TextDecorationStyle::Solid) all += " " + lineStyle;
+        if (!s.textDecorationCurrentColor) all += " " + lineColor;
+        add("text-decoration", all);
+        add("text-decoration-line", line);
+        add("text-decoration-style", lineStyle);
+        add("text-decoration-color", lineColor);
+        add("text-decoration-thickness", thickness);
+    }
+    add("text-underline-offset", lengthStr(s.textUnderlineOffset));
+    add("text-shadow", s.textShadow.empty() ? "none" : s.textShadow);
+    {
+        static const char* kCaps[] = {"normal", "small-caps", "all-small-caps", "petite-caps", "all-petite-caps",
+                                      "unicase", "titling-caps"};
+        add("font-variant", kCaps[(int)s.fontCaps]);
+        add("font-variant-caps", kCaps[(int)s.fontCaps]);
+    }
+    add("direction", s.rtl ? "rtl" : "ltr");
+    {
+        const std::string image = s.listStyleImage.empty() ? "none" : s.listStyleImage;
+        const std::string position = s.listStyleInside ? "inside" : "outside";
+        add("list-style", position + " " + image + " " + s.listStyleType);
+        add("list-style-type", s.listStyleType);
+        add("list-style-position", position);
+        add("list-style-image", image);
+    }
     if (everything || !s.textTransform.empty()) add("text-transform", s.textTransform);
     if (everything || s.letterSpacing != 0) add("letter-spacing", formatComputedNumber(s.letterSpacing) + "px");
     add("white-space", s.whiteSpace);

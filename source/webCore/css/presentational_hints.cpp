@@ -300,6 +300,19 @@ std::string presentationalHintStyle(const DOMElement* el) {
     } else if (tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" ||
                tag == "h4" || tag == "h5" || tag == "h6") {
         if (readAttr(el, "align", v)) addTextAlign(w, v);
+    } else if (tag == "ol" || tag == "ul" || tag == "li") {
+        // type (HTML Rendering §15.3.8): 1, a, A, i, I by case, the bullets
+        // in any case
+        if (readAttr(el, "type", v)) {
+            const std::string t = trim(v), l = toLower(t);
+            if (tag != "ul") {
+                static const char* kNumbers[][2] = {{"1", "decimal"}, {"a", "lower-alpha"}, {"A", "upper-alpha"},
+                                                    {"i", "lower-roman"}, {"I", "upper-roman"}};
+                for (auto& number : kNumbers)
+                    if (t == number[0]) w.add("list-style-type", number[1]);
+            }
+            if (tag != "ol" && (l == "none" || l == "disc" || l == "circle" || l == "square")) w.add("list-style-type", l);
+        }
     } else if (tag == "font") {
         if (readAttr(el, "color", v)) w.color("color", v);
         if (readAttr(el, "face", v) && !trim(v).empty()) w.add("font-family", trim(v));
