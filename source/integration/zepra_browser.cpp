@@ -3022,6 +3022,7 @@ static LayoutBox* wrapInAnonymousBox(LayoutBox* parent, std::list<LayoutBox>::it
     box.fontFamily = parent->fontFamily;
     box.fontWeight = parent->fontWeight;
     box.textAlign = parent->textAlign;
+    box.textIndent = parent->textIndent;
     box.alignChildren = parent->alignChildren;
     if (type == LayoutType::Table && style && !style->borderCollapse) {
         box.borderSpacingH = style->borderSpacingH;
@@ -3110,8 +3111,22 @@ static float aspectRatioOf(const std::string& value, bool replaced) {
     return w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h) ? w / h : 0;
 }
 
-// Where the box's text may break (white-space, overflow-wrap, word-break)
+// text-align as the layout numbers it: 0 left, 1 center, 2 right, 3 justify
+static int textAlignOf(const CSSComputedStyle& style) {
+    switch (style.textAlign) {
+        case TextAlign::Center: return 1;
+        case TextAlign::Right: return 2;
+        case TextAlign::Justify: return 3;
+        default: return 0;
+    }
+}
+
+// Where the box's text may break, and what of its white space is kept
+// (white-space, overflow-wrap, word-break, tab-size)
 static void setWrapping(LayoutBox* box, const CSSComputedStyle& style) {
+    box->preserveSpaces = style.whiteSpace == "pre" || style.whiteSpace == "pre-wrap" ? 1
+                        : style.whiteSpace == "break-spaces" ? 2 : 0;
+    box->tabSize = style.tabSize;
     box->noWrap = style.whiteSpace == "nowrap" || style.whiteSpace == "pre";
     box->wordBreak = style.wordBreak == "break-all" ? 2
                    : style.wordBreak == "break-word" || style.overflowWrap != "normal" ? 1 : 0;
@@ -3174,6 +3189,12 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     setWrapping(box, style);
     setInlineAlign(box, style);
     box->flowRoot = style.flowRoot;
+    if (style.textIndent.value != 0 || style.textIndent.pxOffset != 0 || style.textIndent.math)
+        box->textIndent = cssToLayout(style.textIndent);
+    box->lineClamp = style.lineClamp;
+    // (of two values, the second is for the line's end)
+    box->textOverflowEllipsis = style.textOverflow.size() >= 8 &&
+                                style.textOverflow.compare(style.textOverflow.size() - 8, 8, "ellipsis") == 0;
 
     // Padding
     box->paddingTop = style.paddingTop.value;
@@ -3249,9 +3270,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->clearType = style.cssClear;
     
     // Text alignment
-    if (style.textAlign == TextAlign::Center) box->textAlign = 1;
-    else if (style.textAlign == TextAlign::Right) box->textAlign = 2;
-    else box->textAlign = 0;
+    box->textAlign = textAlignOf(style);
     
     // Display type overrides
     if (style.display == DisplayValue::Flex || style.display == DisplayValue::InlineFlex) {
@@ -3581,8 +3600,9 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     run->textDecoration = box->textDecoration;
     run->letterSpacing = box->letterSpacing;
     run->noWrap = true;
-    if (ps->textAlign == TextAlign::Center) box->textAlign = run->textAlign = 1;
-    else if (ps->textAlign == TextAlign::Right) box->textAlign = run->textAlign = 2;
+    run->preserveSpaces = box->preserveSpaces;
+    run->tabSize = box->tabSize;
+    run->textAlign = box->textAlign;
 }
 
 // Recursively build LayoutBox tree directly from DOM (Firefox pattern)
@@ -3664,15 +3684,26 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             // TEXT NODE → Create LayoutBox directly
             std::string text = textNode->data();
             
-            // Normalize whitespace. white-space: pre, pre-wrap and pre-line
-            // keep the newlines (as '\n', which the layout breaks lines at)
-            // and collapse the spaces around them (pre-line's rule; pre's
-            // spaces are collapsed too, which is approximate)
-            bool keepNewlines = style && (style->whiteSpace == "pre-line" || style->whiteSpace == "pre-wrap" ||
-                                          style->whiteSpace == "pre");
+            // White space (CSS Text 3 §4.1.1): pre, pre-wrap and break-spaces
+            // keep all of it, pre-line only the newlines (as '\n', which the
+            // layout breaks lines at), without the spaces around them.
+            // Where text would be an item or a table part of its own, white
+            // space alone makes no box whatever its white-space
+            const bool whiteSpaceOnly = text.find_first_not_of(" \t\n\r\f") == std::string::npos;
+            const bool noSpaceBoxes = parentBox->type == LayoutType::Flex || parentBox->type == LayoutType::Grid ||
+                                      parentBox->type == LayoutType::Table || parentBox->type == LayoutType::TableRow ||
+                                      parentBox->type == LayoutType::TableRowGroup;
+            const bool keep = style && !(whiteSpaceOnly && noSpaceBoxes);
+            const bool keepSpaces = keep && (style->whiteSpace == "pre" || style->whiteSpace == "pre-wrap" ||
+                                             style->whiteSpace == "break-spaces");
+            const bool keepNewlines = keep && style->whiteSpace == "pre-line";
             std::string normalized;
             bool lastSpace = true;
             for (char c : text) {
+                if (keepSpaces) {
+                    if (c != '\r') normalized += c;
+                    continue;
+                }
                 if (c == '\n' && keepNewlines) {
                     while (!normalized.empty() && normalized.back() == ' ') normalized.pop_back();
                     normalized += '\n';
@@ -3683,17 +3714,14 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     normalized += c; lastSpace = false;
                 }
             }
-            // A newline at either end is a line break against nothing
-            while (!normalized.empty() && normalized.back() == '\n') normalized.pop_back();
-            while (!normalized.empty() && normalized.front() == '\n') normalized.erase(normalized.begin());
             // White space at either end collapses into one space between this
             // run and its neighbours on the line (CSS Text 3 §4.1.1); the
             // inline layout adds that space's width
             auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
-            bool leadingSpace = !text.empty() && isSpace(text.front());
-            bool trailingSpace = !normalized.empty() && normalized.back() == ' ';
-            if (!normalized.empty() && normalized.back() == ' ') normalized.pop_back();
-            if (!normalized.empty() && normalized.front() == ' ') normalized = normalized.substr(1);
+            bool leadingSpace = !keepSpaces && !text.empty() && isSpace(text.front()) &&
+                                (normalized.empty() || normalized.front() != '\n');
+            bool trailingSpace = !keepSpaces && !normalized.empty() && normalized.back() == ' ';
+            if (trailingSpace) normalized.pop_back();
             
             // Every text node is page text: <script>, <style> and the like
             // never get here, so nothing is guessed away by its content
@@ -3765,9 +3793,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
 #pragma pop_macro("None")
                 
                 // Text alignment (inherited from parent)
-                if (style->textAlign == TextAlign::Center) box->textAlign = 1;
-                else if (style->textAlign == TextAlign::Right) box->textAlign = 2;
-                else box->textAlign = 0;
+                box->textAlign = textAlignOf(*style);
             }
             
             // Link styling
@@ -4889,6 +4915,12 @@ void text(const std::string& str, float x, float y, uint32_t c, float size = 14.
     }
 }
 
+// A page box's font metrics for layout (setFontMetricsCallback)
+static bool layoutFontMetrics(const LayoutBox& box, float& ascent, float& descent, float& lineGap) {
+    auto* font = fontFor(box.fontSize, &box);
+    return font && font->verticalMetrics(box.fontSize, ascent, descent, lineGap);
+}
+
 float textWidth(const std::string& str, float size = 14.0f, const LayoutBox* style = nullptr) {
     auto* font = fontFor(size, style);
     if (font) return font->measureText(str, style ? style->letterSpacing : 0, style ? style->wordSpacing : 0);
@@ -5165,6 +5197,7 @@ static void initLayoutEngine() {
         [](float x, float y, float w, float h) { g_nxGpu.pushClip(zoomed(x, y, w, h)); },
         [] { g_nxGpu.popClip(); });
     ZepraBrowser::setCanvasPaintCallback(layout_gfx_canvas);
+    ZepraBrowser::setFontMetricsCallback(layoutFontMetrics);
     ZepraBrowser::setPolygonCallback([](const float* xy, int count, uint32_t color, uint8_t alpha) {
         std::vector<NXRender::Point> points;
         points.reserve((size_t)count);

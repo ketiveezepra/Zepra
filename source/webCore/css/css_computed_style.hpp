@@ -449,6 +449,15 @@ public:
     std::string whiteSpace = "normal";
     std::string overflowWrap = "normal";  ///< inherited (word-wrap is its old name)
     std::string wordBreak = "normal";     ///< inherited
+    CSSLength textIndent;                 ///< inherited: px, or a percentage of the block's own content width
+    float tabSize = 8;                    ///< inherited: in spaces, or px below 0 (-32 is 32px)
+    /// display: -webkit-box or -webkit-inline-box (Compatibility §4.2; the
+    /// display is Flex or InlineFlex), its -webkit-box-orient, and
+    /// -webkit-line-clamp (0: none). Once computed, lineClamp is only set
+    /// on a vertical -webkit-box, which is then a block container
+    bool webkitBox = false;
+    bool webkitBoxVertical = false;
+    int lineClamp = 0;
     bool flowRoot = false;                ///< display: flow-root (display is Block)
     std::string verticalAlign = "baseline";
 

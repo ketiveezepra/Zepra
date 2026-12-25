@@ -144,6 +144,7 @@ private:
     InsertionMode originalMode_ = InsertionMode::Initial; // saved for text mode
     bool quirksMode_ = false;
     bool framesetOk_ = true;
+    bool skipNextNewline_ = false;  // right after <pre>, <listing>
     bool scriptingEnabled_ = false; // see setScriptingEnabled
     bool fosterParenting_ = false;
 

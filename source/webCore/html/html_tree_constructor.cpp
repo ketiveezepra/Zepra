@@ -137,6 +137,7 @@ void HTML5TreeConstructor::beginIncremental(const std::string& input, DOMDocumen
     pendingTextNode_ = nullptr;
     pendingText_.clear();
     framesetOk_ = true;
+    skipNextNewline_ = false;
     quirksMode_ = false;
     scriptingEnabled_ = true;  // a page's own parse: its scripts run
     pausedScript_ = nullptr;
@@ -188,6 +189,13 @@ std::vector<DOMElement*> HTML5TreeConstructor::referencedElements() const {
 void HTML5TreeConstructor::processToken(HTML5Token tok) {
     // Only character tokens add to the text being gathered
     if (tok.type != HTML5TokenType::Character) flushPendingText();
+    // A newline right after <pre> or <listing> is dropped (HTML §13.2.6.4.7)
+    const bool skipNewline = skipNextNewline_;
+    skipNextNewline_ = false;
+    if (skipNewline && tok.type == HTML5TokenType::Character && !tok.data.empty() && tok.data[0] == '\n') {
+        tok.data.erase(0, 1);
+        if (tok.data.empty()) return;
+    }
     switch (mode_) {
     case InsertionMode::Initial:           processInitial(tok); break;
     case InsertionMode::BeforeHTML:        processBeforeHTML(tok); break;
@@ -1072,6 +1080,7 @@ void HTML5TreeConstructor::inBodyStartTag(HTML5Token& tok) {
         closePElement();
         insertElementForToken(tok);
         framesetOk_ = false;
+        skipNextNewline_ = true;
         return;
     }
 

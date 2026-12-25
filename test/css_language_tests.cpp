@@ -331,3 +331,36 @@ TEST(GridShorthands, RemInTrackListsFollowsTheRoot) {
                 "html { font-size: 10px } #a { grid-template-columns: [w1rem] 12rem minmax(1.5rem, 1fr) }");
     EXPECT_EQ(d.style("a")->gridTemplateColumns, "[w1rem] 120px minmax(15px, 1fr)");
 }
+
+TEST(TextProperties, IndentAndTabSizeInheritAsComputed) {
+    StyledDoc d("<!doctype html><div id=a><p id=b></p></div><div id=c><p id=e></p></div>",
+                "#a { font-size: 20px; text-indent: 2em; tab-size: 4 } #b { font-size: 10px }"
+                "#c { text-indent: 10%; tab-size: 32px } #e { text-indent: 1em hanging; tab-size: -1 }");
+    EXPECT_FLOAT_EQ(d.style("b")->textIndent.value, 40);
+    EXPECT_FLOAT_EQ(d.style("b")->tabSize, 4);
+    EXPECT_TRUE(d.style("e")->textIndent.isPercent());  // the invalid values change nothing
+    EXPECT_FLOAT_EQ(d.style("e")->tabSize, -32);
+}
+
+TEST(LegacyBox, LineClampNeedsAVerticalBox) {
+    const std::string clamp = "display: -webkit-box; -webkit-line-clamp: 3; ";
+    StyledDoc d("<!doctype html><span id=a></span><div id=b></div><div id=c></div><div id=e></div>",
+                "#a { " + clamp + "-webkit-box-orient: vertical } #b { " + clamp + "}"
+                "#c { " + clamp + "-webkit-box-orient: vertical; display: block }"
+                "#e { display: -webkit-box; -webkit-box-orient: vertical; display: no-such-display }");
+    EXPECT_EQ(d.style("a")->display, DisplayValue::Block);
+    EXPECT_TRUE(d.style("a")->flowRoot);
+    EXPECT_EQ(d.style("a")->lineClamp, 3);
+    EXPECT_EQ(d.style("b")->display, DisplayValue::Flex);
+    EXPECT_EQ(d.style("b")->lineClamp, 0);
+    EXPECT_EQ(d.style("c")->display, DisplayValue::Block);
+    EXPECT_EQ(d.style("c")->lineClamp, 0);
+    EXPECT_EQ(d.style("e")->display, DisplayValue::Flex);
+    EXPECT_EQ(d.style("e")->flexDirection, FlexDirection::Column);
+}
+
+TEST(HtmlParsing, PreDropsItsFirstNewline) {
+    StyledDoc d("<!doctype html><pre id=a>\n\nx\n</pre><pre id=b><b>\ny</b></pre>");
+    EXPECT_EQ(d.doc->getElementById("a")->textContent(), "\nx\n");
+    EXPECT_EQ(d.doc->getElementById("b")->textContent(), "\ny");
+}
