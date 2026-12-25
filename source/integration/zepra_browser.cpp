@@ -1777,6 +1777,13 @@ static void rebuildLayoutTree() {
     if (animatedLayout) g_cssAnimations.update(g_document.get(), g_cssEngine->resolver(), now);
 }
 
+// How a list numbers its next item
+struct ListNumbering {
+    int next = 1;
+    int step = 1;
+};
+static std::unordered_map<const DOMElement*, ListNumbering> g_listNumbering;   // of the tree being built
+
 static void buildLayoutBoxes() {
     g_layoutPainted = false;
     g_layoutPending = true;
@@ -1852,6 +1859,7 @@ static void buildLayoutBoxes() {
 
     const auto buildStart = std::chrono::steady_clock::now();
     if (g_document->body()) {
+        g_listNumbering.clear();
         buildLayoutFromDOM(g_document->body(), g_layoutRoot.get(), false, "", "");
     }
     const auto buildMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3022,6 +3030,7 @@ static LayoutBox* wrapInAnonymousBox(LayoutBox* parent, std::list<LayoutBox>::it
     box.fontFamily = parent->fontFamily;
     box.fontWeight = parent->fontWeight;
     box.textAlign = parent->textAlign;
+    box.rtl = parent->rtl;
     box.textIndent = parent->textIndent;
     box.alignChildren = parent->alignChildren;
     if (type == LayoutType::Table && style && !style->borderCollapse) {
@@ -3041,7 +3050,6 @@ static void wrapItemText(LayoutBox* container, const CSSComputedStyle* style) {
         auto end = it;
         while (end != kids.end() && end->type == LayoutType::Inline) ++end;
         LayoutBox* item = wrapInAnonymousBox(container, it, end, LayoutType::Block, style);
-        item->rtl = container->rtl;
         item->noWrap = container->noWrap;
         it = end;
     }
@@ -3114,6 +3122,8 @@ static float aspectRatioOf(const std::string& value, bool replaced) {
 // text-align as the layout numbers it: 0 left, 1 center, 2 right, 3 justify
 static int textAlignOf(const CSSComputedStyle& style) {
     switch (style.textAlign) {
+        case TextAlign::Start: return style.rtl ? 2 : 0;
+        case TextAlign::End: return style.rtl ? 0 : 2;
         case TextAlign::Center: return 1;
         case TextAlign::Right: return 2;
         case TextAlign::Justify: return 3;
@@ -3151,6 +3161,59 @@ static void setInlineAlign(LayoutBox* box, const CSSComputedStyle& style) {
     box->inlineAlignLength = cssToLayout(length);
 }
 
+// text-shadow and font-variant-caps, which a box's text inherits. The petite
+// capitals fonts may have are drawn as small ones.
+static void setTextEffects(LayoutBox* box, const CSSComputedStyle& style) {
+    using Zepra::WebCore::FontCaps;
+    box->textShadow = style.textShadow;
+    const FontCaps caps = style.fontCaps;
+    box->smallCapsLower = caps == FontCaps::SmallCaps || caps == FontCaps::AllSmallCaps ||
+                          caps == FontCaps::PetiteCaps || caps == FontCaps::AllPetiteCaps;
+    box->smallCapsUpper = caps == FontCaps::AllSmallCaps || caps == FontCaps::AllPetiteCaps || caps == FontCaps::Unicase;
+}
+
+// The decorations on the text being built: those of its element and of the
+// elements around it, down to the last box that keeps them out (CSS Text
+// Decoration 3 §2)
+static std::vector<ZepraBrowser::TextDecorationLines> g_textDecorations;
+
+struct DecorationScope {
+    std::vector<ZepraBrowser::TextDecorationLines> saved;
+    // Entering an element's (or pseudo-element's) box
+    explicit DecorationScope(const CSSComputedStyle* style) : saved(g_textDecorations) {
+        using ZepraBrowser::TextDecorationLines;
+        if (!style) return;
+        const DisplayValue d = style->display;
+        const bool atomic = d == DisplayValue::InlineBlock || d == DisplayValue::InlineFlex ||
+                            d == DisplayValue::InlineGrid || d == DisplayValue::InlineTable;
+        if (d != DisplayValue::Contents && (atomic || style->cssFloat != 0 || style->position == PositionValue::Absolute ||
+                                            style->position == PositionValue::Fixed))
+            g_textDecorations.clear();
+        if (style->textDecoration.empty() || style->textDecoration == "none") return;
+        TextDecorationLines own;
+        auto has = [&](const char* line) { return style->textDecoration.find(line) != std::string::npos; };
+        own.lines = static_cast<uint8_t>((has("underline") ? TextDecorationLines::Underline : 0) |
+                                         (has("overline") ? TextDecorationLines::Overline : 0) |
+                                         (has("line-through") ? TextDecorationLines::LineThrough : 0));
+        if (!own.lines) return;
+        own.style = static_cast<uint8_t>(style->textDecorationStyle);   // the same order
+        const auto& color = style->textDecorationCurrentColor ? style->color : style->textDecorationColor;
+        own.color = cssColorToRGB(color);
+        own.alpha = color.a;
+        const float em = style->fontSize;
+        auto length = [em](const Zepra::WebCore::CSSLength& l) {
+            return l.unit == Zepra::WebCore::CSSLength::Unit::Percent ? l.value / 100.0f * em + l.pxOffset : l.value;
+        };
+        own.thickness = style->textDecorationThickness.isAuto() ? em / 10 : length(style->textDecorationThickness);
+        own.hasOffset = !style->textUnderlineOffset.isAuto();
+        if (own.hasOffset) own.offset = length(style->textUnderlineOffset);
+        g_textDecorations.push_back(own);
+    }
+    ~DecorationScope() { g_textDecorations = std::move(saved); }
+    DecorationScope(const DecorationScope&) = delete;
+    DecorationScope& operator=(const DecorationScope&) = delete;
+};
+
 // Everything a box takes from its element's (or pseudo-element's) computed
 // style, whatever the kind of element: an <img>, a ::before and a <div> are
 // sized, positioned, floated and painted by the same properties
@@ -3164,7 +3227,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->fontFamily = style.fontFamily;
     box->bold = (box->fontWeight >= 600);
     box->italic = (style.fontStyle == FontStyle::Italic);
-    box->textDecoration = style.textDecoration;
+    setTextEffects(box, style);
     
     if (!style.backgroundColor.isTransparent()) {
         box->bgColor = cssColorToRGB(style.backgroundColor);
@@ -3396,6 +3459,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->letterSpacing = style.letterSpacing;
     box->wordSpacing = style.wordSpacing;
     box->rtl = style.rtl;
+    box->bidiIsolate = style.bidiIsolate;
     box->aspectRatio = aspectRatioOf(style.aspectRatio, box->isImage);
     // What else holds absolutely positioned descendants (Filter Effects 1
     // §5, CSS Containment 2 §3.2, CSS Will Change 1 §3)
@@ -3571,6 +3635,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
             break;
     }
     placeInFlow(box, *ps, *parentBox);
+    DecorationScope decorations(ps);
     box->noWrap = true;   // a generated glyph or label does not break
 
     // White space collapses as in any text (content: " " is an empty line)
@@ -3580,6 +3645,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     if (text->empty()) return;
     if (box->type == LayoutType::Inline) {
         box->text = *text;
+        box->decorations = g_textDecorations;
         return;
     }
     // A block or inline-block holds its text in an anonymous inline run
@@ -3597,12 +3663,140 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     run->fontFamily = box->fontFamily;
     run->bold = box->bold;
     run->italic = box->italic;
-    run->textDecoration = box->textDecoration;
+    run->decorations = g_textDecorations;
+    run->textShadow = box->textShadow;
+    run->smallCapsLower = box->smallCapsLower;
+    run->smallCapsUpper = box->smallCapsUpper;
     run->letterSpacing = box->letterSpacing;
     run->noWrap = true;
     run->preserveSpaces = box->preserveSpaces;
     run->tabSize = box->tabSize;
     run->textAlign = box->textAlign;
+}
+
+// ---------------------------------------------------------------------------
+// List items (CSS Lists 3)
+// ---------------------------------------------------------------------------
+
+static bool isListElement(const DOMElement* element) {
+    const std::string& tag = element->tagName();
+    auto is = [&tag](const char* name) { return strcasecmp(tag.c_str(), name) == 0; };
+    return is("ol") || is("ul") || is("menu") || is("dir");
+}
+
+// An integer attribute (HTML's rules: leading white space, trailing junk)
+static std::optional<int> integerAttribute(DOMElement* element, const char* name) {
+    if (!element->hasAttribute(name)) return std::nullopt;
+    const std::string value = element->getAttribute(name);
+    char* end = nullptr;
+    const long number = std::strtol(value.c_str(), &end, 10);
+    if (end == value.c_str()) return std::nullopt;
+    return static_cast<int>(std::clamp(number, -2147483647L, 2147483647L));
+}
+
+// The items a reversed list counts down from: its own, not a nested list's
+static int countListItems(DOMElement* list) {
+    int count = 0;
+    for (DOMNode* node : Zepra::WebCore::flatTreeChildren(list)) {
+        auto* child = dynamic_cast<DOMElement*>(node);
+        const CSSComputedStyle* style = child ? g_cssEngine->getComputedStyle(child) : nullptr;
+#pragma push_macro("None")
+#undef None
+        if (!style || style->display == DisplayValue::None) continue;
+#pragma pop_macro("None")
+        if (style->display == DisplayValue::ListItem) count++;
+        if (!isListElement(child)) count += countListItems(child);
+    }
+    return count;
+}
+
+// The number of a list item, the next of its list's (HTML §4.4.8): that of
+// the nearest list around it, or without one, of its parent
+static int listItemOrdinal(DOMElement* item) {
+    auto parentOf = [](DOMElement* element) { return dynamic_cast<DOMElement*>(element->parentNode()); };
+    DOMElement* owner = parentOf(item);
+    for (DOMElement* at = owner; at; at = parentOf(at)) {
+        if (isListElement(at)) { owner = at; break; }
+    }
+    auto [entry, fresh] = g_listNumbering.try_emplace(owner);
+    ListNumbering& numbering = entry->second;
+    if (fresh && owner && strcasecmp(owner->tagName().c_str(), "ol") == 0) {
+        const bool reversed = owner->hasAttribute("reversed");
+        if (reversed) numbering.step = -1;
+        if (std::optional<int> start = integerAttribute(owner, "start")) numbering.next = *start;
+        else if (reversed) numbering.next = countListItems(owner);
+    }
+    if (strcasecmp(item->tagName().c_str(), "li") == 0) {
+        if (std::optional<int> value = integerAttribute(item, "value")) numbering.next = *value;
+    }
+    const int ordinal = numbering.next;
+    // (a value may be the largest int)
+    numbering.next = static_cast<int>(std::clamp<long long>((long long)ordinal + numbering.step, -2147483647, 2147483647));
+    return ordinal;
+}
+
+// The marker of a display: list-item box: beside it, or its first inline
+// content (list-style-position: inside)
+static void addListMarker(DOMElement* item, LayoutBox* itemBox, const CSSComputedStyle& style) {
+    using ZepraBrowser::MarkerSymbol;
+    const int ordinal = listItemOrdinal(item);   // an item without a marker counts as well
+    const CSSComputedStyle* own = g_cssEngine->usesMarkerSelectors() ? g_cssEngine->getPseudoElementStyle(item, "marker")
+                                                                     : nullptr;
+    const CSSComputedStyle& ms = own ? *own : style;
+
+    std::string text;
+    MarkerSymbol symbol = MarkerSymbol::Text;
+    std::string image;
+    if (own && !own->content.empty() && own->content != "normal") {
+        // ::marker { content } replaces what the list would show
+        std::optional<std::string> generated = generatedContentText(own->content, item);
+        if (!generated || generated->empty()) return;
+        text = *generated;
+    } else {
+        const std::string& type = style.listStyleType;
+        if (!style.listStyleImage.empty()) image = ZepraBrowser::cssUrl(style.listStyleImage);
+        if (!type.empty() && (type.front() == '"' || type.front() == '\'')) {
+            text = generatedContentText(type, item).value_or("");
+        } else if (type == "disclosure-open" || type == "disclosure-closed") {
+            text = type == "disclosure-open" ? "\xE2\x96\xBE " : style.rtl ? "\xE2\x97\x82 " : "\xE2\x96\xB8 ";
+        } else if (type != "none") {
+            symbol = ZepraBrowser::markerSymbolOf(type);
+            text = symbol != MarkerSymbol::Text ? "\xE2\x80\xA2" : ZepraBrowser::counterText(type, ordinal) + ". ";
+        }
+        if (text.empty() && image.empty()) return;
+    }
+
+    LayoutBox* marker;
+    if (style.listStyleInside) {
+        DOMElement* savedOwner = g_layoutOwner;
+        g_layoutOwner = item;
+        marker = addChild(itemBox);
+        g_layoutOwner = savedOwner;
+    } else {
+        itemBox->marker = std::make_shared<LayoutBox>();
+        marker = itemBox->marker.get();
+        marker->domElement = item;
+    }
+    marker->type = LayoutType::Inline;
+    marker->isMarker = true;
+    marker->markerSymbol = symbol;
+    marker->text = text.empty() ? " " : text;   // an image alone still needs a run to stand for it
+    marker->fontSize = ms.fontSize;
+    marker->lineHeight = ms.usedLineHeight();
+    marker->color = cssColorToRGB(ms.color);
+    marker->colorAlpha = ms.color.a;
+    marker->fontWeight = static_cast<int>(ms.fontWeight);
+    marker->fontFamily = ms.fontFamily;
+    marker->bold = marker->fontWeight >= 600;
+    marker->italic = ms.fontStyle == FontStyle::Italic;
+    marker->letterSpacing = ms.letterSpacing;
+    marker->wordSpacing = ms.wordSpacing;
+    marker->rtl = style.rtl;
+    marker->preserveSpaces = 1;
+    marker->noWrap = true;
+    setTextEffects(marker, ms);
+    if (!image.empty())
+        ZepraBrowser::g_lazyImageLoader.queueBackground(marker, resolveUrl(g_currentUrl, image), g_activeTabId, pageInitiator());
 }
 
 // Recursively build LayoutBox tree directly from DOM (Firefox pattern)
@@ -3634,18 +3828,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
     std::string target = isAnchor ? element->getAttribute("target") : linkTarget;
     bool nowInLink = inLink || isAnchor;
 
-    // A link's default underline is the anchor's own text-decoration, which
-    // propagates to the text inside it (CSS Text Decoration 3 §2): an anchor
-    // styled text-decoration: none leaves its descendants' text undecorated
-    // even when their own elements say nothing
-    static bool s_linkUndecorated = false;
-    struct LinkDecorationScope {
-        bool saved;
-        explicit LinkDecorationScope(bool v) : saved(s_linkUndecorated) { s_linkUndecorated = v; }
-        ~LinkDecorationScope() { s_linkUndecorated = saved; }
-    } linkDecoration(isAnchor ? (style && !style->textDecoration.empty() &&
-                                 style->textDecoration.find("underline") == std::string::npos)
-                              : s_linkUndecorated);
+    DecorationScope decorations(style);
     
     // Process child nodes, as rendered: a shadow host's shadow tree, with
     // each <slot> replaced by the host children assigned to it
@@ -3767,7 +3950,8 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 box->wordSpacing = style->wordSpacing;
                 box->bold = (box->fontWeight >= 600);
                 box->italic = (style->fontStyle == FontStyle::Italic);
-                box->textDecoration = style->textDecoration;
+                box->decorations = g_textDecorations;
+                setTextEffects(box, *style);
                 
                 // A text run is an anonymous inline box: it inherits the text
                 // properties only. Margins, padding, borders and backgrounds
@@ -3801,7 +3985,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 box->isLink = true;
                 box->href = href;
                 box->target = target;
-                if (s_linkUndecorated && box->textDecoration.empty()) box->textDecoration = "none";
             }
             
             // Fallback margins for common tags (only when CSS engine had no computed style)
@@ -4422,6 +4605,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             break;
                     }
                     placeInFlow(blockBox, *childStyle, *parentBox);
+                    if (childStyle->display == DisplayValue::ListItem) addListMarker(childElement, blockBox, *childStyle);
                 } else {
                     // Fallback margins for common block tags (no CSS engine available)
                     if (childTag == "h1") { blockBox->marginTop = 16; blockBox->marginBottom = 16; blockBox->fontSize = 32; blockBox->bold = true; }
@@ -4449,7 +4633,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     inlineBox->isLink = true;
                     inlineBox->href = href;
                     inlineBox->target = target;
-                    if (s_linkUndecorated && inlineBox->textDecoration.empty()) inlineBox->textDecoration = "none";
                 }
                 
                 // Recurse into this inline box (children become its children)
@@ -4700,6 +4883,38 @@ void boxShadow(float x, float y, const ZepraBrowser::ShadowBox& box, const Zepra
     cachedRaster(ZepraBrowser::shadowKey(box, shadow, pw, ph), pw, ph, 
                  NXRender::Rect(x + r.x * zoom, y + r.y * zoom, r.width * zoom, r.height * zoom),
                  [&](std::vector<uint8_t>& rgba) { return ZepraBrowser::rasterizeShadow(box, shadow, pw, ph, rgba); });
+}
+
+// One text-shadow of a run whose baseline starts at (x, y), in window
+// pixels: the glyphs in the shadow's colour, or blurred, a bitmap of them
+void textShadow(const std::string& str, float x, float y, nxfont::Font* font, float letter, float word, float blur,
+                uint32_t color, uint8_t alpha) {
+    if (!font || alpha == 0) return;
+    if (blur < 0.5f) {
+        font->drawText(str, x, y, R(color), G(color), B(color), letter, word, alpha);
+        return;
+    }
+    const int pad = (int)std::ceil(blur * 1.5f) + 1;
+    const nxfont::TextInk ink = font->textInk(str, letter, word);
+    const int w = ink.right - ink.left + 2 * pad, h = ink.bottom - ink.top + 2 * pad;
+    if (ink.right <= ink.left || ink.bottom <= ink.top || (double)w * h > 4.0e6) return;
+    char key[96];
+    std::snprintf(key, sizeof key, "textshadow:%p:%d:%.2f:%.2f:%.2f:%06x:%d:", (void*)font, font->getSize(), letter, word,
+                  blur, color, (int)alpha);
+    cachedRaster(key + str, w, h, NXRender::Rect(std::round(x) + ink.left - pad, std::round(y) + ink.top - pad, w, h),
+                 [&](std::vector<uint8_t>& rgba) {
+        std::vector<float> coverage((size_t)w * h);
+        font->drawCoverage(str, letter, word, pad - ink.left, pad - ink.top, w, h, coverage);
+        ZepraBrowser::blurCoverage(coverage, w, h, blur / 2);
+        rgba.resize((size_t)w * h * 4);
+        for (size_t i = 0; i < coverage.size(); i++) {
+            rgba[i * 4] = R(color);
+            rgba[i * 4 + 1] = G(color);
+            rgba[i * 4 + 2] = B(color);
+            rgba[i * 4 + 3] = (uint8_t)std::lround(std::clamp(coverage[i], 0.0f, 1.0f) * alpha);
+        }
+        return true;
+    });
 }
 
 // A background colour with a mix-blend-mode: the pixels under it are read
@@ -5219,6 +5434,18 @@ static void initLayoutEngine() {
     ZepraBrowser::setShadowPaintCallback([](float x, float y, const ZepraBrowser::ShadowBox& box,
                                             const ZepraBrowser::BoxShadow& shadow) {
         gfx::boxShadow(g_pageView.toWindowX(x), g_pageView.toWindowY(y), box, shadow, g_pageView.zoom);
+    });
+    ZepraBrowser::setTextShadowCallback([](const std::string& str, float x, float y, float size, const LayoutBox& box,
+                                           const ZepraBrowser::BoxShadow& shadow) {
+        const float zoom = g_pageView.zoom, opacity = std::clamp(box.paintOpacity, 0.0f, 1.0f);
+        gfx::textShadow(str, g_pageView.toWindowX(x), g_pageView.toWindowY(y), fontFor(zoomedFontSize(size), &box),
+                        box.letterSpacing * zoom, box.wordSpacing * zoom, shadow.blur * zoom,
+                        (uint32_t)shadow.r << 16 | (uint32_t)shadow.g << 8 | shadow.b,
+                        (uint8_t)std::lround(shadow.a * opacity));
+    });
+    ZepraBrowser::setRasterCallback([](const std::string& key, float x, float y, int width, int height,
+                                       const std::function<bool(std::vector<uint8_t>&)>& draw) {
+        gfx::cachedRaster(key, width, height, zoomed(x, y, (float)width, (float)height), draw);
     });
     ZepraBrowser::setBackdropBlurCallback([](float x, float y, float w, float h, float radius, float blur) {
         NXRender::Rect at = zoomed(x, y, w, h);

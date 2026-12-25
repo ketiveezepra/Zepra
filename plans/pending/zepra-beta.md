@@ -797,7 +797,7 @@ Temporal (4,628) is not in the beta.
 - 2.8b (M) Inline text: `br-wbr`, `vertical-align`, `inline-box`, `overflow-wrap`, `line-clamp`, `justify`, `text-indent`, `pre-tabs`, `inline-flex`.
 - 2.8c (M) Boxes: `border-sides`, `border-radius-sides`, `radius-corners`, `bg-multi`, `border-image`, `img-cover`, `colors`.
 - 2.8d (M) Layers: `transforms`, `group-opacity`, `clip-path`, `filters`, `mask`.
-- 2.8e (M) Page structure: `table`, `sticky-fixed`, `form-controls`, `container-query`, `deep-nesting`, `direction-rtl`.
+- 2.8e (M) Page structure: `table`, `sticky-fixed`, `form-controls`, `container-query`, `deep-nesting`. (`direction-rtl` is done, with list markers, text shadows, decoration styles, small capitals and right-to-left lines; the comparison now also counts stray pixels on `text` pages.)
 - 2.8f (M) Last: `multicol`, `multicol-width`, `subgrid`, `vertical-writing`, `counters`, `first-letter`, `complex-scripts`.
 - Done when: 70 of 91 for the beta (row R8), which 2.8a-2.8c reach if every case in them passes.
 - Verification command: `tools/render-compat/compare.py`

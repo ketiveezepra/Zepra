@@ -63,6 +63,11 @@ struct Glyph {
     float scale = 1;     // bitmap pixels to screen pixels (emoji strikes are big)
 };
 
+/// Where a text's glyphs have ink, from its start on the baseline, in px
+struct TextInk {
+    int left = 0, top = 0, right = 0, bottom = 0;
+};
+
 // Font class - loads TTF and renders to OpenGL textures
 class Font {
 public:
@@ -220,6 +225,48 @@ public:
         return x - startX;
     }
     
+    TextInk textInk(const std::string& text, float letterSpacing = 0, float wordSpacing = 0) {
+        TextInk ink;
+        bool any = false;
+        eachPlacedGlyph(text, letterSpacing, wordSpacing, [&](const Glyph& glyph, int left, int top, int width, int height) {
+            (void)glyph;
+            if (!any) ink = {left, top, left + width, top + height};
+            any = true;
+            ink.left = std::min(ink.left, left);
+            ink.top = std::min(ink.top, top);
+            ink.right = std::max(ink.right, left + width);
+            ink.bottom = std::max(ink.bottom, top + height);
+        });
+        return ink;
+    }
+
+    /// Adds the glyphs' coverage (0 to 1) to a width x height map in which
+    /// the text starts at (originX, originY). Reads the glyphs' textures
+    /// back: for bitmaps that are kept (a blurred text-shadow).
+    void drawCoverage(const std::string& text, float letterSpacing, float wordSpacing, int originX, int originY, int width,
+                      int height, std::vector<float>& coverage) {
+        std::vector<uint8_t> pixels;
+        eachPlacedGlyph(text, letterSpacing, wordSpacing, [&](const Glyph& glyph, int left, int top, int w, int h) {
+            pixels.resize(static_cast<size_t>(glyph.width) * glyph.height * 4);
+            glBindTexture(GL_TEXTURE_2D, glyph.textureId);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            for (int row = 0; row < h; row++) {
+                const int y = originY + top + row;
+                if (y < 0 || y >= height) continue;
+                const int sourceRow = std::min(glyph.height - 1, static_cast<int>(row / glyph.scale));
+                for (int col = 0; col < w; col++) {
+                    const int x = originX + left + col;
+                    if (x < 0 || x >= width) continue;
+                    const int sourceCol = std::min(glyph.width - 1, static_cast<int>(col / glyph.scale));
+                    const float a = pixels[(static_cast<size_t>(sourceRow) * glyph.width + sourceCol) * 4 + 3] / 255.0f;
+                    float& out = coverage[static_cast<size_t>(y) * width + x];
+                    out += a * (1 - out);
+                }
+            }
+        });
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
     /// The outline of `text`'s glyphs, `strokeWidth` px wide and centred on
     /// the glyph edges (-webkit-text-stroke), drawn with FreeType's stroker.
     /// Advances are the plain glyphs', so it lines up with drawText.
@@ -345,6 +392,25 @@ public:
     int getSize() const { return size_; }
 
 private:
+    /// Calls f(glyph, left, top, width, height) for each glyph with ink, its
+    /// place in whole px from the text's start on the baseline (as drawText
+    /// puts it)
+    template <typename F>
+    void eachPlacedGlyph(const std::string& text, float letterSpacing, float wordSpacing, F f) {
+        if (!face_) return;
+        float x = 0;
+        eachGlyph(text, [&](const Glyph* glyph) {
+            if (!glyph) { x += spaceAdvance() + letterSpacing + wordSpacing; return; }
+            if (glyph->textureId && glyph->width > 0 && glyph->height > 0) {
+                f(*glyph, static_cast<int>(std::lround(x + glyph->bearingX * glyph->scale)),
+                  static_cast<int>(std::lround(-glyph->bearingY * glyph->scale)),
+                  static_cast<int>(std::lround(glyph->width * glyph->scale)),
+                  static_cast<int>(std::lround(glyph->height * glyph->scale)));
+            }
+            x += glyph->advance + letterSpacing;
+        });
+    }
+
     /// The next character of UTF-8 `text` at `i` (advanced past it); a
     /// broken sequence gives U+FFFD and moves one byte
     static uint32_t nextCodepoint(const std::string& text, size_t& i) {

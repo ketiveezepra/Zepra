@@ -34,7 +34,7 @@ bool hasNoHeight(const LayoutBox& box) {
 // meet (CSS 2.1 §8.3.1)
 bool marginsMeet(const LayoutBox& box) {
     if (box.type != LayoutType::Block || startsFormattingContext(box) || !hasNoHeight(box) || box.isInput ||
-        !box.text.empty())
+        !box.text.empty() || box.marker)
         return false;
     for (const LayoutBox& child : box.children) {
         if (child.type == LayoutType::None || outOfFlow(child) || child.floatType) continue;
@@ -290,6 +290,11 @@ FlowResult layoutFlow(LayoutBox& box, float contentWidth, float contentX, float 
         result.bottom = y;
     } else {
         result.bottom = atTop ? y : y + pending.total();
+    }
+    // A list item without a line of its own is as tall as its marker
+    if (box.marker && box.firstBaseline < 0) {
+        result.bottom = std::max(result.bottom, contentY + box.marker->lineBoxHeight());
+        result.empty = false;
     }
     if (own.clamp.cut()) {
         // It ends after the last line it shows; the others are laid out

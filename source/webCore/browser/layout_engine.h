@@ -9,6 +9,11 @@
 
 #pragma once
 
+#include "list_marker.h"
+#include "text_decoration.h"
+
+#include <functional>
+#include <memory>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -306,6 +311,7 @@ struct LayoutBox {
     /// Where an out-of-flow box would be in the flow, from its parent's
     /// border box: its place when it has no insets (the static position)
     float staticX = 0, staticY = 0;
+    bool bidiIsolate = false;        ///< unicode-bidi: an inline box whose text is ordered on its own
     bool staticInline = false;       ///< display was inline before blockification
     int zIndex = 0;
     bool zIndexAuto = true;  ///< z-index: auto (no stacking context of its own when positioned)
@@ -351,8 +357,19 @@ struct LayoutBox {
     std::string gridColumnStart, gridColumnEnd, gridRowStart, gridRowEnd;
     int justifySelf = -1;             // -1=auto, then as justifyItems
     
-    // Text decoration
-    std::string textDecoration;
+    /// The text-decoration lines on this box's text: its element's own, over
+    /// those of the elements around it (CSS Text Decoration 3 §2)
+    std::vector<TextDecorationLines> decorations;
+    std::string textShadow;      ///< as boxShadow, without spreads ("" none)
+    /// font-variant-caps: which letters are drawn as small capitals
+    bool smallCapsLower = false, smallCapsUpper = false;
+
+    /// A list item's marker outside its box (list-style-position: outside):
+    /// text, a bullet or an image (its background image), painted at the
+    /// first line. One inside is an inline child.
+    std::shared_ptr<LayoutBox> marker;
+    bool isMarker = false;       ///< this box is a marker
+    MarkerSymbol markerSymbol = MarkerSymbol::Text;  ///< of a marker: the bullet drawn instead of its text
     
     // Text alignment: 0=left, 1=center, 2=right
     int textAlign = 0;           ///< 0 left, 1 center, 2 right, 3 justify
@@ -406,6 +423,10 @@ struct LayoutBox {
         /// Bytes of it painted, and whether an ellipsis follows them (text-overflow, line-clamp)
         size_t shown = std::string::npos;
         bool ellipsis = false;
+        bool rtl = false;            ///< ordered right to left: painted as visualText() of it
+        /// The spaces beside it that are the run's too, which its
+        /// decorations also cover
+        float spaceLeft = 0, spaceRight = 0;
     };
     std::vector<TextLine> textLines;  // empty: one line, drawn at the box's origin
 
@@ -645,6 +666,20 @@ struct BoxShadow;
 /// Set the callback that paints one box-shadow (box_shadow.h) of the box
 /// whose border box is at (x, y)
 void setShadowPaintCallback(void (*gfx_shadow)(float x, float y, const ShadowBox& box, const BoxShadow& shadow));
+
+/// Set the callback that paints one text-shadow of `text`, whose baseline
+/// starts at (x, y) already moved by the shadow's offset; the font is the
+/// box's at `fontSize`
+void setTextShadowCallback(void (*text_shadow)(const std::string& text, float x, float y, float fontSize,
+                                               const LayoutBox& box, const BoxShadow& shadow));
+
+/// Set the callback that paints a width x height px bitmap at (x, y). It is
+/// drawn once per key, as straight RGBA, by `draw`.
+void setRasterCallback(void (*gfx_raster)(const std::string& key, float x, float y, int width, int height,
+                                          const std::function<bool(std::vector<uint8_t>&)>& draw));
+
+/// The size of a loaded marker image (list-style-image); false until then
+bool markerImageSize(const LayoutBox& marker, float& width, float& height);
 
 /// Set the callback that paints a <canvas> bitmap into its content box
 void setCanvasPaintCallback(

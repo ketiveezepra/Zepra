@@ -53,6 +53,9 @@ void shadowPixelSize(const ShadowRect& rect, int& pixelWidth, int& pixelHeight);
 bool rasterizeShadow(const ShadowBox& box, const BoxShadow& shadow, int pixelWidth, int pixelHeight,
                      std::vector<uint8_t>& rgba);
 
+/// Blurs a width x height coverage map with a Gaussian of deviation `sigma`
+void blurCoverage(std::vector<float>& coverage, int width, int height, float sigma);
+
 /// A cache key: the same key draws the same pixels
 std::string shadowKey(const ShadowBox& box, const BoxShadow& shadow, int pixelWidth, int pixelHeight);
 

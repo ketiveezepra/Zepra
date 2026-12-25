@@ -44,6 +44,14 @@ noframes, param, rp, template {
     display: none !important;
 }
 
+/* ==========================================================================
+   Direction (HTML Rendering, Bidirectional text)
+   ========================================================================== */
+
+[dir=ltr i] { direction: ltr; unicode-bidi: isolate; }
+[dir=rtl i] { direction: rtl; unicode-bidi: isolate; }
+bdi, output { unicode-bidi: isolate; }
+
 /* A popover is rendered only while showing (HTML Popover API) */
 [popover]:not(:popover-open):not(dialog[open]) {
     display: none;
@@ -181,16 +189,29 @@ h6 {
 
 ul, menu, dir {
     display: block;
+    list-style-type: disc;
     margin-top: 1em;
     margin-bottom: 1em;
-    padding-left: 40px;
+    padding-inline-start: 40px;
 }
 
 ol {
     display: block;
+    list-style-type: decimal;
     margin-top: 1em;
     margin-bottom: 1em;
-    padding-left: 40px;
+    padding-inline-start: 40px;
+}
+
+ul ul, ul menu, ul dir, ol ul, ol menu, ol dir,
+menu ul, menu menu, menu dir, dir ul, dir menu, dir dir {
+    list-style-type: circle;
+}
+
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) ul,
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) menu,
+:is(ul, ol, menu, dir) :is(ul, ol, menu, dir) dir {
+    list-style-type: square;
 }
 
 li {
@@ -211,7 +232,7 @@ dl {
 
 dd {
     display: block;
-    margin-left: 40px;
+    margin-inline-start: 40px;
 }
 
 dt {
@@ -231,6 +252,9 @@ font, tt, nobr, bdi, bdo, data, output, ruby, rt {
 
 a {
     color: #0066cc;
+}
+
+a:any-link {
     text-decoration: underline;
 }
 

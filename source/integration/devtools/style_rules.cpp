@@ -41,7 +41,7 @@ std::string initialValueOf(const std::string& longhand) {
         {"align-items", "stretch"}, {"align-content", "stretch"}, {"align-self", "auto"},
         {"row-gap", "0"}, {"column-gap", "0"},
         {"text-decoration-line", "none"}, {"text-decoration-style", "solid"},
-        {"text-decoration-color", "currentcolor"}, {"vertical-align", "baseline"},
+        {"text-decoration-color", "currentcolor"}, {"text-decoration-thickness", "auto"}, {"vertical-align", "baseline"},
         {"box-shadow", "none"}, {"transform", "none"}, {"transition", "none"},
     };
     auto it = values.find(longhand);
@@ -415,7 +415,7 @@ std::vector<std::string> longhandsOf(const std::string& property) {
     if (property == "gap" || property == "grid-gap") return {"row-gap", "column-gap"};
     if (property == "outline") return {"outline-width", "outline-style", "outline-color"};
     if (property == "text-decoration") {
-        return {"text-decoration-line", "text-decoration-style", "text-decoration-color"};
+        return {"text-decoration-line", "text-decoration-style", "text-decoration-color", "text-decoration-thickness"};
     }
     return {property};
 }

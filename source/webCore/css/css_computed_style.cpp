@@ -189,6 +189,12 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.textIndent = parent.textIndent;
     style.tabSize = parent.tabSize;
     style.textTransform = parent.textTransform;
+    style.textUnderlineOffset = parent.textUnderlineOffset;
+    style.textShadow = parent.textShadow;
+    style.fontCaps = parent.fontCaps;
+    style.listStyleType = parent.listStyleType;
+    style.listStyleInside = parent.listStyleInside;
+    style.listStyleImage = parent.listStyleImage;
     style.letterSpacing = parent.letterSpacing;
     style.wordSpacing = parent.wordSpacing;
     style.visibility = parent.visibility;

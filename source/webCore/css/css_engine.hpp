@@ -457,6 +457,11 @@ private:
     void applyProperty(CSSComputedStyle& style, const std::string& property,
                        const std::string& value, const CSSComputedStyle* parentStyle);
     CSSLength parseLength(const std::string& value);
+    /// A length in px, its em against the style's own font size
+    CSSLength emLengthPx(const CSSLength& length, const CSSComputedStyle& style) const;
+    void applyTextDecoration(CSSComputedStyle& style, const std::string& property, const std::string& value);
+    void applyTextShadow(CSSComputedStyle& style, const std::string& value);
+    void applyListStyle(CSSComputedStyle& style, const std::string& property, const std::string& value);
     /// Sets a length property; an invalid value leaves it as it was
     void setLength(CSSLength& length, const std::string& value);
     bool lineWidth(const CSSComputedStyle& style, const std::string& value, float& out);
@@ -621,6 +626,8 @@ public:
     /// (or the CSS 2 :before / :after spelling), so that the layout asks for
     /// generated content only on pages that can have it (stays true once seen)
     bool usesGeneratedContentSelectors() const { return usesGeneratedContent_; }
+    /// Whether any style sheet mentions ::marker
+    bool usesMarkerSelectors() const { return usesMarkers_; }
 
     /// Check @supports condition
     bool supports(const std::string& property, const std::string& value);
@@ -641,6 +648,7 @@ private:
     bool usesFocus_ = false;
     bool usesStyleAttribute_ = false;
     bool usesGeneratedContent_ = false;
+    bool usesMarkers_ = false;
     void noteStyleAttributeSelectors(const std::string& css);
     ImportFetcher importFetcher_;
     std::string baseUrl_;

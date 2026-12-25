@@ -25,7 +25,7 @@ static void collect(const LayoutBox& box, const LayoutBox* block, const WidthFn&
                     int& newlines) {
     if (box.type == LayoutType::None || box.opacity <= 0.001f) return;
     if (isBlockLike(box.type)) block = &box;
-    bool paintsText = !box.text.empty() && !box.isInput && !box.isSelect && !box.visibilityHidden &&
+    bool paintsText = !box.text.empty() && !box.isMarker && !box.isInput && !box.isSelect && !box.visibilityHidden &&
                       !box.textFillTransparent && box.colorAlpha > 0 &&
                       (box.type == LayoutType::Text || box.type == LayoutType::Inline ||
                        box.type == LayoutType::Block || box.type == LayoutType::InlineBlock ||
@@ -39,9 +39,10 @@ static void collect(const LayoutBox& box, const LayoutBox* block, const WidthFn&
             };
             for (const auto& tl : box.textLines) {
                 if (tl.length == 0 || tl.start >= box.text.size()) continue;
+                Run r;
+                r.spaceBefore = from > 0 && box.text.find(' ', from) < tl.start;
                 countTo(tl.start);
                 from = tl.start + tl.length;
-                Run r;
                 r.newlines = newlines;
                 newlines = 0;
                 r.box = &box;
@@ -169,7 +170,7 @@ std::string textBetween(const std::vector<Run>& runs, Point a, Point b) {
                 while (!out.empty() && out.back() == ' ') out.pop_back();
                 out.append(static_cast<size_t>(r.block == prev.block ? r.newlines : 1), '\n');
             } else if (!out.empty() && out.back() != ' ' && out.back() != '\n' && from < to &&
-                       r.text[from] != ' ' && (!sameLine || r.x > prev.x + prev.w + 0.5f)) {
+                       r.text[from] != ' ' && (!sameLine || r.spaceBefore || r.x > prev.x + prev.w + 0.5f)) {
                 out += ' ';   // a wrapped line, or a gap between boxes on one line
             }
         }
