@@ -422,6 +422,7 @@ void ScriptContext::setDocumentReadiness(const std::string& state) {
 }
 
 bool ScriptContext::advanceParsing(std::chrono::steady_clock::time_point deadline) {
+    if (scriptsHeld()) return false;
     if (parsePhase_ == ParsePhase::ParserScripts) {
         if (!advanceParserScripts(false, deadline)) return false;
         parsePhase_ = ParsePhase::DeferredScripts;
@@ -577,6 +578,7 @@ void ScriptContext::runDeferredScripts() {
 }
 
 void ScriptContext::runReadyScripts() {
+    if (scriptsHeld()) return;
     if (runningReadyScripts_ || !vm_) return;
     runningReadyScripts_ = true;
     for (;;) {

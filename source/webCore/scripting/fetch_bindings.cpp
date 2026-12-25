@@ -871,6 +871,7 @@ int ScriptContext::pendingFetchCount() const {
 }
 
 void ScriptContext::processNetworkResponses() {
+    if (scriptsHeld()) return;
     if (!fetchInbox_ || !vm_) return;
     std::vector<FetchInbox::Done> ready;
     {

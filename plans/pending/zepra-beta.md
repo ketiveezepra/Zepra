@@ -804,10 +804,18 @@ Temporal (4,628) is not in the beta.
 - Blocked by: none
 
 #### Step 2.9: Developer tools (Size: L, as the S/M steps below)
-Working today: Inspector (edit the page, rules, computed styles, picker), Console, Network, Sources (read only), Media
-and Storage. Scripts cannot be paused: `debugger;` does nothing, and the 4,000 lines in `source/zepraScript/debugger/`
-are built but nothing calls them.
+Working today: Inspector (edit the page, rules, computed styles, picker), Console, Network, Sources (with
+breakpoints), Media and Storage.
 - 2.9a (L) Breakpoints: `debugger;` and a click on a line number pause the script; step over, into and out; call stack; local variables. The rest of the browser stays usable while a page is paused.
+  As built (2026-12-25, not merged yet): `Debug::Debugger` stops the VM between two instructions; the generator notes
+  where statements start and which variables are in scope (`DebugTable`). A pause is a nested event loop inside the
+  paused script, as for `alert()` (`UI/browser/script_debugger.hpp`): other tabs go on, the paused page runs nothing
+  (`ScriptContext::scriptsHeld`), and closing, reloading or leaving it ends its script first. Pages are debugged only
+  while DevTools is open. Without a breakpoint the VM tests one word per instruction, as it did before for three flags.
+  Checks: `debugger_tests.cpp`, `devtools_debugger_tests.cpp`, `tools/beta-sweep/debugger-pause.sh`,
+  `test/manualtest/devtools_debugger.html`.
+  - **Left over:** variables of a frame in the Console, watch expressions, conditional breakpoints, pausing on
+    exceptions, and the old files of `source/zepraScript/debugger/` that nothing uses.
 - 2.9b (S) Sources: search in a file and in all files, coloured code, pretty-print for minified scripts.
 - 2.9c (S) Network: copy as cURL, keep the log across page loads, slow-connection mode, WebSocket messages.
 - 2.9d (M) Performance: record what scripts, style, layout and paint cost, and show it as a timeline.

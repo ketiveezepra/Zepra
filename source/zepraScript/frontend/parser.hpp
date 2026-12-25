@@ -98,8 +98,11 @@ private:
     void error(const Token& token, const std::string& message);
     
     // Statement parsing
+    // These note where the statement starts; ...Here parses it
     StmtPtr parseStatement();
+    StmtPtr parseStatementHere();
     StmtPtr parseDeclaration();
+    StmtPtr parseDeclarationHere();
     StmtPtr parseVariableDeclaration();
     StmtPtr parseFunctionDeclaration(bool isAsync, bool isGenerator, SourceLocation start);
     StmtPtr parseClassDeclaration();
@@ -136,6 +139,7 @@ private:
     ExprPtr parseMultiplicativeExpression();
     ExprPtr parseExponentiationExpression();
     ExprPtr parseUnaryExpression();
+    ExprPtr parseUnaryHere();
     ExprPtr parseUpdateExpression();
     ExprPtr parseLeftHandSideExpression();
     ExprPtr parseCallExpression(ExprPtr callee);
