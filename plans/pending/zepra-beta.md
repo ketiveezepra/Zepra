@@ -390,6 +390,12 @@ Each step below is one PR, green on its own, with a test that frees objects and 
   among themselves. What is left in the pauses: the sweep, 17–23 ms of the longest final steps because it visits
   every old cell, and destructors, which a collection at a task boundary runs in its pause (50 of the 69.9 ms).
   Next, if needed: sweep in slices, and defer the destructors at task boundaries as safepoints already do.
+  **The text a string owns counts too (2026-12-25).** A string cell counted as its block only, so dropped large
+  strings never brought a collection. The cell's size now includes its text (a rope's when it is flattened) and its
+  UTF-16 copy; `ArrayBuffer` does the same with its data. Peak RSS of `zepra-repl`, before and after: 10,000 dropped
+  strings of 180 KB 1,725 and 64 MB, a ring of 600 such strings (103 MB live) 3,445 and 238 MB. The 10-site run
+  is unchanged within its noise (three runs each: peak 1,513–1,589 and 1,499–1,593 MB, UI thread CPU 91 and 90 s).
+  Text made between two safepoints (4,096 instructions) or inside one builtin still waits for the next safepoint.
 - **1.4l Background tabs: unload and reload (M).** A tab not used for a while gives up its page (script context,
   DOM, styles, layout, its images) and loads again when the user returns to it. Split from 1.4m because the whole
   is larger than M; 1.4l stays behind a setting that is off until 1.4m's rules are in.
