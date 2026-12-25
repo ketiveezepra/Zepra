@@ -392,7 +392,9 @@ struct Tab {
     bool pushedBack = false;        // the navigation under way pushed previousUrl on backStack
     
     // Per-tab console log: entries with their formatted values (DevTools expands them)
-    std::vector<Zepra::WebCore::ConsoleMessage> consoleLog;
+    // (behind a pointer: the panel holds it while a script it ran is paused, and tabs move)
+    std::unique_ptr<std::vector<Zepra::WebCore::ConsoleMessage>> consoleLog =
+        std::make_unique<std::vector<Zepra::WebCore::ConsoleMessage>>();
     
     // Per-tab DOM/CSS/Layout isolation
     std::unique_ptr<DOMDocument> document;
@@ -431,8 +433,8 @@ struct Tab {
     
     // Helper to add console entry for this tab
     void logConsole(Zepra::WebCore::ConsoleMessage msg) {
-        consoleLog.push_back(std::move(msg));
-        if (consoleLog.size() > 500) consoleLog.erase(consoleLog.begin());
+        consoleLog->push_back(std::move(msg));
+        if (consoleLog->size() > 500) consoleLog->erase(consoleLog->begin());
     }
     
     // The tab's network monitor (DevTools Network panel); see monitorForTab
@@ -578,6 +580,22 @@ static bool mayOpenPopup(int tabId, const std::string& pageUrl);
 static void notePopupBlocked(int tabId, const std::string& url);
 static bool confirmLeavingPage();
 static void syncPageFocus();
+// A script DevTools' debugger paused (UI/browser/script_debugger.hpp)
+/// The page in front is the one whose script is paused
+static bool pageScriptPaused();
+static bool scriptPausedIn(int tabId);
+/// Closing, reloading or leaving the page of a paused script: ends the script
+/// and runs `action` once it has unwound. False: nothing of the tab is paused.
+static bool afterPausedScript(int tabId, std::function<void()> action);
+/// Breakpoints do not stop a page's scripts while one of these lives
+struct NoScriptPause {
+    static inline int count = 0;
+    NoScriptPause() { ++count; }
+    ~NoScriptPause() { --count; }
+    NoScriptPause(const NoScriptPause&) = delete;
+    NoScriptPause& operator=(const NoScriptPause&) = delete;
+};
+static void syncDebugger(Zepra::WebCore::ScriptContext* page, int tabId);
 /// Opens a tab and loads `url` in it; `initiator` is the page that asked
 /// (target=_blank links and forms), empty for the browser's own requests
 void openNewTab(const std::string& url, const NavigationPost* post = nullptr, const std::string& initiator = "");
@@ -2783,6 +2801,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     // Execute page scripts (inline + external). The document's text is kept
     // for the DevTools source view (inline scripts point into it).
     g_scriptContext->registerSource(load.url, html);
+    syncDebugger(g_scriptContext.get(), tabId);   // breakpoints hold from its first script on
     // The parser's scripts, in document order (<head> ones define the
     // globals — ytcfg, __next_f, polyfills — that <body> ones call).
     // script_elements.cpp decides what runs now, after parsing, or once
@@ -3003,6 +3022,7 @@ static LayoutBox* wrapInAnonymousBox(LayoutBox* parent, std::list<LayoutBox>::it
     box.fontFamily = parent->fontFamily;
     box.fontWeight = parent->fontWeight;
     box.textAlign = parent->textAlign;
+    box.textIndent = parent->textIndent;
     box.alignChildren = parent->alignChildren;
     if (type == LayoutType::Table && style && !style->borderCollapse) {
         box.borderSpacingH = style->borderSpacingH;
@@ -3091,8 +3111,22 @@ static float aspectRatioOf(const std::string& value, bool replaced) {
     return w > 0 && h > 0 && std::isfinite(w) && std::isfinite(h) ? w / h : 0;
 }
 
-// Where the box's text may break (white-space, overflow-wrap, word-break)
+// text-align as the layout numbers it: 0 left, 1 center, 2 right, 3 justify
+static int textAlignOf(const CSSComputedStyle& style) {
+    switch (style.textAlign) {
+        case TextAlign::Center: return 1;
+        case TextAlign::Right: return 2;
+        case TextAlign::Justify: return 3;
+        default: return 0;
+    }
+}
+
+// Where the box's text may break, and what of its white space is kept
+// (white-space, overflow-wrap, word-break, tab-size)
 static void setWrapping(LayoutBox* box, const CSSComputedStyle& style) {
+    box->preserveSpaces = style.whiteSpace == "pre" || style.whiteSpace == "pre-wrap" ? 1
+                        : style.whiteSpace == "break-spaces" ? 2 : 0;
+    box->tabSize = style.tabSize;
     box->noWrap = style.whiteSpace == "nowrap" || style.whiteSpace == "pre";
     box->wordBreak = style.wordBreak == "break-all" ? 2
                    : style.wordBreak == "break-word" || style.overflowWrap != "normal" ? 1 : 0;
@@ -3155,6 +3189,12 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     setWrapping(box, style);
     setInlineAlign(box, style);
     box->flowRoot = style.flowRoot;
+    if (style.textIndent.value != 0 || style.textIndent.pxOffset != 0 || style.textIndent.math)
+        box->textIndent = cssToLayout(style.textIndent);
+    box->lineClamp = style.lineClamp;
+    // (of two values, the second is for the line's end)
+    box->textOverflowEllipsis = style.textOverflow.size() >= 8 &&
+                                style.textOverflow.compare(style.textOverflow.size() - 8, 8, "ellipsis") == 0;
 
     // Padding
     box->paddingTop = style.paddingTop.value;
@@ -3230,9 +3270,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->clearType = style.cssClear;
     
     // Text alignment
-    if (style.textAlign == TextAlign::Center) box->textAlign = 1;
-    else if (style.textAlign == TextAlign::Right) box->textAlign = 2;
-    else box->textAlign = 0;
+    box->textAlign = textAlignOf(style);
     
     // Display type overrides
     if (style.display == DisplayValue::Flex || style.display == DisplayValue::InlineFlex) {
@@ -3562,8 +3600,9 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
     run->textDecoration = box->textDecoration;
     run->letterSpacing = box->letterSpacing;
     run->noWrap = true;
-    if (ps->textAlign == TextAlign::Center) box->textAlign = run->textAlign = 1;
-    else if (ps->textAlign == TextAlign::Right) box->textAlign = run->textAlign = 2;
+    run->preserveSpaces = box->preserveSpaces;
+    run->tabSize = box->tabSize;
+    run->textAlign = box->textAlign;
 }
 
 // Recursively build LayoutBox tree directly from DOM (Firefox pattern)
@@ -3645,15 +3684,26 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             // TEXT NODE → Create LayoutBox directly
             std::string text = textNode->data();
             
-            // Normalize whitespace. white-space: pre, pre-wrap and pre-line
-            // keep the newlines (as '\n', which the layout breaks lines at)
-            // and collapse the spaces around them (pre-line's rule; pre's
-            // spaces are collapsed too, which is approximate)
-            bool keepNewlines = style && (style->whiteSpace == "pre-line" || style->whiteSpace == "pre-wrap" ||
-                                          style->whiteSpace == "pre");
+            // White space (CSS Text 3 §4.1.1): pre, pre-wrap and break-spaces
+            // keep all of it, pre-line only the newlines (as '\n', which the
+            // layout breaks lines at), without the spaces around them.
+            // Where text would be an item or a table part of its own, white
+            // space alone makes no box whatever its white-space
+            const bool whiteSpaceOnly = text.find_first_not_of(" \t\n\r\f") == std::string::npos;
+            const bool noSpaceBoxes = parentBox->type == LayoutType::Flex || parentBox->type == LayoutType::Grid ||
+                                      parentBox->type == LayoutType::Table || parentBox->type == LayoutType::TableRow ||
+                                      parentBox->type == LayoutType::TableRowGroup;
+            const bool keep = style && !(whiteSpaceOnly && noSpaceBoxes);
+            const bool keepSpaces = keep && (style->whiteSpace == "pre" || style->whiteSpace == "pre-wrap" ||
+                                             style->whiteSpace == "break-spaces");
+            const bool keepNewlines = keep && style->whiteSpace == "pre-line";
             std::string normalized;
             bool lastSpace = true;
             for (char c : text) {
+                if (keepSpaces) {
+                    if (c != '\r') normalized += c;
+                    continue;
+                }
                 if (c == '\n' && keepNewlines) {
                     while (!normalized.empty() && normalized.back() == ' ') normalized.pop_back();
                     normalized += '\n';
@@ -3664,17 +3714,14 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     normalized += c; lastSpace = false;
                 }
             }
-            // A newline at either end is a line break against nothing
-            while (!normalized.empty() && normalized.back() == '\n') normalized.pop_back();
-            while (!normalized.empty() && normalized.front() == '\n') normalized.erase(normalized.begin());
             // White space at either end collapses into one space between this
             // run and its neighbours on the line (CSS Text 3 §4.1.1); the
             // inline layout adds that space's width
             auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
-            bool leadingSpace = !text.empty() && isSpace(text.front());
-            bool trailingSpace = !normalized.empty() && normalized.back() == ' ';
-            if (!normalized.empty() && normalized.back() == ' ') normalized.pop_back();
-            if (!normalized.empty() && normalized.front() == ' ') normalized = normalized.substr(1);
+            bool leadingSpace = !keepSpaces && !text.empty() && isSpace(text.front()) &&
+                                (normalized.empty() || normalized.front() != '\n');
+            bool trailingSpace = !keepSpaces && !normalized.empty() && normalized.back() == ' ';
+            if (trailingSpace) normalized.pop_back();
             
             // Every text node is page text: <script>, <style> and the like
             // never get here, so nothing is guessed away by its content
@@ -3746,9 +3793,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
 #pragma pop_macro("None")
                 
                 // Text alignment (inherited from parent)
-                if (style->textAlign == TextAlign::Center) box->textAlign = 1;
-                else if (style->textAlign == TextAlign::Right) box->textAlign = 2;
-                else box->textAlign = 0;
+                box->textAlign = textAlignOf(*style);
             }
             
             // Link styling
@@ -4870,6 +4915,12 @@ void text(const std::string& str, float x, float y, uint32_t c, float size = 14.
     }
 }
 
+// A page box's font metrics for layout (setFontMetricsCallback)
+static bool layoutFontMetrics(const LayoutBox& box, float& ascent, float& descent, float& lineGap) {
+    auto* font = fontFor(box.fontSize, &box);
+    return font && font->verticalMetrics(box.fontSize, ascent, descent, lineGap);
+}
+
 float textWidth(const std::string& str, float size = 14.0f, const LayoutBox* style = nullptr) {
     auto* font = fontFor(size, style);
     if (font) return font->measureText(str, style ? style->letterSpacing : 0, style ? style->wordSpacing : 0);
@@ -4987,7 +5038,7 @@ static ZepraBrowser::DevTools::Page devToolsPage() {
     page.domVersion = Zepra::WebCore::domMutationVersion();
     for (Tab& t : g_tabs) {
         if (t.id == g_activeTabId) {
-            page.consoleLog = &t.consoleLog;
+            page.consoleLog = t.consoleLog.get();
             page.network = &t.getNetworkMonitor();
             break;
         }
@@ -5146,6 +5197,7 @@ static void initLayoutEngine() {
         [](float x, float y, float w, float h) { g_nxGpu.pushClip(zoomed(x, y, w, h)); },
         [] { g_nxGpu.popClip(); });
     ZepraBrowser::setCanvasPaintCallback(layout_gfx_canvas);
+    ZepraBrowser::setFontMetricsCallback(layoutFontMetrics);
     ZepraBrowser::setPolygonCallback([](const float* xy, int count, uint32_t color, uint8_t alpha) {
         std::vector<NXRender::Point> points;
         points.reserve((size_t)count);
@@ -5532,6 +5584,7 @@ static double nextTabAudioCheckMs();
 #include "../UI/browser/tab_strip.hpp"
 #include "../UI/browser/top_navigation.hpp"
 #include "../UI/browser/page_dialogs.hpp"
+#include "../UI/browser/script_debugger.hpp"
 
 // The context menus and the app menu (browser_menus.hpp, included before handleKeyPress)
 static void renderBrowserMenu();
@@ -5786,7 +5839,7 @@ static void unloadIdleTabs() {
         state.id = tab.id;
         state.active = tab.id == g_activeTabId;
         state.hasPage = tab.document != nullptr && !tab.pendingLoad;
-        if (state.active || !state.hasPage) continue;
+        if (state.active || !state.hasPage || scriptPausedIn(tab.id)) continue;
         state.idleMs = now - tab.leftAtMs;
         if (state.idleMs < options.pressureIdleMs) continue;
         state.loading = tab.isLoading;
@@ -5838,11 +5891,15 @@ void render() {
     noteCrashUrl(g_currentUrl);   // for the crash log
     // Input that waited for a dialog to close (RELEASE-HOOK WP5)
     replayDeferredInput();
+    runAfterScriptPause();
+    syncDebuggers();
 
     // While a page's alert/confirm/prompt waits for the user, its script is
     // stopped inside the call: the frame only paints. No loads commit, no
     // timers or media events run, nothing is laid out again from the DOM.
     // (RELEASE-HOOK WP5)
+    // A script paused by the debugger stops only its own page (pageScriptPaused):
+    // its DOM may still be laid out again, but nothing of it runs or loads.
     if (!jsDialogModalRunning()) {
     mediaFrameStart();
 
@@ -5880,6 +5937,11 @@ void render() {
             }
             // The tab was closed, navigated somewhere else or stopped while this loaded
             if (!loadTab || result.navigationId != loadTab->navigationId) continue;
+            if (scriptPausedIn(loadTab->id)) {   // it would replace the paused page: shown once that goes on
+                std::lock_guard<std::mutex> lock(g_loadMutex);
+                g_loadResults.push_back(std::move(result));
+                continue;
+            }
             if (!result.finalUrl.empty()) {
                 result.url = result.finalUrl;
                 loadTab->url = result.url;
@@ -6086,7 +6148,7 @@ void render() {
     
     // === PAGE LOADING: arrived sheets and fonts, the next load step ===
     takeArrivedResources();
-    pumpPageLoad();
+    if (!pageScriptPaused()) pumpPageLoad();
     restoreTabScroll();
 
     // Background tabs that play media or show it in picture-in-picture run at their own pace
@@ -6098,7 +6160,7 @@ void render() {
 
     // === SCRIPT TIMERS AND ANIMATION FRAMES ===
     g_frameTimeMs = steadyMs();
-    if (g_scriptContext) {
+    if (g_scriptContext && !pageScriptPaused()) {
         g_scriptContext->processTimers();
         if (g_traceLoadPending && g_scriptContext->pendingScriptCount() == 0) {
             g_traceLoadPending = false;
@@ -6127,6 +6189,8 @@ void render() {
             for (size_t n = scrolls.queuedScrolls(); n > 0; --n) {
                 const DOMElement* element = scrolls.nextScrolled();
                 if (!element) break;
+                // (a listener paused, and another tab's frames ran meanwhile)
+                if (element->ownerDocument() != g_document.get()) continue;
                 g_scriptContext->fireElementEvent(const_cast<DOMElement*>(element), "scroll");
             }
         }
@@ -6160,7 +6224,7 @@ void render() {
     // Opacity and transform changes only repaint
     applyPaintOnlyChanges();
     pumpPageFonts();
-    fireLinkEvents();
+    if (!pageScriptPaused()) fireLinkEvents();
     // localStorage changes reach the disk (at most once a second per origin)
     Zepra::WebCore::flushLocalStorage();
     freeClosedPages();
@@ -6182,7 +6246,7 @@ void render() {
         if (navigation.tabId == g_activeTabId) navigateFromPage(navigation.url, navigation.initiator);
     }
     // window.open and what WindowProxies asked for (RELEASE-HOOK WP5)
-    runQueuedWindowWork();
+    if (!pageScriptPaused()) runQueuedWindowWork();
 
     // === LAZY IMAGE LOADER POLL ===
     // Process completed background image loads and create textures
@@ -6308,7 +6372,9 @@ void render() {
                 }
             }
             
-            if (!g_layoutRoot || !ZepraBrowser::UI::hasVisibleContent(*g_layoutRoot)) {
+            // Only without a box tree: a page of coloured boxes, or one its
+            // scripts have not filled yet, is shown as it is
+            if (!g_layoutRoot) {
                 auto nf = ZepraBrowser::UI::NothingFoundLayout::compute(contentX, contentY, contentW, contentH);
                 gfx::rrect(nf.iconX, nf.iconY, nf.iconW, nf.iconH, 16, 0xE8E8E8);
                 svg("search.svg", nf.searchIconX, nf.searchIconY, nf.searchIconSize, 0xBBBBBB);
@@ -6406,6 +6472,8 @@ void render() {
     // "Open this downloaded program?"
     paintOpenFileConfirm();
 
+    paintScriptPauseBar();
+
     // A page's alert/confirm/prompt over its tab's content (RELEASE-HOOK WP5)
     paintJsDialog();
     
@@ -6476,17 +6544,19 @@ static void scheduleNextFrame() {
     const double now = steadyMs();
     static const bool captureRun = std::getenv("ZEPRA_CAPTURE") != nullptr;
     Demand demand;
-    demand.animating = captureRun || g_isLoading || g_pageLoads.count(g_activeTabId) > 0 ||
+    // A paused script's page waits: nothing of it asks for frames
+    const bool paused = pageScriptPaused();
+    demand.animating = captureRun || g_isLoading || (!paused && g_pageLoads.count(g_activeTabId) > 0) ||
                        g_downloads.hasActive() || g_mouseDown || g_mediaControls.animating() ||
                        g_mediaControls.pipActive() ||
                        // a collection's destructors run in slices over the next frames
                        Zepra::Runtime::CellHeap::current().pendingFinalization() != 0 ||
                        Zepra::Runtime::CellHeap::current().majorInProgress() ||   // and its marking
                        !g_pendingSubmission.url.empty() || !g_pendingScriptNavigation.url.empty() ||
-                       hasQueuedWindowWork() ||   // RELEASE-HOOK WP5
+                       (!paused && hasQueuedWindowWork()) ||   // RELEASE-HOOK WP5
                        ZepraBrowser::g_lazyImageLoader.takeAnimationPainted() ||
                        TabStrip::wantsAnimation();   // RELEASE-HOOK WP1: a tab's spinner
-    if (g_scriptContext) {
+    if (g_scriptContext && !paused) {
         demand.animating = demand.animating || g_scriptContext->wantsFrame() ||
                            (g_layoutRoot && g_cssAnimations.active());
         if (Tab* tab = activeTab()) demand.animating = demand.animating || tabPlaysMedia(*tab);
@@ -6575,7 +6645,9 @@ std::string parseSmartUrl(const std::string& input) {
 
 // Moves the active tab's page (DOM, CSS, layout, scripts) out of the globals into the tab
 static void saveActiveTabState() {
-    // The page goes to the background: visibilitychange while it is still in front
+    // The page goes to the background: visibilitychange while it is still in
+    // front (never paused there: this is halfway through a tab switch)
+    NoScriptPause noPause;
     if (g_scriptContext) g_scriptContext->setVisible(false);
     // Changes the page has not been laid out for since
     const bool changed = g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
@@ -6694,6 +6766,7 @@ void onCloseTab(int tabId) {
     // A page's dialog holds a script mid-call: no tab goes under it (the
     // click or shortcut that asked is replayed once it closes)
     if (jsDialogModalRunning()) return;
+    if (afterPausedScript(tabId, [tabId] { onCloseTab(tabId); })) return;
     // The page may ask the user to stay (beforeunload) (RELEASE-HOOK WP5)
     if (tabId == g_activeTabId && !confirmLeavingPage()) return;
     pageAskingTabChanged(tabId, true);
@@ -7058,6 +7131,12 @@ static std::string buildStartPage(std::string html) {
 // Loads `url` in the active tab. `initiator` is the page that asked (empty:
 // the user): it sends the Referer/Origin and decides the SameSite cookies.
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker) {
+    if (scriptPausedIn(g_activeTabId)) {
+        std::optional<NavigationPost> posted;
+        if (post) posted = *post;
+        afterPausedScript(g_activeTabId, [url, posted, asker] { navigateTab(url, posted ? &*posted : nullptr, asker); });
+        return;
+    }
     // The browser's own pages act for the user (see pageInitiator)
     const std::string initiator = asker.rfind("zepra:", 0) == 0 ? std::string() : asker;
     // The page may ask the user to stay (beforeunload); Back, Forward and
@@ -7444,6 +7523,7 @@ static Tab* tabById(int tabId) {
 
 void reload(bool bypassCache) {
     if (g_currentUrl.empty()) return;
+    if (afterPausedScript(g_activeTabId, [bypassCache] { reload(bypassCache); })) return;
     if (!confirmLeavingPage()) return;   // RELEASE-HOOK WP5
     if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net))
         std::cout << "[Browser] " << (bypassCache ? "hard reload: " : "reload: ") << g_currentUrl << std::endl;
@@ -7477,7 +7557,7 @@ void stopLoading() {
         }
     } else {
         auto load = g_pageLoads.find(tab->id);
-        if (load != g_pageLoads.end() && load->second.phase == PageLoad::Phase::Styles) {
+        if (load != g_pageLoads.end() && load->second.phase == PageLoad::Phase::Styles && !pageScriptPaused()) {
             commitPageLoad(tab->id, load->second);
         }
     }
@@ -7789,7 +7869,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     // The address bar, or a field the browser types into itself
     if (g_addressFocused) {
         if (addressBarKey(key, text, primary, shift, alt, ctrl, mac)) return;
-    } else if (browserTypedFieldKey(key, text, typing)) {
+    } else if (!pageScriptPaused() && browserTypedFieldKey(key, text, typing)) {
         return;
     }
 
@@ -7972,6 +8052,8 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
     if (!accountLocked()) {
         if (jsDialogFilterEvent(event)) return;
         replayDeferredInput();
+        runAfterScriptPause();
+        if (scriptPauseInput(event)) return;
     }
     if (event.type == NXRender::EventType::Close) {
         g_running = false;
@@ -8440,6 +8522,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     NXRender::setEventHandler(handleNXEvent);
     // A page's alert/confirm/prompt waits in a nested event loop (RELEASE-HOOK WP5)
     JD::controller().setRunner(runJsDialogModal);
+    installScriptDebugger();
     std::cout << "[Init] Event handler registered" << std::endl;
     
     // Set Render Callback (Fixes blank screen)

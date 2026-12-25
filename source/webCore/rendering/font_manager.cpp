@@ -12,6 +12,10 @@
 #include <sstream>
 #include <cassert>
 
+#if defined(ZEPRA_HAS_FONTCONFIG)
+#   include <fontconfig/fontconfig.h>
+#endif
+
 #ifdef _WIN32
 #   include <windows.h>
 #   include <shlobj.h>  // for SHGetFolderPath
@@ -160,10 +164,35 @@ void FontManager::registerSystemFonts() {
     updateGeneric("monospace",  {"Menlo", "Monaco", "Courier New"});
     updateGeneric("system-ui",  {"San Francisco", "Helvetica Neue"});
 #else
+    // Chrome's defaults on Linux: serif "Times New Roman", sans-serif
+    // "Arial", monospace "Monospace", cursive "Comic Sans MS", fantasy
+    // "Impact", each found through fontconfig, so on most systems Arial is
+    // Liberation Sans; without them, fontconfig's own sans, serif and
+    // monospace. The lists below are for a system without fontconfig.
     updateGeneric("serif",      {"DejaVu Serif", "Liberation Serif", "FreeSerif"});
     updateGeneric("sans-serif", {"DejaVu Sans", "Liberation Sans", "Ubuntu", "Noto Sans"});
     updateGeneric("monospace",  {"DejaVu Sans Mono", "Liberation Mono", "Ubuntu Mono"});
     updateGeneric("system-ui",  {"Ubuntu", "Cantarell", "Noto Sans"});
+#  if defined(ZEPRA_HAS_FONTCONFIG)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto chromeDefault = [&](const std::string& generic, std::initializer_list<const char*> names) {
+            for (const char* name : names) {
+                std::string found = substituteFamily(normalizeFamily(name));
+                if (!found.empty()) {
+                    genericFamilies_[generic] = found;
+                    return;
+                }
+            }
+        };
+        chromeDefault("serif",      {"Times New Roman", "serif"});
+        chromeDefault("sans-serif", {"Arial", "sans"});
+        chromeDefault("monospace",  {"monospace"});
+        chromeDefault("cursive",    {"Comic Sans MS", "sans"});
+        chromeDefault("fantasy",    {"Impact", "sans"});
+        chromeDefault("system-ui",  {"system-ui", "sans"});
+    }
+#  endif
 #endif
 
     // Set default fallback font
@@ -272,6 +301,85 @@ std::vector<std::string> FontManager::parseFamilyList(const std::string& familie
     }
     return result;
 }
+
+#if defined(ZEPRA_HAS_FONTCONFIG)
+namespace {
+
+// Families with the same metrics, which may stand in for each other
+// (the list Chrome keeps for fontconfig on Linux, Latin and Indic)
+int metricClass(const std::string& family) {
+    static const std::unordered_map<std::string, int> classes = {
+        {"arial", 1}, {"arimo", 1}, {"liberation sans", 1},
+        {"times new roman", 2}, {"tinos", 2}, {"liberation serif", 2},
+        {"courier new", 3}, {"cousine", 3}, {"liberation mono", 3},
+        {"georgia", 4}, {"gelasio", 4},
+        {"arial narrow", 5}, {"liberation sans narrow", 5},
+        {"symbol", 6}, {"symbol neu", 6},
+        {"calibri", 7}, {"carlito", 7},
+        {"cambria", 8}, {"caladea", 8},
+        {"mangal", 9}, {"lohit hindi", 9},
+    };
+    auto it = classes.find(family);
+    return it == classes.end() ? 0 : it->second;
+}
+
+std::string lowered(const char* text) {
+    std::string out = text ? text : "";
+    std::transform(out.begin(), out.end(), out.begin(), ::tolower);
+    return out;
+}
+
+} // namespace
+
+std::string FontManager::substituteFamily(const std::string& family) {
+    auto known = substitutes_.find(family);
+    if (known != substitutes_.end()) return known->second;
+    std::string& answer = substitutes_[family];
+
+    static const bool ready = FcInit() == FcTrue;
+    if (!ready || family.empty()) return answer;
+    FcPattern* pattern = FcPatternCreate();
+    FcPatternAddString(pattern, FC_FAMILY, reinterpret_cast<const FcChar8*>(family.c_str()));
+    FcPatternAddBool(pattern, FC_SCALABLE, FcTrue);
+    FcConfigSubstitute(nullptr, pattern, FcMatchPattern);
+    FcDefaultSubstitute(pattern);
+    // The family after the config's own edits (a rule may replace it)
+    FcChar8* configured = nullptr;
+    std::string afterConfig = FcPatternGetString(pattern, FC_FAMILY, 0, &configured) == FcResultMatch
+        ? lowered(reinterpret_cast<const char*>(configured)) : family;
+    FcResult result = FcResultNoMatch;
+    FcPattern* match = FcFontMatch(nullptr, pattern, &result);
+    FcPatternDestroy(pattern);
+    if (!match) return answer;
+
+    FcChar8* matched = nullptr;
+    FcChar8* file = nullptr;
+    if (FcPatternGetString(match, FC_FAMILY, 0, &matched) == FcResultMatch &&
+        FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch) {
+        std::string got = lowered(reinterpret_cast<const char*>(matched));
+        bool generic = family == "sans" || family == "serif" || family == "monospace" ||
+                       family == "sans-serif" || family == "system-ui";
+        bool same = got == family || got == afterConfig ||
+                    (metricClass(family) && metricClass(family) == metricClass(got));
+        if (generic || same) {
+            // The registry knows the face by the name FreeType reads from it
+            bool registered = std::any_of(registry_.begin(), registry_.end(),
+                                          [&](const RegisteredFont& r) { return r.family == got; });
+            if (!registered) {
+                std::string path = reinterpret_cast<const char*>(file);
+                for (const auto& r : registry_) {
+                    if (r.path == path) { got = r.family; registered = true; break; }
+                }
+            }
+            if (registered) answer = got;
+        }
+    }
+    FcPatternDestroy(match);
+    return answer;
+}
+#else
+std::string FontManager::substituteFamily(const std::string&) { return {}; }
+#endif
 
 const RegisteredFont* FontManager::findBestMatch(
         const std::string& family,
@@ -386,6 +494,14 @@ const RegisteredFont* FontManager::match(const std::string& families, int weight
         {
             std::lock_guard<std::mutex> lock(mutex_);
             best = findBestMatch(family, wanted, italic);
+            if (!best) {
+                // Not installed under that name: a substitute fontconfig names
+                std::string substitute = substituteFamily(family);
+                if (!substitute.empty()) {
+                    family = substitute;
+                    best = findBestMatch(family, wanted, italic);
+                }
+            }
             // findBestMatch prefers the weight; a face with the wanted style
             // but the other weight is closer than one with neither
             if (best && (best->weight != wanted || best->italic != italic)) {
@@ -452,6 +568,10 @@ std::shared_ptr<FontFace> FontManager::resolveFont(
 std::shared_ptr<FontFace> FontManager::tryLoadFace(const FontDescriptor& desc) {
     std::lock_guard<std::mutex> lock(mutex_);
     const RegisteredFont* reg = findBestMatch(desc.family, desc.weight, desc.italic);
+    if (!reg) {
+        std::string substitute = substituteFamily(desc.family);
+        if (!substitute.empty()) reg = findBestMatch(substitute, desc.weight, desc.italic);
+    }
     if (!reg) return nullptr;
 
     auto face = std::make_shared<FontFace>();

@@ -143,6 +143,7 @@ void CellHeap::taskBoundary() { boundary(false); }
 // cells' destructors in slices; between tasks they run at once, since a
 // task may be followed only by jobs, which have no safepoints
 void CellHeap::boundary(bool atSafepoint) {
+    if (held()) return;
     unsigned every = stressInterval();
     if (verifyMode()) {
         if (every != 0 && ++boundaries_ % every == 0) collectForVerify();
@@ -192,7 +193,7 @@ void CellHeap::boundary(bool atSafepoint) {
 }
 
 bool CellHeap::collectWhenIdle(double budgetMs) {
-    if (!freeing_ || verifyMode() || stressInterval() != 0) return false;
+    if (held() || !freeing_ || verifyMode() || stressInterval() != 0) return false;
     if (marking_ && budgetMs > 0) {
         advanceMajor(true, budgetMs);
         return true;

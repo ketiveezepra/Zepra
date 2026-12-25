@@ -619,6 +619,13 @@ bool Parser::letStartsDeclaration() {
 }
 
 StmtPtr Parser::parseDeclaration() {
+    const SourceLocation at = currentToken_.start;
+    StmtPtr statement = parseDeclarationHere();
+    if (statement) statement->locate(at);
+    return statement;
+}
+
+StmtPtr Parser::parseDeclarationHere() {
     if (match(TokenType::Var) || match(TokenType::Const)) {
         return parseVariableDeclaration();
     }
@@ -1111,6 +1118,13 @@ std::vector<FunctionParam> Parser::parseParameters() {
 
 // Statement parsing
 StmtPtr Parser::parseStatement() {
+    const SourceLocation at = currentToken_.start;
+    StmtPtr statement = parseStatementHere();
+    if (statement) statement->locate(at);
+    return statement;
+}
+
+StmtPtr Parser::parseStatementHere() {
     AllowIn allowIn(noIn_);
     NestingGuard nesting(*this);
 #ifndef NDEBUG
@@ -1153,8 +1167,9 @@ StmtPtr Parser::parseStatement() {
         return std::make_unique<EmptyStmt>();
     }
     if (match(TokenType::Debugger)) {
+        const SourceLocation at = previousToken_.start;
         match(TokenType::Semicolon);
-        return std::make_unique<EmptyStmt>();
+        return std::make_unique<DebuggerStmt>(at);
     }
     // A declaration where a Statement is expected: `if (x) var a = 1;`,
     // `label: var a;`, `if (x) function f() {}` (Annex B). Only the
@@ -1367,6 +1382,7 @@ StmtPtr Parser::parseForStatement() {
     // for await (...of...) — detect await before '('
     bool isAwait = match(TokenType::Await);
     consume(TokenType::LeftParen, "Expected '(' after 'for'");
+    const SourceLocation head = currentToken_.start;
     
     // Check for for...of or for...in patterns
     // for (let/const/var x of iterable) or for (x of iterable)
@@ -1418,7 +1434,7 @@ StmtPtr Parser::parseForStatement() {
             
             std::vector<VariableDeclarator> declarators;
             declarators.push_back({std::move(loopVarId), nullptr});
-            auto varDecl = std::make_unique<VariableDecl>(kind, std::move(declarators));
+            auto varDecl = std::make_unique<VariableDecl>(kind, std::move(declarators), head);
             
             if (isIn) {
                 return std::make_unique<ForInStmt>(std::move(varDecl), std::move(iterable), std::move(body));
@@ -1464,7 +1480,7 @@ StmtPtr Parser::parseForStatement() {
         else if (declType == TokenType::Let) kind = VariableDecl::Kind::Let;
         else kind = VariableDecl::Kind::Const;
         
-        init = std::make_unique<VariableDecl>(kind, std::move(declarators));
+        init = std::make_unique<VariableDecl>(kind, std::move(declarators), head);
         consume(TokenType::Semicolon, "Expected ';' after for initializer");
     } else {
         // Expression or identifier that might be for...of / for...in
@@ -2074,6 +2090,13 @@ ExprPtr Parser::parseExponentiationExpression() {
 }
 
 ExprPtr Parser::parseUnaryExpression() {
+    const SourceLocation at = currentToken_.start;
+    ExprPtr expr = parseUnaryHere();
+    if (expr) expr->locate(at);
+    return expr;
+}
+
+ExprPtr Parser::parseUnaryHere() {
     NestingGuard nesting(*this);
     // Handle await expression
     if (match(TokenType::Await)) {
@@ -2159,7 +2182,7 @@ ExprPtr Parser::parseLeftHandSideExpression() {
             Token property = advance();
             expr = std::make_unique<MemberExpr>(
                 std::move(expr),
-                std::make_unique<IdentifierExpr>(property.value),
+                std::make_unique<IdentifierExpr>(property.value, property.start),
                 false
             );
         } else if (match(TokenType::LeftBracket)) {
@@ -2190,7 +2213,7 @@ ExprPtr Parser::parseLeftHandSideExpression() {
                 Token property = advance();
                 expr = std::make_unique<MemberExpr>(
                     std::move(expr),
-                    std::make_unique<IdentifierExpr>(property.value),
+                    std::make_unique<IdentifierExpr>(property.value, property.start),
                     false, true
                 );
             }
@@ -2268,7 +2291,7 @@ ExprPtr Parser::parseMemberExpression() {
             Token property = advance();
             expr = std::make_unique<MemberExpr>(
                 std::move(expr),
-                std::make_unique<IdentifierExpr>(property.value),
+                std::make_unique<IdentifierExpr>(property.value, property.start),
                 false
             );
         } else if (match(TokenType::LeftBracket)) {
@@ -2781,7 +2804,9 @@ StmtPtr Parser::parseExportDeclaration() {
         }
         if (check(TokenType::Class) && peek().type == TokenType::Identifier) {
             advance();
-            return std::make_unique<ExportDecl>(parseClassDeclaration(), true, loc);
+            StmtPtr declaration = parseClassDeclaration();
+            declaration->locate(loc);
+            return std::make_unique<ExportDecl>(std::move(declaration), true, loc);
         }
         auto expr = parseAssignmentExpression();
         match(TokenType::Semicolon);

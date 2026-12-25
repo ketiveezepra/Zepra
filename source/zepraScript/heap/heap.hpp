@@ -311,6 +311,22 @@ public:
     size_t youngCount() const { return listCount_[Young]; }
     size_t barrierHitsOnUnregistered() const { return byValueWrites_; }
 
+    /**
+     * @brief While one lives, nothing collects: a debugger paused a script
+     * where a builtin below it may hold a value the collector cannot see,
+     * and the event loop runs on meanwhile
+     */
+    class Hold {
+    public:
+        Hold() : heap_(CellHeap::current()) { ++heap_.holds_; }
+        ~Hold() { --heap_.holds_; }
+        Hold(const Hold&) = delete;
+        Hold& operator=(const Hold&) = delete;
+    private:
+        CellHeap& heap_;
+    };
+    bool held() const { return holds_ != 0; }
+
     static bool verifyMode();
     static unsigned stressInterval();
 
@@ -375,6 +391,7 @@ private:
     bool takeDeadQueued(const GCCell* cell);
 
     RootSource* firstRoot_ = nullptr;
+    unsigned holds_ = 0;
     unsigned boundaries_ = 0;
     unsigned safepoints_ = 0;
     bool freeing_ = true;

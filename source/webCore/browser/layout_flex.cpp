@@ -145,6 +145,12 @@ bool boxBaseline(const LayoutBox& box, float& baseline) {
     return false;
 }
 
+void takeItemBaseline(LayoutBox& container, const LayoutBox& item) {
+    float baseline;
+    if (!boxBaseline(item, baseline)) baseline = item.height;
+    container.firstBaseline = container.lastBaseline = item.y + baseline;
+}
+
 float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float contentY) {
     const float vpW = layoutViewportWidth(), vpH = layoutViewportHeight();
     const bool column = box.flexDirection == 1 || box.flexDirection == 3;
@@ -454,6 +460,17 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
             child.type = LayoutType::FlexItem;
         }
         crossPos += line.cross + crossGap + lineBetween;
+    }
+    // The container's baseline: the first line's, from an item aligned to it
+    // or else its first item (CSS Flexbox 1 §8.5)
+    if (!items.empty()) {
+        const std::vector<FlexItem>& first = lines.front().items;
+        const FlexItem* from = &first.front();
+        if (!column) {
+            for (const FlexItem& it : first)
+                if (it.align == 4) { from = &it; break; }
+        }
+        takeItemBaseline(box, *from->box);
     }
     return items.empty() ? 0 : column ? mainSize : crossAvailable;
 }

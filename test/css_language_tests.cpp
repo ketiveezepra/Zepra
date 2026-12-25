@@ -287,3 +287,80 @@ TEST(Values, BorderShorthandsAndMediumWidth) {
     EXPECT_EQ(d.style("c")->borderTopColor.g, 128);
     EXPECT_EQ(d.style("c")->backgroundColor.g, 128);
 }
+
+// =============================================================================
+// Grid shorthands (CSS Grid 1 §7.4, §7.8)
+// =============================================================================
+
+TEST(GridShorthands, TemplateWithAreasInEitherQuotes) {
+    for (const char q : {'"', '\''}) {
+        std::string css = "#a { grid-template: 'h h' 30px [mid] 's m' [low] 'f f' minmax(20px, 1fr) [end] / 80px 1fr }";
+        for (char& c : css) if (c == '\'') c = q;
+        StyledDoc d("<div id=a></div>", css);
+        const CSSComputedStyle* s = d.style("a");
+        std::string areas = "'h h' 's m' 'f f'";
+        for (char& c : areas) if (c == '\'') c = q;
+        EXPECT_EQ(s->gridTemplateAreas, areas);
+        EXPECT_EQ(s->gridTemplateRows, "30px [mid] auto [low] minmax(20px, 1fr) [end]");
+        EXPECT_EQ(s->gridTemplateColumns, "80px 1fr");
+    }
+}
+
+TEST(GridShorthands, GridAutoFlowOnEitherSide) {
+    StyledDoc d("<div id=a></div><div id=b></div><div id=c></div>",
+                "#a { grid: auto-flow dense 40px / 1fr 2fr } #b { grid: 100px / auto-flow 50px }"
+                "#c { grid-auto-flow: column; grid-template-areas: 'x'; grid: 10px / 20px }");
+    const CSSComputedStyle* a = d.style("a");
+    EXPECT_FALSE(a->gridAutoFlowColumn);
+    EXPECT_TRUE(a->gridAutoFlowDense);
+    EXPECT_EQ(a->gridAutoRows, "40px");
+    EXPECT_EQ(a->gridTemplateRows, "");
+    EXPECT_EQ(a->gridTemplateColumns, "1fr 2fr");
+    const CSSComputedStyle* b = d.style("b");
+    EXPECT_TRUE(b->gridAutoFlowColumn);
+    EXPECT_EQ(b->gridTemplateRows, "100px");
+    EXPECT_EQ(b->gridAutoColumns, "50px");
+    const CSSComputedStyle* c = d.style("c");  // the shorthand resets the rest
+    EXPECT_FALSE(c->gridAutoFlowColumn);
+    EXPECT_EQ(c->gridTemplateAreas, "");
+    EXPECT_EQ(c->gridTemplateRows, "10px");
+}
+
+TEST(GridShorthands, RemInTrackListsFollowsTheRoot) {
+    StyledDoc d("<!doctype html><html><body><div id=a></div></body></html>",
+                "html { font-size: 10px } #a { grid-template-columns: [w1rem] 12rem minmax(1.5rem, 1fr) }");
+    EXPECT_EQ(d.style("a")->gridTemplateColumns, "[w1rem] 120px minmax(15px, 1fr)");
+}
+
+TEST(TextProperties, IndentAndTabSizeInheritAsComputed) {
+    StyledDoc d("<!doctype html><div id=a><p id=b></p></div><div id=c><p id=e></p></div>",
+                "#a { font-size: 20px; text-indent: 2em; tab-size: 4 } #b { font-size: 10px }"
+                "#c { text-indent: 10%; tab-size: 32px } #e { text-indent: 1em hanging; tab-size: -1 }");
+    EXPECT_FLOAT_EQ(d.style("b")->textIndent.value, 40);
+    EXPECT_FLOAT_EQ(d.style("b")->tabSize, 4);
+    EXPECT_TRUE(d.style("e")->textIndent.isPercent());  // the invalid values change nothing
+    EXPECT_FLOAT_EQ(d.style("e")->tabSize, -32);
+}
+
+TEST(LegacyBox, LineClampNeedsAVerticalBox) {
+    const std::string clamp = "display: -webkit-box; -webkit-line-clamp: 3; ";
+    StyledDoc d("<!doctype html><span id=a></span><div id=b></div><div id=c></div><div id=e></div>",
+                "#a { " + clamp + "-webkit-box-orient: vertical } #b { " + clamp + "}"
+                "#c { " + clamp + "-webkit-box-orient: vertical; display: block }"
+                "#e { display: -webkit-box; -webkit-box-orient: vertical; display: no-such-display }");
+    EXPECT_EQ(d.style("a")->display, DisplayValue::Block);
+    EXPECT_TRUE(d.style("a")->flowRoot);
+    EXPECT_EQ(d.style("a")->lineClamp, 3);
+    EXPECT_EQ(d.style("b")->display, DisplayValue::Flex);
+    EXPECT_EQ(d.style("b")->lineClamp, 0);
+    EXPECT_EQ(d.style("c")->display, DisplayValue::Block);
+    EXPECT_EQ(d.style("c")->lineClamp, 0);
+    EXPECT_EQ(d.style("e")->display, DisplayValue::Flex);
+    EXPECT_EQ(d.style("e")->flexDirection, FlexDirection::Column);
+}
+
+TEST(HtmlParsing, PreDropsItsFirstNewline) {
+    StyledDoc d("<!doctype html><pre id=a>\n\nx\n</pre><pre id=b><b>\ny</b></pre>");
+    EXPECT_EQ(d.doc->getElementById("a")->textContent(), "\nx\n");
+    EXPECT_EQ(d.doc->getElementById("b")->textContent(), "\ny");
+}

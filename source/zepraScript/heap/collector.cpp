@@ -266,6 +266,7 @@ CellHeap::Collection CellHeap::run(Kind kind, bool deferFinalize, bool finishMar
 bool CellHeap::collectClosedRealms(double budgetMs, bool* freed, double markMs) {
     if (freed) *freed = false;
     if (!freeing_) return true;
+    if (held()) return false;   // once it is let go
     if (realmClosed_) {
         if (verifyMode()) {  // it never frees
             collectForVerify();

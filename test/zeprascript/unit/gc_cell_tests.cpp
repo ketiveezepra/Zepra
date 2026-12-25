@@ -1134,6 +1134,46 @@ TEST_F(GCCellScript, TypeofMakesNoCells) {
     EXPECT_LT(heap.allocatedTotal() - made, 4096u) << "typeof made cells";
 }
 
+// The whole text a replacer callback gets, and exec()'s and match()'s `input`, are
+// the string itself: nothing is collected while replace() runs, so a copy per match
+// held matches x text (BBC News: 1.5 GB for one ad response)
+TEST_F(GCCellScript, ReplaceAndExecShareTheirInput) {
+    std::unordered_set<const Object*> seen;
+    size_t calls = 0;
+    vm_.setGlobal("see", Value::object(new Function("see", [&](const FunctionCallInfo& info) {
+        ++calls;
+        seen.insert(info.argument(0).asObject());
+        return Value::undefined();
+    }, 1)));
+    run("var text = 'a-b,'.repeat(500);");
+    const Value text = vm_.getGlobal("text");
+    ASSERT_TRUE(text.isString());
+    const std::pair<const char*, size_t> scripts[] = {
+        {"r = text.replace(/a/g, function (m, i, s) { see(s); return 'x'; });", 500},
+        {"r = text.replace(/(b)(,)/g, function (m, p, q, i, s) { see(s); return q; });", 500},
+        {"r = text.replace(/a/, function (m, i, s) { see(s); return 'x'; });", 1},
+        {"r = text.replace('b', function (m, i, s) { see(s); return 'x'; });", 1},
+        {"r = text.replaceAll('b', function (m, i, s) { see(s); return 'x'; });", 500},
+        {"for (var re = /b/g, m; m = re.exec(text);) see(m.input);", 500},
+        {"see(text.match(/b/).input); for (var m of text.matchAll(/b/g)) see(m.input);", 501},
+    };
+    run("var r;");
+    for (const auto& [script, expected] : scripts) {
+        seen.clear();
+        calls = 0;
+        run(script);
+        EXPECT_EQ(calls, expected) << script;
+        EXPECT_EQ(seen.size(), 1u) << script;
+        EXPECT_TRUE(seen.count(text.asObject())) << script;
+    }
+    // A String object and other `this` values still arrive as primitive strings
+    run("var kinds = [];"
+        "r = new String('aa').replace(/a/g, function (m, i, s) { kinds.push(typeof s + s + i); return i; })"
+        " + '|' + String.prototype.replace.call(101, /1/g, function (m, i, s) { kinds.push(typeof s + s + i); return 'x'; })"
+        " + '|' + /b/.exec({ toString: function () { return 'abc'; } }).input + '|' + kinds.join();");
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "01|x0x|abc|stringaa0,stringaa1,string1010,string1012");
+}
+
 // =============================================================================
 // Promises, async functions and generators are collectable (step 1.4g)
 // =============================================================================

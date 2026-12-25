@@ -29,6 +29,8 @@ struct Run {
     std::string text;                   // this line's text
     float x = 0, y = 0, w = 0, h = 0;   // its line box on screen
     float fontSize = 16;
+    float wordSpacing = 0;              // what justifying adds to each space
+    int newlines = 0;                   // preserved newlines (white-space: pre) right before it
 };
 
 /// The page's text runs in document order (hidden, transparent and form

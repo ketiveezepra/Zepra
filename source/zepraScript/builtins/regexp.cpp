@@ -53,11 +53,11 @@ std::string RegExpObject::canonicalFlags() const {
     return out;
 }
 
-bool RegExpObject::test(const std::string& str) {
-    return !exec(str).isNull();
+bool RegExpObject::test(const std::string& str, Value input) {
+    return !exec(str, input).isNull();
 }
 
-Value RegExpObject::exec(const std::string& str) {
+Value RegExpObject::exec(const std::string& str, Value input) {
     if (!valid_) return Value::null();
     const bool usesLastIndex = flags_.global || flags_.sticky;
     const bool ascii = Runtime::Utf16::isAscii(str);
@@ -72,7 +72,7 @@ Value RegExpObject::exec(const std::string& str) {
         byteStart = ascii ? unit : Runtime::Utf16::byteOffsetOfUnit(str, unit);
     }
     size_t matchEnd = 0;
-    Value result = execAt(str, byteStart, ascii, nullptr, &matchEnd);
+    Value result = execAt(str, byteStart, ascii, nullptr, &matchEnd, input);
     if (usesLastIndex) {
         lastIndex_ = result.isNull() ? 0
                    : static_cast<int>(ascii ? matchEnd : Runtime::Utf16::unitOffsetOfByte(str, matchEnd));
@@ -250,7 +250,7 @@ Value RegExpBuiltin::test(Runtime::Context*, const std::vector<Value>& args) {
         str = static_cast<Runtime::String*>(args[1].asObject())->value();
     }
 
-    return Value::boolean(re->test(str));
+    return Value::boolean(re->test(str, args[1]));
 }
 
 Value RegExpBuiltin::exec(Runtime::Context*, const std::vector<Value>& args) {
@@ -264,7 +264,7 @@ Value RegExpBuiltin::exec(Runtime::Context*, const std::vector<Value>& args) {
         str = static_cast<Runtime::String*>(args[1].asObject())->value();
     }
 
-    return re->exec(str);
+    return re->exec(str, args[1]);
 }
 
 // The pattern as RegExp.prototype.source shows it: "/" and line breaks
@@ -304,7 +304,7 @@ Object* RegExpBuiltin::createRegExpPrototype() {
             } else {
                 str = info.argument(0).toString();
             }
-            return Value::boolean(re->test(str));
+            return Value::boolean(re->test(str, info.argument(0)));
         }, 1)));
 
     proto->set("exec", Value::object(
@@ -318,7 +318,7 @@ Object* RegExpBuiltin::createRegExpPrototype() {
             } else {
                 str = info.argument(0).toString();
             }
-            return re->exec(str);
+            return re->exec(str, info.argument(0));
         }, 1)));
 
     // Flag and source accessors: RegExp.prototype.global etc. read the

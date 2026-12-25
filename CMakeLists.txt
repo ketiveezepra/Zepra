@@ -263,6 +263,8 @@ if(USE_NXRENDER)
         source/integration/devtools/media_panel.cpp
         source/integration/devtools/storage_view.cpp
         source/integration/devtools/storage_panel.cpp
+        source/integration/devtools/debugger_view.cpp
+        source/integration/devtools/sources_panel.cpp
         source/integration/page_keys.cpp
         source/integration/select_popup.cpp
         UI/browser/media_controls.cpp
@@ -385,6 +387,8 @@ else()
         source/integration/devtools/media_panel.cpp
         source/integration/devtools/storage_view.cpp
         source/integration/devtools/storage_panel.cpp
+        source/integration/devtools/debugger_view.cpp
+        source/integration/devtools/sources_panel.cpp
         source/integration/page_keys.cpp
         source/integration/select_popup.cpp
         UI/browser/media_controls.cpp

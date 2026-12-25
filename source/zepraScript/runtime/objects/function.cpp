@@ -98,22 +98,11 @@ Function* Function::instantiateClosure() const {
     return closure;
 }
 
-const std::vector<std::string>& Function::localNames() const {
-    static const std::vector<std::string> none;
-    return code_->debugNames ? code_->debugNames->locals : none;
-}
-
-const std::vector<std::string>& Function::paramNames() const {
-    static const std::vector<std::string> none;
-    return code_->debugNames ? code_->debugNames->params : none;
-}
-
 void Function::adoptCompiledBody(const Function& compiled) {
     // Written to the shared code, not own(): the closures made before the
     // first call share it, and each would otherwise compile its own copy
     Code& code = *code_;
     code.chunk = compiled.code_->chunk;
-    code.debugNames = compiled.code_->debugNames;
     unlistFlushable(compiled.code_.get());   // the log would count the body twice
     code.idleMajors = 0;
     // With flushing the record stays: the body may go back to it
@@ -170,9 +159,6 @@ Function::FlushStats Function::ageBodies(unsigned limit, bool flush) {
     for (Code* code = flushableHead(); code;) {
         Code* next = code->flushLink.next;
         size_t bytes = log ? code->chunk->memoryBytes() : 0;   // only the log shows sizes
-        if (log && code->debugNames) {
-            bytes += sizeof(DebugNames) + (code->debugNames->params.capacity() + code->debugNames->locals.capacity()) * sizeof(std::string);
-        }
         if (log) {
             size_t held = 0;
             for (const Value& value : code->chunk->constants()) {
@@ -205,7 +191,6 @@ Function::FlushStats Function::ageBodies(unsigned limit, bool flush) {
             // next major collection; closures made from them keep their own code
             unlistFlushable(code);
             code->chunk.reset();
-            code->debugNames.reset();
             code->flushedBefore = true;
             ++stats.flushed;
             stats.flushedBytes += bytes;
@@ -220,10 +205,6 @@ void Function::setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> c
     code.chunk = std::move(chunk);
     // Without a record it is listed only to be counted
     if (code.chunk && (code.lazy ? Bytecode::keepsLazyRecords() : Bytecode::flushLogEnabled())) listFlushable(&code);
-}
-
-void Function::setDebugNames(std::vector<std::string> params, std::vector<std::string> locals) {
-    own().debugNames = std::make_shared<const DebugNames>(DebugNames{std::move(params), std::move(locals)});
 }
 
 // =============================================================================

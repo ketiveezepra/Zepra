@@ -317,12 +317,6 @@ public:
     // Closure environment access for debugger
     Environment* getClosureEnvironment() const { return rare_ ? rare_->environment : nullptr; }
 
-    // Debug metadata for frame introspection (shared by every closure of
-    // the same compiled function)
-    const std::vector<std::string>& localNames() const;
-    const std::vector<std::string>& paramNames() const;
-    void setDebugNames(std::vector<std::string> params, std::vector<std::string> locals);
-
     // Call support
     Value call(Context* ctx, Value thisValue, const std::vector<Value>& args);
     Value construct(Context* ctx, const std::vector<Value>& args);
@@ -332,10 +326,6 @@ public:
     Value apply(Context* ctx, Value thisArg, const std::vector<Value>& args);
     
 private:
-    struct DebugNames {
-        std::vector<std::string> params;
-        std::vector<std::string> locals;
-    };
     struct Code;
     /// A flushable body's place in its thread's list. A copy of the code
     /// starts outside the list.
@@ -367,7 +357,6 @@ private:
         uint32_t sourceStart = 0, sourceEnd = 0;
         std::string sourceFile;
         uint32_t sourceLine = 0;
-        std::shared_ptr<const DebugNames> debugNames;
         const Frontend::FunctionDecl* functionDecl = nullptr;
         const Frontend::FunctionExpr* functionExpr = nullptr;
         const Frontend::ArrowFunctionExpr* arrowExpr = nullptr;

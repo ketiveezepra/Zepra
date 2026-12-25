@@ -21,6 +21,7 @@
 #include <iostream>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <unordered_set>
 
@@ -262,6 +263,106 @@ static bool isGridIdent(const std::string& s) {
     return !(std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '-' || s[0] == '+');
 }
 
+// rem in a grid track list becomes px (computed values are absolute, and
+// layout does not know the root's font size). Strings and [line names] stay
+static std::string absoluteGridTracks(const std::string& text, float rootFontSize) {
+    std::string out;
+    auto identifier = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-'; };
+    for (size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        if (c == '"' || c == '\'' || c == '[') {
+            const size_t end = std::min(text.find(c == '[' ? ']' : c, i + 1), text.size() - 1);
+            out.append(text, i, end + 1 - i);
+            i = end + 1;
+            continue;
+        }
+        const bool digit = std::isdigit(static_cast<unsigned char>(c)) || c == '.';
+        if (digit && (i == 0 || !identifier(text[i - 1]) || text[i - 1] == '-')) {
+            char* after = nullptr;
+            const float value = std::strtof(text.c_str() + i, &after);
+            const size_t end = static_cast<size_t>(after - text.c_str());
+            if (end > i && lowerAscii(text.substr(end, 3)) == "rem" && (end + 3 >= text.size() || !identifier(text[end + 3]))) {
+                char px[32];
+                std::snprintf(px, sizeof px, "%gpx", value * rootFontSize);
+                out += px;
+                i = end + 3;
+                continue;
+            }
+            if (end > i) {
+                out.append(text, i, end - i);
+                i = end;
+                continue;
+            }
+        }
+        out += c;
+        i++;
+    }
+    return out;
+}
+
+// Splits a grid shorthand at its "/", outside strings and brackets; false
+// without one
+static bool splitGridSlash(const std::string& value, std::string& before, std::string& after) {
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (quote) { if (c == quote) quote = 0; continue; }
+        if (c == '"' || c == '\'') quote = c;
+        else if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') depth--;
+        else if (c == '/' && depth == 0) {
+            before = trimGridText(value.substr(0, i));
+            after = trimGridText(value.substr(i + 1));
+            return true;
+        }
+    }
+    before = trimGridText(value);
+    after.clear();
+    return false;
+}
+
+// The strings form of grid-template (CSS Grid 1 §7.4): [names]? "areas"
+// <row size>? [names]? ...; a row without a size is auto
+static void splitGridStrings(const std::string& head, std::string& areas, std::string& rows) {
+    areas.clear();
+    rows.clear();
+    bool open = false;  // the last string still has no row size
+    auto closeRow = [&] {
+        if (open) rows += "auto ";
+        open = false;
+    };
+    for (size_t i = 0; i < head.size();) {
+        const char c = head[i];
+        if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+        size_t end = i;
+        if (c == '"' || c == '\'') {
+            closeRow();
+            end = std::min(head.find(c, i + 1), head.size() - 1) + 1;
+            areas += head.substr(i, end - i) + " ";
+            open = true;
+        } else if (c == '[') {
+            closeRow();
+            end = std::min(head.find(']', i), head.size() - 1) + 1;
+            rows += head.substr(i, end - i) + " ";
+        } else {
+            int depth = 0;
+            for (; end < head.size(); ++end) {
+                const char d = head[end];
+                if (d == '(') depth++;
+                else if (d == ')') depth--;
+                else if (depth == 0 && (std::isspace(static_cast<unsigned char>(d)) || d == '"' || d == '\'' || d == '[')) break;
+            }
+            rows += head.substr(i, end - i) + " ";
+            open = false;
+        }
+        i = end;
+    }
+    closeRow();
+    areas = trimGridText(areas);
+    rows = trimGridText(rows);
+}
+
 // grid-row / grid-column: <start> [/ <end>]; a lone name is also the end
 static void splitGridLine(const std::string& value, std::string& start, std::string& end) {
     auto slash = value.find('/');
@@ -294,7 +395,7 @@ static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     "color", "font", "font-family", "font-size", "font-style", 
     "font-weight", "font-variant", "line-height", "letter-spacing",
     "word-spacing", "overflow-wrap", "word-wrap", "word-break", "text-align", "text-indent", "text-transform",
-    "white-space", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
+    "white-space", "tab-size", "-moz-tab-size", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
     "-webkit-text-stroke-width", "-webkit-text-stroke-color",
     // Lists
     "list-style", "list-style-image", "list-style-position", "list-style-type",
@@ -389,6 +490,8 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("-webkit-text-stroke-color", &S::hasTextStrokeColor, &S::textStrokeColor),
         F("letter-spacing", &S::letterSpacing), F("word-spacing", &S::wordSpacing), F("white-space", &S::whiteSpace),
         F("overflow-wrap", &S::overflowWrap), F("word-wrap", &S::overflowWrap), F("word-break", &S::wordBreak),
+        F("text-indent", &S::textIndent), F("tab-size", &S::tabSize), F("-moz-tab-size", &S::tabSize),
+        F("-webkit-line-clamp", &S::lineClamp), F("-webkit-box-orient", &S::webkitBoxVertical),
         F("vertical-align", &S::verticalAlign), F("border-spacing", &S::borderSpacingH, &S::borderSpacingV),
         F("border-collapse", &S::borderCollapse), F("table-layout", &S::tableLayoutFixed),
         F("background", &S::backgroundColor, &S::backgroundCurrentColor, &S::backgroundImage, &S::backgroundPosition, &S::backgroundSize,
@@ -716,6 +819,16 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
         runPasses();
     }
 
+    // A legacy vertical box with -webkit-line-clamp is a block container cut
+    // after that many lines (CSS Overflow 4 §5.2); any other -webkit-box is a
+    // flex container (Compatibility §4.2)
+    if (computed.webkitBox && computed.webkitBoxVertical && computed.lineClamp > 0) {
+        computed.display = computed.display == DisplayValue::InlineFlex ? DisplayValue::InlineBlock : DisplayValue::Block;
+        computed.flowRoot = true;
+    } else {
+        computed.lineClamp = 0;
+        if (computed.webkitBox && computed.webkitBoxVertical) computed.flexDirection = FlexDirection::Column;
+    }
     blockifyDisplay(computed, parentStyle);
 
     // <center> and align="center" stop at tables: a table doesn't pass the
@@ -1229,6 +1342,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // Display
     // =====================================================================
     if (property == "display") {
+        const bool legacyBox = value == "-webkit-box" || value == "-webkit-inline-box";
+        if (legacyBox) style.display = value == "-webkit-box" ? DisplayValue::Flex : DisplayValue::InlineFlex;
         style.flowRoot = value == "flow-root" || value == "block flow-root" || value == "flow-root block";
         if (style.flowRoot) style.display = DisplayValue::Block;
         if (value == "none") style.display = DisplayValue::None;
@@ -1251,6 +1366,18 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         else if (value == "table-caption") style.display = DisplayValue::TableCaption;
         else if (value == "list-item") style.display = DisplayValue::ListItem;
         else if (value == "contents") style.display = DisplayValue::Contents;
+        else if (!legacyBox && !style.flowRoot) return;  // not a display value: the one before it stays
+        style.webkitBox = legacyBox;
+    }
+    else if (property == "-webkit-box-orient") {
+        style.webkitBoxVertical = value == "vertical" || value == "block-axis";
+    }
+    else if (property == "-webkit-line-clamp") {
+        // none or a positive integer
+        char* end = nullptr;
+        const long lines = std::strtol(value.c_str(), &end, 10);
+        if (value == "none") style.lineClamp = 0;
+        else if (end != value.c_str() && *end == 0 && lines > 0) style.lineClamp = static_cast<int>(std::min(lines, 100000L));
     }
 
     // =====================================================================
@@ -1322,11 +1449,114 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         else CSSColor::tryParse(value, style.color);
     }
     else if (property == "font-size") {
-        CSSLength len = parseLength(value);
-        if (!len.isAuto()) {
-            float parentFontSize = parentStyle ? parentStyle->fontSize : 16.0f;
-            style.fontSize = len.toPx(parentFontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
+        // Keywords (CSS Fonts 4 §2.5: medium is 16px, the scale Chrome
+        // uses), larger/smaller (x1.2), and lengths and percentages of the
+        // parent's size
+        const float parentFontSize = parentStyle ? parentStyle->fontSize : 16.0f;
+        static const std::pair<const char*, float> kSizes[] = {
+            {"xx-small", 9}, {"x-small", 10}, {"small", 13}, {"medium", 16},
+            {"large", 18}, {"x-large", 24}, {"xx-large", 32}, {"xxx-large", 48},
+        };
+        const std::string v = lowerAscii(value);
+        for (const auto& [name, px] : kSizes) {
+            if (v == name) { style.fontSize = px; return; }
         }
+        if (v == "larger") { style.fontSize = parentFontSize * 1.2f; return; }
+        if (v == "smaller") { style.fontSize = parentFontSize / 1.2f; return; }
+        CSSLength len = parseLength(value);
+        if (len.isAuto() || len.value < 0) return;
+        style.fontSize = len.isPercent()
+            ? parentFontSize * len.value / 100.0f
+            : len.toPx(parentFontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight,
+                       parentFontSize);
+    }
+    else if (property == "font") {
+        // [ <font-style> || <font-variant-css2> || <font-weight> ||
+        //   <font-stretch-css3> ]? <font-size> [ / <line-height> ]? <font-family>
+        // (CSS Fonts 4 §3.7). Every longhand not given is reset: style,
+        // variant, weight and stretch to normal, line-height to normal.
+        // The system font keywords (caption, menu, ...) take the UA font.
+        const std::string v = trimGridText(value);
+        static const char* kSystem[] = {"caption", "icon", "menu", "message-box", "small-caption", "status-bar"};
+        for (const char* name : kSystem) {
+            if (lowerAscii(v) == name) {
+                applyProperty(style, "font-style", "normal", parentStyle);
+                applyProperty(style, "font-weight", "normal", parentStyle);
+                applyProperty(style, "font-size", "13px", parentStyle);
+                applyProperty(style, "line-height", "normal", parentStyle);
+                style.fontFamily = "system-ui";
+                return;
+            }
+        }
+        // Tokens up to the family: split at spaces outside functions and
+        // quotes, with "16px/20px" also split at its slash
+        std::vector<std::pair<std::string, size_t>> tokens;  // text, where the next token starts
+        {
+            size_t i = 0;
+            while (i < v.size()) {
+                while (i < v.size() && std::isspace(static_cast<unsigned char>(v[i]))) i++;
+                if (i >= v.size()) break;
+                if (v[i] == '/') { tokens.push_back({"/", i + 1}); i++; continue; }
+                size_t start = i;
+                int depth = 0;
+                char quote = 0;
+                while (i < v.size()) {
+                    char c = v[i];
+                    if (quote) { if (c == quote) quote = 0; }
+                    else if (c == '"' || c == '\'') quote = c;
+                    else if (c == '(') depth++;
+                    else if (c == ')' && depth > 0) depth--;
+                    else if (depth == 0 && (std::isspace(static_cast<unsigned char>(c)) || c == '/' || c == ',')) break;
+                    i++;
+                }
+                if (i < v.size() && v[i] == ',') i++;
+                tokens.push_back({v.substr(start, i - start), i});
+            }
+        }
+        std::string fontStyle = "normal", weight = "normal", size, lineHeight = "normal";
+        size_t familyAt = std::string::npos;
+        int prefix = 0;
+        for (size_t t = 0; t < tokens.size(); t++) {
+            const std::string token = lowerAscii(tokens[t].first);
+            if (size.empty()) {
+                if (token == "normal") { if (++prefix > 4) return; continue; }
+                if (token == "italic" || token == "oblique") { fontStyle = token; prefix++; continue; }
+                if (token == "small-caps") { prefix++; continue; }
+                if (token == "bold" || token == "bolder" || token == "lighter") { weight = token; prefix++; continue; }
+                if (token == "ultra-condensed" || token == "extra-condensed" || token == "condensed" ||
+                    token == "semi-condensed" || token == "semi-expanded" || token == "expanded" ||
+                    token == "extra-expanded" || token == "ultra-expanded") { prefix++; continue; }
+                char* end = nullptr;
+                const double number = std::strtod(token.c_str(), &end);
+                if (end && *end == 0 && !token.empty() && number >= 1 && number <= 1000) {
+                    weight = token;
+                    prefix++;
+                    continue;
+                }
+                size = token;  // checked below
+                if (t + 1 < tokens.size() && tokens[t + 1].first == "/") {
+                    if (t + 2 >= tokens.size()) return;
+                    lineHeight = tokens[t + 2].first;
+                    t += 2;
+                }
+                familyAt = tokens[t].second;
+                break;
+            }
+        }
+        if (size.empty() || familyAt == std::string::npos) return;
+        const std::string family = trimGridText(v.substr(familyAt));
+        if (family.empty()) return;
+        // The size must be one font-size accepts
+        static const char* kSizeWords[] = {"xx-small", "x-small", "small", "medium", "large", "x-large",
+                                            "xx-large", "xxx-large", "larger", "smaller"};
+        bool sizeWord = false;
+        for (const char* w : kSizeWords) sizeWord = sizeWord || size == w;
+        if (!sizeWord && parseLength(size).isAuto()) return;
+        applyProperty(style, "font-style", fontStyle, parentStyle);
+        applyProperty(style, "font-weight", weight, parentStyle);
+        applyProperty(style, "font-size", size, parentStyle);
+        applyProperty(style, "line-height", lineHeight, parentStyle);
+        style.fontFamily = family;
     }
     else if (property == "font-family") { style.fontFamily = value; }
     else if (property == "font-weight") {
@@ -1388,6 +1618,30 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         if (value == "normal" || value == "break-all" || value == "keep-all" || value == "break-word" ||
             value == "auto-phrase")
             style.wordBreak = value;
+    }
+
+    else if (property == "text-indent") {
+        // A length or percentage; "hanging" and "each-line" (CSS Text 4)
+        // are not supported, and make it invalid as they do in Chrome
+        if (splitValues(value).size() != 1) return;
+        const CSSLength len = parseLength(value);
+        if (len.isAuto()) return;
+        style.textIndent = len.isPercent() ? len
+            : CSSLength::px(len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                     lengthContext_.viewportHeight, 0));
+    }
+    else if (property == "tab-size" || property == "-moz-tab-size") {
+        // A number of spaces or a length, neither negative (CSS Text 3 §4.2)
+        char* end = nullptr;
+        const float number = std::strtof(value.c_str(), &end);
+        if (end != value.c_str() && *end == 0) {
+            if (number >= 0) style.tabSize = number;
+            return;
+        }
+        const CSSLength len = parseLength(value);
+        if (len.isAuto() || len.isPercent() || len.value < 0) return;
+        style.tabSize = -len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                  lengthContext_.viewportHeight, 0);
     }
 
     // =====================================================================
@@ -1775,47 +2029,55 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // =====================================================================
     // Grid
     // =====================================================================
-    else if (property == "grid-template-columns") { style.gridTemplateColumns = value; }
-    else if (property == "grid-template-rows") { style.gridTemplateRows = value; }
+    else if (property == "grid-template-columns") { style.gridTemplateColumns = absoluteGridTracks(value, rootFontSize_); }
+    else if (property == "grid-template-rows") { style.gridTemplateRows = absoluteGridTracks(value, rootFontSize_); }
     else if (property == "grid-template-areas") { style.gridTemplateAreas = value; }
     else if (property == "grid-template" || property == "grid") {
-        // <rows> / <columns> (the area-string form keeps only its tracks)
-        if (value == "none") {
-            style.gridTemplateRows = style.gridTemplateColumns = style.gridTemplateAreas = "";
-        } else if (value.find('"') == std::string::npos && value.find('\'') == std::string::npos) {
-            auto slash = value.find('/');
-            if (slash != std::string::npos) {
-                style.gridTemplateRows = trimGridText(value.substr(0, slash));
-                style.gridTemplateColumns = trimGridText(value.substr(slash + 1));
+        // none | <rows> / <columns> | [ "areas" <row size>? ]+ [ / <columns> ]?,
+        // and for grid also auto-flow on either side of the slash (§7.4, §7.8)
+        std::string rows, columns, areas, autoRows, autoColumns;
+        const bool slash = splitGridSlash(value, rows, columns);
+        bool flowColumn = false, dense = false, valid = slash;
+        // "auto-flow dense? <tracks>?": true when this side has it
+        auto autoFlow = [&](std::string& side, std::string& tracks) {
+            std::istringstream words(side);
+            std::string word, rest;
+            bool flow = false, packed = false;
+            while (words >> word) {
+                if (word == "auto-flow") flow = true;
+                else if (word == "dense") packed = true;
+                else rest += word + " ";
             }
-        } else {
-            // "a a" 40px "b c" 1fr / 1fr 2fr: areas, row sizes after each string
-            std::string areas, rows;
-            auto slash = value.rfind('/');
-            std::string head = slash != std::string::npos && slash > value.rfind('"') ? value.substr(0, slash) : value;
-            size_t i = 0;
-            while (i < head.size()) {
-                char q = head[i];
-                if (q == '"' || q == '\'') {
-                    size_t end = head.find(q, i + 1);
-                    if (end == std::string::npos) break;
-                    areas += head.substr(i, end - i + 1) + " ";
-                    i = end + 1;
-                    size_t next = head.find_first_of("\"'", i);
-                    std::string size = trimGridText(head.substr(i, next == std::string::npos ? std::string::npos : next - i));
-                    rows += (size.empty() ? "auto" : size) + " ";
-                    i = next == std::string::npos ? head.size() : next;
-                } else {
-                    ++i;
-                }
+            if (!flow) return false;
+            dense = packed;
+            tracks = trimGridText(rest);
+            side.clear();
+            return true;
+        };
+        if (rows.find_first_of("\"'") != std::string::npos) {
+            const std::string head = rows;
+            splitGridStrings(head, areas, rows);
+            valid = true;
+        } else if (value == "none") {
+            rows.clear();
+            valid = true;
+        } else if (property == "grid" && !autoFlow(rows, autoRows)) {
+            flowColumn = autoFlow(columns, autoColumns);
+        }
+        if (valid) {
+            style.gridTemplateRows = absoluteGridTracks(rows, rootFontSize_);
+            style.gridTemplateColumns = absoluteGridTracks(columns, rootFontSize_);
+            style.gridTemplateAreas = areas;
+            if (property == "grid") {
+                style.gridAutoRows = absoluteGridTracks(autoRows, rootFontSize_);
+                style.gridAutoColumns = absoluteGridTracks(autoColumns, rootFontSize_);
+                style.gridAutoFlowColumn = flowColumn;
+                style.gridAutoFlowDense = dense;
             }
-            style.gridTemplateAreas = trimGridText(areas);
-            style.gridTemplateRows = trimGridText(rows);
-            if (head.size() < value.size()) style.gridTemplateColumns = trimGridText(value.substr(head.size() + 1));
         }
     }
-    else if (property == "grid-auto-columns") { style.gridAutoColumns = value; }
-    else if (property == "grid-auto-rows") { style.gridAutoRows = value; }
+    else if (property == "grid-auto-columns") { style.gridAutoColumns = absoluteGridTracks(value, rootFontSize_); }
+    else if (property == "grid-auto-rows") { style.gridAutoRows = absoluteGridTracks(value, rootFontSize_); }
     else if (property == "grid-auto-flow") {
         style.gridAutoFlowColumn = value.find("column") != std::string::npos;
         style.gridAutoFlowDense = value.find("dense") != std::string::npos;
