@@ -394,6 +394,7 @@ static void goToHistoryPage(Tab& t, const ZepraBrowser::UserData::SessionPage& p
 static void goBack() {
     Tab* t = activeTab();
     if (!t || t->backStack.empty()) return;
+    if (afterPausedScript(t->id, [] { goBack(); })) return;
     if (!confirmLeavingPage() || !(t = activeTab()) || t->backStack.empty()) return;   // RELEASE-HOOK WP5
     ZepraBrowser::UserData::SessionPage page = std::move(t->backStack.back());
     t->backStack.pop_back();
@@ -404,6 +405,7 @@ static void goBack() {
 static void goForward() {
     Tab* t = activeTab();
     if (!t || t->forwardStack.empty()) return;
+    if (afterPausedScript(t->id, [] { goForward(); })) return;
     if (!confirmLeavingPage() || !(t = activeTab()) || t->forwardStack.empty()) return;   // RELEASE-HOOK WP5
     ZepraBrowser::UserData::SessionPage page = std::move(t->forwardStack.back());
     t->forwardStack.pop_back();

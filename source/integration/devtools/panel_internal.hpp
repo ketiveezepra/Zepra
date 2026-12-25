@@ -57,6 +57,20 @@ inline constexpr float kMinHeight = 120;
 inline constexpr float kRuleLineH = 16;
 inline constexpr size_t kMaxHighlighted = 2000;
 
+// Script values, as the Console and the Sources view show them
+inline constexpr uint32_t kKeyText    = 0xFF7DE9;   // property names
+inline constexpr uint32_t kStringText = 0x86DE74;
+inline constexpr uint32_t kNumberText = 0x75BFFF;   // numbers, booleans
+inline constexpr uint32_t kNodeText   = 0x75BFFF;
+inline constexpr uint32_t kGroupText  = 0xFBFBFE;
+inline constexpr float kLineH = 18;           // console rows, input lines, popup rows, source lines
+uint32_t kindColor(Zepra::WebCore::ValuePreview::Kind k, uint32_t plain);
+std::string firstLine(const std::string& s);
+/// A preview's text in ASCII: the panel's font has no other glyphs
+std::string drawable(std::string s);
+/// Typed or loaded text as the font can draw it, at most `max` characters
+std::string typedText(const std::string& s, size_t max = 1000);
+
 std::string lower(std::string s);
 /// Collapses whitespace runs and trims; "" for blank text
 std::string collapseText(const std::string& in);

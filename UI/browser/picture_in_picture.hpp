@@ -24,6 +24,7 @@ static void keepPictureInPicture() {
 // scripts measure and style is its own; the page in front comes back after.
 static void runInBackgroundPage(size_t index, const std::function<void()>& work) {
     const int pageId = g_tabs[index].id;
+    NoScriptPause noPause;   // DevTools shows the page in front
     auto swapPage = [pageId] {
         for (Tab& tab : g_tabs) {
             if (tab.id != pageId) continue;
@@ -82,7 +83,7 @@ static std::unordered_map<int, BackgroundPageClock> g_backgroundPages;
 
 /// Whether a background tab's page runs now and then (it plays, or is in a window)
 static bool backgroundPageRuns(const Tab& tab, bool* inPip = nullptr) {
-    if (tab.id == g_activeTabId || !tab.scriptContext || !tab.document) return false;
+    if (tab.id == g_activeTabId || !tab.scriptContext || !tab.document || scriptPausedIn(tab.id)) return false;
     Zepra::WebCore::MediaRegistry* media = tab.scriptContext->media();
     if (!media) return false;
     const bool pip = g_mediaControls.pipIn(media);

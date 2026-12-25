@@ -266,6 +266,7 @@ const char* const kPermissionShims = R"JS(
 )JS";
 
 bool ScriptContext::beforeUnloadWantsConfirm() {
+    if (scriptsHeld()) return false;
     if (!vm_) return false;
     // The page's own handler may return a string (the legacy way to ask);
     // it is wrapped for the dispatch so its answer can be seen

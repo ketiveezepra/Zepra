@@ -6,7 +6,7 @@
  *        computed styles, element picker), Console (page output, JS input
  *        with autocomplete, filter), Network (the tab's NetworkMonitor: request
  *        list with a waterfall, filter box, Disable cache, and a request's Headers,
- *        Response and Timings) and Sources (the scripts the Console links to).
+ *        Response and Timings). The other views are in files of their own.
  */
 #include "devtools_panel.hpp"
 #include "panel_internal.hpp"
@@ -981,24 +981,10 @@ void DevToolsPanel::toggleDeclaration(const Page& page, const RuleHit& hit) {
 // Console
 // ---------------------------------------------------------------------------
 
-namespace {
+// Shared with the Sources view (panel_internal.hpp)
 
-using Zepra::WebCore::ConsoleMessage;
-using Zepra::WebCore::ValuePreview;
-using Kind = ValuePreview::Kind;
-
-constexpr uint32_t kKeyText    = 0xFF7DE9;   // property names
-constexpr uint32_t kStringText = 0x86DE74;
-constexpr uint32_t kNumberText = 0x75BFFF;   // numbers, booleans
-constexpr uint32_t kNodeText   = 0x75BFFF;
-constexpr uint32_t kGroupText  = 0xFBFBFE;
-constexpr uint32_t kLinkLine   = 0x3A3118;   // the line a source link points at
-
-constexpr float kLineH = 18;           // console rows, input lines, popup rows, source lines
-constexpr size_t kMaxInputLines = 8;   // the input grows to this many lines, then scrolls
-constexpr int kPopupRows = 8;          // autocomplete candidates shown at once
-
-uint32_t kindColor(Kind k, uint32_t plain) {
+uint32_t kindColor(ValuePreview::Kind k, uint32_t plain) {
+    using Kind = ValuePreview::Kind;
     switch (k) {
         case Kind::String: return kStringText;
         case Kind::Number: case Kind::Boolean: case Kind::BigInt: case Kind::Symbol: return kNumberText;
@@ -1015,17 +1001,6 @@ std::string firstLine(const std::string& s) {
     return nl == std::string::npos ? s : s.substr(0, nl);
 }
 
-std::vector<std::string> restLines(const std::string& s) {
-    std::vector<std::string> lines;
-    size_t pos = s.find('\n');
-    while (pos != std::string::npos) {
-        size_t next = s.find('\n', pos + 1);
-        lines.push_back(s.substr(pos + 1, next == std::string::npos ? std::string::npos : next - pos - 1));
-        pos = next;
-    }
-    return lines;
-}
-
 // The panel's font has ASCII glyphs only: the ellipsis and arrow of the previews drawn as ASCII
 std::string drawable(std::string s) {
     for (size_t pos; (pos = s.find("\xE2\x80\xA6")) != std::string::npos;) s.replace(pos, 3, "...");   // …
@@ -1035,7 +1010,7 @@ std::string drawable(std::string s) {
 
 // Typed or loaded text as the font can draw it: a tab as four spaces, other
 // code points past ASCII as one '?', at most `max` characters
-std::string typedText(const std::string& s, size_t max = 1000) {
+std::string typedText(const std::string& s, size_t max) {
     std::string out;
     for (size_t i = 0; i < s.size(); i++) {
         unsigned char c = (unsigned char)s[i];
@@ -1047,6 +1022,26 @@ std::string typedText(const std::string& s, size_t max = 1000) {
         else if ((c & 0xC0) == 0xC0) out += '?';   // a lead byte; its continuation bytes are dropped
     }
     return out;
+}
+
+namespace {
+
+using Zepra::WebCore::ConsoleMessage;
+using Zepra::WebCore::ValuePreview;
+using Kind = ValuePreview::Kind;
+
+constexpr size_t kMaxInputLines = 8;   // the input grows to this many lines, then scrolls
+constexpr int kPopupRows = 8;          // autocomplete candidates shown at once
+
+std::vector<std::string> restLines(const std::string& s) {
+    std::vector<std::string> lines;
+    size_t pos = s.find('\n');
+    while (pos != std::string::npos) {
+        size_t next = s.find('\n', pos + 1);
+        lines.push_back(s.substr(pos + 1, next == std::string::npos ? std::string::npos : next - pos - 1));
+        pos = next;
+    }
+    return lines;
 }
 
 // "app.js:12" for a link, the full text when the message names no script
@@ -1413,6 +1408,10 @@ void DevToolsPanel::evaluateConsoleInput(const Page& page) {
     input.level = "input";
     input.text = expr;
     log(std::move(input));
+    // Now, not after it ran: a breakpoint may stop it for as long as the user likes
+    input_.clear();
+    inputScroll_ = 0;
+    completionOpen_ = false;
     if (!page.script) {
         ConsoleMessage err;
         err.level = "error";
@@ -1422,9 +1421,6 @@ void DevToolsPanel::evaluateConsoleInput(const Page& page) {
         // $0 is the Inspector's selection; the result (or the thrown value) comes back formatted
         log(page.script->evaluateConsole(expr, selected_));
     }
-    input_.clear();
-    inputScroll_ = 0;
-    completionOpen_ = false;
     completionPathKey_.clear();   // the input may have defined globals
 }
 
@@ -1457,104 +1453,6 @@ void DevToolsPanel::acceptCompletion() {
     if (!completionOpen_ || completionIndex_ < 0 || completionIndex_ >= (int)completions_.size()) return;
     input_.replaceBeforeCaret(completionQuery_.replaceFrom, completions_[completionIndex_]);
     completionOpen_ = false;
-}
-
-// ---------------------------------------------------------------------------
-// Sources
-// ---------------------------------------------------------------------------
-
-void DevToolsPanel::openSource(const std::string& url, uint32_t line) {
-    tab_ = PanelTab::Sources;
-    sourceUrl_ = url;
-    sourceLine_ = line;
-    sourceScrollToLine_ = true;
-    blurConsole();
-}
-
-void DevToolsPanel::drawSources(const Painter& p, const Page& page, const Rect& area, float mouseX, float mouseY) {
-    // The scripts the page ran (and its document, which holds the inline ones) | the selected text
-    float listW = std::min(260.0f, std::floor(area.w * 0.25f));
-    sourceList_ = {area.x, area.y, listW, area.h};
-    sourceView_ = {area.x + listW, area.y, area.w - listW, area.h};
-    std::vector<std::string> names = page.script ? page.script->sourceNames() : std::vector<std::string>{};
-    if (sourceUrl_.empty() && !names.empty()) sourceUrl_ = names.front();
-
-    p.rect(sourceList_.x, sourceList_.y, sourceList_.w, sourceList_.h, kBgAlt, 255);
-    p.rect(sourceList_.x + sourceList_.w - 1, sourceList_.y, 1, sourceList_.h, kBorder, 255);
-    sourceListHits_.clear();
-    p.pushClip(sourceList_.x, sourceList_.y, sourceList_.w - 1, sourceList_.h);
-    if (names.empty()) p.text("No scripts on this page", sourceList_.x + 10, sourceList_.y + 20, kMuted, kSmallFont);
-    float maxListScroll = names.size() * kLineH + 8 - sourceList_.h;
-    sourceListScroll_ = clampScroll(sourceListScroll_, maxListScroll);
-    float ly = sourceList_.y + 4 - sourceListScroll_;
-    for (const std::string& name : names) {
-        Rect r{sourceList_.x, ly, sourceList_.w - 1, kLineH};
-        if (name == sourceUrl_) p.rect(r.x, r.y, r.w, r.h, kSelection, 255);
-        else if (r.contains(mouseX, mouseY)) p.rect(r.x, r.y, r.w, r.h, kHover, 255);
-        p.text(truncate(typedText(sourceDisplayName(name), 60), 40), r.x + 10, r.y + 13, kText, kSmallFont);
-        sourceListHits_.push_back({r, name});
-        ly += kLineH;
-    }
-    p.popClip();
-
-    // Header: the full name and the line a link pointed at
-    const float headH = 22;
-    p.rect(sourceView_.x, sourceView_.y, sourceView_.w, headH, kToolbar, 255);
-    p.rect(sourceView_.x, sourceView_.y + headH - 1, sourceView_.w, 1, kBorder, 255);
-    std::string head = sourceUrl_.empty() ? "Sources" : typedText(sourceUrl_, 200);
-    if (sourceLine_) head += "   line " + std::to_string(sourceLine_);
-    p.text(head, sourceView_.x + 10, sourceView_.y + 15, kText, kSmallFont);
-
-    auto text = page.script && !sourceUrl_.empty() ? page.script->sourceText(sourceUrl_) : nullptr;
-    if (text != sourceText_) {
-        sourceText_ = text;
-        sourceLineStarts_.clear();
-        if (sourceText_) {
-            sourceLineStarts_.push_back(0);
-            for (size_t i = 0; i < sourceText_->size(); i++)
-                if ((*sourceText_)[i] == '\n') sourceLineStarts_.push_back(i + 1);
-        }
-    }
-    Rect body{sourceView_.x, sourceView_.y + headH, sourceView_.w, sourceView_.h - headH};
-    if (!sourceText_) {
-        const char* why = sourceUrl_.empty() ? "Click a file:line link in the Console to open its source here."
-                                             : "This source is not kept for the page.";
-        p.text(why, body.x + 12, body.y + 22, kMuted, kFont);
-        return;
-    }
-    size_t lineCount = sourceLineStarts_.size();
-    float gutterW = p.textWidth(std::to_string(lineCount), kSmallFont) + 20;
-    sourceMax_ = lineCount * kLineH + 4 - body.h;
-    if (sourceScrollToLine_) {
-        // the linked line a third of the way down
-        sourceScroll_ = sourceLine_ ? (sourceLine_ - 1) * kLineH - body.h / 3 : 0;
-        sourceScrollToLine_ = false;
-    }
-    sourceScroll_ = clampScroll(sourceScroll_, sourceMax_);
-
-    p.pushClip(body.x, body.y, body.w, body.h);
-    p.rect(body.x, body.y, gutterW, body.h, kBgAlt, 255);
-    size_t first = (size_t)std::max(0.0f, std::floor(sourceScroll_ / kLineH));
-    for (size_t i = first; i < lineCount; i++) {
-        float y = body.y + 2 + i * kLineH - sourceScroll_;
-        if (y > body.y + body.h) break;
-        if (i + 1 == sourceLine_) p.rect(body.x, y, body.w, kLineH, kLinkLine, 255);
-        std::string number = std::to_string(i + 1);
-        p.text(number, body.x + gutterW - 10 - p.textWidth(number, kSmallFont), y + 13,
-               i + 1 == sourceLine_ ? kWarnText : kMuted, kSmallFont);
-        size_t start = sourceLineStarts_[i];
-        size_t end = i + 1 < lineCount ? sourceLineStarts_[i + 1] - 1 : sourceText_->size();
-        // a minified bundle's line can be megabytes: only its start is drawn
-        std::string line = sourceText_->substr(start, std::min<size_t>(end - start, 2000));
-        p.text(typedText(line, 400), body.x + gutterW + 8, y + 13, kText, kFont);
-    }
-    p.popClip();
-    if (sourceMax_ > 0) {
-        float total = lineCount * kLineH + 4;
-        float thumbH = std::max(20.0f, body.h * body.h / total);
-        float thumbY = body.y + (body.h - thumbH) * (sourceScroll_ / sourceMax_);
-        p.rect(body.x + body.w - 8, thumbY, 6, thumbH, kBorder, 255);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2128,13 +2026,7 @@ bool DevToolsPanel::onMouseDown(float x, float y, const Page& page) {
             onStorageClick(x, y, page);
             break;
         case PanelTab::Sources:
-            for (const auto& [r, name] : sourceListHits_) {
-                if (sourceList_.contains(x, y) && r.contains(x, y)) {
-                    sourceUrl_ = name;
-                    sourceLine_ = 0;
-                    sourceScroll_ = 0;
-                }
-            }
+            onSourcesClick(x, y, page);
             break;
         case PanelTab::Network:
             if (clearButton_.contains(x, y)) {
@@ -2206,6 +2098,7 @@ bool DevToolsPanel::onMouseWheel(float x, float y, float delta) {
             break;
         case PanelTab::Sources:
             if (sourceList_.contains(x, y)) sourceListScroll_ = std::max(0.0f, sourceListScroll_ + step);
+            else if (debugPane_.contains(x, y)) debugScroll_ = clampScroll(debugScroll_ + step, debugMax_);
             else sourceScroll_ = clampScroll(sourceScroll_ + step, sourceMax_);
             break;
         case PanelTab::Media:

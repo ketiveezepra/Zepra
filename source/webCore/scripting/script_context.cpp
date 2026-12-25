@@ -8,6 +8,7 @@
  *   SourceCode::fromString → Parser → SyntaxChecker → BytecodeGenerator → VM::execute
  */
 
+#include "debugger/debugger.hpp"
 #include "scripting/script_context.hpp"
 #include "browser/user_agent.hpp"
 #include <limits>
@@ -209,11 +210,31 @@ void ScriptContext::initialize(DOMDocument* document) {
     setupGlobals();
 }
 
+Zepra::Debug::Debugger& ScriptContext::attachDebugger() {
+    if (!debugger_) debugger_ = std::make_unique<Zepra::Debug::Debugger>(*vm_);
+    return *debugger_;
+}
+
+void ScriptContext::detachDebugger() {
+    if (debugger_ && !debugger_->paused()) debugger_.reset();
+}
+
+bool ScriptContext::scriptsHeld() const { return held_ || (debugger_ && debugger_->paused()); }
+
+// What evaluating a script gives while none may run
+static ScriptResult heldResult() {
+    ScriptResult result;
+    result.error = "The page's scripts are paused";
+    return result;
+}
+
 ScriptResult ScriptContext::evaluate(const std::string& code, const std::string& filename, uint32_t firstLine) {
+    if (scriptsHeld()) return heldResult();
     return run(code, filename, nullptr, nullptr, firstLine);
 }
 
 ScriptResult ScriptContext::evaluateModuleScript(const std::string& code, const std::string& url, uint32_t firstLine) {
+    if (scriptsHeld()) return heldResult();
     ScriptResult result;
     if (!vm_ || !vmReady_) {
         result.error = "script engine not ready";
@@ -296,6 +317,7 @@ std::string positionText(const std::string& file, uint32_t line, uint32_t column
 } // namespace
 
 void ScriptContext::reportError(const std::string& text, const std::string& file, uint32_t line, uint32_t column) {
+    if (held_) return;
     if (quietErrors_) return;
     ConsoleMessage m;
     m.level = "error";
@@ -310,6 +332,7 @@ void ScriptContext::reportError(const std::string& text, const std::string& file
 }
 
 void ScriptContext::reportThrown(const std::string& text, const Zepra::Runtime::Value& thrown) {
+    if (held_) return;
     // An Error carries the stack of where it was made: its first frame is the link
     std::string file;
     uint32_t line = 0;
@@ -563,6 +586,7 @@ void ScriptContext::clearInterval(int id) {
 }
 
 void ScriptContext::processTimers() {
+    if (scriptsHeld()) return;
     processNetworkResponses();
     settleDynamicImports();
     // Scripts whose source arrived run before the timers that came due
@@ -593,6 +617,7 @@ void ScriptContext::processTimers() {
 }
 
 void ScriptContext::backgroundTick(bool runTimers) {
+    if (scriptsHeld()) return;
     if (runTimers) {
         processTimers();
         return;
@@ -606,7 +631,7 @@ void ScriptContext::backgroundTick(bool runTimers) {
 bool ScriptContext::visible() const { return !domBindings_ || !domBindings_->pageHidden(); }
 
 void ScriptContext::setVisible(bool visible) {
-    if (!domBindings_ || domBindings_->pageHidden() == !visible) return;
+    if (!domBindings_ || domBindings_->pageHidden() == !visible || scriptsHeld()) return;
     domBindings_->setPageHidden(!visible);
     if (!vm_ || !document_) return;
     runTask([&] { domBindings_->fireEvent(document_, "visibilitychange", true, false); }, "visibilitychange listener");
@@ -619,6 +644,7 @@ double ScriptContext::nextTimerDeadlineMs() const {
 }
 
 void ScriptContext::runAnimationFrames() {
+    if (scriptsHeld()) return;
     // Intersection/resize observations are taken once per frame
     deliverObservations();
     if (animationFrameQueue_.empty()) return;
@@ -635,7 +661,7 @@ void ScriptContext::runAnimationFrames() {
 }
 
 void ScriptContext::evaluateMediaQueries() {
-    if (!vm_ || !domBindings_) return;
+    if (!vm_ || !domBindings_ || scriptsHeld()) return;
     // HTML "update the rendering": the resize steps (a `resize` event at the
     // window when the viewport's size changed), then the media queries
     const MediaEnvironment& env = mediaEnvironment();
@@ -660,6 +686,7 @@ void ScriptContext::callStoredCallback(const std::string& key, bool passTimestam
 }
 
 void ScriptContext::runTask(const std::function<void()>& task, const char* what) {
+    if (scriptsHeld()) return;
     // The task's microtasks run right after it, under the same limits, even
     // when it threw. A run stopped by the limits takes its queued microtasks
     // with it.
@@ -669,13 +696,17 @@ void ScriptContext::runTask(const std::function<void()>& task, const char* what)
     } catch (const Zepra::Runtime::ThrownException& e) {
         reportThrown(std::string("Uncaught exception in ") + what + ": " + e.what(), e.value());
     } catch (const std::exception& e) {
-        emitConsole("error", std::string("Uncaught exception in ") + what + ": " + e.what());
+        if (!held_) emitConsole("error", std::string("Uncaught exception in ") + what + ": " + e.what());
         if (vm_->isTerminationRequested()) {
             vm_->discardJobs();
             return;
         }
     } catch (...) {
         emitConsole("error", std::string("Uncaught exception in ") + what);
+    }
+    if (held_) {
+        vm_->discardJobs();
+        return;
     }
     try {
         vm_->runMicrotasks();
@@ -745,7 +776,8 @@ bool ScriptContext::dispatchMouseEvent(DOMElement* target, const std::string& ty
 }
 
 void ScriptContext::releaseDetachedNodes() {
-    if (domBindings_) domBindings_->releaseDetachedNodes();
+    // (a paused script may still use the nodes it removed)
+    if (domBindings_ && !(debugger_ && debugger_->paused())) domBindings_->releaseDetachedNodes();
 }
 
 void ScriptContext::setPageGeometry(PageGeometry* geometry) {
@@ -3207,6 +3239,9 @@ ConsoleMessage ScriptContext::evaluateConsole(const std::string& code, DOMNode* 
     setInspectedNode(inspected);
     Value value, thrown;
     quietErrors_ = true;
+    // A line typed while a script is paused does not pause again inside it
+    std::optional<Zepra::Debug::Debugger::Mute> mute;
+    if (debugger_ && debugger_->paused()) mute.emplace(debugger_.get());
     ScriptResult r = run(code, "<console>", &value, &thrown);
     quietErrors_ = false;
     FormatOptions options;

@@ -46,6 +46,10 @@ namespace Zepra::Bytecode {
 class BytecodeChunk;
 }
 
+namespace Zepra::Debug {
+class Debugger;
+}
+
 namespace Zepra::Runtime {
 
 /**
@@ -461,18 +465,15 @@ public:
     void requestTermination() { terminationRequested_ = true; }
     bool isTerminationRequested() const { return terminationRequested_; }
     
-    // Frame accessors for debugger
+    // Frame accessors for console.trace (a paused script's frames: Debug::Debugger)
     std::string getFrameFunctionName(size_t frameIdx) const;
     std::string getFrameSourceFile(size_t frameIdx) const;
     uint32_t getFrameLine(size_t frameIdx) const;
-    uint32_t getFrameColumn(size_t frameIdx) const;
-    Value getFrameThisValue(size_t frameIdx) const;
-    std::vector<std::string> getFrameLocalNames(size_t frameIdx) const;
-    Value getFrameLocal(size_t frameIdx, const std::string& name) const;
-    std::vector<std::string> getFrameClosureNames(size_t frameIdx) const;
-    Value getFrameClosureValue(size_t frameIdx, const std::string& name) const;
-    
-    // Evaluate expression in frame scope (for debugger watch/evaluate)
+
+    /// The debugger attached to this VM, or null
+    Debug::Debugger* debugger() const { return debugger_; }
+
+    // Runs an expression in the global scope (frameIdx is not used)
     Value evaluateInFrame(size_t frameIdx, const std::string& expression);
     
     // Script loading for workers
@@ -494,6 +495,9 @@ public:
     }
     
 private:
+    friend class Debug::Debugger;   // reads the frames, and pauses run()
+    Debug::Debugger* debugger_ = nullptr;
+
     // Thread-local current VM for callback execution
     static thread_local VM* currentVM_;
 
@@ -586,6 +590,18 @@ private:
     const Bytecode::BytecodeChunk* chunk_ = nullptr;
     size_t ip_ = 0;
     size_t instructionStart_ = 0;   // offset of the instruction being run
+
+    // What run() checks before each instruction, read as one word so that
+    // the common case (none set) is a single test
+    union {
+        __extension__ struct {
+            bool isYielding_;             // yield suspends the running generator
+            bool terminationRequested_;
+            bool safepointDue_;           // a check fell in a deeper run: take it on return
+            bool debuggerArmed_;          // the debugger has a breakpoint or a step to look for
+        };
+        uint32_t attention_ = 0;
+    };
     std::string describeCallee(const Value& callee) const;
     uint16_t currentLine_ = 0;
     
@@ -685,7 +701,6 @@ private:
     // Deeper runs have a builtin or host frame below them that may hold a
     // JS value the collector cannot see.
     size_t safepointRunDepth_ = 0;
-    bool safepointDue_ = false;  // a check fell in a deeper run: take it on return
     bool safepointCall_ = false;  // callTask: the next executeCallback may allow safepoints
     String* typeofNames_[8] = {};  // typeof results, made on first use (roots)
     void safepoint();
@@ -701,7 +716,6 @@ private:
     // Generator support
     GeneratorFrame* currentGenerator_ = nullptr;  // Active generator being executed
     std::vector<GeneratorFrame*> runningGenerators_;  // Generator and async bodies running now, innermost last (roots)
-    bool isYielding_ = false;                     // Set when yield suspends execution
     Value yieldedValue_;                          // Value passed to yield
     bool pendingResumeReturn_ = false;            // OP_RESUMED takes the return path
     bool pendingResumeThrow_ = false;             // run() throws this first (throw into a resumed frame)
@@ -724,7 +738,6 @@ private:
     JIT::BaselineJIT jit_;                          // Baseline JIT compiler
     std::unordered_map<void*, std::unique_ptr<JIT::CompiledCode>> jitCache_;
     class EventLoop* eventLoop_ = nullptr;          // Event loop (owned by Context)
-    bool terminationRequested_ = false;           // Termination flag
     uint64_t instructionCounter_ = 0;             // For periodic limit checks
     static constexpr uint64_t LIMIT_CHECK_INTERVAL = 4096;  // Check every N instructions
 

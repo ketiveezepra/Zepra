@@ -8,6 +8,7 @@
 #include "../config.hpp"
 #include "../frontend/ast.hpp"
 #include "opcode.hpp"
+#include "debug_table.hpp"
 #include "runtime/objects/value.hpp"
 #include "heap/heap.hpp"
 #include "runtime/objects/function.hpp"
@@ -80,6 +81,13 @@ public:
         return it != calleeNames_.end() && it->first == offset ? &it->second : nullptr;
     }
 
+    /// Statement starts and local names, for a debugger
+    const DebugTable& debugTable() const { return debug_; }
+    DebugTable& debugTable() { return debug_; }
+    /// A number no other chunk has, given on first use: a debugger keeps what
+    /// it decoded by it, since a flushed chunk's address may be used again
+    uint32_t debugId() const;
+
     // Debug
     void disassemble(const std::string& name) const;
     size_t disassembleInstruction(size_t offset) const;
@@ -97,6 +105,8 @@ private:
     std::vector<LineRun> lineRuns_;
     std::shared_ptr<const std::string> sourceName_;
     std::vector<std::pair<uint32_t, std::string>> calleeNames_;   // by code offset, ascending
+    DebugTable debug_;
+    mutable uint32_t debugId_ = 0;
 
     // Constant de-duplication
     std::unordered_map<std::string, size_t> stringConstants_;
@@ -243,6 +253,9 @@ struct CompilerState {
 
     void pushLocal(Local local) {
         localSlots[local.name].push_back(static_cast<uint32_t>(locals.size()));
+        const size_t at = chunk.currentOffset();
+        if (local.name.empty() || local.name[0] == ' ') chunk.debugTable().add(DebugTable::Kind::Hidden, at);
+        else chunk.debugTable().addName(DebugTable::Kind::Local, at, local.name);
         locals.push_back(std::move(local));
     }
     void popLocal() {
@@ -252,6 +265,7 @@ struct CompilerState {
             if (it->second.empty()) localSlots.erase(it);
         }
         locals.pop_back();
+        chunk.debugTable().add(DebugTable::Kind::Pop, chunk.currentOffset());
     }
     // The innermost slot named `name`, or -1
     int findLocal(const std::string& name) const {
@@ -309,8 +323,17 @@ public:
      *        line in its document): lines are recorded as firstLine + n - 1
      */
     void setSource(const std::string& name, uint32_t firstLine = 1);
+
+    /// Collects the lines a breakpoint can stop on, of every function the
+    /// next compile meets (a function deferred to its first call too)
+    void collectBreakableLines(std::vector<uint32_t>* lines) { breakableLines_ = lines; }
     
 private:
+    // Where a debugger can stop: a statement, or a part of one that runs again
+    void markStop(DebugTable::Kind kind, const Frontend::ASTNode* node);
+    void finishDebugTable(CompilerState& state, const std::vector<std::string>& upvalueNames);
+    std::vector<uint32_t>* breakableLines_ = nullptr;
+
     // Statement compilation
     void compileStatement(const Frontend::Statement* stmt);
     void compileBlockStatement(const Frontend::BlockStmt* stmt);
@@ -358,6 +381,7 @@ private:
     void compileAssignmentExpression(const Frontend::AssignmentExpr* expr);
     void compileMemberExpression(const Frontend::MemberExpr* expr);
     void compileCallExpression(const Frontend::CallExpr* expr);
+    void atCall(const Frontend::Expression* callee);
     void compileChainExpression(const Frontend::Expression* expr, bool continuation);
     void compileNewExpression(const Frontend::NewExpr* expr);
     void compileFunctionExpression(const Frontend::FunctionExpr* expr);

@@ -118,6 +118,9 @@ public:
     
     NodeType type() const { return type_; }
     const SourceLocation& location() const { return location_; }
+    /// Where it starts, unless it was made with a place of its own (an
+    /// expression that starts with another starts where that one does)
+    void locate(const SourceLocation& at) { if (location_.offset == 0) location_ = at; }
     
     template<typename T>
     T* as() { return static_cast<T*>(this); }
@@ -242,7 +245,7 @@ public:
         : Expression(NodeType::BinaryExpression, loc)
         , operator_(op)
         , left_(std::move(left))
-        , right_(std::move(right)) {}
+        , right_(std::move(right)) { locate(left_->location()); }
     
     TokenType op() const { return operator_; }
     Expression* left() const { return left_.get(); }
@@ -305,7 +308,7 @@ public:
         : Expression(NodeType::LogicalExpression, loc)
         , operator_(op)
         , left_(std::move(left))
-        , right_(std::move(right)) {}
+        , right_(std::move(right)) { locate(left_->location()); }
     
     TokenType op() const { return operator_; }
     Expression* left() const { return left_.get(); }
@@ -327,7 +330,7 @@ public:
         : Expression(NodeType::ConditionalExpression, loc)
         , test_(std::move(test))
         , consequent_(std::move(consequent))
-        , alternate_(std::move(alternate)) {}
+        , alternate_(std::move(alternate)) { locate(test_->location()); }
     
     Expression* test() const { return test_.get(); }
     Expression* consequent() const { return consequent_.get(); }
@@ -348,7 +351,7 @@ public:
         : Expression(NodeType::AssignmentExpression, loc)
         , operator_(op)
         , left_(std::move(left))
-        , right_(std::move(right)) {}
+        , right_(std::move(right)) { locate(left_->location()); }
     
     TokenType op() const { return operator_; }
     Expression* left() const { return left_.get(); }
@@ -371,7 +374,7 @@ public:
         , object_(std::move(object))
         , property_(std::move(property))
         , computed_(computed)
-        , optional_(optional) {}
+        , optional_(optional) { locate(object_->location()); }
     
     Expression* object() const { return object_.get(); }
     Expression* property() const { return property_.get(); }
@@ -395,7 +398,7 @@ public:
         : Expression(NodeType::CallExpression, loc)
         , callee_(std::move(callee))
         , arguments_(std::move(arguments))
-        , optional_(optional) {}
+        , optional_(optional) { locate(callee_->location()); }
     
     Expression* callee() const { return callee_.get(); }
     const std::vector<ExprPtr>& arguments() const { return arguments_; }
@@ -492,6 +495,15 @@ class EmptyStmt : public Statement {
 public:
     explicit EmptyStmt(SourceLocation loc = {})
         : Statement(NodeType::EmptyStatement, loc) {}
+};
+
+/**
+ * @brief `debugger;`: pauses here when a debugger is attached
+ */
+class DebuggerStmt : public Statement {
+public:
+    explicit DebuggerStmt(SourceLocation loc = {})
+        : Statement(NodeType::DebuggerStatement, loc) {}
 };
 
 /**

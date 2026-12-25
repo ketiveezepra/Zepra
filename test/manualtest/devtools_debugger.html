@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DevTools debugger</title>
+<style>
+  body { font: 15px/1.5 sans-serif; margin: 24px; max-width: 760px; }
+  button { margin: 4px 6px 4px 0; padding: 6px 12px; }
+  #log { background: #f3f3f6; padding: 8px 12px; min-height: 90px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>DevTools debugger</h1>
+<p>Open DevTools (F12) first: scripts pause only while it is open.</p>
+<p>
+  <button id="statement">debugger statement</button>
+  <button id="stack">call stack</button>
+  <button id="async">async function</button>
+  <button id="generator">generator</button>
+  <button id="throws">exception</button>
+  <button id="inserts">inserts nodes</button>
+</p>
+<p>Timer: <b id="ticks">0</b> (stands still while a script is paused)</p>
+<div id="log"></div>
+<h2>What to check</h2>
+<ol>
+  <li><b>debugger statement</b>: the page dims with a "Paused in debugger" bar, Sources shows the line, and the
+      variables pane has <code>total</code>, <code>item</code> and <code>list</code>. The timer stops.</li>
+  <li><b>Step over</b> (F10) walks the loop, <b>Into</b> (F11) enters <code>square</code>, <b>Out</b> (Shift+F11)
+      leaves it, <b>Resume</b> (F8) goes on. Afterwards the log has "sum 14" and the timer runs again.</li>
+  <li>Click a line number: a blue mark. Click a blank line or a comment: the mark lands on the next line with code.
+      Reload: the mark is still there and stops the script again.</li>
+  <li><b>call stack</b>: select a frame; its line and variables show.</li>
+  <li><b>async function</b>: stepping over the <code>await</code> stops on the line after it.</li>
+  <li>While paused: open a new tab and use it, come back, resume. Then pause again and reload, go back, type an
+      address, close the tab, close DevTools, quit: each works, and nothing of the page runs on (closing DevTools
+      resumes it).</li>
+  <li>While paused, the Console still evaluates: <code>document.title</code>.</li>
+</ol>
+<script>
+const out = document.getElementById('log');
+function say(text) { out.textContent += text + '\n'; }
+let ticks = 0;
+setInterval(() => { document.getElementById('ticks').textContent = ++ticks; }, 200);
+
+function square(n) {
+  const result = n * n;
+  return result;
+}
+
+function sum(list) {
+  let total = 0;
+  debugger;
+  for (const item of list) {
+    // a breakpoint on this comment lands on the next line
+    total += square(item);
+  }
+  return total;
+}
+
+function outer(name) {
+  const greeting = { text: 'hello', to: name };
+  return inner(greeting, [1, 2, 3]);
+}
+function inner(greeting, numbers) {
+  const text = greeting.text + ' ' + greeting.to;
+  return numbers.map(function each(n) {
+    if (n === 2) debugger;
+    return text + ' ' + n;
+  });
+}
+
+async function later() {
+  let step = 'before';
+  debugger;
+  const value = await new Promise(resolve => setTimeout(() => resolve('waited'), 300));
+  step = 'after';
+  say(step + ' ' + value);
+}
+
+function* count() {
+  let i = 1;
+  debugger;
+  yield i++;
+  yield i++;
+}
+
+function fails() {
+  try {
+    debugger;
+    null.x;
+  } catch (error) {
+    say('caught ' + error.name);
+  }
+}
+
+function inserts() {
+  const added = document.createElement('p');
+  added.textContent = 'inserted while the script was paused after this';
+  document.body.insertBefore(added, out);
+  debugger;
+  added.remove();
+  say('removed again');
+}
+
+const on = (id, run) => document.getElementById(id).addEventListener('click', run);
+on('statement', () => say('sum ' + sum([1, 2, 3])));
+on('stack', () => say(outer('world').join(', ')));
+on('async', () => { later(); });
+on('generator', () => say([...count()].join(' ')));
+on('throws', fails);
+on('inserts', inserts);
+</script>
+</body>
+</html>

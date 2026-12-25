@@ -88,6 +88,7 @@ set(ZEPRA_CORE_SOURCES
 
     # Bytecode
     bytecode/bytecode_generator.cpp
+    bytecode/debug_table.cpp
     bytecode/opcode.cpp
     bytecode/peephole_optimizer.cpp
 
