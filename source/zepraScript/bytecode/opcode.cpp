@@ -145,6 +145,11 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_ASYNC_DELEGATE_CALL: return "ASYNC_DELEGATE_CALL";
         case Opcode::OP_ASYNC_DELEGATE_RESULT: return "ASYNC_DELEGATE_RESULT";
         case Opcode::OP_INITIAL_YIELD: return "INITIAL_YIELD";
+        case Opcode::OP_UNINITIALIZED: return "UNINITIALIZED";
+        case Opcode::OP_GET_LOCAL_CHECKED: return "GET_LOCAL_CHECKED";
+        case Opcode::OP_SET_LOCAL_CHECKED: return "SET_LOCAL_CHECKED";
+        case Opcode::OP_GET_UPVALUE_CHECKED: return "GET_UPVALUE_CHECKED";
+        case Opcode::OP_SET_UPVALUE_CHECKED: return "SET_UPVALUE_CHECKED";
         case Opcode::OP_END: return "END";
         default: return "UNKNOWN";
     }
@@ -170,6 +175,10 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_SET_LOCAL:
         case Opcode::OP_GET_UPVALUE:
         case Opcode::OP_SET_UPVALUE:
+        case Opcode::OP_GET_LOCAL_CHECKED:
+        case Opcode::OP_SET_LOCAL_CHECKED:
+        case Opcode::OP_GET_UPVALUE_CHECKED:
+        case Opcode::OP_SET_UPVALUE_CHECKED:
         case Opcode::OP_GET_GLOBAL:
         case Opcode::OP_GET_GLOBAL_TYPEOF:
         case Opcode::OP_SET_GLOBAL:
@@ -241,6 +250,9 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_GET_GLOBAL:
         case Opcode::OP_GET_GLOBAL_TYPEOF:
         case Opcode::OP_GET_UPVALUE:
+        case Opcode::OP_UNINITIALIZED:
+        case Opcode::OP_GET_LOCAL_CHECKED:
+        case Opcode::OP_GET_UPVALUE_CHECKED:
         case Opcode::OP_CREATE_OBJECT:
         case Opcode::OP_CLOSURE:
         case Opcode::OP_IMPORT:

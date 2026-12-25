@@ -202,6 +202,15 @@ enum class Opcode : uint8 {
     OP_ASYNC_DELEGATE_RESULT, // [awaited result] -> [value, done]
     OP_INITIAL_YIELD,         // [] -> [value]: a generator's parameters are ready; its body waits for next()
 
+    // let, const and class in a function or block. The checked forms throw a
+    // ReferenceError while the variable's declaration has not run; the
+    // compiler uses them only where it may not have
+    OP_UNINITIALIZED,         // [] -> [the value of a variable before its declaration]
+    OP_GET_LOCAL_CHECKED,     // u16 slot
+    OP_SET_LOCAL_CHECKED,     // u16 slot
+    OP_GET_UPVALUE_CHECKED,   // u16 slot
+    OP_SET_UPVALUE_CHECKED,   // u16 slot
+
     // End marker
     OP_END
 };

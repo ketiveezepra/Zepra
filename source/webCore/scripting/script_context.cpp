@@ -677,11 +677,18 @@ void ScriptContext::callStoredCallback(const std::string& key, bool passTimestam
     if (!vm_ || !callbackStore_ || !callbackStore_->has(key)) return;
     Value fnValue = callbackStore_->get(key);
     if (!fnValue.isObject()) return;
-    auto* fn = dynamic_cast<Function*>(fnValue.asObject());
-    if (!fn) return;
     std::vector<Value> args;
     if (passTimestamp) args.push_back(Value::number(timestampMs));
-    // A task of its own: the callback is in callbackStore_, args are numbers
+    // A timer with arguments: [callback, ...arguments]
+    if (auto* entry = dynamic_cast<Array*>(fnValue.asObject())) {
+        fnValue = entry->get(static_cast<uint32_t>(0));
+        for (size_t i = 1; i < entry->length(); i++) args.push_back(entry->get(static_cast<uint32_t>(i)));
+        if (!fnValue.isObject()) return;
+    }
+    auto* fn = dynamic_cast<Function*>(fnValue.asObject());
+    if (!fn) return;
+    // A task of its own: callTask holds the callback and its arguments, and
+    // from then on they are in the running frame
     runTask([&] { vm_->callTask(fn, Value::undefined(), args); }, "callback");
 }
 
@@ -912,11 +919,11 @@ void ScriptContext::setupWindowGlobals() {
     setupConsole(consoleObj);
     vm_->setGlobal("console", Value::object(consoleObj));
     
-    // setTimeout(callback, delay)
+    // What waits to be called, by key (callStoredCallback)
     callbackStore_ = new Object();
     vm_->setGlobal("__zepraPendingCallbacks__", Value::object(callbackStore_));
 
-    // setTimeout/setInterval(callback | code, delay)
+    // setTimeout/setInterval(callback | code, delay, ...arguments)
     auto scheduleJsTimer = [this](const std::vector<Value>& args, bool repeating) -> Value {
         if (args.empty()) return Value::number(0);
         int delay = args.size() > 1 ? std::max(0, (int)args[1].toNumber()) : 0;
@@ -924,7 +931,15 @@ void ScriptContext::setupWindowGlobals() {
         std::function<void()> run;
         if (args[0].isObject() && args[0].asObject()->isFunction()) {
             const std::string key = "t" + std::to_string(id);
-            callbackStore_->set(key, args[0]);
+            Value stored = args[0];
+            if (args.size() > 2) {
+                // The arguments wait with the callback, where the collector sees them
+                auto* entry = new Array();
+                entry->push(args[0]);
+                for (size_t i = 2; i < args.size(); i++) entry->push(args[i]);
+                stored = Value::object(entry);
+            }
+            callbackStore_->set(key, stored);
             run = [this, key, repeating] {
                 callStoredCallback(key, false, 0);
                 if (!repeating) removeStoredCallback(key);

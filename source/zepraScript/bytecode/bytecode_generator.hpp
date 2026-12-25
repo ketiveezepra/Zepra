@@ -12,6 +12,7 @@
 #include "runtime/objects/value.hpp"
 #include "heap/heap.hpp"
 #include "runtime/objects/function.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -129,7 +130,9 @@ struct Local {
     bool isIterator = false;  // An iterator in use (for-of, array pattern): leaving early closes it
     bool isAsyncIterator = false;  // That of a for await: what its return() answers is awaited
     size_t tryDepth = 0;      // An iterator: the try blocks open where its loop is
-    bool reserved = false;  // Created before its declaration runs (classes, switch clauses)
+    bool reserved = false;  // Created before its declaration runs (let, const, classes)
+    bool initialized = true;  // Its declaration ran before any code compiled from here on
+                              // (false: uses are checked, OP_GET_LOCAL_CHECKED)
 };
 
 /**
@@ -139,6 +142,10 @@ struct Upvalue {
     uint16_t index;   // Enclosing function's local slot, or its upvalue index
     bool isLocal;
 };
+
+/// Source length from which a function is deferred (a smaller one is
+/// compiled with its script)
+inline constexpr uint32_t kSkippableBytes = 128;
 
 /**
  * @brief Where a lazily compiled function's source is, and what it captures
@@ -155,6 +162,7 @@ struct LazyFunction {
     Frontend::SourceLocation end;                // Frontend::SourceText::endAt
     std::shared_ptr<const std::string> sourceName;
     std::vector<std::string> upvalues;           // the closure's upvalues, by name, in order
+    std::vector<uint16_t> checkedUpvalues;       // CompilerState::checkedUpvalues
     std::string name;                            // a method's name; a function's own
     uint32_t lineOffset = 0;
     uint32_t entryLine = 0, entryColumn = 0;     // the compiler's position as it began it
@@ -239,6 +247,13 @@ struct CompilerState {
     std::vector<Local> locals;
     std::vector<Upvalue> upvalues;
     std::vector<std::string> upvalueNames;   // the name each upvalue captures
+    // The upvalues, ascending, whose let, const or class declaration may not
+    // have run when this function does: it is written before the declaration.
+    // Settled when the upvalue is added, and the same for all of its uses
+    std::vector<uint16_t> checkedUpvalues;
+    bool checksUpvalue(int index) const {
+        return std::binary_search(checkedUpvalues.begin(), checkedUpvalues.end(), static_cast<uint16_t>(index));
+    }
     std::vector<std::shared_ptr<const LazyFunction>> deferredChildren;   // LazyFunction::children
     // A lazily compiled function's own state: what it captures, by name, in
     // its upvalue order (it has no enclosing state)
@@ -451,9 +466,6 @@ private:
     const LazyFunction* lazyRoot_ = nullptr;
     const std::unordered_map<uint32_t, std::shared_ptr<const LazyFunction>>* lazyChildren_ = nullptr;
     void compileSkippedFunction(const std::shared_ptr<const LazyFunction>& lazy, Runtime::Function* fn);
-    // Source length from which a function is deferred (a smaller one is
-    // compiled with its script)
-    static constexpr uint32_t kSkippableBytes = 128;
     // Parses and compiles a lazy function into a new function like `like`
     static Runtime::Function* compileLazyFrom(const LazyFunction& lazy, const Runtime::Function& like);
     friend void compileLazyBody(Runtime::Function* fn);
@@ -472,7 +484,9 @@ private:
     /// Loads a hidden local of the module function (or undefined outside one)
     void emitHiddenLoad(const std::string& name);
     int classDepth_ = 0;  // > 0 while compiling a class: its code is strict
-    void compileClass(const Frontend::ClassDecl* decl);  // Leaves the constructor
+    // Leaves the constructor. `slot` is the local the class's name is bound
+    // to afterwards, if any
+    void compileClass(const Frontend::ClassDecl* decl, int slot = -1);
     void compileClassExpression(const Frontend::ClassExpr* expr);
     void emitStaticFields(const Frontend::ClassDecl* decl);
     void compileMethod(const Frontend::FunctionExpr* fnExpr, const std::string& name);
@@ -504,9 +518,14 @@ private:
                           const Frontend::Expression* target = nullptr);
     void emitVarStore(const std::string& name);
     void emitLexicalBinding(const std::string& name, bool isConst);
-    void emitStoreVariable(const std::string& name);   // Leaves the value on the stack
+    // Leaves the value on the stack. `wasRead`: the code just read the
+    // variable (x += 1), which checked that it is initialized
+    void emitStoreVariable(const std::string& name, bool wasRead = false);
     bool bindsToLocals(BindingKind kind) const;
-    int reserveLexicalSlot(const std::string& name);
+    // A slot for a name whose declaration comes later; `uninitialized`: uses
+    // of it until then throw (not a function's, which is hoisted)
+    int reserveLexicalSlot(const std::string& name, bool uninitialized = true);
+    bool isReserved(const std::string& name) const;
 
     // Destructuring assignment: [a, b] = ... and ({a} = ...) parse as array and
     // object literals and are bound as patterns.
@@ -520,6 +539,7 @@ private:
     void emitExitScopes(int targetDepth, size_t targetTryDepth);
     JumpContext* findJumpContext(const std::string& label, bool forContinue);
     void compileLoopBody(const Frontend::ASTNode* left, const Frontend::Statement* body);
+    void compileLoopSource(const Frontend::ASTNode* left, const Frontend::Expression* right);
     void emitArgumentArray(const std::vector<Frontend::ExprPtr>& args);
 
     // Helpers
@@ -549,7 +569,7 @@ private:
     int resolveLocal(const std::string& name);
     int resolveUpvalue(const std::string& name);
     int resolveUpvalueIn(CompilerState* state, const std::string& name);
-    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name);
+    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name, bool checked);
     void addLocal(const std::string& name, bool isConst = false);
     int addTemporary(const char* name);
     void declareVariable(const std::string& name, bool isConst = false);

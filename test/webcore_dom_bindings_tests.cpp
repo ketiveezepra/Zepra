@@ -22,6 +22,7 @@
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <strings.h>
 #include <filesystem>
@@ -30,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -92,6 +94,25 @@ TEST(DomBindings, InterfacesAndInstanceof) {
               "true,true,true,true,true,true,true,true,true");
     EXPECT_EQ(page.eval("String(document.getElementById('root'))"), "[object HTMLDivElement]");
     EXPECT_EQ(page.eval("Node.ELEMENT_NODE + document.body.TEXT_NODE"), "4");
+}
+
+TEST(DomBindings, TimersPassTheirExtraArguments) {
+    Page page(kPage);
+    page.eval("var seen = [];"
+              "setTimeout(function () { seen.push(arguments.length); }, 0);"
+              "setTimeout(function (a, b, c) { seen.push(a + b.k + c + arguments.length); }, 0, 'x', { k: 'y' }, undefined);"
+              "var turns = 0, id = setInterval(function (o, step) {"
+              "  o.n += step; if (++turns === 2) { clearInterval(id); seen.push(o.n); }"
+              "}, 0, { n: 1 }, 10);"
+              "clearTimeout(setTimeout(function (a) { seen.push(a); }, 0, 'cleared'));");
+    // The arguments are held by the timer alone while it waits
+    page.eval("for (var i = 0, junk; i < 200000; i++) junk = { i: i, s: 'junk' + i }; 0");
+    Zepra::Runtime::CellHeap::current().collect();
+    for (int i = 0; i < 5; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        page.script->processTimers();
+    }
+    EXPECT_EQ(page.eval("seen.join()"), "0,xyundefined3,21");
 }
 
 // One Chrome-compatible User-Agent ending in Zepra's name (beta plan Step 2.1)
