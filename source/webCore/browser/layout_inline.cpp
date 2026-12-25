@@ -75,11 +75,24 @@ bool hasEdges(const LayoutBox& b) {
 }
 
 // Where an atomic inline's baseline is, from its border box's top: its last
-// line's, or its bottom margin edge without one (CSS 2.1 §10.8.1)
+// line's, or its bottom margin edge without one (CSS 2.1 §10.8.1); clipping
+// takes away an inline-block's baseline, not an inline flex or grid box's
 float atomBaseline(const LayoutBox& box) {
     if (box.isInput || box.isSelect) return box.height / 2 + box.fontSize * 0.35f;
-    if (!box.isImage && !clipsContent(box) && box.lastBaseline >= 0) return box.lastBaseline;
+    const bool items = box.type == LayoutType::Flex || box.type == LayoutType::Grid;
+    if (!box.isImage && (items || !clipsContent(box)) && box.lastBaseline >= 0) return box.lastBaseline;
     return box.height + box.marginBottom;
+}
+
+// What of a line of text is painted before its ellipsis, in `room` for both
+void cutLine(const LayoutBox& run, LayoutBox::TextLine& line, float room) {
+    line.shown = line.width <= room + kFitSlop ? line.length
+               : room > 0 ? std::min(line.length, fittingPrefix(run, line.start, line.length, room)) : 0;
+    line.ellipsis = true;
+}
+
+float ellipsisWidth(const LayoutBox& run) {
+    return measureTextWidth("\xE2\x80\xA6", run.fontSize, &run);
 }
 
 }  // namespace
@@ -139,6 +152,10 @@ void InlineFlow::collectText(LayoutBox& run, int parent) {
     runs_.push_back({&run, parent, {}});
     const std::string& text = run.text;
     const bool wraps = !run.noWrap && !container_.noWrap;
+    if (run.preserveSpaces) {
+        collectPreserved(run, parent, wraps);
+        return;
+    }
     const float space = measureTextWidth(" ", run.fontSize, &run);
     auto addSpace = [&] {
         if (pendingSpace_ >= 0) return;  // collapses with the one before it
@@ -168,6 +185,59 @@ void InlineFlow::collectText(LayoutBox& run, int parent) {
         i = end;
     }
     if (run.spaceAfter) addSpace();
+}
+
+// Text whose spaces, tabs and newlines are kept (white-space: pre, pre-wrap,
+// break-spaces). Where it wraps, a line may end after a tab or a sequence of
+// spaces, which hang past the line's end (CSS Text 3 §4.1.2)
+void InlineFlow::collectPreserved(LayoutBox& run, int parent, bool wraps) {
+    const std::string& text = run.text;
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] == '\n') {
+            pendingSpace_ = -1;
+            breakAfterLast_ = false;
+            push({Kind::Break, &run, parent}, false);
+            i++;
+            continue;
+        }
+        if (text[i] == '\t') {
+            Piece tab{Kind::Text, &run, parent, i, 1};
+            tab.tab = true;
+            push(tab, true);
+            breakAfterLast_ = wraps;
+            i++;
+            continue;
+        }
+        const size_t end = std::min(text.find_first_of("\n\t", i), text.size());
+        if (!wraps) {
+            push({Kind::Text, &run, parent, i, end - i, textWidth(run, i, end - i)}, true);
+            i = end;
+            continue;
+        }
+        while (i < end) {
+            const size_t wordEnd = std::min(text.find(' ', i), end);
+            const size_t next = std::min(text.find_first_not_of(' ', wordEnd), end);
+            std::vector<size_t> breaks = wordBreaks(run, i, wordEnd - i);
+            breaks.push_back(wordEnd);
+            size_t from = i;
+            for (size_t to : breaks) {
+                const bool atEnd = to == wordEnd;
+                Piece word{Kind::Text, &run, parent, from, to - from, textWidth(run, from, to - from)};
+                if (atEnd && next > wordEnd) {
+                    // With the spaces after it
+                    word.length = next - from;
+                    const float whole = textWidth(run, from, word.length);
+                    if (run.preserveSpaces == 1) word.hang = whole - word.width;
+                    word.width = whole;
+                }
+                if (from > i) breakAfterLast_ = true;
+                push(word, true);
+                from = to;
+            }
+            breakAfterLast_ = next > wordEnd;
+            i = next;
+        }
+    }
 }
 
 void InlineFlow::collect(Children::iterator first, Children::iterator last, int parent) {
@@ -264,17 +334,31 @@ void InlineFlow::startLine() {
     line_.clear();
     lineWidth_ = 0;
     lineHasContent_ = false;
+    setBand();
+}
+
+// The line's space: between the floats beside it, and after the first line's
+// text-indent, which is as if a margin at its start (CSS Text 3 §7.1)
+void InlineFlow::setBand() {
     float left = originX_ + contentX_, right = left + width_;
     if (!floats_.empty()) floats_.band(originY_ + y_, 1, left, right);
     lineLeft_ = left - originX_ - contentX_;
     lineRight_ = right - originX_ - contentX_;
+    if (firstLine_) {
+        if (container_.rtl) lineRight_ -= indent_;
+        else lineLeft_ += indent_;
+    }
 }
 
 void InlineFlow::place(const Piece& piece, bool dropSpace) {
     Placed placed{piece, 0};
     if (dropSpace) placed.piece.space = 0;
     placed.x = lineWidth_ + placed.piece.space;
-    lineWidth_ = placed.x + piece.width;
+    if (piece.tab) {
+        const float x = lineLeft_ + placed.x;
+        placed.piece.width = nextTabStop(*piece.box, x) - x;
+    }
+    lineWidth_ = placed.x + placed.piece.width;
     if (piece.kind == Kind::Text || piece.kind == Kind::Atom || piece.width != 0) lineHasContent_ = true;
     line_.push_back(placed);
 }
@@ -295,7 +379,7 @@ void InlineFlow::placeSplit(Piece piece) {
         piece.length -= n;
         if (piece.length == 0) break;
         piece.width = textWidth(*piece.box, piece.start, piece.length);
-        endLine();
+        endLine(false);
         startLine();
     }
 }
@@ -332,8 +416,27 @@ void InlineFlow::addFragment(int index, float left, float right, float baseline,
     include(index, f.x, f.y, f.x + f.width, f.y + f.height);
 }
 
-void InlineFlow::endLine() {
+// text-align: justify: the line's free space, shared among its spaces
+// (CSS Text 3 §6.4). Spaces that are preserved keep their width
+void InlineFlow::justifyLine() {
+    const float hang = line_.empty() ? 0 : line_.back().piece.hang;
+    const float free = lineSpace() - lineWidth_ + hang;
+    int spaces = 0;
+    for (const Placed& p : line_) spaces += p.piece.space > 0;
+    if (spaces == 0 || free <= 0) return;
+    extraSpace_ = free / static_cast<float>(spaces);
+    int before = 0;
+    for (Placed& p : line_) {
+        before += p.piece.space > 0;
+        p.x += extraSpace_ * static_cast<float>(before);
+    }
+    lineWidth_ += free;
+}
+
+void InlineFlow::endLine(bool last) {
     const bool content = lineHasContent_;
+    extraSpace_ = 0;
+    if (container_.textAlign == 3 && !last && content) justifyLine();
 
     // Heights over and under the baseline, starting with the block's own
     // (the strut, §10.8.1)
@@ -388,8 +491,9 @@ void InlineFlow::endLine() {
     const float height = above + below, baseline = y_ + above;
 
     float shift = 0;
-    if (container_.textAlign == 1) shift = (lineSpace() - lineWidth_) / 2;
-    else if (container_.textAlign == 2) shift = lineSpace() - lineWidth_;
+    const float hang = line_.empty() ? 0 : line_.back().piece.hang;
+    if (container_.textAlign == 1) shift = (lineSpace() - lineWidth_ + hang) / 2;
+    else if (container_.textAlign == 2) shift = lineSpace() - lineWidth_ + hang;
     // Whole pixels, so the glyphs aren't drawn blurred
     const float start = contentX_ + lineLeft_ + std::max(0.0f, std::floor(shift));
 
@@ -405,6 +509,7 @@ void InlineFlow::endLine() {
         }
     };
     float lastRight = start;
+    std::vector<std::pair<Run*, size_t>> texts;  // the text on this line: a run, and which of its lines
     for (const Placed& p : line_) {
         LayoutBox& b = *p.piece.box;
         const float x = start + p.x;
@@ -414,7 +519,8 @@ void InlineFlow::endLine() {
                 const float top = baseline - raise(p.piece.parent) - (b.fontSize + b.halfLeadingShift());
                 auto run = std::find_if(runs_.rbegin(), runs_.rend(), [&](const Run& r) { return r.box == &b; });
                 auto& lines = run->lines;
-                if (!lines.empty() && lines.back().y == top && &p != line_.data() && (&p - 1)->piece.box == &b) {
+                if (!lines.empty() && lines.back().y == top && &p != line_.data() && (&p - 1)->piece.box == &b &&
+                    !p.piece.tab && !(&p - 1)->piece.tab) {
                     lines.back().length = p.piece.start + p.piece.length - lines.back().start;
                     lines.back().width = x + p.piece.width - lines.back().x;
                 } else {
@@ -424,7 +530,9 @@ void InlineFlow::endLine() {
                     line.x = x;
                     line.y = top;
                     line.width = p.piece.width;
+                    line.wordSpacing = extraSpace_;
                     lines.push_back(line);
+                    texts.emplace_back(&*run, lines.size() - 1);
                 }
                 lastRight = x + p.piece.width;
                 break;
@@ -470,7 +578,35 @@ void InlineFlow::endLine() {
     for (int i : open_)
         if (inlines_[(size_t)i].content) addFragment(i, inlines_[(size_t)i].startX, lastRight, baseline, false);
 
+    // text-overflow: ellipsis: text past the line's end gives way to an
+    // ellipsis; its box stays as it is (CSS Overflow 3 §4)
+    const float edge = contentX_ + lineRight_;
+    auto lineOf = [](const std::pair<Run*, size_t>& t) -> LayoutBox::TextLine& { return t.first->lines[t.second]; };
+    if (container_.textOverflowEllipsis && !container_.rtl && !texts.empty() && clipsContent(container_) &&
+        lineOf(texts.back()).x + lineOf(texts.back()).width - hang > edge + kFitSlop) {
+        for (size_t k = texts.size(); k-- > 0;) {
+            LayoutBox::TextLine& line = lineOf(texts[k]);
+            const LayoutBox& run = *texts[k].first->box;
+            const float room = edge - ellipsisWidth(run) - line.x;
+            if (room > 0 || k == 0) {
+                cutLine(run, line, room);
+                // The first thing on a line is shown, if only in part
+                if (k == 0 && line.shown == 0) line.shown = fittingPrefix(run, line.start, line.length, 0);
+                break;
+            }
+            line.shown = 0;  // the ellipsis goes before it
+        }
+    }
+
+    if (FloatContext::LineClamp& clamp = floats_.clamp; content && clamp.limit > 0 && ++clamp.count == clamp.limit) {
+        clamp.bottom = originY_ + y_ + height;
+        clamp.run = texts.empty() ? nullptr : texts.back().first->box;
+        if (clamp.run) clamp.room = edge - lineOf(texts.back()).x - lineOf(texts.back()).width;
+        clamp.line = texts.empty() ? 0 : texts.back().second;
+    }
+
     if (content) {
+        firstLine_ = false;
         lineCount_++;
         if (container_.firstBaseline < 0) container_.firstBaseline = baseline;
         container_.lastBaseline = baseline;
@@ -486,6 +622,7 @@ void InlineFlow::endLine() {
 
 // A block inside an inline box splits the lines around it (§9.2.1.1)
 void InlineFlow::layoutBlockChild(LayoutBox& box, int parent) {
+    firstLine_ = false;
     if (box.clearType) y_ = std::max(y_, floats_.clearBottom(box.clearType) - originY_);
     const float below = layoutFlowBlock(box, width_, floats_, originX_ + contentX_, originY_ + y_);
     box.x = contentX_ + box.marginLeft;
@@ -504,13 +641,22 @@ void InlineFlow::layoutBlockChild(LayoutBox& box, int parent) {
 float InlineFlow::layout(Children::iterator first, Children::iterator last, float top) {
     collect(first, last, -1);
     y_ = top;
+    if (container_.textIndent.isSet()) {
+        // Only a line that starts the block, not one after a block in it
+        firstLine_ = std::all_of(container_.children.begin(), first, [](const LayoutBox& before) {
+            return before.type == LayoutType::None || before.floatType || before.positionType == 2 ||
+                   before.positionType == 3;
+        });
+        indent_ = container_.textIndent.resolve(width_, container_.fontSize, layoutViewportWidth(),
+                                                layoutViewportHeight());
+    }
     startLine();
     for (size_t i = 0; i < pieces_.size();) {
         const Piece& piece = pieces_[i];
         if (piece.kind == Kind::Break) {
             // An empty line is as tall as the block's font
             lineHasContent_ = true;
-            endLine();
+            endLine(true);
             if (piece.box->lineBreak && piece.box->clearType)
                 y_ = std::max(y_, floats_.clearBottom(piece.box->clearType) - originY_);
             startLine();
@@ -518,7 +664,7 @@ float InlineFlow::layout(Children::iterator first, Children::iterator last, floa
             continue;
         }
         if (piece.kind == Kind::Block) {
-            endLine();
+            endLine(true);
             layoutBlockChild(*piece.box, piece.parent);
             startLine();
             i++;
@@ -539,10 +685,7 @@ float InlineFlow::layout(Children::iterator first, Children::iterator last, floa
                     lateFloats_.push_back(piece);
                 }
             }
-            float left = originX_ + contentX_, right = left + width_;
-            floats_.band(originY_ + y_, 1, left, right);
-            lineLeft_ = left - originX_ - contentX_;
-            lineRight_ = right - originX_ - contentX_;
+            setBand();
             i++;
             continue;
         }
@@ -557,10 +700,11 @@ float InlineFlow::layout(Children::iterator first, Children::iterator last, floa
             width += next.space + next.width;
             end++;
         }
+        width -= pieces_[end - 1].hang;
         bool dropSpace = !lineHasContent_;
         if (width > 0 && lineWidth_ + (dropSpace ? 0 : piece.space) + width > lineSpace() + kFitSlop) {
             if (lineHasContent_ && piece.breakBefore) {
-                endLine();
+                endLine(false);
                 startLine();
                 dropSpace = true;
             }
@@ -579,7 +723,7 @@ float InlineFlow::layout(Children::iterator first, Children::iterator last, floa
         for (size_t k = i; k < end; k++) {
             const Piece& p = pieces_[k];
             if (p.kind == Kind::Text && p.box->wordBreak && !p.box->noWrap &&
-                lineWidth_ + (dropSpace ? 0 : p.space) + p.width > lineSpace() + kFitSlop) {
+                lineWidth_ + (dropSpace ? 0 : p.space) + p.width - p.hang > lineSpace() + kFitSlop) {
                 placeSplit(p);
             } else {
                 place(p, dropSpace && !lineHasContent_);
@@ -587,7 +731,7 @@ float InlineFlow::layout(Children::iterator first, Children::iterator last, floa
         }
         i = end;
     }
-    endLine();
+    endLine(true);
     finish();
     return y_;
 }
@@ -620,11 +764,19 @@ void InlineFlow::finish() {
         b.width = 0;
         if (run.lines.empty()) {
             b.x = b.y = 0;
+            if (!b.text.empty()) b.textLines.push_back({});  // only newlines: nothing to paint
         } else if (run.lines.size() == 1) {
             b.x = run.lines[0].x;
             b.y = run.lines[0].y;
             b.width = run.lines[0].width;
             b.height = b.lineBoxHeight();
+            // Kept when it isn't simply all of the text
+            LayoutBox::TextLine& line = run.lines[0];
+            if (line.start > 0 || line.length < b.text.size() || line.wordSpacing > 0 || line.ellipsis ||
+                line.shown < line.length || b.text == "\t") {
+                line.x = line.y = 0;
+                b.textLines.push_back(line);
+            }
         } else {
             // Over several lines: the box starts at the block's content edge
             b.x = contentX_;
@@ -652,6 +804,18 @@ void InlineFlow::finish() {
         for (LayoutBox& child : in.box->children)
             if (child.positionType == 1) offsetRelative(child, width_, -1);
     }
+}
+
+void ellipsizeLine(LayoutBox& run, size_t index, float room) {
+    if (run.textLines.empty()) {
+        LayoutBox::TextLine whole;
+        whole.length = run.text.size();
+        whole.width = run.width;
+        run.textLines.push_back(whole);
+    }
+    if (index >= run.textLines.size()) return;
+    LayoutBox::TextLine& line = run.textLines[index];
+    cutLine(run, line, std::max(0.0f, line.width + room - ellipsisWidth(run)));
 }
 
 }  // namespace ZepraBrowser

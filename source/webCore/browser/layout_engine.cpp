@@ -863,16 +863,24 @@ float deferredLength(int math, float percentBase) { return Zepra::WebCore::evalu
 
 float layoutFixedWidth() { return layoutViewportWidth() - s_scrollbarW; }
 
-/// The widest line of a text with preserved newlines (0 when it has none)
-float widestForcedLine(const LayoutBox& box) {
-    if (box.text.find('\n') == std::string::npos) return 0;
-    float widest = 0;
-    for (size_t i = 0; i <= box.text.size();) {
-        const size_t end = std::min(box.text.find('\n', i), box.text.size());
-        widest = std::max(widest, measureTextWidth(box.text.substr(i, end - i), box.fontSize, &box));
-        i = end + 1;
+float nextTabStop(const LayoutBox& run, float x) {
+    const float space = measureTextWidth(" ", run.fontSize, &run);
+    const float tab = run.tabSize < 0 ? -run.tabSize : run.tabSize * space;
+    if (tab <= 0) return x;
+    float stop = (std::floor(x / tab + 0.001f) + 1) * tab;
+    if (stop - x < space / 2) stop += tab;
+    return stop;
+}
+
+float textRunWidth(const LayoutBox& run, size_t start, size_t end, float x) {
+    const float from = x;
+    for (size_t i = start; i < end;) {
+        const size_t tab = run.preserveSpaces ? std::min(run.text.find('\t', i), end) : end;
+        if (tab > i) x += measureTextWidth(run.text.substr(i, tab - i), run.fontSize, &run);
+        if (tab < end) x = nextTabStop(run, x);
+        i = tab + 1;
     }
-    return widest;
+    return x - from;
 }
 
 void layoutBoxAtWidth(LayoutBox& box, float width) { layoutAtWidth(box, width); }
@@ -2594,10 +2602,8 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         bool underline = box.textDecoration.find("underline") != std::string::npos ||
                          (box.isLink && box.textDecoration.empty());
         bool lineThrough = (box.textDecoration.find("line-through") != std::string::npos);
-        // One line of text with its decorations at (x, baseline)
-        auto drawLine = [&](const std::string& text, float x, float baseline, float knownWidth) {
-            if (text.empty()) return;
-            if (s_text_render) drawTextRun(text, x, baseline, drawColor, box);
+        // The decorations of a line of text at (x, baseline)
+        auto decorate = [&](const std::string& text, float x, float baseline, float knownWidth) {
             if (!underline && !lineThrough) return;
             float textW = knownWidth >= 0 ? knownWidth
                         : s_text_width ? s_text_width(text, box.fontSize, &box) : (text.length() * box.fontSize * 0.5f);
@@ -2612,11 +2618,34 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
                 else if (s_gfx_rect) s_gfx_rect(x, lineY, textW, 1.0f, drawColor);
             }
         };
+        auto drawLine = [&](const std::string& text, float x, float baseline, float knownWidth) {
+            if (text.empty() || text == "\n") return;
+            if (s_text_render && text != "\t") drawTextRun(text, x, baseline, drawColor, box);
+            decorate(text, x, baseline, knownWidth);
+        };
+        // A justified line: each word at its place, its spaces widened
+        auto drawJustified = [&](const std::string& text, float x, float baseline, float width, float wordSpacing) {
+            float extra = 0;
+            for (size_t i = 0; i < text.size();) {
+                const size_t end = std::min(text.find(' ', i), text.size());
+                if (end > i) {
+                    const float before = i && s_text_width ? s_text_width(text.substr(0, i), box.fontSize, &box) : 0;
+                    if (s_text_render) drawTextRun(text.substr(i, end - i), x + before + extra, baseline, drawColor, box);
+                }
+                extra += wordSpacing;
+                i = end + 1;
+            }
+            decorate(text, x, baseline, width);
+        };
         bool wrapped = !box.textLines.empty() && !box.isInput && drawText == box.text;
         if (wrapped) {
             for (const auto& tl : box.textLines) {
-                drawLine(drawText.substr(tl.start, tl.length), screenX + tl.x,
-                         screenY + tl.y + box.fontSize + box.halfLeadingShift(), tl.width);
+                std::string text = drawText.substr(tl.start, std::min(tl.length, tl.shown));
+                if (tl.ellipsis) text += "\xE2\x80\xA6";
+                const float baseline = screenY + tl.y + box.fontSize + box.halfLeadingShift();
+                const bool cut = tl.ellipsis || tl.shown < tl.length;
+                if (tl.wordSpacing > 0) drawJustified(text, screenX + tl.x, baseline, cut ? -1 : tl.width, tl.wordSpacing);
+                else drawLine(text, screenX + tl.x, baseline, cut ? -1 : tl.width);
                 // Each line is its own link area
                 if (box.isLink && !box.pointerEventsNone && !box.href.empty() && s_register_link) {
                     float lx = screenX + tl.x, ly = screenY + tl.y, lw = tl.width, lh = box.lineBoxHeight();

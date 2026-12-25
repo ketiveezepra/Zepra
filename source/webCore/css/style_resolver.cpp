@@ -395,7 +395,7 @@ static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     "color", "font", "font-family", "font-size", "font-style", 
     "font-weight", "font-variant", "line-height", "letter-spacing",
     "word-spacing", "overflow-wrap", "word-wrap", "word-break", "text-align", "text-indent", "text-transform",
-    "white-space", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
+    "white-space", "tab-size", "-moz-tab-size", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
     "-webkit-text-stroke-width", "-webkit-text-stroke-color",
     // Lists
     "list-style", "list-style-image", "list-style-position", "list-style-type",
@@ -490,6 +490,8 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("-webkit-text-stroke-color", &S::hasTextStrokeColor, &S::textStrokeColor),
         F("letter-spacing", &S::letterSpacing), F("word-spacing", &S::wordSpacing), F("white-space", &S::whiteSpace),
         F("overflow-wrap", &S::overflowWrap), F("word-wrap", &S::overflowWrap), F("word-break", &S::wordBreak),
+        F("text-indent", &S::textIndent), F("tab-size", &S::tabSize), F("-moz-tab-size", &S::tabSize),
+        F("-webkit-line-clamp", &S::lineClamp), F("-webkit-box-orient", &S::webkitBoxVertical),
         F("vertical-align", &S::verticalAlign), F("border-spacing", &S::borderSpacingH, &S::borderSpacingV),
         F("border-collapse", &S::borderCollapse), F("table-layout", &S::tableLayoutFixed),
         F("background", &S::backgroundColor, &S::backgroundCurrentColor, &S::backgroundImage, &S::backgroundPosition, &S::backgroundSize,
@@ -817,6 +819,16 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
         runPasses();
     }
 
+    // A legacy vertical box with -webkit-line-clamp is a block container cut
+    // after that many lines (CSS Overflow 4 §5.2); any other -webkit-box is a
+    // flex container (Compatibility §4.2)
+    if (computed.webkitBox && computed.webkitBoxVertical && computed.lineClamp > 0) {
+        computed.display = computed.display == DisplayValue::InlineFlex ? DisplayValue::InlineBlock : DisplayValue::Block;
+        computed.flowRoot = true;
+    } else {
+        computed.lineClamp = 0;
+        if (computed.webkitBox && computed.webkitBoxVertical) computed.flexDirection = FlexDirection::Column;
+    }
     blockifyDisplay(computed, parentStyle);
 
     // <center> and align="center" stop at tables: a table doesn't pass the
@@ -1330,6 +1342,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // Display
     // =====================================================================
     if (property == "display") {
+        const bool legacyBox = value == "-webkit-box" || value == "-webkit-inline-box";
+        if (legacyBox) style.display = value == "-webkit-box" ? DisplayValue::Flex : DisplayValue::InlineFlex;
         style.flowRoot = value == "flow-root" || value == "block flow-root" || value == "flow-root block";
         if (style.flowRoot) style.display = DisplayValue::Block;
         if (value == "none") style.display = DisplayValue::None;
@@ -1352,6 +1366,18 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         else if (value == "table-caption") style.display = DisplayValue::TableCaption;
         else if (value == "list-item") style.display = DisplayValue::ListItem;
         else if (value == "contents") style.display = DisplayValue::Contents;
+        else if (!legacyBox && !style.flowRoot) return;  // not a display value: the one before it stays
+        style.webkitBox = legacyBox;
+    }
+    else if (property == "-webkit-box-orient") {
+        style.webkitBoxVertical = value == "vertical" || value == "block-axis";
+    }
+    else if (property == "-webkit-line-clamp") {
+        // none or a positive integer
+        char* end = nullptr;
+        const long lines = std::strtol(value.c_str(), &end, 10);
+        if (value == "none") style.lineClamp = 0;
+        else if (end != value.c_str() && *end == 0 && lines > 0) style.lineClamp = static_cast<int>(std::min(lines, 100000L));
     }
 
     // =====================================================================
@@ -1592,6 +1618,30 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         if (value == "normal" || value == "break-all" || value == "keep-all" || value == "break-word" ||
             value == "auto-phrase")
             style.wordBreak = value;
+    }
+
+    else if (property == "text-indent") {
+        // A length or percentage; "hanging" and "each-line" (CSS Text 4)
+        // are not supported, and make it invalid as they do in Chrome
+        if (splitValues(value).size() != 1) return;
+        const CSSLength len = parseLength(value);
+        if (len.isAuto()) return;
+        style.textIndent = len.isPercent() ? len
+            : CSSLength::px(len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                     lengthContext_.viewportHeight, 0));
+    }
+    else if (property == "tab-size" || property == "-moz-tab-size") {
+        // A number of spaces or a length, neither negative (CSS Text 3 §4.2)
+        char* end = nullptr;
+        const float number = std::strtof(value.c_str(), &end);
+        if (end != value.c_str() && *end == 0) {
+            if (number >= 0) style.tabSize = number;
+            return;
+        }
+        const CSSLength len = parseLength(value);
+        if (len.isAuto() || len.isPercent() || len.value < 0) return;
+        style.tabSize = -len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                  lengthContext_.viewportHeight, 0);
     }
 
     // =====================================================================

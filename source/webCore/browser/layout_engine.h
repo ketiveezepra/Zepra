@@ -355,7 +355,7 @@ struct LayoutBox {
     std::string textDecoration;
     
     // Text alignment: 0=left, 1=center, 2=right
-    int textAlign = 0;
+    int textAlign = 0;           ///< 0 left, 1 center, 2 right, 3 justify
     // HTML "align descendants" (<center>, align attributes): block children
     // narrower than this box are aligned too. 0=none, 1=left, 2=center, 3=right
     int alignChildren = 0;
@@ -374,6 +374,13 @@ struct LayoutBox {
     LayoutLength inlineAlignLength;  ///< for InlineAlign::Length; percentages are of the line height
     int wordBreak = 0;           ///< words that do not fit: 0 overflow, 1 break anywhere, 2 break-all
     int lineBreak = 0;           ///< 1: <br>, 2: <wbr>
+    /// Text whose spaces and tabs are kept: 0 no, 1 yes (white-space: pre,
+    /// pre-wrap), 2 yes, and those at a line's end take space (break-spaces)
+    int preserveSpaces = 0;
+    float tabSize = 8;           ///< in spaces, or px below 0 (-32 is 32px)
+    LayoutLength textIndent;     ///< of a block container's first line; percentages are of its content width
+    int lineClamp = 0;           ///< a block container cut after this many lines (-webkit-line-clamp; 0: none)
+    bool textOverflowEllipsis = false;  ///< text-overflow: ellipsis (for a box that clips its content)
     bool flowRoot = false;       ///< display: flow-root: a block formatting context of its own
     /// Baselines of the first and last line in the box's flow, from its
     /// border box's top; -1 without lines
@@ -395,6 +402,10 @@ struct LayoutBox {
     struct TextLine {
         size_t start = 0, length = 0;
         float x = 0, y = 0, width = 0;
+        float wordSpacing = 0;       ///< what text-align: justify adds to each space
+        /// Bytes of it painted, and whether an ellipsis follows them (text-overflow, line-clamp)
+        size_t shown = std::string::npos;
+        bool ellipsis = false;
     };
     std::vector<TextLine> textLines;  // empty: one line, drawn at the box's origin
 
@@ -761,6 +772,15 @@ std::vector<size_t> wordBreaks(const LayoutBox& run, size_t start, size_t length
 /// The first baseline of a box's content, from its border-box top; false
 /// when it has no text
 bool boxBaseline(const LayoutBox& box, float& baseline);
+/// Gives a flex or grid container the baseline of its first item: the
+/// item's own, or its bottom border edge (CSS Align 3 §9.1)
+void takeItemBaseline(LayoutBox& container, const LayoutBox& item);
+
+/// The x of the tab stop after x (from the block's content edge): multiples
+/// of the box's tab-size, at least half a space away (CSS Text 3 §4.2)
+float nextTabStop(const LayoutBox& run, float x);
+/// The width of [start, end) of a text run, starting at x, tabs included
+float textRunWidth(const LayoutBox& run, size_t start, size_t end, float x);
 
 /**
  * @brief Min-content and max-content border-box widths of a box (the
@@ -783,9 +803,6 @@ bool isBlockLevel(LayoutType type);
 /// or 0 when there was none between them
 float inlineSpacing(const LayoutBox& before, const LayoutBox& after);
 
-/// The width of the widest line of a text run whose preserved newlines
-/// (white-space: pre, pre-wrap, pre-line) break it; 0 when it has none
-float widestForcedLine(const LayoutBox& box);
 
 /**
  * @brief Paint a layout box and its children

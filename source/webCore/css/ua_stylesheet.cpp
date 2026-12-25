@@ -281,6 +281,7 @@ code, kbd, samp, tt {
 table {
     display: table;
     box-sizing: border-box;
+    text-indent: initial;
     border-collapse: separate;
     border-spacing: 2px;
 }
@@ -328,6 +329,7 @@ form {
 
 input, textarea, select, button {
     display: inline-block;
+    text-indent: 0;
     font-size: 14px;
     color: #333;
 }

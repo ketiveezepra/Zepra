@@ -2430,6 +2430,206 @@ TEST(TextWrap, TextAlignCentresEachLine) {
     EXPECT_FLOAT_EQ(run.textLines[1].x, (100 - 32) / 2.0f);
 }
 
+TEST(TextAlign, JustifyWidensTheSpacesOfWrappedLines) {
+    LayoutBox block;
+    block.textAlign = 3;
+    LayoutBox& run = addRun(block, "aa bb cc dddd");
+    run.spaceAfter = true;
+    LayoutBox& bold = addBox(block, LayoutType::Inline);
+    LayoutBox& inner = addRun(bold, "ee");
+    LayoutBox& rest = addRun(block, "fffffff");
+    rest.spaceBefore = true;
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    // "aa bb cc" is 64px: 18px more for each of its two spaces
+    ASSERT_EQ(lineTexts(run), (std::vector<std::string>{"aa bb cc", "dddd"}));
+    EXPECT_FLOAT_EQ(run.textLines[0].wordSpacing, 18);
+    EXPECT_FLOAT_EQ(run.textLines[0].width, 100);
+    // "dddd ee": the <b> ends the second line
+    EXPECT_FLOAT_EQ(bold.x, 84);
+    EXPECT_FLOAT_EQ(inner.y, 0);
+    // The last line keeps its spaces
+    EXPECT_FLOAT_EQ(rest.x, 0);
+    EXPECT_TRUE(rest.textLines.empty());
+}
+
+TEST(TextAlign, JustifyLeavesALineBeforeABreakAlone) {
+    LayoutBox block;
+    block.textAlign = 3;
+    LayoutBox& run = addRun(block, "aa bb");
+    addBox(block, LayoutType::Inline).lineBreak = 1;
+    addRun(block, "cc");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_FLOAT_EQ(run.width, 40);
+}
+
+TEST(TextIndent, MovesOnlyTheFirstLineOfTheBlock) {
+    LayoutBox block;
+    block.textIndent = ZepraBrowser::LayoutLength::px(40);
+    LayoutBox& run = addRun(block, "aaaa bbbb cccc");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    ASSERT_EQ(lineTexts(run), (std::vector<std::string>{"aaaa", "bbbb cccc"}));
+    EXPECT_FLOAT_EQ(run.textLines[0].x, 40);
+    EXPECT_FLOAT_EQ(run.textLines[1].x, 0);
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(block, minW, maxW);
+    EXPECT_FLOAT_EQ(minW, 72);
+    EXPECT_FLOAT_EQ(maxW, 152);
+
+    // Text after a block in the box is not its first line; a percentage is
+    // of the content width
+    LayoutBox outer;
+    outer.textIndent = ZepraBrowser::LayoutLength::pct(10);
+    LayoutBox& before = addRun(outer, "aa");
+    addBox(outer, LayoutType::Block).height = 10;
+    LayoutBox& after = addRun(outer, "bb");
+    ZepraBrowser::layoutBlock(outer, 200, 0);
+    EXPECT_FLOAT_EQ(before.x, 20);
+    EXPECT_FLOAT_EQ(after.x, 0);
+}
+
+TEST(PreservedText, SpacesTabsAndNewlinesAreKept) {
+    LayoutBox pre;
+    pre.noWrap = true;
+    LayoutBox& a = addRun(pre, "a\t");
+    LayoutBox& bold = addBox(pre, LayoutType::Inline);
+    LayoutBox& b = addRun(bold, "b");
+    LayoutBox& rest = addRun(pre, "\n  two  x\n\n\tend\n");
+    for (LayoutBox* run : {&a, &b, &rest}) {
+        run->preserveSpaces = 1;
+        run->noWrap = true;
+        run->tabSize = 4;
+    }
+    ZepraBrowser::layoutBlock(pre, 400, 0);
+    EXPECT_FLOAT_EQ(bold.x, 32);  // the tab ends at 4 spaces
+    ASSERT_EQ(lineTexts(rest), (std::vector<std::string>{"  two  x", "\t", "end"}));
+    EXPECT_FLOAT_EQ(rest.textLines[0].width, 64);
+    EXPECT_FLOAT_EQ(rest.textLines[2].x, 32);
+    // Four lines: one is empty, and the newline at the end starts none
+    EXPECT_FLOAT_EQ(rest.y + rest.textLines[2].y, 60);
+    EXPECT_FLOAT_EQ(pre.height, 80);
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(pre, minW, maxW);
+    EXPECT_FLOAT_EQ(maxW, 64);
+    EXPECT_FLOAT_EQ(minW, 64);
+}
+
+TEST(PreservedText, PreWrapHangsTheSpacesAtTheLineEnd) {
+    LayoutBox block;
+    LayoutBox& run = addRun(block, "aaaa  bbbb    cccc");
+    run.preserveSpaces = 1;
+    ZepraBrowser::layoutBlock(block, 90, 0);
+    // "aaaa  bbbb" is 80px; its four spaces go past the edge
+    ASSERT_EQ(lineTexts(run), (std::vector<std::string>{"aaaa  bbbb    ", "cccc"}));
+    EXPECT_FLOAT_EQ(run.textLines[1].x, 0);
+}
+
+TEST(IntrinsicWidths, ABreakEndsTheLine) {
+    LayoutBox block;
+    addRun(block, "aaaa");
+    LayoutBox& span = addBox(block, LayoutType::Inline);
+    addRun(span, "bb");
+    addBox(span, LayoutType::Inline).lineBreak = 1;
+    addRun(span, "ccc");
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(block, minW, maxW);
+    EXPECT_FLOAT_EQ(maxW, 48);
+}
+
+TEST(TextOverflow, EllipsisReplacesWhatDoesNotFit) {
+    StyledDoc d("<!doctype html><div id=clip></div>");
+    LayoutBox block;
+    block.domElement = d.doc->getElementById("clip");
+    block.overflowX = block.overflowY = 1;
+    block.textOverflowEllipsis = true;
+    LayoutBox& run = addRun(block, "aaaa bbbb");
+    run.spaceAfter = true;
+    LayoutBox& more = addRun(block, "cccc");
+    run.noWrap = more.noWrap = true;
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    // The ellipsis is 24px here (three bytes): 76px of text fit before it
+    ASSERT_EQ(run.textLines.size(), 1u);
+    EXPECT_EQ(run.textLines[0].shown, 9u);
+    EXPECT_TRUE(run.textLines[0].ellipsis);
+    ASSERT_EQ(more.textLines.size(), 1u);
+    EXPECT_EQ(more.textLines[0].shown, 0u);
+    EXPECT_FALSE(more.textLines[0].ellipsis);
+    EXPECT_FLOAT_EQ(more.x, 80);  // the boxes stay where they are
+    EXPECT_FLOAT_EQ(more.width, 32);
+
+    ZepraBrowser::layoutBlock(block, 200, 0);  // it all fits
+    EXPECT_TRUE(run.textLines.empty());
+}
+
+TEST(LineClamp, EndsTheBoxAfterItsLinesWithAnEllipsis) {
+    LayoutBox root;
+    LayoutBox& block = addBox(root, LayoutType::Block);
+    block.flowRoot = true;
+    block.lineClamp = 2;
+    block.paddingBottom = 5;
+    LayoutBox& run = addRun(block, "aaaa bbbb cccc dddd eeee");
+    ZepraBrowser::layoutBlock(root, 100, 0);
+    EXPECT_FLOAT_EQ(block.height, 45);
+    ASSERT_EQ(run.textLines.size(), 3u);
+    EXPECT_FALSE(run.textLines[0].ellipsis);
+    EXPECT_TRUE(run.textLines[1].ellipsis);
+    EXPECT_EQ(run.textLines[1].shown, 9u);  // 72px and the 24px ellipsis fit in 100px
+
+    // The lines of the blocks in it count too; as many as fit need no ellipsis
+    LayoutBox outer;
+    LayoutBox& clamped = addBox(outer, LayoutType::Block);
+    clamped.flowRoot = true;
+    clamped.lineClamp = 2;
+    LayoutBox& first = addRun(addBox(clamped, LayoutType::Block), "aaaa");
+    LayoutBox& second = addRun(addBox(clamped, LayoutType::Block), "bbbb");
+    ZepraBrowser::layoutBlock(outer, 100, 0);
+    EXPECT_FLOAT_EQ(clamped.height, 40);
+    EXPECT_TRUE(second.textLines.empty());
+    clamped.lineClamp = 1;
+    ZepraBrowser::layoutBlock(outer, 100, 0);
+    EXPECT_FLOAT_EQ(clamped.height, 20);
+    ASSERT_EQ(first.textLines.size(), 1u);
+    EXPECT_TRUE(first.textLines[0].ellipsis);
+}
+
+TEST(InlineFlex, SitsOnItsFirstItemsBaseline) {
+    LayoutBox block;
+    block.lineHeight = 0.001f;
+    LayoutBox& flex = addBox(block, LayoutType::Flex);
+    flex.inlineLevel = true;
+    flex.paddingTop = flex.paddingBottom = 5;
+    LayoutBox& item = addBox(flex, LayoutType::Block);
+    item.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    item.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    LayoutBox& other = addBox(block, LayoutType::InlineBlock);
+    other.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    other.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    ZepraBrowser::layoutBlock(block, 400, 0);
+    // An item without text: its bottom edge, not the container's
+    EXPECT_FLOAT_EQ(flex.firstBaseline, 35);
+    EXPECT_FLOAT_EQ(other.y + other.height, flex.y + 35);
+}
+
+TEST(InlineFlex, ClippingKeepsItsBaseline) {
+    StyledDoc d("<!doctype html><div id=clip></div>");
+    LayoutBox block;
+    block.lineHeight = 0.001f;
+    LayoutBox& flex = addBox(block, LayoutType::Flex);
+    flex.inlineLevel = true;
+    flex.domElement = d.doc->getElementById("clip");
+    flex.overflowX = flex.overflowY = ZepraBrowser::kOverflowHidden;
+    ASSERT_TRUE(ZepraBrowser::clipsContent(flex));
+    flex.paddingTop = flex.paddingBottom = 5;
+    LayoutBox& item = addBox(flex, LayoutType::Block);
+    item.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    item.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    LayoutBox& other = addBox(block, LayoutType::InlineBlock);
+    other.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    other.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    ZepraBrowser::layoutBlock(block, 400, 0);
+    EXPECT_FLOAT_EQ(flex.firstBaseline, 35);
+    EXPECT_FLOAT_EQ(other.y + other.height, flex.y + 35);
+}
+
 TEST(TextWrap, NoWrapKeepsOneLine) {
     LayoutBox block;
     LayoutBox& run = addRun(block, "aaaa bbbb cccc dddd");

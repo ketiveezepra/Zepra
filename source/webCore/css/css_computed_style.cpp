@@ -186,6 +186,8 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.whiteSpace = parent.whiteSpace;
     style.overflowWrap = parent.overflowWrap;
     style.wordBreak = parent.wordBreak;
+    style.textIndent = parent.textIndent;
+    style.tabSize = parent.tabSize;
     style.textTransform = parent.textTransform;
     style.letterSpacing = parent.letterSpacing;
     style.wordSpacing = parent.wordSpacing;

@@ -342,6 +342,11 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     add("white-space", s.whiteSpace);
     add("overflow-wrap", s.overflowWrap);
     add("word-break", s.wordBreak);
+    if (everything || s.textIndent.value != 0 || s.textIndent.math) add("text-indent", lengthStr(s.textIndent));
+    if (everything || s.tabSize != 8)
+        add("tab-size", s.tabSize < 0 ? formatComputedNumber(-s.tabSize) + "px" : formatComputedNumber(s.tabSize));
+    if (everything || s.lineClamp > 0)
+        add("-webkit-line-clamp", s.lineClamp > 0 ? std::to_string(s.lineClamp) : std::string("none"));
     add("vertical-align", s.verticalAlign);
     if (everything || !s.content.empty()) add("content", contentStr(s.content));
     add("cursor", s.cursor);

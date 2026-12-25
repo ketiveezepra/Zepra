@@ -883,6 +883,15 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
         c.y = contentY + rowLines[static_cast<size_t>(it.rowStart)] + y;
     }
 
+    // The container's baseline: its first row's first item (Grid 2 §10.6)
+    const Item* first = nullptr;
+    for (const Item& it : g.items) {
+        if (!first || it.rowStart < first->rowStart ||
+            (it.rowStart == first->rowStart && it.colStart < first->colStart))
+            first = &it;
+    }
+    if (first) takeItemBaseline(box, *first->box);
+
     return contentY + (rowLines.empty() ? 0 : rowLines.back());
 }
 
