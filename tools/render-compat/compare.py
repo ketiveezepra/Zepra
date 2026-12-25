@@ -29,7 +29,7 @@ def start_xvfb():
     for n in range(121, 160):
         if os.path.exists(f"/tmp/.X{n}-lock"):
             continue
-        p = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", "1900x1000x24", "-nolisten", "tcp"],
+        p = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", "1900x1080x24", "-nolisten", "tcp"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             if os.path.exists(f"/tmp/.X11-unix/X{n}"):
@@ -77,7 +77,7 @@ def run_zepra(binary, url, shot, display, log):
 def run_chrome(chrome, url, shot):
     with tempfile.TemporaryDirectory(prefix="render-compat-") as prof:
         subprocess.run([chrome, "--headless=new", f"--user-data-dir={prof}", "--hide-scrollbars", "--no-first-run",
-                        "--force-device-scale-factor=1", "--window-size=1420,900", "--virtual-time-budget=3000",
+                        "--force-device-scale-factor=1", "--window-size=1420,1000", "--virtual-time-budget=3000",
                         f"--screenshot={shot}", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
 
 

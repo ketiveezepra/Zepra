@@ -857,6 +857,23 @@ LayoutBox textBox(const std::string& text, float x, float y) {
 }
 }  // namespace
 
+TEST(PageSelection, PreservedNewlinesAreCopied) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox first = textBox("if x:\n  y\n", 0, 0);   // white-space: pre
+    first.textLines.push_back({0, 5, 0, 0, 50});
+    first.textLines.push_back({6, 3, 0, 20, 30});
+    LayoutBox blank = textBox("\n", 0, 0);
+    blank.textLines.push_back({});
+    LayoutBox wrapped = textBox("aa bb", 0, 60);
+    wrapped.textLines.push_back({0, 2, 0, 0, 20, 5});
+    wrapped.textLines.push_back({3, 2, 0, 20, 20});
+    root.children = {first, blank, wrapped};
+    auto runs = Selection::collectRuns(root, kTenPx);
+    EXPECT_EQ(Selection::textBetween(runs, Selection::startOf(runs), Selection::endOf(runs)),
+              "if x:\n  y\n\naa bb");
+}
+
 TEST(PageFind, MatchesAcrossInlineElementsAndWrappedLines) {
     LayoutBox root;
     root.type = LayoutType::Block;

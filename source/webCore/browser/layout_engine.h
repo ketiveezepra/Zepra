@@ -10,6 +10,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <list>
@@ -174,20 +175,36 @@ struct LayoutBox {
     uint8_t borderAlpha = 255;   // the border colour's alpha (rgba(), #rrggbbaa)
     int borderStyle = 2;         // Zepra::WebCore::BorderStyle of the painted sides: 2 solid, 3 dashed, 4 dotted, 5 double
     float fontSize = 16.0f;
-    float lineHeight = 0;        // used line-height in px; 0 = normal (fontSize + 4)
+    float lineHeight = 0;        // used line-height in px; 0 = normal
+    // The font's ascent, descent and line gap in whole px (set from the
+    // font-metrics callback when a layout starts); 0 ascent: not known, so
+    // typical sans metrics stand in
+    float fontAscent = 0;
+    float fontDescent = 0;
+    float fontLineGap = 0;
     // Collapsed white space at the start/end of a text run (or a white-space
     // only text node after this box): one space between it and its neighbour
     bool spaceBefore = false;
     bool spaceAfter = false;
-    /// Height of one line of this box's text: its line-height, or the
-    /// font's own spacing for normal
-    float lineBoxHeight() const { return lineHeight > 0 ? lineHeight : fontSize > 0 ? fontSize + 4 : 0; }
-    /// How far a set line-height moves the baseline from where normal puts
-    /// it (fontSize below the line's top). The glyphs' content area is
-    /// centred in the line (CSS Inline 3 §5.2, half-leading on each side),
-    /// with typical sans metrics: ascent 0.93em, descent 0.24em, so the
-    /// baseline sits lineHeight/2 + 0.345em below the top.
+    /// Height of one line of this box's text: its line-height, or for
+    /// normal the font's ascent + descent + line gap (fontSize + 4 when the
+    /// font isn't known)
+    float lineBoxHeight() const {
+        if (lineHeight > 0) return lineHeight;
+        if (fontSize <= 0) return 0;
+        return fontAscent > 0 ? fontAscent + fontDescent + fontLineGap : fontSize + 4;
+    }
+    /// How far the baseline sits below where fontSize under the line's top
+    /// would put it. The glyphs' content area (ascent + descent) is centred
+    /// in the line (CSS Inline 3 §5.2, half-leading on each side; the top
+    /// half rounded down, as Blink does). Without the font's metrics:
+    /// typical sans ones (ascent 0.93em, descent 0.24em) for a set
+    /// line-height, and fontSize for normal.
     float halfLeadingShift() const {
+        if (fontAscent > 0) {
+            const float leading = lineBoxHeight() - fontAscent - fontDescent;
+            return fontAscent + std::floor(leading / 2.0f) - fontSize;
+        }
         return lineHeight > 0 ? lineHeight / 2.0f + 0.345f * fontSize - fontSize : 0.0f;
     }
     bool bold = false;
@@ -338,7 +355,7 @@ struct LayoutBox {
     std::string textDecoration;
     
     // Text alignment: 0=left, 1=center, 2=right
-    int textAlign = 0;
+    int textAlign = 0;           ///< 0 left, 1 center, 2 right, 3 justify
     // HTML "align descendants" (<center>, align attributes): block children
     // narrower than this box are aligned too. 0=none, 1=left, 2=center, 3=right
     int alignChildren = 0;
@@ -357,6 +374,13 @@ struct LayoutBox {
     LayoutLength inlineAlignLength;  ///< for InlineAlign::Length; percentages are of the line height
     int wordBreak = 0;           ///< words that do not fit: 0 overflow, 1 break anywhere, 2 break-all
     int lineBreak = 0;           ///< 1: <br>, 2: <wbr>
+    /// Text whose spaces and tabs are kept: 0 no, 1 yes (white-space: pre,
+    /// pre-wrap), 2 yes, and those at a line's end take space (break-spaces)
+    int preserveSpaces = 0;
+    float tabSize = 8;           ///< in spaces, or px below 0 (-32 is 32px)
+    LayoutLength textIndent;     ///< of a block container's first line; percentages are of its content width
+    int lineClamp = 0;           ///< a block container cut after this many lines (-webkit-line-clamp; 0: none)
+    bool textOverflowEllipsis = false;  ///< text-overflow: ellipsis (for a box that clips its content)
     bool flowRoot = false;       ///< display: flow-root: a block formatting context of its own
     /// Baselines of the first and last line in the box's flow, from its
     /// border box's top; -1 without lines
@@ -378,6 +402,10 @@ struct LayoutBox {
     struct TextLine {
         size_t start = 0, length = 0;
         float x = 0, y = 0, width = 0;
+        float wordSpacing = 0;       ///< what text-align: justify adds to each space
+        /// Bytes of it painted, and whether an ellipsis follows them (text-overflow, line-clamp)
+        size_t shown = std::string::npos;
+        bool ellipsis = false;
     };
     std::vector<TextLine> textLines;  // empty: one line, drawn at the box's origin
 
@@ -575,6 +603,12 @@ void setLayoutCallbacks2(
 void setLayoutMaskCallback(void (*gfx_svg_mask)(float x, float y, float w, float h, const std::string& svgData,
                                                 const std::string& svgKey, uint32_t color, uint8_t alpha));
 
+/// The font-metrics callback: a box's font's ascent, descent and line gap
+/// in whole px at its font size; false when the font isn't known. Each
+/// layout (the outermost layoutBlock call) fills every box's fontAscent,
+/// fontDescent and fontLineGap from it first.
+void setFontMetricsCallback(bool (*metrics)(const LayoutBox& box, float& ascent, float& descent, float& lineGap));
+
 void setLayoutClipCallbacks(void (*push_clip)(float x, float y, float w, float h), void (*pop_clip)());
 
 /// Fills a convex polygon of `count` points (x, y pairs in `xy`): the pieces
@@ -738,6 +772,15 @@ std::vector<size_t> wordBreaks(const LayoutBox& run, size_t start, size_t length
 /// The first baseline of a box's content, from its border-box top; false
 /// when it has no text
 bool boxBaseline(const LayoutBox& box, float& baseline);
+/// Gives a flex or grid container the baseline of its first item: the
+/// item's own, or its bottom border edge (CSS Align 3 §9.1)
+void takeItemBaseline(LayoutBox& container, const LayoutBox& item);
+
+/// The x of the tab stop after x (from the block's content edge): multiples
+/// of the box's tab-size, at least half a space away (CSS Text 3 §4.2)
+float nextTabStop(const LayoutBox& run, float x);
+/// The width of [start, end) of a text run, starting at x, tabs included
+float textRunWidth(const LayoutBox& run, size_t start, size_t end, float x);
 
 /**
  * @brief Min-content and max-content border-box widths of a box (the
@@ -760,9 +803,6 @@ bool isBlockLevel(LayoutType type);
 /// or 0 when there was none between them
 float inlineSpacing(const LayoutBox& before, const LayoutBox& after);
 
-/// The width of the widest line of a text run whose preserved newlines
-/// (white-space: pre, pre-wrap, pre-line) break it; 0 when it has none
-float widestForcedLine(const LayoutBox& box);
 
 /**
  * @brief Paint a layout box and its children

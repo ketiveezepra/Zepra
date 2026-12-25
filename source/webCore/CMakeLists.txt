@@ -153,6 +153,21 @@ else()
             endif()
         endif()
         
+        # fontconfig (Linux): which installed font a family name stands for
+        if(UNIX AND NOT APPLE)
+            find_package(PkgConfig QUIET)
+            if(PkgConfig_FOUND)
+                pkg_check_modules(WEBCORE_FONTCONFIG QUIET fontconfig)
+            endif()
+            if(WEBCORE_FONTCONFIG_FOUND)
+                target_include_directories(webcore PRIVATE ${WEBCORE_FONTCONFIG_INCLUDE_DIRS})
+                target_link_libraries(webcore PUBLIC ${WEBCORE_FONTCONFIG_LINK_LIBRARIES})
+                target_compile_definitions(webcore PRIVATE ZEPRA_HAS_FONTCONFIG)
+            else()
+                message(WARNING "WebCore: fontconfig not found; font families map to a fixed list (install libfontconfig-dev)")
+            endif()
+        endif()
+
         # Export settings
         set_target_properties(webcore PROPERTIES
             POSITION_INDEPENDENT_CODE ON
