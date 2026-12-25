@@ -300,6 +300,9 @@ std::vector<Debugger::Scope> Debugger::scopes(size_t index) const {
     const auto stack = positions(index + 1);
     if (index >= stack.size()) return scopes;
     const Position& at = stack[index];
+    auto variable = [](const std::string& name, const Value& value) {
+        return value.isUninitialized() ? Variable{name, Value::undefined(), false} : Variable{name, value};
+    };
 
     if (at.chunk) {
         Scope local{Scope::Kind::Local, {}};
@@ -311,7 +314,7 @@ std::vector<Debugger::Scope> Debugger::scopes(size_t index) const {
             if (names[slot].empty() || place >= at.stackEnd || !seen.insert(names[slot]).second) continue;
             const Value& value = vm_->stack_[place];
             if (names[slot] == "arguments" && value.isUndefined()) continue;   // made only when it is used
-            local.variables.push_back({names[slot], value});
+            local.variables.push_back(variable(names[slot], value));
         }
         std::reverse(local.variables.begin(), local.variables.end());
         if (local.variables.size() > kMaxScopeVariables) local.variables.resize(kMaxScopeVariables);
@@ -322,7 +325,7 @@ std::vector<Debugger::Scope> Debugger::scopes(size_t index) const {
         const auto names = at.chunk->debugTable().upvalueNames();
         for (size_t i = 0; i < names.size() && closure.variables.size() < kMaxScopeVariables; i++) {
             if (names[i].empty() || names[i][0] == ' ') continue;
-            if (const auto* upvalue = at.frame->function->upvalue(i)) closure.variables.push_back({names[i], upvalue->get()});
+            if (const auto* upvalue = at.frame->function->upvalue(i)) closure.variables.push_back(variable(names[i], upvalue->get()));
         }
         if (!closure.variables.empty()) scopes.push_back(std::move(closure));
     }

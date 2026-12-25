@@ -648,6 +648,14 @@ void VM::declareLexicalGlobal(const std::string& name) {
     lexicalGlobals_[name] = LexicalGlobal{};
 }
 
+[[gnu::noinline]] void VM::throwUninitialized(size_t slot, bool captured) {
+    // The names are in the chunk's debug table; ip_ is past the instruction
+    const auto names = captured ? chunk_->debugTable().upvalueNames() : chunk_->debugTable().localsAt(ip_ - 1);
+    std::string name = slot < names.size() ? names[slot] : std::string();
+    if (!name.empty() && name[0] == ' ') name.erase(0, 1);   // a module's default export
+    throw ThrownException(makeError("ReferenceError", "Cannot access '" + name + "' before initialization"));
+}
+
 void VM::initializeLexicalGlobal(const std::string& name, const Value& value, bool isConst) {
     LexicalGlobal& binding = lexicalGlobals_[name];
     binding.value = value;
@@ -686,6 +694,19 @@ bool VM::shouldTerminate() const {
     if (terminationRequested_) return true;
     if (resourceMonitor_ && !resourceMonitor_->checkLimits()) return true;
     return false;
+}
+
+// OP_*_CHECKED. Not inlined into dispatch(): as cases of it they made every
+// other instruction 2-6 % slower (the compiler's choice of registers)
+[[gnu::noinline]] void VM::checkedVariable(Opcode op) {
+    const size_t slot = readShort();
+    const bool captured = op == Opcode::OP_GET_UPVALUE_CHECKED || op == Opcode::OP_SET_UPVALUE_CHECKED;
+    RuntimeUpvalue* upvalue = captured && currentFrame().function ? currentFrame().function->upvalue(slot) : nullptr;
+    const Value value = !captured ? getLocal(slot) : upvalue ? upvalue->get() : Value::undefined();
+    if (value.isUninitialized()) [[unlikely]] throwUninitialized(slot, captured);
+    if (op == Opcode::OP_GET_LOCAL_CHECKED || op == Opcode::OP_GET_UPVALUE_CHECKED) push(value);
+    else if (!captured) setLocal(slot, peek());
+    else if (upvalue) upvalue->set(peek());
 }
 
 // Not inlined into dispatch(): its text buffer would make the frame that
@@ -810,6 +831,17 @@ void VM::dispatch(Opcode op) {
             if (upvalue) upvalue->set(peek());
             break;
         }
+
+        case Opcode::OP_UNINITIALIZED:
+            push(Value::uninitialized());
+            break;
+
+        case Opcode::OP_GET_LOCAL_CHECKED:
+        case Opcode::OP_SET_LOCAL_CHECKED:
+        case Opcode::OP_GET_UPVALUE_CHECKED:
+        case Opcode::OP_SET_UPVALUE_CHECKED:
+            checkedVariable(op);
+            break;
 
         case Opcode::OP_GET_PROPERTY: {
             const std::string& name = constantString(readShort());

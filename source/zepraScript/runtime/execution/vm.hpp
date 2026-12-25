@@ -681,6 +681,10 @@ private:
     };
     std::unordered_map<std::string, LexicalGlobal> lexicalGlobals_;
     void declareLexicalGlobal(const std::string& name);
+    /// The running instruction's variable (a local, or a captured one) is
+    /// read or set before its declaration ran
+    [[noreturn]] void throwUninitialized(size_t slot, bool captured);
+    void checkedVariable(Bytecode::Opcode op);
     void initializeLexicalGlobal(const std::string& name, const Value& value, bool isConst);
     
     // Open upvalues by stack slot. A module function with tens of thousands

@@ -234,6 +234,119 @@ bool staticPropertyKey(const Frontend::Expression* key, std::string& out) {
     return false;
 }
 
+// Whether evaluating `expr`, or a closure it makes, may use one of `names`.
+// Never false when it does; true for a function too large to look into, by
+// its source length alone, so that a lazy compile, which jumps over deferred
+// functions, answers as the first compile did.
+bool mayUse(const Frontend::Expression* expr, const std::vector<std::string>& names) {
+    using Frontend::NodeType;
+    if (!expr || names.empty()) return false;
+    auto use = [&](const Frontend::Expression* e) { return mayUse(e, names); };
+    auto anyUses = [&](const std::vector<Frontend::ExprPtr>& list) {
+        return std::any_of(list.begin(), list.end(), [&](const auto& e) { return use(e.get()); });
+    };
+    auto isSmall = [](const Frontend::SourceText& text) { return text.valid() && text.end - text.start < kSkippableBytes; };
+    switch (expr->type()) {
+        case NodeType::Literal:
+        case NodeType::ThisExpression:
+        case NodeType::SuperExpression:
+        case NodeType::TaggedTemplateExpression:   // the strings array only
+            return false;
+        case NodeType::Identifier: {
+            const auto& name = static_cast<const Frontend::IdentifierExpr*>(expr)->name();
+            return std::find(names.begin(), names.end(), name) != names.end();
+        }
+        case NodeType::BinaryExpression: {
+            const auto* e = static_cast<const Frontend::BinaryExpr*>(expr);
+            return use(e->left()) || use(e->right());
+        }
+        case NodeType::LogicalExpression: {
+            const auto* e = static_cast<const Frontend::LogicalExpr*>(expr);
+            return use(e->left()) || use(e->right());
+        }
+        case NodeType::UnaryExpression: return use(static_cast<const Frontend::UnaryExpr*>(expr)->argument());
+        case NodeType::UpdateExpression: return use(static_cast<const Frontend::UpdateExpr*>(expr)->argument());
+        case NodeType::AwaitExpression: return use(static_cast<const Frontend::AwaitExpr*>(expr)->argument());
+        case NodeType::SpreadElement: return use(static_cast<const Frontend::SpreadExpr*>(expr)->argument());
+        case NodeType::ConditionalExpression: {
+            const auto* e = static_cast<const Frontend::ConditionalExpr*>(expr);
+            return use(e->test()) || use(e->consequent()) || use(e->alternate());
+        }
+        case NodeType::MemberExpression: {
+            const auto* e = static_cast<const Frontend::MemberExpr*>(expr);
+            return use(e->object()) || (e->isComputed() && use(e->property()));
+        }
+        case NodeType::CallExpression: {
+            const auto* e = static_cast<const Frontend::CallExpr*>(expr);
+            return use(e->callee()) || anyUses(e->arguments());
+        }
+        case NodeType::NewExpression: {
+            const auto* e = static_cast<const Frontend::NewExpr*>(expr);
+            return use(e->callee()) || anyUses(e->arguments());
+        }
+        case NodeType::ArrayExpression: return anyUses(static_cast<const Frontend::ArrayExpr*>(expr)->elements());
+        case NodeType::TemplateLiteral: return anyUses(static_cast<const Frontend::TemplateLiteralExpr*>(expr)->expressions());
+        case NodeType::ObjectExpression: {
+            const auto& properties = static_cast<const Frontend::ObjectExpr*>(expr)->properties();
+            return std::any_of(properties.begin(), properties.end(), [&](const auto& property) {
+                return (property.computed && use(property.key.get())) || use(property.value.get());
+            });
+        }
+        case NodeType::FunctionExpression: {
+            const auto* fn = static_cast<const Frontend::FunctionExpr*>(expr);
+            return !isSmall(fn->sourceText()) || !fn->params().empty() || !fn->body() || !fn->body()->body().empty();
+        }
+        case NodeType::ArrowFunction: {
+            const auto* fn = static_cast<const Frontend::ArrowFunctionExpr*>(expr);
+            if (!isSmall(fn->sourceText())) return true;
+            for (const auto& param : fn->params()) {
+                if (param.defaultValue || param.pattern->type() != NodeType::Identifier) return true;
+            }
+            if (fn->hasExpressionBody()) return use(fn->expressionBody());
+            return !fn->blockBody() || !fn->blockBody()->body().empty();
+        }
+        default:   // assignments, classes, yield
+            return true;
+    }
+}
+
+// Whether binding `target` (a name or a pattern) may use one of the names in
+// `unbound`, which loses each name as it is bound
+bool bindingMayUse(const Frontend::Expression* target, std::vector<std::string>& unbound) {
+    using Frontend::NodeType;
+    if (!target) return false;
+    switch (target->type()) {
+        case NodeType::Identifier: {
+            const auto& name = static_cast<const Frontend::IdentifierExpr*>(target)->name();
+            unbound.erase(std::remove(unbound.begin(), unbound.end(), name), unbound.end());
+            return false;
+        }
+        case NodeType::AssignmentPattern: {
+            const auto* p = static_cast<const Frontend::AssignmentPatternExpr*>(target);
+            return mayUse(p->right(), unbound) || bindingMayUse(p->left(), unbound);
+        }
+        case NodeType::RestElement:
+            return bindingMayUse(static_cast<const Frontend::RestElem*>(target)->argument(), unbound);
+        case NodeType::ObjectPattern: {
+            const auto* p = static_cast<const Frontend::ObjectPatternExpr*>(target);
+            for (const auto& property : p->properties()) {
+                if (property.computed && mayUse(property.key.get(), unbound)) return true;
+                if (bindingMayUse(property.value.get(), unbound)) return true;
+            }
+            return bindingMayUse(p->rest(), unbound);
+        }
+        case NodeType::ArrayPattern: {
+            const auto* p = static_cast<const Frontend::ArrayPatternExpr*>(target);
+            for (const auto& element : p->elements()) {
+                if (bindingMayUse(element.get(), unbound)) return true;
+            }
+            return bindingMayUse(p->rest(), unbound);
+        }
+        default:
+            return true;
+    }
+}
+
 bool hasSpread(const std::vector<Frontend::ExprPtr>& items) {
     for (const auto& item : items) {
         if (item && item->type() == Frontend::NodeType::SpreadElement) return true;
@@ -523,15 +636,16 @@ int BytecodeGenerator::resolveUpvalueIn(CompilerState* state, const std::string&
     if (slot >= 0) {
         enclosing->locals[slot].isCaptured = true;
         if (name == "arguments") enclosing->usesArguments = true;
-        return addUpvalue(state, static_cast<uint16_t>(slot), true, name);
+        return addUpvalue(state, static_cast<uint16_t>(slot), true, name, !enclosing->locals[slot].initialized);
     }
 
     int outer = resolveUpvalueIn(enclosing, name);
     if (outer == -1) return -1;
-    return addUpvalue(state, static_cast<uint16_t>(outer), false, name);
+    return addUpvalue(state, static_cast<uint16_t>(outer), false, name, enclosing->checksUpvalue(outer));
 }
 
-int BytecodeGenerator::addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name) {
+int BytecodeGenerator::addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name,
+                                  bool checked) {
     const uint32_t key = static_cast<uint32_t>(index) | (isLocal ? 0x10000u : 0u);
     auto found = state->upvalueSlots.find(key);
     if (found != state->upvalueSlots.end()) return found->second;
@@ -542,6 +656,7 @@ int BytecodeGenerator::addUpvalue(CompilerState* state, uint16_t index, bool isL
     const auto position = static_cast<uint16_t>(state->upvalues.size());
     state->upvalues.push_back({index, isLocal});
     state->upvalueNames.push_back(name);
+    if (checked) state->checkedUpvalues.push_back(position);
     state->upvalueSlots.emplace(key, position);
     return position;
 }
@@ -559,16 +674,20 @@ void BytecodeGenerator::declareVariable(const std::string& name, bool isConst) {
     addLocal(name, isConst);
 }
 
-int BytecodeGenerator::reserveLexicalSlot(const std::string& name) {
+// Whether the current scope made `name`'s slot ahead of its declaration
+bool BytecodeGenerator::isReserved(const std::string& name) const {
+    const int slot = current_->findLocal(name);
+    return slot >= 0 && current_->locals[slot].reserved && current_->locals[slot].depth == current_->scopeDepth;
+}
+
+int BytecodeGenerator::reserveLexicalSlot(const std::string& name, bool uninitialized) {
     if (current_->isScript && current_->scopeDepth == 0) return -1;
-    int slot = resolveLocal(name);
-    if (slot >= 0 && current_->locals[slot].reserved &&
-        current_->locals[slot].depth == current_->scopeDepth) {
-        return slot;
-    }
-    emitConstant(Runtime::Value::undefined());
+    if (isReserved(name)) return resolveLocal(name);
+    if (uninitialized) emit(Opcode::OP_UNINITIALIZED);
+    else emitConstant(Runtime::Value::undefined());
     declareVariable(name, false);
     current_->locals.back().reserved = true;
+    current_->locals.back().initialized = !uninitialized;
     return static_cast<int>(current_->locals.size()) - 1;
 }
 
@@ -753,7 +872,7 @@ void BytecodeGenerator::compileStatementList(const std::vector<Frontend::StmtPtr
             const std::string& name = static_cast<const Frontend::FunctionDecl*>(s.get())->name();
             int slot = resolveLocal(name);
             if (slot >= 0 && current_->locals[slot].depth == current_->scopeDepth) continue;
-            reserveLexicalSlot(name);
+            reserveLexicalSlot(name, false);
         }
     }
     hoistFunctionDeclarations(statements);
@@ -1122,6 +1241,17 @@ void BytecodeGenerator::compileForStatement(const Frontend::ForStmt* stmt) {
 
     if (stmt->init()) {
         if (stmt->init()->type() == Frontend::NodeType::VariableDeclaration) {
+            // `for (let i = i;;)`, or a closure over a variable declared later
+            const auto* decl = static_cast<const Frontend::VariableDecl*>(stmt->init());
+            if (decl->kind() != Frontend::VariableDecl::Kind::Var) {
+                std::vector<std::string> names;
+                for (const auto& declarator : decl->declarators()) collectPatternNames(declarator.id.get(), names);
+                std::vector<std::string> unbound = names;
+                const bool early = std::any_of(decl->declarators().begin(), decl->declarators().end(), [&](const auto& d) {
+                    return mayUse(d.init.get(), unbound) || bindingMayUse(d.id.get(), unbound);
+                });
+                if (early) for (const auto& name : names) reserveLexicalSlot(name);
+            }
             compileVariableDeclaration(static_cast<const Frontend::VariableDecl*>(stmt->init()));
         } else {
             compileExpression(static_cast<const Frontend::Expression*>(stmt->init()));
@@ -1187,10 +1317,24 @@ void BytecodeGenerator::compileLoopBody(const Frontend::ASTNode* left, const Fro
     compileStatement(body);
 }
 
+// The names of `for (let x of right)` exist while `right` is evaluated, and
+// are never initialized there (ECMA-262 14.7.5.12). The body has its own.
+void BytecodeGenerator::compileLoopSource(const Frontend::ASTNode* left, const Frontend::Expression* right) {
+    if (left->type() == Frontend::NodeType::VariableDeclaration) {
+        const auto* decl = static_cast<const Frontend::VariableDecl*>(left);
+        if (decl->kind() != Frontend::VariableDecl::Kind::Var) {
+            std::vector<std::string> names;
+            for (const auto& declarator : decl->declarators()) collectPatternNames(declarator.id.get(), names);
+            if (mayUse(right, names)) for (const auto& name : names) reserveLexicalSlot(name);
+        }
+    }
+    compileExpression(right);
+}
+
 void BytecodeGenerator::compileForInStatement(const Frontend::ForInStmt* stmt) {
     beginScope();
 
-    compileExpression(stmt->right());
+    compileLoopSource(stmt->left(), stmt->right());
     emit(Opcode::OP_FOR_IN);  // Array of the enumerable keys
     int keysSlot = addTemporary("keys");
     emit(Opcode::OP_ZERO);
@@ -1262,7 +1406,7 @@ void BytecodeGenerator::dropScope() {
 void BytecodeGenerator::compileForAwaitStatement(const Frontend::ForOfStmt* stmt) {
     beginScope();
 
-    compileExpression(stmt->right());
+    compileLoopSource(stmt->left(), stmt->right());
     emit(Opcode::OP_GET_ASYNC_ITERATOR);
     int iteratorSlot = addTemporary("iterator");
     current_->locals.back().isIterator = true;
@@ -1323,7 +1467,7 @@ void BytecodeGenerator::compileForOfStatement(const Frontend::ForOfStmt* stmt) {
     }
     beginScope();
 
-    compileExpression(stmt->right());
+    compileLoopSource(stmt->left(), stmt->right());
     emit(Opcode::OP_GET_ITERATOR);
     int iteratorSlot = addTemporary("iterator");
     current_->locals.back().isIterator = true;
@@ -1546,15 +1690,22 @@ void BytecodeGenerator::compileSwitchStatement(const Frontend::SwitchStmt* stmt)
             }
         }
     }
-    for (const auto& name : lexicalNames) {
-        reserveLexicalSlot(name);
+    // The discriminant is outside their scope: evaluated first when it may
+    // use one of their names
+    int discriminantSlot = -1;
+    if (mayUse(stmt->discriminant(), lexicalNames)) {
+        compileExpression(stmt->discriminant());
+        discriminantSlot = addTemporary("discriminant");
     }
+    std::vector<int> lexicalSlots;
+    for (const auto& name : lexicalNames) lexicalSlots.push_back(reserveLexicalSlot(name));
     for (const auto& clause : cases) {
         hoistFunctionDeclarations(clause.consequent);
     }
 
     // Dispatch: compare the discriminant with each case in order
-    compileExpression(stmt->discriminant());
+    if (discriminantSlot >= 0) emitLocal(Opcode::OP_GET_LOCAL, discriminantSlot);
+    else compileExpression(stmt->discriminant());
     std::vector<size_t> clauseJumps(cases.size(), SIZE_MAX);
     for (size_t i = 0; i < cases.size(); i++) {
         if (cases[i].isDefault()) continue;
@@ -1583,6 +1734,8 @@ void BytecodeGenerator::compileSwitchStatement(const Frontend::SwitchStmt* stmt)
             if (s->type() == Frontend::NodeType::FunctionDeclaration) continue;  // Hoisted
             compileStatement(s.get());
         }
+        // The next clause can be entered without running this one
+        for (int slot : lexicalSlots) current_->locals[static_cast<size_t>(slot)].initialized = false;
     }
     if (!hasDefault) patchJump(noMatch);
     popJumpContext();
@@ -1617,7 +1770,10 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     const bool outerStrict = lazyRoot ? lazyRoot->strict : (current_ && current_->strict);
     fnState.strict = outerStrict || classDepth_ > 0 || source.fieldClass || source.moduleBody ||
                      (source.body && hasUseStrict(source.body->body()));
-    if (lazyRoot) fnState.lazyUpvalues = &lazyRoot->upvalues;
+    if (lazyRoot) {
+        fnState.lazyUpvalues = &lazyRoot->upvalues;
+        fnState.checkedUpvalues = lazyRoot->checkedUpvalues;
+    }
     CompilerState* const outerState = current_;
     fnState.functionName = source.name.empty() ? "<anonymous>" : source.name;
     fnState.isMethod = source.isMethod;
@@ -1726,8 +1882,9 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
 
     if (source.namedClass) {
         const int slot = reserveLexicalSlot(source.namedClass->name());
-        compileClass(source.namedClass);
+        compileClass(source.namedClass, slot);
         emitLocal(Opcode::OP_SET_LOCAL, slot);
+        current_->locals[static_cast<size_t>(slot)].initialized = true;
         emitStaticFields(source.namedClass);
         emit(Opcode::OP_RETURN);
     } else if (source.expressionBody) {
@@ -1772,6 +1929,8 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         lazy->at = source.text->reparseAt;
         lazy->sourceName = sourceName_;
         lazy->upvalues = std::move(fnState.upvalueNames);
+        lazy->checkedUpvalues = std::move(fnState.checkedUpvalues);
+        lazy->checkedUpvalues.shrink_to_fit();
         if (source.lazyKind == LazyFunction::Kind::Method) lazy->name = source.name;   // the others parse theirs
         lazy->lineOffset = lineOffset_;
         lazy->entryLine = entryLine;
@@ -1936,6 +2095,14 @@ void BytecodeGenerator::emitPattern(const Frontend::Expression* pattern, Binding
         // The new bindings become locals above the source, so the source
         // stays in a hidden slot until the scope ends
         int sourceSlot = addTemporary("pattern");
+        // `{a = b, b}`: names used before they are bound need their slots
+        // now (a statement's declaration has made them already)
+        std::vector<std::string> names;
+        collectPatternNames(pattern, names);
+        if (!names.empty() && !isReserved(names.front())) {
+            std::vector<std::string> unbound = names;
+            if (bindingMayUse(pattern, unbound)) for (const auto& name : names) reserveLexicalSlot(name);
+        }
         emitPatternElements(pattern, kind, sourceSlot);
         return;
     }
@@ -2163,10 +2330,10 @@ void BytecodeGenerator::emitLexicalBinding(const std::string& name, bool isConst
         emitNameOperand(isConst ? Opcode::OP_INIT_CONST : Opcode::OP_INIT_LEXICAL, name);
         return;
     }
-    int slot = resolveLocal(name);
-    if (slot >= 0 && current_->locals[slot].reserved &&
-        current_->locals[slot].depth == current_->scopeDepth) {
+    if (isReserved(name)) {
+        const int slot = resolveLocal(name);
         current_->locals[slot].isConst = isConst;
+        current_->locals[slot].initialized = true;
         emitLocal(Opcode::OP_SET_LOCAL, slot);
         emit(Opcode::OP_POP);
         return;
@@ -2175,19 +2342,19 @@ void BytecodeGenerator::emitLexicalBinding(const std::string& name, bool isConst
 }
 
 // Assignment to a name; the value stays on the stack as the expression's value.
-void BytecodeGenerator::emitStoreVariable(const std::string& name) {
+void BytecodeGenerator::emitStoreVariable(const std::string& name, bool wasRead) {
     int local = resolveLocal(name);
     if (local != -1) {
         if (current_->locals[local].isConst) {
             error("Assignment to constant variable '" + name + "'");
             return;
         }
-        emitLocal(Opcode::OP_SET_LOCAL, local);
+        emitLocal(wasRead || current_->locals[local].initialized ? Opcode::OP_SET_LOCAL : Opcode::OP_SET_LOCAL_CHECKED, local);
         return;
     }
     int upvalue = resolveUpvalue(name);
     if (upvalue != -1) {
-        emitLocal(Opcode::OP_SET_UPVALUE, upvalue);
+        emitLocal(wasRead || !current_->checksUpvalue(upvalue) ? Opcode::OP_SET_UPVALUE : Opcode::OP_SET_UPVALUE_CHECKED, upvalue);
         return;
     }
     if (moduleImports_.count(name)) {
@@ -2360,13 +2527,13 @@ void BytecodeGenerator::compileIdentifier(const Frontend::IdentifierExpr* expr) 
 
     int local = resolveLocal(name);
     if (local != -1) {
-        emitLocal(Opcode::OP_GET_LOCAL, local);
+        emitLocal(current_->locals[local].initialized ? Opcode::OP_GET_LOCAL : Opcode::OP_GET_LOCAL_CHECKED, local);
         return;
     }
 
     int upvalue = resolveUpvalue(name);
     if (upvalue != -1) {
-        emitLocal(Opcode::OP_GET_UPVALUE, upvalue);
+        emitLocal(current_->checksUpvalue(upvalue) ? Opcode::OP_GET_UPVALUE_CHECKED : Opcode::OP_GET_UPVALUE, upvalue);
         return;
     }
 
@@ -2681,7 +2848,7 @@ void BytecodeGenerator::compileAssignmentExpression(const Frontend::AssignmentEx
         compileIdentifier(static_cast<const Frontend::IdentifierExpr*>(left));
         size_t skip = emitJump(logical);
         compileExpression(expr->right());
-        emitStoreVariable(*name);
+        emitStoreVariable(*name, true);
         patchJump(skip);
         return;
     }
@@ -2692,7 +2859,7 @@ void BytecodeGenerator::compileAssignmentExpression(const Frontend::AssignmentEx
         compileNamedValue(expr->right(), *name);
     }
     if (arithmetic != Opcode::OP_NOP) emit(arithmetic);
-    emitStoreVariable(*name);
+    emitStoreVariable(*name, arithmetic != Opcode::OP_NOP);
 }
 
 void BytecodeGenerator::compileUpdateExpression(const Frontend::UpdateExpr* expr) {
@@ -2706,7 +2873,7 @@ void BytecodeGenerator::compileUpdateExpression(const Frontend::UpdateExpr* expr
         emit(Opcode::OP_TO_NUMERIC);
         if (!isPrefix) emit(Opcode::OP_DUP);   // [old, old]
         emit(step);                             // [(old), new]
-        emitStoreVariable(*name);
+        emitStoreVariable(*name, true);
         if (!isPrefix) emit(Opcode::OP_POP);    // [old]
         return;
     }
@@ -3397,8 +3564,9 @@ void BytecodeGenerator::compileModuleBody(const std::vector<Frontend::StmtPtr>& 
         }
     }
     if (hasDefaultExpression) {
-        emitConstant(Runtime::Value::undefined());
+        emit(Opcode::OP_UNINITIALIZED);
         addLocal(" default");
+        current_->locals.back().initialized = false;
     }
 
     // A namespace slot per module named by an import or a re-export
@@ -3531,6 +3699,7 @@ void BytecodeGenerator::compileModuleBody(const std::vector<Frontend::StmtPtr>& 
                     markStop(DebugTable::Kind::Statement, static_cast<const Frontend::ExprStmt*>(decl)->expression());
                     compileExpression(static_cast<const Frontend::ExprStmt*>(decl)->expression());
                     emitLocal(Opcode::OP_SET_LOCAL, resolveLocal(" default"));
+                    current_->locals[static_cast<size_t>(resolveLocal(" default"))].initialized = true;
                     emit(Opcode::OP_POP);
                     continue;
                 }
@@ -3603,7 +3772,7 @@ void BytecodeGenerator::compileClassDeclaration(const Frontend::ClassDecl* decl)
     // refer to the class by name
     const int slot = reserveLexicalSlot(className);
 
-    compileClass(decl);                             // [ctor]
+    compileClass(decl, slot);                       // [ctor]
     emit(Opcode::OP_DUP);                           // One copy for the static fields
 
     if (slot < 0) {
@@ -3611,6 +3780,7 @@ void BytecodeGenerator::compileClassDeclaration(const Frontend::ClassDecl* decl)
     } else {
         emitLocal(Opcode::OP_SET_LOCAL, slot);
         emit(Opcode::OP_POP);
+        current_->locals[static_cast<size_t>(slot)].initialized = true;
     }
 
     emitStaticFields(decl);
@@ -3638,9 +3808,18 @@ void BytecodeGenerator::compileClassExpression(const Frontend::ClassExpr* expr) 
 }
 
 // Builds the class and leaves its constructor on the stack
-void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
+void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl, int slot) {
     ++classDepth_;
     struct ClassScope { int& d; ~ClassScope() { --d; } } classScope{classDepth_};
+    // The constructor, methods and field initializers run only once the class
+    // is bound, so their uses of its name need no check. Its heritage and
+    // computed keys run before
+    auto compileMember = [&](auto&& compile) {
+        if (slot < 0) return compile();
+        current_->locals[static_cast<size_t>(slot)].initialized = true;
+        compile();
+        current_->locals[static_cast<size_t>(slot)].initialized = false;
+    };
     const std::string inferred = takeInferredName();
     const std::string& className = decl->name().empty() ? inferred : decl->name();
     bool hasInstanceFields = false;
@@ -3659,7 +3838,7 @@ void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
     // A derived class's fields are initialized when super() returns
     ctorSource.implicitSuperCall = decl->superClass() && decl->hasImplicitConstructor();
     ctorSource.initializesFields = !decl->superClass() && hasInstanceFields;
-    compileFunction(ctorSource, ctorFn);           // [ctor]
+    compileMember([&] { compileFunction(ctorSource, ctorFn); });   // [ctor]
 
     if (decl->superClass()) {
         compileExpression(decl->superClass());
@@ -3674,7 +3853,7 @@ void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
             if (method.isGetter) methodName = "get " + methodName;
             if (method.isSetter) methodName = "set " + methodName;
         }
-        compileMethod(method.function.get(), methodName);  // [ctor, key, method]
+        compileMember([&] { compileMethod(method.function.get(), methodName); });   // [ctor, key, method]
         uint8_t flags = 0;
         if (method.isGetter) flags |= MEMBER_GETTER;
         if (method.isSetter) flags |= MEMBER_SETTER;
@@ -3684,7 +3863,7 @@ void BytecodeGenerator::compileClass(const Frontend::ClassDecl* decl) {
     }
 
     if (hasInstanceFields) {
-        compileFieldInitializer(decl, false);       // [ctor, initializer]
+        compileMember([&] { compileFieldInitializer(decl, false); });   // [ctor, initializer]
         emit(Opcode::OP_SET_FIELD_INIT);
     }
     // Static fields: emitStaticFields, once the class is bound

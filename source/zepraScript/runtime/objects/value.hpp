@@ -78,9 +78,14 @@ public:
     static Value string(String* str);
     static Value symbol(uint32_t id);  // Symbol using unique ID
     static Value bigint(BigIntObject* bi);  // BigInt (stored as Object)
+    /// What the slot of a let, const or class holds before its declaration
+    /// runs. No script sees it: OP_*_CHECKED throw on it. It has no type of
+    /// its own (isNumber() is true for it), so test isUninitialized() first
+    static Value uninitialized() { return Value(QNAN_MASK | TAG_NULL | 1); }
     
     // Type checks
     bool isUndefined() const { return bits_ == (QNAN_MASK | TAG_UNDEFINED); }
+    bool isUninitialized() const { return bits_ == (QNAN_MASK | TAG_NULL | 1); }
     bool isNull() const { return bits_ == (QNAN_MASK | TAG_NULL); }
     bool isBoolean() const { 
         return bits_ == (QNAN_MASK | TAG_FALSE) || bits_ == (QNAN_MASK | TAG_TRUE);

@@ -424,3 +424,26 @@ TEST_F(DebuggerTest, PausedTimeIsNotTheScripts) {
     vm_.setSandbox(nullptr);
     EXPECT_EQ(log_, "ok");
 }
+
+TEST_F(DebuggerTest, ALocalBeforeItsDeclarationIsNotInitialized) {
+    std::vector<std::string> locals, closures;
+    onPause_ = [&] {
+        locals.push_back(scope(Kind::Local));
+        closures.push_back(scope(Kind::Closure));
+    };
+    run("function f(a) {\n"
+        "  const g = () => { debugger; return later; };\n"
+        "  debugger;\n"
+        "  try { g(); } catch (e) { log(e.message); }\n"
+        "  let later = 5, u;\n"
+        "  class K {}\n"
+        "  debugger;\n"
+        "  return g();\n"
+        "}\nf(1);");
+    ASSERT_EQ(locals.size(), 4u);
+    EXPECT_NE(locals[0].find("later=? u=? K=?"), std::string::npos) << locals[0];
+    EXPECT_EQ(closures[1], "later=?");
+    EXPECT_NE(locals[2].find("later=5 u=undefined K=[object Function]"), std::string::npos) << locals[2];
+    EXPECT_EQ(closures[3], "later=5");
+    EXPECT_EQ(log_, "Cannot access 'later' before initialization");
+}

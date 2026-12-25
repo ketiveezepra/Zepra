@@ -5,10 +5,10 @@
     "language"
   ],
   "total": {
-    "pass": 29056,
-    "fail": 17769,
+    "pass": 29085,
+    "fail": 17741,
     "crash": 0,
-    "timeout": 7,
+    "timeout": 6,
     "skip": 2142
   },
   "by_directory": {
@@ -42,9 +42,9 @@
     },
     "built-ins/Array": {
       "pass": 1859,
-      "fail": 1213,
+      "fail": 1214,
       "crash": 0,
-      "timeout": 1,
+      "timeout": 0,
       "skip": 16
     },
     "built-ins/ArrayBuffer": {
@@ -650,8 +650,8 @@
       "skip": 0
     },
     "language/statements": {
-      "pass": 7990,
-      "fail": 1440,
+      "pass": 8019,
+      "fail": 1411,
       "crash": 0,
       "timeout": 2,
       "skip": 20
