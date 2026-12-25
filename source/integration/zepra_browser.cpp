@@ -6308,7 +6308,9 @@ void render() {
                 }
             }
             
-            if (!g_layoutRoot || !ZepraBrowser::UI::hasVisibleContent(*g_layoutRoot)) {
+            // Only without a box tree: a page of coloured boxes, or one its
+            // scripts have not filled yet, is shown as it is
+            if (!g_layoutRoot) {
                 auto nf = ZepraBrowser::UI::NothingFoundLayout::compute(contentX, contentY, contentW, contentH);
                 gfx::rrect(nf.iconX, nf.iconY, nf.iconW, nf.iconH, 16, 0xE8E8E8);
                 svg("search.svg", nf.searchIconX, nf.searchIconY, nf.searchIconSize, 0xBBBBBB);

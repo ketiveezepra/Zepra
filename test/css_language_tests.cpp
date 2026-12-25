@@ -287,3 +287,47 @@ TEST(Values, BorderShorthandsAndMediumWidth) {
     EXPECT_EQ(d.style("c")->borderTopColor.g, 128);
     EXPECT_EQ(d.style("c")->backgroundColor.g, 128);
 }
+
+// =============================================================================
+// Grid shorthands (CSS Grid 1 §7.4, §7.8)
+// =============================================================================
+
+TEST(GridShorthands, TemplateWithAreasInEitherQuotes) {
+    for (const char q : {'"', '\''}) {
+        std::string css = "#a { grid-template: 'h h' 30px [mid] 's m' [low] 'f f' minmax(20px, 1fr) [end] / 80px 1fr }";
+        for (char& c : css) if (c == '\'') c = q;
+        StyledDoc d("<div id=a></div>", css);
+        const CSSComputedStyle* s = d.style("a");
+        std::string areas = "'h h' 's m' 'f f'";
+        for (char& c : areas) if (c == '\'') c = q;
+        EXPECT_EQ(s->gridTemplateAreas, areas);
+        EXPECT_EQ(s->gridTemplateRows, "30px [mid] auto [low] minmax(20px, 1fr) [end]");
+        EXPECT_EQ(s->gridTemplateColumns, "80px 1fr");
+    }
+}
+
+TEST(GridShorthands, GridAutoFlowOnEitherSide) {
+    StyledDoc d("<div id=a></div><div id=b></div><div id=c></div>",
+                "#a { grid: auto-flow dense 40px / 1fr 2fr } #b { grid: 100px / auto-flow 50px }"
+                "#c { grid-auto-flow: column; grid-template-areas: 'x'; grid: 10px / 20px }");
+    const CSSComputedStyle* a = d.style("a");
+    EXPECT_FALSE(a->gridAutoFlowColumn);
+    EXPECT_TRUE(a->gridAutoFlowDense);
+    EXPECT_EQ(a->gridAutoRows, "40px");
+    EXPECT_EQ(a->gridTemplateRows, "");
+    EXPECT_EQ(a->gridTemplateColumns, "1fr 2fr");
+    const CSSComputedStyle* b = d.style("b");
+    EXPECT_TRUE(b->gridAutoFlowColumn);
+    EXPECT_EQ(b->gridTemplateRows, "100px");
+    EXPECT_EQ(b->gridAutoColumns, "50px");
+    const CSSComputedStyle* c = d.style("c");  // the shorthand resets the rest
+    EXPECT_FALSE(c->gridAutoFlowColumn);
+    EXPECT_EQ(c->gridTemplateAreas, "");
+    EXPECT_EQ(c->gridTemplateRows, "10px");
+}
+
+TEST(GridShorthands, RemInTrackListsFollowsTheRoot) {
+    StyledDoc d("<!doctype html><html><body><div id=a></div></body></html>",
+                "html { font-size: 10px } #a { grid-template-columns: [w1rem] 12rem minmax(1.5rem, 1fr) }");
+    EXPECT_EQ(d.style("a")->gridTemplateColumns, "[w1rem] 120px minmax(15px, 1fr)");
+}

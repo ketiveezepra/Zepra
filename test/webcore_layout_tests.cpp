@@ -2148,6 +2148,169 @@ TEST(GridLayout, IntrinsicWidthSumsTheTracks) {
     EXPECT_FLOAT_EQ(minW, 190);  // one unbreakable word
 }
 
+TEST(GridLayout, DensePackingGoesBackToFillHoles) {
+    for (bool dense : {false, true}) {
+        LayoutBox grid = makeGrid("repeat(3, 40px)", "", 5);
+        grid.gridAutoFlowDense = dense;
+        addItem(grid, 30).gridColumnEnd = "span 2";
+        LayoutBox& wide = addItem(grid, 30);
+        wide.gridColumnEnd = "span 2";
+        LayoutBox& c = addItem(grid, 30);
+        LayoutBox& d = addItem(grid, 30);
+        ZepraBrowser::layoutBlock(grid, 340, 0);
+        EXPECT_FLOAT_EQ(wide.y, 35);
+        EXPECT_FLOAT_EQ(c.x, 90);
+        EXPECT_FLOAT_EQ(c.y, dense ? 0 : 35);
+        EXPECT_FLOAT_EQ(d.x, dense ? 90 : 0);
+        EXPECT_FLOAT_EQ(d.y, dense ? 35 : 70);
+    }
+}
+
+TEST(GridLayout, ItemsLockedToARowGrowTheImplicitColumns) {
+    LayoutBox grid = makeGrid("50px");
+    grid.gridAutoColumns = "30px";
+    LayoutBox& a = addItem(grid, 10);
+    LayoutBox& b = addItem(grid, 10);
+    a.gridRowStart = b.gridRowStart = "1";
+    ZepraBrowser::layoutBlock(grid, 300, 0);
+    EXPECT_FLOAT_EQ(a.x, 0);
+    EXPECT_FLOAT_EQ(b.x, 50);
+    EXPECT_FLOAT_EQ(b.y, 0);
+    EXPECT_FLOAT_EQ(b.width, 30);
+}
+
+TEST(GridLayout, StretchedHeightIsDefiniteInsideTheItem) {
+    LayoutBox grid = makeGrid("100px 100px 100px");
+    addItem(grid, 90);
+    LayoutBox& column = addBox(grid, LayoutType::Flex);
+    column.flexDirection = 1;
+    column.justifyContent = 1;  // flex-end
+    LayoutBox& last = addItem(column, 30);
+    LayoutBox& block = addItem(grid);
+    block.gridRowStart = "1";
+    LayoutBox& half = addBox(block, LayoutType::Block);
+    half.cssHeight = ZepraBrowser::LayoutLength::pct(50);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(column.height, 90);
+    EXPECT_FLOAT_EQ(last.y, 60);
+    EXPECT_FLOAT_EQ(half.height, 45);
+}
+
+TEST(GridLayout, PercentageHeightIsOfTheArea) {
+    LayoutBox grid = makeGrid("100px", "80px 40px");
+    grid.cssHeight = ZepraBrowser::LayoutLength::px(300);
+    addItem(grid);
+    LayoutBox& item = addItem(grid);
+    item.cssHeight = ZepraBrowser::LayoutLength::pct(50);
+    ZepraBrowser::layoutBlock(grid, 100, 0);
+    EXPECT_FLOAT_EQ(item.y, 80);
+    EXPECT_FLOAT_EQ(item.height, 20);
+}
+
+TEST(GridLayout, MinHeightGivesFlexibleRowsTheirSpace) {
+    LayoutBox grid = makeGrid("1fr", "auto 1fr auto");
+    grid.cssMinHeight = ZepraBrowser::LayoutLength::px(500);
+    LayoutBox& head = addItem(grid, 50);
+    LayoutBox& main = addItem(grid);
+    LayoutBox& foot = addItem(grid, 30);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(head.height, 50);
+    EXPECT_FLOAT_EQ(main.height, 420);
+    EXPECT_FLOAT_EQ(foot.y, 470);
+    EXPECT_FLOAT_EQ(grid.height, 500);
+}
+
+TEST(GridLayout, AutoMarginsTakeTheFreeSpaceOfTheArea) {
+    LayoutBox grid = makeGrid("200px", "100px");
+    LayoutBox& item = addItem(grid, 40, "abcde");  // 40px wide
+    item.marginLeftAuto = item.marginRightAuto = item.marginTopAuto = true;
+    ZepraBrowser::layoutBlock(grid, 200, 0);
+    EXPECT_FLOAT_EQ(item.width, 40);
+    EXPECT_FLOAT_EQ(item.x, 80);
+    EXPECT_FLOAT_EQ(item.y, 60);
+}
+
+TEST(GridLayout, MaxWidthLimitsAStretchedItem) {
+    LayoutBox grid = makeGrid("1fr");
+    LayoutBox& item = addItem(grid, 10);
+    item.cssMaxWidth = ZepraBrowser::LayoutLength::px(150);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(item.width, 150);
+}
+
+TEST(GridLayout, ZeroMinWidthOrOverflowLetsAFlexibleTrackShrink) {
+    // min-width: auto keeps the track as wide as the longest word (160px)
+    for (int kind : {0, 1, 2}) {
+        LayoutBox grid = makeGrid("1fr 60px");
+        LayoutBox& item = addItem(grid, 0, "abcdefghijklmnopqrst");
+        if (kind == 1) item.cssMinWidth = ZepraBrowser::LayoutLength::px(0);
+        if (kind == 2) item.overflowX = item.overflowY = ZepraBrowser::kOverflowHidden;
+        LayoutBox& side = addItem(grid, 10);
+        DOMElement element("div");
+        item.domElement = &element;
+        ZepraBrowser::layoutBlock(grid, 160, 0);
+        EXPECT_FLOAT_EQ(side.x, kind == 0 ? 160 : 100) << kind;
+    }
+}
+
+TEST(GridLayout, ItemsSpanningAFlexibleTrackDoNotWidenIt) {
+    LayoutBox grid = makeGrid("50px 1fr 1fr");
+    LayoutBox& wide = addItem(grid, 0, "abcdefghijklmnopqrst");  // 160px
+    wide.gridColumnEnd = "span 2";
+    LayoutBox& last = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 150, 0);
+    EXPECT_FLOAT_EQ(last.x, 100);
+}
+
+TEST(GridLayout, MathFunctionsAndPercentagesInTrackLists) {
+    LayoutBox grid = makeGrid("calc(50% - 20px) minmax(min(100%, 90px), 1fr)");
+    LayoutBox& a = addItem(grid, 10);
+    LayoutBox& b = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(a.width, 180);
+    EXPECT_FLOAT_EQ(b.width, 220);
+
+    LayoutBox fill = makeGrid("repeat(auto-fill, minmax(min(100%, 90px), 1fr))");
+    LayoutBox& first = addItem(fill, 10);
+    ZepraBrowser::layoutBlock(fill, 200, 0);
+    EXPECT_FLOAT_EQ(first.width, 100);
+}
+
+TEST(GridLayout, FitContentStopsAtItsLimit) {
+    LayoutBox grid = makeGrid("fit-content(50%) fit-content(100px) 1fr");
+    LayoutBox& a = addItem(grid, 0, "abcde");              // 40px
+    LayoutBox& b = addItem(grid, 0, "aaaa bbbb cccc dddd");  // 152px, words 32px
+    LayoutBox& c = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(a.width, 40);
+    EXPECT_FLOAT_EQ(b.width, 100);
+    EXPECT_FLOAT_EQ(c.x, 140);
+}
+
+TEST(GridLayout, MinContentWidthOfFlexibleTracksIsTheirOwnContents) {
+    LayoutBox grid = makeGrid("1fr 1fr");
+    addItem(grid, 0, "abcdefghij");  // 80px
+    addItem(grid, 0, "ab");          // 16px
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(grid, minW, maxW);
+    EXPECT_FLOAT_EQ(minW, 96);
+    EXPECT_FLOAT_EQ(maxW, 160);  // both frs as wide as the widest needs
+}
+
+TEST(GridLayout, ImagesThatFollowTheirContainerDoNotWidenTracks) {
+    LayoutBox grid = makeGrid("1fr 100px");
+    LayoutBox& image = addItem(grid);
+    image.isImage = true;
+    image.naturalWidth = 1000;
+    image.naturalHeight = 500;
+    image.cssMaxWidth = ZepraBrowser::LayoutLength::pct(100);
+    LayoutBox& side = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 300, 0);
+    EXPECT_FLOAT_EQ(image.width, 200);
+    EXPECT_FLOAT_EQ(image.height, 100);
+    EXPECT_FLOAT_EQ(side.x, 200);
+}
+
 TEST(Cascade, GridPlacementShorthands) {
     StyledDoc d("<!doctype html><div id=g><p id=a></p><p id=b></p><p id=c></p></div>",
                 "#g { display: grid; gap: 4px 12px; grid-template: \"x y\" 40px / 1fr 2fr; place-items: center start }"
