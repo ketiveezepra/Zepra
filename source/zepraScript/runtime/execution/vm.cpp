@@ -674,6 +674,10 @@ bool VM::shouldTerminate() const {
     return false;
 }
 
+// Not inlined into dispatch(): its text buffer would make the frame that
+// every instruction sets up larger
+[[gnu::noinline]] static String* indexString(size_t index) { return new String(std::to_string(index)); }
+
 void VM::dispatch(Opcode op) {
     // Direct switch dispatch — GCC/Clang generate a jump table for dense
     // switch on uint8_t, so this is equivalent to computed goto without
@@ -1573,7 +1577,7 @@ void VM::dispatch(Opcode op) {
             if (obj.isString()) {
                 size_t length = static_cast<size_t>(getProperty(obj, "length").toNumber());
                 keysVal.reserve(length);
-                for (size_t i = 0; i < length; ++i) keysVal.push_back(Value::string(collectable(new String(std::to_string(i)))));
+                for (size_t i = 0; i < length; ++i) keysVal.push_back(Value::string(collectable(indexString(i))));
             } else if (obj.isObject()) {
                 std::unordered_set<std::string> seen;
                 int depth = 0;
