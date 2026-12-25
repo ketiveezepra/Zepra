@@ -361,7 +361,9 @@ public:
         tracer.cell(text_.halves.left);
         tracer.cell(text_.halves.right);
     }
-    
+    // The flat text and the cached UTF-16 form
+    size_t gcOwnedBytes() const override;
+
 private:
     static bool asciiText(const std::string& text);
     // The text ends with a lone lead surrogate / starts with a lone trail

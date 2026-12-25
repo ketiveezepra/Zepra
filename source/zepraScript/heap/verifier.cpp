@@ -71,7 +71,10 @@ CellHeap::Collection CellHeap::collectForVerify() {
         if (c->gcMarked_) {
             c->gcMarked_ = false;
         } else {
-            // Unlink, remember its kind, and poison everything past the cell header
+            // Unlink, remember its kind, and poison everything past the cell header.
+            // Its block is what it does not own elsewhere.
+            const size_t owned = c->gcOwnedBytes();
+            const size_t block = c->gcSize_ > owned ? c->gcSize_ - owned : sizeof(GCCell);
             takeOff(c);
             forget(c);
             if (c->gcWeakHolder_) {
@@ -84,11 +87,11 @@ CellHeap::Collection CellHeap::collectForVerify() {
             bytes_ -= c->gcSize_;
             ++result.swept;
             result.sweptBytes += c->gcSize_;
-            swept_[reinterpret_cast<const char*>(c)] = {c->gcSize_, kindName(*c)};
+            swept_[reinterpret_cast<const char*>(c)] = {block, kindName(*c)};
 #if defined(ZEPRA_GC_ASAN)
-            if (c->gcSize_ > sizeof(GCCell)) {
+            if (block > sizeof(GCCell)) {
                 ASAN_POISON_MEMORY_REGION(reinterpret_cast<char*>(c) + sizeof(GCCell),
-                                          c->gcSize_ - sizeof(GCCell));
+                                          block - sizeof(GCCell));
             }
 #endif
         }
