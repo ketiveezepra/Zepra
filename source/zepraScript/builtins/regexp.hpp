@@ -27,8 +27,9 @@ class RegExpObject : public Object {
 public:
     RegExpObject(const std::string& pattern, const std::string& flags = "");
 
-    bool test(const std::string& str);
-    Value exec(const std::string& str);
+    // `input` as for execAt
+    bool test(const std::string& str, Value input = Value::undefined());
+    Value exec(const std::string& str, Value input = Value::undefined());
     // One match at or after byte offset `byteStart` of WTF-8 `str` (ignores
     // and keeps lastIndex). The result array's index is in UTF-16 code units;
     // the match's byte range is returned through the out parameters.

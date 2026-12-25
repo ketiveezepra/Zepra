@@ -12,6 +12,9 @@
 // MEMPROF_EVERY=N also dumps every N seconds (dump-auto-001...). MEMPROF_RATE=huge
 // samples nothing: the .info totals of an undisturbed run.
 //
+// MEMPROF_PEAK_MB=N dumps (dump-peak-MB, with .smaps) when RSS passes N MB, and
+// again at each 25 % more: for peaks too short for the timed dumps.
+//
 // MEMPROF_PAGES=1 also marks where every live block starts (a bitmap, no lock),
 // and each dump scores the resident pages of the heap by how full they are:
 // dump-NAME.pages (pages by fill, and the block sizes on nearly empty pages) and
@@ -23,6 +26,7 @@
 #include <math.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -291,12 +295,33 @@ static void scanPages(const char* name) {
     fclose(out);
 }
 
+static pthread_mutex_t dumpLock = PTHREAD_MUTEX_INITIALIZER;
 static void dump(const char* name) {
     busy = 1;
+    pthread_mutex_lock(&dumpLock);
     char path[4096];
+    // The blocks first: a short peak is gone by the time the other files are written
+    // Sum by stack
+    uint64_t* bytes = mmap(0, sizeof(uint64_t) * STACK_SLOTS * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint64_t* count = bytes + STACK_SLOTS;
+    pthread_mutex_lock(&lock);
+    for (uint32_t i = 0; i < PTR_SLOTS; ++i) {
+        if (live[i].ptr > 1) { bytes[live[i].stack] += live[i].weight; count[live[i].stack]++; }
+    }
+    snprintf(path, sizeof path, "%s/dump-%s.txt", dir, name);
+    FILE* out = fopen(path, "w");
+    for (uint32_t s = 0; out && s < STACK_SLOTS; ++s) {
+        if (!bytes[s]) continue;
+        fprintf(out, "%llu %llu", (unsigned long long)bytes[s], (unsigned long long)count[s]);
+        for (uint32_t f = 0; f < stacks[s].depth; ++f) fprintf(out, " %p", stacks[s].pc[f]);
+        fputc('\n', out);
+    }
+    // fclose frees, and free takes the lock
+    pthread_mutex_unlock(&lock);
+    if (out) fclose(out);
     snprintf(path, sizeof path, "%s/dump-%s.maps", dir, name);
     FILE* in = fopen("/proc/self/maps", "r");
-    FILE* out = fopen(path, "w");
+    out = fopen(path, "w");
     if (in && out) {
         char buf[8192]; size_t n;
         while ((n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
@@ -316,24 +341,6 @@ static void dump(const char* name) {
         fclose(out);
     }
     if (pagesMode) scanPages(name);
-    // Sum by stack
-    uint64_t* bytes = mmap(0, sizeof(uint64_t) * STACK_SLOTS * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    uint64_t* count = bytes + STACK_SLOTS;
-    pthread_mutex_lock(&lock);
-    for (uint32_t i = 0; i < PTR_SLOTS; ++i) {
-        if (live[i].ptr > 1) { bytes[live[i].stack] += live[i].weight; count[live[i].stack]++; }
-    }
-    snprintf(path, sizeof path, "%s/dump-%s.txt", dir, name);
-    out = fopen(path, "w");
-    for (uint32_t s = 0; out && s < STACK_SLOTS; ++s) {
-        if (!bytes[s]) continue;
-        fprintf(out, "%llu %llu", (unsigned long long)bytes[s], (unsigned long long)count[s]);
-        for (uint32_t f = 0; f < stacks[s].depth; ++f) fprintf(out, " %p", stacks[s].pc[f]);
-        fputc('\n', out);
-    }
-    // fclose frees, and free takes the lock
-    pthread_mutex_unlock(&lock);
-    if (out) fclose(out);
     if (pagesMode) {
         // The nearly empty pages' bytes, split among their blocks, by the sampled ones' stacks
         memset(bytes, 0, sizeof(uint64_t) * STACK_SLOTS * 2);
@@ -360,7 +367,45 @@ static void dump(const char* name) {
         if (out) fclose(out);
     }
     munmap(bytes, sizeof(uint64_t) * STACK_SLOTS * 2);
+    pthread_mutex_unlock(&dumpLock);
     busy = 0;
+}
+
+static void copyFile(const char* from, const char* name, const char* ext) {
+    char path[4096], buf[65536];
+    snprintf(path, sizeof path, "%s/dump-%s.%s", dir, name, ext);
+    int in = open(from, O_RDONLY), out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ssize_t n;
+    while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, (size_t)n) != n) break;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+}
+
+// MEMPROF_PEAK_MB=N: a dump (and smaps) when RSS first passes N MB, then each 25 % more.
+// Looks every 2 ms, so it catches peaks far shorter than MEMPROF_EVERY's second.
+static void* peakWatcher(void* arg) {
+    busy = 1;
+    double next = atof((const char*)arg);
+    int statm = open("/proc/self/statm", O_RDONLY);
+    while (statm >= 0) {
+        usleep(2000);
+        char buf[128];
+        ssize_t n = pread(statm, buf, sizeof buf - 1, 0);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        unsigned long size = 0, rss = 0;
+        if (sscanf(buf, "%lu %lu", &size, &rss) != 2) continue;
+        double mb = rss * 4096.0 / 1048576.0;
+        if (mb < next) continue;
+        char nm[32];
+        snprintf(nm, sizeof nm, "peak-%05.0f", mb);
+        dump(nm);
+        busy = 1;
+        copyFile("/proc/self/smaps", nm, "smaps");
+        while (next <= mb) next *= 1.25;
+    }
+    return 0;
 }
 
 static void* watcher(void* arg) {
@@ -429,6 +474,7 @@ __attribute__((constructor)) static void init(void) {
     countdown = (int64_t)rate;
     pthread_t t;
     pthread_create(&t, 0, watcher, 0);
+    if (getenv("MEMPROF_PEAK_MB")) pthread_create(&t, 0, peakWatcher, getenv("MEMPROF_PEAK_MB"));
     active = 1;
 }
 

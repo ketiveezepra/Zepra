@@ -263,9 +263,9 @@ bool findMatch(RegExpObject& re, const std::string& text, size_t from, Match& ou
 }
 
 // Every match, left to right; empty matches advance by one code point
-std::vector<Match> allMatches(RegExpObject& re, const std::string& text) {
+// (`input`: the text as a value, shared by every match's exec() array)
+std::vector<Match> allMatches(RegExpObject& re, const std::string& text, const Value& input) {
     const bool ascii = Utf16::isAscii(text);
-    const Value input = makeString(text);  // shared by every match's exec() array
     std::vector<Match> matches;
     size_t from = 0;
     Match match;
@@ -344,9 +344,12 @@ std::string expandReplacement(const std::string& pattern, const std::string& tex
     return out;
 }
 
-// What replaces one match: the replacer function's result or the expanded template
+// What replaces one match: the replacer function's result or the expanded template.
+// `input` is `text` as a value: every call gets the same one. Nothing is collected
+// while replace() is on the native stack, so a copy per match would add up to
+// matches x text (1.5 GB for 8,500 matches in a 180 KB ad response)
 std::string replacementFor(const Value& replacer, const std::string& templateText, const std::string& text,
-                           size_t position, const std::string& matched, const std::vector<Value>& captures) {
+                           const Value& input, size_t position, const std::string& matched, const std::vector<Value>& captures) {
     if (!(replacer.isObject() && replacer.asObject()->isFunction())) {
         return expandReplacement(templateText, text, position, matched, captures);
     }
@@ -359,7 +362,7 @@ std::string replacementFor(const Value& replacer, const std::string& templateTex
     const double unitPosition = Utf16::isAscii(text.data(), position)
         ? static_cast<double>(position) : static_cast<double>(Utf16::unitOffsetOfByte(text, position));
     args.push_back(Value::number(unitPosition));
-    args.push_back(makeString(text));
+    args.push_back(input);
     return toText(vm->executeCallback(static_cast<Runtime::Function*>(replacer.asObject()), Value::undefined(), args));
 }
 
@@ -373,6 +376,7 @@ Value replaceImpl(const FunctionCallInfo& info, bool all) {
     const Value search = info.argument(0);
     const Value replacer = info.argument(1);
     const std::string templateText = isFunction(replacer) ? std::string() : toText(replacer);
+    const Value input = sharedString(info.thisValue(), text);
 
     if (RegExpObject* re = asRegExp(search)) {
         if (all && !re->global()) {
@@ -380,16 +384,16 @@ Value replaceImpl(const FunctionCallInfo& info, bool all) {
         }
         std::vector<Match> matches;
         if (re->global()) {
-            matches = allMatches(*re, text);
+            matches = allMatches(*re, text, input);
         } else {
             Match match;
-            if (findMatch(*re, text, 0, match, Utf16::isAscii(text))) matches.push_back(std::move(match));
+            if (findMatch(*re, text, 0, match, Utf16::isAscii(text), input)) matches.push_back(std::move(match));
         }
         std::string out;
         size_t last = 0;
         for (const Match& match : matches) {
             out += text.substr(last, match.index - last);
-            out += replacementFor(replacer, templateText, text, match.index, match.matched, match.captures);
+            out += replacementFor(replacer, templateText, text, input, match.index, match.matched, match.captures);
             last = match.index + match.matched.size();
         }
         out += text.substr(last);
@@ -404,7 +408,7 @@ Value replaceImpl(const FunctionCallInfo& info, bool all) {
         const size_t found = text.find(needle, from);
         if (found == std::string::npos) break;
         out += text.substr(last, found - last);
-        out += replacementFor(replacer, templateText, text, found, needle, {});
+        out += replacementFor(replacer, templateText, text, input, found, needle, {});
         last = found + needle.size();
         if (!all) break;
         from = needle.empty() ? (found < text.size() ? found + stepOver(text, found) : text.size() + 1) : last;
@@ -439,7 +443,7 @@ Value splitImpl(const FunctionCallInfo& info) {
         size_t from = 0;   // where to look for the next match
         Match match;
         const bool ascii = Utf16::isAscii(text);
-        const Value input = makeString(text);
+        const Value input = sharedString(info.thisValue(), text);
         while (from < text.size() && findMatch(scanner.get(), text, from, match, ascii, input)) {
             const size_t end = match.index + match.matched.size();
             if (match.index >= text.size()) break;
@@ -510,9 +514,9 @@ Value matchImpl(const FunctionCallInfo& info) {
     }
     if (!re->global()) {
         re->setLastIndex(0);
-        return re->exec(text);
+        return re->exec(text, sharedString(info.thisValue(), text));
     }
-    const std::vector<Match> matches = allMatches(*re, text);
+    const std::vector<Match> matches = allMatches(*re, text, sharedString(info.thisValue(), text));
     if (matches.empty()) return Value::null();
     std::vector<Value> found;
     for (const Match& match : matches) found.push_back(makeString(match.matched));
@@ -530,7 +534,8 @@ Value matchAllImpl(const FunctionCallInfo& info) {
         re = owned.get();
     }
     std::vector<Value> results;
-    for (const Match& match : allMatches(*re, text)) results.push_back(match.result);
+    const Value input = sharedString(info.thisValue(), text);
+    for (const Match& match : allMatches(*re, text, input)) results.push_back(match.result);
     return IteratorBuiltin::makeListIterator(std::move(results));
 }
 
