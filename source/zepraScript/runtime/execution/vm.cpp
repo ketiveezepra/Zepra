@@ -23,6 +23,7 @@
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/handles/module_loader.hpp"
 #include "bytecode/bytecode_generator.hpp"
+#include "debugger/debugger.hpp"
 #include "frontend/source_code.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
@@ -280,6 +281,7 @@ VM::VM(Context* context) : context_(context), jit_(this) {
 }
 
 VM::~VM() {
+    if (debugger_) debugger_->detach();
     globals_.clear();
     // Its objects stay until the host's next collectClosedRealms()
     CellHeap::current().realmClosed();
@@ -404,8 +406,9 @@ void VM::run() {
     ++runDepth_;
     struct RunDepthGuard {
         size_t& depth;
-        ~RunDepthGuard() { --depth; }
-    } runDepthGuard{runDepth_};
+        Debug::Debugger* const& debugger;
+        ~RunDepthGuard() { if (--depth == 0 && debugger) debugger->onRunEnded(); }
+    } runDepthGuard{runDepth_, debugger_};
 
     // A resumed generator or async function continues by throwing
     if (pendingResumeThrow_) {
@@ -415,12 +418,13 @@ void VM::run() {
 
     // Calls switch chunk_, so the end is checked against the current chunk
     while (__builtin_expect(ip_ < chunk_->code().size(), 1)) {
-        if (__builtin_expect(isYielding_ || terminationRequested_ || safepointDue_, 0)) {
+        if (__builtin_expect(attention_ != 0, 0)) {
             if (isYielding_ || terminationRequested_) break;
-            if (runDepth_ == safepointRunDepth_) {
+            if (safepointDue_ && runDepth_ == safepointRunDepth_) {
                 safepointDue_ = false;
                 safepoint();
             }
+            if (debuggerArmed_) debugger_->onInstruction();
         }
         
         instructionCounter_++;
@@ -1490,7 +1494,7 @@ void VM::dispatch(Opcode op) {
             break;
         }
         case Opcode::OP_DEBUGGER: {
-            // Debugger statement — pauses execution if debug callback is set
+            if (debugger_) debugger_->onDebuggerStatement();
             break;
         }
         // Class operations
@@ -3527,6 +3531,7 @@ void VM::suspendGenerator(Value yielded) {
         for (const auto& u : gen->savedUpvalues) gen->owner->gcWrite(u.second);
     }
 
+    if (debuggerArmed_) debugger_->onSuspend(gen);
     yieldedValue_ = yielded;
     isYielding_ = true;
     ip_ = chunk_->code().size();  // Force exit from run()
@@ -3785,60 +3790,6 @@ uint32_t VM::getFrameLine(size_t frameIdx) const {
         return f->function->bytecodeChunk()->lineAt(ip);
     }
     return 0;
-}
-
-uint32_t VM::getFrameColumn(size_t frameIdx) const {
-    (void)frameIdx;
-    return 0; // BytecodeChunk tracks lines only, not columns
-}
-
-Value VM::getFrameThisValue(size_t frameIdx) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (f) return f->thisValue;
-    return Value::undefined();
-}
-
-std::vector<std::string> VM::getFrameLocalNames(size_t frameIdx) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (f && f->function) return f->function->localNames();
-    return {};
-}
-
-Value VM::getFrameLocal(size_t frameIdx, const std::string& name) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (!f || !f->function) return Value::undefined();
-    const auto& names = f->function->localNames();
-    for (size_t i = 0; i < names.size(); i++) {
-        if (names[i] == name) {
-            size_t stackIdx = f->slotBase + i;
-            if (stackIdx < stack_.size()) return stack_[stackIdx];
-        }
-    }
-    return Value::undefined();
-}
-
-std::vector<std::string> VM::getFrameClosureNames(size_t frameIdx) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (!f || !f->function) return {};
-    // Upvalue names are the captured variable names from the enclosing scope
-    // The function's localNames covers params + locals; upvalues are from outer scope
-    std::vector<std::string> names;
-    for (size_t i = 0; i < f->function->upvalueCount(); i++) {
-        names.push_back("upvalue_" + std::to_string(i));
-    }
-    return names;
-}
-
-Value VM::getFrameClosureValue(size_t frameIdx, const std::string& name) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (!f || !f->function) return Value::undefined();
-    // Parse upvalue index from name ("upvalue_N")
-    if (name.substr(0, 8) == "upvalue_") {
-        size_t idx = std::stoul(name.substr(8));
-        auto* uv = f->function->upvalue(idx);
-        if (uv) return uv->get();
-    }
-    return Value::undefined();
 }
 
 Value VM::evaluateInFrame(size_t frameIdx, const std::string& expression) {

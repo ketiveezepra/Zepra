@@ -19,6 +19,7 @@
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "bytecode/bytecode_generator.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -57,11 +58,19 @@ void BytecodeChunk::finish() {
     code_.shrink_to_fit();
     constants_.shrink_to_fit();
     lineRuns_.shrink_to_fit();
+    debug_.finish();
+}
+
+uint32_t BytecodeChunk::debugId() const {
+    static std::atomic<uint32_t> last{0};   // workers' threads have chunks of their own
+    if (!debugId_) debugId_ = ++last;
+    return debugId_;
 }
 
 size_t BytecodeChunk::memoryBytes() const {
     size_t bytes = sizeof(*this) + code_.capacity() + constants_.capacity() * sizeof(Runtime::Value) +
-                   lineRuns_.capacity() * sizeof(LineRun) + calleeNames_.capacity() * sizeof(calleeNames_[0]);
+                   lineRuns_.capacity() * sizeof(LineRun) + calleeNames_.capacity() * sizeof(calleeNames_[0]) +
+                   debug_.memoryBytes();
     for (const auto& entry : calleeNames_) {
         if (entry.second.capacity() > 15) bytes += entry.second.capacity() + 1;   // not in the string itself
     }
@@ -308,6 +317,7 @@ std::unique_ptr<BytecodeChunk> BytecodeGenerator::compile(const Frontend::Progra
         return nullptr;
     }
     stampSource(mainState.chunk);
+    finishDebugTable(mainState, {});
     mainState.chunk.finish();
     return std::make_unique<BytecodeChunk>(std::move(mainState.chunk));
 }
@@ -578,12 +588,51 @@ void BytecodeGenerator::error(const Frontend::ASTNode* node, const std::string& 
     errors_.push_back(err);
 }
 
+void BytecodeGenerator::markStop(DebugTable::Kind kind, const Frontend::ASTNode* node) {
+    if (!node || !node->location().line) return;   // made by the compiler
+    currentChunk()->debugTable().addLine(kind, currentChunk()->currentOffset(), node->location().line + lineOffset_);
+}
+
+void BytecodeGenerator::finishDebugTable(CompilerState& state, const std::vector<std::string>& upvalueNames) {
+    DebugTable& table = state.chunk.debugTable();
+    for (const auto& name : upvalueNames) table.addName(DebugTable::Kind::Upvalue, state.chunk.currentOffset(), name);
+    if (!breakableLines_) return;
+    for (const auto& stop : table.stops()) {
+        if (stop.breakable) breakableLines_->push_back(stop.line);
+    }
+}
+
+// Whether a debugger stops at the statement itself: a block or a try has
+// nothing to run, and a while loop marks its test
+static bool isDebuggerStop(const Frontend::Statement* stmt) {
+    switch (stmt->type()) {
+        case Frontend::NodeType::VariableDeclaration: {   // `var a, b;` runs nothing
+            const auto* decl = static_cast<const Frontend::VariableDecl*>(stmt);
+            return decl->kind() != Frontend::VariableDecl::Kind::Var ||
+                   std::any_of(decl->declarators().begin(), decl->declarators().end(),
+                               [](const auto& declarator) { return declarator.init != nullptr; });
+        }
+        case Frontend::NodeType::BlockStatement:
+        case Frontend::NodeType::TryStatement:
+        case Frontend::NodeType::LabeledStatement:
+        case Frontend::NodeType::EmptyStatement:
+        case Frontend::NodeType::FunctionDeclaration:
+        case Frontend::NodeType::ImportDeclaration:
+        case Frontend::NodeType::WhileStatement:
+        case Frontend::NodeType::DoWhileStatement:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // Statement compilation
 void BytecodeGenerator::compileStatement(const Frontend::Statement* stmt) {
     if (!stmt) return;
 
     currentLine_ = stmt->location().line;
     currentColumn_ = stmt->location().column;
+    if (isDebuggerStop(stmt)) markStop(DebugTable::Kind::Statement, stmt);
 
     // These statements complete with undefined when their body leaves no
     // value (`1; if (x) {}` is undefined, not 1), so they start from it
@@ -666,6 +715,7 @@ void BytecodeGenerator::compileStatement(const Frontend::Statement* stmt) {
         case Frontend::NodeType::EmptyStatement:
             break;
         case Frontend::NodeType::DebuggerStatement:
+            emit(Opcode::OP_DEBUGGER);
             break;
         default:
             error(stmt, "Unsupported statement");
@@ -1032,6 +1082,7 @@ void BytecodeGenerator::compileWhileStatement(const Frontend::WhileStmt* stmt) {
     size_t loopStart = currentChunk()->currentOffset();
     pushJumpContext(true, true).continueTarget = loopStart;
 
+    markStop(DebugTable::Kind::Statement, stmt->test());
     compileExpression(stmt->test());
     size_t exitJump = emitJump(Opcode::OP_JUMP_IF_FALSE);
     emit(Opcode::OP_POP);
@@ -1051,6 +1102,7 @@ void BytecodeGenerator::compileDoWhileStatement(const Frontend::DoWhileStmt* stm
     compileStatement(stmt->body());
 
     patchContinueJumps();
+    markStop(DebugTable::Kind::Point, stmt->test());
     compileExpression(stmt->test());
     size_t exitJump = emitJump(Opcode::OP_JUMP_IF_FALSE);
     emit(Opcode::OP_POP);
@@ -1078,6 +1130,8 @@ void BytecodeGenerator::compileForStatement(const Frontend::ForStmt* stmt) {
     size_t loopStart = currentChunk()->currentOffset();
     size_t exitJump = SIZE_MAX;
     if (stmt->test()) {
+        // Without an initializer the loop's own stop is here
+        if (stmt->init()) markStop(DebugTable::Kind::Point, stmt->test());
         compileExpression(stmt->test());
         exitJump = emitJump(Opcode::OP_JUMP_IF_FALSE);
         emit(Opcode::OP_POP);
@@ -1088,6 +1142,7 @@ void BytecodeGenerator::compileForStatement(const Frontend::ForStmt* stmt) {
     patchContinueJumps();
     emitFreshBindings(firstLocal);
     if (stmt->update()) {
+        markStop(DebugTable::Kind::Point, stmt->update());
         compileExpression(stmt->update());
         emit(Opcode::OP_POP);
     }
@@ -1141,6 +1196,7 @@ void BytecodeGenerator::compileForInStatement(const Frontend::ForInStmt* stmt) {
     size_t loopStart = currentChunk()->currentOffset();
     pushJumpContext(true, true).continueTarget = loopStart;
 
+    markStop(DebugTable::Kind::Point, stmt->left());
     // while (index < keys.length)
     emitLocal(Opcode::OP_GET_LOCAL, indexSlot);
     emitLocal(Opcode::OP_GET_LOCAL, keysSlot);
@@ -1179,6 +1235,7 @@ void BytecodeGenerator::compileForOfStatement(const Frontend::ForOfStmt* stmt) {
     size_t loopStart = currentChunk()->currentOffset();
     pushJumpContext(true, true).continueTarget = loopStart;
 
+    markStop(DebugTable::Kind::Point, stmt->left());
     emitLocal(Opcode::OP_GET_LOCAL, iteratorSlot);
     size_t exitJump = emitJump(Opcode::OP_ITERATOR_NEXT);  // Next value, or jump when done
 
@@ -1356,6 +1413,7 @@ void BytecodeGenerator::compileTryStatement(const Frontend::TryStmt* stmt) {
 void BytecodeGenerator::compileFinalizer(const Frontend::BlockStmt* block) {
     int saved = current_->completionSlot;
     current_->completionSlot = -1;
+    currentChunk()->debugTable().add(DebugTable::Kind::Copy, currentChunk()->currentOffset());
     compileBlockStatement(block);
     current_->completionSlot = saved;
 }
@@ -1465,11 +1523,9 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     addLocal(source.isArrow ? " receiver" : "this", true);
 
     bool hasRest = false;
-    std::vector<std::string> paramNames;
     for (const auto& param : params) {
         const std::string* name = identifierName(param.pattern.get());
         addLocal(name ? *name : " parameter");
-        paramNames.push_back(name ? *name : std::string());
         if (param.rest) hasRest = true;
     }
     if (source.moduleBody) {
@@ -1532,6 +1588,7 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         // Field initializer: this.key = value, in declaration order
         for (const auto& field : source.fieldClass->fields()) {
             if (field.isStatic != source.staticFields) continue;
+            markStop(DebugTable::Kind::Statement, field.value.get());
             if (field.isStaticBlock) {
                 compileExpression(field.value.get());
                 emit(Opcode::OP_POP);
@@ -1556,6 +1613,7 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
         emitStaticFields(source.namedClass);
         emit(Opcode::OP_RETURN);
     } else if (source.expressionBody) {
+        markStop(DebugTable::Kind::Statement, source.expressionBody);
         compileExpression(source.expressionBody);
         emit(Opcode::OP_RETURN);
     } else if (source.moduleBody) {
@@ -1582,6 +1640,7 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     fn->setFrameLayout(layout);
 
     stampSource(fnState.chunk);
+    finishDebugTable(fnState, lazyRoot ? lazyRoot->upvalues : fnState.upvalueNames);
     fnState.chunk.finish();
     current_ = outerState;
 
@@ -1619,10 +1678,6 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     // A deferred one was compiled for its early errors and its captures only:
     // the body is dropped with fnState, and compiled again on the first call
     if (!deferred) {
-        std::vector<std::string> localNames;
-        localNames.reserve(fnState.locals.size());
-        for (const auto& local : fnState.locals) localNames.push_back(local.name);
-        fn->setDebugNames(std::move(paramNames), std::move(localNames));
         // The function and its closures own the body and trace its constants: it
         // is no root, or a page's functions would never go (they hold each other)
         auto chunk = std::make_shared<BytecodeChunk>(std::move(fnState.chunk));
@@ -2662,6 +2717,18 @@ static std::string calleeText(const Frontend::Expression* expr, int depth = 0) {
     }
 }
 
+// Before a call instruction: names what it calls, and gives it the line of
+// that name, not of the last argument (stack traces, a debugger's frames)
+void BytecodeGenerator::atCall(const Frontend::Expression* callee) {
+    const Frontend::Expression* name = callee;
+    if (callee->type() == Frontend::NodeType::MemberExpression) {
+        name = static_cast<const Frontend::MemberExpr*>(callee)->property();
+    }
+    currentLine_ = name->location().line;
+    currentColumn_ = name->location().column;
+    currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+}
+
 void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
     const Frontend::Expression* callee = expr->callee();
     const auto& args = expr->arguments();
@@ -2681,7 +2748,7 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         if (args.empty()) emitConstant(Runtime::Value::undefined());
         else compileExpression(args[0].get());
         emitHiddenLoad(" meta");
-        currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+        atCall(callee);
             emit(Opcode::OP_CALL);
         emitArgCount(2);
         return;
@@ -2695,11 +2762,11 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         emitSuperProperty(static_cast<const Frontend::MemberExpr*>(callee));  // [this, fn]
         if (spread) {
             emitArgumentArray(args);
-            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            atCall(callee);
             emit(Opcode::OP_CALL_SPREAD);
         } else {
             for (const auto& arg : args) compileExpression(arg.get());
-            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            atCall(callee);
             emit(Opcode::OP_CALL_WITH_THIS);
             emitArgCount(args.size());
         }
@@ -2713,7 +2780,7 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
             chainContinuation_ = chainNilJumps_ != nullptr;
             compileExpression(member->object());
             for (const auto& arg : args) compileExpression(arg.get());
-            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            atCall(callee);
             emitIndexed(Opcode::OP_CALL_METHOD, nameConstant(
                 static_cast<const Frontend::IdentifierExpr*>(member->property())->name()));
             emitArgCount(args.size());
@@ -2754,11 +2821,11 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         }
         if (spread) {
             emitArgumentArray(args);
-            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            atCall(callee);
             emit(Opcode::OP_CALL_SPREAD);
         } else {
             for (const auto& arg : args) compileExpression(arg.get());
-            currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+            atCall(callee);
             emit(Opcode::OP_CALL_WITH_THIS);
             emitArgCount(args.size());
         }
@@ -2800,7 +2867,7 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
             emit(Opcode::OP_POP);
         }
         emitArgumentArray(args);
-        currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+        atCall(callee);
             emit(Opcode::OP_CALL_SPREAD);
         if (functionNil != SIZE_MAX) {
             size_t done = emitJump(Opcode::OP_JUMP);
@@ -2827,7 +2894,7 @@ void BytecodeGenerator::compileCallExpression(const Frontend::CallExpr* expr) {
         emit(Opcode::OP_POP);
     }
     for (const auto& arg : args) compileExpression(arg.get());
-    currentChunk()->setCalleeName(currentChunk()->currentOffset(), calleeText(callee));
+    atCall(callee);
             emit(Opcode::OP_CALL);
     emitArgCount(args.size());
     if (functionNil != SIZE_MAX) {
@@ -3264,7 +3331,7 @@ void BytecodeGenerator::compileModuleBody(const std::vector<Frontend::StmtPtr>& 
     for (const auto& entry : exports) {
         emitHiddenLoad(" export");
         emitConstant(Runtime::Value::string(new Runtime::String(entry.exported)));
-        Frontend::IdentifierExpr binding(entry.binding);
+        Frontend::IdentifierExpr binding(entry.binding, {0, 0, 0});   // on no line
         auto* getter = new Runtime::Function("get " + entry.exported, 0, true, false, false);
         FunctionSource getterSource;
         getterSource.isArrow = true;
@@ -3305,6 +3372,7 @@ void BytecodeGenerator::compileModuleBody(const std::vector<Frontend::StmtPtr>& 
                 const Frontend::Statement* decl = exportDecl->declaration();
                 if (decl->type() == Frontend::NodeType::FunctionDeclaration) continue;  // Hoisted
                 if (exportDecl->isDefault() && decl->type() == Frontend::NodeType::ExpressionStatement) {
+                    markStop(DebugTable::Kind::Statement, static_cast<const Frontend::ExprStmt*>(decl)->expression());
                     compileExpression(static_cast<const Frontend::ExprStmt*>(decl)->expression());
                     emitLocal(Opcode::OP_SET_LOCAL, resolveLocal(" default"));
                     emit(Opcode::OP_POP);
