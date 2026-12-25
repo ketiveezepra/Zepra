@@ -23,6 +23,8 @@
 #include "jit/jit_profiler.hpp"
 #include "jit/baseline_jit.hpp"
 
+namespace Zepra::Builtins { class AsyncGeneratorObject; }
+
 namespace Zepra::Runtime {
 
 // Forward declarations
@@ -145,6 +147,17 @@ struct GeneratorFrame {
     bool delegating = false;
     Value delegate;
     Value delegateNext;
+
+    // Waiting before its body, its parameters evaluated (OP_INITIAL_YIELD)
+    bool atInitialYield = false;
+    // An async generator (isAsync is set too): paused at an await, not a yield
+    bool atAwait = false;
+    // Its yield* is bytecode around the await: how it was resumed at the
+    // yield there (a VM::Resume), and what it asked the inner iterator for
+    enum class DelegateCall : uint8_t { Next, Throw, Return, NoThrow, NoReturn };
+    bool atDelegateYield = false;
+    uint8_t delegateResume = 0;
+    DelegateCall delegateCall = DelegateCall::Next;
     // The cell this frame is a member of (a generator object or an async
     // function's state): a suspension's writes go through its barrier
     const GCCell* owner = nullptr;
@@ -191,6 +204,13 @@ public:
      */
     Value resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vector<Value>& args,
                           Resume kind = Resume::Next);
+
+    /// next(), throw() or return() of an async generator (ECMA-262 27.6.1):
+    /// queues the request and answers with its promise
+    Value asyncGeneratorRequest(const Value& generator, Resume kind, const Value& value);
+    /// next(), throw() or return() of a sync iterator used by for await or an
+    /// async yield* (%AsyncFromSyncIteratorPrototype%)
+    Value asyncFromSyncStep(const Value& iterator, Resume kind, const std::vector<Value>& args);
 
     /**
      * @brief Queue a job (promise reaction, queueMicrotask callback) on this
@@ -351,7 +371,7 @@ public:
      * `prototype`, so `Array.prototype.x = ...` is seen by every array, and
      * methods on primitives resolve here without a global lookup.
      */
-    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, BigInt, Count };
+    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, BigInt, AsyncIterator, AsyncGenerator, Count };
     Object* intrinsic(Intrinsic kind);
 
     /**
@@ -510,7 +530,14 @@ private:
     Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, bool isConstruct,
                       bool safepoints = false);
     Value makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args);
-    Object* defaultGeneratorPrototype();
+    Object* defaultGeneratorPrototype(bool isAsync);
+    void asyncGeneratorStep(Builtins::AsyncGeneratorObject* generator, Resume kind, const Value& value);
+    void asyncGeneratorAwait(Builtins::AsyncGeneratorObject* generator, const Value& value, Resume onFulfilled);
+    void asyncGeneratorAnswer(Builtins::AsyncGeneratorObject* generator, bool rejects, const Value& value, bool done);
+    void asyncGeneratorDrain(Builtins::AsyncGeneratorObject* generator);
+    void asyncGeneratorAwaitReturn(Builtins::AsyncGeneratorObject* generator);
+    Value iteratorResult(const Value& value, bool done);
+    Value makeAsyncIterator(const Value& iterable);
 
     // Async functions: the body runs as a resumable frame, the call returns its promise
     struct AsyncFunctionState;

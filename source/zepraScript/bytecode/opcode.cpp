@@ -136,6 +136,15 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_RESUMED: return "RESUMED";
         case Opcode::OP_ITERATOR_CLOSE: return "ITERATOR_CLOSE";
         case Opcode::OP_ITERATOR_VALUE: return "ITERATOR_VALUE";
+        case Opcode::OP_GET_ASYNC_ITERATOR: return "GET_ASYNC_ITERATOR";
+        case Opcode::OP_ASYNC_ITERATOR_NEXT: return "ASYNC_ITERATOR_NEXT";
+        case Opcode::OP_ASYNC_ITERATOR_DONE: return "ASYNC_ITERATOR_DONE";
+        case Opcode::OP_ASYNC_ITERATOR_RETURN: return "ASYNC_ITERATOR_RETURN";
+        case Opcode::OP_CHECK_ITERATOR_RESULT: return "CHECK_ITERATOR_RESULT";
+        case Opcode::OP_ASYNC_DELEGATE_START: return "ASYNC_DELEGATE_START";
+        case Opcode::OP_ASYNC_DELEGATE_CALL: return "ASYNC_DELEGATE_CALL";
+        case Opcode::OP_ASYNC_DELEGATE_RESULT: return "ASYNC_DELEGATE_RESULT";
+        case Opcode::OP_INITIAL_YIELD: return "INITIAL_YIELD";
         case Opcode::OP_END: return "END";
         default: return "UNKNOWN";
     }
@@ -197,6 +206,7 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_CASE:
         case Opcode::OP_TRY_BEGIN:
         case Opcode::OP_ITERATOR_NEXT:
+        case Opcode::OP_ASYNC_ITERATOR_DONE:
             return 4;
         // Method name index (2 bytes) + argument count (1 byte)
         case Opcode::OP_CALL_METHOD:
@@ -237,6 +247,9 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_CATCH:
         case Opcode::OP_GET_CALLEE:
         case Opcode::OP_RESUMED:
+        case Opcode::OP_ASYNC_ITERATOR_RETURN:
+        case Opcode::OP_ASYNC_DELEGATE_RESULT:
+        case Opcode::OP_INITIAL_YIELD:
             return 1;
         case Opcode::OP_POP:
         case Opcode::OP_DEFINE_GLOBAL:
@@ -284,6 +297,7 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_SET_FIELD_INIT:
         case Opcode::OP_INIT_FIELDS:
         case Opcode::OP_ITERATOR_CLOSE:
+        case Opcode::OP_ASYNC_ITERATOR_DONE:
             return -1;
         case Opcode::OP_INIT_PROPERTY:
         case Opcode::OP_DEFINE_MEMBER:

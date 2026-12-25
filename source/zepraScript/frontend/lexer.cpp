@@ -312,6 +312,13 @@ Token Lexer::nextToken() {
 }
 
 void Lexer::updateDivisionContext(TokenType type) {
+    // `o.default / 2`: any word after a dot is a property's name
+    const bool isMember = afterDot_;
+    afterDot_ = type == TokenType::Dot || type == TokenType::QuestionDot;
+    if (isMember && type != TokenType::LeftParen && type != TokenType::LeftBracket) {
+        canFollowDivision_ = true;
+        return;
+    }
     // After these tokens, `/` is division. After everything else, it's regex.
     switch (type) {
         case TokenType::Identifier:
@@ -324,8 +331,11 @@ void Lexer::updateDivisionContext(TokenType type) {
         case TokenType::Undefined:
         case TokenType::This:
         case TokenType::Super:
-        // Contextual keywords that are also ordinary names: o.get / 2.
-        // (Not `of`: `for (x of /re/...)` is a regex.)
+        // Contextual keywords that are also ordinary names: `of / 2`. Where one
+        // is a keyword (`for (x of /re/...)`) an operand starts after it, and
+        // the parser reads the `/` again as a regex (rescanAsRegExp).
+        case TokenType::Of:
+        case TokenType::Let:
         case TokenType::Get:
         case TokenType::Set:
         case TokenType::Static:
