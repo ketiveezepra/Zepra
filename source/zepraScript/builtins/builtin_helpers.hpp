@@ -27,6 +27,14 @@ inline Runtime::Value makeString(const std::string& text) {
 }
 
 /**
+ * `text` as a string value, where `source` is the value it was read from: a
+ * primitive string is given back itself, so a large text is not copied
+ */
+inline Runtime::Value sharedString(const Runtime::Value& source, const std::string& text) {
+    return source.isString() ? source : makeString(text);
+}
+
+/**
  * Defines a built-in method on `target`. Like every standard method it is
  * writable and configurable but not enumerable, so for-in and Object.keys
  * do not list it.

@@ -26,6 +26,16 @@ partly resident: holes.
 MB. The live bytes by owner stay right (223 MB sampled against 209 MB in use without sampling), but read RSS and
 holes from a run with `--totals`, which samples nothing.
 
+**Short peaks.** A spike of a second or less falls between the timed dumps. With `MEMPROF_PEAK_MB=700` the profiler
+looks at RSS every 2 ms and dumps (`dump-peak-MB`, with a `.smaps`) when it first passes 700 MB, then at each 25 %
+more. For one site, load the profiler around the sweep (`memory.sh` shows how to build `memprof.so`):
+
+```bash
+MEMPROF_EXE=zepra_browser MEMPROF_DIR=/tmp/mp MEMPROF_PEAK_MB=700 LD_PRELOAD=/tmp/mp/memprof.so \
+    tools/beta-sweep/run.sh --only "BBC News" --out /tmp/mp/sweep
+python3 tools/memprof/report.py /tmp/mp/dump-peak-02138.txt --top 10 --depth 8
+```
+
 **Pages: what holds the holes.** With `MEMPROF_PAGES=1` the profiler also marks where every live block starts
 (one bit per 16 bytes, no lock), and each dump scores every resident page of the heap by how full it is:
 
