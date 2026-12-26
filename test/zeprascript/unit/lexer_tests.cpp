@@ -100,11 +100,14 @@ TEST(LexerTests, TemplateCookedAndRawParts) {
     Lexer lexer(source.get());
     Token tok = lexer.nextToken();
     ASSERT_EQ(tok.type, TokenType::Template);
-    // The substitution's source sits between \x01 and \x02, whole
-    EXPECT_EQ(tok.value, std::string("a\n\x01 \"}\" + `x${1}` \x02" "bA"));
-    ASSERT_EQ(tok.templateRaw.size(), 2u);
-    EXPECT_EQ(tok.templateRaw[0], "a\\n");
-    EXPECT_EQ(tok.templateRaw[1], "b\\x41");
+    // The substitution's source stands between the two string parts, whole
+    ASSERT_EQ(tok.templateText->parts.size(), 3u);
+    EXPECT_EQ(tok.templateText->parts[0], "a\n");
+    EXPECT_EQ(tok.templateText->parts[1], " \"}\" + `x${1}` ");
+    EXPECT_EQ(tok.templateText->parts[2], "bA");
+    ASSERT_EQ(tok.templateText->raw.size(), 2u);
+    EXPECT_EQ(tok.templateText->raw[0], "a\\n");
+    EXPECT_EQ(tok.templateText->raw[1], "b\\x41");
     EXPECT_EQ(lexer.nextToken().type, TokenType::EndOfFile);
 }
 

@@ -65,6 +65,14 @@ inline void defineHidden(Runtime::Object* target, const std::string& name, Runti
     target->defineProperty(name, desc);
 }
 
+/** The same, read-only (a prototype's Symbol.toStringTag). */
+inline void defineHiddenReadOnly(Runtime::Object* target, const std::string& name, Runtime::Value value) {
+    Runtime::PropertyDescriptor desc;
+    desc.value = value;
+    desc.attributes = Runtime::PropertyAttribute::Configurable;
+    target->defineProperty(name, desc);
+}
+
 /** ToIntegerOrInfinity clamped into int: NaN is 0, undefined is `fallback`. */
 inline int integerArgument(const Runtime::Value& value, int fallback) {
     if (value.isUndefined()) return fallback;

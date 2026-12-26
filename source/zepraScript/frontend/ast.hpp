@@ -145,6 +145,9 @@ public:
     using ASTNode::ASTNode;
     /// Links of the operator or member chain this ends (Parser::ChainGuard)
     uint32_t chainDepth = 0;
+    /// Written in parentheses, which several of the grammar's rules turn on:
+    /// `(-a) ** 2`, `(a ?? b) || c`, `({a}) = b` (an error)
+    bool parenthesized = false;
 };
 
 /**
@@ -219,6 +222,7 @@ struct ObjectProperty {
     bool method = false;
     bool spread = false;  // { ...value }: key is null
     enum class Kind { Init, Get, Set } kind = Kind::Init;
+    bool commaAfter = false;  // a spread's: `{...a,}` is no pattern
 };
 
 /**
@@ -764,6 +768,8 @@ public:
     
     Expression* argument() const { return argument_.get(); }
     
+    bool commaAfter = false;   // `[...a,]` is no pattern
+
 private:
     ExprPtr argument_;
 };

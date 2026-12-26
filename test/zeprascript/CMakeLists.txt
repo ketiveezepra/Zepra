@@ -52,6 +52,8 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/jit_stress_test.cpp
     unit/syntax_p0_tests.cpp
     unit/early_error_tests.cpp
+    unit/syntax_error_tests.cpp
+    unit/regexp_syntax_tests.cpp
     unit/language_gaps_tests.cpp
     unit/native_recursion_tests.cpp
     unit/engine_memory_tests.cpp

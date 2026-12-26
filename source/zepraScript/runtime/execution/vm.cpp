@@ -16,6 +16,7 @@
 #include "runtime/objects/proxy.hpp"
 #include "runtime/async/async_function.hpp"
 #include "runtime/execution/global_object.hpp"
+#include "builtins/builtin_helpers.hpp"
 #include "builtins/console.hpp"
 #include "builtins/math.hpp"
 #include "builtins/generator.hpp"
@@ -1178,6 +1179,10 @@ void VM::dispatch(Opcode op) {
             uint32_t upvalueCount = readShort();
             auto* fnTemplate = static_cast<Function*>(chunk_->constant(funcIdx).asObject());
             Function* closure = collectable(fnTemplate->instantiateClosure());
+            if (closure->isAsync() || closure->isGenerator()) {
+                closure->setPrototype(intrinsic(!closure->isGenerator() ? Intrinsic::AsyncFunction
+                    : closure->isAsync() ? Intrinsic::AsyncGeneratorFunction : Intrinsic::GeneratorFunction));
+            }
 
             VMCallFrame& frame = currentFrame();
             for (uint16_t i = 0; i < upvalueCount; i++) {
@@ -2891,6 +2896,15 @@ Object* VM::intrinsic(Intrinsic kind) {
             slot = Builtins::GeneratorBuiltin::createAsyncGeneratorPrototype();
             slot->setPrototype(intrinsic(Intrinsic::AsyncIterator));
             slot->makeOwnPropertiesNonEnumerable();
+            return slot;
+        case Intrinsic::AsyncFunction:
+        case Intrinsic::GeneratorFunction:
+        case Intrinsic::AsyncGeneratorFunction:   // GlobalObject adds the constructors
+            slot = new Object();
+            slot->setPrototype(intrinsic(Intrinsic::Function));
+            Builtins::defineHiddenReadOnly(slot, symbolPropertyKey(WellKnownSymbols::ToStringTag),
+                Value::string(new String(kind == Intrinsic::AsyncFunction ? "AsyncFunction"
+                    : kind == Intrinsic::GeneratorFunction ? "GeneratorFunction" : "AsyncGeneratorFunction")));
             return slot;
         case Intrinsic::Count:
             return nullptr;

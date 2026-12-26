@@ -122,7 +122,7 @@ Object* ModuleLoader::evaluateModule(const std::string& path, const std::string&
     Object* exports = new Object();
     
     // Parse the module source
-    auto program = Frontend::parse(source, path);
+    auto program = Frontend::parse(source, path, Frontend::Parser::Goal::Module);
     if (!program) {
         throw std::runtime_error("Failed to parse module: " + path);
     }
