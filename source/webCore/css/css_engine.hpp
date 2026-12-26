@@ -183,13 +183,12 @@ public:
     void setScopeRoot(DOMElement* root) { scopeRoot_ = root; }
 
 private:
-    /// Per-rule entry for the selector index: its selectors, parsed once
+    /// Per-rule entry for the selector index
     struct IndexedRule {
-        const CSSStyleRule* rule;
+        const CSSStyleRule* rule;      // its place here is its source order
         StyleOrigin origin;
-        size_t order;
         unsigned layer = MatchedRule::kUnlayered;
-        std::shared_ptr<const ComplexSelectorList> selectors;
+        std::shared_ptr<const SharedSelector> selector;
     };
     
     /// Selector index: maps class/tag/id tokens to the selector groups
@@ -338,6 +337,8 @@ public:
     /// Drops the cached styles of elements not in `live`
     void pruneStyles(const std::unordered_set<const DOMElement*>& live);
     size_t cachedStyleCount() const { return styleCache_.size(); }
+    /// How many distinct style objects the cached element styles are
+    size_t distinctStyleCount() const;
     StyleRecalcStats& stats() { return stats_; }
 
     /// The style sheets of each shadow tree (its <style> elements), which
@@ -371,8 +372,59 @@ private:
     RegisteredPropertyMap registered_;             // @property rules of every sheet
 
     std::vector<StyleSheetEntry> stylesheets_;
-    std::unordered_map<DOMElement*, CSSComputedStyle> styleCache_;
-    std::unordered_map<DOMElement*, std::unordered_map<std::string, CSSComputedStyle>> pseudoStyleCache_;
+    using SharedStyle = std::shared_ptr<const CSSComputedStyle>;
+    std::unordered_map<DOMElement*, SharedStyle> styleCache_;
+    /// Each element's pseudo-element styles, by the pseudo-element's index
+    std::unordered_map<DOMElement*, std::vector<std::pair<uint8_t, SharedStyle>>> pseudoStyleCache_;
+
+    // ─── Style sharing ───────────────────────────────────────────────────
+    // A computed style is a function of the style it inherits from, the
+    // matched rules in cascade order and the lengths rem and viewport units
+    // resolve against, unless the element adds something of its own (a style
+    // attribute, presentational hints, animations, being the root). Elements
+    // (and pseudo-elements) for which all of these are the same hold one
+    // style object: the rows of a list or table, and everything under them.
+    // A style is never changed once cached; an element whose style changes
+    // gets another object.
+    struct SharedStyleEntry {
+        /// 0: an element; 1: ::before/::after that generates no box;
+        /// 2 and up: the pseudo-element with that index
+        unsigned kind = 0;
+        SharedStyle inherited;              // held, so its address stays its own
+        std::vector<MatchedRule> rules;     // in cascade order
+        float rootFontSize = 0;
+        int viewportWidth = 0, viewportHeight = 0;
+        std::weak_ptr<const CSSComputedStyle> style;
+        bool sameKey(const SharedStyleEntry& other) const;
+        size_t hash() const;
+    };
+    std::unordered_multimap<size_t, SharedStyleEntry> sharedStyles_;
+    size_t sharedStylesSweepAt_ = 1024;
+    /// The live style cached under `key`'s inputs, or null
+    SharedStyle findSharedStyle(const SharedStyleEntry& key, size_t hash) const;
+    void addSharedStyle(SharedStyleEntry key, size_t hash, const SharedStyle& style);
+    /// Fills in what every key has besides its kind, rules and inherited style
+    SharedStyleEntry sharedStyleKey(unsigned kind, SharedStyle inherited, std::vector<MatchedRule> rules) const;
+    /// Custom-property maps by what they were resolved from: a component's
+    /// elements declare the same values over the same inherited map, though
+    /// their styles differ, and design systems' maps have hundreds of entries
+    struct SharedCustomMap {
+        std::shared_ptr<const CustomPropertyMap> inherited;  // held, so its address stays its own
+        CustomPropertyMap declared;
+        std::weak_ptr<const CustomPropertyMap> result;
+    };
+    std::unordered_multimap<size_t, SharedCustomMap> sharedCustomMaps_;
+    size_t sharedCustomMapsSweepAt_ = 256;
+    /// resolveCustomProperties() with this resolver's registrations, shared
+    std::shared_ptr<const CustomPropertyMap> customPropertiesFor(
+        const std::shared_ptr<const CustomPropertyMap>& inherited, CustomPropertyMap declared);
+    /// Forgets what is shared: the sheets it was made from changed
+    void clearShared();
+    /// The element's cached style (computed on a miss), as the cache holds it
+    const SharedStyle& styleOf(DOMElement* element);
+    /// computeStyle() with the element's matched rules already collected and sorted
+    CSSComputedStyle computeStyleWith(DOMElement* element, const CSSComputedStyle* parentStyle,
+                                      std::vector<MatchedRule> matchedRules);
     /// The sheet list the cached styles were computed with
     /// (held, so a removed sheet can still be read, and no new sheet takes its address)
     std::vector<StyleSheetEntry> styledSheets_;
@@ -405,6 +457,11 @@ private:
     void applyProperty(CSSComputedStyle& style, const std::string& property,
                        const std::string& value, const CSSComputedStyle* parentStyle);
     CSSLength parseLength(const std::string& value);
+    /// A length in px, its em against the style's own font size
+    CSSLength emLengthPx(const CSSLength& length, const CSSComputedStyle& style) const;
+    void applyTextDecoration(CSSComputedStyle& style, const std::string& property, const std::string& value);
+    void applyTextShadow(CSSComputedStyle& style, const std::string& value);
+    void applyListStyle(CSSComputedStyle& style, const std::string& property, const std::string& value);
     /// Sets a length property; an invalid value leaves it as it was
     void setLength(CSSLength& length, const std::string& value);
     bool lineWidth(const CSSComputedStyle& style, const std::string& value, float& out);
@@ -569,6 +626,8 @@ public:
     /// (or the CSS 2 :before / :after spelling), so that the layout asks for
     /// generated content only on pages that can have it (stays true once seen)
     bool usesGeneratedContentSelectors() const { return usesGeneratedContent_; }
+    /// Whether any style sheet mentions ::marker
+    bool usesMarkerSelectors() const { return usesMarkers_; }
 
     /// Check @supports condition
     bool supports(const std::string& property, const std::string& value);
@@ -589,6 +648,7 @@ private:
     bool usesFocus_ = false;
     bool usesStyleAttribute_ = false;
     bool usesGeneratedContent_ = false;
+    bool usesMarkers_ = false;
     void noteStyleAttributeSelectors(const std::string& css);
     ImportFetcher importFetcher_;
     std::string baseUrl_;

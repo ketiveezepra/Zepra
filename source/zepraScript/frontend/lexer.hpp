@@ -69,6 +69,7 @@ public:
         Token peekedToken;
         bool hasPeeked;
         bool canFollowDivision;
+        bool afterDot = false;
     };
     
     /// Starts again at `at` (a token's start or end, with its line and
@@ -82,12 +83,13 @@ public:
         tokenStart_ = location_;
         hasPeeked_ = false;
         canFollowDivision_ = afterOperand;
+        afterDot_ = false;
         lastTokenLine_ = afterOperand ? at.line : 0;
         legacyOctalEscape_ = false;
     }
 
     LexerState checkpoint() const {
-        return {offset_, location_, peekedToken_, hasPeeked_, canFollowDivision_};
+        return {offset_, location_, peekedToken_, hasPeeked_, canFollowDivision_, afterDot_};
     }
     
     /**
@@ -107,6 +109,7 @@ public:
         tokenStart_ = slash.start;
         Token token = scanRegExp();
         canFollowDivision_ = true;
+        afterDot_ = false;
         return token;
     }
 
@@ -116,6 +119,7 @@ public:
         peekedToken_ = state.peekedToken;
         hasPeeked_ = state.hasPeeked;
         canFollowDivision_ = state.canFollowDivision;
+        afterDot_ = state.afterDot;
     }
     
 private:
@@ -177,6 +181,7 @@ private:
     
     // Context for regex vs division disambiguation
     bool canFollowDivision_ = false;
+    bool afterDot_ = false;   // the last token was `.` or `?.`: a word now is a property's name
     uint32_t lastTokenLine_ = 0;  // line the previous token ended on (0: none yet)
 };
 

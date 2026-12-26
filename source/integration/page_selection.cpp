@@ -20,10 +20,12 @@ static size_t nextBoundary(const std::string& s, size_t i) {
     return std::min(s.size(), i + n);
 }
 
-static void collect(const LayoutBox& box, const LayoutBox* block, const WidthFn& width, std::vector<Run>& out) {
+// `newlines`: the preserved ones since the last run
+static void collect(const LayoutBox& box, const LayoutBox* block, const WidthFn& width, std::vector<Run>& out,
+                    int& newlines) {
     if (box.type == LayoutType::None || box.opacity <= 0.001f) return;
     if (isBlockLike(box.type)) block = &box;
-    bool paintsText = !box.text.empty() && !box.isInput && !box.isSelect && !box.visibilityHidden &&
+    bool paintsText = !box.text.empty() && !box.isMarker && !box.isInput && !box.isSelect && !box.visibilityHidden &&
                       !box.textFillTransparent && box.colorAlpha > 0 &&
                       (box.type == LayoutType::Text || box.type == LayoutType::Inline ||
                        box.type == LayoutType::Block || box.type == LayoutType::InlineBlock ||
@@ -31,22 +33,35 @@ static void collect(const LayoutBox& box, const LayoutBox* block, const WidthFn&
     if (paintsText) {
         float lineH = box.lineBoxHeight();
         if (!box.textLines.empty()) {
+            size_t from = 0;
+            auto countTo = [&](size_t end) {
+                for (; from < end && from < box.text.size(); from++) newlines += box.text[from] == '\n';
+            };
             for (const auto& tl : box.textLines) {
                 if (tl.length == 0 || tl.start >= box.text.size()) continue;
                 Run r;
+                r.spaceBefore = from > 0 && box.text.find(' ', from) < tl.start;
+                countTo(tl.start);
+                from = tl.start + tl.length;
+                r.newlines = newlines;
+                newlines = 0;
                 r.box = &box;
                 r.block = block;
                 r.text = box.text.substr(tl.start, tl.length);
                 r.x = box.screenX + tl.x;
                 r.y = box.screenY + tl.y;
                 r.w = tl.width;
+                r.wordSpacing = tl.wordSpacing;
                 r.h = lineH;
                 r.fontSize = box.fontSize;
                 out.push_back(std::move(r));
             }
+            countTo(box.text.size());
         } else {
             // One line at the box's content edge (as the painter places it)
             Run r;
+            r.newlines = newlines;
+            newlines = 0;
             r.box = &box;
             r.block = block;
             r.text = box.text;
@@ -60,19 +75,21 @@ static void collect(const LayoutBox& box, const LayoutBox* block, const WidthFn&
             out.push_back(std::move(r));
         }
     }
-    for (const auto& child : box.children) collect(child, block, width, out);
+    for (const auto& child : box.children) collect(child, block, width, out, newlines);
 }
 
 std::vector<Run> collectRuns(const LayoutBox& root, const WidthFn& width) {
     std::vector<Run> runs;
-    collect(root, &root, width, runs);
+    int newlines = 0;
+    collect(root, &root, width, runs, newlines);
     return runs;
 }
 
 static float measure(const Run& run, size_t n, const WidthFn& width) {
     if (n == 0) return 0;
     std::string prefix = run.text.substr(0, n);
-    return width ? width(prefix, run.fontSize, run.box) : prefix.size() * run.fontSize * 0.5f;
+    float spaces = run.wordSpacing > 0 ? run.wordSpacing * std::count(prefix.begin(), prefix.end(), ' ') : 0;
+    return spaces + (width ? width(prefix, run.fontSize, run.box) : prefix.size() * run.fontSize * 0.5f);
 }
 
 float xAtOffset(const Run& run, size_t offset, const WidthFn& width) {
@@ -149,11 +166,11 @@ std::string textBetween(const std::vector<Run>& runs, Point a, Point b) {
         if (i > a.run) {
             const Run& prev = runs[i - 1];
             bool sameLine = std::fabs(r.y - prev.y) < std::min(r.h, prev.h) * 0.5f;
-            if (!sameLine && r.block != prev.block) {
+            if (!sameLine && (r.block != prev.block || r.newlines > 0)) {
                 while (!out.empty() && out.back() == ' ') out.pop_back();
-                out += '\n';
+                out.append(static_cast<size_t>(r.block == prev.block ? r.newlines : 1), '\n');
             } else if (!out.empty() && out.back() != ' ' && out.back() != '\n' && from < to &&
-                       r.text[from] != ' ' && (!sameLine || r.x > prev.x + prev.w + 0.5f)) {
+                       r.text[from] != ' ' && (!sameLine || r.spaceBefore || r.x > prev.x + prev.w + 0.5f)) {
                 out += ' ';   // a wrapped line, or a gap between boxes on one line
             }
         }

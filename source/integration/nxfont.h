@@ -58,9 +58,14 @@ struct Glyph {
     int height = 0;
     int bearingX = 0;
     int bearingY = 0;
-    int advance = 0;  // In pixels (already converted from 26.6)
+    float advance = 0;   // in pixels, unhinted (fractional, as Chrome lays text out)
     bool color = false;  // a colour bitmap (emoji): drawn as is, not tinted
     float scale = 1;     // bitmap pixels to screen pixels (emoji strikes are big)
+};
+
+/// Where a text's glyphs have ink, from its start on the baseline, in px
+struct TextInk {
+    int left = 0, top = 0, right = 0, bottom = 0;
 };
 
 // Font class - loads TTF and renders to OpenGL textures
@@ -108,7 +113,7 @@ private:
         syntheticItalic_ = syntheticItalic;
         // The face's own space width (a monospace font needs it)
         if (FT_Load_Char(face_, ' ', FT_LOAD_DEFAULT) == 0) {
-            spaceAdvance_ = (face_->glyph->advance.x >> 6) + (syntheticBold_ ? emboldenPx() : 0);
+            spaceAdvance_ = face_->glyph->linearHoriAdvance / 65536.0f + (syntheticBold_ ? emboldenPx() : 0);
         }
         
         // Pre-cache ASCII characters
@@ -182,7 +187,8 @@ public:
                 // Calculate position
                 // x is pen position, bearingX is horizontal offset
                 // y is baseline, bearingY is distance from baseline to top of glyph
-                float xpos = x + glyph.bearingX * glyph.scale;
+                // The pen is fractional; the bitmap goes on a whole pixel
+                float xpos = std::round(x + glyph.bearingX * glyph.scale);
                 float ypos = y - glyph.bearingY * glyph.scale;  // Baseline - bearingY = top of glyph
                 float w = (float)glyph.width * glyph.scale;
                 float h = (float)glyph.height * glyph.scale;
@@ -219,6 +225,48 @@ public:
         return x - startX;
     }
     
+    TextInk textInk(const std::string& text, float letterSpacing = 0, float wordSpacing = 0) {
+        TextInk ink;
+        bool any = false;
+        eachPlacedGlyph(text, letterSpacing, wordSpacing, [&](const Glyph& glyph, int left, int top, int width, int height) {
+            (void)glyph;
+            if (!any) ink = {left, top, left + width, top + height};
+            any = true;
+            ink.left = std::min(ink.left, left);
+            ink.top = std::min(ink.top, top);
+            ink.right = std::max(ink.right, left + width);
+            ink.bottom = std::max(ink.bottom, top + height);
+        });
+        return ink;
+    }
+
+    /// Adds the glyphs' coverage (0 to 1) to a width x height map in which
+    /// the text starts at (originX, originY). Reads the glyphs' textures
+    /// back: for bitmaps that are kept (a blurred text-shadow).
+    void drawCoverage(const std::string& text, float letterSpacing, float wordSpacing, int originX, int originY, int width,
+                      int height, std::vector<float>& coverage) {
+        std::vector<uint8_t> pixels;
+        eachPlacedGlyph(text, letterSpacing, wordSpacing, [&](const Glyph& glyph, int left, int top, int w, int h) {
+            pixels.resize(static_cast<size_t>(glyph.width) * glyph.height * 4);
+            glBindTexture(GL_TEXTURE_2D, glyph.textureId);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            for (int row = 0; row < h; row++) {
+                const int y = originY + top + row;
+                if (y < 0 || y >= height) continue;
+                const int sourceRow = std::min(glyph.height - 1, static_cast<int>(row / glyph.scale));
+                for (int col = 0; col < w; col++) {
+                    const int x = originX + left + col;
+                    if (x < 0 || x >= width) continue;
+                    const int sourceCol = std::min(glyph.width - 1, static_cast<int>(col / glyph.scale));
+                    const float a = pixels[(static_cast<size_t>(sourceRow) * glyph.width + sourceCol) * 4 + 3] / 255.0f;
+                    float& out = coverage[static_cast<size_t>(y) * width + x];
+                    out += a * (1 - out);
+                }
+            }
+        });
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
     /// The outline of `text`'s glyphs, `strokeWidth` px wide and centred on
     /// the glyph edges (-webkit-text-stroke), drawn with FreeType's stroker.
     /// Advances are the plain glyphs', so it lines up with drawText.
@@ -238,7 +286,7 @@ public:
             if (!plain) continue;
             const Glyph* outline = strokeGlyphFor(c, strokeWidth);
             if (outline && outline->textureId) {
-                float xpos = x + outline->bearingX, ypos = y - outline->bearingY;
+                float xpos = std::round(x + outline->bearingX), ypos = y - outline->bearingY;
                 glBindTexture(GL_TEXTURE_2D, outline->textureId);
                 glColor4ub(red, green, blue, alpha);
                 glBegin(GL_QUADS);
@@ -279,7 +327,25 @@ public:
                 }
             }
             if (c == ' ') { f(nullptr); continue; }
-            if (wantsEmoji(c, text, i) && emojiFace()) {
+            const bool emoji = wantsEmoji(c, text, i) && emojiFace();
+            if (!emoji && FT_Get_Char_Index(face_, c)) {
+                // A word of this font's letters: shaped, for its kerning and
+                // ligatures (Chrome shapes all text)
+                size_t end = i;
+                while (end < text.size()) {
+                    size_t next = end;
+                    uint32_t d = nextCodepoint(text, next);
+                    if (d == ' ' || needsShaping(d) || !FT_Get_Char_Index(face_, d) ||
+                        (wantsEmoji(d, text, next) && emojiFace()))
+                        break;
+                    end = next;
+                }
+                if (end > i && shapeRun(c, text.substr(start, end - start), f)) {
+                    i = end;
+                    continue;
+                }
+            }
+            if (emoji) {
                 size_t j = i;
                 std::vector<const Glyph*> seq = emojiSequence(c, text, j);
                 if (!seq.empty()) {
@@ -303,9 +369,48 @@ public:
     
     int getLineHeight() const { return (int)(size_ * 1.2f); }
     const std::string& path() const { return path_; }
+
+    /// The face's ascent, descent and line gap at `size` px, each rounded to
+    /// whole pixels as Chrome rounds them: hhea's values (FreeType's
+    /// ascender/descender/height), or OS/2's typo ones when the font sets
+    /// USE_TYPO_METRICS. False for a face without them.
+    bool verticalMetrics(float size, float& ascent, float& descent, float& lineGap) const {
+        if (!face_ || !FT_IS_SCALABLE(face_) || face_->units_per_EM == 0) return false;
+        float a = face_->ascender, d = -face_->descender, g = face_->height - (face_->ascender - face_->descender);
+        auto* os2 = static_cast<TT_OS2*>(FT_Get_Sfnt_Table(face_, FT_SFNT_OS2));
+        if (os2 && os2->version != 0xFFFF && (os2->fsSelection & (1 << 7))) {
+            a = os2->sTypoAscender;
+            d = -os2->sTypoDescender;
+            g = os2->sTypoLineGap;
+        }
+        const float scale = size / face_->units_per_EM;
+        ascent = std::round(a * scale);
+        descent = std::round(d * scale);
+        lineGap = std::max(0.0f, std::round(g * scale));
+        return ascent + descent > 0;
+    }
     int getSize() const { return size_; }
 
 private:
+    /// Calls f(glyph, left, top, width, height) for each glyph with ink, its
+    /// place in whole px from the text's start on the baseline (as drawText
+    /// puts it)
+    template <typename F>
+    void eachPlacedGlyph(const std::string& text, float letterSpacing, float wordSpacing, F f) {
+        if (!face_) return;
+        float x = 0;
+        eachGlyph(text, [&](const Glyph* glyph) {
+            if (!glyph) { x += spaceAdvance() + letterSpacing + wordSpacing; return; }
+            if (glyph->textureId && glyph->width > 0 && glyph->height > 0) {
+                f(*glyph, static_cast<int>(std::lround(x + glyph->bearingX * glyph->scale)),
+                  static_cast<int>(std::lround(-glyph->bearingY * glyph->scale)),
+                  static_cast<int>(std::lround(glyph->width * glyph->scale)),
+                  static_cast<int>(std::lround(glyph->height * glyph->scale)));
+            }
+            x += glyph->advance + letterSpacing;
+        });
+    }
+
     /// The next character of UTF-8 `text` at `i` (advanced past it); a
     /// broken sequence gives U+FFFD and moves one byte
     static uint32_t nextCodepoint(const std::string& text, size_t& i) {
@@ -380,19 +485,13 @@ private:
         const hb_glyph_position_t* positions = hb_buffer_get_glyph_positions(hbBuffer_, &count);
         const int faceSlot = faceSlotOf(face);
         const int bold = syntheticBold_ ? emboldenPx() : 0;
-        // Advances in 26.6 are summed and rounded at each pen position, so
-        // the run is as wide as HarfBuzz says
-        int64_t pen = 0;
-        int drawnPx = 0;
+        // Advances as HarfBuzz gives them (unhinted 26.6), kept fractional
         for (unsigned int k = 0; k < count; k++) {
             const Glyph* cached = shapedGlyph(face, faceSlot, infos[k].codepoint);
             Glyph placed = cached ? *cached : Glyph();
-            pen += positions[k].x_advance;
-            const int penPx = static_cast<int>((pen + 32) >> 6);
             placed.bearingX += static_cast<int>(std::lround(positions[k].x_offset / 64.0));
             placed.bearingY += static_cast<int>(std::lround(positions[k].y_offset / 64.0));
-            placed.advance = penPx - drawnPx + (positions[k].x_advance > 0 ? bold : 0);
-            drawnPx = penPx;
+            placed.advance = positions[k].x_advance / 64.0f + (positions[k].x_advance > 0 ? bold : 0);
             f(&placed);
         }
         return true;
@@ -877,7 +976,8 @@ private:
         glyph.height = bitmap.rows;
         glyph.bearingX = slot->bitmap_left;
         glyph.bearingY = slot->bitmap_top;
-        glyph.advance = slot->advance.x >> 6;  // Convert from 26.6 fixed point
+        // The unhinted advance (16.16), with synthetic bold's extra width
+        glyph.advance = slot->linearHoriAdvance / 65536.0f + (synthetic && syntheticBold_ ? emboldenPx() : 0);
 
         if (glyph.width > 0 && glyph.height > 0 && bitmap.buffer) {
             // White RGBA with the glyph's coverage as alpha: tinted when drawn
@@ -1050,7 +1150,11 @@ public:
         if (auto* cached = styled_.find(key)) return *cached ? cached->get() : getSystemFont(size);
 
         bool bold = weight >= 600;
-        const auto* reg = Zepra::Fonts::FontManager::instance().match(families, weight, italic);
+        auto& registry = Zepra::Fonts::FontManager::instance();
+        const auto* reg = registry.match(families, weight, italic);
+        // No family of the list is installed: the font of the initial
+        // font-family (sans-serif, html's in the UA style sheet)
+        if (!reg) reg = registry.match("sans-serif", weight, italic);
         std::unique_ptr<Font> font;
         if (reg) {
             bool regBold = reg->weight >= Zepra::Fonts::FontWeight::SemiBold;

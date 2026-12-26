@@ -36,16 +36,6 @@ struct NothingFoundLayout {
     }
 };
 
-// Recursively checks if a layout tree has any visible content
-template<typename BoxType>
-bool hasVisibleContent(const BoxType& box) {
-    if (!box.text.empty() || box.isImage || box.isInput) return true;
-    for (const auto& child : box.children) {
-        if (hasVisibleContent(child)) return true;
-    }
-    return false;
-}
-
 // PDF viewer HTML
 inline std::string getPdfViewerHTML(const std::string& title, int pageCount,
     std::function<std::string(int)> extractText)

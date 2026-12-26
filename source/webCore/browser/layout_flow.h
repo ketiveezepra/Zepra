@@ -42,6 +42,18 @@ public:
     /// The nearest float bottom below y, or y when there is none
     float nextBottom(float y) const;
     float bottom() const { return clearBottom(3); }
+
+    /// -webkit-line-clamp of the context's root: its lines are counted as
+    /// they are laid out, those of the blocks in it too
+    struct LineClamp {
+        int limit = 0;             ///< lines to keep; 0: no clamping
+        int count = 0;
+        float bottom = 0;          ///< where the last kept line ends, in the context
+        LayoutBox* run = nullptr;  ///< the last text run on that line, null without text
+        size_t line = 0;           ///< which of the run's lines it is
+        float room = 0;            ///< the space after it
+        bool cut() const { return limit > 0 && count > limit; }
+    } clamp;
     bool empty() const { return floats_.empty(); }
 
 private:

@@ -18,6 +18,7 @@
 #include "gradient_raster.h"
 #include "box_shadow.h"
 #include "box_transform.h"
+#include "bidi.h"
 
 // Viewport dimensions (defined in zepra_browser.cpp)
 extern int g_width;
@@ -34,6 +35,7 @@ static void (*s_gfx_rect)(float, float, float, float, uint32_t) = nullptr;
 static void (*s_gfx_border)(float, float, float, float, uint32_t, float) = nullptr;
 static void (*s_text_render)(const std::string&, float, float, uint32_t, float, const LayoutBox*) = nullptr;
 static float (*s_text_width)(const std::string&, float, const LayoutBox*) = nullptr;
+static bool (*s_font_metrics)(const LayoutBox&, float&, float&, float&) = nullptr;
 static void (*s_register_link)(float, float, float, float, const std::string&, const std::string&) = nullptr;
 static void (*s_gfx_texture)(float, float, float, float, uint32_t) = nullptr;
 static void (*s_gfx_line)(float, float, float, float, uint32_t, float) = nullptr;
@@ -629,6 +631,21 @@ static void paintShadows(const LayoutBox& box, float x, float y, bool inset) {
     }
 }
 
+static void (*s_text_shadow)(const std::string&, float, float, float, const LayoutBox&, const BoxShadow&) = nullptr;
+
+void setTextShadowCallback(void (*text_shadow)(const std::string&, float, float, float, const LayoutBox&,
+                                               const BoxShadow&)) {
+    s_text_shadow = text_shadow;
+}
+
+static void (*s_gfx_raster)(const std::string&, float, float, int, int,
+                            const std::function<bool(std::vector<uint8_t>&)>&) = nullptr;
+
+void setRasterCallback(void (*gfx_raster)(const std::string&, float, float, int, int,
+                                          const std::function<bool(std::vector<uint8_t>&)>&)) {
+    s_gfx_raster = gfx_raster;
+}
+
 void setGradientPaintCallback(void (*gfx_gradient_bg)(float, float, const GradientBackground&)) {
     s_gfx_gradient_bg = gfx_gradient_bg;
 }
@@ -862,16 +879,24 @@ float deferredLength(int math, float percentBase) { return Zepra::WebCore::evalu
 
 float layoutFixedWidth() { return layoutViewportWidth() - s_scrollbarW; }
 
-/// The widest line of a text with preserved newlines (0 when it has none)
-float widestForcedLine(const LayoutBox& box) {
-    if (box.text.find('\n') == std::string::npos) return 0;
-    float widest = 0;
-    for (size_t i = 0; i <= box.text.size();) {
-        const size_t end = std::min(box.text.find('\n', i), box.text.size());
-        widest = std::max(widest, measureTextWidth(box.text.substr(i, end - i), box.fontSize, &box));
-        i = end + 1;
+float nextTabStop(const LayoutBox& run, float x) {
+    const float space = measureTextWidth(" ", run.fontSize, &run);
+    const float tab = run.tabSize < 0 ? -run.tabSize : run.tabSize * space;
+    if (tab <= 0) return x;
+    float stop = (std::floor(x / tab + 0.001f) + 1) * tab;
+    if (stop - x < space / 2) stop += tab;
+    return stop;
+}
+
+float textRunWidth(const LayoutBox& run, size_t start, size_t end, float x) {
+    const float from = x;
+    for (size_t i = start; i < end;) {
+        const size_t tab = run.preserveSpaces ? std::min(run.text.find('\t', i), end) : end;
+        if (tab > i) x += measureTextWidth(run.text.substr(i, tab - i), run.fontSize, &run);
+        if (tab < end) x = nextTabStop(run, x);
+        i = tab + 1;
     }
-    return widest;
+    return x - from;
 }
 
 void layoutBoxAtWidth(LayoutBox& box, float width) { layoutAtWidth(box, width); }
@@ -1043,8 +1068,31 @@ float layoutFlowBlock(LayoutBox& box, float containingWidth, FloatContext& float
 }
 
 void contentArea(const LayoutBox& box, float& above, float& below) {
+    if (box.fontAscent > 0) {
+        above = box.fontAscent;
+        below = box.fontDescent;
+        return;
+    }
     above = box.fontSize + box.halfLeadingShift();
     below = box.lineBoxHeight() - above;
+}
+
+void setFontMetricsCallback(bool (*metrics)(const LayoutBox&, float&, float&, float&)) {
+    s_font_metrics = metrics;
+}
+
+// Every box's font metrics, from the callback
+static void applyFontMetrics(LayoutBox& box) {
+    float ascent = 0, descent = 0, gap = 0;
+    if (box.fontSize > 0 && s_font_metrics(box, ascent, descent, gap)) {
+        box.fontAscent = ascent;
+        box.fontDescent = descent;
+        box.fontLineGap = gap;
+    } else {
+        box.fontAscent = box.fontDescent = box.fontLineGap = 0;
+    }
+    if (box.marker) applyFontMetrics(*box.marker);
+    for (auto& child : box.children) applyFontMetrics(child);
 }
 
 void offsetRelative(LayoutBox& box, float contentWidth, float contentHeight) {
@@ -1067,6 +1115,7 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     // Guards the stack. Component frameworks nest well past a hundred boxes;
     // each level takes one or two of these frames
     static thread_local int s_depth = 0;
+    if (s_depth == 0 && !outer && s_font_metrics) applyFontMetrics(box);
     if (++s_depth > 1024) { --s_depth; return; }
     struct DepthGuard { ~DepthGuard() { --s_depth; } } guard;
 
@@ -2212,12 +2261,91 @@ bool clipTextColor(ClipTextBackground& bg, float x, float y, uint32_t& color) {
 
 } // namespace
 
+// Text as it goes to the font: the small capitals of font-variant-caps are
+// capitals of a smaller size. Calls f(part, x, font size); returns where it ends.
+template <typename F>
+static float eachFontRun(const std::string& text, float x, float fontSize, const LayoutBox* font, F f) {
+    auto width = [&](const std::string& part, float size) {
+        return s_text_width ? s_text_width(part, size, font) : part.length() * size * 0.5f;  // rough estimate
+    };
+    if (!font || (!font->smallCapsLower && !font->smallCapsUpper)) {
+        f(text, x, fontSize);
+        return x + width(text, fontSize);
+    }
+    for (const CapsSegment& part : capsSegments(text, font->smallCapsLower, font->smallCapsUpper)) {
+        const float size = part.small ? fontSize * kSmallCapsScale : fontSize;
+        f(part.text, x, size);
+        x += width(part.text, size);
+    }
+    return x;
+}
+
+// The ascent a marker's bullet is sized by
+static float markerAscent(const LayoutBox& marker) {
+    return marker.fontAscent > 0 ? marker.fontAscent : std::round(marker.fontSize * 0.93f);
+}
+
+bool markerImageSize(const LayoutBox& marker, float& width, float& height) {
+    if (!marker.isMarker || (marker.bgTextureId == 0 && marker.bgSvgData.empty())) return false;
+    width = marker.bgNaturalWidth;
+    height = marker.bgNaturalHeight;
+    // An image without a size of its own is a square of half the ascent
+    if (width <= 0 || height <= 0) width = height = std::floor(markerAscent(marker) / 2);
+    return true;
+}
+
+static void fillRect(float x, float y, float w, float h, uint32_t color, uint8_t alpha) {
+    if (alpha < 255 && s_gfx_rrect) s_gfx_rrect(x, y, w, h, 0, color, alpha);
+    else if (s_gfx_rect) s_gfx_rect(x, y, w, h, color);
+}
+
+static uint8_t scaledAlpha(uint8_t alpha, float opacity) {
+    return (uint8_t)std::lround(alpha * std::clamp(opacity, 0.0f, 1.0f));
+}
+
+// A list marker that isn't text: its image, or its bullet, with the start of
+// the marker at `x` (for a right-to-left item, its end: x is the right side)
+static bool paintMarkerGraphic(const LayoutBox& marker, float x, float baseline) {
+    float w, h;
+    if (markerImageSize(marker, w, h)) {
+        const float left = marker.rtl ? x - w : x;
+        if (!marker.bgSvgData.empty()) {
+            if (marker.bgSvgKey.empty())
+                marker.bgSvgKey = "web_svg_" + std::to_string(std::hash<std::string>()(marker.bgSvgData));
+            if (s_gfx_svg) s_gfx_svg(left, baseline - h, w, h, marker.bgSvgData, marker.bgSvgKey, 0x000000);
+        } else if (s_gfx_texture) {
+            s_gfx_texture(left, baseline - h, w, h, marker.bgTextureId);
+        }
+        return true;
+    }
+    if (marker.markerSymbol == MarkerSymbol::Text) return false;
+    const float ascent = markerAscent(marker);
+    const BulletBox bullet = bulletBox(ascent);
+    const uint8_t alpha = scaledAlpha(marker.colorAlpha, marker.paintOpacity);
+    const float left = std::round(marker.rtl ? x - bullet.size : x), top = std::round(baseline - ascent + bullet.top);
+    if (bullet.size <= 0 || alpha == 0) return true;
+    if (marker.markerSymbol == MarkerSymbol::Square || !s_gfx_raster) {
+        fillRect(left, top, bullet.size, bullet.size, marker.color, alpha);
+        return true;
+    }
+    const int side = (int)bullet.size + 2;
+    const std::string key = "bullet:" + std::to_string((int)marker.markerSymbol) + ":" + std::to_string(side) + ":" +
+                            std::to_string(marker.color) + ":" + std::to_string(alpha);
+    s_gfx_raster(key, left - 1, top - 1, side, side, [&](std::vector<uint8_t>& rgba) {
+        return rasterizeBullet(marker.markerSymbol, bullet.size, marker.color, alpha, rgba);
+    });
+    return true;
+}
+
 // One run of text. With a transparent -webkit-text-fill-color the glyphs
 // show the enclosing background-clip: text box's background instead (one
 // colour per character, sampled at its middle), or nothing.
 static void drawTextRun(const std::string& text, float x, float y, uint32_t color, const LayoutBox& box) {
+    if (!s_text_render) return;
     if (!box.textFillTransparent) {
-        s_text_render(text, x, y, color, box.fontSize, &box);
+        eachFontRun(text, x, box.fontSize, &box, [&](const std::string& part, float at, float size) {
+            s_text_render(part, at, y, color, size, &box);
+        });
         return;
     }
     if (!s_clipText || !s_text_width) return;
@@ -2227,14 +2355,139 @@ static void drawTextRun(const std::string& text, float x, float y, uint32_t colo
         unsigned char lead = (unsigned char)text[i];
         size_t n = lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
         n = std::min(n, text.size() - i);
-        std::string ch = text.substr(i, n);
-        float before = s_text_width(text.substr(0, i), box.fontSize, &box);
-        float width = s_text_width(ch, box.fontSize, &box);
+        const std::string ch = text.substr(i, n);
+        const float before = measureTextWidth(text.substr(0, i), box.fontSize, &box);
+        const float width = measureTextWidth(ch, box.fontSize, &box);
         uint32_t c;
-        if (ch != " " && clipTextColor(*s_clipText, x + before + width / 2, y - box.fontSize * 0.35f, c))
-            s_text_render(ch, x + before, y, c, box.fontSize, &box);
+        if (ch != " " && clipTextColor(*s_clipText, x + before + width / 2, y - box.fontSize * 0.35f, c)) {
+            eachFontRun(ch, x + before, box.fontSize, &box, [&](const std::string& part, float at, float size) {
+                s_text_render(part, at, y, c, size, &box);
+            });
+        }
         i += n;
     }
+}
+
+// The lines of a box's text-decoration that are in `which`, from x0 to x1.
+// `shadow`: in its colour, moved by its offset, instead of their own
+static void paintDecorations(const LayoutBox& box, uint8_t which, float x0, float x1, float baseline,
+                             const BoxShadow* shadow) {
+    if (x1 <= x0) return;
+    const float ascent = box.fontAscent > 0 ? box.fontAscent : std::round(box.fontSize * 0.93f);
+    for (const TextDecorationLines& d : box.decorations) {
+        uint32_t color = d.color;
+        uint8_t alpha = d.alpha;
+        float dx = 0, dy = 0;
+        if (shadow) {
+            color = (uint32_t)shadow->r << 16 | (uint32_t)shadow->g << 8 | shadow->b;
+            alpha = shadow->a;
+            dx = shadow->offsetX;
+            dy = shadow->offsetY;
+        }
+        alpha = scaledAlpha(alpha, box.paintOpacity);
+        if (alpha == 0) continue;
+        for (const uint8_t line : {TextDecorationLines::Underline, TextDecorationLines::Overline,
+                                   TextDecorationLines::LineThrough}) {
+            if (!(d.lines & which & line)) continue;
+            for (const DecorationStroke& stroke : decorationStrokes(d, line, ascent)) {
+                const float left = x0 + dx, right = x1 + dx, t = stroke.thickness;
+                const float y = std::round(baseline) + stroke.y + dy;
+                if (shadow && shadow->blur > 0) {
+                    ShadowBox around;
+                    around.width = x1 - x0;
+                    around.height = t;
+                    BoxShadow blurred = *shadow;
+                    blurred.a = alpha;
+                    const float top = d.style == TextDecorationLines::Wavy ? stroke.y - t / 2 : stroke.y;
+                    if (s_gfx_shadow) s_gfx_shadow(x0, std::round(baseline) + top, around, blurred);
+                } else if (d.style == TextDecorationLines::Wavy && s_gfx_raster) {
+                    // The middle is between two rows or on one, as the thickness asks
+                    const int half = (int)std::ceil(waveExtent(t)) + 1;
+                    const int height = 2 * half + 1, width = (int)std::ceil(right - left);
+                    char key[96];
+                    std::snprintf(key, sizeof key, "wave:%.2f:%06x:%d:%d", t, color, (int)alpha, width);
+                    s_gfx_raster(key, left, std::floor(y) - (float)half, width, height, [&](std::vector<uint8_t>& rgba) {
+                        return rasterizeWave(t, color, alpha, width, height, rgba);
+                    });
+                } else if (d.style == TextDecorationLines::Dotted || d.style == TextDecorationLines::Dashed) {
+                    const bool round = d.style == TextDecorationLines::Dotted && t > 3 && s_gfx_rrect;
+                    for (const auto& [from, to] : decorationMarks(d.style, t, right - left)) {
+                        if (round) s_gfx_rrect(left + from, y, t, t, t / 2, color, alpha);
+                        else fillRect(std::round(left + from), y, std::round(to - from), t, color, alpha);
+                    }
+                } else {
+                    fillRect(left, y, right - left, t, color, alpha);
+                }
+            }
+        }
+    }
+}
+
+// A stretch of a line of text with its shadows and decorations (CSS Text
+// Decoration 3 §2.1, §4): the shadows under everything, first one on top,
+// then underlines and overlines, the glyphs, and line-through over them.
+// `spaceLeft` and `spaceRight` are spaces beside it that are decorated too.
+static void paintTextLine(const std::string& text, float x, float baseline, float width, uint32_t color,
+                          const LayoutBox& box, float wordSpacing = 0, float spaceLeft = 0, float spaceRight = 0) {
+    constexpr uint8_t kUnder = TextDecorationLines::Underline | TextDecorationLines::Overline;
+    // Each word at its place where a justified line widens the spaces
+    auto eachWord = [&](auto draw) {
+        if (wordSpacing <= 0) {
+            draw(text, x);
+            return;
+        }
+        float extra = 0;
+        for (size_t i = 0; i < text.size();) {
+            const size_t end = std::min(text.find(' ', i), text.size());
+            if (end > i) draw(text.substr(i, end - i), x + extra + (i ? measureTextWidth(text.substr(0, i), box.fontSize, &box) : 0));
+            extra += wordSpacing;
+            i = end + 1;
+        }
+    };
+    if (!box.decorations.empty() && width < 0) width = measureTextWidth(text, box.fontSize, &box);
+    const float x0 = x - spaceLeft, x1 = x + width + spaceRight;
+    const bool glyphs = text != "\t";
+    if (!box.textShadow.empty()) {
+        const std::vector<BoxShadow> shadows = parseBoxShadow(box.textShadow, box.color);
+        for (size_t i = shadows.size(); i-- > 0;) {
+            const BoxShadow& shadow = shadows[i];
+            paintDecorations(box, 0xFF, x0, x1, baseline, &shadow);
+            if (!glyphs || !s_text_shadow) continue;
+            eachWord([&](const std::string& word, float at) {
+                eachFontRun(word, at, box.fontSize, &box, [&](const std::string& part, float partX, float size) {
+                    s_text_shadow(part, partX + shadow.offsetX, baseline + shadow.offsetY, size, box, shadow);
+                });
+            });
+        }
+    }
+    paintDecorations(box, kUnder, x0, x1, baseline, nullptr);
+    if (glyphs) eachWord([&](const std::string& word, float at) { drawTextRun(word, at, baseline, color, box); });
+    paintDecorations(box, TextDecorationLines::LineThrough, x0, x1, baseline, nullptr);
+}
+
+// A list item's marker outside it, on the baseline of its first line. An
+// item that clips its content clips the marker away too.
+static void paintMarker(const LayoutBox& box, float screenX, float screenY) {
+    const LayoutBox& marker = *box.marker;
+    marker.paintOpacity = box.paintOpacity;
+    const bool clips = clipsContent(box);
+    if (clips && s_push_clip) {
+        s_push_clip(screenX + box.borderLeft, screenY + box.borderTop,
+                    std::max(0.0f, box.width - box.borderLeft - box.borderRight),
+                    std::max(0.0f, box.height - box.borderTop - box.borderBottom));
+    }
+    const float edge = marker.rtl ? screenX + box.width - box.borderRight - box.paddingRight
+                                  : screenX + box.borderLeft + box.paddingLeft;
+    const float baseline = screenY + (box.firstBaseline >= 0 ? box.firstBaseline
+                                      : box.borderTop + box.paddingTop + marker.fontSize + marker.halfLeadingShift());
+    float w, h;
+    const float away = markerImageSize(marker, w, h) ? w + kMarkerImageGap : bulletBox(markerAscent(marker)).outside;
+    if (!paintMarkerGraphic(marker, marker.rtl ? edge + away : edge - away, baseline) && !marker.text.empty()) {
+        const float width = measureTextWidth(marker.text, marker.fontSize, &marker);
+        paintTextLine(marker.rtl ? visualText(marker.text, true) : marker.text, marker.rtl ? edge : edge - width, baseline,
+                      width, marker.color, marker);
+    }
+    if (clips && s_pop_clip) s_pop_clip();
 }
 
 void paintBox(const LayoutBox& box, float offsetX, float offsetY,
@@ -2345,7 +2598,7 @@ static void paintBackground(const LayoutBox& box, float screenX, float screenY) 
             s_gfx_gradient_bg(screenX, screenY, bg);
         }
     }
-    if (!masked && !box.bgClipText && (box.bgTextureId > 0 || !box.bgSvgData.empty())) paintBackgroundImage(box, screenX, screenY);
+    if (!masked && !box.bgClipText && !box.isMarker && (box.bgTextureId > 0 || !box.bgSvgData.empty())) paintBackgroundImage(box, screenX, screenY);
 }
 
 // Its inset shadows and border, over the background
@@ -2561,46 +2814,33 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         }
         
         if (box.textAlign > 0 && s_text_width && !drawText.empty() && box.textLines.empty()) {
-            float textW = s_text_width(drawText, box.fontSize, &box);
+            float textW = measureTextWidth(drawText, box.fontSize, &box);
             if (box.textAlign == 1) textX = screenX + (box.width - textW) / 2.0f;
             else if (box.textAlign == 2) textX = screenX + box.width - box.paddingRight - textW;
         }
         
-        // Links underline unless their text-decoration says otherwise
-        bool underline = box.textDecoration.find("underline") != std::string::npos ||
-                         (box.isLink && box.textDecoration.empty());
-        bool lineThrough = (box.textDecoration.find("line-through") != std::string::npos);
-        // One line of text with its decorations at (x, baseline)
-        auto drawLine = [&](const std::string& text, float x, float baseline, float knownWidth) {
-            if (text.empty()) return;
-            if (s_text_render) drawTextRun(text, x, baseline, drawColor, box);
-            if (!underline && !lineThrough) return;
-            float textW = knownWidth >= 0 ? knownWidth
-                        : s_text_width ? s_text_width(text, box.fontSize, &box) : (text.length() * box.fontSize * 0.5f);
-            if (underline) {
-                float lineY = baseline + 2;
-                if (s_gfx_line) s_gfx_line(x, lineY, x + textW, lineY, drawColor, 1.0f);
-                else if (s_gfx_rect) s_gfx_rect(x, lineY, textW, 1.0f, drawColor);
-            }
-            if (lineThrough) {
-                float lineY = baseline - box.fontSize * 0.35f;
-                if (s_gfx_line) s_gfx_line(x, lineY, x + textW, lineY, drawColor, 1.0f);
-                else if (s_gfx_rect) s_gfx_rect(x, lineY, textW, 1.0f, drawColor);
-            }
-        };
         bool wrapped = !box.textLines.empty() && !box.isInput && drawText == box.text;
-        if (wrapped) {
+        if (box.isMarker && (box.markerSymbol != MarkerSymbol::Text || box.bgTextureId || !box.bgSvgData.empty())) {
+            paintMarkerGraphic(box, box.rtl ? screenX + box.width : textX, textY);
+        } else if (wrapped) {
             for (const auto& tl : box.textLines) {
-                drawLine(drawText.substr(tl.start, tl.length), screenX + tl.x,
-                         screenY + tl.y + box.fontSize + box.halfLeadingShift(), tl.width);
+                std::string text = drawText.substr(tl.start, std::min(tl.length, tl.shown));
+                if (tl.rtl) text = visualText(text, true);
+                if (tl.ellipsis) text += "\xE2\x80\xA6";
+                const float baseline = screenY + tl.y + box.fontSize + box.halfLeadingShift();
+                const bool cut = tl.ellipsis || tl.shown < tl.length;
+                if (!text.empty() && text != "\n") {
+                    paintTextLine(text, screenX + tl.x, baseline, cut ? -1 : tl.width, drawColor, box, tl.wordSpacing,
+                                  tl.spaceLeft, cut ? 0 : tl.spaceRight);
+                }
                 // Each line is its own link area
                 if (box.isLink && !box.pointerEventsNone && !box.href.empty() && s_register_link) {
                     float lx = screenX + tl.x, ly = screenY + tl.y, lw = tl.width, lh = box.lineBoxHeight();
                     if (insideClip(lx, ly, lw, lh)) s_register_link(lx, ly, lw, lh, box.href, box.target);
                 }
             }
-        } else {
-            drawLine(drawText, textX, textY, -1);
+        } else if (!drawText.empty() && drawText != "\n") {
+            paintTextLine(drawText, textX, textY, -1, drawColor, box);
         }
         
         // Register link hit box
@@ -2610,6 +2850,7 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         }
     }
     
+    if (box.marker) paintMarker(box, screenX, screenY);
     paintChildren(box, screenX, screenY, viewportHeight);
     paintOutline(box, screenX, screenY);
 }
@@ -2675,9 +2916,12 @@ static void paintChildren(const LayoutBox& box, float screenX, float screenY, fl
 // =============================================================================
 
 float measureTextWidth(const std::string& text, float fontSize, const LayoutBox* font) {
-    // Use callback if set, otherwise estimate
-    if (s_text_width) return s_text_width(text, fontSize, font);
-    return text.length() * fontSize * 0.5f;  // Rough estimate
+    if (font && font->isMarker) {
+        float w, h;
+        if (markerImageSize(*font, w, h)) return w + kMarkerImageGap;
+        if (font->markerSymbol != MarkerSymbol::Text) return bulletBox(markerAscent(*font)).size + 1 + fontSize;
+    }
+    return eachFontRun(text, 0, fontSize, font, [](const std::string&, float, float) {});
 }
 
 
@@ -2687,7 +2931,7 @@ float measureTextWidth(const std::string& text, float fontSize, const LayoutBox*
 
 std::string getAllText(const LayoutBox& root) {
     std::string s;
-    if (!root.text.empty()) s += root.text;
+    if (!root.text.empty() && !root.isMarker) s += root.text;
     
     for (const auto& child : root.children) {
         s += getAllText(child);
@@ -2706,7 +2950,7 @@ std::string getTextInRect(const LayoutBox& root, float x, float y, float w, floa
     bool intersects = (root.screenX < x + w && root.screenX + root.width > x &&
                        root.screenY < y + h && root.screenY + root.height > y);
                        
-    if (intersects && !root.text.empty()) {
+    if (intersects && !root.text.empty() && !root.isMarker) {
         // Optimization: Could check specific character bounds, but box-level is okay for now
         s += root.text; 
     }

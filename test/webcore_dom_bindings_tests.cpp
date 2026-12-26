@@ -22,6 +22,7 @@
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <strings.h>
 #include <filesystem>
@@ -30,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -92,6 +94,26 @@ TEST(DomBindings, InterfacesAndInstanceof) {
               "true,true,true,true,true,true,true,true,true");
     EXPECT_EQ(page.eval("String(document.getElementById('root'))"), "[object HTMLDivElement]");
     EXPECT_EQ(page.eval("Node.ELEMENT_NODE + document.body.TEXT_NODE"), "4");
+}
+
+TEST(DomBindings, TimersPassTheirExtraArguments) {
+    Page page(kPage);
+    page.eval("var seen = [];"
+              "setTimeout(function () { seen.push(arguments.length); }, 0);"
+              "setTimeout(function (a, b, c) { seen.push(a + b.k + c + arguments.length); }, 0, 'x', { k: 'y' }, undefined);"
+              "var turns = 0, id = setInterval(function (o, step) {"
+              "  o.n += step; if (++turns === 2) { clearInterval(id); seen.push(o.n); }"
+              "}, 0, { n: 1 }, 10);"
+              "clearTimeout(setTimeout(function (a) { seen.push(a); }, 0, 'cleared'));");
+    // The arguments are held by the timer alone while it waits
+    Zepra::Runtime::CellHeap::current().collect();
+    // Reuses freed cells. Kept short: sanitizer builds are slow and scripts have a time limit
+    page.eval("for (var i = 0, junk; i < 5000; i++) junk = { i: i, s: 'junk' + i }; 0");
+    for (int i = 0; i < 5; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        page.script->processTimers();
+    }
+    EXPECT_EQ(page.eval("seen.join()"), "0,xyundefined3,21");
 }
 
 // One Chrome-compatible User-Agent ending in Zepra's name (beta plan Step 2.1)
@@ -2234,6 +2256,56 @@ TEST(DomWrapperGC, MinorCollectionsKeepTheWrappersOfAHeldTree) {
     page.script->releaseDetachedNodes();
     EXPECT_EQ(page.eval("top1.firstChild.firstChild.tag"), "young");
     EXPECT_EQ(page.eval("leaf.parentNode.parentNode ? leaf.parentNode.parentNode.tag : 'owner lost'"), "new owner");
+}
+
+// An old wrapper keeps its mark bit during a major: that alone must not make
+// a dropped tree a root (it would never be freed)
+TEST(DomWrapperGC, AMajorFreesOldTreesNothingHolds) {
+    if (!CellHeap::current().freeingEnabled() || CellHeap::verifyMode()) GTEST_SKIP();
+    Page page(kPage);
+    page.eval("var tree = document.createElement('div'); tree.innerHTML = '<i><b>x</b></i>';"
+              "var inner = tree.firstChild.firstChild;");
+    CellHeap::current().collect(CellHeap::Kind::Major);   // old now
+    const GCCell* treeCell = globalCell(page, "tree");
+    const GCCell* innerCell = globalCell(page, "inner");
+    page.eval("tree = null; inner = null;");
+    CellHeap::current().collect(CellHeap::Kind::Major);
+    EXPECT_FALSE(CellHeap::current().contains(treeCell));
+    EXPECT_FALSE(CellHeap::current().contains(innerCell));
+    page.script->releaseDetachedNodes();
+}
+
+// The DOM moves nodes between trees while a major marks in steps, with no
+// write barrier: the final step follows the trees again
+TEST(DomWrapperGC, TreesThatChangeDuringAMajorInSteps) {
+    CellHeap& heap = CellHeap::current();
+    if (!heap.freeingEnabled() || CellHeap::verifyMode() || CellHeap::stressInterval() != 0) GTEST_SKIP();
+    Page page(kPage);
+    const bool check = heap.checkEnabled();
+    const bool incremental = heap.incrementalEnabled();
+    heap.setCheckEnabled(true);
+    heap.setIncrementalEnabled(true);
+    heap.setMajorStepsAtBoundaries(false);
+    page.eval("var owner = document.createElement('section'); owner.tag = 'owner';"
+              "var from = document.createElement('div'); from.innerHTML = '<u><s>y</s></u>';"
+              "from.firstChild.tag = 'moved'; from.firstChild.firstChild.tag = 'leaf';"
+              "var leaf = from.firstChild.firstChild;"
+              "var other = document.createElement('p'); other.tag = 'new owner';");
+    heap.collect(CellHeap::Kind::Major);   // all old
+    ASSERT_TRUE(heap.startMajor());
+    while (!heap.markSome(1000)) {}
+    // Only trees keep these now: `moved` through owner, `new owner` through leaf
+    page.eval("owner.appendChild(from.firstChild); from = null; leaf = null;"
+              "(function () { var t = document.createElement('div'); t.innerHTML = '<em></em>';"
+              "  other.appendChild(t.firstChild); })(); var em = other.firstChild; other = null;");
+    CellHeap::Collection major = heap.finishMajor();
+    EXPECT_GT(major.steps, 0u);
+    page.script->releaseDetachedNodes();
+    EXPECT_EQ(page.eval("owner.firstChild.tag + ' ' + owner.firstChild.firstChild.tag + ' ' + em.parentNode.tag"),
+              "moved leaf new owner");
+    heap.setMajorStepsAtBoundaries(true);
+    heap.setIncrementalEnabled(incremental);
+    heap.setCheckEnabled(check);
 }
 
 // Destructors may run in slices after the collection (deferFinalize): a node

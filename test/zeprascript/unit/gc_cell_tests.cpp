@@ -12,6 +12,7 @@
 #include "runtime/execution/global_object.hpp"
 #include "runtime/execution/vm.hpp"
 #include "builtins/set.hpp"
+#include "builtins/typed_array.hpp"
 #include "builtins/weakmap.hpp"
 #include "runtime/objects/function.hpp"
 #include "heap/heap.hpp"
@@ -509,6 +510,83 @@ TEST_F(GCCellScript, ShortLivedCellsAreFreedBetweenTasks) {
     // tasks until 1.4e2
     EXPECT_LT(heap.peakBytes() - start, heap.triggerBytes() + (32u << 20))
         << "peak " << (heap.peakBytes() >> 20) << " MB from " << (start >> 20) << " MB";
+}
+
+// What a cell owns outside itself counts from when it is made until it is
+// freed: a string's text, also when a rope builds it later, its cached UTF-16
+// form, and an array buffer's data
+TEST(GCFreeing, OwnedTextAndDataCountAsAllocated) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    delete new String("warm-up");
+    heap.collect();
+    const size_t start = heap.bytes();
+    constexpr size_t kText = 1000000;
+    constexpr size_t kSlack = 4096;  // cells, terminators
+    auto expectAdded = [&, last = start](size_t bytes, const char* what) mutable {
+        EXPECT_GE(heap.bytes(), last + bytes) << what;
+        EXPECT_LE(heap.bytes(), last + bytes + kSlack) << what;
+        EXPECT_EQ(heap.bytes() - start, heap.allocatedSinceCollection()) << what;
+        EXPECT_EQ(heap.bytes() - start, heap.allocatedSinceMajor()) << what;
+        last = heap.bytes();
+    };
+
+    new String("short");  // inside the cell
+    expectAdded(0, "a short string");
+    auto* ascii = new String(std::string(kText, 'a'));
+    expectAdded(kText, "a flat string");
+    std::string text(kText / 2, 'b');
+    text.replace(text.size() - 2, 2, "\xC3\xA9");  // in place: it stays as large
+    auto* accented = new String(std::move(text));
+    expectAdded(kText / 2, "a non-ASCII string");
+
+    String* rope = String::concatenate(ascii, accented);
+    expectAdded(0, "a rope");
+    rope->value();
+    expectAdded(kText + kText / 2, "its text");
+    rope->utf16();
+    expectAdded(2 * (kText + kText / 2), "its UTF-16 form");
+    rope->value();
+    rope->utf16();
+    expectAdded(0, "reading them again");
+
+    String byValue(std::string(kText, 'c'));  // no heap knows it
+    expectAdded(0, "a string by value");
+    new Zepra::Builtins::ArrayBufferObject(kText);
+    expectAdded(kText, "an array buffer");
+
+    // A cell its owner destroys takes them away too
+    size_t before = heap.bytes();
+    delete new String(std::string(kText, 'd'));
+    EXPECT_EQ(heap.bytes(), before);
+
+    const size_t counted = heap.bytes() - start;
+    EXPECT_EQ(heap.collect(CellHeap::Kind::Minor).sweptBytes, counted);
+    EXPECT_EQ(heap.bytes(), start);
+}
+
+// A task that makes and drops large strings collects at its safepoints: 720 MB
+// of text in about 4,000 cells
+TEST_F(GCCellScript, LargeDroppedStringsBringCollections) {
+    if (CellHeap::verifyMode() || !CellHeap::current().freeingEnabled()) GTEST_SKIP();
+    CellHeap& heap = CellHeap::current();
+    if (!heap.safepointsEnabled()) GTEST_SKIP();
+    heap.collect();
+    heap.resetPeakBytes();
+    const size_t start = heap.bytes();
+    run("var piece = 'abcdefghij'.repeat(18000), total = 0;"
+        "for (var i = 0; i < 4000; i++) { var s = piece + i; total += s.charCodeAt(180000); }");
+    EXPECT_GT(vm_.getGlobal("total").asNumber(), 0);
+    EXPECT_LT(heap.peakBytes() - start, heap.triggerBytes() + (64u << 20))
+        << "peak " << (heap.peakBytes() >> 20) << " MB from " << (start >> 20) << " MB";
+
+    // Strings that live through a few collections die old. A nursery full at
+    // every safepoint must not keep the major that frees them from its steps.
+    heap.collect();
+    heap.resetPeakBytes();
+    run("var ring = [];"
+        "for (var i = 0; i < 12000; i++) { var s = piece + i; total += s.charCodeAt(5); ring[i % 100] = s; }");
+    EXPECT_LT(heap.peakBytes() - start, 400u << 20) << "of 2 GB made, 18 MB live";
 }
 
 // =============================================================================
@@ -1056,6 +1134,46 @@ TEST_F(GCCellScript, TypeofMakesNoCells) {
     EXPECT_LT(heap.allocatedTotal() - made, 4096u) << "typeof made cells";
 }
 
+// The whole text a replacer callback gets, and exec()'s and match()'s `input`, are
+// the string itself: nothing is collected while replace() runs, so a copy per match
+// held matches x text (BBC News: 1.5 GB for one ad response)
+TEST_F(GCCellScript, ReplaceAndExecShareTheirInput) {
+    std::unordered_set<const Object*> seen;
+    size_t calls = 0;
+    vm_.setGlobal("see", Value::object(new Function("see", [&](const FunctionCallInfo& info) {
+        ++calls;
+        seen.insert(info.argument(0).asObject());
+        return Value::undefined();
+    }, 1)));
+    run("var text = 'a-b,'.repeat(500);");
+    const Value text = vm_.getGlobal("text");
+    ASSERT_TRUE(text.isString());
+    const std::pair<const char*, size_t> scripts[] = {
+        {"r = text.replace(/a/g, function (m, i, s) { see(s); return 'x'; });", 500},
+        {"r = text.replace(/(b)(,)/g, function (m, p, q, i, s) { see(s); return q; });", 500},
+        {"r = text.replace(/a/, function (m, i, s) { see(s); return 'x'; });", 1},
+        {"r = text.replace('b', function (m, i, s) { see(s); return 'x'; });", 1},
+        {"r = text.replaceAll('b', function (m, i, s) { see(s); return 'x'; });", 500},
+        {"for (var re = /b/g, m; m = re.exec(text);) see(m.input);", 500},
+        {"see(text.match(/b/).input); for (var m of text.matchAll(/b/g)) see(m.input);", 501},
+    };
+    run("var r;");
+    for (const auto& [script, expected] : scripts) {
+        seen.clear();
+        calls = 0;
+        run(script);
+        EXPECT_EQ(calls, expected) << script;
+        EXPECT_EQ(seen.size(), 1u) << script;
+        EXPECT_TRUE(seen.count(text.asObject())) << script;
+    }
+    // A String object and other `this` values still arrive as primitive strings
+    run("var kinds = [];"
+        "r = new String('aa').replace(/a/g, function (m, i, s) { kinds.push(typeof s + s + i); return i; })"
+        " + '|' + String.prototype.replace.call(101, /1/g, function (m, i, s) { kinds.push(typeof s + s + i); return 'x'; })"
+        " + '|' + /b/.exec({ toString: function () { return 'abc'; } }).input + '|' + kinds.join();");
+    EXPECT_EQ(vm_.getGlobal("r").toString(), "01|x0x|abc|stringaa0,stringaa1,string1010,string1012");
+}
+
 // =============================================================================
 // Promises, async functions and generators are collectable (step 1.4g)
 // =============================================================================
@@ -1164,3 +1282,291 @@ TEST_F(GCCellScript, AnIdleHostFreesALiveSetThePageDropped) {
     // Right after it, nothing new to free
     EXPECT_FALSE(heap.collectWhenIdle());
 }
+
+// =============================================================================
+// Majors that mark in steps (heap.hpp, "Marking in steps")
+// =============================================================================
+
+namespace gctest {
+
+// Check mode on, and a major that only the test steps: boundaries leave it alone
+struct SteppedHeap : CheckedHeap {
+    bool incremental = heap.incrementalEnabled();
+    SteppedHeap() {
+        heap.setIncrementalEnabled(true);
+        heap.setMajorStepsAtBoundaries(false);
+    }
+    ~SteppedHeap() {
+        heap.collect(CellHeap::Kind::Major);  // drops a major the test left in progress
+        heap.setMajorStepsAtBoundaries(true);
+        heap.setIncrementalEnabled(incremental);
+    }
+    // Marks everything the roots reach now, short of the final step
+    void markAll() {
+        ASSERT_TRUE(heap.startMajor());
+        while (!heap.markSome(1000)) {}
+        ASSERT_TRUE(heap.majorInProgress());
+    }
+};
+
+inline bool steppedMajorsRun() {
+    return !CellHeap::verifyMode() && CellHeap::stressInterval() == 0 &&
+           CellHeap::current().freeingEnabled();
+}
+
+} // namespace gctest
+
+using gctest::SteppedHeap;
+
+// An old cell the major has not reached, stored into a cell it has traced,
+// survives: the barrier marks it. Check mode aborts in finishMajor if a
+// store path misses the barrier.
+TEST_F(GCCellScript, StoresDuringAMajorInStepsKeepTheirTargets) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    SteppedHeap stepped;
+    CellHeap& heap = stepped.heap;
+    run("var o = {}; var a = []; var m = new Map(); var wm = new WeakMap(); var key = {};"
+        "var f = (function () { var c = null; return function (x) { if (x) c = x; return c; }; })();"
+        "var settle; var p = new Promise(function (resolve) { settle = resolve; });"
+        "var waiting = new Promise(function () {}); var got = null;"
+        "var t = [{v: 1}, {v: 2}, {v: 3}, {v: 4}, {v: 5}, function (x) { got = x; }, {v: 7}];");
+    heap.collect(CellHeap::Kind::Major);  // all of them old
+    // Only C++ holds the targets while the major marks: it does not reach them
+    std::vector<Value> targets;
+    Object* list = vm_.getGlobal("t").asObject();
+    for (uint32_t i = 0; i < 7; ++i) targets.push_back(list->get(i));
+    run("t = null;");
+    stepped.markAll();
+
+    for (uint32_t i = 0; i < 7; ++i) vm_.setGlobal("t" + std::to_string(i), targets[i]);
+    run("o.k = t0; a.push(t1); m.set('k', t2); f(t3); settle(t4); waiting.then(t5); wm.set(key, t6);"
+        "t0 = t1 = t2 = t3 = t4 = t5 = t6 = null;");
+    EXPECT_TRUE(heap.majorInProgress());
+
+    CellHeap::Collection major = heap.finishMajor();
+    EXPECT_EQ(major.kind, CellHeap::Kind::Major);
+    EXPECT_GT(major.steps, 0u);
+    run("var settled = 0; p.then(function (x) { settled = x.v; });");
+    run("var sum = o.k.v + a[0].v + m.get('k').v + f().v + settled + wm.get(key).v"
+        " + (typeof waiting);");
+    EXPECT_EQ(vm_.getGlobal("sum").toString(), "22object");
+    // The same again after a major in one pause: nothing was left half marked
+    heap.collect(CellHeap::Kind::Major);
+    run("sum = o.k.v + a[0].v + m.get('k').v + f().v + wm.get(key).v;");
+    EXPECT_EQ(vm_.getGlobal("sum").asNumber(), 17);
+}
+
+// A WeakMap traced by a step: its entries are settled in the final step
+TEST_F(GCCellScript, WeakMapEntriesSurviveAMajorInSteps) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    SteppedHeap stepped;
+    CellHeap& heap = stepped.heap;
+    run("var wm = new WeakMap(); var kept = {}; var dropped = {};"
+        "wm.set(kept, {v: 41}); wm.set(dropped, {v: 1});");
+    heap.collect(CellHeap::Kind::Major);
+    run("dropped = null;");
+    stepped.markAll();
+    heap.finishMajor();
+    run("var v = wm.get(kept).v + 1;");
+    EXPECT_EQ(vm_.getGlobal("v").asNumber(), 42);
+}
+
+TEST(GCMajorInSteps, TheBarrierMarksAnOldTarget) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    SteppedHeap stepped;
+    CellHeap& heap = stepped.heap;
+    Finalized::reset();
+    GCRoot<Finalized> holder(new Finalized());
+    auto* target = new Finalized();
+    auto* garbage = new Finalized();
+    {
+        GCRoot<Finalized> a(target), b(garbage);
+        heap.collect(CellHeap::Kind::Minor);  // all three old
+    }
+    stepped.markAll();  // the holder is traced; nothing reaches the other two
+
+    holder->peer = target;
+    holder->gcWrite(target);
+    CellHeap::Collection major = heap.finishMajor();
+    EXPECT_GT(major.steps, 0u);
+    EXPECT_FALSE(heap.majorInProgress());
+    EXPECT_FALSE(Finalized::wasDestroyed(target));
+    EXPECT_TRUE(Finalized::wasDestroyed(garbage));
+
+    // Dropped again, the next major frees it
+    holder->peer = nullptr;
+    stepped.markAll();
+    heap.finishMajor();
+    EXPECT_TRUE(Finalized::wasDestroyed(target));
+}
+
+// The mutation check: the same store without the barrier is caught by check
+// mode in the final step
+using GCMajorInStepsDeathTest = ::testing::Test;
+TEST_F(GCMajorInStepsDeathTest, AStoreWithoutTheBarrierIsCaught) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH({
+        SteppedHeap stepped;
+        GCRoot<Finalized> holder(new Finalized());
+        auto* target = new Finalized();
+        {
+            GCRoot<Finalized> a(target);
+            stepped.heap.collect(CellHeap::Kind::Minor);
+        }
+        stepped.markAll();
+        holder->peer = target;  // no gcWrite()
+        stepped.heap.finishMajor();
+    }, "a gctest::Finalized held by a gctest::Finalized was not marked: a write barrier is missing");
+}
+
+// Minor collections go on while a major marks in steps: they free young
+// garbage, and what they make old the major still traces
+TEST(GCMajorInSteps, AMinorCollectionInTheMiddle) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    SteppedHeap stepped;
+    CellHeap& heap = stepped.heap;
+    Finalized::reset();
+    GCRoot<Finalized> holder(new Finalized());
+    auto* oldGarbage = new Finalized();
+    auto* hidden = new Finalized();  // old; soon held by a young cell only
+    {
+        GCRoot<Finalized> a(oldGarbage), b(hidden);
+        heap.collect(CellHeap::Kind::Minor);
+    }
+    stepped.markAll();
+
+    auto* young = new Finalized();
+    young->peer = hidden;  // a store into a young cell needs no barrier
+    holder->peer = young;
+    holder->gcWrite(young);
+    auto* youngGarbage = new Finalized();
+
+    CellHeap::Collection minor = heap.collect(CellHeap::Kind::Minor);
+    EXPECT_EQ(minor.kind, CellHeap::Kind::Minor);
+    EXPECT_TRUE(heap.majorInProgress());
+    EXPECT_TRUE(Finalized::wasDestroyed(youngGarbage));
+    EXPECT_FALSE(Finalized::wasDestroyed(young));
+    EXPECT_TRUE(young->isGCOld());
+    EXPECT_FALSE(Finalized::wasDestroyed(oldGarbage));  // old: the major's to free
+
+    Finalized::reset();  // a new cell may take a freed one's address
+    // A young cell made after the minor, held by the cell it made old
+    auto* younger = new Finalized();
+    young->peer = younger;
+    young->gcWrite(younger);
+    younger->peer = hidden;
+
+    while (!heap.markSome(1000)) {}
+    CellHeap::Collection major = heap.finishMajor();
+    EXPECT_EQ(major.kind, CellHeap::Kind::Major);
+    EXPECT_TRUE(Finalized::wasDestroyed(oldGarbage));
+    EXPECT_FALSE(Finalized::wasDestroyed(young));
+    EXPECT_FALSE(Finalized::wasDestroyed(younger));
+    EXPECT_FALSE(Finalized::wasDestroyed(hidden));
+    EXPECT_EQ(hidden->mark, 0x5EED);
+}
+
+// A realm that closes drops the marking done so far (its cells may be marked
+// or queued), and the closed-realm collection, in steps too, frees its cells
+TEST(GCMajorInSteps, ARealmClosedInTheMiddle) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    SteppedHeap stepped;
+    CellHeap& heap = stepped.heap;
+    Finalized::reset();
+    GCRoot<Finalized> kept(new Finalized());
+    Finalized* ofRealm = nullptr;
+    const size_t dropped = heap.abandonedMajors();
+    {
+        VM realm(nullptr);
+        ofRealm = new Finalized();
+        for (int i = 0; i < 2000; ++i) {
+            auto* next = new Finalized();
+            next->peer = ofRealm;
+            ofRealm = next;
+        }
+        realm.setGlobal("chain", Value::object(ofRealm));
+        heap.collect(CellHeap::Kind::Major);
+        ASSERT_TRUE(heap.startMajor());
+        heap.markSome(0);  // the realm's roots are traced, its chain is queued
+        ASSERT_TRUE(heap.majorInProgress());
+    }
+    EXPECT_FALSE(heap.majorInProgress());
+    EXPECT_EQ(heap.abandonedMajors(), dropped + 1);
+    EXPECT_TRUE(heap.hasClosedRealm());
+
+    size_t calls = 0;
+    while (!heap.collectClosedRealms(0.01)) ++calls;
+    EXPECT_GT(calls, 1u);
+    EXPECT_FALSE(heap.hasClosedRealm());
+    EXPECT_FALSE(heap.majorInProgress());
+    EXPECT_TRUE(Finalized::wasDestroyed(ofRealm));
+    EXPECT_FALSE(Finalized::wasDestroyed(kept.get()));
+}
+
+// A queued cell its owner destroys is skipped when the worklist gets to it
+TEST(GCMajorInSteps, AQueuedCellItsOwnerDestroys) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    SteppedHeap stepped;
+    CellHeap& heap = stepped.heap;
+    GCRoot<Finalized> holder(new Finalized());
+    auto* owned = new Finalized();
+    {
+        GCRoot<Finalized> a(owned);
+        heap.collect(CellHeap::Kind::Minor);
+    }
+    ASSERT_TRUE(heap.startMajor());
+    holder->peer = owned;
+    holder->gcWrite(owned);  // queued by the barrier
+    holder->peer = nullptr;
+    delete owned;
+    auto* reused = new Finalized();  // may take the same address
+    holder->peer = reused;
+    holder->gcWrite(reused);
+    while (!heap.markSome(1000)) {}
+    heap.finishMajor();
+    EXPECT_EQ(holder->peer->mark, 0x5EED);
+}
+
+// Boundaries start a major once the trigger is reached, mark a slice at the
+// boundaries that follow, and finish it; ZEPRA_GC_INCREMENTAL=0 marks in one pause
+TEST_F(GCCellScript, BoundariesRunAMajorInSteps) {
+    if (!gctest::steppedMajorsRun()) GTEST_SKIP();
+    CheckedHeap checked;
+    CellHeap& heap = checked.heap;
+    const bool incremental = heap.incrementalEnabled();
+    heap.setCheckEnabled(false);  // a full mark of 400k cells after every minor
+    run("var live = []; for (var i = 0; i < 400000; i++) live.push({id: i});");
+    heap.collect(CellHeap::Kind::Major);
+    const size_t liveBytes = heap.bytes();
+
+    auto churn = [&](size_t majors) {
+        const size_t before = heap.collections();
+        size_t seen = 0;
+        // Small tasks of garbage until `majors` majors have finished
+        for (int task = 0; task < 200000 && seen < majors; ++task) {
+            const size_t sinceMajor = heap.allocatedSinceMajor();
+            run("var junk = []; for (var j = 0; j < 2000; j++) junk.push({j: j}); junk = null;");
+            if (heap.allocatedSinceMajor() < sinceMajor && !heap.majorInProgress()) ++seen;
+        }
+        EXPECT_EQ(seen, majors);
+        return heap.collections() - before;
+    };
+
+    heap.setIncrementalEnabled(true);
+    const size_t steps = heap.markSteps();
+    churn(2);
+    EXPECT_GT(heap.markSteps(), steps + 2) << "the majors marked in one pause";
+    EXPECT_LT(heap.bytes(), liveBytes * 3);
+
+    heap.setIncrementalEnabled(false);
+    const size_t stepsOff = heap.markSteps();
+    churn(2);
+    EXPECT_EQ(heap.markSteps(), stepsOff);
+    EXPECT_FALSE(heap.majorInProgress());
+
+    heap.setIncrementalEnabled(incremental);
+    run("var total = 0; for (var i = 0; i < live.length; i += 1000) total += live[i].id;");
+    EXPECT_EQ(vm_.getGlobal("total").asNumber(), 79800000);
+}
+

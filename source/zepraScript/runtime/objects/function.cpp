@@ -98,30 +98,113 @@ Function* Function::instantiateClosure() const {
     return closure;
 }
 
-const std::vector<std::string>& Function::localNames() const {
-    static const std::vector<std::string> none;
-    return code_->debugNames ? code_->debugNames->locals : none;
-}
-
-const std::vector<std::string>& Function::paramNames() const {
-    static const std::vector<std::string> none;
-    return code_->debugNames ? code_->debugNames->params : none;
-}
-
 void Function::adoptCompiledBody(const Function& compiled) {
     // Written to the shared code, not own(): the closures made before the
     // first call share it, and each would otherwise compile its own copy
     Code& code = *code_;
     code.chunk = compiled.code_->chunk;
-    code.debugNames = compiled.code_->debugNames;
-    code.lazy.reset();
+    unlistFlushable(compiled.code_.get());   // the log would count the body twice
+    code.idleMajors = 0;
+    // With flushing the record stays: the body may go back to it
+    if (code.chunk && Bytecode::keepsLazyRecords()) {
+        listFlushable(&code);
+    } else {
+        code.lazy.reset();
+    }
     // Old closures of it now hold the body's new constants, through code
     // they share: the next collection keeps them (and makes them old)
     if (code.chunk) CellHeap::current().keepUntilOld(code.chunk->constants());
 }
 
-void Function::setDebugNames(std::vector<std::string> params, std::vector<std::string> locals) {
-    own().debugNames = std::make_shared<const DebugNames>(DebugNames{std::move(params), std::move(locals)});
+Function::Code& Function::ownCopy() {
+    code_ = std::make_shared<Code>(*code_);
+    if (code_->chunk && code_->lazy && Bytecode::keepsLazyRecords()) listFlushable(code_.get());
+    return *code_;
+}
+
+// The flushable bodies of this thread (each thread has its own heap and
+// its own functions). A plain pointer: nothing to destroy at thread exit,
+// when functions may outlive it.
+Function::Code*& Function::flushableHead() {
+    static thread_local Code* head = nullptr;
+    return head;
+}
+
+void Function::listFlushable(Code* code) {
+    if (code->flushLink.listed) return;
+    Code*& head = flushableHead();
+    code->flushLink.prev = nullptr;
+    code->flushLink.next = head;
+    if (head) head->flushLink.prev = code;
+    head = code;
+    code->flushLink.listed = true;
+    Bytecode::watchMajorCollections();
+}
+
+void Function::unlistFlushable(Code* code) {
+    FlushLink& link = code->flushLink;
+    if (!link.listed) return;
+    if (link.prev) link.prev->flushLink.next = link.next;
+    else if (flushableHead() == code) flushableHead() = link.next;
+    if (link.next) link.next->flushLink.prev = link.prev;
+    link.prev = link.next = nullptr;
+    link.listed = false;
+}
+
+Function::FlushStats Function::ageBodies(unsigned limit, bool flush) {
+    limit = std::max(limit, 2u);
+    FlushStats stats;
+    const bool log = Bytecode::flushLogEnabled();
+    if (log) CellHeap::current().finalizeAll();   // count no body whose function is dead
+    for (Code* code = flushableHead(); code;) {
+        Code* next = code->flushLink.next;
+        size_t bytes = log ? code->chunk->memoryBytes() : 0;   // only the log shows sizes
+        if (log) {
+            size_t held = 0;
+            for (const Value& value : code->chunk->constants()) {
+                if (value.isString()) held += sizeof(String) + static_cast<String*>(value.asObject())->value().capacity();
+                else if (value.isObject()) held += sizeof(Function) + sizeof(Code);
+            }
+            stats.constantBytes += held;
+            if (code->idleMajors >= 3) stats.constantIdle4Bytes += held;   // 4 with this one
+        }
+        if (!code->lazy) {
+            const int large = code->sourceEnd - code->sourceStart >= 128;
+            if (code->idleMajors < UINT8_MAX) ++code->idleMajors;
+            ++stats.eager[large];
+            stats.eagerBytes[large] += bytes;
+            if (code->idleMajors >= 4) {
+                ++stats.eagerIdle4[large];
+                stats.eagerIdle4Bytes[large] += bytes;
+            }
+            code = next;
+            continue;
+        }
+        ++stats.bodies;
+        stats.bytes += bytes;
+        if (code->idleMajors < UINT8_MAX) ++code->idleMajors;
+        const unsigned age = std::min<unsigned>(code->idleMajors, FlushStats::kAges) - 1;
+        ++stats.byAge[age];
+        stats.bytesByAge[age] += bytes;
+        if (flush && code->idleMajors >= limit) {
+            // No frame runs it (noteFrame). Its constants are freed by the
+            // next major collection; closures made from them keep their own code
+            unlistFlushable(code);
+            code->chunk.reset();
+            code->flushedBefore = true;
+            ++stats.flushed;
+            stats.flushedBytes += bytes;
+        }
+        code = next;
+    }
+    return stats;
+}
+
+void Function::setBytecodeChunk(std::shared_ptr<const Bytecode::BytecodeChunk> chunk) {
+    Code& code = own();
+    code.chunk = std::move(chunk);
+    // Without a record it is listed only to be counted
+    if (code.chunk && (code.lazy ? Bytecode::keepsLazyRecords() : Bytecode::flushLogEnabled())) listFlushable(&code);
 }
 
 // =============================================================================

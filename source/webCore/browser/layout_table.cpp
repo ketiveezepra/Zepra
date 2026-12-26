@@ -339,6 +339,55 @@ void invalidateIntrinsicWidths() {
     s_intrinsicEpoch++;
 }
 
+// The widths of a block's lines, unwrapped: inline content goes on the line
+// until a <br>, a preserved newline or a block ends it
+struct LineWidths {
+    float line = 0, widest = 0;
+    void end() { widest = std::max(widest, line); line = 0; }
+};
+
+static void addInline(const LayoutBox& child, LineWidths& w) {
+    if (child.lineBreak == 1) { w.end(); return; }
+    const float margins = child.marginLeft + child.marginRight;
+    const bool plain = child.type == LayoutType::Inline && !child.isImage && !child.isInput && !child.isSelect &&
+                       !child.inlineLevel && !child.floatType;
+    if (plain && child.children.empty()) {
+        for (size_t i = 0;;) {
+            const size_t end = std::min(child.text.find('\n', i), child.text.size());
+            if (end > i) w.line += textRunWidth(child, i, end, w.line);
+            if (end == child.text.size()) break;
+            w.end();
+            i = end + 1;
+        }
+        w.line += margins;
+        return;
+    }
+    if (!plain) {
+        float cmin, cmax;
+        intrinsicWidths(child, cmin, cmax);
+        w.line += cmax + margins;
+        return;
+    }
+    w.line += child.marginLeft + child.borderLeft + child.paddingLeft;
+    const LayoutBox* prev = nullptr;
+    for (const LayoutBox& inner : child.children) {
+        if (inner.type == LayoutType::None || inner.positionType == 2 || inner.positionType == 3) continue;
+        if (isBlockLevel(inner.type) && !inner.inlineLevel && !inner.floatType) {
+            float cmin, cmax;
+            intrinsicWidths(inner, cmin, cmax);
+            w.end();
+            w.line = cmax + inner.marginLeft + inner.marginRight;
+            w.end();
+            prev = nullptr;
+            continue;
+        }
+        if (prev && w.line > 0) w.line += inlineSpacing(*prev, inner);
+        addInline(inner, w);
+        prev = &inner;
+    }
+    w.line += child.marginRight + child.borderRight + child.paddingRight;
+}
+
 void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
     int key = (int)layoutViewportWidth() + s_intrinsicEpoch * 65536;
     if (box.intrinsicKey == key) {
@@ -359,20 +408,27 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
         float h;
         imageSize(box, 0, minW, h);
         maxW = minW;
+        // Compressible (CSS Sizing 3 §5.2.2): a percentage width or max-width
+        // lets it shrink with its container, so it does not hold that open
+        if (box.cssWidth.isPercent() || box.cssMaxWidth.isPercent()) minW = edges;
     } else if (box.isInput || box.isSelect) {
         float w = fixedBorderBoxWidth(box, box.cssWidth);
         minW = maxW = w < 0 ? box.width : w;
     } else if (box.children.empty()) {
-        float forced = widestForcedLine(box);
-        float textW = box.text.empty() ? 0 : forced > 0 ? forced : measureTextWidth(box.text, box.fontSize, &box);
+        float textW = 0;
+        for (size_t i = 0; i < box.text.size();) {
+            const size_t end = std::min(box.text.find('\n', i), box.text.size());
+            textW = std::max(textW, textRunWidth(box, i, end, 0));
+            i = end + 1;
+        }
         // Inline-level leaves are exactly as wide as their text in layoutBlock;
         // a run that can wrap is at least as wide as its widest word
         float wordW = textW;
-        if (!box.noWrap && box.text.find(' ') != std::string::npos) {
+        if (!box.noWrap && box.text.find_first_of(" \t") != std::string::npos) {
             wordW = 0;
             size_t i = 0;
             while (i <= box.text.size()) {
-                size_t end = std::min(box.text.find_first_of(" \n", i), box.text.size());
+                size_t end = std::min(box.text.find_first_of(" \t\n", i), box.text.size());
                 if (end > i) wordW = std::max(wordW, measureTextWidth(box.text.substr(i, end - i), box.fontSize, &box));
                 i = end + 1;
             }
@@ -389,29 +445,36 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
         minW += edges;
         maxW += edges;
     } else {
-        float line = 0;
+        LineWidths lines;
+        // text-indent moves the first line in, when the box starts with one
+        float indent = box.textIndent.isSet() && !box.textIndent.isPercent()
+            ? box.textIndent.resolve(0, box.fontSize, layoutViewportWidth(), layoutViewportHeight()) : 0;
+        bool first = true;
         const LayoutBox* prev = nullptr;  // the inline before, on this line
         for (const auto& child : box.children) {
             if (child.type == LayoutType::None || child.positionType == 2 || child.positionType == 3) continue;
             float cmin, cmax;
             intrinsicWidths(child, cmin, cmax);
             float m = child.marginLeft + child.marginRight;
-            minW = std::max(minW, cmin + m);
-            if (isBlockLevel(child.type) && !child.inlineLevel && child.floatType == 0) {
-                maxW = std::max(maxW, line);
-                if (box.noWrap) minW = std::max(minW, line);
-                line = 0;
+            const bool block = isBlockLevel(child.type) && !child.inlineLevel && child.floatType == 0;
+            minW = std::max(minW, cmin + m + (first && !block ? indent : 0));
+            if (block) {
+                lines.end();
                 prev = nullptr;
                 maxW = std::max(maxW, cmax + m);
             } else {
+                if (first) lines.line = indent;
                 // The same spacing layoutBlock puts between inline boxes
-                line += (prev ? inlineSpacing(*prev, child) : 0) + cmax + m;
+                if (prev && lines.line != 0) lines.line += inlineSpacing(*prev, child);
+                addInline(child, lines);
                 prev = &child;
             }
+            first = false;
         }
-        maxW = std::max(maxW, line);
+        lines.end();
+        maxW = std::max(maxW, lines.widest);
         // white-space: nowrap never breaks the line, so it is its own minimum
-        if (box.noWrap) minW = std::max(minW, line);
+        if (box.noWrap) minW = std::max(minW, lines.widest);
         minW += edges;
         maxW += edges;
     }

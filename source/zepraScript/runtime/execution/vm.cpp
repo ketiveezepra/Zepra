@@ -23,6 +23,7 @@
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/handles/module_loader.hpp"
 #include "bytecode/bytecode_generator.hpp"
+#include "debugger/debugger.hpp"
 #include "frontend/source_code.hpp"
 #include "frontend/lexer.hpp"
 #include "frontend/parser.hpp"
@@ -238,7 +239,7 @@ void populateFunctionPrototype(Object* p) {
 // values it holds are also stored as properties so a collector sees them.
 class IteratorState : public Object {
 public:
-    enum class Kind { Indexed, String, Protocol };
+    enum class Kind { Indexed, String, Protocol, Async };   // Async: of a for await, stepped by its opcodes
 
     IteratorState(Kind kind, Value source) : kind_(kind), source_(source) {
         set(" source", source);
@@ -270,12 +271,23 @@ public:
     }
 };
 
+// A sync iterator as for await and an async yield* use it: its methods answer
+// with promises of the awaited values (ECMA-262 27.1.6). Scripts never see it.
+class AsyncFromSyncIterator : public Object {
+public:
+    explicit AsyncFromSyncIterator(IteratorState* iterator) : iterator_(iterator) {}
+
+    IteratorState* const iterator_;
+
+    void trace(Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(iterator_);
+    }
+};
+
 } // namespace
 
 VM::VM(Context* context) : context_(context), jit_(this) {
-    stack_.reserve(ZEPRA_MAX_CALL_STACK_DEPTH * 256);
-    heapStack_.reserve(HEAP_STACK_PREALLOC);
-    
     // Register JS spec globals so they're always available
     setGlobal("undefined", Value::undefined());
     setGlobal("NaN", Value::number(std::nan("")));
@@ -283,6 +295,7 @@ VM::VM(Context* context) : context_(context), jit_(this) {
 }
 
 VM::~VM() {
+    if (debugger_) debugger_->detach();
     globals_.clear();
     // Its objects stay until the host's next collectClosedRealms()
     CellHeap::current().realmClosed();
@@ -385,6 +398,7 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
     // Restore previous VM
     currentVM_ = previousVM;
 
+    releaseIdleStack();
     return result;
 }
 
@@ -406,8 +420,9 @@ void VM::run() {
     ++runDepth_;
     struct RunDepthGuard {
         size_t& depth;
-        ~RunDepthGuard() { --depth; }
-    } runDepthGuard{runDepth_};
+        Debug::Debugger* const& debugger;
+        ~RunDepthGuard() { if (--depth == 0 && debugger) debugger->onRunEnded(); }
+    } runDepthGuard{runDepth_, debugger_};
 
     // A resumed generator or async function continues by throwing
     if (pendingResumeThrow_) {
@@ -417,12 +432,13 @@ void VM::run() {
 
     // Calls switch chunk_, so the end is checked against the current chunk
     while (__builtin_expect(ip_ < chunk_->code().size(), 1)) {
-        if (__builtin_expect(isYielding_ || terminationRequested_ || safepointDue_, 0)) {
+        if (__builtin_expect(attention_ != 0, 0)) {
             if (isYielding_ || terminationRequested_) break;
-            if (runDepth_ == safepointRunDepth_) {
+            if (safepointDue_ && runDepth_ == safepointRunDepth_) {
                 safepointDue_ = false;
                 safepoint();
             }
+            if (debuggerArmed_) debugger_->onInstruction();
         }
         
         instructionCounter_++;
@@ -632,6 +648,14 @@ void VM::declareLexicalGlobal(const std::string& name) {
     lexicalGlobals_[name] = LexicalGlobal{};
 }
 
+[[gnu::noinline]] void VM::throwUninitialized(size_t slot, bool captured) {
+    // The names are in the chunk's debug table; ip_ is past the instruction
+    const auto names = captured ? chunk_->debugTable().upvalueNames() : chunk_->debugTable().localsAt(ip_ - 1);
+    std::string name = slot < names.size() ? names[slot] : std::string();
+    if (!name.empty() && name[0] == ' ') name.erase(0, 1);   // a module's default export
+    throw ThrownException(makeError("ReferenceError", "Cannot access '" + name + "' before initialization"));
+}
+
 void VM::initializeLexicalGlobal(const std::string& name, const Value& value, bool isConst) {
     LexicalGlobal& binding = lexicalGlobals_[name];
     binding.value = value;
@@ -671,6 +695,23 @@ bool VM::shouldTerminate() const {
     if (resourceMonitor_ && !resourceMonitor_->checkLimits()) return true;
     return false;
 }
+
+// OP_*_CHECKED. Not inlined into dispatch(): as cases of it they made every
+// other instruction 2-6 % slower (the compiler's choice of registers)
+[[gnu::noinline]] void VM::checkedVariable(Opcode op) {
+    const size_t slot = readShort();
+    const bool captured = op == Opcode::OP_GET_UPVALUE_CHECKED || op == Opcode::OP_SET_UPVALUE_CHECKED;
+    RuntimeUpvalue* upvalue = captured && currentFrame().function ? currentFrame().function->upvalue(slot) : nullptr;
+    const Value value = !captured ? getLocal(slot) : upvalue ? upvalue->get() : Value::undefined();
+    if (value.isUninitialized()) [[unlikely]] throwUninitialized(slot, captured);
+    if (op == Opcode::OP_GET_LOCAL_CHECKED || op == Opcode::OP_GET_UPVALUE_CHECKED) push(value);
+    else if (!captured) setLocal(slot, peek());
+    else if (upvalue) upvalue->set(peek());
+}
+
+// Not inlined into dispatch(): its text buffer would make the frame that
+// every instruction sets up larger
+[[gnu::noinline]] static String* indexString(size_t index) { return new String(std::to_string(index)); }
 
 void VM::dispatch(Opcode op) {
     // Direct switch dispatch — GCC/Clang generate a jump table for dense
@@ -790,6 +831,17 @@ void VM::dispatch(Opcode op) {
             if (upvalue) upvalue->set(peek());
             break;
         }
+
+        case Opcode::OP_UNINITIALIZED:
+            push(Value::uninitialized());
+            break;
+
+        case Opcode::OP_GET_LOCAL_CHECKED:
+        case Opcode::OP_SET_LOCAL_CHECKED:
+        case Opcode::OP_GET_UPVALUE_CHECKED:
+        case Opcode::OP_SET_UPVALUE_CHECKED:
+            checkedVariable(op);
+            break;
 
         case Opcode::OP_GET_PROPERTY: {
             const std::string& name = constantString(readShort());
@@ -1160,6 +1212,7 @@ void VM::dispatch(Opcode op) {
             // settles (asyncStep resumes the frame with its result)
             if (currentGenerator_ && currentGenerator_->isAsync &&
                 callDepth() == currentGenerator_->frameDepth) {
+                currentGenerator_->atAwait = true;
                 suspendGenerator(awaited);
                 break;
             }
@@ -1183,10 +1236,12 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_YIELD: {
             // yield expression in generator - suspend execution
             Value yielded = pop();
-            uint8_t delegate = readByte();  // 1 = yield*, 0 = yield
+            uint8_t delegate = readByte();  // 1 = yield*, 0 = yield, 2 = one inside an async yield*
             
             if (currentGenerator_) {
-                if (delegate) {
+                if (delegate == 2) {
+                    currentGenerator_->atDelegateYield = true;
+                } else if (delegate) {
                     // yield*: the inner iterator's values pass through until
                     // it is done; its result is the expression's value
                     Value first;
@@ -1241,6 +1296,139 @@ void VM::dispatch(Opcode op) {
             break;
         }
 
+        case Opcode::OP_INITIAL_YIELD: {
+            currentGenerator_->atInitialYield = true;
+            suspendGenerator(Value::undefined());
+            break;
+        }
+
+        case Opcode::OP_GET_ASYNC_ITERATOR: {
+            Value iterable = pop();
+            push(makeAsyncIterator(iterable));
+            break;
+        }
+
+        case Opcode::OP_ASYNC_ITERATOR_NEXT: {
+            auto* state = static_cast<IteratorState*>(pop().asObject());
+            // Done until its result says otherwise: one whose next() throws
+            // or rejects is not closed
+            state->done_ = true;
+            push(executeCallback(functionOrThrow(state->nextMethod_, "iterator.next"), state->source_, {}));
+            break;
+        }
+
+        case Opcode::OP_ASYNC_ITERATOR_DONE: {
+            const uint32_t exitOffset = readJumpOffset();
+            auto* state = static_cast<IteratorState*>(pop().asObject());
+            Value result = pop();
+            if (!result.isObject()) {
+                throw std::runtime_error("Iterator result " + describeForError(result) + " is not an object");
+            }
+            if (getProperty(result, "done").toBoolean()) {
+                ip_ += exitOffset;
+                break;
+            }
+            Value value = getProperty(result, "value");
+            state->done_ = false;
+            push(value);
+            break;
+        }
+
+        case Opcode::OP_ASYNC_ITERATOR_RETURN: {
+            auto* state = static_cast<IteratorState*>(pop().asObject());
+            Value result;
+            bool called = false;
+            if (!state->done_) {
+                state->done_ = true;
+                Value method = getProperty(state->source_, "return");
+                if (!isNullish(method)) {
+                    result = executeCallback(functionOrThrow(method, "iterator.return"), state->source_, {});
+                    called = true;
+                }
+            }
+            push(result);
+            push(Value::boolean(called));
+            break;
+        }
+
+        case Opcode::OP_CHECK_ITERATOR_RESULT: {
+            if (!peek().isObject()) {
+                throw std::runtime_error("Iterator result " + describeForError(peek()) + " is not an object");
+            }
+            break;
+        }
+
+        case Opcode::OP_ASYNC_DELEGATE_START: {
+            GeneratorFrame* frame = currentGenerator_;
+            Value iterable = pop();
+            auto* state = static_cast<IteratorState*>(makeAsyncIterator(iterable).asObject());
+            frame->delegate = state->source_;
+            frame->delegateNext = state->nextMethod_;
+            frame->delegateResume = static_cast<uint8_t>(Resume::Next);
+            if (frame->owner) {
+                frame->owner->gcWrite(frame->delegate);
+                frame->owner->gcWrite(frame->delegateNext);
+            }
+            push(Value::undefined());
+            break;
+        }
+
+        case Opcode::OP_ASYNC_DELEGATE_CALL: {
+            using Call = GeneratorFrame::DelegateCall;
+            GeneratorFrame* frame = currentGenerator_;
+            const Value inner = frame->delegate;
+            const Value received = pop();
+            const auto kind = static_cast<Resume>(frame->delegateResume);
+            if (kind == Resume::Next) {
+                frame->delegateCall = Call::Next;
+                push(executeCallback(functionOrThrow(frame->delegateNext, "iterator.next"), inner, {received}));
+                break;
+            }
+            const char* name = kind == Resume::Throw ? "throw" : "return";
+            Value method = getProperty(inner, name);
+            if (!isNullish(method)) {
+                frame->delegateCall = kind == Resume::Throw ? Call::Throw : Call::Return;
+                push(executeCallback(functionOrThrow(method, std::string("iterator.") + name), inner, {received}));
+                break;
+            }
+            if (kind == Resume::Return) {
+                frame->delegateCall = Call::NoReturn;
+                push(received);
+                break;
+            }
+            // Without a throw() the inner iterator is closed, and that is an error
+            Value close = getProperty(inner, "return");
+            if (isNullish(close)) throw JSError("TypeError", "The iterator does not provide a 'throw' method");
+            frame->delegateCall = Call::NoThrow;
+            push(executeCallback(functionOrThrow(close, "iterator.return"), inner, {}));
+            break;
+        }
+
+        case Opcode::OP_ASYNC_DELEGATE_RESULT: {
+            using Call = GeneratorFrame::DelegateCall;
+            GeneratorFrame* frame = currentGenerator_;
+            Value result = pop();
+            const Call call = frame->delegateCall;
+            bool done = true;
+            Value value = result;
+            if (call != Call::NoReturn) {
+                if (!result.isObject()) {
+                    throw std::runtime_error("Iterator result " + describeForError(result) + " is not an object");
+                }
+                if (call == Call::NoThrow) throw JSError("TypeError", "The iterator does not provide a 'throw' method");
+                done = getProperty(result, "done").toBoolean();
+                value = getProperty(result, "value");
+            }
+            if (done) {
+                frame->delegate = Value::undefined();
+                frame->delegateNext = Value::undefined();
+                pendingResumeReturn_ = call == Call::Return || call == Call::NoReturn;   // for the OP_RESUMED that follows
+            }
+            push(value);
+            push(Value::boolean(done));
+            break;
+        }
+
         case Opcode::OP_ITERATOR_CLOSE: {
             Value iterator = pop();
             closeIterator(iterator);
@@ -1259,7 +1447,14 @@ void VM::dispatch(Opcode op) {
             pendingResumeReturn_ = false;
             if (returning) {
                 Value value = pop();
-                stack_.resize(currentFrame().slotBase + locals);
+                // Iterators among the temporaries (`[a = yield] = source`)
+                // are left early here
+                const size_t end = currentFrame().slotBase + locals;
+                for (size_t i = stack_.size(); i-- > end;) {
+                    const Value temporary = stack_[i];
+                    closeIterator(temporary);
+                }
+                stack_.resize(end);
                 push(value);
             }
             push(Value::boolean(returning));
@@ -1278,11 +1473,21 @@ void VM::dispatch(Opcode op) {
             break;
         }
 
+        case Opcode::OP_ITERATOR_VALUE: {
+            Value iterator = pop();
+            Value value;
+            push(iteratorStep(iterator, value) ? value : Value::undefined());
+            break;
+        }
+
         case Opcode::OP_SPREAD: {
             // [array, iterable] -> [array]: appends every item
             Value iterable = pop();
             auto* target = dynamic_cast<Array*>(peek().asObject());
-            Value iterator = makeIterator(iterable);
+            // The rest element of an array pattern goes on with the iterator
+            // the elements before it used
+            const bool started = iterable.isObject() && dynamic_cast<IteratorState*>(iterable.asObject());
+            Value iterator = started ? iterable : makeIterator(iterable);
             Value value;
             while (iteratorStep(iterator, value)) {
                 if (target) target->push(value);
@@ -1475,7 +1680,7 @@ void VM::dispatch(Opcode op) {
             break;
         }
         case Opcode::OP_DEBUGGER: {
-            // Debugger statement — pauses execution if debug callback is set
+            if (debugger_) debugger_->onDebuggerStatement();
             break;
         }
         // Class operations
@@ -1554,7 +1759,7 @@ void VM::dispatch(Opcode op) {
             if (obj.isString()) {
                 size_t length = static_cast<size_t>(getProperty(obj, "length").toNumber());
                 keysVal.reserve(length);
-                for (size_t i = 0; i < length; ++i) keysVal.push_back(Value::string(collectable(new String(std::to_string(i)))));
+                for (size_t i = 0; i < length; ++i) keysVal.push_back(Value::string(collectable(indexString(i))));
             } else if (obj.isObject()) {
                 std::unordered_set<std::string> seen;
                 int depth = 0;
@@ -2077,10 +2282,24 @@ void VM::dispatch(Opcode op) {
 
 // Stack operations
 void VM::push(Value value) {
-    if (__builtin_expect(stack_.size() >= ZEPRA_MAX_CALL_STACK_DEPTH * 256, 0)) {
-        throw std::runtime_error("Stack overflow");
-    }
+    if (__builtin_expect(stack_.size() >= stack_.softLimit(), 0)) growStack();
     stack_.push_back(value);
+}
+
+// The stack reached its soft limit: allow twice as much (the memory is
+// reserved; the pages come as they are written), up to the hard limit of
+// ZEPRA_MAX_CALL_STACK_DEPTH * 256 values, where recursion ends
+void VM::growStack() {
+    if (!stack_.ensure(stack_.size() + 1)) throw std::runtime_error("Stack overflow");
+}
+
+// Called where a run ends. After a deep call chain the stack's pages above
+// the values still in use go back to the system, and so do the frame
+// array's; an ordinary run never grew the stack and returns at once.
+void VM::releaseIdleStack() {
+    if (__builtin_expect(!stack_.grown(), 1)) return;
+    stack_.shrink();
+    nativeFrames_.release(nativeDepth_ * sizeof(VMCallFrame), nativeFrames_.size());
 }
 
 Value VM::pop() {
@@ -2288,11 +2507,13 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
         chunk_ = savedChunk;
         ip_ = savedIP;
         currentVM_ = previousVM;
+        if (nestedRuns_ == 1) releaseIdleStack();
         throw;
     }
     chunk_ = savedChunk;
     ip_ = savedIP;
     currentVM_ = previousVM;
+    if (nestedRuns_ == 1) releaseIdleStack();   // the outermost call from native code is over
     return result;
 }
 
@@ -2565,7 +2786,8 @@ Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
 // %GeneratorPrototype%: where next/return/throw live. It inherits from
 // Object.prototype (through %IteratorPrototype%, which is not modelled), so
 // generator objects are objects: toString, hasOwnProperty, instanceof Object
-Object* VM::defaultGeneratorPrototype() {
+Object* VM::defaultGeneratorPrototype(bool isAsync) {
+    if (isAsync) return intrinsic(Intrinsic::AsyncGenerator);
     Value ctor = getGlobal("Generator");
     Value value = ctor.isObject() ? ctor.asObject()->get("prototype") : Value::undefined();
     // One per thread: each thread collects its own cells. Never destroyed
@@ -2583,10 +2805,23 @@ Object* VM::defaultGeneratorPrototype() {
 // object (ECMA-262 OrdinaryCreateFromConstructor in EvaluateBody)
 Value VM::makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args) {
     Bytecode::compileLazy(fn);
-    auto* generator = collectable(new Builtins::GeneratorObject(fn, thisValue, args));
+    Object* generator;
+    GeneratorFrame* frame;
+    if (fn->isAsync()) {
+        auto* object = collectable(new Builtins::AsyncGeneratorObject(fn, thisValue, args));
+        frame = &object->frame;
+        generator = object;
+    } else {
+        auto* object = collectable(new Builtins::GeneratorObject(fn, thisValue, args));
+        frame = &object->frame;
+        generator = object;
+    }
+    // Default values and patterns run now, and what they throw reaches the caller
+    const Function::FrameLayout* layout = fn->frameLayout();
+    if (layout && layout->yieldsAfterParameters) resumeGenerator(frame, Value::undefined(), args);
     ensurePrototypeObject(fn);
     Value proto = fn->get("prototype");
-    generator->setPrototype(proto.isObject() ? proto.asObject() : defaultGeneratorPrototype());
+    generator->setPrototype(proto.isObject() ? proto.asObject() : defaultGeneratorPrototype(fn->isAsync()));
     return Value::object(generator);
 }
 
@@ -2649,6 +2884,14 @@ Object* VM::intrinsic(Intrinsic kind) {
         case Intrinsic::Promise:
             slot = Builtins::PromiseBuiltin::createPromisePrototype();
             break;
+        case Intrinsic::AsyncIterator:
+            slot = Builtins::GeneratorBuiltin::createAsyncIteratorPrototype();
+            break;
+        case Intrinsic::AsyncGenerator:
+            slot = Builtins::GeneratorBuiltin::createAsyncGeneratorPrototype();
+            slot->setPrototype(intrinsic(Intrinsic::AsyncIterator));
+            slot->makeOwnPropertiesNonEnumerable();
+            return slot;
         case Intrinsic::Count:
             return nullptr;
     }
@@ -2730,7 +2973,7 @@ Object* VM::ensurePrototypeObject(Function* fn) {
         // A generator function's prototype inherits from %GeneratorPrototype%
         // and has no constructor (ECMA-262 15.5.3 InstantiateGeneratorFunctionObject)
         Object* proto = collectable(new Object());
-        proto->setPrototype(defaultGeneratorPrototype());
+        proto->setPrototype(defaultGeneratorPrototype(fn->isAsync()));
         PropertyDescriptor protoDesc;
         protoDesc.value = Value::object(proto);
         protoDesc.attributes = PropertyAttribute::Writable;
@@ -3065,7 +3308,19 @@ void VM::forOf(const Value& iterable, const std::function<bool(const Value&)>& e
     const Value iterator = makeIterator(iterable);
     Value value;
     while (iteratorStep(iterator, value)) {
-        if (!each(value)) break;
+        bool more = false;
+        try {
+            more = each(value);
+        } catch (const SecurityError&) {
+            throw;  // The script is being stopped: none of its code runs
+        } catch (const std::exception&) {
+            closeIteratorAfterThrow(iterator);
+            throw;
+        }
+        if (!more) {
+            closeIterator(iterator);
+            return;
+        }
     }
 }
 
@@ -3122,6 +3377,8 @@ bool VM::iteratorStep(const Value& iterator, Value& value) {
             state->done_ = false;
             return true;
         }
+        case IteratorState::Kind::Async:
+            break;   // never stepped here
     }
     state->done_ = true;
     return false;
@@ -3221,23 +3478,22 @@ void VM::closeDroppedIterators(size_t stackSize) {
         auto* state = dynamic_cast<IteratorState*>(stack_[i].asObject());
         if (state && !state->done_ && state->kind_ == IteratorState::Kind::Protocol) open.push_back(stack_[i]);
     }
-    for (const Value& iterator : open) {
-        try {
-            closeIterator(iterator);
-        } catch (const SecurityError&) {
-            throw;
-        } catch (const std::exception&) {
-        }
+    for (const Value& iterator : open) closeIteratorAfterThrow(iterator);
+}
+
+// Closes an iterator left by an exception, which goes on: an error of the
+// iterator's return() is dropped
+void VM::closeIteratorAfterThrow(const Value& iterator) {
+    try {
+        closeIterator(iterator);
+    } catch (const SecurityError&) {
+        throw;
+    } catch (const std::exception&) {
     }
 }
 
-// A result object of a delegate's method: true and its value while it goes
-// on. The iterators of async generators answer with settled promises.
-static Object* delegateResult(Value result) {
-    if (auto* promise = result.isObject() ? dynamic_cast<Promise*>(result.asObject()) : nullptr) {
-        if (promise->state() == PromiseState::Rejected) throw ThrownException(promise->result());
-        result = promise->result();
-    }
+// A result object of a delegate's method
+static Object* delegateResult(const Value& result) {
     if (!result.isObject()) throw std::runtime_error("Iterator result " + describeForError(result) + " is not an object");
     return result.asObject();
 }
@@ -3247,7 +3503,6 @@ static Object* delegateResult(Value result) {
 bool VM::startDelegate(GeneratorFrame* frame, const Value& iterable, Value& value) {
     if (isNullish(iterable)) throw std::runtime_error(describeForError(iterable) + " is not iterable");
     Value factory = getProperty(iterable, symbolPropertyKey(WellKnownSymbols::Iterator));
-    if (isNullish(factory)) factory = getProperty(iterable, symbolPropertyKey(WellKnownSymbols::AsyncIterator));
     if (!factory.isObject() || !factory.asObject()->isFunction()) {
         throw std::runtime_error(describeForError(iterable) + " is not iterable");
     }
@@ -3323,11 +3578,20 @@ Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vect
         if (kind == Resume::Throw) throw ThrownException(yieldVal);
         return kind == Resume::Return ? yieldVal : Value::undefined();
     }
-    if (kind != Resume::Next && !frame->isStarted) {
+    if (kind != Resume::Next && (!frame->isStarted || frame->atInitialYield)) {
         // Ended before it ever ran: the body never starts
         frame->isCompleted = true;
         if (kind == Resume::Return) return yieldVal;
         throw ThrownException(yieldVal);
+    }
+
+    frame->atInitialYield = false;
+    frame->atAwait = false;
+    if (frame->atDelegateYield) {
+        // An async yield* passes every kind on to the inner iterator itself
+        frame->atDelegateYield = false;
+        frame->delegateResume = static_cast<uint8_t>(kind);
+        kind = Resume::Next;
     }
 
     frame->isRunning = true;
@@ -3480,6 +3744,7 @@ void VM::suspendGenerator(Value yielded) {
         for (const auto& u : gen->savedUpvalues) gen->owner->gcWrite(u.second);
     }
 
+    if (debuggerArmed_) debugger_->onSuspend(gen);
     yieldedValue_ = yielded;
     isYielding_ = true;
     ip_ = chunk_->code().size();  // Force exit from run()
@@ -3564,6 +3829,229 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
 }
 
 // =============================================================================
+// Async generators and async iteration
+// =============================================================================
+
+Value VM::iteratorResult(const Value& value, bool done) {
+    Object* result = collectable(new Object());
+    result->setPrototype(intrinsic(Intrinsic::Object));
+    result->set("value", value);
+    result->set("done", Value::boolean(done));
+    return Value::object(result);
+}
+
+Value VM::asyncGeneratorRequest(const Value& target, Resume kind, const Value& value) {
+    using State = Builtins::AsyncGeneratorObject::State;
+    auto* promise = collectable(new Promise());
+    auto* generator = target.isObject() ? dynamic_cast<Builtins::AsyncGeneratorObject*>(target.asObject()) : nullptr;
+    if (!generator) {
+        promise->reject(makeError("TypeError", "Receiver is not an async generator"));
+        return Value::object(promise);
+    }
+    if (kind == Resume::Throw && generator->state == State::SuspendedStart) generator->state = State::Completed;
+    if (generator->state == State::Completed && kind != Resume::Return) {
+        if (kind == Resume::Throw) promise->reject(value);
+        else promise->resolve(iteratorResult(Value::undefined(), true));
+        return Value::object(promise);
+    }
+    generator->add({kind, value, promise});
+    if (kind == Resume::Return && (generator->state == State::SuspendedStart || generator->state == State::Completed)) {
+        asyncGeneratorAwaitReturn(generator);
+    } else if (generator->state == State::SuspendedStart || generator->state == State::SuspendedYield) {
+        asyncGeneratorStep(generator, kind, value);
+    }
+    return Value::object(promise);   // else the body, or what it awaits, gets to it
+}
+
+// Runs the body until it awaits, or has no request left to answer
+void VM::asyncGeneratorStep(Builtins::AsyncGeneratorObject* generator, Resume kind, const Value& first) {
+    using State = Builtins::AsyncGeneratorObject::State;
+    GeneratorFrame& frame = generator->frame;
+    Value value = first;
+    for (;;) {
+        const bool passesReturn = kind == Resume::Return && frame.atDelegateYield && generator->state != State::Executing;
+        generator->state = State::Executing;
+        if (passesReturn) {
+            // The value return() was given is awaited before yield* passes it on
+            asyncGeneratorAwait(generator, value, Resume::Return);
+            return;
+        }
+        Value result, thrown;
+        if (!catchAsValue(this, [&] { result = resumeGenerator(&frame, value, generator->initialArgs, kind); }, thrown)) {
+            asyncGeneratorAnswer(generator, true, thrown, true);
+            asyncGeneratorDrain(generator);
+            return;
+        }
+        if (frame.isCompleted) {
+            asyncGeneratorAnswer(generator, false, result, true);
+            asyncGeneratorDrain(generator);
+            return;
+        }
+        if (frame.atAwait) {
+            asyncGeneratorAwait(generator, result, Resume::Next);
+            return;
+        }
+        asyncGeneratorAnswer(generator, false, result, false);
+        if (generator->requests.empty()) {
+            generator->state = State::SuspendedYield;
+            return;
+        }
+        generator->state = State::SuspendedYield;
+        kind = generator->requests.front().kind;
+        value = generator->requests.front().value;
+    }
+}
+
+// The body goes on once `value` settles: with it, or with its rejection thrown
+void VM::asyncGeneratorAwait(Builtins::AsyncGeneratorObject* generator, const Value& value, Resume onFulfilled) {
+    Promise* awaited = nullptr;
+    Value thrown;
+    if (!catchAsValue(this, [&] { awaited = Promise::promiseResolve(value); }, thrown)) {
+        asyncGeneratorStep(generator, Resume::Throw, thrown);
+        return;
+    }
+    awaited->addNativeReactions(
+        [this, generator, onFulfilled](const Value& settled) { asyncGeneratorStep(generator, onFulfilled, settled); },
+        [this, generator](const Value& reason) { asyncGeneratorStep(generator, Resume::Throw, reason); },
+        {generator});
+}
+
+// Settles the oldest request's promise
+void VM::asyncGeneratorAnswer(Builtins::AsyncGeneratorObject* generator, bool rejects, const Value& value, bool done) {
+    Promise* promise = generator->requests.front().promise;
+    // Off the queue only once settled: until then the queue keeps it alive
+    if (rejects) promise->reject(value);
+    else promise->resolve(iteratorResult(value, done));
+    generator->requests.pop_front();
+}
+
+// The body is over: the requests left get their answers without it
+void VM::asyncGeneratorDrain(Builtins::AsyncGeneratorObject* generator) {
+    while (!generator->requests.empty()) {
+        const auto& next = generator->requests.front();
+        if (next.kind == Resume::Return) {
+            asyncGeneratorAwaitReturn(generator);
+            return;
+        }
+        const bool throws = next.kind == Resume::Throw;
+        asyncGeneratorAnswer(generator, throws, throws ? next.value : Value::undefined(), true);
+    }
+    generator->state = Builtins::AsyncGeneratorObject::State::Completed;
+}
+
+// return() with no body to run: its promise takes the awaited value
+void VM::asyncGeneratorAwaitReturn(Builtins::AsyncGeneratorObject* generator) {
+    generator->state = Builtins::AsyncGeneratorObject::State::AwaitingReturn;
+    Promise* awaited = nullptr;
+    Value thrown;
+    if (!catchAsValue(this, [&] { awaited = Promise::promiseResolve(generator->requests.front().value); }, thrown)) {
+        asyncGeneratorAnswer(generator, true, thrown, true);
+        asyncGeneratorDrain(generator);
+        return;
+    }
+    auto finish = [this, generator](bool rejects) {
+        return [this, generator, rejects](const Value& settled) {
+            asyncGeneratorAnswer(generator, rejects, settled, true);
+            asyncGeneratorDrain(generator);
+        };
+    };
+    awaited->addNativeReactions(finish(false), finish(true), {generator});
+}
+
+// GetIterator(iterable, async): its [Symbol.asyncIterator](), or its sync
+// iterator with every value awaited
+Value VM::makeAsyncIterator(const Value& iterable) {
+    Value factory = isNullish(iterable) ? Value::undefined()
+                    : getProperty(iterable, symbolPropertyKey(WellKnownSymbols::AsyncIterator));
+    Value iterator;
+    if (isNullish(factory)) {
+        auto* sync = static_cast<IteratorState*>(makeIterator(iterable).asObject());
+        auto* wrapper = collectable(new AsyncFromSyncIterator(sync));
+        // Called by the engine alone, so made once per thread and never destroyed
+        static thread_local GCRoot<Object>* methods = nullptr;
+        if (!methods) {
+            auto method = [](Resume kind) {
+                return [kind](const FunctionCallInfo& info) -> Value {
+                    std::vector<Value> args;
+                    if (info.argumentCount() > 0) args.push_back(info.argument(0));
+                    return VM::current()->asyncFromSyncStep(info.thisValue(), kind, args);
+                };
+            };
+            auto* proto = new Object();
+            proto->set("next", Value::object(new Function("next", method(Resume::Next), 1)));
+            proto->set("throw", Value::object(new Function("throw", method(Resume::Throw), 1)));
+            proto->set("return", Value::object(new Function("return", method(Resume::Return), 1)));
+            methods = new GCRoot<Object>(proto);
+        }
+        wrapper->setPrototype(methods->get());
+        iterator = Value::object(wrapper);
+    } else {
+        iterator = executeCallback(functionOrThrow(factory, "Symbol.asyncIterator"), iterable, {});
+        if (!iterator.isObject()) {
+            throw std::runtime_error("Result of the Symbol.asyncIterator method is not an object");
+        }
+    }
+    auto* state = collectable(new IteratorState(IteratorState::Kind::Async, iterator));
+    state->setNextMethod(getProperty(iterator, "next"));
+    return Value::object(state);
+}
+
+Value VM::asyncFromSyncStep(const Value& target, Resume kind, const std::vector<Value>& args) {
+    IteratorState* sync = static_cast<AsyncFromSyncIterator*>(target.asObject())->iterator_;
+    const Value syncValue = Value::object(sync);
+    auto* promise = collectable(new Promise());
+    const Value sent = args.empty() ? Value::undefined() : args[0];
+    Value value, thrown;
+    bool done = false;
+    bool answered = false;
+    const bool ok = catchAsValue(this, [&] {
+        const bool protocol = sync->kind_ == IteratorState::Kind::Protocol;
+        if (!protocol && kind == Resume::Next) {
+            done = !iteratorStep(syncValue, value);
+            if (done) value = Value::undefined();
+            return;
+        }
+        Value method;
+        if (kind == Resume::Next) method = sync->nextMethod_;
+        else if (protocol) method = getProperty(sync->source_, kind == Resume::Throw ? "throw" : "return");
+        if (kind == Resume::Return && isNullish(method)) {
+            promise->resolve(iteratorResult(sent, true));
+            answered = true;
+            return;
+        }
+        if (kind == Resume::Throw && isNullish(method)) {
+            closeIterator(syncValue);
+            throw JSError("TypeError", "The iterator does not provide a 'throw' method");
+        }
+        Value result = executeCallback(functionOrThrow(method, "Iterator method"), sync->source_, args);
+        if (!result.isObject()) {
+            throw std::runtime_error("Iterator result " + describeForError(result) + " is not an object");
+        }
+        done = getProperty(result, "done").toBoolean();
+        value = getProperty(result, "value");
+    }, thrown);
+    if (!ok) promise->reject(thrown);
+    if (!ok || answered) return Value::object(promise);
+
+    // A value that rejects ends the loop, so the sync iterator is closed
+    const bool closes = !done && kind != Resume::Return;
+    Promise* awaited = nullptr;
+    if (!catchAsValue(this, [&] { awaited = Promise::promiseResolve(value); }, thrown)) {
+        if (closes) closeIteratorAfterThrow(syncValue);
+        promise->reject(thrown);
+        return Value::object(promise);
+    }
+    awaited->addNativeReactions(
+        [this, promise, done](const Value& settled) { promise->resolve(iteratorResult(settled, done)); },
+        [this, promise, closes, syncValue](const Value& reason) {
+            if (closes) closeIteratorAfterThrow(syncValue);
+            promise->reject(reason);
+        },
+        {promise, sync});
+    return Value::object(promise);
+}
+
+// =============================================================================
 // GC roots
 // =============================================================================
 
@@ -3572,6 +4060,9 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
 // unhandled rejections. Compiled chunks root their own constants.
 void GeneratorFrame::trace(Tracer& tracer) const {
     tracer.cell(function);
+    // A body that may resume keeps its code: suspendedIP and the saved
+    // handlers point into it (bytecode flushing)
+    if (function && !isCompleted) function->noteFrame();
     tracer.values(savedStack);
     tracer.value(thisValue);
     tracer.value(delegate);
@@ -3585,10 +4076,12 @@ void VM::traceRoots(Tracer& tracer) const {
     // stack: at a safepoint a running function may be held by nothing else
     for (size_t i = 0; i < nativeDepth_; ++i) {
         tracer.cell(nativeStack_[i].function);
+        if (nativeStack_[i].function) nativeStack_[i].function->noteFrame();   // not flushed while it runs
         tracer.value(nativeStack_[i].thisValue);
     }
     for (size_t i = 0; i < heapDepth_; ++i) {
         tracer.cell(heapStack_[i].function);
+        if (heapStack_[i].function) heapStack_[i].function->noteFrame();
         tracer.value(heapStack_[i].thisValue);
     }
     for (const String* name : typeofNames_) tracer.cell(name);
@@ -3625,6 +4118,7 @@ void VM::runMicrotasks() {
         ~Restore() {
             vm->drainingJobs_ = false;
             currentVM_ = previous;
+            vm->releaseIdleStack();   // a job (an async body) may have gone deep
         }
     } restore{this, currentVM_};
     currentVM_ = this;
@@ -3732,60 +4226,6 @@ uint32_t VM::getFrameLine(size_t frameIdx) const {
         return f->function->bytecodeChunk()->lineAt(ip);
     }
     return 0;
-}
-
-uint32_t VM::getFrameColumn(size_t frameIdx) const {
-    (void)frameIdx;
-    return 0; // BytecodeChunk tracks lines only, not columns
-}
-
-Value VM::getFrameThisValue(size_t frameIdx) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (f) return f->thisValue;
-    return Value::undefined();
-}
-
-std::vector<std::string> VM::getFrameLocalNames(size_t frameIdx) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (f && f->function) return f->function->localNames();
-    return {};
-}
-
-Value VM::getFrameLocal(size_t frameIdx, const std::string& name) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (!f || !f->function) return Value::undefined();
-    const auto& names = f->function->localNames();
-    for (size_t i = 0; i < names.size(); i++) {
-        if (names[i] == name) {
-            size_t stackIdx = f->slotBase + i;
-            if (stackIdx < stack_.size()) return stack_[stackIdx];
-        }
-    }
-    return Value::undefined();
-}
-
-std::vector<std::string> VM::getFrameClosureNames(size_t frameIdx) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (!f || !f->function) return {};
-    // Upvalue names are the captured variable names from the enclosing scope
-    // The function's localNames covers params + locals; upvalues are from outer scope
-    std::vector<std::string> names;
-    for (size_t i = 0; i < f->function->upvalueCount(); i++) {
-        names.push_back("upvalue_" + std::to_string(i));
-    }
-    return names;
-}
-
-Value VM::getFrameClosureValue(size_t frameIdx, const std::string& name) const {
-    auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (!f || !f->function) return Value::undefined();
-    // Parse upvalue index from name ("upvalue_N")
-    if (name.substr(0, 8) == "upvalue_") {
-        size_t idx = std::stoul(name.substr(8));
-        auto* uv = f->function->upvalue(idx);
-        if (uv) return uv->get();
-    }
-    return Value::undefined();
 }
 
 Value VM::evaluateInFrame(size_t frameIdx, const std::string& expression) {

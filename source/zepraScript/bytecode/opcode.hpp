@@ -188,6 +188,28 @@ enum class Opcode : uint8 {
     OP_RESUMED,           // u16 locals: [value] -> [value, false] after a yield; when return()
                           // resumed the generator: [value, true], temporaries above locals dropped
     OP_ITERATOR_CLOSE,    // [iterator] -> []: its return() runs unless it is done
+    OP_ITERATOR_VALUE,    // [iterator] -> [its next value, or undefined when done]
+
+    // Async iteration: each of these leaves what an OP_AWAIT after it waits for
+    OP_GET_ASYNC_ITERATOR,    // [iterable] -> [iterator]
+    OP_ASYNC_ITERATOR_NEXT,   // [iterator] -> [what its next() returned]
+    OP_ASYNC_ITERATOR_DONE,   // i32 exit offset: [awaited result, iterator] -> [value], or [] and jump when done
+    OP_ASYNC_ITERATOR_RETURN, // [iterator] -> [what its return() returned, true], or [undefined, false] when
+                              // it is done or has none
+    OP_CHECK_ITERATOR_RESULT, // [x] -> [x]: a TypeError unless x is an object
+    OP_ASYNC_DELEGATE_START,  // yield* in an async generator: [iterable] -> [undefined], the first value to send
+    OP_ASYNC_DELEGATE_CALL,   // [received] -> [what the inner next/throw/return returned]
+    OP_ASYNC_DELEGATE_RESULT, // [awaited result] -> [value, done]
+    OP_INITIAL_YIELD,         // [] -> [value]: a generator's parameters are ready; its body waits for next()
+
+    // let, const and class in a function or block. The checked forms throw a
+    // ReferenceError while the variable's declaration has not run; the
+    // compiler uses them only where it may not have
+    OP_UNINITIALIZED,         // [] -> [the value of a variable before its declaration]
+    OP_GET_LOCAL_CHECKED,     // u16 slot
+    OP_SET_LOCAL_CHECKED,     // u16 slot
+    OP_GET_UPVALUE_CHECKED,   // u16 slot
+    OP_SET_UPVALUE_CHECKED,   // u16 slot
 
     // End marker
     OP_END

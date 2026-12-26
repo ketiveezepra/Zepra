@@ -7,6 +7,7 @@
 
 #include "builtins/set.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/collection_fill.hpp"
 #include "builtins/list_iterator.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
@@ -329,7 +330,8 @@ Object* SetBuiltin::createSetPrototype() {
 }
 
 Function* SetBuiltin::createSetConstructor(Object* prototype) {
-    auto* constructor = Zepra::Runtime::retaining(new Function("Set", [prototype](const FunctionCallInfo& info) -> Value {
+    const Value builtinAdd = prototype->get("add");
+    auto* constructor = Zepra::Runtime::retaining(new Function("Set", [prototype, builtinAdd](const FunctionCallInfo& info) -> Value {
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
             throw JSError("TypeError", "Constructor Set requires 'new'");
@@ -339,10 +341,16 @@ Function* SetBuiltin::createSetConstructor(Object* prototype) {
 
         const Value iterable = info.argument(0);
         if (!iterable.isUndefined() && !iterable.isNull()) {
-            runningVM().forOf(iterable, [&](const Value& value) { set->add(value); return true; });
+            VM& vm = runningVM();
+            Function* adder = replacedAdder(vm, Value::object(set), "add", builtinAdd);
+            vm.forOf(iterable, [&](const Value& value) {
+                if (adder) vm.executeCallback(adder, Value::object(set), {value});
+                else set->add(value);
+                return true;
+            });
         }
         return Value::object(set);
-    }, 0), prototype);
+    }, 0), prototype, builtinAdd);
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
     return constructor;
@@ -390,7 +398,8 @@ Object* SetBuiltin::createWeakSetPrototype() {
 }
 
 Function* SetBuiltin::createWeakSetConstructor(Object* prototype) {
-    auto* constructor = Zepra::Runtime::retaining(new Function("WeakSet", [prototype](const FunctionCallInfo& info) -> Value {
+    const Value builtinAdd = prototype->get("add");
+    auto* constructor = Zepra::Runtime::retaining(new Function("WeakSet", [prototype, builtinAdd](const FunctionCallInfo& info) -> Value {
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
             throw JSError("TypeError", "Constructor WeakSet requires 'new'");
@@ -400,14 +409,20 @@ Function* SetBuiltin::createWeakSetConstructor(Object* prototype) {
 
         const Value iterable = info.argument(0);
         if (!iterable.isUndefined() && !iterable.isNull()) {
-            runningVM().forOf(iterable, [&](const Value& value) {
+            VM& vm = runningVM();
+            Function* adder = replacedAdder(vm, Value::object(set), "add", builtinAdd);
+            vm.forOf(iterable, [&](const Value& value) {
+                if (adder) {
+                    vm.executeCallback(adder, Value::object(set), {value});
+                    return true;
+                }
                 if (!value.isObject()) throw JSError("TypeError", "Invalid value used in weak set");
                 set->add(value.asObject());
                 return true;
             });
         }
         return Value::object(set);
-    }, 0), prototype);
+    }, 0), prototype, builtinAdd);
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
     return constructor;

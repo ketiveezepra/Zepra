@@ -232,6 +232,12 @@ enum class FontStyle {
     Oblique,
 };
 
+/// text-decoration-style (CSS Text Decoration 3 §2.2)
+enum class TextDecorationStyle : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
+
+/// font-variant-caps (CSS Fonts 4 §6.7)
+enum class FontCaps : uint8_t { Normal, SmallCaps, AllSmallCaps, PetiteCaps, AllPetiteCaps, Unicase, TitlingCaps };
+
 /**
  * @brief Overflow value
  */
@@ -431,10 +437,22 @@ public:
     }
     TextAlign textAlign = TextAlign::Start;
     bool rtl = false;              // direction: rtl (inherited)
+    bool bidiIsolate = false;      // unicode-bidi: embed, isolate and the like: its text is ordered on its own
     // HTML "align descendants" (<center>, align attributes, -webkit-center):
     // block children are aligned too. 0=none, 1=left, 2=center, 3=right
     int legacyAlign = 0;
+    /// text-decoration-line: "" when nothing was declared, "none", or the lines
     std::string textDecoration;
+    TextDecorationStyle textDecorationStyle = TextDecorationStyle::Solid;
+    bool textDecorationCurrentColor = true;   ///< currentcolor, the initial value
+    CSSColor textDecorationColor;
+    /// Auto (also from-font), px, or a percentage of 1em
+    CSSLength textDecorationThickness = CSSLength::auto_();
+    CSSLength textUnderlineOffset = CSSLength::auto_();  ///< inherited: auto, px, or a percentage of 1em
+    /// inherited: "" is none; else "<colour> <x>px <y>px <blur>px" per shadow,
+    /// comma-separated, the colour an rgba() or currentcolor
+    std::string textShadow;
+    FontCaps fontCaps = FontCaps::Normal;     ///< font-variant-caps (inherited)
     std::string textTransform;
     // -webkit-text-fill-color (inherited); without one, text fills with color
     bool hasTextFillColor = false;
@@ -449,8 +467,25 @@ public:
     std::string whiteSpace = "normal";
     std::string overflowWrap = "normal";  ///< inherited (word-wrap is its old name)
     std::string wordBreak = "normal";     ///< inherited
+    CSSLength textIndent;                 ///< inherited: px, or a percentage of the block's own content width
+    float tabSize = 8;                    ///< inherited: in spaces, or px below 0 (-32 is 32px)
+    /// display: -webkit-box or -webkit-inline-box (Compatibility §4.2; the
+    /// display is Flex or InlineFlex), its -webkit-box-orient, and
+    /// -webkit-line-clamp (0: none). Once computed, lineClamp is only set
+    /// on a vertical -webkit-box, which is then a block container
+    bool webkitBox = false;
+    bool webkitBoxVertical = false;
+    int lineClamp = 0;
     bool flowRoot = false;                ///< display: flow-root (display is Block)
     std::string verticalAlign = "baseline";
+
+    // =========================================================================
+    // Lists (all inherited)
+    // =========================================================================
+
+    std::string listStyleType = "disc";   ///< a counter style's name, "none", or a quoted string
+    bool listStyleInside = false;         ///< list-style-position
+    std::string listStyleImage;           ///< "" is none
 
     // =========================================================================
     // Tables

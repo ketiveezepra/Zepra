@@ -287,3 +287,182 @@ TEST(Values, BorderShorthandsAndMediumWidth) {
     EXPECT_EQ(d.style("c")->borderTopColor.g, 128);
     EXPECT_EQ(d.style("c")->backgroundColor.g, 128);
 }
+
+// =============================================================================
+// Grid shorthands (CSS Grid 1 §7.4, §7.8)
+// =============================================================================
+
+TEST(GridShorthands, TemplateWithAreasInEitherQuotes) {
+    for (const char q : {'"', '\''}) {
+        std::string css = "#a { grid-template: 'h h' 30px [mid] 's m' [low] 'f f' minmax(20px, 1fr) [end] / 80px 1fr }";
+        for (char& c : css) if (c == '\'') c = q;
+        StyledDoc d("<div id=a></div>", css);
+        const CSSComputedStyle* s = d.style("a");
+        std::string areas = "'h h' 's m' 'f f'";
+        for (char& c : areas) if (c == '\'') c = q;
+        EXPECT_EQ(s->gridTemplateAreas, areas);
+        EXPECT_EQ(s->gridTemplateRows, "30px [mid] auto [low] minmax(20px, 1fr) [end]");
+        EXPECT_EQ(s->gridTemplateColumns, "80px 1fr");
+    }
+}
+
+TEST(GridShorthands, GridAutoFlowOnEitherSide) {
+    StyledDoc d("<div id=a></div><div id=b></div><div id=c></div>",
+                "#a { grid: auto-flow dense 40px / 1fr 2fr } #b { grid: 100px / auto-flow 50px }"
+                "#c { grid-auto-flow: column; grid-template-areas: 'x'; grid: 10px / 20px }");
+    const CSSComputedStyle* a = d.style("a");
+    EXPECT_FALSE(a->gridAutoFlowColumn);
+    EXPECT_TRUE(a->gridAutoFlowDense);
+    EXPECT_EQ(a->gridAutoRows, "40px");
+    EXPECT_EQ(a->gridTemplateRows, "");
+    EXPECT_EQ(a->gridTemplateColumns, "1fr 2fr");
+    const CSSComputedStyle* b = d.style("b");
+    EXPECT_TRUE(b->gridAutoFlowColumn);
+    EXPECT_EQ(b->gridTemplateRows, "100px");
+    EXPECT_EQ(b->gridAutoColumns, "50px");
+    const CSSComputedStyle* c = d.style("c");  // the shorthand resets the rest
+    EXPECT_FALSE(c->gridAutoFlowColumn);
+    EXPECT_EQ(c->gridTemplateAreas, "");
+    EXPECT_EQ(c->gridTemplateRows, "10px");
+}
+
+TEST(GridShorthands, RemInTrackListsFollowsTheRoot) {
+    StyledDoc d("<!doctype html><html><body><div id=a></div></body></html>",
+                "html { font-size: 10px } #a { grid-template-columns: [w1rem] 12rem minmax(1.5rem, 1fr) }");
+    EXPECT_EQ(d.style("a")->gridTemplateColumns, "[w1rem] 120px minmax(15px, 1fr)");
+}
+
+TEST(TextProperties, IndentAndTabSizeInheritAsComputed) {
+    StyledDoc d("<!doctype html><div id=a><p id=b></p></div><div id=c><p id=e></p></div>",
+                "#a { font-size: 20px; text-indent: 2em; tab-size: 4 } #b { font-size: 10px }"
+                "#c { text-indent: 10%; tab-size: 32px } #e { text-indent: 1em hanging; tab-size: -1 }");
+    EXPECT_FLOAT_EQ(d.style("b")->textIndent.value, 40);
+    EXPECT_FLOAT_EQ(d.style("b")->tabSize, 4);
+    EXPECT_TRUE(d.style("e")->textIndent.isPercent());  // the invalid values change nothing
+    EXPECT_FLOAT_EQ(d.style("e")->tabSize, -32);
+}
+
+TEST(LegacyBox, LineClampNeedsAVerticalBox) {
+    const std::string clamp = "display: -webkit-box; -webkit-line-clamp: 3; ";
+    StyledDoc d("<!doctype html><span id=a></span><div id=b></div><div id=c></div><div id=e></div>",
+                "#a { " + clamp + "-webkit-box-orient: vertical } #b { " + clamp + "}"
+                "#c { " + clamp + "-webkit-box-orient: vertical; display: block }"
+                "#e { display: -webkit-box; -webkit-box-orient: vertical; display: no-such-display }");
+    EXPECT_EQ(d.style("a")->display, DisplayValue::Block);
+    EXPECT_TRUE(d.style("a")->flowRoot);
+    EXPECT_EQ(d.style("a")->lineClamp, 3);
+    EXPECT_EQ(d.style("b")->display, DisplayValue::Flex);
+    EXPECT_EQ(d.style("b")->lineClamp, 0);
+    EXPECT_EQ(d.style("c")->display, DisplayValue::Block);
+    EXPECT_EQ(d.style("c")->lineClamp, 0);
+    EXPECT_EQ(d.style("e")->display, DisplayValue::Flex);
+    EXPECT_EQ(d.style("e")->flexDirection, FlexDirection::Column);
+}
+
+TEST(HtmlParsing, PreDropsItsFirstNewline) {
+    StyledDoc d("<!doctype html><pre id=a>\n\nx\n</pre><pre id=b><b>\ny</b></pre>");
+    EXPECT_EQ(d.doc->getElementById("a")->textContent(), "\nx\n");
+    EXPECT_EQ(d.doc->getElementById("b")->textContent(), "\ny");
+}
+
+// =============================================================================
+// Text decoration, shadows, lists, direction
+// =============================================================================
+
+TEST(TextProperties, TextDecorationShorthandAndLonghands) {
+    StyledDoc d("<p id=a>x</p><p id=b>x</p><p id=c>x</p>",
+                "#a { text-decoration: underline wavy red 2px } #b { text-decoration: line-through dotted;"
+                " text-decoration-color: #0a0; text-underline-offset: 5px; text-decoration-thickness: 10% }"
+                "#c { text-decoration: wavy underline; text-decoration: underline }");
+    const auto* a = d.style("a");
+    EXPECT_NE(a->textDecoration.find("underline"), std::string::npos);
+    EXPECT_EQ(a->textDecorationStyle, TextDecorationStyle::Wavy);
+    EXPECT_FALSE(a->textDecorationCurrentColor);
+    EXPECT_EQ(a->textDecorationColor.r, 255);
+    EXPECT_FLOAT_EQ(a->textDecorationThickness.value, 2);
+    const auto* b = d.style("b");
+    EXPECT_EQ(b->textDecorationStyle, TextDecorationStyle::Dotted);
+    EXPECT_EQ(b->textDecorationColor.g, 0xAA);
+    EXPECT_FLOAT_EQ(b->textUnderlineOffset.value, 5);
+    EXPECT_EQ(b->textDecorationThickness.unit, CSSLength::Unit::Percent);
+    // The shorthand resets what it leaves out
+    EXPECT_EQ(d.style("c")->textDecorationStyle, TextDecorationStyle::Solid);
+}
+
+TEST(TextProperties, DecorationsAreNotInheritedButTheirOffsetIs) {
+    StyledDoc d("<p id=a><b id=b>x</b></p>", "#a { text-decoration: underline wavy; text-underline-offset: 3px }");
+    EXPECT_EQ(d.style("b")->textDecoration.find("underline"), std::string::npos);
+    EXPECT_EQ(d.style("b")->textDecorationStyle, TextDecorationStyle::Solid);
+    EXPECT_FLOAT_EQ(d.style("b")->textUnderlineOffset.value, 3);
+}
+
+TEST(TextProperties, TextShadow) {
+    StyledDoc d("<p id=a><b id=b>x</b></p><p id=c>x</p><p id=e>x</p>",
+                "p { font-size: 20px } #a { text-shadow: 1px 2px 3px red, 1em 0 blue }"
+                "p { text-shadow: 1px 2px } #c { text-shadow: 1px 2px 3px 4px red } #e { text-shadow: 1px 2px -3px }");
+    const std::string& a = d.style("a")->textShadow;
+    EXPECT_NE(a.find("1px 2px 3px"), std::string::npos) << a;
+    EXPECT_NE(a.find("20px 0px 0px"), std::string::npos) << a;
+    EXPECT_EQ(d.style("b")->textShadow, a);
+    // No spread, no negative blur
+    EXPECT_NE(d.style("c")->textShadow.find("1px 2px 0px"), std::string::npos) << d.style("c")->textShadow;
+    EXPECT_EQ(d.style("e")->textShadow, d.style("c")->textShadow);
+}
+
+TEST(TextProperties, FontVariantCaps) {
+    StyledDoc d("<p id=a><b id=b>x</b></p><p id=c>x</p><p id=e>x</p>",
+                "#a { font-variant: small-caps } #c { font-variant-caps: all-small-caps }"
+                "#e { font-variant: small-caps; font: 12px serif }");
+    EXPECT_EQ(d.style("a")->fontCaps, FontCaps::SmallCaps);
+    EXPECT_EQ(d.style("b")->fontCaps, FontCaps::SmallCaps);
+    EXPECT_EQ(d.style("c")->fontCaps, FontCaps::AllSmallCaps);
+    EXPECT_EQ(d.style("e")->fontCaps, FontCaps::Normal);
+}
+
+TEST(Lists, StyleOfNestedAndTypedLists) {
+    StyledDoc d("<ul><li id=a>x<ul><li id=b>y<ul><li id=c>z</ul></ul></ul><ol><li id=d>x</ol>"
+                "<ol type=I><li id=e>x<li id=f type=a>y</ol><ul id=g class=m><li id=h>x</ul>",
+                ".m { list-style: square inside url(\"b.png\") }");
+    EXPECT_EQ(d.style("a")->listStyleType, "disc");
+    EXPECT_EQ(d.style("b")->listStyleType, "circle");
+    EXPECT_EQ(d.style("c")->listStyleType, "square");
+    EXPECT_EQ(d.style("d")->listStyleType, "decimal");
+    EXPECT_EQ(d.style("e")->listStyleType, "upper-roman");
+    EXPECT_EQ(d.style("f")->listStyleType, "lower-alpha");
+    EXPECT_EQ(d.style("h")->listStyleType, "square");
+    EXPECT_TRUE(d.style("h")->listStyleInside);
+    EXPECT_NE(d.style("h")->listStyleImage.find("b.png"), std::string::npos);
+}
+
+TEST(Lists, ShorthandNoneAndStrings) {
+    StyledDoc d("<ul id=a><li>x</ul><ul id=b><li>x</ul><ul id=c><li>x</ul>",
+                "#a { list-style: none } #b { list-style: \"- \" } #c { list-style: url(x.png) none }");
+    EXPECT_EQ(d.style("a")->listStyleType, "none");
+    EXPECT_EQ(d.style("a")->listStyleImage, "");
+    EXPECT_EQ(d.style("b")->listStyleType, "\"- \"");
+    EXPECT_EQ(d.style("c")->listStyleType, "none");
+    EXPECT_NE(d.style("c")->listStyleImage, "");
+}
+
+TEST(Direction, LogicalPropertiesFollowIt) {
+    StyledDoc d("<div id=a dir=rtl><ul id=u><li id=l>x</ul></div><div id=b>x</div>",
+                "#b { margin-inline-start: 5px; padding-inline: 1px 2px; direction: rtl }");
+    EXPECT_TRUE(d.style("a")->rtl);
+    EXPECT_TRUE(d.style("a")->bidiIsolate);
+    EXPECT_TRUE(d.style("l")->rtl);
+    EXPECT_FALSE(d.style("l")->bidiIsolate);
+    EXPECT_EQ(d.style("l")->textAlign, TextAlign::Start);
+    EXPECT_FLOAT_EQ(d.style("u")->paddingRight.value, 40);
+    EXPECT_FLOAT_EQ(d.style("u")->paddingLeft.value, 0);
+    const auto* b = d.style("b");  // whatever the order of the declarations
+    EXPECT_FLOAT_EQ(b->marginRight.value, 5);
+    EXPECT_FLOAT_EQ(b->marginLeft.value, 0);
+    EXPECT_FLOAT_EQ(b->paddingRight.value, 1);
+    EXPECT_FLOAT_EQ(b->paddingLeft.value, 2);
+}
+
+TEST(Links, OnlyRealLinksAreUnderlined) {
+    StyledDoc d("<a id=a href=x>x</a><a id=b>x</a>");
+    EXPECT_NE(d.style("a")->textDecoration.find("underline"), std::string::npos);
+    EXPECT_EQ(d.style("b")->textDecoration.find("underline"), std::string::npos);
+}

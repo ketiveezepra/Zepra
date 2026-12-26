@@ -263,16 +263,32 @@ std::shared_ptr<const CustomPropertyMap> resolveCustomProperties(
         return e.valid && !e.inCycle ? &e.value : nullptr;
     };
 
-    auto result = std::make_shared<CustomPropertyMap>(base ? *base : CustomPropertyMap());
     for (auto& [name, entry] : entries) resolve(name);
-    for (auto& [name, entry] : entries) {
-        if (entry.valid && !entry.inCycle) {
-            (*result)[name] = entry.value;
-        } else if (const RegisteredCustomProperty* reg = registration(name); reg && unsetValue(name, *reg)) {
-            (*result)[name] = *unsetValue(name, *reg);  // invalid at computed-value time: unset
-        } else {
-            result->erase(name);
+    // Each declared property's final value; null: it has none
+    auto finalValue = [&](const std::string& name, const Entry& entry) -> const std::string* {
+        if (entry.valid && !entry.inCycle) return &entry.value;
+        // Invalid at computed-value time: unset
+        if (const RegisteredCustomProperty* reg = registration(name)) return unsetValue(name, *reg);
+        return nullptr;
+    };
+    // Declarations that leave every value as it was (`* { --x: 0 }` on a
+    // child of an element that had it too) need no map of their own: the
+    // element shares the one it started from
+    bool changes = false;
+    for (const auto& [name, entry] : entries) {
+        const std::string* now = finalValue(name, entry);
+        const std::string* before = baseValue(name);
+        if (now ? !before || *now != *before : before != nullptr) {
+            changes = true;
+            break;
         }
+    }
+    if (!changes) return base;
+
+    auto result = std::make_shared<CustomPropertyMap>(base ? *base : CustomPropertyMap());
+    for (auto& [name, entry] : entries) {
+        if (const std::string* value = finalValue(name, entry)) (*result)[name] = *value;
+        else result->erase(name);
     }
     return result;
 }

@@ -81,12 +81,14 @@ set(ZEPRA_CORE_SOURCES
     heap/marking.cpp
     heap/heap.cpp
     heap/collector.cpp
+    heap/incremental.cpp
     heap/finalizer.cpp
     heap/verifier.cpp
     heap/heap_census.cpp
 
     # Bytecode
     bytecode/bytecode_generator.cpp
+    bytecode/debug_table.cpp
     bytecode/opcode.cpp
     bytecode/peephole_optimizer.cpp
 

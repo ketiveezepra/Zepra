@@ -434,6 +434,7 @@ void ScriptContext::installModuleLoader() {
 }
 
 void ScriptContext::settleDynamicImports() {
+    if (scriptsHeld()) return;
     if (pendingDynamicImports_.empty() || !vm_) return;
     // The ones whose source arrived (or whose module another import loaded)
     std::vector<PendingDynamicImport> ready;

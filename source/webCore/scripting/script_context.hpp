@@ -31,6 +31,8 @@ namespace Zepra::Runtime {
     class Value;
 }
 
+namespace Zepra::Debug { class Debugger; }
+
 namespace Zepra::WebCore {
 
 class HTMLDocumentParser;
@@ -364,6 +366,27 @@ public:
     // Access internals
     Zepra::Runtime::VM* vm() { return vm_; }
 
+    // ====== Debugging (DevTools) ======
+
+    /// Lets breakpoints and `debugger` stop the page's scripts: its pause
+    /// handler, breakpoints and the paused stack are the debugger's
+    Zepra::Debug::Debugger& attachDebugger();
+    /// Not while a script is paused
+    void detachDebugger();
+    Zepra::Debug::Debugger* debugger() const { return debugger_.get(); }
+    /**
+     * @brief The page runs no script now: one is paused by the debugger, or
+     * holdScripts(). Tasks that come meanwhile do not run: timers, responses,
+     * messages and animation frames wait for a later call; events (the
+     * user's input) are lost, as the page's listeners cannot answer them.
+     * Only the console still evaluates (evaluateConsole).
+     */
+    bool scriptsHeld() const;
+    /// Keeps the page from running scripts, from inside a paused one too: it
+    /// is ending with Debugger::terminate(), so nothing of it runs on after
+    /// that, and what the console says about its end is dropped
+    void holdScripts(bool hold) { held_ = hold; }
+
     /// The page's <canvas> bitmaps (for painting them)
     CanvasRegistry* canvases() { return canvasRegistry_.get(); }
     /// <video>/<audio> playback (media_bindings.hpp)
@@ -588,6 +611,8 @@ private:
     std::unique_ptr<Zepra::Runtime::VM> ownedVm_;
     std::unique_ptr<Zepra::Runtime::Context> ownedContext_;
     bool vmReady_ = false;
+    std::unique_ptr<Zepra::Debug::Debugger> debugger_;   // goes before its VM
+    bool held_ = false;
     
     // Timers
     std::vector<TimerCallback> timers_;

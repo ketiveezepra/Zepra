@@ -28,6 +28,9 @@ tools/beta-sweep/run.sh --soak 60
   stage and compared with the beta's targets.
 - **`--soak N`**: one tab (the first site, or `--soak-url`) idle for N minutes, RSS every minute.
 
+- **`debugger-pause.sh`** (a script of its own): a page paused in DevTools' debugger is stepped, reloaded, left,
+  closed and quit while another tab goes on. About a minute; needs no network.
+
 Every mode writes `report.md` into its output folder (`--out DIR`, default a new folder under `/tmp`) and exits
 1 if the browser crashed or did not start. Other options: `--bin PATH`, `--sites FILE`, `--only NAME` (sites whose name contains
 NAME), `--wait SECONDS`, `--capture-ms MS`.

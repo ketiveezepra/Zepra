@@ -7,6 +7,7 @@
 
 #include "builtins/weakmap.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/collection_fill.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
 
@@ -136,7 +137,8 @@ Object* WeakMapBuiltin::createWeakMapPrototype() {
 }
 
 Runtime::Function* WeakMapBuiltin::createWeakMapConstructor(Object* prototype) {
-    auto* constructor = Zepra::Runtime::retaining(new Runtime::Function("WeakMap", [prototype](const Runtime::FunctionCallInfo& info) -> Value {
+    const Value builtinSet = prototype->get("set");
+    auto* constructor = Zepra::Runtime::retaining(new Runtime::Function("WeakMap", [prototype, builtinSet](const Runtime::FunctionCallInfo& info) -> Value {
         const Value self = info.thisValue();
         if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
             throw Runtime::JSError("TypeError", "Constructor WeakMap requires 'new'");
@@ -148,18 +150,18 @@ Runtime::Function* WeakMapBuiltin::createWeakMapConstructor(Object* prototype) {
         if (!iterable.isUndefined() && !iterable.isNull()) {
             Runtime::VM* vm = Runtime::VM::current();
             if (!vm) throw Runtime::JSError("TypeError", "WeakMap constructed outside a running script");
-            vm->forOf(iterable, [&](const Value& entry) {
-                if (!entry.isObject()) {
-                    throw Runtime::JSError("TypeError", "Iterator value " + entry.toString() + " is not an entry object");
+            Function* adder = replacedAdder(*vm, Value::object(map), "set", builtinSet);
+            forEachEntry(*vm, iterable, [&](const Value& key, const Value& value) {
+                if (adder) {
+                    vm->executeCallback(adder, Value::object(map), {key, value});
+                    return;
                 }
-                const Value key = entry.asObject()->get(static_cast<uint32_t>(0));
                 if (!key.isObject()) throw Runtime::JSError("TypeError", "Invalid value used as weak map key");
-                map->set(key.asObject(), entry.asObject()->get(static_cast<uint32_t>(1)));
-                return true;
+                map->set(key.asObject(), value);
             });
         }
         return Value::object(map);
-    }, 0), prototype);
+    }, 0), prototype, builtinSet);
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
     return constructor;

@@ -228,6 +228,7 @@ DOMElement* ScriptContext::focusedElement() const {
 }
 
 void ScriptContext::focusElement(DOMElement* element) {
+    if (scriptsHeld()) return;
     if (!vm_ || !domBindings_) return;
     runTask([&] { domBindings_->setFocus(element); }, "focus listener");
 }
@@ -235,12 +236,14 @@ void ScriptContext::focusElement(DOMElement* element) {
 void ScriptContext::setSubmitHandler(SubmitHandler handler) { submitHandler_ = std::move(handler); }
 
 bool ScriptContext::pressElement(DOMElement* target, double clientX, double clientY) {
+    if (scriptsHeld()) return false;
     if (!vm_ || !domBindings_ || !target) return true;
     mouseDown(target, clientX, clientY);
     return !mouseUp(target, clientX, clientY).canceled;
 }
 
 bool ScriptContext::mouseDown(DOMElement* target, double clientX, double clientY) {
+    if (scriptsHeld()) return false;
     if (!vm_ || !domBindings_) return true;
     domBindings_->setPressedElement(nullptr);
     endDrag();
@@ -264,6 +267,7 @@ bool ScriptContext::mouseDown(DOMElement* target, double clientX, double clientY
 }
 
 MouseUpResult ScriptContext::mouseUp(DOMElement* target, double clientX, double clientY) {
+    if (scriptsHeld()) return {};
     MouseUpResult result;
     if (!vm_ || !domBindings_) return result;
     DOMElement* pressed = domBindings_->pressedElement();
@@ -290,6 +294,7 @@ MouseUpResult ScriptContext::mouseUp(DOMElement* target, double clientX, double 
 }
 
 bool ScriptContext::secondaryPress(DOMElement* target, double clientX, double clientY) {
+    if (scriptsHeld()) return true;
     if (!vm_ || !domBindings_ || !target) return true;
     bool showMenu = true;
     runTask([&] {
@@ -313,6 +318,7 @@ bool ScriptContext::secondaryPress(DOMElement* target, double clientX, double cl
 }
 
 void ScriptContext::auxRelease(DOMElement* target, double clientX, double clientY, int button) {
+    if (scriptsHeld()) return;
     if (!vm_ || !domBindings_ || !target) return;
     runTask([&] {
         MouseEventInit init;
@@ -323,6 +329,7 @@ void ScriptContext::auxRelease(DOMElement* target, double clientX, double client
 }
 
 void ScriptContext::mouseMove(DOMElement* target, double clientX, double clientY, bool buttonDown) {
+    if (scriptsHeld()) return;
     if (!vm_ || !domBindings_) return;
     if (drag_ && dragMove(target, clientX, clientY, buttonDown)) return;
     DOMElement* old = domBindings_->pointerElement();
@@ -365,6 +372,7 @@ void ScriptContext::mouseMove(DOMElement* target, double clientX, double clientY
 }
 
 KeyResult ScriptContext::keyDown(const KeyEventInit& key, const std::string& text) {
+    if (scriptsHeld()) return {};
     KeyResult result;
     if (!vm_ || !domBindings_ || !document_) return result;
     runTask([&] {
@@ -454,6 +462,7 @@ KeyResult ScriptContext::keyDown(const KeyEventInit& key, const std::string& tex
 }
 
 void ScriptContext::keyUp(const KeyEventInit& key) {
+    if (scriptsHeld()) return;
     if (!vm_ || !domBindings_ || !document_) return;
     runTask([&] {
         DOMElement* focused = domBindings_->focusedElement();
@@ -464,6 +473,7 @@ void ScriptContext::keyUp(const KeyEventInit& key) {
 }
 
 bool ScriptContext::chooseOption(DOMElement* select, long index) {
+    if (scriptsHeld()) return false;
     if (!vm_ || !domBindings_) return false;
     bool changed = false;
     runTask([&] { changed = domBindings_->pickOption(select, index); }, "event listener");
@@ -471,6 +481,7 @@ bool ScriptContext::chooseOption(DOMElement* select, long index) {
 }
 
 bool ScriptContext::insertText(const std::string& text, const std::string& inputType) {
+    if (scriptsHeld()) return false;
     if (!vm_ || !domBindings_) return false;
     bool inserted = false;
     runTask([&] { inserted = typeInto(*domBindings_, text, inputType); }, "event listener");

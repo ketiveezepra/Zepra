@@ -9,6 +9,7 @@
 #include "runtime/objects/value.hpp"
 #include "runtime/objects/object.hpp"
 #include "environment.hpp"
+#include "reserved_stack.hpp"
 #include "bytecode/opcode.hpp"
 #include <vector>
 #include <unordered_set>
@@ -21,6 +22,8 @@
 #include <stdexcept>
 #include "jit/jit_profiler.hpp"
 #include "jit/baseline_jit.hpp"
+
+namespace Zepra::Builtins { class AsyncGeneratorObject; }
 
 namespace Zepra::Runtime {
 
@@ -41,6 +44,10 @@ class Heap;
 
 namespace Zepra::Bytecode {
 class BytecodeChunk;
+}
+
+namespace Zepra::Debug {
+class Debugger;
 }
 
 namespace Zepra::Runtime {
@@ -144,6 +151,17 @@ struct GeneratorFrame {
     bool delegating = false;
     Value delegate;
     Value delegateNext;
+
+    // Waiting before its body, its parameters evaluated (OP_INITIAL_YIELD)
+    bool atInitialYield = false;
+    // An async generator (isAsync is set too): paused at an await, not a yield
+    bool atAwait = false;
+    // Its yield* is bytecode around the await: how it was resumed at the
+    // yield there (a VM::Resume), and what it asked the inner iterator for
+    enum class DelegateCall : uint8_t { Next, Throw, Return, NoThrow, NoReturn };
+    bool atDelegateYield = false;
+    uint8_t delegateResume = 0;
+    DelegateCall delegateCall = DelegateCall::Next;
     // The cell this frame is a member of (a generator object or an async
     // function's state): a suspension's writes go through its barrier
     const GCCell* owner = nullptr;
@@ -190,6 +208,13 @@ public:
      */
     Value resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vector<Value>& args,
                           Resume kind = Resume::Next);
+
+    /// next(), throw() or return() of an async generator (ECMA-262 27.6.1):
+    /// queues the request and answers with its promise
+    Value asyncGeneratorRequest(const Value& generator, Resume kind, const Value& value);
+    /// next(), throw() or return() of a sync iterator used by for await or an
+    /// async yield* (%AsyncFromSyncIteratorPrototype%)
+    Value asyncFromSyncStep(const Value& iterator, Resume kind, const std::vector<Value>& args);
 
     /**
      * @brief Queue a job (promise reaction, queueMicrotask callback) on this
@@ -251,6 +276,13 @@ public:
      * @brief Get stack size
      */
     size_t stackSize() const { return stack_.size(); }
+
+    /**
+     * @brief Memory the operand stack and the frame array hold now (0 where
+     * the platform cannot tell). Their address space is reserved once; pages
+     * come with use and go back when a deep call chain is over.
+     */
+    size_t stackResidentBytes() const { return stack_.residentBytes() + nativeFrames_.residentBytes(); }
     
     /**
      * @brief Get current call depth (for debugger)
@@ -343,7 +375,7 @@ public:
      * `prototype`, so `Array.prototype.x = ...` is seen by every array, and
      * methods on primitives resolve here without a global lookup.
      */
-    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, BigInt, Count };
+    enum class Intrinsic { Object, Function, Array, String, Number, Boolean, Symbol, Error, Iterator, Promise, BigInt, AsyncIterator, AsyncGenerator, Count };
     Object* intrinsic(Intrinsic kind);
 
     /**
@@ -383,6 +415,7 @@ public:
      * @brief Calls `each` with every value `iterable` yields (arrays, strings,
      * Map and Set, or any object with [Symbol.iterator]); `each` returns false
      * to stop early. Throws a TypeError when the value is not iterable.
+     * Stopping early or throwing from `each` closes the iterator (return()).
      */
     void forOf(const Value& iterable, const std::function<bool(const Value&)>& each);
 
@@ -432,18 +465,15 @@ public:
     void requestTermination() { terminationRequested_ = true; }
     bool isTerminationRequested() const { return terminationRequested_; }
     
-    // Frame accessors for debugger
+    // Frame accessors for console.trace (a paused script's frames: Debug::Debugger)
     std::string getFrameFunctionName(size_t frameIdx) const;
     std::string getFrameSourceFile(size_t frameIdx) const;
     uint32_t getFrameLine(size_t frameIdx) const;
-    uint32_t getFrameColumn(size_t frameIdx) const;
-    Value getFrameThisValue(size_t frameIdx) const;
-    std::vector<std::string> getFrameLocalNames(size_t frameIdx) const;
-    Value getFrameLocal(size_t frameIdx, const std::string& name) const;
-    std::vector<std::string> getFrameClosureNames(size_t frameIdx) const;
-    Value getFrameClosureValue(size_t frameIdx, const std::string& name) const;
-    
-    // Evaluate expression in frame scope (for debugger watch/evaluate)
+
+    /// The debugger attached to this VM, or null
+    Debug::Debugger* debugger() const { return debugger_; }
+
+    // Runs an expression in the global scope (frameIdx is not used)
     Value evaluateInFrame(size_t frameIdx, const std::string& expression);
     
     // Script loading for workers
@@ -465,6 +495,9 @@ public:
     }
     
 private:
+    friend class Debug::Debugger;   // reads the frames, and pauses run()
+    Debug::Debugger* debugger_ = nullptr;
+
     // Thread-local current VM for callback execution
     static thread_local VM* currentVM_;
 
@@ -501,7 +534,14 @@ private:
     Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, bool isConstruct,
                       bool safepoints = false);
     Value makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args);
-    Object* defaultGeneratorPrototype();
+    Object* defaultGeneratorPrototype(bool isAsync);
+    void asyncGeneratorStep(Builtins::AsyncGeneratorObject* generator, Resume kind, const Value& value);
+    void asyncGeneratorAwait(Builtins::AsyncGeneratorObject* generator, const Value& value, Resume onFulfilled);
+    void asyncGeneratorAnswer(Builtins::AsyncGeneratorObject* generator, bool rejects, const Value& value, bool done);
+    void asyncGeneratorDrain(Builtins::AsyncGeneratorObject* generator);
+    void asyncGeneratorAwaitReturn(Builtins::AsyncGeneratorObject* generator);
+    Value iteratorResult(const Value& value, bool done);
+    Value makeAsyncIterator(const Value& iterable);
 
     // Async functions: the body runs as a resumable frame, the call returns its promise
     struct AsyncFunctionState;
@@ -511,6 +551,7 @@ private:
     bool startDelegate(GeneratorFrame* frame, const Value& iterable, Value& value);
     bool stepDelegate(GeneratorFrame* frame, Resume& kind, Value& value);
     void closeIterator(const Value& iterator);
+    void closeIteratorAfterThrow(const Value& iterator);
     void closeDroppedIterators(size_t stackSize);
 
     // Properties: one implementation of the semantics for obj.name, obj[key],
@@ -549,11 +590,27 @@ private:
     const Bytecode::BytecodeChunk* chunk_ = nullptr;
     size_t ip_ = 0;
     size_t instructionStart_ = 0;   // offset of the instruction being run
+
+    // What run() checks before each instruction, read as one word so that
+    // the common case (none set) is a single test
+    union {
+        __extension__ struct {
+            bool isYielding_;             // yield suspends the running generator
+            bool terminationRequested_;
+            bool safepointDue_;           // a check fell in a deeper run: take it on return
+            bool debuggerArmed_;          // the debugger has a breakpoint or a step to look for
+        };
+        uint32_t attention_ = 0;
+    };
     std::string describeCallee(const Value& callee) const;
     uint16_t currentLine_ = 0;
     
-    // Operand stack
-    std::vector<Value> stack_;
+    // Operand stack. Its limit is its capacity, reserved as address space
+    // only: it never moves (open upvalues point into it), and VM::push
+    // raises its soft limit as a call chain deepens
+    ValueStack stack_{ZEPRA_MAX_CALL_STACK_DEPTH * 256};
+    void growStack();          // push past the soft limit: raise it, or "Stack overflow"
+    void releaseIdleStack();   // a run ended: pages above the values in use go back
     
     // ==========================================================================
     // HYBRID TWO-STACK ARCHITECTURE
@@ -567,8 +624,11 @@ private:
     static constexpr size_t HEAP_STACK_PREALLOC = 1024;    // Pre-allocate frames
     static constexpr size_t HEAP_STACK_MAX = 262144;       // Max ~7MB heap stack
     
-    // Native stack (FAST PATH - zero allocation)
-    VMCallFrame nativeStack_[NATIVE_STACK_SIZE];
+    // Native stack (FAST PATH - zero allocation). Reserved, not written:
+    // a frame's page is first touched when a call chain reaches it
+    static_assert(std::is_trivially_copyable<VMCallFrame>::value, "frames live in raw memory");
+    ReservedMemory nativeFrames_{NATIVE_STACK_SIZE * sizeof(VMCallFrame)};
+    VMCallFrame* const nativeStack_ = static_cast<VMCallFrame*>(nativeFrames_.data());
     size_t nativeDepth_ = 0;
     size_t nestedRuns_ = 0;                  // runCompiled re-entries on the C++ stack
     static constexpr size_t kMaxNestedRuns = 1000;
@@ -621,6 +681,10 @@ private:
     };
     std::unordered_map<std::string, LexicalGlobal> lexicalGlobals_;
     void declareLexicalGlobal(const std::string& name);
+    /// The running instruction's variable (a local, or a captured one) is
+    /// read or set before its declaration ran
+    [[noreturn]] void throwUninitialized(size_t slot, bool captured);
+    void checkedVariable(Bytecode::Opcode op);
     void initializeLexicalGlobal(const std::string& name, const Value& value, bool isConst);
     
     // Open upvalues by stack slot. A module function with tens of thousands
@@ -641,7 +705,6 @@ private:
     // Deeper runs have a builtin or host frame below them that may hold a
     // JS value the collector cannot see.
     size_t safepointRunDepth_ = 0;
-    bool safepointDue_ = false;  // a check fell in a deeper run: take it on return
     bool safepointCall_ = false;  // callTask: the next executeCallback may allow safepoints
     String* typeofNames_[8] = {};  // typeof results, made on first use (roots)
     void safepoint();
@@ -657,7 +720,6 @@ private:
     // Generator support
     GeneratorFrame* currentGenerator_ = nullptr;  // Active generator being executed
     std::vector<GeneratorFrame*> runningGenerators_;  // Generator and async bodies running now, innermost last (roots)
-    bool isYielding_ = false;                     // Set when yield suspends execution
     Value yieldedValue_;                          // Value passed to yield
     bool pendingResumeReturn_ = false;            // OP_RESUMED takes the return path
     bool pendingResumeThrow_ = false;             // run() throws this first (throw into a resumed frame)
@@ -680,7 +742,6 @@ private:
     JIT::BaselineJIT jit_;                          // Baseline JIT compiler
     std::unordered_map<void*, std::unique_ptr<JIT::CompiledCode>> jitCache_;
     class EventLoop* eventLoop_ = nullptr;          // Event loop (owned by Context)
-    bool terminationRequested_ = false;           // Termination flag
     uint64_t instructionCounter_ = 0;             // For periodic limit checks
     static constexpr uint64_t LIMIT_CHECK_INTERVAL = 4096;  // Check every N instructions
 

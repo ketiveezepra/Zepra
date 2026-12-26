@@ -21,7 +21,9 @@
 #include <iostream>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Zepra::WebCore {
@@ -216,8 +218,8 @@ static void setAnimationShorthand(CSSComputedStyle& style, const std::string& va
 }
 
 // Logical properties mapped to the physical ones for horizontal-tb, ltr
-// (CSS Logical 1): block is top/bottom, inline is left/right. Two-value
-// shorthands give start then end.
+// (CSS Logical 1): block is top/bottom, inline is left/right (right/left in
+// rtl, see physicalSide). Two-value shorthands give start then end.
 static const std::unordered_map<std::string, std::pair<const char*, const char*>> kLogicalShorthands = {
     {"margin-inline", {"margin-left", "margin-right"}},
     {"margin-block", {"margin-top", "margin-bottom"}},
@@ -250,6 +252,14 @@ static const std::unordered_map<std::string, const char*> kLogicalLonghands = {
     {"max-inline-size", "max-width"}, {"max-block-size", "max-height"},
 };
 
+// An inline side for the element's direction
+static std::string physicalSide(std::string property, bool rtl) {
+    if (!rtl) return property;
+    if (size_t left = property.find("left"); left != std::string::npos) return property.replace(left, 4, "right");
+    if (size_t right = property.find("right"); right != std::string::npos) return property.replace(right, 5, "left");
+    return property;
+}
+
 static std::string trimGridText(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
     return a == std::string::npos ? "" : s.substr(a, b - a + 1);
@@ -260,6 +270,106 @@ static std::string trimGridText(const std::string& s) {
 static bool isGridIdent(const std::string& s) {
     if (s.empty() || s == "auto" || s.rfind("span", 0) == 0) return false;
     return !(std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '-' || s[0] == '+');
+}
+
+// rem in a grid track list becomes px (computed values are absolute, and
+// layout does not know the root's font size). Strings and [line names] stay
+static std::string absoluteGridTracks(const std::string& text, float rootFontSize) {
+    std::string out;
+    auto identifier = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-'; };
+    for (size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        if (c == '"' || c == '\'' || c == '[') {
+            const size_t end = std::min(text.find(c == '[' ? ']' : c, i + 1), text.size() - 1);
+            out.append(text, i, end + 1 - i);
+            i = end + 1;
+            continue;
+        }
+        const bool digit = std::isdigit(static_cast<unsigned char>(c)) || c == '.';
+        if (digit && (i == 0 || !identifier(text[i - 1]) || text[i - 1] == '-')) {
+            char* after = nullptr;
+            const float value = std::strtof(text.c_str() + i, &after);
+            const size_t end = static_cast<size_t>(after - text.c_str());
+            if (end > i && lowerAscii(text.substr(end, 3)) == "rem" && (end + 3 >= text.size() || !identifier(text[end + 3]))) {
+                char px[32];
+                std::snprintf(px, sizeof px, "%gpx", value * rootFontSize);
+                out += px;
+                i = end + 3;
+                continue;
+            }
+            if (end > i) {
+                out.append(text, i, end - i);
+                i = end;
+                continue;
+            }
+        }
+        out += c;
+        i++;
+    }
+    return out;
+}
+
+// Splits a grid shorthand at its "/", outside strings and brackets; false
+// without one
+static bool splitGridSlash(const std::string& value, std::string& before, std::string& after) {
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (quote) { if (c == quote) quote = 0; continue; }
+        if (c == '"' || c == '\'') quote = c;
+        else if (c == '(' || c == '[') depth++;
+        else if (c == ')' || c == ']') depth--;
+        else if (c == '/' && depth == 0) {
+            before = trimGridText(value.substr(0, i));
+            after = trimGridText(value.substr(i + 1));
+            return true;
+        }
+    }
+    before = trimGridText(value);
+    after.clear();
+    return false;
+}
+
+// The strings form of grid-template (CSS Grid 1 §7.4): [names]? "areas"
+// <row size>? [names]? ...; a row without a size is auto
+static void splitGridStrings(const std::string& head, std::string& areas, std::string& rows) {
+    areas.clear();
+    rows.clear();
+    bool open = false;  // the last string still has no row size
+    auto closeRow = [&] {
+        if (open) rows += "auto ";
+        open = false;
+    };
+    for (size_t i = 0; i < head.size();) {
+        const char c = head[i];
+        if (std::isspace(static_cast<unsigned char>(c))) { ++i; continue; }
+        size_t end = i;
+        if (c == '"' || c == '\'') {
+            closeRow();
+            end = std::min(head.find(c, i + 1), head.size() - 1) + 1;
+            areas += head.substr(i, end - i) + " ";
+            open = true;
+        } else if (c == '[') {
+            closeRow();
+            end = std::min(head.find(']', i), head.size() - 1) + 1;
+            rows += head.substr(i, end - i) + " ";
+        } else {
+            int depth = 0;
+            for (; end < head.size(); ++end) {
+                const char d = head[end];
+                if (d == '(') depth++;
+                else if (d == ')') depth--;
+                else if (depth == 0 && (std::isspace(static_cast<unsigned char>(d)) || d == '"' || d == '\'' || d == '[')) break;
+            }
+            rows += head.substr(i, end - i) + " ";
+            open = false;
+        }
+        i = end;
+    }
+    closeRow();
+    areas = trimGridText(areas);
+    rows = trimGridText(rows);
 }
 
 // grid-row / grid-column: <start> [/ <end>]; a lone name is also the end
@@ -292,9 +402,9 @@ static JustifyAlign parseSelfAlign(const std::string& raw, JustifyAlign normal) 
 static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     // Typography
     "color", "font", "font-family", "font-size", "font-style", 
-    "font-weight", "font-variant", "line-height", "letter-spacing",
+    "font-weight", "font-variant", "font-variant-caps", "text-shadow", "text-underline-offset", "line-height", "letter-spacing",
     "word-spacing", "overflow-wrap", "word-wrap", "word-break", "text-align", "text-indent", "text-transform",
-    "white-space", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
+    "white-space", "tab-size", "-moz-tab-size", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
     "-webkit-text-stroke-width", "-webkit-text-stroke-color",
     // Lists
     "list-style", "list-style-image", "list-style-position", "list-style-type",
@@ -378,17 +488,29 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("gap", &S::gap, &S::rowGap, &S::columnGap), F("grid-gap", &S::gap, &S::rowGap, &S::columnGap),
         F("row-gap", &S::rowGap), F("column-gap", &S::columnGap),
         F("font", &S::fontFamily, &S::fontSize, &S::fontWeight, &S::fontStyle, &S::lineHeight, &S::lineHeightNormal,
-          &S::lineHeightPx),
+          &S::lineHeightPx, &S::fontCaps),
+        F("font-variant", &S::fontCaps), F("font-variant-caps", &S::fontCaps),
         F("font-family", &S::fontFamily), F("font-size", &S::fontSize), F("font-weight", &S::fontWeight),
         F("font-style", &S::fontStyle), F("line-height", &S::lineHeight, &S::lineHeightNormal, &S::lineHeightPx),
         F("text-align", &S::textAlign, &S::legacyAlign), F("direction", &S::rtl),
-        F("text-decoration", &S::textDecoration), F("text-decoration-line", &S::textDecoration),
+        F("text-decoration", &S::textDecoration, &S::textDecorationStyle, &S::textDecorationCurrentColor,
+          &S::textDecorationColor, &S::textDecorationThickness),
+        F("text-decoration-line", &S::textDecoration), F("text-decoration-style", &S::textDecorationStyle),
+        F("text-decoration-color", &S::textDecorationCurrentColor, &S::textDecorationColor),
+        F("text-decoration-thickness", &S::textDecorationThickness),
+        F("text-underline-offset", &S::textUnderlineOffset), F("text-shadow", &S::textShadow),
+        F("unicode-bidi", &S::bidiIsolate),
+        F("list-style", &S::listStyleType, &S::listStyleInside, &S::listStyleImage),
+        F("list-style-type", &S::listStyleType), F("list-style-position", &S::listStyleInside),
+        F("list-style-image", &S::listStyleImage),
         F("text-transform", &S::textTransform), F("-webkit-text-fill-color", &S::hasTextFillColor, &S::textFillColor),
         F("-webkit-text-stroke", &S::textStrokeWidth, &S::hasTextStrokeColor, &S::textStrokeColor),
         F("-webkit-text-stroke-width", &S::textStrokeWidth),
         F("-webkit-text-stroke-color", &S::hasTextStrokeColor, &S::textStrokeColor),
         F("letter-spacing", &S::letterSpacing), F("word-spacing", &S::wordSpacing), F("white-space", &S::whiteSpace),
         F("overflow-wrap", &S::overflowWrap), F("word-wrap", &S::overflowWrap), F("word-break", &S::wordBreak),
+        F("text-indent", &S::textIndent), F("tab-size", &S::tabSize), F("-moz-tab-size", &S::tabSize),
+        F("-webkit-line-clamp", &S::lineClamp), F("-webkit-box-orient", &S::webkitBoxVertical),
         F("vertical-align", &S::verticalAlign), F("border-spacing", &S::borderSpacingH, &S::borderSpacingV),
         F("border-collapse", &S::borderCollapse), F("table-layout", &S::tableLayoutFixed),
         F("background", &S::backgroundColor, &S::backgroundCurrentColor, &S::backgroundImage, &S::backgroundPosition, &S::backgroundSize,
@@ -433,11 +555,12 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
 
 // Sets a property's computed values to another style's
 static void copyProperty(CSSComputedStyle& to, const CSSComputedStyle& from, const std::string& property) {
-    // "all" is everything but direction and custom properties (§3.2)
+    // "all" is everything but direction, unicode-bidi and custom properties (§3.2)
     if (property == "all") {
-        const bool rtl = to.rtl;
+        const bool rtl = to.rtl, isolate = to.bidiIsolate;
         for (const auto& [name, copy] : propertyFields()) copy(to, from);
         to.rtl = rtl;
+        to.bidiIsolate = isolate;
         return;
     }
     static const std::unordered_map<std::string, std::vector<std::string>> kBorders = {
@@ -521,6 +644,7 @@ void StyleResolver::addStyleSheet(std::shared_ptr<CSSStyleSheet> sheet, StyleOri
     }
     stylesheets_.push_back({std::move(sheet), origin});
     cascade_.invalidateIndex();
+    clearShared();  // keyed by the rules of the sheets so far
 }
 
 void StyleResolver::setStyleSheets(std::vector<StyleSheetEntry> sheets) {
@@ -529,8 +653,14 @@ void StyleResolver::setStyleSheets(std::vector<StyleSheetEntry> sheets) {
         if (!entry.sheet) continue;
         for (const auto& [name, reg] : entry.sheet->propertyRegistrations()) registered_[name] = reg;
     }
+    // The page's list is set again on every sync, mostly the same one
+    const bool same = std::equal(sheets.begin(), sheets.end(), stylesheets_.begin(), stylesheets_.end(),
+                                 [](const StyleSheetEntry& a, const StyleSheetEntry& b) {
+                                     return a.sheet == b.sheet && a.origin == b.origin;
+                                 });
     stylesheets_ = std::move(sheets);
     cascade_.invalidateIndex();
+    if (!same) clearShared();  // keyed by the rules of the sheets so far
 }
 
 namespace {
@@ -587,9 +717,15 @@ static void blockifyDisplay(CSSComputedStyle& style, const CSSComputedStyle* par
 }
 
 CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSComputedStyle* parentStyle) {
+    if (!element) return CSSComputedStyle();
+    auto matchedRules = collectRules(element, "");
+    cascade_.sortByCascade(matchedRules);
+    return computeStyleWith(element, parentStyle, std::move(matchedRules));
+}
+
+CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSComputedStyle* parentStyle,
+                                                 std::vector<MatchedRule> matchedRules) {
     CSSComputedStyle computed;
-    
-    if (!element) return computed;
 
     // The root element: its rem lengths use the initial font size, and its
     // font size is what every other element's rem means (CSS Values 4 §6.1.1).
@@ -604,12 +740,9 @@ CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSCompu
         computed = CSSComputedStyle::inherit(*parentStyle);
     }
     
-    // Step 2: Collect all matching rules WITH correct per-sheet origins
-    auto matchedRules = collectRules(element, "");
-    
-    // Step 3: Sort by cascade order
-    cascade_.sortByCascade(matchedRules);
-    
+    // Steps 2 and 3 (the matching rules with their sheets' origins, sorted
+    // by cascade order) are the caller's: `matchedRules`
+
     // The element's presentational hints (bgcolor, width, align...) and its
     // inline style, parsed once for both cascade passes
     std::unique_ptr<CSSStyleDeclaration> hintDecl;
@@ -690,7 +823,7 @@ CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSCompu
         declaredCustom_ = &declared;
         runCascade();
         declaredCustom_ = nullptr;
-        computed.customProperties = resolveCustomProperties(computed.customProperties, declared, &registered_);
+        computed.customProperties = customPropertiesFor(computed.customProperties, std::move(declared));
         // Then every other property, with var() substituted from them
         pass_ = Pass::SkipCustom;
         runCascade();
@@ -706,6 +839,16 @@ CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSCompu
         runPasses();
     }
 
+    // A legacy vertical box with -webkit-line-clamp is a block container cut
+    // after that many lines (CSS Overflow 4 §5.2); any other -webkit-box is a
+    // flex container (Compatibility §4.2)
+    if (computed.webkitBox && computed.webkitBoxVertical && computed.lineClamp > 0) {
+        computed.display = computed.display == DisplayValue::InlineFlex ? DisplayValue::InlineBlock : DisplayValue::Block;
+        computed.flowRoot = true;
+    } else {
+        computed.lineClamp = 0;
+        if (computed.webkitBox && computed.webkitBoxVertical) computed.flexDirection = FlexDirection::Column;
+    }
     blockifyDisplay(computed, parentStyle);
 
     // <center> and align="center" stop at tables: a table doesn't pass the
@@ -737,46 +880,194 @@ CSSComputedStyle StyleResolver::computeStyle(DOMElement* element, const CSSCompu
     return computed;
 }
 
+// ============================================================================
+// Style sharing
+// ============================================================================
+
+bool StyleResolver::SharedStyleEntry::sameKey(const SharedStyleEntry& o) const {
+    if (kind != o.kind || inherited != o.inherited || rootFontSize != o.rootFontSize ||
+        viewportWidth != o.viewportWidth || viewportHeight != o.viewportHeight || rules.size() != o.rules.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < rules.size(); i++) {
+        const MatchedRule& a = rules[i];
+        const MatchedRule& b = o.rules[i];
+        if (a.rule != b.rule || a.origin != b.origin || a.order != b.order || a.layer != b.layer ||
+            !(a.specificity == b.specificity)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t StyleResolver::SharedStyleEntry::hash() const {
+    size_t h = std::hash<const void*>()(inherited.get()) ^ (kind * 0x9e3779b97f4a7c15ull);
+    auto mix = [&h](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+    mix(std::hash<float>()(rootFontSize));
+    mix(static_cast<size_t>(viewportWidth) * 65537u + static_cast<size_t>(viewportHeight));
+    for (const MatchedRule& m : rules) {
+        mix(std::hash<const void*>()(m.rule));
+        mix(m.order * 31 + m.layer);
+    }
+    return h;
+}
+
+StyleResolver::SharedStyleEntry StyleResolver::sharedStyleKey(unsigned kind, SharedStyle inherited,
+                                                              std::vector<MatchedRule> rules) const {
+    SharedStyleEntry key;
+    key.kind = kind;
+    key.inherited = std::move(inherited);
+    key.rules = std::move(rules);
+    key.rootFontSize = rootFontSize_;
+    key.viewportWidth = static_cast<int>(mediaEnvironment().width);
+    key.viewportHeight = static_cast<int>(mediaEnvironment().height);
+    return key;
+}
+
+StyleResolver::SharedStyle StyleResolver::findSharedStyle(const SharedStyleEntry& key, size_t hash) const {
+    auto range = sharedStyles_.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (!it->second.sameKey(key)) continue;
+        if (SharedStyle style = it->second.style.lock()) return style;
+    }
+    return nullptr;
+}
+
+void StyleResolver::addSharedStyle(SharedStyleEntry key, size_t hash, const SharedStyle& style) {
+    // Entries whose style no element holds any more go now and then (each
+    // still holds the style it inherited from)
+    if (sharedStyles_.size() >= sharedStylesSweepAt_) {
+        for (auto it = sharedStyles_.begin(); it != sharedStyles_.end();) {
+            it = it->second.style.expired() ? sharedStyles_.erase(it) : std::next(it);
+        }
+        sharedStylesSweepAt_ = std::max<size_t>(1024, sharedStyles_.size() * 2);
+    }
+    auto range = sharedStyles_.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.sameKey(key)) {
+            it->second.style = style;
+            return;
+        }
+    }
+    key.style = style;
+    sharedStyles_.emplace(hash, std::move(key));
+}
+
+std::shared_ptr<const CustomPropertyMap> StyleResolver::customPropertiesFor(
+    const std::shared_ptr<const CustomPropertyMap>& inherited, CustomPropertyMap declared) {
+    if (declared.empty()) return resolveCustomProperties(inherited, declared, &registered_);
+    size_t hash = std::hash<const void*>()(inherited.get());
+    for (const auto& [name, value] : declared) {
+        hash = hash * 31 + std::hash<std::string>()(name);
+        hash = hash * 31 + std::hash<std::string>()(value);
+    }
+    auto range = sharedCustomMaps_.equal_range(hash);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (it->second.inherited != inherited || it->second.declared != declared) continue;
+        if (auto result = it->second.result.lock()) return result;
+        sharedCustomMaps_.erase(it);
+        break;
+    }
+    auto result = resolveCustomProperties(inherited, declared, &registered_);
+    // Nothing changed: the inherited map itself, found again as quickly
+    if (!result || result == inherited) return result;
+    if (sharedCustomMaps_.size() >= sharedCustomMapsSweepAt_) {
+        for (auto it = sharedCustomMaps_.begin(); it != sharedCustomMaps_.end();) {
+            it = it->second.result.expired() ? sharedCustomMaps_.erase(it) : std::next(it);
+        }
+        sharedCustomMapsSweepAt_ = std::max<size_t>(256, sharedCustomMaps_.size() * 2);
+    }
+    sharedCustomMaps_.emplace(hash, SharedCustomMap{inherited, std::move(declared), result});
+    return result;
+}
+
+void StyleResolver::clearShared() {
+    sharedStyles_.clear();
+    sharedCustomMaps_.clear();
+}
+
+size_t StyleResolver::distinctStyleCount() const {
+    std::unordered_set<const CSSComputedStyle*> distinct;
+    for (const auto& [element, style] : styleCache_) distinct.insert(style.get());
+    return distinct.size();
+}
+
 const CSSComputedStyle* StyleResolver::getComputedStyle(DOMElement* element) {
     if (!element) return nullptr;
-    
+    return styleOf(element).get();
+}
+
+const StyleResolver::SharedStyle& StyleResolver::styleOf(DOMElement* element) {
     // Check cache
     auto it = styleCache_.find(element);
     if (it != styleCache_.end()) {
-        return &it->second;
+        return it->second;
     }
     
     // Compute parent style first (for inheritance)
-    const CSSComputedStyle* parentStyle = nullptr;
+    SharedStyle parentStyle;
     // The flat tree parent: a slotted child inherits from its slot, a
     // shadow root's children from the host
     if (DOMElement* parent = flatTreeParentElement(element)) {
-        parentStyle = getComputedStyle(parent);
+        parentStyle = styleOf(parent);
     }
     
-    // Compute and cache
     stats_.stylesComputed++;
-    CSSComputedStyle style = computeStyle(element, parentStyle);
-    styleCache_[element] = std::move(style);
-    
-    return &styleCache_[element];
+    auto matchedRules = collectRules(element, "");
+    cascade_.sortByCascade(matchedRules);
+
+    // Nothing of the element's own goes into the style: it can be another
+    // element's, and other elements can take it
+    DOMDocument* document = element->ownerDocument();
+    const bool shareable = parentStyle && !(document && document->documentElement() == element) &&
+                           !element->hasAttribute("style") && element->cssAnimationStyle().empty() &&
+                           element->animationStyle().empty() && presentationalHintStyle(element).empty();
+    if (!shareable) {
+        auto style = std::make_shared<const CSSComputedStyle>(
+            computeStyleWith(element, parentStyle.get(), std::move(matchedRules)));
+        return styleCache_[element] = std::move(style);
+    }
+    SharedStyleEntry key = sharedStyleKey(0, parentStyle, std::move(matchedRules));
+    const size_t hash = key.hash();
+    if (SharedStyle shared = findSharedStyle(key, hash)) {
+        stats_.stylesShared++;
+        return styleCache_[element] = std::move(shared);
+    }
+    auto style = std::make_shared<const CSSComputedStyle>(computeStyleWith(element, parentStyle.get(), key.rules));
+    addSharedStyle(std::move(key), hash, style);
+    return styleCache_[element] = std::move(style);
 }
 
 const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element, const std::string& pseudo) {
-    static const std::unordered_set<std::string> kPseudoElements = {
+    static const char* const kPseudoElements[] = {
         "before", "after", "marker", "first-line", "first-letter", "placeholder", "selection",
     };
-    if (!element || !kPseudoElements.count(pseudo)) return nullptr;
+    if (!element) return nullptr;
+    unsigned which = 0;
+    while (which < std::size(kPseudoElements) && pseudo != kPseudoElements[which]) which++;
+    if (which == std::size(kPseudoElements)) return nullptr;
 
-    auto& perElement = pseudoStyleCache_[element];
-    auto cached = perElement.find(pseudo);
-    if (cached != perElement.end()) return &cached->second;
+    if (auto cached = pseudoStyleCache_.find(element); cached != pseudoStyleCache_.end()) {
+        for (const auto& [index, style] : cached->second) {
+            if (index == which) return style.get();
+        }
+    }
+    auto cache = [&](SharedStyle style) {
+        auto& styles = pseudoStyleCache_[element];
+        styles.reserve(styles.size() + 1);  // one or two per element: no slack
+        styles.emplace_back(static_cast<uint8_t>(which), std::move(style));
+        return styles.back().second.get();
+    };
 
     // A pseudo-element inherits from its element (CSS Pseudo 4, 4.1); its
     // own initial display is inline
-    const CSSComputedStyle* elementStyle = getComputedStyle(element);
-    CSSComputedStyle computed = elementStyle ? CSSComputedStyle::inherit(*elementStyle) : CSSComputedStyle();
-    computed.display = DisplayValue::Inline;
+    const SharedStyle elementShared = styleOf(element);
+    const CSSComputedStyle* elementStyle = elementShared.get();
+    auto start = [&]() {
+        CSSComputedStyle computed = elementStyle ? CSSComputedStyle::inherit(*elementStyle) : CSSComputedStyle();
+        computed.display = DisplayValue::Inline;
+        return computed;
+    };
 
     auto matched = collectRules(element, pseudo);
 
@@ -794,12 +1085,28 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
             }
         }
         if (!declaresContent) {
-            computed.content = "none";
-            auto [it, inserted] = perElement.emplace(pseudo, std::move(computed));
-            return &it->second;
+            // The same style for ::before and ::after, and for every
+            // element with this element's style: one object for all
+            SharedStyleEntry key = sharedStyleKey(1, elementShared, {});
+            const size_t hash = key.hash();
+            SharedStyle style = findSharedStyle(key, hash);
+            if (!style) {
+                CSSComputedStyle computed = start();
+                computed.content = "none";
+                style = std::make_shared<const CSSComputedStyle>(std::move(computed));
+                addSharedStyle(std::move(key), hash, style);
+            }
+            return cache(std::move(style));
         }
     }
     cascade_.sortByCascade(matched);
+
+    // Only the element's style and the matched rules go into a
+    // pseudo-element's style, so elements with both the same share it
+    SharedStyleEntry key = sharedStyleKey(2 + which, elementShared, matched);
+    const size_t hash = key.hash();
+    if (SharedStyle shared = findSharedStyle(key, hash)) return cache(std::move(shared));
+    CSSComputedStyle computed = start();
 
     // Normal declarations, then !important ones in reverse origin order (no
     // style attribute or presentational hints reach a pseudo-element).
@@ -825,7 +1132,7 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
         declaredCustom_ = &declared;
         runCascade();
         declaredCustom_ = savedDeclared;
-        computed.customProperties = resolveCustomProperties(computed.customProperties, declared, &registered_);
+        computed.customProperties = customPropertiesFor(computed.customProperties, std::move(declared));
         pass_ = Pass::SkipCustom;
         runCascade();
         pass_ = savedPass;
@@ -849,8 +1156,9 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
         computed.content = "none";
     }
 
-    auto [it, inserted] = perElement.emplace(pseudo, std::move(computed));
-    return &it->second;
+    auto style = std::make_shared<const CSSComputedStyle>(std::move(computed));
+    addSharedStyle(std::move(key), hash, style);
+    return cache(std::move(style));
 }
 
 std::vector<MatchedRule> StyleResolver::matchedRules(DOMElement* element) {
@@ -946,6 +1254,7 @@ void StyleResolver::invalidateElement(DOMElement* element) {
 void StyleResolver::invalidateAll() {
     styleCache_.clear();
     pseudoStyleCache_.clear();
+    clearShared();
 }
 
 // ============================================================================
@@ -960,12 +1269,11 @@ void StyleResolver::applyDeclarations(CSSComputedStyle& style,
     
     // Apply each property in the declaration
     for (size_t i = 0; i < decl->length(); i++) {
-        std::string property = decl->item(i);
+        const std::string& property = decl->propertyAt(i);
         if (importance != Importance::Any) {
-            bool important = !decl->getPropertyPriority(property).empty();
-            if (important != (importance == Importance::Important)) continue;
+            if (decl->importantAt(i) != (importance == Importance::Important)) continue;
         }
-        std::string value = decl->getPropertyValue(property);
+        const std::string& value = decl->valueAt(i);
         if (value.empty()) continue;
 
         if (isCustomPropertyName(property)) {
@@ -978,9 +1286,179 @@ void StyleResolver::applyDeclarations(CSSComputedStyle& style,
             }
             continue;
         }
-        if (pass_ == Pass::CustomOnly) continue;
+        // direction is known before the logical properties that map by it,
+        // wherever it is declared (CSS Logical 1 §4)
+        const bool early = property == "direction" && !containsVarFunction(value);
+        if (pass_ == Pass::CustomOnly ? !early : (pass_ == Pass::SkipCustom && early)) continue;
         applyProperty(style, property, value, parentStyle);
     }
+}
+
+CSSLength StyleResolver::emLengthPx(const CSSLength& length, const CSSComputedStyle& style) const {
+    return CSSLength::px(length.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                     lengthContext_.viewportHeight, style.fontSize));
+}
+
+// text-decoration and its longhands (CSS Text Decoration 4 §2). The shorthand
+// sets every one, the omitted ones to their initial values; a value that is
+// not one of the property's leaves the declaration out
+void StyleResolver::applyTextDecoration(CSSComputedStyle& style, const std::string& property, const std::string& value) {
+    const bool all = property == "text-decoration";
+    const std::string only = all ? "" : property.size() > 16 ? property.substr(16) : "?";
+    std::string lines;
+    bool none = false, current = true;
+    int styles = 0, colors = 0, thicknesses = 0;
+    TextDecorationStyle lineStyle = TextDecorationStyle::Solid;
+    CSSColor color;
+    CSSLength thickness = CSSLength::auto_();
+    const auto parts = splitValues(value);
+    if (parts.empty()) return;
+    for (const std::string& part : parts) {
+        const std::string t = lowerAscii(part);
+        static const std::unordered_map<std::string, TextDecorationStyle> kStyles = {
+            {"solid", TextDecorationStyle::Solid},   {"double", TextDecorationStyle::Double},
+            {"dotted", TextDecorationStyle::Dotted}, {"dashed", TextDecorationStyle::Dashed},
+            {"wavy", TextDecorationStyle::Wavy}};
+        if (all || only == "line") {
+            if (t == "none") { none = true; continue; }
+            if (t == "underline" || t == "overline" || t == "line-through" || t == "blink") {
+                if (lines.find(t) != std::string::npos) return;
+                lines += (lines.empty() ? "" : " ") + t;
+                continue;
+            }
+        }
+        if (all || only == "style") {
+            if (auto found = kStyles.find(t); found != kStyles.end()) { lineStyle = found->second; styles++; continue; }
+        }
+        if (all || only == "thickness") {
+            const CSSLength length = parseLength(t);
+            if (t == "auto" || t == "from-font") { thicknesses++; continue; }
+            if (!length.isAuto()) {
+                thickness = length.isPercent() ? length : emLengthPx(length, style);
+                thicknesses++;
+                continue;
+            }
+        }
+        if (all || only == "color") {
+            if (t == "currentcolor") { colors++; continue; }
+            if (CSSColor::tryParse(part, color)) { current = false; colors++; continue; }
+        }
+        return;
+    }
+    if (styles > 1 || colors > 1 || thicknesses > 1 || (none && !lines.empty())) return;
+    if (all || only == "line") style.textDecoration = lines.empty() ? "none" : lines;
+    if (all || only == "style") style.textDecorationStyle = lineStyle;
+    if (all || only == "thickness") style.textDecorationThickness = thickness;
+    if (all || only == "color") {
+        style.textDecorationCurrentColor = current;
+        style.textDecorationColor = color;
+    }
+}
+
+// text-shadow (CSS Text Decoration 3 §4): lengths are made px here, as it
+// inherits its computed value; currentcolor stays the keyword
+void StyleResolver::applyTextShadow(CSSComputedStyle& style, const std::string& value) {
+    if (lowerAscii(trimGridText(value)) == "none") { style.textShadow.clear(); return; }
+    std::string shadows;
+    for (const std::string& layer : splitCommaList(value)) {
+        float lengths[3] = {0, 0, 0};
+        int count = 0;
+        std::string color;
+        bool lengthsEnded = false;
+        for (const std::string& token : splitValues(layer)) {
+            const CSSLength length = parseLength(token);
+            if (!length.isAuto()) {
+                if (length.isPercent() || count == 3 || lengthsEnded) return;
+                lengths[count++] = emLengthPx(length, style).value;
+                continue;
+            }
+            CSSColor c;
+            if (!color.empty()) return;
+            if (isCurrentColorKeyword(token)) {
+                color = "currentcolor";
+            } else if (CSSColor::tryParse(token, c)) {
+                char text[64];
+                std::snprintf(text, sizeof text, c.a == 255 ? "rgb(%d, %d, %d)" : "rgba(%d, %d, %d, %.3g)", c.r, c.g, c.b,
+                              c.a / 255.0);
+                color = text;
+            } else {
+                return;
+            }
+            lengthsEnded = count > 0;
+        }
+        if (count < 2 || lengths[2] < 0) return;
+        char text[160];
+        std::snprintf(text, sizeof text, "%s %gpx %gpx %gpx", color.empty() ? "currentcolor" : color.c_str(), lengths[0],
+                      lengths[1], lengths[2]);
+        shadows += (shadows.empty() ? "" : ", ") + std::string(text);
+    }
+    style.textShadow = shadows;
+}
+
+// list-style and its longhands (CSS Lists 3 §3). In the shorthand, `none` is
+// for whichever of the type and the image is not given
+void StyleResolver::applyListStyle(CSSComputedStyle& style, const std::string& property, const std::string& value) {
+    // Quoted strings and functions are one token each
+    std::vector<std::string> tokens;
+    for (size_t i = 0; i < value.size();) {
+        if (std::isspace(static_cast<unsigned char>(value[i]))) { i++; continue; }
+        const size_t start = i;
+        int depth = 0;
+        char quote = 0;
+        for (; i < value.size(); i++) {
+            const char c = value[i];
+            if (quote) {
+                if (c == '\\') i++;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') quote = c;
+            else if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (depth == 0 && std::isspace(static_cast<unsigned char>(c))) break;
+        }
+        if (quote) return;
+        i = std::min(i, value.size());
+        tokens.push_back(value.substr(start, i - start));
+    }
+    auto isImage = [](const std::string& t) {
+        const std::string l = lowerAscii(t);
+        return l.compare(0, 4, "url(") == 0 || l.find("-gradient(") != std::string::npos || l.compare(0, 10, "image-set(") == 0;
+    };
+    // A counter style's name (a keyword in any case) or a string
+    auto isType = [](const std::string& t) {
+        if (t[0] == '"' || t[0] == '\'') return true;
+        for (char c : t)
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_' && !(c & 0x80)) return false;
+        return !std::isdigit(static_cast<unsigned char>(t[0]));
+    };
+    auto typeOf = [](const std::string& t) { return t[0] == '"' || t[0] == '\'' ? t : lowerAscii(t); };
+    if (property != "list-style") {
+        if (tokens.size() != 1) return;
+        const std::string& t = tokens[0];
+        const std::string l = lowerAscii(t);
+        if (property == "list-style-position") {
+            if (l == "inside" || l == "outside") style.listStyleInside = l == "inside";
+        } else if (property == "list-style-image") {
+            if (l == "none") style.listStyleImage.clear();
+            else if (isImage(t)) style.listStyleImage = t;
+        } else if (property == "list-style-type") {
+            if (isType(t)) style.listStyleType = typeOf(t);
+        }
+        return;
+    }
+    std::string type, image, position;
+    int nones = 0;
+    for (const std::string& t : tokens) {
+        const std::string l = lowerAscii(t);
+        if (l == "none") nones++;
+        else if ((l == "inside" || l == "outside") && position.empty()) position = l;
+        else if (isImage(t) && image.empty()) image = t;
+        else if (isType(t) && type.empty()) type = typeOf(t);
+        else return;
+    }
+    if (tokens.empty() || nones + !type.empty() + !image.empty() > 2) return;
+    style.listStyleType = !type.empty() ? type : nones ? "none" : "disc";
+    style.listStyleImage = image;
+    style.listStyleInside = position == "inside";
 }
 
 void StyleResolver::applyProperty(CSSComputedStyle& style,
@@ -996,7 +1474,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
 
     // Logical properties: applied as their physical counterparts
     if (auto longhand = kLogicalLonghands.find(property); longhand != kLogicalLonghands.end()) {
-        applyProperty(style, longhand->second, rawValue, parentStyle);
+        applyProperty(style, physicalSide(longhand->second, style.rtl), rawValue, parentStyle);
         return;
     }
     if (auto shorthand = kLogicalShorthands.find(property); shorthand != kLogicalShorthands.end()) {
@@ -1008,8 +1486,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             property.rfind("border-", 0) == 0) {
             parts = {rawValue};
         }
-        applyProperty(style, shorthand->second.first, parts[0], parentStyle);
-        applyProperty(style, shorthand->second.second, parts.size() > 1 ? parts[1] : parts[0], parentStyle);
+        applyProperty(style, physicalSide(shorthand->second.first, style.rtl), parts[0], parentStyle);
+        applyProperty(style, physicalSide(shorthand->second.second, style.rtl), parts.size() > 1 ? parts[1] : parts[0], parentStyle);
         return;
     }
 
@@ -1054,6 +1532,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // Display
     // =====================================================================
     if (property == "display") {
+        const bool legacyBox = value == "-webkit-box" || value == "-webkit-inline-box";
+        if (legacyBox) style.display = value == "-webkit-box" ? DisplayValue::Flex : DisplayValue::InlineFlex;
         style.flowRoot = value == "flow-root" || value == "block flow-root" || value == "flow-root block";
         if (style.flowRoot) style.display = DisplayValue::Block;
         if (value == "none") style.display = DisplayValue::None;
@@ -1076,6 +1556,18 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         else if (value == "table-caption") style.display = DisplayValue::TableCaption;
         else if (value == "list-item") style.display = DisplayValue::ListItem;
         else if (value == "contents") style.display = DisplayValue::Contents;
+        else if (!legacyBox && !style.flowRoot) return;  // not a display value: the one before it stays
+        style.webkitBox = legacyBox;
+    }
+    else if (property == "-webkit-box-orient") {
+        style.webkitBoxVertical = value == "vertical" || value == "block-axis";
+    }
+    else if (property == "-webkit-line-clamp") {
+        // none or a positive integer
+        char* end = nullptr;
+        const long lines = std::strtol(value.c_str(), &end, 10);
+        if (value == "none") style.lineClamp = 0;
+        else if (end != value.c_str() && *end == 0 && lines > 0) style.lineClamp = static_cast<int>(std::min(lines, 100000L));
     }
 
     // =====================================================================
@@ -1108,19 +1600,19 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "inset-block" || property == "inset-inline") {
-        // Horizontal, left-to-right writing: block is top/bottom, inline is left/right
+        // Horizontal writing: block is top/bottom, inline is left/right (right/left in rtl)
         auto parts = splitValues(value);
         if (!parts.empty() && parts.size() <= 2) {
             CSSLength start = parseLength(parts[0]);
             CSSLength end = parseLength(parts.size() > 1 ? parts[1] : parts[0]);
             if (property == "inset-block") { style.top = start; style.bottom = end; }
-            else { style.left = start; style.right = end; }
+            else { (style.rtl ? style.right : style.left) = start; (style.rtl ? style.left : style.right) = end; }
         }
     }
     else if (property == "inset-block-start") { setLength(style.top, value); }
     else if (property == "inset-block-end") { setLength(style.bottom, value); }
-    else if (property == "inset-inline-start") { setLength(style.left, value); }
-    else if (property == "inset-inline-end") { setLength(style.right, value); }
+    else if (property == "inset-inline-start") { setLength(style.rtl ? style.right : style.left, value); }
+    else if (property == "inset-inline-end") { setLength(style.rtl ? style.left : style.right, value); }
     else if (property == "z-index") {
         if (value == "auto") { style.zIndexAuto = true; }
         else { try { style.zIndex = std::stoi(value); style.zIndexAuto = false; } catch (...) {} }
@@ -1147,11 +1639,142 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         else CSSColor::tryParse(value, style.color);
     }
     else if (property == "font-size") {
-        CSSLength len = parseLength(value);
-        if (!len.isAuto()) {
-            float parentFontSize = parentStyle ? parentStyle->fontSize : 16.0f;
-            style.fontSize = len.toPx(parentFontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
+        // Keywords (CSS Fonts 4 §2.5: medium is 16px, the scale Chrome
+        // uses), larger/smaller (x1.2), and lengths and percentages of the
+        // parent's size
+        const float parentFontSize = parentStyle ? parentStyle->fontSize : 16.0f;
+        static const std::pair<const char*, float> kSizes[] = {
+            {"xx-small", 9}, {"x-small", 10}, {"small", 13}, {"medium", 16},
+            {"large", 18}, {"x-large", 24}, {"xx-large", 32}, {"xxx-large", 48},
+        };
+        const std::string v = lowerAscii(value);
+        for (const auto& [name, px] : kSizes) {
+            if (v == name) { style.fontSize = px; return; }
         }
+        if (v == "larger") { style.fontSize = parentFontSize * 1.2f; return; }
+        if (v == "smaller") { style.fontSize = parentFontSize / 1.2f; return; }
+        CSSLength len = parseLength(value);
+        if (len.isAuto() || len.value < 0) return;
+        style.fontSize = len.isPercent()
+            ? parentFontSize * len.value / 100.0f
+            : len.toPx(parentFontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight,
+                       parentFontSize);
+    }
+    else if (property == "font") {
+        // [ <font-style> || <font-variant-css2> || <font-weight> ||
+        //   <font-stretch-css3> ]? <font-size> [ / <line-height> ]? <font-family>
+        // (CSS Fonts 4 §3.7). Every longhand not given is reset: style,
+        // variant, weight and stretch to normal, line-height to normal.
+        // The system font keywords (caption, menu, ...) take the UA font.
+        const std::string v = trimGridText(value);
+        static const char* kSystem[] = {"caption", "icon", "menu", "message-box", "small-caption", "status-bar"};
+        for (const char* name : kSystem) {
+            if (lowerAscii(v) == name) {
+                applyProperty(style, "font-style", "normal", parentStyle);
+                applyProperty(style, "font-weight", "normal", parentStyle);
+                applyProperty(style, "font-size", "13px", parentStyle);
+                applyProperty(style, "line-height", "normal", parentStyle);
+                style.fontFamily = "system-ui";
+                style.fontCaps = FontCaps::Normal;
+                return;
+            }
+        }
+        // Tokens up to the family: split at spaces outside functions and
+        // quotes, with "16px/20px" also split at its slash
+        std::vector<std::pair<std::string, size_t>> tokens;  // text, where the next token starts
+        {
+            size_t i = 0;
+            while (i < v.size()) {
+                while (i < v.size() && std::isspace(static_cast<unsigned char>(v[i]))) i++;
+                if (i >= v.size()) break;
+                if (v[i] == '/') { tokens.push_back({"/", i + 1}); i++; continue; }
+                size_t start = i;
+                int depth = 0;
+                char quote = 0;
+                while (i < v.size()) {
+                    char c = v[i];
+                    if (quote) { if (c == quote) quote = 0; }
+                    else if (c == '"' || c == '\'') quote = c;
+                    else if (c == '(') depth++;
+                    else if (c == ')' && depth > 0) depth--;
+                    else if (depth == 0 && (std::isspace(static_cast<unsigned char>(c)) || c == '/' || c == ',')) break;
+                    i++;
+                }
+                if (i < v.size() && v[i] == ',') i++;
+                tokens.push_back({v.substr(start, i - start), i});
+            }
+        }
+        std::string fontStyle = "normal", weight = "normal", size, lineHeight = "normal";
+        size_t familyAt = std::string::npos;
+        int prefix = 0;
+        bool smallCaps = false;
+        for (size_t t = 0; t < tokens.size(); t++) {
+            const std::string token = lowerAscii(tokens[t].first);
+            if (size.empty()) {
+                if (token == "normal") { if (++prefix > 4) return; continue; }
+                if (token == "italic" || token == "oblique") { fontStyle = token; prefix++; continue; }
+                if (token == "small-caps") { smallCaps = true; prefix++; continue; }
+                if (token == "bold" || token == "bolder" || token == "lighter") { weight = token; prefix++; continue; }
+                if (token == "ultra-condensed" || token == "extra-condensed" || token == "condensed" ||
+                    token == "semi-condensed" || token == "semi-expanded" || token == "expanded" ||
+                    token == "extra-expanded" || token == "ultra-expanded") { prefix++; continue; }
+                char* end = nullptr;
+                const double number = std::strtod(token.c_str(), &end);
+                if (end && *end == 0 && !token.empty() && number >= 1 && number <= 1000) {
+                    weight = token;
+                    prefix++;
+                    continue;
+                }
+                size = token;  // checked below
+                if (t + 1 < tokens.size() && tokens[t + 1].first == "/") {
+                    if (t + 2 >= tokens.size()) return;
+                    lineHeight = tokens[t + 2].first;
+                    t += 2;
+                }
+                familyAt = tokens[t].second;
+                break;
+            }
+        }
+        if (size.empty() || familyAt == std::string::npos) return;
+        const std::string family = trimGridText(v.substr(familyAt));
+        if (family.empty()) return;
+        // The size must be one font-size accepts
+        static const char* kSizeWords[] = {"xx-small", "x-small", "small", "medium", "large", "x-large",
+                                            "xx-large", "xxx-large", "larger", "smaller"};
+        bool sizeWord = false;
+        for (const char* w : kSizeWords) sizeWord = sizeWord || size == w;
+        if (!sizeWord && parseLength(size).isAuto()) return;
+        applyProperty(style, "font-style", fontStyle, parentStyle);
+        applyProperty(style, "font-weight", weight, parentStyle);
+        applyProperty(style, "font-size", size, parentStyle);
+        applyProperty(style, "line-height", lineHeight, parentStyle);
+        style.fontFamily = family;
+        style.fontCaps = smallCaps ? FontCaps::SmallCaps : FontCaps::Normal;
+    }
+    else if (property == "font-variant" || property == "font-variant-caps") {
+        // Of font-variant's keywords, those that choose letters by case; the
+        // others (ligatures, figures, ...) are read and not applied
+        static const std::unordered_map<std::string, FontCaps> kCaps = {
+            {"small-caps", FontCaps::SmallCaps},   {"all-small-caps", FontCaps::AllSmallCaps},
+            {"petite-caps", FontCaps::PetiteCaps}, {"all-petite-caps", FontCaps::AllPetiteCaps},
+            {"unicase", FontCaps::Unicase},        {"titling-caps", FontCaps::TitlingCaps}};
+        static const std::unordered_set<std::string> kOther = {
+            "none", "common-ligatures", "no-common-ligatures", "discretionary-ligatures",
+            "no-discretionary-ligatures", "historical-ligatures", "no-historical-ligatures", "contextual",
+            "no-contextual", "lining-nums", "oldstyle-nums", "proportional-nums", "tabular-nums",
+            "diagonal-fractions", "stacked-fractions", "ordinal", "slashed-zero", "jis78", "jis83", "jis90", "jis04",
+            "simplified", "traditional", "full-width", "proportional-width", "ruby", "sub", "super", "text", "emoji",
+            "unicode", "historical-forms"};
+        const auto parts = splitValues(lowerAscii(value));
+        const bool longhand = property == "font-variant-caps";
+        FontCaps caps = FontCaps::Normal;
+        for (const std::string& part : parts) {
+            if (part == "normal" && parts.size() == 1) continue;
+            if (auto found = kCaps.find(part); found != kCaps.end() && caps == FontCaps::Normal) caps = found->second;
+            else if (longhand || (!kOther.count(part) && part.find('(') == std::string::npos)) return;
+        }
+        if (parts.empty() || (longhand && parts.size() > 1)) return;
+        style.fontCaps = caps;
     }
     else if (property == "font-family") { style.fontFamily = value; }
     else if (property == "font-weight") {
@@ -1174,8 +1797,10 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         // -webkit-left/center/right also align block descendants (the HTML
         // align attributes and <center> map to them)
         int legacy = 0;
-        if (value == "left" || value == "start") style.textAlign = TextAlign::Left;
-        else if (value == "right" || value == "end") style.textAlign = TextAlign::Right;
+        if (value == "left") style.textAlign = TextAlign::Left;
+        else if (value == "right") style.textAlign = TextAlign::Right;
+        else if (value == "start") style.textAlign = TextAlign::Start;
+        else if (value == "end") style.textAlign = TextAlign::End;
         else if (value == "center") style.textAlign = TextAlign::Center;
         else if (value == "justify") style.textAlign = TextAlign::Justify;
         else if (value == "-webkit-left") { style.textAlign = TextAlign::Left; legacy = 1; }
@@ -1185,9 +1810,15 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         style.legacyAlign = legacy;
     }
     else if (property == "vertical-align") { style.verticalAlign = value; }
-    else if (property == "text-decoration" || property == "text-decoration-line") {
-        style.textDecoration = value;
+    else if (property.compare(0, 15, "text-decoration") == 0) { applyTextDecoration(style, property, value); }
+    else if (property == "text-underline-offset") {
+        const std::string v = lowerAscii(value);
+        const CSSLength offset = parseLength(v);
+        if (v != "auto" && offset.isAuto()) return;
+        style.textUnderlineOffset = offset.isAuto() || offset.isPercent() ? offset : emLengthPx(offset, style);
     }
+    else if (property == "text-shadow") { applyTextShadow(style, value); }
+    else if (property.compare(0, 10, "list-style") == 0) { applyListStyle(style, property, value); }
     else if (property == "text-transform") { style.textTransform = value; }
     else if (property == "letter-spacing") {
         // normal is 0 (CSS Text 3 §8)
@@ -1213,6 +1844,30 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         if (value == "normal" || value == "break-all" || value == "keep-all" || value == "break-word" ||
             value == "auto-phrase")
             style.wordBreak = value;
+    }
+
+    else if (property == "text-indent") {
+        // A length or percentage; "hanging" and "each-line" (CSS Text 4)
+        // are not supported, and make it invalid as they do in Chrome
+        if (splitValues(value).size() != 1) return;
+        const CSSLength len = parseLength(value);
+        if (len.isAuto()) return;
+        style.textIndent = len.isPercent() ? len
+            : CSSLength::px(len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                     lengthContext_.viewportHeight, 0));
+    }
+    else if (property == "tab-size" || property == "-moz-tab-size") {
+        // A number of spaces or a length, neither negative (CSS Text 3 §4.2)
+        char* end = nullptr;
+        const float number = std::strtof(value.c_str(), &end);
+        if (end != value.c_str() && *end == 0) {
+            if (number >= 0) style.tabSize = number;
+            return;
+        }
+        const CSSLength len = parseLength(value);
+        if (len.isAuto() || len.isPercent() || len.value < 0) return;
+        style.tabSize = -len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                  lengthContext_.viewportHeight, 0);
     }
 
     // =====================================================================
@@ -1600,47 +2255,55 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // =====================================================================
     // Grid
     // =====================================================================
-    else if (property == "grid-template-columns") { style.gridTemplateColumns = value; }
-    else if (property == "grid-template-rows") { style.gridTemplateRows = value; }
+    else if (property == "grid-template-columns") { style.gridTemplateColumns = absoluteGridTracks(value, rootFontSize_); }
+    else if (property == "grid-template-rows") { style.gridTemplateRows = absoluteGridTracks(value, rootFontSize_); }
     else if (property == "grid-template-areas") { style.gridTemplateAreas = value; }
     else if (property == "grid-template" || property == "grid") {
-        // <rows> / <columns> (the area-string form keeps only its tracks)
-        if (value == "none") {
-            style.gridTemplateRows = style.gridTemplateColumns = style.gridTemplateAreas = "";
-        } else if (value.find('"') == std::string::npos && value.find('\'') == std::string::npos) {
-            auto slash = value.find('/');
-            if (slash != std::string::npos) {
-                style.gridTemplateRows = trimGridText(value.substr(0, slash));
-                style.gridTemplateColumns = trimGridText(value.substr(slash + 1));
+        // none | <rows> / <columns> | [ "areas" <row size>? ]+ [ / <columns> ]?,
+        // and for grid also auto-flow on either side of the slash (§7.4, §7.8)
+        std::string rows, columns, areas, autoRows, autoColumns;
+        const bool slash = splitGridSlash(value, rows, columns);
+        bool flowColumn = false, dense = false, valid = slash;
+        // "auto-flow dense? <tracks>?": true when this side has it
+        auto autoFlow = [&](std::string& side, std::string& tracks) {
+            std::istringstream words(side);
+            std::string word, rest;
+            bool flow = false, packed = false;
+            while (words >> word) {
+                if (word == "auto-flow") flow = true;
+                else if (word == "dense") packed = true;
+                else rest += word + " ";
             }
-        } else {
-            // "a a" 40px "b c" 1fr / 1fr 2fr: areas, row sizes after each string
-            std::string areas, rows;
-            auto slash = value.rfind('/');
-            std::string head = slash != std::string::npos && slash > value.rfind('"') ? value.substr(0, slash) : value;
-            size_t i = 0;
-            while (i < head.size()) {
-                char q = head[i];
-                if (q == '"' || q == '\'') {
-                    size_t end = head.find(q, i + 1);
-                    if (end == std::string::npos) break;
-                    areas += head.substr(i, end - i + 1) + " ";
-                    i = end + 1;
-                    size_t next = head.find_first_of("\"'", i);
-                    std::string size = trimGridText(head.substr(i, next == std::string::npos ? std::string::npos : next - i));
-                    rows += (size.empty() ? "auto" : size) + " ";
-                    i = next == std::string::npos ? head.size() : next;
-                } else {
-                    ++i;
-                }
+            if (!flow) return false;
+            dense = packed;
+            tracks = trimGridText(rest);
+            side.clear();
+            return true;
+        };
+        if (rows.find_first_of("\"'") != std::string::npos) {
+            const std::string head = rows;
+            splitGridStrings(head, areas, rows);
+            valid = true;
+        } else if (value == "none") {
+            rows.clear();
+            valid = true;
+        } else if (property == "grid" && !autoFlow(rows, autoRows)) {
+            flowColumn = autoFlow(columns, autoColumns);
+        }
+        if (valid) {
+            style.gridTemplateRows = absoluteGridTracks(rows, rootFontSize_);
+            style.gridTemplateColumns = absoluteGridTracks(columns, rootFontSize_);
+            style.gridTemplateAreas = areas;
+            if (property == "grid") {
+                style.gridAutoRows = absoluteGridTracks(autoRows, rootFontSize_);
+                style.gridAutoColumns = absoluteGridTracks(autoColumns, rootFontSize_);
+                style.gridAutoFlowColumn = flowColumn;
+                style.gridAutoFlowDense = dense;
             }
-            style.gridTemplateAreas = trimGridText(areas);
-            style.gridTemplateRows = trimGridText(rows);
-            if (head.size() < value.size()) style.gridTemplateColumns = trimGridText(value.substr(head.size() + 1));
         }
     }
-    else if (property == "grid-auto-columns") { style.gridAutoColumns = value; }
-    else if (property == "grid-auto-rows") { style.gridAutoRows = value; }
+    else if (property == "grid-auto-columns") { style.gridAutoColumns = absoluteGridTracks(value, rootFontSize_); }
+    else if (property == "grid-auto-rows") { style.gridAutoRows = absoluteGridTracks(value, rootFontSize_); }
     else if (property == "grid-auto-flow") {
         style.gridAutoFlowColumn = value.find("column") != std::string::npos;
         style.gridAutoFlowDense = value.find("dense") != std::string::npos;
@@ -1968,6 +2631,14 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "direction") {
         if (value == "rtl") style.rtl = true;
         else if (value == "ltr") style.rtl = false;
+    }
+    else if (property == "unicode-bidi") {
+        // Embedding, isolating and overriding all give the box's text an
+        // order of its own here
+        if (value == "normal") style.bidiIsolate = false;
+        else if (value == "embed" || value == "isolate" || value == "bidi-override" || value == "isolate-override" ||
+                 value == "plaintext" || value == "-webkit-isolate")
+            style.bidiIsolate = true;
     }
     else if (property == "content") { style.content = value; }
     else if (property == "user-select" || property == "-webkit-user-select") {

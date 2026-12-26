@@ -8,8 +8,11 @@
 #include "../config.hpp"
 #include "../frontend/ast.hpp"
 #include "opcode.hpp"
+#include "debug_table.hpp"
 #include "runtime/objects/value.hpp"
 #include "heap/heap.hpp"
+#include "runtime/objects/function.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -67,6 +70,8 @@ public:
     // Compiling is done: drop the constant de-duplication tables (they copy
     // every string constant) and spare vector capacity
     void finish();
+    /// The memory it holds, without its constants' cells
+    size_t memoryBytes() const;
 
     /// What a call instruction calls, as source text ("e.define", "this.#x"):
     /// the VM names it when the callee is not a function
@@ -76,6 +81,13 @@ public:
                                    [](const auto& entry, size_t at) { return entry.first < at; });
         return it != calleeNames_.end() && it->first == offset ? &it->second : nullptr;
     }
+
+    /// Statement starts and local names, for a debugger
+    const DebugTable& debugTable() const { return debug_; }
+    DebugTable& debugTable() { return debug_; }
+    /// A number no other chunk has, given on first use: a debugger keeps what
+    /// it decoded by it, since a flushed chunk's address may be used again
+    uint32_t debugId() const;
 
     // Debug
     void disassemble(const std::string& name) const;
@@ -94,6 +106,8 @@ private:
     std::vector<LineRun> lineRuns_;
     std::shared_ptr<const std::string> sourceName_;
     std::vector<std::pair<uint32_t, std::string>> calleeNames_;   // by code offset, ascending
+    DebugTable debug_;
+    mutable uint32_t debugId_ = 0;
 
     // Constant de-duplication
     std::unordered_map<std::string, size_t> stringConstants_;
@@ -113,8 +127,12 @@ struct Local {
     int depth = 0;       // Scope depth
     bool isCaptured = false;
     bool isConst = false;
-    bool isIterator = false;  // A for-of loop's iterator: leaving the loop early closes it
-    bool reserved = false;  // Created before its declaration runs (classes, switch clauses)
+    bool isIterator = false;  // An iterator in use (for-of, array pattern): leaving early closes it
+    bool isAsyncIterator = false;  // That of a for await: what its return() answers is awaited
+    size_t tryDepth = 0;      // An iterator: the try blocks open where its loop is
+    bool reserved = false;  // Created before its declaration runs (let, const, classes)
+    bool initialized = true;  // Its declaration ran before any code compiled from here on
+                              // (false: uses are checked, OP_GET_LOCAL_CHECKED)
 };
 
 /**
@@ -124,6 +142,10 @@ struct Upvalue {
     uint16_t index;   // Enclosing function's local slot, or its upvalue index
     bool isLocal;
 };
+
+/// Source length from which a function is deferred (a smaller one is
+/// compiled with its script)
+inline constexpr uint32_t kSkippableBytes = 128;
 
 /**
  * @brief Where a lazily compiled function's source is, and what it captures
@@ -140,13 +162,14 @@ struct LazyFunction {
     Frontend::SourceLocation end;                // Frontend::SourceText::endAt
     std::shared_ptr<const std::string> sourceName;
     std::vector<std::string> upvalues;           // the closure's upvalues, by name, in order
+    std::vector<uint16_t> checkedUpvalues;       // CompilerState::checkedUpvalues
     std::string name;                            // a method's name; a function's own
     uint32_t lineOffset = 0;
     uint32_t entryLine = 0, entryColumn = 0;     // the compiler's position as it began it
     uint32_t exitLine = 0, exitColumn = 0;       // and as it finished
     uint16_t arity = 0;
     uint16_t parameterSlots = 0;                 // its frame layout
-    bool hasRest = false, hasArgumentsSlot = false, usesArguments = false;
+    bool hasRest = false, hasArgumentsSlot = false, usesArguments = false, yieldsAfterParameters = false;
     Kind kind = Kind::Expression;
     bool strict = false;                         // the code around it is strict
     bool isAsync = false;
@@ -168,7 +191,30 @@ struct LazyFunction {
 /// Compiles a lazy function's body for it and every closure sharing its
 /// code; nothing for a function compiled already. Throws when it fails,
 /// which its first compile rules out.
-void compileLazy(Runtime::Function* fn);
+void compileLazyBody(Runtime::Function* fn);
+/// Before a function runs: marks its body used, and compiles it if it has none
+inline void compileLazy(Runtime::Function* fn) {
+    if (fn && !fn->noteCall()) compileLazyBody(fn);
+}
+
+/// Bytecode flushing: a body compiled on its first call that was not called
+/// during `bytecodeFlushAge()` major collections, and that no frame holds,
+/// is dropped; its next call compiles it again. On unless
+/// ZEPRA_BYTECODE_FLUSH=0; ZEPRA_BYTECODE_FLUSH_AGE sets the age (default
+/// kBytecodeFlushAge, at least 2). ZEPRA_BYTECODE_FLUSH_LOG=1 prints, after
+/// each major collection, the bodies by age and what was flushed.
+bool bytecodeFlushEnabled();
+unsigned bytecodeFlushAge();
+static constexpr unsigned kBytecodeFlushAge = 4;
+/// For tests: switches flushing and sets the age
+void setBytecodeFlushing(bool enabled, unsigned age = kBytecodeFlushAge);
+/// A compiled function keeps its record (flushing or its log is on)
+bool keepsLazyRecords();
+bool flushLogEnabled();
+/// Has this thread's heap call the flusher after each major collection
+void watchMajorCollections();
+/// Bodies flushed on this thread so far
+size_t flushedBodies();
 
 /// Functions compile lazily unless ZEPRA_LAZY=0. With ZEPRA_LAZY_VERIFY=1 a
 /// function's first call aborts when its compile differs from the first one.
@@ -194,12 +240,20 @@ struct JumpContext {
 struct CompilerState {
     CompilerState* enclosing = nullptr;
     bool usesAwait = false;   // an await in this function's own body
+    bool isAsyncGenerator = false;
     BytecodeChunk chunk;
     // Locals in slot order. Push and pop them only through pushLocal() and
     // popLocal(), which keep localSlots in step.
     std::vector<Local> locals;
     std::vector<Upvalue> upvalues;
     std::vector<std::string> upvalueNames;   // the name each upvalue captures
+    // The upvalues, ascending, whose let, const or class declaration may not
+    // have run when this function does: it is written before the declaration.
+    // Settled when the upvalue is added, and the same for all of its uses
+    std::vector<uint16_t> checkedUpvalues;
+    bool checksUpvalue(int index) const {
+        return std::binary_search(checkedUpvalues.begin(), checkedUpvalues.end(), static_cast<uint16_t>(index));
+    }
     std::vector<std::shared_ptr<const LazyFunction>> deferredChildren;   // LazyFunction::children
     // A lazily compiled function's own state: what it captures, by name, in
     // its upvalue order (it has no enclosing state)
@@ -214,6 +268,9 @@ struct CompilerState {
 
     void pushLocal(Local local) {
         localSlots[local.name].push_back(static_cast<uint32_t>(locals.size()));
+        const size_t at = chunk.currentOffset();
+        if (local.name.empty() || local.name[0] == ' ') chunk.debugTable().add(DebugTable::Kind::Hidden, at);
+        else chunk.debugTable().addName(DebugTable::Kind::Local, at, local.name);
         locals.push_back(std::move(local));
     }
     void popLocal() {
@@ -223,6 +280,7 @@ struct CompilerState {
             if (it->second.empty()) localSlots.erase(it);
         }
         locals.pop_back();
+        chunk.debugTable().add(DebugTable::Kind::Pop, chunk.currentOffset());
     }
     // The innermost slot named `name`, or -1
     int findLocal(const std::string& name) const {
@@ -280,8 +338,17 @@ public:
      *        line in its document): lines are recorded as firstLine + n - 1
      */
     void setSource(const std::string& name, uint32_t firstLine = 1);
+
+    /// Collects the lines a breakpoint can stop on, of every function the
+    /// next compile meets (a function deferred to its first call too)
+    void collectBreakableLines(std::vector<uint32_t>* lines) { breakableLines_ = lines; }
     
 private:
+    // Where a debugger can stop: a statement, or a part of one that runs again
+    void markStop(DebugTable::Kind kind, const Frontend::ASTNode* node);
+    void finishDebugTable(CompilerState& state, const std::vector<std::string>& upvalueNames);
+    std::vector<uint32_t>* breakableLines_ = nullptr;
+
     // Statement compilation
     void compileStatement(const Frontend::Statement* stmt);
     void compileBlockStatement(const Frontend::BlockStmt* stmt);
@@ -303,6 +370,13 @@ private:
     void compileExportDeclaration(const Frontend::ExportDecl* decl);
     void compileClassDeclaration(const Frontend::ClassDecl* decl);
     void compileForOfStatement(const Frontend::ForOfStmt* stmt);
+    void compileForAwaitStatement(const Frontend::ForOfStmt* stmt);
+    void emitAwait();
+    /// Drops the iterator on top of the stack; one left early is closed
+    void emitIteratorClose(bool isAsync);
+    /// Ends a scope whose end is never reached: no code for its locals
+    void dropScope();
+    void compileAsyncDelegate();
     void compileForInStatement(const Frontend::ForInStmt* stmt);
     void compileTemplateLiteral(const Frontend::TemplateLiteralExpr* expr);
     void compileSwitchStatement(const Frontend::SwitchStmt* stmt);
@@ -322,6 +396,7 @@ private:
     void compileAssignmentExpression(const Frontend::AssignmentExpr* expr);
     void compileMemberExpression(const Frontend::MemberExpr* expr);
     void compileCallExpression(const Frontend::CallExpr* expr);
+    void atCall(const Frontend::Expression* callee);
     void compileChainExpression(const Frontend::Expression* expr, bool continuation);
     void compileNewExpression(const Frontend::NewExpr* expr);
     void compileFunctionExpression(const Frontend::FunctionExpr* expr);
@@ -377,11 +452,13 @@ private:
         // How its body can be compiled on its first call instead (not
         // with any of the class, field or module bodies above)
         bool lazyKindSet = false;
+        bool runsSoon = false;   // in parentheses or called where it is written
         LazyFunction::Kind lazyKind = LazyFunction::Kind::Expression;
         bool arrowUsesSuper = false;
         bool skipped = false;   // a placeholder: compiled from its record (lazyChildren_)
     };
     static FunctionSource sourceOf(const Frontend::ASTNode* node, LazyFunction::Kind kind, const std::string& name);
+    bool canCompileAgain(const FunctionSource& source) const;
     bool defersBody(const FunctionSource& source) const;
 
     // The lazy function the next compileFunction compiles (compileLazy), and
@@ -389,12 +466,9 @@ private:
     const LazyFunction* lazyRoot_ = nullptr;
     const std::unordered_map<uint32_t, std::shared_ptr<const LazyFunction>>* lazyChildren_ = nullptr;
     void compileSkippedFunction(const std::shared_ptr<const LazyFunction>& lazy, Runtime::Function* fn);
-    // Source length from which a function is deferred (a smaller one is
-    // compiled with its script)
-    static constexpr uint32_t kSkippableBytes = 128;
     // Parses and compiles a lazy function into a new function like `like`
-    static Runtime::Function* compileLazyBody(const LazyFunction& lazy, const Runtime::Function& like);
-    friend void compileLazy(Runtime::Function* fn);
+    static Runtime::Function* compileLazyFrom(const LazyFunction& lazy, const Runtime::Function& like);
+    friend void compileLazyBody(Runtime::Function* fn);
     void compileFunction(const FunctionSource& source, Runtime::Function* fn);
     void compileFinalizerOutside(const Frontend::BlockStmt* block, size_t visibleLocals);
     // ES modules: the module function's state while its body compiles, and
@@ -410,7 +484,9 @@ private:
     /// Loads a hidden local of the module function (or undefined outside one)
     void emitHiddenLoad(const std::string& name);
     int classDepth_ = 0;  // > 0 while compiling a class: its code is strict
-    void compileClass(const Frontend::ClassDecl* decl);  // Leaves the constructor
+    // Leaves the constructor. `slot` is the local the class's name is bound
+    // to afterwards, if any
+    void compileClass(const Frontend::ClassDecl* decl, int slot = -1);
     void compileClassExpression(const Frontend::ClassExpr* expr);
     void emitStaticFields(const Frontend::ClassDecl* decl);
     void compileMethod(const Frontend::FunctionExpr* fnExpr, const std::string& name);
@@ -437,13 +513,19 @@ private:
     void emitBinding(const Frontend::Expression* target, BindingKind kind);
     void emitPattern(const Frontend::Expression* pattern, BindingKind kind);
     void emitPatternElements(const Frontend::Expression* pattern, BindingKind kind, int sourceSlot);
+    void emitIteratorElement(const Frontend::Expression* element, BindingKind kind, int iteratorSlot, bool rest);
     void emitDefaultValue(const Frontend::Expression* defaultValue,
                           const Frontend::Expression* target = nullptr);
     void emitVarStore(const std::string& name);
     void emitLexicalBinding(const std::string& name, bool isConst);
-    void emitStoreVariable(const std::string& name);   // Leaves the value on the stack
+    // Leaves the value on the stack. `wasRead`: the code just read the
+    // variable (x += 1), which checked that it is initialized
+    void emitStoreVariable(const std::string& name, bool wasRead = false);
     bool bindsToLocals(BindingKind kind) const;
-    int reserveLexicalSlot(const std::string& name);
+    // A slot for a name whose declaration comes later; `uninitialized`: uses
+    // of it until then throw (not a function's, which is hoisted)
+    int reserveLexicalSlot(const std::string& name, bool uninitialized = true);
+    bool isReserved(const std::string& name) const;
 
     // Destructuring assignment: [a, b] = ... and ({a} = ...) parse as array and
     // object literals and are bound as patterns.
@@ -457,6 +539,7 @@ private:
     void emitExitScopes(int targetDepth, size_t targetTryDepth);
     JumpContext* findJumpContext(const std::string& label, bool forContinue);
     void compileLoopBody(const Frontend::ASTNode* left, const Frontend::Statement* body);
+    void compileLoopSource(const Frontend::ASTNode* left, const Frontend::Expression* right);
     void emitArgumentArray(const std::vector<Frontend::ExprPtr>& args);
 
     // Helpers
@@ -486,7 +569,7 @@ private:
     int resolveLocal(const std::string& name);
     int resolveUpvalue(const std::string& name);
     int resolveUpvalueIn(CompilerState* state, const std::string& name);
-    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name);
+    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name, bool checked);
     void addLocal(const std::string& name, bool isConst = false);
     int addTemporary(const char* name);
     void declareVariable(const std::string& name, bool isConst = false);

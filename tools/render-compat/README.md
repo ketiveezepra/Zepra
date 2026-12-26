@@ -24,6 +24,11 @@ It needs a built `build_ninja/bin/zepra_browser` (or `--bin PATH`), `google-chro
 - **Pixels.** Each case's cell is cropped from both frames. A pixel counts as different when a
   channel is more than 48 off. A case passes when under 1.2 % of its pixels differ (6 % on `text`
   pages, because the two rasterise glyphs differently).
+- **Stray pixels** (`text` pages). 6 % of a case is 3,672 pixels, so a missing bullet or underline
+  would pass. Both crops are also blurred by 1.5 px, which evens out the antialiasing, and a pixel is
+  stray when nothing within 2 px of it in the other frame has its colour (48 a channel). A case
+  passes with at most 34 of them: one missing 5 px bullet leaves 37, and the worst good case, which
+  has an Arabic fallback font of its own, 31. They are red in the failing case's picture.
 
 For every failing case, `NAME.png` shows Zepra | Chrome | the differing pixels, and `report.md`
 lists what was off: `#2 [x, y, w, h] want [x, y, w, h]` names the second marked element.

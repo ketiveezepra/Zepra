@@ -244,6 +244,16 @@ TEST(Workers, TerminateStopsTheWorker) {
     EXPECT_EQ(page.eval("w.postMessage('x'); w.terminate(); 'ok'"), "ok");
 }
 
+TEST(Workers, TimersPassTheirExtraArguments) {
+    Page page;
+    page.files["/app/timers.js"] =
+        "setTimeout(function (a, b) { postMessage(a + b.k + arguments.length); }, 0, 'x', { k: 'y' });"
+        "var id = setInterval(function (o, step) { o.n += step; if (o.n > 20) { clearInterval(id); postMessage(o.n); } }, 1, { n: 1 }, 10);";
+    page.eval("var got = []; var w = new Worker('timers.js'); w.onmessage = function (e) { got.push(e.data); }; 0");
+    ASSERT_TRUE(page.pumpUntil("got.length === 2"));
+    EXPECT_EQ(page.eval("got.sort().join()"), "21,xy2");
+}
+
 TEST(Workers, CloseDropsLaterWork) {
     Page page;
     page.files["/app/once.js"] =

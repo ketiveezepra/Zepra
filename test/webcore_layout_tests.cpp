@@ -20,6 +20,7 @@
 #include "browser/box_shadow.h"
 #include "browser/box_transform.h"
 #include "browser/gradient_raster.h"
+#include "browser/bidi.h"
 #include "browser/layout_engine.h"
 #include "css/css_engine.hpp"
 #include "css/presentational_hints.hpp"
@@ -2148,6 +2149,169 @@ TEST(GridLayout, IntrinsicWidthSumsTheTracks) {
     EXPECT_FLOAT_EQ(minW, 190);  // one unbreakable word
 }
 
+TEST(GridLayout, DensePackingGoesBackToFillHoles) {
+    for (bool dense : {false, true}) {
+        LayoutBox grid = makeGrid("repeat(3, 40px)", "", 5);
+        grid.gridAutoFlowDense = dense;
+        addItem(grid, 30).gridColumnEnd = "span 2";
+        LayoutBox& wide = addItem(grid, 30);
+        wide.gridColumnEnd = "span 2";
+        LayoutBox& c = addItem(grid, 30);
+        LayoutBox& d = addItem(grid, 30);
+        ZepraBrowser::layoutBlock(grid, 340, 0);
+        EXPECT_FLOAT_EQ(wide.y, 35);
+        EXPECT_FLOAT_EQ(c.x, 90);
+        EXPECT_FLOAT_EQ(c.y, dense ? 0 : 35);
+        EXPECT_FLOAT_EQ(d.x, dense ? 90 : 0);
+        EXPECT_FLOAT_EQ(d.y, dense ? 35 : 70);
+    }
+}
+
+TEST(GridLayout, ItemsLockedToARowGrowTheImplicitColumns) {
+    LayoutBox grid = makeGrid("50px");
+    grid.gridAutoColumns = "30px";
+    LayoutBox& a = addItem(grid, 10);
+    LayoutBox& b = addItem(grid, 10);
+    a.gridRowStart = b.gridRowStart = "1";
+    ZepraBrowser::layoutBlock(grid, 300, 0);
+    EXPECT_FLOAT_EQ(a.x, 0);
+    EXPECT_FLOAT_EQ(b.x, 50);
+    EXPECT_FLOAT_EQ(b.y, 0);
+    EXPECT_FLOAT_EQ(b.width, 30);
+}
+
+TEST(GridLayout, StretchedHeightIsDefiniteInsideTheItem) {
+    LayoutBox grid = makeGrid("100px 100px 100px");
+    addItem(grid, 90);
+    LayoutBox& column = addBox(grid, LayoutType::Flex);
+    column.flexDirection = 1;
+    column.justifyContent = 1;  // flex-end
+    LayoutBox& last = addItem(column, 30);
+    LayoutBox& block = addItem(grid);
+    block.gridRowStart = "1";
+    LayoutBox& half = addBox(block, LayoutType::Block);
+    half.cssHeight = ZepraBrowser::LayoutLength::pct(50);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(column.height, 90);
+    EXPECT_FLOAT_EQ(last.y, 60);
+    EXPECT_FLOAT_EQ(half.height, 45);
+}
+
+TEST(GridLayout, PercentageHeightIsOfTheArea) {
+    LayoutBox grid = makeGrid("100px", "80px 40px");
+    grid.cssHeight = ZepraBrowser::LayoutLength::px(300);
+    addItem(grid);
+    LayoutBox& item = addItem(grid);
+    item.cssHeight = ZepraBrowser::LayoutLength::pct(50);
+    ZepraBrowser::layoutBlock(grid, 100, 0);
+    EXPECT_FLOAT_EQ(item.y, 80);
+    EXPECT_FLOAT_EQ(item.height, 20);
+}
+
+TEST(GridLayout, MinHeightGivesFlexibleRowsTheirSpace) {
+    LayoutBox grid = makeGrid("1fr", "auto 1fr auto");
+    grid.cssMinHeight = ZepraBrowser::LayoutLength::px(500);
+    LayoutBox& head = addItem(grid, 50);
+    LayoutBox& main = addItem(grid);
+    LayoutBox& foot = addItem(grid, 30);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(head.height, 50);
+    EXPECT_FLOAT_EQ(main.height, 420);
+    EXPECT_FLOAT_EQ(foot.y, 470);
+    EXPECT_FLOAT_EQ(grid.height, 500);
+}
+
+TEST(GridLayout, AutoMarginsTakeTheFreeSpaceOfTheArea) {
+    LayoutBox grid = makeGrid("200px", "100px");
+    LayoutBox& item = addItem(grid, 40, "abcde");  // 40px wide
+    item.marginLeftAuto = item.marginRightAuto = item.marginTopAuto = true;
+    ZepraBrowser::layoutBlock(grid, 200, 0);
+    EXPECT_FLOAT_EQ(item.width, 40);
+    EXPECT_FLOAT_EQ(item.x, 80);
+    EXPECT_FLOAT_EQ(item.y, 60);
+}
+
+TEST(GridLayout, MaxWidthLimitsAStretchedItem) {
+    LayoutBox grid = makeGrid("1fr");
+    LayoutBox& item = addItem(grid, 10);
+    item.cssMaxWidth = ZepraBrowser::LayoutLength::px(150);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(item.width, 150);
+}
+
+TEST(GridLayout, ZeroMinWidthOrOverflowLetsAFlexibleTrackShrink) {
+    // min-width: auto keeps the track as wide as the longest word (160px)
+    for (int kind : {0, 1, 2}) {
+        LayoutBox grid = makeGrid("1fr 60px");
+        LayoutBox& item = addItem(grid, 0, "abcdefghijklmnopqrst");
+        if (kind == 1) item.cssMinWidth = ZepraBrowser::LayoutLength::px(0);
+        if (kind == 2) item.overflowX = item.overflowY = ZepraBrowser::kOverflowHidden;
+        LayoutBox& side = addItem(grid, 10);
+        DOMElement element("div");
+        item.domElement = &element;
+        ZepraBrowser::layoutBlock(grid, 160, 0);
+        EXPECT_FLOAT_EQ(side.x, kind == 0 ? 160 : 100) << kind;
+    }
+}
+
+TEST(GridLayout, ItemsSpanningAFlexibleTrackDoNotWidenIt) {
+    LayoutBox grid = makeGrid("50px 1fr 1fr");
+    LayoutBox& wide = addItem(grid, 0, "abcdefghijklmnopqrst");  // 160px
+    wide.gridColumnEnd = "span 2";
+    LayoutBox& last = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 150, 0);
+    EXPECT_FLOAT_EQ(last.x, 100);
+}
+
+TEST(GridLayout, MathFunctionsAndPercentagesInTrackLists) {
+    LayoutBox grid = makeGrid("calc(50% - 20px) minmax(min(100%, 90px), 1fr)");
+    LayoutBox& a = addItem(grid, 10);
+    LayoutBox& b = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(a.width, 180);
+    EXPECT_FLOAT_EQ(b.width, 220);
+
+    LayoutBox fill = makeGrid("repeat(auto-fill, minmax(min(100%, 90px), 1fr))");
+    LayoutBox& first = addItem(fill, 10);
+    ZepraBrowser::layoutBlock(fill, 200, 0);
+    EXPECT_FLOAT_EQ(first.width, 100);
+}
+
+TEST(GridLayout, FitContentStopsAtItsLimit) {
+    LayoutBox grid = makeGrid("fit-content(50%) fit-content(100px) 1fr");
+    LayoutBox& a = addItem(grid, 0, "abcde");              // 40px
+    LayoutBox& b = addItem(grid, 0, "aaaa bbbb cccc dddd");  // 152px, words 32px
+    LayoutBox& c = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(a.width, 40);
+    EXPECT_FLOAT_EQ(b.width, 100);
+    EXPECT_FLOAT_EQ(c.x, 140);
+}
+
+TEST(GridLayout, MinContentWidthOfFlexibleTracksIsTheirOwnContents) {
+    LayoutBox grid = makeGrid("1fr 1fr");
+    addItem(grid, 0, "abcdefghij");  // 80px
+    addItem(grid, 0, "ab");          // 16px
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(grid, minW, maxW);
+    EXPECT_FLOAT_EQ(minW, 96);
+    EXPECT_FLOAT_EQ(maxW, 160);  // both frs as wide as the widest needs
+}
+
+TEST(GridLayout, ImagesThatFollowTheirContainerDoNotWidenTracks) {
+    LayoutBox grid = makeGrid("1fr 100px");
+    LayoutBox& image = addItem(grid);
+    image.isImage = true;
+    image.naturalWidth = 1000;
+    image.naturalHeight = 500;
+    image.cssMaxWidth = ZepraBrowser::LayoutLength::pct(100);
+    LayoutBox& side = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 300, 0);
+    EXPECT_FLOAT_EQ(image.width, 200);
+    EXPECT_FLOAT_EQ(image.height, 100);
+    EXPECT_FLOAT_EQ(side.x, 200);
+}
+
 TEST(Cascade, GridPlacementShorthands) {
     StyledDoc d("<!doctype html><div id=g><p id=a></p><p id=b></p><p id=c></p></div>",
                 "#g { display: grid; gap: 4px 12px; grid-template: \"x y\" 40px / 1fr 2fr; place-items: center start }"
@@ -2265,6 +2429,206 @@ TEST(TextWrap, TextAlignCentresEachLine) {
     ASSERT_EQ(run.textLines.size(), 2u);
     EXPECT_FLOAT_EQ(run.textLines[0].x, (100 - 72) / 2.0f);
     EXPECT_FLOAT_EQ(run.textLines[1].x, (100 - 32) / 2.0f);
+}
+
+TEST(TextAlign, JustifyWidensTheSpacesOfWrappedLines) {
+    LayoutBox block;
+    block.textAlign = 3;
+    LayoutBox& run = addRun(block, "aa bb cc dddd");
+    run.spaceAfter = true;
+    LayoutBox& bold = addBox(block, LayoutType::Inline);
+    LayoutBox& inner = addRun(bold, "ee");
+    LayoutBox& rest = addRun(block, "fffffff");
+    rest.spaceBefore = true;
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    // "aa bb cc" is 64px: 18px more for each of its two spaces
+    ASSERT_EQ(lineTexts(run), (std::vector<std::string>{"aa bb cc", "dddd"}));
+    EXPECT_FLOAT_EQ(run.textLines[0].wordSpacing, 18);
+    EXPECT_FLOAT_EQ(run.textLines[0].width, 100);
+    // "dddd ee": the <b> ends the second line
+    EXPECT_FLOAT_EQ(bold.x, 84);
+    EXPECT_FLOAT_EQ(inner.y, 0);
+    // The last line keeps its spaces
+    EXPECT_FLOAT_EQ(rest.x, 0);
+    EXPECT_TRUE(rest.textLines.empty());
+}
+
+TEST(TextAlign, JustifyLeavesALineBeforeABreakAlone) {
+    LayoutBox block;
+    block.textAlign = 3;
+    LayoutBox& run = addRun(block, "aa bb");
+    addBox(block, LayoutType::Inline).lineBreak = 1;
+    addRun(block, "cc");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    EXPECT_FLOAT_EQ(run.width, 40);
+}
+
+TEST(TextIndent, MovesOnlyTheFirstLineOfTheBlock) {
+    LayoutBox block;
+    block.textIndent = ZepraBrowser::LayoutLength::px(40);
+    LayoutBox& run = addRun(block, "aaaa bbbb cccc");
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    ASSERT_EQ(lineTexts(run), (std::vector<std::string>{"aaaa", "bbbb cccc"}));
+    EXPECT_FLOAT_EQ(run.textLines[0].x, 40);
+    EXPECT_FLOAT_EQ(run.textLines[1].x, 0);
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(block, minW, maxW);
+    EXPECT_FLOAT_EQ(minW, 72);
+    EXPECT_FLOAT_EQ(maxW, 152);
+
+    // Text after a block in the box is not its first line; a percentage is
+    // of the content width
+    LayoutBox outer;
+    outer.textIndent = ZepraBrowser::LayoutLength::pct(10);
+    LayoutBox& before = addRun(outer, "aa");
+    addBox(outer, LayoutType::Block).height = 10;
+    LayoutBox& after = addRun(outer, "bb");
+    ZepraBrowser::layoutBlock(outer, 200, 0);
+    EXPECT_FLOAT_EQ(before.x, 20);
+    EXPECT_FLOAT_EQ(after.x, 0);
+}
+
+TEST(PreservedText, SpacesTabsAndNewlinesAreKept) {
+    LayoutBox pre;
+    pre.noWrap = true;
+    LayoutBox& a = addRun(pre, "a\t");
+    LayoutBox& bold = addBox(pre, LayoutType::Inline);
+    LayoutBox& b = addRun(bold, "b");
+    LayoutBox& rest = addRun(pre, "\n  two  x\n\n\tend\n");
+    for (LayoutBox* run : {&a, &b, &rest}) {
+        run->preserveSpaces = 1;
+        run->noWrap = true;
+        run->tabSize = 4;
+    }
+    ZepraBrowser::layoutBlock(pre, 400, 0);
+    EXPECT_FLOAT_EQ(bold.x, 32);  // the tab ends at 4 spaces
+    ASSERT_EQ(lineTexts(rest), (std::vector<std::string>{"  two  x", "\t", "end"}));
+    EXPECT_FLOAT_EQ(rest.textLines[0].width, 64);
+    EXPECT_FLOAT_EQ(rest.textLines[2].x, 32);
+    // Four lines: one is empty, and the newline at the end starts none
+    EXPECT_FLOAT_EQ(rest.y + rest.textLines[2].y, 60);
+    EXPECT_FLOAT_EQ(pre.height, 80);
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(pre, minW, maxW);
+    EXPECT_FLOAT_EQ(maxW, 64);
+    EXPECT_FLOAT_EQ(minW, 64);
+}
+
+TEST(PreservedText, PreWrapHangsTheSpacesAtTheLineEnd) {
+    LayoutBox block;
+    LayoutBox& run = addRun(block, "aaaa  bbbb    cccc");
+    run.preserveSpaces = 1;
+    ZepraBrowser::layoutBlock(block, 90, 0);
+    // "aaaa  bbbb" is 80px; its four spaces go past the edge
+    ASSERT_EQ(lineTexts(run), (std::vector<std::string>{"aaaa  bbbb    ", "cccc"}));
+    EXPECT_FLOAT_EQ(run.textLines[1].x, 0);
+}
+
+TEST(IntrinsicWidths, ABreakEndsTheLine) {
+    LayoutBox block;
+    addRun(block, "aaaa");
+    LayoutBox& span = addBox(block, LayoutType::Inline);
+    addRun(span, "bb");
+    addBox(span, LayoutType::Inline).lineBreak = 1;
+    addRun(span, "ccc");
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(block, minW, maxW);
+    EXPECT_FLOAT_EQ(maxW, 48);
+}
+
+TEST(TextOverflow, EllipsisReplacesWhatDoesNotFit) {
+    StyledDoc d("<!doctype html><div id=clip></div>");
+    LayoutBox block;
+    block.domElement = d.doc->getElementById("clip");
+    block.overflowX = block.overflowY = 1;
+    block.textOverflowEllipsis = true;
+    LayoutBox& run = addRun(block, "aaaa bbbb");
+    run.spaceAfter = true;
+    LayoutBox& more = addRun(block, "cccc");
+    run.noWrap = more.noWrap = true;
+    ZepraBrowser::layoutBlock(block, 100, 0);
+    // The ellipsis is 24px here (three bytes): 76px of text fit before it
+    ASSERT_EQ(run.textLines.size(), 1u);
+    EXPECT_EQ(run.textLines[0].shown, 9u);
+    EXPECT_TRUE(run.textLines[0].ellipsis);
+    ASSERT_EQ(more.textLines.size(), 1u);
+    EXPECT_EQ(more.textLines[0].shown, 0u);
+    EXPECT_FALSE(more.textLines[0].ellipsis);
+    EXPECT_FLOAT_EQ(more.x, 80);  // the boxes stay where they are
+    EXPECT_FLOAT_EQ(more.width, 32);
+
+    ZepraBrowser::layoutBlock(block, 200, 0);  // it all fits
+    EXPECT_TRUE(run.textLines.empty());
+}
+
+TEST(LineClamp, EndsTheBoxAfterItsLinesWithAnEllipsis) {
+    LayoutBox root;
+    LayoutBox& block = addBox(root, LayoutType::Block);
+    block.flowRoot = true;
+    block.lineClamp = 2;
+    block.paddingBottom = 5;
+    LayoutBox& run = addRun(block, "aaaa bbbb cccc dddd eeee");
+    ZepraBrowser::layoutBlock(root, 100, 0);
+    EXPECT_FLOAT_EQ(block.height, 45);
+    ASSERT_EQ(run.textLines.size(), 3u);
+    EXPECT_FALSE(run.textLines[0].ellipsis);
+    EXPECT_TRUE(run.textLines[1].ellipsis);
+    EXPECT_EQ(run.textLines[1].shown, 9u);  // 72px and the 24px ellipsis fit in 100px
+
+    // The lines of the blocks in it count too; as many as fit need no ellipsis
+    LayoutBox outer;
+    LayoutBox& clamped = addBox(outer, LayoutType::Block);
+    clamped.flowRoot = true;
+    clamped.lineClamp = 2;
+    LayoutBox& first = addRun(addBox(clamped, LayoutType::Block), "aaaa");
+    LayoutBox& second = addRun(addBox(clamped, LayoutType::Block), "bbbb");
+    ZepraBrowser::layoutBlock(outer, 100, 0);
+    EXPECT_FLOAT_EQ(clamped.height, 40);
+    EXPECT_TRUE(second.textLines.empty());
+    clamped.lineClamp = 1;
+    ZepraBrowser::layoutBlock(outer, 100, 0);
+    EXPECT_FLOAT_EQ(clamped.height, 20);
+    ASSERT_EQ(first.textLines.size(), 1u);
+    EXPECT_TRUE(first.textLines[0].ellipsis);
+}
+
+TEST(InlineFlex, SitsOnItsFirstItemsBaseline) {
+    LayoutBox block;
+    block.lineHeight = 0.001f;
+    LayoutBox& flex = addBox(block, LayoutType::Flex);
+    flex.inlineLevel = true;
+    flex.paddingTop = flex.paddingBottom = 5;
+    LayoutBox& item = addBox(flex, LayoutType::Block);
+    item.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    item.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    LayoutBox& other = addBox(block, LayoutType::InlineBlock);
+    other.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    other.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    ZepraBrowser::layoutBlock(block, 400, 0);
+    // An item without text: its bottom edge, not the container's
+    EXPECT_FLOAT_EQ(flex.firstBaseline, 35);
+    EXPECT_FLOAT_EQ(other.y + other.height, flex.y + 35);
+}
+
+TEST(InlineFlex, ClippingKeepsItsBaseline) {
+    StyledDoc d("<!doctype html><div id=clip></div>");
+    LayoutBox block;
+    block.lineHeight = 0.001f;
+    LayoutBox& flex = addBox(block, LayoutType::Flex);
+    flex.inlineLevel = true;
+    flex.domElement = d.doc->getElementById("clip");
+    flex.overflowX = flex.overflowY = ZepraBrowser::kOverflowHidden;
+    ASSERT_TRUE(ZepraBrowser::clipsContent(flex));
+    flex.paddingTop = flex.paddingBottom = 5;
+    LayoutBox& item = addBox(flex, LayoutType::Block);
+    item.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    item.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    LayoutBox& other = addBox(block, LayoutType::InlineBlock);
+    other.cssWidth = ZepraBrowser::LayoutLength::px(40);
+    other.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    ZepraBrowser::layoutBlock(block, 400, 0);
+    EXPECT_FLOAT_EQ(flex.firstBaseline, 35);
+    EXPECT_FLOAT_EQ(other.y + other.height, flex.y + 35);
 }
 
 TEST(TextWrap, NoWrapKeepsOneLine) {
@@ -2475,6 +2839,83 @@ TEST(LineHeight, SetsTheTextLineBoxHeight) {
     ZepraBrowser::layoutBlock(block, 80, 0);  // 2 lines at 8px per byte
     EXPECT_FLOAT_EQ(run.textLines[1].y, 30);
     EXPECT_FLOAT_EQ(block.height, 60);
+}
+
+TEST(FontShorthand, SetsTheLonghandsAndResetsTheRest) {
+    StyledDoc d("<!doctype html><div id=a>x</div><div id=b>y</div><div id=c>z</div><div id=e>w</div>",
+                "div { font-style: italic; line-height: 3; }"
+                "#a { font: 16px/20px \"Liberation Sans\", Arial, sans-serif; }"
+                "#b { font: italic bold 12px Georgia, serif; }"
+                "#c { font: small-caps 600 2em/1.5 monospace; }"
+                "#e { font: 20px; }");  // no family: invalid, ignored
+    const auto* a = d.style("a");
+    EXPECT_FLOAT_EQ(a->fontSize, 16);
+    EXPECT_FLOAT_EQ(a->usedLineHeight(), 20);
+    EXPECT_EQ(a->fontFamily, "\"Liberation Sans\", Arial, sans-serif");
+    EXPECT_EQ(a->fontStyle, FontStyle::Normal);  // reset by the shorthand
+    const auto* b = d.style("b");
+    EXPECT_EQ(b->fontStyle, FontStyle::Italic);
+    EXPECT_EQ(b->fontWeight, FontWeight::Bold);
+    EXPECT_FLOAT_EQ(b->fontSize, 12);
+    EXPECT_FLOAT_EQ(b->usedLineHeight(), 0);  // reset to normal
+    EXPECT_EQ(b->fontFamily, "Georgia, serif");
+    const auto* c = d.style("c");
+    EXPECT_EQ(c->fontWeight, FontWeight::W600);
+    EXPECT_FLOAT_EQ(c->fontSize, 32);
+    EXPECT_FLOAT_EQ(c->usedLineHeight(), 48);
+    const auto* e = d.style("e");
+    EXPECT_FLOAT_EQ(e->fontSize, 16);
+    EXPECT_FLOAT_EQ(e->usedLineHeight(), 48);  // line-height: 3 still applies
+}
+
+TEST(FontSize, KeywordsAndPercentages) {
+    StyledDoc d("<!doctype html><div id=p><span id=a>a</span><span id=b>b</span><span id=c>c</span>"
+                "<span id=e>e</span></div>",
+                "#p { font-size: 20px; } #a { font-size: small; } #b { font-size: xx-large; }"
+                "#c { font-size: 150%; } #e { font-size: larger; }");
+    EXPECT_FLOAT_EQ(d.style("a")->fontSize, 13);
+    EXPECT_FLOAT_EQ(d.style("b")->fontSize, 32);
+    EXPECT_FLOAT_EQ(d.style("c")->fontSize, 30);
+    EXPECT_FLOAT_EQ(d.style("e")->fontSize, 24);
+}
+
+namespace {
+// A font with ascent 14, descent 3 and line gap 1 at 16px (Liberation Sans)
+bool sixteenPxMetrics(const LayoutBox& box, float& ascent, float& descent, float& gap) {
+    if (box.fontSize != 16) return false;
+    ascent = 14;
+    descent = 3;
+    gap = 1;
+    return true;
+}
+} // namespace
+
+TEST(FontMetrics, NormalLineHeightAndInlineBoxesComeFromTheFont) {
+    ZepraBrowser::setFontMetricsCallback(sixteenPxMetrics);
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    LayoutBox& run = addBox(block, LayoutType::Inline);
+    run.text = "aaaa";
+    ZepraBrowser::layoutBlock(block, 400, 0);
+    EXPECT_FLOAT_EQ(block.height, 18);  // ascent + descent + line gap
+
+    // line-height 20: the span's box is its content area (17), its top one
+    // pixel down (half the 3px leading, rounded down)
+    LayoutBox block2;
+    block2.type = LayoutType::Block;
+    block2.lineHeight = 20;
+    LayoutBox& span = addBox(block2, LayoutType::Inline);
+    span.lineHeight = 20;
+    span.bgColor = 0xff0000;
+    span.hasBgColor = true;
+    LayoutBox& text = addBox(span, LayoutType::Inline);
+    text.text = "aaaa";
+    text.lineHeight = 20;
+    ZepraBrowser::layoutBlock(block2, 400, 0);
+    ZepraBrowser::setFontMetricsCallback(nullptr);
+    EXPECT_FLOAT_EQ(block2.height, 20);
+    EXPECT_FLOAT_EQ(span.y, 1);
+    EXPECT_FLOAT_EQ(span.height, 17);
 }
 
 TEST(FlexLayout, ColumnItemsDoNotShrinkBelowTheirContent) {
@@ -3388,4 +3829,300 @@ TEST(MarginCollapse, FirstChildsMarginGoesThroughItsParent) {
     ZepraBrowser::layoutBlock(page, 100, 0);
     EXPECT_FLOAT_EQ(parent.y, 30);
     EXPECT_FLOAT_EQ(child.y, 25);
+}
+
+// ---------------------------------------------------------------------------
+// List markers (CSS Lists 3, CSS Counter Styles 3)
+// ---------------------------------------------------------------------------
+
+TEST(ListMarkers, CounterStyles) {
+    using ZepraBrowser::counterText;
+    EXPECT_EQ(counterText("decimal", 12), "12");
+    EXPECT_EQ(counterText("decimal", -3), "-3");
+    EXPECT_EQ(counterText("decimal-leading-zero", 7), "07");
+    EXPECT_EQ(counterText("lower-roman", 1994), "mcmxciv");
+    EXPECT_EQ(counterText("upper-roman", 4), "IV");
+    EXPECT_EQ(counterText("upper-roman", 4000), "4000");  // out of its range
+    EXPECT_EQ(counterText("lower-alpha", 26), "z");
+    EXPECT_EQ(counterText("upper-latin", 28), "AB");
+    EXPECT_EQ(counterText("lower-alpha", 0), "0");
+    EXPECT_EQ(counterText("lower-greek", 2), "\xCE\xB2");
+    EXPECT_EQ(counterText("devanagari", 10), "\xE0\xA5\xA7\xE0\xA5\xA6");
+    EXPECT_EQ(counterText("no-such-style", 5), "5");
+    EXPECT_EQ(ZepraBrowser::markerSymbolOf("square"), ZepraBrowser::MarkerSymbol::Square);
+    EXPECT_EQ(ZepraBrowser::markerSymbolOf("decimal"), ZepraBrowser::MarkerSymbol::Text);
+}
+
+TEST(ListMarkers, BulletSizeFollowsTheFont) {
+    const auto small = ZepraBrowser::bulletBox(14), large = ZepraBrowser::bulletBox(29);
+    EXPECT_FLOAT_EQ(small.size, 5);
+    EXPECT_FLOAT_EQ(small.top, 7);
+    EXPECT_FLOAT_EQ(small.outside, 16);
+    EXPECT_FLOAT_EQ(large.size, 10);
+    EXPECT_FLOAT_EQ(large.outside, 26);
+}
+
+namespace {
+LayoutBox& addMarker(LayoutBox& item, const std::string& text, ZepraBrowser::MarkerSymbol symbol, bool inside) {
+    LayoutBox* marker;
+    if (inside) {
+        marker = &addBox(item, LayoutType::Inline);
+    } else {
+        item.marker = std::make_shared<LayoutBox>();
+        marker = item.marker.get();
+        marker->type = LayoutType::Inline;
+    }
+    marker->isMarker = true;
+    marker->text = text;
+    marker->markerSymbol = symbol;
+    marker->preserveSpaces = 1;
+    marker->noWrap = true;
+    return *marker;
+}
+}  // namespace
+
+TEST(ListMarkers, AnItemWithoutLinesIsAsTallAsItsMarker) {
+    LayoutBox list;
+    LayoutBox& item = addBox(list, LayoutType::Block);
+    addMarker(item, "\xE2\x80\xA2", ZepraBrowser::MarkerSymbol::Disc, false);
+    LayoutBox& next = addBox(list, LayoutType::Block);
+    addRun(next, "xx");
+    ZepraBrowser::layoutBlock(list, 200, 0);
+    EXPECT_FLOAT_EQ(item.height, 20);
+    EXPECT_FLOAT_EQ(next.y, 20);
+}
+
+TEST(ListMarkers, AnOutsideMarkerTakesNoRoom) {
+    LayoutBox item;
+    addMarker(item, "1. ", ZepraBrowser::MarkerSymbol::Text, false);
+    LayoutBox& run = addRun(item, "xx");
+    ZepraBrowser::layoutBlock(item, 200, 0);
+    EXPECT_FLOAT_EQ(run.x, 0);
+    EXPECT_FLOAT_EQ(item.height, 20);
+}
+
+TEST(ListMarkers, AnInsideMarkerStartsTheFirstLine) {
+    LayoutBox item;
+    addMarker(item, "1. ", ZepraBrowser::MarkerSymbol::Text, true);
+    LayoutBox& run = addRun(item, "xx");
+    run.spaceBefore = true;  // collapses with the marker's own
+    ZepraBrowser::layoutBlock(item, 200, 0);
+    EXPECT_FLOAT_EQ(run.x, 24);
+    LayoutBox bullet;
+    addMarker(bullet, "\xE2\x80\xA2", ZepraBrowser::MarkerSymbol::Disc, true);
+    LayoutBox& text = addRun(bullet, "xx");
+    ZepraBrowser::layoutBlock(bullet, 200, 0);
+    EXPECT_FLOAT_EQ(text.x, ZepraBrowser::bulletBox(15).size + 1 + 16);  // ascent 15 without font metrics
+}
+
+TEST(ListMarkers, MarkersAreNotPageText) {
+    LayoutBox item;
+    addMarker(item, "1. ", ZepraBrowser::MarkerSymbol::Text, true);
+    addRun(item, "xx");
+    EXPECT_EQ(ZepraBrowser::getAllText(item), "xx\n");
+}
+
+// ---------------------------------------------------------------------------
+// Text effects: decorations, shadows, small capitals (recorded as painted)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct PaintedText { std::string text; float x, y, size; uint32_t color; };
+std::vector<PaintedText> g_texts, g_shadows;
+std::vector<std::string> g_rasters;
+
+// Paints `box` at (0, 0) and records its texts, rectangles and bitmaps
+void paintRecorded(const LayoutBox& box) {
+    g_texts.clear();
+    g_shadows.clear();
+    g_filled.clear();
+    g_rasters.clear();
+    ZepraBrowser::setLayoutCallbacks(
+        [](float x, float y, float w, float h, uint32_t c) { g_filled.push_back({x, y, w, h, c}); }, nullptr,
+        [](const std::string& s, float x, float y, uint32_t c, float size, const LayoutBox*) {
+            g_texts.push_back({s, x, y, size, c});
+        },
+        [](const std::string& s, float size, const LayoutBox*) { return s.size() * size * 0.5f; }, nullptr, nullptr);
+    ZepraBrowser::setTextShadowCallback([](const std::string& s, float x, float y, float size, const LayoutBox&,
+                                           const ZepraBrowser::BoxShadow& shadow) {
+        g_shadows.push_back({s, x, y, size, (uint32_t)shadow.r << 16 | (uint32_t)shadow.g << 8 | shadow.b});
+    });
+    ZepraBrowser::setRasterCallback([](const std::string& key, float, float, int, int,
+                                       const std::function<bool(std::vector<uint8_t>&)>&) { g_rasters.push_back(key); });
+    ZepraBrowser::paintBox(box, 0, 0, 10000, 0);
+    ZepraBrowser::setLayoutCallbacks(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    ZepraBrowser::setTextShadowCallback(nullptr);
+    ZepraBrowser::setRasterCallback(nullptr);
+}
+
+}  // namespace
+
+TEST(TextDecoration, LinesGoWhereChromePutsThem) {
+    using D = ZepraBrowser::TextDecorationLines;
+    D d;
+    d.lines = D::Underline;
+    d.thickness = 1.6f;  // auto at 16px
+    auto strokes = ZepraBrowser::decorationStrokes(d, D::Underline, 14);
+    ASSERT_EQ(strokes.size(), 1u);
+    EXPECT_FLOAT_EQ(strokes[0].y, 1);
+    EXPECT_FLOAT_EQ(strokes[0].thickness, 1);
+    d.hasOffset = true;
+    d.offset = 5;
+    EXPECT_FLOAT_EQ(ZepraBrowser::decorationStrokes(d, D::Underline, 14)[0].y, 5);
+    d.hasOffset = false;
+    d.style = D::Double;
+    strokes = ZepraBrowser::decorationStrokes(d, D::Underline, 14);
+    ASSERT_EQ(strokes.size(), 2u);
+    EXPECT_FLOAT_EQ(strokes[1].y, 4);
+    d.style = D::Solid;
+    EXPECT_FLOAT_EQ(ZepraBrowser::decorationStrokes(d, D::LineThrough, 14)[0].y, -5);
+    d.thickness = 3;
+    EXPECT_FLOAT_EQ(ZepraBrowser::decorationStrokes(d, D::LineThrough, 14)[0].y, -6);
+    EXPECT_FLOAT_EQ(ZepraBrowser::decorationStrokes(d, D::Underline, 14)[0].y, 2);
+}
+
+TEST(TextDecoration, DashesAndDotsStartAndEndWithAMark) {
+    using D = ZepraBrowser::TextDecorationLines;
+    for (const auto style : {D::Dotted, D::Dashed}) {
+        const auto marks = ZepraBrowser::decorationMarks(style, 2, 101);
+        ASSERT_GT(marks.size(), 5u);
+        EXPECT_FLOAT_EQ(marks.front().first, 0);
+        EXPECT_NEAR(marks.back().second, 101, 0.01);
+    }
+    EXPECT_EQ(ZepraBrowser::decorationMarks(D::Dashed, 2, 3).size(), 1u);
+}
+
+TEST(TextDecoration, WaveHasInkOverItsWholeWidth) {
+    std::vector<uint8_t> rgba;
+    const int height = 2 * (int)std::ceil(ZepraBrowser::waveExtent(2)) + 3;
+    ASSERT_TRUE(ZepraBrowser::rasterizeWave(2, 0xFF0000, 255, 60, height, rgba));
+    for (int x = 0; x < 60; x++) {
+        int ink = 0;
+        for (int y = 0; y < height; y++) ink += rgba[((size_t)y * 60 + x) * 4 + 3];
+        EXPECT_GT(ink, 255);
+    }
+    EXPECT_EQ(rgba[0], 0xFF);
+    EXPECT_EQ(rgba[1], 0);
+}
+
+TEST(TextDecoration, PaintedInItsOwnColourAcrossSpaces) {
+    using D = ZepraBrowser::TextDecorationLines;
+    LayoutBox block;
+    LayoutBox& first = addRun(block, "aa");
+    first.spaceAfter = true;
+    LayoutBox& second = addRun(block, "bb");
+    D line;
+    line.lines = D::Underline;
+    line.color = 0x00AA00;
+    first.decorations = second.decorations = {line};
+    ZepraBrowser::layoutBlock(block, 200, 0);
+    paintRecorded(block);
+    ASSERT_EQ(g_filled.size(), 2u);
+    EXPECT_EQ(g_filled[0].color, 0x00AA00u);
+    EXPECT_FLOAT_EQ(g_filled[0].w, 24);  // "aa" and the space after it
+    EXPECT_FLOAT_EQ(g_filled[1].x, 24);
+    line.style = D::Wavy;
+    second.decorations = {line};
+    paintRecorded(block);
+    EXPECT_EQ(g_rasters.size(), 1u);
+}
+
+TEST(TextShadow, PaintsUnderTheTextLastOneFirst) {
+    LayoutBox block;
+    LayoutBox& run = addRun(block, "aa");
+    run.textShadow = "rgb(255, 0, 0) 3px 4px 0px, currentcolor -1px 0px 2px";
+    run.color = 0x0000FF;
+    ZepraBrowser::layoutBlock(block, 200, 0);
+    paintRecorded(block);
+    ASSERT_EQ(g_texts.size(), 1u);
+    ASSERT_EQ(g_shadows.size(), 2u);
+    EXPECT_EQ(g_shadows[0].color, 0x0000FFu);
+    EXPECT_FLOAT_EQ(g_shadows[0].x, g_texts[0].x - 1);
+    EXPECT_EQ(g_shadows[1].color, 0xFF0000u);
+    EXPECT_FLOAT_EQ(g_shadows[1].x, g_texts[0].x + 3);
+    EXPECT_FLOAT_EQ(g_shadows[1].y, g_texts[0].y + 4);
+}
+
+TEST(SmallCaps, SmallLettersAreSmallerCapitals) {
+    LayoutBox block;
+    LayoutBox& run = addRun(block, "Ab\xC3\xA9 1");
+    run.smallCapsLower = true;
+    ZepraBrowser::layoutBlock(block, 200, 0);
+    paintRecorded(block);
+    ASSERT_EQ(g_texts.size(), 3u);
+    EXPECT_EQ(g_texts[0].text, "A");
+    EXPECT_FLOAT_EQ(g_texts[0].size, 16);
+    EXPECT_EQ(g_texts[1].text, "B\xC3\x89");
+    EXPECT_FLOAT_EQ(g_texts[1].size, 16 * ZepraBrowser::kSmallCapsScale);
+    EXPECT_FLOAT_EQ(g_texts[1].x, 8);
+    EXPECT_EQ(g_texts[2].text, " 1");
+}
+
+// ---------------------------------------------------------------------------
+// Writing directions (UAX #9)
+// ---------------------------------------------------------------------------
+
+namespace {
+const char* const kShalom = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";  // four letters, eight bytes: 64px here
+}
+
+TEST(Bidi, VisualTextOrdersNumbersLatinAndPunctuation) {
+    using ZepraBrowser::visualText;
+    const std::string s = kShalom;
+    EXPECT_EQ(visualText(s + " 123 abc", true), "abc 123 " + s);
+    EXPECT_EQ(visualText("abc " + s + " 1,234!", false), "abc 1,234 " + s + "!");
+    EXPECT_EQ(visualText("1. ", true), " .1");
+    EXPECT_EQ(visualText("(" + s + ")", true), "(" + s + ")");  // the brackets mirror
+    EXPECT_EQ(visualText("plain text (1).", false), "plain text (1).");
+}
+
+TEST(Bidi, RightToLeftParagraphOrdersItsWords) {
+    LayoutBox block;
+    block.rtl = true;
+    block.textAlign = 2;  // start
+    LayoutBox& run = addRun(block, std::string(kShalom) + " 12 ab");
+    ZepraBrowser::layoutBlock(block, 200, 0);
+    ASSERT_EQ(run.textLines.size(), 3u);
+    // 64 + 8 + 16 + 8 + 16 = 112 wide, against the right edge
+    EXPECT_FLOAT_EQ(run.x + run.textLines[0].x, 136);
+    EXPECT_FLOAT_EQ(run.x + run.textLines[1].x, 112);
+    EXPECT_FLOAT_EQ(run.x + run.textLines[2].x, 88);
+    EXPECT_TRUE(run.textLines[0].rtl);
+    EXPECT_FALSE(run.textLines[2].rtl);
+}
+
+TEST(Bidi, InlineBoxesSpanTheirReorderedText) {
+    LayoutBox block;
+    block.rtl = true;
+    block.textAlign = 2;
+    addRun(block, "ab").spaceAfter = true;
+    LayoutBox& span = addBox(block, LayoutType::Inline);
+    span.rtl = true;
+    span.paddingLeft = 5;
+    LayoutBox& inner = addRun(span, kShalom);
+    ZepraBrowser::layoutBlock(block, 200, 0);
+    EXPECT_FLOAT_EQ(span.width, 69);
+    EXPECT_FLOAT_EQ(span.x, 200 - 16 - 8 - 69);
+    EXPECT_FLOAT_EQ(inner.x, 5);
+}
+
+TEST(Bidi, AnIsolateKeepsItsOwnOrder) {
+    LayoutBox block;  // left to right, around a right-to-left span with Latin first
+    addRun(block, "x").spaceAfter = true;
+    LayoutBox& span = addBox(block, LayoutType::Inline);
+    span.rtl = span.bidiIsolate = true;
+    LayoutBox& inner = addRun(span, std::string("ab ") + kShalom);
+    ZepraBrowser::layoutBlock(block, 300, 0);
+    EXPECT_FLOAT_EQ(span.x, 16);
+    ASSERT_EQ(inner.textLines.size(), 2u);
+    EXPECT_GT(inner.textLines[0].x, inner.textLines[1].x);
+}
+
+TEST(Bidi, LeftToRightTextIsLaidOutAsBefore) {
+    LayoutBox block;
+    LayoutBox& run = addRun(block, "aa (bb) 12.");
+    ZepraBrowser::layoutBlock(block, 300, 0);
+    EXPECT_TRUE(run.textLines.empty());
+    EXPECT_FLOAT_EQ(run.width, 88);
 }

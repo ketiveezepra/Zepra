@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "console_input.hpp"
+#include "debugger_view.hpp"
 #include "input/events.h"
 #include "scripting/console_format.hpp"
 #include "network_details.hpp"
@@ -131,6 +132,18 @@ public:
 
     /// Opens the Sources view on a script (or document) at a line, as a console link does
     void openSource(const std::string& url, uint32_t line);
+
+    // Debugging: the Sources view's breakpoints, and a paused script's stack and variables
+    /// What the browser does for the Sources view
+    struct DebuggerHost {
+        std::function<void(Zepra::Debug::StepMode)> resume;   ///< the paused script goes on
+        std::function<void(const std::string& file, uint32_t line, bool set)> breakpoint;   ///< one was set or removed
+    };
+    void setDebuggerHost(DebuggerHost host) { debuggerHost_ = std::move(host); }
+    const Breakpoints& breakpoints() const { return breakpoints_; }
+    /// `script` stopped: shows where, until pauseEnded()
+    void pauseStarted(Zepra::WebCore::ScriptContext& script, Zepra::Debug::Debugger::Reason reason);
+    void pauseEnded();
 
 private:
     struct Row {
@@ -350,6 +363,30 @@ private:
     void drawNetworkDetails(const Painter& p, const zepra::NetworkEntry& entry, const Rect& area,
                             float mouseX, float mouseY);
     void selectNetworkRequest(uint64_t id);
+    // Sources (sources_panel.cpp)
+    void onSourcesClick(float x, float y, const Page& page);
+    void drawDebugPane(const Painter& p, const Page& page, const Rect& area, float mouseX, float mouseY);
+    /// Shows the selected frame's line, scrolling only when it is out of view
+    void showPausedLine();
+    bool pausedOn(const Page& page) const { return pausedScript_ && page.script == pausedScript_; }
+    DebuggerHost debuggerHost_;
+    Breakpoints breakpoints_;
+    Zepra::WebCore::ScriptContext* pausedScript_ = nullptr;   ///< null: nothing is paused
+    PauseView pause_;
+    float gutterW_ = 0;                     // of the line numbers, as last drawn
+    std::shared_ptr<const std::string> breakableText_;   // the text breakable_ belongs to
+    std::vector<uint32_t> breakable_;
+    Rect debugPane_;
+    float debugScroll_ = 0, debugMax_ = 0;
+    std::vector<std::pair<Rect, Zepra::Debug::StepMode>> stepButtons_;
+    struct DebugHit {
+        Rect r;
+        enum class Kind { Frame, Row, Breakpoint, RemoveBreakpoint } kind;
+        size_t index = 0;                   // the frame, or the row of pause_.rows()
+        std::string file;                   // the breakpoint
+        uint32_t line = 0;
+    };
+    std::vector<DebugHit> debugHits_;
     void drawSources(const Painter& p, const Page& page, const Rect& area, float mouseX, float mouseY);
     // Media (media_panel.cpp): the page's <video>/<audio> elements and their state
     void drawMedia(const Painter& p, const Page& page, const Rect& area, float mouseX, float mouseY);

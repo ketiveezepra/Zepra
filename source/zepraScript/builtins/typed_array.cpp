@@ -107,7 +107,9 @@ bool parseIndex(const std::string& key, uint32_t& index) {
 
 ArrayBufferObject::ArrayBufferObject(size_t byteLength)
     : Object(ObjectType::ArrayBuffer)
-    , data_(byteLength, 0) {}
+    , data_(byteLength, 0) {
+    gcAddOwned(data_.capacity());
+}
 
 void ArrayBufferObject::slice(size_t begin, size_t end, ArrayBufferObject* target) const {
     if (begin >= data_.size()) return;

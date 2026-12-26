@@ -29,6 +29,16 @@ namespace Zepra::Debug {
 // BreakpointType - Types of breakpoints
 // =============================================================================
 
+struct BreakpointLocation {
+    std::string sourceFile;
+    uint32_t line;
+    uint32_t column = 0;
+
+    bool operator==(const BreakpointLocation& other) const {
+        return sourceFile == other.sourceFile && line == other.line;
+    }
+};
+
 enum class BreakpointType {
     Line,           // Standard line breakpoint
     Conditional,    // Break only when condition is true

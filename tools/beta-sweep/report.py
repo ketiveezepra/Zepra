@@ -15,7 +15,7 @@ import subprocess
 
 # Memory targets (TODO.md, plans/pending/zepra-beta.md exit criterion 3), in MB
 IDLE_TAB_MB = 80
-TEN_SITES_MB = 300
+TEN_SITES_MB = 550  # this beta, background tabs unloaded (owner, 2026-12-24); later: 300
 AFTER_CLOSE_MB = 100
 SOAK_GROWTH_PCT = 5.0
 
@@ -103,13 +103,14 @@ def contact_sheet(rows, path, cols=5, thumb_w=360):
 
 
 # "(minor, mark ...": the kind is there from step 1.4e1 on; older logs have none
-GC_PAUSE = re.compile(r"^\[GC\] freed .* in ([0-9.]+) ms \((?:(minor|major|full), )?")
+# "major-mark" is one marking step of a major that marks in steps; its "major" is the final step
+GC_PAUSE = re.compile(r"^\[GC\] freed .* in ([0-9.]+) ms \((?:(major-mark|minor|major|full), )?")
 PAUSE_P99_MS = 50.0
 
 
 def gc_pauses(log_paths, kind=None):
     """The pause of each collection in these logs ([GC] lines, ZEPRA_GC_LOG=1), in ms;
-    with `kind` ("minor", "major" or "full") only those"""
+    with `kind` ("minor", "major", "major-mark" or "full") only those"""
     pauses = []
     for path in log_paths:
         try:
@@ -140,7 +141,7 @@ def pause_lines(log_paths):
     p99 = percentile(pauses, 99)
     lines = [f"GC pauses: {pause_summary(pauses)} (goal: p99 < {PAUSE_P99_MS:.0f} ms on a Release build: "
              f"{'met' if p99 < PAUSE_P99_MS else '**not met**'})."]
-    kinds = [(k, gc_pauses(log_paths, k)) for k in ("minor", "major", "full")]
+    kinds = [(k, gc_pauses(log_paths, k)) for k in ("minor", "major", "major-mark", "full")]
     if any(p for _, p in kinds):
         lines.append("By kind: " + "; ".join(f"{k} {pause_summary(p)}" for k, p in kinds if p) + ".")
     return lines + [""]

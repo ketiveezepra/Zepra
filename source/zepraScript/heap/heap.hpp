@@ -23,6 +23,30 @@
  * ZEPRA_GC_MINOR=0 makes every collection major; ZEPRA_GC_CHECK=1 checks
  * each collection against a full mark of its own.
  *
+ * Marking in steps: a major collection that a boundary or safepoint starts
+ * marks the old cells a few milliseconds at a time, at the boundaries and
+ * safepoints that follow, and ends with a final step: the roots again, the
+ * young cells, the weak step and the sweep. ZEPRA_GC_INCREMENTAL=0 makes a
+ * major mark in one pause, as collect(Kind::Major) always does.
+ *
+ * The mark bit of an old cell means "old" and stays set, so a major marks
+ * old cells with its epoch instead: an old cell is reached by the major in
+ * progress when its epoch is the heap's. Minor collections go on in between
+ * and never read the epoch. The invariant while a major marks in steps: an
+ * old cell the major has traced holds no old cell it has not reached,
+ * except through a young cell.
+ *   - gcWrite() of an old target that is not reached yet marks it and queues
+ *     it, whatever the holder (the holder may have been traced already).
+ *   - A young cell is not marked before the final step, and a store into
+ *     one needs no barrier: the final step traces every young cell reachable
+ *     from the roots and from the remembered old cells, in the pause.
+ *   - A young cell that a minor in between makes old is marked and queued.
+ *   - Roots have no barrier: the final step traces them again.
+ *   - A cell by value is traced within the step that reached it, and never
+ *     kept between steps; a store of a young cell into one (its holder is
+ *     unknown), a realm closing, or collect(Kind::Major) abandons the marking
+ *     done so far, and the next major starts from nothing.
+ *
  * The module, one job per file:
  *   cell.hpp/.cpp        GCCell: registration, the barrier's fast path
  *   cell_blocks.hpp/.cpp memory for small cells: blocks of one size class
@@ -32,6 +56,7 @@
  *   marking.cpp          the mark worklist and WeakMap entries (ephemerons)
  *   heap.cpp             CellHeap: cell lists, counters, when to collect
  *   collector.cpp        a collection: mark, weak step, sweep; closed realms
+ *   incremental.cpp      a major that marks in steps: start, step, when one is due
  *   finalizer.cpp        destructors of dead cells, in time slices
  *   verifier.cpp         ZEPRA_GC_VERIFY: poison instead of free
  *   heap_census.cpp      dryRun: what a collection would free, by kind
@@ -48,6 +73,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -65,6 +91,8 @@ public:
     static CellHeap& current();
 
     size_t cellCount() const;
+    /// Live cells and what they own outside themselves (GCCell::gcOwnedBytes);
+    /// so do all the byte counts and triggers below
     size_t bytes() const;
     /// Whether `cell` is a live cell of this heap. It compares addresses
     /// only, never reading `cell`, so it may be given one already freed;
@@ -117,6 +145,8 @@ public:
         double markMilliseconds = 0;
         double finalizeMilliseconds = 0;
         size_t remembered = 0;   // remembered cells traced as roots
+        size_t steps = 0;        // Major: marking steps before this pause
+        double stepMilliseconds = 0;  // and the time they took, in all
         bool deferred = false;   // the dead cells' destructors run later, in slices
     };
 
@@ -129,12 +159,43 @@ public:
      * memory. Minor frees only young cells. Only at a task boundary or a
      * safepoint: no C++ frame holds a JS value.
      *
+     * A Major here marks in one pause and frees everything unreachable now:
+     * marking that a major in steps has done so far is dropped.
+     *
      * With `deferFinalize` the dead cells are only unlinked: their
      * destructors run, and their memory is freed, in slices at the next
      * boundaries and safepoints (finalizeSome). A collection first finishes
      * what an earlier one left, so dead memory waits one collection at most.
      */
     Collection collect(Kind kind = Kind::Major, bool deferFinalize = false);
+
+    /**
+     * @brief A major collection that marks in steps (see the file comment)
+     *
+     * Boundaries and safepoints run these themselves; the host's closed-realm
+     * and idle paths and tests call them. startMajor() is false when a major
+     * cannot mark in steps now (verify mode, freeing or minors off, or a
+     * store into a cell by value since the last collection). markSome() marks
+     * for about `budgetMs` and is true once nothing is left to mark;
+     * finishMajor() is the final step, and marks in one pause what is left.
+     */
+    bool startMajor();
+    bool markSome(double budgetMs = kMarkSliceMs);
+    Collection finishMajor(bool deferFinalize = false);
+    bool majorInProgress() const { return marking_; }
+    static constexpr double kMarkSliceMs = 5.0;
+    /// A step is due this long after the last one, or once this much was allocated
+    static constexpr size_t kMarkStepBytes = 1u << 20;
+    /// Majors mark in steps unless ZEPRA_GC_INCREMENTAL=0; tests may switch it
+    bool incrementalEnabled() const { return incremental_; }
+    void setIncrementalEnabled(bool on) { incremental_ = on; }
+    /// Off: boundaries and safepoints leave a major in progress alone (tests
+    /// that step it themselves)
+    void setMajorStepsAtBoundaries(bool on) { stepsAtBoundaries_ = on; }
+    /// Majors in steps that were dropped before their final step, and the
+    /// marking steps run in all
+    size_t abandonedMajors() const { return abandonedMajors_; }
+    size_t markSteps() const { return markSteps_; }
 
     /**
      * @brief Verify mode (ZEPRA_GC_VERIFY=1): marks from the registered roots
@@ -162,6 +223,9 @@ public:
     /// one counts as a boundary (one comes every few thousand instructions).
     void safepoint();
     static constexpr unsigned kStressSafepoints = 64;
+    /// With ZEPRA_GC_STRESS a major marks in short steps over this many
+    /// boundaries, a minor collection before each, then runs its final step
+    static constexpr unsigned kStressMarkSteps = 6;
     /// Safepoints are on unless ZEPRA_GC_SAFEPOINTS=0 (then only task
     /// boundaries collect, as in 1.4e1)
     bool safepointsEnabled() const { return safepoints_on_; }
@@ -177,8 +241,11 @@ public:
      * The triggers count allocation, so a page that drops a large live set
      * and goes quiet keeps it as garbage until it allocates again. Only at a
      * task boundary. True if it collected.
+     *
+     * With a budget the major marks in steps: this call starts it or marks
+     * for about `budgetMs`, and the host calls again while majorInProgress().
      */
-    bool collectWhenIdle();
+    bool collectWhenIdle(double budgetMs = 0);
     size_t allocatedSinceMajor() const { return allocatedSinceMajor_; }
 
     /// Runs destructors of cells a deferred collection left, then frees
@@ -206,19 +273,23 @@ public:
      * Its cells (interfaces, prototypes, compiled code) are garbage now, but
      * no allocation may bring the next major: collectClosedRealms() does it.
      */
-    void realmClosed() { realmClosed_ = true; }
+    void realmClosed();
     bool hasClosedRealm() const { return realmClosed_; }
 
     /**
      * @brief Frees what closed realms left behind; the host calls it from
      * its event loop, when no script runs
      *
-     * A major collection with nothing on the stack. The dead cells'
-     * destructors run in slices of `budgetMs`: call it again until it
-     * returns true (nothing left to do). `freed`, if given, is set when this
-     * call finished the work, so the host can hand free pages back.
+     * A major collection with nothing on the stack. It marks for `budgetMs` a
+     * call, or for `markMs` if that is longer (in one pause with
+     * ZEPRA_GC_INCREMENTAL=0). Another realm that closes meanwhile starts the
+     * marking again, so slices too short never finish while tabs close one
+     * after another. The dead cells' destructors run in slices of `budgetMs`:
+     * call it again until it returns true (nothing left to do). `freed`, if
+     * given, is set when this call finished the work, so the host can hand
+     * free pages back.
      */
-    bool collectClosedRealms(double budgetMs = 4.0, bool* freed = nullptr);
+    bool collectClosedRealms(double budgetMs = 4.0, bool* freed = nullptr, double markMs = 0);
 
     /**
      * @brief Young cells that old cells nobody can list came to reach, kept
@@ -230,10 +301,31 @@ public:
      */
     void keepUntilOld(const std::vector<Value>& values);
 
+    /// Called at the end of each major collection that frees (not in verify
+    /// mode), after its sweep: the roots and every live cell were traced.
+    /// It must not allocate cells. Bytecode flushing ages function bodies here.
+    void setAfterMajor(void (*hook)()) { afterMajor_ = hook; }
+
     /// What the barrier and the remembered set look like now
     size_t rememberedCount() const { return remembered_.size(); }
     size_t youngCount() const { return listCount_[Young]; }
     size_t barrierHitsOnUnregistered() const { return byValueWrites_; }
+
+    /**
+     * @brief While one lives, nothing collects: a debugger paused a script
+     * where a builtin below it may hold a value the collector cannot see,
+     * and the event loop runs on meanwhile
+     */
+    class Hold {
+    public:
+        Hold() : heap_(CellHeap::current()) { ++heap_.holds_; }
+        ~Hold() { --heap_.holds_; }
+        Hold(const Hold&) = delete;
+        Hold& operator=(const Hold&) = delete;
+    private:
+        CellHeap& heap_;
+    };
+    bool held() const { return holds_ != 0; }
 
     static bool verifyMode();
     static unsigned stressInterval();
@@ -272,6 +364,8 @@ private:
     enum List : uint8_t { Young = 0, Old = 1, kLists = 2 };
 
     void link(GCCell* cell, size_t size);
+    void addOwned(const GCCell* cell, size_t bytes);
+    void countAllocated(size_t bytes);
     void unlink(GCCell* cell);
     void pushOn(GCCell* cell, List list);
     void takeOff(GCCell* cell);
@@ -283,9 +377,21 @@ private:
     void unstick();  // clears every mark: the next collection must be Major
     void boundary(bool atSafepoint);
     static bool isYoung(const GCCell* c) { return c->gcList_ == Young; }
-    void check();
+    void check(bool major);
+    Collection run(Kind kind, bool deferFinalize, bool finishMarking);
+    void minorLocked(Collection& result);
+    void majorFinalLocked(Collection& result);
+    void doom(GCCell* cell, Collection& result);
+    bool canMarkInSteps() const;
+    void beginMajorLocked();
+    void abandonMajorLocked();
+    bool markSomeLocked(double budgetMs);
+    void advanceMajor(bool atSafepoint, double budgetMs);
+    void markFromBarrier(const GCCell* target);
+    bool takeDeadQueued(const GCCell* cell);
 
     RootSource* firstRoot_ = nullptr;
+    unsigned holds_ = 0;
     unsigned boundaries_ = 0;
     unsigned safepoints_ = 0;
     bool freeing_ = true;
@@ -293,8 +399,30 @@ private:
     bool safepoints_on_ = true;
     bool check_ = false;
     bool realmClosed_ = false;      // a closed realm's cells are to be freed
+    bool realmNurseryDone_ = false; // the minor before its major ran
     bool realmFinalizing_ = false;  // it ran; its destructors are not done
+    void (*afterMajor_)() = nullptr;
     bool needMajor_ = false;  // marks were cleared, or a by-value cell was written
+
+    // A major that marks in steps (incremental.cpp)
+    bool incremental_ = true;
+    bool stepsAtBoundaries_ = true;
+    bool marking_ = false;       // between beginMajorLocked and the final step
+    bool rootsTraced_ = false;   // its first step ran
+    uint8_t epoch_ = 0;          // of the major in progress, or of the last one
+    unsigned epochsInUse_ = 1;   // epochs old cells may carry
+    Tracer major_;               // its worklist lasts between steps
+    size_t majorSteps_ = 0;
+    double majorStepMs_ = 0;
+    bool stepSkipped_ = false;   // the last boundary ran a minor instead of a step
+    size_t majorStartBytes_ = 0;
+    size_t allocatedAtStep_ = 0;
+    double lastStepEndMs_ = 0;
+    unsigned stressSteps_ = 0;
+    size_t abandonedMajors_ = 0;
+    size_t markSteps_ = 0;
+    // Queued cells destroyed by their owner: skipped when the worklist gets to them
+    std::unordered_map<const GCCell*, unsigned> deadQueued_;
     size_t trigger_ = kMinTriggerBytes;
     size_t allocatedSince_ = 0;
     size_t allocatedTotal_ = 0;

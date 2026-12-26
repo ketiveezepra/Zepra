@@ -18,6 +18,11 @@ The first run clones the suite into `~/.cache/zepra/test262` (override with
 moves when the engine does. `run.sh` finds `zepra-repl` in the usual build
 directories; set `ZEPRA_REPL` to point at another one.
 
+Each test may use up to 2 GiB, so the number run at the same time matters more
+for memory than for the CPU. The default is one job per two CPUs, and fewer
+when that many tests at their limit would take more than half of the memory
+available. `--jobs N` overrides it; keep it low when other builds are running.
+
 ## How a test is judged
 
 Each test becomes one file — the host prelude, the suite's harness files, then

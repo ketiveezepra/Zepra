@@ -9,6 +9,7 @@
 
 #include "css/css_style_declaration.hpp"
 #include "css/media_query.hpp"
+#include "css/selector_parser.hpp"
 #include "css/font_face_descriptors.hpp"
 #include <string>
 #include <vector>
@@ -82,7 +83,10 @@ public:
     CSSRuleType type() const override { return CSSRuleType::Style; }
 
     /// Selector text
-    std::string selectorText() const { return selectorText_; }
+    const std::string& selectorText() const;
+    /// The selector, shared (and parsed once) by every rule with the same
+    /// text; null until one is set
+    const std::shared_ptr<const SharedSelector>& selector() const { return selector_; }
     void setSelectorText(const std::string& selector);
 
     /// Style declaration
@@ -116,7 +120,7 @@ public:
     void setScopes(std::vector<StyleScope> scopes) { scopes_ = std::move(scopes); }
 
 private:
-    std::string selectorText_;
+    std::shared_ptr<const SharedSelector> selector_;
     std::string layer_;
     std::vector<StyleScope> scopes_;
     std::unique_ptr<CSSStyleDeclaration> style_;

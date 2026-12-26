@@ -109,6 +109,10 @@ void gaussian(std::vector<float>& v, int w, int h, float sigma) {
 
 } // namespace
 
+void blurCoverage(std::vector<float>& coverage, int width, int height, float sigma) {
+    gaussian(coverage, width, height, sigma);
+}
+
 std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor) {
     std::vector<BoxShadow> out;
     std::string v = trim(value);
