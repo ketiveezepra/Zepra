@@ -86,7 +86,8 @@ void Debugger::clearBreakpoints() {
 std::vector<uint32_t> Debugger::breakableLines(const std::string& source, uint32_t firstLine, bool module) {
     std::vector<uint32_t> lines;
     auto code = Frontend::SourceCode::fromString(source, "<breakpoints>");
-    Frontend::Parser parser(code.get());
+    using Goal = Frontend::Parser::Goal;
+    Frontend::Parser parser(code.get(), module ? Goal::Module : Goal::Script);
     auto program = parser.parseProgram();
     if (parser.hasErrors()) return lines;
     Bytecode::BytecodeGenerator generator;

@@ -787,7 +787,13 @@ before 2.7a. Counts are the tests that fail today; one fix often reaches several
 Temporal (4,628) is not in the beta.
 - 2.7a Async generators, `for await`, async `yield*`; a generator's parameters are evaluated at the call. **Done** (2026-12-25): 29,056 pass (62.0 %), 3,825 more with 2.7a′, none lost.
 - 2.7a′ `/` after a variable named `of` or `let`, or after a property named like a keyword (`o.default / 2`), divides; it was read as a regular expression. **Done** (2026-12-25). YouTube's main script did not parse because of it, so its home page stayed on grey placeholders.
-- 2.7b (M) Scripts the standard rejects are rejected: about 1,270 invalid scripts run today, most in class bodies, regular expression literals and redeclarations. `eval` and `new Function` report them too (about 330).
+- 2.7b (M) Scripts the standard rejects are rejected: about 1,270 invalid scripts run today, most in class bodies, regular expression literals and redeclarations. `eval` and `new Function` report them too (about 330). **Done** (2026-12-26): 30,889 pass (66.0 %), 1,804 more than before it.
+  Modules, scripts, `eval` and the Console are parsed by their own rules, regular expressions have a full syntax check,
+  and async and generator functions have their own constructors. Seven thousand real scripts from this machine get the
+  verdict Node gives, and none was refused in the 25-site sweep. Zomato's background video plays now, and X's
+  start page runs its scripts, which stopped without a message before (5 script files loaded, now 26).
+  - **Lost:** 9 tests of `using` and `accessor`, which passed only because two statements on one line were let through.
+  - **Left over:** about 200 cases that need a direct `eval` (2.7c); `with`; `f() = 1` in sloppy code.
 - 2.7c (M) Bindings: reading `let`, `const` or a parameter before it is set throws; assigning an undeclared name throws in strict code; a direct `eval` sees the local variables; `arguments` follows the parameters. **Partly done** (2026-12-25): `let`, `const` and `class` throw when read or set before their line runs, in closures, loops and `switch` too: 29,085 pass (62.1 %), 29 more, none lost. Parameters and the other three are open.
 - 2.7d (M) Typed arrays, `ArrayBuffer` and `DataView` (about 2,180): the shared `%TypedArray%`, `BigInt64Array`, `findLast`, `toSorted`, `with`, `transfer`, resizable buffers.
 - 2.7e (M) `Array` and `Object` (about 2,230): `Symbol.species`, spreadable `concat`, frozen and read-only elements, property attributes of functions.

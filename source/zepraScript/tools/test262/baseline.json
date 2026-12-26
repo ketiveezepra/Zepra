@@ -5,23 +5,23 @@
     "language"
   ],
   "total": {
-    "pass": 29085,
-    "fail": 17741,
+    "pass": 30889,
+    "fail": 15937,
     "crash": 0,
     "timeout": 6,
     "skip": 2142
   },
   "by_directory": {
     "annexB/built-ins": {
-      "pass": 33,
-      "fail": 192,
+      "pass": 55,
+      "fail": 170,
       "crash": 0,
       "timeout": 0,
       "skip": 16
     },
     "annexB/language": {
-      "pass": 478,
-      "fail": 341,
+      "pass": 479,
+      "fail": 340,
       "crash": 0,
       "timeout": 0,
       "skip": 26
@@ -76,15 +76,15 @@
       "skip": 0
     },
     "built-ins/AsyncFunction": {
-      "pass": 8,
-      "fail": 9,
+      "pass": 13,
+      "fail": 4,
       "crash": 0,
       "timeout": 0,
       "skip": 1
     },
     "built-ins/AsyncGeneratorFunction": {
-      "pass": 5,
-      "fail": 16,
+      "pass": 15,
+      "fail": 6,
       "crash": 0,
       "timeout": 0,
       "skip": 2
@@ -160,15 +160,15 @@
       "skip": 1
     },
     "built-ins/Function": {
-      "pass": 381,
-      "fail": 115,
+      "pass": 384,
+      "fail": 112,
       "crash": 0,
       "timeout": 0,
       "skip": 13
     },
     "built-ins/GeneratorFunction": {
-      "pass": 5,
-      "fail": 16,
+      "pass": 14,
+      "fail": 7,
       "crash": 0,
       "timeout": 0,
       "skip": 2
@@ -244,8 +244,8 @@
       "skip": 1
     },
     "built-ins/Object": {
-      "pass": 2390,
-      "fail": 1018,
+      "pass": 2393,
+      "fail": 1015,
       "crash": 0,
       "timeout": 2,
       "skip": 1
@@ -272,8 +272,8 @@
       "skip": 0
     },
     "built-ins/RegExp": {
-      "pass": 576,
-      "fail": 1295,
+      "pass": 924,
+      "fail": 947,
       "crash": 0,
       "timeout": 0,
       "skip": 12
@@ -314,8 +314,8 @@
       "skip": 1
     },
     "built-ins/String": {
-      "pass": 931,
-      "fail": 289,
+      "pass": 932,
+      "fail": 288,
       "crash": 0,
       "timeout": 0,
       "skip": 3
@@ -482,22 +482,22 @@
       "skip": 0
     },
     "language/asi": {
-      "pass": 99,
-      "fail": 3,
+      "pass": 102,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 0
     },
     "language/block-scope": {
-      "pass": 127,
-      "fail": 18,
+      "pass": 145,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 0
     },
     "language/comments": {
-      "pass": 45,
-      "fail": 6,
+      "pass": 50,
+      "fail": 1,
       "crash": 0,
       "timeout": 0,
       "skip": 1
@@ -538,8 +538,8 @@
       "skip": 3
     },
     "language/expressions": {
-      "pass": 8727,
-      "fail": 1459,
+      "pass": 9299,
+      "fail": 887,
       "crash": 0,
       "timeout": 2,
       "skip": 1052
@@ -552,15 +552,15 @@
       "skip": 0
     },
     "language/future-reserved-words": {
-      "pass": 54,
-      "fail": 1,
+      "pass": 55,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 0
     },
     "language/global-code": {
-      "pass": 19,
-      "fail": 23,
+      "pass": 25,
+      "fail": 17,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -573,8 +573,8 @@
       "skip": 0
     },
     "language/identifiers": {
-      "pass": 261,
-      "fail": 7,
+      "pass": 268,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 0
@@ -594,22 +594,22 @@
       "skip": 0
     },
     "language/line-terminators": {
-      "pass": 33,
-      "fail": 8,
+      "pass": 41,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 0
     },
     "language/literals": {
-      "pass": 287,
-      "fail": 249,
+      "pass": 529,
+      "fail": 7,
       "crash": 0,
       "timeout": 0,
       "skip": 0
     },
     "language/module-code": {
-      "pass": 0,
-      "fail": 1,
+      "pass": 1,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 598
@@ -622,8 +622,8 @@
       "skip": 0
     },
     "language/reserved-words": {
-      "pass": 21,
-      "fail": 4,
+      "pass": 25,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 2
@@ -650,22 +650,22 @@
       "skip": 0
     },
     "language/statements": {
-      "pass": 8019,
-      "fail": 1411,
+      "pass": 8548,
+      "fail": 882,
       "crash": 0,
       "timeout": 2,
       "skip": 20
     },
     "language/types": {
-      "pass": 95,
-      "fail": 16,
+      "pass": 97,
+      "fail": 14,
       "crash": 0,
       "timeout": 0,
       "skip": 2
     },
     "language/white-space": {
-      "pass": 63,
-      "fail": 4,
+      "pass": 67,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
       "skip": 0

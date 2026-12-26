@@ -6,6 +6,7 @@
  */
 
 #include "../config.hpp"
+#include <memory>
 #include <string>
 #include <vector>
 #include <string_view>
@@ -185,9 +186,18 @@ struct Token {
     // strict code allows none, so the parser has to be told
     bool legacyOctal = false;
 
-    // For template literals: the raw text of each string part (String.raw,
-    // tagged templates); `value` holds the cooked text
-    std::vector<std::string> templateRaw;
+    // Of a template literal. Apart from the token, which every other kind of
+    // token would carry it through each step of the parser for
+    struct Template {
+        // The cooked text of each string part and, between two of them, the
+        // source of the substitution there
+        std::vector<std::string> parts;
+        // The raw text of the string parts alone (String.raw, tagged templates)
+        std::vector<std::string> raw;
+        // A string part holds an escape only a tagged template may (`\xg`, `\1`)
+        bool invalidEscape = false;
+    };
+    std::shared_ptr<const Template> templateText;
     
     bool isKeyword() const;
     bool isOperator() const;

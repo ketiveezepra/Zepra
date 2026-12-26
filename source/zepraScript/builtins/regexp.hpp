@@ -55,6 +55,8 @@ public:
     int lastIndex() const { return lastIndex_; }
     void setLastIndex(int idx) { lastIndex_ = idx; }
     bool isValid() const { return valid_; }
+    // Makes this a RegExp of another pattern and flags (RegExp.prototype.compile)
+    void initialize(const std::string& pattern, const std::string& flags);
 
     std::string replace(const std::string& str, const std::string& replacement);
     std::string replaceAll(const std::string& str, const std::string& replacement);

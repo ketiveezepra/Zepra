@@ -6,6 +6,7 @@
  */
 
 #include "frontend/lexer.hpp"
+#include "frontend/identifier_ranges.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -67,13 +68,14 @@ const std::unordered_map<std::string_view, TokenType> keywords = {
 
 } // anonymous namespace
 
-Lexer::Lexer(const SourceCode* source)
+Lexer::Lexer(const SourceCode* source, bool htmlComments)
     : source_(source)
     , src_(source->content().data())
     , srcLen_(source->content().size())
     , offset_(0)
     , location_{1, 1, 0}
     , tokenStart_{1, 1, 0}
+    , htmlComments_(htmlComments)
 {
     // A UTF-8 byte-order mark before the first token is not part of the script
     if (srcLen_ >= 3 && static_cast<unsigned char>(src_[0]) == 0xEF &&
@@ -83,7 +85,7 @@ Lexer::Lexer(const SourceCode* source)
     }
     // Hashbang comment: `#!` at the very start runs to the end of the line
     if (offset_ + 1 < srcLen_ && src_[offset_] == '#' && src_[offset_ + 1] == '!') {
-        while (offset_ < srcLen_ && src_[offset_] != '\n') offset_++;
+        while (offset_ < srcLen_ && !lineTerminatorLength(offset_)) offset_++;
         location_.offset = static_cast<uint32_t>(offset_);
     }
 }
@@ -139,14 +141,14 @@ void Lexer::skipWhitespace() {
                 break;
             case '<':
                 // Annex B HTML-like comment: `<!--` starts a single-line comment
-                if (peek(1) == '!' && peek(2) == '-' && peek(3) == '-') {
+                if (htmlComments_ && peek(1) == '!' && peek(2) == '-' && peek(3) == '-') {
                     skipLineComment();
                     break;
                 }
                 return;
             case '-':
                 // Annex B: `-->` first on a line (after whitespace) is a comment
-                if (peek(1) == '-' && peek(2) == '>' && atLineStart()) {
+                if (htmlComments_ && peek(1) == '-' && peek(2) == '>' && atLineStart()) {
                     skipLineComment();
                     break;
                 }
@@ -155,7 +157,14 @@ void Lexer::skipWhitespace() {
                 if (peek(1) == '/') {
                     skipLineComment();
                 } else if (peek(1) == '*') {
-                    skipBlockComment();
+                    // Left where it starts, nextToken finds nothing ends it
+                    const size_t start = offset_;
+                    const SourceLocation startLocation = location_;
+                    if (!skipBlockComment()) {
+                        offset_ = start;
+                        location_ = startLocation;
+                        return;
+                    }
                 } else {
                     return;
                 }
@@ -221,26 +230,29 @@ void Lexer::skipLineComment() {
     advance();
     advance();
     
-    while (current() != '\0' && !lineTerminatorLength(offset_)) {
+    while (!isEof() && !lineTerminatorLength(offset_)) {
         advance();
     }
 }
 
-void Lexer::skipBlockComment() {
+bool Lexer::skipBlockComment() {
     // Skip /*
     advance();
     advance();
     
-    while (current() != '\0') {
+    while (!isEof()) {
         if (current() == '*' && peek(1) == '/') {
             advance();
             advance();
-            return;
+            return true;
+        }
+        // U+2028 and U+2029 are more than the one byte advance() looks at
+        if (static_cast<unsigned char>(current()) == 0xE2 && lineTerminatorLength(offset_) == 3) {
+            location_.line++;
         }
         advance();
     }
-    
-    addError("Unterminated block comment");
+    return false;
 }
 
 Token Lexer::nextToken() {
@@ -259,6 +271,12 @@ Token Lexer::nextToken() {
     }
     
     char c = advance();
+
+    // skipWhitespace passes over every comment but one without an end
+    if (c == '/' && current() == '*') {
+        while (!isEof()) advance();
+        return errorToken("Unterminated block comment");
+    }
     
     // Identifiers and keywords
     if (isIdentifierStart(c) || (c == '\\' && current() == 'u')) {
@@ -272,6 +290,7 @@ Token Lexer::nextToken() {
     if (c == '#' && (isIdentifierStart(current()) || (current() == '\\' && peek(1) == 'u'))) {
         advance();
         Token tok = scanIdentifierOrKeyword();
+        if (tok.type == TokenType::Error) return tok;
         tok.type = TokenType::PrivateName;
         tok.value = "#" + tok.value;
         tok.start = tokenStart_;
@@ -325,6 +344,7 @@ void Lexer::updateDivisionContext(TokenType type) {
         case TokenType::Number:
         case TokenType::String:
         case TokenType::RegExp:
+        case TokenType::Template:
         case TokenType::True:
         case TokenType::False:
         case TokenType::Null:
@@ -342,6 +362,8 @@ void Lexer::updateDivisionContext(TokenType type) {
         case TokenType::Async:
         case TokenType::From:
         case TokenType::As:
+        case TokenType::Await:
+        case TokenType::Yield:
         case TokenType::RightParen:
         case TokenType::RightBracket:
         case TokenType::RightBrace:
@@ -436,12 +458,18 @@ Token Lexer::scanNumber() {
             token.numericValue = radixValue(digits, radix);
             return token;
         }
+        // No separator follows a leading zero, legacy octal or not: `0_1`,
+        // `01_7` and `08_0` are errors
+        if (next == '_') return errorToken("Invalid number literal");
         // Legacy octal (Annex B, sloppy mode): 010 === 8; 08/09 stay decimal
         if (dec(next)) {
             size_t p = offset_;
             bool octal = true;
             while (p < srcLen_ && dec(src_[p])) { if (src_[p] > '7') octal = false; p++; }
-            if (octal && !(p < srcLen_ && (src_[p] == '.' || src_[p] == 'e' || src_[p] == 'E' || src_[p] == '_'))) {
+            if (p < srcLen_ && (src_[p] == '_' || src_[p] == 'n' || (octal && isIdentifierStart(src_[p])))) {
+                return errorToken("Invalid number literal");
+            }
+            if (octal) {
                 while (offset_ < p) advance();
                 std::string digits(src_ + start + 1, offset_ - start - 1);
                 Token token = makeToken(TokenType::Number, std::string(src_ + start, offset_ - start));
@@ -481,12 +509,12 @@ Token Lexer::scanNumber() {
             return errorToken("Invalid BigInt literal");
         }
         advance();
-        if (isIdentifierStart(current())) return errorToken("Invalid or unexpected token after number");
+        if (nameFollows()) return errorToken("Invalid or unexpected token after number");
         Token token = makeToken(TokenType::Number, digits);
         token.isBigInt = true;
         return token;
     }
-    if (isIdentifierStart(current())) return errorToken("Invalid or unexpected token after number");
+    if (nameFollows()) return errorToken("Invalid or unexpected token after number");
 
     std::string value(src_ + start, offset_ - start);
     Token token = makeToken(TokenType::Number, value);
@@ -502,6 +530,40 @@ int hexValue(char c) {
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+// The code point at `at` (moved past it), or 0 for bytes that are not UTF-8
+uint32_t nextCodePoint(const std::string& text, size_t& at) {
+    auto byte = [&](size_t i) -> uint32_t { return i < text.size() ? static_cast<unsigned char>(text[i]) : 0; };
+    const uint32_t b0 = byte(at);
+    const int length = b0 < 0x80 ? 1 : (b0 & 0xE0) == 0xC0 ? 2 : (b0 & 0xF0) == 0xE0 ? 3 : (b0 & 0xF8) == 0xF0 ? 4 : 0;
+    if (length <= 1) { at++; return length ? b0 : 0; }
+    uint32_t v = b0 & (0x7Fu >> length);
+    for (int i = 1; i < length; i++) {
+        if ((byte(at + i) & 0xC0) != 0x80) { at++; return 0; }
+        v = (v << 6) | (byte(at + i) & 0x3F);
+    }
+    at += length;
+    return v;
+}
+
+template <size_t N>
+bool inRanges(const CodePointRange (&ranges)[N], uint32_t c) {
+    const auto* at = std::upper_bound(std::begin(ranges), std::end(ranges), c,
+                                      [](uint32_t value, const CodePointRange& r) { return value < r.first; });
+    return at != std::begin(ranges) && c <= (at - 1)->last;
+}
+
+// Whether the non-ASCII characters of `name` belong in an identifier. Bytes
+// that are not UTF-8 are let through, as text in a wrong encoding is
+bool holdsIdentifierCharacters(const std::string& name) {
+    for (size_t at = 0; at < name.size();) {
+        const bool first = at == 0;
+        const uint32_t c = nextCodePoint(name, at);
+        if (c < 0x80) continue;
+        if (inRanges(kNotIdentifier, c) || (first && inRanges(kNotIdentifierStart, c))) return false;
+    }
+    return true;
 }
 
 void appendUtf8(std::string& out, uint32_t codepoint) {
@@ -525,7 +587,7 @@ void appendUtf8(std::string& out, uint32_t codepoint) {
 }
 }  // namespace
 
-void Lexer::scanEscape(std::string& out) {
+bool Lexer::scanEscape(std::string& out) {
     // Reads `count` hex digits; -1 (nothing consumed past the bad digit) when one is missing
     auto readHex = [this](int count) -> int32_t {
         int32_t v = 0;
@@ -545,8 +607,9 @@ void Lexer::scanEscape(std::string& out) {
             int digits = 0;
             while (current() != '}' && current() != '\0') {
                 int d = hexValue(current());
-                if (d < 0 || digits >= 6) return -1;
+                if (d < 0) return -1;
                 v = (v << 4) | d;
+                if (v > 0x10FFFF) return -1;
                 advance();
                 digits++;
             }
@@ -559,12 +622,12 @@ void Lexer::scanEscape(std::string& out) {
 
     char c = current();
     switch (c) {
-        case 'n': advance(); out += '\n'; return;
-        case 'r': advance(); out += '\r'; return;
-        case 't': advance(); out += '\t'; return;
-        case 'b': advance(); out += '\b'; return;
-        case 'f': advance(); out += '\f'; return;
-        case 'v': advance(); out += '\v'; return;
+        case 'n': advance(); out += '\n'; return true;
+        case 'r': advance(); out += '\r'; return true;
+        case 't': advance(); out += '\t'; return true;
+        case 'b': advance(); out += '\b'; return true;
+        case 'f': advance(); out += '\f'; return true;
+        case 'v': advance(); out += '\v'; return true;
         case '0': case '1': case '2': case '3':
         case '4': case '5': case '6': case '7': {
             // \0 is NUL, but \1 to \7, and \0 followed by a digit, are
@@ -580,11 +643,11 @@ void Lexer::scanEscape(std::string& out) {
             }
             if (c == '0' && digits == 1 && current() != '8' && current() != '9') {
                 out += '\0';
-                return;
+                return true;
             }
             legacyOctalEscape_ = true;
             appendUtf8(out, value);
-            return;
+            return true;
         }
         case '8': case '9':
             // \8 and \9 stand for themselves, and only sloppy code may say
@@ -592,32 +655,29 @@ void Lexer::scanEscape(std::string& out) {
             advance();
             legacyOctalEscape_ = true;
             out += c;
-            return;
+            return true;
         case '\r':
             // Line continuation: the escaped line break is not part of the value
             advance();
             if (current() == '\n') advance();
-            return;
+            return true;
         case '\n':
             advance();
-            return;
+            return true;
         case 'x': {
             advance();
             int32_t v = readHex(2);
             if (v < 0) {
-                addError("Invalid hexadecimal escape sequence");
-                return;
+                return false;
             }
             appendUtf8(out, static_cast<uint32_t>(v));
-            return;
+            return true;
         }
         case 'u': {
             advance();
             int32_t v = readUnicode();
             if (v < 0) {
-                addError("Invalid Unicode escape sequence");
-                out += "\xEF\xBF\xBD";
-                return;
+                return false;
             }
             // A surrogate pair written as two escapes is one code point
             if (v >= 0xD800 && v <= 0xDBFF && current() == '\\' && peek(1) == 'u') {
@@ -634,14 +694,13 @@ void Lexer::scanEscape(std::string& out) {
                 }
             }
             appendUtf8(out, static_cast<uint32_t>(v));
-            return;
+            return true;
         }
-        case '\0':
-            return;
         default:
+            if (isEof()) return false;
             // \\ \' \" \` \$ and any other character stand for themselves
             out += advance();
-            return;
+            return true;
     }
 }
 
@@ -650,20 +709,19 @@ Token Lexer::scanString(char quote) {
     bool hasEscapes = false;
     legacyOctalEscape_ = false;
     
-    while (current() != '\0' && current() != quote) {
+    while (!isEof() && current() != quote) {
         if (current() == '\\') {
             hasEscapes = true;
             advance();
-            scanEscape(value);
-        } else if (current() == '\n') {
-            addError("Unterminated string literal");
+            if (!scanEscape(value)) return errorToken("Invalid escape sequence in string literal");
+        } else if (current() == '\n' || current() == '\r') {
             break;
         } else {
             value += advance();
         }
     }
     
-    if (current() != quote) {
+    if (isEof() || current() != quote) {
         return errorToken("Unterminated string literal");
     }
     advance(); // Closing quote
@@ -690,10 +748,14 @@ Token Lexer::scanIdentifierOrKeyword() {
         skipUnicodeEscapeBody();
     }
     
+    bool ascii = static_cast<unsigned char>(src_[start]) < 0x80;
     while (true) {
         char c = current();
         if (isIdentifierPart(c)) {
-            if (static_cast<unsigned char>(c) >= 0x80 && unicodeSpaceLength(offset_)) break;
+            if (static_cast<unsigned char>(c) >= 0x80) {
+                if (unicodeSpaceLength(offset_)) break;
+                ascii = false;
+            }
             advance();
         } else if (c == '\\' && peek(1) == 'u') {
             escaped = true;
@@ -712,10 +774,11 @@ Token Lexer::scanIdentifierOrKeyword() {
         size_t end = offset_;
         SourceLocation endLocation = location_;
         offset_ = start;
+        bool validName = true;
         while (offset_ < end) {
             if (src_[offset_] == '\\') {
                 offset_++;  // backslash; scanEscape reads the 'u' sequence
-                scanEscape(name);
+                if (!scanEscape(name)) { validName = false; break; }
             } else {
                 name += src_[offset_++];
             }
@@ -725,13 +788,12 @@ Token Lexer::scanIdentifierOrKeyword() {
         // A \\uXXXX escape stands for a character of the name, so what it
         // decodes to has to be one: `\\u007B\\u007D` is not the punctuator
         // pair `{}`, and `\\u0020` is not a space between tokens, both are
-        // errors. Only ASCII is judged here, as elsewhere in the lexer: any
-        // byte of a multi-byte character passes.
-        bool validName = !name.empty();
+        // errors.
+        validName = validName && !name.empty();
         for (size_t i = 0; validName && i < name.size(); i++) {
             validName = i == 0 ? isIdentifierStart(name[i]) : isIdentifierPart(name[i]);
         }
-        if (!validName) {
+        if (!validName || !holdsIdentifierCharacters(name)) {
             return errorToken("Invalid Unicode escape in identifier");
         }
         // An escaped spelling is recorded: a reserved word stays reserved
@@ -819,22 +881,24 @@ Token Lexer::scanIdentifierOrKeyword() {
     }
     
     std::string value(s, len);
+    if (!ascii && !holdsIdentifierCharacters(value)) return errorToken("Invalid or unexpected token");
     return makeToken(kwType, std::move(value));
 }
 
 Token Lexer::scanTemplate() {
-    // `text ${expr} text`: the token's value is the cooked text with each
-    // substitution's source between \x01 and \x02 markers; templateRaw holds
-    // the raw text of each string part
-    std::string value;
+    // `text ${expr} text`
+    std::string value;   // the cooked text of the part being read
+    std::vector<std::string> parts;
     std::vector<std::string> raw(1);
+    bool invalidEscape = false;
 
-    while (current() != '\0' && current() != '`') {
+    while (!isEof() && current() != '`') {
         char c = current();
         if (c == '\\') {
             size_t start = offset_;
             advance();
-            scanEscape(value);
+            legacyOctalEscape_ = false;
+            if (!scanEscape(value) || legacyOctalEscape_) invalidEscape = true;
             raw.back().append(src_ + start, offset_ - start);
         } else if (c == '$' && peek(1) == '{') {
             advance();  // $
@@ -843,9 +907,9 @@ Token Lexer::scanTemplate() {
             if (!skipTemplateSubstitution()) {
                 return errorToken("Unterminated template expression");
             }
-            value += '\x01';
-            value.append(src_ + start, offset_ - start);
-            value += '\x02';
+            parts.push_back(std::move(value));
+            value.clear();
+            parts.emplace_back(src_ + start, offset_ - start);
             advance();  // }
             raw.emplace_back();
         } else if (c == '\r') {
@@ -861,13 +925,15 @@ Token Lexer::scanTemplate() {
         }
     }
 
-    if (current() != '`') {
+    if (isEof()) {
         return errorToken("Unterminated template literal");
     }
     advance(); // Closing `
 
     Token token = makeToken(TokenType::Template, value);
-    token.templateRaw = std::move(raw);
+    parts.push_back(std::move(value));
+    token.templateText = std::make_shared<const Token::Template>(
+        Token::Template{std::move(parts), std::move(raw), invalidEscape});
     return token;
 }
 
@@ -1093,11 +1159,11 @@ Token Lexer::scanRegExp() {
     
     // Scan pattern until unescaped closing '/'
     bool inCharClass = false;
-    while (current() != '\0' && current() != '\n') {
+    while (offset_ < srcLen_ && !lineTerminatorLength(offset_)) {
         if (current() == '\\') {
-            // Escape sequence — include both chars
+            // Escape sequence — include both chars (but not a line's end)
             pattern += advance();
-            if (current() != '\0') pattern += advance();
+            if (offset_ < srcLen_ && !lineTerminatorLength(offset_)) pattern += advance();
             continue;
         }
         if (current() == '[') inCharClass = true;
@@ -1111,8 +1177,9 @@ Token Lexer::scanRegExp() {
     }
     advance(); // closing '/'
     
-    // Scan flags: g, i, m, s, u, y
-    while (current() != '\0' && isAlpha(current())) {
+    // Any identifier character belongs to the flags, an escape's `\` included:
+    // the parser refuses the unknown ones
+    while ((isIdentifierPart(current()) && !unicodeSpaceLength(offset_)) || current() == '\\') {
         flags += advance();
     }
     
@@ -1168,6 +1235,11 @@ bool Lexer::isIdentifierStart(char c) const {
     // Any non-ASCII byte: UTF-8 encoded identifier characters (whitespace
     // code points are taken out by skipWhitespace / unicodeSpaceLength first)
     return isAlpha(c) || c == '_' || c == '$' || static_cast<unsigned char>(c) >= 0x80;
+}
+
+// Whether a name starts right here: `3in x`, but not a no-break space
+bool Lexer::nameFollows() const {
+    return !isEof() && isIdentifierStart(current()) && unicodeSpaceLength(offset_) == 0;
 }
 
 bool Lexer::isIdentifierPart(char c) const {

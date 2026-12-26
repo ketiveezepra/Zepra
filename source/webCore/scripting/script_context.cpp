@@ -423,7 +423,9 @@ ScriptResult ScriptContext::run(const std::string& code, const std::string& file
         // Full compile pipeline: source → AST → bytecode → execute
         auto sourceCode = Zepra::Frontend::SourceCode::fromString(code, name);
         
-        Zepra::Frontend::Parser parser(sourceCode.get());
+        // Only evaluateConsole sets quietErrors_: its lines may await
+        using Goal = Zepra::Frontend::Parser::Goal;
+        Zepra::Frontend::Parser parser(sourceCode.get(), quietErrors_ ? Goal::Console : Goal::Script);
         auto ast = parser.parseProgram();
         
         auto t1 = std::chrono::steady_clock::now();

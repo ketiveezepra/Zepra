@@ -23,7 +23,7 @@ public:
     /**
      * @brief Create a lexer for the given source
      */
-    explicit Lexer(const SourceCode* source);
+    explicit Lexer(const SourceCode* source, bool htmlComments = true);
     
     /**
      * @brief Get the next token
@@ -70,6 +70,7 @@ public:
         bool hasPeeked;
         bool canFollowDivision;
         bool afterDot = false;
+        uint32_t lastTokenLine = 0;
     };
     
     /// Starts again at `at` (a token's start or end, with its line and
@@ -89,7 +90,7 @@ public:
     }
 
     LexerState checkpoint() const {
-        return {offset_, location_, peekedToken_, hasPeeked_, canFollowDivision_, afterDot_};
+        return {offset_, location_, peekedToken_, hasPeeked_, canFollowDivision_, afterDot_, lastTokenLine_};
     }
     
     /**
@@ -120,6 +121,7 @@ public:
         hasPeeked_ = state.hasPeeked;
         canFollowDivision_ = state.canFollowDivision;
         afterDot_ = state.afterDot;
+        lastTokenLine_ = state.lastTokenLine;
     }
     
 private:
@@ -130,7 +132,7 @@ private:
     bool match(char expected);
     void skipWhitespace();
     void skipLineComment();
-    void skipBlockComment();
+    bool skipBlockComment();     // false when nothing ends it
     size_t unicodeSpaceLength(size_t at) const;
     size_t lineTerminatorLength(size_t at) const;
     bool atLineStart() const;
@@ -146,8 +148,9 @@ private:
     Token scanRegExp();
     Token scanTemplate();
     Token scanOperator();
-    // After a backslash: consumes one escape sequence and appends its value
-    void scanEscape(std::string& out);
+    // After a backslash: consumes one escape sequence and appends its value;
+    // false when it is not one (`\\xg`, `\\u{110000}`)
+    bool scanEscape(std::string& out);
     // After `${`: moves to the `}` that ends the substitution (skipping
     // strings, nested templates and comments); false at end of input
     bool skipTemplateSubstitution();
@@ -165,6 +168,7 @@ private:
     bool isAlphaNumeric(char c) const;
     bool isIdentifierStart(char c) const;
     bool isIdentifierPart(char c) const;
+    bool nameFollows() const;
     void updateDivisionContext(TokenType type);
     
     const SourceCode* source_;
@@ -181,6 +185,7 @@ private:
     
     // Context for regex vs division disambiguation
     bool canFollowDivision_ = false;
+    bool htmlComments_;       // Annex B's `<!--` and `-->`, which a module has not
     bool afterDot_ = false;   // the last token was `.` or `?.`: a word now is a property's name
     uint32_t lastTokenLine_ = 0;  // line the previous token ended on (0: none yet)
 };
