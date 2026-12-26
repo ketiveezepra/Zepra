@@ -65,7 +65,7 @@ static void drawTabIcon(const Tab& tab, float x, float y) {
         if (!drawFavicon(tab.url, x, y, 16)) letterIcon(tab.url, x, y, 16);
         return;
     }
-    svg(scheme == "file" ? "file.svg" : "globe.svg", x, y, 16, Glass::kInkSoft);
+    svg(scheme == "file" ? "ui-file.svg" : "ui-globe.svg", x, y, 16, Glass::kInkSoft);
 }
 
 /// The speaker of a tab that plays sound, crossed out when the tab is muted
@@ -77,7 +77,7 @@ static void drawAudioButton(const TabStrip::TabRect& r) {
         gfx::circle(a.x + 12, a.y + 12, 11, Glass::kInk, 28);
     }
     const bool muted = r.audio == ZepraBrowser::TabAudio::Icon::Muted;
-    svg(muted ? "speaker-muted.svg" : "speaker.svg", a.x + 4, a.y + 4, 16, muted ? Glass::kInkSoft : Glass::kAccent);
+    svg(muted ? "ui-speaker-muted.svg" : "ui-speaker.svg", a.x + 4, a.y + 4, 16, muted ? Glass::kInkSoft : Glass::kAccent);
 }
 
 static void drawCloseButton(const NXRender::Rect& c) {
@@ -231,7 +231,7 @@ static void renderAddressField(float left, float right) {
         if (!warning.empty()) text(warning, x + 30, y + 21.5f, tint, 12.0f);
         textX = x + 4 + bw + 6;
     } else {
-        svg("search.svg", x + 12, y + 9, 16, Glass::kInkSoft);
+        svg("ui-search.svg", x + 12, y + 9, 16, Glass::kInkSoft);
     }
 
     // Right: the zoom when it is not 100%, and the star

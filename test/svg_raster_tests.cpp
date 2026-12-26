@@ -12,6 +12,11 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <regex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -253,4 +258,58 @@ TEST(SvgSize, ScaledUniformlyAndCentred) {
     EXPECT_EQ(img.at(10, 2).a, 0);
     expectColor(img.at(10, 10), 255, 0, 0);
     EXPECT_EQ(img.at(10, 17).a, 0);
+}
+
+// -- The browser's own icons ----------------------------------------------------
+
+namespace {
+std::string readFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+}  // namespace
+
+// Every icon the UI code names is in resources/icons, draws something, is not
+// a solid block, and (the ui- set) takes the colour it is drawn in.
+TEST(BrowserIcons, EveryIconTheUiNamesDraws) {
+    const std::filesystem::path root = ZEPRA_SOURCE_DIR;
+    std::vector<std::filesystem::path> sources = {root / "source/integration/zepra_browser.cpp"};
+    for (const auto& entry : std::filesystem::directory_iterator(root / "UI/browser")) {
+        if (entry.path().extension() == ".hpp") sources.push_back(entry.path());
+    }
+    std::set<std::string> names = {"ui-star-filled.svg"};
+    const std::regex named("\"([A-Za-z0-9-]+\\.svg)\"");
+    for (const auto& path : sources) {
+        const std::string code = readFile(path);
+        for (std::sregex_iterator it(code.begin(), code.end(), named), end; it != end; ++it) names.insert((*it)[1]);
+    }
+    ASSERT_GT(names.size(), 30u);
+    for (const std::string& name : names) {
+        SCOPED_TRACE(name);
+        const std::string svg = readFile(root / "resources/icons" / name);
+        if (svg.empty()) {
+            ADD_FAILURE() << "not in resources/icons";
+            continue;
+        }
+        const int size = 24;
+        const Image img = raster(svg, size, size, 0x7C4DEB, true);
+        ASSERT_EQ(img.rgba.size(), (size_t)size * size * 4);
+        int drawn = 0;
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                const Pixel p = img.at(x, y);
+                if (p.a < 128) continue;
+                drawn++;
+                if (name.rfind("ui-", 0) == 0 && p.a == 255) {
+                    EXPECT_NEAR(p.r, 0x7C, 2);
+                    EXPECT_NEAR(p.g, 0x4D, 2);
+                    EXPECT_NEAR(p.b, 0xEB, 2);
+                }
+            }
+        }
+        EXPECT_GT(drawn, 15);
+        EXPECT_LT(drawn, size * size * 8 / 10);
+    }
 }

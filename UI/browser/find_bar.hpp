@@ -192,5 +192,5 @@ static void renderFindBar() {
     button(1, []() { findStep(1); }, {P(-5, -3), P(5, -3), P(0, 3)});
     float cx = buttons + 2 * 30;
     if (chromeButton(cx, y + 8, 28, 28, []() { closeFindBar(); })) gfx::rrect(cx, y + 8, 28, 28, 6, PanelColor::hover);
-    svg("close.svg", cx + 6, y + 14, 16, PanelColor::text);
+    svg("ui-close.svg", cx + 6, y + 14, 16, PanelColor::text);
 }

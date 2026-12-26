@@ -6612,7 +6612,7 @@ void render() {
             if (!g_layoutRoot) {
                 auto nf = ZepraBrowser::UI::NothingFoundLayout::compute(contentX, contentY, contentW, contentH);
                 gfx::rrect(nf.iconX, nf.iconY, nf.iconW, nf.iconH, 16, 0xE8E8E8);
-                svg("search.svg", nf.searchIconX, nf.searchIconY, nf.searchIconSize, 0xBBBBBB);
+                svg("ui-search.svg", nf.searchIconX, nf.searchIconY, nf.searchIconSize, 0xBBBBBB);
                 text("Nothing Found", nf.titleX, nf.titleY, 0x333333, 24);
                 text("We couldn't find what you're looking for.", nf.sub1X, nf.sub1Y, 0x888888);
                 text("Try searching for something else or check the URL.", nf.sub2X, nf.sub2Y, 0x888888);

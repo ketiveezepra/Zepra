@@ -585,6 +585,7 @@ if(TARGET webcore)
     # SVG rasterizing (nanosvg + rewrite pass) for <img>, inline <svg> and icons
     add_executable(svg_raster_tests svg_raster_tests.cpp)
     target_link_libraries(svg_raster_tests webcore GTest::gtest GTest::gtest_main)
+    target_compile_definitions(svg_raster_tests PRIVATE ZEPRA_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
     add_test(NAME SvgRasterTests COMMAND svg_raster_tests)
 endif()
 
