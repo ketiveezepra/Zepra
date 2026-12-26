@@ -9,6 +9,7 @@
 #include "builtins/json.hpp"
 #include "builtins/array.hpp"
 #include <cmath>
+#include "builtins/bigint.hpp"
 #include "builtins/boolean.hpp"
 #include "builtins/number.hpp"
 #include "runtime/objects/number_conversion.hpp"
@@ -362,6 +363,7 @@ private:
         if (value.isObject()) {
             Runtime::Object* obj = value.asObject();
             if (auto* n = dynamic_cast<NumberObject*>(obj)) value = Runtime::Value::number(n->valueOf());
+            else if (auto* big = dynamic_cast<BigIntWrapper*>(obj)) value = big->primitive();
             else if (auto* b = dynamic_cast<BooleanObject*>(obj)) value = Runtime::Value::boolean(b->valueOf());
             else if (auto* str = dynamic_cast<Runtime::String*>(obj)) value = Runtime::Value::string(Runtime::collectable(new Runtime::String(str->value())));
         }
@@ -419,12 +421,16 @@ private:
 
     void serializeArray(const Runtime::Value& value, std::string& out) {
         const size_t length = static_cast<size_t>(get(value, "length").toNumber());
+        Runtime::Object* array = value.asObject();
         out += '[';
         for (size_t i = 0; i < length; ++i) {
             if (i) out += ',';
             newline(out);
             const std::string key = std::to_string(i);
-            if (!serializeProperty(value, key, value.asObject()->get(static_cast<uint32_t>(i)), out)) out += "null";
+            Runtime::Value item = array->get(static_cast<uint32_t>(i));
+            // An accessor, or a gap that a prototype fills
+            if (item.isUndefined() && !array->isAnyProxy()) item = get(value, key);
+            if (!serializeProperty(value, key, item, out)) out += "null";
         }
         if (length) {
             stack_.pop_back();

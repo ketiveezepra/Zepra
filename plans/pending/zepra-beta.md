@@ -790,9 +790,16 @@ Temporal (4,628) is not in the beta.
 - 2.7b (M) Scripts the standard rejects are rejected: about 1,270 invalid scripts run today, most in class bodies, regular expression literals and redeclarations. `eval` and `new Function` report them too (about 330).
 - 2.7c (M) Bindings: reading `let`, `const` or a parameter before it is set throws; assigning an undeclared name throws in strict code; a direct `eval` sees the local variables; `arguments` follows the parameters. **Partly done** (2026-12-25): `let`, `const` and `class` throw when read or set before their line runs, in closures, loops and `switch` too: 29,085 pass (62.1 %), 29 more, none lost. Parameters and the other three are open.
 - 2.7d (M) Typed arrays, `ArrayBuffer` and `DataView` (about 2,180): the shared `%TypedArray%`, `BigInt64Array`, `findLast`, `toSorted`, `with`, `transfer`, resizable buffers.
-- 2.7e (M) `Array` and `Object` (about 2,230): `Symbol.species`, spreadable `concat`, frozen and read-only elements, property attributes of functions.
+- 2.7e (M) `Array` and `Object` (about 2,230): `Symbol.species`, spreadable `concat`, frozen and read-only elements, property attributes of functions. **Done** (2026-12-26), with 2.7g: 33,714 pass (72.0 %), 4,629 more, none lost.
+  The object model's rules are in one place (`runtime/objects/object_operations.cpp`), used by `Object`, `Reflect` and
+  `Proxy`; the `Array` methods work on any object, with gaps, getters and proxies. `array.__proto__ = x` works, which
+  Vue 2 relies on.
+  - **Left over:** `arguments` linked to the parameters (2.7c), arrays longer than about 4 million empty slots, strict
+    code that should throw when a write fails, and `push`/`pop`, about 15 % slower in a tight loop.
 - 2.7f (M) `RegExp` (about 1,300): `Symbol.replace` and the other protocol methods, `v` flag, modifiers, `RegExp.escape`, property escapes.
-- 2.7g (S) Iterator helpers and `Iterator.from` (671); then `Array.fromAsync`, `Map.getOrInsert`, `Math.sumPrecise`, base64 on `Uint8Array`.
+- 2.7g (S) Iterator helpers and `Iterator.from` (671); then `Array.fromAsync`, `Map.getOrInsert`, `Math.sumPrecise`, base64 on `Uint8Array`. **Done** (2026-12-26).
+  - **Left over:** `Map` and `Set` iterators do not see changes made while they run; a `WeakMap` entry keyed by a symbol
+    stays as long as the map.
 - 2.7h (S) `Intl.NumberFormat` with Indian digit grouping (`12,34,567`), which shops and news sites here use.
 - Verification command: `run.sh --check`, `ctest`, and the 25-site sweep for 2.7b and 2.7c (they can stop a page that ran before)
 - Blocked by: none. 2.7b and 2.7c touch the same compiler files, so one after the other; the rest can run in parallel.

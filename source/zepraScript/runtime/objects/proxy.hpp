@@ -9,6 +9,7 @@
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include <functional>
 
 namespace Zepra::Runtime {
@@ -82,13 +83,22 @@ public:
     bool hasProperty(const std::string& key) const { return has(key); }
     bool deleteProperty(const std::string& key) override;
     bool deleteProperty(uint32_t index) override { return deleteProperty(std::to_string(index)); }
-    // getOwnPropertyNames/keys of a proxy: the ownKeys trap
-    std::vector<std::string> proxyOwnKeys() const;
-    std::vector<std::string> proxyEnumerableKeys() const;
-    bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const override {
-        out = enumerableOnly ? proxyEnumerableKeys() : proxyOwnKeys();
-        return true;
-    }
+    // The other internal methods (ECMA-262 10.5), each with the checks that
+    // keep a trap's answer consistent with the target
+    std::optional<PropertyDescriptor> getOwn(const std::string& key) const;
+    bool defineOwn(const std::string& key, const Ops::DescriptorFields& fields);
+    std::vector<std::string> ownKeys() const;   // strings and symbol keys
+    Object* getPrototype() const;
+    bool setPrototypeThrough(Object* prototype);
+    bool isExtensibleThrough() const;
+    bool preventExtensionsThrough();
+    Value applyThrough(const Value& thisValue, const std::vector<Value>& args) const;
+    Value constructThrough(const std::vector<Value>& args, Object* newTarget) const;
+
+    /// Whether the handler has the trap now
+    bool hasTrap(const std::string& name) const { return trap(name) != nullptr; }
+    std::vector<uint32_t> symbolKeys(bool enumerableOnly) const;
+    bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const override;
 
     // A Proxy, or for a callable target a function honoring apply/construct
     static Object* create(Object* target, Object* handler);
@@ -96,8 +106,9 @@ public:
 
 private:
     // The handler's trap `name`, or null; TypeError once revoked
-    Function* trap(const char* name) const;
+    Function* trap(const std::string& name) const;
     Value callTrap(Function* fn, std::vector<Value> args) const;
+    Object* liveTarget(const char* operation) const;
 
     Object* target_;
     Object* handler_;

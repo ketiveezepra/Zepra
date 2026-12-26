@@ -199,11 +199,14 @@ public:
     /// A module with top-level await is compiled as an async function
     void setAsync(bool async) { own().isAsync = async; }
     bool isGenerator() const { return code_->isGenerator; }
-    /// A method, getter or setter of a class or object literal
+    /// A method, getter or setter of a class or object literal, or a
+    /// built-in function that is not a constructor
     void setMethod() { own().isMethod = true; }
-    /// Has [[Construct]]: not arrows, methods, async functions or generators
+    /// Has [[Construct]]: not arrows, methods, async functions or generators;
+    /// a bound function when its target has
     bool isConstructor() const {
-        return !code_->isArrow && !code_->isMethod && !code_->isAsync && !code_->isGenerator && !isBound();
+        if (isBound() && boundTarget()) return boundTarget()->isConstructor();
+        return !code_->isArrow && !code_->isMethod && !code_->isAsync && !code_->isGenerator;
     }
     
     // Closure access

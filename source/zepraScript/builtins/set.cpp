@@ -210,7 +210,7 @@ Object* SetBuiltin::createSetPrototype() {
     }, 1);
 
     Function* values = defineMethod(prototype, "values", [](const FunctionCallInfo& info) -> Value {
-        return IteratorBuiltin::makeListIterator(thisSet(info, "values")->values());
+        return IteratorBuiltin::makeListIterator(thisSet(info, "values")->values(), ListIteratorKind::Set);
     }, 0);
     defineHidden(prototype, "keys", Value::object(values));
     defineHidden(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Value::object(values));
@@ -220,7 +220,7 @@ Object* SetBuiltin::createSetPrototype() {
         for (const Value& value : thisSet(info, "entries")->values()) {
             items.push_back(Value::object(Runtime::collectable(new Array(std::vector<Value>{value, value}))));
         }
-        return IteratorBuiltin::makeListIterator(std::move(items));
+        return IteratorBuiltin::makeListIterator(std::move(items), ListIteratorKind::Set);
     }, 0);
 
     Runtime::PropertyDescriptor size;

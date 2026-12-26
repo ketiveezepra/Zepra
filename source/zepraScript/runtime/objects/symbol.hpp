@@ -22,7 +22,7 @@ public:
 
     // Global registry (Symbol.for / Symbol.keyFor).
     Value symbolFor(const std::string& key);
-    std::string symbolKeyFor(Value symbol);
+    std::optional<std::string> symbolKeyFor(Value symbol);  // nullopt: not registered ("" is a key)
 
     // Well-known symbols — ES2025 complete.
     Value getIterator() const { return iterator_; }

@@ -6,6 +6,7 @@
  */
 
 #include "config.hpp"
+#include <algorithm>
 #include <string>
 #include <memory>
 #include <unordered_map>
@@ -61,17 +62,19 @@ inline bool hasAttribute(PropertyAttribute attrs, PropertyAttribute flag) {
 struct PropertyDescriptor {
     Value value = Value::undefined();
     PropertyAttribute attributes = PropertyAttribute::Default;
+    // An accessor whose getter and setter are both undefined still is one
+    bool accessor = false;
     
     // Getter/setter for accessor properties
     Value getter = Value::undefined();
     Value setter = Value::undefined();
     
     bool isDataDescriptor() const {
-        return !value.isUndefined() || getter.isUndefined();
+        return !isAccessorDescriptor();
     }
     
     bool isAccessorDescriptor() const {
-        return !getter.isUndefined() || !setter.isUndefined();
+        return accessor || !getter.isUndefined() || !setter.isUndefined();
     }
     
     bool isWritable() const {
@@ -167,8 +170,9 @@ public:
     bool defineProperty(const std::string& key, const PropertyDescriptor& desc);
     std::optional<PropertyDescriptor> getOwnPropertyDescriptor(const std::string& key) const;
 
-    /// [[GetOwnProperty]] as a script sees it: also the elements of the
-    /// dense storage and an array's length, which are not named properties
+    /// [[GetOwnProperty]] of an ordinary object, as a script sees it: also
+    /// what is not a named property (dense elements, an array's length, the
+    /// characters of a string, a function's length and name)
     std::optional<PropertyDescriptor> describeOwnProperty(const std::string& key) const;
 
     /**
@@ -188,6 +192,25 @@ public:
     /// otherwise skip the chain, must then look for it)
     static bool proxyPrototypesInUse() { return proxyPrototypes_; }
     
+    /// True once any object got an index property that is an accessor or not
+    /// writable: reads and writes by index then look for it past a gap
+    static bool specialIndicesInUse() { return specialIndices_; }
+    /// Some index property is kept by name, not in the dense storage
+    bool hasKeyedIndices() const { return hasKeyedIndices_; }
+    /// Any own index property, by name, in the element storage or a character
+    bool hasIndices() const { return hasKeyedIndices_ || !elements_.empty() || objectType_ == ObjectType::String; }
+    /// The dense storage has an own property at `index` (not a gap)
+    bool hasElement(size_t index) const;
+
+    /// SetIntegrityLevel: seals or freezes the own properties of an ordinary
+    /// object and makes it non-extensible. Dense elements keep their place.
+    void lockOwnProperties(bool freeze);
+    /// TestIntegrityLevel of a non-extensible ordinary object
+    bool ownPropertiesLocked(bool frozen) const;
+    /// An array whose length was made read-only
+    bool isLengthReadOnly() const { return lengthReadOnly_; }
+    void setLengthReadOnly() { lengthReadOnly_ = true; }
+
     /// Clears [[Enumerable]] on every own named property: built-in objects'
     /// members are non-enumerable (ECMA-262 §18)
     void makeOwnPropertiesNonEnumerable();
@@ -202,6 +225,14 @@ public:
     /// describes, lists or locks own properties makes it first; no-op for
     /// anything else. (vm.cpp)
     void storeLazyPrototype() const;
+    /// Likewise a function's own `length` and `name`: they are answered from
+    /// its code until something describes, changes or deletes them. (vm.cpp)
+    void storeLazyNameAndLength() const;
+    /// An `arguments` object, which is an array but does not say so
+    void markArguments() { arguments_ = true; }
+    bool isArguments() const { return arguments_; }
+
+    bool ownsStoredNameAndLength() const { return nameAndLengthStored_; }
     /// The ids of the symbols keying own properties, in insertion order
     std::vector<uint32_t> ownSymbolKeys() const;
     /// Those of them that are enumerable: what { ...o }, rest and
@@ -224,10 +255,20 @@ public:
     Object* prototype() const { return prototype_; }
     void setPrototype(Object* proto) {
         prototype_ = proto;
+        nullPrototype_ = false;
         if (proto && proto->isAnyProxy()) proxyPrototypes_ = true;
+        if (proto && proto->objectType_ == ObjectType::String) specialIndices_ = true;  // its characters are read-only
         gcWrite(proto);
     }
     
+    /// Object.setPrototypeOf(x, null). Arrays and functions store no link to
+    /// their built-in prototype, so having none is noted apart.
+    void setNullPrototype() {
+        prototype_ = nullptr;
+        nullPrototype_ = true;
+    }
+    bool hasNullPrototype() const { return nullPrototype_; }
+
     // Type checking
     bool isArray() const { return objectType_ == ObjectType::Array; }
     bool isFunction() const { 
@@ -261,17 +302,31 @@ public:
     
 protected:
     void adoptKeyedIndices(size_t from);
+    bool addElement(uint32_t index, Value value);
+    bool defineIndexProperty(size_t index, const std::string& key, const PropertyDescriptor& desc);
+    PropertyAttribute elementAttributes() const {
+        return elementsFrozen_ ? PropertyAttribute::Enumerable
+             : elementsSealed_ ? PropertyAttribute::Enumerable | PropertyAttribute::Writable
+                               : PropertyAttribute::Default;
+    }
 
     ObjectType objectType_;
     Object* prototype_ = nullptr;
     static inline bool proxyPrototypes_ = false;
+    static inline bool specialIndices_ = false;
     PropertyTable properties_;      // named properties and internal slots
     std::vector<Value> elements_;   // indexed properties
     // Last, so the small members of a subclass fill the bytes after them
     bool extensible_ = true;
     bool htmlDDA_ = false;              // Annex B [[IsHTMLDDA]]
-    bool hasKeyedIndices_ = false;      // Some index key is in properties_
     bool callableProxy_ = false;        // A Proxy of a function (CallableProxy)
+    bool hasKeyedIndices_ : 1 = false;  // Some index key is in properties_
+    bool elementsSealed_ : 1 = false;   // No dense element is configurable
+    bool elementsFrozen_ : 1 = false;   // ... or writable
+    bool lengthReadOnly_ : 1 = false;   // An array's length
+    bool arguments_ : 1 = false;        // See markArguments()
+    bool nullPrototype_ : 1 = false;    // See setNullPrototype()
+    mutable bool nameAndLengthStored_ : 1 = false;  // See storeLazyNameAndLength()
 };
 
 /**
@@ -436,18 +491,80 @@ public:
     // but the iteration methods (map, forEach, filter, ...) skip them. A slot
     // stops being a hole once anything but undefined is stored in it.
     bool isHole(size_t index) const {
-        return holes_ && index < holes_->size() && (*holes_)[index] && elements_[index].isUndefined();
+        return holes_ && holes_->has(index) && elements_[index].isUndefined();
     }
     void markHoles(size_t from, size_t to) {
         if (to > elements_.size()) to = elements_.size();
         if (from >= to) return;
-        if (!holes_) holes_ = std::make_unique<std::vector<bool>>();
-        if (holes_->size() < to) holes_->resize(to, false);
-        for (size_t i = from; i < to; ++i) (*holes_)[i] = true;
+        if (!holes_) holes_ = std::make_unique<HoleMarks>();
+        holes_->add(from, to);
+    }
+    /// The slot now holds undefined as a value
+    void fillHole(size_t index) {
+        if (holes_) holes_->remove(index);
+    }
+    /// Whether some slot is a hole. Forgets the marks once none is, so an
+    /// array that was filled is as fast as any other.
+    bool hasHoles() {
+        if (!holes_) return false;
+        if (nextHole(0, elements_.size()) < elements_.size()) return true;
+        holes_.reset();
+        return false;
+    }
+    /// The first hole in [from, to), or `to`. Forgets the marks of filled
+    /// slots on its way, so they are passed over once.
+    size_t nextHole(size_t from, size_t to) {
+        if (!holes_) return to;
+        const size_t end = std::min(to, elements_.size());
+        while ((from = holes_->next(from, end)) < end) {
+            if (elements_[from].isUndefined()) return from;
+            holes_->remove(from);
+        }
+        return to;
+    }
+    /// The first element (not a hole) in [from, to), or `to`
+    size_t nextElement(size_t from, size_t to) const {
+        const size_t end = std::min(to, elements_.size());
+        while (from < end && isHole(from)) ++from;
+        return from < end ? from : to;
+    }
+    /// One past the last element (not a hole) before `to`, or 0
+    size_t previousElement(size_t to) const {
+        to = std::min(to, elements_.size());
+        while (to > 0 && isHole(to - 1)) --to;
+        return to;
     }
 
 private:
-    std::unique_ptr<std::vector<bool>> holes_;  // few arrays have any
+    /// One bit per slot; the slots past the last word are not marked. Inserting
+    /// and erasing slots moves the marks a word at a time.
+    class HoleMarks {
+    public:
+        bool has(size_t i) const { return i / 64 < words_.size() && (words_[i / 64] >> (i % 64) & 1); }
+        void remove(size_t i) {
+            if (i / 64 < words_.size()) words_[i / 64] &= ~(uint64_t(1) << (i % 64));
+        }
+        void add(size_t from, size_t to);
+        /// The first mark in [i, end), SIZE_MAX without one
+        size_t next(size_t i, size_t end) const;
+        /// Drops the marks from `size` on
+        void truncate(size_t size);
+        void insertSlots(size_t at, size_t count);
+        void eraseSlots(size_t at, size_t count);
+        bool empty() const { return words_.empty(); }
+
+    private:
+        /// The bits of word w that stand for slots at or after i
+        static uint64_t maskFrom(size_t w, size_t i) {
+            return i <= w * 64 ? ~uint64_t(0) : i >= w * 64 + 64 ? 0 : ~uint64_t(0) << (i % 64);
+        }
+        void trim() {
+            while (!words_.empty() && !words_.back()) words_.pop_back();
+        }
+        std::vector<uint64_t> words_;
+    };
+
+    std::unique_ptr<HoleMarks> holes_;  // few arrays have any
 };
 
 /**

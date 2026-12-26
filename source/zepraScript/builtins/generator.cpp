@@ -152,13 +152,7 @@ Runtime::Object* GeneratorBuiltin::createGeneratorPrototype() {
     proto->set("throw", Runtime::Value::object(
         new Runtime::Function("throw", throw_, 1)));
 
-    // ES2024 §27.5.3.5 Generator.prototype[@@iterator]()
-    proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Runtime::Value::object(
-        new Runtime::Function("[Symbol.iterator]",
-            [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-                return info.thisValue();
-            }, 0)));
-
+    // [Symbol.iterator] comes from %IteratorPrototype%, which the caller makes its prototype
     // ES2024 §27.5.3.6 Generator.prototype[@@toStringTag]
     proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
                Runtime::Value::string(new Runtime::String("Generator")));

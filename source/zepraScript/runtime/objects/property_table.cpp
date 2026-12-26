@@ -183,6 +183,7 @@ void PropertyTable::setAccessor(Slot& slot, const PropertyDescriptor& descriptor
         slot.accessor_ = new PropertyDescriptor(descriptor);
         slot.tag_ |= Slot::kAccessor;
     }
+    slot.accessor_->accessor = true;
     slot.setAttributes(static_cast<uint8_t>(descriptor.attributes));
 }
 

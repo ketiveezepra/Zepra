@@ -12,6 +12,9 @@
 #include "runtime/execution/vm.hpp"
 #include <algorithm>
 #include "runtime/objects/function.hpp"
+#include "runtime/execution/js_error.hpp"
+#include "utils/native_stack.hpp"
+#include <unordered_set>
 
 namespace Zepra::Runtime {
 
@@ -24,7 +27,7 @@ Proxy::Proxy(Object* target, Object* handler)
     , target_(target)
     , handler_(handler) {}
 
-Function* Proxy::trap(const char* name) const {
+Function* Proxy::trap(const std::string& name) const {
     if (revoked_ || !handler_) {
         throw std::runtime_error(std::string("Cannot perform '") + name + "' on a proxy that has been revoked");
     }
@@ -43,11 +46,44 @@ Value Proxy::callTrap(Function* fn, std::vector<Value> args) const {
     return vm->executeCallback(fn, Value::object(handler_), args);
 }
 
-static Value keyValue(const std::string& key) {
-    if (key.compare(0, 9, "@@symbol:") == 0) {
-        return Value::symbol(static_cast<uint32_t>(std::stoul(key.substr(9))));
+[[noreturn]] static void throwInvariant(const char* trap, const std::string& key, const char* problem) {
+    throw JSError("TypeError", std::string("'") + trap + "' on proxy: trap result for property '" +
+                                   (Ops::isSymbolKey(key) ? "Symbol()" : key) + "' " + problem);
+}
+
+[[noreturn]] static void throwInvariant(const char* trap, const char* problem) {
+    throw JSError("TypeError", std::string("'") + trap + "' on proxy: " + problem);
+}
+
+[[noreturn]] static void throwTooDeep() {
+    throw JSError("RangeError", "Maximum call stack size exceeded");
+}
+
+// A target may inherit from its own proxy: get, set and has then go round for
+// ever, and use no stack where the compiler makes the last call a jump. So
+// they are counted too.
+class NestedOperation {
+public:
+    NestedOperation() {
+        if (depth_ >= kDeepest) throwTooDeep();
+        ++depth_;
     }
-    return Value::string(new String(key));
+    ~NestedOperation() { --depth_; }
+
+private:
+    static constexpr uint32_t kDeepest = 100000;
+    static inline thread_local uint32_t depth_ = 0;
+};
+
+// The target, read before a trap runs: a trap may revoke its own proxy.
+// Every operation starts here, and one without a trap goes on to a target
+// that may be, or inherit from, another proxy (or this one)
+Object* Proxy::liveTarget(const char* operation) const {
+    if (Utils::nativeStackLow()) throwTooDeep();
+    if (revoked_ || !target_) {
+        throw JSError("TypeError", std::string("Cannot perform '") + operation + "' on a proxy that has been revoked");
+    }
+    return target_;
 }
 
 Proxy* Proxy::from(Object* object) {
@@ -66,109 +102,283 @@ bool Proxy::setThrough(Object* object, const std::string& key, const Value& valu
 }
 
 Value Proxy::getFor(const std::string& key, const Value& receiver) const {
-    if (Function* fn = trap("get")) {
-        return callTrap(fn, {Value::object(target_), keyValue(key), receiver});
+    // A class's private names are not properties: a proxy has none
+    if (key.compare(0, 10, "@@private:") == 0) {
+        if (Object::has(key)) return Object::get(key);
+        throw JSError("TypeError", "Cannot read private member from an object whose class did not declare it");
     }
-    VM* vm = VM::current();
-    if (!vm) return target_->get(key);
-    // A getter found on the target runs on the receiver
-    return vm->getMember(Value::object(target_), key, receiver);
+    const NestedOperation nested;
+    Object* target = liveTarget("get");
+    Function* fn = trap("get");
+    if (!fn) {
+        VM* vm = VM::current();
+        if (!vm) return target->get(key);
+        // A getter found on the target runs on the receiver
+        return vm->getMember(Value::object(target), key, receiver);
+    }
+    Value result = callTrap(fn, {Value::object(target), Ops::keyToValue(key), receiver});
+    const auto own = Ops::getOwnProperty(target, key);
+    if (own && !own->isConfigurable()) {
+        if (own->isAccessorDescriptor()) {
+            if (own->getter.isUndefined() && !result.isUndefined()) {
+                throwInvariant("get", key, "must be undefined: the target's accessor has no getter");
+            }
+        } else if (!own->isWritable() && !Ops::sameValue(result, own->value)) {
+            throwInvariant("get", key, "differs from the target's read-only, non-configurable value");
+        }
+    }
+    return result;
 }
 
 bool Proxy::setFor(const std::string& key, const Value& value, const Value& receiver) {
-    if (Function* fn = trap("set")) {
-        return callTrap(fn, {Value::object(target_), keyValue(key), value, receiver}).toBoolean();
+    if (key.compare(0, 10, "@@private:") == 0) return Object::set(key, value);
+    const NestedOperation nested;
+    Object* target = liveTarget("set");
+    Function* fn = trap("set");
+    if (!fn) {
+        if (VM* vm = VM::current()) return vm->setMember(target, key, value, receiver);
+        return target->set(key, value);
     }
-    if (VM* vm = VM::current()) return vm->setMember(target_, key, value, receiver);
-    return target_->set(key, value);
+    if (!callTrap(fn, {Value::object(target), Ops::keyToValue(key), value, receiver}).toBoolean()) return false;
+    const auto own = Ops::getOwnProperty(target, key);
+    if (own && !own->isConfigurable()) {
+        if (own->isAccessorDescriptor()) {
+            if (own->setter.isUndefined()) throwInvariant("set", key, "is true, but the target's accessor has no setter");
+        } else if (!own->isWritable() && !Ops::sameValue(value, own->value)) {
+            throwInvariant("set", key, "is true, but the target's property is read-only with another value");
+        }
+    }
+    return true;
 }
 
 bool Proxy::has(const std::string& key) const {
-    if (Function* fn = trap("has")) {
-        return callTrap(fn, {Value::object(target_), keyValue(key)}).toBoolean();
-    }
-    for (Object* o = target_; o; o = o->prototype()) {
-        if (o->has(key)) return true;
+    if (key.compare(0, 10, "@@private:") == 0) return Object::has(key);
+    const NestedOperation nested;
+    Object* target = liveTarget("has");
+    Function* fn = trap("has");
+    if (!fn) return Ops::hasProperty(target, key);
+    if (callTrap(fn, {Value::object(target), Ops::keyToValue(key)}).toBoolean()) return true;
+    if (const auto own = Ops::getOwnProperty(target, key)) {
+        if (!own->isConfigurable()) throwInvariant("has", key, "is false, but the target has it as non-configurable");
+        if (!Ops::isExtensible(target)) throwInvariant("has", key, "is false, but the non-extensible target has it");
     }
     return false;
 }
 
 bool Proxy::deleteProperty(const std::string& key) {
-    if (Function* fn = trap("deleteProperty")) {
-        return callTrap(fn, {Value::object(target_), keyValue(key)}).toBoolean();
-    }
-    return target_->deleteProperty(key);
-}
-
-std::vector<std::string> Proxy::proxyOwnKeys() const {
-    if (Function* fn = trap("ownKeys")) {
-        std::vector<std::string> names;
-        Value list = callTrap(fn, {Value::object(target_)});
-        if (auto* array = list.isObject() ? dynamic_cast<Array*>(list.asObject()) : nullptr) {
-            for (size_t i = 0; i < array->length(); ++i) {
-                Value k = array->at(i);
-                if (k.isString()) names.push_back(k.toString());
-            }
+    Object* target = liveTarget("deleteProperty");
+    Function* fn = trap("deleteProperty");
+    if (!fn) return target->deleteProperty(key);
+    if (!callTrap(fn, {Value::object(target), Ops::keyToValue(key)}).toBoolean()) return false;
+    if (const auto own = Ops::getOwnProperty(target, key)) {
+        if (!own->isConfigurable()) {
+            throwInvariant("deleteProperty", key, "is true, but the target's property is non-configurable");
         }
-        return names;
+        if (!Ops::isExtensible(target)) {
+            throwInvariant("deleteProperty", key, "is true, but the non-extensible target still has it");
+        }
     }
-    return target_->getOwnPropertyNames();
+    return true;
 }
 
-std::vector<std::string> Proxy::proxyEnumerableKeys() const {
-    if (!trap("ownKeys")) return target_->keys();
-    std::vector<std::string> names = proxyOwnKeys();
-    Function* describe = trap("getOwnPropertyDescriptor");
-    if (!describe) return names;
-    std::vector<std::string> out;
+std::optional<PropertyDescriptor> Proxy::getOwn(const std::string& key) const {
+    static constexpr const char* kTrap = "getOwnPropertyDescriptor";
+    Object* target = liveTarget(kTrap);
+    Function* fn = trap(kTrap);
+    if (!fn) return Ops::getOwnProperty(target, key);
+    const Value answer = callTrap(fn, {Value::object(target), Ops::keyToValue(key)});
+    if (!Ops::isObject(answer) && !answer.isUndefined()) throwInvariant(kTrap, key, "is neither an object nor undefined");
+    const auto own = Ops::getOwnProperty(target, key);
+    if (answer.isUndefined()) {
+        if (!own) return std::nullopt;
+        if (!own->isConfigurable()) throwInvariant(kTrap, key, "is undefined, but the target has it as non-configurable");
+        if (!Ops::isExtensible(target)) throwInvariant(kTrap, key, "is undefined, but the non-extensible target has it");
+        return std::nullopt;
+    }
+    const bool extensible = Ops::isExtensible(target);
+    const PropertyDescriptor result = Ops::complete(Ops::toPropertyDescriptor(answer));
+    if (!Ops::isCompatible(extensible, Ops::DescriptorFields::of(result), own)) {
+        throwInvariant(kTrap, key, "is incompatible with the target's property");
+    }
+    if (!result.isConfigurable()) {
+        if (!own || own->isConfigurable()) {
+            throwInvariant(kTrap, key, "is non-configurable, but the target has no such property");
+        }
+        if (!result.isAccessorDescriptor() && !result.isWritable() && own->isWritable()) {
+            throwInvariant(kTrap, key, "is read-only, but the target's property is writable");
+        }
+    }
+    return result;
+}
+
+bool Proxy::defineOwn(const std::string& key, const Ops::DescriptorFields& fields) {
+    static constexpr const char* kTrap = "defineProperty";
+    Object* target = liveTarget(kTrap);
+    Function* fn = trap(kTrap);
+    if (!fn) return Ops::defineOwnProperty(target, key, fields);
+    // FromPropertyDescriptor with the fields that are present
+    Object* attributes = Ops::newObject();
+    if (fields.hasValue) attributes->set("value", fields.value);
+    if (fields.hasWritable) attributes->set("writable", Value::boolean(fields.writable));
+    if (fields.hasGet) attributes->set("get", fields.getter);
+    if (fields.hasSet) attributes->set("set", fields.setter);
+    if (fields.hasEnumerable) attributes->set("enumerable", Value::boolean(fields.enumerable));
+    if (fields.hasConfigurable) attributes->set("configurable", Value::boolean(fields.configurable));
+    if (!callTrap(fn, {Value::object(target), Ops::keyToValue(key), Value::object(attributes)}).toBoolean()) return false;
+
+    const auto own = Ops::getOwnProperty(target, key);
+    const bool extensible = Ops::isExtensible(target);
+    const bool locks = fields.hasConfigurable && !fields.configurable;
+    if (!own) {
+        if (!extensible) throwInvariant(kTrap, key, "is true, but the target is not extensible");
+        if (locks) throwInvariant(kTrap, key, "is true for a non-configurable property the target does not have");
+        return true;
+    }
+    if (!Ops::isCompatible(extensible, fields, own)) {
+        throwInvariant(kTrap, key, "is true, but incompatible with the target's property");
+    }
+    if (locks && own->isConfigurable()) {
+        throwInvariant(kTrap, key, "is true for a non-configurable property that is configurable on the target");
+    }
+    if (!own->isAccessorDescriptor() && !own->isConfigurable() && own->isWritable() &&
+        fields.hasWritable && !fields.writable) {
+        throwInvariant(kTrap, key, "is true for a read-only property that is writable on the target");
+    }
+    return true;
+}
+
+std::vector<std::string> Proxy::ownKeys() const {
+    static constexpr const char* kTrap = "ownKeys";
+    Object* target = liveTarget(kTrap);
+    Function* fn = trap(kTrap);
+    if (!fn) return Ops::ownPropertyKeys(target);
+    std::vector<std::string> keys;
+    std::unordered_set<std::string> seen;
+    for (const Value& key : Ops::listFromArrayLike(callTrap(fn, {Value::object(target)}))) {
+        if (!key.isString() && !key.isSymbol()) throwInvariant(kTrap, "the trap returned a key that is no string or symbol");
+        keys.push_back(Ops::toPropertyKey(key));
+        if (!seen.insert(keys.back()).second) throwInvariant(kTrap, "the trap returned duplicate entries");
+    }
+    const bool extensible = Ops::isExtensible(target);
+    std::vector<std::string> configurable, locked;
+    for (std::string& key : Ops::ownPropertyKeys(target)) {
+        const auto own = Ops::getOwnProperty(target, key);
+        (own && !own->isConfigurable() ? locked : configurable).push_back(std::move(key));
+    }
+    if (extensible && locked.empty()) return keys;
+    for (const std::string& key : locked) {
+        if (!seen.erase(key)) throwInvariant(kTrap, key, "does not include the target's non-configurable key");
+    }
+    if (extensible) return keys;
+    for (const std::string& key : configurable) {
+        if (!seen.erase(key)) throwInvariant(kTrap, key, "does not include a key of the non-extensible target");
+    }
+    if (!seen.empty()) throwInvariant(kTrap, "the trap returned extra keys, but the target is not extensible");
+    return keys;
+}
+
+std::vector<uint32_t> Proxy::symbolKeys(bool enumerableOnly) const {
+    std::vector<uint32_t> symbols;
+    for (const std::string& key : ownKeys()) {
+        if (!Ops::isSymbolKey(key)) continue;
+        if (enumerableOnly) {
+            const auto own = getOwn(key);
+            if (!own || !own->isEnumerable()) continue;
+        }
+        symbols.push_back(Ops::keyToValue(key).asSymbol());
+    }
+    return symbols;
+}
+
+bool Proxy::exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const {
+    for (std::string& key : ownKeys()) {
+        if (Ops::isSymbolKey(key)) continue;
+        if (enumerableOnly) {
+            const auto own = getOwn(key);
+            if (!own || !own->isEnumerable()) continue;
+        }
+        out.push_back(std::move(key));
+    }
+    return true;
+}
+
+Object* Proxy::getPrototype() const {
+    static constexpr const char* kTrap = "getPrototypeOf";
+    Object* target = liveTarget(kTrap);
+    Function* fn = trap(kTrap);
+    if (!fn) return Ops::getPrototypeOf(target);
+    const Value answer = callTrap(fn, {Value::object(target)});
+    if (!Ops::isObject(answer) && !answer.isNull()) throwInvariant(kTrap, "the trap returned neither an object nor null");
+    Object* prototype = answer.isNull() ? nullptr : answer.asObject();
+    if (!Ops::isExtensible(target) && Ops::getPrototypeOf(target) != prototype) {
+        throwInvariant(kTrap, "the non-extensible target has another prototype");
+    }
+    return prototype;
+}
+
+bool Proxy::setPrototypeThrough(Object* prototype) {
+    static constexpr const char* kTrap = "setPrototypeOf";
+    Object* target = liveTarget(kTrap);
+    Function* fn = trap(kTrap);
+    if (!fn) return Ops::setPrototypeOf(target, prototype);
+    const Value value = prototype ? Value::object(prototype) : Value::null();
+    if (!callTrap(fn, {Value::object(target), value}).toBoolean()) return false;
+    if (!Ops::isExtensible(target) && Ops::getPrototypeOf(target) != prototype) {
+        throwInvariant(kTrap, "the trap returned true, but the non-extensible target has another prototype");
+    }
+    return true;
+}
+
+bool Proxy::isExtensibleThrough() const {
+    static constexpr const char* kTrap = "isExtensible";
+    Object* target = liveTarget(kTrap);
+    Function* fn = trap(kTrap);
+    if (!fn) return Ops::isExtensible(target);
+    const bool answer = callTrap(fn, {Value::object(target)}).toBoolean();
+    if (answer != Ops::isExtensible(target)) throwInvariant(kTrap, "the trap result differs from the target's");
+    return answer;
+}
+
+bool Proxy::preventExtensionsThrough() {
+    static constexpr const char* kTrap = "preventExtensions";
+    Object* target = liveTarget(kTrap);
+    Function* fn = trap(kTrap);
+    if (!fn) return Ops::preventExtensions(target);
+    if (!callTrap(fn, {Value::object(target)}).toBoolean()) return false;
+    if (Ops::isExtensible(target)) throwInvariant(kTrap, "the trap returned true, but the target is extensible");
+    return true;
+}
+
+Value Proxy::applyThrough(const Value& thisValue, const std::vector<Value>& args) const {
+    Object* target = liveTarget("apply");
+    Function* fn = trap("apply");
+    if (fn) return callTrap(fn, {Value::object(target), thisValue, Value::object(new Array(args))});
     VM* vm = VM::current();
-    for (const auto& name : names) {
-        Value desc = callTrap(describe, {Value::object(target_), keyValue(name)});
-        if (desc.isObject() && vm && vm->getMember(desc, "enumerable").toBoolean()) out.push_back(name);
-    }
-    return out;
+    return vm ? vm->executeCallback(static_cast<Function*>(target), thisValue, args) : Value::undefined();
 }
 
+Value Proxy::constructThrough(const std::vector<Value>& args, Object* newTarget) const {
+    Object* target = liveTarget("construct");
+    Function* fn = trap("construct");
+    if (!fn) {
+        VM* vm = VM::current();
+        return vm ? vm->construct(static_cast<Function*>(target), args, newTarget) : Value::undefined();
+    }
+    Value result = callTrap(fn, {Value::object(target), Value::object(new Array(args)), Value::object(newTarget)});
+    if (!Ops::isObject(result)) throwInvariant("construct", "the trap must return an object");
+    return result;
+}
+
+// A function target gets a function, whose calls and constructions the VM
+// sends to the apply and construct traps of the inner proxy
 Object* Proxy::create(Object* target, Object* handler) {
     if (!target->isFunction()) return new Proxy(target, handler);
-
-    // A callable target: a function that runs the apply/construct traps.
-    // Property reads fall through to the target (it is the prototype), and
-    // `prototype` is the target's. (get/set traps do not apply to it.)
     auto* targetFn = static_cast<Function*>(target);
-    struct State { Object* handler; Function* target; Object* self = nullptr; bool revoked = false; };
-    auto state = std::make_shared<State>(State{handler, targetFn});
     auto* inner = new Proxy(target, handler);
-    auto* wrapper = Zepra::Runtime::retaining(new CallableProxy(targetFn->name(), [state](const FunctionCallInfo& info) -> Value {
-        if (state->revoked) throw std::runtime_error("Cannot perform 'apply' on a proxy that has been revoked");
-        VM* vm = VM::current();
-        if (!vm) return Value::undefined();
-        std::vector<Value> args = info.arguments();
-        Value self = info.thisValue();
-        // `new proxy(...)`: the VM made a fresh instance of proxy.prototype
-        const bool construct = self.isObject() && state->self &&
-            self.asObject()->prototype() == vm->getMember(Value::object(state->target), "prototype").asObject() &&
-            self.asObject()->getOwnPropertyNames().empty();
-        Value trapFn = vm->getMember(Value::object(state->handler), construct ? "construct" : "apply");
-        auto* argArray = new Array(args);
-        if (construct) {
-            if (trapFn.isObject() && trapFn.asObject()->isFunction()) {
-                Value result = vm->executeCallback(static_cast<Function*>(trapFn.asObject()), Value::object(state->handler),
-                                                   {Value::object(state->target), Value::object(argArray), Value::object(state->self)});
-                if (!result.isObject()) throw std::runtime_error("proxy [[Construct]] must return an object");
-                return result;
-            }
-            return vm->construct(state->target, args);
-        }
-        if (trapFn.isObject() && trapFn.asObject()->isFunction()) {
-            return vm->executeCallback(static_cast<Function*>(trapFn.asObject()), Value::object(state->handler),
-                                       {Value::object(state->target), self, Value::object(argArray)});
-        }
-        return vm->executeCallback(state->target, self, args);
-    }, targetFn->arity(), inner), handler, targetFn);
-    state->self = wrapper;
-    // Reads without a trap reach the target through the inner proxy; the
-    // prototype chain is the target's for instanceof
+    auto* wrapper = new CallableProxy(targetFn->name(), [inner](const FunctionCallInfo& info) -> Value {
+        return inner->applyThrough(info.thisValue(), info.arguments());
+    }, targetFn->arity(), inner);
+    if (!targetFn->isConstructor()) wrapper->setMethod();
     wrapper->setPrototype(target->prototype());
     return wrapper;
 }

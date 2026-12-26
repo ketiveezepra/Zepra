@@ -30,12 +30,15 @@ public:
     static Runtime::Value seal(const Runtime::FunctionCallInfo& info);
     static Runtime::Value isFrozen(const Runtime::FunctionCallInfo& info);
     static Runtime::Value isSealed(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value isExtensible(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value preventExtensions(const Runtime::FunctionCallInfo& info);
     static Runtime::Value create(const Runtime::FunctionCallInfo& info);
     static Runtime::Value getPrototypeOf(const Runtime::FunctionCallInfo& info);
     static Runtime::Value setPrototypeOf(const Runtime::FunctionCallInfo& info);
     static Runtime::Value getOwnPropertyNames(const Runtime::FunctionCallInfo& info);
     static Runtime::Value getOwnPropertySymbols(const Runtime::FunctionCallInfo& info);
     static Runtime::Value getOwnPropertyDescriptor(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value getOwnPropertyDescriptors(const Runtime::FunctionCallInfo& info);
     static Runtime::Value defineProperty(const Runtime::FunctionCallInfo& info);
     static Runtime::Value defineProperties(const Runtime::FunctionCallInfo& info);
     static Runtime::Value is(const Runtime::FunctionCallInfo& info);
@@ -54,6 +57,7 @@ public:
     static Runtime::Value isPrototypeOf(const Runtime::FunctionCallInfo& info);
     static Runtime::Value propertyIsEnumerable(const Runtime::FunctionCallInfo& info);
     static Runtime::Value toString(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value toLocaleString(const Runtime::FunctionCallInfo& info);
     static Runtime::Value valueOf(const Runtime::FunctionCallInfo& info);
     
     // Create Object constructor and prototype

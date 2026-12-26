@@ -42,6 +42,7 @@ inline Runtime::Value sharedString(const Runtime::Value& source, const std::stri
 inline Runtime::Function* defineMethod(Runtime::Object* target, const std::string& name,
                                        Runtime::BuiltinFn fn, size_t arity) {
     auto* function = new Runtime::Function(name, std::move(fn), arity);
+    function->setMethod();   // not a constructor
     Runtime::PropertyDescriptor desc;
     desc.value = Runtime::Value::object(function);
     desc.attributes = Runtime::PropertyAttribute::Writable | Runtime::PropertyAttribute::Configurable;

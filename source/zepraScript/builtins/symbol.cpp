@@ -79,8 +79,8 @@ Runtime::Function* SymbolBuiltin::createSymbolConstructor(Runtime::Object* proto
         if (!info.argument(0).isSymbol()) {
             throw JSError("TypeError", info.argument(0).toString() + " is not a symbol");
         }
-        const std::string key = SymbolRegistry::instance().symbolKeyFor(info.argument(0));
-        return key.empty() ? Value::undefined() : makeString(key);
+        const auto key = SymbolRegistry::instance().symbolKeyFor(info.argument(0));
+        return key ? makeString(*key) : Value::undefined();
     }, 1);
 
     namespace Known = Runtime::WellKnownSymbols;
@@ -97,6 +97,8 @@ Runtime::Function* SymbolBuiltin::createSymbolConstructor(Runtime::Object* proto
     defineConstant(constructor, "replace", Value::symbol(Known::Replace));
     defineConstant(constructor, "search", Value::symbol(Known::Search));
     defineConstant(constructor, "split", Value::symbol(Known::Split));
+    defineConstant(constructor, "dispose", Value::symbol(Known::Dispose));
+    defineConstant(constructor, "asyncDispose", Value::symbol(Known::AsyncDispose));
     return constructor;
 }
 

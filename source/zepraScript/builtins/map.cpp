@@ -180,6 +180,25 @@ Object* MapBuiltin::createMapPrototype() {
         return info.thisValue();
     }, 2);
 
+    defineStandardMethod(prototype, "getOrInsert", [](const FunctionCallInfo& info) -> Value {
+        MapObject* map = thisMap(info, "getOrInsert");
+        const Value key = info.argument(0);
+        if (!map->has(key)) map->set(key, info.argument(1));
+        return map->get(key);
+    }, 2);
+
+    defineStandardMethod(prototype, "getOrInsertComputed", [](const FunctionCallInfo& info) -> Value {
+        MapObject* map = thisMap(info, "getOrInsertComputed");
+        Runtime::Function* callback = callbackArgument(info.argument(1), "getOrInsertComputed");
+        Value key = info.argument(0);
+        if (key.isNumber() && key.asNumber() == 0) key = Value::number(0);   // -0 is stored as +0
+        if (map->has(key)) return map->get(key);
+        // The callback may have added the key itself: its result wins
+        const Value value = runningVM().executeCallback(callback, Value::undefined(), {key});
+        map->set(key, value);
+        return value;
+    }, 2);
+
     defineMethod(prototype, "has", [](const FunctionCallInfo& info) -> Value {
         return Value::boolean(thisMap(info, "has")->has(info.argument(0)));
     }, 1);
@@ -206,11 +225,11 @@ Object* MapBuiltin::createMapPrototype() {
     }, 1);
 
     defineMethod(prototype, "keys", [](const FunctionCallInfo& info) -> Value {
-        return IteratorBuiltin::makeListIterator(thisMap(info, "keys")->keys());
+        return IteratorBuiltin::makeListIterator(thisMap(info, "keys")->keys(), ListIteratorKind::Map);
     }, 0);
 
     defineMethod(prototype, "values", [](const FunctionCallInfo& info) -> Value {
-        return IteratorBuiltin::makeListIterator(thisMap(info, "values")->values());
+        return IteratorBuiltin::makeListIterator(thisMap(info, "values")->values(), ListIteratorKind::Map);
     }, 0);
 
     Function* entries = defineMethod(prototype, "entries", [](const FunctionCallInfo& info) -> Value {
@@ -218,7 +237,7 @@ Object* MapBuiltin::createMapPrototype() {
         for (const auto& entry : thisMap(info, "entries")->entries()) {
             items.push_back(Value::object(Runtime::collectable(new Array(pair(entry.first, entry.second)))));
         }
-        return IteratorBuiltin::makeListIterator(std::move(items));
+        return IteratorBuiltin::makeListIterator(std::move(items), ListIteratorKind::Map);
     }, 0);
     defineHidden(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Value::object(entries));
 

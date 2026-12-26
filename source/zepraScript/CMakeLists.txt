@@ -14,6 +14,7 @@ set(ZEPRA_CORE_SOURCES
     runtime/objects/value.cpp
     runtime/objects/number_conversion.cpp
     runtime/objects/object.cpp
+    runtime/objects/object_operations.cpp
     runtime/objects/property_table.cpp
     runtime/objects/function.cpp
     runtime/objects/symbol.cpp
@@ -110,6 +111,7 @@ set(ZEPRA_CORE_SOURCES
     builtins/error.cpp
     builtins/global_functions.cpp
     builtins/structured_clone.cpp
+    builtins/iterator_helpers.cpp
     builtins/list_iterator.cpp
     builtins/math.cpp
     builtins/date.cpp
@@ -127,6 +129,7 @@ set(ZEPRA_CORE_SOURCES
     builtins/intl.cpp
     builtins/intl_bindings.cpp
     builtins/typed_array.cpp
+    builtins/uint8array_text.cpp
     builtins/data_view.cpp
     builtins/temporal.cpp
     builtins/atomics.cpp

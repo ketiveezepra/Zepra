@@ -31,6 +31,8 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/cell_blocks_tests.cpp
     unit/property_table_tests.cpp
     unit/builtin_tests.cpp
+    unit/object_property_tests.cpp
+    unit/array_tests.cpp
     unit/typed_array_tests.cpp
     unit/url_tests.cpp
     unit/wasm_tests.cpp
@@ -60,6 +62,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/debugger_tests.cpp
     unit/uninitialized_binding_tests.cpp
     unit/vm_stack_tests.cpp
+    unit/iterator_helpers_tests.cpp
 )
 
 add_executable(zeprascript-unit-tests ${ZEPRASCRIPT_UNIT_TEST_SOURCES})

@@ -34,10 +34,22 @@ public:
     Value get(Object* key) const;
     bool has(Object* key) const;
     bool deleteKey(Object* key);
+
+    // The same for a key as scripts pass it: an object, or a symbol that is
+    // not registered (CanBeHeldWeakly). Any other key is never in the map.
+    static bool acceptsKey(const Value& key);
+    void set(const Value& key, const Value& value);
+    Value get(const Value& key) const;
+    bool has(const Value& key) const;
+    bool deleteKey(const Value& key);
     
 private:
     // Using raw pointer as key - GC will need to clean up dead entries
     std::unordered_map<Object*, Value> entries_;
+    // Known gap: these entries are strong, they stay until deleted or the map
+    // dies. A symbol is an id, not a cell, and also lives on as the text of
+    // property keys, so the collector cannot tell that one is out of reach
+    std::unordered_map<uint32_t, Value> symbolEntries_;
 
 public:
     // Every cell and value this object holds (the GC traces through it)
@@ -45,6 +57,7 @@ public:
     void trace(Runtime::Tracer& tracer) const override {
         Object::trace(tracer);
         for (const auto& [key, value] : entries_) tracer.ephemeron(key, value);
+        for (const auto& [symbol, value] : symbolEntries_) tracer.value(value);
     }
     // An entry goes with its key
     bool gcHoldsWeak() const override { return true; }

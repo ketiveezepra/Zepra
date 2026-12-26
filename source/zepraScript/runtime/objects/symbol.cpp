@@ -62,15 +62,15 @@ Value SymbolRegistry::symbolFor(const std::string& key) {
     return symbol;
 }
 
-std::string SymbolRegistry::symbolKeyFor(Value symbol) {
-    if (!symbol.isSymbol()) return "";
+std::optional<std::string> SymbolRegistry::symbolKeyFor(Value symbol) {
+    if (!symbol.isSymbol()) return std::nullopt;
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = reverseRegistry_.find(symbol.asSymbol());
     if (it != reverseRegistry_.end()) {
         return it->second;
     }
-    return "";
+    return std::nullopt;
 }
 
 std::string SymbolRegistry::getDescription(uint32_t id) const {
@@ -97,8 +97,9 @@ std::optional<std::string> symbolDescription(uint32_t id) {
     static const char* wellKnown[] = {
         "Symbol.iterator", "Symbol.toPrimitive", "Symbol.hasInstance", "Symbol.toStringTag",
         "Symbol.species", "Symbol.isConcatSpreadable", "Symbol.unscopables", "Symbol.asyncIterator",
-        "Symbol.match", "Symbol.replace", "Symbol.search", "Symbol.split", "Symbol.matchAll"};
-    if (id >= 0xFFFF0001 && id <= 0xFFFF000D) return std::string(wellKnown[id - 0xFFFF0001]);
+        "Symbol.match", "Symbol.replace", "Symbol.search", "Symbol.split", "Symbol.matchAll",
+        "Symbol.dispose", "Symbol.asyncDispose"};
+    if (id >= 0xFFFF0001 && id <= 0xFFFF000F) return std::string(wellKnown[id - 0xFFFF0001]);
 
     std::string description = SymbolRegistry::instance().getDescription(id);
     if (description.empty()) return std::nullopt;
