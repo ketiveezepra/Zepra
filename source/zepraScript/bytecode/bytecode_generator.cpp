@@ -3280,6 +3280,14 @@ void BytecodeGenerator::compileArrayExpression(const Frontend::ArrayExpr* expr) 
     }
     emit(Opcode::OP_CREATE_ARRAY);
     emitShort(static_cast<uint16_t>(elements.size()));
+    // An elision is no element: `0 in [, 1]` is false
+    for (size_t i = 0; i < elements.size(); ++i) {
+        if (elements[i]) continue;
+        emit(Opcode::OP_DUP);
+        emitConstant(Runtime::Value::number(static_cast<double>(i)));
+        emit(Opcode::OP_DELETE_ELEMENT);
+        emit(Opcode::OP_POP);
+    }
 }
 
 void BytecodeGenerator::compileObjectExpression(const Frontend::ObjectExpr* expr) {

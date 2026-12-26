@@ -11,6 +11,7 @@
 namespace Zepra::Runtime {
 class Context;
 class Object;
+class Function;
 class FunctionCallInfo;
 }
 
@@ -26,6 +27,7 @@ public:
     /// IsArray (ECMA-262 7.2.2): an array, or a proxy of one
     static bool isArrayObject(Runtime::Object* object);
     static Runtime::Value from(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value fromAsync(const Runtime::FunctionCallInfo& info);
     static Runtime::Value of(const Runtime::FunctionCallInfo& info);
     
     // Prototype methods
@@ -40,6 +42,8 @@ public:
     static Runtime::Value lastIndexOf(const Runtime::FunctionCallInfo& info);
     static Runtime::Value includes(const Runtime::FunctionCallInfo& info);
     static Runtime::Value join(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value toString(const Runtime::FunctionCallInfo& info);
+    static Runtime::Value toLocaleString(const Runtime::FunctionCallInfo& info);
     static Runtime::Value reverse(const Runtime::FunctionCallInfo& info);
     static Runtime::Value sort(const Runtime::FunctionCallInfo& info);
     static Runtime::Value fill(const Runtime::FunctionCallInfo& info);
@@ -69,11 +73,14 @@ public:
     static Runtime::Value toSpliced(const Runtime::FunctionCallInfo& info);
     static Runtime::Value with(const Runtime::FunctionCallInfo& info);
     
-    // Property accessors
-    static Runtime::Value getLength(const Runtime::FunctionCallInfo& info);
-    
-    // Create prototype
+    enum class IteratorKind : uint8_t { Keys, Values, Entries };
+    /// CreateArrayIterator (ECMA-262 23.1.5.1) over an array-like object
+    static Runtime::Value createIterator(const Runtime::Value& source, IteratorKind kind);
+
+    /// Array.prototype: made without a prototype of its own (VM::intrinsic sets it)
     static Runtime::Object* createArrayPrototype(Runtime::Context* ctx);
+    /// The Array constructor with its static methods, tied to `prototype`
+    static Runtime::Function* createArrayConstructor(Runtime::Object* prototype);
 };
 
 } // namespace Zepra::Builtins

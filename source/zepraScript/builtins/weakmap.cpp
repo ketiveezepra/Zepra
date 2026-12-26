@@ -8,8 +8,11 @@
 #include "builtins/weakmap.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/collection_fill.hpp"
+#include "builtins/list_iterator.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/symbol.hpp"
+#include "runtime/objects/well_known_symbols.hpp"
 
 namespace Zepra::Builtins {
 
@@ -43,6 +46,38 @@ bool WeakMapObject::has(Object* key) const {
 bool WeakMapObject::deleteKey(Object* key) {
     if (!key) return false;
     return entries_.erase(key) > 0;
+}
+
+bool WeakMapObject::acceptsKey(const Value& key) {
+    if (key.isSymbol()) return !Runtime::SymbolRegistry::instance().symbolKeyFor(key);
+    return key.isObject() && !key.isBigInt();
+}
+
+void WeakMapObject::set(const Value& key, const Value& value) {
+    if (key.isSymbol()) {
+        symbolEntries_[key.asSymbol()] = value;
+        gcWrite(value);
+    } else {
+        set(key.asObject(), value);
+    }
+}
+
+Value WeakMapObject::get(const Value& key) const {
+    if (key.isSymbol()) {
+        auto it = symbolEntries_.find(key.asSymbol());
+        return it == symbolEntries_.end() ? Value::undefined() : it->second;
+    }
+    return key.isObject() ? get(key.asObject()) : Value::undefined();
+}
+
+bool WeakMapObject::has(const Value& key) const {
+    if (key.isSymbol()) return symbolEntries_.count(key.asSymbol()) != 0;
+    return key.isObject() && has(key.asObject());
+}
+
+bool WeakMapObject::deleteKey(const Value& key) {
+    if (key.isSymbol()) return symbolEntries_.erase(key.asSymbol()) != 0;
+    return key.isObject() && deleteKey(key.asObject());
 }
 
 // =============================================================================
@@ -94,45 +129,74 @@ Value WeakMapBuiltin::deleteMethod(Runtime::Context*, const std::vector<Value>& 
     return Value::boolean(wm->deleteKey(args[1].asObject()));
 }
 
+namespace {
+
+WeakMapObject& thisWeakMap(const Runtime::FunctionCallInfo& info, const char* method) {
+    const Value self = info.thisValue();
+    auto* map = self.isObject() ? dynamic_cast<WeakMapObject*>(self.asObject()) : nullptr;
+    if (!map) {
+        throw Runtime::JSError("TypeError", std::string("Method WeakMap.prototype.") + method +
+                                            " called on an incompatible receiver");
+    }
+    return *map;
+}
+
+void requireKey(const Value& key) {
+    if (!WeakMapObject::acceptsKey(key)) throw Runtime::JSError("TypeError", "Invalid value used as weak map key");
+}
+
+} // namespace
+
 Object* WeakMapBuiltin::createWeakMapPrototype() {
     Object* proto = new Object();
 
-    proto->set("get", Value::object(
-        new Runtime::Function("get", [](const Runtime::FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::undefined();
-            WeakMapObject* wm = dynamic_cast<WeakMapObject*>(info.thisValue().asObject());
-            if (!wm || info.argumentCount() < 1 || !info.argument(0).isObject()) return Value::undefined();
-            return wm->get(info.argument(0).asObject());
-        }, 1)));
+    defineStandardMethod(proto, "get", [](const Runtime::FunctionCallInfo& info) -> Value {
+        return thisWeakMap(info, "get").get(info.argument(0));
+    }, 1);
 
-    proto->set("set", Value::object(
-        new Runtime::Function("set", [](const Runtime::FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::undefined();
-            WeakMapObject* wm = dynamic_cast<WeakMapObject*>(info.thisValue().asObject());
-            if (!wm) return info.thisValue();
-            if (!info.argument(0).isObject()) {
-                throw Runtime::JSError("TypeError", "Invalid value used as weak map key");
-            }
-            wm->set(info.argument(0).asObject(), info.argument(1));
-            return info.thisValue();
-        }, 2)));
+    defineStandardMethod(proto, "set", [](const Runtime::FunctionCallInfo& info) -> Value {
+        WeakMapObject& map = thisWeakMap(info, "set");
+        requireKey(info.argument(0));
+        map.set(info.argument(0), info.argument(1));
+        return info.thisValue();
+    }, 2);
 
-    proto->set("has", Value::object(
-        new Runtime::Function("has", [](const Runtime::FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::boolean(false);
-            WeakMapObject* wm = dynamic_cast<WeakMapObject*>(info.thisValue().asObject());
-            if (!wm || info.argumentCount() < 1 || !info.argument(0).isObject()) return Value::boolean(false);
-            return Value::boolean(wm->has(info.argument(0).asObject()));
-        }, 1)));
+    defineStandardMethod(proto, "has", [](const Runtime::FunctionCallInfo& info) -> Value {
+        return Value::boolean(thisWeakMap(info, "has").has(info.argument(0)));
+    }, 1);
 
-    proto->set("delete", Value::object(
-        new Runtime::Function("delete", [](const Runtime::FunctionCallInfo& info) -> Value {
-            if (!info.thisValue().isObject()) return Value::boolean(false);
-            WeakMapObject* wm = dynamic_cast<WeakMapObject*>(info.thisValue().asObject());
-            if (!wm || info.argumentCount() < 1 || !info.argument(0).isObject()) return Value::boolean(false);
-            return Value::boolean(wm->deleteKey(info.argument(0).asObject()));
-        }, 1)));
+    defineStandardMethod(proto, "delete", [](const Runtime::FunctionCallInfo& info) -> Value {
+        return Value::boolean(thisWeakMap(info, "delete").deleteKey(info.argument(0)));
+    }, 1);
 
+    defineStandardMethod(proto, "getOrInsert", [](const Runtime::FunctionCallInfo& info) -> Value {
+        WeakMapObject& map = thisWeakMap(info, "getOrInsert");
+        const Value key = info.argument(0);
+        requireKey(key);
+        if (!map.has(key)) map.set(key, info.argument(1));
+        return map.get(key);
+    }, 2);
+
+    defineStandardMethod(proto, "getOrInsertComputed", [](const Runtime::FunctionCallInfo& info) -> Value {
+        WeakMapObject& map = thisWeakMap(info, "getOrInsertComputed");
+        const Value key = info.argument(0);
+        const Value callback = info.argument(1);
+        requireKey(key);
+        if (!callback.isObject() || !callback.asObject()->isFunction()) {
+            throw Runtime::JSError("TypeError", "WeakMap.prototype.getOrInsertComputed needs a function");
+        }
+        if (map.has(key)) return map.get(key);
+        // The callback may have added the key itself: its result wins
+        const Value value = Runtime::VM::current()->executeCallback(
+            static_cast<Runtime::Function*>(callback.asObject()), Value::undefined(), {key});
+        map.set(key, value);
+        return value;
+    }, 2);
+
+    Runtime::PropertyDescriptor tag;
+    tag.value = makeString("WeakMap");
+    tag.attributes = Runtime::PropertyAttribute::Configurable;
+    proto->defineProperty(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), tag);
     return proto;
 }
 
@@ -156,8 +220,8 @@ Runtime::Function* WeakMapBuiltin::createWeakMapConstructor(Object* prototype) {
                     vm->executeCallback(adder, Value::object(map), {key, value});
                     return;
                 }
-                if (!key.isObject()) throw Runtime::JSError("TypeError", "Invalid value used as weak map key");
-                map->set(key.asObject(), value);
+                requireKey(key);
+                map->set(key, value);
             });
         }
         return Value::object(map);

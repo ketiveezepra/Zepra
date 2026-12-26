@@ -2,793 +2,547 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file object_builtins.cpp
- * @brief Object builtin implementation
+ * @brief The Object constructor's functions and Object.prototype (ECMA-262 20.1)
+ *
+ * What the functions do to a single object ([[GetOwnProperty]] and so on) is
+ * in runtime/objects/object_operations.cpp.
  */
 
 #include "builtins/object_builtins.hpp"
-#include "runtime/objects/object.hpp"
-#include "runtime/objects/function.hpp"
-#include "runtime/objects/value.hpp"
-#include "runtime/execution/vm.hpp"
-#include "runtime/execution/js_error.hpp"
-#include "runtime/objects/well_known_symbols.hpp"
 #include "builtins/boolean.hpp"
+#include "builtins/builtin_helpers.hpp"
+#include "builtins/date.hpp"
 #include "builtins/number.hpp"
-#include <algorithm>
-#include <stdexcept>
+#include "runtime/execution/js_error.hpp"
+#include "runtime/execution/vm.hpp"
+#include "runtime/objects/function.hpp"
+#include "runtime/objects/object.hpp"
+#include "runtime/objects/object_operations.hpp"
+#include "runtime/objects/value.hpp"
+#include "runtime/objects/well_known_symbols.hpp"
+
+#include <unordered_map>
 
 namespace Zepra::Builtins {
 
-namespace {
-// Calls a callback the way script calls do: through the VM for script
-// functions (builtinFunction() is empty for them: calling it threw
-// std::bad_function_call, which reached pages as "TypeError: bad_function_call")
-Runtime::Value invokeCallback(Runtime::Function* fn, const Runtime::FunctionCallInfo& call) {
-    if (Runtime::VM* vm = Runtime::VM::current()) return vm->executeCallback(fn, call.thisValue(), call.arguments());
-    if (fn->builtinFunction()) return fn->builtinFunction()(call);
-    return Runtime::Value::undefined();
-}
-}  // namespace
-
-
-namespace {
-// ToPropertyKey as objects store keys: a symbol under its reserved name
-std::string objectKey(const Runtime::Value& key) {
-    return key.isSymbol() ? Runtime::symbolPropertyKey(key.asSymbol()) : key.toString();
-}
-}  // namespace
-
+using Runtime::Array;
+using Runtime::FunctionCallInfo;
+using Runtime::JSError;
+using Runtime::PropertyDescriptor;
+using Runtime::VM;
+namespace Ops = Runtime::Ops;
 
 namespace {
 
-// hasOwnProperty: stored on the object itself, plus the properties arrays
-// and functions provide without storing them
-bool hasOwnKey(Runtime::Object* obj, const std::string& key) {
-    if (key == "prototype") obj->storeLazyPrototype();
-    if (obj->hasOwnProperty(key)) return true;
-    if (obj->isArray()) return key == "length";
-    if (obj->isFunction()) return key == "length" || key == "name";
-    return false;
+VM& runningVM() {
+    VM* vm = VM::current();
+    if (!vm) throw std::runtime_error("No script is running");
+    return *vm;
 }
 
-// The prototype scripts see, including the implicit one of arrays and functions
-Runtime::Object* prototypeOf(Runtime::Object* obj) {
-    Runtime::VM* vm = Runtime::VM::current();
-    return vm ? vm->prototypeOf(obj) : obj->prototype();
+Value arrayOf(std::vector<Value> values) { return Value::object(new Array(std::move(values))); }
+
+Value pairOf(const std::string& key, const Value& value) { return arrayOf({makeString(key), value}); }
+
+Object* toObject(const Value& value) { return Ops::toObject(value).asObject(); }
+
+void requireObjectCoercible(const Value& value) {
+    if (value.isNullOrUndefined()) throw JSError("TypeError", "Cannot convert undefined or null to object");
+}
+
+/// The own property of a value as if converted to an object, without making
+/// a wrapper (a string's cell answers for its characters)
+std::optional<PropertyDescriptor> ownPropertyOf(const Value& value, const std::string& key) {
+    requireObjectCoercible(value);
+    if (Ops::isObject(value)) return Ops::getOwnProperty(value.asObject(), key);
+    return value.isString() ? value.asObject()->describeOwnProperty(key) : std::nullopt;
+}
+
+enum class Listing { Keys, Values, Entries };
+
+// EnumerableOwnProperties (7.3.23)
+Value enumerableOwnProperties(const Value& target, Listing kind) {
+    Object* object = toObject(target);
+    std::vector<Value> result;
+    if (kind == Listing::Keys) {
+        const std::vector<std::string> keys = object->keys();
+        result.reserve(keys.size());
+        for (const std::string& key : keys) result.push_back(makeString(key));
+        return arrayOf(std::move(result));
+    }
+    VM& vm = runningVM();
+    const Value self = Value::object(object);
+    // A getter may delete or hide the keys after it, so each is looked at
+    // again. What a proxy says about its keys is asked for once, here.
+    std::vector<std::string> keys;
+    if (object->isAnyProxy()) {
+        for (std::string& key : Ops::ownPropertyKeys(object)) {
+            if (!Ops::isSymbolKey(key)) keys.push_back(std::move(key));
+        }
+    } else {
+        keys = object->keys();
+    }
+    result.reserve(keys.size());
+    for (const std::string& key : keys) {
+        const auto own = Ops::getOwnProperty(object, key);
+        if (!own || !own->isEnumerable()) continue;
+        const Value value = own->isAccessorDescriptor() || object->isAnyProxy() ? vm.getMember(self, key) : own->value;
+        result.push_back(kind == Listing::Values ? value : pairOf(key, value));
+    }
+    return arrayOf(std::move(result));
+}
+
+/// Set(O, P, V, true): a TypeError when the property cannot be written
+void setOrThrow(VM& vm, Object* target, const std::string& key, const Value& value) {
+    Value existing;
+    const PropertyDescriptor* accessor = nullptr;
+    Object* proxy = nullptr;
+    // A property no object of the chain has is simply added
+    const bool isNew = !target->isAnyProxy() && !target->isArray() && !target->isFunction() &&
+                       !target->lookupProperty(key, existing, accessor, &proxy) && !proxy;
+    if (isNew ? target->set(key, value) : vm.setMember(target, key, value, Value::object(target))) return;
+    const std::string name = Ops::isSymbolKey(key) ? "Symbol()" : key;
+    if (isNew) throw JSError("TypeError", "Cannot add property " + name + ", object is not extensible");
+    throw JSError("TypeError", "Cannot assign to read only property '" + name + "' of object");
+}
+
+std::vector<Value> keyValues(Object* object, bool symbols) {
+    std::vector<Value> result;
+    if (object->isAnyProxy()) {
+        for (const std::string& key : Ops::ownPropertyKeys(object)) {
+            if (Ops::isSymbolKey(key) == symbols) result.push_back(Ops::keyToValue(key));
+        }
+    } else if (symbols) {
+        for (uint32_t id : object->ownSymbolKeys()) result.push_back(Value::symbol(id));
+    } else {
+        for (const std::string& key : object->ownStringKeys()) result.push_back(makeString(key));
+    }
+    return result;
+}
+
+/// Element `index` of an entry such as [key, value]
+Value elementOf(VM& vm, const Value& entry, uint32_t index) {
+    Object* object = entry.asObject();
+    if (object->isArray() && object->hasElement(index)) return object->get(index);
+    return vm.getMember(entry, std::to_string(index));
+}
+
+// ObjectDefineProperties (20.1.2.3.1)
+void definePropertiesOn(Object* object, const Value& properties) {
+    VM& vm = runningVM();
+    Object* props = toObject(properties);
+    const Value source = Value::object(props);
+    std::vector<std::pair<std::string, Ops::DescriptorFields>> descriptors;
+    for (std::string& key : Ops::ownPropertyKeys(props)) {
+        const auto own = Ops::getOwnProperty(props, key);
+        if (!own || !own->isEnumerable()) continue;
+        Ops::DescriptorFields fields = Ops::toPropertyDescriptor(vm.getMember(source, key));
+        descriptors.emplace_back(std::move(key), fields);
+    }
+    for (const auto& [key, fields] : descriptors) Ops::definePropertyOrThrow(object, key, fields);
+}
+
+Value setIntegrityLevel(const Value& target, bool freeze) {
+    if (!Ops::isObject(target)) return target;
+    if (!Ops::setIntegrityLevel(target.asObject(), freeze)) {
+        throw JSError("TypeError", freeze ? "Cannot freeze the object" : "Cannot seal the object");
+    }
+    return target;
 }
 
 } // namespace
 
 // Object.keys(obj)
-Runtime::Value ObjectBuiltin::keys(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
-    }
-    
-    Runtime::Object* obj = info.argument(0).asObject();
-    std::vector<std::string> keyNames = obj->keys();
-    
-    std::vector<Runtime::Value> result;
-    for (const auto& key : keyNames) {
-        result.push_back(Runtime::Value::string(Runtime::collectable(new Runtime::String(key))));
-    }
-    
-    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
-}
-
-// [[Get]] of an own enumerable key: runs getters and reads index keys
-static Runtime::Value readKey(Runtime::Object* obj, const std::string& key) {
-    if (Runtime::VM* vm = Runtime::VM::current()) return vm->getMember(Runtime::Value::object(obj), key);
-    return obj->get(key);
+Value ObjectBuiltin::keys(const FunctionCallInfo& info) {
+    return enumerableOwnProperties(info.argument(0), Listing::Keys);
 }
 
 // Object.values(obj)
-Runtime::Value ObjectBuiltin::values(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
-    }
-    
-    Runtime::Object* obj = info.argument(0).asObject();
-    std::vector<std::string> keyNames = obj->keys();
-    
-    std::vector<Runtime::Value> result;
-    for (const auto& key : keyNames) {
-        result.push_back(readKey(obj, key));
-    }
-    
-    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
+Value ObjectBuiltin::values(const FunctionCallInfo& info) {
+    return enumerableOwnProperties(info.argument(0), Listing::Values);
 }
 
 // Object.entries(obj)
-Runtime::Value ObjectBuiltin::entries(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
-    }
-    
-    Runtime::Object* obj = info.argument(0).asObject();
-    std::vector<std::string> keyNames = obj->keys();
-    
-    std::vector<Runtime::Value> result;
-    for (const auto& key : keyNames) {
-        std::vector<Runtime::Value> entry = {
-            Runtime::Value::string(Runtime::collectable(new Runtime::String(key))),
-            readKey(obj, key)
-        };
-        result.push_back(Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(entry)))));
-    }
-    
-    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
+Value ObjectBuiltin::entries(const FunctionCallInfo& info) {
+    return enumerableOwnProperties(info.argument(0), Listing::Entries);
 }
 
-// Object.assign(target, ...sources)
-Runtime::Value ObjectBuiltin::assign(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::undefined();
-    }
-    
-    Runtime::Object* target = info.argument(0).asObject();
-    
+// Object.assign(target, ...sources): getters of the source and setters of
+// the target run (a module's "default" export getter copied onto its default
+// function, as bundlers do)
+Value ObjectBuiltin::assign(const FunctionCallInfo& info) {
+    const Value target = Ops::toObject(info.argument(0));
+    Object* to = target.asObject();
+    VM& vm = runningVM();
     for (size_t i = 1; i < info.argumentCount(); i++) {
-        if (!info.argument(i).isObject()) continue;
-        
-        Runtime::Object* source = info.argument(i).asObject();
-        std::vector<std::string> keyNames = source->keys();
-        for (uint32_t id : source->enumerableSymbolKeys()) keyNames.push_back(Runtime::symbolPropertyKey(id));
-
-        // [[Get]] and [[Set]] (ES2024 §20.1.2.1): a getter on the source
-        // runs (a module's "default" export getter copied onto its default
-        // function, as bundlers do), a setter on the target is called
-        Runtime::VM* vm = Runtime::VM::current();
-        for (const auto& key : keyNames) {
-            if (vm) vm->setMember(Runtime::Value::object(target), key, vm->getMember(info.argument(i), key));
-            else target->set(key, readKey(source, key));
+        if (info.argument(i).isNullOrUndefined()) continue;
+        const Value source = Ops::toObject(info.argument(i));
+        Object* from = source.asObject();
+        for (const std::string& key : Ops::ownPropertyKeys(from)) {
+            const auto own = Ops::getOwnProperty(from, key);
+            if (!own || !own->isEnumerable()) continue;
+            const bool plain = !own->isAccessorDescriptor() && !from->isAnyProxy();
+            setOrThrow(vm, to, key, plain ? own->value : vm.getMember(source, key));
         }
     }
-    
-    return Runtime::Value::object(target);
+    return target;
 }
 
-// Object.freeze(obj) — ES2024 §20.1.2.6
-// Prevents adding new properties, marks all existing own properties
-// as non-configurable and non-writable (data properties).
-Runtime::Value ObjectBuiltin::freeze(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
-    }
+// Object.freeze(obj), Object.seal(obj)
+Value ObjectBuiltin::freeze(const FunctionCallInfo& info) { return setIntegrityLevel(info.argument(0), true); }
+Value ObjectBuiltin::seal(const FunctionCallInfo& info) { return setIntegrityLevel(info.argument(0), false); }
 
-    Runtime::Object* obj = info.argument(0).asObject();
-    obj->storeLazyPrototype();
-    obj->preventExtensions();
-
-    std::vector<std::string> names = obj->getOwnPropertyNames();
-    for (uint32_t id : obj->ownSymbolKeys()) names.push_back(Runtime::symbolPropertyKey(id));
-    for (const auto& key : names) {
-        auto desc = obj->getOwnPropertyDescriptor(key);
-        if (!desc.has_value()) continue;
-
-        Runtime::PropertyDescriptor frozen;
-        frozen.value = desc->value;
-        frozen.getter = desc->getter;
-        frozen.setter = desc->setter;
-        frozen.attributes = Runtime::PropertyAttribute::None; // non-writable, non-enumerable, non-configurable
-        if (desc->isEnumerable()) {
-            frozen.attributes = frozen.attributes | Runtime::PropertyAttribute::Enumerable;
-        }
-        // Data properties become non-writable; accessor properties keep their getter/setter
-        // but become non-configurable
-        obj->defineProperty(key, frozen);
-    }
-
-    return info.argument(0);
+// Object.isFrozen(obj), Object.isSealed(obj): true for primitives
+Value ObjectBuiltin::isFrozen(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    return Value::boolean(!Ops::isObject(target) || Ops::testIntegrityLevel(target.asObject(), true));
 }
 
-// Object.seal(obj) — ES2024 §20.1.2.20
-// Prevents adding new properties and marks all existing own properties
-// as non-configurable (but preserves writability).
-Runtime::Value ObjectBuiltin::seal(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
-    }
-
-    Runtime::Object* obj = info.argument(0).asObject();
-    obj->storeLazyPrototype();
-    obj->preventExtensions();
-
-    std::vector<std::string> names = obj->getOwnPropertyNames();
-    for (uint32_t id : obj->ownSymbolKeys()) names.push_back(Runtime::symbolPropertyKey(id));
-    for (const auto& key : names) {
-        auto desc = obj->getOwnPropertyDescriptor(key);
-        if (!desc.has_value()) continue;
-
-        Runtime::PropertyDescriptor sealed;
-        sealed.value = desc->value;
-        sealed.getter = desc->getter;
-        sealed.setter = desc->setter;
-        // Preserve writable and enumerable, strip configurable
-        sealed.attributes = Runtime::PropertyAttribute::None;
-        if (desc->isWritable()) {
-            sealed.attributes = sealed.attributes | Runtime::PropertyAttribute::Writable;
-        }
-        if (desc->isEnumerable()) {
-            sealed.attributes = sealed.attributes | Runtime::PropertyAttribute::Enumerable;
-        }
-        // No Configurable bit = non-configurable
-        obj->defineProperty(key, sealed);
-    }
-
-    return info.argument(0);
+Value ObjectBuiltin::isSealed(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    return Value::boolean(!Ops::isObject(target) || Ops::testIntegrityLevel(target.asObject(), false));
 }
 
-// Object.isFrozen(obj) — ES2024 §20.1.2.14
-// Returns true if object is non-extensible and all own properties are
-// non-configurable and non-writable.
-Runtime::Value ObjectBuiltin::isFrozen(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::boolean(true);  // Primitives are frozen per spec
-    }
-
-    Runtime::Object* obj = info.argument(0).asObject();
-    if (obj->isExtensible()) {
-        return Runtime::Value::boolean(false);
-    }
-
-    for (const auto& key : obj->getOwnPropertyNames()) {
-        auto desc = obj->getOwnPropertyDescriptor(key);
-        if (!desc.has_value()) continue;
-
-        if (desc->isConfigurable()) return Runtime::Value::boolean(false);
-        if (desc->isDataDescriptor() && desc->isWritable()) return Runtime::Value::boolean(false);
-    }
-
-    return Runtime::Value::boolean(true);
+// Object.isExtensible(obj): a primitive is not (Vue's reactivity checks every
+// object it wraps)
+Value ObjectBuiltin::isExtensible(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    return Value::boolean(Ops::isObject(target) && Ops::isExtensible(target.asObject()));
 }
 
-// Object.isSealed(obj) — ES2024 §20.1.2.15
-// Returns true if object is non-extensible and all own properties are non-configurable.
-Runtime::Value ObjectBuiltin::isSealed(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::boolean(true);  // Primitives are sealed per spec
+// Object.preventExtensions(obj)
+Value ObjectBuiltin::preventExtensions(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    if (Ops::isObject(target) && !Ops::preventExtensions(target.asObject())) {
+        throw JSError("TypeError", "Cannot prevent extensions of the object");
     }
-
-    Runtime::Object* obj = info.argument(0).asObject();
-    if (obj->isExtensible()) {
-        return Runtime::Value::boolean(false);
-    }
-
-    for (const auto& key : obj->getOwnPropertyNames()) {
-        auto desc = obj->getOwnPropertyDescriptor(key);
-        if (!desc.has_value()) continue;
-
-        if (desc->isConfigurable()) return Runtime::Value::boolean(false);
-    }
-
-    return Runtime::Value::boolean(true);
+    return target;
 }
 
 // Object.create(proto, propertiesObject?)
-Runtime::Value ObjectBuiltin::create(const Runtime::FunctionCallInfo& info) {
-    Runtime::Object* proto = nullptr;
-    
-    if (info.argumentCount() > 0 && info.argument(0).isObject()) {
-        proto = info.argument(0).asObject();
-    } else if (info.argumentCount() > 0 && !info.argument(0).isNull()) {
-        throw std::runtime_error("Object prototype may only be an Object or null");
+Value ObjectBuiltin::create(const FunctionCallInfo& info) {
+    const Value proto = info.argument(0);
+    if (!Ops::isObject(proto) && !proto.isNull()) {
+        throw JSError("TypeError", "Object prototype may only be an Object or null");
     }
-    
-    Runtime::Object* obj = Runtime::collectable(new Runtime::Object());
-    obj->setPrototype(proto);
-
-    // The second argument defines own properties, as Object.defineProperties
-    // does. Obfuscated code builds objects this way (an accessor named
-    // `prototype`, a `value` data property) and fails in a loop without it.
-    const Runtime::Value properties = info.argument(1);
-    if (!properties.isUndefined()) {
-        if (!properties.isObject()) {
-            throw Runtime::JSError("TypeError", "Property description must be an object: " + properties.toString());
-        }
-        std::vector<Runtime::Value> subArgs = {Runtime::Value::object(obj), properties};
-        Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
-        defineProperties(subInfo);
-    }
-
-    return Runtime::Value::object(obj);
+    auto* object = new Object();
+    object->setPrototype(proto.isNull() ? nullptr : proto.asObject());
+    // Obfuscated code builds objects with the second argument (an accessor
+    // named `prototype`, a `value` data property) and fails in a loop without it
+    if (!info.argument(1).isUndefined()) definePropertiesOn(object, info.argument(1));
+    return Value::object(object);
 }
 
 // Object.getPrototypeOf(obj)
-Runtime::Value ObjectBuiltin::getPrototypeOf(const Runtime::FunctionCallInfo& info) {
-    const Runtime::Value target = info.argument(0);
-    if (target.isNullOrUndefined()) {
-        throw Runtime::JSError("TypeError", "Cannot convert undefined or null to object");
-    }
-    // A primitive (BigInts included) answers with its wrapper's prototype
-    if (!target.isObject() || target.isBigInt()) {
-        Runtime::VM* vm = Runtime::VM::current();
-        Runtime::Object* proto = vm ? vm->primitivePrototypeOf(target) : nullptr;
-        return proto ? Runtime::Value::object(proto) : Runtime::Value::null();
-    }
-    
-    Runtime::Object* proto = prototypeOf(info.argument(0).asObject());
-
-    return proto ? Runtime::Value::object(proto) : Runtime::Value::null();
+Value ObjectBuiltin::getPrototypeOf(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    requireObjectCoercible(target);
+    // A primitive answers with its wrapper's prototype
+    Object* proto = Ops::isObject(target) ? Ops::getPrototypeOf(target.asObject())
+                                          : runningVM().primitivePrototypeOf(target);
+    return proto ? Value::object(proto) : Value::null();
 }
 
 // Object.setPrototypeOf(obj, proto)
-Runtime::Value ObjectBuiltin::setPrototypeOf(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 2 || !info.argument(0).isObject()) {
-        return info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
+Value ObjectBuiltin::setPrototypeOf(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    const Value proto = info.argument(1);
+    requireObjectCoercible(target);
+    if (!Ops::isObject(proto) && !proto.isNull()) {
+        throw JSError("TypeError", "Object prototype may only be an Object or null");
     }
-    
-    Runtime::Object* obj = info.argument(0).asObject();
-    Runtime::Object* proto = nullptr;
-    
-    if (info.argument(1).isObject()) {
-        proto = info.argument(1).asObject();
-    } else if (!info.argument(1).isNull()) {
-        throw std::runtime_error("Object prototype may only be an Object or null");
+    if (!Ops::isObject(target)) return target;
+    if (!Ops::setPrototypeOf(target.asObject(), proto.isNull() ? nullptr : proto.asObject())) {
+        throw JSError("TypeError", target.asObject()->isExtensible() ? "Cyclic or immutable prototype"
+                                                                     : "The object is not extensible");
     }
-    
-    obj->setPrototype(proto);
-    return info.argument(0);
+    return target;
 }
 
 // Object.getOwnPropertyNames(obj)
-Runtime::Value ObjectBuiltin::getOwnPropertyNames(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::object(Runtime::collectable(new Runtime::Array({})));
-    }
-    
-    Runtime::Object* obj = info.argument(0).asObject();
-    std::vector<std::string> names = obj->ownStringKeys();
-    
-    std::vector<Runtime::Value> result;
-    for (const auto& name : names) {
-        result.push_back(Runtime::Value::string(Runtime::collectable(new Runtime::String(name))));
-    }
-    
-    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
+Value ObjectBuiltin::getOwnPropertyNames(const FunctionCallInfo& info) {
+    return arrayOf(keyValues(toObject(info.argument(0)), false));
 }
 
 // Object.getOwnPropertySymbols(obj): Lit reads it for every element class
-Runtime::Value ObjectBuiltin::getOwnPropertySymbols(const Runtime::FunctionCallInfo& info) {
-    const Runtime::Value target = info.argument(0);
-    if (target.isNullOrUndefined()) throw Runtime::JSError("TypeError", "Cannot convert undefined or null to object");
-    std::vector<Runtime::Value> result;
-    if (target.isObject()) {
-        for (uint32_t id : target.asObject()->ownSymbolKeys()) result.push_back(Runtime::Value::symbol(id));
-    }
-    return Runtime::Value::object(Runtime::collectable(new Runtime::Array(std::move(result))));
+Value ObjectBuiltin::getOwnPropertySymbols(const FunctionCallInfo& info) {
+    return arrayOf(keyValues(toObject(info.argument(0)), true));
 }
 
 // Object.getOwnPropertyDescriptor(obj, prop)
-Runtime::Value ObjectBuiltin::getOwnPropertyDescriptor(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 2 || !info.argument(0).isObject()) {
-        return Runtime::Value::undefined();
+Value ObjectBuiltin::getOwnPropertyDescriptor(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    requireObjectCoercible(target);
+    return Ops::fromPropertyDescriptor(ownPropertyOf(target, Ops::toPropertyKey(info.argument(1))));
+}
+
+// Object.getOwnPropertyDescriptors(obj)
+Value ObjectBuiltin::getOwnPropertyDescriptors(const FunctionCallInfo& info) {
+    Object* object = toObject(info.argument(0));
+    Object* result = Ops::newObject();
+    for (const std::string& key : Ops::ownPropertyKeys(object)) {
+        const auto own = Ops::getOwnProperty(object, key);
+        if (own) result->set(key, Ops::fromPropertyDescriptor(own));
     }
-    
-    Runtime::Object* obj = info.argument(0).asObject();
-    // A symbol key is stored under its reserved name, not its description
-    std::string key = info.argument(1).isSymbol() ? Runtime::symbolPropertyKey(info.argument(1).asSymbol())
-                                                  : info.argument(1).toString();
-    
-    auto desc = obj->describeOwnProperty(key);
-    if (!desc) {
-        return Runtime::Value::undefined();
-    }
-    
-    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
-    if (desc->isAccessorDescriptor()) {
-        result->set("get", desc->getter);
-        result->set("set", desc->setter);
-    } else {
-        result->set("value", desc->value);
-        result->set("writable", Runtime::Value::boolean(desc->isWritable()));
-    }
-    result->set("enumerable", Runtime::Value::boolean(desc->isEnumerable()));
-    result->set("configurable", Runtime::Value::boolean(desc->isConfigurable()));
-    
-    return Runtime::Value::object(result);
+    return Value::object(result);
 }
 
 // Object.defineProperty(obj, prop, descriptor)
-Runtime::Value ObjectBuiltin::defineProperty(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 3 || !info.argument(0).isObject()) {
-        return info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
-    }
-    
-    Runtime::Object* obj = info.argument(0).asObject();
-    // A symbol key is stored under its reserved name, not its description
-    std::string key = info.argument(1).isSymbol() ? Runtime::symbolPropertyKey(info.argument(1).asSymbol())
-                                                  : info.argument(1).toString();
-    
-    if (!info.argument(2).isObject()) {
-        throw Runtime::JSError("TypeError", "Property description must be an object: " + info.argument(2).toString());
-    }
-
-    Runtime::Object* descObj = info.argument(2).asObject();
-    const bool hasGet = descObj->has("get");
-    const bool hasSet = descObj->has("set");
-    const bool hasValue = descObj->has("value");
-    const bool hasWritable = descObj->has("writable");
-    if ((hasGet || hasSet) && (hasValue || hasWritable)) {
-        throw Runtime::JSError("TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute");
-    }
-
-    // Fields the descriptor leaves out keep the property's current values;
-    // for a new property they default to undefined and false
-    Runtime::PropertyDescriptor desc;
-    desc.attributes = Runtime::PropertyAttribute::None;
-    if (auto current = obj->describeOwnProperty(key)) desc = *current;
-
-    auto accessorField = [descObj](const char* name) {
-        const Runtime::Value fn = descObj->get(name);
-        if (!fn.isUndefined() && !(fn.isObject() && fn.asObject()->isFunction())) {
-            throw Runtime::JSError("TypeError", std::string(name == std::string("get") ? "Getter" : "Setter") +
-                                   " must be a function: " + fn.toString());
-        }
-        return fn;
-    };
-    if (hasGet || hasSet) {
-        if (!desc.isAccessorDescriptor()) desc.value = Runtime::Value::undefined();
-        if (hasGet) desc.getter = accessorField("get");
-        if (hasSet) desc.setter = accessorField("set");
-        desc.attributes = desc.attributes & ~Runtime::PropertyAttribute::Writable;
-    } else if (hasValue || hasWritable) {
-        desc.getter = Runtime::Value::undefined();
-        desc.setter = Runtime::Value::undefined();
-        if (hasValue) desc.value = descObj->get("value");
-    }
-
-    auto applyFlag = [&](bool present, const char* name, Runtime::PropertyAttribute flag) {
-        if (!present) return;
-        desc.attributes = descObj->get(name).toBoolean() ? (desc.attributes | flag) : (desc.attributes & ~flag);
-    };
-    applyFlag(hasWritable, "writable", Runtime::PropertyAttribute::Writable);
-    applyFlag(descObj->has("enumerable"), "enumerable", Runtime::PropertyAttribute::Enumerable);
-    applyFlag(descObj->has("configurable"), "configurable", Runtime::PropertyAttribute::Configurable);
-
-    // An array keeps its elements and length outside the named properties: a
-    // change that leaves an element an ordinary one is made there
-    if (obj->isArray() && !desc.isAccessorDescriptor() && !obj->getOwnPropertyDescriptor(key)) {
-        if (key == "length") {
-            if (hasValue) {
-                const double length = desc.value.toNumber();
-                if (length < 0 || length > 4294967295.0 || length != std::floor(length)) {
-                    throw Runtime::JSError("RangeError", "Invalid array length");
-                }
-                obj->setLength(static_cast<size_t>(length));
-            }
-            return info.argument(0);
-        }
-        const bool element = !key.empty() && key.size() < 10 && (key.size() == 1 || key[0] != '0') &&
-                             std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; });
-        if (element && desc.attributes == Runtime::PropertyAttribute::Default) {
-            obj->set(static_cast<uint32_t>(std::stoul(key)), desc.value);
-            return info.argument(0);
-        }
-    }
-    obj->defineProperty(key, desc);
-    
-    return info.argument(0);
+Value ObjectBuiltin::defineProperty(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    if (!Ops::isObject(target)) throw JSError("TypeError", "Object.defineProperty called on non-object");
+    const std::string key = Ops::toPropertyKey(info.argument(1));
+    Ops::definePropertyOrThrow(target.asObject(), key, Ops::toPropertyDescriptor(info.argument(2)));
+    return target;
 }
 
 // Object.defineProperties(obj, props)
-Runtime::Value ObjectBuiltin::defineProperties(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 2 || !info.argument(0).isObject() || !info.argument(1).isObject()) {
-        return info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
-    }
-    
-    Runtime::Object* props = info.argument(1).asObject();
-    
-    std::vector<std::string> keys = props->keys();
-    for (const auto& key : keys) {
-        std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::string(Runtime::collectable(new Runtime::String(key))), props->get(key)};
-        Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
-        defineProperty(subInfo);
-    }
-    for (uint32_t id : props->enumerableSymbolKeys()) {
-        std::vector<Runtime::Value> subArgs = {info.argument(0), Runtime::Value::symbol(id),
-                                               props->get(Runtime::symbolPropertyKey(id))};
-        Runtime::FunctionCallInfo subInfo(info.context(), Runtime::Value::undefined(), subArgs);
-        defineProperty(subInfo);
-    }
-    
-    return info.argument(0);
+Value ObjectBuiltin::defineProperties(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    if (!Ops::isObject(target)) throw JSError("TypeError", "Object.defineProperties called on non-object");
+    definePropertiesOn(target.asObject(), info.argument(1));
+    return target;
 }
 
 // Object.is(value1, value2)
-Runtime::Value ObjectBuiltin::is(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 2) {
-        return Runtime::Value::boolean(info.argumentCount() == 0);
-    }
-    
-    Runtime::Value val1 = info.argument(0);
-    Runtime::Value val2 = info.argument(1);
-    
-    // Object.is uses SameValue algorithm (handles NaN and -0)
-    if (val1.isNumber() && val2.isNumber()) {
-        double n1 = val1.asNumber();
-        double n2 = val2.asNumber();
-        
-        // Handle NaN
-        if (std::isnan(n1) && std::isnan(n2)) {
-            return Runtime::Value::boolean(true);
-        }
-        
-        // Handle +0/-0
-        if (n1 == 0 && n2 == 0) {
-            return Runtime::Value::boolean(
-                (1.0 / n1 > 0) == (1.0 / n2 > 0)
-            );
-        }
-        
-        return Runtime::Value::boolean(n1 == n2);
-    }
-    
-    return Runtime::Value::boolean(val1.strictEquals(val2));
+Value ObjectBuiltin::is(const FunctionCallInfo& info) {
+    return Value::boolean(Ops::sameValue(info.argument(0), info.argument(1)));
 }
 
-// Object.fromEntries(iterable) - ES2019
-Runtime::Value ObjectBuiltin::fromEntries(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 1) {
-        throw std::runtime_error("Object.fromEntries requires an iterable");
-    }
-    
-    // OrdinaryObjectCreate(%Object.prototype%) (ES2024 §20.1.2.7)
-    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
-    if (Runtime::VM* vm = Runtime::VM::current()) result->setPrototype(vm->intrinsic(Runtime::VM::Intrinsic::Object));
-    Runtime::Value iterable = info.argument(0);
-    
-    if (!iterable.isObject()) {
-        return Runtime::Value::object(result);
-    }
-    
-    Runtime::Array* arr = dynamic_cast<Runtime::Array*>(iterable.asObject());
-    if (arr) {
-        for (size_t i = 0; i < arr->length(); i++) {
-            Runtime::Value entry = arr->at(i);
-            if (entry.isObject()) {
-                Runtime::Array* pair = dynamic_cast<Runtime::Array*>(entry.asObject());
-                if (pair && pair->length() >= 2) {
-                    std::string key = pair->at(0).toString();
-                    Runtime::Value value = pair->at(1);
-                    result->set(key, value);
-                }
-            }
+// Object.fromEntries(iterable)
+Value ObjectBuiltin::fromEntries(const FunctionCallInfo& info) {
+    requireObjectCoercible(info.argument(0));
+    VM& vm = runningVM();
+    Object* result = Ops::newObject();
+    vm.forOf(info.argument(0), [&](const Value& entry) {
+        if (!Ops::isObject(entry)) {
+            throw JSError("TypeError", "Iterator value " + (entry.isSymbol() ? std::string("Symbol()") : entry.toString()) +
+                                           " is not an entry object");
         }
-    }
-    
-    return Runtime::Value::object(result);
+        const Value key = elementOf(vm, entry, 0);
+        const Value value = elementOf(vm, entry, 1);
+        Ops::createDataProperty(result, Ops::toPropertyKey(key), value);
+        return true;
+    });
+    return Value::object(result);
 }
 
-// Object.hasOwn(obj, prop) - ES2022
-Runtime::Value ObjectBuiltin::hasOwn(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 2) {
-        return Runtime::Value::boolean(false);
-    }
-    
-    Runtime::Value objVal = info.argument(0);
-    Runtime::Value keyVal = info.argument(1);
-    
-    if (!objVal.isObject()) {
-        // For primitives, return false
-        return Runtime::Value::boolean(false);
-    }
-    
-    return Runtime::Value::boolean(hasOwnKey(objVal.asObject(), objectKey(keyVal)));
+// Object.hasOwn(obj, prop)
+Value ObjectBuiltin::hasOwn(const FunctionCallInfo& info) {
+    const Value target = info.argument(0);
+    requireObjectCoercible(target);
+    return Value::boolean(ownPropertyOf(target, Ops::toPropertyKey(info.argument(1))).has_value());
 }
 
-// Object.groupBy(items, callback) - ES2024
-Runtime::Value ObjectBuiltin::groupBy(const Runtime::FunctionCallInfo& info) {
-    if (info.argumentCount() < 2) {
-        throw std::runtime_error("Object.groupBy requires items and callback");
-    }
-    
-    Runtime::Value items = info.argument(0);
-    if (!items.isObject()) {
-        throw std::runtime_error("First argument must be iterable");
-    }
-    
-    Runtime::Value callbackVal = info.argument(1);
-    if (!callbackVal.isObject() || !callbackVal.asObject()->isCallable()) {
-        throw std::runtime_error("Second argument must be a function");
-    }
-    
-    Runtime::Function* callback = dynamic_cast<Runtime::Function*>(callbackVal.asObject());
-    if (!callback) {
-        throw std::runtime_error("Second argument must be a function");
-    }
-    
-    Runtime::Object* result = Runtime::collectable(new Runtime::Object());
-    
-    Runtime::Array* arr = dynamic_cast<Runtime::Array*>(items.asObject());
-    if (arr) {
-        for (size_t i = 0; i < arr->length(); i++) {
-            Runtime::Value item = arr->at(i);
-            
-            // Call callback(item, index)
-            std::vector<Runtime::Value> args = {item, Runtime::Value::number(static_cast<double>(i))};
-            Runtime::FunctionCallInfo callInfo(info.context(), Runtime::Value::undefined(), args);
-            Runtime::Value keyVal = invokeCallback(callback, callInfo);
-            std::string key = keyVal.toString();
-            
-            // Get or create group array
-            Runtime::Value groupVal = result->get(key);
-            Runtime::Array* group;
-            if (!groupVal.isObject()) {
-                group = Runtime::collectable(new Runtime::Array());
-                result->set(key, Runtime::Value::object(group));
-            } else {
-                group = dynamic_cast<Runtime::Array*>(groupVal.asObject());
-            }
-            
-            if (group) {
-                group->push(item);
-            }
+// Object.groupBy(items, callback)
+Value ObjectBuiltin::groupBy(const FunctionCallInfo& info) {
+    requireObjectCoercible(info.argument(0));
+    const Value callback = info.argument(1);
+    if (!Ops::isCallable(callback)) throw JSError("TypeError", "The callback of Object.groupBy is not a function");
+    VM& vm = runningVM();
+    auto* fn = static_cast<Function*>(callback.asObject());
+    auto* result = new Object();
+    std::unordered_map<std::string, Array*> groups;
+    double index = 0;
+    vm.forOf(info.argument(0), [&](const Value& item) {
+        const std::string key =
+            Ops::toPropertyKey(vm.executeCallback(fn, Value::undefined(), {item, Value::number(index++)}));
+        Array*& group = groups[key];
+        if (!group) {
+            group = new Array();
+            result->set(key, Value::object(group));
         }
-    }
-    
-    return Runtime::Value::object(result);
+        group->push(item);
+        return true;
+    });
+    return Value::object(result);
 }
 
 // Object.prototype.hasOwnProperty(prop)
-Runtime::Value ObjectBuiltin::hasOwnProperty(const Runtime::FunctionCallInfo& info) {
-    Runtime::Value thisVal = info.thisValue();
-    if (!thisVal.isObject() || info.argumentCount() < 1) {
-        return Runtime::Value::boolean(false);
-    }
-    
-    return Runtime::Value::boolean(hasOwnKey(thisVal.asObject(), objectKey(info.argument(0))));
+Value ObjectBuiltin::hasOwnProperty(const FunctionCallInfo& info) {
+    const std::string key = Ops::toPropertyKey(info.argument(0));
+    return Value::boolean(ownPropertyOf(info.thisValue(), key).has_value());
 }
 
 // Object.prototype.isPrototypeOf(obj)
-Runtime::Value ObjectBuiltin::isPrototypeOf(const Runtime::FunctionCallInfo& info) {
-    Runtime::Value thisVal = info.thisValue();
-    if (!thisVal.isObject() || info.argumentCount() < 1 || !info.argument(0).isObject()) {
-        return Runtime::Value::boolean(false);
+Value ObjectBuiltin::isPrototypeOf(const FunctionCallInfo& info) {
+    const Value value = info.argument(0);
+    if (!Ops::isObject(value)) return Value::boolean(false);
+    const Value self = info.thisValue();
+    requireObjectCoercible(self);
+    if (!Ops::isObject(self)) return Value::boolean(false);
+    for (Object* o = Ops::getPrototypeOf(value.asObject()); o; o = Ops::getPrototypeOf(o)) {
+        if (o == self.asObject()) return Value::boolean(true);
     }
-    
-    Runtime::Object* proto = thisVal.asObject();
-    Runtime::Object* obj = info.argument(0).asObject();
-    
-    for (Runtime::Object* current = prototypeOf(obj); current != nullptr; current = prototypeOf(current)) {
-        if (current == proto) return Runtime::Value::boolean(true);
-    }
-
-    return Runtime::Value::boolean(false);
+    return Value::boolean(false);
 }
 
 // Object.prototype.propertyIsEnumerable(prop)
-Runtime::Value ObjectBuiltin::propertyIsEnumerable(const Runtime::FunctionCallInfo& info) {
-    Runtime::Value thisVal = info.thisValue();
-    if (!thisVal.isObject() || info.argumentCount() < 1) {
-        return Runtime::Value::boolean(false);
-    }
-    
-    Runtime::Object* obj = thisVal.asObject();
-    std::string key = objectKey(info.argument(0));
-    
-    auto desc = obj->describeOwnProperty(key);
-    if (!desc) {
-        return Runtime::Value::boolean(false);
-    }
-    
-    return Runtime::Value::boolean(desc->isEnumerable());
+Value ObjectBuiltin::propertyIsEnumerable(const FunctionCallInfo& info) {
+    const std::string key = Ops::toPropertyKey(info.argument(0));
+    const auto own = ownPropertyOf(info.thisValue(), key);
+    return Value::boolean(own && own->isEnumerable());
 }
 
 // Object.prototype.toString()
-Runtime::Value ObjectBuiltin::toString(const Runtime::FunctionCallInfo& info) {
-    Runtime::Value thisVal = info.thisValue();
-    
-    if (thisVal.isNull()) {
-        return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object Null]")));
-    }
-    if (thisVal.isUndefined()) {
-        return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object Undefined]")));
-    }
-    if (!thisVal.isObject()) {
-        const char* primitive = thisVal.isString() ? "String" : thisVal.isNumber() ? "Number"
-                              : thisVal.isBoolean() ? "Boolean" : thisVal.isSymbol() ? "Symbol" : "Object";
-        return Runtime::Value::string(Runtime::collectable(new Runtime::String(std::string("[object ") + primitive + "]")));
-    }
+Value ObjectBuiltin::toString(const FunctionCallInfo& info) {
+    const Value self = info.thisValue();
+    if (self.isUndefined()) return makeString("[object Undefined]");
+    if (self.isNull()) return makeString("[object Null]");
 
-    Runtime::Object* obj = thisVal.asObject();
-    std::string tag = "Object";
-
-    // Symbol.toStringTag wins over the built-in kind (Map, Set, Promise, ...)
-    if (Runtime::VM* vm = Runtime::VM::current()) {
-        const Runtime::Value custom = vm->getMember(
-            thisVal, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag));
-        if (custom.isString()) {
-            return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object " + custom.toString() + "]")));
+    const char* tag = "Object";
+    if (!Ops::isObject(self)) {
+        if (self.isString()) tag = "String";
+        else if (self.isNumber()) tag = "Number";
+        else if (self.isBoolean()) tag = "Boolean";
+    } else if (Ops::isArray(self)) {
+        tag = "Array";
+    } else {
+        Object* object = self.asObject();
+        if (object->isArguments()) tag = "Arguments";
+        switch (object->objectType()) {
+            case Runtime::ObjectType::Function:
+            case Runtime::ObjectType::BoundFunction: tag = "Function"; break;
+            case Runtime::ObjectType::Arguments: tag = "Arguments"; break;
+            case Runtime::ObjectType::Date: tag = "Date"; break;
+            case Runtime::ObjectType::RegExp: tag = "RegExp"; break;
+            case Runtime::ObjectType::Error: tag = "Error"; break;
+            case Runtime::ObjectType::String: tag = "String"; break;
+            case Runtime::ObjectType::Proxy: break;
+            default:
+                if (dynamic_cast<NumberObject*>(object)) tag = "Number";
+                else if (dynamic_cast<BooleanObject*>(object)) tag = "Boolean";
+                else if (dynamic_cast<DateObject*>(object)) tag = "Date";
+                break;
         }
     }
 
-    switch (obj->objectType()) {
-        case Runtime::ObjectType::Array: tag = "Array"; break;
-        case Runtime::ObjectType::Function: tag = "Function"; break;
-        case Runtime::ObjectType::Date: tag = "Date"; break;
-        case Runtime::ObjectType::RegExp: tag = "RegExp"; break;
-        case Runtime::ObjectType::Error: tag = "Error"; break;
-        case Runtime::ObjectType::Map: tag = "Map"; break;
-        case Runtime::ObjectType::Set: tag = "Set"; break;
-        case Runtime::ObjectType::Promise: tag = "Promise"; break;
-        default:
-            // The wrappers Object(5), Object(true) and new String("x") (§20.1.3.6 step 14)
-            if (dynamic_cast<NumberObject*>(obj)) tag = "Number";
-            else if (dynamic_cast<BooleanObject*>(obj)) tag = "Boolean";
-            else if (dynamic_cast<Runtime::String*>(obj)) tag = "String";
-            break;
-    }
-    
-    return Runtime::Value::string(Runtime::collectable(new Runtime::String("[object " + tag + "]")));
+    // Symbol.toStringTag names the other kinds (Map, Promise, ...)
+    static const std::string toStringTag = Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag);
+    const Value custom = runningVM().getMember(self, toStringTag);
+    return makeString("[object " + (custom.isString() ? custom.toString() : std::string(tag)) + "]");
+}
+
+// Object.prototype.toLocaleString(): this.toString()
+Value ObjectBuiltin::toLocaleString(const FunctionCallInfo& info) {
+    VM& vm = runningVM();
+    const Value method = vm.getMember(info.thisValue(), "toString");
+    if (!Ops::isCallable(method)) throw JSError("TypeError", "toString is not a function");
+    return vm.executeCallback(static_cast<Function*>(method.asObject()), info.thisValue(), {});
 }
 
 // Object.prototype.valueOf()
-Runtime::Value ObjectBuiltin::valueOf(const Runtime::FunctionCallInfo& info) {
-    return info.thisValue();
+Value ObjectBuiltin::valueOf(const FunctionCallInfo& info) {
+    return Ops::toObject(info.thisValue());
 }
 
+namespace {
+
+// Object.prototype.__proto__ (B.2.2.1)
+Value getProto(const FunctionCallInfo& info) {
+    const Value self = info.thisValue();
+    requireObjectCoercible(self);
+    Object* proto = Ops::isObject(self) ? Ops::getPrototypeOf(self.asObject()) : runningVM().primitivePrototypeOf(self);
+    return proto ? Value::object(proto) : Value::null();
+}
+
+Value setProto(const FunctionCallInfo& info) {
+    const Value self = info.thisValue();
+    const Value proto = info.argument(0);
+    requireObjectCoercible(self);
+    if (!Ops::isObject(self) || !(Ops::isObject(proto) || proto.isNull())) return Value::undefined();
+    if (!Ops::setPrototypeOf(self.asObject(), proto.isNull() ? nullptr : proto.asObject())) {
+        throw JSError("TypeError", "Cannot set the prototype: it is cyclic, or the object is not extensible");
+    }
+    return Value::undefined();
+}
+
+// __defineGetter__, __defineSetter__ (B.2.2.2, B.2.2.3)
+Value defineAccessor(const FunctionCallInfo& info, bool getter) {
+    Object* object = toObject(info.thisValue());
+    if (!Ops::isCallable(info.argument(1))) {
+        throw JSError("TypeError", std::string("Object.prototype.") + (getter ? "__defineGetter__" : "__defineSetter__") +
+                                       ": the second argument is not a function");
+    }
+    Ops::DescriptorFields fields;
+    (getter ? fields.getter : fields.setter) = info.argument(1);
+    (getter ? fields.hasGet : fields.hasSet) = true;
+    fields.hasEnumerable = fields.enumerable = true;
+    fields.hasConfigurable = fields.configurable = true;
+    Ops::definePropertyOrThrow(object, Ops::toPropertyKey(info.argument(0)), fields);
+    return Value::undefined();
+}
+
+// __lookupGetter__, __lookupSetter__ (B.2.2.4, B.2.2.5)
+Value lookupAccessor(const FunctionCallInfo& info, bool getter) {
+    Object* object = toObject(info.thisValue());
+    const std::string key = Ops::toPropertyKey(info.argument(0));
+    for (Object* o = object; o; o = Ops::getPrototypeOf(o)) {
+        const auto own = Ops::getOwnProperty(o, key);
+        if (!own) continue;
+        if (!own->isAccessorDescriptor()) return Value::undefined();
+        return getter ? own->getter : own->setter;
+    }
+    return Value::undefined();
+}
+
+} // namespace
+
 // Create Object constructor
-Runtime::Object* ObjectBuiltin::createObjectConstructor(Runtime::Context*) {
-    Runtime::Object* objConstructor = new Runtime::Object();
-    
-    // Static methods
-    objConstructor->set("keys", Runtime::Value::object(new Runtime::Function("keys", keys, 1)));
-    objConstructor->set("values", Runtime::Value::object(new Runtime::Function("values", values, 1)));
-    objConstructor->set("entries", Runtime::Value::object(new Runtime::Function("entries", entries, 1)));
-    objConstructor->set("assign", Runtime::Value::object(new Runtime::Function("assign", assign, 2)));
-    objConstructor->set("freeze", Runtime::Value::object(new Runtime::Function("freeze", freeze, 1)));
-    objConstructor->set("seal", Runtime::Value::object(new Runtime::Function("seal", seal, 1)));
-    objConstructor->set("isFrozen", Runtime::Value::object(new Runtime::Function("isFrozen", isFrozen, 1)));
-    // Object.isExtensible / preventExtensions: a primitive is not extensible
-    // and is returned as it is (Vue's reactivity checks every object it wraps)
-    objConstructor->set("isExtensible", Runtime::Value::object(new Runtime::Function("isExtensible",
-        [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            const Runtime::Value target = info.argument(0);
-            return Runtime::Value::boolean(target.isObject() && !target.isBigInt() && target.asObject()->isExtensible());
-        }, 1)));
-    objConstructor->set("preventExtensions", Runtime::Value::object(new Runtime::Function("preventExtensions",
-        [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            const Runtime::Value target = info.argument(0);
-            if (target.isObject() && !target.isBigInt()) {
-                target.asObject()->storeLazyPrototype();
-                target.asObject()->preventExtensions();
-            }
-            return target;
-        }, 1)));
-    objConstructor->set("isSealed", Runtime::Value::object(new Runtime::Function("isSealed", isSealed, 1)));
-    objConstructor->set("create", Runtime::Value::object(new Runtime::Function("create", create, 2)));
-    objConstructor->set("getPrototypeOf", Runtime::Value::object(new Runtime::Function("getPrototypeOf", getPrototypeOf, 1)));
-    objConstructor->set("setPrototypeOf", Runtime::Value::object(new Runtime::Function("setPrototypeOf", setPrototypeOf, 2)));
-    objConstructor->set("getOwnPropertyNames", Runtime::Value::object(new Runtime::Function("getOwnPropertyNames", getOwnPropertyNames, 1)));
-    objConstructor->set("getOwnPropertySymbols", Runtime::Value::object(new Runtime::Function("getOwnPropertySymbols", getOwnPropertySymbols, 1)));
-    objConstructor->set("getOwnPropertyDescriptor", Runtime::Value::object(new Runtime::Function("getOwnPropertyDescriptor", getOwnPropertyDescriptor, 2)));
-    objConstructor->set("defineProperty", Runtime::Value::object(new Runtime::Function("defineProperty", defineProperty, 3)));
-    objConstructor->set("defineProperties", Runtime::Value::object(new Runtime::Function("defineProperties", defineProperties, 2)));
-    objConstructor->set("is", Runtime::Value::object(new Runtime::Function("is", is, 2)));
-    
-    // ES2019+
-    objConstructor->set("fromEntries", Runtime::Value::object(new Runtime::Function("fromEntries", fromEntries, 1)));
-    
-    // ES2022+
-    objConstructor->set("hasOwn", Runtime::Value::object(new Runtime::Function("hasOwn", hasOwn, 2)));
-    
-    // ES2024
-    objConstructor->set("groupBy", Runtime::Value::object(new Runtime::Function("groupBy", groupBy, 2)));
-    
-    return objConstructor;
+Object* ObjectBuiltin::createObjectConstructor(Runtime::Context*) {
+    auto* constructor = new Object();
+    const auto method = [constructor](const char* name, Runtime::BuiltinFn fn, size_t arity) {
+        defineMethod(constructor, name, std::move(fn), arity);
+    };
+    method("assign", assign, 2);
+    method("getOwnPropertyDescriptor", getOwnPropertyDescriptor, 2);
+    method("getOwnPropertyDescriptors", getOwnPropertyDescriptors, 1);
+    method("getOwnPropertyNames", getOwnPropertyNames, 1);
+    method("getOwnPropertySymbols", getOwnPropertySymbols, 1);
+    method("hasOwn", hasOwn, 2);
+    method("is", is, 2);
+    method("preventExtensions", preventExtensions, 1);
+    method("seal", seal, 1);
+    method("create", create, 2);
+    method("defineProperties", defineProperties, 2);
+    method("defineProperty", defineProperty, 3);
+    method("freeze", freeze, 1);
+    method("getPrototypeOf", getPrototypeOf, 1);
+    method("setPrototypeOf", setPrototypeOf, 2);
+    method("isExtensible", isExtensible, 1);
+    method("isFrozen", isFrozen, 1);
+    method("isSealed", isSealed, 1);
+    method("keys", keys, 1);
+    method("entries", entries, 1);
+    method("fromEntries", fromEntries, 1);
+    method("values", values, 1);
+    method("groupBy", groupBy, 2);
+    return constructor;
 }
 
 // Create Object prototype
-Runtime::Object* ObjectBuiltin::createObjectPrototype(Runtime::Context*) {
-    Runtime::Object* prototype = new Runtime::Object();
-    
-    prototype->set("hasOwnProperty", Runtime::Value::object(new Runtime::Function("hasOwnProperty", hasOwnProperty, 1)));
-    prototype->set("isPrototypeOf", Runtime::Value::object(new Runtime::Function("isPrototypeOf", isPrototypeOf, 1)));
-    prototype->set("propertyIsEnumerable", Runtime::Value::object(new Runtime::Function("propertyIsEnumerable", propertyIsEnumerable, 1)));
-    prototype->set("toString", Runtime::Value::object(new Runtime::Function("toString", toString, 0)));
-    prototype->set("valueOf", Runtime::Value::object(new Runtime::Function("valueOf", valueOf, 0)));
-    
+Object* ObjectBuiltin::createObjectPrototype(Runtime::Context*) {
+    auto* prototype = new Object();
+    defineMethod(prototype, "__defineGetter__", [](const FunctionCallInfo& info) { return defineAccessor(info, true); }, 2);
+    defineMethod(prototype, "__defineSetter__", [](const FunctionCallInfo& info) { return defineAccessor(info, false); }, 2);
+    defineMethod(prototype, "hasOwnProperty", hasOwnProperty, 1);
+    defineMethod(prototype, "__lookupGetter__", [](const FunctionCallInfo& info) { return lookupAccessor(info, true); }, 1);
+    defineMethod(prototype, "__lookupSetter__", [](const FunctionCallInfo& info) { return lookupAccessor(info, false); }, 1);
+    defineMethod(prototype, "isPrototypeOf", isPrototypeOf, 1);
+    defineMethod(prototype, "propertyIsEnumerable", propertyIsEnumerable, 1);
+    defineMethod(prototype, "toString", toString, 0);
+    defineMethod(prototype, "valueOf", valueOf, 0);
+    defineMethod(prototype, "toLocaleString", toLocaleString, 0);
+
+    PropertyDescriptor proto;
+    auto* getter = new Function("get __proto__", getProto, 0);
+    auto* setter = new Function("set __proto__", setProto, 1);
+    getter->setMethod();
+    setter->setMethod();
+    proto.getter = Value::object(getter);
+    proto.setter = Value::object(setter);
+    proto.attributes = Runtime::PropertyAttribute::Configurable;
+    prototype->defineProperty("__proto__", proto);
     return prototype;
 }
 

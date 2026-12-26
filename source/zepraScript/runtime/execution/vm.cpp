@@ -13,6 +13,7 @@
 #include <cstdio>
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include "runtime/objects/proxy.hpp"
 #include "runtime/async/async_function.hpp"
 #include "runtime/execution/global_object.hpp"
@@ -96,26 +97,26 @@ namespace {
 
 // An element key that is an array index: an integral number, or a canonical
 // numeric string such as "3" (for-in yields strings), below 2^32 - 1.
-bool toArrayIndex(const Value& key, uint32_t& index) {
+bool stringToArrayIndex(const std::string& s, uint32_t& index) {
+    if (s.empty() || s.size() > 10 || (s.size() > 1 && s[0] == '0')) return false;
+    uint64_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+    }
+    if (v > 4294967294ULL) return false;
+    index = static_cast<uint32_t>(v);
+    return true;
+}
+
+[[gnu::always_inline]] inline bool toArrayIndex(const Value& key, uint32_t& index) {
     if (key.isNumber()) {
         double d = key.asNumber();
         if (!(d >= 0.0) || d > 4294967294.0 || d != std::floor(d)) return false;
         index = static_cast<uint32_t>(d);
         return true;
     }
-    if (key.isString()) {
-        const std::string& s = static_cast<String*>(key.asObject())->value();
-        if (s.empty() || s.size() > 10 || (s.size() > 1 && s[0] == '0')) return false;
-        uint64_t v = 0;
-        for (char c : s) {
-            if (c < '0' || c > '9') return false;
-            v = v * 10 + static_cast<uint64_t>(c - '0');
-        }
-        if (v > 4294967294ULL) return false;
-        index = static_cast<uint32_t>(v);
-        return true;
-    }
-    return false;
+    return key.isString() && stringToArrayIndex(static_cast<String*>(key.asObject())->value(), index);
 }
 
 bool isNullish(const Value& value) {
@@ -172,20 +173,6 @@ Function* thisFunction(const FunctionCallInfo& info, const char* method) {
     return static_cast<Function*>(fn.asObject());
 }
 
-// Arguments for apply(): an array, an array-like object, or nothing
-std::vector<Value> argumentList(const Value& list) {
-    if (list.isNull() || list.isUndefined()) return {};
-    if (!list.isObject()) {
-        throw std::runtime_error("CreateListFromArrayLike called on non-object");
-    }
-    Object* obj = list.asObject();
-    if (auto* array = dynamic_cast<Array*>(obj)) return array->elements();
-    double length = obj->get("length").toNumber();
-    std::vector<Value> args;
-    for (uint32_t i = 0; i < length && i < 65536; i++) args.push_back(obj->get(i));
-    return args;
-}
-
 // A function's name; one stored under a symbol is called "[Symbol.iterator]"
 // (SetFunctionName), not by the reserved key
 std::string functionName(const Function* fn) {
@@ -195,6 +182,48 @@ std::string functionName(const Function* fn) {
     const auto id = static_cast<uint32_t>(std::strtoul(name.c_str() + prefix.size(), nullptr, 10));
     const auto description = symbolDescription(id);
     return description ? "[" + *description + "]" : "";
+}
+
+// SetFunctionName (10.2.9) for a method whose key was computed at run time
+void nameMember(Function* fn, const Value& key, std::string name, uint8_t flags) {
+    if (key.isSymbol()) {
+        const auto description = symbolDescription(key.asSymbol());
+        name = description ? "[" + *description + "]" : "";
+    }
+    if (flags & Zepra::Bytecode::MEMBER_GETTER) name = "get " + name;
+    if (flags & Zepra::Bytecode::MEMBER_SETTER) name = "set " + name;
+    if (name.empty() || fn->hasOwnProperty("name")) return;
+    PropertyDescriptor own;
+    own.value = Value::string(new String(name));
+    own.attributes = PropertyAttribute::Configurable;
+    fn->defineProperty("name", own);
+}
+
+// The length and name of a bound function come from the target's properties
+// (20.2.3.2), which its code answers unless they were changed
+void describeBoundFunction(Function* bound, Function* target, size_t boundCount) {
+    if (!target->ownsStoredNameAndLength() && !target->isCallableProxy() && !target->hasNullPrototype() &&
+        !target->hasOwnProperty("length") && !target->hasOwnProperty("name")) {
+        bound->setPrototype(target->prototype());
+        return;
+    }
+    VM& vm = runningVM();
+    double length = 0;
+    if (Ops::getOwnProperty(target, "length")) {
+        const Value value = vm.getMember(Value::object(target), "length");
+        if (value.isNumber() && !std::isnan(value.asNumber())) {
+            length = std::max(0.0, std::trunc(value.asNumber()) - static_cast<double>(boundCount));
+        }
+    }
+    const Value name = vm.getMember(Value::object(target), "name");
+    PropertyDescriptor own;
+    own.attributes = PropertyAttribute::Configurable;
+    own.value = Value::number(length);
+    bound->defineProperty("length", own);
+    own.value = Value::string(new String("bound " + (name.isString() ? name.toString() : std::string())));
+    bound->defineProperty("name", own);
+    if (Object* prototype = vm.prototypeOf(target)) bound->setPrototype(prototype);
+    else bound->setNullPrototype();
 }
 
 // Adds call, apply, bind and toString to a Function.prototype, which every
@@ -214,13 +243,16 @@ void populateFunctionPrototype(Object* p) {
     });
     method("apply", 2, [](const FunctionCallInfo& info) -> Value {
         Function* fn = thisFunction(info, "apply");
-        return runningVM().executeCallback(fn, info.argument(0), argumentList(info.argument(1)));
+        return runningVM().executeCallback(fn, info.argument(0), info.argument(1).isNullOrUndefined()
+            ? std::vector<Value>() : Ops::listFromArrayLike(info.argument(1)));
     });
     method("bind", 1, [](const FunctionCallInfo& info) -> Value {
         Function* fn = thisFunction(info, "bind");
         const auto& all = info.arguments();
         std::vector<Value> bound(all.size() > 1 ? all.begin() + 1 : all.end(), all.end());
-        return Value::object(fn->bind(info.argument(0), bound));
+        Function* result = fn->bind(info.argument(0), bound);
+        describeBoundFunction(result, fn, bound.size());
+        return Value::object(result);
     });
     method("toString", 0, [](const FunctionCallInfo& info) -> Value {
         Function* fn = thisFunction(info, "toString");
@@ -446,15 +478,7 @@ void VM::run() {
         if (__builtin_expect(instructionCounter_ >= LIMIT_CHECK_INTERVAL, 0)) {
             instructionCounter_ = 0;
             
-            if (resourceMonitor_) {
-                resourceMonitor_->addInstructions(LIMIT_CHECK_INTERVAL);
-                if (!resourceMonitor_->checkLimits()) {
-                    terminationRequested_ = true;
-                    reportLimitStack();
-                    throw SecurityError(SecurityError::Type::Timeout,
-                        "Execution limit exceeded");
-                }
-            }
+            checkExecutionLimit();
             
             // Between two instructions of the outermost run: every value is on
             // the VM stack or in a root. Long loops and call chains pass here.
@@ -480,6 +504,17 @@ void VM::run() {
             throwValue(makeError(tooDeep ? "RangeError" : "TypeError", message));
         }
     }
+}
+
+// After LIMIT_CHECK_INTERVAL more instructions or native calls: stops the
+// script when it is past one of its limits
+void VM::checkExecutionLimit() {
+    if (!resourceMonitor_) return;
+    resourceMonitor_->addInstructions(LIMIT_CHECK_INTERVAL);
+    if (resourceMonitor_->checkLimits()) return;
+    terminationRequested_ = true;
+    reportLimitStack();
+    throw SecurityError(SecurityError::Type::Timeout, "Execution limit exceeded");
 }
 
 // A GC safepoint inside a long task: finishes a slice of an earlier
@@ -544,20 +579,24 @@ Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
     if (exotic.isObject() && exotic.asObject()->isFunction()) {
         Value result = executeCallback(static_cast<Function*>(exotic.asObject()), value,
                                        {Value::string(collectable(new String(hint)))});
-        if (result.isObject()) throw std::runtime_error("Cannot convert object to primitive value");
+        if (Ops::isObject(result)) throw std::runtime_error("Cannot convert object to primitive value");
         return result;
     }
     bool preferString = hint[0] == 's' ||
                         (hint[0] == 'd' && dynamic_cast<Builtins::DateObject*>(value.asObject()));
     const char* first = preferString ? "toString" : "valueOf";
     const char* second = preferString ? "valueOf" : "toString";
+    bool hasEither = false;
     for (const char* name : {first, second}) {
         Value method = getProperty(value, name);
+        hasEither |= !method.isUndefined();
         if (method.isObject() && method.asObject()->isFunction()) {
             Value result = executeCallback(static_cast<Function*>(method.asObject()), value, {});
-            if (!result.isObject()) return result;
+            if (!Ops::isObject(result)) return result;
         }
     }
+    // Only a host object that inherits neither has a default form
+    if (hasEither) throw std::runtime_error("Cannot convert object to primitive value");
     if (auto* array = dynamic_cast<Array*>(value.asObject())) {
         std::string joined;
         const auto& elements = array->elements();
@@ -1134,9 +1173,9 @@ void VM::dispatch(Opcode op) {
             }
 
             // 'new' and super(): a non-object result means the new object
-            if (frame.isConstruct && !result.isObject()) {
+            if (frame.isConstruct() && !result.isObject()) {
                 result = frame.thisValue;
-            } else if (frame.isConstruct && frame.thisValue.isObject() &&
+            } else if (frame.isConstruct() && frame.thisValue.isObject() &&
                        result.asObject() != frame.thisValue.asObject()) {
                 // A parent constructor that returns an object makes it the
                 // derived constructor's this (ECMA-262 §13.3.7.1 super()):
@@ -1284,14 +1323,7 @@ void VM::dispatch(Opcode op) {
             Value value = pop();
             Value key = pop();
             Value obj = peek();
-            if (obj.isObject()) {
-                uint32_t index;
-                if (toArrayIndex(key, index)) {
-                    obj.asObject()->set(index, value);
-                } else {
-                    obj.asObject()->set(propertyKeyName(key), value);
-                }
-            }
+            if (obj.isObject()) initProperty(obj.asObject(), key, value);
             break;
         }
 
@@ -1544,46 +1576,20 @@ void VM::dispatch(Opcode op) {
             // method decides first (instanceof checks against plain objects
             // and classes with a static [Symbol.hasInstance])
             Value hasInstance = getProperty(constructorVal, symbolPropertyKey(WellKnownSymbols::HasInstance));
-            if (hasInstance.isObject() && hasInstance.asObject()->isFunction()) {
+            if (hasInstance.isObject() && hasInstance.asObject()->isFunction() &&
+                hasInstance.asObject() != ordinaryHasInstance_) {
                 Value result = executeCallback(static_cast<Function*>(hasInstance.asObject()), constructorVal,
                                                {instance});
                 push(Value::boolean(result.toBoolean()));
                 break;
             }
-            if (!hasInstance.isUndefined() && !hasInstance.isNull()) {
+            if (!hasInstance.isObject() && !hasInstance.isUndefined() && !hasInstance.isNull()) {
                 throw std::runtime_error("Symbol.hasInstance is not a function");
             }
             if (!constructorVal.asObject()->isFunction()) {
                 throw std::runtime_error("Right-hand side of 'instanceof' is not callable");
             }
-            Function* constructor = static_cast<Function*>(constructorVal.asObject());
-            while (constructor->isBound() && constructor->boundTarget()) {
-                constructor = constructor->boundTarget();
-            }
-
-            // OrdinaryHasInstance: a primitive is never an instance, and is
-            // answered before the prototype is read (`"x" instanceof f` is
-            // false even when f has no prototype object)
-            if (!instance.isObject()) {
-                push(Value::boolean(false));
-                break;
-            }
-            Object* prototype = ensurePrototypeObject(constructor);
-            if (!prototype) {
-                Value name = constructor->get("name");
-                std::string label = name.isString() && !name.toString().empty() ? name.toString() : "anonymous";
-                throw std::runtime_error("Function has non-object prototype in instanceof check (" + label + ")");
-            }
-            bool found = false;
-            if (instance.isObject()) {
-                for (Object* obj = prototypeOf(instance.asObject()); obj; obj = prototypeOf(obj)) {
-                    if (obj == prototype) {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            push(Value::boolean(found));
+            push(Value::boolean(isInstance(instance, static_cast<Function*>(constructorVal.asObject()))));
             break;
         }
 
@@ -1896,6 +1902,11 @@ void VM::dispatch(Opcode op) {
             if (source.isObject()) {
                 std::unordered_set<std::string> excluded;
                 for (const auto& key : keys) excluded.insert(propertyKeyName(key));
+                if (source.asObject()->isAnyProxy()) {
+                    Ops::copyOwnProperties(rest, source, excluded);
+                    push(Value::object(rest));
+                    break;
+                }
                 for (const auto& name : source.asObject()->keys()) {
                     if (excluded.count(name)) continue;
                     Value key = Value::string(collectable(new String(name)));
@@ -1912,7 +1923,7 @@ void VM::dispatch(Opcode op) {
 
         case Opcode::OP_NEW_TARGET: {
             const VMCallFrame& frame = currentFrame();
-            push(frame.isConstruct && frame.function ? Value::object(frame.function) : Value::undefined());
+            push(frame.newTarget ? Value::object(frame.newTarget) : Value::undefined());
             break;
         }
 
@@ -1961,6 +1972,9 @@ void VM::dispatch(Opcode op) {
             }
             desc.attributes = attributes;
             home->defineProperty(name, desc);
+            if (fn.isObject() && fn.asObject()->isFunction() && static_cast<Function*>(fn.asObject())->name().empty()) {
+                nameMember(static_cast<Function*>(fn.asObject()), key, name, flags);
+            }
             break;
         }
 
@@ -2016,11 +2030,10 @@ void VM::dispatch(Opcode op) {
                 for (uint32_t i = 0; i < str->length(); i++) {
                     setElement(target, Value::number(i), str->charAt(i));
                 }
+            } else if (source.isObject() && source.asObject()->isAnyProxy()) {
+                Ops::copyOwnProperties(target.asObject(), source, {});
             } else if (source.isObject()) {
                 Object* from = source.asObject();
-                for (uint32_t i = 0; from->isArray() && i < from->length(); i++) {
-                    setElement(target, Value::number(i), from->get(i));
-                }
                 for (const auto& name : from->keys()) {
                     Value key = Value::string(collectable(new String(name)));
                     setElement(target, key, getElement(source, key));
@@ -2111,23 +2124,9 @@ void VM::dispatch(Opcode op) {
             bool found;
             if (toArrayIndex(key, index)) {
                 found = target->has(index);
+                if (!found && inheritsIndices(target)) found = prototypeOf(target)->has(std::to_string(index));
             } else {
-                std::string name = propertyKeyName(key);
-                if (name == "prototype") target->storeLazyPrototype();
-                found = target->has(name);
-                // What arrays and functions on the chain hold without storing
-                // it: an array's length, then the built-in prototype past the
-                // last stored link ("slice" in [], "call" in Object.create(f))
-                Object* end = target;
-                for (Object* p = target; !found && p && p->objectType() != ObjectType::Proxy; p = p->prototype()) {
-                    found = name == "length" && p->isArray();
-                    end = p;
-                }
-                if (!found) {
-                    Object* builtin = end->isArray() ? intrinsic(Intrinsic::Array)
-                                    : end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
-                    found = builtin && builtin->has(name);
-                }
+                found = Ops::hasProperty(target, propertyKeyName(key));
             }
             push(Value::boolean(found));
             break;
@@ -2422,6 +2421,10 @@ Value VM::executeCallback(Function* fn, Value thisValue, const std::vector<Value
     if (!fn) {
         return Value::undefined();
     }
+    // A native loop (an endless iterator's next(), say) may never get to
+    // run()'s own check: a builtin runs no instructions, a short callback too
+    // few. Not for the host's own call: its task may not have started the clock
+    if (++nativeCalls_ % LIMIT_CHECK_INTERVAL == 0 && callDepth() > 0) [[unlikely]] checkExecutionLimit();
 
     std::vector<Value> callArgs = args;
     while (fn->isBound() && fn->boundTarget()) {
@@ -2451,13 +2454,13 @@ Value VM::executeCallback(Function* fn, Value thisValue, const std::vector<Value
         return makeGenerator(fn, thisValue, callArgs);
     }
 
-    return runCompiled(fn, thisValue, callArgs, false, safepoints);
+    return runCompiled(fn, thisValue, callArgs, nullptr, safepoints);
 }
 
 // Runs a compiled function to completion in a nested run(). As a
-// constructor (`isConstruct`) a non-object result yields `this`, which
+// constructor (it has a `newTarget`) a non-object result yields `this`, which
 // super() into a built-in parent may have replaced.
-Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& callArgs, bool isConstruct,
+Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& callArgs, Object* newTarget,
                       bool safepoints) {
     // Each nested run (a getter, a callback from a builtin or the DOM) is a
     // C++ re-entry of the interpreter; unbounded JS recursion through them
@@ -2501,7 +2504,7 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
 
     Value result;
     try {
-        enterFrame(fn, thisValue, callArgs, isConstruct, SIZE_MAX);
+        enterFrame(fn, thisValue, callArgs, newTarget, SIZE_MAX);
         run();
         if (callDepth() > savedDepth) {
             throw std::runtime_error("Script execution was terminated");
@@ -2554,10 +2557,14 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
         std::vector<Value> combined = constructor->boundArgs();
         combined.insert(combined.end(), callArgs.begin(), callArgs.end());
         callArgs = std::move(combined);
+        if (newTarget == constructor) newTarget = constructor->boundTarget();
         constructor = constructor->boundTarget();
     }
     if (!constructor->isConstructor()) {
         throw std::runtime_error(constructor->name() + " is not a constructor");
+    }
+    if (constructor->isCallableProxy()) {
+        return Proxy::from(constructor)->constructThrough(callArgs, newTarget ? newTarget : constructor);
     }
 
     auto* instance = new Object();
@@ -2570,7 +2577,7 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
     instance->setPrototype(proto ? proto : intrinsic(Intrinsic::Object));
 
     if (constructor->isCompiled() && !constructor->isBuiltin() && !constructor->isNative()) {
-        return runCompiled(constructor, Value::object(instance), callArgs, true);
+        return runCompiled(constructor, Value::object(instance), callArgs, newTarget ? newTarget : constructor);
     }
     Object* own = proto && makesItsOwnObject(constructor) ? ensurePrototypeObject(constructor) : nullptr;
     if (own) instance->setPrototype(own);
@@ -2615,7 +2622,7 @@ void VM::invoke(Function* fn, Value thisValue, std::vector<Value> args) {
         return;
     }
     jitProfiler_.recordCall(reinterpret_cast<uintptr_t>(fn));
-    enterFrame(fn, thisValue, args, false, ip_);
+    enterFrame(fn, thisValue, args, nullptr, ip_);
 }
 
 void VM::constructValue(const Value& callee, std::vector<Value> args) {
@@ -2632,6 +2639,10 @@ void VM::constructValue(const Value& callee, std::vector<Value> args) {
     if (!ctor->isConstructor()) {
         throw std::runtime_error((ctor->name().empty() ? "function" : ctor->name()) +
                                  " is not a constructor");
+    }
+    if (ctor->isCallableProxy()) {
+        push(Proxy::from(ctor)->constructThrough(args, ctor));
+        return;
     }
 
     auto* instance = new Object();
@@ -2652,7 +2663,7 @@ void VM::constructValue(const Value& callee, std::vector<Value> args) {
     if (!ctor->isCompiled()) {
         throw std::runtime_error("Function '" + ctor->name() + "' has no compiled body");
     }
-    enterFrame(ctor, Value::object(instance), args, true, ip_);
+    enterFrame(ctor, Value::object(instance), args, ctor, ip_);
 }
 
 // super(...) in a class constructor: runs the parent constructor on the
@@ -2670,6 +2681,13 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
         parent = parent->boundTarget();
     }
     if (parent->isBuiltin() || parent->isNative()) {
+        if (parent->isCallableProxy()) {
+            // Made for the derived class; what a trap returns is used as it is
+            Value result = Proxy::from(parent)->constructThrough(args, newTargetOf(thisValue, parent));
+            if (thisValue.isObject()) rebindConstructedThis(thisValue.asObject(), result.asObject());
+            push(result);
+            return;
+        }
         Value result;
         if (parent->isBuiltin()) {
             Value self = thisValue;
@@ -2696,7 +2714,20 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
     if (!parent->isCompiled()) {
         throw std::runtime_error("Function '" + parent->name() + "' has no compiled body");
     }
-    enterFrame(parent, thisValue, args, true, ip_);
+    enterFrame(parent, thisValue, args, newTargetOf(thisValue, parent), ip_);
+}
+
+// The new.target of the constructors building `thisValue`: super(...) hands on
+// that of its caller, which may be an arrow function inside the constructor
+Object* VM::newTargetOf(const Value& thisValue, Function* fallback) {
+    if (Object* running = currentFrame().newTarget) return running;
+    auto builds = [&](const VMCallFrame& frame) {
+        return frame.newTarget && thisValue.isObject() && frame.thisValue.isObject() &&
+               frame.thisValue.asObject() == thisValue.asObject();
+    };
+    for (size_t i = heapDepth_; i-- > 0;) if (builds(heapStack_[i])) return heapStack_[i].newTarget;
+    for (size_t i = nativeDepth_; i-- > 0;) if (builds(nativeStack_[i])) return nativeStack_[i].newTarget;
+    return fallback;
 }
 
 // The constructor frames building `from` (one per class in a derived chain)
@@ -2704,7 +2735,7 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
 // upvalues, and the value `new` returns
 void VM::rebindConstructedThis(Object* from, Object* to) {
     auto rebind = [&](VMCallFrame& frame) {
-        if (!frame.isConstruct || !frame.thisValue.isObject() || frame.thisValue.asObject() != from) {
+        if (!frame.isConstruct() || !frame.thisValue.isObject() || frame.thisValue.asObject() != from) {
             return;
         }
         frame.thisValue = Value::object(to);
@@ -2715,14 +2746,14 @@ void VM::rebindConstructedThis(Object* from, Object* to) {
 }
 
 void VM::enterFrame(Function* fn, Value thisValue, const std::vector<Value>& args,
-                    bool isConstruct, size_t returnAddress) {
+                    Object* newTarget, size_t returnAddress) {
     Bytecode::compileLazy(fn);   // its first call: before the frame, in case it throws
     VMCallFrame frame;
     frame.function = fn;
     frame.returnAddress = returnAddress;
     frame.slotBase = stack_.size();
     frame.thisValue = thisValue;
-    frame.isConstruct = isConstruct;
+    frame.newTarget = newTarget;
     frame.savedChunk = chunk_;
     pushCallFrame(frame);
 
@@ -2751,7 +2782,9 @@ void VM::pushArguments(Function* fn, const std::vector<Value>& args) {
         push(Value::object(collectable(new Array(std::move(rest)))));
     }
     if (layout->hasArgumentsSlot) {
-        push(layout->usesArguments ? Value::object(collectable(new Array(args))) : Value::undefined());
+        Array* arguments = layout->usesArguments ? collectable(new Array(args)) : nullptr;
+        if (arguments) arguments->markArguments();
+        push(arguments ? Value::object(arguments) : Value::undefined());
     }
 }
 
@@ -2789,8 +2822,7 @@ Function* VM::functionOrThrow(const Value& callee, const std::string& what) {
 }
 
 // %GeneratorPrototype%: where next/return/throw live. It inherits from
-// Object.prototype (through %IteratorPrototype%, which is not modelled), so
-// generator objects are objects: toString, hasOwnProperty, instanceof Object
+// %IteratorPrototype%, and through it from Object.prototype
 Object* VM::defaultGeneratorPrototype(bool isAsync) {
     if (isAsync) return intrinsic(Intrinsic::AsyncGenerator);
     Value ctor = getGlobal("Generator");
@@ -2801,7 +2833,7 @@ Object* VM::defaultGeneratorPrototype(bool isAsync) {
         fallback = new GCRoot<Object>(Builtins::GeneratorBuiltin::createGeneratorPrototype());
     }
     Object* proto = value.isObject() ? value.asObject() : fallback->get();
-    if (!proto->prototype() && proto != intrinsic(Intrinsic::Object)) proto->setPrototype(intrinsic(Intrinsic::Object));
+    if (!proto->prototype() && proto != intrinsic(Intrinsic::Object)) proto->setPrototype(intrinsic(Intrinsic::Iterator));
     return proto;
 }
 
@@ -2917,16 +2949,48 @@ Object* VM::intrinsic(Intrinsic kind) {
 
 Object* VM::prototypeOf(Object* object) {
     if (!object) return nullptr;
+    if (object->isAnyProxy()) {
+        if (Proxy* proxy = Proxy::from(object)) return proxy->getPrototype();
+    }
     if (object->prototype()) return object->prototype();
+    if (object->hasNullPrototype()) return nullptr;
     // Arrays and functions inherit from their built-in prototype without storing a link
     if (object->isArray()) return intrinsic(Intrinsic::Array);
     if (object->isFunction()) return intrinsic(Intrinsic::Function);
     return nullptr;
 }
 
+// OrdinaryHasInstance (ECMA-262 7.3.21)
+bool VM::isInstance(const Value& instance, Function* constructor) {
+    while (constructor->isBound() && constructor->boundTarget()) constructor = constructor->boundTarget();
+    // A primitive is answered before the prototype is read (`"x" instanceof f`
+    // is false even when f has no prototype object)
+    if (!instance.isObject()) return false;
+    Object* prototype = ensurePrototypeObject(constructor);
+    if (!prototype) {
+        Value name = constructor->get("name");
+        std::string label = name.isString() && !name.toString().empty() ? name.toString() : "anonymous";
+        throw std::runtime_error("Function has non-object prototype in instanceof check (" + label + ")");
+    }
+    for (Object* obj = prototypeOf(instance.asObject()); obj; obj = prototypeOf(obj)) {
+        if (obj == prototype) return true;
+    }
+    return false;
+}
+
 Object* VM::createFunctionPrototype() {
     auto* proto = new Object();
     proto->setPrototype(intrinsic(Intrinsic::Object));
+    ordinaryHasInstance_ = new Function("[Symbol.hasInstance]", [](const FunctionCallInfo& info) {
+        const Value self = info.thisValue();
+        return Value::boolean(Ops::isCallable(self) &&
+                              runningVM().isInstance(info.argument(0), static_cast<Function*>(self.asObject())));
+    }, 1);
+    ordinaryHasInstance_->setMethod();
+    PropertyDescriptor hasInstance;
+    hasInstance.value = Value::object(ordinaryHasInstance_);
+    hasInstance.attributes = PropertyAttribute::None;
+    proto->defineProperty(symbolPropertyKey(WellKnownSymbols::HasInstance), hasInstance);
     populateFunctionPrototype(proto);
     return proto;
 }
@@ -3011,6 +3075,20 @@ Object* VM::ensurePrototypeObject(Function* fn) {
     return proto;
 }
 
+void Object::storeLazyNameAndLength() const {
+    if (!isFunction() || nameAndLengthStored_ || callableProxy_) return;
+    nameAndLengthStored_ = true;
+    auto* fn = static_cast<Function*>(const_cast<Object*>(this));
+    PropertyTable& table = fn->properties_;
+    constexpr auto attributes = static_cast<uint8_t>(PropertyAttribute::Configurable);
+    if (!table.find("length")) table.add("length", attributes, Value::number(static_cast<double>(fn->arity())));
+    if (!table.find("name")) {
+        const Value name = Value::string(new String(functionName(fn)));
+        table.add("name", attributes, name);
+        fn->gcWrite(name);
+    }
+}
+
 void Object::storeLazyPrototype() const {
     if (!isFunction()) return;
     auto* fn = static_cast<Function*>(const_cast<Object*>(this));
@@ -3031,6 +3109,11 @@ static bool isPrivateKey(const std::string& name) {
                              " from an object whose class did not declare it");
 }
 
+// What every function has of its own, stored or not
+static bool isFunctionPart(const std::string& name) {
+    return name == "name" || name == "length" || name == "prototype";
+}
+
 Value VM::getProperty(const Value& target, const std::string& name) {
     return getProperty(target, name, target);
 }
@@ -3048,32 +3131,33 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
             return Value::number(static_cast<double>(obj->length()));
         }
 
+        // A function's own parts that are not stored yet, before those of a
+        // class it extends
+        if (obj->isFunction() && isFunctionPart(name) && !obj->hasOwnProperty(name)) {
+            auto* fn = static_cast<Function*>(obj);
+            if (name == "prototype") {
+                if (Object* proto = ensurePrototypeObject(fn)) return Value::object(proto);
+            } else if (!fn->ownsStoredNameAndLength()) {
+                if (name == "length") return Value::number(static_cast<double>(fn->arity()));
+                return Value::string(collectable(new String(functionName(fn))));
+            }
+        }
+
         // Own properties and the object's prototype chain
         Value value;
         if (readProperty(obj, receiver, name, value)) return value;
 
-        // Not stored: the built-in parts of arrays and functions, then the
-        // prototype every object ends up with
-        if (obj->isFunction()) {
-            auto* fn = static_cast<Function*>(obj);
-            if (name == "prototype") {
-                Object* proto = ensurePrototypeObject(fn);
-                return proto ? Value::object(proto) : Value::undefined();
-            }
-            if (name == "length") return Value::number(static_cast<double>(fn->arity()));
-            if (name == "name") return Value::string(collectable(new String(functionName(fn))));
-        }
+        // Not stored: the prototype arrays and functions end up with
         // An object whose chain passes through an array or function
         // (Object.create([]): selector-set, used by GitHub, keeps its index
         // list that way) inherits from it what the array itself has: its
         // length and, past the end of the stored links, its built-in prototype
-        Object* end = obj;
-        for (Object* p = obj->prototype(); p && p->objectType() != ObjectType::Proxy; p = p->prototype()) {
-            if (name == "length" && p->isArray()) return Value::number(static_cast<double>(p->length()));
-            end = p;
+        if (name == "length") {
+            for (Object* p = obj->prototype(); p && p->objectType() != ObjectType::Proxy; p = p->prototype()) {
+                if (p->isArray()) return Value::number(static_cast<double>(p->length()));
+            }
         }
-        Object* builtin = end->isArray() ? intrinsic(Intrinsic::Array)
-                        : end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
+        Object* builtin = unstoredPrototype(obj);
         if (builtin && readProperty(builtin, receiver, name, value)) return value;
         if (isPrivateKey(name)) throwPrivateBrandError(name);
         return Value::undefined();
@@ -3101,6 +3185,33 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
     return proto && readProperty(proto, target, name, value) ? value : Value::undefined();
 }
 
+// The built-in prototype that goes on where the stored links of `object` end:
+// arrays and functions store no link to theirs. Null when they end otherwise.
+Object* VM::unstoredPrototype(Object* object) {
+    Object* end = object;
+    while (Object* next = end->prototype()) {
+        if (next->objectType() == ObjectType::Proxy) break;
+        end = next;
+    }
+    if (end->hasNullPrototype()) return nullptr;
+    return end->isArray() ? intrinsic(Intrinsic::Array) : end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
+}
+
+// lookupProperty() for a write: what the unstored prototype has counts too
+// (the setter of __proto__), except for a name the object itself answers for.
+// Stores a function's name and length, which may be about to change.
+bool VM::lookupInherited(Object* object, const std::string& name, Value& value, const PropertyDescriptor*& accessor,
+                         Object** proxy) {
+    if (object->isFunction() && isFunctionPart(name)) {
+        if (name == "prototype") object->storeLazyPrototype();
+        else object->storeLazyNameAndLength();
+    }
+    if (object->lookupProperty(name, value, accessor, proxy)) return true;
+    if (*proxy || (object->isArray() && name == "length")) return false;
+    Object* builtin = unstoredPrototype(object);
+    return builtin && builtin->lookupProperty(name, value, accessor, proxy);
+}
+
 // Reads `name` from `holder` and its prototype chain as `receiver`: a getter
 // runs with the receiver as `this`. False when nothing on the chain has it.
 bool VM::readProperty(Object* holder, const Value& receiver, const std::string& name, Value& out) {
@@ -3118,18 +3229,65 @@ bool VM::readProperty(Object* holder, const Value& receiver, const std::string& 
     return true;
 }
 
+// CreateDataPropertyOrThrow for an object literal's entry or a class field.
+// Out of line: dispatch()'s frame stays small
+[[gnu::noinline]] void VM::initProperty(Object* object, const Value& key, const Value& value) {
+    uint32_t index;
+    if (toArrayIndex(key, index)) {
+        if (object->isAnyProxy() || !object->set(index, value)) {
+            Ops::definePropertyOrThrow(object, std::to_string(index), Ops::DescriptorFields::data(value));
+        }
+        return;
+    }
+    const std::string name = propertyKeyName(key);
+    // An accessor or a read-only property (a class's `name`) gives way
+    if ((object->isAnyProxy() && !isPrivateKey(name)) || !object->set(name, value)) {
+        Ops::definePropertyOrThrow(object, name, Ops::DescriptorFields::data(value));
+    }
+}
+
+// A typed array's key that is a number but no index ("1.5", "-0"): it has no
+// such property, whatever its prototypes say (ECMA-262 10.4.5)
+static bool isNoTypedElement(const Value& target, const Value& key) {
+    if (!target.isObject() || target.asObject()->objectType() != ObjectType::TypedArray) return false;
+    double number;
+    return key.isNumber() || (key.isString() && Ops::isNumericKey(static_cast<String*>(key.asObject())->value(), number));
+}
+
+// Whether an index property of the object or its prototypes may be kept by
+// name, so that it can be an accessor or read-only
+bool VM::mayHoldNamedIndex(Object* object) {
+    for (Object* o = object; o && !o->isAnyProxy(); o = prototypeOf(o)) {
+        if (o->hasKeyedIndices() || o->objectType() == ObjectType::String) return true;
+    }
+    return false;
+}
+
+bool VM::inheritsIndices(Object* object) {
+    for (Object* p = prototypeOf(object); p; p = prototypeOf(p)) {
+        if (p->hasIndices() || p->isAnyProxy()) return true;
+    }
+    return false;
+}
+
 // obj[key]: array indices read the element storage, other keys are names.
 Value VM::getElement(const Value& target, const Value& key) {
     uint32_t index;
     if (toArrayIndex(key, index)) {
         if (target.isObject() && target.asObject()->objectType() != ObjectType::Proxy) {
-            return target.asObject()->get(index);
+            Object* object = target.asObject();
+            Value value = object->get(index);
+            // A gap: an accessor kept by name, or an element a prototype has
+            if (!value.isUndefined() || object->objectType() == ObjectType::TypedArray ||
+                !(object->hasKeyedIndices() || inheritsIndices(object)) || object->hasElement(index)) return value;
+            return getProperty(target, std::to_string(index));
         }
         if (target.isString()) {
             auto* str = static_cast<String*>(target.asObject());
             return index < str->length() ? str->charAt(index) : Value::undefined();
         }
     }
+    if (isNoTypedElement(target, key)) return Value::undefined();
     return getProperty(target, propertyKeyName(key));
 }
 
@@ -3155,17 +3313,24 @@ Value VM::getElement(const Value& target, const Value& key) {
 // (a proxy, a setter, a read-only property), the receiver gets the value
 bool VM::setMember(Object* target, const std::string& name, const Value& value, const Value& receiver) {
     if (target->isAnyProxy()) return Proxy::setThrough(target, name, value, receiver);
+    double number;
+    if (target->objectType() == ObjectType::TypedArray && receiver.isObject() && receiver.asObject() == target &&
+        Ops::isNumericKey(name, number)) {
+        // TypedArray [[Set]] (10.4.5.5): its elements only, never a prototype's
+        uint32_t element;
+        return stringToArrayIndex(name, element) ? target->set(element, value) : true;
+    }
     Value existing;
     const PropertyDescriptor* accessor = nullptr;
     Object* proxy = nullptr;
-    if (target->lookupProperty(name, existing, accessor, &proxy)) {
+    if (lookupInherited(target, name, existing, accessor, &proxy)) {
         if (accessor) {
             if (!accessor->setter.isObject() || !accessor->setter.asObject()->isFunction()) return false;
             executeCallback(static_cast<Function*>(accessor->setter.asObject()), receiver, {value});
             return true;
         }
-        for (Object* o = target; o; o = o->prototype()) {
-            auto own = o->getOwnPropertyDescriptor(name);
+        for (Object* o = target; o; o = prototypeOf(o)) {
+            auto own = o->describeOwnProperty(name);
             if (own && !own->isWritable()) return false;
             if (own) break;
         }
@@ -3178,13 +3343,26 @@ bool VM::setMember(Object* target, const std::string& name, const Value& value, 
     while (destination->isAnyProxy()) {
         Proxy* standIn = Proxy::from(destination);
         if (!standIn) return destination->set(name, value);
+        static const std::string kReads = "getOwnPropertyDescriptor", kDefines = "defineProperty";
+        if (standIn->hasTrap(kReads) || standIn->hasTrap(kDefines)) {
+            // OrdinarySetWithOwnDescriptor (10.1.9.2), as the traps see it
+            const auto own = Ops::getOwnProperty(destination, name);
+            if (!own) return Ops::createDataProperty(destination, name, value);
+            if (own->isAccessorDescriptor() || !own->isWritable()) return false;
+            Ops::DescriptorFields fields;
+            fields.hasValue = true;
+            fields.value = value;
+            return Ops::defineOwnProperty(destination, name, fields);
+        }
         destination = standIn->target();
         if (!destination) return false;
     }
     if (destination->isArray() && name == "length") {
+        const bool readOnly = destination->isLengthReadOnly();
         setProperty(Value::object(destination), name, value);
-        return true;
+        return !readOnly;
     }
+    if (destination->isFunction() && (name == "name" || name == "length")) destination->storeLazyNameAndLength();
     auto own = destination->getOwnPropertyDescriptor(name);
     if (own && own->isAccessorDescriptor()) return false;
     uint32_t index;
@@ -3208,7 +3386,7 @@ void VM::setProperty(const Value& target, const std::string& name, const Value& 
         Value existing;
         const PropertyDescriptor* accessor = nullptr;
         Object* proxy = nullptr;
-        const bool found = obj->lookupProperty(name, existing, accessor, &proxy);
+        const bool found = lookupInherited(obj, name, existing, accessor, &proxy);
         if (proxy && !isPrivateKey(name) && !(obj->isArray() && name == "length")) {
             Proxy::setThrough(proxy, name, value, target);
             return;
@@ -3252,9 +3430,16 @@ void VM::setElement(const Value& target, const Value& key, const Value& value) {
                 return;
             }
         }
+        if (Object::specialIndicesInUse() && !obj->hasElement(index) &&
+            obj->objectType() != ObjectType::TypedArray && mayHoldNamedIndex(obj)) {
+            // A setter or a read-only property on the chain decides
+            setMember(obj, std::to_string(index), value, target);
+            return;
+        }
         obj->set(index, value);
         return;
     }
+    if (isNoTypedElement(target, key)) return;
     setProperty(target, propertyKeyName(key), value);
 }
 
@@ -3355,6 +3540,10 @@ bool VM::iteratorStep(const Value& iterator, Value& value) {
                 break;
             }
             Object* source = state->source_.asObject();
+            // An array-like may say it is endless, and reading it calls nothing
+            if (!source->isArray() && state->position_ % LIMIT_CHECK_INTERVAL == LIMIT_CHECK_INTERVAL - 1) {
+                checkExecutionLimit();
+            }
             const double length = source->isArray()
                 ? static_cast<double>(source->length())
                 : getProperty(state->source_, "length").toNumber();
@@ -4090,11 +4279,13 @@ void VM::traceRoots(Tracer& tracer) const {
     // stack: at a safepoint a running function may be held by nothing else
     for (size_t i = 0; i < nativeDepth_; ++i) {
         tracer.cell(nativeStack_[i].function);
+        tracer.cell(nativeStack_[i].newTarget);
         if (nativeStack_[i].function) nativeStack_[i].function->noteFrame();   // not flushed while it runs
         tracer.value(nativeStack_[i].thisValue);
     }
     for (size_t i = 0; i < heapDepth_; ++i) {
         tracer.cell(heapStack_[i].function);
+        tracer.cell(heapStack_[i].newTarget);
         if (heapStack_[i].function) heapStack_[i].function->noteFrame();
         tracer.value(heapStack_[i].thisValue);
     }

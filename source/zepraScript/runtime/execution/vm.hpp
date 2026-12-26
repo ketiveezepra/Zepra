@@ -88,7 +88,10 @@ struct VMCallFrame {
     Value thisValue;
     const Bytecode::BytecodeChunk* savedChunk = nullptr;  // Caller's chunk for iterative calls
     size_t callerIP = 0;       // Where the caller was in savedChunk (also across a native boundary)
-    bool isConstruct = false;  // 'new' / super(): a non-object return yields 'this'
+    Object* newTarget = nullptr;  // new.target, null unless 'new' or super() made the call
+
+    // A constructor: a non-object return yields 'this'
+    bool isConstruct() const { return newTarget != nullptr; }
 };
 
 /**
@@ -389,6 +392,12 @@ public:
      * link. Null at the end of a chain.
      */
     Object* prototypeOf(Object* object);
+    /// Whether an index `object` lacks may be found on its prototype chain
+    /// (rare: neither Array.prototype nor Object.prototype has any)
+    bool inheritsIndices(Object* object);
+    Object* unstoredPrototype(Object* object);
+    bool lookupInherited(Object* object, const std::string& name, Value& value, const PropertyDescriptor*& accessor,
+                         Object** proxy);
     Object* primitivePrototypeOf(const Value& value) { return primitivePrototype(value); }
 
     /**
@@ -509,6 +518,9 @@ private:
     // Intrinsic prototypes, created by intrinsic() on first use
     Object* intrinsics_[static_cast<size_t>(Intrinsic::Count)] = {};
     Object* createFunctionPrototype();
+    /// Function.prototype[Symbol.hasInstance], which instanceof need not call
+    Function* ordinaryHasInstance_ = nullptr;
+    bool isInstance(const Value& instance, Function* constructor);
 
     // Bytecode execution
     void run();
@@ -530,13 +542,14 @@ private:
     void constructValue(const Value& callee, std::vector<Value> args);
     void superConstruct(const Value& superclass, const Value& thisValue, std::vector<Value> args);
     void rebindConstructedThis(Object* from, Object* to);
+    Object* newTargetOf(const Value& thisValue, Function* fallback);
     void enterFrame(Function* fn, Value thisValue, const std::vector<Value>& args,
-                    bool isConstruct, size_t returnAddress);
+                    Object* newTarget, size_t returnAddress);
     void pushArguments(Function* fn, const std::vector<Value>& args);
     std::vector<Value> takeArguments(size_t count);
     std::vector<Value> arrayElements(const Value& array);
     Function* functionOrThrow(const Value& callee, const std::string& what);
-    Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, bool isConstruct,
+    Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, Object* newTarget,
                       bool safepoints = false);
     Value makeGenerator(Function* fn, Value thisValue, const std::vector<Value>& args);
     Object* defaultGeneratorPrototype(bool isAsync);
@@ -570,6 +583,8 @@ private:
     void setProperty(const Value& target, const std::string& name, const Value& value);
     void setElement(const Value& target, const Value& key, const Value& value);
     bool deleteProperty(const Value& target, const Value& key);
+    bool mayHoldNamedIndex(Object* object);
+    void initProperty(Object* object, const Value& key, const Value& value);
     Object* primitivePrototype(const Value& value);
     bool readProperty(Object* holder, const Value& receiver, const std::string& name, Value& out);
     friend class Object;   // storeLazyPrototype()
@@ -748,7 +763,9 @@ private:
     std::unordered_map<void*, std::unique_ptr<JIT::CompiledCode>> jitCache_;
     class EventLoop* eventLoop_ = nullptr;          // Event loop (owned by Context)
     uint64_t instructionCounter_ = 0;             // For periodic limit checks
+    uint64_t nativeCalls_ = 0;                    // Calls from native code, checked at the same interval
     static constexpr uint64_t LIMIT_CHECK_INTERVAL = 4096;  // Check every N instructions
+    void checkExecutionLimit();
 
     // GC roots: everything this VM keeps between and during tasks
     void traceRoots(Tracer& tracer) const;

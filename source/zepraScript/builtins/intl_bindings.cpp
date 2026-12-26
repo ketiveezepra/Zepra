@@ -787,7 +787,7 @@ Object* createIntlObject(Object* objectPrototype) {
         auto* result = Runtime::collectable(new Array(segments));
         Zepra::Runtime::retaining(defineMethod(result, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator),
                      [segments](const FunctionCallInfo&) -> Value {
-            return IteratorBuiltin::makeListIterator(segments);
+            return IteratorBuiltin::makeListIterator(segments, ListIteratorKind::Segments);
         }, 0), segments);
         return Value::object(result);
     }, 1);

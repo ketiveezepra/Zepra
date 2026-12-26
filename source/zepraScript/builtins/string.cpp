@@ -539,7 +539,7 @@ Value matchAllImpl(const FunctionCallInfo& info) {
     std::vector<Value> results;
     const Value input = sharedString(info.thisValue(), text);
     for (const Match& match : allMatches(*re, text, input)) results.push_back(match.result);
-    return IteratorBuiltin::makeListIterator(std::move(results));
+    return IteratorBuiltin::makeListIterator(std::move(results), ListIteratorKind::RegExpString);
 }
 
 Value searchImpl(const FunctionCallInfo& info) {
@@ -844,7 +844,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
             characters.push_back(makeString(text.substr(i, length)));
             i += length;
         }
-        return IteratorBuiltin::makeListIterator(std::move(characters));
+        return IteratorBuiltin::makeListIterator(std::move(characters), ListIteratorKind::String);
     }, 0);
 
     return prototype;

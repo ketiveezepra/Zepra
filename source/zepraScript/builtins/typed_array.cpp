@@ -6,8 +6,8 @@
  */
 
 #include "builtins/typed_array.hpp"
+#include "builtins/array.hpp"
 #include "builtins/builtin_helpers.hpp"
-#include "builtins/list_iterator.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
@@ -752,23 +752,17 @@ Object* TypedArrayBuiltin::createTypedArrayPrototype() {
         return acc;
     }, 1);
 
-    // keys/values/entries iterate a snapshot; values is also Symbol.iterator
-    auto listMethod = [](const char* name, int mode) {
-        return [name, mode](const FunctionCallInfo& info) -> Value {
-            TypedArrayObject* ta = thisTypedArray(info, name);
-            std::vector<Value> items;
-            items.reserve(ta->length());
-            for (size_t i = 0; i < ta->length(); ++i) {
-                const Value index = Value::number(static_cast<double>(i));
-                const Value v = ta->get(static_cast<uint32_t>(i));
-                items.push_back(mode == 0 ? index : mode == 1 ? v : Value::object(Runtime::collectable(new Runtime::Array({index, v}))));
-            }
-            return IteratorBuiltin::makeListIterator(std::move(items));
+    // values is also Symbol.iterator
+    using IteratorKind = ArrayBuiltin::IteratorKind;
+    auto listMethod = [](const char* name, IteratorKind kind) {
+        return [name, kind](const FunctionCallInfo& info) -> Value {
+            thisTypedArray(info, name);
+            return ArrayBuiltin::createIterator(info.thisValue(), kind);
         };
     };
-    defineMethod(proto, "keys", listMethod("keys", 0), 0);
-    Function* values = defineMethod(proto, "values", listMethod("values", 1), 0);
-    defineMethod(proto, "entries", listMethod("entries", 2), 0);
+    defineMethod(proto, "keys", listMethod("keys", IteratorKind::Keys), 0);
+    Function* values = defineMethod(proto, "values", listMethod("values", IteratorKind::Values), 0);
+    defineMethod(proto, "entries", listMethod("entries", IteratorKind::Entries), 0);
     defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Value::object(values));
 
     return proto;

@@ -27,6 +27,8 @@ namespace WellKnownSymbols {
     constexpr uint32_t Search        = 0xFFFF000B;
     constexpr uint32_t Split         = 0xFFFF000C;
     constexpr uint32_t MatchAll      = 0xFFFF000D;
+    constexpr uint32_t Dispose       = 0xFFFF000E;
+    constexpr uint32_t AsyncDispose  = 0xFFFF000F;
 }
 
 /**

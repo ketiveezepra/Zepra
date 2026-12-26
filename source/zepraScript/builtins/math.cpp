@@ -8,9 +8,34 @@
 #include "builtins/math.hpp"
 #include <algorithm>
 #include <cmath>
+#include "builtins/exact_sum.hpp"
+#include "builtins/iterator_helpers.hpp"
+#include "builtins/list_iterator.hpp"
+#include "runtime/execution/js_error.hpp"
+#include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
 
 namespace Zepra::Builtins {
+
+// Math.sumPrecise(iterable): the exact sum, rounded once
+static Value sumPrecise(const Runtime::FunctionCallInfo& info) {
+    Runtime::VM* vm = Runtime::VM::current();
+    if (!vm) throw Runtime::JSError("TypeError", "Math.sumPrecise called outside a running script");
+    ExactSum sum;
+    bool nan = false, positiveInfinity = false, negativeInfinity = false;
+    bool minusZero = true;   // nothing but -0 so far
+    forEachValue(*vm, info.argument(0), [&](const Value& value) {
+        if (!value.isNumber()) throw Runtime::JSError("TypeError", "Math.sumPrecise adds numbers only");
+        const double number = value.asNumber();
+        if (std::isnan(number)) nan = true;
+        else if (std::isinf(number)) (number > 0 ? positiveInfinity : negativeInfinity) = true;
+        else if (number != 0) sum.add(number);
+        if (number != 0 || !std::signbit(number)) minusZero = false;
+    });
+    if (nan || (positiveInfinity && negativeInfinity)) return Value::number(std::nan(""));
+    if (positiveInfinity || negativeInfinity) return Value::number(positiveInfinity ? INFINITY : -INFINITY);
+    return Value::number(minusZero ? -0.0 : sum.round());
+}
 
 namespace {
 // ToUint32 (ES2024 §7.1.7): truncate, then wrap modulo 2^32; NaN and the
@@ -313,6 +338,8 @@ Object* MathBuiltin::createMathObject() {
     
     // Random
     math->set("random", fn("random", random, 0));
+
+    defineStandardMethod(math, "sumPrecise", sumPrecise, 1);
     
     // Bit manipulation
     math->set("clz32", fn("clz32", clz32, 1));

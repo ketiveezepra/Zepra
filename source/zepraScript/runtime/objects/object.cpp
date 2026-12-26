@@ -10,8 +10,9 @@
 #include "runtime/objects/proxy.hpp"
 #include "runtime/objects/function.hpp"
 #include "builtins/array.hpp"
-#include <charconv>
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <memory>
 
 namespace Zepra::Runtime {
@@ -30,7 +31,7 @@ static PropertyAttribute attributesOf(const PropertyTable::Slot& slot) {
 
 // The element slot a canonical array-index key ("0", "17"; not "01" or
 // "-1") names, or SIZE_MAX when the key is not one
-static size_t canonicalIndexOf(const std::string& key) {
+static size_t canonicalIndexOf(std::string_view key) {
     if (key.empty() || key.size() > 10 || key[0] < '0' || key[0] > '9') return SIZE_MAX;
     if (key.size() > 1 && key[0] == '0') return SIZE_MAX;
     uint64_t index = 0;
@@ -41,6 +42,24 @@ static size_t canonicalIndexOf(const std::string& key) {
     return index < 0xFFFFFFFFull ? static_cast<size_t>(index) : SIZE_MAX;
 }
 
+// A String object owns its characters and its length (ECMA-262 10.4.3). They
+// are answered from its text: storing them would make Object(text) linear.
+static bool isStringCharacter(const Object* object, size_t index) {
+    return object->objectType() == ObjectType::String && index != SIZE_MAX &&
+           index < static_cast<const String*>(object)->length();
+}
+
+static bool isStringPart(const Object* object, const std::string& key) {
+    return object->objectType() == ObjectType::String &&
+           (key == "length" || isStringCharacter(object, canonicalIndexOf(key)));
+}
+
+static Value stringPart(const Object* object, const std::string& key) {
+    const auto* text = static_cast<const String*>(object);
+    if (key == "length") return Value::number(static_cast<double>(text->length()));
+    return text->charAt(canonicalIndexOf(key));
+}
+
 Value Object::get(const std::string& key) const {
     // Check own properties
     if (const auto* own = properties_.find(key)) return own->value();
@@ -48,9 +67,10 @@ Value Object::get(const std::string& key) const {
     // An index key written as a string ("0" from Object.keys, JSON, assign)
     // names the dense element storage
     if (!elements_.empty()) {
-        size_t index = canonicalIndexOf(key);
-        if (index < elements_.size() && !elements_[index].isUndefined()) return elements_[index];
+        const size_t index = canonicalIndexOf(key);
+        if (hasElement(index)) return elements_[index];
     }
+    if (isStringPart(this, key)) return stringPart(this, key);
 
     // Check prototype chain
     if (prototype_) {
@@ -61,13 +81,16 @@ Value Object::get(const std::string& key) const {
 }
 
 Value Object::get(uint32_t index) const {
-    if (index < elements_.size()) {
-        if (!elements_[index].isUndefined()) return elements_[index];
-        // A hole may still be an index property kept by key (an accessor)
-        if (hasKeyedIndices_) {
-            if (const auto* own = properties_.find(std::to_string(index))) return own->value();
-        }
-    } else {
+    if (index < elements_.size() && !elements_[index].isUndefined()) return elements_[index];
+    // An index property kept by key. An accessor reads as undefined here;
+    // the VM, which can run its getter, looks for one then.
+    if (hasKeyedIndices_) {
+        if (const auto* own = properties_.find(std::to_string(index))) return own->value();
+    }
+    if (isStringCharacter(this, index)) return static_cast<const String*>(this)->charAt(index);
+    // An array's own undefined hides what its prototypes have
+    if (prototype_ && hasElement(index)) return Value::undefined();
+    if (index >= elements_.size()) {
         // Keyed storage (own, then the prototypes' named properties)
         Value named = get(std::to_string(index));
         if (!named.isUndefined()) return named;
@@ -90,12 +113,17 @@ bool Object::set(const std::string& key, Value value) {
         gcWrite(value);
         return true;
     }
+    if (isStringPart(this, key)) return false;
+    const size_t index = canonicalIndexOf(key);
+    if (index != SIZE_MAX && (index < elements_.size() || isArray())) {
+        return Object::set(static_cast<uint32_t>(index), value);
+    }
     // A non-extensible object takes no new properties (private fields are
     // still added: they are not properties)
     if (!extensible_ && key.compare(0, 10, "@@private:") != 0) return false;
     properties_.add(key, kDefaultAttributes, value);
     gcWrite(value);
-    if (!hasKeyedIndices_ && canonicalIndexOf(key) != SIZE_MAX) hasKeyedIndices_ = true;
+    if (index != SIZE_MAX) hasKeyedIndices_ = true;
     return true;
 }
 
@@ -106,16 +134,48 @@ bool Object::set(const std::string& key, Value value) {
 static constexpr size_t kMaxDenseGap = size_t(1) << 16;
 
 bool Object::set(uint32_t index, Value value) {
-    if (!extensible_ && (index >= elements_.size() || elements_[index].isUndefined())) return false;
-    if (index >= elements_.size()) {
-        if (index - elements_.size() > kMaxDenseGap) {
-            return set(std::to_string(index), value);
+    if (index < elements_.size() && !elements_[index].isUndefined() && !value.isUndefined() && !elementsFrozen_) {
+        elements_[index] = value;
+        gcWrite(value);
+        return true;
+    }
+    return addElement(index, value);
+}
+
+// A new index property, or one that the plain store above does not cover
+bool Object::addElement(uint32_t index, Value value) {
+    if (hasKeyedIndices_) {
+        if (auto* own = properties_.find(std::to_string(index))) {
+            if (own->isAccessor() || !hasAttribute(attributesOf(*own), PropertyAttribute::Writable)) return false;
+            own->setValue(value);
+            gcWrite(value);
+            return true;
         }
-        size_t oldSize = elements_.size();
-        elements_.resize(index + 1, Value::undefined());
-        if (hasKeyedIndices_) adoptKeyedIndices(oldSize);
+    }
+    if (isStringCharacter(this, index)) return false;
+    const size_t size = elements_.size();
+    auto* array = isArray() ? dynamic_cast<Array*>(this) : nullptr;
+    const bool present = index < size && hasElement(index);
+    if (present ? elementsFrozen_ : !extensible_) return false;
+    // Outside an array a dense undefined means "no property", so such a
+    // value is kept by name; so are indices far beyond the end
+    const bool byName = (value.isUndefined() && !array) || (index >= size && index - size > kMaxDenseGap);
+    if (index >= size && lengthReadOnly_) return false;
+    if (byName) {
+        if (present) elements_[index] = Value::undefined();
+        // One that was there keeps its attributes (those of a sealed object)
+        properties_.add(std::to_string(index), present ? static_cast<uint8_t>(elementAttributes()) : kDefaultAttributes, value);
+        gcWrite(value);
+        hasKeyedIndices_ = true;
+        return true;
+    }
+    if (index >= size) {
+        elements_.resize(static_cast<size_t>(index) + 1, Value::undefined());
+        if (hasKeyedIndices_) adoptKeyedIndices(size);
+        if (array && index > size) array->markHoles(size, index);
     }
     elements_[index] = value;
+    if (array && value.isUndefined()) array->fillHole(index);
     gcWrite(value);
     return true;
 }
@@ -125,27 +185,43 @@ bool Object::set(uint32_t index, Value value) {
 // webpack's module table (ids such as 92310 and 138480 added out of order)
 // lost entries once a smaller id grew the array past them
 void Object::adoptKeyedIndices(size_t from) {
-    bool remaining = false;
-    properties_.forEach([&](PropertyTable::Slot& slot) {
-        const size_t index = canonicalIndexOf(std::string(slot.name()->text()));
-        if (index == SIZE_MAX) return;
-        if (index < from || index >= elements_.size() || slot.isAccessor() ||
-            slot.attributes() != kDefaultAttributes || slot.value().isUndefined()) {
-            remaining = true;
-            return;
-        }
+    const size_t size = elements_.size();
+    auto adopt = [&](size_t index, PropertyTable::Slot& slot) {
+        if (slot.isAccessor() || slot.attributes() != kDefaultAttributes || slot.value().isUndefined()) return false;
         elements_[index] = slot.value();
         properties_.remove(slot);
+        return true;
+    };
+    // Appending looks up only the new indices: walking all properties each
+    // time would be quadratic. The walk, which also finds out whether any
+    // index is left, is done when the storage passes a power of two.
+    if (size - from <= properties_.size() && std::bit_width(from) == std::bit_width(size)) {
+        for (size_t index = from; index < size; ++index) {
+            if (auto* slot = properties_.find(std::to_string(index))) adopt(index, *slot);
+        }
+        return;
+    }
+    bool remaining = false;
+    properties_.forEach([&](PropertyTable::Slot& slot) {
+        const size_t index = canonicalIndexOf(slot.name()->text());
+        if (index == SIZE_MAX) return;
+        if (index < from || index >= size || !adopt(index, slot)) remaining = true;
     });
     hasKeyedIndices_ = remaining;
 }
 
+bool Object::hasElement(size_t index) const {
+    if (index >= elements_.size()) return false;
+    if (!elements_[index].isUndefined()) return true;
+    // A slot holding undefined is an element of an array unless it is a hole
+    const auto* array = isArray() ? dynamic_cast<const Array*>(this) : nullptr;
+    return array && !array->isHole(index);
+}
+
 bool Object::has(const std::string& key) const {
     if (properties_.find(key)) return true;
-    if (!elements_.empty()) {
-        size_t index = canonicalIndexOf(key);
-        if (index < elements_.size() && !elements_[index].isUndefined()) return true;
-    }
+    if (!elements_.empty() && hasElement(canonicalIndexOf(key))) return true;
+    if (isStringPart(this, key)) return true;
     if (prototype_) {
         return prototype_->has(key);
     }
@@ -153,9 +229,7 @@ bool Object::has(const std::string& key) const {
 }
 
 bool Object::has(uint32_t index) const {
-    if (index < elements_.size() && !elements_[index].isUndefined()) {
-        return true;
-    }
+    if (hasElement(index)) return true;
     if (has(std::to_string(index))) return true;
     // Elements of the prototype chain count too (`0 in Object.create([1])`)
     for (const Object* p = prototype_; p && p->objectType() != ObjectType::Proxy; p = p->prototype_) {
@@ -167,19 +241,22 @@ bool Object::has(uint32_t index) const {
 bool Object::hasOwnProperty(const std::string& key) const {
     if (properties_.find(key)) return true;
 
-    // A canonical array index ("0", "17"; not "01") names an element
-    if (!key.empty() && key.size() <= 10 && (key.size() == 1 || key[0] != '0')) {
-        uint64_t index = 0;
-        for (char c : key) {
-            if (c < '0' || c > '9') return false;
-            index = index * 10 + static_cast<uint64_t>(c - '0');
-        }
-        return index < elements_.size() && !elements_[static_cast<size_t>(index)].isUndefined();
-    }
-    return false;
+    return (!elements_.empty() && hasElement(canonicalIndexOf(key))) || isStringPart(this, key);
 }
 
 bool Object::deleteProperty(const std::string& key) {
+    if (isFunction()) {
+        if (key == "prototype") storeLazyPrototype();
+        else if (key == "length" || key == "name") storeLazyNameAndLength();
+    } else if (isArray() && key == "length") {
+        return arguments_;
+    } else if (isStringPart(this, key)) {
+        return false;
+    }
+    if (!elements_.empty()) {
+        const size_t index = canonicalIndexOf(key);
+        if (hasElement(index)) return Object::deleteProperty(static_cast<uint32_t>(index));
+    }
     if (auto* own = properties_.find(key)) {
         if (!hasAttribute(attributesOf(*own), PropertyAttribute::Configurable)) return false;
         properties_.remove(*own);
@@ -197,14 +274,19 @@ std::vector<std::string> Object::orderedNamedKeys() const {
 }
 
 bool Object::deleteProperty(uint32_t index) {
-    if (index < elements_.size()) {
+    if (hasElement(index)) {
+        if (elementsSealed_) return false;
         elements_[index] = Value::undefined();
+        if (auto* array = isArray() ? dynamic_cast<Array*>(this) : nullptr) array->markHoles(index, size_t(index) + 1);
         return true;
     }
     return deleteProperty(std::to_string(index));
 }
 
 bool Object::defineProperty(const std::string& key, const PropertyDescriptor& desc) {
+    if (isStringPart(this, key)) return false;
+    const size_t index = canonicalIndexOf(key);
+    if (index != SIZE_MAX) return defineIndexProperty(index, key, desc);
     const uint8_t attributes = static_cast<uint8_t>(desc.attributes);
     auto* own = properties_.find(key);
     if (!own) {
@@ -217,6 +299,79 @@ bool Object::defineProperty(const std::string& key, const PropertyDescriptor& de
     gcWrite(desc.getter);
     gcWrite(desc.setter);
     return true;
+}
+
+// The dense storage has no room for attributes: an index property lives there
+// only while it has those of the other elements, and by name otherwise
+bool Object::defineIndexProperty(size_t index, const std::string& key, const PropertyDescriptor& desc) {
+    auto* own = hasKeyedIndices_ ? properties_.find(key) : nullptr;
+    const bool dense = !own && hasElement(index);
+    auto* array = isArray() ? dynamic_cast<Array*>(this) : nullptr;
+    if (!own && !dense) {
+        if (!extensible_ || (index >= elements_.size() && lengthReadOnly_)) return false;
+    }
+    if (!own && !desc.isAccessorDescriptor() && desc.attributes == elementAttributes() &&
+        (array || !desc.value.isUndefined())) {
+        if (!dense) return addElement(static_cast<uint32_t>(index), desc.value);
+        elements_[index] = desc.value;
+        if (array && desc.value.isUndefined()) array->fillHole(index);
+        gcWrite(desc.value);
+        return true;
+    }
+    if (dense) {
+        elements_[index] = Value::undefined();
+        if (array) array->markHoles(index, index + 1);
+    } else if (array && index >= elements_.size() && index - elements_.size() <= kMaxDenseGap) {
+        array->setLength(index + 1);
+    }
+    const uint8_t attributes = static_cast<uint8_t>(desc.attributes);
+    if (!own) own = &properties_.add(key, attributes, desc.value);
+    hasKeyedIndices_ = true;
+    if (desc.isAccessorDescriptor()) PropertyTable::setAccessor(*own, desc);
+    else PropertyTable::setData(*own, desc.value, attributes);
+    if (own->isAccessor() || !hasAttribute(desc.attributes, PropertyAttribute::Writable)) specialIndices_ = true;
+    gcWrite(desc.value);
+    gcWrite(desc.getter);
+    gcWrite(desc.setter);
+    return true;
+}
+
+void Object::lockOwnProperties(bool freeze) {
+    storeLazyPrototype();
+    storeLazyNameAndLength();
+    extensible_ = false;
+    elementsSealed_ = true;
+    if (freeze) {
+        elementsFrozen_ = true;
+        if (isArray()) lengthReadOnly_ = true;
+    }
+    properties_.forEach([&](PropertyTable::Slot& slot) {
+        if (slot.name()->text().substr(0, 10) == "@@private:") return;
+        PropertyAttribute attributes = attributesOf(slot) & ~PropertyAttribute::Configurable;
+        if (freeze) attributes = attributes & ~PropertyAttribute::Writable;
+        slot.setAttributes(static_cast<uint8_t>(attributes));
+        if (PropertyDescriptor* pair = slot.accessor()) pair->attributes = attributes;
+    });
+    if (hasKeyedIndices_) specialIndices_ = true;
+}
+
+bool Object::ownPropertiesLocked(bool frozen) const {
+    storeLazyPrototype();
+    storeLazyNameAndLength();
+    if (!(frozen ? elementsFrozen_ : elementsSealed_)) {
+        for (size_t i = 0; i < elements_.size(); ++i) {
+            if (hasElement(i)) return false;
+        }
+    }
+    if (frozen && isArray() && !lengthReadOnly_) return false;
+    bool locked = true;
+    properties_.forEach([&](const PropertyTable::Slot& slot) {
+        if (!locked || slot.name()->text().substr(0, 10) == "@@private:") return;
+        const PropertyAttribute attributes = attributesOf(slot);
+        if (hasAttribute(attributes, PropertyAttribute::Configurable) ||
+            (frozen && !slot.isAccessor() && hasAttribute(attributes, PropertyAttribute::Writable))) locked = false;
+    });
+    return locked;
 }
 
 bool Object::lookupProperty(const std::string& key, Value& value,
@@ -232,8 +387,13 @@ bool Object::lookupProperty(const std::string& key, Value& value,
             if (!accessor) value = own->value();
             return true;
         }
-        if (index < o->elements_.size() && !o->elements_[index].isUndefined()) {
+        if (index < o->elements_.size() && o->hasElement(index)) {
             value = o->elements_[index];
+            accessor = nullptr;
+            return true;
+        }
+        if (isStringPart(o, key)) {
+            value = stringPart(o, key);
             accessor = nullptr;
             return true;
         }
@@ -252,20 +412,30 @@ std::optional<PropertyDescriptor> Object::getOwnPropertyDescriptor(const std::st
 }
 
 std::optional<PropertyDescriptor> Object::describeOwnProperty(const std::string& key) const {
-    if (key == "prototype") storeLazyPrototype();
+    if (isFunction()) {
+        if (key == "prototype") storeLazyPrototype();
+        else if (key == "length" || key == "name") storeLazyNameAndLength();
+    }
     if (auto named = getOwnPropertyDescriptor(key)) return named;
     PropertyDescriptor desc;
     const size_t index = canonicalIndexOf(key);
-    const auto* array = dynamic_cast<const Array*>(this);
-    // A slot holding undefined is an element of an array unless it is a hole
-    if (index < elements_.size() && (array ? !array->isHole(index) : !elements_[index].isUndefined())) {
+    if (hasElement(index)) {
         desc.value = elements_[index];
-        desc.attributes = static_cast<PropertyAttribute>(kDefaultAttributes);
+        desc.attributes = elementAttributes();
         return desc;
     }
     if (isArray() && key == "length") {
         desc.value = Value::number(static_cast<double>(length()));
-        desc.attributes = PropertyAttribute::Writable;
+        desc.attributes = lengthReadOnly_ ? PropertyAttribute::None : PropertyAttribute::Writable;
+        return desc;
+    }
+    if (objectType_ == ObjectType::TypedArray && index < length()) {
+        desc.value = get(static_cast<uint32_t>(index));
+        return desc;
+    }
+    if (isStringPart(this, key)) {
+        desc.value = stringPart(this, key);
+        desc.attributes = key == "length" ? PropertyAttribute::None : PropertyAttribute::Enumerable;
         return desc;
     }
     return std::nullopt;
@@ -305,8 +475,21 @@ std::vector<std::string> Object::getOwnPropertyNames() const {
 }
 
 std::vector<std::string> Object::ownStringKeys() const {
+    storeLazyNameAndLength();
     storeLazyPrototype();
     std::vector<std::string> names = getOwnPropertyNames();
+    if (isFunction() && !callableProxy_) {
+        // Created with the function, whenever they were stored
+        auto front = std::find_if(names.begin(), names.end(),
+                                  [](const std::string& name) { return canonicalIndexOf(name) == SIZE_MAX; });
+        for (const char* first : {"length", "name", "prototype"}) {
+            auto at = std::find(front, names.end(), first);
+            if (at == names.end()) continue;
+            std::rotate(front, at, at + 1);
+            ++front;
+        }
+        return names;
+    }
     if (!isArray() || properties_.find("length")) return names;
     // Created with the array: after the indices, before any other name
     auto at = std::find_if(names.begin(), names.end(),
@@ -317,7 +500,10 @@ std::vector<std::string> Object::ownStringKeys() const {
 
 std::vector<uint32_t> Object::ownSymbolKeys() const {
     std::vector<uint32_t> symbols;
-    if (objectType_ == ObjectType::Proxy) return symbols;
+    if (isAnyProxy()) {
+        if (const Proxy* proxy = Proxy::from(const_cast<Object*>(this))) return proxy->symbolKeys(false);
+        return symbols;
+    }
     static const std::string prefix = "@@symbol:";
     for (const std::string& key : orderedNamedKeys()) {
         if (key.compare(0, prefix.size(), prefix) != 0) continue;
@@ -330,7 +516,10 @@ std::vector<uint32_t> Object::ownSymbolKeys() const {
 
 std::vector<uint32_t> Object::enumerableSymbolKeys() const {
     std::vector<uint32_t> symbols;
-    if (objectType_ == ObjectType::Proxy) return symbols;
+    if (isAnyProxy()) {
+        if (const Proxy* proxy = Proxy::from(const_cast<Object*>(this))) return proxy->symbolKeys(true);
+        return symbols;
+    }
     static constexpr std::string_view prefix = "@@symbol:";
     properties_.forEach([&](const PropertyTable::Slot& slot) {
         const std::string_view key = slot.name()->text();
@@ -363,11 +552,16 @@ std::vector<std::string> Object::ordinaryOwnKeys(bool enumerableOnly) const {
     result.reserve(properties_.size() + elements_.size());
 
     // Indexed properties
+    const size_t characters = objectType_ == ObjectType::String ? length() : 0;
+    for (size_t i = 0; i < characters; i++) result.push_back(std::to_string(i));
     for (size_t i = 0; i < elements_.size(); i++) {
-        if (!elements_[i].isUndefined()) {
-            result.push_back(std::to_string(i));
-        }
+        if (hasElement(i)) result.push_back(std::to_string(i));
     }
+    if (objectType_ == ObjectType::TypedArray) {
+        for (size_t i = 0, count = length(); i < count; i++) result.push_back(std::to_string(i));
+    }
+
+    if (objectType_ == ObjectType::String && !enumerableOnly) result.push_back("length");
 
     // Named properties, in insertion order; symbol and private keys are not string keys
     properties_.forEach([&](const PropertyTable::Slot& slot) {
@@ -753,8 +947,62 @@ Array::Array(std::vector<Value> elements)
     for (const Value& v : Object::elements_) gcWrite(v);  // a by-value Array
 }
 
+void Array::HoleMarks::add(size_t from, size_t to) {
+    const size_t last = (to - 1) / 64;
+    if (words_.size() <= last) words_.resize(last + 1);
+    for (size_t w = from / 64; w <= last; ++w) words_[w] |= maskFrom(w, from) & ~maskFrom(w, to);
+}
+
+size_t Array::HoleMarks::next(size_t i, size_t end) const {
+    for (size_t w = i / 64; w < words_.size() && w * 64 < end; ++w) {
+        if (const uint64_t marks = words_[w] & maskFrom(w, i) & ~maskFrom(w, end)) return w * 64 + std::countr_zero(marks);
+    }
+    return SIZE_MAX;
+}
+
+void Array::HoleMarks::truncate(size_t size) {
+    if (size / 64 < words_.size()) {
+        words_.resize(size / 64 + 1);
+        words_.back() &= ~maskFrom(size / 64, size);
+    }
+    trim();
+}
+
+void Array::HoleMarks::insertSlots(size_t at, size_t count) {
+    if (count == 0 || at / 64 >= words_.size()) return;
+    const size_t skip = count / 64, bits = count % 64;
+    words_.resize(words_.size() + skip + 1);
+    for (size_t w = words_.size(); w-- > at / 64;) {
+        uint64_t moved = 0;
+        if (w >= skip) moved = words_[w - skip] << bits;
+        if (bits && w > skip) moved |= words_[w - skip - 1] >> (64 - bits);
+        const uint64_t mask = maskFrom(w, at + count);
+        words_[w] = (words_[w] & ~maskFrom(w, at)) | (moved & mask);
+    }
+    trim();
+}
+
+void Array::HoleMarks::eraseSlots(size_t at, size_t count) {
+    if (count == 0 || at / 64 >= words_.size()) return;
+    const size_t skip = count / 64, bits = count % 64, first = at / 64;
+    const uint64_t kept = words_[first] & ~maskFrom(first, at);
+    size_t w = first;
+    for (; w + skip + 1 < words_.size(); ++w) {
+        words_[w] = words_[w + skip] >> bits | words_[w + skip + 1] << 1 << (63 - bits);
+    }
+    if (w + skip < words_.size()) {
+        words_[w] = words_[w + skip] >> bits;
+        ++w;
+    }
+    words_.resize(std::max(w, first + 1));
+    if (w == first) words_[first] = 0;
+    words_[first] = (words_[first] & maskFrom(first, at)) | kept;
+    trim();
+}
+
 void Array::push(Value value) {
     elements_.push_back(value);
+    if (holes_ && value.isUndefined()) fillHole(elements_.size() - 1);
     gcWrite(value);
 }
 
@@ -769,6 +1017,7 @@ Value Array::pop() {
 
 void Array::unshift(Value value) {
     elements_.insert(elements_.begin(), value);
+    if (holes_) holes_->insertSlots(0, 1);
     gcWrite(value);
 }
 
@@ -778,11 +1027,18 @@ Value Array::shift() {
     }
     Value val = elements_.front();
     elements_.erase(elements_.begin());
+    if (holes_) {
+        holes_->eraseSlots(0, 1);
+        if (holes_->empty()) holes_.reset();
+    }
     return val;
 }
 
 Value Array::at(size_t index) const {
     if (index < elements_.size()) {
+        if (hasKeyedIndices_ && elements_[index].isUndefined()) {
+            if (const auto* own = properties_.find(std::to_string(index))) return own->value();
+        }
         return elements_[index];
     }
     return Value::undefined();
@@ -797,6 +1053,11 @@ void Array::splice(size_t start, size_t deleteCount, const std::vector<Value>& i
     elements_.erase(elements_.begin() + start, 
                     elements_.begin() + start + deleteCount);
     elements_.insert(elements_.begin() + start, items.begin(), items.end());
+    if (holes_) {
+        holes_->eraseSlots(start, deleteCount);
+        holes_->insertSlots(start, items.size());
+        if (holes_->empty()) holes_.reset();
+    }
     for (const Value& v : items) gcWrite(v);
 }
 
@@ -829,6 +1090,12 @@ bool Array::includes(const Value& value, size_t start) const {
 }
 
 void Array::reverse() {
+    if (holes_) {
+        auto marks = std::make_unique<HoleMarks>();
+        const size_t size = elements_.size();
+        for (size_t i = nextHole(0, size); i < size; i = nextHole(i + 1, size)) marks->add(size - 1 - i, size - i);
+        holes_ = std::move(marks);
+    }
     std::reverse(elements_.begin(), elements_.end());
 }
 
@@ -848,16 +1115,45 @@ void Array::set(size_t index, Value value) {
             Object::set(std::to_string(index), value);
             return;
         }
+        const size_t old = elements_.size();
         elements_.resize(index + 1, Value::undefined());
+        if (index > old) markHoles(old, index);
     }
     elements_[index] = value;
+    if (holes_ && value.isUndefined()) fillHole(index);
     gcWrite(value);
 }
 
+// ArraySetLength steps 15-19: a read-only length stays, and shortening stops
+// at an element that cannot be deleted (length() then says how far it got)
 void Array::setLength(size_t len) {
     const size_t old = elements_.size();
+    if (lengthReadOnly_ || len == old) return;
+    if (len < old && elementsSealed_) {
+        size_t last = old;
+        while (last > len && !hasElement(last - 1)) --last;
+        len = last;
+    }
+    if (len < old && hasKeyedIndices_) {
+        std::vector<std::pair<size_t, std::string>> beyond;
+        properties_.forEach([&](const PropertyTable::Slot& slot) {
+            std::string key(slot.name()->text());
+            const size_t index = canonicalIndexOf(key);
+            if (index != SIZE_MAX && index >= len) beyond.emplace_back(index, std::move(key));
+        });
+        std::sort(beyond.begin(), beyond.end());
+        while (!beyond.empty()) {
+            auto* slot = properties_.find(beyond.back().second);
+            if (!hasAttribute(attributesOf(*slot), PropertyAttribute::Configurable)) {
+                len = std::min(old, beyond.back().first + 1);
+                break;
+            }
+            properties_.remove(*slot);
+            beyond.pop_back();
+        }
+    }
     elements_.resize(len, Value::undefined());
-    if (holes_ && holes_->size() > len) holes_->resize(len);
+    if (holes_ && len < old) holes_->truncate(len);
     if (len > old) markHoles(old, len);  // a.length = n adds empty slots
 }
 

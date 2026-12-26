@@ -32,10 +32,16 @@ Value primitiveOf(const Value& value) {
 }
 
 // thisBigIntValue
-const BigInt& thisBigInt(const FunctionCallInfo& info, const char* method) {
+Value thisBigIntValue(const FunctionCallInfo& info, const char* method) {
     const Value self = info.thisValue();
-    if (self.isBigInt()) return self.asBigInt()->value();
+    if (self.isBigInt()) return self;
+    if (self.isObject()) {
+        if (auto* wrapper = dynamic_cast<BigIntWrapper*>(self.asObject())) return wrapper->primitive();
+    }
     throw JSError("TypeError", std::string("BigInt.prototype.") + method + " requires that 'this' be a BigInt");
+}
+const BigInt& thisBigInt(const FunctionCallInfo& info, const char* method) {
+    return thisBigIntValue(info, method).asBigInt()->value();
 }
 
 // ToIndex for the bit count of asIntN/asUintN
@@ -83,8 +89,7 @@ Object* BigIntBuiltin::createBigIntPrototype() {
         return makeString(thisBigInt(info, "toLocaleString").toString(10));
     }, 0);
     defineMethod(prototype, "valueOf", [](const FunctionCallInfo& info) -> Value {
-        thisBigInt(info, "valueOf");
-        return info.thisValue();
+        return thisBigIntValue(info, "valueOf");
     }, 0);
     defineConstant(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("BigInt"));
     return prototype;

@@ -41,10 +41,13 @@
 #include "builtins/weakref.hpp"
 #include "builtins/regexp.hpp"
 #include "builtins/typed_array.hpp"
+#include "builtins/uint8array_text.hpp"
 #include "builtins/data_view.hpp"
 #include "builtins/reflect.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include "runtime/objects/proxy.hpp"
 #include "builtins/generator.hpp"
+#include "builtins/iterator_helpers.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/async/promise.hpp"
@@ -65,9 +68,9 @@ GlobalObject::GlobalObject(Context* context)
 
 void GlobalObject::initialize() {
     // Intrinsic values
-    set("undefined", Value::undefined());
-    set("NaN", Value::number(std::nan("")));
-    set("Infinity", Value::number(std::numeric_limits<double>::infinity()));
+    Builtins::defineConstant(this, "undefined", Value::undefined());
+    Builtins::defineConstant(this, "NaN", Value::number(std::nan("")));
+    Builtins::defineConstant(this, "Infinity", Value::number(std::numeric_limits<double>::infinity()));
     set("globalThis", Value::object(this));
 
     // Constructors & prototypes (delegate to builtin classes)
@@ -120,28 +123,39 @@ Value objectFromValue(VM& vm, const Value& value) {
         object->setPrototype(vm.intrinsic(VM::Intrinsic::Object));
         return Value::object(object);
     }
-    if (value.isObject()) return value;
-    if (value.isNumber()) {
-        auto* wrapper = new Builtins::NumberObject(value.asNumber());
-        wrapper->setPrototype(vm.intrinsic(VM::Intrinsic::Number));
-        return Value::object(wrapper);
+    return Ops::toObject(value);
+}
+
+// Built-in functions are not constructors unless said so (ECMA-262 17). Those
+// that are have a `prototype` or a capitalized name.
+void markMethods(Object* owner) {
+    auto mark = [](const Value& value) {
+        if (!value.isObject() || !value.asObject()->isFunction()) return;
+        auto* fn = static_cast<Function*>(value.asObject());
+        if ((fn->isNative() || fn->isBuiltin()) && !fn->hasOwnProperty("prototype")) fn->setMethod();
+    };
+    for (const std::string& key : owner->orderedNamedKeys()) {
+        const auto own = owner->getOwnPropertyDescriptor(key);
+        if (own->isAccessorDescriptor()) {
+            mark(own->getter);
+            mark(own->setter);
+        } else if (key != "constructor" && !(key[0] >= 'A' && key[0] <= 'Z')) {
+            mark(own->value);
+        }
     }
-    if (value.isBoolean()) {
-        auto* wrapper = new Builtins::BooleanObject(value.asBoolean());
-        wrapper->setPrototype(vm.intrinsic(VM::Intrinsic::Boolean));
-        return Value::object(wrapper);
-    }
-    if (value.isString()) {
-        auto* wrapper = new String(value.toString());
-        wrapper->setPrototype(vm.intrinsic(VM::Intrinsic::String));
-        return Value::object(wrapper);
-    }
-    if (value.isSymbol()) {
-        auto* wrapper = new Builtins::SymbolObject(value.asSymbol());
-        wrapper->setPrototype(vm.intrinsic(VM::Intrinsic::Symbol));
-        return Value::object(wrapper);
-    }
-    return value;
+}
+
+// A constructor's `prototype` cannot be changed at all, and a
+// Symbol.toStringTag only be redefined or deleted (20.1.2.21, 24.1.3.13, ...)
+void lockBuiltinProperties(Object* owner) {
+    auto keep = [owner](const std::string& key, PropertyAttribute attributes) {
+        auto own = owner->getOwnPropertyDescriptor(key);
+        if (!own || own->isAccessorDescriptor()) return;
+        own->attributes = attributes;
+        owner->defineProperty(key, *own);
+    };
+    if (owner->isFunction()) keep("prototype", PropertyAttribute::None);
+    keep(symbolPropertyKey(WellKnownSymbols::ToStringTag), PropertyAttribute::Configurable);
 }
 
 } // namespace
@@ -170,7 +184,18 @@ void GlobalObject::hideBuiltinMembers() {
             add(proto.asObject()->prototype());  // e.g. %TypedArray%.prototype
         }
     }
-    for (Object* o : owners) o->makeOwnPropertiesNonEnumerable();
+    makeOwnPropertiesNonEnumerable();
+    for (Object* o : owners) {
+        o->makeOwnPropertiesNonEnumerable();
+        markMethods(o);
+        lockBuiltinProperties(o);
+        // Namespaces and prototypes made before there was one to inherit from
+        if (!o->prototype() && o != objectPrototype_ && !o->isFunction() && !o->isArray() && !o->isAnyProxy()) {
+            o->setPrototype(objectPrototype_);
+        }
+    }
+    markMethods(this);
+    if (!prototype()) setPrototype(objectPrototype_);
 }
 
 void GlobalObject::initializeObjectConstructor() {
@@ -182,84 +207,15 @@ void GlobalObject::initializeObjectConstructor() {
 
     // The static methods (keys, assign, create, ...)
     copyAsBuiltins(Builtins::ObjectBuiltin::createObjectConstructor(context_), objectConstructor_);
-    Builtins::defineHidden(objectConstructor_, "prototype", Value::object(objectPrototype_));
+    Builtins::defineConstant(objectConstructor_, "prototype", Value::object(objectPrototype_));
     Builtins::defineHidden(objectPrototype_, "constructor", Value::object(objectConstructor_));
     set("Object", Value::object(objectConstructor_));
-
-    // Object.getOwnPropertyDescriptors(obj): { key: descriptor } for every own key
-    Function* describe = new Function("getOwnPropertyDescriptors", [](const FunctionCallInfo& info) -> Value {
-        VM* vm = VM::current();
-        Value target = info.argument(0);
-        if (!target.isObject()) throw JSError("TypeError", "Cannot convert undefined or null to object");
-        Value getDescriptor = vm->getMember(vm->getGlobal("Object"), "getOwnPropertyDescriptor");
-        auto* result = new Object();
-        for (const std::string& key : target.asObject()->ownStringKeys()) {
-            Value desc = vm->executeCallback(static_cast<Function*>(getDescriptor.asObject()), Value::undefined(),
-                                             {target, Value::string(collectable(new String(key)))});
-            if (!desc.isUndefined()) result->set(key, desc);
-        }
-        for (uint32_t id : target.asObject()->ownSymbolKeys()) {
-            Value desc = vm->executeCallback(static_cast<Function*>(getDescriptor.asObject()), Value::undefined(),
-                                             {target, Value::symbol(id)});
-            if (!desc.isUndefined()) result->set(symbolPropertyKey(id), desc);
-        }
-        return Value::object(result);
-    }, 1);
-    Builtins::defineHidden(objectConstructor_, "getOwnPropertyDescriptors", Value::object(describe));
-
-    // Object.prototype.__proto__ (Annex B): the [[Prototype]] as an accessor
-    PropertyDescriptor protoAccessor;
-    protoAccessor.getter = Value::object(new Function("get __proto__", [](const FunctionCallInfo& info) -> Value {
-        Value self = info.thisValue();
-        VM* vm = VM::current();
-        if (self.isNull() || self.isUndefined()) throw JSError("TypeError", "Cannot convert undefined or null to object");
-        Object* object = self.isObject() ? self.asObject() : nullptr;
-        Object* proto = object ? vm->prototypeOf(object) : vm->primitivePrototypeOf(self);
-        return proto ? Value::object(proto) : Value::null();
-    }, 0));
-    protoAccessor.setter = Value::object(new Function("set __proto__", [](const FunctionCallInfo& info) -> Value {
-        Value self = info.thisValue();
-        Value proto = info.argument(0);
-        if (!self.isObject() || !(proto.isObject() || proto.isNull())) return Value::undefined();
-        Object* p = proto.isNull() ? nullptr : proto.asObject();
-        for (Object* o = p; o; o = o->prototype()) {
-            if (o == self.asObject()) throw JSError("TypeError", "Cyclic __proto__ value");
-        }
-        self.asObject()->setPrototype(p);
-        return Value::undefined();
-    }, 1));
-    protoAccessor.attributes = PropertyAttribute::Configurable;
-    objectPrototype_->defineProperty("__proto__", protoAccessor);
 }
 
 void GlobalObject::initializeArrayConstructor() {
     VM& vm = vmOf(context_);
     arrayPrototype_ = vm.intrinsic(VM::Intrinsic::Array);
-    arrayConstructor_ = new Function("Array", [](const FunctionCallInfo& info) -> Value {
-        const auto& args = info.arguments();
-        if (args.size() == 1 && args[0].isNumber()) {
-            // Array(n): n empty slots. Storage is dense, so an enormous n is refused
-            const double length = args[0].asNumber();
-            if (!(length >= 0) || length != std::floor(length) || length > 4294967295.0) {
-                throw JSError("RangeError", "Invalid array length");
-            }
-            if (length > static_cast<double>(1u << 22)) {
-                throw JSError("RangeError", "Array length too large");
-            }
-            auto* array = collectable(new Array(std::vector<Value>(static_cast<size_t>(length), Value::undefined())));
-            array->markHoles(0, array->length());
-            return Value::object(array);
-        }
-        return Value::object(collectable(new Array(std::vector<Value>(args.begin(), args.end()))));
-    }, 1);
-    arrayConstructor_->set("isArray", Value::object(
-        new Function("isArray", Builtins::ArrayBuiltin::isArray, 1)));
-    arrayConstructor_->set("from", Value::object(
-        new Function("from", Builtins::ArrayBuiltin::from, 1)));
-    arrayConstructor_->set("of", Value::object(
-        new Function("of", Builtins::ArrayBuiltin::of, 0)));
-    Builtins::defineHidden(arrayConstructor_, "prototype", Value::object(arrayPrototype_));
-    Builtins::defineHidden(arrayPrototype_, "constructor", Value::object(arrayConstructor_));
+    arrayConstructor_ = Builtins::ArrayBuiltin::createArrayConstructor(arrayPrototype_);
     set("Array", Value::object(arrayConstructor_));
 }
 
@@ -278,19 +234,7 @@ void GlobalObject::initializeStringConstructor() {
         const Value self = info.thisValue();
         if (self.isObject() && self.asObject()->prototype() == prototype &&
             !dynamic_cast<String*>(self.asObject())) {
-            auto* wrapper = collectable(new String(text));
-            wrapper->setPrototype(prototype);
-            // A String object owns its length and characters (ECMA-262 §10.4.3)
-            PropertyDescriptor own;
-            own.attributes = PropertyAttribute::Enumerable;
-            for (uint32_t i = 0; i < wrapper->length(); ++i) {
-                own.value = wrapper->charAt(i);
-                wrapper->defineProperty(std::to_string(i), own);
-            }
-            own.value = Value::number(static_cast<double>(wrapper->length()));
-            own.attributes = PropertyAttribute::None;
-            wrapper->defineProperty("length", own);
-            return Value::object(wrapper);
+            return Value::object(Ops::newStringObject(text));
         }
         return Value::string(collectable(new String(text)));
     }, 1), prototype);
@@ -614,6 +558,12 @@ void GlobalObject::initializeGlobalFunctions() {
 
     Object* typedArrayProto = Builtins::TypedArrayBuiltin::createTypedArrayPrototype();
     typedArrayProto->setPrototype(objectPrototype_);
+    // %TypedArray%, which the constructors inherit from (ECMA-262 23.2.1)
+    auto* typedArray = new Function("TypedArray", [](const FunctionCallInfo&) -> Value {
+        throw JSError("TypeError", "Abstract class TypedArray not directly constructable");
+    }, 0);
+    Builtins::defineConstant(typedArray, "prototype", Value::object(typedArrayProto));
+    Builtins::defineHidden(typedArrayProto, "constructor", Value::object(typedArray));
     for (auto type : {Builtins::TypedArrayType::Int8, Builtins::TypedArrayType::Uint8,
                       Builtins::TypedArrayType::Uint8Clamped, Builtins::TypedArrayType::Int16,
                       Builtins::TypedArrayType::Uint16, Builtins::TypedArrayType::Int32,
@@ -621,47 +571,53 @@ void GlobalObject::initializeGlobalFunctions() {
                       Builtins::TypedArrayType::Float64}) {
         Object* proto = new Object();
         proto->setPrototype(typedArrayProto);
-        set(Builtins::typedArrayName(type), Value::object(
-            Builtins::TypedArrayBuiltin::createTypedArrayConstructor(type, proto, arrayBufferProto)));
+        Function* constructor = Builtins::TypedArrayBuiltin::createTypedArrayConstructor(type, proto, arrayBufferProto);
+        constructor->setPrototype(typedArray);
+        if (type == Builtins::TypedArrayType::Uint8) Builtins::installUint8ArrayText(constructor, proto);
+        set(Builtins::typedArrayName(type), Value::object(constructor));
     }
 
     // Proxy constructor
-    Object* proxyCtor = createNativeFunction("Proxy",
-        [](Context*, const std::vector<Value>& args) -> Value {
-            if (args.size() < 2 || !args[0].isObject() || !args[1].isObject()) {
-                throw std::runtime_error("Proxy requires two Object arguments");
-            }
-            return Value::object(Proxy::create(args[0].asObject(), args[1].asObject()));
-        }, 2);
-    
+    auto proxyArguments = [](const FunctionCallInfo& info) {
+        if (!Ops::isObject(info.argument(0)) || !Ops::isObject(info.argument(1))) {
+            throw JSError("TypeError", "Cannot create proxy with a non-object as target or handler");
+        }
+        return std::pair(info.argument(0).asObject(), info.argument(1).asObject());
+    };
+    auto* proxyCtor = new Function("Proxy", [proxyArguments](const FunctionCallInfo& info) -> Value {
+        // `new` brings a fresh object
+        if (!info.thisValue().isObject()) throw JSError("TypeError", "Constructor Proxy requires 'new'");
+        const auto [target, handler] = proxyArguments(info);
+        return Value::object(Proxy::create(target, handler));
+    }, 2);
+
     // Proxy.revocable
-    proxyCtor->set("revocable", Value::object(createNativeFunction("revocable",
-        [](Context*, const std::vector<Value>& args) -> Value {
-            if (args.size() < 2 || !args[0].isObject() || !args[1].isObject()) {
-                throw std::runtime_error("Proxy.revocable requires two Object arguments");
-            }
-            auto pair = Proxy::createRevocable(args[0].asObject(), args[1].asObject());
-            
-            Object* result = new Object();
-            result->set("proxy", Value::object(pair.first));
-            
-            Object* revokeFn = Zepra::Runtime::retaining(createNativeFunction("revoke",
-                [revoker = pair.second](Context*, const std::vector<Value>&) -> Value {
-                    revoker();
-                    return Value::undefined();
-                }, 0), pair.first);
-            result->set("revoke", Value::object(revokeFn));
-            
-            return Value::object(result);
-        }, 2)));
-        
+    Builtins::defineMethod(proxyCtor, "revocable", [proxyArguments](const FunctionCallInfo& info) -> Value {
+        const auto [target, handler] = proxyArguments(info);
+        auto pair = Proxy::createRevocable(target, handler);
+        auto* revoke = Zepra::Runtime::retaining(
+            new Function("", [revoker = pair.second](const FunctionCallInfo&) -> Value {
+                revoker();
+                return Value::undefined();
+            }, 0), pair.first);
+        revoke->setMethod();
+        Object* result = Ops::newObject();
+        result->set("proxy", Value::object(pair.first));
+        result->set("revoke", Value::object(revoke));
+        return Value::object(result);
+    }, 2);
+
     set("Proxy", Value::object(proxyCtor));
 
     // Reflect object
     set("Reflect", Value::object(Builtins::ReflectBuiltin::createReflectObject(nullptr)));
 
+    // Iterator, with the VM's %IteratorPrototype% that every built-in iterator inherits from
+    Builtins::defineHidden(this, "Iterator", Value::object(Builtins::createIteratorConstructor(vmOf(context_))));
+
     // Generator constructor and prototype
     Object* generatorProto = Builtins::GeneratorBuiltin::createGeneratorPrototype();
+    generatorProto->setPrototype(vmOf(context_).intrinsic(VM::Intrinsic::Iterator));
     Object* generatorFunc = createNativeFunction("Generator", 
         [](Context*, const std::vector<Value>&) -> Value {
             throw std::runtime_error("Generator constructor is not intended to be called directly");
