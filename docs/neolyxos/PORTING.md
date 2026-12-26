@@ -125,7 +125,8 @@ The sysroot must hold `include/c++/v1` and `lib/libc++.a`, `libc++abi.a`,
 at most 64 MB, no AVX/VEX instructions.
 
 `package_app.sh` writes `build-neolyx/package/Zepra.app/` (`bin/zepra` stripped,
-`manifest.npa`, `resources/start.html`, a `Makefile` for `build_all.sh`) and
+`manifest.npa`, `resources/start.html`, the app icon `resources/zepra.nxi`, a
+`Makefile` for `build_all.sh`) and
 `image-apps.line`, and reports the size against the 64 MB spawn limit and
 the 64 MB FAT32 image. `config/image-apps.list` installs one file per line,
 so only the program reaches the image (as `/apps/Zepra`); resources must be

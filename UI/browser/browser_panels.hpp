@@ -704,7 +704,7 @@ static float drawTabsPanel(float x, float y, float w) {
         if (audio != ZepraBrowser::TabAudio::Icon::Quiet) {
             const float bx = right - 24;
             if (chromeButton(bx, y + 9, 24, 24, [id]() { toggleTabMuted(id); })) gfx::circle(bx + 12, y + 21, 12, PanelColor::text, 26);
-            svg(audio == ZepraBrowser::TabAudio::Icon::Muted ? "speaker-muted.svg" : "speaker.svg", bx + 4, y + 13, 16, PanelColor::accent);
+            svg(audio == ZepraBrowser::TabAudio::Icon::Muted ? "ui-speaker-muted.svg" : "ui-speaker.svg", bx + 4, y + 13, 16, PanelColor::accent);
             right = bx - 4;
         }
         const std::string host = tab.url.rfind("zepra:", 0) == 0 ? std::string() : UD::hostOf(tab.url);
@@ -826,7 +826,7 @@ static float drawDownloadsPanel(float x, float y, float w) {
             float bx = x + w - 30;
             bool overX = chromeButton(bx, y + 6, 24, 24, [id]() { g_downloads.cancel(id); });
             if (overX) gfx::circle(bx + 12, y + 18, 12, 0xE7DAEA);
-            svg("close.svg", bx + 5, y + 11, 14, overX ? PanelColor::danger : PanelColor::sub);
+            svg("ui-close.svg", bx + 5, y + 11, 14, overX ? PanelColor::danger : PanelColor::sub);
         } else {
             int id = d.id;
             std::string path = d.path;
@@ -834,7 +834,7 @@ static float drawDownloadsPanel(float x, float y, float w) {
             bool overX = chromeButton(bx, y + 6, 24, 24, [id]() { g_downloads.remove(id); });
             if (over || overX) {
                 if (overX) gfx::circle(bx + 12, y + 18, 12, 0xE7DAEA);
-                svg("close.svg", bx + 5, y + 11, 14, overX ? PanelColor::danger : PanelColor::faint);
+                svg("ui-close.svg", bx + 5, y + 11, 14, overX ? PanelColor::danger : PanelColor::faint);
             }
             if (d.state == DL::State::Completed && d.awaitingKeep) {
                 // A program or script: saved as "<name>.part" until the user keeps it
@@ -1517,12 +1517,12 @@ static void renderRail() {
     // Web apps between, when there is room
     struct WebApp { const char* icon; const char* label; const char* url; uint32_t color; };
     static const WebApp apps[] = {
-        {"Calendar.svg", "Calendar", "https://calendar.ketivee.com", 0x4285F4},
-        {"MialInbox.svg", "Mail", "https://mail.ketivee.com", 0xEA4335},
-        {"creative.svg", "Workspace", "https://app.ketivee.com", 0x34A853},
-        {"docs.svg", "Docs", "https://docs.ketivee.com", 0x4285F4},
-        {"DebitCard.svg", "Pay", "https://pay.ketivee.com", 0xFBBC05},
-        {"KetiveeStudio.svg", "Studio", "https://studio.ketivee.com", 0x9B8BBB},
+        {"ui-calendar.svg", "Calendar", "https://calendar.ketivee.com", 0x4285F4},
+        {"ui-mail.svg", "Mail", "https://mail.ketivee.com", 0xEA4335},
+        {"ui-workspace.svg", "Workspace", "https://app.ketivee.com", 0x34A853},
+        {"ui-docs.svg", "Docs", "https://docs.ketivee.com", 0x4285F4},
+        {"ui-pay.svg", "Pay", "https://pay.ketivee.com", 0xFBBC05},
+        {"ui-studio.svg", "Studio", "https://studio.ketivee.com", 0x9B8BBB},
     };
     // (they need a Ketivee account, so only Main shows them)
     if (isMainAccount() && y + 10 + 38 < bottom) {

@@ -10,7 +10,7 @@
 #     bin/zepra          the stripped static ELF (checked with check_elf.sh)
 #     manifest.npa       JSON per NeolyxOS desktop/apps/APP_STRUCTURE.md
 #                        (informational: nothing on NeolyxOS reads it yet)
-#     resources/         start.html, and the icon when --icon is given
+#     resources/         start.html, and the icon zepra.nxi (--icon for another one)
 #     Makefile           lets NeolyxOS's build_all.sh "build" the folder
 #                        (it only checks that bin/zepra is there)
 #   image-apps.line      the line to add to NeolyxOS config/image-apps.list
@@ -28,7 +28,7 @@ root="$(cd "$here/../.." && pwd)"
 input=""
 out=""
 version=""
-icon=""
+icon="$root/source/neolyx/bundle/zepra.nxi"
 while (( $# )); do
     case "$1" in
         --out) out="$2"; shift 2 ;;

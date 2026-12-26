@@ -319,7 +319,7 @@ static float drawSiteInfoPanel(float x, float y, float w) {
             NET::getCookieManager().deleteCookie(copy.domain, copy.name, copy.path);
         });
         if (over) gfx::circle(x + w - 15, y + 17, 11, PanelColor::hover);
-        svg("close.svg", x + w - 22, y + 10, 14, PanelColor::sub);
+        svg("ui-close.svg", x + w - 22, y + 10, 14, PanelColor::sub);
         y += 38;
     }
     if (!cookies.empty()) {

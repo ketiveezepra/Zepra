@@ -227,7 +227,7 @@ static void paintJsDialog() {
         if (focused) gfx::rrect(bx - 2, by - 2, 18, 18, 4, DialogColor::accent);
         gfx::rrect(bx, by, 14, 14, 3, dialog->suppressChecked ? DialogColor::accent : DialogColor::border);
         if (!dialog->suppressChecked) gfx::rrect(bx + 1, by + 1, 12, 12, 2, DialogColor::bg);
-        else svg("check.svg", bx + 1, by + 1, 12, DialogColor::accentText);
+        else svg("ui-check.svg", bx + 1, by + 1, 12, DialogColor::accentText);
         text(l.checkboxLabel, bx + 22, by + 12, DialogColor::sub, 12.0f);
         if (hit(l.checkbox.x, l.checkbox.y, l.checkbox.w, l.checkbox.h)) g_uiHoverHand = true;
     }
@@ -496,7 +496,7 @@ static float drawPageBar(float y, const std::string& message, const std::vector<
     float right = x + w - 12;
     const bool overClose = chromeButton(right - 24, y + 8, 24, 24, std::move(close));
     if (overClose) gfx::circle(right - 12, y + 20, 12, 0xE7DAEA);
-    svg("close.svg", right - 19, y + 13, 14, overClose ? 0xD9485F : 0x7A6F80);
+    svg("ui-close.svg", right - 19, y + 13, 14, overClose ? 0xD9485F : 0x7A6F80);
     right -= 34;
     for (auto it = buttons.rbegin(); it != buttons.rend(); ++it) {
         const float bw = textWidth(it->first, 12.0f) + 22;

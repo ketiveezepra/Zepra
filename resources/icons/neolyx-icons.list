@@ -1,0 +1,40 @@
+# Browser icons that come from the NeolyxOS icon library (iconlib), so Zepra
+# looks like the rest of the system. The desktop draws the same shapes.
+#
+#   file here          name in iconlib
+#
+# After iconlib changes:  python3 tools/sync_neolyx_icons.py <path to iconlib>
+# Everything else named ui-*.svg is Zepra's own, drawn at the same line width:
+#   ui-close, ui-plus          iconlib's have a ring, too heavy on a tab
+#   ui-warning                 iconlib's has no exclamation mark
+#   ui-help                    iconlib has an "i", not a question mark
+#   ui-star-filled             the outline of iconlib's star, filled
+#   ui-pin, ui-globe, ui-sidebar, ui-tabs   not in iconlib
+
+ui-home.svg          neolyx-home
+ui-bookmarks.svg     neolyx-bookmark
+ui-history.svg       neolyx-history
+ui-download.svg      neolyx-download
+ui-account.svg       neolyx-user
+ui-settings.svg      neolyx-settings
+ui-devtools.svg      neolyx-code
+ui-back.svg          neolyx-arrow-left
+ui-forward.svg       neolyx-arrow-right
+ui-reload.svg        neolyx-refresh
+ui-menu.svg          neolyx-menu
+ui-chevron.svg       neolyx-chevron-down
+ui-star.svg          neolyx-star
+ui-lock.svg          neolyx-lock
+ui-search.svg        neolyx-search
+ui-speaker.svg       neolyx-volume
+ui-speaker-muted.svg neolyx-mute
+ui-file.svg          neolyx-file
+ui-check.svg         neolyx-check
+
+# Web apps in the sidebar
+ui-calendar.svg      neolyx-calendar
+ui-mail.svg          neolyx-mail
+ui-workspace.svg     neolyx-apps
+ui-docs.svg          neolyx-document
+ui-pay.svg           neolyx-credit-card
+ui-studio.svg        neolyx-video

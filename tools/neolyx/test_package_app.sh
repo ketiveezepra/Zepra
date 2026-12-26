@@ -26,6 +26,8 @@ app="$work/build/package/Zepra.app"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [[ -x "$app/bin/zepra" ]] || fail "bin/zepra missing"
 [[ -f "$app/resources/start.html" ]] || fail "start.html missing"
+[[ "$(head -c 4 "$app/resources/zepra.nxi")" == NXIB ]] || fail "the app icon is missing or not an NXIB bitmap"
+grep -q '"icon": "resources/zepra.nxi"' "$app/manifest.npa" || fail "manifest.npa does not name the icon"
 [[ -f "$app/Makefile" ]] || fail "Makefile missing"
 make -s -C "$app" >/dev/null || fail "the bundle's Makefile fails"
 python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["name"]=="Zepra" and m["version"]=="9.8.7" and m["binary"]=="bin/zepra", m' \

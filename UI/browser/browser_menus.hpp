@@ -614,7 +614,7 @@ static void renderBrowserMenu() {
         }
         if (item.checked) {
             labelRoom -= 20;
-            svg("check.svg", m.x + m.width - ZepraBrowser::ContextMenu::kTextInset - 14, top + (h - 14) / 2, 14,
+            svg("ui-check.svg", m.x + m.width - ZepraBrowser::ContextMenu::kTextInset - 14, top + (h - 14) / 2, 14,
                 hovered ? c.hoverText : PanelColor::accent);
         } else if (item.current) {
             labelRoom -= 14;
