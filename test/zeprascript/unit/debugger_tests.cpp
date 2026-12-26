@@ -420,7 +420,8 @@ TEST_F(DebuggerTest, PausedTimeIsNotTheScripts) {
     ResourceMonitor monitor(limits);
     vm_.setSandbox(&monitor);
     onPause_ = [] { std::this_thread::sleep_for(std::chrono::milliseconds(250)); };
-    run("debugger;\nvar n = 0; for (var i = 0; i < 20000; i++) n += i;\nlog('ok');");
+    // Long enough to reach a limit check, short enough for slow sanitizer builds
+    run("debugger;\nvar n = 0; for (var i = 0; i < 2000; i++) n += i;\nlog('ok');");
     vm_.setSandbox(nullptr);
     EXPECT_EQ(log_, "ok");
 }

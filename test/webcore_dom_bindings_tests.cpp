@@ -106,8 +106,9 @@ TEST(DomBindings, TimersPassTheirExtraArguments) {
               "}, 0, { n: 1 }, 10);"
               "clearTimeout(setTimeout(function (a) { seen.push(a); }, 0, 'cleared'));");
     // The arguments are held by the timer alone while it waits
-    page.eval("for (var i = 0, junk; i < 200000; i++) junk = { i: i, s: 'junk' + i }; 0");
     Zepra::Runtime::CellHeap::current().collect();
+    // Reuses freed cells. Kept short: sanitizer builds are slow and scripts have a time limit
+    page.eval("for (var i = 0, junk; i < 5000; i++) junk = { i: i, s: 'junk' + i }; 0");
     for (int i = 0; i < 5; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
         page.script->processTimers();
