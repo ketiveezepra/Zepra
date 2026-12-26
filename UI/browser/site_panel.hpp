@@ -174,7 +174,7 @@ static float drawPermissionRow(float x, float y, float w, const std::string& sit
         uint32_t bg = selected ? (s == UD::PermissionSetting::Block ? PanelColor::danger : PanelColor::accent)
                                : over ? PanelColor::hover : 0xFFFFFF;
         gfx::rrect(cx, y + 3, cw, 24, 6, bg);
-        if (!selected) gfx::border(cx, y + 3, cw, 24, 1, PanelColor::border);
+        if (!selected) Glass::outline(cx, y + 3, cw, 24, 6, PanelColor::border);
         text(label, cx + 9, y + 19, selected ? 0xFFFFFF : PanelColor::text, 12.0f);
         cx -= 4;
     }

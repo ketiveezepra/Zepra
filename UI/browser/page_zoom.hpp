@@ -70,5 +70,5 @@ static void updateFullscreen() {
         }
     }
     g_topBarRevealed = g_pageFullscreen && (g_addressFocused || panelOpen() || g_mouseY < 2 ||
-                                            (g_topBarRevealed && g_mouseY < TOPBAR_HEIGHT + 8));
+                                            (g_topBarRevealed && g_mouseY < topBarHeight() + 8));
 }

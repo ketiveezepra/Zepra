@@ -148,6 +148,24 @@ TEST(ClosedTabs, NewestComesBackFirstWithItsStacks) {
     EXPECT_FALSE(closed.pop());
 }
 
+TEST(ClosedTabs, ListsAndTakesOneFromTheMiddle) {
+    SS::ClosedTabs closed;
+    for (const char* url : {"https://a.example/", "https://b.example/", "https://c.example/"}) {
+        SS::ClosedTab tab;
+        tab.page.url = url;
+        ASSERT_TRUE(closed.push(std::move(tab)));
+    }
+    EXPECT_EQ(closed.recent(0).page.url, "https://c.example/");
+    EXPECT_EQ(closed.recent(2).page.url, "https://a.example/");
+    auto middle = closed.take(1);
+    ASSERT_TRUE(middle.has_value());
+    EXPECT_EQ(middle->page.url, "https://b.example/");
+    EXPECT_EQ(closed.size(), 2u);
+    EXPECT_FALSE(closed.take(2).has_value());
+    EXPECT_EQ(closed.pop()->page.url, "https://c.example/");
+    EXPECT_EQ(closed.pop()->page.url, "https://a.example/");
+}
+
 TEST(ClosedTabs, KeepsTwentyFive) {
     SS::ClosedTabs closed;
     for (int i = 0; i < 40; ++i) {

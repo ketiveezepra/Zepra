@@ -1,43 +1,49 @@
 #pragma once
 
 // The tab strip's geometry: one layout that drawing (top_navigation.hpp),
-// clicks, the tab menu, middle-click and the wheel all read, so what is drawn
-// and what is hit never drift apart.
+// clicks, the tab menu, middle-click, dragging and the wheel all read, so
+// what is drawn and what is hit never drift apart.
 //
-// Tabs keep their order left to right: the active one is wide (it is the
-// address field), the others 140px, shrinking to 40px when space runs out.
-// Past that the strip scrolls (wheel over it; it follows the active tab when
-// that changes) and a chevron at the right end lists every tab.
+// The strip is the top row. Tabs share the room equally, from 220px down to
+// 44px (the active one keeps 120px); pinned tabs come first and are just
+// their icon. Past that the strip scrolls (wheel over it; it follows the
+// active tab when that changes) and a chevron at the right end lists every
+// tab. Tabs glide to their places (glass.hpp) when one opens, closes or moves.
 //
 // Included once into zepra_browser.cpp, after browser_panels.hpp.
 
 namespace TabStrip {
 
-constexpr float kGap = 12;          // between tabs
-constexpr float kTabHeight = 36;
-constexpr float kInactiveWidth = 140;
-constexpr float kMinTabWidth = 40;
-constexpr float kCloseMinWidth = 60;  // narrower: the close button takes the icon's place on hover
+constexpr float kGap = 4;           // between tabs
+constexpr float kTabTop = 6;
+constexpr float kTabHeight = 32;
+constexpr float kMaxTabWidth = 220;
+constexpr float kMinTabWidth = 44;
+constexpr float kMinActiveWidth = 120;
+constexpr float kPinnedWidth = 40;
+constexpr float kCloseMinWidth = 76;  // narrower: a tab closes from its menu or with a middle-click
 constexpr float kAudioMinWidth = 100; // narrower: the speaker takes the site icon's place
-constexpr float kPlusWidth = 40;
+constexpr float kPlusWidth = 32;
 constexpr float kChevronWidth = 32;
+constexpr float kDragStart = 6;       // the pointer moves this far before a press becomes a drag
 constexpr double kTooltipDelayMs = 600;
 
 struct TabRect {
     int id = 0;
-    float x = 0, w = 0;            // window x (scrolled); may lie partly outside the view
+    float x = 0, w = 0;            // window x (scrolled), on its way to its place; may lie partly outside the view
+    float slotX = 0, slotW = 0;    // its place, in the strip's own coordinates (not scrolled)
     bool active = false;
-    NXRender::Rect close;          // where its close button is (shown on the active tab and on hover)
-    bool closeOverIcon = false;    // a narrow tab: the button replaces the icon
+    bool pinned = false;
+    NXRender::Rect close;          // its close button (shown on the active tab and on hover); zero width: none
     ZepraBrowser::TabAudio::Icon audio = ZepraBrowser::TabAudio::Icon::Quiet;   // the speaker it shows
     NXRender::Rect audioRect;      // where (zero width: none); a click mutes or unmutes
     bool audioOverIcon = false;    // a narrow tab: the speaker replaces the site icon
 };
 
 struct Layout {
-    float rowY = 0;                // the toolbar row's y (topBarRowY)
-    float y = 0, h = kTabHeight;   // the pills
+    float y = kTabTop, h = kTabHeight;
     float viewX = 0, viewW = 0;    // the part of the strip tabs show in
+    float scroll = 0;              // on its way too
     std::vector<TabRect> tabs;
     NXRender::Rect plus;
     NXRender::Rect chevron;        // zero width while every tab fits
@@ -46,37 +52,72 @@ struct Layout {
     bool overflow() const { return chevron.width > 0; }
 };
 
+struct Drag {
+    int id = 0;                    // the tab pressed (0: none)
+    float pressX = 0, grab = 0;    // where, and how far into the tab
+    float x = 0;                   // the tab's left edge now, in the strip's coordinates
+    bool moving = false;
+};
+
 static float g_scroll = 0;
 static int g_scrolledFor = 0;      // the active tab the scroll last followed
+static int g_newestLaidOut = 0;    // tabs with a higher id open with a glide
+static Drag g_drag;
 
-/// Where the tabs start: after the sidebar and the back, forward, reload and home buttons
-static float startX() { return (g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH + 16 : 16) + 3 * 32 + 40; }
+/// Where the tabs start: after the button that shows and hides the sidebar
+static float startX() { return 56; }
+
+/// Pinned tabs stay in front, whatever opened or moved
+static void keepPinnedFirst() {
+    auto pinned = [](const Tab& t) { return t.pinned; };
+    if (!std::is_partitioned(g_tabs.begin(), g_tabs.end(), pinned)) std::stable_partition(g_tabs.begin(), g_tabs.end(), pinned);
+}
 
 static Layout layoutTabStrip() {
     Layout L;
-    L.rowY = topBarRowY();
-    L.y = L.rowY - 4;
+    keepPinnedFirst();
     const float start = startX();
-    const float rightLimit = (float)g_width - (kToolbarRightWidth + 24);
-    const float avail = std::max(0.0f, rightLimit - start - kPlusWidth - 8);
+    const float right = (float)g_width - 12;
     const int n = (int)g_tabs.size();
-
-    float activeW = std::min(600.0f, std::max(240.0f, avail * 0.4f));
-    activeW = std::min(activeW, std::max(120.0f, avail));
-    float inactiveW = kInactiveWidth;
-    if (n > 1 && activeW + (n - 1) * (inactiveW + kGap) > avail) {
-        inactiveW = std::max(kMinTabWidth, (avail - activeW - (n - 1) * kGap) / (n - 1));
+    int pinned = 0;
+    bool activePinned = false;
+    for (const Tab& tab : g_tabs) {
+        pinned += tab.pinned;
+        if (tab.id == g_activeTabId) activePinned = tab.pinned;
     }
-    L.contentW = n > 0 ? activeW + std::max(0, n - 1) * (inactiveW + kGap) : 0;
+    const int wide = n - pinned;
+
+    // Equal widths; the active tab does not shrink below a readable title
+    const float avail = std::max(0.0f, right - start - kPlusWidth - 4);
+    const float forWide = avail - pinned * (kPinnedWidth + kGap) - std::max(0, wide - 1) * kGap;
+    float each = wide > 0 ? std::clamp(std::floor(forWide / wide), kMinTabWidth, kMaxTabWidth) : 0;
+    float activeW = each;
+    if (wide > 0 && !activePinned && each < kMinActiveWidth) {
+        activeW = std::min(kMinActiveWidth, std::max(kMinTabWidth, forWide));
+        if (wide > 1) each = std::max(kMinTabWidth, std::floor((forWide - activeW) / (wide - 1)));
+    }
+
+    float at = 0;
+    for (const Tab& tab : g_tabs) {
+        TabRect r;
+        r.id = tab.id;
+        r.active = tab.id == g_activeTabId;
+        r.pinned = tab.pinned;
+        r.slotX = at;
+        r.slotW = tab.pinned ? kPinnedWidth : r.active ? activeW : each;
+        at += r.slotW + kGap;
+        L.tabs.push_back(r);
+    }
+    L.contentW = std::max(0.0f, at - kGap);
 
     if (L.contentW > avail + 0.5f) {
-        // Too many: the view, then + and the chevron pinned at its right
-        L.viewW = std::max(0.0f, rightLimit - start - kPlusWidth - kChevronWidth - 12);
+        // Too many: the view, then + and the chevron at its right
+        L.viewW = std::max(0.0f, right - start - kPlusWidth - kChevronWidth - 8);
         L.plus = NXRender::Rect(start + L.viewW + 4, L.y, kPlusWidth, kTabHeight);
         L.chevron = NXRender::Rect(L.plus.x + kPlusWidth + 4, L.y, kChevronWidth, kTabHeight);
     } else {
-        L.viewW = L.contentW;
-        L.plus = NXRender::Rect(start + L.contentW + (n > 0 ? kGap : 0), L.y, kPlusWidth, kTabHeight);
+        L.viewW = avail;
+        L.plus = NXRender::Rect(Glass::glide("tabs|plus", start + L.contentW + (n > 0 ? kGap : 0)), L.y, kPlusWidth, kTabHeight);
         L.chevron = NXRender::Rect(0, 0, 0, 0);
     }
     L.viewX = start;
@@ -84,47 +125,40 @@ static Layout layoutTabStrip() {
 
     // Follow the active tab when it changes (a click, a shortcut, a new tab)
     if (g_scrolledFor != g_activeTabId) {
-        float left = 0;
-        for (const Tab& tab : g_tabs) {
-            if (tab.id == g_activeTabId) break;
-            left += inactiveW + kGap;
+        for (const TabRect& r : L.tabs) {
+            if (!r.active) continue;
+            if (r.slotX < g_scroll) g_scroll = r.slotX;
+            if (r.slotX + r.slotW > g_scroll + L.viewW) g_scroll = r.slotX + r.slotW - L.viewW;
         }
-        if (left < g_scroll) g_scroll = left;
-        if (left + activeW > g_scroll + L.viewW) g_scroll = left + activeW - L.viewW;
         g_scrolledFor = g_activeTabId;
     }
     g_scroll = std::clamp(g_scroll, 0.0f, L.maxScroll);
+    L.scroll = Glass::glide("tabs|scroll", g_scroll, 160);
 
-    float x = start - g_scroll;
-    for (const Tab& tab : g_tabs) {
-        TabRect r;
-        r.id = tab.id;
-        r.active = tab.id == g_activeTabId;
-        r.x = x;
-        r.w = r.active ? activeW : inactiveW;
-        if (r.w >= kCloseMinWidth) {
-            r.close = NXRender::Rect(x + r.w - 32, L.rowY, 24, 24);
-        } else if (!r.active) {
-            // A narrow background tab is all icon: a click there selects it
-            // (middle-click and the tab menu still close it)
-            r.close = NXRender::Rect(0, 0, 0, 0);
-            r.closeOverIcon = true;
+    int newest = g_newestLaidOut;
+    for (TabRect& r : L.tabs) {
+        const std::string key = "tab|" + std::to_string(r.id);
+        const bool opening = g_newestLaidOut > 0 && r.id > g_newestLaidOut;
+        r.w = Glass::glide(key + "|w", r.slotW, 200, opening ? kMinTabWidth * 0.5f : NAN);
+        if (g_drag.moving && g_drag.id == r.id) {
+            Glass::place(key + "|x", g_drag.x);
+            r.x = start + g_drag.x - L.scroll;
         } else {
-            r.close = NXRender::Rect(x + (r.w - 24) / 2, L.rowY + 2, 24, 24);
-            r.closeOverIcon = true;
+            r.x = start + Glass::glide(key + "|x", r.slotX) - L.scroll;
         }
-        r.audio = tabAudioIcon(tab.id);
+        newest = std::max(newest, r.id);
+        if (!r.pinned && r.w >= kCloseMinWidth) r.close = NXRender::Rect(r.x + r.w - 28, L.y + 5, 22, 22);
+        r.audio = tabAudioIcon(r.id);
         if (r.audio != ZepraBrowser::TabAudio::Icon::Quiet) {
-            if (r.w >= kAudioMinWidth) {
-                r.audioRect = NXRender::Rect(x + r.w - 58, L.rowY + 2, 24, 24);   // left of the close button
+            if (!r.pinned && r.w >= kAudioMinWidth) {
+                r.audioRect = NXRender::Rect(r.x + r.w - 52, L.y + 4, 24, 24);   // left of the close button
             } else {
-                r.audioRect = NXRender::Rect(x + 8, L.rowY + 2, 24, 24);         // in the site icon's place
+                r.audioRect = NXRender::Rect(r.x + 8, L.y + 4, 24, 24);          // in the site icon's place
                 r.audioOverIcon = true;
             }
         }
-        L.tabs.push_back(r);
-        x += r.w + kGap;
     }
+    g_newestLaidOut = newest;
     return L;
 }
 
@@ -153,12 +187,12 @@ static int tabAt(float x, float y, bool* onClose = nullptr) {
     return tabAt(layoutTabStrip(), x, y, onClose);
 }
 
-/// The tab whose speaker is under the point (0 for none). A tab too narrow
-/// for its close button shows that there on hover, so its speaker is not a button.
+/// The tab whose speaker is under the point (0 for none). On a narrow tab the
+/// speaker is only a sign: a click there selects the tab.
 static int audioAt(const Layout& L, float x, float y) {
     if (y < L.y || y >= L.y + L.h || x < L.viewX || x >= L.viewX + L.viewW) return 0;
     for (const TabRect& r : L.tabs) {
-        if (r.closeOverIcon || !inRect(r.audioRect, x, y)) continue;
+        if (r.audioOverIcon || !inRect(r.audioRect, x, y)) continue;
         return r.id;
     }
     return 0;
@@ -195,7 +229,9 @@ static int tooltipTab(const Layout& L) {
         g_hoverTab = id;
         g_hoverSinceMs = now;
     }
-    if (!id || g_mouseDown || g_contextMenu.visible) return 0;
+    // A press on the tab ends its tooltip until the pointer comes back to it
+    if (g_mouseDown || g_drag.id) g_hoverSinceMs = std::numeric_limits<double>::infinity();
+    if (!id || g_addressFocused || g_contextMenu.visible) return 0;
     return now - g_hoverSinceMs >= kTooltipDelayMs ? id : 0;
 }
 
@@ -213,7 +249,88 @@ static double nextDeadlineMs() {
     return due > steadyMs() ? due + 1 : std::numeric_limits<double>::infinity();
 }
 
+// -- Moving tabs ----------------------------------------------------------------------
+
+/// Whether the tabs at i and j may change places: pinned ones stay together
+static bool mayTradePlaces(int i, int j) {
+    const int n = (int)g_tabs.size();
+    return i >= 0 && j >= 0 && i < n && j < n && g_tabs[i].pinned == g_tabs[j].pinned;
+}
+
 } // namespace TabStrip
+
+static int tabIndexOf(int id) {
+    for (size_t i = 0; i < g_tabs.size(); i++) {
+        if (g_tabs[i].id == id) return (int)i;
+    }
+    return -1;
+}
+
+/// Ctrl+Shift+PgUp / PgDn: the active tab one place left or right
+static void moveActiveTab(int step) {
+    int i = tabIndexOf(g_activeTabId);
+    if (!TabStrip::mayTradePlaces(i, i + step)) return;
+    std::swap(g_tabs[i], g_tabs[i + step]);
+    TabStrip::g_scrolledFor = 0;   // keep it in view
+}
+
+static void setTabPinned(int id, bool pinned) {
+    int i = tabIndexOf(id);
+    if (i < 0) return;
+    g_tabs[i].pinned = pinned;
+    TabStrip::keepPinnedFirst();
+    TabStrip::g_scrolledFor = 0;
+}
+
+/// A press on a tab: it may become a drag
+static void tabDragPress(const TabStrip::Layout& L, int id, float mx) {
+    for (const TabStrip::TabRect& r : L.tabs) {
+        if (r.id == id) TabStrip::g_drag = {id, mx, mx - r.x, 0, false};
+    }
+}
+
+/// The pointer moved with the button down: the tab follows it and trades
+/// places with the ones it passes. True while a tab is being moved.
+static bool tabDragMove(float mx, float my) {
+    TabStrip::Drag& drag = TabStrip::g_drag;
+    if (!drag.id) return false;
+    int i = tabIndexOf(drag.id);
+    if (i < 0) {
+        drag = {};
+        return false;
+    }
+    if (!drag.moving && std::abs(mx - drag.pressX) < TabStrip::kDragStart) return false;
+    g_mouseX = mx;
+    g_mouseY = my;
+    TabStrip::Layout L = TabStrip::layoutTabStrip();
+    if (!drag.moving) {
+        drag.moving = true;
+        drag.grab = std::min(drag.grab, L.tabs[i].slotW);   // (selecting it may have changed its width)
+    }
+    // Past an end of a scrolled strip the rest comes into view
+    if (mx < L.viewX + 24) TabStrip::g_scroll = std::max(0.0f, TabStrip::g_scroll - 12);
+    if (mx > L.viewX + L.viewW - 24) TabStrip::g_scroll = std::min(L.maxScroll, TabStrip::g_scroll + 12);
+    const float w = L.tabs[i].slotW;
+    drag.x = std::clamp(mx - drag.grab - L.viewX + L.scroll, 0.0f, std::max(0.0f, L.contentW - w));
+    while (TabStrip::mayTradePlaces(i, i + 1) && drag.x + w > L.tabs[i + 1].slotX + L.tabs[i + 1].slotW / 2) {
+        std::swap(g_tabs[i], g_tabs[i + 1]);
+        L = TabStrip::layoutTabStrip();
+        i++;
+    }
+    while (TabStrip::mayTradePlaces(i, i - 1) && drag.x < L.tabs[i - 1].slotX + L.tabs[i - 1].slotW / 2) {
+        std::swap(g_tabs[i], g_tabs[i - 1]);
+        L = TabStrip::layoutTabStrip();
+        i--;
+    }
+    NXRender::requestFrame();
+    return true;
+}
+
+/// The button came up: the tab glides into its place
+static void tabDragEnd() {
+    if (TabStrip::g_drag.moving) NXRender::requestFrame();
+    TabStrip::g_drag = {};
+}
 
 /// The id of the tab drawn under the point, or 0 (the tab menu, middle-click)
 static int tabAt(float mx, float my) { return TabStrip::tabAt(mx, my); }
