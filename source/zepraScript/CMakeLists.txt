@@ -6,6 +6,7 @@ set(ZEPRA_CORE_SOURCES
     # Frontend
     frontend/lexer.cpp
     frontend/parser.cpp
+    frontend/regexp_syntax.cpp
     frontend/ast.cpp
     frontend/source_code.cpp
     frontend/syntax_checker.cpp

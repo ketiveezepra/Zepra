@@ -6,11 +6,13 @@
  */
 
 #include "builtins/regexp.hpp"
+#include "frontend/regexp_syntax.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/string_utf16.hpp"
 #include "builtins/builtin_helpers.hpp"
 
+#include <array>
 #include <functional>
 #include <cstdlib>
 #include <iostream>
@@ -22,10 +24,14 @@ namespace Zepra::Builtins {
 // =============================================================================
 
 RegExpObject::RegExpObject(const std::string& pattern, const std::string& flags)
-    : Object(ObjectType::RegExp)
-    , pattern_(pattern)
-    , flagStr_(flags) {
+    : Object(ObjectType::RegExp) {
+    initialize(pattern, flags);
+}
 
+void RegExpObject::initialize(const std::string& pattern, const std::string& flags) {
+    pattern_ = pattern;
+    flagStr_ = flags;
+    flags_ = {};
     for (char f : flags) {
         switch (f) {
             case 'g': flags_.global = true; break;
@@ -40,9 +46,7 @@ RegExpObject::RegExpObject(const std::string& pattern, const std::string& flags)
 
     Regex::RegexCompiler compiler(flags_);
     valid_ = compiler.compile(pattern);
-    if (valid_) {
-        program_ = compiler.takeProgram();
-    }
+    program_ = valid_ ? compiler.takeProgram() : Regex::RegexProgram();
 }
 
 std::string RegExpObject::canonicalFlags() const {
@@ -201,6 +205,28 @@ std::vector<std::string> RegExpObject::split(const std::string& str, int limit) 
 // RegExpBuiltin
 // =============================================================================
 
+// ToString of a pattern or flags argument
+static std::string textOf(const Value& value) {
+    if (value.isSymbol()) throw Runtime::JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return value.toString();
+}
+
+static void throwIfInvalid(const std::string& pattern, const std::string& flags) {
+    // A literal in a loop comes here again on every pass: the patterns last
+    // found valid are not checked twice
+    struct Valid {
+        std::string pattern;
+        std::string flags;
+    };
+    static thread_local std::array<Valid, 64> recent;
+    Valid& known = recent[std::hash<std::string>{}(pattern) % recent.size()];
+    if (known.pattern == pattern && known.flags == flags) return;
+
+    const std::string invalid = Frontend::regExpSyntaxError(pattern, flags);
+    if (!invalid.empty()) throw Runtime::JSError("SyntaxError", invalid);
+    if (pattern.size() <= 1024) known = {pattern, flags};
+}
+
 Value RegExpBuiltin::constructor(Runtime::Context*, const std::vector<Value>& args) {
     std::string pattern;
     std::string flags;
@@ -212,26 +238,22 @@ Value RegExpBuiltin::constructor(Runtime::Context*, const std::vector<Value>& ar
                 pattern = existing->pattern();
                 flags = existing->flags();
             } else {
-                pattern = args[0].toString();
+                pattern = textOf(args[0]);
             }
         } else if (!args[0].isUndefined()) {
-            pattern = args[0].toString();
+            pattern = textOf(args[0]);
         }
     }
     if (args.size() > 1 && !args[1].isUndefined()) {
-        flags = args[1].toString();
+        flags = textOf(args[1]);
     }
     if (pattern.empty()) pattern = "(?:)";
 
-    for (size_t i = 0; i < flags.size(); ++i) {
-        if (std::string("dgimsuvy").find(flags[i]) == std::string::npos || flags.find(flags[i]) != i) {  // unknown or repeated
-            throw Runtime::JSError("SyntaxError", "Invalid flags supplied to RegExp constructor '" + flags + "'");
-        }
-    }
+    throwIfInvalid(pattern, flags);
 
-    // Regex literals evaluate to `new RegExp(...)`. A pattern this engine cannot
-    // compile (lookbehind, named groups, ...) yields a RegExp that never
-    // matches, rather than throwing and aborting the page's whole script.
+    // Regex literals evaluate to `new RegExp(...)`. A valid pattern this engine
+    // cannot compile yields a RegExp that never matches, rather than throwing
+    // and aborting the page's whole script.
     auto* re = Runtime::collectable(new RegExpObject(pattern, flags));
     // ZEPRA_JS_STACKS=1: report patterns the engine cannot compile
     static const bool report = std::getenv("ZEPRA_JS_STACKS") != nullptr;
@@ -320,6 +342,39 @@ Object* RegExpBuiltin::createRegExpPrototype() {
             }
             return re->exec(str, info.argument(0));
         }, 1)));
+
+    // compile(pattern, flags) (Annex B). As the legacy RegExp features proposal
+    // asks, not for a subclass's instances nor another global's.
+    Runtime::retaining(defineMethod(proto, "compile", [proto](const Runtime::FunctionCallInfo& info) -> Value {
+        const Value self = info.thisValue();
+        RegExpObject* re = self.isObject() ? dynamic_cast<RegExpObject*>(self.asObject()) : nullptr;
+        if (!re) throw Runtime::JSError("TypeError", "RegExp.prototype.compile called on a value that is not a RegExp");
+        if (re->prototype() != proto) {
+            throw Runtime::JSError("TypeError", "RegExp.prototype.compile called on an instance of another RegExp class");
+        }
+        const Value source = info.argument(0);
+        std::string pattern;
+        std::string flags;
+        if (auto* other = source.isObject() ? dynamic_cast<RegExpObject*>(source.asObject()) : nullptr) {
+            if (!info.argument(1).isUndefined()) {
+                throw Runtime::JSError("TypeError", "Invalid regular expression flags");
+            }
+            pattern = other->pattern();
+            flags = other->flags();
+        } else {
+            if (!source.isUndefined()) pattern = textOf(source);
+            if (!info.argument(1).isUndefined()) flags = textOf(info.argument(1));
+        }
+        if (pattern.empty()) pattern = "(?:)";
+        throwIfInvalid(pattern, flags);
+        re->initialize(pattern, flags);
+        const auto lastIndex = re->getOwnPropertyDescriptor("lastIndex");
+        if (lastIndex && !lastIndex->isWritable()) {
+            throw Runtime::JSError("TypeError", "Cannot assign to read only property 'lastIndex' of object");
+        }
+        re->setLastIndex(0);
+        return self;
+    }, 2), Value::object(proto));
 
     // Flag and source accessors: RegExp.prototype.global etc. read the
     // receiver's internal flags; on RegExp.prototype itself they are undefined

@@ -264,7 +264,7 @@ Value ScriptContext::loadModule(const std::string& key, const std::string& baseU
 
     // Compile: the chunk evaluates to the module function
     auto sourceCode = Frontend::SourceCode::fromString(source, key);
-    Frontend::Parser parser(sourceCode.get());
+    Frontend::Parser parser(sourceCode.get(), Frontend::Parser::Goal::Module);
     auto ast = parser.parseProgram();
     if (parser.hasErrors()) {
         Value error = makeScriptError("SyntaxError", parser.errors().front() + " (in module " + key + ")");

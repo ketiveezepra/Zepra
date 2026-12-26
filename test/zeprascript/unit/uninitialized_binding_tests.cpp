@@ -196,7 +196,7 @@ TEST_F(UninitializedBinding, OnlyWhatMayRunEarlyIsChecked) {
 TEST_F(UninitializedBinding, ModuleExportsReadEarly) {
     auto code = Zepra::Frontend::SourceCode::fromString(
         "attempt('late'); attempt('default'); export let late = 1; export default 2; attempt('late'); attempt('default');");
-    Zepra::Frontend::Parser parser(code.get());
+    Zepra::Frontend::Parser parser(code.get(), Zepra::Frontend::Parser::Goal::Module);
     auto program = parser.parseProgram();
     ASSERT_FALSE(parser.hasErrors());
     Zepra::Bytecode::BytecodeGenerator generator;

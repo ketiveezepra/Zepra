@@ -9,6 +9,7 @@
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/list_iterator.hpp"
 #include "builtins/regexp.hpp"
+#include "frontend/regexp_syntax.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/number_conversion.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
@@ -302,6 +303,8 @@ private:
 };
 
 std::unique_ptr<RegExpObject> compileRegExp(const std::string& pattern, const std::string& flags) {
+    const std::string invalid = Frontend::regExpSyntaxError(pattern, flags);
+    if (!invalid.empty()) throw JSError("SyntaxError", invalid);
     auto re = std::make_unique<RegExpObject>(pattern, flags);
     if (!re->isValid()) {
         throw JSError("SyntaxError", "Invalid regular expression: /" + pattern + "/: pattern is not valid");

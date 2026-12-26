@@ -32,10 +32,16 @@ public:
 
 class Parser {
 public:
+    /// What the source is. A module is strict, may import, export and await,
+    /// and has no HTML-like comments; a console line is a script whose top
+    /// level may await; eval code is a script that may stand in a function,
+    /// so whether it may read new.target is not known here
+    enum class Goal : uint8_t { Script, Module, Console, Eval };
+
     /**
      * @brief Create a parser for the given source
      */
-    explicit Parser(const SourceCode* source);
+    explicit Parser(const SourceCode* source, Goal goal = Goal::Script);
     
     /**
      * @brief Parse a complete program
@@ -87,6 +93,9 @@ private:
     bool match(TokenType type);
     bool match(std::initializer_list<TokenType> types);
     Token consume(TokenType type, const std::string& message);
+    // The end of a statement: a `;`, or where automatic semicolon insertion
+    // puts one (before a `}`, at the end of the input, after a new line)
+    void consumeSemicolon();
     bool isAtEnd();
     
     // Synchronization for error recovery
@@ -99,8 +108,11 @@ private:
     
     // Statement parsing
     // These note where the statement starts; ...Here parses it
-    StmtPtr parseStatement();
-    StmtPtr parseStatementHere();
+    // Where a Statement stands, for the declarations it may be instead: a
+    // sloppy function in an `if` or after a label in a statement list
+    enum class Position : uint8_t { List, Body, IfBody, Labelled, LabelledInBody };
+    StmtPtr parseStatement(Position position = Position::List);
+    StmtPtr parseStatementHere(Position position);
     StmtPtr parseDeclaration();
     StmtPtr parseDeclarationHere();
     StmtPtr parseVariableDeclaration();
@@ -126,6 +138,8 @@ private:
     
     // Expression parsing (precedence climbing)
     ExprPtr parseAssignmentExpression();
+    ExprPtr parseAssignmentElement();
+    ExprPtr parseYieldExpression();
     ExprPtr parseConditionalExpression();
     ExprPtr parseLogicalOrExpression();
     ExprPtr parseLogicalAndExpression();
@@ -160,13 +174,21 @@ private:
     static std::vector<FunctionParam> placeholderParams(uint32_t arity);
     ExprPtr parseClassExpression();
     ExprPtr parseTemplateLiteral();
-    bool parseTemplateParts(std::vector<std::string>& cooked, std::vector<ExprPtr>& expressions);
+    void parseTemplateParts(std::vector<std::string>& cooked, std::vector<ExprPtr>& expressions, bool tagged);
 
     // Property keys and methods shared by object literals and class bodies
     ExprPtr parsePropertyKey(bool& computed);
     bool startsPropertyKey(TokenType type) const;
-    std::unique_ptr<FunctionExpr> parseMethod(bool isAsync, bool isGenerator, uint32_t start);
-    std::unique_ptr<BlockStmt> parseFunctionBody(bool* superFlag, bool* hadUseStrict = nullptr);
+    std::unique_ptr<FunctionExpr> parseMethod(bool isAsync, bool isGenerator, uint32_t start,
+                                              bool allowSuperCall = false);
+    // `(params) { body }`. `name`, when given, is the function's own, which a
+    // "use strict" in the body has a say about
+    std::unique_ptr<BlockStmt> parseParametersAndBody(std::vector<FunctionParam>& params,
+                                                      bool uniqueNamesRequired, const Token* name);
+    std::unique_ptr<BlockStmt> parseFunctionBody(const std::vector<FunctionParam>* params = nullptr,
+                                                 bool* hadUseStrict = nullptr);
+    // Whether `async` here begins a function: `async` + newline does not
+    bool asyncFunctionAhead();
 
     // Early errors: the grammar's static rules, which the parser reports
     // itself so that every caller gets them (the SyntaxChecker is optional
@@ -174,14 +196,21 @@ private:
     void earlyError(const Token& token, const std::string& message);
     void earlyError(const SourceLocation& loc, const std::string& message);
     static bool isStrictReservedWord(const std::string& name);
-    void checkEscapedKeyword(const Token& token);       // `v\u0061r` is still `var`
+    // Whether the token may be a name here: an identifier, or a word that is
+    // a keyword elsewhere only (`of`, `get`, `await` outside async code)
+    bool isNameToken(TokenType type) const;
+    bool awaitReserved() const { return context_.async || context_.staticBlock || goal_ == Goal::Module; }
+    bool yieldReserved() const { return context_.generator || strict_; }
+    Token bindingIdentifier(const char* message);       // reads and checks a name being declared
+    void checkReservedWord(const Token& token);         // what no name may be here, escaped or not
+    void checkStrictBindingName(const std::string& name, const SourceLocation& where);
     void checkBindingName(const Token& token);          // a name being declared
-    void checkBindingName(const std::string& name, const SourceLocation& where);
     void checkAccessorParameters(const std::vector<FunctionParam>& params, bool isGetter,
                                  bool isSetter, const SourceLocation& where);
     void checkLegacyOctal(const Token& token);
     void checkIdentifierReference(const Token& token);  // a name being read
-    void checkAssignmentTarget(const Expression* target, const char* operation);
+    void checkAssignmentTarget(const Expression* target, const char* operation, bool allowPattern = false);
+    void checkPatternElement(const Expression* element, const char* operation);
     void collectBoundNames(const Expression* pattern,
                            std::vector<std::pair<std::string, SourceLocation>>& out) const;
     // uniqueNamesRequired: methods and arrows reject a duplicate parameter
@@ -198,17 +227,20 @@ private:
     // statement's head and a catch clause.
     struct DeclScope {
         bool functionTop = false;   // `var` declarations reach no further
+        bool programTop = false;    // the script's or module's own
         bool isCatch = false;
         bool simpleCatch = false;   // `catch (e)`: Annex B lets `var e` through
         std::vector<std::string> lexical;    // let, const, class, block function
         std::vector<std::string> functions;  // those of them that are functions
         std::vector<std::string> vars;       // var, and a function at the top
+        std::vector<std::string> params;     // of the function whose body this is
     };
     enum class DeclKind { Var, Lexical, BlockFunction };
     void declareName(const std::string& name, const SourceLocation& where, DeclKind kind);
     void declareBoundNames(const Expression* pattern, DeclKind kind);
     void checkNotLet(const Expression* pattern);
     bool atFunctionTop() const { return scopes_.empty() || scopes_.back().functionTop; }
+    bool atProgramTop() const { return !scopes_.empty() && scopes_.back().programTop; }
     struct ScopeGuard {
         Parser& parser;
         ScopeGuard(Parser& p, bool functionTop = false);
@@ -259,18 +291,58 @@ private:
         explicit NestingGuard(Parser& p);
         ~NestingGuard() { --parser.nestingDepth_; }
     };
+    // Functions and classes inside each other: their own count, as each level
+    // may hold deep expressions
+    static constexpr int kMaxBodyDepth = 1000;
+    int bodyDepth_ = 0;
+    struct BodyNestingGuard {
+        Parser& parser;
+        explicit BodyNestingGuard(Parser& p);
+        ~BodyNestingGuard() { --parser.bodyDepth_; }
+    };
     
     // Parser state
     bool inLoop_ = false;
     bool inSwitch_ = false;
-    bool inFunction_ = false;
     // Strict mode: a "use strict" directive, a class body or a module turns
     // it on, and a nested function inherits it. Several of the grammar's
     // early errors only apply in strict code.
     bool strict_ = false;
-    // Functions the parser is inside. `return` outside one is an error, and
-    // `super()` and `new.target` need one too.
-    int functionDepth_ = 0;
+    Goal goal_ = Goal::Script;
+    // What the function (or field initializer, or static block) around the
+    // code being read lets it hold. An arrow function takes most of it over.
+    struct CodeContext {
+        bool async = false;          // `await` is an operator
+        bool generator = false;      // `yield` is an operator
+        bool parameters = false;     // but not in a parameter list
+        bool staticBlock = false;    // `await` is no name in one, nor an operator
+        bool noArguments = false;    // in field initializers and static blocks
+        bool newTarget = false;
+        bool superCall = false;      // the constructor of a class with a heritage
+        bool returns = false;
+        static CodeContext function(bool async, bool generator) {
+            CodeContext context;
+            context.async = async;
+            context.generator = generator;
+            context.newTarget = context.returns = true;
+            return context;
+        }
+    };
+    CodeContext context_;
+    struct ContextGuard {
+        Parser& parser;
+        CodeContext context;
+        bool* superFlag;
+        explicit ContextGuard(Parser& p) : parser(p), context(p.context_), superFlag(p.superFlag_) {}
+        ~ContextGuard() { parser.context_ = context; parser.superFlag_ = superFlag; }
+    };
+    // An error in what was read as an object literal that goes away when it
+    // turns out to be a pattern: `{a = 1}`, two `__proto__`
+    struct CoverError {
+        SourceLocation where;
+        const char* message = nullptr;
+    };
+    CoverError coverError_;
     // Labels of the enclosing labelled statements, innermost last.
     // `iteration` marks a label on a loop: the only kind `continue` may name.
     struct Label {
@@ -293,13 +365,15 @@ private:
     // use names declared later and nested classes can use outer names.
     struct PrivateScope {
         uint32_t id;
-        std::unordered_set<std::string> declared;
+        // A getter and a setter of one name may stand together
+        enum Kind : uint8_t { Getter, Setter, StaticGetter, StaticSetter, Whole };
+        std::unordered_map<std::string, Kind> declared;
         std::vector<std::pair<std::string, IdentifierExpr*>> identRefs;
         std::vector<std::pair<std::string, LiteralExpr*>> literalRefs;
     };
     std::vector<PrivateScope> privateScopes_;
     static std::string privateKey(uint32_t scopeId, const std::string& name);
-    ExprPtr privateNameDeclaration(const Token& token);
+    ExprPtr privateNameDeclaration(const Token& token, PrivateScope::Kind kind);
     ExprPtr privateNameReference(const Token& token);  // obj.#x
     ExprPtr privateNameInOperand(const Token& token);  // #x in obj
     void resolvePrivateScope();
@@ -321,7 +395,7 @@ private:
     bool newlineBeforeCurrent() const { return previousToken_.end.line < currentToken_.start.line; }
 
     // Labeled statement: `label: statement`
-    StmtPtr parseLabeledStatement(const std::string& label);
+    StmtPtr parseLabeledStatement(const std::string& label, Position position);
     
 #ifndef NDEBUG
     // Debug: Infinite loop detection
@@ -345,6 +419,7 @@ std::unique_ptr<Program> parse(const SourceCode* source);
  * @return Program AST or nullptr if parsing failed
  */
 std::unique_ptr<Program> parse(std::string_view code, 
-                               std::string_view filename = "<eval>");
+                               std::string_view filename = "<eval>",
+                               Parser::Goal goal = Parser::Goal::Script);
 
 } // namespace Zepra::Frontend

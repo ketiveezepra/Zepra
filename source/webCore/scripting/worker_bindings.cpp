@@ -2290,7 +2290,7 @@ Value WorkerHost::loadModule(WorkerInstance& w, const std::string& url, const st
         throw ThrownException(error);
     };
     auto sourceCode = Frontend::SourceCode::fromString(source, url);
-    Frontend::Parser parser(sourceCode.get());
+    Frontend::Parser parser(sourceCode.get(), Frontend::Parser::Goal::Module);
     auto ast = parser.parseProgram();
     if (parser.hasErrors()) fail(vm->newError("SyntaxError", parser.errors().front() + " (in module " + url + ")"));
     Bytecode::BytecodeGenerator generator;

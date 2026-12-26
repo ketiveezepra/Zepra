@@ -281,7 +281,8 @@ Value GlobalObject::evaluateSourceText(const std::string& source, const char* wh
         }
     }
     auto sourceCode = Frontend::SourceCode::fromString(source, name);
-    Frontend::Parser parser(sourceCode.get());
+    // Function's own `new.target` stands in the function around it
+    Frontend::Parser parser(sourceCode.get(), Frontend::Parser::Goal::Eval);
     auto program = parser.parseProgram();
     if (parser.hasErrors()) throw JSError("SyntaxError", parser.errors().front());
     Frontend::SyntaxChecker checker;
@@ -304,28 +305,55 @@ Value GlobalObject::evaluateSourceText(const std::string& source, const char* wh
     return result.value;
 }
 
+// CreateDynamicFunction (ECMA-262 20.2.1.1.1): compiles
+// `(<head> anonymous(p1,...\n) {\nbody\n})` in the global scope
+static Value functionFromStrings(const FunctionCallInfo& info, const char* head, const char* constructorName) {
+    std::string params;
+    const size_t count = info.argumentCount();
+    for (size_t i = 0; i + 1 < count; ++i) {
+        if (i) params += ",";
+        params += info.argument(i).toString();
+    }
+    const std::string body = count ? info.argument(count - 1).toString() : std::string();
+    return GlobalObject::evaluateSourceText("(" + std::string(head) + " anonymous(" + params + "\n) {\n" + body + "\n})",
+                              constructorName, "<anonymous>");
+}
+
 void GlobalObject::initializeFunctionConstructor() {
     VM& vm = vmOf(context_);
     functionPrototype_ = vm.intrinsic(VM::Intrinsic::Function);
-    // new Function(p1, ..., body) compiles `(function anonymous(p1,...\n) {\nbody\n})`
-    // in the global scope. Page scripts can already run any code they like
-    // (inline <script>, script injection), so compiling strings adds no
-    // capability; an embedder that wants CSP-style 'unsafe-eval' blocking
-    // can turn it off with VM::setCodeGenerationFromStringsAllowed(false).
+    // Page scripts can already run any code they like (inline <script>,
+    // script injection), so compiling strings adds no capability; an embedder
+    // that wants CSP-style 'unsafe-eval' blocking can turn it off with
+    // VM::setCodeGenerationFromStringsAllowed(false).
     functionConstructor_ = new Function("Function", [](const FunctionCallInfo& info) -> Value {
-        std::string params;
-        const size_t count = info.argumentCount();
-        for (size_t i = 0; i + 1 < count; ++i) {
-            if (i) params += ",";
-            params += info.argument(i).toString();
-        }
-        const std::string body = count ? info.argument(count - 1).toString() : std::string();
-        return evaluateSourceText("(function anonymous(" + params + "\n) {\n" + body + "\n})",
-                                  "Function", "<anonymous>");
+        return functionFromStrings(info, "function", "Function");
     }, 1);
     Builtins::defineHidden(functionConstructor_, "prototype", Value::object(functionPrototype_));
     Builtins::defineHidden(functionPrototype_, "constructor", Value::object(functionConstructor_));
     set("Function", Value::object(functionConstructor_));
+
+    // Not global names: a script reaches them through a function's
+    // prototype, `Object.getPrototypeOf(async function () {}).constructor`
+    const auto hiddenConstructor = [&](VM::Intrinsic kind, const char* name, Value (*make)(const FunctionCallInfo&)) {
+        Object* prototype = vm.intrinsic(kind);
+        auto* constructor = new Function(name, make, 1);
+        constructor->setPrototype(functionConstructor_);
+        PropertyDescriptor fixed;  // not writable, listed or removable
+        fixed.value = Value::object(prototype);
+        fixed.attributes = PropertyAttribute::None;
+        constructor->defineProperty("prototype", fixed);
+        Builtins::defineHiddenReadOnly(prototype, "constructor", Value::object(constructor));
+    };
+    hiddenConstructor(VM::Intrinsic::AsyncFunction, "AsyncFunction", [](const FunctionCallInfo& info) {
+        return functionFromStrings(info, "async function", "AsyncFunction");
+    });
+    hiddenConstructor(VM::Intrinsic::GeneratorFunction, "GeneratorFunction", [](const FunctionCallInfo& info) {
+        return functionFromStrings(info, "function*", "GeneratorFunction");
+    });
+    hiddenConstructor(VM::Intrinsic::AsyncGeneratorFunction, "AsyncGeneratorFunction", [](const FunctionCallInfo& info) {
+        return functionFromStrings(info, "async function*", "AsyncGeneratorFunction");
+    });
 
     // Global eval. Calls run as indirect eval (global scope): a direct
     // eval's access to the caller's local variables is not supported.
