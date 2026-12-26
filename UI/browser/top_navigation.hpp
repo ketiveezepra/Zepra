@@ -1,68 +1,63 @@
 #pragma once
 
-// The top bar: toolbar buttons, the tab strip (its geometry in tab_strip.hpp),
-// the bookmarks bar. The active tab is the address field: unfocused it shows
-// the site's host with its lock, focused the address being edited. The other
-// tabs show the site icon (or a spinner while loading) and the title, cut to
-// fit at a character boundary; hovering one for a moment shows its full title
-// and address.
+// The top bar: the tabs (their geometry in tab_strip.hpp), the toolbar with
+// the address field, and the bookmarks bar. Tabs show the site's icon (or a
+// spinner while loading) and the title, cut to fit at a character boundary;
+// hovering one for a moment shows its full title and address. The address
+// field shows the site with the rest of the address dimmed, and the whole
+// address while it is edited (address_bar.hpp).
 
 extern void onCloseTab(int tabId);
 extern void onSelectTab(int tabId);
 extern void onNewTab();
 static void openTabListMenu(float anchorRight, float anchorBottom);
 
-static NXRender::Rect g_tabStripRect;   // the row the tabs, + and the chevron take (the wheel)
-
-/// What the unfocused active tab shows: the host (without www.) of a web
-/// page, the title of anything else
-static std::string activeTabLabel(const Tab& tab) {
+/// What the address field shows when it is not edited, in two parts: the
+/// host (without www.) and the rest of a web page's address, or the title of
+/// anything else
+struct AddressLabel {
+    std::string host, rest;
+};
+static AddressLabel addressLabel(const Tab& tab) {
     const std::string scheme = ZepraBrowser::Security::schemeOf(tab.url);
     if (scheme == "http" || scheme == "https") {
-        std::string host = UD::hostOf(ZepraBrowser::Security::displayUrl(tab.url));
-        if (host.rfind("www.", 0) == 0) host = host.substr(4);
-        if (!host.empty()) return host;
+        const std::string shown = ZepraBrowser::AddressSuggest::stripForDisplay(ZepraBrowser::Security::displayUrl(tab.url));
+        const size_t end = shown.find_first_of("/?#");
+        AddressLabel label{shown.substr(0, end), end == std::string::npos ? "" : shown.substr(end)};
+        if (label.rest == "/") label.rest.clear();
+        if (!label.host.empty()) return label;
     }
-    return displayTitle(tab.title, tab.url);
+    return {displayTitle(tab.title, tab.url), ""};
 }
 
 static bool isStartTab(const Tab& tab) { return tab.url.empty() || tab.url == "zepra://start"; }
 
-/// A turning arc: twelve dots fading along three quarters of a circle
+/// A turning arc: dots fading along three quarters of a circle
 static void drawSpinner(float cx, float cy, float radius, uint32_t color) {
     const double t = steadyMs() / 1000.0;
     const float base = (float)std::fmod(t * 2 * M_PI * 1.1, 2 * M_PI);
     for (int i = 0; i < 9; i++) {
         float a = base - i * (float)(M_PI / 6);
         uint8_t alpha = (uint8_t)(230 - i * 22);
-        gfx::circle(cx + std::cos(a) * radius, cy + std::sin(a) * radius, 1.6f, color, alpha);
+        gfx::circle(cx + std::cos(a) * radius, cy + std::sin(a) * radius, 1.5f, color, alpha);
     }
 }
 
-/// The lock (secure), or a red warning (http, certificate error, or a
-/// certificate the site panel's check found a problem with) for the active tab
-static void drawSecurityIcon(const Tab& tab, float x, float y) {
+/// Whether the page came over a connection the lock may stand for (not http,
+/// a certificate error, or a certificate the site panel's check found a problem with)
+static bool connectionSecure(const Tab& tab) {
     using namespace ZepraBrowser::Security;
-    if ((tab.securityState == Secure || tab.securityState == Mixed) && certStateOf(tab.url) != 0) {
-        gfx::rrect(x + 15, y + 6, 10, 10, 5, 0xFFFFFF);
-        gfx::rrect(x + 17, y + 8, 6, 8, 3, 0x9B6FC9);
-        gfx::rrect(x + 13, y + 12, 14, 10, 2, 0xFFFFFF);
-        if (tab.securityState == Mixed) gfx::circle(x + 27, y + 21, 4, 0xF59E0B);
-    } else {
-        gfx::circle(x + 20, y + 14, 8, 0xE11D48);
-        gfx::rect(x + 19, y + 9, 2, 6, 0xFFFFFF);
-        gfx::rect(x + 19, y + 17, 2, 2, 0xFFFFFF);
-    }
+    return (tab.securityState == Secure || tab.securityState == Mixed) && certStateOf(tab.url) != 0;
 }
 
 /// A tab's icon at (x, y), 16px: spinner while it loads, else the site's icon
 static void drawTabIcon(const Tab& tab, float x, float y) {
     if (loadProgress(tab.id) >= 0) {
-        drawSpinner(x + 8, y + 8, 6, 0xFFFFFF);
+        drawSpinner(x + 8, y + 8, 6, Glass::kAccent);
         return;
     }
     if (isStartTab(tab) || tab.url.rfind("zepra:", 0) == 0) {
-        svg("zepra.svg", x, y, 16, 0xEEEEEE);
+        svg("zepra.svg", x, y, 16, Glass::kAccent);
         return;
     }
     const std::string scheme = ZepraBrowser::Security::schemeOf(tab.url);
@@ -70,151 +65,228 @@ static void drawTabIcon(const Tab& tab, float x, float y) {
         if (!drawFavicon(tab.url, x, y, 16)) letterIcon(tab.url, x, y, 16);
         return;
     }
-    svg(scheme == "file" ? "file.svg" : "globe.svg", x, y, 16, 0xEEEEEE);
+    svg(scheme == "file" ? "file.svg" : "globe.svg", x, y, 16, Glass::kInkSoft);
 }
 
 /// The speaker of a tab that plays sound, crossed out when the tab is muted
-static void drawAudioButton(const TabStrip::TabRect& r, bool clickable) {
+static void drawAudioButton(const TabStrip::TabRect& r) {
     const NXRender::Rect& a = r.audioRect;
-    const bool over = clickable && hit(a.x, a.y, a.width, a.height) && !g_contextMenu.visible;
+    const bool over = !r.audioOverIcon && hit(a.x, a.y, a.width, a.height) && !g_contextMenu.visible;
     if (over) {
         g_uiHoverHand = true;
-        gfx::circle(a.x + 12, a.y + 12, 12, 0xFFFFFF, 90);
+        gfx::circle(a.x + 12, a.y + 12, 11, Glass::kInk, 28);
     }
     const bool muted = r.audio == ZepraBrowser::TabAudio::Icon::Muted;
-    svg(muted ? "speaker-muted.svg" : "speaker.svg", a.x + 4, a.y + 4, 16, 0xFFFFFF);
+    svg(muted ? "speaker-muted.svg" : "speaker.svg", a.x + 4, a.y + 4, 16, muted ? Glass::kInkSoft : Glass::kAccent);
 }
 
 static void drawCloseButton(const NXRender::Rect& c) {
-    bool over = hit(c.x, c.y, c.width, c.height);
+    const bool over = hit(c.x, c.y, c.width, c.height) && !g_contextMenu.visible && !TabStrip::g_drag.moving;
+    if (over) {
+        g_uiHoverHand = true;
+        gfx::circle(c.x + c.width / 2, c.y + c.height / 2, c.width / 2, Glass::kInk, 30);
+    }
+    svg("ui-close.svg", c.x + 3, c.y + 3, 16, over ? Glass::kInk : Glass::kInkSoft);
+}
+
+/// A 32px button on the bar: its icon, on a pane of glass while hovered or active
+static void barButton(const NXRender::Rect& b, const char* icon, bool active = false) {
+    const bool over = hit(b.x, b.y, b.width, b.height) && !g_contextMenu.visible;
     if (over) g_uiHoverHand = true;
-    gfx::circle(c.x + 12, c.y + 14, 12, 0xFFFFFF, over ? 120 : 60);
-    svg("close.svg", c.x + 4, c.y + 6, 16, 0x333333);
+    const std::string key = std::string("bar|") + icon;
+    Glass::pane(b.x, b.y, b.width, b.height, 10, Glass::glide(key, active ? 0.8f : over ? 0.55f : 0, 140));
+    svg(icon, b.x + (b.width - 18) / 2, b.y + (b.height - 18) / 2, 18, active ? Glass::kAccent : Glass::kInk);
+}
+
+static void drawTab(const TabStrip::Layout& L, const TabStrip::TabRect& r, const Tab& tab) {
+    const float visX = std::max(L.viewX, r.x);
+    const float visW = std::min(r.x + r.w, L.viewX + L.viewW) - visX;
+    const bool hover = !g_contextMenu.visible && !TabStrip::g_drag.moving && hit(visX, L.y, visW, L.h);
+    if (hover) g_uiHoverHand = true;
+    const float glow = Glass::glide("tab|" + std::to_string(r.id) + "|hover", hover && !r.active ? 0.42f : 0, 140);
+    if (!r.active) Glass::pane(r.x, L.y, r.w, L.h, 11, glow);
+
+    // A tab opening or closing is cut to the width it has now
+    g_nxGpu.pushClip(NXRender::Rect(visX, L.y - 1, std::max(0.0f, visW), L.h + 2));
+    const float iconX = r.pinned || r.w < 60 ? r.x + (r.w - 16) / 2 : r.x + 11;
+    if (r.audioOverIcon) drawAudioButton(r);
+    else drawTabIcon(tab, iconX, L.y + 8);
+
+    const bool closeShown = r.close.width > 0 && (r.active || hover);
+    if (!r.pinned && r.w >= 60) {
+        const float textX = r.x + 34;
+        float right = closeShown ? r.close.x - 2 : r.x + r.w - 10;
+        if (r.audioRect.width > 0 && !r.audioOverIcon) right = r.audioRect.x - 2;
+        const std::string label = isStartTab(tab) ? std::string("New Tab") : displayTitle(tab.title, tab.url);
+        if (right - textX > 8) {
+            text(fitText(label, right - textX, 13.0f), textX, L.y + 21, r.active ? Glass::kInk : Glass::kInkSoft, 13.0f);
+        }
+    }
+    if (r.audioRect.width > 0 && !r.audioOverIcon) drawAudioButton(r);
+    if (closeShown) drawCloseButton(r.close);
+    g_nxGpu.popClip();
 }
 
 static void renderTabStrip() {
-    TabStrip::Layout L = TabStrip::layoutTabStrip();
-    // Editing the address: its tab is the field, so it must be in view
-    if (g_addressFocused) {
-        for (const TabStrip::TabRect& r : L.tabs) {
-            if (r.active && (r.x < L.viewX - 0.5f || r.x + r.w > L.viewX + L.viewW + 0.5f)) {
-                TabStrip::g_scrolledFor = 0;
-                L = TabStrip::layoutTabStrip();
-                break;
-            }
+    const TabStrip::Layout L = TabStrip::layoutTabStrip();
+    g_nxGpu.pushClip(NXRender::Rect(L.viewX - 1, L.y - 3, L.viewW + 2, L.h + 6));
+
+    // The active tab's pane: it flows to the tab that takes over
+    const TabStrip::TabRect* active = nullptr;
+    for (const TabStrip::TabRect& r : L.tabs) {
+        if (r.active) active = &r;
+    }
+    if (active) {
+        const bool dragged = TabStrip::g_drag.moving && TabStrip::g_drag.id == active->id;
+        if (dragged) Glass::placeSpan("tabs|active", TabStrip::g_drag.x, active->w);
+        const Glass::Span span = Glass::morph("tabs|active", active->id, active->slotX, active->slotW);
+        const float x = L.viewX + span.at - L.scroll;
+        if (span.size > 4 && !dragged) {   // (a moved tab brings its own, over the others)
+            gfx::rrect(x, L.y + 2, span.size, L.h, 11, 0x4A2F66, 26);   // it stands a little off the bar
+            Glass::pane(x, L.y, span.size, L.h, 11, 1);
         }
     }
-    const float y = L.rowY;
-    float stripRight = L.overflow() ? L.chevron.x + L.chevron.width : L.plus.x + L.plus.width;
-    g_tabStripRect = NXRender::Rect(L.viewX, L.y, stripRight - L.viewX, L.h);
-    g_addressPill = NXRender::Rect(0, 0, 0, 0);
 
-    g_nxGpu.pushClip(NXRender::Rect(L.viewX, L.y - 2, L.viewW, L.h + 4));
+    const TabStrip::TabRect* moving = nullptr;
+    size_t movingIndex = 0;
     for (size_t i = 0; i < L.tabs.size() && i < g_tabs.size(); i++) {
         const TabStrip::TabRect& r = L.tabs[i];
-        const Tab& tab = g_tabs[i];
+        if (TabStrip::g_drag.moving && TabStrip::g_drag.id == r.id) {
+            moving = &r;   // over the others
+            movingIndex = i;
+            continue;
+        }
         if (r.x + r.w <= L.viewX || r.x >= L.viewX + L.viewW) continue;   // scrolled out of view
-        const float visX = std::max(L.viewX, r.x);
-        const float visW = std::min(r.x + r.w, L.viewX + L.viewW) - visX;
-        const bool hover = hit(visX, L.y, visW, L.h) && !g_contextMenu.visible;
-        if (hover) g_uiHoverHand = true;
-
-        gfx::rrect(r.x, L.y, r.w, L.h, 18, 0xFFFFFF, r.active ? 80 : (hover ? 100 : 40));
-
-        const bool editing = r.active && g_addressFocused;
-        const bool closeShown = r.active || hover;
-        const bool closeInIcon = r.closeOverIcon && r.close.width > 0 && closeShown;
-        const bool closeAtRight = !r.closeOverIcon && closeShown;
-
-        // The icon: the site panel's button on the active web page, else the site icon
-        const std::string scheme = ZepraBrowser::Security::schemeOf(tab.url);
-        const bool web = scheme == "http" || scheme == "https";
-        if (closeInIcon) {
-            drawCloseButton(r.close);
-        } else if (r.audioOverIcon) {
-            drawAudioButton(r, !r.closeOverIcon);
-        } else if (r.active && web && !(editing && !g_addressInput.empty() && g_addressInput != tab.url)) {
-            if (r.x >= L.viewX && r.x + 36 <= L.viewX + L.viewW) {
-                bool over = chromeButton(r.x + 4, y - 2, 32, 32, []() {
-                    g_leftSidebarVisible = true;
-                    togglePanel(SidebarPanel::SiteInfo);
-                });
-                if (over || g_activeSidebarPanel == SidebarPanel::SiteInfo) gfx::circle(r.x + 20, y + 14, 13, 0xFFFFFF, 70);
-            }
-            if (loadProgress(tab.id) >= 0) drawSpinner(r.x + 20, y + 14, 6, 0xFFFFFF);
-            else drawSecurityIcon(tab, r.x, y);
-        } else {
-            drawTabIcon(tab, r.x + 12, y + 6);
-        }
-
-        // The text
-        const float textX = r.x + 36;
-        float textW = r.w - 36 - (closeAtRight ? 36 : 12);
-        if (r.audioRect.width > 0 && !r.audioOverIcon) textW = r.audioRect.x - 4 - textX;
-        if (r.closeOverIcon) textW = 0;   // a narrow tab is its icon
-        bool placeholder = false;
-        std::string label;
-        if (r.active) {
-            if (editing ? g_addressInput.empty() : isStartTab(tab)) {
-                label = "Search with " + UD::searchEngineById(g_settings.searchEngine).name + " or enter address";
-                placeholder = true;
-            } else if (!editing) {
-                label = activeTabLabel(tab);
-            }
-            g_addressPill = NXRender::Rect(visX, L.y, visW, L.h);
-        } else {
-            label = isStartTab(tab) ? std::string("New Tab") : displayTitle(tab.title, tab.url);
-        }
-        if (textW > 8) {
-            const uint32_t color = placeholder ? 0x888888 : 0xFFFFFF;
-            if (editing && !placeholder) {
-                // The edited address: caret, selection, completion (address_bar.hpp)
-                paintAddressText(textX, y + 15, std::max(0.0f, textW - 8), color);   // RELEASE-HOOK WP3 address paint
-            } else {
-                text(fitText(label, textW, 13.0f), textX, y + 15, color, 13.0f);
-                if (editing && (g_cursorBlink / 30) % 2 == 0) {
-                    g_addressTextX = textX;
-                    gfx::rect(textX, y + 6, 2, 16, 0xFFFFFF);
-                }
-            }
-        }
-
-        if (r.audioRect.width > 0 && !r.audioOverIcon) drawAudioButton(r, true);
-        if (closeAtRight) drawCloseButton(r.close);
-
-        // How far the active tab's page has loaded: a line under the pill
-        if (r.active) {
-            double p = loadProgress(tab.id);
-            if (p >= 0) {
-                float lineW = (r.w - 36) * (float)std::clamp(p, 0.0, 1.0);
-                gfx::rrect(r.x + 18, L.y + L.h - 3, r.w - 36, 2, 1, 0xFFFFFF, 50);
-                gfx::rrect(r.x + 18, L.y + L.h - 3, lineW, 2, 1, 0xFFFFFF, 230);
-            }
-        }
+        // A hairline between two plain tabs
+        const bool next = i + 1 < L.tabs.size() && !r.active && !L.tabs[i + 1].active;
+        if (next) gfx::rect(std::round(r.x + r.w + TabStrip::kGap / 2 - 1), L.y + 9, 1, L.h - 18, Glass::kInk, 34);
+        drawTab(L, r, g_tabs[i]);
+    }
+    if (moving) {
+        // Solid, so the tabs it passes do not show through its title
+        for (int i = 3; i >= 1; i--) gfx::rrect(moving->x - i, L.y + 2 - i, moving->w + 2 * i, L.h + 2 * i, 11 + i, 0x4A2F66, 14);
+        gfx::rrect(moving->x, L.y, moving->w, L.h, 11, 0xFCF9FE);
+        drawTab(L, *moving, g_tabs[movingIndex]);
     }
     g_nxGpu.popClip();
 
-    // New tab
-    {
-        const NXRender::Rect& p = L.plus;
-        bool over = hit(p.x, p.y, p.width, p.height) && !g_contextMenu.visible;
-        if (over) g_uiHoverHand = true;
-        gfx::rrect(p.x, p.y, p.width, p.height, 18, 0xFFFFFF, over ? 100 : 50);
-        svg("plus.svg", p.x + 8, y + 2, 24, 0xFFFFFF);
-    }
-    // Every tab, when they do not all fit
+    // Tabs scrolled past an end fade out there
     if (L.overflow()) {
-        const NXRender::Rect& c = L.chevron;
-        bool over = hit(c.x, c.y, c.width, c.height) && !g_contextMenu.visible;
-        if (over) g_uiHoverHand = true;
-        gfx::rrect(c.x, c.y, c.width, c.height, 16, 0xFFFFFF, over ? 100 : 50);
-        svg("chevron-down.svg", c.x + 6, y + 4, 20, 0xFFFFFF);
+        const float y = L.y - 2, h = L.h + 4;
+        auto edge = [&](float x, bool left) {
+            const uint32_t c = g_settings.glassEffects ? Glass::backdropColor(x, L.y + L.h / 2) : 0xE6D9EC;
+            g_nxGpu.fillRectGradient(NXRender::Rect(x, y, 18, h), NXRender::Color(c).withAlpha(left ? 255 : 0),
+                                     NXRender::Color(c).withAlpha(left ? 0 : 255), true);
+        };
+        if (L.scroll > 1) edge(L.viewX, true);
+        if (L.scroll < L.maxScroll - 1) edge(L.viewX + L.viewW - 18, false);
+    }
+
+    barButton(L.plus, "ui-plus.svg");
+    if (L.overflow()) barButton(L.chevron, "ui-chevron.svg", g_contextMenu.visible);
+}
+
+/// Whether the pointer is over text that a click edits (the text cursor)
+static bool addressTextHovered() {
+    return g_addressPill.width > 0 && !g_uiHoverHand && !g_contextMenu.visible &&
+           hit(g_addressPill.x, g_addressPill.y, g_addressPill.width, g_addressPill.height);
+}
+
+/// The address field between the toolbar's buttons: in the middle of the
+/// window, wider while it is edited
+static void renderAddressField(float left, float right) {
+    const Tab* tab = activeTab();
+    g_addressPill = NXRender::Rect(0, 0, 0, 0);
+    if (!tab || right - left < 80) return;
+    const bool editing = g_addressFocused;
+    const float room = right - left;
+    const float w = Glass::glide("address|w", std::min(room, editing ? 860.0f : 720.0f), 220);
+    const float x = std::round(std::clamp(((float)g_width - w) / 2, left, std::max(left, right - w)));
+    const float y = TAB_STRIP_H + 3, h = 34, r = h / 2;
+    g_addressPill = NXRender::Rect(x, y, w, h);
+
+    const bool hover = hit(x, y, w, h) && !g_contextMenu.visible;
+    const float lit = Glass::glide("address|lit", editing ? 1 : hover ? 0.86f : 0.7f, 160);
+    const float ring = Glass::glide("address|ring", editing ? 1 : 0, 160);
+    if (ring > 0.01f) gfx::rrect(x - 3, y - 3, w + 6, h + 6, r + 3, Glass::kAccent, (uint8_t)(44 * ring));
+    Glass::pane(x, y, w, h, r, lit);
+    if (ring > 0.01f) Glass::outline(x, y, w, h, r, Glass::kAccent, (uint8_t)(235 * ring), 1.5f);
+
+    // Left: the site's button (its panel: connection, permissions, cookies)
+    const std::string scheme = ZepraBrowser::Security::schemeOf(tab->url);
+    const bool web = scheme == "http" || scheme == "https";
+    const bool typed = editing && !g_addressInput.empty() && g_addressInput != tab->url;
+    const bool start = isStartTab(*tab);
+    float textX = x + 38;
+    if (web && !typed) {
+        const bool open = g_activeSidebarPanel == SidebarPanel::SiteInfo;
+        const bool secure = connectionSecure(*tab);
+        const std::string warning = secure || editing ? "" : "Not secure";
+        const float bw = warning.empty() ? 28 : textWidth(warning, 12.0f) + 36;
+        const bool over = chromeButton(x + 4, y + 3, bw, 28, []() { togglePanel(SidebarPanel::SiteInfo); });
+        if (over || open) gfx::rrect(x + 4, y + 3, bw, 28, 14, Glass::kInk, open ? 34 : 20);
+        const uint32_t tint = secure ? Glass::kInkSoft : 0xC02648;
+        svg(secure ? "ui-lock.svg" : "ui-warning.svg", x + 10, y + 9, 16, tint);
+        if (secure && tab->securityState == ZepraBrowser::Security::Mixed) gfx::circle(x + 25, y + 23, 3.5f, 0xE08A00);
+        if (!warning.empty()) text(warning, x + 30, y + 21.5f, tint, 12.0f);
+        textX = x + 4 + bw + 6;
+    } else {
+        svg("search.svg", x + 12, y + 9, 16, Glass::kInkSoft);
+    }
+
+    // Right: the zoom when it is not 100%, and the star
+    float end = x + w - 8;
+    if (currentPageBookmarkable()) {
+        const bool marked = isCurrentPageBookmarked();
+        const bool over = chromeButton(end - 26, y + 3, 28, 28, []() { toggleBookmarkForCurrentPage(); });
+        if (over) gfx::circle(end - 12, y + 17, 14, Glass::kInk, 22);
+        svg(marked ? "ui-star-filled.svg" : "ui-star.svg", end - 21, y + 8, 18, marked ? Glass::kGold : Glass::kInkSoft);
+        end -= 32;
+    }
+    const int zoom = g_siteZoom.get(zoomSiteOf(g_currentUrl));
+    if (zoom != 100 && !editing) {
+        const std::string label = std::to_string(zoom) + "%";
+        const float zw = textWidth(label, 11.0f) + 16;
+        const bool over = chromeButton(end - zw, y + 6, zw, 22, []() { zoomPage(0); });
+        gfx::rrect(end - zw, y + 6, zw, 22, 11, Glass::kInk, over ? 40 : 20);
+        text(label, end - zw + 8, y + 21, Glass::kInkSoft, 11.0f);
+        end -= zw + 6;
+    }
+
+    // The text
+    const float textW = end - textX - 4, baseline = y + 22;
+    if (textW > 8) {
+        const bool empty = editing ? g_addressInput.empty() : start;
+        if (empty) {
+            text(fitText("Search with " + UD::searchEngineById(g_settings.searchEngine).name + " or enter address", textW, 13.0f),
+                 textX, baseline, Glass::kInkSoft, 13.0f);
+            g_addressTextX = textX;
+            if (editing && (g_cursorBlink / 30) % 2 == 0) gfx::rect(textX - 1, y + 9, 1.5f, 16, Glass::kAccent);
+        } else if (editing) {
+            paintAddressText(textX, baseline, textW, Glass::kInk);   // RELEASE-HOOK WP3 address paint
+        } else {
+            const AddressLabel label = addressLabel(*tab);
+            const std::string host = fitText(label.host, textW, 13.0f);
+            text(host, textX, baseline, Glass::kInk, 13.0f);
+            const float hostW = textWidth(host, 13.0f);
+            if (!label.rest.empty() && textW - hostW > 24) {
+                text(fitText(label.rest, textW - hostW - 2, 13.0f), textX + hostW, baseline, 0x85778E, 13.0f);
+            }
+        }
+    }
+
+    // How far the page has loaded: a line along the bottom
+    const double p = loadProgress(tab->id);
+    if (p >= 0) {
+        const float full = w - 2 * r;
+        const float done = Glass::glide("address|load", full * (float)std::clamp(p, 0.04, 1.0), 260, 0);
+        gfx::rrect(x + r, y + h - 3, std::min(full, done), 2, 1, Glass::kAccent);
     }
 }
 
 /// The full title and address of the tab the pointer rests on
 static void renderTabTooltip() {
-    if (chromeBottom() <= 0 || g_addressFocused) return;
+    if (chromeBottom() <= 0) return;
     TabStrip::Layout L = TabStrip::layoutTabStrip();
     int id = TabStrip::tooltipTab(L);
     if (!id) return;
@@ -234,28 +306,77 @@ static void renderTabTooltip() {
     float h = 44;
     float x = std::clamp(std::max(L.viewX, rect->x), 8.0f, (float)g_width - w - 8);
     float y = L.y + L.h + 6;
-    gfx::rrect(x, y + 2, w, h, 8, 0x000000, 30);
-    gfx::rrect(x, y, w, h, 8, 0xFFFFFF);
-    gfx::border(x, y, w, h, 1, 0xE4D8E6);
+    Glass::panel("tooltip", x, y, w, h, 10, 0xFFFFFF, 232);
     text(title, x + 10, y + 18, 0x2A2233, 12.0f);
-    text(url, x + 10, y + 35, 0x7A6F80, 11.0f);
+    text(url, x + 10, y + 35, Glass::kInkSoft, 11.0f);
+}
+
+/// Back, forward, reload (and Home while the sidebar, which has it, is hidden);
+/// returns where they end
+static float renderToolbarLeft() {
+    float x = 12;
+    const float y = TAB_STRIP_H + 4;
+    toolbarIcon(x, y, "ui-back.svg", canGoBack(), false, []() { goBack(); });
+    x += 36;
+    toolbarIcon(x, y, "ui-forward.svg", canGoForward(), false, []() { goForward(); });
+    x += 36;
+    // Reload, or stop while the page loads
+    toolbarIcon(x, y, g_isLoading ? "ui-close.svg" : "ui-reload.svg", g_isLoading || !g_currentUrl.empty(), false, []() {
+        if (g_isLoading) stopLoading();
+        else if (!g_currentUrl.empty()) reload(false);
+    });
+    x += 36;
+    if (!g_leftSidebarVisible) {
+        toolbarIcon(x, y, "ui-home.svg", true, false, []() { onNavigate(g_settings.homePage); });
+        x += 36;
+    }
+    return x;
+}
+
+/// The open tabs and the menu (and the downloads while one runs, or while the
+/// sidebar is hidden); returns where they start
+static float renderToolbarRight() {
+    const float y = TAB_STRIP_H + 4;
+    float x = (float)g_width - 12 - 32;
+    const float menuRight = x + 32, menuBottom = y + 33;
+    toolbarIcon(x, y, "ui-menu.svg", true, appMenuOpen(),
+                [menuRight, menuBottom]() { toggleAppMenu(menuRight, menuBottom); });
+    x -= 36;
+    // How many tabs are open, in a small tab; opens the Tabs panel
+    toolbarIcon(x, y, "", true, g_activeSidebarPanel == SidebarPanel::Tabs, []() { togglePanel(SidebarPanel::Tabs); });
+    const uint32_t ink = g_activeSidebarPanel == SidebarPanel::Tabs ? Glass::kAccent : Glass::kInk;
+    Glass::outline(x + 7, y + 7, 18, 18, 5, ink, 255, 1.6f);
+    const std::string count = g_tabs.size() > 99 ? std::string("99") : std::to_string(g_tabs.size());
+    const float size = count.size() > 1 ? 9.0f : 11.0f;
+    text(count, x + 16 - textWidth(count, size) / 2, y + (count.size() > 1 ? 19.5f : 20), ink, size);
+    if (!g_leftSidebarVisible || g_downloads.hasActive()) {
+        x -= 36;
+        toolbarIcon(x, y, "ui-download.svg", true, g_activeSidebarPanel == SidebarPanel::Downloads,
+                    []() { togglePanel(SidebarPanel::Downloads); });
+        if (g_downloads.hasActive()) gfx::circle(x + 25, y + 7, 4, Glass::kAccent);
+    }
+    return x;
 }
 
 inline void renderTopBar() {
-    float barWidth = g_width;
-    float topBarHeight = TOPBAR_HEIGHT;
-    gfx::gradient(0, 0, barWidth, topBarHeight, 0xD4ABC6, 0xC8A8D0);
-
-    float y = topBarRowY();
-    float leftX = g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH + 16 : 16;
-    renderToolbarLeft(leftX, y);   // back, forward, reload, home (they end where the tabs start)
+    Glass::backdrop("bar", 0, 0, (float)g_width, topBarHeight());
+    toolbarIcon(12, TabStrip::kTabTop, "ui-sidebar.svg", true, g_leftSidebarVisible, []() { toggleSidebar(); });
     renderTabStrip();
-    renderToolbarRight(y);         // bookmark star, downloads, settings, the app menu
+    const float left = renderToolbarLeft();
+    const float right = renderToolbarRight();
+    renderAddressField(left + 8, right - 12);
     renderBookmarksBar();
 }
 
 inline bool handleTopBarClick(float mx, float my) {
     if (my >= chromeBottom()) return false; // Not in top bar
+
+    // The first click selects the whole address; later clicks place the caret
+    if (TabStrip::inRect(g_addressPill, mx, my)) {
+        if (!g_addressFocused) focusAddressBar();
+        else clickAddressText(mx, g_mouseModifiers.shift);
+        return true;
+    }
 
     TabStrip::Layout L = TabStrip::layoutTabStrip();
     // The speaker mutes or unmutes the tab (RELEASE-HOOK WP6)
@@ -267,12 +388,10 @@ inline bool handleTopBarClick(float mx, float my) {
     if (int id = TabStrip::tabAt(L, mx, my, &onClose)) {
         if (onClose) {
             onCloseTab(id);
-        } else if (id == g_activeTabId) {
-            // The first click selects the whole address; later clicks place the caret
-            if (!g_addressFocused) focusAddressBar();
-            else clickAddressText(mx, g_mouseModifiers.shift);
         } else {
-            onSelectTab(id);
+            tabDragPress(L, id, mx);
+            if (id != g_activeTabId) onSelectTab(id);
+            else blurAddressBar();
         }
         return true;
     }

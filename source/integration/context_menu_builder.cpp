@@ -147,6 +147,11 @@ void buildTabMenu(ContextMenu& menu, const TabInfo& tab, const TabActions& a) {
     menu.addSeparator();
     menu.add("Reload Tab", withId(a.reload), (bool)a.reload);
     menu.add("Duplicate Tab", withId(a.duplicate), tab.canDuplicate && a.duplicate);
+    if (a.setPinned) {
+        auto setPinned = a.setPinned;
+        bool pin = !tab.pinned;
+        menu.add(tab.pinned ? "Unpin Tab" : "Pin Tab", [setPinned, id, pin] { setPinned(id, pin); });
+    }
     if (tab.canMute && a.setMuted) {
         auto setMuted = a.setMuted;
         bool mute = !tab.muted;

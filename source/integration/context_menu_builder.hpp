@@ -82,12 +82,14 @@ struct TabInfo {
     bool canReopenClosed = false;
     bool canMute = false;   ///< the media controls can mute tabs (else the row is left out)
     bool muted = false;
+    bool pinned = false;
 };
 
 struct TabActions {
     std::function<void()> newTab;
     std::function<void(int)> reload, duplicate, close, closeOthers, closeToRight;
     std::function<void(int, bool)> setMuted;
+    std::function<void(int, bool)> setPinned;   ///< unset: no Pin row
     std::function<void()> reopenClosed;
     std::function<std::string(const std::string& id)> shortcut;
 };

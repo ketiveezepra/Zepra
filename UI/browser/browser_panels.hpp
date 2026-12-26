@@ -28,12 +28,24 @@ namespace LA = ZepraBrowser::Accounts;
 
 void onNewTab();
 void onSelectTab(int tabId);
+void onCloseTab(int tabId);
 // site_panel.hpp
 static std::string currentSite();
 static bool siteAllowsDownloads(const std::string& pageUrl);
 static void showNotice(const std::string& message);
 static float drawSiteInfoPanel(float x, float y, float w);
 static float drawSiteSettingsSection(float x, float y, float w);
+// browser_shortcuts.hpp
+static std::string shortcutKeysFor(const std::string& id);
+// tab_strip.hpp, top_navigation.hpp, tab_media.hpp
+static bool isStartTab(const Tab& tab);
+static void drawTabIcon(const Tab& tab, float x, float y);
+static ZepraBrowser::TabAudio::Icon tabAudioIcon(int tabId);
+static void toggleTabMuted(int tabId);
+// zepra_browser.cpp: the closed tabs, the most recent first
+static size_t closedTabCount();
+static const ZepraBrowser::UserData::SessionPage& closedTabPage(size_t at);
+static void reopenClosedTabAt(size_t at);
 // app_menu.hpp
 static void toggleAppMenu(float anchorRight, float anchorBottom);
 static bool appMenuOpen();
@@ -440,16 +452,22 @@ static void toggleBookmarkForCurrentPage() {
     bool now = g_bookmarks.toggle(g_currentUrl, displayTitle(g_pageTitle, g_currentUrl));
     g_bookmarks.save();
     std::cout << "[Bookmarks] " << (now ? "Added " : "Removed ") << g_currentUrl << std::endl;
+    // Where it went, for anyone who does not see the bar
+    showNotice(!now ? "Bookmark removed"
+               : g_settings.showBookmarksBar ? "Saved to your bookmarks bar"
+                                             : "Saved. Bookmarks are in the sidebar");
 }
 
 // ---------------------------------------------------------------------------
 // Panels
 // ---------------------------------------------------------------------------
 
-enum class PanelField { NoField, HistorySearch, HomePage, Account };   // Account: accounts_ui.hpp has its fields
+enum class PanelField { NoField, HistorySearch, HomePage, Account, BookmarkSearch, TabSearch };   // Account: accounts_ui.hpp has its fields
 static PanelField g_panelField = PanelField::NoField;
 static std::string g_historyQuery;
 static std::string g_homePageInput;
+static std::string g_bookmarkQuery;
+static std::string g_tabQuery;
 static float g_panelScroll = 0;
 static float g_panelContentHeight = 0;
 static const float kPanelWidth = 340;
@@ -463,6 +481,11 @@ static void openPanel(SidebarPanel panel) {
     g_panelField = PanelField::NoField;
     if (panel == SidebarPanel::Settings) g_homePageInput = g_settings.homePage;
     if (panel == SidebarPanel::History) g_panelField = PanelField::HistorySearch;
+    if (panel == SidebarPanel::Tabs) {
+        g_panelField = PanelField::TabSearch;
+        g_tabQuery.clear();
+    }
+    if (panel == SidebarPanel::Bookmarks) g_bookmarkQuery.clear();
     g_addressFocused = false;
 }
 
@@ -477,7 +500,28 @@ static void togglePanel(SidebarPanel panel) {
     else openPanel(panel);
 }
 
-static float panelX() { return getSidebarOffset(); }
+static float panelX() { return getSidebarOffset() + 8; }
+
+/// The button at the top left, and its shortcut
+static void toggleSidebar() {
+    g_leftSidebarVisible = !g_leftSidebarVisible;
+    if (!g_leftSidebarVisible) closePanel();
+}
+
+/// The rows of a panel that have a menu of their own, as drawn in the last frame
+struct PanelRowRect {
+    float x = 0, y = 0, w = 0, h = 0;
+    int tabId = 0;
+    std::string bookmark;
+};
+static std::vector<PanelRowRect> g_panelRows;
+
+static PanelRowRect panelRowAt(float mx, float my) {
+    for (const PanelRowRect& row : g_panelRows) {
+        if (mx >= row.x && mx < row.x + row.w && my >= row.y && my < row.y + row.h) return row;
+    }
+    return {};
+}
 
 /// Starts a download and shows the downloads panel
 static void startDownload(const std::string& url) {
@@ -494,8 +538,8 @@ static void startDownload(const std::string& url) {
 
 // Colours of the panels (light, with the browser's violet accent)
 namespace PanelColor {
-static const uint32_t bg = 0xFBF8FC, border = 0xE4D8E6, text = 0x2A2233, sub = 0x7A6F80, faint = 0xA79DAD,
-                      hover = 0xF1E8F3, accent = 0x8B5CF6, accentSoft = 0xEDE5FD, danger = 0xD9485F,
+static const uint32_t bg = 0xFBF8FC, border = 0xDDD0E3, text = 0x2A2233, sub = 0x5E5168, faint = 0x85778E,
+                      hover = 0xEFE6F5, accent = 0x7C4DEB, accentSoft = 0xEDE5FD, danger = 0xC4304A,
                       field = 0xFFFFFF;
 }
 
@@ -505,8 +549,8 @@ static float panelTextButton(float x, float y, const std::string& label, std::fu
     float w = textWidth(label, 12.0f) + 20, h = 26;
     bool over = chromeButton(x, y, w, h, std::move(action));
     uint32_t bg = primary ? PanelColor::accent : (over ? PanelColor::hover : 0xFFFFFF);
-    gfx::rrect(x, y, w, h, 6, bg);
-    if (!primary) gfx::border(x, y, w, h, 1, PanelColor::border);
+    gfx::rrect(x, y, w, h, 8, bg);
+    if (!primary) Glass::outline(x, y, w, h, 8, PanelColor::border);
     uint32_t fg = primary ? 0xFFFFFF : danger ? PanelColor::danger : PanelColor::text;
     text(label, x + 10, y + 17, fg, 12.0f);
     return w;
@@ -517,8 +561,8 @@ static void panelTextField(float x, float y, float w, PanelField field, const st
                            const std::string& placeholder) {
     bool focused = g_panelField == field;
     chromeButton(x, y, w, 30, [field]() { g_panelField = field; g_addressFocused = false; });
-    gfx::rrect(x, y, w, 30, 7, PanelColor::field);
-    gfx::border(x, y, w, 30, focused ? 2 : 1, focused ? PanelColor::accent : PanelColor::border);
+    gfx::rrect(x, y, w, 30, 10, PanelColor::field, 235);
+    Glass::outline(x, y, w, 30, 10, focused ? PanelColor::accent : PanelColor::border, 255, focused ? 1.5f : 1);
     float tx = x + 10;
     if (value.empty()) {
         text(placeholder, tx, y + 20, PanelColor::faint, 12.0f);
@@ -540,7 +584,7 @@ static float panelRow(float x, float y, float w, const std::string& url, const s
                       const std::string& sub, std::function<void()> open, std::function<void()> removeAction) {
     const float h = 46;
     bool over = chromeButton(x, y, w, h, std::move(open));
-    if (over) gfx::rrect(x, y, w, h, 8, PanelColor::hover);
+    if (over) gfx::rrect(x, y, w, h, 12, 0xFFFFFF, 190);
     siteIcon(x + 8, y + 11, url);
     float textW = w - 50 - (over && removeAction ? 30 : 0);
     text(fitText(title, textW, 13.0f), x + 42, y + 20, PanelColor::text, 13.0f);
@@ -549,7 +593,7 @@ static float panelRow(float x, float y, float w, const std::string& url, const s
         float bx = x + w - 30, by = y + 11;
         bool overX = chromeButton(bx, by, 24, 24, std::move(removeAction));
         if (overX) gfx::circle(bx + 12, by + 12, 12, 0xE7DAEA);
-        svg("close.svg", bx + 5, by + 5, 14, overX ? PanelColor::danger : PanelColor::sub);
+        svg("ui-close.svg", bx + 4, by + 4, 16, overX ? PanelColor::danger : PanelColor::sub);
     }
     return h;
 }
@@ -560,24 +604,135 @@ static void panelSectionLabel(float x, float y, const std::string& label) {
 
 // -- Bookmarks ---------------------------------------------------------------
 
+static bool containsIgnoringCase(const std::string& where, const std::string& what) {
+    auto lower = [](unsigned char c) { return std::tolower(c); };
+    return std::search(where.begin(), where.end(), what.begin(), what.end(),
+                       [&](char a, char b) { return lower((unsigned char)a) == lower((unsigned char)b); }) != where.end();
+}
+
+static float drawToggleRow(float x, float y, float w, const std::string& label, bool on, std::function<void()> toggle);
+
+static void toggleBookmarksBar() {
+    g_settings.showBookmarksBar = !g_settings.showBookmarksBar;
+    saveSettings();
+}
+
 static float drawBookmarksPanel(float x, float y, float w) {
     float y0 = y;
     if (currentPageBookmarkable()) {
         bool marked = isCurrentPageBookmarked();
-        panelTextButton(x, y, marked ? "Remove this page" : "Bookmark this page", []() { toggleBookmarkForCurrentPage(); },
+        panelTextButton(x + 6, y, marked ? "Remove this page" : "Bookmark this page", []() { toggleBookmarkForCurrentPage(); },
                         !marked, marked);
-        y += 38;
+        y += 36;
     }
+    y += drawToggleRow(x + 6, y, w - 12, "Show them in a bar at the top", g_settings.showBookmarksBar, []() { toggleBookmarksBar(); });
+    y += 8;
     if (g_bookmarks.all().empty()) {
-        text("No bookmarks yet.", x, y + 16, PanelColor::sub, 12.0f);
-        text("Press Ctrl+D or the star to save a page.", x, y + 36, PanelColor::faint, 12.0f);
+        text("No bookmarks yet.", x + 6, y + 16, PanelColor::text, 13.0f);
+        text(fitText("Click the star in the address bar, or press " + shortcutKeysFor("bookmark.toggle") + ".", w - 12, 12.0f),
+             x + 6, y + 37, PanelColor::sub, 12.0f);
         return y + 50 - y0;
     }
+    bool any = false;
     for (const auto& b : g_bookmarks.all()) {
+        if (!g_bookmarkQuery.empty() && !containsIgnoringCase(b.title, g_bookmarkQuery) &&
+            !containsIgnoringCase(b.url, g_bookmarkQuery)) {
+            continue;
+        }
+        any = true;
         std::string url = b.url;
-        y += panelRow(x, y, w, b.url, b.title, UD::hostOf(b.url).empty() ? b.url : UD::hostOf(b.url),
-                      [url]() { onNavigate(url); },
-                      [url]() { g_bookmarks.remove(url); g_bookmarks.save(); });
+        const float h = panelRow(x, y, w, b.url, displayTitle(b.title, b.url), UD::hostOf(b.url).empty() ? b.url : UD::hostOf(b.url),
+                                 [url]() { onNavigate(url); },
+                                 [url]() { g_bookmarks.remove(url); g_bookmarks.save(); });
+        g_panelRows.push_back({x, y, w, h, 0, url});
+        y += h;
+    }
+    if (!any) {
+        text("Nothing matches.", x + 6, y + 16, PanelColor::sub, 12.0f);
+        y += 30;
+    }
+    return y - y0;
+}
+
+// -- Tabs --------------------------------------------------------------------
+
+static bool tabMatches(const std::string& title, const std::string& url) {
+    return g_tabQuery.empty() || containsIgnoringCase(title, g_tabQuery) || containsIgnoringCase(url, g_tabQuery);
+}
+
+/// Every open tab (pinned ones first), then the ones closed lately
+static float drawTabsPanel(float x, float y, float w) {
+    float y0 = y;
+    const float h = 42;
+    int pinned = 0, shown = 0;
+    for (const Tab& tab : g_tabs) pinned += tab.pinned;
+    bool openLabel = false, pinnedLabel = false;
+    for (const Tab& tab : g_tabs) {
+        const std::string title = isStartTab(tab) ? std::string("New Tab") : displayTitle(tab.title, tab.url);
+        if (!tabMatches(title, tab.url)) continue;
+        if (tab.pinned && !pinnedLabel) {
+            pinnedLabel = true;
+            panelSectionLabel(x + 6, y, "Pinned");
+            y += 20;
+        } else if (!tab.pinned && pinned && !openLabel) {
+            openLabel = true;
+            y += 6;
+            panelSectionLabel(x + 6, y, "Open");
+            y += 20;
+        }
+        shown++;
+        const int id = tab.id;
+        const bool active = id == g_activeTabId;
+        const bool over = chromeButton(x, y, w, h, [id]() { closePanel(); onSelectTab(id); });
+        g_panelRows.push_back({x, y, w, h, id, ""});
+        if (active) {
+            gfx::rrect(x, y + 1, w, h - 2, 12, PanelColor::accent, 30);
+            Glass::outline(x, y + 1, w, h - 2, 12, PanelColor::accent, 90);
+        } else if (over) {
+            gfx::rrect(x, y + 1, w, h - 2, 12, 0xFFFFFF, 190);
+        }
+        drawTabIcon(tab, x + 12, y + 13);
+        float right = x + w - 10;
+        if (over) {
+            const float bx = x + w - 32;
+            const bool overX = chromeButton(bx, y + 9, 24, 24, [id]() { onCloseTab(id); });
+            if (overX) gfx::circle(bx + 12, y + 21, 12, PanelColor::text, 26);
+            svg("ui-close.svg", bx + 4, y + 13, 16, overX ? PanelColor::danger : PanelColor::sub);
+            right = bx - 4;
+        }
+        const auto audio = tabAudioIcon(id);
+        if (audio != ZepraBrowser::TabAudio::Icon::Quiet) {
+            const float bx = right - 24;
+            if (chromeButton(bx, y + 9, 24, 24, [id]() { toggleTabMuted(id); })) gfx::circle(bx + 12, y + 21, 12, PanelColor::text, 26);
+            svg(audio == ZepraBrowser::TabAudio::Icon::Muted ? "speaker-muted.svg" : "speaker.svg", bx + 4, y + 13, 16, PanelColor::accent);
+            right = bx - 4;
+        }
+        const std::string host = tab.url.rfind("zepra:", 0) == 0 ? std::string() : UD::hostOf(tab.url);
+        text(fitText(title, right - x - 38, 13.0f), x + 38, y + (host.empty() ? 26 : 18), PanelColor::text, 13.0f);
+        if (!host.empty()) text(fitText(host, right - x - 38, 11.0f), x + 38, y + 33, PanelColor::sub, 11.0f);
+        y += h;
+    }
+    bool closedLabel = false;
+    for (size_t i = 0; i < closedTabCount(); i++) {
+        const auto& page = closedTabPage(i);
+        const std::string title = displayTitle(page.title, page.url);
+        if (!tabMatches(title, page.url)) continue;
+        if (!closedLabel) {
+            closedLabel = true;
+            y += 10;
+            panelSectionLabel(x + 6, y, "Recently closed");
+            y += 20;
+        }
+        shown++;
+        const bool over = chromeButton(x, y, w, 34, [i]() { closePanel(); reopenClosedTabAt(i); });
+        if (over) gfx::rrect(x, y, w, 34, 12, 0xFFFFFF, 190);
+        drawSiteIcon(page.url, x + 12, y + 9, 16);
+        text(fitText(title, w - 50, 13.0f), x + 38, y + 21.5f, PanelColor::sub, 13.0f);
+        y += 34;
+    }
+    if (!shown) {
+        text("No tab matches.", x + 6, y + 16, PanelColor::sub, 12.0f);
+        y += 30;
     }
     return y - y0;
 }
@@ -625,7 +780,7 @@ static float drawDownloadsPanel(float x, float y, float w) {
         const float h = 74;
         bool over = hit(x, y, w, h);
         gfx::rrect(x, y, w, h - 6, 8, over ? PanelColor::hover : 0xFFFFFF);
-        gfx::border(x, y, w, h - 6, 1, PanelColor::border);
+        Glass::outline(x, y, w, h - 6, 8, PanelColor::border);
         // File badge: the extension
         std::string ext = d.filename.find('.') != std::string::npos ? d.filename.substr(d.filename.rfind('.') + 1) : "";
         if (ext.size() > 4) ext = ext.substr(0, 4);
@@ -775,8 +930,13 @@ static float drawSettingsPanel(float x, float y, float w) {
     y += 10;
     panelSectionLabel(x, y, "APPEARANCE AND PRIVACY");
     y += 22;
-    y += drawToggleRow(x, y, w, "Show bookmarks bar", g_settings.showBookmarksBar, []() {
-        g_settings.showBookmarksBar = !g_settings.showBookmarksBar;
+    y += drawToggleRow(x, y, w, "Show bookmarks bar", g_settings.showBookmarksBar, []() { toggleBookmarksBar(); });
+    y += drawToggleRow(x, y, w, "Glass effects", g_settings.glassEffects, []() {
+        g_settings.glassEffects = !g_settings.glassEffects;
+        saveSettings();
+    });
+    y += drawToggleRow(x, y, w, "Smooth motion", g_settings.smoothMotion, []() {
+        g_settings.smoothMotion = !g_settings.smoothMotion;
         saveSettings();
     });
     y += drawToggleRow(x, y, w, "Save browsing history", g_settings.recordHistory, []() {
@@ -816,7 +976,7 @@ static float drawSettingsPanel(float x, float y, float w) {
                 saveSettings();
             });
             gfx::rrect(cx, y + 2, cw, 24, 6, selected ? PanelColor::accent : over ? PanelColor::hover : 0xFFFFFF);
-            if (!selected) gfx::border(cx, y + 2, cw, 24, 1, PanelColor::border);
+            if (!selected) Glass::outline(cx, y + 2, cw, 24, 6, PanelColor::border);
             text(label, cx + 10, y + 18, selected ? 0xFFFFFF : PanelColor::text, 12.0f);
             cx -= 6;
         }
@@ -1076,6 +1236,7 @@ static const char* panelTitle(SidebarPanel p) {
     switch (p) {
         case SidebarPanel::Bookmarks: return "Bookmarks";
         case SidebarPanel::History: return "History";
+        case SidebarPanel::Tabs: return "Tabs";
         case SidebarPanel::Downloads: return "Downloads";
         case SidebarPanel::Settings: return "Settings";
         case SidebarPanel::Help: return "Help";
@@ -1087,14 +1248,16 @@ static const char* panelTitle(SidebarPanel p) {
 }
 
 static void renderPanel() {
-    if (!panelOpen() || !g_leftSidebarVisible) return;
-    float x = panelX(), y = TOPBAR_HEIGHT, w = kPanelWidth, h = (float)g_height - TOPBAR_HEIGHT;
+    g_panelRows.clear();
+    if (!panelOpen()) return;
+    // A floating sheet that slides out from the sidebar's edge
+    const float y = pageTop() + 8, w = kPanelWidth, h = (float)g_height - y - 10;
+    if (h < 80) return;
+    const float x = panelX() + Glass::glide("panel|slide", 0, 260, -(w + 24));
+    g_nxGpu.pushClip(NXRender::Rect(getSidebarOffset(), pageTop(), (float)g_width - getSidebarOffset(), (float)g_height - pageTop()));
     // The panel takes every click inside it
     chromeButton(x, y, w, h, nullptr);
-    // Shadow, background, border
-    for (int i = 1; i <= 8; ++i) gfx::rect(x + w, y, (float)i * 1.5f, h, 0x000000, (uint8_t)(10 - i));
-    gfx::rect(x, y, w, h, PanelColor::bg);
-    gfx::rect(x + w - 1, y, 1, h, PanelColor::border);
+    Glass::panel("panel", x, y, w, h, 18);
 
     // Header
     std::string title = panelTitle(g_activeSidebarPanel);
@@ -1104,7 +1267,7 @@ static void renderPanel() {
     text(fitText(title, w - 80, 18.0f), x + 20, y + 36, PanelColor::text, 18.0f);
     bool overClose = chromeButton(x + w - 44, y + 16, 28, 28, []() { closePanel(); });
     if (overClose) gfx::circle(x + w - 30, y + 30, 14, PanelColor::hover);
-    svg("close.svg", x + w - 39, y + 21, 18, PanelColor::sub);
+    svg("ui-close.svg", x + w - 39, y + 21, 18, PanelColor::sub);
     float headerH = 56;
 
     // Header extras: history search and clear, downloads folder
@@ -1115,6 +1278,12 @@ static void renderPanel() {
         float bx = cx;
         bx += panelTextButton(bx, y + headerH, "Clear all history", []() { g_history.clear(); saveHistoryNow(); }, false, true) + 8;
         headerH += 36;
+    } else if (g_activeSidebarPanel == SidebarPanel::Bookmarks) {
+        panelTextField(cx, y + headerH, cw, PanelField::BookmarkSearch, g_bookmarkQuery, "Search bookmarks");
+        headerH += 42;
+    } else if (g_activeSidebarPanel == SidebarPanel::Tabs) {
+        panelTextField(cx, y + headerH, cw, PanelField::TabSearch, g_tabQuery, "Search open and closed tabs");
+        headerH += 42;
     } else if (g_activeSidebarPanel == SidebarPanel::Downloads) {
         float bx = cx;
         bx += panelTextButton(bx, y + headerH, "Open downloads folder", []() {
@@ -1126,10 +1295,10 @@ static void renderPanel() {
         panelTextButton(bx, y + headerH, "Clear list", []() { g_downloads.clearFinished(); });
         headerH += 36;
     }
-    gfx::rect(x, y + headerH, w, 1, PanelColor::border);
+    gfx::rect(x + 20, y + headerH, w - 40, 1, 0x4A2F66, 30);
 
     // Scrolling body
-    float bodyY = y + headerH + 1, bodyH = h - headerH - 1;
+    float bodyY = y + headerH + 1, bodyH = h - headerH - 1 - 8;   // (above the bottom corners)
     float maxScroll = std::max(0.0f, g_panelContentHeight + 24 - bodyH);
     g_panelScroll = std::clamp(g_panelScroll, 0.0f, maxScroll);
     g_nxGpu.pushClip(NXRender::Rect(x, bodyY, w, bodyH));
@@ -1138,6 +1307,7 @@ static void renderPanel() {
     switch (g_activeSidebarPanel) {
         case SidebarPanel::Bookmarks: g_panelContentHeight = drawBookmarksPanel(cx - 6, top, cw + 12); break;
         case SidebarPanel::History: g_panelContentHeight = drawHistoryPanel(cx - 6, top, cw + 12); break;
+        case SidebarPanel::Tabs: g_panelContentHeight = drawTabsPanel(cx - 6, top, cw + 12); break;
         case SidebarPanel::Downloads: g_panelContentHeight = drawDownloadsPanel(cx - 6, top, cw + 12); break;
         case SidebarPanel::Settings: g_panelContentHeight = drawSettingsPanel(cx, top, cw); break;
         case SidebarPanel::Help: g_panelContentHeight = drawHelpPanel(cx, top, cw); break;
@@ -1155,17 +1325,23 @@ static void renderPanel() {
         c.y = top2;
         c.h = std::max(0.0f, bottom - top2);
     }
+    for (PanelRowRect& row : g_panelRows) {
+        float bottom = std::min(row.y + row.h, bodyY + bodyH);
+        row.y = std::max(row.y, bodyY);
+        row.h = std::max(0.0f, bottom - row.y);
+    }
     // Scrollbar
     if (maxScroll > 0) {
         float thumbH = std::max(30.0f, bodyH * bodyH / (g_panelContentHeight + 24));
         float thumbY = bodyY + (bodyH - thumbH) * (g_panelScroll / maxScroll);
-        gfx::rrect(x + w - 7, thumbY, 4, thumbH, 2, 0xCDBFD2);
+        gfx::rrect(x + w - 8, thumbY, 4, thumbH, 2, PanelColor::text, 70);
     }
+    g_nxGpu.popClip();
 }
 
 static bool handlePanelWheel(float mx, float my, float delta) {
-    if (!panelOpen() || !g_leftSidebarVisible) return false;
-    if (mx < panelX() || mx > panelX() + kPanelWidth || my < TOPBAR_HEIGHT) return false;
+    if (!panelOpen()) return false;
+    if (mx < panelX() || mx > panelX() + kPanelWidth || my < pageTop()) return false;
     g_panelScroll -= delta * 40.0f;
     return true;
 }
@@ -1175,9 +1351,24 @@ static bool handlePanelKey(NXRender::KeyCode key, const std::string& txt, bool c
     if (!panelOpen()) return false;
     if (g_panelField == PanelField::Account) return handleAccountKey(key, txt, ctrl, shift);
     if (g_panelField != PanelField::NoField) {
-        std::string& buf = g_panelField == PanelField::HistorySearch ? g_historyQuery : g_homePageInput;
+        const bool search = g_panelField != PanelField::HomePage;
+        std::string& buf = g_panelField == PanelField::HistorySearch    ? g_historyQuery
+                           : g_panelField == PanelField::BookmarkSearch ? g_bookmarkQuery
+                           : g_panelField == PanelField::TabSearch      ? g_tabQuery
+                                                                        : g_homePageInput;
+        // Enter goes to the first tab found
+        if (key == NXRender::KeyCode::Enter && g_panelField == PanelField::TabSearch) {
+            for (const Tab& tab : g_tabs) {
+                if (!tabMatches(isStartTab(tab) ? std::string("New Tab") : displayTitle(tab.title, tab.url), tab.url)) continue;
+                const int id = tab.id;
+                closePanel();
+                onSelectTab(id);
+                break;
+            }
+            return true;
+        }
         if (key == NXRender::KeyCode::Escape) {
-            if (g_panelField == PanelField::HistorySearch && !buf.empty()) buf.clear();
+            if (search && !buf.empty()) buf.clear();
             else g_panelField = PanelField::NoField;
             return true;
         }
@@ -1225,54 +1416,84 @@ static bool handlePanelKey(NXRender::KeyCode key, const std::string& txt, bool c
 // Left rail
 // ---------------------------------------------------------------------------
 
-static std::string g_railTooltip;
+static std::string g_railTooltip, g_railTooltipKeys;
 static float g_railTooltipY = 0;
+static constexpr float kRailItem = 42;   // an icon's row
+static float g_railActiveY = 0;          // the open panel's icon
+static bool g_railHasActive = false;
 
-static void railIcon(float y, const char* icon, const char* label, bool active, std::function<void()> action,
-                     int badge = 0, double progress = -2) {
-    const float x = 8, size = 40;
-    bool over = chromeButton(0, y, LEFT_SIDEBAR_WIDTH, size + 4, std::move(action));
+/// An icon of the sidebar: `shortcut` names the entry of the shortcut table
+/// whose keys the tooltip shows, as this system writes them
+static void railIcon(float y, const char* icon, const std::string& label, const char* shortcut, bool active,
+                     std::function<void()> action, int badge = 0, double progress = -2) {
+    const float x = 9, size = 38;
+    bool over = chromeButton(0, y, LEFT_SIDEBAR_WIDTH, kRailItem, std::move(action));
     if (active) {
-        gfx::rrect(x, y, size, size, 10, 0xFFFFFF, 150);
-        gfx::rrect(0, y + 8, 3, size - 16, 1.5f, PanelColor::accent);
-    } else if (over) {
-        gfx::rrect(x, y, size, size, 10, 0xFFFFFF, 80);
+        g_railHasActive = true;
+        g_railActiveY = y;
     }
-    svg(icon, x + 9, y + 9, 22, active ? PanelColor::accent : 0x4A3040);
+    const float glow = Glass::glide(std::string("rail|") + icon, over && !active ? 0.5f : 0, 140);
+    Glass::pane(x, y + 2, size, size, 12, glow);
+    svg(icon, x + 8, y + 10, 22, active ? PanelColor::accent : Glass::kInk);
     if (progress > -2) {
         // A download under way: a bar under the icon
-        gfx::rrect(x + 8, y + size - 6, size - 16, 3, 1.5f, 0xFFFFFF, 160);
+        gfx::rrect(x + 8, y + size - 3, size - 16, 3, 1.5f, 0xFFFFFF, 190);
         float p = progress >= 0 ? (float)progress : (float)((g_cursorBlink % 90) / 90.0);
-        gfx::rrect(x + 8, y + size - 6, std::max(3.0f, (size - 16) * p), 3, 1.5f, PanelColor::accent);
+        gfx::rrect(x + 8, y + size - 3, std::max(3.0f, (size - 16) * p), 3, 1.5f, PanelColor::accent);
     }
     if (badge > 0) {
-        gfx::circle(x + size - 6, y + 7, 7, PanelColor::danger);
+        gfx::circle(x + size - 6, y + 9, 7, PanelColor::danger);
         std::string n = badge > 9 ? "9+" : std::to_string(badge);
-        text(n, x + size - 6 - textWidth(n, 9.0f) / 2, y + 10.5f, 0xFFFFFF, 9.0f);
+        text(n, x + size - 6 - textWidth(n, 9.0f) / 2, y + 12.5f, 0xFFFFFF, 9.0f);
     }
-    if (over) {
+    if (over && !active) {   // (over an open panel's own icon it would cover the panel)
         g_railTooltip = label;
-        g_railTooltipY = y + size / 2;
+        g_railTooltipKeys = *shortcut ? shortcutKeysFor(shortcut) : "";
+        g_railTooltipY = y + kRailItem / 2;
     }
 }
 
 static void renderRail() {
     g_railTooltip.clear();
-    if (!g_leftSidebarVisible || g_pageFullscreen) return;
-    float w = LEFT_SIDEBAR_WIDTH, top = TOPBAR_HEIGHT, h = (float)g_height - top;
-    gfx::gradient(0, top, w, h, 0xD4A5B5, 0xC6A6C8);
-    gfx::rect(w - 1, top, 1, h, 0xB898AE);
+    g_railTooltipKeys.clear();
+    if (g_pageFullscreen) return;
+    const float top = topBarHeight();
+    if (!g_leftSidebarVisible) return;
+    const float w = LEFT_SIDEBAR_WIDTH, h = (float)g_height - top;
+    Glass::backdrop("rail", 0, top, w, h);
+    Glass::pageCorner(w, top, 12);
+    // The sidebar is a strip of glass on the backdrop
+    const float gx = 5, gy = top + 4, gw = w - 10, gh = h - 12;
+    if (g_settings.glassEffects) {
+        gfx::rrect(gx, gy, gw, gh, 16, 0xFFFFFF, 84);
+        Glass::fade(gx + 8, gy + 1, gw - 16, 60, 0xFFFFFF, 70, 0);
+        Glass::outline(gx, gy, gw, gh, 16, 0xFFFFFF, 170);
+    } else {
+        gfx::rrect(gx, gy, gw, gh, 16, 0xF5EFF8);
+    }
     chromeButton(0, top, w, h, nullptr);   // the rail's gaps take clicks too
 
-    float y = top + 12;
-    railIcon(y, "home.svg", "Home", false, []() { closePanel(); onNavigate(g_settings.homePage); });
-    y += 48;
-    railIcon(y, "bookmark.svg", "Bookmarks (Ctrl+Shift+B for the bar)", g_activeSidebarPanel == SidebarPanel::Bookmarks,
+    // The open panel's icon sits on a brighter pane that flows from icon to icon.
+    // It is drawn first, where the last frame's icons were.
+    const bool hadActive = std::exchange(g_railHasActive, false);
+    const float solid = Glass::glide("rail|solid", hadActive ? 1 : 0, 180);
+    if (solid > 0.01f) {
+        const Glass::Span span = Glass::morph("rail|active", (int)g_railActiveY, g_railActiveY + 2, 38);
+        Glass::pane(9, span.at, 38, span.size, 12, solid);
+    }
+
+    float y = gy + 7;
+    railIcon(y, "ui-home.svg", "Home", "", false, []() { closePanel(); onNavigate(g_settings.homePage); });
+    y += kRailItem;
+    railIcon(y, "ui-tabs.svg", "Tabs", "panel.tabs", g_activeSidebarPanel == SidebarPanel::Tabs,
+             []() { togglePanel(SidebarPanel::Tabs); });
+    y += kRailItem;
+    railIcon(y, "ui-bookmarks.svg", "Bookmarks", "panel.bookmarks", g_activeSidebarPanel == SidebarPanel::Bookmarks,
              []() { togglePanel(SidebarPanel::Bookmarks); });
-    y += 48;
-    railIcon(y, "history.svg", "History (Ctrl+H)", g_activeSidebarPanel == SidebarPanel::History,
+    y += kRailItem;
+    railIcon(y, "ui-history.svg", "History", "panel.history", g_activeSidebarPanel == SidebarPanel::History,
              []() { togglePanel(SidebarPanel::History); });
-    y += 48;
+    y += kRailItem;
     // Downloads: a bar while one runs, a dot for ones finished since the panel was seen
     int active = 0;
     double progress = -2;
@@ -1286,13 +1507,13 @@ static void renderRail() {
     if (active) progress = (!unknown && total > 0) ? (double)got / (double)total : -1;
     bool fresh = g_activeSidebarPanel != SidebarPanel::Downloads && g_downloads.version() != g_seenDownloadsVersion &&
                  !g_downloads.list().empty();
-    railIcon(y, "download.svg", "Downloads (Ctrl+J)", g_activeSidebarPanel == SidebarPanel::Downloads,
+    railIcon(y, "ui-download.svg", "Downloads", "panel.downloads", g_activeSidebarPanel == SidebarPanel::Downloads,
              []() { togglePanel(SidebarPanel::Downloads); }, active, progress);
-    if (fresh && !active) gfx::circle(8 + 34, y + 7, 4, PanelColor::accent);
-    y += 52;
+    if (fresh && !active) gfx::circle(9 + 32, y + 9, 4, PanelColor::accent);
+    y += kRailItem + 6;
 
     // Bottom group: account, settings, developer tools, help
-    float bottom = (float)g_height - 4 * 48 - 8;
+    float bottom = gy + gh - 4 * kRailItem - 7;
     // Web apps between, when there is room
     struct WebApp { const char* icon; const char* label; const char* url; uint32_t color; };
     static const WebApp apps[] = {
@@ -1304,43 +1525,50 @@ static void renderRail() {
         {"KetiveeStudio.svg", "Studio", "https://studio.ketivee.com", 0x9B8BBB},
     };
     // (they need a Ketivee account, so only Main shows them)
-    if (isMainAccount() && y + 12 + 40 < bottom) {
-        gfx::rect(14, y, w - 28, 1, 0xB898AE);
-        y += 12;
+    if (isMainAccount() && y + 10 + 38 < bottom) {
+        gfx::rect(18, y, w - 36, 1, Glass::kInk, 36);
+        y += 8;
         for (const WebApp& app : apps) {
-            if (y + 40 > bottom - 8) break;
+            if (y + 38 > bottom - 8) break;
             std::string url = app.url;
-            bool over = chromeButton(0, y, w, 40, [url]() { closePanel(); openNewTab(url); });
-            gfx::circle(w / 2, y + 18, over ? 15 : 13, app.color);
-            svg(app.icon, w / 2 - 9, y + 9, 18, 0xFFFFFF);
+            bool over = chromeButton(0, y, w, 38, [url]() { closePanel(); openNewTab(url); });
+            gfx::circle(w / 2, y + 19, Glass::glide(std::string("app|") + app.icon, over ? 15 : 13, 140), app.color);
+            svg(app.icon, w / 2 - 9, y + 10, 18, 0xFFFFFF);
             if (over) {
                 g_railTooltip = std::string(app.label) + " (opens in a new tab)";
-                g_railTooltipY = y + 18;
+                g_railTooltipY = y + 19;
             }
-            y += 40;
+            y += 38;
         }
     }
-    gfx::rect(14, bottom - 6, w - 28, 1, 0xB898AE);
-    static std::string accountLabel;   // the tooltip outlives this call
-    accountLabel = isMainAccount() ? "Account" : "Account: " + currentAccount().name;
-    railIcon(bottom, "avtar.svg", accountLabel.c_str(), g_activeSidebarPanel == SidebarPanel::Account,
-             []() { togglePanel(SidebarPanel::Account); });
-    if (!isMainAccount()) gfx::circle(8 + 33, bottom + 9, 5, currentAccount().kind == LA::Kind::Local ? 0x0E9F6E : 0x8A8090);
-    bottom += 48;
-    railIcon(bottom, "settings.svg", "Settings", g_activeSidebarPanel == SidebarPanel::Settings,
+    gfx::rect(18, bottom - 5, w - 36, 1, Glass::kInk, 36);
+    railIcon(bottom, "ui-account.svg", isMainAccount() ? std::string("Account") : "Account: " + currentAccount().name, "",
+             g_activeSidebarPanel == SidebarPanel::Account, []() { togglePanel(SidebarPanel::Account); });
+    if (!isMainAccount()) gfx::circle(9 + 31, bottom + 11, 5, currentAccount().kind == LA::Kind::Local ? 0x0E9F6E : 0x8A8090);
+    bottom += kRailItem;
+    railIcon(bottom, "ui-settings.svg", "Settings", "panel.settings", g_activeSidebarPanel == SidebarPanel::Settings,
              []() { togglePanel(SidebarPanel::Settings); });
-    railIcon(bottom + 48, "devtool.svg", "Developer tools (F12)", g_devTools.visible(), []() { g_devTools.toggle(); });
-    railIcon(bottom + 96, "help.svg", "Help and shortcuts", g_activeSidebarPanel == SidebarPanel::Help,
+    bottom += kRailItem;
+    railIcon(bottom, "ui-devtools.svg", "Developer tools", "devtools.toggle", false, []() { g_devTools.toggle(); });
+    if (g_devTools.visible()) gfx::circle(9 + 32, bottom + 9, 3.5f, PanelColor::accent);
+    bottom += kRailItem;
+    railIcon(bottom, "ui-help.svg", "Help and shortcuts", "panel.help", g_activeSidebarPanel == SidebarPanel::Help,
              []() { togglePanel(SidebarPanel::Help); });
+    if (g_railHasActive != hadActive) NXRender::requestFrame();   // the pane follows in the next frame
 }
 
-// The rail's tooltip, drawn over everything else
+// The rail's tooltip, drawn over everything else: the name, then the keys
 static void renderRailTooltip() {
     if (g_railTooltip.empty()) return;
-    float tw = textWidth(g_railTooltip, 12.0f) + 20;
-    float tx = LEFT_SIDEBAR_WIDTH + 6, ty = g_railTooltipY - 13;
-    gfx::rrect(tx, ty, tw, 26, 6, 0x2A2233, 235);
-    text(g_railTooltip, tx + 10, ty + 17.5f, 0xFFFFFF, 12.0f);
+    const float labelW = textWidth(g_railTooltip, 12.0f);
+    const float keysW = g_railTooltipKeys.empty() ? 0 : textWidth(g_railTooltipKeys, 11.0f) + 24;
+    const float tw = labelW + 24 + keysW, tx = LEFT_SIDEBAR_WIDTH + 4, ty = std::round(g_railTooltipY - 15);
+    gfx::rrect(tx, ty, tw, 30, 10, 0x2A2233, 238);
+    text(g_railTooltip, tx + 12, ty + 19.5f, 0xFFFFFF, 12.0f);
+    if (keysW > 0) {
+        gfx::rrect(tx + labelW + 20, ty + 6, keysW - 8, 18, 6, 0xFFFFFF, 44);
+        text(g_railTooltipKeys, tx + labelW + 28, ty + 19, 0xEDE5FD, 11.0f);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,90 +1591,63 @@ static std::string bookmarkChipAt(float mx, float my) {
     return {};
 }
 
-/// The y of the tab row (it moves up when the bookmarks bar shares the top bar)
-static float topBarRowY() { return bookmarksBarShown() ? 8.0f : (TOPBAR_HEIGHT - 28) / 2; }
-
 static void renderBookmarksBar() {
     g_bookmarkChips.clear();
     if (!bookmarksBarShown()) return;
-    float y = 50, h = 24;
-    float x = (g_leftSidebarVisible ? LEFT_SIDEBAR_WIDTH : 0) + 20;
-    float right = (float)g_width - 20;
+    const float y = TAB_STRIP_H + TOOLBAR_H, h = 26;
+
+    // At the right end, always: every bookmark, in the sidebar's panel
+    const std::string all = "All bookmarks";
+    const float allW = textWidth(all, 12.0f) + 40, allX = (float)g_width - 12 - allW;
+    const bool open = g_activeSidebarPanel == SidebarPanel::Bookmarks;
+    const bool overAll = chromeButton(allX, y, allW, h, []() { togglePanel(SidebarPanel::Bookmarks); });
+    Glass::pane(allX, y, allW, h, 9, Glass::glide("bookmarks|all", open ? 0.8f : overAll ? 0.6f : 0.25f, 140));
+    svg("ui-bookmarks.svg", allX + 9, y + 5, 16, open ? Glass::kAccent : Glass::kInk);
+    text(all, allX + 29, y + 17.5f, Glass::kInk, 12.0f);
+
+    float x = 12;
+    const float right = allX - 10;
     if (g_bookmarks.all().empty()) {
-        text("Bookmark pages with the star or Ctrl+D to keep them here", x + 4, y + 16, 0x6E5A70, 11.0f);
+        svg("ui-star.svg", x + 6, y + 5, 16, Glass::kInkSoft);
+        text(fitText("Your bookmarks show here. Click the star in the address bar, or press " + shortcutKeysFor("bookmark.toggle") + ".",
+                     right - x - 28, 12.0f),
+             x + 28, y + 17.5f, Glass::kInkSoft, 12.0f);
         return;
     }
-    for (const auto& b : g_bookmarks.all()) {
-        std::string title = fitText(displayTitle(b.title, b.url), 150, 12.0f);
-        float w = textWidth(title, 12.0f) + 34;
-        if (x + w > right) {
-            text("...", x + 4, y + 16, 0x4A3040, 12.0f);
+    const auto& marks = g_bookmarks.all();
+    for (size_t i = 0; i < marks.size(); i++) {
+        const auto& b = marks[i];
+        const std::string title = fitText(displayTitle(b.title, b.url), 150, 12.0f);
+        const float w = textWidth(title, 12.0f) + 38;
+        // The rest are counted, and open in the panel
+        const std::string more = "+" + std::to_string(marks.size() - i);
+        const float moreW = textWidth(more, 12.0f) + 18;
+        if (x + w > (i + 1 < marks.size() ? right - moreW - 4 : right)) {
+            const bool over = chromeButton(x, y, moreW, h, []() { togglePanel(SidebarPanel::Bookmarks); });
+            Glass::pane(x, y, moreW, h, 9, over ? 0.6f : 0.3f);
+            text(more, x + 9, y + 17.5f, Glass::kInk, 12.0f);
             break;
         }
         std::string url = b.url;
         bool over = chromeButton(x, y, w, h, [url]() { onNavigate(url); });
         g_bookmarkChips.push_back({x, y, w, h, url});
-        gfx::rrect(x, y, w, h, 12, 0xFFFFFF, over ? 110 : 45);
-        if (!drawFavicon(b.url, x + 6, y + 5, 14)) {
-            std::string host = UD::hostOf(b.url);
-            if (host.rfind("www.", 0) == 0) host = host.substr(4);
-            gfx::circle(x + 13, y + 12, 7, PanelColor::accent);
-            std::string letter = host.empty() ? "#" : host.substr(0, ZepraBrowser::TextFit::nextBoundary(host, 0));
-            if (letter.size() == 1) letter[0] = (char)std::toupper((unsigned char)letter[0]);
-            text(letter, x + 13 - textWidth(letter, 9.0f) / 2, y + 15.5f, 0xFFFFFF, 9.0f);
-        }
-        text(title, x + 26, y + 16.5f, 0x2A2233, 12.0f);
-        x += w + 6;
+        Glass::pane(x, y, w, h, 9, Glass::glide("mark|" + url, over ? 0.6f : 0, 140));
+        drawSiteIcon(b.url, x + 8, y + 5, 16);
+        text(title, x + 29, y + 17.5f, Glass::kInk, 12.0f);
+        x += w + 2;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Toolbar buttons (left: back, forward, reload, home; right: star, downloads, settings)
+// Toolbar buttons (top_navigation.hpp places them)
 // ---------------------------------------------------------------------------
 
-static void toolbarIcon(float x, float y, const char* icon, bool enabled, bool active, uint32_t tint,
-                        std::function<void()> action) {
-    bool over = enabled && chromeButton(x, y, 30, 30, std::move(action));
-    if (!enabled) chromeButton(x, y, 30, 30, nullptr);
-    if (active) gfx::rrect(x, y, 30, 30, 8, 0xFFFFFF, 140);
-    else if (over) gfx::rrect(x, y, 30, 30, 8, 0xFFFFFF, 100);
-    svg(icon, x + 6, y + 6, 18, enabled ? tint : 0xB8A4B8);
-}
-
-/// Draws the left toolbar buttons; returns where the tabs start
-static float renderToolbarLeft(float x, float y) {
-    toolbarIcon(x, y - 1, "arrow-back.svg", canGoBack(), false, 0x3A2838, []() { goBack(); });
-    x += 32;
-    toolbarIcon(x, y - 1, "arrow-forward.svg", canGoForward(), false, 0x3A2838, []() { goForward(); });
-    x += 32;
-    // Reload, or stop while the page loads
-    toolbarIcon(x, y - 1, g_isLoading ? "close.svg" : "refresh.svg", g_isLoading || !g_currentUrl.empty(), false,
-                0x3A2838, []() {
-                    if (g_isLoading) stopLoading();
-                    else if (!g_currentUrl.empty()) reload(false);
-                });
-    x += 32;
-    toolbarIcon(x, y - 1, "home.svg", true, false, 0x3A2838, []() { onNavigate(g_settings.homePage); });
-    return x + 40;
-}
-
-static constexpr float kToolbarRightWidth = 4 * 34 + 12;
-
-static void renderToolbarRight(float y) {
-    float x = (float)g_width - kToolbarRightWidth;
-    bool marked = isCurrentPageBookmarked();
-    toolbarIcon(x, y - 1, "star.svg", currentPageBookmarkable(), marked, marked ? 0xE0A800 : 0x3A2838,
-                []() { toggleBookmarkForCurrentPage(); });
-    x += 34;
-    toolbarIcon(x, y - 1, "download.svg", true, g_activeSidebarPanel == SidebarPanel::Downloads, 0x3A2838,
-                []() { togglePanel(SidebarPanel::Downloads); });
-    if (g_downloads.hasActive()) gfx::circle(x + 25, y + 4, 4, PanelColor::accent);
-    x += 34;
-    toolbarIcon(x, y - 1, "settings.svg", true, g_activeSidebarPanel == SidebarPanel::Settings, 0x3A2838,
-                []() { togglePanel(SidebarPanel::Settings); });
-    x += 34;
-    // The app menu: new tab, zoom, find, panels, extensions, settings, about
-    float menuRight = x + 30, menuBottom = y + 31;
-    toolbarIcon(x, y - 1, "menu.svg", true, appMenuOpen(), 0x3A2838,
-                [menuRight, menuBottom]() { toggleAppMenu(menuRight, menuBottom); });
+/// A 32px button of the bar; no icon: the caller draws its own
+static void toolbarIcon(float x, float y, const char* icon, bool enabled, bool active, std::function<void()> action) {
+    const float size = 32;
+    const bool over = enabled && chromeButton(x, y, size, size, std::move(action));
+    if (!enabled) chromeButton(x, y, size, size, nullptr);
+    const std::string key = "tool|" + std::to_string((int)x) + "," + std::to_string((int)y);
+    Glass::pane(x, y, size, size, 10, Glass::glide(key, active ? 0.75f : over ? 0.55f : 0, 140));
+    if (*icon) svg(icon, x + 7, y + 7, 18, !enabled ? Glass::kInkOff : active ? Glass::kAccent : Glass::kInk);
 }

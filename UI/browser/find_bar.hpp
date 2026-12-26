@@ -151,8 +151,7 @@ static void renderFindBar() {
     if (!g_findOpen) return;
     const float w = std::min(380.0f, (float)g_width - 40), h = 44;
     const float x = (float)g_width - w - 24, y = chromeBottom() + 8;
-    gfx::rrect(x - 1, y - 1, w + 2, h + 2, 11, PanelColor::border);
-    gfx::rrect(x, y, w, h, 10, PanelColor::bg);
+    Glass::panel("find", x, y, w, h, 14);
     chromeButton(x, y, w, h, []() { g_findFocused = true; });
     g_uiHoverHand = false;
 

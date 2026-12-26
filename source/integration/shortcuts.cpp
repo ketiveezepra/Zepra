@@ -107,10 +107,17 @@ std::string Table::chordText(const Chord& chord) const {
         return out + keyName(chord.key, true);
     }
     if (m.ctrl) out += "Ctrl+";
-    if (m.meta) out += "Win+";
+    if (m.meta) out += system_ == System::Neolyx ? "NX+" : system_ == System::Windows ? "Win+" : "Super+";
     if (m.alt) out += "Alt+";
     if (m.shift) out += "Shift+";
     return out + keyName(chord.key, false);
+}
+
+std::string Table::keysFor(const std::string& id) const {
+    for (const Shortcut& s : entries_) {
+        if (s.id == id && applies(s) && !s.chords.empty()) return chordText(s.chords.front());
+    }
+    return {};
 }
 
 std::string Table::keysText(const Shortcut& s, size_t maxChords) const {

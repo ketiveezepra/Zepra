@@ -2,7 +2,7 @@
 
 // The address bar while it is edited: caret, selection, undo and the inline
 // completion (source/integration/address_field.hpp), and the drop-down of
-// history, bookmarks and a search under the active tab's pill.
+// history, bookmarks and a search under the address field.
 // Included once into zepra_browser.cpp, before top_navigation.hpp.
 //
 // g_addressInput stays the text other code reads and sets; the field takes
@@ -11,7 +11,7 @@
 static ZepraBrowser::AddressField g_addressField;
 static std::vector<ZepraBrowser::AddressSuggest::Row> g_addressRows;
 static int g_addressRow = -1;                 // the row Up/Down picked (-1: none)
-static NXRender::Rect g_addressPill;          // the active pill, from the last paint
+static NXRender::Rect g_addressPill;          // the address field, from the last paint
 static float g_addressTextX = 0;              // where the field's text starts on screen
 static float g_addressScroll = 0;             // how far long text is scrolled left
 static constexpr float kAddressTextSize = 13.0f;
@@ -235,16 +235,16 @@ static void paintAddressText(float x, float y, float maxW, uint32_t color) {
     if (caretX < g_addressScroll) g_addressScroll = caretX;
     g_addressScroll = std::clamp(g_addressScroll, 0.0f, std::max(0.0f, full - maxW + 2));
 
-    g_nxGpu.pushClip(NXRender::Rect(x - 3, y - 12, maxW + 6, 24));
+    g_nxGpu.pushClip(NXRender::Rect(x - 3, y - 15, maxW + 6, 24));
     const float ox = x - g_addressScroll;
     if (g_addressField.hasSelection()) {
         float a = textWidth(s.substr(0, g_addressField.selectionStart()), kAddressTextSize);
         float b = textWidth(s.substr(0, g_addressField.selectionEnd()), kAddressTextSize);
-        uint32_t sel = g_addressField.hasCompletion() ? 0xB79AE8 : 0x8B5CF6;
-        gfx::rrect(ox + a - 1, y - 11, b - a + 2, 22, 3, sel);
+        uint32_t sel = g_addressField.hasCompletion() ? 0xE4D8FB : 0xD3BFFA;
+        gfx::rrect(ox + a - 1, y - 14, b - a + 2, 20, 4, sel);
     }
     text(s, ox, y, color, kAddressTextSize);
-    if (!g_addressField.hasSelection() && (g_cursorBlink / 30) % 2 == 0) gfx::rect(ox + caretX, y - 9, 2, 16, 0xFFFFFF);
+    if (!g_addressField.hasSelection() && (g_cursorBlink / 30) % 2 == 0) gfx::rect(ox + caretX, y - 13, 1.5f, 17, Glass::kAccent);
     g_nxGpu.popClip();
 }
 
@@ -255,11 +255,10 @@ static void renderAddressSuggestions() {
     syncAddressField();   // every frame: focus moved elsewhere (a click on the page, Ctrl+F)
     if (!g_addressFocused || g_addressRows.empty() || g_addressPill.width <= 0) return;
     const float rowH = 34, pad = 6;
-    const float w = std::max(g_addressPill.width, std::min(520.0f, (float)g_width - g_addressPill.x - 12));
+    const float w = g_addressPill.width;
     const float x = g_addressPill.x, y = g_addressPill.y + g_addressPill.height + 6;
     const float h = rowH * g_addressRows.size() + pad * 2;
-    gfx::rrect(x - 1, y - 1, w + 2, h + 2, 11, PanelColor::border);
-    gfx::rrect(x, y, w, h, 10, PanelColor::bg);
+    Glass::panel("suggestions", x, y, w, h, 16, 0xFCF9FE, 226);
     // A press anywhere in the drop-down stays in it
     chromeButton(x, y, w, h, []() {});
     const std::string engine = UD::searchEngineById(g_settings.searchEngine).name;
@@ -267,8 +266,8 @@ static void renderAddressSuggestions() {
         const auto row = g_addressRows[i];
         const float ry = y + pad + rowH * i;
         bool over = chromeButton(x + 4, ry, w - 8, rowH, [row]() { openAddressRow(row); });
-        if ((int)i == g_addressRow || over) gfx::rrect(x + 4, ry + 1, w - 8, rowH - 2, 7, PanelColor::hover);
-        const char* icon = row.kind == Kind::Search ? "search.svg" : row.kind == Kind::Bookmark ? "star.svg" : "history.svg";
+        if ((int)i == g_addressRow || over) gfx::rrect(x + 6, ry + 1, w - 12, rowH - 2, 10, PanelColor::accentSoft);
+        const char* icon = row.kind == Kind::Search ? "search.svg" : row.kind == Kind::Bookmark ? "ui-star.svg" : "ui-history.svg";
         // A page's own icon when the site has one
         if (row.kind == Kind::Search || !drawFavicon(row.url, x + 14, ry + 9, 16)) svg(icon, x + 14, ry + 9, 16, PanelColor::sub);
         const float tx = x + 40, avail = w - 52;

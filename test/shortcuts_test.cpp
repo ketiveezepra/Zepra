@@ -37,7 +37,7 @@ Shortcut make(std::string id, std::vector<Chord> chords, int* counter, bool rese
 }  // namespace
 
 TEST(Shortcuts, ExactModifiersKeepShiftVariantsApart) {
-    Table t(false);
+    Table t(System::Linux);
     int newTab = 0, reopen = 0;
     t.add(make("new", {{KeyCode::T, Primary}}, &newTab, true));
     t.add(make("reopen", {{KeyCode::T, (uint8_t)(Primary | Shift)}}, &reopen, true));
@@ -55,7 +55,7 @@ TEST(Shortcuts, ExactModifiersKeepShiftVariantsApart) {
 }
 
 TEST(Shortcuts, ShiftRegisteredFirstDoesNotTakeThePlainChord) {
-    Table t(false);
+    Table t(System::Linux);
     int shifted = 0, plain = 0;
     t.add(make("hard", {{KeyCode::R, (uint8_t)(Primary | Shift)}}, &shifted));
     t.add(make("soft", {{KeyCode::R, Primary}, {KeyCode::F5, NoMod}}, &plain));
@@ -67,7 +67,7 @@ TEST(Shortcuts, ShiftRegisteredFirstDoesNotTakeThePlainChord) {
 }
 
 TEST(Shortcuts, ReservedRunBeforeThePageOthersAfter) {
-    Table t(false);
+    Table t(System::Linux);
     int reserved = 0, normal = 0;
     t.add(make("close", {{KeyCode::W, Primary}}, &reserved, true));
     t.add(make("find", {{KeyCode::F, Primary}}, &normal, false));
@@ -81,7 +81,7 @@ TEST(Shortcuts, ReservedRunBeforeThePageOthersAfter) {
 }
 
 TEST(Shortcuts, RepeatIsSwallowedForShortcutsThatDoNotRepeat) {
-    Table t(false);
+    Table t(System::Linux);
     int tabs = 0, zoom = 0;
     t.add(make("new", {{KeyCode::T, Primary}}, &tabs, true, false));
     t.add(make("zoom", {{KeyCode::Equals, Primary}}, &zoom, false, true));
@@ -96,7 +96,7 @@ TEST(Shortcuts, RepeatIsSwallowedForShortcutsThatDoNotRepeat) {
 }
 
 TEST(Shortcuts, ARunThatDoesNotApplyLetsTheKeyGoOn) {
-    Table t(false);
+    Table t(System::Linux);
     bool loading = false;
     int closed = 0;
     Shortcut stop;
@@ -113,7 +113,7 @@ TEST(Shortcuts, ARunThatDoesNotApplyLetsTheKeyGoOn) {
 }
 
 TEST(Shortcuts, PrimaryIsCommandOnMac) {
-    Table mac(true), pc(false);
+    Table mac(System::Mac), pc(System::Windows);
     int onMac = 0, onPc = 0;
     mac.add(make("new", {{KeyCode::T, Primary}}, &onMac, true));
     pc.add(make("new", {{KeyCode::T, Primary}}, &onPc, true));
@@ -134,7 +134,7 @@ TEST(Shortcuts, PrimaryIsCommandOnMac) {
 }
 
 TEST(Shortcuts, PlatformOnlyEntries) {
-    Table mac(true), other(false);
+    Table mac(System::Mac), other(System::Linux);
     int back = 0;
     auto add = [&](Table& t) {
         t.add(make("back", {{KeyCode::Left, Alt}}, &back, false, true, Platforms::NotMac));
@@ -153,7 +153,7 @@ TEST(Shortcuts, PlatformOnlyEntries) {
 }
 
 TEST(Shortcuts, ChordText) {
-    Table mac(true), other(false);
+    Table mac(System::Mac), other(System::Linux);
     EXPECT_EQ(other.chordText({KeyCode::T, (uint8_t)(Primary | Shift)}), "Ctrl+Shift+T");
     EXPECT_EQ(other.chordText({KeyCode::PageDown, Ctrl}), "Ctrl+PgDn");
     EXPECT_EQ(other.chordText({KeyCode::Left, Alt}), "Alt+Left");
@@ -171,8 +171,32 @@ TEST(Shortcuts, ChordText) {
     EXPECT_EQ(other.keysText(s, 3), "Ctrl+R, F5, Ctrl+F5");
 }
 
+TEST(Shortcuts, NeolyxOSKeepsCtrlAndNamesItsOwnKey) {
+    Table neolyx(System::Neolyx);
+    int tabs = 0, back = 0;
+    neolyx.add(make("tab.close", {{KeyCode::W, Primary}}, &tabs, true));
+    neolyx.add(make("page.back", {{KeyCode::Left, Alt}}, &back, false, true, Platforms::NotMac));
+    neolyx.add(make("page.back", {{KeyCode::LeftBracket, Primary}}, &back, false, true, Platforms::MacOnly));
+
+    // NX+W closes the window: the desktop's, never the browser's
+    EXPECT_FALSE(neolyx.dispatch(KeyCode::W, mods(false, false, false, true), false, Phase::PrePage));
+    EXPECT_TRUE(neolyx.dispatch(KeyCode::W, mods(true), false, Phase::PrePage));
+    EXPECT_EQ(tabs, 1);
+    EXPECT_EQ(neolyx.keysFor("tab.close"), "Ctrl+W");
+    EXPECT_EQ(neolyx.keysFor("page.back"), "Alt+Left");
+    EXPECT_EQ(neolyx.keysFor("nothing"), "");
+
+    // The same key has each system's own name
+    EXPECT_EQ(neolyx.chordText({KeyCode::Space, Meta}), "NX+Space");
+    EXPECT_EQ(Table(System::Windows).chordText({KeyCode::Space, Meta}), "Win+Space");
+    EXPECT_EQ(Table(System::Linux).chordText({KeyCode::Space, Meta}), "Super+Space");
+    EXPECT_EQ(Table(System::Mac).chordText({KeyCode::Space, Meta}), "\xE2\x8C\x98Space");
+    EXPECT_EQ(systemFor(true), System::Neolyx);
+    EXPECT_EQ(systemFor(false), kSystem);
+}
+
 TEST(Shortcuts, UnknownAndModifierKeysNeverMatch) {
-    Table t(false);
+    Table t(System::Linux);
     int n = 0;
     t.add(make("x", {{KeyCode::Unknown, NoMod}}, &n));
     EXPECT_FALSE(t.dispatch(KeyCode::Unknown, mods(false), false, Phase::PostPage));

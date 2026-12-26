@@ -251,106 +251,100 @@ void GpuContext::fillRoundedRect(const Rect& rect, const Color& color, float rad
     fillRoundedRect(rect, color, CornerRadii(radius));
 }
 
-void GpuContext::fillRoundedRect(const Rect& rect, const Color& color, const CornerRadii& radii) {
-    impl_->glColor(color);
-    
-    const int segments = 8;
-    float r = radii.topLeft;  // Simplified: use uniform radius
-    
-    glBegin(GL_TRIANGLE_FAN);
-    // Center
-    glVertex2f(rect.x + rect.width / 2, rect.y + rect.height / 2);
-    
-    // Top-left corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 3.14159265f + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + r + r * std::cos(angle), rect.y + r + r * std::sin(angle));
+// Rounded shapes have no multisampling to smooth them, so each edge fades out
+// over one framebuffer pixel: solid up to half a pixel inside the outline,
+// clear half a pixel outside it. Straight edges on whole pixels stay crisp.
+namespace {
+
+/// The outline of a rounded rectangle whose corners have radius `r`, moved
+/// out by `offset` (negative: in). Same number of points for every offset.
+void roundedOutline(const Rect& rect, float r, float offset, int segments, std::vector<Point>& out) {
+    out.clear();
+    const float radius = std::max(0.0f, r + offset);
+    const float cx[4] = {rect.x + r, rect.x + rect.width - r, rect.x + rect.width - r, rect.x + r};
+    const float cy[4] = {rect.y + r, rect.y + r, rect.y + rect.height - r, rect.y + rect.height - r};
+    for (int corner = 0; corner < 4; corner++) {
+        for (int i = 0; i <= segments; i++) {
+            float angle = 3.14159265f + (3.14159265f / 2.0f) * (corner + static_cast<float>(i) / segments);
+            out.push_back(Point(cx[corner] + radius * std::cos(angle), cy[corner] + radius * std::sin(angle)));
+        }
     }
-    
-    // Top-right corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 3.14159265f * 1.5f + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + rect.width - r + r * std::cos(angle), 
-                   rect.y + r + r * std::sin(angle));
+}
+
+int cornerSegments(float radius) {
+    return std::clamp(static_cast<int>(std::ceil(std::sqrt(std::max(0.0f, radius)) * 2.5f)), 4, 32);
+}
+
+/// The strip between two outlines, from alpha `a` to alpha `b`
+void outlineStrip(const std::vector<Point>& a, const std::vector<Point>& b, const Color& color, uint8_t alphaA,
+                  uint8_t alphaB) {
+    const size_t n = a.size();
+    glBegin(GL_TRIANGLE_STRIP);
+    for (size_t i = 0; i <= n; i++) {
+        const Point& p = a[i % n];
+        const Point& q = b[i % n];
+        glColor4ub(color.r, color.g, color.b, alphaA);
+        glVertex2f(p.x, p.y);
+        glColor4ub(color.r, color.g, color.b, alphaB);
+        glVertex2f(q.x, q.y);
     }
-    
-    // Bottom-right corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 0 + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + rect.width - r + r * std::cos(angle),
-                   rect.y + rect.height - r + r * std::sin(angle));
-    }
-    
-    // Bottom-left corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 3.14159265f / 2.0f + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + r + r * std::cos(angle),
-                   rect.y + rect.height - r + r * std::sin(angle));
-    }
-    
-    // Close
-    glVertex2f(rect.x, rect.y + r);
     glEnd();
+}
+
+void fillSmoothRounded(const Rect& rect, float radius, const Color& color) {
+    static std::vector<Point> inner, outer;
+    const int segments = cornerSegments(radius);
+    roundedOutline(rect, radius, -0.5f, segments, inner);
+    roundedOutline(rect, radius, 0.5f, segments, outer);
+    glColor4ub(color.r, color.g, color.b, color.a);
+    glBegin(GL_TRIANGLE_FAN);
+    glVertex2f(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    for (const Point& p : inner) glVertex2f(p.x, p.y);
+    glVertex2f(inner.front().x, inner.front().y);
+    glEnd();
+    outlineStrip(inner, outer, color, color.a, 0);
+}
+
+void strokeSmoothRounded(const Rect& rect, float radius, const Color& color, float lineWidth) {
+    static std::vector<Point> a, b, c, d;
+    const int segments = cornerSegments(radius + lineWidth / 2);
+    const float half = std::max(0.0f, lineWidth / 2 - 0.5f);   // the solid part on each side
+    // A line thinner than a pixel keeps its width in its alpha
+    const uint8_t alpha = static_cast<uint8_t>(color.a * std::min(1.0f, lineWidth));
+    roundedOutline(rect, radius, half + 1.0f, segments, a);
+    roundedOutline(rect, radius, half, segments, b);
+    roundedOutline(rect, radius, -half, segments, c);
+    roundedOutline(rect, radius, -half - 1.0f, segments, d);
+    outlineStrip(a, b, color, 0, alpha);
+    if (half > 0) outlineStrip(b, c, color, alpha, alpha);
+    outlineStrip(c, d, color, alpha, 0);
+}
+
+} // namespace
+
+void GpuContext::fillRoundedRect(const Rect& rect, const Color& color, const CornerRadii& radii) {
+    if (rect.width <= 0 || rect.height <= 0) return;
+    float r = std::min({radii.topLeft, rect.width / 2, rect.height / 2});  // Simplified: use uniform radius
+    if (r <= 0) {
+        fillRect(rect, color);
+        return;
+    }
+    fillSmoothRounded(rect, r, color);
 }
 
 void GpuContext::strokeRoundedRect(const Rect& rect, const Color& color, float radius, float lineWidth) {
-    impl_->glColor(color);
-    glLineWidth(lineWidth);
-    
-    const int segments = 8;
-    float r = radius;
-    
-    glBegin(GL_LINE_LOOP);
-    // Top-left corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 3.14159265f + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + r + r * std::cos(angle), rect.y + r + r * std::sin(angle));
-    }
-    // Top-right corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 3.14159265f * 1.5f + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + rect.width - r + r * std::cos(angle), 
-                   rect.y + r + r * std::sin(angle));
-    }
-    // Bottom-right corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 0 + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + rect.width - r + r * std::cos(angle),
-                   rect.y + rect.height - r + r * std::sin(angle));
-    }
-    // Bottom-left corner
-    for (int i = 0; i <= segments; i++) {
-        float angle = 3.14159265f / 2.0f + (3.14159265f / 2.0f) * i / segments;
-        glVertex2f(rect.x + r + r * std::cos(angle),
-                   rect.y + rect.height - r + r * std::sin(angle));
-    }
-    glEnd();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    strokeSmoothRounded(rect, std::clamp(radius, 0.0f, std::min(rect.width, rect.height) / 2), color, lineWidth);
 }
 
 void GpuContext::fillCircle(float cx, float cy, float radius, const Color& color) {
-    impl_->glColor(color);
-    const int segments = 32;
-    
-    glBegin(GL_TRIANGLE_FAN);
-    glVertex2f(cx, cy);
-    for (int i = 0; i <= segments; i++) {
-        float angle = 2.0f * 3.14159265f * i / segments;
-        glVertex2f(cx + radius * std::cos(angle), cy + radius * std::sin(angle));
-    }
-    glEnd();
+    if (radius <= 0) return;
+    fillSmoothRounded(Rect(cx - radius, cy - radius, 2 * radius, 2 * radius), radius, color);
 }
 
 void GpuContext::strokeCircle(float cx, float cy, float radius, const Color& color, float lineWidth) {
-    impl_->glColor(color);
-    glLineWidth(lineWidth);
-    const int segments = 32;
-    
-    glBegin(GL_LINE_LOOP);
-    for (int i = 0; i < segments; i++) {
-        float angle = 2.0f * 3.14159265f * i / segments;
-        glVertex2f(cx + radius * std::cos(angle), cy + radius * std::sin(angle));
-    }
-    glEnd();
+    if (radius <= 0) return;
+    strokeSmoothRounded(Rect(cx - radius, cy - radius, 2 * radius, 2 * radius), radius, color, lineWidth);
 }
 
 void GpuContext::drawLine(float x1, float y1, float x2, float y2, const Color& color, float lineWidth) {
@@ -534,6 +528,9 @@ GpuContext::TextureId GpuContext::createTexture(int width, int height, const uin
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    // A scaled bitmap must not mix its opposite edges
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return texId;
 }
 
