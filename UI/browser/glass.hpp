@@ -20,8 +20,41 @@ namespace Glass {
 static constexpr uint32_t kInk = 0x2A2233;        // text and icons on the backdrop
 static constexpr uint32_t kInkSoft = 0x5E5168;    // secondary text there
 static constexpr uint32_t kInkOff = 0xA798B0;     // a button that does nothing now
-static constexpr uint32_t kAccent = 0x7C4DEB;
 static constexpr uint32_t kGold = 0xD69A00;       // a bookmarked page's star
+
+// The rest are the user's choice (Customize, or a pack's theme): setColors()
+static uint32_t kAccent = 0x7C4DEB;
+static uint32_t g_stops[3] = {0xF9EAF3, 0xF1EBFC, 0xE6EEFE};   // the backdrop: top left, middle, bottom right
+static uint32_t g_solid = 0xF0EBFB;       // the bar and sidebar without glass effects
+static uint8_t g_panelTint = 186;         // how much of a panel's white covers its frost
+static float g_frostLift = 0.34f;         // how far frost itself is lightened
+static std::string g_colorKey = "0";      // names these colours in the texture cache
+
+static void setColors(uint32_t accent, const uint32_t stops[3], uint8_t panelTint, float frostLift) {
+    namespace Look = ZepraBrowser::Appearance;
+    kAccent = accent;
+    for (int i = 0; i < 3; i++) g_stops[i] = stops[i];
+    g_solid = Look::mix(Look::mix(stops[0], stops[2], 0.5f), stops[1], 0.5f);
+    g_panelTint = panelTint;
+    g_frostLift = frostLift;
+    g_colorKey = Look::colorText(stops[0]) + Look::colorText(stops[1]) + Look::colorText(stops[2]);
+}
+
+// A little of the page's own colour in the bar, as Safari does
+static bool g_pageTinted = false;
+static uint32_t g_pageTint = 0;
+static constexpr float kPageTintAmount = 0.2f;   // (over a black page the bar's text still reads)
+
+static void setPageTint(bool on, uint32_t color) {
+    // Steps of 8 a channel: pages of nearly one colour share a backdrop
+    g_pageTinted = on;
+    g_pageTint = on ? color & 0xF8F8F8 : 0;
+}
+
+/// Names the backdrop's colours for the texture cache
+static std::string backdropKey() {
+    return g_colorKey + (g_pageTinted ? "+" + ZepraBrowser::Appearance::colorText(g_pageTint) : std::string());
+}
 
 // -- Motion ------------------------------------------------------------------------
 
@@ -162,8 +195,11 @@ static void pane(float x, float y, float w, float h, float r, float strength) {
         gfx::rrect(x, y, w, h, r, 0xFFFFFF, (uint8_t)(255 * strength));
         return;
     }
-    gfx::rrect(x, y, w, h, r, 0xFFFFFF, (uint8_t)(225 * strength));
-    outline(x, y, w, h, r, 0xFFFFFF, (uint8_t)(210 * strength));
+    // A thin shade under it, the clear fill, light on its upper half, a bright rim
+    if (h >= 20) gfx::rrect(x, y + 1.5f, w, h, r, 0x4A2F66, (uint8_t)(20 * strength));
+    gfx::rrect(x, y, w, h, r, 0xFFFFFF, (uint8_t)(176 * strength));
+    if (h >= 20) gfx::rrect(x + 1, y + 1, w - 2, h * 0.5f, std::max(0.0f, r - 1), 0xFFFFFF, (uint8_t)(84 * strength));
+    outline(x, y, w, h, r, 0xFFFFFF, (uint8_t)(240 * strength));
 }
 
 // -- Frost -------------------------------------------------------------------------
@@ -171,6 +207,7 @@ static void pane(float x, float y, float w, float h, float r, float strength) {
 struct Frost {
     uint32_t texture = 0;
     int cols = 0, rows = 0;
+    float lift = 0;
     std::vector<uint8_t> cells;   // the averages the texture was made from
 };
 static std::unordered_map<std::string, Frost> g_frost;   // one per kind of surface
@@ -232,19 +269,24 @@ static bool frost(const std::string& key, float x, float y, float w, float h) {
 
     // Blurred and uploaded only when something under the box changed
     Frost& f = g_frost[key];
-    if (!f.texture || f.cols != cols || f.rows != rows || f.cells != cells) {
+    if (!f.texture || f.cols != cols || f.rows != rows || f.lift != g_frostLift || f.cells != cells) {
         std::vector<float> a(cells.begin(), cells.end());
         blurCells(a, cols, rows);
         std::vector<uint8_t> rgba((size_t)cols * rows * 4, 255);
         for (size_t i = 0; i < (size_t)cols * rows; i++) {
             // A little more colour than the average has: frost looks dull without it
             const float grey = (a[i * 3] + a[i * 3 + 1] + a[i * 3 + 2]) / 3;
-            for (int k = 0; k < 3; k++) rgba[i * 4 + k] = (uint8_t)std::clamp(grey + (a[i * 3 + k] - grey) * 1.35f, 0.0f, 255.0f);
+            // (then lightened, so a panel over a dark page is still light)
+            for (int k = 0; k < 3; k++) {
+                const float c = std::clamp(grey + (a[i * 3 + k] - grey) * 1.45f, 0.0f, 255.0f);
+                rgba[i * 4 + k] = (uint8_t)(c + (255 - c) * g_frostLift);
+            }
         }
         if (!f.texture) f.texture = g_nxGpu.createTexture(cols, rows, rgba.data());
         g_nxGpu.updateTexture(f.texture, cols, rows, rgba.data());   // (this one clamps at the edges)
         f.cols = cols;
         f.rows = rows;
+        f.lift = g_frostLift;
         f.cells = cells;
     }
     if (!f.texture) return false;
@@ -255,20 +297,23 @@ static bool frost(const std::string& key, float x, float y, float w, float h) {
 }
 
 /// A frosted panel floating over the page. `tint` is how much of `color`
-/// covers the frost (0..255): enough that text on it reads over any page.
-static void panel(const std::string& key, float x, float y, float w, float h, float r, uint32_t color = 0xFCF9FE,
-                  uint8_t tint = 214, bool withShadow = true) {
+/// covers the frost (1..255; 0: as the user chose): enough that text on it
+/// reads over any page.
+static void panel(const std::string& key, float x, float y, float w, float h, float r, uint32_t color = 0xFDFBFF,
+                  uint8_t tint = 0, bool withShadow = true) {
+    if (tint == 0) tint = g_panelTint;
     x = std::round(x); y = std::round(y); w = std::round(w); h = std::round(h);
     if (w <= 0 || h <= 0) return;
     if (withShadow) {
-        shadow(x, y, w, h, r, 34, 12, 70);
-        shadow(x, y, w, h, r, 5, 1, 46);
+        shadow(x, y, w, h, r, 40, 14, 54);
+        shadow(x, y, w, h, r, 5, 1, 36);
     }
     if (g_settings.glassEffects) {
         const int corners = gfx::saveCorners(x, y, w, h, r);
         if (frost(key, x, y, w, h)) {
             gfx::rect(x, y, w, h, color, tint);
-            fade(x, y, w, std::min(h, 72.0f), 0xFFFFFF, 90, 0);   // light falling in from above
+            fade(x, y, w, std::min(h, 96.0f), 0xFFFFFF, 120, 0);   // light falling in from above
+            if (h > 80) fade(x, y + h - 40, w, 40, 0xFFFFFF, 0, 46);   // and a little back from below
             gfx::restoreCorners(corners);
         } else {
             gfx::restoreCorners(corners);
@@ -277,22 +322,23 @@ static void panel(const std::string& key, float x, float y, float w, float h, fl
     } else {
         gfx::rrect(x, y, w, h, r, color);
     }
-    outline(x, y, w, h, r, 0xFFFFFF, 190);
-    outline(x - 1, y - 1, w + 2, h + 2, r + 1, 0x4A2F66, 34);
+    outline(x + 1, y + 1, w - 2, h - 2, std::max(0.0f, r - 1), 0xFFFFFF, 80);   // the glass's thickness
+    outline(x, y, w, h, r, 0xFFFFFF, 225);
+    outline(x - 1, y - 1, w + 2, h + 2, r + 1, 0x4A2F66, 26);
 }
 
 // -- The backdrop ------------------------------------------------------------------
 
-/// The browser's own background at a point of the window: rose at the top
-/// left, through lavender to a cool blue, with two soft lights in it
+/// The browser's own background at a point of the window: the three colours
+/// from the top left to the bottom right, with two soft lights in it
 static void backdropAt(float x, float y, float out[3]) {
     const float w = std::max(1.0f, (float)g_width), h = std::max(1.0f, (float)g_height);
     const float t = std::clamp(0.62f * x / w + 0.55f * y / h, 0.0f, 1.0f);
-    static const float stops[3][3] = {{236, 203, 222}, {218, 203, 240}, {200, 212, 246}};
+    auto part = [](uint32_t rgb, int k) { return (float)((rgb >> (16 - 8 * k)) & 0xFF); };
     const float s = t * 2;
     const int i = std::min(1, (int)s);
     const float f = s - i;
-    for (int k = 0; k < 3; k++) out[k] = stops[i][k] + (stops[i + 1][k] - stops[i][k]) * f;
+    for (int k = 0; k < 3; k++) out[k] = part(g_stops[i], k) + (part(g_stops[i + 1], k) - part(g_stops[i], k)) * f;
     auto light = [&](float cx, float cy, float radius, float r, float g, float b, float amount) {
         float d = std::hypot(x - cx, y - cy) / radius;
         if (d >= 1) return;
@@ -301,8 +347,11 @@ static void backdropAt(float x, float y, float out[3]) {
         out[1] += (g - out[1]) * a;
         out[2] += (b - out[2]) * a;
     };
-    light(w * 0.34f, -30, 420, 255, 236, 244, 0.75f);
-    light(0, h * 0.62f, 380, 190, 196, 250, 0.7f);
+    light(w * 0.34f, -30, 460, 255, 255, 255, 0.8f);
+    light(0, h * 0.62f, 380, part(g_stops[2], 0) * 0.94f, part(g_stops[2], 1) * 0.94f, part(g_stops[2], 2), 0.7f);
+    if (g_pageTinted) {
+        for (int k = 0; k < 3; k++) out[k] += (part(g_pageTint, k) - out[k]) * kPageTintAmount;
+    }
 }
 
 static uint32_t backdropColor(float x, float y) {
@@ -316,13 +365,13 @@ static uint32_t backdropColor(float x, float y) {
 static void backdrop(const std::string& name, float x, float y, float w, float h) {
     if (w <= 0 || h <= 0) return;
     if (!g_settings.glassEffects) {
-        gfx::rect(x, y, w, h, 0xE6D9EC);
+        gfx::rect(x, y, w, h, g_solid);
         return;
     }
     const int step = 8;
     const int pw = std::max(2, (int)std::ceil(w / step)), ph = std::max(2, (int)std::ceil(h / step));
     const std::string key = "backdrop|" + name + "|" + std::to_string(g_width) + "x" + std::to_string(g_height) + "|" +
-                            std::to_string((int)w) + "x" + std::to_string((int)h);
+                            std::to_string((int)w) + "x" + std::to_string((int)h) + "|" + backdropKey();
     // Texel centres sit half a texel in, where a linear filter samples them
     gfx::cachedRaster(key, pw, ph, NXRender::Rect(x, y, w, h), [&](std::vector<uint8_t>& rgba) {
         rgba.assign((size_t)pw * ph * 4, 255);
@@ -342,12 +391,12 @@ static void backdrop(const std::string& name, float x, float y, float w, float h
 static void pageCorner(float x, float y, float r) {
     const int n = (int)std::ceil(r);
     const std::string key = "corner|" + std::to_string((int)x) + "," + std::to_string((int)y) + "|" + std::to_string(n) +
-                            "|" + std::to_string(g_width) + "x" + std::to_string(g_height) + (g_settings.glassEffects ? "g" : "s");
+                            "|" + std::to_string(g_width) + "x" + std::to_string(g_height) + (g_settings.glassEffects ? "g|" + backdropKey() : "s|" + g_colorKey);
     gfx::cachedRaster(key, n, n, NXRender::Rect(x, y, (float)n, (float)n), [&](std::vector<uint8_t>& rgba) {
         rgba.assign((size_t)n * n * 4, 0);
         for (int j = 0; j < n; j++) {
             for (int i = 0; i < n; i++) {
-                const uint32_t c = g_settings.glassEffects ? backdropColor(x + i + 0.5f, y + j + 0.5f) : 0xE6D9EC;
+                const uint32_t c = g_settings.glassEffects ? backdropColor(x + i + 0.5f, y + j + 0.5f) : g_solid;
                 uint8_t* p = &rgba[((size_t)j * n + i) * 4];
                 p[0] = (c >> 16) & 0xFF;
                 p[1] = (c >> 8) & 0xFF;

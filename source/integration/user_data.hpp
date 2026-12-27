@@ -92,6 +92,19 @@ struct Settings {
     bool glassEffects = true;
     /// Highlights, tabs and panels glide to their place (off: they jump)
     bool smoothMotion = true;
+    /// The look (ids of appearance.hpp; an unknown one is the first of its list)
+    std::string layout = "classic";
+    std::string colors = "lavender";      // or "pack:<id>", a pack's theme
+    std::string glassLevel = "light";
+    /// The bar takes a little of the page's own colour
+    bool tintFromPage = true;
+    /// The start screen. wallpaper: an id, "pack:<id>" or "own:<file in the profile>"
+    std::string wallpaper = "plain";
+    std::string startClock = "digital";
+    std::string startFont = "system";
+    bool clock24h = true;
+    bool showFavorites = true;
+    bool showFrequent = true;
     bool recordHistory = true;
     /// Fast downloads: a file is fetched over several connections at once
     /// (like a download accelerator). Off by default: one connection.

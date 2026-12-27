@@ -10,6 +10,7 @@
 #   ui-help                    iconlib has an "i", not a question mark
 #   ui-star-filled             the outline of iconlib's star, filled
 #   ui-pin, ui-globe, ui-sidebar, ui-tabs   not in iconlib
+#   ui-extensions, ui-customize             not in iconlib
 
 ui-home.svg          neolyx-home
 ui-bookmarks.svg     neolyx-bookmark

@@ -17,7 +17,7 @@
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 body {
-  background: linear-gradient(to bottom, #F3B4FF, #8A54DE);
+  background: linear-gradient(to bottom, #FBF1FC, #D9CBF6);
   font-family: sans-serif;
   color: #1B1B1F;
   min-height: 100vh;
@@ -35,9 +35,9 @@ body {
 
 .search-pill {
   display: flex;
-  justify-content: center;
+  justify-content: flex-start;
   align-items: flex-start;
-  background: #F7E6FA;
+  background: #FFFFFF;
   border-radius: 32px;
   width: calc(100% - 32px);
   max-width: 920px;
@@ -48,16 +48,14 @@ body {
 }
 
 .search-input {
-  flex: 1;
-  min-width: 0;
+  width: 100%;
   height: 28px;
   border: none;
   outline: none;
-  background: #F7E6FA;
+  background: #FFFFFF;
   font-size: 16px;
   font-weight: 700;
   color: #1B1B1F;
-  text-align: center;
 }
 
 .search-input::placeholder {
@@ -119,7 +117,7 @@ body {
 }
 
 .tile:hover {
-  background: #F7E6FA;
+  background: #FFFFFF;
 }
 
 .tile-icon {

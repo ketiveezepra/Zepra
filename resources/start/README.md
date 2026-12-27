@@ -32,6 +32,14 @@ When it serves the page, the browser fills in what it knows about the user:
   **Frequently Visited** (the most visited sites in history) tile grids. A page
   without the marker gets them at the end of `<body>`. The classes are listed at
   the top of `style.css`.
+- `<!--zepra:clock-->` is replaced by the clock chosen in **Customize** (digital,
+  big, thin, card, analog, date or none). A page without the marker gets it at
+  the top of `<body>`. Its classes start with `zc-`.
+- The wallpaper and the font chosen in Customize are added as a `<style>` at the
+  end of `<head>`, so they win over `style.css` and `theme.css`. With the
+  "Plain" wallpaper the page keeps its own background.
+- `zepra://wallpaper/<name>` is the chosen picture. Only the start page can load
+  it. The built-in ones are in `wallpapers/`, drawn by `tools/make_wallpapers.py`.
 - `window.__zepra` holds the same data for scripts, set in `<head>`:
   `{favorites:[{url,title,host}], frequent:[...], canRestore, restoreTabs, afterCrash}`.
 - `zepra://favicon/<host>` is the site's icon as the browser keeps it (32x32
@@ -76,11 +84,10 @@ Write start pages, themes included, for what the renderer lays out correctly now
 - `::placeholder` styles and `text-align` inside an `<input>` are not applied.
 - Scripts run in a per-page VM, but `Promise.then` callbacks never run (see TODO.md).
 
-## Plugins (not built yet)
+## Packs
 
-The start directory is the extension point plugins are meant to build on: a
-plugin would ship files there, either a `theme.css` or extra files that a
-user `index.html` includes. There is no plugin loader, manifest or API yet. Until
-there is, anything in the start directory is a local file the user put there.
+A Zepra pack (`zepra://extensions`) can bring a wallpaper, a clock and a font for
+this page; its format is in `resources/extensions/README.md`. Packs do not write
+to the start directory: anything there is a local file the user put there.
 The page loads with the same privileges as a local `file://` page, so only
 install start pages you trust.

@@ -122,6 +122,31 @@ TEST(Settings, RoundTripsThroughFile) {
     EXPECT_FALSE(back.recordHistory);
 }
 
+TEST(Settings, KeepsTheLook) {
+    UserData::Settings s;
+    s.layout = "side-tabs";
+    s.colors = "pack:morning-mint";
+    s.glassLevel = "clear";
+    s.tintFromPage = false;
+    s.wallpaper = "own:start-wallpaper-1.jpg";
+    s.startClock = "analog";
+    s.startFont = "serif";
+    s.clock24h = false;
+    s.showFavorites = false;
+    s.showFrequent = false;
+    const UserData::Settings back = UserData::Settings::parse(s.serialize());
+    EXPECT_EQ(back.layout, "side-tabs");
+    EXPECT_EQ(back.colors, "pack:morning-mint");
+    EXPECT_EQ(back.glassLevel, "clear");
+    EXPECT_FALSE(back.tintFromPage);
+    EXPECT_EQ(back.wallpaper, "own:start-wallpaper-1.jpg");
+    EXPECT_EQ(back.startClock, "analog");
+    EXPECT_EQ(back.startFont, "serif");
+    EXPECT_FALSE(back.clock24h);
+    EXPECT_FALSE(back.showFavorites);
+    EXPECT_FALSE(back.showFrequent);
+}
+
 TEST(Settings, MissingFileAndBadValuesKeepDefaults) {
     UserData::Settings d = UserData::Settings::load("/nonexistent/zepra/settings.ini");
     EXPECT_EQ(d.searchEngine, "bing");

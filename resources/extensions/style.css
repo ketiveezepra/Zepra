@@ -1,0 +1,126 @@
+/* zepra://extensions. Kept to what the Zepra renderer lays out well today:
+ * block flow, centred with margin: 0 auto, plain colours, no grid.
+ * The browser fills in <!--zepra:notice--> and <!--zepra:packs--> (packs.cpp). */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+body {
+  background: linear-gradient(to bottom, #FBF4FD, #E9E3FA);
+  font-family: sans-serif;
+  color: #241C2E;
+  min-height: 100vh;
+}
+
+.page {
+  width: calc(100% - 48px);
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 48px 0 64px 0;
+}
+
+h1 { font-size: 36px; font-weight: 700; margin-bottom: 10px; }
+h2 { font-size: 19px; font-weight: 700; margin-bottom: 8px; }
+.section { margin: 28px 0 12px 0; }
+
+.lead { font-size: 16px; line-height: 25px; color: #51465E; margin-bottom: 24px; }
+
+.card, .pack {
+  background: #FFFFFF;
+  border: 1px solid #ECE4F5;
+  border-radius: 18px;
+  padding: 22px 26px;
+  margin-bottom: 14px;
+}
+
+.card p { font-size: 14px; line-height: 22px; color: #51465E; }
+.card .small { font-size: 13px; color: #6B5F78; margin-top: 16px; }
+
+pre {
+  background: #F7F3FC;
+  border-radius: 12px;
+  padding: 16px 18px;
+  margin: 12px 0;
+  font-family: monospace;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.buttons { margin-top: 14px; }
+
+.button {
+  display: inline-block;
+  background: #F1EBFA;
+  color: #3B2A5C;
+  border: none;
+  font-size: 13px;
+  font-weight: 700;
+  text-decoration: none;
+  border-radius: 11px;
+  padding: 9px 15px;
+  margin: 0 8px 8px 0;
+}
+.button:hover { background: #E6DCF6; }
+.button.primary { background: #6A3FD0; color: #FFFFFF; }
+.button.primary:hover { background: #5A32B8; }
+.button.danger { background: #FBECEF; color: #A8213B; }
+.button.danger:hover { background: #F6DADF; }
+
+.path-form { margin-top: 8px; }
+.path {
+  width: 380px;
+  max-width: 100%;
+  height: 36px;
+  border: 1px solid #D9CDEA;
+  border-radius: 11px;
+  padding: 0 12px;
+  margin-right: 8px;
+  font-size: 13px;
+  background: #FFFFFF;
+  color: #241C2E;
+}
+
+.notice {
+  background: #E8F6EF;
+  color: #14573F;
+  border-radius: 14px;
+  padding: 13px 18px;
+  margin-bottom: 16px;
+  font-size: 14px;
+  line-height: 21px;
+}
+.notice.error { background: #FBECEF; color: #8F1B32; }
+
+.pack.off .pack-name { color: #6B5F78; }
+.pack-top { display: flex; }
+.pack-mark { width: 40px; height: 40px; border-radius: 12px; margin-right: 14px; }
+.pack.off .pack-mark { opacity: 0.4; }
+.pack-name { font-size: 16px; font-weight: 700; line-height: 22px; }
+.pack-meta { font-size: 12px; line-height: 18px; color: #6B5F78; }
+.pack-about { font-size: 14px; line-height: 21px; color: #51465E; margin-top: 12px; }
+.pack-error { font-size: 14px; line-height: 21px; color: #A8213B; margin-top: 12px; }
+.pack-folder { font-size: 12px; line-height: 18px; color: #6B5F78; margin-top: 10px; word-break: break-all; }
+
+.chips { margin-top: 12px; }
+.chip {
+  display: inline-block;
+  background: #F1EBFA;
+  color: #4A3575;
+  border-radius: 9px;
+  padding: 4px 10px;
+  margin: 0 6px 6px 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.in-use { display: inline-block; color: #14573F; font-size: 13px; font-weight: 700; padding: 9px 12px 9px 4px; }
+
+.empty {
+  border: 2px dashed #D3C6E8;
+  border-radius: 18px;
+  padding: 28px;
+  margin-bottom: 14px;
+  text-align: center;
+  font-size: 14px;
+  line-height: 22px;
+  color: #6B5F78;
+}
+.empty-title { font-size: 16px; font-weight: 700; color: #241C2E; }
