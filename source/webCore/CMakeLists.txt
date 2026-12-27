@@ -112,6 +112,11 @@ else()
         # Link with Networking (document.cookie reads its jar). By name: NXNet
         # is added after this directory, so if(TARGET) would never see it
         target_link_libraries(webcore PUBLIC networking)
+        if(WIN32)
+            # Winsock, after networking on the link line: WebSocket and EventSource
+            # use its DNS resolver, which calls inet_ntop and gai_strerror
+            target_link_libraries(webcore PUBLIC ws2_32)
+        endif()
 
         # NXRender: the Canvas 2D context behind <canvas> (scripting/canvas_bindings.cpp)
         target_link_libraries(webcore PUBLIC nxrender)
