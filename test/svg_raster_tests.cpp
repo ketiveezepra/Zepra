@@ -190,6 +190,57 @@ TEST(SvgStructure, SymbolViewBoxMapsOntoTheUseSize) {
     EXPECT_EQ(img.at(30, 30).a, 0);
 }
 
+// A <use> of a <symbol> without a size is 100% of the viewport (SVG 2 §5.6):
+// the sprite icon fills the <svg> that uses it, whatever the symbol's viewBox
+TEST(SvgStructure, SymbolWithoutAUseSizeFillsTheViewport) {
+    const std::string symbol = "<symbol id='s' viewBox='0 0 2 2'><rect width='2' height='2' fill='#0f0'/></symbol>";
+    Image sized = raster("<svg width='40' height='40'>" + symbol + "<use href='#s'/></svg>", 40, 40);
+    expectColor(sized.at(4, 4), 0, 255, 0);
+    expectColor(sized.at(35, 35), 0, 255, 0);
+    Image boxed = raster("<svg viewBox='0 0 20 20'>" + symbol + "<use href='#s'/></svg>", 40, 40);
+    expectColor(boxed.at(35, 35), 0, 255, 0);
+    // A percentage is of the viewport too
+    Image half = raster("<svg width='40' height='40'>" + symbol + "<use href='#s' width='50%' height='50%'/></svg>", 40, 40);
+    expectColor(half.at(10, 10), 0, 255, 0);
+    EXPECT_EQ(half.at(30, 30).a, 0);
+}
+
+// An inline <svg> without a viewBox: its user units are the CSS px of its
+// box (Options::viewportWidth/Height), also when CSS sized the box and the
+// attributes say something else. An image keeps scaling to its box.
+TEST(SvgInline, WithoutAViewBoxUserUnitsAreBoxPixels) {
+    auto draw = [](const std::string& svg, int w, int h, float boxW, float boxH) {
+        Image img;
+        img.width = w;
+        img.height = h;
+        SvgRaster::Options options;
+        options.viewportWidth = boxW;
+        options.viewportHeight = boxH;
+        EXPECT_TRUE(SvgRaster::rasterize(svg, w, h, options, img.rgba));
+        if (img.rgba.size() != (size_t)w * h * 4) img.rgba.assign((size_t)w * h * 4, 0);
+        return img;
+    };
+    const std::string content = "<rect width='8' height='8' fill='#f00'/></svg>";
+    // A 16px box of an <svg width=100 height=100>: the 8 unit square is 8px
+    Image inlineSvg = draw("<svg data-zepra-inline='1' width='100' height='100'>" + content, 16, 16, 16, 16);
+    expectColor(inlineSvg.at(4, 4), 255, 0, 0);
+    EXPECT_EQ(inlineSvg.at(12, 12).a, 0);
+    // At 200% zoom the box is 32 device px
+    Image zoomed = draw("<svg data-zepra-inline='1'>" + content, 32, 32, 16, 16);
+    expectColor(zoomed.at(12, 12), 255, 0, 0);
+    EXPECT_EQ(zoomed.at(24, 24).a, 0);
+    // With a viewBox the viewBox is mapped onto the box, as before
+    Image boxed = draw("<svg data-zepra-inline='1' viewBox='0 0 8 8'>" + content, 16, 16, 16, 16);
+    expectColor(boxed.at(12, 12), 255, 0, 0);
+    // Not an inline <svg> (an <img>): the 100x100 document is scaled into the box
+    Image image = draw("<svg width='100' height='100'>" + content, 20, 20, 20, 20);
+    EXPECT_EQ(image.at(4, 4).a, 0);
+    // The marker is not part of the document nanosvg sees
+    SvgRaster::Options options;
+    EXPECT_EQ(SvgRaster::prepare("<svg data-zepra-inline='1' width='4' height='4'/>", options).find("data-zepra"),
+              std::string::npos);
+}
+
 TEST(SvgStructure, StyleSheetClassesAndIds) {
     std::string svg = "<svg width='30' height='10'><style><![CDATA[ .a { fill: #00f } #b { fill: #f00 } "
                       "rect.c { fill: #0f0 } ]]></style>"

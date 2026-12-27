@@ -22,6 +22,10 @@ public:
     static Function* createDecodeURI();
     static Function* createDecodeURIComponent();
 
+    /** escape / unescape (ECMA-262 Annex B.2.1): %XX and %uXXXX of UTF-16 code units. */
+    static Function* createEscape();
+    static Function* createUnescape();
+
     /** btoa(binaryString) and atob(base64): the WHATWG forgiving-base64 algorithms. */
     static Function* createBtoa();
     static Function* createAtob();

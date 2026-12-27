@@ -123,6 +123,7 @@ private:
     StmtPtr parseIfStatement();
     StmtPtr parseWhileStatement();
     StmtPtr parseDoWhileStatement();
+    StmtPtr parseWithStatement();
     StmtPtr parseForStatement();
     StmtPtr parseSwitchStatement();
     StmtPtr parseTryStatement();

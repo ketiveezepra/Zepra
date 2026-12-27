@@ -6,6 +6,7 @@
  */
 
 #include "css/css_computed_style.hpp"
+#include "css/css_color_spaces.hpp"
 #include "css/media_query.hpp"
 #include <cctype>
 #include <cstdlib>
@@ -173,6 +174,8 @@ CSSComputedStyle::CSSComputedStyle() = default;
 CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     CSSComputedStyle style;
     style.color = parent.color;
+    style.colorFromScheme = parent.colorFromScheme;
+    style.colorScheme = parent.colorScheme;
     style.fontFamily = parent.fontFamily;
     style.fontSize = parent.fontSize;
     style.fontWeight = parent.fontWeight;
@@ -201,6 +204,7 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.cursor = parent.cursor;
     style.pointerEvents = parent.pointerEvents;
     style.fill = parent.fill;
+    style.svgPaint = parent.svgPaint;
     style.borderSpacingH = parent.borderSpacingH;
     style.borderSpacingV = parent.borderSpacingV;
     style.borderCollapse = parent.borderCollapse;
@@ -1259,6 +1263,13 @@ bool CSSColor::tryParse(const std::string& str, CSSColor& out) {
         out = it->second;
         return true;
     }
+    // color-mix(), relative colours, math in the channels and the wide-gamut
+    // spaces are computed in floating point (css_color_spaces.cpp)
+    switch (parseColorLevel5(text, out)) {
+        case ColorLevel5::Ok: return true;
+        case ColorLevel5::Invalid: return false;
+        case ColorLevel5::NotThisForm: break;
+    }
     if (text.rfind("color-mix(", 0) == 0) return parseColorMix(text, out);
     if (parseColorFunction(text, out)) return true;
     // Math in the channels: read by the lenient path in parse()
@@ -1279,6 +1290,7 @@ CSSColor CSSColor::parse(const std::string& str) {
         std::string lower = trimmed(str);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
         CSSColor color;
+        if (lower.find('(') != std::string::npos && parseColorLevel5(lower, color) == ColorLevel5::Ok) return color;
         if (lower.find('(') != std::string::npos && lower.rfind("color-mix(", 0) != 0 &&
             parseColorFunction(lower, color)) {
             return color;

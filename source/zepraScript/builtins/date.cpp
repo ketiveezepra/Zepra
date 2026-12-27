@@ -15,6 +15,7 @@
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/intl_bindings.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/execution/vm.hpp"
 
@@ -165,9 +166,11 @@ std::string pad(int value, int width) {
     return buf;
 }
 
+// DateString / toUTCString (ECMA-262 21.4.4.41.2): the year with at least
+// four digits, a negative one after "-"
 std::string yearText(int year) {
     if (year >= 0) return pad(year, 4);
-    return "-" + pad(-year, 6);
+    return "-" + pad(-year, 4);
 }
 
 std::string offsetText(double offsetMs, bool colon) {
@@ -395,10 +398,40 @@ bool parseLegacy(const std::string& text, double& out) {
     return true;
 }
 
-// ToNumber of a Date component argument (undefined -> NaN)
-double numberArg(const std::vector<Value>& args, size_t i, double fallback) {
-    if (i >= args.size()) return fallback;
-    return args[i].toNumber();
+// The time value of (year, month[, date[, hours[, minutes[, seconds[, ms]]]]])
+// before any time zone is applied (the Date constructor, 21.4.2.1 step 5, and
+// Date.UTC, 21.4.3.4). Each argument goes through ToNumber once, left to
+// right: a valueOf may have effects, and an error stops the rest.
+double timeFromComponents(const std::vector<Value>& args) {
+    double v[7] = {nan(), 0, 1, 0, 0, 0, 0};
+    for (size_t i = 0; i < 7 && i < args.size(); ++i) v[i] = args[i].toNumber();
+    // MakeFullYear (21.4.1.30)
+    if (std::isfinite(v[0])) {
+        const double y = std::trunc(v[0]);
+        if (y >= 0 && y <= 99) v[0] = 1900 + y;
+    }
+    return makeDate(makeDay(v[0], v[1], v[2]), makeTime(v[3], v[4], v[5], v[6]));
+}
+
+// ToString (7.1.17) of an argument
+std::string textArg(const Value& value) {
+    Value primitive = value;
+    if (Runtime::Ops::isObject(value)) {
+        if (Runtime::VM* vm = Runtime::VM::current()) primitive = vm->toPrimitiveValue(value, true);
+    }
+    if (primitive.isSymbol()) throw Runtime::JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return primitive.toString();
+}
+
+// OrdinaryToPrimitive (7.1.1.1)
+Value ordinaryToPrimitive(Runtime::VM* vm, const Value& object, bool stringFirst) {
+    for (const char* name : {stringFirst ? "toString" : "valueOf", stringFirst ? "valueOf" : "toString"}) {
+        const Value method = vm->getMember(object, name);
+        if (!Runtime::Ops::isCallable(method)) continue;
+        const Value result = vm->executeCallback(static_cast<Runtime::Function*>(method.asObject()), object, {});
+        if (!Runtime::Ops::isObject(result)) return result;
+    }
+    throw Runtime::JSError("TypeError", "Cannot convert object to primitive value");
 }
 
 DateObject* thisDate(const Runtime::FunctionCallInfo& info, const char* method) {
@@ -469,7 +502,7 @@ std::string DateObject::toDateString() const {
     if (std::isnan(timestamp_)) return "Invalid Date";
     const Fields f = fieldsOf(localTime(timestamp_));
     return std::string(kDayNames[f.weekday]) + " " + kMonthNames[f.month] + " " + pad(f.day, 2) + " " +
-           (f.year >= 0 ? pad(f.year, 4) : "-" + pad(-f.year, 6));
+           yearText(f.year);
 }
 
 std::string DateObject::toTimeString() const {
@@ -524,6 +557,9 @@ double DateBuiltin::parseDate(const std::string& raw) {
     const std::string text = raw.substr(a, b - a + 1);
     double t;
     if (parseIso(text, t)) return t;
+    // The expanded year -000000 is not a year (21.4.1.32.1); the looser
+    // forms below must not read it as one either
+    if (text.compare(0, 7, "-000000") == 0) return nan();
     if (parseLegacy(text, t)) return t;
     return nan();
 }
@@ -532,23 +568,17 @@ Value DateBuiltin::constructor(Runtime::Context*, const std::vector<Value>& args
     if (args.empty()) return Value::object(Runtime::collectable(new DateObject()));
     if (args.size() == 1) {
         Value v = args[0];
-        if (v.isObject()) {
+        if (Runtime::Ops::isObject(v)) {
             if (auto* other = dynamic_cast<DateObject*>(v.asObject())) {
                 return Value::object(Runtime::collectable(new DateObject(other->getTime())));
             }
-            if (Runtime::VM* vm = Runtime::VM::current()) v = vm->toPrimitiveValue(v, false);
+            // 21.4.2.1 step 4.b: ToPrimitive without a hint ("default")
+            if (Runtime::VM* vm = Runtime::VM::current()) v = vm->toPrimitiveHinted(v, "default");
         }
         if (v.isString()) return Value::object(Runtime::collectable(new DateObject(parseDate(v.toString()))));
         return Value::object(Runtime::collectable(new DateObject(v.toNumber())));
     }
-    double year = numberArg(args, 0, nan());
-    if (std::isfinite(year)) {
-        const double y = std::trunc(year);
-        if (y >= 0 && y <= 99) year = 1900 + y;
-    }
-    const double t = makeDate(makeDay(year, numberArg(args, 1, 0), numberArg(args, 2, 1)),
-                              makeTime(numberArg(args, 3, 0), numberArg(args, 4, 0),
-                                       numberArg(args, 5, 0), numberArg(args, 6, 0)));
+    const double t = timeFromComponents(args);
     return Value::object(Runtime::collectable(new DateObject(utcFromLocal(t))));
 }
 
@@ -557,18 +587,39 @@ Value DateBuiltin::now(Runtime::Context*, const std::vector<Value>&) {
 }
 
 Value DateBuiltin::parse(Runtime::Context*, const std::vector<Value>& args) {
-    return Value::number(args.empty() ? nan() : parseDate(args[0].toString()));
+    return Value::number(args.empty() ? nan() : parseDate(textArg(args[0])));
 }
 
 Value DateBuiltin::UTC(Runtime::Context*, const std::vector<Value>& args) {
-    double year = numberArg(args, 0, nan());
-    if (std::isfinite(year)) {
-        const double y = std::trunc(year);
-        if (y >= 0 && y <= 99) year = 1900 + y;
-    }
-    return Value::number(timeClip(makeDate(makeDay(year, numberArg(args, 1, 0), numberArg(args, 2, 1)),
-                                           makeTime(numberArg(args, 3, 0), numberArg(args, 4, 0),
-                                                    numberArg(args, 5, 0), numberArg(args, 6, 0)))));
+    return Value::number(timeClip(timeFromComponents(args)));
+}
+
+Runtime::Function* DateBuiltin::createDateConstructor(Object* prototype) {
+    auto* constructor = Runtime::retaining(new Runtime::Function("Date",
+        [prototype](const Runtime::FunctionCallInfo& info) -> Value {
+            // `new Date(...)` arrives with a fresh object that inherits from
+            // Date.prototype. Called as a function, Date ignores its arguments
+            // and gives the current time as text (21.4.2.1 step 1).
+            const Value self = info.thisValue();
+            const bool constructing = self.isObject() && self.asObject()->prototype() == prototype &&
+                                      !dynamic_cast<DateObject*>(self.asObject());
+            if (!constructing) return makeString(Runtime::collectable(new DateObject())->toString());
+            Value result = DateBuiltin::constructor(info.context(), info.arguments());
+            if (result.isObject()) result.asObject()->setPrototype(prototype);
+            return result;
+        }, 7), prototype);
+    defineMethod(constructor, "now", [](const Runtime::FunctionCallInfo& info) -> Value {
+        return DateBuiltin::now(info.context(), info.arguments());
+    }, 0);
+    defineMethod(constructor, "parse", [](const Runtime::FunctionCallInfo& info) -> Value {
+        return DateBuiltin::parse(info.context(), info.arguments());
+    }, 1);
+    defineMethod(constructor, "UTC", [](const Runtime::FunctionCallInfo& info) -> Value {
+        return DateBuiltin::UTC(info.context(), info.arguments());
+    }, 7);
+    defineConstant(constructor, "prototype", Value::object(prototype));
+    defineHidden(prototype, "constructor", Value::object(constructor));
+    return constructor;
 }
 
 Object* DateBuiltin::createDatePrototype() {
@@ -617,7 +668,13 @@ Object* DateBuiltin::createDatePrototype() {
     auto setter = [proto](const char* name, Field first, int maxArgs, bool local) {
         defineMethod(proto, name, [name, first, maxArgs, local](const Runtime::FunctionCallInfo& info) -> Value {
             DateObject* d = thisDate(info, name);
+            // The time value is read first, then every argument is converted
+            // (also for an invalid date: a valueOf is still called, and what
+            // it does to this date does not change the value used here)
             double t = d->getTime();
+            const size_t count = std::max<size_t>(1, std::min<size_t>(info.argumentCount(), maxArgs));
+            double given[4] = {0, 0, 0, 0};
+            for (size_t i = 0; i < count; ++i) given[i] = info.argument(i).toNumber();
             if (std::isnan(t)) {
                 if (first != Year) return Value::number(nan());
                 t = 0;
@@ -627,8 +684,7 @@ Object* DateBuiltin::createDatePrototype() {
             const Fields f = fieldsOf(t);
             double v[7] = {double(f.year), double(f.month), double(f.day), double(f.hours),
                            double(f.minutes), double(f.seconds), double(f.ms)};
-            const size_t count = std::max<size_t>(1, std::min<size_t>(info.argumentCount(), maxArgs));
-            for (size_t i = 0; i < count; ++i) v[first + i] = info.argument(i).toNumber();
+            for (size_t i = 0; i < count; ++i) v[first + i] = given[i];
             double result = makeDate(makeDay(v[0], v[1], v[2]), makeTime(v[3], v[4], v[5], v[6]));
             if (local) result = utcFromLocal(result);
             d->setTime(result);
@@ -671,24 +727,45 @@ Object* DateBuiltin::createDatePrototype() {
         return makeString(d->toISOString());
     }, 0);
 
-    // toJSON: null for an invalid date (JSON.stringify(new Date(NaN)) is "null")
+    // toJSON (21.4.4.37) works on any object: null when its primitive value
+    // is a non-finite number (JSON.stringify(new Date(NaN)) is "null"),
+    // otherwise whatever its toISOString() returns
     defineMethod(proto, "toJSON", [](const Runtime::FunctionCallInfo& info) -> Value {
-        DateObject* d = info.thisValue().isObject() ? dynamic_cast<DateObject*>(info.thisValue().asObject()) : nullptr;
-        if (!d) return Value::null();
-        if (std::isnan(d->getTime())) return Value::null();
-        return makeString(d->toISOString());
+        Runtime::VM* vm = Runtime::VM::current();
+        if (!vm) {
+            DateObject* d = info.thisValue().isObject() ? dynamic_cast<DateObject*>(info.thisValue().asObject()) : nullptr;
+            if (!d || std::isnan(d->getTime())) return Value::null();
+            return makeString(d->toISOString());
+        }
+        const Value object = Runtime::Ops::toObject(info.thisValue());
+        const Value primitive = vm->toPrimitiveValue(object, false);
+        if (primitive.isNumber() && !std::isfinite(primitive.asNumber())) return Value::null();
+        const Value method = vm->getMember(object, "toISOString");
+        if (!Runtime::Ops::isCallable(method)) throw Runtime::JSError("TypeError", "toISOString is not a function");
+        return vm->executeCallback(static_cast<Runtime::Function*>(method.asObject()), object, {});
     }, 1);
 
     // [Symbol.toPrimitive](hint): "number" gives the time value, "string"
     // and "default" the toString() text (so date + "" is text, date - 0 a number)
-    defineMethod(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToPrimitive),
+    // It is generic (21.4.4.45): any object, converted by its own
+    // toString/valueOf in the order the hint asks for. Not writable.
+    const std::string toPrimitiveKey = Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToPrimitive);
+    Runtime::Function* toPrimitive = defineMethod(proto, toPrimitiveKey,
                  [](const Runtime::FunctionCallInfo& info) -> Value {
-        DateObject* d = thisDate(info, "[Symbol.toPrimitive]");
+        const Value self = info.thisValue();
+        if (!Runtime::Ops::isObject(self)) {
+            throw Runtime::JSError("TypeError", "Date.prototype[Symbol.toPrimitive] requires that 'this' be an object");
+        }
         const std::string hint = info.argument(0).isString() ? info.argument(0).toString() : "";
-        if (hint == "number") return Value::number(d->getTime());
-        if (hint == "string" || hint == "default") return makeString(d->toString());
-        throw Runtime::JSError("TypeError", "Invalid hint: " + hint);
+        if (hint != "number" && hint != "string" && hint != "default") {
+            throw Runtime::JSError("TypeError", "Invalid hint: " + hint);
+        }
+        const bool stringFirst = hint != "number";
+        if (Runtime::VM* vm = Runtime::VM::current()) return ordinaryToPrimitive(vm, self, stringFirst);
+        DateObject* d = thisDate(info, "[Symbol.toPrimitive]");
+        return stringFirst ? makeString(d->toString()) : Value::number(d->getTime());
     }, 1);
+    defineHiddenReadOnly(proto, toPrimitiveKey, Value::object(toPrimitive));
 
     return proto;
 }

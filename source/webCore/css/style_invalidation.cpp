@@ -679,6 +679,9 @@ bool isStyleBearingAttribute(const std::string& name) {
         "text", "link", "vlink", "alink", "marginheight", "marginwidth", "leftmargin", "topmargin",
         "rightmargin", "bottommargin", "hidden", "dir", "lang", "type", "frameborder", "start",
         "reversed", "clear", "noshade", "rules", "frame", "char", "span", "cols", "rows", "fill",
+        // (SVG painting attributes, see presentationalHintCss)
+        "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
+        "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule",
     };
     return kNames.count(name) > 0;
 }

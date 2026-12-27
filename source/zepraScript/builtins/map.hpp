@@ -6,6 +6,7 @@
  */
 
 #include "../config.hpp"
+#include "builtins/collection_cursor.hpp"
 #include "builtins/collection_key.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
@@ -47,6 +48,14 @@ public:
      */
     void forEach(const std::function<void(const Value&, const Value&)>& fn);
 
+    /**
+     * For an iterator: a cursor that stays on its entry while entries are
+     * added and deleted, and step(), which reads the next live entry at or
+     * after the cursor and moves it on (false at the end).
+     */
+    std::shared_ptr<CollectionCursor> openCursor() { return cursors_.open(); }
+    bool step(CollectionCursor& cursor, Value& key, Value& value) const;
+
     size_t length() const override { return live_; }
 
 private:
@@ -62,6 +71,7 @@ private:
     std::unordered_map<CollectionKey, size_t, CollectionKeyHash> index_;
     size_t live_ = 0;
     int walking_ = 0;  // forEach calls in progress; entries_ must not move meanwhile
+    CursorList cursors_;   // the open iterators' places in entries_
 
 public:
     // Every cell and value this object holds (the GC traces through it)
@@ -84,6 +94,10 @@ public:
 
     /** The Map constructor (`new Map(iterable)`) and Map.groupBy. */
     static Function* createMapConstructor(Object* prototype);
+
+    /** A %MapIteratorPrototype% iterator over the map's keys, values or [key, value] entries. */
+    enum class IterationKind { Keys, Values, Entries };
+    static Value makeIterator(MapObject* map, IterationKind kind);
 };
 
 } // namespace Zepra::Builtins

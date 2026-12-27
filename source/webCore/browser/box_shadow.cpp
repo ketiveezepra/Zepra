@@ -8,6 +8,7 @@
 #include "box_shadow.h"
 
 #include "../css/css_computed_style.hpp"
+#include "layout_engine.h"
 
 #include <algorithm>
 #include <cctype>
@@ -46,17 +47,42 @@ std::vector<std::string> splitTop(const std::string& s, char sep) {
     return out;
 }
 
-bool parsePx(const std::string& t, float& px) {
+// A shadow length in px: any CSS length unit, or a math function of lengths
+// (Tailwind's ring is "0 0 0 calc(2px + var(--tw-ring-offset-width))").
+// Percentages are not lengths here.
+bool parsePx(const std::string& t, float& px, const Zepra::WebCore::CSSLengthContext& ctx) {
+    using Zepra::WebCore::CSSLength;
     if (t.empty()) return false;
-    char* end = nullptr;
-    float v = std::strtof(t.c_str(), &end);
-    if (end == t.c_str()) return false;
-    std::string unit(end);
-    for (char& c : unit) c = (char)std::tolower((unsigned char)c);
-    if (unit == "px" || (unit.empty() && v == 0)) px = v;
-    else if (unit == "em" || unit == "rem") px = v * 16;
-    else if (unit == "pt") px = v * 4.0f / 3.0f;
-    else return false;
+    CSSLength length;
+    if (Zepra::WebCore::isCSSMathFunction(t)) {
+        Zepra::WebCore::CSSMathValue math;
+        if (!Zepra::WebCore::evaluateCSSMath(t, ctx, math)) return false;
+        // calc(0) is a number; only zero is a length without a unit
+        if (math.isNumber) {
+            if (math.number != 0) return false;
+            px = 0;
+            return true;
+        }
+        length = math.length;
+    } else {
+        const unsigned char first = (unsigned char)t[0];
+        if (!std::isdigit(first) && first != '.' && first != '-' && first != '+') return false;
+        char* end = nullptr;
+        float v = std::strtof(t.c_str(), &end);
+        if (end == t.c_str()) return false;
+        if (*end == '\0') {
+            if (v != 0) return false;
+            px = 0;
+            return true;
+        }
+        length = CSSLength::parse(t, ctx);
+    }
+    if (length.isAuto() || length.unit == CSSLength::Unit::Percent || length.unit == CSSLength::Unit::Fr ||
+        length.math != 0)
+        return false;
+    float v = length.toPx(ctx.fontSize, ctx.rootFontSize, ctx.viewportWidth, ctx.viewportHeight, 0);
+    if (!std::isfinite(v)) return false;
+    px = v;
     return true;
 }
 
@@ -113,8 +139,12 @@ void blurCoverage(std::vector<float>& coverage, int width, int height, float sig
     gaussian(coverage, width, height, sigma);
 }
 
-std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor) {
+std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor, float fontSize) {
     std::vector<BoxShadow> out;
+    Zepra::WebCore::CSSLengthContext ctx;
+    ctx.fontSize = fontSize > 0 ? fontSize : 16.0f;
+    ctx.viewportWidth = std::max(1.0f, layoutViewportWidth());
+    ctx.viewportHeight = std::max(1.0f, layoutViewportHeight());
     std::string v = trim(value);
     if (v.empty() || v == "none") return out;
     for (const std::string& layer : splitTop(v, ',')) {
@@ -129,7 +159,7 @@ std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t current
             for (char& c : t) c = (char)std::tolower((unsigned char)c);
             float px;
             if (t == "inset") s.inset = true;
-            else if (parsePx(t, px)) lengths.push_back(px);
+            else if (parsePx(t, px, ctx)) lengths.push_back(px);
             else if (t == "currentcolor") continue;
             else {
                 Zepra::WebCore::CSSColor c = Zepra::WebCore::CSSColor::parse(t);

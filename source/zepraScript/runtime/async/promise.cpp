@@ -176,6 +176,7 @@ std::pair<Function*, Function*> Promise::createResolvingFunctions() {
         self->resolveUnchecked(info.argument(0));
         return Value::undefined();
     }, 1));
+    resolveFn->setMethod();   // not constructors (27.2.1.3)
     resolveFn->retain(self);
     auto* rejectFn = collectable(new Function("", [self, alreadyResolved](const FunctionCallInfo& info) -> Value {
         if (*alreadyResolved) return Value::undefined();
@@ -183,6 +184,7 @@ std::pair<Function*, Function*> Promise::createResolvingFunctions() {
         self->settle(PromiseState::Rejected, info.argument(0));
         return Value::undefined();
     }, 1));
+    rejectFn->setMethod();
     rejectFn->retain(self);
     return {resolveFn, rejectFn};
 }

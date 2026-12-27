@@ -277,10 +277,19 @@ bool Object::deleteProperty(uint32_t index) {
     if (hasElement(index)) {
         if (elementsSealed_) return false;
         elements_[index] = Value::undefined();
-        if (auto* array = isArray() ? dynamic_cast<Array*>(this) : nullptr) array->markHoles(index, size_t(index) + 1);
+        if (auto* array = isArray() ? dynamic_cast<Array*>(this) : nullptr) {
+            array->markHoles(index, size_t(index) + 1);
+            // A deleted element of a mapped arguments object no longer
+            // follows its parameter (ECMA-262 10.4.4.5)
+            if (arguments_) array->unmapArgument(index);
+        }
         return true;
     }
-    return deleteProperty(std::to_string(index));
+    const bool removed = deleteProperty(std::to_string(index));
+    if (removed && arguments_) {
+        if (auto* array = dynamic_cast<Array*>(this)) array->unmapArgument(index);
+    }
+    return removed;
 }
 
 bool Object::defineProperty(const std::string& key, const PropertyDescriptor& desc) {
@@ -309,6 +318,17 @@ bool Object::defineIndexProperty(size_t index, const std::string& key, const Pro
     auto* array = isArray() ? dynamic_cast<Array*>(this) : nullptr;
     if (!own && !dense) {
         if (!extensible_ || (index >= elements_.size() && lengthReadOnly_)) return false;
+    }
+    if (arguments_ && array) {
+        // [[DefineOwnProperty]] of a mapped arguments object (ECMA-262
+        // 10.4.4.2): an accessor or a read-only element leaves the map, a
+        // value goes to the parameter as well
+        if (desc.isAccessorDescriptor()) {
+            array->unmapArgument(index);
+        } else {
+            array->writeMappedParameter(index, desc.value);
+            if (!hasAttribute(desc.attributes, PropertyAttribute::Writable)) array->unmapArgument(index);
+        }
     }
     if (!own && !desc.isAccessorDescriptor() && desc.attributes == elementAttributes() &&
         (array || !desc.value.isUndefined())) {

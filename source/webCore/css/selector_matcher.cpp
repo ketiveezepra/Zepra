@@ -193,9 +193,19 @@ bool matchesLanguage(DOMElement* element, const std::string& ranges) {
 }
 
 bool matchesAttribute(DOMElement* element, const AttributeTest& t) {
-    if (!element->hasAttribute(t.name)) return false;
+    // The selector's name is lowercased; an SVG element's attribute keeps
+    // its case (svg[viewBox]), so there the names are compared without it
+    const std::string* stored = &t.name;
+    if (!element->hasAttribute(t.name)) {
+        if (!element->svgNamespace()) return false;
+        stored = nullptr;
+        for (const auto& attr : element->attributes()) {
+            if (attr.first.size() == t.name.size() && lower(attr.first) == t.name) { stored = &attr.first; break; }
+        }
+        if (!stored) return false;
+    }
     if (!t.op) return true;
-    const std::string& raw = element->attributeRef(t.name);
+    const std::string& raw = element->attributeRef(*stored);
     const std::string folded = t.ignoreCase ? lower(raw) : std::string();
     const std::string& actual = t.ignoreCase ? folded : raw;
     const std::string& v = t.value;

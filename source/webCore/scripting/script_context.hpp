@@ -315,6 +315,10 @@ public:
     /// the viewport scrolled since the last frame (HTML "run the scroll
     /// steps", once per frame before the animation frame callbacks)
     void fireViewportScroll();
+    /// A frame went by in which the viewport did not scroll: fires
+    /// `scrollend` at the document (it bubbles to the window) when `scroll`
+    /// was fired since the last one (CSSOM View 1 §14.2 "scrollend")
+    void viewportScrollSettled();
     /// Fires a CSS animation or transition event (animationstart, ...,
     /// transitionend) at a connected element: it bubbles, with
     /// animationName or propertyName, elapsedTime and pseudoElement ""
@@ -470,6 +474,13 @@ public:
      */
     void mouseMove(DOMElement* target, double clientX, double clientY, bool buttonDown);
     /**
+     * @brief The wheel turned over `target`: a cancelable `wheel` event
+     * (WheelEvent, deltas in CSS pixels, deltaMode 0) that bubbles to the
+     * window. False when a listener canceled it: the page scrolls itself
+     * (a smooth scrolling library), so the browser must not.
+     */
+    bool wheel(DOMElement* target, double clientX, double clientY, double deltaX, double deltaY);
+    /**
      * @brief True while a drag and drop started on the page is under way
      * (from a dragstart nobody canceled until the release): mouseMove and
      * mouseUp fire drag events instead of mouse events (drag_drop.cpp)
@@ -510,6 +521,14 @@ public:
     /// The URL `location` reports: the last setPageUrl, or a later fragment or
     /// pushState change ("about:blank" before any)
     const std::string& pageUrl() const { return pageUrl_; }
+    /// Whether `delta` steps through the session history stay inside this
+    /// document (an entry made by history.pushState or a fragment change)
+    bool canTraverseHistory(int delta) const;
+    /// history.go(delta) within this document, for the browser's Back and
+    /// Forward too: queues the task that changes the URL and history.state
+    /// and fires popstate (and hashchange when the fragment changed). False,
+    /// and nothing happens, when the step leaves the document.
+    bool traverseHistory(int delta);
 
     /**
      * @brief Free the DOM nodes scripts removed and can no longer reach.
@@ -587,6 +606,9 @@ private:
     void reportError(const std::string& text, const std::string& file, uint32_t line, uint32_t column = 0);
     /// Reports an uncaught value: an Error links to the first frame of its stack
     void reportThrown(const std::string& text, const Zepra::Runtime::Value& thrown);
+    /// Lets the page handle an uncaught exception first (window.onerror,
+    /// 'error' listeners); true when it did and nothing more is reported
+    bool pageHandlesError(const Zepra::Runtime::Value& thrown);
     /// The script position the running native function was called from
     void setCallerSource(ConsoleMessage& message) const;
     /// Hands a console entry to the message handler, else the text handler, else the terminal
@@ -707,6 +729,23 @@ private:
     std::string pageUrl_ = "about:blank";
     Zepra::Runtime::Object* historyObject_ = nullptr;
     int historyLength_ = 1;
+    /// This document's session history entries: the one it was loaded as,
+    /// then one per pushState or fragment navigation. Each one's state is a
+    /// property of historyObject_'s hidden store, named by its id.
+    struct HistoryEntry {
+        std::string url;
+        int id = 0;
+    };
+    std::vector<HistoryEntry> historyEntries_;
+    size_t historyIndex_ = 0;
+    int nextHistoryEntryId_ = 0;
+    int pendingHistorySteps_ = 0;  ///< traversals queued and not yet applied
+    Zepra::Runtime::Object* historyStates_ = nullptr;
+    /// Makes the entry the document was loaded as, on first use
+    void ensureHistoryEntry();
+    /// A new entry after the current one (those ahead of it go), or the
+    /// current one replaced
+    void commitHistoryEntry(const std::string& url, const Zepra::Runtime::Value& state, bool push);
     void setupLocationAndHistory(Zepra::Runtime::Object* windowObj);
     /// Hands `url` (absolute) to the navigation handler; a URL that differs
     /// from the page's only in its fragment changes the URL in place and
@@ -728,6 +767,7 @@ private:
     /// the document before it loads stays alive until it ran
     Zepra::Runtime::Object* pendingScriptStore_ = nullptr;
     bool loadEventDelayed_ = false;   // fireLoadEvent() came while scripts were pending
+    bool viewportScrollEndPending_ = false;   // `scroll` fired, its `scrollend` not yet
     bool runningReadyScripts_ = false;
     /// The parser's walk: its scripts wait in pendingScriptStore_ as p<i>
     enum class ParsePhase { Idle, ParserScripts, DeferredScripts, Done };

@@ -286,15 +286,21 @@ struct LaidOutText {
     float size = 10;
     float width = 0;          // advance width in px
     float ascent = 0, descent = 0;  // font ascent/descent in px (descent positive)
+    // The ink of the glyphs, in px from the pen origin and the baseline
+    // (inkTop above the baseline, inkBottom below it); hasInk is false for
+    // text with nothing to draw (spaces)
+    bool hasInk = false;
+    float inkLeft = 0, inkRight = 0, inkTop = 0, inkBottom = 0;
     std::vector<std::pair<uint32_t, float>> glyphs;  // glyph index, pen x in px
 };
 
-LaidOutText layoutText(const FontSpec& spec, const std::string& text) {
+LaidOutText layoutText(const FontSpec& spec, const std::string& text, float letterSpacing = 0,
+                       float wordSpacing = 0) {
     LaidOutText out;
     out.size = spec.size;
     out.face = FontCache::instance().face(spec);
     if (!out.face || spec.size <= 0) {
-        out.width = text.size() * spec.size * 0.55f;
+        out.width = text.size() * (spec.size * 0.55f + letterSpacing);
         out.ascent = spec.size * 0.8f;
         out.descent = spec.size * 0.2f;
         return out;
@@ -320,8 +326,25 @@ LaidOutText layoutText(const FontSpec& spec, const std::string& text) {
         }
         if (FT_Load_Glyph(face, index, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) == 0) {
             out.glyphs.push_back({index, pen});
-            pen += face->glyph->metrics.horiAdvance * pxPerUnit;
+            const FT_Glyph_Metrics& gm = face->glyph->metrics;
+            if (gm.width > 0 && gm.height > 0) {
+                const float left = pen + gm.horiBearingX * pxPerUnit, right = left + gm.width * pxPerUnit;
+                const float top = gm.horiBearingY * pxPerUnit, bottom = (gm.height - gm.horiBearingY) * pxPerUnit;
+                if (!out.hasInk) {
+                    out.inkLeft = left; out.inkRight = right; out.inkTop = top; out.inkBottom = bottom;
+                    out.hasInk = true;
+                } else {
+                    out.inkLeft = std::min(out.inkLeft, left);
+                    out.inkRight = std::max(out.inkRight, right);
+                    out.inkTop = std::max(out.inkTop, top);
+                    out.inkBottom = std::max(out.inkBottom, bottom);
+                }
+            }
+            pen += gm.horiAdvance * pxPerUnit;
         }
+        // letter-spacing follows every character, word-spacing every space
+        pen += letterSpacing;
+        if (cp == ' ' || cp == 0xA0) pen += wordSpacing;
         previous = index;
     }
     out.width = pen;
@@ -396,21 +419,50 @@ void CanvasRenderingContext2D::strokeText(const std::string& text, float x, floa
 CanvasTextMetrics CanvasRenderingContext2D::measureText(const std::string& text) {
     FontSpec spec;
     parseFont(state_.font, spec);
-    LaidOutText laid = layoutText(spec, text);
+    LaidOutText laid = layoutText(spec, text, state_.letterSpacing, state_.wordSpacing);
     CanvasTextMetrics m;
     m.width = laid.width;
-    m.actualBoundingBoxLeft = 0;
-    m.actualBoundingBoxRight = laid.width;
-    m.fontBoundingBoxAscent = laid.ascent;
-    m.fontBoundingBoxDescent = laid.descent;
-    m.actualBoundingBoxAscent = laid.ascent;
-    m.actualBoundingBoxDescent = laid.descent;
+    // Where the alignment point sits on the line, and the baseline in use
+    // above (+) or below (-) the alphabetic one
+    const bool rtl = state_.direction == "rtl";
+    float anchor = 0;
+    switch (state_.textAlign) {
+        case TextAlign2D::Left: break;
+        case TextAlign2D::Right: anchor = laid.width; break;
+        case TextAlign2D::Center: anchor = laid.width / 2; break;
+        case TextAlign2D::Start: if (rtl) anchor = laid.width; break;
+        case TextAlign2D::End: if (!rtl) anchor = laid.width; break;
+    }
     float total = laid.ascent + laid.descent;
-    m.emHeightAscent = total > 0 ? laid.size * laid.ascent / total : laid.size * 0.8f;
-    m.emHeightDescent = laid.size - m.emHeightAscent;
-    m.hangingBaseline = m.emHeightAscent * 0.8f;
-    m.alphabeticBaseline = 0;
-    m.ideographicBaseline = -m.emHeightDescent;
+    float emAscent = total > 0 ? laid.size * laid.ascent / total : laid.size * 0.8f;
+    float emDescent = laid.size - emAscent;
+    float baseline = 0;
+    switch (state_.textBaseline) {
+        case TextBaseline::Alphabetic: break;
+        case TextBaseline::Top: baseline = emAscent; break;
+        case TextBaseline::Hanging: baseline = emAscent * 0.8f; break;
+        case TextBaseline::Middle: baseline = (emAscent - emDescent) / 2; break;
+        case TextBaseline::Ideographic: case TextBaseline::Bottom: baseline = -emDescent; break;
+    }
+    if (laid.hasInk) {
+        m.actualBoundingBoxLeft = anchor - laid.inkLeft;
+        m.actualBoundingBoxRight = laid.inkRight - anchor;
+        m.actualBoundingBoxAscent = laid.inkTop - baseline;
+        m.actualBoundingBoxDescent = laid.inkBottom + baseline;
+    } else if (!laid.face) {
+        // No font file: the box of the estimated advance
+        m.actualBoundingBoxLeft = anchor;
+        m.actualBoundingBoxRight = laid.width - anchor;
+        m.actualBoundingBoxAscent = laid.ascent - baseline;
+        m.actualBoundingBoxDescent = laid.descent + baseline;
+    }
+    m.fontBoundingBoxAscent = laid.ascent - baseline;
+    m.fontBoundingBoxDescent = laid.descent + baseline;
+    m.emHeightAscent = emAscent - baseline;
+    m.emHeightDescent = emDescent + baseline;
+    m.hangingBaseline = emAscent * 0.8f - baseline;
+    m.alphabeticBaseline = -baseline;
+    m.ideographicBaseline = -emDescent - baseline;
     return m;
 }
 
@@ -420,7 +472,7 @@ void CanvasRenderingContext2D::drawText(const std::string& text, float x, float 
     if (maxWidth == 0) return;  // negative: no maximum
     FontSpec spec;
     parseFont(state_.font, spec);
-    LaidOutText laid = layoutText(spec, text);
+    LaidOutText laid = layoutText(spec, text, state_.letterSpacing, state_.wordSpacing);
     if (!laid.face || laid.glyphs.empty()) return;
 
     float scaleX = 1.0f;

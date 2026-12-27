@@ -1077,6 +1077,66 @@ TEST(History, PushAndReplaceStateChangeTheUrl) {
     EXPECT_EQ(page.eval("location.host"), "app.test");
 }
 
+TEST(History, BackAndForwardMoveBetweenPushedEntriesAndFirePopstate) {
+    // What a client-side router depends on: back() to a pushState entry
+    // changes the URL and history.state and fires popstate, as a task
+    LocationPage page("https://app.test/");
+    page.eval("var seen = [];"
+              "window.addEventListener('popstate', function (e) {"
+              "  seen.push('pop ' + JSON.stringify(e.state) + ' ' + location.pathname + location.hash + ' ' +"
+              "            (e.state === history.state)); });"
+              "window.addEventListener('hashchange', function (e) { seen.push('hash ' + location.hash); });"
+              "history.replaceState({ page: 0 }, '');"
+              "history.pushState({ page: 1 }, '', '/one');"
+              "history.pushState({ page: 2 }, '', '/two');");
+    page.eval("history.back()");
+    // Not yet: the traversal is a task
+    EXPECT_EQ(page.eval("[location.pathname, history.state.page, seen.length].join()"), "/two,2,0");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("[location.pathname, history.state.page, history.length].join()"), "/one,1,3");
+    EXPECT_EQ(page.eval("seen.join('; ')"), "pop {\"page\":1} /one true");
+    EXPECT_EQ(page.last(), "same-document https://app.test/one");
+    // Two steps at once, then forward again
+    page.eval("seen = []; history.back(); history.forward(); history.go(-1);");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join('; ') + ' | ' + location.pathname"),
+              "pop {\"page\":0} / true; pop {\"page\":1} /one true; pop {\"page\":0} / true | /");
+    page.eval("seen = []; history.go(2)");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join('; ')"), "pop {\"page\":2} /two true");
+    // Steps that leave the document's entries are not made here
+    EXPECT_FALSE(page.script->canTraverseHistory(1));
+    EXPECT_FALSE(page.script->traverseHistory(-3));
+    EXPECT_TRUE(page.script->canTraverseHistory(-2));
+    page.eval("seen = []; history.forward(); history.go(-5)");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.length + ' ' + location.pathname"), "0 /two");
+    // A push after going back drops the entries ahead
+    page.eval("history.back()");
+    page.script->processTimers();
+    page.eval("seen = []; history.pushState({ page: 3 }, '', '/three'); history.forward();");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("[seen.length, location.pathname, history.length, history.state.page].join()"),
+              "0,/three,3,3");
+}
+
+TEST(History, FragmentEntriesFirePopstateAndHashchange) {
+    LocationPage page("https://app.test/doc");
+    page.eval("var seen = [];"
+              "window.onpopstate = function (e) { seen.push('pop ' + e.state + ' ' + location.hash); };"
+              "window.onhashchange = function (e) { seen.push('hash ' + e.oldURL.split('/doc')[1] + '>' + location.hash); };"
+              "history.replaceState('first', '');"
+              "location.hash = 'a';");
+    page.script->processTimers();
+    // A fragment navigation: a new entry without a state
+    EXPECT_EQ(page.eval("seen.join('; ') + ' | ' + history.state + ' ' + history.length"),
+              "pop null #a; hash >#a | null 2");
+    page.eval("seen = []; history.back()");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join('; ') + ' | ' + history.state + ' ' + location.href"),
+              "pop first ; hash #a> | first https://app.test/doc");
+}
+
 // ============================================================================
 // <script> elements: prepare / execute (script_elements.cpp)
 // ============================================================================
@@ -1301,6 +1361,141 @@ TEST(Events, ViewportScrollFiresAtTheDocumentAndBubblesToTheWindow) {
               "document.body.addEventListener('scroll', function () { seen.push('body') });");
     page.script->fireViewportScroll();
     EXPECT_EQ(page.eval("seen.join(' ')"), "doc:true:true win:true");
+}
+
+// scrollend follows the last scroll, once the viewport stood still for a frame
+TEST(Events, ViewportScrollEndFollowsTheLastScroll) {
+    Page page(kPage);
+    page.eval("var seen = [];"
+              "document.addEventListener('scrollend', function (e) { seen.push('doc:' + (e.target === document) + ':' + e.bubbles) });"
+              "window.onscrollend = function (e) { seen.push('win:' + e.type) };"
+              "document.addEventListener('scroll', function () { seen.push('scroll') });");
+    EXPECT_EQ(page.eval("'onscrollend' in document"), "true");
+    page.script->viewportScrollSettled();   // nothing scrolled yet
+    EXPECT_EQ(page.eval("seen.join(' ')"), "");
+    page.script->fireViewportScroll();
+    page.script->fireViewportScroll();
+    page.script->viewportScrollSettled();
+    page.script->viewportScrollSettled();   // one scrollend per run of scrolls
+    EXPECT_EQ(page.eval("seen.join(' ')"), "scroll scroll doc:true:true win:scrollend");
+}
+
+// The wheel: a cancelable WheelEvent in pixels that bubbles to the window.
+// preventDefault() in a listener tells the browser not to scroll (smooth
+// scrolling libraries scroll the page themselves); a passive listener cannot.
+TEST(Events, WheelEventIsCancelableAndBubbles) {
+    Page page(kPage);
+    page.eval("var seen = [], cancel = false;"
+              "window.addEventListener('wheel', function (e) {"
+              "  seen.push([e.type, e instanceof WheelEvent, e instanceof MouseEvent, e.target.id, e.deltaX, e.deltaY, e.deltaZ,"
+              "             e.deltaMode, e.clientX, e.clientY, e.cancelable, e.bubbles, e.isTrusted, e.wheelDeltaY].join());"
+              "  if (cancel) e.preventDefault();"
+              "}, { passive: false });");
+    EXPECT_TRUE(page.script->wheel(page.byId("first"), 12, 34, 0, 40));
+    EXPECT_EQ(page.eval("seen.join(' ')"), "wheel,true,true,first,0,40,0,0,12,34,true,true,true,-120");
+    page.eval("cancel = true");
+    EXPECT_FALSE(page.script->wheel(page.byId("first"), 12, 34, 0, -40));
+    // A passive listener's preventDefault() does nothing
+    Page passive(kPage);
+    passive.eval("var n = 0; document.addEventListener('wheel', function (e) { n++; e.preventDefault(); }, { passive: true });"
+                 "document.getElementById('first').onwheel = function () { n += 10; };");
+    EXPECT_TRUE(passive.script->wheel(passive.byId("first"), 1, 1, 0, 40));
+    EXPECT_EQ(passive.eval("n + '|' + WheelEvent.DOM_DELTA_PIXEL + WheelEvent.DOM_DELTA_LINE + WheelEvent.DOM_DELTA_PAGE"
+                           " + '|' + ('onwheel' in document) + '|' + new WheelEvent('wheel', {deltaY: 3, deltaMode: 1}).deltaY"
+                           " + new WheelEvent('wheel').deltaMode"),
+              "11|012|true|30");
+}
+
+// The mouse is pointer 1: each mouse event has its pointer event ahead of
+// it (Pointer Events 3 §11). Canceling pointerdown keeps the mousedown,
+// mousemove and mouseup of that press away, not the click.
+TEST(Events, PointerEventsGoAheadOfTheMouseEvents) {
+    Page page(kPage);
+    page.eval("var seen = [], cancelDown = false;"
+              "['pointerover', 'pointerenter', 'pointermove', 'pointerdown', 'pointerup', 'pointerout', 'pointerleave',"
+              " 'mouseover', 'mouseenter', 'mousemove', 'mousedown', 'mouseup', 'mouseout', 'mouseleave', 'click'].forEach(function (t) {"
+              "  document.getElementById('first').addEventListener(t, function (e) {"
+              "    seen.push(t + (t.indexOf('pointer') === 0 ? ':' + [e instanceof PointerEvent, e.pointerId, e.pointerType,"
+              "              e.isPrimary, e.button, e.buttons, e.pressure, e.clientX, e.width].join() : ''));"
+              "    if (t === 'pointerdown' && cancelDown) e.preventDefault();"
+              "  });"
+              "});");
+    DOMElement* first = page.byId("first");
+    page.script->mouseMove(first, 5, 6, false);
+    EXPECT_EQ(page.eval("seen.join(' ')"),
+              "pointerover:true,1,mouse,true,-1,0,0,5,1 mouseover pointerenter:true,1,mouse,true,-1,0,0,5,1 mouseenter "
+              "pointermove:true,1,mouse,true,-1,0,0,5,1 mousemove");
+    page.eval("seen = []");
+    page.script->mouseDown(first, 5, 6);
+    page.script->mouseUp(first, 5, 6);
+    EXPECT_EQ(page.eval("seen.join(' ')"),
+              "pointerdown:true,1,mouse,true,0,1,0.5,5,1 mousedown pointerup:true,1,mouse,true,0,0,0,5,1 mouseup click");
+    // A canceled pointerdown: no compatibility mouse events until the release
+    page.eval("seen = []; cancelDown = true");
+    page.script->mouseDown(first, 5, 6);
+    page.script->mouseMove(first, 7, 6, true);
+    page.script->mouseUp(first, 7, 6);
+    page.eval("cancelDown = false");
+    page.script->mouseMove(first, 8, 6, false);
+    EXPECT_EQ(page.eval("seen.map(function (s) { return s.split(':')[0] }).join(' ')"),
+              "pointerdown pointermove pointerup click pointermove mousemove");
+    page.eval("seen = []");
+    page.script->mouseMove(page.byId("second"), 9, 9, false);
+    EXPECT_EQ(page.eval("seen.map(function (s) { return s.split(':')[0] }).join(' ')"),
+              "pointerout mouseout pointerleave mouseleave");
+    EXPECT_EQ(page.eval("('onpointerdown' in document) + '|' + ('onpointermove' in document.body) + '|' + ('ontouchstart' in document)"),
+              "true|true|false");
+}
+
+// Every member of a MouseEvent, PointerEvent or WheelEvent made by script
+// has a value; x, y, pageX and pageY follow the client position
+TEST(Events, MouseEventFamilyDefaults) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var m = new MouseEvent('click');"
+                        "[m.clientX, m.clientY, m.pageX, m.x, m.button, m.buttons, m.detail, m.ctrlKey, m.relatedTarget].join()"),
+              "0,0,0,0,0,0,0,false,");
+    EXPECT_EQ(page.eval("var q = new MouseEvent('click', {clientX: 7, clientY: 9, buttons: 1});"
+                        "[q.clientX, q.x, q.y, q.pageX, q.pageY, q.buttons].join()"),
+              "7,7,9,7,9,1");
+    EXPECT_EQ(page.eval("var p = new PointerEvent('pointerdown', {pointerId: 4, pointerType: 'pen', clientX: 3});"
+                        "[p.pointerId, p.pointerType, p.isPrimary, p.width, p.height, p.pressure, p.clientX, p.x,"
+                        " p instanceof MouseEvent, typeof p.getCoalescedEvents].join()"),
+              "4,pen,false,1,1,0,3,3,true,function");
+}
+
+// DOMMatrix, DOMMatrixReadOnly, DOMPoint and the legacy WebKitCSSMatrix
+// (Geometry Interfaces 1): what slider and drag libraries read the computed
+// transform with
+TEST(Geometry, DOMMatrixAndDOMPoint) {
+    Page page(kPage);
+    auto js = [&](const char* code) { return page.eval(code); };
+    EXPECT_EQ(js("new DOMMatrix().toString() + '|' + (WebKitCSSMatrix === DOMMatrix) + '|' + (new DOMMatrix() instanceof DOMMatrixReadOnly)"),
+              "matrix(1, 0, 0, 1, 0, 0)|true|true");
+    EXPECT_EQ(js("new WebKitCSSMatrix('matrix(1, 0, 0, 1, 30, 40)').m41 + ',' + new DOMMatrix('matrix(2, 0, 0, 3, 30, 40)').f"), "30,40");
+    EXPECT_EQ(js("var m = new DOMMatrix('translate(10px, 20px) scale(2)'); [m.a, m.b, m.c, m.d, m.e, m.f, m.is2D, m.isIdentity].join()"),
+              "2,0,0,2,10,20,true,false");
+    EXPECT_EQ(js("new DOMMatrix('none').isIdentity + '|' + new DOMMatrix('').isIdentity"), "true|true");
+    EXPECT_EQ(js("var p = new DOMMatrix().translate(10, 20).scale(2).transformPoint({x: 1, y: 1}); p.x + ',' + p.y + ',' + (p instanceof DOMPoint)"),
+              "12,22,true");
+    EXPECT_EQ(js("var m = new DOMMatrix().rotate(90); [Math.round(m.a), Math.round(m.b), Math.round(m.c), Math.round(m.d)].join()"),
+              "0,1,-1,0");
+    EXPECT_EQ(js("var m = new DOMMatrix([2, 0, 0, 4, 10, 20]).inverse(); [m.a, m.d, m.e, m.f].join()"), "0.5,0.25,-5,-5");
+    EXPECT_EQ(js("var a = new DOMMatrix([1, 0, 0, 1, 5, 0]), b = a.multiply(new DOMMatrix([2, 0, 0, 2, 0, 0]));"
+                 "a.e + '|' + [b.a, b.e].join() + '|' + a.multiplySelf(b).e"),
+              "5|2,5|10");
+    EXPECT_EQ(js("new DOMMatrix('translate3d(1px, 2px, 3px)').toString()"),
+              "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1)");
+    EXPECT_EQ(js("var r = []; [function () { new DOMMatrix('translate(10%)') }, function () { new DOMMatrix([1, 2, 3]) }]"
+                 ".forEach(function (f) { try { f(); r.push('ok') } catch (e) { r.push(e.name) } }); r.join()"),
+              "SyntaxError,TypeError");
+    EXPECT_EQ(js("var m = new DOMMatrix(); m.e = 7; m.m42 = 9; m.m41 + ',' + m.f"), "7,9");
+    EXPECT_EQ(js("var ro = new DOMMatrixReadOnly([1, 0, 0, 1, 3, 4]); typeof ro.translateSelf + '|' + ro.translate(1, 1).e"), "undefined|4");
+    EXPECT_EQ(js("var m = new DOMMatrix([0, 0, 0, 0, 0, 0]).inverse(); isNaN(m.a) + '|' + m.is2D"), "true|false");
+    EXPECT_EQ(js("var m = new DOMMatrix().scale(2, 2, 1, 10, 10); [m.a, m.e, m.f].join()"), "2,-10,-10");
+    EXPECT_EQ(js("var m = DOMMatrix.fromMatrix({a: 2, m42: 5}); m.a + ',' + m.f + ',' + new DOMMatrix().flipX().a"), "2,5,-1");
+    EXPECT_EQ(js("new DOMMatrix().setMatrixValue('scale(2) translateX(5px)').e"), "10");
+    EXPECT_EQ(js("JSON.stringify(new DOMPoint(1, 2).toJSON()) + new DOMPoint(1, 2).matrixTransform(new DOMMatrix().scale(3, 4)).y"),
+              "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}8");
 }
 
 // Per-element reflected attributes live on their own interfaces: a custom
@@ -1918,7 +2113,7 @@ TEST(PlatformShims, SurveyedDomApis) {
         r.push(ft.i.validity.valid, ft.i.validity.customError, ft.i.validationMessage);
         ft.i.setCustomValidity(''); r.push(ft.i.validity.valid, navigator.javaEnabled());
         r.join('|'))JS"),
-              "true|function|false|false||1|a=1|true|false|true|x.mp3|3|hi x|<p id=\"q\">hi <b>x</b></p>|T|<i>b</i>|false|true|bad|true|false");
+              "true|function|false|true||1|a=1|true|false|true|x.mp3|3|hi x|<p id=\"q\">hi <b>x</b></p>|T|<i>b</i>|false|true|bad|true|false");
 }
 
 // Streams, DataView BigInt accessors, blob: URLs and FinalizationRegistry
@@ -2048,6 +2243,137 @@ TEST(HtmlParser, TemplateInHeadKeepsBody) {
     EXPECT_EQ(page.eval("[document.head.children.length, !!document.body, document.body.firstElementChild.id,"
                         " document.head.querySelector('template').content.childNodes.length].join()"),
               "2,true,a,1");
+}
+
+// "Report an exception" (HTML 8.1.4.6): an uncaught exception fires `error`
+// (an ErrorEvent) at the window, for listeners and for window.onerror with
+// its five arguments, and reaches the console unless the page handled it
+namespace {
+size_t consoleCount(const Page& page, const std::string& text) {
+    size_t n = 0;
+    for (const std::string& line : page.console) n += line.find(text) != std::string::npos;
+    return n;
+}
+}  // namespace
+
+TEST(ErrorEvents, AnExceptionInAListenerFiresErrorAtTheWindow) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval(R"JS(
+        var seen = [];
+        window.addEventListener('error', function (e) {
+            seen.push([e.type, e.message, e.error instanceof TypeError, e instanceof ErrorEvent, e.cancelable,
+                       e.target === window, typeof e.filename, typeof e.lineno].join(':'));
+        });
+        window.onerror = function (message, source, line, column, error) {
+            seen.push(['onerror', arguments.length, message, error.message].join(':'));
+        };
+        document.body.addEventListener('ping', function () { throw new TypeError('boom'); });
+        document.body.addEventListener('ping', function () { seen.push('second listener'); });
+        document.body.dispatchEvent(new Event('ping'));
+        seen.join('|');
+    )JS"),
+              "error:Uncaught TypeError: boom:true:true:true:true:string:number|"
+              "onerror:5:Uncaught TypeError: boom:boom|second listener");
+    // Nobody handled it: the console has it too
+    EXPECT_EQ(consoleCount(page, "Uncaught TypeError: boom"), 1u);
+}
+
+TEST(ErrorEvents, AHandledErrorStaysOutOfTheConsole) {
+    Page page(kPage);
+    page.eval("var seen = []; window.onerror = function (m) { seen.push(m); return true; };"
+              "document.body.addEventListener('ping', function () { throw new Error('quiet'); });"
+              "document.body.dispatchEvent(new Event('ping'));");
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught Error: quiet");
+    EXPECT_EQ(consoleCount(page, "quiet"), 0u);
+    // preventDefault() in a listener does the same
+    page.eval("window.onerror = null; window.addEventListener('error', function (e) { seen.push('l'); e.preventDefault(); });"
+              "document.body.dispatchEvent(new Event('ping'));");
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught Error: quiet,l");
+    EXPECT_EQ(consoleCount(page, "quiet"), 0u);
+}
+
+TEST(ErrorEvents, TimersAndScriptsReportTheirExceptionsToo) {
+    Page page(kPage);
+    page.eval("var seen = []; window.addEventListener('error', function (e) { seen.push(e.message + '/' + e.error.name); });"
+              "setTimeout(function () { throw new RangeError('late'); }, 0);");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught RangeError: late/RangeError");
+    // A script that throws at its top level
+    ScriptResult r = page.script->evaluate("throw new SyntaxError('top');", "test.js");
+    EXPECT_FALSE(r.success);
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught RangeError: late/RangeError,Uncaught SyntaxError: top/SyntaxError");
+    // and a promise job
+    page.eval("queueMicrotask(function () { throw new Error('job'); });");
+    EXPECT_EQ(page.eval("seen[2]"), "Uncaught Error: job/Error");
+}
+
+TEST(ErrorEvents, AnErrorHandlerThatThrowsIsNotReportedToItself) {
+    Page page(kPage);
+    page.eval("var calls = 0; window.onerror = function () { calls++; throw new Error('handler failed'); };"
+              "document.body.addEventListener('ping', function () { throw new Error('first'); });"
+              "document.body.dispatchEvent(new Event('ping'));");
+    EXPECT_EQ(page.eval("calls"), "1");
+    EXPECT_EQ(consoleCount(page, "handler failed"), 1u);
+    EXPECT_EQ(consoleCount(page, "Uncaught Error: first"), 1u);
+}
+
+// Unhandled promise rejections (HTML 8.1.4.7): unhandledrejection at the
+// window with the promise and its reason; canceling it keeps the console quiet
+TEST(ErrorEvents, UnhandledRejectionsFireAtTheWindow) {
+    Page page(kPage);
+    page.eval(R"JS(
+        var seen = [];
+        window.addEventListener('unhandledrejection', function (e) {
+            seen.push([e.type, e.reason.message, e.promise instanceof Promise, e instanceof PromiseRejectionEvent,
+                       e.cancelable].join(':'));
+            Promise.resolve().then(function () { seen.push('job of the listener'); });
+            if (e.reason.message === 'quiet') e.preventDefault();
+        });
+        Promise.reject(new Error('quiet'));
+        Promise.reject(new Error('caught')).catch(function () {});
+        new Promise(function (resolve, reject) { reject(new Error('loud')); });
+    )JS");
+    EXPECT_EQ(page.eval("seen.join('|')"),
+              "unhandledrejection:quiet:true:true:true|unhandledrejection:loud:true:true:true|"
+              "job of the listener|job of the listener");
+    EXPECT_EQ(consoleCount(page, "quiet"), 0u);
+    EXPECT_EQ(consoleCount(page, "caught"), 0u);
+    EXPECT_EQ(consoleCount(page, "Uncaught (in promise) Error: loud"), 1u);
+    // onunhandledrejection is called with the event
+    page.eval("window.onunhandledrejection = function (e) { seen.push('on:' + e.reason); e.preventDefault(); };"
+              "Promise.reject('plain');");
+    EXPECT_EQ(page.eval("seen.indexOf('on:plain') >= 0"), "true");
+    EXPECT_EQ(consoleCount(page, "plain"), 0u);
+}
+
+TEST(Observers, IntersectionObserverRootMarginReadsBackAsFourValues) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var f = function () {};"
+                        "[new IntersectionObserver(f).rootMargin, new IntersectionObserver(f, { rootMargin: '4000px 0px' }).rootMargin,"
+                        " new IntersectionObserver(f, { rootMargin: '10% 5px 2px' }).rootMargin].join('|')"),
+              "0px 0px 0px 0px|4000px 0px 4000px 0px|10% 5px 2px 5px");
+}
+
+// template.innerHTML is parsed "in template" (HTML 13.2.6.4.18): table rows,
+// cells and options stand on their own, as template libraries (lit) write them
+TEST(HtmlParser, TemplateInnerHtmlKeepsRowsCellsAndOptions) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval(R"JS(
+        var r = [], t = document.createElement('template');
+        t.innerHTML = '<tr><td>x</td></tr><!--c-->';
+        r.push(t.content.firstChild.nodeName, t.content.childNodes.length, t.innerHTML, t.childNodes.length);
+        t.innerHTML = '<td>cell</td><td>two</td>';
+        r.push(t.content.children.length, t.content.firstChild.nodeName);
+        t.innerHTML = '<option>a</option><div>plain</div>text';
+        r.push(t.content.childNodes.length, t.content.firstChild.nodeName, t.content.lastChild.nodeValue);
+        // a cloned row goes into a table as it is
+        t.innerHTML = '<tr><td>1</td><td>2</td></tr>';
+        var table = document.createElement('table'), body = table.appendChild(document.createElement('tbody'));
+        body.appendChild(t.content.cloneNode(true));
+        r.push(table.querySelectorAll('tbody > tr').length, table.querySelectorAll('tr > td').length);
+        r.join('|');
+    )JS"),
+              "TR|2|<tr><td>x</td></tr><!--c-->|0|2|TD|3|OPTION|text|1|2");
 }
 
 
@@ -2487,4 +2813,68 @@ TEST(DomBindings, NoscriptIsTextWhereScriptsRunAndElementsWhereTheyDoNot) {
     Page live(kPage);
     EXPECT_EQ(live.eval("var d = document.createElement('div'); d.innerHTML = '<noscript><img src=a></noscript>';"
                         "d.querySelectorAll('img').length + d.innerHTML"), "0<noscript><img src=a></noscript>");
+}
+
+// Icon markup as libraries write it (lucide, heroicons): "/>" closes an SVG
+// element, and SVG's names keep their case in the DOM, in selectors and in
+// what is serialized
+TEST(DomBindings, SvgContentIsSvgElementsWithSvgNames) {
+    Page page("<html><body><svg id=s viewBox='0 0 24 24'><path id=a d='M0 0'/><circle id=b r=1 />"
+              "<linearGradient id=lg gradientUnits=userSpaceOnUse><stop offset=0 /></linearGradient>"
+              "<foreignObject id=fo><div id=h>x</div></foreignObject></svg><p id=after>t</p></body></html>");
+    page.eval("var $ = function (id) { return document.getElementById(id); }; var s = $('s'), lg = $('lg');");
+    EXPECT_EQ(page.eval("[s.children.length, $('a').parentNode === s, $('b').parentNode === s, $('a').childNodes.length,"
+                        " $('after').parentNode === document.body].join('|')"),
+              "4|true|true|0|true");
+    EXPECT_EQ(page.eval("[s.getAttribute('viewBox'), s.getAttribute('viewbox'), s.hasAttribute('viewBox'), s.tagName, s.nodeName,"
+                        " lg.tagName, lg.localName, lg.nodeName, lg.getAttribute('gradientUnits'), lg.namespaceURI,"
+                        " $('h').tagName, $('h').namespaceURI].map(String).join('|')"),
+              "0 0 24 24|null|true|svg|svg|linearGradient|linearGradient|linearGradient|userSpaceOnUse|"
+              "http://www.w3.org/2000/svg|DIV|http://www.w3.org/1999/xhtml");
+    EXPECT_EQ(page.eval("[document.querySelector('svg[viewBox]') === s, document.querySelector('linearGradient') === lg,"
+                        " document.querySelectorAll('svg > *').length, s.getElementsByTagName('linearGradient').length,"
+                        " s.innerHTML.indexOf('<path id=\"a\" d=\"M0 0\"></path><circle '), s.outerHTML.indexOf('<svg id=\"s\" viewBox=\"0 0 24 24\">')]"
+                        ".join('|')"),
+              "true|true|4|1|0|0");
+}
+
+// innerHTML of an SVG element is SVG content (lit and React set it on icons);
+// createElementNS and setAttribute keep the case they are given
+TEST(DomBindings, SvgInnerHtmlAndCreatedElements) {
+    Page page("<html><body><svg id=s></svg><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval("var s = document.getElementById('s');"
+                        "s.innerHTML = '<path d=\"M0 0\"/><circle r=\"2\"/><clipPath id=\"c\"><rect/></clipPath>';"
+                        "[s.children.length, s.firstChild.childNodes.length, s.lastChild.tagName, s.lastChild.namespaceURI,"
+                        " s.lastChild.children.length].join('|')"),
+              "3|0|clipPath|http://www.w3.org/2000/svg|1");
+    EXPECT_EQ(page.eval("var d = document.getElementById('d');"
+                        "d.innerHTML = '<svg viewBox=\"0 0 1 1\"><path/><path/></svg><b>x</b>';"
+                        "[d.children.length, d.firstChild.children.length, d.firstChild.getAttribute('viewBox'), d.lastChild.tagName].join('|')"),
+              "2|2|0 0 1 1|B");
+    EXPECT_EQ(page.eval("var ns = 'http://www.w3.org/2000/svg', e = document.createElementNS(ns, 'svg');"
+                        "e.setAttribute('viewBox', '0 0 2 2'); var g = document.createElementNS(ns, 'linearGradient'); e.appendChild(g);"
+                        "[e.outerHTML, e.getAttribute('viewBox'), e.hasAttribute('viewbox'), g.tagName,"
+                        " e.cloneNode(true).firstChild.localName].join('|')"),
+              "<svg viewBox=\"0 0 2 2\"><linearGradient></linearGradient></svg>|0 0 2 2|false|linearGradient|linearGradient");
+    // An HTML element's names are still lowercased
+    EXPECT_EQ(page.eval("d.setAttribute('DATA-Kind', 'x'); [d.getAttribute('data-kind'), d.hasAttribute('DATA-KIND'), d.tagName].join('|')"),
+              "x|true|DIV");
+}
+
+// DOMParser with image/svg+xml gives an SVG document: its root is the <svg>
+// (icon loaders import doc.documentElement into the page)
+TEST(DomBindings, DomParserMakesAnSvgDocument) {
+    Page page("<html><body><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval("var doc = new DOMParser().parseFromString('<?xml version=\"1.0\"?>"
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">"
+                        "<path d=\"M1 1\"/><circle r=\"3\"/></svg>', 'image/svg+xml');"
+                        "var root = doc.documentElement, copy = document.importNode(root, true);"
+                        "document.getElementById('d').appendChild(copy);"
+                        "[root.tagName, root.namespaceURI, root.children.length, root.getAttribute('viewBox'),"
+                        " doc.querySelector('circle').parentNode === root, copy.parentNode.id, copy.children.length,"
+                        " copy.getAttribute('width'), copy.ownerDocument === document].join('|')"),
+              "svg|http://www.w3.org/2000/svg|2|0 0 24 24|true|d|2|24|true");
+    EXPECT_EQ(page.eval("[new DOMParser().parseFromString('<p>x</p>', 'text/html').documentElement.tagName,"
+                        " new DOMParser().parseFromString('', 'image/svg+xml').documentElement.tagName.toLowerCase()].join('|')"),
+              "HTML|parsererror");
 }

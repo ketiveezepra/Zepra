@@ -109,4 +109,11 @@ Value IteratorBuiltin::makeListIterator(std::vector<Value> items, ListIteratorKi
     return Value::object(iterator);
 }
 
+Value IteratorBuiltin::makeLiveIterator(const Value& collection, std::shared_ptr<CollectionCursor> cursor,
+                                        ListIterator::LiveStep step, ListIteratorKind kind) {
+    auto* iterator = new ListIterator(collection, std::move(cursor), std::move(step), kind);
+    if (VM* vm = VM::current()) iterator->setPrototype(IteratorPrototype::of(*vm)->listPrototype(kind));
+    return Value::object(iterator);
+}
+
 } // namespace Zepra::Builtins

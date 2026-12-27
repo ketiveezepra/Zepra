@@ -8,7 +8,9 @@
  * A box's x/y are its border-box origin relative to its parent box's, and
  * paintBox puts the root box at the page origin minus the scroll position, so
  * an element's place in the viewport is that origin plus the sum of the
- * offsets down to its box.
+ * offsets down to its box. A position: fixed box is placed in the viewport
+ * instead (its x/y are viewport coordinates and scrolling does not move it),
+ * and a position: sticky box is moved as paintBox moves it.
  *
  * An element owns the boxes built for it (domElement) that are not inside
  * another box of its own: its principal box, or the text runs of an element
@@ -51,7 +53,7 @@ float documentHeight(const PageLayout& page);
 class LayoutGeometryIndex {
 public:
     void build(const PageLayout& page);
-    void clear() { boxes_.clear(); containers_.clear(); }
+    void clear() { boxes_.clear(); containers_.clear(); stickies_.clear(); }
 
     /// The element's boxes in viewport coordinates at the page's scroll
     /// position; `withScrollSize` also measures its content (a walk of its subtree)
@@ -72,15 +74,37 @@ private:
         int container;  ///< innermost scroll container around the box (containers_), -1: none
         bool transformed = false;  ///< the box or an ancestor has a transform:
         Affine matrix;             ///< where its root-relative points appear (scrolling aside)
+        /// In a position: fixed box (or the box itself): x/y are viewport
+        /// coordinates, and the page's scroll position does not move it
+        bool fixed = false;
+        int sticky = -1;  ///< innermost position: sticky box around it or itself (stickies_), -1: none
     };
     struct Container {
         const LayoutBox* box;
         int parent;  ///< the scroll container around this one, -1: none
+        float x = 0, y = 0;  ///< border-box origin, as Placed's
+        bool fixed = false;
+        int sticky = -1;     ///< the sticky box around the container, -1: none
     };
+    /// A position: sticky box: paintBox moves it (and its content) from its
+    /// in-flow place by an amount that depends on the scroll positions
+    struct Sticky {
+        const LayoutBox* box;
+        const LayoutBox* parent;
+        float parentX = 0, parentY = 0;  ///< the parent's border-box origin, as Placed's
+        int container = -1;              ///< its scrollport (containers_), -1: the viewport
+        int outer = -1;                  ///< the sticky box around its parent, -1: none
+        bool fixed = false;
+    };
+    struct Shift { float x = 0, y = 0; };
     std::unordered_map<const Zepra::WebCore::DOMElement*, std::vector<Placed>> boxes_;
     std::vector<Container> containers_;
+    std::vector<Sticky> stickies_;
 
     ScrollOffset scrollAround(int container) const;
+    /// How far the sticky box `sticky`, with the sticky boxes around it, is
+    /// moved at the page's and the containers' scroll positions
+    Shift stickyShift(const PageLayout& page, int sticky) const;
 };
 
 /**

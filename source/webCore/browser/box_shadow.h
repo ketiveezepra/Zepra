@@ -29,8 +29,9 @@ struct BoxShadow {
 
 /// The shadows of a box-shadow value, first (topmost) first. A shadow
 /// without a colour takes `currentColor` (0xRRGGBB). "none" and unreadable
-/// values give none.
-std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor);
+/// values give none. Lengths take any unit and the math functions (calc(),
+/// min(), max(), clamp()); em is `fontSize` px, vw/vh the layout viewport.
+std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor, float fontSize = 16.0f);
 
 /// The box a shadow belongs to: its border box and border widths
 struct ShadowBox {

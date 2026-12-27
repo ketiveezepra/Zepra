@@ -211,6 +211,15 @@ public:
     /// between jobs) does not count against the timeout
     void excludeTime(std::chrono::steady_clock::duration paused) { startTime_ += paused; }
 
+    /// A new run under the same limits: the clock, the instruction count and
+    /// the memory baseline start again. For the host's event loop: a
+    /// microtask checkpoint is not charged for the task before it.
+    void restart() {
+        startTime_ = std::chrono::steady_clock::now();
+        instructionCount_ = 0;
+        if (limits_.maxMemoryGrowthBytes) startResidentBytes_ = processResidentBytes();
+    }
+
     auto elapsedTime() const {
         return std::chrono::steady_clock::now() - startTime_;
     }

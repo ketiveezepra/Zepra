@@ -87,6 +87,7 @@ PromiseCapability newCapability(VM& vm, const Value& constructor) {
         slots->second = info.argument(1);
         return Value::undefined();
     }, 2));
+    executor->setMethod();   // built-in functions made at run time are not constructors (10.3)
     capability.promise = vm.construct(static_cast<Function*>(constructor.asObject()), {Value::object(executor)});
     if (!isCallable(slots->first) || !isCallable(slots->second)) {
         throw JSError("TypeError", "Promise resolve or reject function is not callable");
@@ -105,6 +106,7 @@ Value capabilityFunction(const PromiseCapability& capability, bool resolve) {
         else promise->reject(info.argument(0));
         return Value::undefined();
     }, 1));
+    fn->setMethod();
     fn->retain(promise);
     return Value::object(fn);
 }
@@ -192,6 +194,7 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
             if (--state->remaining == 0) finish(vm);
             return Value::undefined();
         }, 1));
+        fn->setMethod();
         fn->retain(state);
         fn->retain(aggregate);
         for (const Value* v : {&capability.promise, &capability.resolve, &capability.reject}) fn->retain(*v);
@@ -236,7 +239,11 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
         capability.doReject(thrown);
         return capability.promise;
     }
-    if (kind != Combinator::Race && --state->remaining == 0) finish(vm);
+    if (kind != Combinator::Race && --state->remaining == 0) {
+        // The capability's own resolve may throw: that rejects the promise
+        // (27.2.4.1 step 8, IfAbruptRejectPromise)
+        if (!catchAsValue(&vm, [&] { finish(vm); }, thrown)) capability.doReject(thrown);
+    }
     return capability.promise;
 }
 
@@ -277,6 +284,7 @@ Object* PromiseBuiltin::createPromisePrototype() {
             Value promise = promiseResolve(vm, constructor, result);
             const Value value = inner.argument(0);
             auto* valueThunk = Runtime::collectable(new Function("", [value](const FunctionCallInfo&) -> Value { return value; }, 0));
+            valueThunk->setMethod();
             valueThunk->retain(value);
             return invoke(vm, promise, "then", {Value::object(valueThunk)});
         }, 1));
@@ -288,10 +296,12 @@ Object* PromiseBuiltin::createPromisePrototype() {
             auto* thrower = Runtime::collectable(new Function("", [reason](const FunctionCallInfo&) -> Value {
                 throw ThrownException(reason);
             }, 0));
+            thrower->setMethod();
             thrower->retain(reason);
             return invoke(vm, promise, "then", {Value::object(thrower)});
         }, 1));
         for (Function* fn : {thenFinally, catchFinally}) {
+            fn->setMethod();
             fn->retain(constructor);
             fn->retain(onFinally);
         }
@@ -306,7 +316,8 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
     auto* constructor = Zepra::Runtime::retaining(new Function("Promise", [prototype](const FunctionCallInfo& info) -> Value {
         // `new Promise()` arrives with a fresh object inheriting from Promise.prototype
         const Value self = info.thisValue();
-        if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
+        if (!self.isObject() || !inheritsFrom(self.asObject(), prototype) ||
+            dynamic_cast<Promise*>(self.asObject())) {   // Promise.call(aPromise, ...) is not `new`
             throw JSError("TypeError", "Promise constructor cannot be invoked without 'new'");
         }
         const Value executor = info.argument(0);

@@ -363,6 +363,7 @@ constexpr size_t kMaxUseNodes = 16384;
 
 struct UseExpansion {
     const std::unordered_map<std::string, const Node*>& ids;
+    float viewportWidth = 0, viewportHeight = 0;   // the root's user space (0: not known)
     size_t copied = 0;                // nodes copied so far
     std::vector<std::string> path;    // ids of the elements being expanded into (ancestors and targets)
 };
@@ -375,6 +376,19 @@ size_t countNodes(const Node& node, size_t limit) {
         n += countNodes(child, limit - n);
     }
     return n;
+}
+
+// The width or height of a <use> of a <symbol>: a number, a percentage of
+// the viewport, or all of the viewport when it is not given (`fallback`
+// when the viewport is not known)
+float useSize(const std::string* value, float viewport, float fallback) {
+    const float all = viewport > 0 ? viewport : fallback;
+    if (!value || value->empty()) return all;
+    char* end = nullptr;
+    const float v = std::strtof(value->c_str(), &end);
+    if (end == value->c_str() || v <= 0) return all;
+    if (*end == '%') return viewport > 0 ? viewport * v / 100.0f : fallback;
+    return v;
 }
 
 // <use> -> <g transform="... translate(x y)"> + copy of the referenced element.
@@ -425,7 +439,10 @@ bool expandUses(Node& node, UseExpansion& state, int depth) {
             copy.removeAttr("id");
             float vb[4];
             if ((copy.name == "symbol" || copy.name == "svg") && parseViewBox(copy.attr("viewBox"), vb)) {
-                float w = number(child.attr("width"), vb[2]), h = number(child.attr("height"), vb[3]);
+                // Without a size the <use> of a <symbol> is 100% of the
+                // viewport (SVG 2 §5.6): an icon from a sprite fills its <svg>
+                float w = useSize(child.attr("width"), state.viewportWidth, vb[2]);
+                float h = useSize(child.attr("height"), state.viewportHeight, vb[3]);
                 float s = std::min(w / vb[2], h / vb[3]);
                 float tx = (w - vb[2] * s) / 2 - vb[0] * s, ty = (h - vb[3] * s) / 2 - vb[1] * s;
                 transform += " translate(" + fmt(tx) + " " + fmt(ty) + ") scale(" + fmt(s) + ")";
@@ -578,10 +595,28 @@ std::string prepare(const std::string& svg, const Options& options) {
     collectStyleText(*root, css);
     if (!css.empty()) applyCss(*root, parseCss(css));
 
+    // An inline <svg> (SvgInline::serialize marks it) without a viewBox: a
+    // user unit is a CSS px of its box, whatever its width and height
+    // attributes say, since CSS may have sized the box (<svg class="icon">
+    // <use href="#sprite-icon"/></svg> with .icon { width: 1rem })
+    float rootBox[4];
+    const bool hasViewBox = parseViewBox(root->attr("viewBox"), rootBox);
+    if (!hasViewBox && options.viewportWidth > 0 && options.viewportHeight > 0 && root->attr("data-zepra-inline")) {
+        root->setAttr("width", fmt(options.viewportWidth));
+        root->setAttr("height", fmt(options.viewportHeight));
+    }
+    root->removeAttr("data-zepra-inline");
+
     std::unordered_map<std::string, const Node*> ids;
     indexIds(*root, ids);
     Node expanded = *root;  // copies resolve against the unexpanded tree
     UseExpansion uses{ids};
+    if (hasViewBox) {
+        uses.viewportWidth = rootBox[2];
+        uses.viewportHeight = rootBox[3];
+    } else {
+        sizeOf(*root, uses.viewportWidth, uses.viewportHeight);
+    }
     if (!expandUses(expanded, uses, 0)) return "";   // too many copies: not drawn
     dropUnpainted(expanded);
     if (options.whiteIsCurrentColor) whiteToCurrentColor(expanded);

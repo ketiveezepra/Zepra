@@ -8,6 +8,7 @@
 #include "builtins/error.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "runtime/execution/vm.hpp"
+#include "runtime/objects/object_operations.hpp"
 
 namespace Zepra::Builtins {
 
@@ -22,6 +23,17 @@ namespace {
 Value member(const Value& object, const std::string& name) {
     if (VM* vm = VM::current()) return vm->getMember(object, name);
     return object.asObject()->get(name);
+}
+
+// ToString (ECMA-262 7.1.17): an object through its own toString/valueOf, and
+// a Symbol is a TypeError
+std::string textOf(const Value& value) {
+    Value primitive = value;
+    if (Runtime::Ops::isObject(value)) {
+        if (VM* vm = VM::current()) primitive = vm->toPrimitiveValue(value, true);
+    }
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return primitive.toString();
 }
 
 std::string stackHeader(const Value& error) {
@@ -54,9 +66,10 @@ Object* errorTarget(const Value& self, Object* prototype, const std::string& nam
 }
 
 void initialiseError(Object* target, const Value& message, const Value& options) {
-    if (!message.isUndefined()) defineHidden(target, "message", makeString(message.toString()));
-    if (options.isObject() && options.asObject()->has("cause")) {
-        defineHidden(target, "cause", options.asObject()->get("cause"));
+    if (!message.isUndefined()) defineHidden(target, "message", makeString(textOf(message)));
+    // InstallErrorCause (20.5.8.1): HasProperty, then Get (it may be a getter)
+    if (Runtime::Ops::isObject(options) && Runtime::Ops::hasProperty(options.asObject(), "cause")) {
+        defineHidden(target, "cause", member(options, "cause"));
     }
     defineHidden(target, "stack",
                  makeString(stackHeader(Value::object(target)) + "\n" + currentStackTrace()));
@@ -74,10 +87,11 @@ Object* ErrorBuiltin::createErrorPrototype() {
         if (!self.isObject()) {
             throw JSError("TypeError", "Error.prototype.toString requires that 'this' be an Object");
         }
+        // 20.5.3.4: name is read and converted before message is read
         const Value name = member(self, "name");
+        const std::string nameText = name.isUndefined() ? "Error" : textOf(name);
         const Value message = member(self, "message");
-        const std::string nameText = name.isUndefined() ? "Error" : name.toString();
-        const std::string messageText = message.isUndefined() ? "" : message.toString();
+        const std::string messageText = message.isUndefined() ? "" : textOf(message);
         if (nameText.empty()) return makeString(messageText);
         if (messageText.empty()) return makeString(nameText);
         return makeString(nameText + ": " + messageText);
@@ -101,6 +115,12 @@ Function* ErrorBuiltin::createConstructor(const std::string& name, Object* proto
         defineHidden(prototype, "name", makeString(name));
         defineHidden(prototype, "message", makeString(""));
     } else {
+        // Error.isError(value) (20.5.2.1): whether it is an Error object, by
+        // what it is and not by its prototype chain
+        defineMethod(constructor, "isError", [](const FunctionCallInfo& info) -> Value {
+            const Value value = info.argument(0);
+            return Value::boolean(Runtime::Ops::isObject(value) && dynamic_cast<Error*>(value.asObject()) != nullptr);
+        }, 1);
         defineMethod(constructor, "captureStackTrace", [](const FunctionCallInfo& info) -> Value {
             if (!info.argument(0).isObject()) {
                 throw JSError("TypeError", "Error.captureStackTrace requires an object");
@@ -119,14 +139,19 @@ Function* ErrorBuiltin::createAggregateErrorConstructor(Object* prototype, Funct
         Object* target = errorTarget(info.thisValue(), prototype, "AggregateError");
         initialiseError(target, info.argument(1), info.argument(2));
 
+        // 20.5.7.1.1 step 5: IterableToList(errors), after the message and
+        // the cause; a value that is not iterable is a TypeError
         std::vector<Value> errors;
         const Value list = info.argument(0);
-        if (list.isObject()) {
+        if (VM* vm = VM::current()) {
+            vm->forOf(list, [&](const Value& error) {
+                errors.push_back(error);
+                return true;
+            });
+        } else if (list.isObject()) {
             Object* source = list.asObject();
-            const double length = member(list, "length").toNumber();
+            const double length = source->get("length").toNumber();
             for (uint32_t i = 0; i < length && i < (1u << 24); ++i) errors.push_back(source->get(i));
-        } else if (!list.isUndefined()) {
-            throw JSError("TypeError", "AggregateError requires an iterable of errors");
         }
         defineHidden(target, "errors", Value::object(Runtime::collectable(new Runtime::Array(std::move(errors)))));
         return Value::object(target);

@@ -29,6 +29,9 @@ namespace SvgRaster {
 struct Options {
     uint32_t currentColor = 0x000000;  // 0xRRGGBB, the value of currentColor at the root
     bool whiteIsCurrentColor = false;  // browser icons: white paint takes the tint
+    // The content box of an inline <svg> in CSS px (0: an image, which has
+    // only its own size). Without a viewBox its user units are these px.
+    float viewportWidth = 0, viewportHeight = 0;
 };
 
 // The document rewritten for nanosvg (exposed for tests)

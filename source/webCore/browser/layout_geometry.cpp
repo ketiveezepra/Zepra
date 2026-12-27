@@ -28,6 +28,7 @@ float documentHeight(const PageLayout& page) {
 void LayoutGeometryIndex::build(const PageLayout& page) {
     boxes_.clear();
     containers_.clear();
+    stickies_.clear();
     if (!page.root) return;
     // layoutBlock puts the root at its margin (body's), and paintBox draws it there
     const float rootX = page.root->x, rootY = page.root->y;
@@ -40,22 +41,45 @@ void LayoutGeometryIndex::build(const PageLayout& page) {
         int container;  // innermost scroll container around the box
         bool transformed;
         Affine matrix;  // the transforms of its ancestors
+        const LayoutBox* parent;
+        float parentX, parentY;
+        bool fixed;  // inside a position: fixed box
+        int sticky;  // innermost position: sticky box around it
     };
     std::vector<Item> stack;
     const DOMElement* rootOwner = page.body ? page.body : page.root->domElement;
     // Children pushed in reverse so the walk keeps tree order
     auto pushChildren = [&](const LayoutBox& box, float x, float y, const DOMElement* owner, int container,
-                            bool transformed, const Affine& matrix) {
+                            bool transformed, const Affine& matrix, bool fixed, int sticky) {
         for (auto it = box.children.rbegin(); it != box.children.rend(); ++it) {
-            stack.push_back({&*it, x + it->x, y + it->y, owner, container, transformed, matrix});
+            stack.push_back({&*it, x + it->x, y + it->y, owner, container, transformed, matrix, &box, x, y, fixed,
+                             sticky});
         }
     };
-    pushChildren(*page.root, rootX, rootY, rootOwner, -1, false, Affine());
+    pushChildren(*page.root, rootX, rootY, rootOwner, -1, false, Affine(), false, -1);
     while (!stack.empty()) {
         Item item = stack.back();
         stack.pop_back();
         const LayoutBox& box = *item.box;
         if (box.type == LayoutType::None) continue;
+        if (box.positionType == 3) {
+            // position: fixed (CSS Positioned Layout 3 §2.1): its containing
+            // block is the viewport. layoutPositioned left its x/y in
+            // viewport coordinates, and paintBox draws it there whatever its
+            // ancestors' places, scroll positions and clips are. (One held
+            // by a transformed ancestor was made absolute by layout.)
+            item.x = box.x;
+            item.y = box.y;
+            item.container = -1;
+            item.transformed = false;
+            item.matrix = Affine();
+            item.fixed = true;
+            item.sticky = -1;
+        } else if (box.positionType == 4 && item.parent) {
+            stickies_.push_back({item.box, item.parent, item.parentX, item.parentY, item.container, item.sticky,
+                                 item.fixed});
+            item.sticky = (int)stickies_.size() - 1;
+        }
         // A transform moves where the box and its content appear (CSS
         // Transforms 1 §6: getBoundingClientRect is of the transformed box)
         Affine own;
@@ -68,15 +92,82 @@ void LayoutGeometryIndex::build(const PageLayout& page) {
             Placed placed{item.box, item.x, item.y, item.container};
             placed.transformed = item.transformed;
             placed.matrix = item.matrix;
+            placed.fixed = item.fixed;
+            placed.sticky = item.sticky;
             boxes_[owner].push_back(placed);
         }
         int inner = item.container;
         if (isScrollContainer(box)) {
-            containers_.push_back({item.box, item.container});
+            containers_.push_back({item.box, item.container, item.x, item.y, item.fixed, item.sticky});
             inner = (int)containers_.size() - 1;
         }
-        pushChildren(box, item.x, item.y, owner, inner, item.transformed, item.matrix);
+        pushChildren(box, item.x, item.y, owner, inner, item.transformed, item.matrix, item.fixed, item.sticky);
     }
+}
+
+// The same rule as paintBox's (layout_engine.cpp, stickyShift): the box stays
+// `top`/`bottom`/`left`/`right` inside its scrollport without leaving its
+// parent's content box (CSS Positioned Layout 3 §3.4), so scripts read the
+// box where it is painted.
+LayoutGeometryIndex::Shift LayoutGeometryIndex::stickyShift(const PageLayout& page, int sticky) const {
+    Shift total;
+    if (sticky < 0) return total;
+    // Outermost first: an outer sticky box carries the inner ones with it
+    std::vector<int> chain;
+    for (int s = sticky; s >= 0; s = stickies_[(size_t)s].outer) chain.push_back(s);
+    std::unordered_map<int, Shift> done;  // the total shift of each box of the chain
+    auto shiftOf = [&](int s) { return s < 0 ? Shift{} : done[s]; };
+    const float vpW = layoutViewportWidth(), vpH = layoutViewportHeight();
+    auto given = [](const LayoutLength& l) { return l.isSet() && !l.isAuto(); };
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        const Sticky& st = stickies_[(size_t)*it];
+        const LayoutBox& child = *st.box;
+        const LayoutBox& parent = *st.parent;
+        const Shift outer = shiftOf(st.outer);
+        const float baseX = st.fixed ? 0 : page.originX - page.scrollX;
+        const float baseY = st.fixed ? 0 : page.originY - page.scrollY;
+        const ScrollOffset around = scrollAround(st.container);
+        const float parentX = baseX + st.parentX - around.x + outer.x;
+        const float parentY = baseY + st.parentY - around.y + outer.y;
+        // The scrollport: the nearest scroll container's padding box, or the viewport
+        float x0 = 0, y0 = 0, x1 = page.viewportWidth, y1 = page.viewportHeight;
+        if (st.container >= 0) {
+            const Container& c = containers_[(size_t)st.container];
+            const ScrollOffset outside = scrollAround(c.parent);
+            // A container inside the chain moves with the sticky box around it
+            const Shift moved = shiftOf(c.sticky);
+            x0 = (c.fixed ? 0 : page.originX - page.scrollX) + c.x - outside.x + moved.x + c.box->borderLeft;
+            y0 = (c.fixed ? 0 : page.originY - page.scrollY) + c.y - outside.y + moved.y + c.box->borderTop;
+            x1 = x0 + std::max(0.0f, c.box->width - c.box->borderLeft - c.box->borderRight);
+            y1 = y0 + std::max(0.0f, c.box->height - c.box->borderTop - c.box->borderBottom);
+        }
+        float parentW = parent.width, parentH = parent.height;
+        if (isScrollContainer(parent)) scrollableSize(parent, parentW, parentH);
+        const float cbLeft = parentX + parent.borderLeft + parent.paddingLeft;
+        const float cbTop = parentY + parent.borderTop + parent.paddingTop;
+        const float cbRight = parentX + parentW - parent.borderRight - parent.paddingRight;
+        const float cbBottom = parentY + parentH - parent.borderBottom - parent.paddingBottom;
+        const float x = parentX + child.x, y = parentY + child.y;
+        float dx = 0, dy = 0;
+        if (given(child.cssTop)) {
+            float want = y0 + child.cssTop.resolve(y1 - y0, child.fontSize, vpW, vpH) - y;
+            if (want > 0) dy = std::max(0.0f, std::min(want, cbBottom - child.marginBottom - (y + child.height)));
+        }
+        if (dy == 0 && given(child.cssBottom)) {
+            float want = y1 - child.cssBottom.resolve(y1 - y0, child.fontSize, vpW, vpH) - (y + child.height);
+            if (want < 0) dy = std::min(0.0f, std::max(want, cbTop + child.marginTop - y));
+        }
+        if (given(child.cssLeft)) {
+            float want = x0 + child.cssLeft.resolve(x1 - x0, child.fontSize, vpW, vpH) - x;
+            if (want > 0) dx = std::max(0.0f, std::min(want, cbRight - child.marginRight - (x + child.width)));
+        }
+        if (dx == 0 && given(child.cssRight)) {
+            float want = x1 - child.cssRight.resolve(x1 - x0, child.fontSize, vpW, vpH) - (x + child.width);
+            if (want < 0) dx = std::min(0.0f, std::max(want, cbLeft + child.marginLeft - x));
+        }
+        done[*it] = {outer.x + dx, outer.y + dy};
+    }
+    return done[sticky];
 }
 
 ScrollOffset LayoutGeometryIndex::scrollAround(int container) const {
@@ -114,13 +205,24 @@ ElementGeometry LayoutGeometryIndex::geometryOf(const PageLayout& page, const DO
     auto found = boxes_.find(element);
     if (found == boxes_.end() || found->second.empty()) return g;
 
-    const float left = page.originX - page.scrollX, top = page.originY - page.scrollY;
     g.hasBox = true;
     for (const Placed& p : found->second) {
         ScrollOffset s = scrollAround(p.container);
+        // A fixed box and its content are placed in the viewport: the page's
+        // origin and scroll position do not move them
+        const float left = p.fixed ? 0 : page.originX - page.scrollX;
+        const float top = p.fixed ? 0 : page.originY - page.scrollY;
+        const Shift stuck = stickyShift(page, p.sticky);
         auto add = [&](float x, float y, float w, float h) {
-            if (p.transformed) p.matrix.mapRect(x, y, w, h);
-            g.rects.push_back({left + x - s.x, top + y - s.y, w, h});
+            if (p.transformed) {
+                // (the rects before this one were not transformed: they are their own layout rects)
+                if (g.layoutRects.empty()) g.layoutRects = g.rects;
+                g.layoutRects.push_back({left + x - s.x + stuck.x, top + y - s.y + stuck.y, w, h});
+                p.matrix.mapRect(x, y, w, h);
+            } else if (!g.layoutRects.empty()) {
+                g.layoutRects.push_back({left + x - s.x + stuck.x, top + y - s.y + stuck.y, w, h});
+            }
+            g.rects.push_back({left + x - s.x + stuck.x, top + y - s.y + stuck.y, w, h});
         };
         // An inline box has a rectangle on each line (CSSOM View §6)
         if (p.box->fragments.empty()) add(p.x, p.y, p.box->width, p.box->height);

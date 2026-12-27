@@ -565,6 +565,38 @@ private:
     };
 
     std::unique_ptr<HoleMarks> holes_;  // few arrays have any
+
+public:
+    // A mapped arguments object (ECMA-262 10.4.4): while the call that made it
+    // runs, each of its first elements and the parameter it stands for change
+    // together. `frame` names that call (VMCallFrame::serial); the VM writes
+    // both sides (OP_SET_PARAMETER, VM::setElement).
+    void mapArguments(uint64_t frame, size_t count) {
+        if (!frame || !count) return;
+        argumentsMap_ = std::make_unique<ArgumentsMap>();
+        argumentsMap_->frame = frame;
+        argumentsMap_->mapped = count >= 64 ? ~uint64_t(0) : (uint64_t(1) << count) - 1;
+    }
+    /// The call whose parameters element `index` follows, 0 when it follows none
+    uint64_t mappedArgumentFrame(size_t index) const {
+        if (!argumentsMap_ || index >= 64 || !(argumentsMap_->mapped >> index & 1)) return 0;
+        return argumentsMap_->frame;
+    }
+    /// The element goes its own way from now on (it was deleted, or
+    /// redefined as an accessor or as read-only)
+    void unmapArgument(size_t index) {
+        if (argumentsMap_ && index < 64) argumentsMap_->mapped &= ~(uint64_t(1) << index);
+    }
+    /// The parameter that element `index` stands for takes `value`, while the
+    /// call that made this arguments object still runs. (vm.cpp)
+    void writeMappedParameter(size_t index, const Value& value) const;
+
+private:
+    struct ArgumentsMap {
+        uint64_t frame = 0;
+        uint64_t mapped = 0;   // bit i: element i follows parameter i (the first 64 only)
+    };
+    std::unique_ptr<ArgumentsMap> argumentsMap_;  // only an arguments object of a sloppy function
 };
 
 /**

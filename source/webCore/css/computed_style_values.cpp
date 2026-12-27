@@ -284,8 +284,22 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     add("border-right-color", colorStr(s.borderRightColor));
     add("border-bottom-color", colorStr(s.borderBottomColor));
     add("border-left-color", colorStr(s.borderLeftColor));
-    add("border-radius", s.borderTopLeftRadiusPercent > 0 ? formatComputedNumber(s.borderTopLeftRadiusPercent) + "%"
-                                                           : formatComputedNumber(s.borderTopLeftRadius) + "px");
+    {
+        // Each corner, and the shorthand: one value when they are alike,
+        // else all four (top-left, top-right, bottom-right, bottom-left)
+        auto corner = [](float px, float percent) {
+            return percent > 0 ? formatComputedNumber(percent) + "%" : formatComputedNumber(px) + "px";
+        };
+        const std::string tl = corner(s.borderTopLeftRadius, s.borderTopLeftRadiusPercent);
+        const std::string tr = corner(s.borderTopRightRadius, s.borderTopRightRadiusPercent);
+        const std::string br = corner(s.borderBottomRightRadius, s.borderBottomRightRadiusPercent);
+        const std::string bl = corner(s.borderBottomLeftRadius, s.borderBottomLeftRadiusPercent);
+        add("border-radius", tl == tr && tr == br && br == bl ? tl : tl + " " + tr + " " + br + " " + bl);
+        add("border-top-left-radius", tl);
+        add("border-top-right-radius", tr);
+        add("border-bottom-right-radius", br);
+        add("border-bottom-left-radius", bl);
+    }
     add("overflow-x", overflowStr(s.overflowX));
     add("overflow-y", overflowStr(s.overflowY));
     add("top", lengthStr(s.top));
@@ -395,7 +409,73 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
         else if (CSSColor::tryParse(s.fill, color)) add("fill", colorStr(color));
         else add("fill", s.fill);
     }
+    // The other SVG painting properties: their initial values unless declared
+    {
+        static const CSSComputedStyle::SvgPaint kInitial;
+        const CSSComputedStyle::SvgPaint& p = s.svgPaint ? *s.svgPaint : kInitial;
+        // (a number is a length in px, as the resolved value has it)
+        auto px = [](const std::string& v, const char* initial) {
+            if (v.empty()) return std::string(initial);
+            char* end = nullptr;
+            std::strtof(v.c_str(), &end);
+            return *end ? v : v + "px";
+        };
+        std::string stroke = p.stroke.empty() ? "none" : p.stroke;
+        CSSColor color;
+        if (stroke == "currentcolor") stroke = colorStr(s.color);
+        else if (stroke != "none" && stroke.rfind("url(", 0) != 0 && CSSColor::tryParse(stroke, color)) stroke = colorStr(color);
+        add("stroke", stroke);
+        add("stroke-width", px(p.strokeWidth, "1px"));
+        add("stroke-linecap", p.strokeLinecap.empty() ? "butt" : p.strokeLinecap);
+        add("stroke-linejoin", p.strokeLinejoin.empty() ? "miter" : p.strokeLinejoin);
+        add("stroke-miterlimit", p.strokeMiterlimit.empty() ? "4" : p.strokeMiterlimit);
+        add("stroke-dasharray", p.strokeDasharray.empty() ? "none" : p.strokeDasharray);
+        add("stroke-dashoffset", px(p.strokeDashoffset, "0px"));
+        add("fill-opacity", p.fillOpacity.empty() ? "1" : p.fillOpacity);
+        add("stroke-opacity", p.strokeOpacity.empty() ? "1" : p.strokeOpacity);
+        add("fill-rule", p.fillRule.empty() ? "nonzero" : p.fillRule);
+    }
     if (everything || !s.boxShadow.empty()) add("box-shadow", s.boxShadow);
+    // The effects (Filter Effects 1, Compositing 1): the function list as
+    // declared with its white space collapsed (a var() with an empty
+    // fallback leaves only spaces), "none" without one
+    {
+        auto functionList = [](const std::string& value) {
+            std::string out;
+            int depth = 0;
+            bool gap = false;
+            for (char ch : value) {
+                const bool space = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f';
+                if (space && depth == 0) { gap = !out.empty(); continue; }
+                if (gap) out += ' ';
+                gap = false;
+                if (ch == '(') depth++;
+                else if (ch == ')' && depth > 0) depth--;
+                out += ch;
+            }
+            return out.empty() ? std::string("none") : out;
+        };
+        add("filter", functionList(s.filter));
+        add("backdrop-filter", functionList(s.backdropFilter));
+        add("mix-blend-mode", s.mixBlendMode.empty() ? "normal" : s.mixBlendMode);
+    }
+    // background-size, -position and -repeat of the layers, as declared
+    add("background-size", s.backgroundSize.empty() ? "auto" : s.backgroundSize);
+    add("background-position", s.backgroundPosition.empty() ? "0% 0%" : s.backgroundPosition);
+    add("background-repeat", s.backgroundRepeat.empty() ? "repeat" : s.backgroundRepeat);
+    add("background-clip", s.backgroundClipText ? "text" : "border-box");
+    // The outline: its colour is the element's own unless one is declared
+    {
+        const std::string style = s.outlineStyle.empty() ? "none" : s.outlineStyle;
+        const std::string color = colorStr(s.outlineCurrentColor ? s.color : s.outlineColor);
+        // The used width is 0 without a style (CSS UI 4 §3.2)
+        const std::string width = formatComputedNumber(style == "none" ? 0.0f : s.outlineWidth) + "px";
+        add("outline-style", style);
+        add("outline-width", width);
+        add("outline-color", color);
+        add("outline-offset", formatComputedNumber(s.outlineOffset) + "px");
+        add("outline", color + " " + style + " " + width);
+    }
     // transform: its resolved value is the matrix (CSS Transforms 1 §11),
     // percentages taken against an empty box here (DOMBindings resolves
     // them against the element's box); the individual properties as given

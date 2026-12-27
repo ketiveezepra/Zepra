@@ -848,6 +848,11 @@ int main(int argc, char* argv[]) {
     auto* globalObject = new Runtime::GlobalObject(&context);
     globalObject->initialize();
     globalObject->installInto(vm, {"console"});
+    // The global object holds the globals, as in the browser: a top-level
+    // `var` or function is a property of globalThis (ECMA-262 9.1.1.4) and a
+    // property set on globalThis is a global. The REPL's console stays.
+    globalObject->set("console", vm.getGlobal("console"));
+    vm.setGlobalObject(globalObject);
     
     // Check for file argument
     if (argc > 1) {

@@ -365,6 +365,10 @@ public:
     // A percentage top-left radius ("50%"), resolved against the box at
     // paint time (0: the px radius above applies)
     float borderTopLeftRadiusPercent = 0;
+    // The same for the other three corners
+    float borderTopRightRadiusPercent = 0;
+    float borderBottomRightRadiusPercent = 0;
+    float borderBottomLeftRadiusPercent = 0;
 
     // Overflow
     OverflowValue overflowX = OverflowValue::Visible;
@@ -422,6 +426,18 @@ public:
     // =========================================================================
 
     CSSColor color;
+    /// True while no declaration set `color`, here or on an ancestor: it is
+    /// the initial value, CanvasText, which follows the colour scheme
+    bool colorFromScheme = true;
+    /// color-scheme (CSS Color Adjust 1 §2), inherited: the schemes the
+    /// element may be rendered in; 0 is `normal`
+    static constexpr uint8_t kSchemeLight = 1, kSchemeDark = 2;
+    uint8_t colorScheme = 0;
+    /// Whether the element is rendered in a dark scheme: it allows dark and
+    /// either does not allow light or the user prefers dark
+    bool usesDarkScheme(bool userPrefersDark) const {
+        return (colorScheme & kSchemeDark) && (!(colorScheme & kSchemeLight) || userPrefersDark);
+    }
     std::string fontFamily = "sans-serif";
     float fontSize = 16.0f;
     FontWeight fontWeight = FontWeight::Normal;
@@ -507,6 +523,11 @@ public:
     std::string backgroundSize;
     std::string backgroundRepeat = "repeat";
     bool backgroundClipText = false;   // background-clip: text (only under the glyphs)
+    // background-clip and background-origin of the layers (comma lists of
+    // border-box, padding-box, content-box), "" while every layer has the
+    // initial value (border-box, padding-box)
+    std::string backgroundClip;
+    std::string backgroundOrigin;
 
     // mask-image and its layout (CSS Masking 1, one layer; -webkit-mask-*
     // too): the element shows only where the mask image is opaque
@@ -554,8 +575,26 @@ public:
     std::string pointerEvents = "auto";
     /// SVG `fill` as declared (SVG 2 §13.4: a colour, currentcolor, none or
     /// url(#id)); inherited. Empty: nothing declares it (the initial value,
-    /// black). An inline <svg> is painted with it (SvgRaster::withRootFill).
+    /// black). An inline <svg>'s shapes are painted with it (svg_inline.hpp).
     std::string fill;
+    /// The other SVG painting properties (SVG 2 §13), all inherited. Each is
+    /// kept as declared once checked, empty when nothing declares it (its
+    /// initial value: stroke none, stroke-width 1, butt caps, miter joins,
+    /// limit 4, no dashes, opacities 1, fill-rule nonzero). The group is
+    /// shared down the tree until an element declares one of them.
+    struct SvgPaint {
+        std::string stroke;            ///< like fill
+        std::string strokeWidth;       ///< a number, a length or a percentage
+        std::string strokeLinecap;     ///< butt, round, square
+        std::string strokeLinejoin;    ///< miter, round, bevel
+        std::string strokeMiterlimit;  ///< a number
+        std::string strokeDasharray;   ///< none, or lengths and percentages
+        std::string strokeDashoffset;  ///< a number, a length or a percentage
+        std::string fillOpacity;       ///< a number from 0 to 1
+        std::string strokeOpacity;     ///< a number from 0 to 1
+        std::string fillRule;          ///< nonzero, evenodd
+    };
+    std::shared_ptr<const SvgPaint> svgPaint;   ///< null: none of them is declared
     
     // Tailwind/modern CSS properties
     std::string textOverflow;       // ellipsis, clip

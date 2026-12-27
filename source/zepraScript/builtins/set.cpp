@@ -10,6 +10,8 @@
 #include "builtins/collection_fill.hpp"
 #include "builtins/list_iterator.hpp"
 #include "runtime/execution/vm.hpp"
+#include "runtime/objects/object_operations.hpp"
+#include "runtime/objects/symbol.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 
 #include <cmath>
@@ -61,22 +63,44 @@ void SetObject::clear() {
         }
     } else {
         entries_.clear();
+        // An open iterator has nothing left; values added later are ahead of it
+        cursors_.forEach([](size_t& index) { index = 0; });
     }
     index_.clear();
     live_ = 0;
 }
 
+// Drops the dead entries once they outnumber the live ones, unless a forEach
+// is holding positions in entries_. Open iterators move with their entries.
 void SetObject::compact() {
     if (walking_ > 0 || entries_.size() < 32 || live_ * 2 >= entries_.size()) return;
+    const size_t oldSize = entries_.size();
+    // moved[i]: the new index of entry i, or of the next live entry after a dead one
+    std::vector<size_t> moved(oldSize + 1);
     std::vector<Entry> kept;
     kept.reserve(live_);
     index_.clear();
-    for (Entry& entry : entries_) {
+    for (size_t i = 0; i < oldSize; ++i) {
+        Entry& entry = entries_[i];
+        moved[i] = kept.size();
         if (!entry.live) continue;
         index_.emplace(CollectionKey::of(entry.value), kept.size());
         kept.push_back(std::move(entry));
     }
+    moved[oldSize] = kept.size();
     entries_ = std::move(kept);
+    cursors_.forEach([&](size_t& index) { index = moved[std::min(index, oldSize)]; });
+}
+
+bool SetObject::step(CollectionCursor& cursor, Value& out) const {
+    while (cursor.index < entries_.size()) {
+        const Entry& entry = entries_[cursor.index++];
+        if (entry.live) {
+            out = entry.value;
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<Value> SetObject::values() const {
@@ -130,25 +154,35 @@ Runtime::Function* callbackArgument(const Value& value) {
     return static_cast<Runtime::Function*>(value.asObject());
 }
 
-// A Set or any set-like object: a size, has() and keys() (GetSetRecord)
+Runtime::Function* asFunction(const Value& value) { return static_cast<Runtime::Function*>(value.asObject()); }
+
+// A Set or any set-like object: a size, has() and keys() (GetSetRecord, ECMA-262 24.2.1.2)
 struct SetRecord {
     Value object;
     double size = 0;
     Runtime::Function* hasFunction = nullptr;
     Runtime::Function* keysFunction = nullptr;
-    SetObject* native = nullptr;  // fast path when `object` is a real Set
+    // A real Set whose has and keys are the built-in ones is read directly
+    SetObject* native = nullptr;
 
-    explicit SetRecord(const Value& other) : object(other) {
-        if (!other.isObject()) throw JSError("TypeError", "The argument must be set-like, got " + other.toString());
+    SetRecord(const Value& other, const Value& builtinHas, const Value& builtinKeys) : object(other) {
+        if (!Runtime::Ops::isObject(other)) {
+            throw JSError("TypeError", "The argument must be set-like, got " + other.toString());
+        }
         VM& vm = runningVM();
         const double rawSize = vm.getMember(other, "size").toNumber();
         if (std::isnan(rawSize)) throw JSError("TypeError", "The 'size' property must be a number");
         size = std::trunc(rawSize);
         if (size < 0) throw JSError("RangeError", "'" + std::to_string(size) + "' is an invalid size");
-        native = dynamic_cast<SetObject*>(other.asObject());
-        if (!native) {
-            hasFunction = callbackArgument(vm.getMember(other, "has"));
-            keysFunction = callbackArgument(vm.getMember(other, "keys"));
+        const Value has = vm.getMember(other, "has");
+        hasFunction = callbackArgument(has);
+        const Value keys = vm.getMember(other, "keys");
+        keysFunction = callbackArgument(keys);
+        if (auto* set = dynamic_cast<SetObject*>(other.asObject())) {
+            if (builtinHas.isObject() && has.asObject() == builtinHas.asObject() &&
+                builtinKeys.isObject() && keys.asObject() == builtinKeys.asObject()) {
+                native = set;
+            }
         }
     }
 
@@ -156,27 +190,86 @@ struct SetRecord {
         if (native) return native->has(value);
         return runningVM().executeCallback(hasFunction, object, {value}).toBoolean();
     }
+};
 
-    // Calls fn for each key until it returns false
-    void forEachKey(const std::function<bool(const Value&)>& fn) const {
-        if (native) {
-            for (const Value& value : native->values()) {
-                if (!fn(value)) return;
-            }
+// The walk over other.keys(): GetIteratorFromMethod (7.4.4), then one
+// IteratorStepValue per step(). The result of keys() only needs a next().
+class KeyWalk {
+public:
+    explicit KeyWalk(const SetRecord& record) {
+        if (record.native) {
+            native_ = record.native;
+            cursor_ = native_->openCursor();
             return;
         }
         VM& vm = runningVM();
-        vm.forOf(vm.executeCallback(keysFunction, object, {}), fn);
+        iterator_ = vm.executeCallback(record.keysFunction, record.object, {});
+        if (!Runtime::Ops::isObject(iterator_)) throw JSError("TypeError", "The result of keys() is not an object");
+        next_ = vm.getMember(iterator_, "next");
     }
+
+    bool step(Value& out) {
+        if (native_) return native_->step(*cursor_, out);
+        VM& vm = runningVM();
+        if (!Runtime::Ops::isCallable(next_)) throw JSError("TypeError", "The keys() iterator has no next method");
+        const Value result = vm.executeCallback(asFunction(next_), iterator_, {});
+        if (!Runtime::Ops::isObject(result)) throw JSError("TypeError", "Iterator result is not an object");
+        if (vm.getMember(result, "done").toBoolean()) return false;
+        out = vm.getMember(result, "value");
+        return true;
+    }
+
+    // IteratorClose (7.4.11) when the answer is known before the keys end
+    void close() {
+        if (native_) return;
+        VM& vm = runningVM();
+        const Value method = vm.getMember(iterator_, "return");
+        if (method.isUndefined() || method.isNull()) return;
+        if (!Runtime::Ops::isCallable(method)) throw JSError("TypeError", "The iterator's return is not a function");
+        const Value result = vm.executeCallback(asFunction(method), iterator_, {});
+        if (!Runtime::Ops::isObject(result)) throw JSError("TypeError", "Iterator result is not an object");
+    }
+
+private:
+    SetObject* native_ = nullptr;
+    std::shared_ptr<CollectionCursor> cursor_;
+    Value iterator_;
+    Value next_;
 };
 
-SetObject* newSetLike(const SetObject* source) {
-    auto* set = Runtime::collectable(new SetObject());
-    set->setPrototype(source->prototype());
+// Visits the receiver's members as they are at each step: `visit` runs
+// other.has(), which may add to and delete from the receiver. False stops.
+template <typename Visit>
+bool walkMembers(SetObject* self, Visit visit) {
+    const std::shared_ptr<CollectionCursor> cursor = self->openCursor();
+    Value member;
+    while (self->step(*cursor, member)) {
+        if (!visit(member)) return false;
+    }
+    return true;
+}
+
+// The result of a set method is a plain Set (it inherits from %Set.prototype%,
+// whatever the receiver's class), here with a copy of the receiver's members
+SetObject* newResult(Object* prototype, const SetObject* copyOf = nullptr) {
+    auto* set = new SetObject();
+    set->setPrototype(prototype);
+    if (copyOf) {
+        for (const Value& value : copyOf->values()) set->add(value);
+    }
     return set;
 }
 
 } // namespace
+
+Value SetBuiltin::makeIterator(SetObject* set, bool entries) {
+    return IteratorBuiltin::makeLiveIterator(Value::object(set), set->openCursor(),
+        [set, entries](CollectionCursor& cursor, Value& out) {
+            if (!set->step(cursor, out)) return false;
+            if (entries) out = Value::object(new Array(std::vector<Value>{out, out}));
+            return true;
+        }, ListIteratorKind::Set);
+}
 
 Object* SetBuiltin::createSetPrototype() {
     auto* prototype = new Object();
@@ -186,9 +279,9 @@ Object* SetBuiltin::createSetPrototype() {
         return info.thisValue();
     }, 1);
 
-    defineMethod(prototype, "has", [](const FunctionCallInfo& info) -> Value {
+    const Value builtinHas = Value::object(defineMethod(prototype, "has", [](const FunctionCallInfo& info) -> Value {
         return Value::boolean(thisSet(info, "has")->has(info.argument(0)));
-    }, 1);
+    }, 1));
 
     defineMethod(prototype, "delete", [](const FunctionCallInfo& info) -> Value {
         return Value::boolean(thisSet(info, "delete")->deleteValue(info.argument(0)));
@@ -210,17 +303,14 @@ Object* SetBuiltin::createSetPrototype() {
     }, 1);
 
     Function* values = defineMethod(prototype, "values", [](const FunctionCallInfo& info) -> Value {
-        return IteratorBuiltin::makeListIterator(thisSet(info, "values")->values(), ListIteratorKind::Set);
+        return makeIterator(thisSet(info, "values"));
     }, 0);
-    defineHidden(prototype, "keys", Value::object(values));
-    defineHidden(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Value::object(values));
+    const Value builtinKeys = Value::object(values);
+    defineHidden(prototype, "keys", builtinKeys);
+    defineHidden(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), builtinKeys);
 
     defineMethod(prototype, "entries", [](const FunctionCallInfo& info) -> Value {
-        std::vector<Value> items;
-        for (const Value& value : thisSet(info, "entries")->values()) {
-            items.push_back(Value::object(Runtime::collectable(new Array(std::vector<Value>{value, value}))));
-        }
-        return IteratorBuiltin::makeListIterator(std::move(items), ListIteratorKind::Set);
+        return makeIterator(thisSet(info, "entries"), true);
     }, 0);
 
     Runtime::PropertyDescriptor size;
@@ -230,100 +320,102 @@ Object* SetBuiltin::createSetPrototype() {
     size.attributes = Runtime::PropertyAttribute::Configurable;
     prototype->defineProperty("size", size);
 
-    // ---- set algebra (ES2025) ----
+    // ---- set algebra (ES2025, ECMA-262 24.2.4) ----
+    // Each method reads `other` in the order the specification gives (size,
+    // has, keys), walks whichever side it names, and returns a plain Set.
 
-    defineMethod(prototype, "union", [](const FunctionCallInfo& info) -> Value {
-        SetObject* self = thisSet(info, "union");
-        SetRecord other(info.argument(0));
-        SetObject* result = newSetLike(self);
-        for (const Value& value : self->values()) result->add(value);
-        other.forEachKey([&](const Value& key) { result->add(key); return true; });
+    auto method = [&](const char* name, std::function<Value(SetObject*, const SetRecord&, Object*)> body) {
+        Runtime::retaining(defineMethod(prototype, name,
+            [name, body, prototype, builtinHas, builtinKeys](const FunctionCallInfo& info) -> Value {
+                SetObject* self = thisSet(info, name);
+                const SetRecord other(info.argument(0), builtinHas, builtinKeys);
+                return body(self, other, prototype);
+            }, 1), prototype, builtinHas, builtinKeys);
+    };
+
+    method("union", [](SetObject* self, const SetRecord& other, Object* proto) -> Value {
+        KeyWalk keys(other);
+        SetObject* result = newResult(proto, self);
+        Value key;
+        while (keys.step(key)) result->add(key);
         return Value::object(result);
-    }, 1);
+    });
 
-    defineMethod(prototype, "intersection", [](const FunctionCallInfo& info) -> Value {
-        SetObject* self = thisSet(info, "intersection");
-        SetRecord other(info.argument(0));
-        SetObject* result = newSetLike(self);
+    method("intersection", [](SetObject* self, const SetRecord& other, Object* proto) -> Value {
+        SetObject* result = newResult(proto);
         if (static_cast<double>(self->size()) <= other.size) {
-            for (const Value& value : self->values()) {
-                if (other.contains(value)) result->add(value);
-            }
-        } else {
-            other.forEachKey([&](const Value& key) {
-                if (self->has(key)) result->add(key);
+            walkMembers(self, [&](const Value& member) {
+                if (other.contains(member)) result->add(member);
                 return true;
             });
-        }
-        return Value::object(result);
-    }, 1);
-
-    defineMethod(prototype, "difference", [](const FunctionCallInfo& info) -> Value {
-        SetObject* self = thisSet(info, "difference");
-        SetRecord other(info.argument(0));
-        SetObject* result = newSetLike(self);
-        for (const Value& value : self->values()) result->add(value);
-        if (static_cast<double>(self->size()) <= other.size) {
-            for (const Value& value : self->values()) {
-                if (other.contains(value)) result->deleteValue(value);
-            }
         } else {
-            other.forEachKey([&](const Value& key) { result->deleteValue(key); return true; });
+            KeyWalk keys(other);
+            Value key;
+            while (keys.step(key)) {
+                if (self->has(key)) result->add(key);
+            }
         }
         return Value::object(result);
-    }, 1);
+    });
 
-    defineMethod(prototype, "symmetricDifference", [](const FunctionCallInfo& info) -> Value {
-        SetObject* self = thisSet(info, "symmetricDifference");
-        SetRecord other(info.argument(0));
-        SetObject* result = newSetLike(self);
-        for (const Value& value : self->values()) result->add(value);
-        other.forEachKey([&](const Value& key) {
+    method("difference", [](SetObject* self, const SetRecord& other, Object* proto) -> Value {
+        SetObject* result = newResult(proto, self);
+        if (static_cast<double>(self->size()) <= other.size) {
+            walkMembers(self, [&](const Value& member) {
+                if (other.contains(member)) result->deleteValue(member);
+                return true;
+            });
+        } else {
+            KeyWalk keys(other);
+            Value key;
+            while (keys.step(key)) result->deleteValue(key);
+        }
+        return Value::object(result);
+    });
+
+    method("symmetricDifference", [](SetObject* self, const SetRecord& other, Object* proto) -> Value {
+        KeyWalk keys(other);
+        SetObject* result = newResult(proto, self);
+        Value key;
+        while (keys.step(key)) {
             if (self->has(key)) result->deleteValue(key);
             else result->add(key);
-            return true;
-        });
+        }
         return Value::object(result);
-    }, 1);
+    });
 
-    defineMethod(prototype, "isSubsetOf", [](const FunctionCallInfo& info) -> Value {
-        SetObject* self = thisSet(info, "isSubsetOf");
-        SetRecord other(info.argument(0));
+    method("isSubsetOf", [](SetObject* self, const SetRecord& other, Object*) -> Value {
         if (static_cast<double>(self->size()) > other.size) return Value::boolean(false);
-        for (const Value& value : self->values()) {
-            if (!other.contains(value)) return Value::boolean(false);
+        return Value::boolean(walkMembers(self, [&](const Value& member) { return other.contains(member); }));
+    });
+
+    method("isSupersetOf", [](SetObject* self, const SetRecord& other, Object*) -> Value {
+        if (static_cast<double>(self->size()) < other.size) return Value::boolean(false);
+        KeyWalk keys(other);
+        Value key;
+        while (keys.step(key)) {
+            if (!self->has(key)) {
+                keys.close();
+                return Value::boolean(false);
+            }
         }
         return Value::boolean(true);
-    }, 1);
+    });
 
-    defineMethod(prototype, "isSupersetOf", [](const FunctionCallInfo& info) -> Value {
-        SetObject* self = thisSet(info, "isSupersetOf");
-        SetRecord other(info.argument(0));
-        if (static_cast<double>(self->size()) < other.size) return Value::boolean(false);
-        bool all = true;
-        other.forEachKey([&](const Value& key) {
-            if (!self->has(key)) all = false;
-            return all;
-        });
-        return Value::boolean(all);
-    }, 1);
-
-    defineMethod(prototype, "isDisjointFrom", [](const FunctionCallInfo& info) -> Value {
-        SetObject* self = thisSet(info, "isDisjointFrom");
-        SetRecord other(info.argument(0));
-        bool disjoint = true;
+    method("isDisjointFrom", [](SetObject* self, const SetRecord& other, Object*) -> Value {
         if (static_cast<double>(self->size()) <= other.size) {
-            for (const Value& value : self->values()) {
-                if (other.contains(value)) return Value::boolean(false);
-            }
-        } else {
-            other.forEachKey([&](const Value& key) {
-                if (self->has(key)) disjoint = false;
-                return disjoint;
-            });
+            return Value::boolean(walkMembers(self, [&](const Value& member) { return !other.contains(member); }));
         }
-        return Value::boolean(disjoint);
-    }, 1);
+        KeyWalk keys(other);
+        Value key;
+        while (keys.step(key)) {
+            if (self->has(key)) {
+                keys.close();
+                return Value::boolean(false);
+            }
+        }
+        return Value::boolean(true);
+    });
 
     defineConstant(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("Set"));
     return prototype;
@@ -353,12 +445,39 @@ Function* SetBuiltin::createSetConstructor(Object* prototype) {
     }, 0), prototype, builtinAdd);
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
+
+    // get Set[Symbol.species]: the constructor itself (24.2.3.2)
+    Runtime::PropertyDescriptor species;
+    species.getter = Value::object(new Function("get [Symbol.species]",
+        [](const FunctionCallInfo& info) -> Value { return info.thisValue(); }, 0));
+    species.attributes = Runtime::PropertyAttribute::Configurable;
+    constructor->defineProperty(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Species), species);
     return constructor;
 }
 
 // =============================================================================
 // WeakSet
 // =============================================================================
+
+bool WeakSetObject::accepts(const Value& value) {
+    if (value.isSymbol()) return !Runtime::SymbolRegistry::instance().symbolKeyFor(value);
+    return Runtime::Ops::isObject(value);
+}
+
+void WeakSetObject::add(const Value& value) {
+    if (value.isSymbol()) symbolMembers_.insert(value.asSymbol());
+    else add(value.asObject());
+}
+
+bool WeakSetObject::has(const Value& value) const {
+    if (value.isSymbol()) return symbolMembers_.count(value.asSymbol()) != 0;
+    return Runtime::Ops::isObject(value) && has(value.asObject());
+}
+
+bool WeakSetObject::deleteValue(const Value& value) {
+    if (value.isSymbol()) return symbolMembers_.erase(value.asSymbol()) != 0;
+    return Runtime::Ops::isObject(value) && deleteValue(value.asObject());
+}
 
 namespace {
 
@@ -379,19 +498,19 @@ Object* SetBuiltin::createWeakSetPrototype() {
 
     defineMethod(prototype, "add", [](const FunctionCallInfo& info) -> Value {
         WeakSetObject* set = thisWeakSet(info, "add");
-        if (!info.argument(0).isObject()) {
+        if (!WeakSetObject::accepts(info.argument(0))) {
             throw JSError("TypeError", "Invalid value used in weak set");
         }
-        set->add(info.argument(0).asObject());
+        set->add(info.argument(0));
         return info.thisValue();
     }, 1);
     defineMethod(prototype, "has", [](const FunctionCallInfo& info) -> Value {
         WeakSetObject* set = thisWeakSet(info, "has");
-        return Value::boolean(info.argument(0).isObject() && set->has(info.argument(0).asObject()));
+        return Value::boolean(set->has(info.argument(0)));
     }, 1);
     defineMethod(prototype, "delete", [](const FunctionCallInfo& info) -> Value {
         WeakSetObject* set = thisWeakSet(info, "delete");
-        return Value::boolean(info.argument(0).isObject() && set->deleteValue(info.argument(0).asObject()));
+        return Value::boolean(set->deleteValue(info.argument(0)));
     }, 1);
     defineConstant(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("WeakSet"));
     return prototype;
@@ -416,8 +535,8 @@ Function* SetBuiltin::createWeakSetConstructor(Object* prototype) {
                     vm.executeCallback(adder, Value::object(set), {value});
                     return true;
                 }
-                if (!value.isObject()) throw JSError("TypeError", "Invalid value used in weak set");
-                set->add(value.asObject());
+                if (!WeakSetObject::accepts(value)) throw JSError("TypeError", "Invalid value used in weak set");
+                set->add(value);
                 return true;
             });
         }

@@ -82,6 +82,8 @@ bool Value::toBoolean() const {
 }
 
 double Value::toNumber() const {
+    // ToNumber (ECMA-262 7.1.4): a Symbol has no numeric value
+    if (isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a number");
     switch (type()) {
         case ValueType::Undefined:
             return std::nan("");
@@ -384,7 +386,13 @@ Value Value::power(const Value& left, const Value& right) {
             throw JSError("RangeError", "Maximum BigInt size exceeded");
         return makeBigInt(base.pow(exponent));
     }
-    return Value::number(std::pow(left.toNumber(), right.toNumber()));
+    // Number::exponentiate (6.1.6.1.3) differs from C's pow: a NaN exponent
+    // gives NaN (also for base 1), and so does (+-1) ** (+-Infinity)
+    const double base = left.toNumber();
+    const double exponent = right.toNumber();
+    if (std::isnan(exponent)) return Value::number(std::nan(""));
+    if (std::isinf(exponent) && std::fabs(base) == 1.0) return Value::number(std::nan(""));
+    return Value::number(std::pow(base, exponent));
 }
 
 namespace {

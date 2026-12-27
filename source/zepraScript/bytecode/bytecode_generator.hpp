@@ -17,6 +17,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <memory>
 
 namespace Zepra::Runtime {
@@ -89,6 +90,11 @@ public:
     /// it decoded by it, since a flushed chunk's address may be used again
     uint32_t debugId() const;
 
+    /// Top-level code of an eval: the vars and functions it declares can be
+    /// deleted again (EvalDeclarationInstantiation), a script's cannot
+    bool isEvalCode() const { return evalCode_; }
+    void setEvalCode(bool on) { evalCode_ = on; }
+
     // Debug
     void disassemble(const std::string& name) const;
     size_t disassembleInstruction(size_t offset) const;
@@ -108,6 +114,7 @@ private:
     std::vector<std::pair<uint32_t, std::string>> calleeNames_;   // by code offset, ascending
     DebugTable debug_;
     mutable uint32_t debugId_ = 0;
+    bool evalCode_ = false;
 
     // Constant de-duplication
     std::unordered_map<std::string, size_t> stringConstants_;
@@ -133,7 +140,15 @@ struct Local {
     bool reserved = false;  // Created before its declaration runs (let, const, classes)
     bool initialized = true;  // Its declaration ran before any code compiled from here on
                               // (false: uses are checked, OP_GET_LOCAL_CHECKED)
+    bool isFunctionName = false;  // With isConst: a named function expression's own name. An
+                                  // assignment to it does nothing in sloppy code and is a
+                                  // TypeError in strict code (ECMA-262 9.1.1.1.5)
 };
+
+/// What an assignment to a captured variable does (CompilerState::immutableUpvalue)
+inline constexpr uint8_t kMutable = 0;
+inline constexpr uint8_t kImmutableConst = 1;          // a const: a TypeError
+inline constexpr uint8_t kImmutableFunctionName = 2;   // Local::isFunctionName
 
 /**
  * @brief Upvalue info (captured variable)
@@ -163,6 +178,8 @@ struct LazyFunction {
     std::shared_ptr<const std::string> sourceName;
     std::vector<std::string> upvalues;           // the closure's upvalues, by name, in order
     std::vector<uint16_t> checkedUpvalues;       // CompilerState::checkedUpvalues
+    std::vector<uint16_t> constUpvalues;         // CompilerState::constUpvalues
+    std::vector<uint16_t> nameUpvalues;          // CompilerState::nameUpvalues
     std::string name;                            // a method's name; a function's own
     uint32_t lineOffset = 0;
     uint32_t entryLine = 0, entryColumn = 0;     // the compiler's position as it began it
@@ -170,6 +187,7 @@ struct LazyFunction {
     uint16_t arity = 0;
     uint16_t parameterSlots = 0;                 // its frame layout
     bool hasRest = false, hasArgumentsSlot = false, usesArguments = false, yieldsAfterParameters = false;
+    bool sloppyArguments = false;                // FrameLayout::sloppyArguments
     Kind kind = Kind::Expression;
     bool strict = false;                         // the code around it is strict
     bool isAsync = false;
@@ -254,6 +272,16 @@ struct CompilerState {
     bool checksUpvalue(int index) const {
         return std::binary_search(checkedUpvalues.begin(), checkedUpvalues.end(), static_cast<uint16_t>(index));
     }
+    // The upvalues, ascending, that capture a const, and those that capture
+    // a named function expression's own name: what an assignment to one does
+    std::vector<uint16_t> constUpvalues;
+    std::vector<uint16_t> nameUpvalues;
+    uint8_t immutableUpvalue(int index) const {
+        const auto position = static_cast<uint16_t>(index);
+        if (std::binary_search(constUpvalues.begin(), constUpvalues.end(), position)) return kImmutableConst;
+        if (std::binary_search(nameUpvalues.begin(), nameUpvalues.end(), position)) return kImmutableFunctionName;
+        return kMutable;
+    }
     std::vector<std::shared_ptr<const LazyFunction>> deferredChildren;   // LazyFunction::children
     // A lazily compiled function's own state: what it captures, by name, in
     // its upvalue order (it has no enclosing state)
@@ -291,7 +319,11 @@ struct CompilerState {
     std::string functionName;
     bool isMethod = false;
     bool isScript = false;           // Top level: var and function bindings are globals
+    int topLevelDepth = 0;           // Script: the scope depth of its top-level statements (1 in eval code)
+    bool localVars = false;          // Script: strict eval code, whose vars and functions are its own locals
     bool usesArguments = false;      // The body reads `arguments`
+    int mappedParameters = 0;        // Sloppy function, simple parameter list: how many parameters its
+                                     // arguments object follows (slots 1..n; ECMA-262 10.4.4)
     std::vector<JumpContext> jumps;  // break/continue targets; never cross a function
     size_t tryDepth = 0;             // Try blocks open at the current point
     // finally blocks of the try statements being compiled, outermost first:
@@ -306,6 +338,48 @@ struct CompilerState {
     std::vector<std::string> pendingLabels;
     int completionSlot = -1;         // Script only: slot holding the completion value so far
     bool strict = false;             // Strict mode code ("use strict", class bodies)
+    // The constructor a derived class declares: its `this` is not bound until
+    // super() returns. The hidden local " super called" says whether it has;
+    // arrow functions in the constructor reach it as an upvalue.
+    bool derivedConstructor = false;
+    // Code compiled from here on runs after super() returned: the statement
+    // `super(...);` of the constructor's own statement list was compiled
+    bool thisInitialized = false;
+    const Frontend::Statement* superStatement = nullptr;   // that statement
+    // Annex B.3.3: the function declarations in blocks of this sloppy function
+    // or script that are a var of it as well. Evaluating one copies the
+    // block's function to that var.
+    std::unordered_set<const Frontend::FunctionDecl*> blockFunctions;
+    // The with statements open at the current point, outermost first: the
+    // hidden local holding each one's scope object
+    struct WithScope {
+        int slot = 0;
+        std::string name;
+    };
+    std::vector<WithScope> withs;
+
+    // Direct eval (ECMA-262 19.2.1.1). A sloppy function that calls eval by
+    // name keeps a scope object in a hidden local, registered in `withs`
+    // like a with object: the vars eval code adds to the function are its
+    // properties, and names the function does not declare ask it first.
+    bool usesDirectEval = false;     // eval(...) is written in this function's own code
+    int evalScopeSlot = -1;          // The scope object's slot, when the function has one
+    bool inParameters = false;       // Compiling the parameter list: eval there may not redeclare a parameter
+    // The code of a direct eval, compiled as a function of its own whose
+    // enclosing state stands for the code around the call
+    bool isEvalCode = false;
+    char evalVarMode = 'N';          // Where its vars go: 'G' global, 'F' the scope object evalVarScope, 'N' its own locals
+    std::string evalVarScope;
+    // That stand-in state: the with and scope objects around the call,
+    // innermost first, and for each variable there how many of them are
+    // inside its declaration (names it does not list ask all of them)
+    struct EvalScope {
+        std::vector<WithScope> withs;
+        std::unordered_map<std::string, size_t> withCounts;
+        std::unordered_set<std::string> callerVars;   // names the calling function binds itself (var, parameter)
+        std::unordered_set<std::string> lexical;      // names a var of the eval code may not redeclare
+    };
+    const EvalScope* evalScope = nullptr;
 };
 
 /**
@@ -339,6 +413,18 @@ public:
      */
     void setSource(const std::string& name, uint32_t firstLine = 1);
 
+    /// The code of a direct eval, as a function the caller makes a closure
+    /// of and calls. `scope` is the description OP_DIRECT_EVAL carries of the
+    /// variables at the call; `captures` gets what the closure captures, as
+    /// OP_CLOSURE would read it in the calling function. Null with errors().
+    Runtime::Function* compileDirectEval(const Frontend::Program* program, const std::string& scope,
+                                         std::vector<Upvalue>& captures);
+
+    /// The next compile() is of eval code, not of a script: its let, const
+    /// and class names are its own, strict code keeps its vars and functions
+    /// to itself too, and what it declares globally can be deleted
+    void setEvalCode(bool on) { evalCode_ = on; }
+
     /// Collects the lines a breakpoint can stop on, of every function the
     /// next compile meets (a function deferred to its first call too)
     void collectBreakableLines(std::vector<uint32_t>* lines) { breakableLines_ = lines; }
@@ -359,6 +445,7 @@ private:
     void compileIfStatement(const Frontend::IfStmt* stmt);
     void compileWhileStatement(const Frontend::WhileStmt* stmt);
     void compileDoWhileStatement(const Frontend::DoWhileStmt* stmt);
+    void compileWithStatement(const Frontend::WithStmt* stmt);
     void compileForStatement(const Frontend::ForStmt* stmt);
     void compileReturnStatement(const Frontend::ReturnStmt* stmt);
     void compileBreakStatement(const Frontend::BreakStmt* stmt);
@@ -386,6 +473,38 @@ private:
     void compileExpression(const Frontend::Expression* expr);
     void compileLiteral(const Frontend::LiteralExpr* expr);
     void compileIdentifier(const Frontend::IdentifierExpr* expr);
+    /// Reads a name as declared bindings give it, asking no with object
+    void emitLoadVariable(const std::string& name);
+
+    // with (object) { ... } (ECMA-262 14.11, 9.1.1.2). The scope object is a
+    // hidden local. A name used in the body, or in a function made there,
+    // asks each with object entered since the name's own declaration,
+    // innermost first, before it is taken as a variable.
+    int withDepth_ = 0;   // with statements open here, counting those around the function being compiled
+    /// [] -> [base]: the innermost with object that has `name`, undefined when
+    /// none does. False, and nothing emitted, where no with object can.
+    bool emitWithBase(const std::string& name);
+    /// [base] -> [base, value]: the property of the base, or the variable
+    void emitWithValue(const std::string& name);
+    /// [base, value] -> [value]: stored to the base's property, or to the variable
+    void emitWithStore(const std::string& name, bool wasRead);
+    /// [value] -> [value], or [] past the jump it returns when a with object
+    /// took the value (SIZE_MAX, and nothing emitted, where none can): the
+    /// caller's own store follows, then the jump is patched
+    size_t emitWithLateStore(const std::string& name);
+
+    // A derived constructor's `this` (CompilerState::derivedConstructor).
+    // The constructor whose `this` the code being compiled sees, or null
+    CompilerState* derivedConstructorInScope() const;
+    /// Before a use of `this`: a ReferenceError unless super() has returned
+    void emitThisCheck();
+    bool suppressThisCheck_ = false;   // while super(...) itself takes the object being built
+
+    // The parameters a default value may not read yet: its own and those
+    // after it (ECMA-262 10.2.11: parameters are initialized left to right)
+    const std::vector<Frontend::FunctionParam>* uninitializedParams_ = nullptr;
+    size_t firstUninitializedParam_ = 0;
+    CompilerState* uninitializedParamsOf_ = nullptr;
     void compileArrayExpression(const Frontend::ArrayExpr* expr);
     void compileObjectExpression(const Frontend::ObjectExpr* expr);
     void compileBinaryExpression(const Frontend::BinaryExpr* expr);
@@ -456,6 +575,8 @@ private:
         LazyFunction::Kind lazyKind = LazyFunction::Kind::Expression;
         bool arrowUsesSuper = false;
         bool skipped = false;   // a placeholder: compiled from its record (lazyChildren_)
+        // The constructor a derived class declares (CompilerState::derivedConstructor)
+        bool derivedConstructor = false;
     };
     static FunctionSource sourceOf(const Frontend::ASTNode* node, LazyFunction::Kind kind, const std::string& name);
     bool canCompileAgain(const FunctionSource& source) const;
@@ -484,6 +605,14 @@ private:
     /// Loads a hidden local of the module function (or undefined outside one)
     void emitHiddenLoad(const std::string& name);
     int classDepth_ = 0;  // > 0 while compiling a class: its code is strict
+    bool evalCode_ = false;  // setEvalCode()
+    bool forceEvalScope_ = false;   // The next compileFunction gives the function a scope object for eval's vars
+    /// [callee, args...] -> [result]: OP_DIRECT_EVAL with the description of
+    /// the variables in scope here
+    void emitDirectEval(size_t argCount);
+    /// Eval code only. [value] -> []: stored in the var `name` of the scope
+    /// the eval code's vars belong to
+    void emitEvalVarStore(const std::string& name, bool blockFunction);
     // Leaves the constructor. `slot` is the local the class's name is bound
     // to afterwards, if any
     void compileClass(const Frontend::ClassDecl* decl, int slot = -1);
@@ -507,6 +636,18 @@ private:
     void hoistFunctionDeclarations(const std::vector<Frontend::StmtPtr>& statements);
     void collectVarNames(const Frontend::Statement* stmt, std::vector<std::string>& names);
     void collectPatternNames(const Frontend::Expression* pattern, std::vector<std::string>& names);
+    // Annex B.3.3: finds the function declarations in blocks, `if` branches
+    // and switch clauses that `var name` could replace without an early
+    // error. `blocked` holds the let/const/class/function names of the
+    // scopes around the statement being looked at.
+    void collectBlockFunctions(const Frontend::Statement* stmt, std::vector<std::string>& blocked,
+                               std::vector<const Frontend::FunctionDecl*>& found);
+    void collectBlockFunctionsOf(const std::vector<const Frontend::Statement*>& statements, bool isBlock,
+                                 std::vector<std::string>& blocked,
+                                 std::vector<const Frontend::FunctionDecl*>& found);
+    void emitBlockFunctionVar(const Frontend::FunctionDecl* decl);
+    // `if (x) function f() {}` (Annex B.3.4): the declaration in a block of its own
+    void compileBranch(const Frontend::Statement* stmt);
 
     // Bindings. The value to bind is on top of the stack.
     enum class BindingKind { Var, Let, Const, Assign };
@@ -517,6 +658,7 @@ private:
     void emitDefaultValue(const Frontend::Expression* defaultValue,
                           const Frontend::Expression* target = nullptr);
     void emitVarStore(const std::string& name);
+    void emitPlainVarStore(const std::string& name);
     void emitLexicalBinding(const std::string& name, bool isConst);
     // Leaves the value on the stack. `wasRead`: the code just read the
     // variable (x += 1), which checked that it is initialized
@@ -569,7 +711,8 @@ private:
     int resolveLocal(const std::string& name);
     int resolveUpvalue(const std::string& name);
     int resolveUpvalueIn(CompilerState* state, const std::string& name);
-    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name, bool checked);
+    int addUpvalue(CompilerState* state, uint16_t index, bool isLocal, const std::string& name, bool checked,
+                   uint8_t immutable);
     void addLocal(const std::string& name, bool isConst = false);
     int addTemporary(const char* name);
     void declareVariable(const std::string& name, bool isConst = false);

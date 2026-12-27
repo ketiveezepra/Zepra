@@ -75,7 +75,8 @@ std::string NumberBuiltin::toLocaleString(double value, const Value& options) {
 }
 
 Object* NumberBuiltin::createNumberPrototype() {
-    auto* prototype = new Object();
+    // Number.prototype is itself a Number object whose value is +0 (ECMA-262 21.1.3)
+    Object* prototype = new NumberObject(0.0);
 
     defineMethod(prototype, "toString", [](const FunctionCallInfo& info) -> Value {
         const double number = thisNumber(info, "toString");

@@ -11,6 +11,7 @@
 #include "builtins/regexp.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/number_conversion.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/objects/string_utf16.hpp"
 
@@ -141,11 +142,18 @@ std::string mapCase(const std::string& text, bool upper) {
 // ToString: strings and wrappers directly, other objects through valueOf/toString
 std::string toText(const Value& value) {
     if (value.isString()) return value.asString()->value();
-    if (value.isObject()) {
-        if (auto* wrapper = dynamic_cast<String*>(value.asObject())) return wrapper->value();
-        if (VM* vm = VM::current()) return vm->toPrimitiveValue(value, true).toString();
+    // ToString (ECMA-262 7.1.17): an object through ToPrimitive (its own
+    // toString may be replaced, also on a String wrapper); a Symbol throws
+    Value primitive = value;
+    if (value.isObject() && !value.isBigInt()) {
+        if (VM* vm = VM::current()) {
+            primitive = vm->toPrimitiveValue(value, true);
+        } else if (auto* wrapper = dynamic_cast<String*>(value.asObject())) {
+            return wrapper->value();
+        }
     }
-    return value.toString();
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return primitive.toString();
 }
 
 std::string thisString(const FunctionCallInfo& info, const char* method) {
@@ -476,6 +484,16 @@ Value searchImpl(const FunctionCallInfo& info) {
     return delegateToRegExp(info, "search", Runtime::WellKnownSymbols::Search, nullptr);
 }
 
+// IsRegExp (ECMA-262 7.2.8): the Symbol.match property decides when it is set
+bool isRegExpArgument(const Value& value) {
+    if (!isObjectValue(value)) return false;
+    if (VM* vm = VM::current()) {
+        const Value matcher = vm->getMember(value, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Match));
+        if (!matcher.isUndefined()) return matcher.toBoolean();
+    }
+    return asRegExp(value) != nullptr;
+}
+
 [[noreturn]] void regExpNotAllowed(const char* method) {
     throw JSError("TypeError", std::string("First argument to String.prototype.") + method +
                                " must not be a regular expression");
@@ -560,15 +578,17 @@ int collate(const std::string& a, const std::string& b) {
 Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
     auto* prototype = new Runtime::Object();
 
-    defineMethod(prototype, "toString", [](const FunctionCallInfo& info) -> Value {
-        const Value self = info.thisValue();
-        if (self.isString()) return self;
-        if (self.isObject()) {
-            if (auto* wrapper = dynamic_cast<String*>(self.asObject())) return makeString(wrapper->value());
-        }
-        throw JSError("TypeError", "String.prototype.toString requires that 'this' be a String");
-    }, 0);
-    prototype->defineProperty("valueOf", *prototype->getOwnPropertyDescriptor("toString"));
+    // thisStringValue (22.1.3): a string, or a String wrapper object
+    for (const char* name : {"toString", "valueOf"}) {
+        defineMethod(prototype, name, [name](const FunctionCallInfo& info) -> Value {
+            const Value self = info.thisValue();
+            if (self.isString()) return self;
+            if (self.isObject()) {
+                if (auto* wrapper = dynamic_cast<String*>(self.asObject())) return makeString(wrapper->value());
+            }
+            throw JSError("TypeError", std::string("String.prototype.") + name + " requires that 'this' be a String");
+        }, 0);
+    }
 
     defineMethod(prototype, "charAt", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "charAt");
@@ -613,7 +633,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
 
     defineMethod(prototype, "includes", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "includes");
-        if (asRegExp(info.argument(0))) regExpNotAllowed("includes");
+        if (isRegExpArgument(info.argument(0))) regExpNotAllowed("includes");
         const std::string needle = toText(info.argument(0));
         return Value::boolean(text.find(needle, clampPosition(info.argument(1), text.length(), 0)) != std::string::npos);
     }, 1);
@@ -636,7 +656,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
 
     defineMethod(prototype, "startsWith", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "startsWith");
-        if (asRegExp(info.argument(0))) regExpNotAllowed("startsWith");
+        if (isRegExpArgument(info.argument(0))) regExpNotAllowed("startsWith");
         const std::string needle = toText(info.argument(0));
         const size_t from = clampPosition(info.argument(1), text.length(), 0);
         const size_t units = text.unitLength(needle);
@@ -646,7 +666,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
 
     defineMethod(prototype, "endsWith", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "endsWith");
-        if (asRegExp(info.argument(0))) regExpNotAllowed("endsWith");
+        if (isRegExpArgument(info.argument(0))) regExpNotAllowed("endsWith");
         const std::string needle = toText(info.argument(0));
         const size_t end = clampPosition(info.argument(1), text.length(), text.length());
         const size_t units = text.unitLength(needle);
@@ -703,6 +723,26 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
         return Value::boolean(true);
     }, 0);
 
+    // 22.1.3.31: each lone surrogate becomes U+FFFD
+    defineMethod(prototype, "toWellFormed", [](const FunctionCallInfo& info) -> Value {
+        ThisText text(info, "toWellFormed");
+        if (text->isAscii()) return makeString(text.bytes());
+        const std::u16string& units = text->utf16();
+        std::string out;
+        out.reserve(text.bytes().size());
+        for (size_t i = 0; i < units.size(); ++i) {
+            uint32_t code = units[i];
+            if (Utf16::isLeadSurrogate(code) && i + 1 < units.size() && Utf16::isTrailSurrogate(units[i + 1])) {
+                code = 0x10000 + ((code - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+                ++i;
+            } else if (Utf16::isLeadSurrogate(code) || Utf16::isTrailSurrogate(code)) {
+                code = 0xFFFD;
+            }
+            appendCodePoint(out, code);
+        }
+        return makeString(out);
+    }, 0);
+
     defineMethod(prototype, "toLowerCase", [](const FunctionCallInfo& info) -> Value {
         return makeString(mapCase(thisString(info, "toLowerCase"), false));
     }, 0);
@@ -728,8 +768,8 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
     defineHidden(prototype, "trimLeft", Value::object(trimStart));
     defineHidden(prototype, "trimRight", Value::object(trimEnd));
 
-    defineMethod(prototype, "padStart", [](const FunctionCallInfo& info) -> Value { return padImpl(info, true); }, 2);
-    defineMethod(prototype, "padEnd", [](const FunctionCallInfo& info) -> Value { return padImpl(info, false); }, 2);
+    defineMethod(prototype, "padStart", [](const FunctionCallInfo& info) -> Value { return padImpl(info, true); }, 1);
+    defineMethod(prototype, "padEnd", [](const FunctionCallInfo& info) -> Value { return padImpl(info, false); }, 1);
 
     defineMethod(prototype, "repeat", [](const FunctionCallInfo& info) -> Value {
         const std::string text = thisString(info, "repeat");
@@ -808,14 +848,15 @@ void StringBuiltin::installStatics(Runtime::Function* constructor) {
 
     defineMethod(constructor, "raw", [](const FunctionCallInfo& info) -> Value {
         VM* vm = VM::current();
-        const Value strings = info.argument(0);
-        if (!strings.isObject()) throw JSError("TypeError", "Cannot convert undefined or null to object");
-        const Value raw = vm ? vm->getMember(strings, "raw") : strings.asObject()->get("raw");
-        if (!raw.isObject()) throw JSError("TypeError", "Cannot convert undefined or null to object");
-        const double length = (vm ? vm->getMember(raw, "length") : raw.asObject()->get("length")).toNumber();
+        // 22.1.2.4: ToObject on the template and on its `raw`, ToLength of the
+        // length, and each piece read with [[Get]] (it may be a getter)
+        if (!vm) throw JSError("TypeError", "String.raw called outside a running script");
+        const Value strings = Runtime::Ops::toObject(info.argument(0));
+        const Value raw = Runtime::Ops::toObject(vm->getMember(strings, "raw"));
+        const double length = integerOf(vm->getMember(raw, "length"));
         std::string out;
         for (uint32_t i = 0; i < length && i < (1u << 24); i++) {
-            out += toText(raw.asObject()->get(i));
+            out += toText(vm->getMember(raw, std::to_string(i)));
             if (i + 1 < length && i + 1 < info.argumentCount()) out += toText(info.argument(i + 1));
         }
         return makeString(out);

@@ -72,7 +72,10 @@ public:
     Value infinity() const { return Value::number(std::numeric_limits<double>::infinity()); }
     
     // Compiles and runs source text in the global scope (Function, eval)
-    static Value evaluateSourceText(const std::string& source, const char* what, const std::string& name);
+    /// `evalCode`: the source is eval code (its let/const/class names are its
+    /// own, what it declares globally can be deleted), not a script
+    static Value evaluateSourceText(const std::string& source, const char* what, const std::string& name,
+                                    bool evalCode = false);
 
 private:
     /// Makes every member of the standard library non-enumerable

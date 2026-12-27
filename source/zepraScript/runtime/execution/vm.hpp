@@ -30,6 +30,7 @@ namespace Zepra::Runtime {
 // Forward declarations
 class Context;
 class Object;
+class Array;
 class Function;
 class RuntimeUpvalue;
 class ResourceMonitor;
@@ -89,6 +90,7 @@ struct VMCallFrame {
     const Bytecode::BytecodeChunk* savedChunk = nullptr;  // Caller's chunk for iterative calls
     size_t callerIP = 0;       // Where the caller was in savedChunk (also across a native boundary)
     Object* newTarget = nullptr;  // new.target, null unless 'new' or super() made the call
+    uint64_t serial = 0;       // Names this call for its mapped arguments object (0: has none)
 
     // A constructor: a non-object return yields 'this'
     bool isConstruct() const { return newTarget != nullptr; }
@@ -233,15 +235,33 @@ public:
     void keepDuringJob(const Value& value) {
         if (value.isObject()) keptDuringJob_.insert(value.asObject());
     }
+    /// The parameter slot that element `index` of a mapped arguments object
+    /// stands for, null once the call that made the object is over or the
+    /// element left the map (ECMA-262 10.4.4)
+    Value* mappedParameter(const Array* arguments, size_t index);
     bool hasPendingJobs() const { return !jobs_.empty(); }
-    /// Drops queued jobs and pending rejections (a run stopped by its limits)
+    /// Drops queued jobs and pending rejections (a page being closed or held,
+    /// a run that was terminated from outside or ran out of memory)
     void discardJobs() { jobs_.clear(); keptDuringJob_.clear(); pendingRejections_.clear(); }
+
+    /// The run that just ended was stopped because it ran past its time or
+    /// instruction limit (not terminated from outside, not out of memory). Like a slow
+    /// script the user interrupts in other browsers, that ends the one task:
+    /// the jobs it had queued and the page's later tasks still run.
+    bool stoppedByRunLimit() const;
 
     /**
      * @brief Microtask checkpoint: runs queued jobs, and the jobs they queue,
      * until none are left, then reports rejections nobody handled. Does
      * nothing while script code is on the stack or a checkpoint is running.
-     * Execution limits (SecurityError) end it and discard the queue.
+     *
+     * A checkpoint is a run of its own: it is not charged for the task
+     * before it (the resource monitor is restarted), and a task that was
+     * stopped does not stop it. A job among the first ones that runs past
+     * the limit is stopped and reported, and the jobs behind it run under a
+     * new limit; a second such stop in one checkpoint, or an endless chain
+     * of short jobs, ends the checkpoint and discards the queue
+     * (SecurityError).
      */
     void runMicrotasks();
 
@@ -251,6 +271,11 @@ public:
      */
     /// Receives uncaught errors of jobs and unhandled rejections, with the thrown value (undefined when none)
     void setErrorReporter(std::function<void(const std::string&, const Value&)> reporter) { errorReporter_ = std::move(reporter); }
+    /// Asked, at the end of a microtask checkpoint, about each rejected
+    /// promise that still has no handler, before it is reported: true when
+    /// the host dealt with it (a page's unhandledrejection listener canceled
+    /// the event). The handler may run script.
+    void setRejectionHandler(std::function<bool(Promise*)> handler) { rejectionHandler_ = std::move(handler); }
     void reportError(const std::string& message, const Value& thrown = Value::undefined());
 
     /// HostPromiseRejectionTracker: a promise was rejected unhandled, or got its first handler
@@ -417,6 +442,8 @@ public:
 
     /** ToPrimitive: objects run valueOf()/toString() (toString first when `preferString`). */
     Value toPrimitiveValue(const Value& value, bool preferString) { return toPrimitive(value, preferString); }
+    /** ToPrimitive (ECMA-262 7.1.1) with its hint: "default", "number" or "string". */
+    Value toPrimitiveHinted(const Value& value, const char* hint) { return toPrimitiveWithHint(value, hint); }
 
     // new Function(...) / eval: allowed unless the embedder turns them off
     // (the equivalent of a CSP without 'unsafe-eval')
@@ -581,6 +608,7 @@ private:
     Value getElement(const Value& target, const Value& key);
     void superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
     void setProperty(const Value& target, const std::string& name, const Value& value);
+    void setPrivateMember(Object* object, const Value& receiver, const std::string& name, const Value& value);
     void setElement(const Value& target, const Value& key, const Value& value);
     bool deleteProperty(const Value& target, const Value& key);
     bool mayHoldNamedIndex(Object* object);
@@ -701,6 +729,20 @@ private:
     };
     std::unordered_map<std::string, LexicalGlobal> lexicalGlobals_;
     void declareLexicalGlobal(const std::string& name);
+    // The global object's part of the global environment record (ECMA-262
+    // 9.1.1.4.15-18): var and function declarations of scripts and of eval
+    // code. `deletable` is true for eval code only.
+    uint64_t frameSerial_ = 0;   // VMCallFrame::serial of the last call that mapped its arguments
+    // The global environment record's [[VarNames]] (ECMA-262 9.1.1.4): the
+    // names var and function declarations made, also those eval code may
+    // delete again (a deleted one no longer counts: its property is gone)
+    std::unordered_set<std::string> globalVarNames_;
+    /// A let/const/class of a script may not take the name (16.1.7 step 3)
+    bool globalNameTaken(const std::string& name) const;
+    bool canDeclareGlobalVar(const std::string& name) const;
+    bool canDeclareGlobalFunction(const std::string& name) const;
+    void createGlobalVarBinding(const std::string& name, bool deletable);
+    void createGlobalFunctionBinding(const std::string& name, const Value& function, bool deletable);
     /// The running instruction's variable (a local, or a captured one) is
     /// read or set before its declaration ran
     [[noreturn]] void throwUninitialized(size_t slot, bool captured);
@@ -755,6 +797,8 @@ private:
     bool drainingJobs_ = false;
     std::vector<Promise*> pendingRejections_;     // Rejected with no handler yet
     std::function<void(const std::string&, const Value&)> errorReporter_;
+    std::function<bool(Promise*)> rejectionHandler_;
+    bool rejectionRound_ = false;  // draining the jobs a rejection handler queued
     
     // Sandbox/Security support
     ResourceMonitor* resourceMonitor_ = nullptr;  // Resource limit tracking

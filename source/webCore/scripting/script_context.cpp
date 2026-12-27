@@ -18,6 +18,7 @@
 #include "scripting/media_bindings.hpp"
 #include "nxmedia/media_element.h"
 #include "scripting/dom_bindings.hpp"
+#include "scripting/geometry_interfaces.hpp"
 #include "scripting/web_animations.hpp"
 #include "scripting/web_api_scripts.hpp"
 #include "scripting/web_storage.hpp"
@@ -278,7 +279,7 @@ ScriptContext::ScriptContext() : vm_(nullptr), vmReady_(false) {
 
 void ScriptContext::traceRoots(Zepra::Runtime::Tracer& tracer) const {
     for (const Zepra::Runtime::Object* o : {callbackStore_, globalObject_, moduleStore_, historyObject_,
-                                            pendingScriptStore_, dataTransferProto_}) {
+                                            historyStates_, pendingScriptStore_, dataTransferProto_}) {
         tracer.cell(o);
     }
     for (const auto& pending : pendingDynamicImports_) tracer.cell(pending.promise);
@@ -414,8 +415,24 @@ void ScriptContext::reportError(const std::string& text, const std::string& file
     emitConsole(std::move(m));
 }
 
+bool ScriptContext::pageHandlesError(const Zepra::Runtime::Value& thrown) {
+    if (held_ || !domBindings_ || !vm_) return false;
+    std::string file;
+    uint32_t line = 0;
+    if (thrown.isObject()) {
+        Zepra::Runtime::Value stack = thrown.asObject()->get("stack");
+        if (stack.isString()) firstStackFrame(stack.toString(), file, line);
+    }
+    return domBindings_->fireErrorEvent(std::string("Uncaught ") + Zepra::Runtime::ThrownException(thrown).what(),
+                                        thrown, file, line);
+}
+
 void ScriptContext::reportThrown(const std::string& text, const Zepra::Runtime::Value& thrown) {
     if (held_) return;
+    // An uncaught exception is the page's to handle first (HTML 8.1.4.6,
+    // "report an exception"). A rejection nobody handled went through
+    // unhandledrejection instead.
+    if (!thrown.isUndefined() && text.rfind("Uncaught (in promise)", 0) != 0 && pageHandlesError(thrown)) return;
     // An Error carries the stack of where it was made: its first frame is the link
     std::string file;
     uint32_t line = 0;
@@ -645,7 +662,8 @@ void ScriptContext::emitConsole(ConsoleMessage message) {
 int ScriptContext::scheduleTimer(int id, std::function<void()> callback, int delay, bool repeating) {
     double now = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    timers_.push_back({id, std::move(callback), delay, repeating, now + delay});
+    // (a negative delay is 0: it does not run before a timer set earlier)
+    timers_.push_back({id, std::move(callback), delay, repeating, now + std::max(delay, 0)});
     return id;
 }
 
@@ -685,10 +703,16 @@ void ScriptContext::processTimers() {
     
     // Collect due timers first: callbacks may add or clear timers, which
     // would invalidate an iterator into timers_
-    std::vector<int> due;
+    // (HTML 8.6, "run steps after a timeout": the one that expires first
+    // runs first, and of two that expire together the one set first)
+    std::vector<std::pair<double, int>> dueAt;
     for (const auto& t : timers_) {
-        if (now >= t.scheduledTime) due.push_back(t.id);
+        if (now >= t.scheduledTime) dueAt.push_back({t.scheduledTime, t.id});
     }
+    std::stable_sort(dueAt.begin(), dueAt.end(),
+                     [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first < b.first; });
+    std::vector<int> due;
+    for (const auto& entry : dueAt) due.push_back(entry.second);
     for (int id : due) {
         auto it = std::find_if(timers_.begin(), timers_.end(),
             [id](const TimerCallback& t) { return t.id == id; });
@@ -787,9 +811,12 @@ void ScriptContext::callStoredCallback(const std::string& key, bool passTimestam
 
 void ScriptContext::runTask(const std::function<void()>& task, const char* what) {
     if (scriptsHeld()) return;
-    // The task's microtasks run right after it, under the same limits, even
-    // when it threw. A run stopped by the limits takes its queued microtasks
-    // with it.
+    // The task's microtasks run right after it, in a checkpoint with a limit
+    // of its own, even when it threw. A task stopped by its time limit ends
+    // alone: the microtasks it had queued still run and the page's later
+    // tasks too, as after a slow script is interrupted in other browsers. A
+    // run terminated from outside or out of memory takes its queued
+    // microtasks with it.
     ScriptRunGuard guard(vm_);
     try {
         task();
@@ -797,7 +824,7 @@ void ScriptContext::runTask(const std::function<void()>& task, const char* what)
         reportThrown(std::string("Uncaught exception in ") + what + ": " + e.what(), e.value());
     } catch (const std::exception& e) {
         if (!held_) emitConsole("error", std::string("Uncaught exception in ") + what + ": " + e.what());
-        if (vm_->isTerminationRequested()) {
+        if (vm_->isTerminationRequested() && !vm_->stoppedByRunLimit()) {
             vm_->discardJobs();
             return;
         }
@@ -945,6 +972,15 @@ void ScriptContext::setupGlobals() {
         // The window object and the DOM interfaces (EventTarget, Node, Event, ...)
         domBindings_ = std::make_unique<DOMBindings>(vm_, [this](const std::string& message) {
             emitConsole("error", message);
+        });
+        domBindings_->setUncaughtHandler([this](const std::string&, const Zepra::Runtime::Value& thrown) {
+            return pageHandlesError(thrown);
+        });
+        // A rejected promise nobody handled: unhandledrejection at the window
+        // first; the console reports it unless a listener canceled that
+        vm_->setRejectionHandler([this](Zepra::Runtime::Promise* promise) {
+            return !held_ && domBindings_ &&
+                   domBindings_->fireUnhandledRejection(Zepra::Runtime::Value::object(promise), promise->result());
         });
         domBindings_->setComputedStyleSource(asEngineWork(computedStyleSource_));
         domBindings_->setPseudoElementStyleSource(asEngineWork(pseudoStyleSource_));
@@ -1510,6 +1546,8 @@ var MessagePort, MessageChannel, IntersectionObserver, IntersectionObserverEntry
     this.rootMargin = options.rootMargin || '0px 0px 0px 0px';
     this.thresholds = t;
     this.__callback = callback; this.__margin = parseMargin(this.rootMargin);
+    // rootMargin reads back as its four used values (Intersection Observer 2.2)
+    this.rootMargin = this.__margin.map(function (m) { return m.pct !== undefined ? m.pct + '%' : m.px + 'px'; }).join(' ');
     this.__targets = []; this.__records = []; this.__checkedAt = -1e9;
   };
   IntersectionObserver.prototype.observe = function (target) {
@@ -2580,13 +2618,15 @@ const char* const kPlatformShims = R"JS(
 
   // on<event> handler properties (GlobalEventHandlers). React tests
   // 'oninput' in document and falls back to IE's attachEvent without it
-  // (DuckDuckGo). Only events the browser dispatches: 'ontouchstart' or
-  // 'onpointerdown' would tell sites to wait for events that never come.
+  // (DuckDuckGo). Only events the browser dispatches: 'ontouchstart'
+  // would tell sites to wait for events that never come (there is no touch
+  // input; the mouse does fire pointer events, see fireMouseEvent).
   var handlerEvents = ('abort blur cancel change click close contextmenu dblclick drag dragend dragenter dragleave ' +
     'dragover dragstart drop error focus focusin focusout input beforeinput invalid keydown keypress keyup load ' +
     'mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup reset resize scroll select submit toggle ' +
-    'animationstart animationend animationiteration transitionrun transitionstart transitionend transitioncancel ' +
-    'copy cut paste').split(' ');
+    'animationstart animationend animationiteration animationcancel transitionrun transitionstart transitionend ' +
+    'transitioncancel copy cut paste wheel scrollend pointerdown pointermove pointerup pointercancel pointerover ' +
+    'pointerout pointerenter pointerleave').split(' ');
   var installHandlers = function (target) {
     if (!target) return;
     handlerEvents.forEach(function (type) {
@@ -2939,7 +2979,7 @@ const char* const kPlatformShims = R"JS(
       }
       var markup = String(text);
       if (type !== 'text/html') markup = markup.replace(/^\s*<\?xml[^>]*\?>/i, '');
-      return document.implementation.__zepraParseHTML(markup);
+      return document.implementation.__zepraParseHTML(markup, String(type));
     };
     def('DOMParser', DOMParser);
   }
@@ -3055,6 +3095,11 @@ void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {
     ScriptResult animations = evaluate(webAnimationsScript(), "<zepra-web-animations>");
     if (!animations.success) {
         std::cerr << "[ScriptContext] Web Animations failed to install: " << animations.error << std::endl;
+    }
+    // DOMMatrix, DOMPoint and their read-only forms (geometry_interfaces.cpp)
+    ScriptResult geometry = evaluate(geometryInterfacesScript(), "<zepra-geometry>");
+    if (!geometry.success) {
+        std::cerr << "[ScriptContext] geometry interfaces failed to install: " << geometry.error << std::endl;
     }
 }
 

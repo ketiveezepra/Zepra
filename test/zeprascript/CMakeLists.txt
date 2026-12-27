@@ -58,6 +58,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/regexp_syntax_tests.cpp
     unit/regexp_tests.cpp
     unit/language_gaps_tests.cpp
+    unit/real_library_tests.cpp
     unit/native_recursion_tests.cpp
     unit/engine_memory_tests.cpp
     unit/lazy_compile_tests.cpp

@@ -157,8 +157,16 @@ std::unique_ptr<DOMElement> HTMLParser::parseFragment(const std::string& html) {
     return nullptr;
 }
 
+bool HTMLParser::isSvgFragmentContext(const DOMElement* context) {
+    if (!context || !context->svgNamespace()) return false;
+    // HTML integration points: their content is HTML
+    const std::string& tag = context->tagName();
+    return tag != "foreignObject" && tag != "desc" && tag != "title";
+}
+
 std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::string& html,
-                                                                     const std::string& contextTag) {
+                                                                     const std::string& contextTag,
+                                                                     bool svgContext) {
     // The content is parsed inside a marked wrapper of the kind its context
     // allows: table rows need a table around them, options a select
     std::string tag = contextTag;
@@ -177,7 +185,16 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
     }
 
     std::string open = "<div data-zepra-fragment>", close = "</div>", inner;
-    if (tag == "table") {
+    if (svgContext) {
+        // svg.innerHTML = '<path d="..."/><circle/>': SVG elements, "/>" closes them
+        open = "<svg data-zepra-fragment>"; close = "</svg>";
+    } else if (tag == "template") {
+        // Template contents are parsed "in template" (HTML 13.2.6.4.18): rows,
+        // cells, options and columns stand without a table or select around
+        // them (lit and other template libraries write template.innerHTML =
+        // "<tr>...</tr>")
+        open = "<template data-zepra-fragment>"; close = "</template>";
+    } else if (tag == "table") {
         open = "<table data-zepra-fragment>"; close = "</table>";
     } else if (tag == "tbody" || tag == "thead" || tag == "tfoot") {
         open = "<table data-zepra-fragment><" + tag + ">"; close = "</" + tag + "></table>"; inner = tag;
@@ -209,7 +226,10 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
     if (context && !inner.empty()) context = find(context, inner, false);
     if (!context) return nodes;
 
-    while (DOMNode* last = context->lastChild()) nodes.push_back(context->removeChild(last));
+    // (a template's children are in its content fragment)
+    DOMNode* holder = context;
+    if (tag == "template" && !svgContext && context->templateContent()) holder = context->templateContent();
+    while (DOMNode* last = holder->lastChild()) nodes.push_back(holder->removeChild(last));
     std::reverse(nodes.begin(), nodes.end());
     return nodes;
 }

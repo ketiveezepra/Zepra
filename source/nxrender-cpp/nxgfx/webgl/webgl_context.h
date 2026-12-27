@@ -5,14 +5,17 @@
 
 /**
  * @file webgl_context.h
- * @brief WebGL 1.0 for <canvas>, drawn with desktop OpenGL into an FBO
+ * @brief WebGL 1.0 and 2.0 for <canvas>, drawn with desktop OpenGL into an FBO
  *
  * Page scripts never touch GL: the bindings record WebGLCommands, and
  * flush() replays them into the drawing buffer (an FBO with a colour
  * texture) when a GL context is current, normally while the browser
  * paints the canvas. flush() saves the browser's GL state, applies the
  * WebGL state left by the previous flush, replays, and restores the
- * browser's state. Shaders are translated from GLSL ES 1.00 to GLSL 1.20.
+ * browser's state. Shaders are translated from GLSL ES 1.00 to GLSL 1.20
+ * and from GLSL ES 3.00 to GLSL 3.30 (translateShader). What the host's
+ * GL can do (limits, extensions, whether WebGL 2 is possible) is read once
+ * into HostCaps.
  */
 
 #include <cstdint>
@@ -82,6 +85,39 @@ struct WebGLContextAttributes {
     bool preserveDrawingBuffer = false;
 };
 
+/// What the GL the browser runs on can do. Read from the driver the first time a
+/// GL context is current; without one (unit tests) `fromDriver` is false and the
+/// values are those of a plain desktop GL 3.3.
+struct HostCaps {
+    bool fromDriver = false;
+    int glVersion = 330;             // major * 100 + minor * 10
+    std::string vendor = "Zepra", renderer = "NXRender WebGL";
+    bool webgl2 = true;              // GL 3.3 with everything WebGL 2 needs
+    bool vertexArrays = true;        // OES_vertex_array_object
+    bool instancing = true;          // ANGLE_instanced_arrays
+    bool drawBuffers = true;         // WEBGL_draw_buffers
+    bool floatTextures = true;       // OES_texture_float, OES_texture_half_float
+    bool colorBufferFloat = true;    // rendering to float textures
+    bool depthTexture = true;        // WEBGL_depth_texture
+    bool shaderTextureLod = true;    // EXT_shader_texture_lod
+    bool anisotropy = false;         // EXT_texture_filter_anisotropic
+    bool srgb = true;                // EXT_sRGB
+    bool blitFramebuffer = true;
+    bool s3tc = false;               // WEBGL_compressed_texture_s3tc
+    float maxAnisotropy = 1;
+    int maxTextureSize = 4096, maxCubeMapSize = 4096, maxRenderbufferSize = 4096;
+    int max3DTextureSize = 256, maxArrayLayers = 256;
+    int maxViewportDims[2] = {4096, 4096};
+    int maxVertexAttribs = 16;
+    int maxTextureUnits = 16, maxVertexTextureUnits = 16, maxCombinedTextureUnits = 16;
+    int maxVertexUniformVectors = 256, maxFragmentUniformVectors = 224, maxVaryingVectors = 15;
+    int maxDrawBuffers = 4, maxColorAttachments = 4, maxSamples = 4;
+    int maxUniformBufferBindings = 24, uniformBufferOffsetAlignment = 256;
+    int maxUniformBlockSize = 16384, maxVertexUniformBlocks = 12, maxFragmentUniformBlocks = 12;
+    int maxElementIndex = 0x7FFFFFFF;
+    float pointSizeRange[2] = {1, 64}, lineWidthRange[2] = {1, 1};
+};
+
 /// One recorded WebGL call. Object arguments are handles from newHandle().
 enum class WebGLOp : uint8_t {
     CreateShader,        // u0 handle, u1 type
@@ -138,14 +174,52 @@ enum class WebGLOp : uint8_t {
     PixelStorei,         // u0 pname, u1 param
     DrawArrays,          // u0 mode, u1 first, u2 count
     DrawElements,        // u0 mode, u1 count, u2 type, u3 offset
+    // ---- framebuffers, extensions and WebGL 2 ----
+    TexParameterf,       // u0 target, u1 pname, f0
+    CreateFramebuffer,   // u0 handle
+    BindFramebuffer,     // u0 target, u1 framebuffer (0 = the drawing buffer)
+    DeleteFramebuffer,   // u0 framebuffer
+    FramebufferTexture2D,    // u0 target, u1 attachment, u2 textarget, u3 texture, u4 level
+    FramebufferRenderbuffer, // u0 target, u1 attachment, u2 renderbuffer
+    FramebufferTextureLayer, // u0 target, u1 attachment, u2 texture, u3 level, u4 layer
+    CreateRenderbuffer,  // u0 handle
+    BindRenderbuffer,    // u0 renderbuffer
+    DeleteRenderbuffer,  // u0 renderbuffer
+    RenderbufferStorage, // u0 samples, u1 internalformat, u2 width, u3 height
+    CopyTexImage2D,      // u0 target, u1 level, u2 internalformat, u3 x, u4 y, u5 width, u6 height
+    CopyTexSubImage2D,   // u0 target, u1 level, u2 xoffset, u3 yoffset, u4 x, u5 y, u6 width, u7 height
+    CompressedTexImage2D, // u0 target, u1 level, u2 internalformat, u3 width, u4 height; data
+    SampleCoverage,      // f0 value, u0 invert
+    CreateVertexArray,   // u0 handle
+    BindVertexArray,     // u0 vertex array (0 = the default one)
+    DeleteVertexArray,   // u0 vertex array
+    VertexAttribDivisor, // u0 index, u1 divisor
+    VertexAttribIPointer, // u0 index, u1 size, u2 type, u3 stride, u4 offset
+    VertexAttribI4,      // u0 index, u1 unsigned?, u2..u5 values
+    DrawArraysInstanced, // u0 mode, u1 first, u2 count, u3 instances
+    DrawElementsInstanced, // u0 mode, u1 count, u2 type, u3 offset, u4 instances
+    DrawBuffers,         // data: uint32 enums
+    ReadBuffer,          // u0 source
+    BlitFramebuffer,     // u0..u7 srcX0..dstY1, u8 mask, u9 filter
+    TexStorage2D,        // u0 target, u1 levels, u2 internalformat, u3 width, u4 height
+    TexStorage3D,        // u0 target, u1 levels, u2 internalformat, u3 width, u4 height, u5 depth
+    TexImage3D,          // u0 target, u1 level, u2 internalformat, u3 width, u4 height, u5 depth, u6 format, u7 type; data
+    TexSubImage3D,       // u0 target, u1 level, u2 x, u3 y, u4 z, u5 width, u6 height, u7 depth, u8 format, u9 type; data
+    BindBufferRange,     // u0 target, u1 index, u2 buffer, u3 offset, u4 size (0 = the whole buffer)
+    UniformBlockBinding, // u0 program, u1 binding; text block name
+    ClearBuffer,         // u0 kind (0 fv, 1 iv, 2 uiv, 3 fi), u1 buffer, u2 drawbuffer, u3 stencil; f0..f3 or data (ints)
+    CopyBufferSubData,   // u0 read target, u1 write target, u2 read offset, u3 write offset, u4 size
 };
 
 /// The value layout of a WebGLOp::Uniform
-enum class UniformKind : uint8_t { F1, F2, F3, F4, I1, I2, I3, I4, Mat2, Mat3, Mat4 };
+enum class UniformKind : uint8_t {
+    F1, F2, F3, F4, I1, I2, I3, I4, Mat2, Mat3, Mat4,
+    UI1, UI2, UI3, UI4, Mat2x3, Mat2x4, Mat3x2, Mat3x4, Mat4x2, Mat4x3,
+};
 
 struct WebGLCommand {
     WebGLOp op;
-    uint32_t u[8] = {};
+    uint32_t u[10] = {};
     float f[4] = {};
     std::string text;
     std::vector<uint8_t> data;
@@ -153,7 +227,8 @@ struct WebGLCommand {
 
 class WebGLRenderingContext {
 public:
-    WebGLRenderingContext(int width, int height, WebGLContextAttributes attributes = {});
+    /// `version` is 1 (GLSL ES 1.00 only) or 2
+    WebGLRenderingContext(int width, int height, WebGLContextAttributes attributes = {}, int version = 1);
     /// Deletes the GL objects when a GL context is current (else they are left to the context)
     ~WebGLRenderingContext();
     WebGLRenderingContext(const WebGLRenderingContext&) = delete;
@@ -162,6 +237,9 @@ public:
     int drawingBufferWidth() const { return width_; }
     int drawingBufferHeight() const { return height_; }
     const WebGLContextAttributes& attributes() const { return attributes_; }
+    int version() const { return version_; }
+    /// The host GL's abilities (see HostCaps)
+    static const HostCaps& hostCaps();
     /// The canvas size changed: the drawing buffer is reallocated and cleared
     void resize(int width, int height);
 
@@ -178,8 +256,21 @@ public:
     /// Replays the pending commands into the drawing buffer (and resolves it into
     /// texture() when antialiased). False without GL.
     bool flush();
-    /// flush(), then reads RGBA bytes of a rectangle (bottom row first, as GL)
+    /// flush(), then reads RGBA bytes of a rectangle of the drawing buffer (bottom row first, as GL)
     bool readPixels(int x, int y, int width, int height, uint8_t* rgba);
+    /// flush(), then glReadPixels from the framebuffer the page bound for reading,
+    /// with the page's pack alignment. False without GL.
+    bool readPixels(int x, int y, int width, int height, uint32_t format, uint32_t type, void* out);
+    /// flush(), then glCheckFramebufferStatus of the bound framebuffer; FRAMEBUFFER_COMPLETE
+    /// for the drawing buffer and without GL
+    uint32_t checkFramebufferStatus(uint32_t target);
+    /// flush(), then the bytes of the buffer bound to `target`. False without GL.
+    bool getBufferSubData(uint32_t target, size_t offset, size_t size, void* out);
+    /// The driver's location of a uniform of a linked program: -1 when it has none,
+    /// -2 when unknown (no GL)
+    int queryUniformLocation(uint32_t program, const std::string& name);
+    /// The value of a uniform as floats or ints (`count` components). False without GL.
+    bool getUniform(uint32_t program, const std::string& name, bool asInt, int count, void* out);
     /// The drawing buffer's colour texture (bottom row first), 0 before the first flush
     uint32_t texture() const { return colorTexture_; }
     /// The browser composited the drawing buffer: without preserveDrawingBuffer the
@@ -195,12 +286,61 @@ public:
     CompileResult shaderResult(uint32_t shader) const;
     CompileResult programResult(uint32_t program) const;
 
+    /// What the driver reports about a linked program (glGetActiveUniform and friends)
+    struct ActiveInfo {
+        std::string name;
+        uint32_t type = 0;
+        int size = 1;
+        int location = -1;       // attributes only
+        int blockIndex = -1;     // uniforms: the uniform block it is a member of
+        int offset = -1, arrayStride = -1, matrixStride = -1;
+        bool rowMajor = false;
+    };
+    struct UniformBlockInfo {
+        std::string name;
+        int dataSize = 0;
+        std::vector<uint32_t> uniformIndices;
+        bool inVertexShader = false, inFragmentShader = false;
+    };
+    struct ProgramReflection {
+        bool known = false;
+        std::vector<ActiveInfo> attributes, uniforms;
+        std::vector<UniformBlockInfo> blocks;
+    };
+    const ProgramReflection& programReflection(uint32_t program) const;
+
     // ---- GLSL ----
-    /// GLSL ES 1.00 source as GLSL 1.20: #version 120, precision statements removed,
-    /// lowp/mediump/highp defined away
+    /// GLSL ES source as desktop GLSL. ES 1.00 becomes GLSL 1.20 (#version 120,
+    /// precision statements removed, lowp/mediump/highp defined away, the
+    /// EXT_shader_texture_lod and EXT_frag_depth names mapped to the desktop ones);
+    /// ES 3.00 ("#version 300 es") becomes GLSL 3.30. GL_ES and
+    /// GL_FRAGMENT_PRECISION_HIGH read as defined in both.
     static std::string translateShader(const std::string& source);
-    /// Names declared with `qualifier` ("attribute", "uniform") at global scope, in order
+    /// Whether the source starts with "#version 300 es"
+    static bool isES3Shader(const std::string& source);
+    /// Names declared with `qualifier` ("attribute", "uniform", "in") at global scope, in order
     static std::vector<std::string> declaredNames(const std::string& source, const std::string& qualifier);
+    /// A global declaration `qualifier [precision] type name[n]`: the GL type enum (0 when
+    /// the type is not a built-in one) and the array size (1 when not an array)
+    struct Declaration {
+        std::string name;
+        uint32_t type = 0;
+        int size = 1;
+        bool array = false;
+    };
+    static std::vector<Declaration> declarations(const std::string& source, const std::string& qualifier);
+    /// Names of the uniform blocks (`uniform Name { ... }`) a source declares
+    static std::vector<std::string> declaredBlocks(const std::string& source);
+
+    // ---- Formats (pure) ----
+    /// The texImage2D arguments desktop GL needs for what WebGL was given: unsized
+    /// formats with float or half-float data become sized float formats, depth and sRGB
+    /// formats their sized desktop ones, HALF_FLOAT_OES becomes HALF_FLOAT
+    static void desktopTexFormat(uint32_t& internalformat, uint32_t& format, uint32_t& type);
+    /// A renderbufferStorage format desktop GL has (DEPTH_STENCIL -> DEPTH24_STENCIL8, RGB565 -> RGB8)
+    static uint32_t desktopRenderbufferFormat(uint32_t internalformat);
+    /// Bytes of one pixel of a format/type pair; 0 when the pair is not one WebGL has
+    static size_t bytesPerPixel(uint32_t format, uint32_t type);
 
 private:
     struct AttribState {
@@ -211,14 +351,50 @@ private:
         int stride = 0;
         uint32_t offset = 0;
         uint32_t buffer = 0;  // handle
-        float value[4] = {0, 0, 0, 1};
+        uint32_t divisor = 0;
+        bool integer = false;  // vertexAttribIPointer
+    };
+    // What a vertex array object holds (the default one is replayed into GL's VAO 0)
+    struct VertexArrayState {
+        AttribState attribs[16];
+        uint32_t elementBuffer = 0;
+    };
+    struct IndexedBuffer {
+        uint32_t buffer = 0, offset = 0, size = 0;
     };
     // WebGL state, applied at the start of every flush
     struct State {
-        uint32_t program = 0, arrayBuffer = 0, elementBuffer = 0;
+        uint32_t program = 0, arrayBuffer = 0;
         uint32_t activeTexture = 0;  // unit index
-        std::map<uint32_t, uint32_t> textures2D, texturesCube;  // unit -> handle
-        AttribState attribs[16];
+        std::map<uint32_t, uint32_t> textures2D, texturesCube, textures3D, textures2DArray;  // unit -> handle
+        VertexArrayState defaultVertexArray;
+        std::map<uint32_t, VertexArrayState> vertexArrays;  // handle -> state
+        uint32_t vertexArray = 0;  // handle, 0 = the default one
+        float attribValues[16][4];
+        uint32_t drawFramebuffer = 0, readFramebuffer = 0, renderbuffer = 0;  // handles, 0 = drawing buffer
+        std::map<uint32_t, uint32_t> otherBuffers;        // UNIFORM_BUFFER, COPY_READ_BUFFER, ... -> handle
+        std::map<uint32_t, IndexedBuffer> uniformBuffers;  // binding point -> buffer range
+        std::vector<uint32_t> defaultDrawBuffers{0x0405};  // BACK
+        uint32_t defaultReadBuffer = 0x0405;
+        std::map<uint32_t, int> pixelStore;  // pack/unpack parameters other than UNPACK_ALIGNMENT
+        float sampleCoverage = 1;
+        bool sampleCoverageInvert = false;
+        VertexArrayState& vao() {
+            if (vertexArray) {
+                auto it = vertexArrays.find(vertexArray);
+                if (it != vertexArrays.end()) return it->second;
+            }
+            return defaultVertexArray;
+        }
+        std::map<uint32_t, uint32_t>* textureBindings(uint32_t target) {
+            switch (target) {
+                case 0x0DE1: return &textures2D;
+                case 0x8513: return &texturesCube;
+                case 0x806F: return &textures3D;
+                case 0x8C1A: return &textures2DArray;
+                default: return nullptr;
+            }
+        }
         int viewport[4] = {0, 0, 0, 0};
         int scissor[4] = {0, 0, 0, 0};
         float clearColor[4] = {0, 0, 0, 0};
@@ -248,11 +424,22 @@ private:
     void applyState();
     void execute(const WebGLCommand& command);
     void clearDrawingBuffer();
+    void beforeDraw();
+    void bindFramebuffers();
+    void resolveDrawingBuffer();
+    void bindReadSource();
+    uint32_t framebufferName(uint32_t handle, bool forRead) const;
+    void applyVertexArray(const VertexArrayState& vao);
+    void reflectProgram(uint32_t program, uint32_t id);
+    bool canDraw(int64_t vertices, int64_t instances);
+    void texStorage(uint32_t target, int levels, uint32_t internalformat, int width, int height, int depth);
     uint32_t glName(const std::unordered_map<uint32_t, uint32_t>& names, uint32_t handle) const;
     int uniformLocation(uint32_t program, const std::string& name);
 
     int width_, height_;
     WebGLContextAttributes attributes_;
+    int version_ = 1;
+    bool implicitClearPending_ = false;
     uint32_t nextHandle_ = 1;
     std::vector<WebGLCommand> pending_;
     size_t pendingBytes_ = 0;
@@ -265,6 +452,10 @@ private:
     uint32_t msFbo_ = 0, msColor_ = 0;  // multisampled drawing buffer (antialias)
     int bufferWidth_ = 0, bufferHeight_ = 0;
     std::unordered_map<uint32_t, uint32_t> shaders_, programs_, buffers_, textures_;
+    std::unordered_map<uint32_t, uint32_t> framebuffers_, renderbuffers_, vertexArrays_;
+    std::unordered_map<uint32_t, ProgramReflection> reflections_;
+    std::unordered_map<uint32_t, size_t> bufferSizes_;      // handle -> bytes of its data store
+    std::unordered_map<uint32_t, uint32_t> attribMasks_;    // program -> the attribute slots it reads
     std::unordered_map<uint32_t, uint32_t> shaderTypes_;
     std::unordered_map<uint32_t, CompileResult> shaderResults_, programResults_;
     std::map<std::pair<uint32_t, std::string>, int> uniformLocations_;

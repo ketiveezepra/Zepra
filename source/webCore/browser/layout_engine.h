@@ -232,6 +232,15 @@ struct LayoutBox {
     // against the box's size when it is painted
     mutable float borderRadius = 0;
     float borderRadiusPercent = 0;
+    // Corners that are not all alike (rounded-t-lg, a button group's ends):
+    // the four radii as declared, top-left, top-right, bottom-right,
+    // bottom-left (px, or a percentage of the smaller side when that is
+    // > 0), and the used ones once painted (CSS Backgrounds 3 §5.5).
+    // borderRadius is then the largest used radius.
+    bool unevenRadii = false;
+    float cornerRadius[4] = {0, 0, 0, 0};
+    float cornerRadiusPercent[4] = {0, 0, 0, 0};
+    mutable float usedCornerRadius[4] = {0, 0, 0, 0};
     
     // Opacity (0.0 = transparent, 1.0 = opaque)
     float opacity = 1.0f;
@@ -266,9 +275,19 @@ struct LayoutBox {
     mutable float paintOpacity = 1.0f;
     // box-shadow (CSS text; drawn by setShadowPaintCallback)
     std::string boxShadow;
+    // filter (CSS text, "" for none; css_filter.h): the box and everything
+    // in it are painted as one layer the functions are applied to
+    std::string filter;
+    // mask-image when every layer is a gradient ("" otherwise): that layer
+    // shows through the gradients' alpha, laid out by maskSize,
+    // maskPosition and maskRepeat in the border box
+    std::string maskGradient;
 
     // Background image / gradient (CSS string)
     std::string backgroundImage;
+    // background-clip and background-origin of its layers (comma lists of
+    // border-box, padding-box, content-box; "" for the initial values)
+    std::string bgClip, bgOrigin;
     bool hasBgGradient = false;  // backgroundImage is all gradients: drawn by setGradientPaintCallback
     // background-image: url(...), loaded by LazyImageLoader like an <img>
     // (texture, or SVG text painted at tile size), and how it is laid out
@@ -662,6 +681,10 @@ void setGradientPaintCallback(void (*gfx_gradient_bg)(float x, float y, const Gr
 /// corners afterwards, so the content is clipped to the curve
 void setRoundedClipCallbacks(int (*save_corners)(float x, float y, float w, float h, float radius),
                              void (*restore_corners)(int token));
+/// The same for a box whose four corners differ (`radii`: top-left,
+/// top-right, bottom-right, bottom-left); restored by restore_corners.
+/// Without it such a box clips to its rectangle.
+void setUnevenRoundedClipCallback(int (*save_corners)(float x, float y, float w, float h, const float radii[4]));
 /// Set the callback that fills a box's background colour with a
 /// mix-blend-mode (blend_modes.h) against what is already drawn under it
 void setBlendFillCallback(void (*gfx_blend_fill)(float x, float y, float w, float h, float radius, uint32_t color,
@@ -885,6 +908,19 @@ void setTransformCallbacks(void (*push_transform)(const float matrix[6]), void (
 /// Blurs what is already painted inside the rectangle (screen coordinates,
 /// rounded corners of `radius`) by a Gaussian of `blur` px (backdrop-filter)
 void setBackdropBlurCallback(void (*backdrop_blur)(float x, float y, float w, float h, float radius, float blur));
+
+struct FilterOp;
+/// `filter`: a filtered box is painted twice inside the rectangle (screen
+/// coordinates) that holds it and what its filter adds around it. Step 0
+/// keeps what is painted there and clears it to black; step 1 reads the
+/// box's paint over black and clears the rectangle to white; step 2 reads
+/// its paint over white, puts back what was kept and draws the box's layer
+/// through `ops` over it (`ops` is given at step 2 only; its lengths are
+/// in the units of the rectangle). False from step 0: filters cannot be
+/// drawn there, and the box paints unfiltered. Without the callback
+/// filters are not painted.
+void setFilterLayerCallback(bool (*filter_layer)(int step, float x, float y, float w, float h,
+                                                 const std::vector<FilterOp>* ops));
 
 /// The position: fixed boxes under `root`, in paint order (bottom first:
 /// by z-index, then tree order).

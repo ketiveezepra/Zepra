@@ -266,7 +266,8 @@ void GlobalObject::initializeBooleanConstructor() {
 
 // Compiles and runs `source` as a global script; its completion value is
 // the result. Errors become catchable SyntaxError / thrown values.
-Value GlobalObject::evaluateSourceText(const std::string& source, const char* what, const std::string& name) {
+Value GlobalObject::evaluateSourceText(const std::string& source, const char* what, const std::string& name,
+                                       bool evalCode) {
     VM* vm = VM::current();
     if (!vm) throw JSError("EvalError", std::string(what) + " called outside a running script");
     if (!vm->codeGenerationFromStringsAllowed()) {
@@ -289,6 +290,7 @@ Value GlobalObject::evaluateSourceText(const std::string& source, const char* wh
     if (!checker.check(program.get())) throw JSError("SyntaxError", checker.errors().front());
     Bytecode::BytecodeGenerator generator;
     generator.setSource(name, 1);  // stacks show <eval> / <anonymous>, not <script>
+    generator.setEvalCode(evalCode);
     auto chunk = generator.compile(program.get());
     if (generator.hasErrors() || !chunk) {
         throw JSError("SyntaxError", generator.hasErrors() ? generator.errors().front() : "Invalid source");
@@ -360,7 +362,7 @@ void GlobalObject::initializeFunctionConstructor() {
     Builtins::defineHidden(this, "eval", Value::object(new Function("eval", [](const FunctionCallInfo& info) -> Value {
         const Value code = info.argument(0);
         if (!code.isString()) return code;
-        return evaluateSourceText(code.toString(), "eval", "<eval>");
+        return evaluateSourceText(code.toString(), "eval", "<eval>", true);
     }, 1)));
 }
 
@@ -411,6 +413,8 @@ void GlobalObject::initializeGlobalFunctions() {
     Builtins::defineHidden(this, "decodeURI", Value::object(Builtins::GlobalFunctions::createDecodeURI()));
     Builtins::defineHidden(this, "decodeURIComponent",
                            Value::object(Builtins::GlobalFunctions::createDecodeURIComponent()));
+    Builtins::defineHidden(this, "escape", Value::object(Builtins::GlobalFunctions::createEscape()));
+    Builtins::defineHidden(this, "unescape", Value::object(Builtins::GlobalFunctions::createUnescape()));
     Builtins::defineHidden(this, "queueMicrotask",
                            Value::object(Builtins::GlobalFunctions::createQueueMicrotask()));
 
@@ -494,33 +498,7 @@ void GlobalObject::initializeGlobalFunctions() {
     // Date constructor + prototype
     Object* dateProto = Builtins::DateBuiltin::createDatePrototype();
     dateProto->setPrototype(objectPrototype_);
-    Object* dateCtor = Zepra::Runtime::retaining(createNativeFunction("Date",
-        [dateProto](Context* ctx, const std::vector<Value>& args) -> Value {
-            Value result = Builtins::DateBuiltin::constructor(ctx, args);
-            if (result.isObject()) {
-                result.asObject()->setPrototype(dateProto);
-            }
-            return result;
-        }, 7), dateProto);
-    // Date.now() as static method
-    dateCtor->set("now", Value::object(
-        createNativeFunction("now",
-            [](Context* ctx, const std::vector<Value>& args) -> Value {
-                return Builtins::DateBuiltin::now(ctx, args);
-            }, 0)));
-    dateCtor->set("parse", Value::object(
-        createNativeFunction("parse",
-            [](Context* ctx, const std::vector<Value>& args) -> Value {
-                return Builtins::DateBuiltin::parse(ctx, args);
-            }, 1)));
-    dateCtor->set("UTC", Value::object(
-        createNativeFunction("UTC",
-            [](Context* ctx, const std::vector<Value>& args) -> Value {
-                return Builtins::DateBuiltin::UTC(ctx, args);
-            }, 7)));
-    Builtins::defineHidden(dateCtor, "prototype", Value::object(dateProto));
-    Builtins::defineHidden(dateProto, "constructor", Value::object(dateCtor));
-    set("Date", Value::object(dateCtor));
+    set("Date", Value::object(Builtins::DateBuiltin::createDateConstructor(dateProto)));
 
     // Intl (ECMA-402): number/date formatting, collation, plural rules, ...
     Builtins::defineHidden(this, "Intl", Value::object(Builtins::createIntlObject(objectPrototype_)));
@@ -590,6 +568,18 @@ void GlobalObject::initializeGlobalFunctions() {
         }, 0);
     generatorFunc->set("prototype", Value::object(generatorProto));
     set("Generator", Value::object(generatorFunc));
+
+    // %GeneratorFunction.prototype%.prototype is %GeneratorPrototype%, whose
+    // constructor is %GeneratorFunction.prototype% (ECMA-262 27.3.3.2,
+    // 27.5.1.1); the same for async generators (27.4.3.2, 27.6.1.1). Both
+    // are read-only. The VM takes a generator's default prototype from here.
+    const auto linkGeneratorPrototype = [&](VM::Intrinsic functionKind, Object* prototype) {
+        Object* functionPrototype = vmOf(context_).intrinsic(functionKind);
+        Builtins::defineHiddenReadOnly(functionPrototype, "prototype", Value::object(prototype));
+        Builtins::defineHiddenReadOnly(prototype, "constructor", Value::object(functionPrototype));
+    };
+    linkGeneratorPrototype(VM::Intrinsic::GeneratorFunction, generatorProto);
+    linkGeneratorPrototype(VM::Intrinsic::AsyncGeneratorFunction, vmOf(context_).intrinsic(VM::Intrinsic::AsyncGenerator));
 
     // Promise: the VM's own Promise.prototype, which natively created
     // promises (async functions) inherit from as well
@@ -691,33 +681,12 @@ void GlobalObject::initializeGlobalFunctions() {
             return Value::object(global);
         }, 1)));
 
-    // Error constructors
-    wasmNS->set("CompileError", Value::object(new Function("CompileError",
-        [](Context*, const std::vector<Value>& args) -> Value {
-            std::string msg = args.empty() ? "CompileError" : args[0].toString();
-            auto* err = new Object(ObjectType::Error);
-            err->set("name", Value::string(new String("CompileError")));
-            err->set("message", Value::string(new String(msg)));
-            return Value::object(err);
-        }, 0)));
-
-    wasmNS->set("LinkError", Value::object(new Function("LinkError",
-        [](Context*, const std::vector<Value>& args) -> Value {
-            std::string msg = args.empty() ? "LinkError" : args[0].toString();
-            auto* err = new Object(ObjectType::Error);
-            err->set("name", Value::string(new String("LinkError")));
-            err->set("message", Value::string(new String(msg)));
-            return Value::object(err);
-        }, 0)));
-
-    wasmNS->set("RuntimeError", Value::object(new Function("RuntimeError",
-        [](Context*, const std::vector<Value>& args) -> Value {
-            std::string msg = args.empty() ? "RuntimeError" : args[0].toString();
-            auto* err = new Object(ObjectType::Error);
-            err->set("name", Value::string(new String("RuntimeError")));
-            err->set("message", Value::string(new String(msg)));
-            return Value::object(err);
-        }, 0)));
+    // Error constructors (WebAssembly JS API, 4.7): subclasses of Error like
+    // TypeError, each with a prototype of its own (core-js wraps them)
+    for (const char* name : {"CompileError", "LinkError", "RuntimeError"}) {
+        Builtins::defineHidden(wasmNS, name, Value::object(
+            Builtins::ErrorBuiltin::createConstructor(name, new Object(), errorConstructor_)));
+    }
 
     set("WebAssembly", Value::object(wasmNS));
 }

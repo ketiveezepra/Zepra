@@ -164,6 +164,22 @@ public:
     /// The same, with extra fields on the event (hashchange's oldURL/newURL)
     bool fireEvent(DOMNode* target, const std::string& type, bool bubbles, bool cancelable,
                    const std::vector<std::pair<std::string, Zepra::Runtime::Value>>& fields);
+    /// "Report an exception" (HTML 8.1.4.6): when the page listens for it,
+    /// fires `error` (an ErrorEvent with message, filename, lineno, colno and
+    /// error) at the window. True when the page handled it (preventDefault,
+    /// or window.onerror returned true): the console is then left alone.
+    /// An exception thrown while one is being reported is not reported here.
+    bool fireErrorEvent(const std::string& message, const Zepra::Runtime::Value& error, const std::string& file,
+                        uint32_t line);
+    /// Unhandled promise rejections (HTML 8.1.4.7): fires `unhandledrejection`
+    /// (a PromiseRejectionEvent with promise and reason) at the window when
+    /// the page listens for it; true when a listener canceled it
+    bool fireUnhandledRejection(const Zepra::Runtime::Value& promise, const Zepra::Runtime::Value& reason);
+    /// Asked about an exception a listener or callback threw, before it is
+    /// reported: true when the page handled it (the script context finds
+    /// where it was thrown and calls fireErrorEvent)
+    using UncaughtHandler = std::function<bool(const std::string& message, const Zepra::Runtime::Value& thrown)>;
+    void setUncaughtHandler(UncaughtHandler handler) { uncaughtHandler_ = std::move(handler); }
     /// Re-matches every MediaQueryList made by window.matchMedia() and fires
     /// `change` at each whose result changed since it was last reported, in
     /// creation order. Call from a script task (listeners run here).
@@ -172,6 +188,10 @@ public:
     bool fireMouseEvent(DOMElement* target, const std::string& type, double clientX, double clientY);
     bool fireMouseEvent(DOMElement* target, const std::string& type, double clientX, double clientY,
                         const MouseEventInit& init);
+    /// Fires a `wheel` event (WheelEvent, deltaMode DOM_DELTA_PIXEL) at a
+    /// connected element; false when a listener canceled it, which means
+    /// the browser must not scroll for this turn of the wheel
+    bool fireWheelEvent(DOMElement* target, double clientX, double clientY, double deltaX, double deltaY);
     /// True when the element is in this page's document
     bool isConnected(const DOMElement* element) const;
     /// The element the primary button went down on (mousedown), until it
@@ -299,12 +319,23 @@ private:
     Zepra::Runtime::Object* eventProto_ = nullptr;
     Zepra::Runtime::Object* mouseEventProto_ = nullptr;
     Zepra::Runtime::Object* dragEventProto_ = nullptr;
+    Zepra::Runtime::Object* pointerEventProto_ = nullptr;
+    Zepra::Runtime::Object* wheelEventProto_ = nullptr;
+    /// A canceled pointerdown keeps the mouse events of that press from
+    /// being fired, until the button comes up (Pointer Events 3 §11.3)
+    bool compatMouseSuppressed_ = false;
     Zepra::Runtime::Object* styleDeclarationProto_ = nullptr;   // CSSStyleDeclaration
     Zepra::Runtime::Object* domRectProto_ = nullptr;
     Zepra::Runtime::Object* keyboardEventProto_ = nullptr;
     Zepra::Runtime::Object* inputEventProto_ = nullptr;
     Zepra::Runtime::Object* focusEventProto_ = nullptr;
     Zepra::Runtime::Object* submitEventProto_ = nullptr;
+    Zepra::Runtime::Object* errorEventProto_ = nullptr;
+    Zepra::Runtime::Object* promiseRejectionEventProto_ = nullptr;
+    bool reportingError_ = false;   ///< an error or unhandledrejection event is being dispatched
+    UncaughtHandler uncaughtHandler_;
+    /// Whether the window has a listener or an on<type> handler for `type`
+    bool windowListensFor(const std::string& type) const;
     Zepra::Runtime::Object* listItemFn_ = nullptr;  // item(i) on the arrays standing in for NodeLists
     Zepra::Runtime::Object* listNamedItemFn_ = nullptr;  // namedItem(name) on element lists (HTMLCollection)
     Zepra::Runtime::Object* attrNamedItemFn_ = nullptr;  // getNamedItem(name) on element.attributes

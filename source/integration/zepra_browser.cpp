@@ -168,6 +168,7 @@ extern "C" {
 #include "browser/gradient_raster.h"
 #include "browser/blend_modes.h"
 #include "browser/box_shadow.h"
+#include "browser/css_filter.h"
 #include "browser/clipboard.h"
 #include "browser/css_utils.h"
 #include "devtools/devtools_panel.hpp"
@@ -187,6 +188,7 @@ using ZepraBrowser::stripOuterTags;
 #include "browser/start_page.h"
 #include "browser/error_pages.h"
 #include "browser/svg_extract.h"
+#include "browser/svg_inline.hpp"
 #include "panels/zepra_webview_panel.h"
 
 // ===========================================================================
@@ -1643,6 +1645,8 @@ static void setBackgroundImage(LayoutBox* box, const CSSComputedStyle& style) {
     box->bgRepeat = style.backgroundRepeat;
     box->bgSize = style.backgroundSize;
     box->bgPosition = style.backgroundPosition;
+    box->bgClip = style.backgroundClip;
+    box->bgOrigin = style.backgroundOrigin;
     if (ZepraBrowser::isGradientBackground(style.backgroundImage)) {
         box->hasBgGradient = true;
         return;
@@ -1690,9 +1694,20 @@ static void svgNaturalSize(const std::string& svg, float& w, float& h) {
 // mask-image on a box (CSS Masking 1): a data: SVG is decoded here, a url()
 // loaded like a background image; only SVG masks are drawn
 static void setMaskImage(LayoutBox* box, const CSSComputedStyle& style) {
+    box->maskGradient.clear();
     if (style.maskImage.empty() || style.maskImage == "none") return;
     std::string url = ZepraBrowser::cssUrl(style.maskImage);
-    if (url.empty()) return;   // gradients as masks: not drawn (the box paints as before)
+    if (url.empty()) {
+        // Gradient layers only: the box and its content are painted as a
+        // layer that shows through their alpha (css_filter.h)
+        if (ZepraBrowser::isGradientBackground(style.maskImage)) {
+            box->maskGradient = style.maskImage;
+            box->maskRepeat = style.maskRepeat;
+            box->maskSize = style.maskSize;
+            box->maskPosition = style.maskPosition;
+        }
+        return;
+    }
     box->hasMask = true;
     box->maskRepeat = style.maskRepeat;
     box->maskSize = style.maskSize;
@@ -2708,7 +2723,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                     return;
                 }
                 if (finalCrossOrigin && !ZepraBrowser::Security::corsAllows(http.headers, pageOrigin, withCredentials)) {
-                    std::cerr << "[Security] CORS: " << response.url << " does not allow " << pageOrigin << std::endl;
+                    // (a request to another origin stays a CORS request when it is
+                    // redirected back to the page's origin: Fetch, HTTP-redirect fetch)
+                    std::cerr << "[Security] CORS: " << response.url << " does not allow " << pageOrigin
+                              << (response.url != url ? " (requested as " + url + ")" : std::string()) << std::endl;
                     response.error = "CORS: " + response.url + " has no Access-Control-Allow-Origin for " + pageOrigin;
                     response.url.clear();
                     done(std::move(response));
@@ -3321,8 +3339,25 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->blendMode = (uint8_t)ZepraBrowser::parseBlendMode(style.mixBlendMode);
     box->bgClipText = style.backgroundClipText;
     box->boxShadow = style.boxShadow;
+    // filter: "" unless it lists a function (Tailwind's composed value is
+    // only white space when no filter utility is set)
+    box->filter.clear();
+    if (style.filter.find('(') != std::string::npos) box->filter = style.filter;
     setOutline(box, style);
     box->borderRadiusPercent = style.borderTopLeftRadiusPercent;
+    // Corners that are not all alike are kept one by one
+    {
+        const float px[4] = {style.borderTopLeftRadius, style.borderTopRightRadius, style.borderBottomRightRadius,
+                             style.borderBottomLeftRadius};
+        const float percent[4] = {style.borderTopLeftRadiusPercent, style.borderTopRightRadiusPercent,
+                                  style.borderBottomRightRadiusPercent, style.borderBottomLeftRadiusPercent};
+        box->unevenRadii = false;
+        for (int i = 0; i < 4; i++) {
+            box->cornerRadius[i] = px[i];
+            box->cornerRadiusPercent[i] = percent[i];
+            if (px[i] != px[0] || percent[i] != percent[0]) box->unevenRadii = true;
+        }
+    }
     
     // Visual
     box->opacity = style.opacity;
@@ -3965,6 +4000,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (style->textFillColor.a == 0) box->textFillTransparent = true;
                     else box->color = cssColorToRGB(style->textFillColor);
                     box->colorAlpha = style->textFillColor.a;
+                } else if (style->color.a == 0) {
+                    // color: transparent: the glyphs show a background-clip:
+                    // text ancestor's background, or nothing
+                    box->textFillTransparent = true;
                 }
                 if (style->textStrokeWidth > 0) {
                     const auto& stroke = style->hasTextStrokeColor ? style->textStrokeColor : style->color;
@@ -4517,7 +4556,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             // Embedded <svg> — extract and render via nxsvg
             if (childTag == "svg") {
                 auto dim = ZepraBrowser::UI::getSvgDimensions(childElement);
-                std::string svgStr = ZepraBrowser::UI::extractSvgString(childElement);
+                // The subtree with the painting properties each element computes to
+                // (fill, stroke, ... from CSS rules, attributes and inheritance)
+                std::string svgStr = Zepra::WebCore::SvgInline::serialize(childElement, g_cssEngine.get());
                 
                 if (!svgStr.empty()) {
                     LayoutBox* svgBox = addChild(parentBox);
@@ -4528,8 +4569,6 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     svgBox->naturalHeight = dim.height;
                     if (const CSSComputedStyle* svgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                         applyBoxStyle(svgBox, *svgStyle);  // its color is currentColor
-                        // CSS fill reaches the shapes through the root (icons: fill: currentcolor around the <svg>)
-                        svgBox->svgData = ZepraBrowser::SvgRaster::withRootFill(svgStr, svgStyle->fill);
                         svgBox->type = isBlockOutside(*svgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
                         placeInFlow(svgBox, *svgStyle, *parentBox);
                     }
@@ -4799,13 +4838,19 @@ static size_t g_svgTextureBytes = 0;
 static uint64_t g_svgUseClock = 0;
 static constexpr size_t kSvgCacheBytes = 48u << 20;
 
+// `cssWidth`, `cssHeight`: the box in CSS px for a page's SVG (an inline
+// <svg> without a viewBox draws its user units as these px); 0 otherwise
 void svgImage(const std::string& key, const std::string& svgText, float x, float y, float w, float h,
-              uint32_t currentColor, bool whiteIsCurrentColor) {
+              uint32_t currentColor, bool whiteIsCurrentColor, float cssWidth = 0, float cssHeight = 0) {
     int px = (int)std::lround(x), py = (int)std::lround(y);
     int pw = (int)std::lround(w), ph = (int)std::lround(h);
     if (pw <= 0 || ph <= 0 || svgText.empty()) return;
     std::string cacheKey = key + "|" + std::to_string(pw) + "x" + std::to_string(ph) + "|" +
                            std::to_string(currentColor & 0xFFFFFF) + (whiteIsCurrentColor ? "t" : "");
+    if (cssWidth > 0 && cssHeight > 0) {
+        cacheKey += "|" + std::to_string((int)std::lround(cssWidth * 16)) + "x" +
+                    std::to_string((int)std::lround(cssHeight * 16));
+    }
     auto it = g_svgTextures.find(cacheKey);
     if (it == g_svgTextures.end()) {
         SvgTexture tex;
@@ -4813,6 +4858,8 @@ void svgImage(const std::string& key, const std::string& svgText, float x, float
         ZepraBrowser::SvgRaster::Options options;
         options.currentColor = currentColor & 0xFFFFFF;
         options.whiteIsCurrentColor = whiteIsCurrentColor;
+        options.viewportWidth = cssWidth;
+        options.viewportHeight = cssHeight;
         if (ZepraBrowser::SvgRaster::rasterize(svgText, pw, ph, options, rgba)) {
             tex.id = g_nxGpu.createTexture(pw, ph, rgba.data());
             tex.bytes = rgba.size();
@@ -5062,61 +5109,151 @@ void backdropBlur(float x, float y, float w, float h, float radius, float blur) 
     g_nxGpu.destroyTexture(tex);
 }
 
+// filter (setFilterLayerCallback): the pixels inside the rectangle are kept
+// and cleared to black (step 0), the box's paint over black is read and the
+// rectangle cleared to white (step 1), then its paint over white is read,
+// the box's layer recovered from the two, filtered on the CPU and drawn
+// over what was kept (step 2). `zoom`: window pixels in a CSS px.
+struct FilterCapture {
+    int x0 = 0, y0 = 0, rw = 0, rh = 0;  // framebuffer pixels, y from the top
+    float scale = 1;
+    std::vector<uint8_t> under, black;   // RGB rows, top row first
+};
+static std::vector<FilterCapture> g_filterCaptures;
+
+// Reads framebuffer pixels (y from the top) as RGB rows, top row first
+static bool readRowsTopDown(int x0, int y0, int rw, int rh, std::vector<uint8_t>& rgb) {
+    std::vector<uint8_t> raw;
+    if (!g_nxGpu.readPixels(x0, g_nxGpu.height() - (y0 + rh), rw, rh, raw)) return false;
+    if (raw.size() < (size_t)rw * rh * 3) return false;
+    rgb.resize((size_t)rw * rh * 3);
+    for (int j = 0; j < rh; j++)  // GL rows run bottom-up
+        std::memcpy(&rgb[(size_t)j * rw * 3], &raw[(size_t)(rh - 1 - j) * rw * 3], (size_t)rw * 3);
+    return true;
+}
+
+static void drawOpaqueRows(const FilterCapture& c, const std::vector<uint8_t>& rgba) {
+    uint32_t tex = g_nxGpu.createTexture(c.rw, c.rh, rgba.data());
+    if (!tex) return;
+    g_nxGpu.drawTexture(tex, NXRender::Rect(c.x0 / c.scale, c.y0 / c.scale, c.rw / c.scale, c.rh / c.scale));
+    g_nxGpu.destroyTexture(tex);
+}
+
+bool filterLayer(int step, float x, float y, float w, float h, const std::vector<ZepraBrowser::FilterOp>* ops,
+                 float zoom) {
+    if (step == 0) {
+        FilterCapture c;
+        c.scale = g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f;
+        int px = (int)std::floor(x * c.scale), py = (int)std::floor(y * c.scale);
+        int pw = (int)std::ceil((x + w) * c.scale) - px, ph = (int)std::ceil((y + h) * c.scale) - py;
+        int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
+        int x0 = std::max(0, px), y0 = std::max(0, py), x1 = std::min(fbw, px + pw), y1 = std::min(fbh, py + ph);
+        if (x1 <= x0 || y1 <= y0) return false;
+        c.x0 = x0;
+        c.y0 = y0;
+        c.rw = x1 - x0;
+        c.rh = y1 - y0;
+        if ((size_t)c.rw * c.rh > (size_t)4000 * 2400 || g_filterCaptures.size() >= 8) return false;
+        if (!readRowsTopDown(c.x0, c.y0, c.rw, c.rh, c.under)) return false;
+        g_nxGpu.fillRect(NXRender::Rect(c.x0 / c.scale, c.y0 / c.scale, c.rw / c.scale, c.rh / c.scale),
+                         NXRender::Color(0x000000).withAlpha(255));
+        g_filterCaptures.push_back(std::move(c));
+        return true;
+    }
+    if (g_filterCaptures.empty()) return false;
+    if (step == 1) {
+        FilterCapture& c = g_filterCaptures.back();
+        if (!readRowsTopDown(c.x0, c.y0, c.rw, c.rh, c.black)) c.black.clear();
+        g_nxGpu.fillRect(NXRender::Rect(c.x0 / c.scale, c.y0 / c.scale, c.rw / c.scale, c.rh / c.scale),
+                         NXRender::Color(0xFFFFFF).withAlpha(255));
+        return true;
+    }
+    FilterCapture c = std::move(g_filterCaptures.back());
+    g_filterCaptures.pop_back();
+    const size_t pixels = (size_t)c.rw * c.rh;
+    std::vector<uint8_t> white, rgba;
+    std::vector<float> layer;
+    if (c.black.size() == pixels * 3 && readRowsTopDown(c.x0, c.y0, c.rw, c.rh, white)) {
+        ZepraBrowser::layerFromBlackAndWhite(c.black.data(), white.data(), pixels, layer);
+        if (ops) ZepraBrowser::applyFilters(layer, c.rw, c.rh, *ops, c.scale * zoom);
+    }
+    // Without a layer (a failed read) what was there is put back
+    ZepraBrowser::compositeLayerOver(layer, c.under.data(), pixels, rgba);
+    drawOpaqueRows(c, rgba);
+    return !layer.empty();
+}
+
 // Rounded overflow clips: the four corner squares of a clipping box, read
 // before its content paints and drawn back outside the curve afterwards
 struct SavedCorners {
-    float x = 0, y = 0, w = 0, h = 0, r = 0, scale = 1;
-    int px[4] = {}, py[4] = {}, size = 0;  // framebuffer pixels, GL rows (bottom-up)
+    float x = 0, y = 0, w = 0, h = 0, scale = 1;
+    float r[4] = {};                           // top-left, top-right, bottom-left, bottom-right
+    int px[4] = {}, py[4] = {}, size[4] = {};  // framebuffer pixels, GL rows (bottom-up)
     std::vector<uint8_t> rgb[4];
 };
 static std::vector<SavedCorners> g_savedCorners;
 
-int saveCorners(float x, float y, float w, float h, float r) {
+// `radii`: top-left, top-right, bottom-right, bottom-left (CSS order)
+int saveCorners4(float x, float y, float w, float h, const float radii[4]) {
     SavedCorners c;
     c.scale = g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f;
-    r = std::min({r, w / 2, h / 2});
-    c.x = x; c.y = y; c.w = w; c.h = h; c.r = r;
-    c.size = (int)std::ceil(r * c.scale) + 1;
+    c.x = x; c.y = y; c.w = w; c.h = h;
+    // Kept in the order top-left, top-right, bottom-left, bottom-right
+    const float limit = std::max(0.0f, std::min(w, h));
+    c.r[0] = std::clamp(radii[0], 0.0f, limit);
+    c.r[1] = std::clamp(radii[1], 0.0f, limit);
+    c.r[2] = std::clamp(radii[3], 0.0f, limit);
+    c.r[3] = std::clamp(radii[2], 0.0f, limit);
     int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
-    float sx[4] = {x, x + w - r, x, x + w - r}, sy[4] = {y, y, y + h - r, y + h - r};
+    float sx[4] = {x, x + w - c.r[1], x, x + w - c.r[3]}, sy[4] = {y, y, y + h - c.r[2], y + h - c.r[3]};
     for (int k = 0; k < 4; k++) {
+        c.rgb[k].clear();
+        if (c.r[k] <= 0.5f) continue;  // a square corner
+        c.size[k] = (int)std::ceil(c.r[k] * c.scale) + 1;
         c.px[k] = (int)std::floor(sx[k] * c.scale);
         c.py[k] = (int)std::floor(sy[k] * c.scale);
         // Only corners wholly in the framebuffer (others are left unclipped)
-        if (c.px[k] < 0 || c.py[k] < 0 || c.px[k] + c.size > fbw || c.py[k] + c.size > fbh ||
-            !g_nxGpu.readPixels(c.px[k], fbh - c.py[k] - c.size, c.size, c.size, c.rgb[k]))
+        if (c.px[k] < 0 || c.py[k] < 0 || c.px[k] + c.size[k] > fbw || c.py[k] + c.size[k] > fbh ||
+            !g_nxGpu.readPixels(c.px[k], fbh - c.py[k] - c.size[k], c.size[k], c.size[k], c.rgb[k]))
             c.rgb[k].clear();
     }
     g_savedCorners.push_back(std::move(c));
     return (int)g_savedCorners.size() - 1;
 }
 
+int saveCorners(float x, float y, float w, float h, float r) {
+    r = std::min({r, w / 2, h / 2});
+    const float radii[4] = {r, r, r, r};
+    return saveCorners4(x, y, w, h, radii);
+}
+
 void restoreCorners(int token) {
     if (token < 0 || token >= (int)g_savedCorners.size()) return;
     const SavedCorners& c = g_savedCorners[token];
-    float r = c.r * c.scale;
-    // Arc centres in framebuffer pixels
-    float cx[4] = {(c.x + c.r) * c.scale, (c.x + c.w - c.r) * c.scale, (c.x + c.r) * c.scale, (c.x + c.w - c.r) * c.scale};
-    float cy[4] = {(c.y + c.r) * c.scale, (c.y + c.r) * c.scale, (c.y + c.h - c.r) * c.scale, (c.y + c.h - c.r) * c.scale};
-    std::vector<uint8_t> rgba((size_t)c.size * c.size * 4);
     for (int k = 0; k < 4; k++) {
         if (c.rgb[k].empty()) continue;
+        const int size = c.size[k];
+        const float r = c.r[k] * c.scale;
         bool right = k == 1 || k == 3, bottom = k >= 2;
-        for (int j = 0; j < c.size; j++) {
-            const uint8_t* src = &c.rgb[k][(size_t)(c.size - 1 - j) * c.size * 3];
-            for (int i = 0; i < c.size; i++) {
+        // The arc's centre in framebuffer pixels
+        const float cx = (right ? c.x + c.w - c.r[k] : c.x + c.r[k]) * c.scale;
+        const float cy = (bottom ? c.y + c.h - c.r[k] : c.y + c.r[k]) * c.scale;
+        std::vector<uint8_t> rgba((size_t)size * size * 4);
+        for (int j = 0; j < size; j++) {
+            const uint8_t* src = &c.rgb[k][(size_t)(size - 1 - j) * size * 3];
+            for (int i = 0; i < size; i++) {
                 float px = c.px[k] + i + 0.5f, py = c.py[k] + j + 0.5f;
                 // Only the part of the square beyond the arc centre is a corner
-                bool beyond = (right ? px > cx[k] : px < cx[k]) && (bottom ? py > cy[k] : py < cy[k]);
-                float outside = beyond ? std::clamp(std::hypot(px - cx[k], py - cy[k]) - r + 0.5f, 0.0f, 1.0f) : 0.0f;
-                uint8_t* d = &rgba[((size_t)j * c.size + i) * 4];
+                bool beyond = (right ? px > cx : px < cx) && (bottom ? py > cy : py < cy);
+                float outside = beyond ? std::clamp(std::hypot(px - cx, py - cy) - r + 0.5f, 0.0f, 1.0f) : 0.0f;
+                uint8_t* d = &rgba[((size_t)j * size + i) * 4];
                 d[0] = src[i * 3]; d[1] = src[i * 3 + 1]; d[2] = src[i * 3 + 2];
                 d[3] = (uint8_t)std::lround(outside * 255);
             }
         }
-        uint32_t tex = g_nxGpu.createTexture(c.size, c.size, rgba.data());
+        uint32_t tex = g_nxGpu.createTexture(size, size, rgba.data());
         if (!tex) continue;
-        g_nxGpu.drawTexture(tex, NXRender::Rect(c.px[k] / c.scale, c.py[k] / c.scale, c.size / c.scale, c.size / c.scale));
+        g_nxGpu.drawTexture(tex, NXRender::Rect(c.px[k] / c.scale, c.py[k] / c.scale, size / c.scale, size / c.scale));
         g_nxGpu.destroyTexture(tex);
     }
     g_savedCorners.resize(token);
@@ -5429,7 +5566,7 @@ static void initLayoutEngine() {
         [](float x, float y, float w, float h, const std::string& svgData, const std::string& svgKey,
            uint32_t currentColor) {
             NXRender::Rect at = zoomed(x, y, w, h);
-            gfx::svgImage(svgKey, svgData, at.x, at.y, at.width, at.height, currentColor, false);
+            gfx::svgImage(svgKey, svgData, at.x, at.y, at.width, at.height, currentColor, false, w, h);
         },
         layout_gfx_hgradient
     );
@@ -5456,6 +5593,12 @@ static void initLayoutEngine() {
         NXRender::Rect at = zoomed(x, y, w, h);
         return gfx::saveCorners(at.x, at.y, at.width, at.height, radius * g_pageView.zoom);
     }, gfx::restoreCorners);
+    ZepraBrowser::setUnevenRoundedClipCallback([](float x, float y, float w, float h, const float radii[4]) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        const float scaled[4] = {radii[0] * g_pageView.zoom, radii[1] * g_pageView.zoom, radii[2] * g_pageView.zoom,
+                                 radii[3] * g_pageView.zoom};
+        return gfx::saveCorners4(at.x, at.y, at.width, at.height, scaled);
+    });
     ZepraBrowser::setBlendFillCallback([](float x, float y, float w, float h, float radius, uint32_t color, uint8_t alpha,
                                           uint8_t mode) {
         NXRender::Rect at = zoomed(x, y, w, h);
@@ -5476,6 +5619,11 @@ static void initLayoutEngine() {
     ZepraBrowser::setRasterCallback([](const std::string& key, float x, float y, int width, int height,
                                        const std::function<bool(std::vector<uint8_t>&)>& draw) {
         gfx::cachedRaster(key, width, height, zoomed(x, y, (float)width, (float)height), draw);
+    });
+    ZepraBrowser::setFilterLayerCallback([](int step, float x, float y, float w, float h,
+                                            const std::vector<ZepraBrowser::FilterOp>* ops) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        return gfx::filterLayer(step, at.x, at.y, at.width, at.height, ops, g_pageView.zoom);
     });
     ZepraBrowser::setBackdropBlurCallback([](float x, float y, float w, float h, float radius, float blur) {
         NXRender::Rect at = zoomed(x, y, w, h);
@@ -6445,6 +6593,9 @@ void render() {
             } else if (scrollY != reportedScrollY) {
                 reportedScrollY = scrollY;
                 g_scriptContext->fireViewportScroll();
+            } else {
+                // The viewport stood still for a frame: `scrollend`
+                g_scriptContext->viewportScrollSettled();
             }
             // Scroll containers that moved (wheel, scrollbar, scrollTop):
             // `scroll` at the element, not bubbling
@@ -8520,6 +8671,19 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
              if (event.mouse.modifiers.ctrl || (ZepraBrowser::Shortcuts::kMac && event.mouse.modifiers.meta)) {
                  zoomPage(event.mouse.wheelDelta > 0 ? 1 : -1);
                  return;
+             }
+             // The page hears the wheel first (`wheel`, cancelable): a
+             // listener that cancels it does the scrolling itself
+             if (g_layoutRoot && g_layoutPainted && g_scriptContext && !pageScriptPaused() && y > chromeBottom() &&
+                 !g_devTools.contains(x, y)) {
+                 DOMElement* wheelTarget = findElementAt(g_layoutRoot.get(), px, py);
+                 const float wheelDy = -event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
+                 if (wheelTarget &&
+                     !g_scriptContext->wheel(wheelTarget, px - g_pageView.x, py - g_pageView.y, 0, wheelDy)) {
+                     placeUnpaintedBoxes();
+                     return;
+                 }
+                 placeUnpaintedBoxes();
              }
              // The innermost scroll container under the pointer that can
              // still move that way scrolls; otherwise the page does

@@ -366,8 +366,19 @@ private:
     enum class Importance { Any, Normal, Important };
     /// computeStyle() runs the cascade twice: custom properties first (var()
     /// in ordinary properties needs their final values), then the rest
-    enum class Pass { All, CustomOnly, SkipCustom };
+    /// and in between the font size and the colour (em and currentcolor in
+    /// the other properties are the cascade's final ones)
+    enum class Pass { All, CustomOnly, FontAndColor, SkipCustom };
     Pass pass_ = Pass::All;
+    /// What Pass::FontAndColor gave the style being computed
+    struct EarlyValues {
+        bool known = false;
+        float fontSize = 16.0f;
+        CSSColor color;
+        bool colorFromScheme = true;
+    };
+    EarlyValues early_;
+    void noteEarlyValues(CSSComputedStyle& style);
     CustomPropertyMap* declaredCustom_ = nullptr;  // the custom pass's winners
     RegisteredPropertyMap registered_;             // @property rules of every sheet
 

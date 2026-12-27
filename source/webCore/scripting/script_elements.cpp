@@ -626,7 +626,15 @@ void ScriptContext::fireAnimationEvent(DOMElement* element, const std::string& t
 
 void ScriptContext::fireViewportScroll() {
     if (!vm_ || !domBindings_ || !document_) return;
+    viewportScrollEndPending_ = true;
     runTask([&] { domBindings_->fireEvent(document_, "scroll", true, false); }, "scroll listener");
+}
+
+void ScriptContext::viewportScrollSettled() {
+    if (!viewportScrollEndPending_ || scriptsHeld()) return;
+    viewportScrollEndPending_ = false;
+    if (!vm_ || !domBindings_ || !document_) return;
+    runTask([&] { domBindings_->fireEvent(document_, "scrollend", true, false); }, "scrollend listener");
 }
 
 size_t ScriptContext::pendingScriptCount() const {

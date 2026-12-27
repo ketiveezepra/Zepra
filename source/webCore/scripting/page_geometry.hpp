@@ -36,6 +36,10 @@ struct ElementGeometry {
     /// The first box's border-box size before any transform (what the
     /// percentages of its `transform` are of)
     double boxWidth = 0, boxHeight = 0;
+    /// The border boxes where layout put them, before the transforms of the
+    /// element and its ancestors, when any of them has one (empty otherwise:
+    /// `rects` are those boxes). offset* are of these (CSSOM View §7).
+    std::vector<GeometryRect> layoutRects;
 
     /// The smallest rectangle holding every border box (getBoundingClientRect)
     GeometryRect bounds() const;

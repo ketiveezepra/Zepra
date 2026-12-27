@@ -8,12 +8,14 @@
 #include "builtins/math.hpp"
 #include <algorithm>
 #include <cmath>
+#include "builtins/builtin_helpers.hpp"
 #include "builtins/exact_sum.hpp"
 #include "builtins/iterator_helpers.hpp"
 #include "builtins/list_iterator.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/well_known_symbols.hpp"
 
 namespace Zepra::Builtins {
 
@@ -96,8 +98,10 @@ Value MathBuiltin::sign(Runtime::Context*, const std::vector<Value>& args) {
 
 // Power/root
 Value MathBuiltin::pow(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2) return Value::number(std::numeric_limits<double>::quiet_NaN());
-    return Value::number(std::pow(args[0].toNumber(), args[1].toNumber()));
+    // Both arguments are coerced, then Number::exponentiate (in Value::power)
+    const Value base = Value::number(args.empty() ? std::numeric_limits<double>::quiet_NaN() : args[0].toNumber());
+    const Value exponent = Value::number(args.size() < 2 ? std::numeric_limits<double>::quiet_NaN() : args[1].toNumber());
+    return Value::power(base, exponent);
 }
 
 Value MathBuiltin::sqrt(Runtime::Context*, const std::vector<Value>& args) {
@@ -111,10 +115,13 @@ Value MathBuiltin::cbrt(Runtime::Context*, const std::vector<Value>& args) {
 }
 
 Value MathBuiltin::hypot(Runtime::Context*, const std::vector<Value>& args) {
+    // 21.3.2.18: every argument is coerced before any result is chosen
+    std::vector<double> numbers;
+    numbers.reserve(args.size());
+    for (const auto& arg : args) numbers.push_back(arg.toNumber());
     double sum = 0;
     bool nan = false;
-    for (const auto& arg : args) {
-        const double val = arg.toNumber();
+    for (const double val : numbers) {
         if (std::isinf(val)) return Value::number(std::numeric_limits<double>::infinity());
         if (std::isnan(val)) nan = true;
         sum += val * val;
@@ -222,9 +229,12 @@ Value MathBuiltin::atanh(Runtime::Context*, const std::vector<Value>& args) {
 
 // Min/max
 Value MathBuiltin::min(Runtime::Context*, const std::vector<Value>& args) {
+    // 21.3.2.25: every argument is coerced, also after a NaN
+    std::vector<double> numbers;
+    numbers.reserve(args.size());
+    for (const auto& arg : args) numbers.push_back(arg.toNumber());
     double result = std::numeric_limits<double>::infinity();
-    for (const auto& arg : args) {
-        const double v = arg.toNumber();
+    for (const double v : numbers) {
         if (std::isnan(v)) return Value::number(v);
         if (v < result || (v == 0 && result == 0 && std::signbit(v))) result = v;
     }
@@ -232,9 +242,12 @@ Value MathBuiltin::min(Runtime::Context*, const std::vector<Value>& args) {
 }
 
 Value MathBuiltin::max(Runtime::Context*, const std::vector<Value>& args) {
+    // 21.3.2.24: every argument is coerced, also after a NaN
+    std::vector<double> numbers;
+    numbers.reserve(args.size());
+    for (const auto& arg : args) numbers.push_back(arg.toNumber());
     double result = -std::numeric_limits<double>::infinity();
-    for (const auto& arg : args) {
-        const double v = arg.toNumber();
+    for (const double v : numbers) {
         if (std::isnan(v)) return Value::number(v);
         if (v > result || (v == 0 && result == 0 && !std::signbit(v))) result = v;
     }
@@ -268,18 +281,34 @@ Value MathBuiltin::fround(Runtime::Context*, const std::vector<Value>& args) {
     return Value::number(static_cast<float>(args[0].toNumber()));
 }
 
+// Math.f16round(x): x rounded to the nearest IEEE 754 binary16 value, ties to even
+static Value f16round(const Runtime::FunctionCallInfo& info) {
+    const double x = info.argument(0).toNumber();
+    if (std::isnan(x) || std::isinf(x) || x == 0) return Value::number(x);
+    const double magnitude = std::fabs(x);
+    // 65504 is the largest binary16; halfway to the next step rounds to infinity
+    if (magnitude >= 65520.0) return Value::number(std::copysign(std::numeric_limits<double>::infinity(), x));
+    int exponent = 0;
+    std::frexp(magnitude, &exponent);                      // magnitude = m * 2^exponent, m in [0.5, 1)
+    const int binade = std::max(exponent - 1, -14);        // subnormals share the smallest step
+    const double step = std::ldexp(1.0, binade - 10);      // 11 significant bits
+    const double rounded = std::nearbyint(magnitude / step) * step;   // both scalings are exact
+    return Value::number(std::copysign(rounded, x));
+}
+
 Object* MathBuiltin::createMathObject() {
     Object* math = new Object();
     
-    // Constants
-    math->set("PI", Value::number(3.141592653589793));
-    math->set("E", Value::number(2.718281828459045));
-    math->set("LN2", Value::number(0.6931471805599453));
-    math->set("LN10", Value::number(2.302585092994046));
-    math->set("LOG2E", Value::number(1.4426950408889634));
-    math->set("LOG10E", Value::number(0.4342944819032518));
-    math->set("SQRT2", Value::number(1.4142135623730951));
-    math->set("SQRT1_2", Value::number(0.7071067811865476));
+    // Value properties: not writable, not enumerable, not configurable (21.3.1)
+    defineConstant(math, "PI", Value::number(3.141592653589793));
+    defineConstant(math, "E", Value::number(2.718281828459045));
+    defineConstant(math, "LN2", Value::number(0.6931471805599453));
+    defineConstant(math, "LN10", Value::number(2.302585092994046));
+    defineConstant(math, "LOG2E", Value::number(1.4426950408889634));
+    defineConstant(math, "LOG10E", Value::number(0.4342944819032518));
+    defineConstant(math, "SQRT2", Value::number(1.4142135623730951));
+    defineConstant(math, "SQRT1_2", Value::number(0.7071067811865476));
+    defineHiddenReadOnly(math, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("Math"));
     
     // Helper to create math function
     auto fn = [](const char* name, Value(*func)(Runtime::Context*, const std::vector<Value>&), int arity) {
@@ -340,6 +369,7 @@ Object* MathBuiltin::createMathObject() {
     math->set("random", fn("random", random, 0));
 
     defineStandardMethod(math, "sumPrecise", sumPrecise, 1);
+    defineStandardMethod(math, "f16round", f16round, 1);
     
     // Bit manipulation
     math->set("clz32", fn("clz32", clz32, 1));

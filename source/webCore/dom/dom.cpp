@@ -555,7 +555,8 @@ void DOMElement::setInnerHTML(const std::string& html) {
     while (DOMNode* last = target->lastChild()) target->removeChild(last);
     noteSubtreeStyleChange(this);
     HTMLParser parser;
-    for (auto& node : parser.parseFragmentNodes(html, tagName_)) target->appendChild(std::move(node));
+    for (auto& node : parser.parseFragmentNodes(html, tagName_, HTMLParser::isSvgFragmentContext(this)))
+        target->appendChild(std::move(node));
 }
 
 std::string DOMElement::textContent() const {

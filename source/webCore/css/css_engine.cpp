@@ -679,13 +679,11 @@ void CSSParser::parseAtRule(CSSStyleSheet* sheet, const std::string* parent, int
         const std::string root = scope.start.empty() ? ":root" : ":where(" + scope.start + ")";
         parseScopeBlock(sheet, root);
         scopeStack_.pop_back();
-    } else if (word == "theme") {
-        // Tailwind v4's, when a page ships it uncompiled
-        consume();
-        parseGroupBlock(sheet, parent, depth);
     } else {
         // @starting-style, @page, @counter-style, @font-feature-values and
-        // whatever comes next: no effect here, block and all
+        // whatever comes next (a build tool's own at-rule left in the sheet,
+        // "@theme { --x: 1 }"): no effect here, block and all. An unknown
+        // at-rule's block is not a list of rules (CSS Syntax 3 §5.4.2)
         (void)start;
         skipInvalidRule();
     }

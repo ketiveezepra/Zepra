@@ -26,6 +26,9 @@
 #include "css/presentational_hints.hpp"
 #include "css/ua_stylesheet.h"
 #include "html/html_parser.hpp"
+#include "browser/svg_inline.hpp"
+#include "browser/svg_raster.h"
+#include "../UI/browser/svg_extract.h"
 
 #include <cmath>
 #include <memory>
@@ -199,6 +202,169 @@ TEST(SvgFill, InheritedIntoInlineSvgAndFillAttributeIsAHint) {
     EXPECT_EQ(d.style("bad")->fill, "rgb(255, 0, 0)");
     EXPECT_EQ(d.style("clock")->fill, "rgb(255, 0, 0)");
     EXPECT_EQ(d.style("anim")->fill, "rgb(255, 0, 0)");
+}
+
+// The other SVG painting properties are CSS properties as well: a rule aimed
+// at a shape inside an inline <svg> applies to it, the presentation
+// attributes are hints below every rule, and all of them inherit (icon sets
+// put fill="none" stroke="currentColor" stroke-width="2" on the <svg>).
+TEST(SvgPaint, RulesAttributesAndInheritance) {
+    StyledDoc d("<!doctype html><div class=btn>"
+                "<svg id=s class=icon fill=none stroke=green stroke-width=2 stroke-linejoin=round>"
+                "<path id=p /><circle id=c /><g id=g stroke-width=3><rect id=r class=dash fill='#00f'/></g></svg></div>"
+                "<p id=out stroke=red>x</p>",
+                ".icon path { fill: red } svg circle { stroke: currentColor; stroke-width: 4 } "
+                ".btn { color: rgb(0, 0, 255) } "
+                ".dash { stroke-dasharray: 4 2; stroke-linecap: ROUND; fill-opacity: 50%; fill-rule: evenodd; "
+                "stroke-width: -1; stroke-opacity: .25; stroke-miterlimit: 2; stroke-dashoffset: 1.5px }");
+    // "/>" closes an SVG element: the shapes are siblings
+    EXPECT_EQ(d.doc->getElementById("c")->parentNode(), d.doc->getElementById("s"));
+    EXPECT_EQ(d.doc->getElementById("g")->parentNode(), d.doc->getElementById("s"));
+
+    const CSSComputedStyle* path = d.style("p");
+    ASSERT_NE(path->svgPaint, nullptr);
+    EXPECT_EQ(path->fill, "rgb(255, 0, 0)");              // the rule, over the inherited fill="none"
+    EXPECT_EQ(path->svgPaint->stroke, "rgb(0, 128, 0)");  // inherited from the root's attribute
+    EXPECT_EQ(path->svgPaint->strokeWidth, "2");
+    EXPECT_EQ(path->svgPaint->strokeLinejoin, "round");
+
+    const CSSComputedStyle* circle = d.style("c");
+    ASSERT_NE(circle->svgPaint, nullptr);
+    EXPECT_EQ(circle->fill, "none");
+    EXPECT_EQ(circle->svgPaint->stroke, "currentcolor");
+    EXPECT_EQ(circle->svgPaint->strokeWidth, "4");
+    EXPECT_EQ(circle->color.b, 0xff);
+
+    const CSSComputedStyle* rect = d.style("r");
+    ASSERT_NE(rect->svgPaint, nullptr);
+    EXPECT_EQ(rect->fill, "rgb(0, 0, 255)");
+    EXPECT_EQ(rect->svgPaint->strokeWidth, "3");          // -1 is invalid: the group's value stays
+    EXPECT_EQ(rect->svgPaint->strokeDasharray, "4 2");
+    EXPECT_EQ(rect->svgPaint->strokeLinecap, "round");
+    EXPECT_EQ(rect->svgPaint->strokeLinejoin, "round");
+    EXPECT_EQ(rect->svgPaint->fillOpacity, "0.5");
+    EXPECT_EQ(rect->svgPaint->strokeOpacity, "0.25");
+    EXPECT_EQ(rect->svgPaint->strokeMiterlimit, "2");
+    EXPECT_EQ(rect->svgPaint->strokeDashoffset, "1.5px");
+    EXPECT_EQ(rect->svgPaint->fillRule, "evenodd");
+
+    // stroke="" means nothing on an HTML element
+    const CSSComputedStyle* html = d.style("out");
+    EXPECT_TRUE(!html->svgPaint || html->svgPaint->stroke.empty());
+}
+
+namespace {
+
+struct SvgPixel {
+    int r, g, b, a;
+};
+
+// The inline <svg> as the browser draws it: serialized with the computed
+// painting properties, rasterized into a width x height box of CSS px
+struct InlineSvgImage {
+    std::string text;
+    int width = 0, height = 0;
+    std::vector<uint8_t> rgba;
+
+    InlineSvgImage(StyledDoc& d, const std::string& id, int w, int h, uint32_t currentColor = 0) : width(w), height(h) {
+        DOMDocument* doc = d.doc.get();
+        text = SvgInline::serialize(doc->getElementById(id), d.css.get(),
+                                    [doc](const std::string& name) -> const DOMElement* { return doc->getElementById(name); });
+        ZepraBrowser::SvgRaster::Options options;
+        options.currentColor = currentColor;
+        options.viewportWidth = (float)w;
+        options.viewportHeight = (float)h;
+        EXPECT_TRUE(ZepraBrowser::SvgRaster::rasterize(text, w, h, options, rgba)) << text;
+        if (rgba.size() != (size_t)w * h * 4) rgba.assign((size_t)w * h * 4, 0);
+    }
+    SvgPixel at(int x, int y) const {
+        const uint8_t* p = &rgba[((size_t)y * width + x) * 4];
+        return {p[0], p[1], p[2], p[3]};
+    }
+};
+
+void expectSvgColor(const SvgPixel& p, int r, int g, int b, const std::string& text) {
+    EXPECT_NEAR(p.r, r, 3) << text;
+    EXPECT_NEAR(p.g, g, 3) << text;
+    EXPECT_NEAR(p.b, b, 3) << text;
+    EXPECT_NEAR(p.a, 255, 3) << text;
+}
+
+}  // namespace
+
+// What reaches the rasterizer: each shape with the values it computes to
+// (.icon path { fill }, a stroke in currentColor of the button around the
+// icon, a group's fill attribute, display: none on one shape)
+TEST(SvgInline, ShapesAreDrawnWithWhatTheyComputeTo) {
+    StyledDoc d("<!doctype html><div class=tool><svg id=s class=icon width=30 height=10 viewBox='0 0 30 10'>"
+                "<path d='M0 0h10v10H0z'/><rect class=ring x=12 y=2 width=6 height=6 />"
+                "<g fill='#0f0'><rect x=20 width=10 height=10 /><rect class=hide x=20 width=10 height=10 fill='#000'/></g>"
+                "</svg></div>",
+                ".icon path { fill: #f00 } .ring { stroke: currentColor; stroke-width: 4; fill: none } "
+                ".tool { color: #00f } .hide { display: none }");
+    InlineSvgImage img(d, "s", 30, 10);
+    EXPECT_NE(img.text.find("viewBox=\"0 0 30 10\""), std::string::npos) << img.text;
+    expectSvgColor(img.at(5, 5), 255, 0, 0, img.text);     // the rule's fill
+    expectSvgColor(img.at(12, 5), 0, 0, 255, img.text);    // the ring's stroke: the button's color
+    EXPECT_EQ(img.at(15, 5).a, 0) << img.text;             // fill: none inside the ring
+    expectSvgColor(img.at(25, 5), 0, 255, 0, img.text);    // the group's fill; the hidden rect is not drawn
+}
+
+// An icon from a sprite: <use> names a <symbol> in another <svg> of the
+// page, the <svg> is sized by CSS alone and has no viewBox. The symbol fills
+// the box and takes the colour around the <use>.
+TEST(SvgInline, UseTakesASymbolFromAnotherSvgOfThePage) {
+    StyledDoc d("<!doctype html><svg style='display:none'><symbol id=sq viewBox='0 0 10 10'>"
+                "<rect width=10 height=10 fill=currentColor /></symbol></svg>"
+                "<span class=a><svg id=one class=i><use href='#sq'/></svg></span>",
+                ".a { color: #f00 } .i { width: 20px; height: 20px }");
+    InlineSvgImage img(d, "one", 20, 20, 0xFF0000);
+    EXPECT_NE(img.text.find("<symbol"), std::string::npos) << img.text;
+    expectSvgColor(img.at(3, 3), 255, 0, 0, img.text);
+    expectSvgColor(img.at(16, 16), 255, 0, 0, img.text);
+}
+
+// width and height of the outermost <svg> size its box, in any CSS unit
+// (react-icons: width="1em" height="1em")
+TEST(PresentationalHints, SvgWidthAndHeightAreTheBoxSize) {
+    StyledDoc d("<!doctype html><svg id=em width=1em height=1.5em viewBox='0 0 24 24'></svg>"
+                "<svg id=pct width=100% height=30></svg>"
+                "<svg id=outer width=40 height=20><svg id=nested width=7 height=8></svg></svg>"
+                "<svg id=bad width=auto height=-4></svg>");
+    auto hint = [&](const char* id) { return presentationalHintStyle(d.doc->getElementById(id)); };
+    EXPECT_NE(hint("em").find("width: 1em;"), std::string::npos) << hint("em");
+    EXPECT_NE(hint("em").find("height: 1.5em;"), std::string::npos) << hint("em");
+    EXPECT_NE(hint("pct").find("width: 100%;"), std::string::npos) << hint("pct");
+    EXPECT_NE(hint("pct").find("height: 30px;"), std::string::npos) << hint("pct");
+    EXPECT_NE(hint("outer").find("width: 40px;"), std::string::npos) << hint("outer");
+    // A nested <svg>'s size is not a box's; auto and negative sizes are no lengths
+    EXPECT_EQ(hint("nested"), "");
+    EXPECT_EQ(hint("bad"), "");
+}
+
+// The natural size of an inline <svg>: a missing side follows the viewBox's
+// ratio, sizes that are not px leave the ratio, nothing at all is 300x150
+TEST(SvgSize, InlineNaturalSize) {
+    HTMLParser parser;
+    auto doc = parser.parse("<!doctype html><svg id=a width=30 viewBox='0 0 48 24'></svg>"
+                            "<svg id=b height=30 viewBox='0,0,48,24'></svg><svg id=c viewBox='0 0 48 24'></svg>"
+                            "<svg id=d width=1em height=1em viewBox='0 0 24 12'></svg><svg id=e></svg>"
+                            "<svg id=f width=40 height=20 viewBox='0 0 24 24'></svg><svg id=g width=16px></svg>");
+    auto size = [&](const char* id) { return ZepraBrowser::UI::getSvgDimensions(doc->getElementById(id)); };
+    EXPECT_FLOAT_EQ(size("a").width, 30);
+    EXPECT_FLOAT_EQ(size("a").height, 15);
+    EXPECT_FLOAT_EQ(size("b").width, 60);
+    EXPECT_FLOAT_EQ(size("b").height, 30);
+    EXPECT_FLOAT_EQ(size("c").width, 48);
+    EXPECT_FLOAT_EQ(size("c").height, 24);
+    EXPECT_FLOAT_EQ(size("d").width, 24);
+    EXPECT_FLOAT_EQ(size("d").height, 12);
+    EXPECT_FLOAT_EQ(size("e").width, 300);
+    EXPECT_FLOAT_EQ(size("e").height, 150);
+    EXPECT_FLOAT_EQ(size("f").width, 40);
+    EXPECT_FLOAT_EQ(size("f").height, 20);
+    EXPECT_FLOAT_EQ(size("g").width, 16);
+    EXPECT_FLOAT_EQ(size("g").height, 150);
 }
 
 TEST(PresentationalHints, FontAndCenter) {

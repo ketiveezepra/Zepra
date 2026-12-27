@@ -619,6 +619,24 @@ private:
 };
 
 /**
+ * @brief With statement (sloppy code only, ECMA-262 14.11)
+ */
+class WithStmt : public Statement {
+public:
+    WithStmt(ExprPtr object, StmtPtr body, SourceLocation loc = {})
+        : Statement(NodeType::WithStatement, loc)
+        , object_(std::move(object))
+        , body_(std::move(body)) {}
+
+    Expression* object() const { return object_.get(); }
+    Statement* body() const { return body_.get(); }
+
+private:
+    ExprPtr object_;
+    StmtPtr body_;
+};
+
+/**
  * @brief Do-while statement
  */
 class DoWhileStmt : public Statement {

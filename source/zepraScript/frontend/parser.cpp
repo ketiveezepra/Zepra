@@ -1307,6 +1307,9 @@ StmtPtr Parser::parseStatementHere(Position position) {
     if (match(TokenType::Do)) {
         return parseDoWhileStatement();
     }
+    if (match(TokenType::With)) {
+        return parseWithStatement();
+    }
     if (match(TokenType::For)) {
         return parseForStatement();
     }
@@ -1527,6 +1530,17 @@ StmtPtr Parser::parseWhileStatement() {
     inLoop_ = prevInLoop;
     
     return std::make_unique<WhileStmt>(std::move(condition), std::move(body));
+}
+
+// with (object) statement. Strict mode code has none (ECMA-262 14.11.1), and
+// its body is a Statement: no declaration, no function (not even Annex B's).
+StmtPtr Parser::parseWithStatement() {
+    if (strict_) earlyError(previousToken_, "Strict mode code may not include a with statement");
+    consume(TokenType::LeftParen, "Expected '(' after 'with'");
+    ExprPtr object = parseExpression();
+    consume(TokenType::RightParen, "Expected ')' after the object of 'with'");
+    StmtPtr body = parseStatement(Position::Body);
+    return std::make_unique<WithStmt>(std::move(object), std::move(body));
 }
 
 StmtPtr Parser::parseDoWhileStatement() {

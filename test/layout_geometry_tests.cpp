@@ -751,6 +751,88 @@ TEST(LayoutGeometryIndex, TransformsMoveTheBoxesScriptsSee) {
               "128,300");
 }
 
+TEST(LayoutGeometryIndex, OffsetValuesAreOfTheBoxBeforeItsTransform) {
+    // CSSOM View §7: offsetWidth/Height/Top/Left are layout values; only
+    // getBoundingClientRect shows the transformed box (libraries divide one
+    // by the other to learn an element's scale)
+    Page page;
+    LayoutBox& frame = *std::next(page.root.children.begin());   // #frame: 400 x 200 at (8, 120), 5px border
+    const std::string before = page.eval(
+        "var f = document.getElementById('frame'), i = document.getElementById('inner');"
+        "[f.offsetWidth, f.offsetHeight, f.offsetLeft, f.offsetTop, i.offsetWidth, i.offsetLeft, i.offsetTop].join()");
+    EXPECT_EQ(before, "400,200,28,140,100,20,25");
+    frame.transform = "scale(0.5)";
+    page.geometry.reindex();
+    EXPECT_EQ(page.eval("[f.offsetWidth, f.offsetHeight, f.offsetLeft, f.offsetTop, i.offsetWidth, i.offsetLeft, i.offsetTop].join()"),
+              before);
+    EXPECT_EQ(page.eval("f.getBoundingClientRect().width + ',' + i.getBoundingClientRect().width"), "200,50");
+    ElementGeometry g = page.geometry.elementGeometry(page.byId("frame"));
+    ASSERT_EQ(g.layoutRects.size(), 1u);
+    EXPECT_DOUBLE_EQ(g.layoutRects[0].width, 400);
+    // No transform: the rects are the layout rects
+    EXPECT_TRUE(page.geometry.elementGeometry(page.byId("box")).layoutRects.empty());
+}
+
+TEST(LayoutGeometryIndex, FixedBoxesAreInTheViewportWhateverTheirAncestors) {
+    // position: fixed: the containing block is the viewport, so the box is
+    // where its own x/y say, not below the ancestor it is written in
+    Page page;
+    LayoutBox& frame = *std::next(page.root.children.begin());   // at (8, 120) in the body
+    LayoutBox& inner = frame.children.front();
+    inner.positionType = 3;
+    inner.x = 0; inner.y = 0;
+    addBox(inner, page.byId("hidden"), 5, 7, 10, 10);
+    page.geometry.reindex();
+    for (float scroll : {0.0f, 100.0f}) {
+        page.geometry.page.scrollY = scroll;
+        ElementGeometry bar = page.geometry.elementGeometry(page.byId("inner"));
+        ASSERT_EQ(bar.rects.size(), 1u);
+        EXPECT_DOUBLE_EQ(bar.rects[0].x, 0);
+        EXPECT_DOUBLE_EQ(bar.rects[0].y, 0) << "scrolled " << scroll;
+        // Its content is placed with it
+        ElementGeometry content = page.geometry.elementGeometry(page.byId("hidden"));
+        ASSERT_EQ(content.rects.size(), 1u);
+        EXPECT_DOUBLE_EQ(content.rects[0].x, 5);
+        EXPECT_DOUBLE_EQ(content.rects[0].y, 7) << "scrolled " << scroll;
+        // A fixed child of the body, and what scripts read
+        EXPECT_DOUBLE_EQ(page.geometry.elementGeometry(page.byId("fixed")).rects[0].x, 500);
+        EXPECT_DOUBLE_EQ(page.geometry.elementGeometry(page.byId("fixed")).rects[0].y, 0);
+        EXPECT_EQ(page.eval("var r = document.getElementById('inner').getBoundingClientRect();"
+                            "var f = document.getElementById('fixed');"
+                            "[r.left, r.top, f.getBoundingClientRect().top, f.offsetTop, f.offsetLeft].join()"),
+                  "0,0,0,0,500");
+    }
+    // The in-flow boxes around it still scroll
+    EXPECT_DOUBLE_EQ(page.geometry.elementGeometry(page.byId("frame")).rects[0].y, 20 + 120 - 100);
+}
+
+TEST(LayoutGeometryIndex, StickyBoxesAreWhereTheyArePainted) {
+    // position: sticky; top: 0 in #frame (200 tall, 5px border, at 140 in the
+    // viewport); the box is 40 tall, 30 below the frame's top
+    Page page;
+    LayoutBox& frame = *std::next(page.root.children.begin());
+    LayoutBox& inner = frame.children.front();
+    inner.positionType = 4;
+    inner.cssTop = ZepraBrowser::LayoutLength::px(0);
+    addBox(inner, page.byId("hidden"), 5, 7, 10, 10);
+    page.geometry.reindex();
+    auto top = [&](const char* id) { return page.geometry.elementGeometry(page.byId(id)).rects[0].y; };
+    // Not scrolled past: its place in the flow
+    EXPECT_DOUBLE_EQ(top("inner"), 170);
+    page.geometry.page.scrollY = 100;
+    EXPECT_DOUBLE_EQ(top("inner"), 70);
+    // Scrolled past: it stays at the top of the viewport, with its content
+    page.geometry.page.scrollY = 200;
+    EXPECT_DOUBLE_EQ(top("inner"), 0);
+    EXPECT_DOUBLE_EQ(top("hidden"), 7);
+    EXPECT_EQ(page.eval("document.getElementById('inner').getBoundingClientRect().top"), "0");
+    // It does not leave its parent's content box: the frame's content ends
+    // at 140 + 200 - 5 - 350 = -15, the box is 40 tall
+    page.geometry.page.scrollY = 350;
+    EXPECT_DOUBLE_EQ(top("inner"), -55);
+    EXPECT_DOUBLE_EQ(top("frame"), -210);
+}
+
 TEST(ScrollContainers, ADestroyedContainerGetsNoScrollEvent) {
     ScrollPage page;
     auto& offsets = ZepraBrowser::elementScrollOffsets();

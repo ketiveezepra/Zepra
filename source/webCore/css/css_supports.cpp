@@ -181,7 +181,7 @@ bool cssValueValid(const std::string& property, const std::string& rawValue) {
     if (v.empty()) return false;
     if (v == "inherit" || v == "initial" || v == "unset" || v == "revert" || v == "revert-layer") return true;
     // var() is only known at computed-value time
-    if (containsVarFunction(v)) return true;
+    if (containsVarFunction(v) || containsEnvFunction(v)) return true;
     // One token: no white space outside brackets
     auto oneToken = [&] {
         int depth = 0;

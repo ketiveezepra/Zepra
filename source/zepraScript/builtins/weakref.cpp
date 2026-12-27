@@ -11,6 +11,7 @@
 #include "builtins/weakref.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "runtime/execution/vm.hpp"
+#include "runtime/objects/symbol.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include <algorithm>
 #include <vector>
@@ -27,7 +28,12 @@ using Runtime::VM;
 
 namespace {
 
-bool canBeHeldWeakly(const Value& v) { return v.isObject() || v.isSymbol(); }
+// CanBeHeldWeakly (ECMA-262 9.13): an object, or a symbol that is not in the
+// global symbol registry (Symbol.for), which could be made again at any time
+bool canBeHeldWeakly(const Value& v) {
+    if (v.isSymbol()) return !Runtime::SymbolRegistry::instance().symbolKeyFor(v);
+    return v.isObject() && !v.isBigInt();
+}
 
 class WeakRefObject final : public Object {
 public:

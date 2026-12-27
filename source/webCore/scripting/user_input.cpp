@@ -371,6 +371,14 @@ void ScriptContext::mouseMove(DOMElement* target, double clientX, double clientY
     domBindings_->setPointerElement(target && domBindings_->isConnected(target) ? target : nullptr);
 }
 
+bool ScriptContext::wheel(DOMElement* target, double clientX, double clientY, double deltaX, double deltaY) {
+    if (scriptsHeld()) return true;
+    if (!vm_ || !domBindings_ || !target || !domBindings_->isConnected(target)) return true;
+    bool notCanceled = true;
+    runTask([&] { notCanceled = domBindings_->fireWheelEvent(target, clientX, clientY, deltaX, deltaY); }, "wheel listener");
+    return notCanceled;
+}
+
 KeyResult ScriptContext::keyDown(const KeyEventInit& key, const std::string& text) {
     if (scriptsHeld()) return {};
     KeyResult result;
