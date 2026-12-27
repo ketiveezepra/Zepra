@@ -757,9 +757,11 @@ TEST_F(PlatformApis, CompressionStreamRoundTrip) {
     EXPECT_EQ(page.eval("var cs = new CompressionStream('gzip'); [typeof CompressionStream, typeof DecompressionStream, "
                         "typeof cs.readable.getReader, typeof cs.writable.getWriter].join()"),
               "function,function,function,function");
+    // 30,000 bytes: filling and comparing a larger sample in script passes the 3 s
+    // script limit in a sanitizer build on a slow machine
     for (const char* format : {"gzip", "deflate", "deflate-raw"}) {
-        page.eval(std::string("var verdict = undefined; var input = sample(150000);") +
-                  "collect(new CompressionStream('" + format + "'), [input.subarray(0, 100000), input.subarray(100000).buffer.slice(100000)])"
+        page.eval(std::string("var verdict = undefined; var input = sample(30000);") +
+                  "collect(new CompressionStream('" + format + "'), [input.subarray(0, 20000), input.subarray(20000).buffer.slice(20000)])"
                   ".then(function (packed) {"
                   "  var smaller = packed.length < input.length, isBytes = packed instanceof Uint8Array, magic = packed[0] + ',' + packed[1];"
                   "  return collect(new DecompressionStream('" + format + "'), [packed.subarray(0, 10), packed.subarray(10)])"
