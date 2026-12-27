@@ -4528,6 +4528,8 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     svgBox->naturalHeight = dim.height;
                     if (const CSSComputedStyle* svgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                         applyBoxStyle(svgBox, *svgStyle);  // its color is currentColor
+                        // CSS fill reaches the shapes through the root (icons: fill: currentcolor around the <svg>)
+                        svgBox->svgData = ZepraBrowser::SvgRaster::withRootFill(svgStr, svgStyle->fill);
                         svgBox->type = isBlockOutside(*svgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
                         placeInFlow(svgBox, *svgStyle, *parentBox);
                     }

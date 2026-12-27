@@ -155,6 +155,12 @@ bool writeFileAtomic(std::string_view path, std::string_view data) {
     return true;
 }
 
+bool readLink(std::string_view path, std::string& target) {
+    (void)path;
+    target.clear();
+    return false;  // the VFS has no symbolic links
+}
+
 // ---------------------------------------------------------------- paths
 
 namespace {
@@ -331,6 +337,52 @@ int waitReadable(Socket s, int timeoutMs) {
     // No poll: yield one tick and let the caller try recv()
     if (timeoutMs > 0) nxsys_sleep(1);
     return 1;
+}
+
+// ---- Connections that live long: no poll, no pipe, no socket options ----
+
+void netStartup() {}
+
+bool isIpLiteral(const std::string& text) {
+    Ipv4 ip;
+    return parseIpv4(text, ip);
+}
+
+// The kernel's connect blocks, so nothing is ever pending
+Socket tcpConnectBegin(const std::string& address, uint16_t port, bool& pending) {
+    pending = false;
+    Ipv4 ip;
+    if (!parseIpv4(address, ip)) return kNoSocket;
+    return tcpConnect(ip, port, -1, nullptr);
+}
+
+bool tcpConnectEnd(Socket s) { return s >= 0; }
+
+void setTimeouts(Socket s, int readMs, int writeMs) {
+    (void)s;
+    (void)readMs;
+    (void)writeMs;
+}
+
+// No half-close syscall: close() ends the connection
+void shutdown(Socket s) { (void)s; }
+
+// A flag in place of a pipe; waitSocket() looks at it between ticks
+WakeChannel::WakeChannel() { valid_ = true; }
+WakeChannel::~WakeChannel() {}
+void WakeChannel::wake() { raised_.store(true); }
+
+int waitSocket(Socket s, bool forWrite, WakeChannel* wake, int timeoutMs) {
+    int result = 0;
+    if (wake && wake->raised_.exchange(false)) result |= kWaitWoken;
+    if (s < 0) {
+        if (!result && timeoutMs != 0) nxsys_sleep(1);
+        return result;
+    }
+    if (forWrite) return result | kWaitWritable;
+    // No poll: yield one tick and let the caller try recv()
+    if (!result && timeoutMs != 0) nxsys_sleep(1);
+    return result | kWaitReadable;
 }
 
 std::vector<Ipv4> dnsServers() {

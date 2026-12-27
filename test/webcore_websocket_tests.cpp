@@ -31,12 +31,24 @@
 #include <thread>
 #include <vector>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#  include <windows.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <poll.h>
+#  include <sys/socket.h>
+#  include <sys/time.h>
+#  include <unistd.h>
+#endif
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
 int g_width = 1280;
@@ -50,6 +62,88 @@ constexpr int kOpContinuation = 0x0, kOpText = 0x1, kOpBinary = 0x2, kOpClose = 
 
 /// How long a test waits for something that should happen at once
 constexpr int kPatienceMs = 10000;
+
+// ---- The platform's sockets, for the server below. A socket is an int on
+// both: Windows hands out small handle values, and INVALID_SOCKET becomes -1.
+
+#ifdef _WIN32
+
+/// Winsock needs starting before the first socket of the process
+struct SocketsStarted {
+    SocketsStarted() {
+        WSADATA data;
+        (void)WSAStartup(MAKEWORD(2, 2), &data);
+    }
+};
+const SocketsStarted socketsStarted;
+
+SOCKET handleOf(int fd) { return static_cast<SOCKET>(fd); }
+
+int newListener() { return static_cast<int>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)); }
+/// Not on Windows, where SO_REUSEADDR lets two programs listen on one port
+void allowAddressReuse(int) {}
+int acceptConnection(int listener) { return static_cast<int>(::accept(handleOf(listener), nullptr, nullptr)); }
+
+long long socketRecv(int fd, void* out, size_t count) {
+    return ::recv(handleOf(fd), static_cast<char*>(out), static_cast<int>(count), 0);
+}
+long long socketSend(int fd, const char* data, size_t count) {
+    return ::send(handleOf(fd), data, static_cast<int>(count < (size_t(1) << 30) ? count : (size_t(1) << 30)), 0);
+}
+
+/// Ends the connection for both sides, and a read that waits on it in another thread
+void shutdownSocket(int fd) {
+    ::shutdown(handleOf(fd), SD_BOTH);
+    CancelIoEx(reinterpret_cast<HANDLE>(handleOf(fd)), nullptr);
+}
+void closeSocket(int fd) { ::closesocket(handleOf(fd)); }
+
+void setReceiveTimeout(int fd, int ms) {
+    DWORD timeout = static_cast<DWORD>(ms);
+    setsockopt(handleOf(fd), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+}
+
+/// 1 when `fd` can be read (a listener: has a connection), 0 when not yet, -1 when it broke
+int waitReadable(int fd, int ms) {
+    WSAPOLLFD waiting{};
+    waiting.fd = handleOf(fd);
+    waiting.events = POLLIN;
+    const int ready = ::WSAPoll(&waiting, 1, ms);
+    if (ready > 0) return (waiting.revents & POLLIN) ? 1 : -1;
+    return 0;
+}
+
+#else
+
+int newListener() { return ::socket(AF_INET, SOCK_STREAM, 0); }
+void allowAddressReuse(int fd) {
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+}
+int acceptConnection(int listener) { return ::accept(listener, nullptr, nullptr); }
+
+long long socketRecv(int fd, void* out, size_t count) { return ::recv(fd, out, count, 0); }
+long long socketSend(int fd, const char* data, size_t count) { return ::send(fd, data, count, MSG_NOSIGNAL); }
+
+void shutdownSocket(int fd) { ::shutdown(fd, SHUT_RDWR); }
+void closeSocket(int fd) { ::close(fd); }
+
+void setReceiveTimeout(int fd, int ms) {
+    struct timeval patience;
+    patience.tv_sec = ms / 1000;
+    patience.tv_usec = (ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+}
+
+/// 1 when `fd` can be read (a listener: has a connection), 0 when not yet, -1 when it broke
+int waitReadable(int fd, int ms) {
+    struct pollfd waiting = {fd, POLLIN, 0};
+    const int ready = ::poll(&waiting, 1, ms);
+    if (ready > 0) return (waiting.revents & POLLIN) ? 1 : -1;
+    return 0;
+}
+
+#endif
 
 struct Frame {
     bool ok = false;        ///< false: the connection ended or broke
@@ -77,7 +171,7 @@ public:
     bool readHead() {
         char c = 0;
         while (head.size() < 16384) {
-            if (::recv(fd_, &c, 1, 0) != 1) return false;
+            if (socketRecv(fd_, &c, 1) != 1) return false;
             head.push_back(c);
             if (head.size() >= 4 && head.compare(head.size() - 4, 4, "\r\n\r\n") == 0) return true;
         }
@@ -96,7 +190,7 @@ public:
     void sendRaw(const std::string& bytes) {
         size_t sent = 0;
         while (sent < bytes.size()) {
-            const ssize_t n = ::send(fd_, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
+            const long long n = socketSend(fd_, bytes.data() + sent, bytes.size() - sent);
             if (n <= 0) return;
             sent += static_cast<size_t>(n);
         }
@@ -170,7 +264,7 @@ private:
     bool readExactly(unsigned char* out, size_t count) {
         size_t got = 0;
         while (got < count) {
-            const ssize_t n = ::recv(fd_, out + got, count - got, 0);
+            const long long n = socketRecv(fd_, out + got, count - got);
             if (n <= 0) return false;
             got += static_cast<size_t>(n);
         }
@@ -186,13 +280,12 @@ private:
 class Server {
 public:
     explicit Server(std::function<void(Peer&)> handler) : handler_(std::move(handler)) {
-        listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        listener_ = newListener();
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = 0;
-        int on = 1;
-        setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+        allowAddressReuse(listener_);
         if (::bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
             ::listen(listener_, 4) == 0) {
             socklen_t length = sizeof(address);
@@ -206,10 +299,10 @@ public:
         // A test that gave up must not wait for a connection or for the handler's reads
         stopping_.store(true);
         const int connection = connection_.load();
-        if (connection >= 0) ::shutdown(connection, SHUT_RDWR);
-        ::shutdown(listener_, SHUT_RDWR);
+        if (connection >= 0) shutdownSocket(connection);
+        shutdownSocket(listener_);
         join();
-        ::close(listener_);
+        closeSocket(listener_);
     }
 
     int port() const { return port_; }
@@ -224,27 +317,22 @@ public:
 private:
     void serve() {
         // In short waits: a client that never connected must not hold the test up
-        struct pollfd waiting = {listener_, POLLIN, 0};
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(kPatienceMs);
         for (;;) {
             if (stopping_.load() || std::chrono::steady_clock::now() >= end) return;
-            waiting.revents = 0;
-            const int ready = ::poll(&waiting, 1, 20);
-            if (ready > 0 && (waiting.revents & POLLIN)) break;
-            if (ready > 0) return;   // the listener was shut down
+            const int ready = waitReadable(listener_, 20);
+            if (ready > 0) break;
+            if (ready < 0) return;   // the listener was shut down
         }
-        const int fd = ::accept(listener_, nullptr, nullptr);
+        const int fd = acceptConnection(listener_);
         if (fd < 0) return;
-        struct timeval patience;
-        patience.tv_sec = kPatienceMs / 1000;
-        patience.tv_usec = 0;
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+        setReceiveTimeout(fd, kPatienceMs);
         connection_.store(fd);
         Peer peer(fd);
         if (peer.readHead()) handler_(peer);
         connection_.store(-1);
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
+        shutdownSocket(fd);
+        closeSocket(fd);
     }
 
     std::function<void(Peer&)> handler_;

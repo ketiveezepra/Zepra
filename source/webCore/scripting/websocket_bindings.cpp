@@ -29,7 +29,7 @@
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 
-#include <arpa/inet.h>
+#include "zepra/os/net.h"
 
 #include <algorithm>
 #include <ctime>
@@ -118,8 +118,8 @@ bool isLoopbackHost(const std::string& hostname) {
         hostname.compare(hostname.size() - suffix.size(), suffix.size(), suffix) == 0) {
         return true;
     }
-    unsigned char address[sizeof(in_addr)];
-    return inet_pton(AF_INET, hostname.c_str(), address) == 1 && address[0] == 127;
+    ::zepra::os::Ipv4 address;
+    return ::zepra::os::parseIpv4(hostname, address) && address.b[0] == 127;
 }
 
 /// The default of WebSocketPolicy::mayConnect

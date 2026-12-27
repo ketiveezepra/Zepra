@@ -787,6 +787,10 @@ private:
     ActivationQuery activationQuery_;
     void setupWindowOpenAndPermissions(Zepra::Runtime::Object* windowObj, Zepra::Runtime::Object* navObj);
 
+    // The browser's PageGeometry behind a wrapper that keeps the time of its
+    // layout queries off the running script's time limit (setPageGeometry);
+    // declared before domBindings_, which points at it
+    std::shared_ptr<PageGeometry> timedGeometry_;
     // Go before the VM whose objects point into them
     std::unique_ptr<DOMBindings> domBindings_;
     // localStorage's origin (empty: an opaque page, which gets opaqueStorage_)

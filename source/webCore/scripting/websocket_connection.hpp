@@ -18,6 +18,8 @@
  * offered, so a server that names one fails the handshake.
  */
 
+#include "zepra/os/net.h"
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -119,8 +121,7 @@ private:
 
     std::atomic<bool> abandoned_{false};
     std::atomic<size_t> buffered_{0};
-    int wakeRead_ = -1;
-    int wakeWrite_ = -1;
+    ::zepra::os::WakeChannel wake_;   // ends the thread's wait for the socket
 };
 
 } // namespace Zepra::WebCore

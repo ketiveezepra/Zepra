@@ -316,6 +316,26 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(zepra-core PUBLIC dl)
 endif()
 
+# zepra::os, the one place that talks to the operating system
+# (source/platform/src/os, docs/neolyxos/PORTING.md). Linux links the zepra_os
+# library of source/neolyx (by name: that folder is added after this one).
+# Windows and macOS have no zepra_os yet (no os_win32.cpp, and os_posix.cpp
+# is built on Linux only): they compile the file calls of zepra/os/fs.h
+# through the C++ library, from os_common.cpp. PUBLIC, so webcore and the
+# programs that link zepra-core get the headers and the library too.
+target_include_directories(zepra-core PUBLIC ${ZEPRA_SOURCE_ROOT}/platform/include)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(zepra-core PUBLIC zepra_os)
+else()
+    # One spelling of the path (no ".."), so the property lands on the file
+    # the target compiles
+    get_filename_component(ZEPRA_OS_COMMON_SOURCE
+        "${ZEPRA_SOURCE_ROOT}/platform/src/os/os_common.cpp" ABSOLUTE)
+    target_sources(zepra-core PRIVATE ${ZEPRA_OS_COMMON_SOURCE})
+    set_source_files_properties(${ZEPRA_OS_COMMON_SOURCE}
+        PROPERTIES COMPILE_DEFINITIONS ZEPRA_OS_GENERIC_FILES=1)
+endif()
+
 if(WIN32)
     # Windows: Winsock2 for networking (fetch.cpp), advapi32 for crypto APIs
     target_link_libraries(zepra-core PUBLIC ws2_32 advapi32 psapi)

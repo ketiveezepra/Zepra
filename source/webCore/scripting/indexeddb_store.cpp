@@ -12,19 +12,10 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <sstream>
 #include <unordered_map>
 
-#ifndef _WIN32
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
-namespace fs = std::filesystem;
+#include "zepra/os/fs.h"
 
 namespace Zepra::WebCore {
 
@@ -152,11 +143,9 @@ IdbOrigin::Index* IdbOrigin::Store::indexById(uint64_t id) {
 
 IdbOrigin::IdbOrigin(std::string path) : path_(std::move(path)) {
     if (path_.empty()) return;
-    std::ifstream in(fs::path(path_), std::ios::binary);
-    if (!in) return;
-    std::stringstream bytes;
-    bytes << in.rdbuf();
-    if (!deserialize(bytes.str())) {
+    std::string bytes;
+    if (!zepra::os::readFile(path_, bytes)) return;
+    if (!deserialize(bytes)) {
         std::cerr << "[IndexedDB] unreadable file " << path_ << ", starting empty" << std::endl;
     }
 }
@@ -1067,44 +1056,13 @@ bool IdbOrigin::save() {
         dirty_ = false;
         return true;
     }
-    std::error_code ec;
-    const fs::path path(path_);
-    const fs::path dir = path.parent_path();
-    if (!dir.empty() && fs::create_directories(dir, ec)) fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-    fs::path temp = path;
-    temp += ".tmp";
-    {
-        const std::string bytes = serialize();
-#ifdef _WIN32
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!out) return false;
-#else
-        // Readable by the user only: other local accounts must not see site data
-        int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd < 0) return false;
-        ::fchmod(fd, 0600);
-        size_t off = 0;
-        while (off < bytes.size()) {
-            ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
-            if (n <= 0) {
-                ::close(fd);
-                fs::remove(temp, ec);
-                return false;
-            }
-            off += static_cast<size_t>(n);
-        }
-        ::close(fd);
-#endif
-    }
-    // Replace in one step: a crash mid-write leaves the old file
-    fs::rename(temp, path, ec);
-    if (ec) {
-        fs::remove(path, ec);
-        fs::rename(temp, path, ec);
-        if (ec) return false;
-    }
+    // The folder is made for the user only, and so is the file: other local
+    // accounts must not see site data
+    const size_t slash = path_.rfind('/');
+    if (slash != std::string::npos && slash > 0) zepra::os::createDirectories(path_.substr(0, slash));
+    // Written beside the file, flushed to disk and renamed over it in one
+    // step: a crash mid-write leaves the old file
+    if (!zepra::os::writeFileAtomic(path_, serialize())) return false;
     dirty_ = false;
     lastSave_ = Clock::now();
     return true;
@@ -1126,7 +1084,7 @@ std::shared_ptr<IdbOrigin> idbOriginFor(const std::string& origin) {
     auto it = origins.find(origin);
     if (it != origins.end()) return it->second;
     std::string path;
-    if (!registry().directory.empty()) path = (fs::path(registry().directory) / fileNameFor(origin)).string();
+    if (!registry().directory.empty()) path = zepra::os::joinPath(registry().directory, fileNameFor(origin));
     auto made = std::make_shared<IdbOrigin>(std::move(path));
     origins.emplace(origin, made);
     return made;

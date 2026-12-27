@@ -165,6 +165,42 @@ TEST(PresentationalHints, AuthorRulesWinOverHints) {
     EXPECT_EQ(d.style("c")->backgroundColor.r, 0x00);
 }
 
+// CSS fill (SVG 2 §13.4) is inherited, from HTML elements too: icons are
+// coloured by fill: currentcolor on a wrapper around the <svg>. The fill
+// attribute is a presentational hint: under any rule, over the inherited value.
+TEST(SvgFill, InheritedIntoInlineSvgAndFillAttributeIsAHint) {
+    StyledDoc d("<!doctype html><div id=wrap style='fill: currentcolor'><svg id=icon><path id=shape></path>"
+                "<path id=red fill='#ff0033'></path></svg></div>"
+                "<svg id=plain><path id=blank></path></svg>"
+                "<div class=tint><svg id=outline fill=none><g id=group></g></svg></div>"
+                "<svg id=ruled fill=none><g id=inner></g></svg>"
+                "<p id=html fill=red>x</p>"
+                "<div style='fill: red'><div id=bad style='fill: 12px'></div>"
+                "<svg id=clock><animate id=anim fill=freeze></animate></svg></div>",
+                ".tint { fill: blue; } #ruled { fill: green; } #inner { fill: initial; }");
+    EXPECT_EQ(d.style("wrap")->fill, "currentcolor");
+    EXPECT_EQ(d.style("icon")->fill, "currentcolor");
+    EXPECT_EQ(d.style("shape")->fill, "currentcolor");
+    // A colour computes to the colour
+    EXPECT_EQ(d.style("red")->fill, "rgb(255, 0, 51)");
+    // Nothing declared: empty (the initial value, black)
+    EXPECT_EQ(d.style("plain")->fill, "");
+    EXPECT_EQ(d.style("blank")->fill, "");
+    // The attribute beats what is inherited, and is inherited in turn
+    EXPECT_EQ(d.style("outline")->fill, "none");
+    EXPECT_EQ(d.style("group")->fill, "none");
+    // A rule beats the attribute; initial clears it
+    EXPECT_EQ(d.style("ruled")->fill, "rgb(0, 128, 0)");
+    EXPECT_EQ(d.style("inner")->fill, "");
+    // fill="" means nothing on an HTML element
+    EXPECT_EQ(d.style("html")->fill, "");
+    // A value that is no paint is passed over, and so is fill="freeze" on an
+    // animation element (not a presentation attribute there)
+    EXPECT_EQ(d.style("bad")->fill, "rgb(255, 0, 0)");
+    EXPECT_EQ(d.style("clock")->fill, "rgb(255, 0, 0)");
+    EXPECT_EQ(d.style("anim")->fill, "rgb(255, 0, 0)");
+}
+
 TEST(PresentationalHints, FontAndCenter) {
     StyledDoc d("<!doctype html><center id=ce><font id=f size=5 color=#123456>x</font></center>");
     EXPECT_EQ(d.style("ce")->textAlign, TextAlign::Center);

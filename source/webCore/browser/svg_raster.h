@@ -34,6 +34,14 @@ struct Options {
 // The document rewritten for nanosvg (exposed for tests)
 std::string prepare(const std::string& svg, const Options& options = {});
 
+// An inline <svg> as the page styles it: `fill` is the value of the CSS fill
+// property its root element computes to (declared on it, by its fill
+// attribute, or inherited from the HTML around it, e.g. an icon wrapper with
+// fill: currentcolor). The root gets it as its style, where it stands for the
+// root's own fill attribute and is inherited by the shapes that set none.
+// An empty `fill` (nothing declares one) returns the text as it is.
+std::string withRootFill(const std::string& svg, const std::string& fill);
+
 // Intrinsic size: width/height attributes, then the viewBox ratio fitted into
 // 300x150, then 300x150.
 // Returns false when the text has no <svg> element.

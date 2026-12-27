@@ -552,6 +552,10 @@ public:
     std::string filter;
     std::string cursor = "auto";
     std::string pointerEvents = "auto";
+    /// SVG `fill` as declared (SVG 2 §13.4: a colour, currentcolor, none or
+    /// url(#id)); inherited. Empty: nothing declares it (the initial value,
+    /// black). An inline <svg> is painted with it (SvgRaster::withRootFill).
+    std::string fill;
     
     // Tailwind/modern CSS properties
     std::string textOverflow;       // ellipsis, clip

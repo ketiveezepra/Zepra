@@ -32,8 +32,13 @@ int64_t fileSize(std::string_view path);
 /// Calls fn for each entry except "." and ".."
 bool listDir(std::string_view path, const std::function<void(const DirEntry&)>& fn);
 bool readFile(std::string_view path, std::string& out);
-/// Writes to path + ".tmp", then renames it over path
+/// Writes to path + ".tmp", flushes it to disk, then renames it over path: a
+/// crash leaves the old file or the new one. The file is readable by the
+/// user only where the system has file modes.
 bool writeFileAtomic(std::string_view path, std::string_view data);
+/// Where the symbolic link at path points, as it is stored. False when path
+/// is not a link or the system has no links (NeolyxOS).
+bool readLink(std::string_view path, std::string& target);
 
 /// "a/b" + "c" -> "a/b/c"
 std::string joinPath(std::string_view a, std::string_view b);

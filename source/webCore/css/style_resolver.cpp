@@ -409,7 +409,9 @@ static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     // Lists
     "list-style", "list-style-image", "list-style-position", "list-style-type",
     // Other
-    "visibility", "cursor", "pointer-events", "border-spacing", "border-collapse", "quotes", "orphans", "widows"
+    "visibility", "cursor", "pointer-events", "border-spacing", "border-collapse", "quotes", "orphans", "widows",
+    // SVG painting
+    "fill"
 };
 
 // The computed values behind each property, copied as one for inherit,
@@ -537,7 +539,8 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("animation-delay", &S::animationDelay), F("animation-iteration-count", &S::animationIterationCount),
         F("animation-direction", &S::animationDirection), F("animation-fill-mode", &S::animationFillMode),
         F("animation-timing-function", &S::animationTimingFunction), F("animation-play-state", &S::animationPlayState),
-        F("cursor", &S::cursor), F("pointer-events", &S::pointerEvents), F("text-overflow", &S::textOverflow),
+        F("cursor", &S::cursor), F("pointer-events", &S::pointerEvents), F("fill", &S::fill),
+        F("text-overflow", &S::textOverflow),
         F("object-fit", &S::objectFit), F("object-position", &S::objectPosition), F("aspect-ratio", &S::aspectRatio),
         F("isolation", &S::isolation), F("mix-blend-mode", &S::mixBlendMode), F("contain", &S::contain),
         F("container", &S::containerType, &S::containerName), F("container-type", &S::containerType),
@@ -2584,6 +2587,29 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     }
     else if (property == "cursor") { style.cursor = value; }
     else if (property == "pointer-events") { style.pointerEvents = value; }
+    // SVG fill (SVG 2 §13.4): an inline <svg> is painted with the value its
+    // root computes to (icons take their colour from `fill: currentcolor` on
+    // the <svg> or on an element around it). The computed value is none,
+    // currentcolor (each element resolves it against its own color), a
+    // url() reference as written, or the colour; anything else is no paint
+    // and the declaration is passed over.
+    else if (property == "fill") {
+        const size_t first = value.find_first_not_of(" \t\r\n\f");
+        const size_t last = value.find_last_not_of(" \t\r\n\f");
+        const std::string paint = first == std::string::npos ? std::string() : value.substr(first, last - first + 1);
+        const std::string keyword = lowerAscii(paint);
+        CSSColor c;
+        if (keyword == "none" || keyword == "currentcolor") {
+            style.fill = keyword;
+        } else if (keyword.rfind("url(", 0) == 0) {
+            style.fill = paint;
+        } else if (CSSColor::tryParse(paint, c)) {
+            char text[64];
+            if (c.a == 255) std::snprintf(text, sizeof text, "rgb(%d, %d, %d)", c.r, c.g, c.b);
+            else std::snprintf(text, sizeof text, "rgba(%d, %d, %d, %.3g)", c.r, c.g, c.b, c.a / 255.0);
+            style.fill = text;
+        }
+    }
 
     // =====================================================================
     // Tailwind / Modern CSS Properties

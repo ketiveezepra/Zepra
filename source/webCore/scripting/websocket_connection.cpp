@@ -4,10 +4,13 @@
  * @file websocket_connection.cpp
  * @brief The WebSocket protocol's client side (RFC 6455) over a TCP or TLS socket
  *
- * One thread per connection. It sleeps in poll() on the socket and on a
- * pipe; send(), close() and abandon() write a byte to the pipe so the thread
- * picks their work up. Socket writes are blocking with a timeout, so a peer
- * that stops reading cannot hold the thread for ever.
+ * One thread per connection. It sleeps in zepra::os::waitSocket() on the
+ * socket and on a wake-up channel; send(), close() and abandon() wake the
+ * channel so the thread picks their work up. Socket writes are blocking with
+ * a timeout, so a peer that stops reading cannot hold the thread for ever.
+ *
+ * Every system call is in zepra::os (zepra/os/net.h): sockets, the wait and
+ * the wake-up channel differ between Linux, macOS, Windows and NeolyxOS.
  */
 
 #include "scripting/websocket_connection.hpp"
@@ -16,19 +19,12 @@
 #include "dns_resolver.hpp"
 #include "ssl_context.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#include "zepra/os/net.h"
+#include "zepra/os/os.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cstring>
 #include <map>
 #include <random>
@@ -37,6 +33,8 @@
 namespace Zepra::WebCore {
 
 namespace {
+
+namespace os = ::zepra::os;
 
 using Clock = std::chrono::steady_clock;
 
@@ -153,30 +151,6 @@ int msUntil(Clock::time_point deadline) {
     return left <= 0 ? 0 : static_cast<int>(std::min<long long>(left, 60000));
 }
 
-void setTimeouts(int fd, int readMs, int writeMs) {
-    struct timeval tv;
-    tv.tv_sec = readMs / 1000;
-    tv.tv_usec = (readMs % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    tv.tv_sec = writeMs / 1000;
-    tv.tv_usec = (writeMs % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
-void drainPipe(int fd) {
-    char sink[64];
-    while (::read(fd, sink, sizeof(sink)) > 0) {}
-}
-
-/// A write to a socket the peer closed must fail, not end the process (TLS writes use write())
-void ignoreSigpipe() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        struct sigaction current = {};
-        if (sigaction(SIGPIPE, nullptr, &current) == 0 && current.sa_handler == SIG_DFL) signal(SIGPIPE, SIG_IGN);
-    });
-}
-
 /// Where a ws(s) URL leads
 struct Target {
     bool secure = false;
@@ -225,18 +199,24 @@ bool isHeaderValue(const std::string& value) {
 
 /// The socket, plain or under TLS
 struct Wire {
-    int fd = -1;
+    os::Socket socket = os::kNoSocket;
     std::unique_ptr<Zepra::Networking::SSLContext::SSLSocket> tls;
 
     ~Wire() { shut(); }
 
-    /// Decrypted bytes that poll() cannot see
+    /// Decrypted bytes that waitSocket() cannot see
     bool hasBuffered() const { return tls && tls->pending() > 0; }
 
     /// Bytes read; 0 when nothing came this time; -1 when the peer closed or the read failed
     int read(char* buffer, size_t size) {
         if (tls) {
             const auto started = Clock::now();
+#if ZEPRA_OS_WINDOWS
+            // NXNet's TLS read tells an end of stream from a failure by errno,
+            // which Winsock never sets: a value some earlier call left there
+            // must not count
+            errno = 0;
+#endif
             const int n = tls->read(buffer, size);
             if (n > 0) return n;
             if (n < 0) return -1;
@@ -245,13 +225,10 @@ struct Wire {
             const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
             return waited >= kReadTimeoutMs * 4 / 5 ? 0 : -1;
         }
-        for (;;) {
-            const ssize_t n = ::recv(fd, buffer, size, 0);
-            if (n > 0) return static_cast<int>(n);
-            if (n == 0) return -1;
-            if (errno == EINTR) continue;
-            return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
-        }
+        // Never blocks: the thread waited for the socket before it came here
+        const long n = os::recv(socket, buffer, size);
+        if (n > 0) return static_cast<int>(n);
+        return n == -2 ? 0 : -1;
     }
 
     bool writeAll(const char* data, size_t size) {
@@ -263,14 +240,9 @@ struct Wire {
                 sent += static_cast<size_t>(n);
                 continue;
             }
-            const ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
-            if (n > 0) {
-                sent += static_cast<size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                return false;
-            }
+            const long n = os::send(socket, data + sent, size - sent);
+            if (n <= 0) return false;
+            sent += static_cast<size_t>(n);
         }
         return true;
     }
@@ -280,70 +252,34 @@ struct Wire {
             tls->close();
             tls.reset();
         }
-        if (fd >= 0) {
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
-            fd = -1;
+        if (socket >= 0) {
+            os::shutdown(socket);
+            os::close(socket);
+            socket = os::kNoSocket;
         }
     }
 };
 
-/// A connected socket to `address`, or -1. `wakeFd` becoming readable and
+/// A connected socket to `address`, or os::kNoSocket. `wake` being woken and
 /// `cancelled` saying so stops the attempt.
-int connectAddress(const std::string& address, int port, Clock::time_point deadline, int wakeFd,
-                   const std::function<bool()>& cancelled) {
-    sockaddr_storage storage{};
-    socklen_t length = 0;
-    int family = AF_INET;
-    if (address.find(':') != std::string::npos) {
-        auto* v6 = reinterpret_cast<sockaddr_in6*>(&storage);
-        if (inet_pton(AF_INET6, address.c_str(), &v6->sin6_addr) != 1) return -1;
-        v6->sin6_family = AF_INET6;
-        v6->sin6_port = htons(static_cast<uint16_t>(port));
-        family = AF_INET6;
-        length = sizeof(sockaddr_in6);
-    } else {
-        auto* v4 = reinterpret_cast<sockaddr_in*>(&storage);
-        if (inet_pton(AF_INET, address.c_str(), &v4->sin_addr) != 1) return -1;
-        v4->sin_family = AF_INET;
-        v4->sin_port = htons(static_cast<uint16_t>(port));
-        length = sizeof(sockaddr_in);
+os::Socket connectAddress(const std::string& address, int port, Clock::time_point deadline, os::WakeChannel& wake,
+                          const std::function<bool()>& cancelled) {
+    bool pending = false;
+    const os::Socket socket = os::tcpConnectBegin(address, static_cast<uint16_t>(port), pending);
+    if (socket < 0) return os::kNoSocket;
+    bool answered = !pending;
+    while (!answered && !cancelled()) {
+        const int wait = msUntil(deadline);
+        if (wait <= 0) break;
+        const int ready = os::waitSocket(socket, true, &wake, wait);
+        if (ready < 0) break;
+        if (ready & os::kWaitWritable) answered = true;
     }
-    const int fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    const int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    bool connected = ::connect(fd, reinterpret_cast<sockaddr*>(&storage), length) == 0;
-    if (!connected && errno == EINPROGRESS) {
-        while (!cancelled()) {
-            const int wait = msUntil(deadline);
-            if (wait <= 0) break;
-            struct pollfd fds[2] = {{fd, POLLOUT, 0}, {wakeFd, POLLIN, 0}};
-            const int ready = ::poll(fds, 2, wait);
-            if (ready < 0 && errno == EINTR) continue;
-            if (ready <= 0) break;
-            if (fds[1].revents & POLLIN) drainPipe(wakeFd);
-            if (fds[0].revents & (POLLOUT | POLLERR | POLLHUP)) {
-                int error = 0;
-                socklen_t errorLength = sizeof(error);
-                connected = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorLength) == 0 && error == 0;
-                break;
-            }
-        }
+    if (!answered || !os::tcpConnectEnd(socket)) {
+        os::close(socket);
+        return os::kNoSocket;
     }
-    if (!connected) {
-        ::close(fd);
-        return -1;
-    }
-    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    int on = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-    return fd;
-}
-
-bool isIpLiteral(const std::string& host) {
-    unsigned char buffer[sizeof(in6_addr)];
-    return inet_pton(AF_INET, host.c_str(), buffer) == 1 || inet_pton(AF_INET6, host.c_str(), buffer) == 1;
+    return socket;
 }
 
 /// A frame from the client: FIN set, masked
@@ -462,30 +398,16 @@ std::shared_ptr<WebSocketConnection> WebSocketConnection::start(WebSocketRequest
     std::shared_ptr<WebSocketConnection> connection(new WebSocketConnection());
     connection->request_ = std::move(request);
     connection->notify_ = std::move(notify);
-    int fds[2] = {-1, -1};
-    if (::pipe(fds) == 0) {
-        for (int fd : fds) {
-            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-            fcntl(fd, F_SETFD, fcntl(fd, F_GETFD, 0) | FD_CLOEXEC);
-        }
-        connection->wakeRead_ = fds[0];
-        connection->wakeWrite_ = fds[1];
-    }
+    // Without a wake-up channel (a member; the system may refuse one) the
+    // thread still looks for the owner's work, once a second
+    os::netStartup();
     std::thread([connection] { connection->run(); }).detach();
     return connection;
 }
 
-WebSocketConnection::~WebSocketConnection() {
-    if (wakeRead_ >= 0) ::close(wakeRead_);
-    if (wakeWrite_ >= 0) ::close(wakeWrite_);
-}
+WebSocketConnection::~WebSocketConnection() = default;
 
-void WebSocketConnection::wake() {
-    if (wakeWrite_ < 0) return;
-    const char byte = 1;
-    // A full pipe already wakes the thread
-    (void)!::write(wakeWrite_, &byte, 1);
-}
+void WebSocketConnection::wake() { wake_.wake(); }
 
 void WebSocketConnection::send(std::string payload, bool binary) {
     {
@@ -539,7 +461,6 @@ void WebSocketConnection::emit(WebSocketEvent event) {
 // ============================================================================
 
 void WebSocketConnection::run() {
-    ignoreSigpipe();
     Wire wire;
     WebSocketEvent closed;
     closed.kind = WebSocketEvent::Kind::Closed;
@@ -574,7 +495,7 @@ void WebSocketConnection::run() {
 
     // ---- TCP ----
     std::vector<std::string> addresses;
-    if (isIpLiteral(target.host)) {
+    if (os::isIpLiteral(target.host)) {
         addresses.push_back(target.host);
     } else {
         Zepra::Networking::DnsResult dns = Zepra::Networking::getDnsResolver().resolve(target.host);
@@ -589,18 +510,19 @@ void WebSocketConnection::run() {
         return finish();
     }
     for (const std::string& address : addresses) {
-        wire.fd = connectAddress(address, target.port, connectDeadline, wakeRead_, cancelled);
-        if (wire.fd >= 0 || cancelled() || msUntil(connectDeadline) <= 0) break;
+        wire.socket = connectAddress(address, target.port, connectDeadline, wake_, cancelled);
+        if (wire.socket >= 0 || cancelled() || msUntil(connectDeadline) <= 0) break;
     }
-    if (wire.fd < 0) {
+    if (wire.socket < 0) {
         failed(cancelled() ? kCancelled : "could not connect to " + target.hostHeader);
         return finish();
     }
 
     // ---- TLS ----
-    setTimeouts(wire.fd, std::max(msUntil(connectDeadline), 1000), kWriteTimeoutMs);
+    os::setTimeouts(wire.socket, std::max(msUntil(connectDeadline), 1000), kWriteTimeoutMs);
     if (target.secure) {
-        wire.tls = Zepra::Networking::getSSLContext().createSocket(wire.fd);
+        // NXNet takes the descriptor as an int; zepra::os keeps its sockets in that range
+        wire.tls = Zepra::Networking::getSSLContext().createSocket(static_cast<int>(wire.socket));
         if (!wire.tls || !wire.tls->connect(target.host, target.host + ":" + std::to_string(target.port))) {
             failed("TLS handshake with " + target.hostHeader + " failed");
             return finish();
@@ -647,14 +569,12 @@ void WebSocketConnection::run() {
                 failed("the opening handshake timed out");
                 return finish();
             }
-            struct pollfd fds[2] = {{wire.fd, POLLIN, 0}, {wakeRead_, POLLIN, 0}};
-            const int ready = ::poll(fds, 2, wait);
-            if (ready < 0 && errno != EINTR) {
+            const int ready = os::waitSocket(wire.socket, false, &wake_, wait);
+            if (ready < 0) {
                 failed("the connection broke during the opening handshake");
                 return finish();
             }
-            if (ready > 0 && (fds[1].revents & POLLIN)) drainPipe(wakeRead_);
-            if (ready <= 0 || !(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            if (!(ready & os::kWaitReadable)) continue;
         }
         const int n = wire.read(chunk.data(), chunk.size());
         if (n < 0) {
@@ -708,7 +628,7 @@ void WebSocketConnection::run() {
     }
     auto range = response.headers.equal_range("set-cookie");
     for (auto it = range.first; it != range.second; ++it) opened.setCookies.push_back(it->second);
-    setTimeouts(wire.fd, kReadTimeoutMs, kWriteTimeoutMs);
+    os::setTimeouts(wire.socket, kReadTimeoutMs, kWriteTimeoutMs);
     emit(std::move(opened));
 
     // ---- Open: frames in both directions ----
@@ -896,8 +816,8 @@ void WebSocketConnection::run() {
             closeDeadline = Clock::now() + std::chrono::milliseconds(request_.closeTimeoutMs);
         }
 
-        // Nothing to wait for but the peer and the pipe, which wakes the thread for the owner
-        int wait = wakeRead_ >= 0 ? -1 : 1000;
+        // Nothing to wait for but the peer and the wake-up channel, which wakes the thread for the owner
+        int wait = wake_.valid() ? -1 : 1000;
         if (closeReceived) {
             wait = msUntil(lingerDeadline);
             if (wait <= 0) break;
@@ -906,11 +826,9 @@ void WebSocketConnection::run() {
             if (wait <= 0) break;   // the peer never answered: not a clean close
         }
         if (!wire.hasBuffered()) {
-            struct pollfd fds[2] = {{wire.fd, POLLIN, 0}, {wakeRead_, POLLIN, 0}};
-            const int ready = ::poll(fds, 2, wait);
-            if (ready < 0 && errno != EINTR) break;
-            if (ready > 0 && (fds[1].revents & POLLIN)) drainPipe(wakeRead_);
-            if (ready <= 0 || !(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            const int ready = os::waitSocket(wire.socket, false, &wake_, wait);
+            if (ready < 0) break;
+            if (!(ready & os::kWaitReadable)) continue;
         }
         const int n = wire.read(chunk.data(), chunk.size());
         if (n < 0) break;           // TCP closed; `closed` says whether a Close frame came first

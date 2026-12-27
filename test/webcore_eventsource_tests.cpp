@@ -30,11 +30,23 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+// Should a header above have brought in windows.h without NOMINMAX
+#  undef min
+#  undef max
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
 #endif
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
@@ -991,8 +1003,6 @@ TEST(EventStreamCors, AllowOriginAndCredentials) {
     EXPECT_FALSE(eventStreamCorsAllows({origin}, {}, "null", false));
 }
 
-#ifndef _WIN32
-
 namespace {
 
 /// What a stream handler reported, collected from its thread
@@ -1033,9 +1043,28 @@ struct Reported {
     }
 };
 
+// The loopback server's sockets. A socket is an int on every platform, as in
+// the code under test: Winsock's SOCKET is cast, INVALID_SOCKET comes out -1.
+#ifdef _WIN32
+const int kSendFlags = 0;
+void startSockets() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        WSADATA data;
+        WSAStartup(MAKEWORD(2, 2), &data);
+    });
+}
+void closeSocket(int fd) { ::closesocket(static_cast<SOCKET>(fd)); }
+#else
+const int kSendFlags = MSG_NOSIGNAL;
+void startSockets() {}
+void closeSocket(int fd) { ::close(fd); }
+#endif
+
 /// A socket listening on a free port of the loopback interface, or -1
 int listenOnLoopback(int& port) {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    startSockets();
+    const int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return -1;
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -1044,17 +1073,40 @@ int listenOnLoopback(int& port) {
     socklen_t length = sizeof(address);
     if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 || ::listen(fd, 4) != 0 ||
         ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-        ::close(fd);
+        closeSocket(fd);
         return -1;
     }
     port = ntohs(address.sin_port);
     return fd;
 }
 
+/// The next client of `listener`, or -1
+int acceptClient(int listener) { return static_cast<int>(::accept(listener, nullptr, nullptr)); }
+
+/// Ends an accept() on `listener` that nobody connected to
+void endAccept(int listener, int port) {
+#ifdef _WIN32
+    // Winsock does not wake accept() by shutdown(): a client that connects and
+    // leaves at once does. A server that already has its client never sees it.
+    (void)listener;
+    const SOCKET client = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (client == INVALID_SOCKET) return;
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<u_short>(port));
+    ::connect(client, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+    ::closesocket(client);
+#else
+    (void)port;
+    ::shutdown(listener, SHUT_RDWR);
+#endif
+}
+
 void sendAll(int fd, const std::string& bytes) {
     size_t sent = 0;
     while (sent < bytes.size()) {
-        const ssize_t n = ::send(fd, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
+        const auto n = ::send(fd, bytes.data() + sent, bytes.size() - sent, kSendFlags);
         if (n <= 0) return;
         sent += static_cast<size_t>(n);
     }
@@ -1068,18 +1120,18 @@ TEST(NetworkEventStream, ReadsAChunkedStreamFromAServer) {
     ASSERT_GE(listener, 0);
     std::string seen;   // the request as the server read it; read after join()
     std::thread server([listener, &seen] {
-        const int client = ::accept(listener, nullptr, nullptr);
+        const int client = acceptClient(listener);
         if (client < 0) return;
         char buffer[2048];
         while (seen.find("\r\n\r\n") == std::string::npos) {
-            const ssize_t n = ::recv(client, buffer, sizeof(buffer), 0);
+            const auto n = ::recv(client, buffer, sizeof(buffer), 0);
             if (n <= 0) break;
             seen.append(buffer, static_cast<size_t>(n));
         }
         sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
                         "b\r\ndata: one\n\n\r\n");
         sendAll(client, "b\r\ndata: two\n\n\r\n0\r\n\r\n");
-        ::close(client);
+        closeSocket(client);
     });
 
     const std::string origin = "http://127.0.0.1:" + std::to_string(port);
@@ -1094,10 +1146,9 @@ TEST(NetworkEventStream, ReadsAChunkedStreamFromAServer) {
 
     const bool done = reported->waitFor([&] { return reported->closed || (reported->opened && !reported->head.error.empty()); });
     request.aborted->store(true);
-    // Ends an accept() nobody connected to
-    ::shutdown(listener, SHUT_RDWR);
+    endAccept(listener, port);
     server.join();
-    ::close(listener);
+    closeSocket(listener);
     ASSERT_TRUE(done);
     std::lock_guard<std::mutex> lock(reported->mutex);
     EXPECT_EQ(reported->head.error, "");
@@ -1125,17 +1176,17 @@ TEST(NetworkEventStream, AnotherOriginMustAllowThePage) {
     ASSERT_GE(listener, 0);
     std::string seen;
     std::thread server([listener, &seen] {
-        const int client = ::accept(listener, nullptr, nullptr);
+        const int client = acceptClient(listener);
         if (client < 0) return;
         char buffer[2048];
         while (seen.find("\r\n\r\n") == std::string::npos) {
-            const ssize_t n = ::recv(client, buffer, sizeof(buffer), 0);
+            const auto n = ::recv(client, buffer, sizeof(buffer), 0);
             if (n <= 0) break;
             seen.append(buffer, static_cast<size_t>(n));
         }
         // No Access-Control-Allow-Origin
         sendAll(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 14\r\n\r\ndata: secret\n\n");
-        ::close(client);
+        closeSocket(client);
     });
 
     FetchRequest request;
@@ -1149,10 +1200,9 @@ TEST(NetworkEventStream, AnotherOriginMustAllowThePage) {
 
     const bool done = reported->waitFor([&] { return reported->opened; });
     request.aborted->store(true);
-    // Ends an accept() nobody connected to
-    ::shutdown(listener, SHUT_RDWR);
+    endAccept(listener, port);
     server.join();
-    ::close(listener);
+    closeSocket(listener);
     ASSERT_TRUE(done);
     std::lock_guard<std::mutex> lock(reported->mutex);
     // The page learns nothing of the response
@@ -1170,7 +1220,7 @@ TEST(NetworkEventStream, ARefusedConnectionIsANetworkError) {
     int port = 0;
     const int listener = listenOnLoopback(port);
     ASSERT_GE(listener, 0);
-    ::close(listener);
+    closeSocket(listener);
 
     FetchRequest request;
     request.url = "http://127.0.0.1:" + std::to_string(port) + "/stream";
@@ -1196,8 +1246,6 @@ TEST(NetworkEventStream, AnHttpsPageGetsNoHttpStream) {
     std::lock_guard<std::mutex> lock(reported->mutex);
     EXPECT_NE(reported->head.error, "");
 }
-
-#endif // !_WIN32
 
 // ---------------------------------------------------------------------------
 // navigator.sendBeacon

@@ -13,20 +13,11 @@
 #include "hsts_store.hpp"
 #include "ssl_context.hpp"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#include "zepra/os/net.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <ctime>
 #include <memory>
 #include <mutex>
@@ -36,6 +27,8 @@
 namespace Zepra::WebCore {
 
 namespace {
+
+namespace os = ::zepra::os;
 
 using Clock = std::chrono::steady_clock;
 
@@ -76,39 +69,20 @@ bool hasToken(const std::string& value, const std::string& token) {
     return false;
 }
 
-/// A write to a socket the peer closed must fail, not end the process (TLS writes use write())
-void ignoreSigpipe() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        struct sigaction current = {};
-        if (sigaction(SIGPIPE, nullptr, &current) == 0 && current.sa_handler == SIG_DFL) signal(SIGPIPE, SIG_IGN);
-    });
-}
-
-void setTimeouts(int fd, int readMs, int writeMs) {
-    struct timeval tv;
-    tv.tv_sec = readMs / 1000;
-    tv.tv_usec = (readMs % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    tv.tv_sec = writeMs / 1000;
-    tv.tv_usec = (writeMs % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
-/// The socket, plain or under TLS
+/// The socket, plain or under TLS. Every system call is in zepra::os
+/// (zepra/os/net.h).
 struct Wire {
-    int fd = -1;
+    os::Socket socket = os::kNoSocket;
     std::unique_ptr<Zepra::Networking::SSLContext::SSLSocket> tls;
 
     ~Wire() { shut(); }
 
     /// Bytes read; 0 when nothing came within `waitMs`; -1 when the peer closed or the read failed
     int read(char* buffer, size_t size, int waitMs) {
-        // Decrypted bytes wait where poll() cannot see them
+        // Decrypted bytes wait where waitSocket() cannot see them
         if (!(tls && tls->pending() > 0)) {
-            struct pollfd waiting = {fd, POLLIN, 0};
-            const int ready = ::poll(&waiting, 1, waitMs);
-            if (ready < 0) return errno == EINTR ? 0 : -1;
+            const int ready = os::waitSocket(socket, false, nullptr, waitMs);
+            if (ready < 0) return -1;
             if (ready == 0) return 0;
         }
         if (tls) {
@@ -121,13 +95,10 @@ struct Wire {
             const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
             return waited >= kReadTimeoutMs * 4 / 5 ? 0 : -1;
         }
-        for (;;) {
-            const ssize_t n = ::recv(fd, buffer, size, 0);
-            if (n > 0) return static_cast<int>(n);
-            if (n == 0) return -1;
-            if (errno == EINTR) continue;
-            return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
-        }
+        // Never blocks: -2 is a socket that had nothing after all
+        const long n = os::recv(socket, buffer, size);
+        if (n > 0) return static_cast<int>(n);
+        return n == -2 ? 0 : -1;
     }
 
     bool writeAll(const char* data, size_t size) {
@@ -139,14 +110,9 @@ struct Wire {
                 sent += static_cast<size_t>(n);
                 continue;
             }
-            const ssize_t n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
-            if (n > 0) {
-                sent += static_cast<size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                return false;
-            }
+            const long n = os::send(socket, data + sent, size - sent);
+            if (n <= 0) return false;
+            sent += static_cast<size_t>(n);
         }
         return true;
     }
@@ -156,67 +122,33 @@ struct Wire {
             tls->close();
             tls.reset();
         }
-        if (fd >= 0) {
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
-            fd = -1;
+        if (socket >= 0) {
+            os::shutdown(socket);
+            os::close(socket);
+            socket = os::kNoSocket;
         }
     }
 };
 
-/// A connected socket to `address`, or -1. `cancelled` saying so stops the attempt.
-int connectAddress(const std::string& address, int port, Clock::time_point deadline,
-                   const std::function<bool()>& cancelled) {
-    sockaddr_storage storage{};
-    socklen_t length = 0;
-    int family = AF_INET;
-    if (address.find(':') != std::string::npos) {
-        auto* v6 = reinterpret_cast<sockaddr_in6*>(&storage);
-        if (inet_pton(AF_INET6, address.c_str(), &v6->sin6_addr) != 1) return -1;
-        v6->sin6_family = AF_INET6;
-        v6->sin6_port = htons(static_cast<uint16_t>(port));
-        family = AF_INET6;
-        length = sizeof(sockaddr_in6);
-    } else {
-        auto* v4 = reinterpret_cast<sockaddr_in*>(&storage);
-        if (inet_pton(AF_INET, address.c_str(), &v4->sin_addr) != 1) return -1;
-        v4->sin_family = AF_INET;
-        v4->sin_port = htons(static_cast<uint16_t>(port));
-        length = sizeof(sockaddr_in);
+/// A connected socket to `address`, or os::kNoSocket. `cancelled` saying so stops the attempt.
+os::Socket connectAddress(const std::string& address, int port, Clock::time_point deadline,
+                          const std::function<bool()>& cancelled) {
+    bool pending = false;
+    const os::Socket socket = os::tcpConnectBegin(address, static_cast<uint16_t>(port), pending);
+    if (socket < 0) return os::kNoSocket;
+    bool answered = !pending;
+    while (!answered && !cancelled()) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0) break;
+        const int ready = os::waitSocket(socket, true, nullptr, static_cast<int>(std::min<long long>(left, kAbortPollMs)));
+        if (ready < 0) break;
+        if (ready & os::kWaitWritable) answered = true;
     }
-    const int fd = ::socket(family, SOCK_STREAM, 0);
-    if (fd < 0) return -1;
-    const int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    bool connected = ::connect(fd, reinterpret_cast<sockaddr*>(&storage), length) == 0;
-    if (!connected && errno == EINPROGRESS) {
-        while (!cancelled()) {
-            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-            if (left <= 0) break;
-            struct pollfd waiting = {fd, POLLOUT, 0};
-            const int ready = ::poll(&waiting, 1, static_cast<int>(std::min<long long>(left, kAbortPollMs)));
-            if (ready < 0 && errno == EINTR) continue;
-            if (ready < 0) break;
-            if (ready == 0) continue;
-            int error = 0;
-            socklen_t errorLength = sizeof(error);
-            connected = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorLength) == 0 && error == 0;
-            break;
-        }
+    if (!answered || !os::tcpConnectEnd(socket)) {
+        os::close(socket);
+        return os::kNoSocket;
     }
-    if (!connected) {
-        ::close(fd);
-        return -1;
-    }
-    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    int on = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-    return fd;
-}
-
-bool isIpLiteral(const std::string& host) {
-    unsigned char buffer[sizeof(in6_addr)];
-    return inet_pton(AF_INET, host.c_str(), buffer) == 1 || inet_pton(AF_INET6, host.c_str(), buffer) == 1;
+    return socket;
 }
 
 /// The port of an http(s) URL, or 0 when it is not a port
@@ -313,7 +245,7 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
         std::string host = target.hostname;
         if (host.size() > 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
         std::vector<std::string> addresses;
-        if (isIpLiteral(host)) {
+        if (os::isIpLiteral(host)) {
             addresses.push_back(host);
         } else {
             const Zepra::Networking::DnsResult found = Zepra::Networking::getDnsResolver().resolve(host);
@@ -324,19 +256,20 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
         const auto deadline = Clock::now() + std::chrono::milliseconds(kConnectTimeoutMs);
         wire.shut();
         for (const std::string& address : addresses) {
-            wire.fd = connectAddress(address, port, deadline, cancelled);
-            if (wire.fd >= 0 || cancelled()) break;
+            wire.socket = connectAddress(address, port, deadline, cancelled);
+            if (wire.socket >= 0 || cancelled()) break;
         }
         if (cancelled()) return;
-        if (wire.fd < 0) return fail("Could not connect to " + target.host());
-        setTimeouts(wire.fd, kConnectTimeoutMs, kWriteTimeoutMs);
+        if (wire.socket < 0) return fail("Could not connect to " + target.host());
+        os::setTimeouts(wire.socket, kConnectTimeoutMs, kWriteTimeoutMs);
         if (target.protocol == "https:") {
-            wire.tls = Zepra::Networking::getSSLContext().createSocket(wire.fd);
+            // NXNet takes the descriptor as an int; zepra::os keeps its sockets in that range
+            wire.tls = Zepra::Networking::getSSLContext().createSocket(static_cast<int>(wire.socket));
             if (!wire.tls || !wire.tls->connect(host, host + ":" + std::to_string(port))) {
                 return fail("TLS handshake with " + target.host() + " failed");
             }
         }
-        setTimeouts(wire.fd, kReadTimeoutMs, kWriteTimeoutMs);
+        os::setTimeouts(wire.socket, kReadTimeoutMs, kWriteTimeoutMs);
 
         // ---- Request ----
         std::string resource = target.pathname.empty() ? std::string("/") : target.pathname;
@@ -681,7 +614,7 @@ bool eventStreamCorsAllows(const std::vector<std::string>& allowOrigin,
 
 EventStreamHandler networkEventStreamHandler(EventStreamPolicy policy) {
     return [policy = std::move(policy)](const FetchRequest& request, EventStreamCallbacks callbacks) {
-        ignoreSigpipe();
+        os::netStartup();
         // No response: the page tries again after its reconnection time
         const auto refuse = [&callbacks](const char* why) {
             if (!callbacks.opened) return;

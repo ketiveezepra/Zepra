@@ -102,6 +102,14 @@ const DOMElement* enclosingTable(const DOMElement* el) {
     return nullptr;
 }
 
+// An <svg> element or one inside it
+bool inSvg(const DOMElement* el) {
+    for (const DOMElement* p = el; p; p = parentElement(p)) {
+        if (p->svgNamespace() || toLower(p->tagName()) == "svg") return true;
+    }
+    return false;
+}
+
 // <table border>: absent → -1, present but unparsable or empty → 1
 long tableBorderWidth(const DOMElement* table) {
     std::string v;
@@ -361,6 +369,14 @@ std::string presentationalHintStyle(const DOMElement* el) {
                 w.add("margin-right", "auto");
             }
         }
+    }
+    // SVG presentation attributes (SVG 2 §6.6) are style of the same low
+    // priority: fill="" below any rule, above what the element inherits
+    // (on the animation elements fill="freeze|remove" is not a paint, and an
+    // attribute cannot be !important)
+    if (readAttr(el, "fill", v) && tag != "set" && tag.rfind("animate", 0) != 0 && inSvg(el)) {
+        const std::string paint = trim(v);
+        if (paint.find_first_of(";{}!") == std::string::npos) w.add("fill", paint);
     }
     return w.str();
 }

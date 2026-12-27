@@ -5,9 +5,15 @@
 // system. NeolyxOS has IPv4 TCP sockets whose recv never blocks, no poll and
 // no DNS syscall: waitReadable() polls, and resolve() asks the interfaces'
 // DNS servers itself with the packets from dns_message.h.
+//
+// The second half (netStartup() and below) is what a long-lived connection
+// with its own thread needs: WebSocket and EventSource in webCore. Linux and
+// macOS use BSD sockets, poll() and a pipe, Windows Winsock, select() and a
+// loopback socket pair (src/os/net_sockets.inc for both); NeolyxOS polls.
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -41,5 +47,65 @@ bool resolve(const std::string& host, std::vector<Ipv4>& out, int timeoutMs);
 std::vector<Ipv4> dnsServers();
 
 bool parseIpv4(const std::string& text, Ipv4& out);
+
+// ---- Connections that live long ----
+
+/// Before a program's first socket; calling it again costs nothing. Starts
+/// Winsock on Windows. On Linux and macOS a write to a connection the peer
+/// closed then fails instead of ending the process (SIGPIPE is ignored,
+/// unless the program installed its own handler).
+void netStartup();
+
+/// Whether text is an IPv4 or IPv6 address (NeolyxOS: IPv4 only)
+bool isIpLiteral(const std::string& text);
+
+/// Starts a TCP connection to the address in text form (IPv4 or IPv6)
+/// without waiting for it. kNoSocket when it failed at once. `pending` says
+/// whether it is still under way: then wait with waitSocket(forWrite). Either
+/// way tcpConnectEnd() comes next. NeolyxOS connects before it returns.
+Socket tcpConnectBegin(const std::string& address, uint16_t port, bool& pending);
+/// Whether the connection was made. If so the socket is ready for use:
+/// send() blocks, small writes leave at once (TCP_NODELAY). If not, close() it.
+bool tcpConnectEnd(Socket s);
+
+/// How long a blocked read or write on s waits before it fails. recv() never
+/// blocks, so the read limit matters to code that reads the descriptor
+/// itself (TLS). NeolyxOS has none to set.
+void setTimeouts(Socket s, int readMs, int writeMs);
+/// Ends both directions; close() still has to follow
+void shutdown(Socket s);
+
+/// Lets another thread end a waitSocket() early. wake() is safe from any
+/// thread; one object serves one waiting thread.
+class WakeChannel {
+public:
+    WakeChannel();
+    ~WakeChannel();
+    WakeChannel(const WakeChannel&) = delete;
+    WakeChannel& operator=(const WakeChannel&) = delete;
+
+    /// False when the system gave no channel: wake() then does nothing
+    /// and the waiting thread has to look for its work on a timer
+    bool valid() const { return valid_; }
+    void wake();
+
+private:
+    friend int waitSocket(Socket, bool, WakeChannel*, int);
+    bool valid_ = false;
+    Socket read_ = kNoSocket;    // a pipe's ends (Windows: two connected sockets)
+    Socket write_ = kNoSocket;
+    std::atomic<bool> raised_{false};   // NeolyxOS, which has no pipe
+};
+
+constexpr int kWaitReadable = 1;   // data, the peer's close or an error: recv() tells which
+constexpr int kWaitWritable = 2;   // can be written, or a pending connect ended
+constexpr int kWaitWoken = 4;      // wake() was called; that call is used up
+
+/// Waits until s can be read (forWrite: written) or `wake`, which may be
+/// null, is woken. A set of kWait bits; 0 when timeoutMs passed or the
+/// system cut the wait short (EINTR); -1 on error. timeoutMs < 0: no limit.
+/// NeolyxOS cannot ask a socket: it waits one tick and reports s as ready,
+/// and the caller's recv() says -2 when nothing came.
+int waitSocket(Socket s, bool forWrite, WakeChannel* wake, int timeoutMs);
 
 } // namespace zepra::os

@@ -159,6 +159,9 @@ struct SNode {
     bool isFile = false;
 };
 
+/// In an Array node's items: no element here (a hole), instead of a node index
+constexpr uint32_t kHoleItem = UINT32_MAX;
+
 /// A serialized value: nodes[0] is the root; nodes refer to each other by index
 struct Serialized {
     std::vector<SNode> nodes;
@@ -304,7 +307,14 @@ private:
         if (source->isArray()) {
             uint32_t i = reserve(SNode::Kind::Array, source);
             const size_t length = source->length();
+            auto* dense = dynamic_cast<Array*>(source);
             for (size_t k = 0; k < length; ++k) {
+                // A hole is not an own property, so it is not copied: the
+                // clone has a hole there too
+                if (dense && dense->isHole(k)) {
+                    out_.nodes[i].items.push_back(kHoleItem);
+                    continue;
+                }
                 uint32_t item = write(source->get(static_cast<uint32_t>(k)), depth + 1);
                 out_.nodes[i].items.push_back(item);
             }
@@ -477,7 +487,14 @@ private:
         case K::Array: {
             auto* array = new Array();
             remember(index, array);
-            for (uint32_t item : n.items) array->push(read(item));
+            for (size_t k = 0; k < n.items.size(); ++k) {
+                if (n.items[k] == kHoleItem) {
+                    array->push(Value::undefined());
+                    array->markHoles(k, k + 1);
+                } else {
+                    array->push(read(n.items[k]));
+                }
+            }
             for (const auto& [key, item] : n.props) static_cast<Object*>(array)->set(key, read(item));
             return built_[index];
         }

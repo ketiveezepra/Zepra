@@ -15,17 +15,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <sstream>
 
-#ifndef _WIN32
-#include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
+#include "zepra/os/fs.h"
 
 namespace Zepra::IntlCore {
 
@@ -268,11 +262,16 @@ bool parseTzif(const std::string& data, ZoneData& out) {
 }
 
 bool readFile(const std::string& path, std::string& out) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return false;
-    std::ostringstream buffer;
-    buffer << file.rdbuf();
-    out = buffer.str();
+    return zepra::os::readFile(path, out);
+}
+
+// The next line of text without its line end; false after the last one
+bool nextLine(const std::string& text, size_t& at, std::string& line) {
+    if (at >= text.size()) return false;
+    size_t end = text.find('\n', at);
+    if (end == std::string::npos) end = text.size();
+    line.assign(text, at, end - at);
+    at = end + 1;
     return true;
 }
 
@@ -345,7 +344,6 @@ bool canonicalTimeZone(const std::string& name, std::string& canonical) {
     if (upper.compare(0, 6, "POSIX/") == 0 || upper.compare(0, 6, "RIGHT/") == 0) return false;
     // Files of the tz database directory that are not zones
     if (upper == "LOCALTIME" || upper == "POSIXRULES" || upper == "FACTORY") return false;
-#ifndef _WIN32
     // The names found so far: a page that formats many dates asks for the same zone each time
     static std::mutex knownMutex;
     static std::map<std::string, std::string> known;
@@ -366,23 +364,18 @@ bool canonicalTimeZone(const std::string& name, std::string& canonical) {
         const std::string component = name.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
         const std::string wanted = upperAscii(component);
         std::string actual;
-        if (DIR* dir = opendir(directory.c_str())) {
-            while (const dirent* entry = readdir(dir)) {
-                if (upperAscii(entry->d_name) == wanted) {
-                    actual = entry->d_name;
-                    if (actual == component) break;
-                }
-            }
-            closedir(dir);
-        }
+        zepra::os::listDir(directory, [&](const zepra::os::DirEntry& entry) {
+            // The name as it was asked for wins over one that differs in case
+            if (actual != component && upperAscii(entry.name) == wanted) actual = entry.name;
+        });
         if (actual.empty() || actual[0] == '.') return false;
         directory += "/" + actual;
         result += (result.empty() ? "" : "/") + actual;
         if (slash == std::string::npos) break;
         start = slash + 1;
     }
-    struct stat info;
-    if (stat(directory.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
+    // A zone is a file; zoneData() below refuses one that is not a TZif file
+    if (!zepra::os::exists(directory) || zepra::os::isDir(directory)) return false;
     if (!zoneData(result)) return false;
     canonical = result;
     {
@@ -390,9 +383,6 @@ bool canonicalTimeZone(const std::string& name, std::string& canonical) {
         if (known.size() < 4096) known[name] = result;
     }
     return true;
-#else
-    return false;
-#endif
 }
 
 ZoneOffset zoneOffsetAt(const std::string& zone, double epochMs) {
@@ -437,19 +427,17 @@ std::string hostTimeZone() {
             name = tz;
             if (!name.empty() && name[0] == ':') name.erase(0, 1);
         }
-#ifndef _WIN32
         if (name.empty()) {
-            char buf[512];
-            const ssize_t n = readlink("/etc/localtime", buf, sizeof(buf) - 1);
-            if (n > 0) {
-                const std::string link(buf, static_cast<size_t>(n));
+            std::string link;
+            if (zepra::os::readLink("/etc/localtime", link)) {
                 const size_t at = link.find("zoneinfo/");
                 if (at != std::string::npos) name = link.substr(at + 9);
             }
         }
         if (name.empty()) {
-            std::ifstream file("/etc/timezone");
-            std::getline(file, name);
+            std::string text;
+            size_t at = 0;
+            if (readFile("/etc/timezone", text)) nextLine(text, at, name);
             while (!name.empty() && (name.back() == ' ' || name.back() == '\t' || name.back() == '\r')) name.pop_back();
         }
         if (name.empty()) {
@@ -466,7 +454,6 @@ std::string hostTimeZone() {
                 }
             }
         }
-#endif
         std::string canonical;
         return canonicalTimeZone(name, canonical) ? canonical : std::string("UTC");
     }();
@@ -476,10 +463,12 @@ std::string hostTimeZone() {
 std::vector<std::string> timeZoneNames() {
     std::vector<std::string> names = {"UTC"};
     // tzdata.zi lists every zone on a line "Z <name> ..."
-    std::ifstream zi(std::string(kZoneDirectory) + "/tzdata.zi");
+    std::string text;
     std::string line;
+    size_t at = 0;
     bool any = false;
-    while (zi && std::getline(zi, line)) {
+    readFile(std::string(kZoneDirectory) + "/tzdata.zi", text);
+    while (nextLine(text, at, line)) {
         if (line.size() > 2 && line[0] == 'Z' && line[1] == ' ') {
             names.push_back(line.substr(2, line.find(' ', 2) - 2));
             any = true;
@@ -487,8 +476,9 @@ std::vector<std::string> timeZoneNames() {
     }
     if (!any) {
         // zone1970.tab: country codes, coordinates, zone name, comment
-        std::ifstream tab(std::string(kZoneDirectory) + "/zone1970.tab");
-        while (tab && std::getline(tab, line)) {
+        at = 0;
+        readFile(std::string(kZoneDirectory) + "/zone1970.tab", text);
+        while (nextLine(text, at, line)) {
             if (line.empty() || line[0] == '#') continue;
             const size_t first = line.find('\t');
             const size_t second = first == std::string::npos ? first : line.find('\t', first + 1);

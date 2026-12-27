@@ -61,7 +61,6 @@ source/zepraEngine/engine/extension_registry.cpp
 source/zepraEngine/media/video_player.cpp
 source/zepraScript/api/FetchAPI.h
 source/zepraScript/browser/fetch.cpp
-source/zepraScript/builtins/intl_bindings.cpp
 source/zepraScript/heap/cell_blocks.cpp
 source/zepraScript/jit/baseline_jit.cpp
 source/zepraScript/jit/jit_code_cache.cpp

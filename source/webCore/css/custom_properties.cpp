@@ -64,6 +64,14 @@ size_t skipString(const std::string& s, size_t i) {
     return std::string::npos;
 }
 
+// A character that can be part of an identifier, number, dimension, percentage
+// or hash token, so that two of them side by side read as one token
+bool mergesWithNeighbour(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) || u >= 0x80 || c == '-' || c == '_' || c == '%' || c == '.' || c == '#' || c == '+' ||
+           c == '\\';
+}
+
 bool substitute(const std::string& value, const Lookup& lookup, std::string& out, int depth) {
     if (depth > kMaxDepth) return false;
     size_t i = 0;
@@ -112,6 +120,11 @@ bool substitute(const std::string& value, const Lookup& lookup, std::string& out
         std::string name = trim(value.substr(argsStart, nameEnd - argsStart));
         if (!isCustomPropertyName(name)) return false;
 
+        // Substitution works on tokens: the value's first and last token stay
+        // tokens of their own next to what surrounds the var(). In text that
+        // takes a space where two of them would run together, as in
+        // "var(--white)85%" with --white: #fff, which is "#fff 85%", not "#fff85%"
+        size_t before = out.size();
         if (const std::string* found = lookup(name)) {
             out += *found;
         } else if (comma != std::string::npos) {
@@ -120,6 +133,14 @@ bool substitute(const std::string& value, const Lookup& lookup, std::string& out
             out += trim(fallback);
         } else {
             return false;
+        }
+        if (out.size() > before) {
+            if (before > 0 && mergesWithNeighbour(out[before - 1]) && mergesWithNeighbour(out[before])) {
+                out.insert(before, 1, ' ');
+            }
+            if (j + 1 < value.size() && mergesWithNeighbour(out.back()) && mergesWithNeighbour(value[j + 1])) {
+                out += ' ';
+            }
         }
         if (out.size() > kMaxValueLength) return false;
         i = j + 1;

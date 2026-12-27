@@ -214,6 +214,42 @@ TEST(SvgStructure, HtmlParserOutput) {
     expectColor(img.at(15, 5), 0, 0, 255);
 }
 
+// An inline <svg> takes the fill its root computes to in the page (CSS fill
+// is inherited): YouTube wraps each icon in <div style="fill: currentcolor">,
+// and without that its dark theme drew black icons on a black page.
+TEST(SvgInline, RootTakesThePagesFill) {
+    const std::string icon = "<svg xmlns='http://www.w3.org/2000/svg' height='10' viewbox='0 0 20 10' width='20' "
+                             "style='pointer-events: none; display: inherit; width: 100%; height: 100%;'>"
+                             "<path d='M0 0h10v10H0z'></path><path d='M10 0h10v10H10z' fill='#FF0033'></path></svg>";
+    // Nothing declares a fill: the text is untouched, the shape black
+    EXPECT_EQ(SvgRaster::withRootFill(icon, ""), icon);
+    expectColor(raster(icon, 20, 10, 0xF1F1F1).at(5, 5), 0, 0, 0);
+
+    // fill: currentcolor from the page: the element's color; a shape's own fill stays
+    Image light = raster(SvgRaster::withRootFill(icon, "currentcolor"), 20, 10, 0xF1F1F1);
+    expectColor(light.at(5, 5), 0xF1, 0xF1, 0xF1);
+    expectColor(light.at(15, 5), 0xFF, 0x00, 0x33);
+
+    // A colour, and none
+    expectColor(raster(SvgRaster::withRootFill(icon, "rgb(0, 128, 255)"), 20, 10).at(5, 5), 0, 128, 255);
+    Image none = raster(SvgRaster::withRootFill(icon, "none"), 20, 10);
+    EXPECT_EQ(none.at(5, 5).a, 0);
+    expectColor(none.at(15, 5), 0xFF, 0x00, 0x33);
+}
+
+TEST(SvgInline, ComputedFillStandsForTheRootsOwn) {
+    // The computed value already counts the root's fill attribute and style
+    // (the cascade read them), so it replaces both
+    const std::string svg = "<svg width='10' height='10' fill='none' style='fill:#00f'>"
+                            "<rect width='10' height='10'/></svg>";
+    expectColor(raster(svg, 10, 10).at(5, 5), 0, 0, 255);
+    expectColor(raster(SvgRaster::withRootFill(svg, "#0f0"), 10, 10).at(5, 5), 0, 255, 0);
+    // A value that cannot be written into the markup is left out
+    EXPECT_EQ(SvgRaster::withRootFill(svg, "red;<"), svg);
+    // No <svg> element: unchanged
+    EXPECT_EQ(SvgRaster::withRootFill("<p>text</p>", "red"), "<p>text</p>");
+}
+
 TEST(SvgStructure, UnpaintedElementsAreDropped) {
     std::string svg = "<svg width='10' height='10'><clipPath id='c'><rect width='10' height='10'/></clipPath>"
                       "<mask id='m'><rect width='10' height='10' fill='#fff'/></mask></svg>";

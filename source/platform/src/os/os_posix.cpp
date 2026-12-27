@@ -17,16 +17,11 @@
 #include "zepra/os/random.h"
 #include "zepra/os/time.h"
 
-#include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -135,6 +130,7 @@ bool writeFileAtomic(std::string_view path, std::string_view data) {
     std::string tmp = str(path) + ".tmp";
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return false;
+    ::fchmod(fd, 0600);  // a ".tmp" left by an earlier run keeps the mode it had
     size_t done = 0;
     while (done < data.size()) {
         ssize_t n = ::write(fd, data.data() + done, data.size() - done);
@@ -148,6 +144,15 @@ bool writeFileAtomic(std::string_view path, std::string_view data) {
         ::unlink(tmp.c_str());
         return false;
     }
+    return true;
+}
+
+bool readLink(std::string_view path, std::string& target) {
+    target.clear();
+    char buf[4096];
+    ssize_t n = ::readlink(str(path).c_str(), buf, sizeof(buf));
+    if (n <= 0) return false;
+    target.assign(buf, static_cast<size_t>(n));
     return true;
 }
 
@@ -342,88 +347,8 @@ void installCrashHandler(void (*onCrash)(int)) {
 
 // ---------------------------------------------------------------- net
 
-Socket tcpConnect(const Ipv4& addr, uint16_t port, int timeoutMs, std::string* error) {
-    int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        if (error) *error = std::strerror(errno);
-        return kNoSocket;
-    }
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(port);
-    std::memcpy(&sa.sin_addr, addr.b, 4);
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa));
-    if (rc != 0 && errno == EINPROGRESS) {
-        pollfd p{fd, POLLOUT, 0};
-        rc = ::poll(&p, 1, timeoutMs < 0 ? -1 : timeoutMs);
-        if (rc == 1) {
-            int err = 0;
-            socklen_t len = sizeof(err);
-            ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
-            rc = err == 0 ? 0 : -1;
-            errno = err;
-        } else {
-            if (rc == 0) errno = ETIMEDOUT;
-            rc = -1;
-        }
-    }
-    if (rc != 0) {
-        if (error) *error = std::strerror(errno);
-        ::close(fd);
-        return kNoSocket;
-    }
-    ::fcntl(fd, F_SETFL, flags);
-    return fd;
-}
-
-long send(Socket s, const void* data, size_t size) {
-#ifdef MSG_NOSIGNAL
-    return ::send(static_cast<int>(s), data, size, MSG_NOSIGNAL);
-#else
-    return ::send(static_cast<int>(s), data, size, 0);
-#endif
-}
-
-long recv(Socket s, void* data, size_t size) {
-    ssize_t n = ::recv(static_cast<int>(s), data, size, MSG_DONTWAIT);
-    if (n >= 0) return n;
-    return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : -1;
-}
-
-void close(Socket s) {
-    if (s >= 0) ::close(static_cast<int>(s));
-}
-
-int waitReadable(Socket s, int timeoutMs) {
-    pollfd p{static_cast<int>(s), POLLIN, 0};
-    int rc = ::poll(&p, 1, timeoutMs);
-    return rc < 0 ? -1 : (rc > 0 ? 1 : 0);
-}
-
-bool resolve(const std::string& host, std::vector<Ipv4>& out, int timeoutMs) {
-    (void)timeoutMs;  // getaddrinfo has no timeout
-    out.clear();
-    Ipv4 lit;
-    if (parseIpv4(host, lit)) {
-        out.push_back(lit);
-        return true;
-    }
-    addrinfo hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    addrinfo* res = nullptr;
-    if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0) return false;
-    for (addrinfo* a = res; a; a = a->ai_next) {
-        if (a->ai_family != AF_INET) continue;
-        Ipv4 ip;
-        std::memcpy(ip.b, &reinterpret_cast<sockaddr_in*>(a->ai_addr)->sin_addr, 4);
-        out.push_back(ip);
-    }
-    ::freeaddrinfo(res);
-    return !out.empty();
-}
+// The sockets themselves are in net_sockets.inc, shared with Windows
+// (included at the end of this file).
 
 std::vector<Ipv4> dnsServers() {
     std::vector<Ipv4> servers;
@@ -448,3 +373,5 @@ std::vector<Ipv4> dnsServers() {
 }
 
 } // namespace zepra::os
+
+#include "net_sockets.inc"
