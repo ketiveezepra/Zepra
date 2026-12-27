@@ -314,6 +314,14 @@ static void openContextMenuAt(float x, float y, bool shift) {
         }
         return;   // the rest of the bar has no menu
     }
+    if (int id = sideTabAt(x, y)) {
+        openTabMenu(id, x, y);
+        return;
+    }
+    if (tabOverviewOpen() && !(panelOpen() && x < panelX() + kPanelWidth)) {
+        if (int id = overviewTabAt(x, y)) openTabMenu(id, x, y);
+        return;
+    }
     // A row of the Bookmarks or Tabs panel has its own; the rest of a panel
     // and the rail have none
     if (panelOpen() && x < panelX() + kPanelWidth) {
@@ -428,6 +436,8 @@ static void middleButtonDown(float x, float y) {
         if (g_middlePress.chip.empty()) g_middlePress.tabId = tabAt(x, y);
         return;
     }
+    g_middlePress.tabId = tabOutsideStripAt(x, y);
+    if (g_middlePress.tabId || tabOverviewOpen()) return;
 #ifdef USE_WEBCORE
     if (!g_devTools.contains(x, y)) {
         std::string link = linkUrlAt(x, y);
@@ -445,7 +455,7 @@ static void middleButtonUp(float x, float y) {
     MiddlePress press = std::move(g_middlePress);
     g_middlePress = {};
     if (press.tabId) {
-        if (tabAt(x, y) == press.tabId) onCloseTab(press.tabId);
+        if (tabAt(x, y) == press.tabId || tabOutsideStripAt(x, y) == press.tabId) closeTabFromList(press.tabId);
         return;
     }
     if (!press.chip.empty()) {
@@ -453,7 +463,7 @@ static void middleButtonUp(float x, float y) {
         return;
     }
 #ifdef USE_WEBCORE
-    if (y < chromeBottom() || g_devTools.contains(x, y)) return;
+    if (y < chromeBottom() || g_devTools.contains(x, y) || tabOverviewOpen()) return;
     if (g_scriptContext && g_layoutRoot && g_layoutPainted) {
         const float px = g_pageView.toPageX(x), py = g_pageView.toPageY(y);
         g_scriptContext->auxRelease(findElementAt(g_layoutRoot.get(), px, py), px - g_pageView.x,

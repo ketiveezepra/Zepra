@@ -206,6 +206,10 @@ static void registerReleaseShortcuts(SC::Table& t) {
     add("panel.tabs", {{K::A, (uint8_t)(Pr | Sh)}}, "Search tabs",
         did([] { showSidebarPanel(SidebarPanel::Tabs, true); }), false, false);
 
+    add("tab.overview", {{K::Backslash, (uint8_t)(Pr | Sh)}}, "Tab overview", did([] { toggleTabOverview(); }), true, false);
+    add("panel.customize", {{K::Comma, (uint8_t)(Pr | Sh)}}, "Customize Zepra",
+        did([] { showSidebarPanel(SidebarPanel::Customize, true); }), false, false);
+
     // The address bar
     add("address.focus", {{K::L, Pr}}, "Address bar", did([] { focusAddressBar(); }), true);
     add("address.focus", {{K::F6, SC::NoMod}}, "", did([] { focusAddressBar(); }));

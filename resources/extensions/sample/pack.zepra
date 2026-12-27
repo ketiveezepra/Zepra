@@ -1,0 +1,33 @@
+; The sample Zepra pack. Copy this folder and change it to make your own.
+; The format is described in resources/extensions/README.md.
+
+[pack]
+format = 1
+id = morning-mint
+name = Morning Mint
+version = 1.0
+author = Zepra
+description = A fresh green look with a big clock, and calmer reading on Wikipedia.
+
+[theme]
+accent = #12805F
+backdrop = #E4F7EE #EBF7F2 #E5F3FA
+clock = big
+font = round
+
+; Addresses that never load (these are examples and exist nowhere)
+[block]
+ads.example.com
+*/tracking-pixel.gif*
+
+; An exception to the rules above
+[allow]
+good.ads.example.com
+
+; Parts of a page to hide, one selector a line
+[hide example.com]
+.advert
+[data-ad="1"]
+
+[style wikipedia.org]
+file = reading.css

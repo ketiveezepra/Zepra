@@ -46,6 +46,13 @@ static void toggleTabMuted(int tabId);
 static size_t closedTabCount();
 static const ZepraBrowser::UserData::SessionPage& closedTabPage(size_t at);
 static void reopenClosedTabAt(size_t at);
+// file_chooser.hpp, customize_panel.hpp, packs_ui.hpp, side_tabs.hpp, tab_overview.hpp
+static void fileChooserTick();
+static void applyAppearance();
+static float drawCustomizePanel(float x, float y, float w);
+static void loadPacks();
+static void renderSideTabs();
+static void toggleTabOverview();
 // app_menu.hpp
 static void toggleAppMenu(float anchorRight, float anchorBottom);
 static bool appMenuOpen();
@@ -77,6 +84,7 @@ static auto g_updateCheckedAt = std::chrono::steady_clock::now();
 static void saveSettings() {
     if (!g_settings.save(g_settingsPath)) std::cerr << "[Settings] could not save " << g_settingsPath << std::endl;
     g_downloads.setDownloadDir(g_settings.effectiveDownloadDir());
+    applyAppearance();
 }
 
 static void saveHistoryNow() {
@@ -87,6 +95,7 @@ static void saveHistoryNow() {
 
 // Called every frame: history is written at most every few seconds
 static void userDataTick() {
+    fileChooserTick();
     if (g_historyDirty && std::chrono::steady_clock::now() - g_historySavedAt > std::chrono::seconds(3)) {
         saveHistoryNow();
     }
@@ -171,6 +180,9 @@ static void initUserData() {
     std::string dir = UD::profileDir();
     g_settingsPath = dir + "/settings.ini";
     g_settings = UD::Settings::load(g_settingsPath);
+    loadPacks();   // (a pack's theme may be the one in use)
+    applyAppearance();
+    if (uiLayout() == ZepraBrowser::Appearance::Layout::Focus) g_leftSidebarVisible = false;
     g_bookmarks = UD::BookmarkStore(dir + "/bookmarks.tsv");
     g_bookmarks.load();
     g_history = UD::HistoryStore(dir + "/history.tsv");
@@ -539,8 +551,8 @@ static void startDownload(const std::string& url) {
 // Colours of the panels (light, with the browser's violet accent)
 namespace PanelColor {
 static const uint32_t bg = 0xFBF8FC, border = 0xDDD0E3, text = 0x2A2233, sub = 0x5E5168, faint = 0x85778E,
-                      hover = 0xEFE6F5, accent = 0x7C4DEB, accentSoft = 0xEDE5FD, danger = 0xC4304A,
-                      field = 0xFFFFFF;
+                      hover = 0xF1EAF8, danger = 0xC4304A, field = 0xFFFFFF;
+static uint32_t accent = 0x7C4DEB, accentSoft = 0xEDE5FD;   // the user's choice (applyAppearance)
 }
 
 // A small rounded button with a label; returns its width
@@ -931,6 +943,12 @@ static float drawSettingsPanel(float x, float y, float w) {
     panelSectionLabel(x, y, "APPEARANCE AND PRIVACY");
     y += 22;
     y += drawToggleRow(x, y, w, "Show bookmarks bar", g_settings.showBookmarksBar, []() { toggleBookmarksBar(); });
+    {
+        const float cw = panelTextButton(x, y + 2, "Customize Zepra", []() { openPanel(SidebarPanel::Customize); }, true);
+        if (ZepraBrowser::Recovery::extensionsAllowed())
+            panelTextButton(x + cw + 8, y + 2, "Extensions", []() { closePanel(); onNavigate(ZepraBrowser::Packs::kPageUrl); });
+    }
+    y += 38;
     y += drawToggleRow(x, y, w, "Glass effects", g_settings.glassEffects, []() {
         g_settings.glassEffects = !g_settings.glassEffects;
         saveSettings();
@@ -1199,15 +1217,6 @@ static float drawKetiveeAccount(float x, float y, float w) {
 
 // -- Extensions and About (the app menu opens them) ----------------------------
 
-static float drawExtensionsPanel(float x, float y, float w) {
-    float y0 = y;
-    text("Extension marketplace coming soon", x, y + 16, PanelColor::text, 14.0f);
-    y += 30;
-    text(fitText("Extensions will install from the Zepra marketplace.", w, 12.0f), x, y + 12, PanelColor::sub, 12.0f);
-    y += 20;
-    return y - y0;
-}
-
 static float drawAboutPanel(float x, float y, float w) {
     float y0 = y;
     svg("zepralogo.svg", x, y, 40, PanelColor::accent);
@@ -1241,7 +1250,7 @@ static const char* panelTitle(SidebarPanel p) {
         case SidebarPanel::Settings: return "Settings";
         case SidebarPanel::Help: return "Help";
         case SidebarPanel::Account: return "Account";
-        case SidebarPanel::Extensions: return "Extensions";
+        case SidebarPanel::Customize: return "Customize";
         case SidebarPanel::About: return "About Zepra";
         default: return "";
     }
@@ -1313,7 +1322,7 @@ static void renderPanel() {
         case SidebarPanel::Help: g_panelContentHeight = drawHelpPanel(cx, top, cw); break;
         case SidebarPanel::Account: g_panelContentHeight = drawAccountPanel(cx, top, cw); break;
         case SidebarPanel::SiteInfo: g_panelContentHeight = drawSiteInfoPanel(cx, top, cw); break;
-        case SidebarPanel::Extensions: g_panelContentHeight = drawExtensionsPanel(cx, top, cw); break;
+        case SidebarPanel::Customize: g_panelContentHeight = drawCustomizePanel(cx, top, cw); break;
         case SidebarPanel::About: g_panelContentHeight = drawAboutPanel(cx, top, cw); break;
         default: g_panelContentHeight = 0; break;
     }
@@ -1459,17 +1468,21 @@ static void renderRail() {
     if (g_pageFullscreen) return;
     const float top = topBarHeight();
     if (!g_leftSidebarVisible) return;
+    if (sideTabsLayout()) {
+        renderSideTabs();
+        return;
+    }
     const float w = LEFT_SIDEBAR_WIDTH, h = (float)g_height - top;
     Glass::backdrop("rail", 0, top, w, h);
     Glass::pageCorner(w, top, 12);
     // The sidebar is a strip of glass on the backdrop
     const float gx = 5, gy = top + 4, gw = w - 10, gh = h - 12;
     if (g_settings.glassEffects) {
-        gfx::rrect(gx, gy, gw, gh, 16, 0xFFFFFF, 84);
-        Glass::fade(gx + 8, gy + 1, gw - 16, 60, 0xFFFFFF, 70, 0);
-        Glass::outline(gx, gy, gw, gh, 16, 0xFFFFFF, 170);
+        gfx::rrect(gx, gy, gw, gh, 16, 0xFFFFFF, 104);
+        Glass::fade(gx + 8, gy + 1, gw - 16, 90, 0xFFFFFF, 90, 0);
+        Glass::outline(gx, gy, gw, gh, 16, 0xFFFFFF, 210);
     } else {
-        gfx::rrect(gx, gy, gw, gh, 16, 0xF5EFF8);
+        gfx::rrect(gx, gy, gw, gh, 16, 0xFFFFFF, 150);
     }
     chromeButton(0, top, w, h, nullptr);   // the rail's gaps take clicks too
 
@@ -1512,8 +1525,11 @@ static void renderRail() {
     if (fresh && !active) gfx::circle(9 + 32, y + 9, 4, PanelColor::accent);
     y += kRailItem + 6;
 
-    // Bottom group: account, settings, developer tools, help
-    float bottom = gy + gh - 4 * kRailItem - 7;
+    // Bottom group: account, look, extensions, settings, developer tools, help
+    // (a low window keeps the four that have no other place in the bar)
+    const bool roomy = gh > 11 * kRailItem + 30;
+    const bool packs = roomy && ZepraBrowser::Recovery::extensionsAllowed();
+    float bottom = gy + gh - (4 + (roomy ? 1 : 0) + (packs ? 1 : 0)) * kRailItem - 7;
     // Web apps between, when there is room
     struct WebApp { const char* icon; const char* label; const char* url; uint32_t color; };
     static const WebApp apps[] = {
@@ -1546,6 +1562,16 @@ static void renderRail() {
              g_activeSidebarPanel == SidebarPanel::Account, []() { togglePanel(SidebarPanel::Account); });
     if (!isMainAccount()) gfx::circle(9 + 31, bottom + 11, 5, currentAccount().kind == LA::Kind::Local ? 0x0E9F6E : 0x8A8090);
     bottom += kRailItem;
+    if (roomy) {
+        railIcon(bottom, "ui-customize.svg", "Customize", "panel.customize", g_activeSidebarPanel == SidebarPanel::Customize,
+                 []() { togglePanel(SidebarPanel::Customize); });
+        bottom += kRailItem;
+    }
+    if (packs) {
+        railIcon(bottom, "ui-extensions.svg", "Extensions", "", false,
+                 []() { closePanel(); onNavigate(ZepraBrowser::Packs::kPageUrl); });
+        bottom += kRailItem;
+    }
     railIcon(bottom, "ui-settings.svg", "Settings", "panel.settings", g_activeSidebarPanel == SidebarPanel::Settings,
              []() { togglePanel(SidebarPanel::Settings); });
     bottom += kRailItem;
@@ -1594,7 +1620,7 @@ static std::string bookmarkChipAt(float mx, float my) {
 static void renderBookmarksBar() {
     g_bookmarkChips.clear();
     if (!bookmarksBarShown()) return;
-    const float y = TAB_STRIP_H + TOOLBAR_H, h = 26;
+    const float y = bookmarksBarTop(), h = 26;
 
     // At the right end, always: every bookmark, in the sidebar's panel
     const std::string all = "All bookmarks";

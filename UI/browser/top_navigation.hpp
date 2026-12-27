@@ -11,6 +11,7 @@ extern void onCloseTab(int tabId);
 extern void onSelectTab(int tabId);
 extern void onNewTab();
 static void openTabListMenu(float anchorRight, float anchorBottom);
+static bool tabOverviewOpen();
 
 /// What the address field shows when it is not edited, in two parts: the
 /// host (without www.) and the rest of a web page's address, or the title of
@@ -165,7 +166,7 @@ static void renderTabStrip() {
     if (moving) {
         // Solid, so the tabs it passes do not show through its title
         for (int i = 3; i >= 1; i--) gfx::rrect(moving->x - i, L.y + 2 - i, moving->w + 2 * i, L.h + 2 * i, 11 + i, 0x4A2F66, 14);
-        gfx::rrect(moving->x, L.y, moving->w, L.h, 11, 0xFCF9FE);
+        gfx::rrect(moving->x, L.y, moving->w, L.h, 11, 0xFFFFFF);
         drawTab(L, *moving, g_tabs[movingIndex]);
     }
     g_nxGpu.popClip();
@@ -174,7 +175,7 @@ static void renderTabStrip() {
     if (L.overflow()) {
         const float y = L.y - 2, h = L.h + 4;
         auto edge = [&](float x, bool left) {
-            const uint32_t c = g_settings.glassEffects ? Glass::backdropColor(x, L.y + L.h / 2) : 0xE6D9EC;
+            const uint32_t c = g_settings.glassEffects ? Glass::backdropColor(x, L.y + L.h / 2) : Glass::g_solid;
             g_nxGpu.fillRectGradient(NXRender::Rect(x, y, 18, h), NXRender::Color(c).withAlpha(left ? 255 : 0),
                                      NXRender::Color(c).withAlpha(left ? 0 : 255), true);
         };
@@ -200,9 +201,10 @@ static void renderAddressField(float left, float right) {
     if (!tab || right - left < 80) return;
     const bool editing = g_addressFocused;
     const float room = right - left;
-    const float w = Glass::glide("address|w", std::min(room, editing ? 860.0f : 720.0f), 220);
+    // (beside the tabs it fills its place, which grows by itself: compactAddressWidth)
+    const float w = compactLayout() ? room : Glass::glide("address|w", std::min(room, editing ? 860.0f : 720.0f), 220);
     const float x = std::round(std::clamp(((float)g_width - w) / 2, left, std::max(left, right - w)));
-    const float y = TAB_STRIP_H + 3, h = 34, r = h / 2;
+    const float y = toolbarTop() + 3, h = 34, r = h / 2;
     g_addressPill = NXRender::Rect(x, y, w, h);
 
     const bool hover = hit(x, y, w, h) && !g_contextMenu.visible;
@@ -314,8 +316,8 @@ static void renderTabTooltip() {
 /// Back, forward, reload (and Home while the sidebar, which has it, is hidden);
 /// returns where they end
 static float renderToolbarLeft() {
-    float x = 12;
-    const float y = TAB_STRIP_H + 4;
+    float x = toolbarLeft();
+    const float y = toolbarTop() + 4;
     toolbarIcon(x, y, "ui-back.svg", canGoBack(), false, []() { goBack(); });
     x += 36;
     toolbarIcon(x, y, "ui-forward.svg", canGoForward(), false, []() { goForward(); });
@@ -336,20 +338,24 @@ static float renderToolbarLeft() {
 /// The open tabs and the menu (and the downloads while one runs, or while the
 /// sidebar is hidden); returns where they start
 static float renderToolbarRight() {
-    const float y = TAB_STRIP_H + 4;
+    const float y = toolbarTop() + 4;
     float x = (float)g_width - 12 - 32;
     const float menuRight = x + 32, menuBottom = y + 33;
     toolbarIcon(x, y, "ui-menu.svg", true, appMenuOpen(),
                 [menuRight, menuBottom]() { toggleAppMenu(menuRight, menuBottom); });
     x -= 36;
-    // How many tabs are open, in a small tab; opens the Tabs panel
-    toolbarIcon(x, y, "", true, g_activeSidebarPanel == SidebarPanel::Tabs, []() { togglePanel(SidebarPanel::Tabs); });
-    const uint32_t ink = g_activeSidebarPanel == SidebarPanel::Tabs ? Glass::kAccent : Glass::kInk;
+    // How many tabs are open, in a small tab; opens the overview of them all
+    toolbarIcon(x, y, "", true, tabOverviewOpen(), []() { toggleTabOverview(); });
+    const uint32_t ink = tabOverviewOpen() ? Glass::kAccent : Glass::kInk;
     Glass::outline(x + 7, y + 7, 18, 18, 5, ink, 255, 1.6f);
     const std::string count = g_tabs.size() > 99 ? std::string("99") : std::to_string(g_tabs.size());
     const float size = count.size() > 1 ? 9.0f : 11.0f;
     text(count, x + 16 - textWidth(count, size) / 2, y + (count.size() > 1 ? 19.5f : 20), ink, size);
-    if (!g_leftSidebarVisible || g_downloads.hasActive()) {
+    if (plusInToolbar()) {
+        x -= kToolStep;
+        toolbarIcon(x, y, "ui-plus.svg", true, false, []() { onNewTab(); });
+    }
+    if (downloadsInToolbar()) {
         x -= 36;
         toolbarIcon(x, y, "ui-download.svg", true, g_activeSidebarPanel == SidebarPanel::Downloads,
                     []() { togglePanel(SidebarPanel::Downloads); });
@@ -361,10 +367,11 @@ static float renderToolbarRight() {
 inline void renderTopBar() {
     Glass::backdrop("bar", 0, 0, (float)g_width, topBarHeight());
     toolbarIcon(12, TabStrip::kTabTop, "ui-sidebar.svg", true, g_leftSidebarVisible, []() { toggleSidebar(); });
-    renderTabStrip();
+    if (tabsOnTop()) renderTabStrip();
     const float left = renderToolbarLeft();
     const float right = renderToolbarRight();
-    renderAddressField(left + 8, right - 12);
+    // In the compact layout the tabs follow the field in the same row
+    renderAddressField(left + 8, compactLayout() ? left + 8 + compactAddressWidth() : right - 12);
     renderBookmarksBar();
 }
 

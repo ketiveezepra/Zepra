@@ -255,10 +255,11 @@ static void renderAddressSuggestions() {
     syncAddressField();   // every frame: focus moved elsewhere (a click on the page, Ctrl+F)
     if (!g_addressFocused || g_addressRows.empty() || g_addressPill.width <= 0) return;
     const float rowH = 34, pad = 6;
-    const float w = g_addressPill.width;
-    const float x = g_addressPill.x, y = g_addressPill.y + g_addressPill.height + 6;
+    // (the field of the compact layout is narrower than its suggestions)
+    const float w = std::min(std::max(g_addressPill.width, 420.0f), (float)g_width - 24);
+    const float x = std::clamp(g_addressPill.x, 12.0f, std::max(12.0f, (float)g_width - 12 - w)), y = g_addressPill.y + g_addressPill.height + 6;
     const float h = rowH * g_addressRows.size() + pad * 2;
-    Glass::panel("suggestions", x, y, w, h, 16, 0xFCF9FE, 226);
+    Glass::panel("suggestions", x, y, w, h, 16, 0xFDFBFF, 224);
     // A press anywhere in the drop-down stays in it
     chromeButton(x, y, w, h, []() {});
     const std::string engine = UD::searchEngineById(g_settings.searchEngine).name;

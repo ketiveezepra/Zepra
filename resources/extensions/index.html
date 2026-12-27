@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Extensions</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="page">
+  <h1>Extensions</h1>
+  <p class="lead">Zepra packs change how the browser looks and how pages behave. A pack is a folder of rules and pictures. It never runs code and can't read your pages.</p>
+  <!--zepra:notice-->
+
+  <div class="card">
+    <h2>Load unpacked</h2>
+    <p>Choose the folder that has the pack's <b>pack.zepra</b> file.</p>
+    <div class="buttons">
+      <a class="button primary" href="zepra://extensions/choose">Load unpacked</a>
+      <a class="button" href="zepra://extensions/sample">Try the sample</a>
+    </div>
+    <p class="small">Or type the folder's path:</p>
+    <form class="path-form" action="zepra://extensions/load" method="get">
+      <input class="path" type="text" name="folder" placeholder="/home/you/my-pack">
+      <button class="button" type="submit">Load</button>
+    </form>
+  </div>
+
+  <h2 class="section">Your packs</h2>
+  <!--zepra:packs-->
+
+  <div class="card">
+    <h2>Make your own</h2>
+    <p>Create a folder with a file named <b>pack.zepra</b>:</p>
+    <pre>[pack]
+format = 1
+id = my-pack
+name = My pack
+version = 1.0
+
+[theme]
+accent = #12805F
+backdrop = #E4F7EE #EBF7F2 #E5F3FA
+clock = big
+
+[block]
+ads.example.com
+
+[hide example.com]
+.banner
+
+[style example.com]
+file = example.css</pre>
+    <p><b>[theme]</b> sets colors, a wallpaper, the clock, the font and the layout. <b>[block]</b> stops addresses from loading, <b>[hide]</b> removes parts of a page and <b>[style]</b> adds your CSS to a site.</p>
+    <p class="small">After you change a file, press Reload on the pack. Chrome extensions don't work here.</p>
+  </div>
+</div>
+</body>
+</html>

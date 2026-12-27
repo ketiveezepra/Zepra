@@ -282,6 +282,16 @@ Settings Settings::parse(const std::string& text) {
         else if (key == "show_bookmarks_bar") settings.showBookmarksBar = parseBool(value, settings.showBookmarksBar);
         else if (key == "glass_effects") settings.glassEffects = parseBool(value, settings.glassEffects);
         else if (key == "smooth_motion") settings.smoothMotion = parseBool(value, settings.smoothMotion);
+        else if (key == "layout") settings.layout = value;
+        else if (key == "colors") settings.colors = value;
+        else if (key == "glass_level") settings.glassLevel = value;
+        else if (key == "tint_from_page") settings.tintFromPage = parseBool(value, settings.tintFromPage);
+        else if (key == "wallpaper") settings.wallpaper = value;
+        else if (key == "start_clock") settings.startClock = value;
+        else if (key == "start_font") settings.startFont = value;
+        else if (key == "clock_24h") settings.clock24h = parseBool(value, settings.clock24h);
+        else if (key == "show_favorites") settings.showFavorites = parseBool(value, settings.showFavorites);
+        else if (key == "show_frequent") settings.showFrequent = parseBool(value, settings.showFrequent);
         else if (key == "record_history") settings.recordHistory = parseBool(value, settings.recordHistory);
         else if (key == "fast_downloads") settings.fastDownloads = parseBool(value, settings.fastDownloads);
         else if (key == "download_connections") {
@@ -308,6 +318,16 @@ std::string Settings::serialize() const {
     out << "show_bookmarks_bar=" << (showBookmarksBar ? "true" : "false") << "\n";
     out << "glass_effects=" << (glassEffects ? "true" : "false") << "\n";
     out << "smooth_motion=" << (smoothMotion ? "true" : "false") << "\n";
+    out << "layout=" << escapeField(layout) << "\n";
+    out << "colors=" << escapeField(colors) << "\n";
+    out << "glass_level=" << escapeField(glassLevel) << "\n";
+    out << "tint_from_page=" << (tintFromPage ? "true" : "false") << "\n";
+    out << "wallpaper=" << escapeField(wallpaper) << "\n";
+    out << "start_clock=" << escapeField(startClock) << "\n";
+    out << "start_font=" << escapeField(startFont) << "\n";
+    out << "clock_24h=" << (clock24h ? "true" : "false") << "\n";
+    out << "show_favorites=" << (showFavorites ? "true" : "false") << "\n";
+    out << "show_frequent=" << (showFrequent ? "true" : "false") << "\n";
     out << "record_history=" << (recordHistory ? "true" : "false") << "\n";
     out << "fast_downloads=" << (fastDownloads ? "true" : "false") << "\n";
     out << "download_connections=" << downloadConnections << "\n";

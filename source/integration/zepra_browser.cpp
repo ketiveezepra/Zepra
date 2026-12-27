@@ -101,6 +101,8 @@
 #include "page_styles.hpp"
 #include "media_environment.hpp"
 #include "user_data.hpp"
+#include "appearance.hpp"
+#include "packs.hpp"
 #include "recovery_mode.hpp"
 #include "crash_log.hpp"
 #include "downloads.hpp"
@@ -460,6 +462,20 @@ std::string getContentType(const std::string& path);
 
 // The user's settings (search engine, home page, ...), saved in the profile folder
 static ZepraBrowser::UserData::Settings g_settings;
+
+// The rules of the Zepra packs that are on (packs_ui.hpp publishes them).
+// Network threads read them, so they are replaced whole, never changed.
+static std::mutex g_packRulesMutex;
+static std::shared_ptr<const ZepraBrowser::Packs::RuleSet> g_packRules = std::make_shared<ZepraBrowser::Packs::RuleSet>();
+static std::shared_ptr<const ZepraBrowser::Packs::RuleSet> packRules() {
+    std::lock_guard<std::mutex> lock(g_packRulesMutex);
+    return g_packRules;
+}
+// Files the browser's own pages use: pictures for the start screen
+// (zepra://wallpaper/<name>) and the Extensions page's own (packs_ui.hpp,
+// customize_panel.hpp); "" when there is none
+static std::string wallpaperFile(const std::string& url);
+static std::string extensionsPageFile(const std::string& href);
 
 // Sessions: the open tabs are saved while browsing (session.tsv in the
 // profile, at most every 2 s when something changed, and at exit). After a
@@ -952,6 +968,11 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
                         break;
                 }
             }
+            // A pack's block rule (never the page itself)
+            if (blockedReason.empty()) {
+                const auto rules = packRules();
+                if (const std::string* pack = rules->blocks(pageUrl, url)) blockedReason = "Blocked by the pack \"" + *pack + "\": " + url;
+            }
         }
     }
     
@@ -1145,6 +1166,12 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
                         break;
                     case Sec::MixedContent::Allow:
                         break;
+                }
+                const auto rules = packRules();
+                if (const std::string* pack = requestKind == Sec::RequestKind::Navigation ? nullptr
+                                                                                          : rules->blocks(pageUrl, hop.toUrl)) {
+                    hop.blockReason = "Blocked by the pack \"" + *pack + "\": " + hop.toUrl;
+                    return false;
                 }
             }
             if (logNet) std::cout << "[Browser] " << hop.status << " -> " << hop.toUrl << std::endl;
@@ -1547,6 +1574,15 @@ std::string resolveUrl(const std::string& base, const std::string& href) {
     if (!trimmed.empty() && !hasScheme(trimmed) && trimmed.rfind("//", 0) != 0 && trimmed[0] != '#' &&
         base.compare(0, 13, ZepraBrowser::UI::kStartPageUrl) == 0) {
         std::string path = ZepraBrowser::UI::findStartPageFile(RESOURCE_PATH, trimmed);
+        if (!path.empty()) return (path.front() == '/' ? "file://" : "file:///") + path;
+    }
+    // The Extensions page's own files, and the start screen's picture
+    if (base == ZepraBrowser::Packs::kPageUrl && !trimmed.empty() && !hasScheme(trimmed) && trimmed[0] != '#') {
+        std::string path = extensionsPageFile(trimmed);
+        if (!path.empty()) return (path.front() == '/' ? "file://" : "file:///") + path;
+    }
+    if (base.compare(0, 13, ZepraBrowser::UI::kStartPageUrl) == 0 && trimmed.rfind("zepra://wallpaper/", 0) == 0) {
+        std::string path = wallpaperFile(trimmed);
         if (!path.empty()) return (path.front() == '/' ? "file://" : "file:///") + path;
     }
     // zepra://favicon/<host> on the start page: the icon the favicon service
@@ -2416,6 +2452,8 @@ void parseWithWebCore(const std::string& html) {
     if (!bodyStyle.empty() && !(document->body() && document->body()->hasAttribute("style"))) {
         extraSheets.push_back(bodyStyle);
     }
+    // What the packs that are on hide and restyle on this site
+    if (std::string packCss = packRules()->styleFor(load.url); !packCss.empty()) extraSheets.push_back(std::move(packCss));
 
     PageResources res;
     res.pageId = load.pageId;
@@ -5516,14 +5554,32 @@ const float LEFT_SIDEBAR_EXPANDED = 240;     // Expanded with content
 static bool g_leftSidebarVisible = true;
 static bool g_leftSidebarExpanded = false;
 
+// The user's choice of ready-made layout (appearance.hpp): Classic has the tabs
+// in a row of their own; in the others there is one row, of ONE_ROW_H
+const float ONE_ROW_H = 44;
+const float SIDE_TABS_WIDTH = 224;           // the sidebar with the tabs in it
+
+static ZepraBrowser::Appearance::Layout uiLayout() {
+    return ZepraBrowser::Appearance::layoutById(g_settings.layout).layout;
+}
+static bool classicLayout() { return uiLayout() == ZepraBrowser::Appearance::Layout::Classic; }
+static bool compactLayout() { return uiLayout() == ZepraBrowser::Appearance::Layout::Compact; }
+static bool sideTabsLayout() { return uiLayout() == ZepraBrowser::Appearance::Layout::SideTabs; }
+/// Whether the tabs are along the top (else in the sidebar, or only in the overview)
+static bool tabsOnTop() { return classicLayout() || compactLayout(); }
+
 // Helper: Get current sidebar offset (for content area positioning)
 // This unifies the old g_sidebarVisible with the new left sidebar system
 inline float getSidebarOffset() {
     if (!g_leftSidebarVisible || g_pageFullscreen) return 0;
+    if (sideTabsLayout()) return SIDE_TABS_WIDTH;
     return g_leftSidebarExpanded ? LEFT_SIDEBAR_EXPANDED : LEFT_SIDEBAR_WIDTH;
 }
 
-static float topBarHeight() { return TAB_STRIP_H + TOOLBAR_H + (g_settings.showBookmarksBar ? BOOKMARKS_BAR_H : 0); }
+/// Where the toolbar's row starts, and the bookmarks bar's below it
+static float toolbarTop() { return classicLayout() ? TAB_STRIP_H : 2; }
+static float bookmarksBarTop() { return classicLayout() ? TAB_STRIP_H + TOOLBAR_H : ONE_ROW_H; }
+static float topBarHeight() { return bookmarksBarTop() + (g_settings.showBookmarksBar ? BOOKMARKS_BAR_H : 0); }
 
 // Where the page starts, and down to where the browser's own bar covers the
 // window (in full screen it is shown over the page, when it is)
@@ -5794,7 +5850,7 @@ enum class SidebarPanel {
     WebView,        // Developer WebView tools
     Help,           // Help & support
     SiteInfo,       // The open site: connection, certificate, cookies, permissions
-    Extensions,     // Extensions (the marketplace is not open yet)
+    Customize,      // Layout, colours, glass, the start screen
     About           // Version and build
 };
 static SidebarPanel g_activeSidebarPanel = SidebarPanel::NoPanel;
@@ -5804,6 +5860,9 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/glass.hpp"
 #include "../UI/browser/favicon_view.hpp"
 #include "../UI/browser/browser_panels.hpp"
+#include "../UI/browser/file_chooser.hpp"
+#include "../UI/browser/customize_panel.hpp"
+#include "../UI/browser/packs_ui.hpp"
 #include "../UI/browser/page_text_selection.hpp"
 #include "../UI/browser/site_panel.hpp"
 #include "../UI/browser/page_zoom.hpp"
@@ -5818,6 +5877,8 @@ static void toggleTabMuted(int tabId);
 static double nextTabAudioCheckMs();
 #include "../UI/browser/tab_strip.hpp"
 #include "../UI/browser/top_navigation.hpp"
+#include "../UI/browser/side_tabs.hpp"
+#include "../UI/browser/tab_overview.hpp"
 #include "../UI/browser/page_dialogs.hpp"
 #include "../UI/browser/script_debugger.hpp"
 
@@ -6630,6 +6691,7 @@ void render() {
         }
     }
     
+    keepTabPicture(contentX, contentY, contentW, contentH);   // for the tab overview
     paintSelectPopup();
 
     // Draw scrollbar
@@ -6675,6 +6737,11 @@ void render() {
     sitePermissionsTick();
     beginChromeFrame();
     Glass::beginFrame();
+    {
+        const std::string scheme = ZepraBrowser::Security::schemeOf(g_currentUrl);
+        const bool web = scheme == "http" || scheme == "https";
+        Glass::setPageTint(g_settings.tintFromPage && web && g_layoutRoot && g_hasCanvasBg && g_canvasBgAlpha == 255, g_canvasBgColor);
+    }
     if (chromeBottom() > 0) renderTopBar();   // Tabs, toolbar buttons, bookmarks bar
     renderRail();            // Left rail: home, bookmarks, history, downloads, apps, settings
     renderPageBars();        // pop-ups blocked, a download to allow (RELEASE-HOOK WP5)
@@ -6687,6 +6754,8 @@ void render() {
         g_devTools.draw(devToolsPainter(), devToolsPage(), panelX, panelY, g_width - panelX, g_devTools.height(),
                         g_mouseX, g_mouseY, g_mouseDown);
     }
+
+    renderTabOverview();     // every tab as a picture, over the page
 
     // The rail's panel slides over the page (and DevTools)
     renderPanel();
@@ -7334,8 +7403,8 @@ void onNavigate(const std::string& input, const NavigationPost* post, const std:
 static std::string buildStartPage(std::string html) {
     namespace SS = ZepraBrowser::SessionStore;
     SS::StartPageData data;
-    data.favorites = SS::favoriteTiles(g_bookmarks.all());
-    if (g_settings.recordHistory) data.frequent = SS::frequentTiles(g_history.all(), 8, data.favorites);
+    if (g_settings.showFavorites) data.favorites = SS::favoriteTiles(g_bookmarks.all());
+    if (g_settings.recordHistory && g_settings.showFrequent) data.frequent = SS::frequentTiles(g_history.all(), 8, data.favorites);
     data.restoreTabs = g_restoreOffer.tabs.size();
     data.afterCrash = g_restoreOfferAfterCrash;
     data.restoreUrl = kRestoreSessionUrl;
@@ -7344,6 +7413,7 @@ static std::string buildStartPage(std::string html) {
         std::error_code ec;
         return std::filesystem::is_regular_file(iconDir + FI::diskFileName(host), ec);
     });
+    html = ZepraBrowser::Appearance::customizeStartPage(std::move(html), startLook());
     // NeolyxOS Rescue: what this session is and where help is (RELEASE-HOOK recovery)
     if (ZepraBrowser::Recovery::active()) html = ZepraBrowser::Recovery::injectBanner(std::move(html));
     return html;
@@ -7387,6 +7457,13 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
         openPanel(SidebarPanel::Settings);
         return;
     }
+    // The Extensions page's buttons, then the page itself. Only that page's
+    // own links act; an action address from anywhere else just opens it.
+    if (url.rfind(ZepraBrowser::Packs::kPageUrl, 0) == 0) {
+        const bool fromPage = !initiator.empty();   // a web page asked
+        if (!fromPage && handlePackAction(url, g_currentUrl)) return;
+        url = ZepraBrowser::Recovery::extensionsAllowed() ? ZepraBrowser::Packs::kPageUrl : ZepraBrowser::UI::kStartPageUrl;
+    }
     // What's New is a local HTML page
     if (url == kWhatsNewUrl) url = whatsNewFileUrl();
     // Userinfo is never sent from the address bar (and pages' links lose it)
@@ -7398,10 +7475,11 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
             {"zepra://settings", SidebarPanel::Settings}, {"zepra://history", SidebarPanel::History},
             {"zepra://bookmarks", SidebarPanel::Bookmarks}, {"zepra://downloads", SidebarPanel::Downloads},
             {"zepra://help", SidebarPanel::Help}, {"zepra://account", SidebarPanel::Account},
+            {"zepra://customize", SidebarPanel::Customize},
         };
         for (const auto& [panelUrl, panel] : panelUrls) {
             if (url == panelUrl) {
-                g_leftSidebarVisible = true;
+                if (panel != SidebarPanel::Customize) g_leftSidebarVisible = true;   // (its Focus layout hides the sidebar)
                 openPanel(panel);
                 return;
             }
@@ -7438,7 +7516,9 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
         g_currentUrl = url;
         g_displayUrl = "";
         g_pageContent = "";
-        g_pageTitle = "New Tab";
+        const bool extensionsPage = url == ZepraBrowser::Packs::kPageUrl;
+        const char* title = extensionsPage ? "Extensions" : "New Tab";
+        g_pageTitle = title;
         g_isLoading = false;
         g_loadError = "";
         
@@ -7446,12 +7526,17 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
         for (Tab& tab : g_tabs) {
             if (tab.id == g_activeTabId) {
                 tab.url = url;
-                tab.isStart = true;
-                tab.title = "New Tab";
+                tab.isStart = !extensionsPage;
+                tab.title = title;
             }
         }
         
 #ifdef USE_WEBCORE
+        if (extensionsPage) {
+            const std::string html = buildExtensionsPage();
+            g_pageContent = html;
+            parseWithWebCore(html);
+        }
         if (url == ZepraBrowser::UI::kStartPageUrl) {
             std::string source;
             std::string startHtml = buildStartPage(ZepraBrowser::UI::loadStartPageHTML(RESOURCE_PATH, &source));
@@ -8061,6 +8146,7 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     // DevTools text fields (console input, Network filter) and the open panel's field
     if (g_devTools.onKey(key, text, primary, shift, devToolsPage())) return;
     if (!g_addressFocused && handlePanelKey(key, text, primary, shift)) return;
+    if (!g_addressFocused && tabOverviewKey(key, primary || alt)) return;
 
     // Then the page, while nothing in the browser's own UI has focus:
     // keydown/keypress, then typing into its focused field. A key the page
@@ -8351,7 +8437,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
              // :hover state (content area only)
              if (g_layoutRoot && g_layoutPainted) {
                  const auto& state = Zepra::WebCore::interactionState();
-                 bool overPage = y > chromeBottom() && !g_devTools.contains(x, y);
+                 bool overPage = y > chromeBottom() && !g_devTools.contains(x, y) && !tabOverviewOpen();
                  DOMElement* hovered = overPage ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                  setInteractionState(hovered, state.active, state.focused);
                  // mouseover/out, mouseenter/leave and mousemove for the page
@@ -8364,7 +8450,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
              }
 
              // Link hover detection - show URL in status bar
-             if (g_layoutRoot && !g_devTools.contains(x, y)) {
+             if (g_layoutRoot && !g_devTools.contains(x, y) && !tabOverviewOpen()) {
                  LayoutBox* hoverBox = findBoxAt(g_layoutRoot.get(), px, py);
                  if (hoverBox && hoverBox->isLink && !hoverBox->href.empty()) {
                      g_hoverUrl = hoverBox->href;
@@ -8414,7 +8500,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                  g_mouseDown = true;
                  // Text selection starts on the page, not on a field or a panel over it
                  bool onPage = y > chromeBottom() && x > (panelOpen() ? panelX() + kPanelWidth : getSidebarOffset()) &&
-                               !g_devTools.contains(x, y) && !g_addressFocused &&
+                               !g_devTools.contains(x, y) && !g_addressFocused && !tabOverviewOpen() &&
                                !g_findFocused && !(g_focusedBox && g_focusedBox->isInput && boxContains(g_focusedBox, px, py));
                  if (onPage) pageSelectionPress(px, py);
                  else if (y > chromeBottom()) g_selPressed = false;
@@ -8422,7 +8508,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                  // :active on the pressed element; :focus follows the focused input
                  if (g_layoutRoot && g_layoutPainted) {
                      const auto& state = Zepra::WebCore::interactionState();
-                     DOMElement* pressed = (y > chromeBottom()) ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
+                     DOMElement* pressed = (y > chromeBottom() && !tabOverviewOpen()) ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
                      setInteractionState(state.hovered, pressed, pageFocusedElement());
                  }
                  }
@@ -8484,7 +8570,9 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                  g_selectPopup.wheel(-event.mouse.wheelDelta);
                  return;
              }
+             if (sideTabsWheel(x, y, event.mouse.wheelDelta)) return;
              if (handlePanelWheel(x, y, event.mouse.wheelDelta)) return;
+             if (tabOverviewWheel(x, y, event.mouse.wheelDelta)) return;
              if (g_devTools.onMouseWheel(x, y, event.mouse.wheelDelta)) return;
              if (event.mouse.modifiers.ctrl || (ZepraBrowser::Shortcuts::kMac && event.mouse.modifiers.meta)) {
                  zoomPage(event.mouse.wheelDelta > 0 ? 1 : -1);
