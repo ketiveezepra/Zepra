@@ -673,6 +673,30 @@ if(NOT WIN32)
 endif()
 add_test(NAME SessionStoreTests COMMAND session_store_tests)
 
+# The browser's look: layouts, colours, the start page's clock and wallpaper
+add_executable(appearance_tests appearance_test.cpp ${PROJECT_SOURCE_DIR}/source/integration/appearance.cpp)
+target_include_directories(appearance_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_compile_definitions(appearance_tests PRIVATE ZEPRA_TEST_RESOURCES="${PROJECT_SOURCE_DIR}/resources")
+target_link_libraries(appearance_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(appearance_tests pthread)
+endif()
+add_test(NAME AppearanceTests COMMAND appearance_tests)
+
+# Zepra packs: the manifest, what it may not do, the rules, the Extensions page
+add_executable(packs_tests packs_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/packs.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/appearance.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/session_store.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp)
+target_include_directories(packs_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_compile_definitions(packs_tests PRIVATE ZEPRA_TEST_RESOURCES="${PROJECT_SOURCE_DIR}/resources")
+target_link_libraries(packs_tests GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(packs_tests pthread)
+endif()
+add_test(NAME PacksTests COMMAND packs_tests)
+
 # Recovery mode (NeolyxOS Rescue): the temporary profile and the start page banner
 if(NOT WIN32)
     add_executable(recovery_mode_tests recovery_mode_test.cpp

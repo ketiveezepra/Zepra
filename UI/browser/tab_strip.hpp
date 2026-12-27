@@ -12,6 +12,28 @@
 //
 // Included once into zepra_browser.cpp, after browser_panels.hpp.
 
+// The toolbar's ends, which bound the tabs when both share a row
+// (top_navigation.hpp draws it)
+static constexpr float kToolStep = 36;   // a button and the gap after it
+
+/// In a row of its own it starts at the edge, else after the sidebar's button
+static float toolbarLeft() { return classicLayout() ? 12 : 12 + kToolStep; }
+/// Back, forward, reload, and Home while the sidebar (which has it) is hidden
+static float toolbarLeftEnd() { return toolbarLeft() + (g_leftSidebarVisible ? 3 : 4) * kToolStep; }
+static bool downloadsInToolbar() { return !g_leftSidebarVisible || g_downloads.hasActive(); }
+/// A + there while neither a strip nor the sidebar shows one
+static bool plusInToolbar() { return !tabsOnTop() && !(sideTabsLayout() && g_leftSidebarVisible); }
+static float toolbarRightStart() {
+    return (float)g_width - 12 - 32 - kToolStep - (downloadsInToolbar() ? kToolStep : 0) - (plusInToolbar() ? kToolStep : 0);
+}
+/// The address field beside the tabs: it grows while it is edited
+static float compactAddressWidth() {
+    const float room = std::max(120.0f, toolbarRightStart() - toolbarLeftEnd() - 240);
+    const float want = g_addressFocused ? std::clamp((float)g_width * 0.42f, 300.0f, 620.0f)
+                                        : std::clamp((float)g_width * 0.25f, 180.0f, 360.0f);
+    return Glass::glide("compact|address", std::min(want, room), 220);
+}
+
 namespace TabStrip {
 
 constexpr float kGap = 4;           // between tabs
@@ -64,8 +86,10 @@ static int g_scrolledFor = 0;      // the active tab the scroll last followed
 static int g_newestLaidOut = 0;    // tabs with a higher id open with a glide
 static Drag g_drag;
 
-/// Where the tabs start: after the button that shows and hides the sidebar
-static float startX() { return 56; }
+/// Where the tabs start: after the button that shows and hides the sidebar,
+/// or in the compact layout after the address field; and where they end
+static float startX() { return compactLayout() ? toolbarLeftEnd() + 8 + compactAddressWidth() + 10 : 56; }
+static float endX() { return compactLayout() ? toolbarRightStart() - 10 : (float)g_width - 12; }
 
 /// Pinned tabs stay in front, whatever opened or moved
 static void keepPinnedFirst() {
@@ -76,8 +100,12 @@ static void keepPinnedFirst() {
 static Layout layoutTabStrip() {
     Layout L;
     keepPinnedFirst();
+    if (!tabsOnTop()) {   // they are in the sidebar or the overview: an empty strip hits nothing
+        L.plus = L.chevron = NXRender::Rect(0, 0, 0, 0);
+        return L;
+    }
     const float start = startX();
-    const float right = (float)g_width - 12;
+    const float right = endX();
     const int n = (int)g_tabs.size();
     int pinned = 0;
     bool activePinned = false;

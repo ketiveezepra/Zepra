@@ -1,0 +1,5 @@
+/* Wikipedia articles with more room between the lines */
+.mw-parser-output p {
+  line-height: 1.75;
+  color: #2B2B2B;
+}
