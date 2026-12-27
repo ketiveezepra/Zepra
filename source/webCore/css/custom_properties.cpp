@@ -64,12 +64,17 @@ size_t skipString(const std::string& s, size_t i) {
     return std::string::npos;
 }
 
-// A character that can be part of an identifier, number, dimension, percentage
-// or hash token, so that two of them side by side read as one token
-bool mergesWithNeighbour(char c) {
-    unsigned char u = static_cast<unsigned char>(c);
-    return std::isalnum(u) || u >= 0x80 || c == '-' || c == '_' || c == '%' || c == '.' || c == '#' || c == '+' ||
-           c == '\\';
+// What may touch a substituted value without running into it: white space
+// and the punctuation that ends a token on its own. Anything else next to
+// the value (a number, a name, a ')' as in "color-mix(...)" followed by
+// "0%") gets a space between
+bool standsApartBefore(char c) {
+    return std::isspace(static_cast<unsigned char>(c)) || c == '(' || c == ',' || c == '/' || c == ':' || c == '[' ||
+           c == '{';
+}
+bool standsApartAfter(char c) {
+    return std::isspace(static_cast<unsigned char>(c)) || c == ')' || c == ',' || c == '/' || c == ';' || c == ']' ||
+           c == '}' || c == '!';
 }
 
 bool substitute(const std::string& value, const Lookup& lookup, std::string& out, int depth) {
@@ -135,12 +140,8 @@ bool substitute(const std::string& value, const Lookup& lookup, std::string& out
             return false;
         }
         if (out.size() > before) {
-            if (before > 0 && mergesWithNeighbour(out[before - 1]) && mergesWithNeighbour(out[before])) {
-                out.insert(before, 1, ' ');
-            }
-            if (j + 1 < value.size() && mergesWithNeighbour(out.back()) && mergesWithNeighbour(value[j + 1])) {
-                out += ' ';
-            }
+            if (before > 0 && !standsApartBefore(out[before - 1])) out.insert(before, 1, ' ');
+            if (j + 1 < value.size() && !standsApartAfter(value[j + 1])) out += ' ';
         }
         if (out.size() > kMaxValueLength) return false;
         i = j + 1;

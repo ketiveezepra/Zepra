@@ -68,6 +68,13 @@ TEST(VarSubstitution, SubstitutedValuesStaySeparateTokens) {
     EXPECT_EQ(sub("solid var(--white)", vars), "solid #fff");
     EXPECT_EQ(sub("1px/var(--n)", vars), "1px/10");
     EXPECT_EQ(sub("rgb(var(--n),var(--n),var(--n))", vars), "rgb(10,10,10)");
+    // A value that ends in ')' is a token too: Tailwind's gradient stops are
+    // "var(--from)var(--from-position)"
+    CustomPropertyMap stops{{"--from", "color-mix(in oklab,#eee8f7 60%,transparent)"}, {"--pos", "0%"}};
+    EXPECT_EQ(sub("var(--from)var(--pos),red", stops), "color-mix(in oklab,#eee8f7 60%,transparent) 0%,red");
+    EXPECT_EQ(sub("var(--from)0%", stops), "color-mix(in oklab,#eee8f7 60%,transparent) 0%");
+    EXPECT_EQ(sub("calc(var(--n)*2)", vars), "calc(10 *2)");
+    EXPECT_EQ(sub("var(--a)!important", vars), "foo!important");
 }
 
 TEST(VarSubstitution, InvalidReferences) {

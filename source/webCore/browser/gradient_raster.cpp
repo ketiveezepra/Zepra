@@ -202,6 +202,27 @@ bool parsePrelude(const std::string& token, Gradient& g) {
     return any;
 }
 
+// Removes "in <colour space> [<shorter|longer|increasing|decreasing> hue]"
+// from a gradient's first argument; false when it has none
+bool stripInterpolationMethod(std::string& arg) {
+    std::vector<std::string> words = splitTop(arg, ' ');
+    size_t at = words.size();
+    for (size_t i = 0; i < words.size(); i++) {
+        if (lower(words[i]) == "in") { at = i; break; }
+    }
+    if (at + 1 >= words.size()) return false;
+    size_t end = at + 2;  // "in" and the colour space
+    if (end + 1 < words.size() && lower(words[end + 1]) == "hue") end += 2;
+    std::string rest;
+    for (size_t i = 0; i < words.size(); i++) {
+        if (i >= at && i < end) continue;
+        if (!rest.empty()) rest += ' ';
+        rest += words[i];
+    }
+    arg = rest;
+    return true;
+}
+
 bool parseGradient(const std::string& layer, Gradient& g) {
     std::string text = trim(layer);
     size_t open = text.find('(');
@@ -218,6 +239,13 @@ bool parseGradient(const std::string& layer, Gradient& g) {
     else return false;
 
     std::vector<std::string> args = splitTop(text.substr(open + 1, text.size() - open - 2), ',');
+    // The colour interpolation method ("to bottom in oklab", "in hsl longer hue",
+    // CSS Images 4) sits in the first argument, before or after the direction
+    // or shape. Colours are mixed in sRGB here; the words are taken out so the
+    // rest of the argument reads as usual.
+    if (!args.empty() && stripInterpolationMethod(args[0])) {
+        if (trim(args[0]).empty()) args.erase(args.begin());
+    }
     size_t first = 0;
     if (!args.empty()) {
         const std::string& a0 = args[0];
@@ -233,7 +261,17 @@ bool parseGradient(const std::string& layer, Gradient& g) {
         }
     }
     for (size_t i = first; i < args.size(); i++) {
-        std::vector<std::string> parts = splitTop(args[i], ' ');
+        // "rgb(0,0,0)50%": the position may follow the colour's ')' directly
+        std::string arg;
+        int depth = 0;
+        for (size_t k = 0; k < args[i].size(); k++) {
+            char c = args[i][k];
+            arg += c;
+            if (c == '(') depth++;
+            else if (c == ')' && --depth == 0 && k + 1 < args[i].size() &&
+                     !std::isspace((unsigned char)args[i][k + 1])) arg += ' ';
+        }
+        std::vector<std::string> parts = splitTop(arg, ' ');
         if (parts.empty()) return false;
         if (!looksLikeColor(parts[0])) {
             // A transition hint: a lone position between two colours
