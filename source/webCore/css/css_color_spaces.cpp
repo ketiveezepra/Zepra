@@ -860,7 +860,9 @@ ColorLevel5 parseColorLevel5(const std::string& text, CSSColor& out) {
     if (!ok) return ColorLevel5::Invalid;
     auto channel = [](double linear) {
         const double v = std::clamp(linearToSrgb(linear), 0.0, 1.0);
-        return static_cast<uint8_t>(std::lround(v * 255.0));
+        // The way through linear light and back leaves an exact half
+        // (red and blue, 50% each: 127.5) a hair below it
+        return static_cast<uint8_t>(std::min(255L, std::lround(v * 255.0 + 1e-6)));
     };
     if (!std::isfinite(color.c[0]) || !std::isfinite(color.c[1]) || !std::isfinite(color.c[2]) ||
         !std::isfinite(color.alpha)) {

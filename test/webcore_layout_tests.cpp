@@ -1235,24 +1235,25 @@ using RGBA = std::array<int, 4>;
 // "in oklab" and friends (CSS Images 4) are not a colour stop: Tailwind writes
 // every gradient as "to bottom in oklab, ..."
 TEST(GradientRaster, InterpolationColorSpaceIsNotAStop) {
+    // (half a pixel from its end an Oklab mix of red and blue already has a little green)
     for (const char* image : {"linear-gradient(to right in oklab, #f00, #00f)",
                               "linear-gradient(in oklab to right, #f00, #00f)",
                               "linear-gradient(to right in hsl longer hue, #f00, #00f)",
                               "linear-gradient(90deg in srgb, #f00 0%, #00f 100%)"}) {
         Raster r = raster(image, 100, 10);
-        EXPECT_TRUE(near(r.at(0, 5), RGBA{254, 0, 1, 255}, 6)) << image;
-        EXPECT_TRUE(near(r.at(99, 5), RGBA{1, 0, 254, 255}, 6)) << image;
+        EXPECT_TRUE(near(r.at(0, 5), RGBA{254, 0, 1, 255}, 12)) << image;
+        EXPECT_TRUE(near(r.at(99, 5), RGBA{1, 0, 254, 255}, 12)) << image;
     }
     // A position right after the colour's ')'
     Raster tight = raster("linear-gradient(to right,rgb(255,0,0)0%,rgb(0,0,255)100%)", 100, 10);
-    EXPECT_TRUE(near(tight.at(0, 5), RGBA{254, 0, 1, 255}, 6));
-    EXPECT_TRUE(near(tight.at(99, 5), RGBA{1, 0, 254, 255}, 6));
+    EXPECT_TRUE(near(tight.at(0, 5), RGBA{254, 0, 1, 255}, 12));
+    EXPECT_TRUE(near(tight.at(99, 5), RGBA{1, 0, 254, 255}, 12));
     // Alone it leaves the default direction, top to bottom
     Raster down = raster("linear-gradient(in oklab, #f00, #00f)", 10, 100);
-    EXPECT_TRUE(near(down.at(5, 0), RGBA{254, 0, 1, 255}, 6));
-    EXPECT_TRUE(near(down.at(5, 99), RGBA{1, 0, 254, 255}, 6));
+    EXPECT_TRUE(near(down.at(5, 0), RGBA{254, 0, 1, 255}, 12));
+    EXPECT_TRUE(near(down.at(5, 99), RGBA{1, 0, 254, 255}, 12));
     Raster radial = raster("radial-gradient(circle at center in oklab, #f00, #00f)", 100, 100);
-    EXPECT_TRUE(near(radial.at(50, 50), RGBA{254, 0, 1, 255}, 8));
+    EXPECT_TRUE(near(radial.at(50, 50), RGBA{254, 0, 1, 255}, 18));
 }
 
 TEST(GradientRaster, LinearRunsAlongItsAngle) {

@@ -136,7 +136,11 @@ TEST_F(MicrotaskLimits, AQueueThatDoesNotEndIsDiscarded) {
     EXPECT_EQ(result.status, ExecutionResult::Status::Error);
     EXPECT_FALSE(vm_.hasPendingJobs());
     // An endless chain of short jobs too, and it does not come back
-    ResourceMonitor chainMonitor(instructions(200000));
+    // (the instructions of such jobs are too few each to be counted, so the
+    // time limit is what ends it)
+    ExecutionLimits brief = instructions(0);
+    brief.maxExecutionTime = std::chrono::milliseconds(100);
+    ResourceMonitor chainMonitor(brief);
     result = execute("var n = 0; function chain() { n++; queueMicrotask(chain); } chain();", &chainMonitor);
     EXPECT_EQ(result.status, ExecutionResult::Status::Error);
     EXPECT_FALSE(vm_.hasPendingJobs());

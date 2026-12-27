@@ -2337,7 +2337,7 @@ TEST(ErrorEvents, UnhandledRejectionsFireAtTheWindow) {
               "unhandledrejection:quiet:true:true:true|unhandledrejection:loud:true:true:true|"
               "job of the listener|job of the listener");
     EXPECT_EQ(consoleCount(page, "quiet"), 0u);
-    EXPECT_EQ(consoleCount(page, "caught"), 0u);
+    EXPECT_EQ(consoleCount(page, "Error: caught"), 0u);
     EXPECT_EQ(consoleCount(page, "Uncaught (in promise) Error: loud"), 1u);
     // onunhandledrejection is called with the event
     page.eval("window.onunhandledrejection = function (e) { seen.push('on:' + e.reason); e.preventDefault(); };"

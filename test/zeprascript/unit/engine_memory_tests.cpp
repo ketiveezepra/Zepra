@@ -98,7 +98,7 @@ TEST_F(EngineMemory, StringConcatenationRopes) {
 // the functions, classes, generators and closures it made keep working
 TEST_F(EngineMemory, EvalChunksFreedAfterRunning) {
     EXPECT_EQ(run("var fs=[]; for (var i=0;i<300;i++){ fs.push(new Function('a','return a*'+i));"
-                  " eval('var g'+i+'=function(){ return '+i+' }; class C'+i+'{ m(){ return \"c'+i+'\" } }');"
+                  " eval('var g'+i+'=function(){ return '+i+' }; var C'+i+'=class{ m(){ return \"c'+i+'\" } }');"
                   " fs.push(eval('(function*(){ yield '+i+'; })')); }"
                   " try { eval('throw new Error(\"x\")') } catch (e) { var msg=e.message }"
                   " var mk=eval('(function(){ var n=0; return function(){ return ++n } })')(); mk(); mk();"

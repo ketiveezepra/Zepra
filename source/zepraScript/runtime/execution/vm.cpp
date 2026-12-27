@@ -3128,7 +3128,10 @@ void VM::pushArguments(Function* fn, const std::vector<Value>& args) {
         push(Value::object(collectable(new Array(std::move(rest)))));
     }
     if (layout->hasArgumentsSlot) {
-        Array* arguments = layout->usesArguments ? collectable(new Array(args)) : nullptr;
+        Array* arguments = nullptr;
+        if (layout->usesArguments) {
+            arguments = layout->mapsArguments ? collectable<Array>(new MappedArguments(args)) : collectable(new Array(args));
+        }
         if (arguments) arguments->markArguments();
         push(arguments ? Value::object(arguments) : Value::undefined());
         // Sloppy code: arguments.callee is the function (ECMA-262 10.4.4.7).
@@ -4756,7 +4759,7 @@ void VM::runMicrotasks() {
     // A run of its own: the task before it is over, stopped or not, and its
     // time is not this checkpoint's
     terminationRequested_ = false;
-    if (resourceMonitor_) resourceMonitor_->restart();
+    if (resourceMonitor_ && (!jobs_.empty() || !pendingRejections_.empty())) resourceMonitor_->restart();
 
     // Each job may be short, so the run loop's own limit checks would never
     // fire for an endless chain of them: the drain checks the limits itself
