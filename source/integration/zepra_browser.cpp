@@ -569,6 +569,7 @@ using ZepraBrowser::LayoutBox;
 static LayoutBox* g_focusedBox = nullptr;
 static void markFocusedTextField();
 static void placeCaretAt(float mx, float my);
+static void forgetMediaOfPage();
 // The focus the current styles were computed with (:focus restyles on change)
 static DOMElement* g_styledFocus = nullptr;
 // A form submission waiting for the end of the script task that made it
@@ -2536,6 +2537,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     }
     
     // Initialize ScriptContext and execute inline <script> tags
+    forgetMediaOfPage();   // the old page's players go with its context
     g_scriptContext = std::make_unique<ScriptContext>();
     
     // Route console output to this page's tab (by id: g_tabs reallocates as tabs open)
@@ -5312,6 +5314,11 @@ static void mediaFrameStart() {
     g_mediaControls.beginFrame(media, steadyMs() / 1000.0);
 }
 
+// The page in front is about to be freed with its media (a new one was loaded)
+static void forgetMediaOfPage() {
+    if (g_scriptContext) g_mediaControls.forgetPage(g_scriptContext->media());
+}
+
 static ZepraBrowser::DevTools::Page devToolsPage() {
     ZepraBrowser::DevTools::Page page;
     page.document = g_document.get();
@@ -6589,6 +6596,9 @@ void render() {
     }
 
     }   // !jsDialogModalRunning() (RELEASE-HOOK WP5)
+
+    // A load or a tab switch above may have changed the page since the frame began
+    g_mediaControls.setPage(g_scriptContext ? g_scriptContext->media() : nullptr);
 
     // A hidden window does its frame's work but paints nothing (RELEASE-HOOK WP8)
     if (!NXRender::windowVisible()) {
@@ -8330,11 +8340,29 @@ static LayoutBox* focusedTextFieldBox() {
 }
 
 static void placeCaretAt(float mx, float my) {
+    // A second press at the same place takes the word, a third the line
+    static double lastPressMs = 0;
+    static float lastX = 0, lastY = 0;
+    static int presses = 0;
+    const bool again = steadyMs() - lastPressMs < 450 && std::fabs(mx - lastX) < 5 && std::fabs(my - lastY) < 5;
+    presses = again ? std::min(presses + 1, 3) : 1;
+    lastPressMs = steadyMs();
+    lastX = mx;
+    lastY = my;
+
     g_fieldDrag = {};
     LayoutBox* box = focusedTextFieldBox();
     if (!box || mx < box->screenX || mx > box->screenX + box->width || my < box->screenY ||
         my > box->screenY + box->height) return;
     size_t offset = ZepraBrowser::textFieldOffsetAt(*box, mx, my);
+    if (presses > 1) {
+        const std::string value = Zepra::WebCore::formControlValue(box->domElement);
+        // (a password is one piece: its words are nobody's business)
+        const bool password = Zepra::WebCore::inputType(box->domElement) == "password";
+        auto [from, to] = presses == 2 && !password ? SEL::wordAt(value, offset) : SEL::lineAt(value, offset);
+        Zepra::WebCore::setFormControlSelection(box->domElement, from, to);
+        return;
+    }
     Zepra::WebCore::setFormControlSelection(box->domElement, offset, offset);
     g_fieldDrag = {box->domElement, offset};
 }
@@ -8440,8 +8468,14 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
         g_mouseModifiers = event.mouse.modifiers;
         const float px = g_pageView.toPageX(x), py = g_pageView.toPageY(y);   // for the page
 
-        // The media players' controls come first
-        {
+        // The media players' controls come first, unless an open menu, list or
+        // panel is over them
+        const bool overMedia = g_contextMenu.visible || g_selectPopup.isOpen() || Glass::overPanel(x, y) ||
+                               g_devTools.contains(x, y);
+        if (overMedia && !g_mediaControls.fullscreenActive() && !g_mediaControls.dragging()) {
+            if (event.type == NXRender::EventType::MouseMove)
+                g_mediaControls.mouse(ZepraBrowser::Media::MouseAction::Move, -1, -1);   // nothing hovered
+        } else {
             using ZepraBrowser::Media::MouseAction;
             bool left = event.mouse.button == NXRender::MouseButton::Left;
             bool used = false;

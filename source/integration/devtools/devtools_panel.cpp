@@ -209,6 +209,14 @@ void DevToolsPanel::pickerSelect(DOMElement* element) {
     if (element) selectNode(element);
 }
 
+void DevToolsPanel::inspect(DOMElement* element, const Page& page) {
+    show();
+    setActiveTab(PanelTab::Inspector);
+    // First: a page not seen yet would clear the choice on the next draw
+    syncWithDocument(page);
+    pickerSelect(element);
+}
+
 DOMElement* DevToolsPanel::elementForStyles() const {
     DOMNode* n = selected_;
     while (n && n->nodeType() != NodeType::Element) n = n->parentNode();

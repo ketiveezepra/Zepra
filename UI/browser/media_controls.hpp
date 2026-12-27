@@ -51,6 +51,13 @@ public:
     /// Start of a frame: forget last frame's hit areas
     void beginFrame(Zepra::WebCore::MediaRegistry* registry, double nowSeconds);
 
+    /// The page that is painted, when it changed since beginFrame (a load that
+    /// finished in this frame): forgets the players of the one before
+    void setPage(Zepra::WebCore::MediaRegistry* registry);
+    /// A page is about to be freed: nothing of it is touched again, its
+    /// picture-in-picture included
+    void forgetPage(const Zepra::WebCore::MediaRegistry* registry);
+
     /// Paint a media element's box (page coordinates on screen)
     void paintElement(const Painter& p, Zepra::WebCore::DOMElement* element, float x, float y, float w, float h);
 
@@ -62,6 +69,9 @@ public:
     /// Keys for the player under the mouse or in the overlay; true when used.
     /// `key` is a DOM key name ("ArrowLeft", " ", "f", "Escape", ...)
     bool key(const std::string& key, bool ctrlOrMeta);
+
+    /// The seek or volume bar is held: it keeps the pointer wherever it goes
+    bool dragging() const { return drag_ != Part::None; }
 
     bool fullscreenActive() const { return fullscreen_ != nullptr; }
     void leaveFullscreen() { if (fullscreen_) toggleFullscreen(fullscreen_); }

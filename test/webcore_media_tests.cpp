@@ -387,6 +387,34 @@ DOMElement* elementById(Page& page, const std::string& id) {
 }
 }  // namespace
 
+// A reload finishes in the middle of a frame: the old page and its media are
+// freed after beginFrame, and nothing may look at them again
+TEST(MediaControls, ForgetsAPageThatIsFreedDuringAFrame) {
+    using ZepraBrowser::Media::Controls;
+    auto old = std::make_unique<Page>("<body><video id=v src='long.wav'></video></body>");
+    old->script->processTimers();
+    DOMElement* v = elementById(*old, "v");
+    ASSERT_TRUE(v);
+    Controls c;
+    c.beginFrame(old->script->media(), 0);
+    EXPECT_TRUE(c.enterPip(v));
+    c.toggleFullscreen(v);
+    EXPECT_TRUE(c.fullscreenActive());
+
+    c.forgetPage(old->script->media());
+    old.reset();
+    EXPECT_FALSE(c.fullscreenActive());
+    EXPECT_EQ(c.pipCount(), 0u);
+
+    Page next("<body><video id=v src='long.wav'></video></body>");
+    next.script->processTimers();
+    DOMElement* v2 = elementById(next, "v");
+    ASSERT_TRUE(v2);
+    c.setPage(next.script->media());
+    EXPECT_FALSE(c.mouse(ZepraBrowser::Media::MouseAction::Down, 10, 10));   // no areas of the old page
+    EXPECT_TRUE(c.enterPip(v2));
+}
+
 TEST(PipWindows, OnePerPageSeveralAcrossTabs) {
     using ZepraBrowser::Media::Controls;
     Page one("<body><video id=v src='long.wav'></video><video id=w src='long.wav'></video><audio id=a src='a.wav'></audio></body>");
