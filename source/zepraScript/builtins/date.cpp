@@ -13,6 +13,7 @@
 
 #include "builtins/date.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/intl_bindings.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/execution/vm.hpp"
@@ -499,23 +500,17 @@ std::string DateObject::toUTCString() const {
            yearText(f.year) + " " + pad(f.hours, 2) + ":" + pad(f.minutes, 2) + ":" + pad(f.seconds, 2) + " GMT";
 }
 
-// en-US forms: "1/31/2020, 2:05:09 PM"
+// The locale forms in the default locale, as Intl.DateTimeFormat writes them
 std::string DateObject::toLocaleDateString() const {
-    if (std::isnan(timestamp_)) return "Invalid Date";
-    const Fields f = fieldsOf(localTime(timestamp_));
-    return std::to_string(f.month + 1) + "/" + std::to_string(f.day) + "/" + std::to_string(f.year);
+    return dateToLocaleString(timestamp_, Value::undefined(), Value::undefined(), DateFields::Date);
 }
 
 std::string DateObject::toLocaleTimeString() const {
-    if (std::isnan(timestamp_)) return "Invalid Date";
-    const Fields f = fieldsOf(localTime(timestamp_));
-    const int h12 = f.hours % 12 == 0 ? 12 : f.hours % 12;
-    return std::to_string(h12) + ":" + pad(f.minutes, 2) + ":" + pad(f.seconds, 2) + (f.hours < 12 ? " AM" : " PM");
+    return dateToLocaleString(timestamp_, Value::undefined(), Value::undefined(), DateFields::Time);
 }
 
 std::string DateObject::toLocaleString() const {
-    if (std::isnan(timestamp_)) return "Invalid Date";
-    return toLocaleDateString() + ", " + toLocaleTimeString();
+    return dateToLocaleString(timestamp_, Value::undefined(), Value::undefined(), DateFields::All);
 }
 
 // =============================================================================
@@ -660,9 +655,15 @@ Object* DateBuiltin::createDatePrototype() {
     text("toTimeString", &DateObject::toTimeString);
     text("toUTCString", &DateObject::toUTCString);
     text("toGMTString", &DateObject::toUTCString);
-    text("toLocaleString", &DateObject::toLocaleString);
-    text("toLocaleDateString", &DateObject::toLocaleDateString);
-    text("toLocaleTimeString", &DateObject::toLocaleTimeString);
+    // toLocaleString(locales, options) and its date-only and time-only forms
+    auto localeText = [proto](const char* name, DateFields fields) {
+        defineMethod(proto, name, [name, fields](const Runtime::FunctionCallInfo& info) -> Value {
+            return makeString(dateToLocaleString(thisDate(info, name)->getTime(), info.argument(0), info.argument(1), fields));
+        }, 0);
+    };
+    localeText("toLocaleString", DateFields::All);
+    localeText("toLocaleDateString", DateFields::Date);
+    localeText("toLocaleTimeString", DateFields::Time);
 
     defineMethod(proto, "toISOString", [](const Runtime::FunctionCallInfo& info) -> Value {
         DateObject* d = thisDate(info, "toISOString");

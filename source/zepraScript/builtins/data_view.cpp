@@ -2,337 +2,175 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file data_view.cpp
- * @brief JavaScript DataView implementation
+ * @brief JavaScript DataView (ECMA-262 25.3)
  */
 
 #include "builtins/data_view.hpp"
-#include "runtime/objects/function.hpp"
+#include "builtins/typed_array_internal.hpp"
+
+#include <algorithm>
+#include <bit>
 #include <cstring>
-#include <cmath>
-#include "builtins/builtin_helpers.hpp"
-#include "runtime/objects/well_known_symbols.hpp"
 
 namespace Zepra::Builtins {
 
 DataViewObject::DataViewObject(ArrayBufferObject* buffer, size_t byteOffset, size_t byteLength)
-    : Object(Runtime::ObjectType::Ordinary)
-    , buffer_(buffer)
+    : Object(Runtime::ObjectType::DataView)
+    , buffer_(buffer ? buffer : new ArrayBufferObject(size_t(0)))
     , byteOffset_(byteOffset)
-    , byteLength_(byteLength == 0 && buffer ? buffer->byteLength() - byteOffset : byteLength) {}
-
-// Helper to swap bytes for endianness
-template<typename T>
-static T swapBytes(T value) {
-    T result = 0;
-    uint8_t* src = reinterpret_cast<uint8_t*>(&value);
-    uint8_t* dst = reinterpret_cast<uint8_t*>(&result);
-    for (size_t i = 0; i < sizeof(T); ++i) {
-        dst[i] = src[sizeof(T) - 1 - i];
-    }
-    return result;
+    , byteLength_(byteLength)
+    , lengthTracking_(false) {
+    gcWrite(buffer_);
 }
 
-template<typename T>
-T DataViewObject::readValue(size_t offset, bool littleEndian) const {
-    if (!buffer_ || offset + sizeof(T) > byteLength_) return T{};
-    
-    T value;
-    std::memcpy(&value, buffer_->data() + byteOffset_ + offset, sizeof(T));
-    
-    // Check system endianness and swap if needed
-    static const uint16_t test = 1;
-    bool systemIsLittleEndian = (*reinterpret_cast<const uint8_t*>(&test) == 1);
-    
-    if (littleEndian != systemIsLittleEndian && sizeof(T) > 1) {
-        value = swapBytes(value);
-    }
-    
-    return value;
+DataViewObject::DataViewObject(ArrayBufferObject* buffer, size_t byteOffset, LengthTracking)
+    : Object(Runtime::ObjectType::DataView)
+    , buffer_(buffer ? buffer : new ArrayBufferObject(size_t(0)))
+    , byteOffset_(byteOffset)
+    , byteLength_(0)
+    , lengthTracking_(true) {
+    gcWrite(buffer_);
 }
 
-template<typename T>
-void DataViewObject::writeValue(size_t offset, T value, bool littleEndian) {
-    if (!buffer_ || offset + sizeof(T) > byteLength_) return;
-    
-    static const uint16_t test = 1;
-    bool systemIsLittleEndian = (*reinterpret_cast<const uint8_t*>(&test) == 1);
-    
-    if (littleEndian != systemIsLittleEndian && sizeof(T) > 1) {
-        value = swapBytes(value);
-    }
-    
-    std::memcpy(buffer_->data() + byteOffset_ + offset, &value, sizeof(T));
-}
-
-// Getters
-int8_t DataViewObject::getInt8(size_t offset) const {
-    return readValue<int8_t>(offset, true);
-}
-
-uint8_t DataViewObject::getUint8(size_t offset) const {
-    return readValue<uint8_t>(offset, true);
-}
-
-int16_t DataViewObject::getInt16(size_t offset, bool littleEndian) const {
-    return readValue<int16_t>(offset, littleEndian);
-}
-
-uint16_t DataViewObject::getUint16(size_t offset, bool littleEndian) const {
-    return readValue<uint16_t>(offset, littleEndian);
-}
-
-int32_t DataViewObject::getInt32(size_t offset, bool littleEndian) const {
-    return readValue<int32_t>(offset, littleEndian);
-}
-
-uint32_t DataViewObject::getUint32(size_t offset, bool littleEndian) const {
-    return readValue<uint32_t>(offset, littleEndian);
-}
-
-float DataViewObject::getFloat32(size_t offset, bool littleEndian) const {
-    return readValue<float>(offset, littleEndian);
-}
-
-double DataViewObject::getFloat64(size_t offset, bool littleEndian) const {
-    return readValue<double>(offset, littleEndian);
-}
-
-// Setters
-void DataViewObject::setInt8(size_t offset, int8_t value) {
-    writeValue(offset, value, true);
-}
-
-void DataViewObject::setUint8(size_t offset, uint8_t value) {
-    writeValue(offset, value, true);
-}
-
-void DataViewObject::setInt16(size_t offset, int16_t value, bool littleEndian) {
-    writeValue(offset, value, littleEndian);
-}
-
-void DataViewObject::setUint16(size_t offset, uint16_t value, bool littleEndian) {
-    writeValue(offset, value, littleEndian);
-}
-
-void DataViewObject::setInt32(size_t offset, int32_t value, bool littleEndian) {
-    writeValue(offset, value, littleEndian);
-}
-
-void DataViewObject::setUint32(size_t offset, uint32_t value, bool littleEndian) {
-    writeValue(offset, value, littleEndian);
-}
-
-void DataViewObject::setFloat32(size_t offset, float value, bool littleEndian) {
-    writeValue(offset, value, littleEndian);
-}
-
-void DataViewObject::setFloat64(size_t offset, double value, bool littleEndian) {
-    writeValue(offset, value, littleEndian);
-}
-
-// =============================================================================
-// DataViewBuiltin Implementation
-// =============================================================================
-
-Value DataViewBuiltin::constructor(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.empty() || !args[0].isObject()) return Value::undefined();
-    
-    ArrayBufferObject* buffer = dynamic_cast<ArrayBufferObject*>(args[0].asObject());
-    if (!buffer) return Value::undefined();
-    
-    size_t offset = args.size() > 1 && args[1].isNumber() 
-        ? static_cast<size_t>(args[1].asNumber()) : 0;
-    size_t length = args.size() > 2 && args[2].isNumber()
-        ? static_cast<size_t>(args[2].asNumber()) : 0;
-    
-    return Value::object(new DataViewObject(buffer, offset, length));
-}
-
-Value DataViewBuiltin::getInt8(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    return Value::number(dv->getInt8(static_cast<size_t>(args[1].asNumber())));
-}
-
-Value DataViewBuiltin::getUint8(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    return Value::number(dv->getUint8(static_cast<size_t>(args[1].asNumber())));
-}
-
-Value DataViewBuiltin::getInt16(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    bool le = args.size() > 2 && args[2].isBoolean() && args[2].asBoolean();
-    return Value::number(dv->getInt16(static_cast<size_t>(args[1].asNumber()), le));
-}
-
-Value DataViewBuiltin::getUint16(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    bool le = args.size() > 2 && args[2].isBoolean() && args[2].asBoolean();
-    return Value::number(dv->getUint16(static_cast<size_t>(args[1].asNumber()), le));
-}
-
-Value DataViewBuiltin::getInt32(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    bool le = args.size() > 2 && args[2].isBoolean() && args[2].asBoolean();
-    return Value::number(dv->getInt32(static_cast<size_t>(args[1].asNumber()), le));
-}
-
-Value DataViewBuiltin::getUint32(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    bool le = args.size() > 2 && args[2].isBoolean() && args[2].asBoolean();
-    return Value::number(dv->getUint32(static_cast<size_t>(args[1].asNumber()), le));
-}
-
-Value DataViewBuiltin::getFloat32(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    bool le = args.size() > 2 && args[2].isBoolean() && args[2].asBoolean();
-    return Value::number(dv->getFloat32(static_cast<size_t>(args[1].asNumber()), le));
-}
-
-Value DataViewBuiltin::getFloat64(Runtime::Context*, const std::vector<Value>& args) {
-    if (args.size() < 2 || !args[0].isObject() || !args[1].isNumber()) 
-        return Value::undefined();
-    DataViewObject* dv = dynamic_cast<DataViewObject*>(args[0].asObject());
-    if (!dv) return Value::undefined();
-    bool le = args.size() > 2 && args[2].isBoolean() && args[2].asBoolean();
-    return Value::number(dv->getFloat64(static_cast<size_t>(args[1].asNumber()), le));
-}
-
-Object* DataViewBuiltin::createDataViewPrototype() {
-    return new Object();
-}
-
-// ---- script-facing DataView -------------------------------------------------
+namespace TypedArrays {
 
 namespace {
 
-DataViewObject* thisView(const Runtime::FunctionCallInfo& info, const char* method) {
-    auto* view = info.thisValue().isObject() ? dynamic_cast<DataViewObject*>(info.thisValue().asObject()) : nullptr;
-    if (!view) throw Runtime::JSError("TypeError", std::string("DataView.prototype.") + method + " called on an incompatible receiver");
+DataViewObject* thisView(const FunctionCallInfo& info, const std::string& method) {
+    const Value self = info.thisValue();
+    auto* view = self.isObject() && self.asObject()->objectType() == ObjectType::DataView
+        ? dynamic_cast<DataViewObject*>(self.asObject()) : nullptr;
+    if (!view) throwType("Method DataView.prototype." + method + " called on incompatible receiver");
     return view;
 }
 
-// ToIndex of the byte offset, checked against the view for `size` bytes
-size_t viewIndex(DataViewObject* view, const Value& v, size_t size) {
-    double d = v.isUndefined() ? 0 : v.toNumber();
-    d = std::isnan(d) ? 0 : std::trunc(d);
-    if (d < 0 || d + static_cast<double>(size) > static_cast<double>(view->byteLength())) {
-        throw Runtime::JSError("RangeError", "Offset is outside the bounds of the DataView");
-    }
-    return static_cast<size_t>(d);
+/// "Float32" for Float32Array
+std::string elementName(TypedArrayType type) {
+    const std::string name = typedArrayName(type);
+    return name.substr(0, name.size() - 5);
 }
 
-double toUint32Bits(const Value& v) {
-    double d = v.toNumber();
-    if (!std::isfinite(d)) return 0;
-    d = std::fmod(std::trunc(d), 4294967296.0);
-    if (d < 0) d += 4294967296.0;
-    return d;
+/// The bytes of the element at `requestIndex`, once the view and the index are checked
+uint8_t* viewBytes(DataViewObject* view, uint64_t index, size_t elementSize, const std::string& method) {
+    if (view->isOutOfBounds()) throwType("DataView.prototype." + method + ": the view's buffer is detached or too short");
+    if (index + elementSize > view->byteLength()) throwRange("Offset is outside the bounds of the DataView");
+    return view->data() + index;
+}
+
+/// GetViewValue (25.3.1.5)
+template<TypedArrayType type>
+Value getValue(Realm&, const FunctionCallInfo& info) {
+    const std::string method = "get" + elementName(type);
+    DataViewObject* view = thisView(info, method);
+    const uint64_t index = toIndex(info.argument(0), "DataView offset");
+    const bool littleEndian = info.argument(1).toBoolean();
+    const size_t size = bytesPerElement(type);
+    const uint8_t* bytes = viewBytes(view, index, size, method);
+    uint8_t raw[8];
+    std::memcpy(raw, bytes, size);
+    if (littleEndian != (std::endian::native == std::endian::little)) std::reverse(raw, raw + size);
+    return readElement(type, raw);
+}
+
+/// SetViewValue (25.3.1.6)
+template<TypedArrayType type>
+Value setValue(Realm&, const FunctionCallInfo& info) {
+    const std::string method = "set" + elementName(type);
+    DataViewObject* view = thisView(info, method);
+    const uint64_t index = toIndex(info.argument(0), "DataView offset");
+    const Value numeric = toElementValue(type, info.argument(1));
+    const bool littleEndian = info.argument(2).toBoolean();
+    const size_t size = bytesPerElement(type);
+    uint8_t* bytes = viewBytes(view, index, size, method);
+    uint8_t raw[8];
+    writeElement(type, raw, numeric);
+    if (littleEndian != (std::endian::native == std::endian::little)) std::reverse(raw, raw + size);
+    std::memcpy(bytes, raw, size);
+    return Value::undefined();
+}
+
+template<TypedArrayType type>
+void defineAccessors(Object* prototype, Realm* realm) {
+    defineRealmMethod(prototype, realm, "get" + elementName(type), getValue<type>, 1);
+    defineRealmMethod(prototype, realm, "set" + elementName(type), setValue<type>, 2);
 }
 
 } // namespace
 
-Object* DataViewBuiltin::createConstructor(Object* objectPrototype) {
-    auto* proto = new Object();
-    proto->setPrototype(objectPrototype);
+void installDataView(Object* global, Realm* realm) {
+    auto* prototype = new Object();
+    prototype->setPrototype(realm->objectPrototype);
 
-    auto* ctor = Zepra::Runtime::retaining(Runtime::createNativeFunction("DataView",
-        [proto](Runtime::Context*, const std::vector<Value>& args) -> Value {
-            ArrayBufferObject* buffer = !args.empty() && args[0].isObject()
-                ? dynamic_cast<ArrayBufferObject*>(args[0].asObject()) : nullptr;
-            if (!buffer) throw Runtime::JSError("TypeError", "First argument to DataView constructor must be an ArrayBuffer");
-            double offset = args.size() > 1 && !args[1].isUndefined() ? std::trunc(args[1].toNumber()) : 0;
-            if (std::isnan(offset)) offset = 0;
-            if (offset < 0 || offset > static_cast<double>(buffer->byteLength())) {
-                throw Runtime::JSError("RangeError", "Start offset " + std::to_string(static_cast<long long>(offset)) + " is outside the bounds of the buffer");
+    auto* constructor = new Function("DataView", [prototype](const FunctionCallInfo& info) -> Value {
+        // `new DataView()` arrives with a fresh object inheriting from the prototype; a plain call does not
+        const Value self = info.thisValue();
+        if (!isObjectValue(self) || !inheritsFrom(self.asObject(), prototype)) {
+            throwType("Constructor DataView requires 'new'");
+        }
+        ArrayBufferObject* buffer = asArrayBuffer(info.argument(0));
+        if (!buffer) throwType("First argument to DataView constructor must be an ArrayBuffer");
+        const uint64_t offset = toIndex(info.argument(1), "DataView offset");
+        if (buffer->isDetached()) throwType("Cannot make a DataView of a detached ArrayBuffer");
+        const uint64_t bufferByteLength = buffer->byteLength();
+        if (offset > bufferByteLength) {
+            throwRange("Start offset " + std::to_string(offset) + " is outside the bounds of the buffer");
+        }
+        const Value length = info.argument(2);
+        DataViewObject* view;
+        if (length.isUndefined()) {
+            view = buffer->isResizable()
+                ? new DataViewObject(buffer, static_cast<size_t>(offset), DataViewObject::LengthTracking{})
+                : new DataViewObject(buffer, static_cast<size_t>(offset), static_cast<size_t>(bufferByteLength - offset));
+        } else {
+            const uint64_t viewByteLength = toIndex(length, "DataView length");
+            if (viewByteLength > kMaxByteLength || offset + viewByteLength > bufferByteLength) {
+                throwRange("Invalid DataView length " + std::to_string(viewByteLength));
             }
-            double length = static_cast<double>(buffer->byteLength()) - offset;
-            if (args.size() > 2 && !args[2].isUndefined()) {
-                length = std::trunc(args[2].toNumber());
-                if (std::isnan(length)) length = 0;
-                if (length < 0 || offset + length > static_cast<double>(buffer->byteLength())) {
-                    throw Runtime::JSError("RangeError", "Invalid DataView length " + std::to_string(static_cast<long long>(length)));
-                }
+            // The conversion ran script: the buffer is looked at again as it is now
+            if (buffer->isDetached()) throwType("Cannot make a DataView of a detached ArrayBuffer");
+            if (offset + viewByteLength > buffer->byteLength()) {
+                throwRange("Invalid DataView length " + std::to_string(viewByteLength));
             }
-            auto* view = new DataViewObject(buffer, static_cast<size_t>(offset), static_cast<size_t>(length));
-            view->setPrototype(proto);
-            return Value::object(view);
-        }, 1), proto);
-    defineHidden(ctor, "prototype", Value::object(proto));
-    defineHidden(proto, "constructor", Value::object(ctor));
-    defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
-                 makeString("DataView"));
-
-    auto getter = [proto](const char* name, std::function<Value(DataViewObject*)> read) {
-        Runtime::PropertyDescriptor desc;
-        desc.getter = Value::object(new Runtime::Function(std::string("get ") + name,
-            [name, read](const Runtime::FunctionCallInfo& info) -> Value { return read(thisView(info, name)); }, 0));
-        desc.attributes = Runtime::PropertyAttribute::Configurable;
-        proto->defineProperty(name, desc);
-    };
-    getter("buffer", [](DataViewObject* v) { return Value::object(v->buffer()); });
-    getter("byteOffset", [](DataViewObject* v) { return Value::number(static_cast<double>(v->byteOffset())); });
-    getter("byteLength", [](DataViewObject* v) { return Value::number(static_cast<double>(v->byteLength())); });
-
-#define ZEPRA_VIEW_GET(Name, Type, size, call)                                                          \
-    defineMethod(proto, "get" #Name, [](const Runtime::FunctionCallInfo& info) -> Value {               \
-        DataViewObject* v = thisView(info, "get" #Name);                                                 \
-        size_t at = viewIndex(v, info.argument(0), size);                                                \
-        bool little = info.argument(1).toBoolean();                                                      \
-        (void)little;                                                                                    \
-        return Value::number(static_cast<double>(call));                                                 \
+            view = new DataViewObject(buffer, static_cast<size_t>(offset), static_cast<size_t>(viewByteLength));
+        }
+        view->setPrototype(self.asObject()->prototype());
+        return Value::object(view);
     }, 1);
-    ZEPRA_VIEW_GET(Int8, int8_t, 1, v->getInt8(at))
-    ZEPRA_VIEW_GET(Uint8, uint8_t, 1, v->getUint8(at))
-    ZEPRA_VIEW_GET(Int16, int16_t, 2, v->getInt16(at, little))
-    ZEPRA_VIEW_GET(Uint16, uint16_t, 2, v->getUint16(at, little))
-    ZEPRA_VIEW_GET(Int32, int32_t, 4, v->getInt32(at, little))
-    ZEPRA_VIEW_GET(Uint32, uint32_t, 4, v->getUint32(at, little))
-    ZEPRA_VIEW_GET(Float32, float, 4, v->getFloat32(at, little))
-    ZEPRA_VIEW_GET(Float64, double, 8, v->getFloat64(at, little))
-#undef ZEPRA_VIEW_GET
+    constructor->retain(prototype);
+    constructor->retain(realm);
+    defineConstant(constructor, "prototype", Value::object(prototype));
+    defineHidden(prototype, "constructor", Value::object(constructor));
+    defineHiddenReadOnly(prototype, toStringTagKey(), makeString("DataView"));
 
-#define ZEPRA_VIEW_SET(Name, size, call)                                                                \
-    defineMethod(proto, "set" #Name, [](const Runtime::FunctionCallInfo& info) -> Value {               \
-        DataViewObject* v = thisView(info, "set" #Name);                                                 \
-        size_t at = viewIndex(v, info.argument(0), size);                                                \
-        const Value value = info.argument(1);                                                            \
-        bool little = info.argument(2).toBoolean();                                                      \
-        (void)little;                                                                                    \
-        call;                                                                                            \
-        return Value::undefined();                                                                       \
-    }, 2);
-    ZEPRA_VIEW_SET(Int8, 1, v->setInt8(at, static_cast<int8_t>(static_cast<uint32_t>(toUint32Bits(value)))))
-    ZEPRA_VIEW_SET(Uint8, 1, v->setUint8(at, static_cast<uint8_t>(static_cast<uint32_t>(toUint32Bits(value)))))
-    ZEPRA_VIEW_SET(Int16, 2, v->setInt16(at, static_cast<int16_t>(static_cast<uint32_t>(toUint32Bits(value))), little))
-    ZEPRA_VIEW_SET(Uint16, 2, v->setUint16(at, static_cast<uint16_t>(static_cast<uint32_t>(toUint32Bits(value))), little))
-    ZEPRA_VIEW_SET(Int32, 4, v->setInt32(at, static_cast<int32_t>(static_cast<uint32_t>(toUint32Bits(value))), little))
-    ZEPRA_VIEW_SET(Uint32, 4, v->setUint32(at, static_cast<uint32_t>(toUint32Bits(value)), little))
-    ZEPRA_VIEW_SET(Float32, 4, v->setFloat32(at, static_cast<float>(value.toNumber()), little))
-    ZEPRA_VIEW_SET(Float64, 8, v->setFloat64(at, value.toNumber(), little))
-#undef ZEPRA_VIEW_SET
+    defineRealmGetter(prototype, realm, "buffer", "buffer", [](Realm&, const FunctionCallInfo& info) -> Value {
+        return Value::object(thisView(info, "buffer")->buffer());
+    });
+    defineRealmGetter(prototype, realm, "byteLength", "byteLength", [](Realm&, const FunctionCallInfo& info) -> Value {
+        DataViewObject* view = thisView(info, "byteLength");
+        if (view->isOutOfBounds()) throwType("DataView.prototype.byteLength: the view's buffer is detached or too short");
+        return Value::number(static_cast<double>(view->byteLength()));
+    });
+    defineRealmGetter(prototype, realm, "byteOffset", "byteOffset", [](Realm&, const FunctionCallInfo& info) -> Value {
+        DataViewObject* view = thisView(info, "byteOffset");
+        if (view->isOutOfBounds()) throwType("DataView.prototype.byteOffset: the view's buffer is detached or too short");
+        return Value::number(static_cast<double>(view->byteOffset()));
+    });
 
-    return ctor;
+    defineAccessors<TypedArrayType::BigInt64>(prototype, realm);
+    defineAccessors<TypedArrayType::BigUint64>(prototype, realm);
+    defineAccessors<TypedArrayType::Float16>(prototype, realm);
+    defineAccessors<TypedArrayType::Float32>(prototype, realm);
+    defineAccessors<TypedArrayType::Float64>(prototype, realm);
+    defineAccessors<TypedArrayType::Int8>(prototype, realm);
+    defineAccessors<TypedArrayType::Int16>(prototype, realm);
+    defineAccessors<TypedArrayType::Int32>(prototype, realm);
+    defineAccessors<TypedArrayType::Uint8>(prototype, realm);
+    defineAccessors<TypedArrayType::Uint16>(prototype, realm);
+    defineAccessors<TypedArrayType::Uint32>(prototype, realm);
+
+    defineHidden(global, "DataView", Value::object(constructor));
 }
+
+} // namespace TypedArrays
 
 } // namespace Zepra::Builtins

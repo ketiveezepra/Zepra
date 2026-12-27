@@ -7,6 +7,7 @@
 
 #include "builtins/bigint.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/intl_bindings.hpp"
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
@@ -86,7 +87,9 @@ Object* BigIntBuiltin::createBigIntPrototype() {
         return makeString(value.toString(radix));
     }, 0);
     defineMethod(prototype, "toLocaleString", [](const FunctionCallInfo& info) -> Value {
-        return makeString(thisBigInt(info, "toLocaleString").toString(10));
+        // Intl.NumberFormat(locales, options).format(this), with every digit kept
+        return makeString(numberToLocaleString(thisBigIntValue(info, "toLocaleString"), info.argument(0),
+                                               info.argument(1)));
     }, 0);
     defineMethod(prototype, "valueOf", [](const FunctionCallInfo& info) -> Value {
         return thisBigIntValue(info, "valueOf");

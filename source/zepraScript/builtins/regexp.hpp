@@ -3,19 +3,21 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file regexp.hpp
- * @brief JavaScript RegExp builtin — backed by Zepra::Regex NFA engine
+ * @brief JavaScript RegExp builtin (ECMA-262 22.2), backed by the Zepra::Regex engine
  */
 
 #include "../config.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
+#include "runtime/objects/function.hpp"
 #include "regex/regex_bytecode.h"
 #include "regex/regex_compiler.h"
 #include "regex/regex_engine.h"
+#include <memory>
 #include <string>
 #include <vector>
 
-namespace Zepra::Runtime { class Context; }
+namespace Zepra::Runtime { class Context; class VM; }
 
 namespace Zepra::Builtins {
 
@@ -23,22 +25,16 @@ using Runtime::Value;
 using Runtime::Object;
 using Runtime::ObjectType;
 
+/**
+ * @brief A RegExp instance: [[OriginalSource]], [[OriginalFlags]] and the
+ * compiled matcher. `lastIndex` is an own data property, as the standard
+ * has it (writable, not enumerable, not configurable).
+ */
 class RegExpObject : public Object {
 public:
     RegExpObject(const std::string& pattern, const std::string& flags = "");
 
-    // `input` as for execAt
-    bool test(const std::string& str, Value input = Value::undefined());
-    Value exec(const std::string& str, Value input = Value::undefined());
-    // One match at or after byte offset `byteStart` of WTF-8 `str` (ignores
-    // and keeps lastIndex). The result array's index is in UTF-16 code units;
-    // the match's byte range is returned through the out parameters.
-    // `input` (optional) is `str` as a string value, reused for the result's
-    // input property instead of copying the text once per match
-    Value execAt(const std::string& str, size_t byteStart, bool ascii,
-                 size_t* matchByteStart = nullptr, size_t* matchByteEnd = nullptr,
-                 Value input = Value::undefined());
-
+    // The source as given ("(?:)" for an empty one), in WTF-8
     const std::string& pattern() const { return pattern_; }
     const std::string& flags() const { return flagStr_; }
     bool global() const { return flags_.global; }
@@ -48,38 +44,44 @@ public:
     bool unicode() const { return flags_.unicode; }
     bool sticky() const { return flags_.sticky; }
     bool hasIndices() const { return flags_.hasIndices; }
-    bool unicodeSets() const { return flagStr_.find('v') != std::string::npos; }
+    bool unicodeSets() const { return flags_.unicodeSets; }
     // Flags in canonical order ("dgimsuvy"), as RegExp.prototype.flags gives them
     std::string canonicalFlags() const;
-    // In UTF-16 code units, as JavaScript sees it
-    int lastIndex() const { return lastIndex_; }
-    void setLastIndex(int idx) { lastIndex_ = idx; }
-    bool isValid() const { return valid_; }
-    // Makes this a RegExp of another pattern and flags (RegExp.prototype.compile)
+    // False for a pattern the syntax check accepts but the engine cannot compile: it never matches
+    bool isValid() const { return program_ != nullptr; }
+    // Makes this a RegExp of another pattern and flags (RegExp.prototype.compile); lastIndex stays
     void initialize(const std::string& pattern, const std::string& flags);
 
-    std::string replace(const std::string& str, const std::string& replacement);
-    std::string replaceAll(const std::string& str, const std::string& replacement);
-    std::vector<std::string> match(const std::string& str);
-    int search(const std::string& str);
-    std::vector<std::string> split(const std::string& str, int limit = -1);
+    // Groups, the whole match included
+    uint32_t groupCount() const { return program_ ? program_->numGroups : 1; }
+    // By group number; empty for a group without a name
+    const std::vector<std::string>& groupNames() const;
+
+    /**
+     * The first match in `text` at code unit `index` or later (only there
+     * when `sticky`). `slots` receives two code unit offsets per group, -1
+     * for a group that took no part. Ignores lastIndex and the g and y flags.
+     */
+    bool match(const Runtime::String& text, size_t index, bool sticky, std::vector<int32_t>& slots) const;
 
 private:
     std::string pattern_;
     std::string flagStr_;
     Regex::RegexFlags flags_;
-    Regex::RegexProgram program_;
-    bool valid_ = false;
-    int lastIndex_ = 0;
+    std::shared_ptr<const Regex::RegexProgram> program_;   // null when it did not compile
 };
 
 class RegExpBuiltin {
 public:
-    static Value constructor(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value test(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value exec(Runtime::Context* ctx, const std::vector<Value>& args);
-
+    /** %RegExp.prototype%, without a prototype of its own yet. */
     static Object* createRegExpPrototype();
+    /** %RegExp% for a prototype made by createRegExpPrototype, linked with it (prototype, constructor). */
+    static Runtime::Function* createConstructor(Object* prototype);
+
+    /** RegExpCreate(pattern, flags) in the running script's realm. */
+    static Value create(Runtime::VM& vm, const Value& pattern, const Value& flags);
+    /** IsRegExp(value) */
+    static bool isRegExp(Runtime::VM& vm, const Value& value);
 };
 
 } // namespace Zepra::Builtins

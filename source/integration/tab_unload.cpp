@@ -10,7 +10,8 @@
 namespace ZepraBrowser::TabUnload {
 
 bool canUnload(const TabState& tab) {
-    return tab.hasPage && !tab.active && !tab.loading && !tab.playingMedia && !tab.unsavedInput && !tab.fromPost;
+    return tab.hasPage && !tab.active && !tab.loading && !tab.playingMedia && !tab.unsavedInput && !tab.fromPost &&
+           !tab.openWebSocket;
 }
 
 bool underPressure(const Memory& memory, const Options& options) {

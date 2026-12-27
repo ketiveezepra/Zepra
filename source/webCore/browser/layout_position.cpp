@@ -196,7 +196,11 @@ void layoutPositioned(LayoutBox& root, float viewportX, float viewportY, float v
         for (LayoutBox& child : box.children) {
             if (child.type == LayoutType::None) continue;
             if (child.positionType == 2) {
-                layoutOutOfFlow(child, box, e.x, e.y, blocks[e.absolute]);
+                // In a grid container that holds it, its grid area is the containing block
+                ContainingBlock block = blocks[e.absolute];
+                if (box.type == LayoutType::Grid && isAbsoluteContainer(box))
+                    gridAbsoluteArea(child, e.x, e.y, block.x, block.y, block.width, block.height);
+                layoutOutOfFlow(child, box, e.x, e.y, block);
             } else if (child.positionType == 3) {
                 // Held by a transformed ancestor: it scrolls and paints there
                 if (e.fixed != 1) child.positionType = 2;

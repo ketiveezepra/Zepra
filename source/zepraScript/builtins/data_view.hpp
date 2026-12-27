@@ -2,15 +2,17 @@
 
 /**
  * @file data_view.hpp
- * @brief JavaScript DataView for binary data manipulation
+ * @brief JavaScript DataView (ECMA-262 25.3)
+ *
+ * A view of an ArrayBuffer's bytes that reads and writes numbers of any
+ * element type at any byte offset, in either byte order. The script-facing
+ * constructor and methods are installed by TypedArrayBuiltin::install.
  */
 
 #include "../config.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 #include "typed_array.hpp"
-
-namespace Zepra::Runtime { class Context; }
 
 namespace Zepra::Builtins {
 
@@ -19,79 +21,51 @@ using Runtime::Object;
 
 /**
  * @brief JavaScript DataView object
- * 
- * Provides low-level interface to read/write binary data
- * with explicit endianness control.
+ *
+ * Made with a length, the view covers that many bytes and is out of bounds
+ * once the buffer is shorter; made length-tracking, it covers the buffer from
+ * its offset to the buffer's end, whatever that becomes.
  */
 class DataViewObject : public Object {
 public:
-    DataViewObject(ArrayBufferObject* buffer, size_t byteOffset = 0, size_t byteLength = 0);
-    
-    ArrayBufferObject* buffer() const { return buffer_; }
-    size_t byteOffset() const { return byteOffset_; }
-    size_t byteLength() const { return byteLength_; }
-    
-    // Integer getters (littleEndian = true for LE, false for BE)
-    int8_t getInt8(size_t byteOffset) const;
-    uint8_t getUint8(size_t byteOffset) const;
-    int16_t getInt16(size_t byteOffset, bool littleEndian = false) const;
-    uint16_t getUint16(size_t byteOffset, bool littleEndian = false) const;
-    int32_t getInt32(size_t byteOffset, bool littleEndian = false) const;
-    uint32_t getUint32(size_t byteOffset, bool littleEndian = false) const;
-    
-    // Float getters
-    float getFloat32(size_t byteOffset, bool littleEndian = false) const;
-    double getFloat64(size_t byteOffset, bool littleEndian = false) const;
-    
-    // Integer setters
-    void setInt8(size_t byteOffset, int8_t value);
-    void setUint8(size_t byteOffset, uint8_t value);
-    void setInt16(size_t byteOffset, int16_t value, bool littleEndian = false);
-    void setUint16(size_t byteOffset, uint16_t value, bool littleEndian = false);
-    void setInt32(size_t byteOffset, int32_t value, bool littleEndian = false);
-    void setUint32(size_t byteOffset, uint32_t value, bool littleEndian = false);
-    
-    // Float setters
-    void setFloat32(size_t byteOffset, float value, bool littleEndian = false);
-    void setFloat64(size_t byteOffset, double value, bool littleEndian = false);
-    
-private:
-    ArrayBufferObject* buffer_;
-    size_t byteOffset_;
-    size_t byteLength_;
-    
-    template<typename T>
-    T readValue(size_t offset, bool littleEndian) const;
-    
-    template<typename T>
-    void writeValue(size_t offset, T value, bool littleEndian);
+    DataViewObject(ArrayBufferObject* buffer, size_t byteOffset, size_t byteLength);
 
-public:
+    struct LengthTracking {};
+    /** A length-tracking view of a resizable buffer. */
+    DataViewObject(ArrayBufferObject* buffer, size_t byteOffset, LengthTracking);
+
+    ArrayBufferObject* buffer() const { return buffer_; }
+    /** The offset the view was made with, also when it is out of bounds. */
+    size_t byteOffset() const { return byteOffset_; }
+    /** GetViewByteLength: the bytes the view has now; 0 when out of bounds. */
+    size_t byteLength() const {
+        const size_t available = buffer_->byteLength();
+        if (lengthTracking_) return byteOffset_ > available ? 0 : available - byteOffset_;
+        return byteOffset_ + byteLength_ > available ? 0 : byteLength_;
+    }
+
+    /** IsViewOutOfBounds: the buffer is detached or too short for the view. */
+    bool isOutOfBounds() const {
+        if (buffer_->isDetached()) return true;
+        const size_t available = buffer_->byteLength();
+        return byteOffset_ > available || (!lengthTracking_ && byteOffset_ + byteLength_ > available);
+    }
+    bool isLengthTracking() const { return lengthTracking_; }
+
+    /** First byte of the view. Valid for byteLength() bytes, until script runs again. */
+    uint8_t* data() const { return buffer_->data() + byteOffset_; }
+
     // Every cell and value this object holds (the GC traces through it)
     void trace(Runtime::Tracer& tracer) const override {
         Object::trace(tracer);
         tracer.cell(buffer_);
     }
-};
 
-/**
- * @brief DataView builtin functions
- */
-class DataViewBuiltin {
-public:
-    static Value constructor(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getInt8(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getUint8(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getInt16(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getUint16(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getInt32(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getUint32(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getFloat32(Runtime::Context* ctx, const std::vector<Value>& args);
-    static Value getFloat64(Runtime::Context* ctx, const std::vector<Value>& args);
-    
-    static Object* createDataViewPrototype();
-    // The script-facing DataView constructor (prototype inherits objectPrototype)
-    static Object* createConstructor(Object* objectPrototype);
+private:
+    ArrayBufferObject* buffer_;
+    size_t byteOffset_;
+    size_t byteLength_;
+    bool lengthTracking_;
 };
 
 } // namespace Zepra::Builtins

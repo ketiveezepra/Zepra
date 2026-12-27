@@ -21,6 +21,7 @@ struct TabState {
     bool playingMedia = false;
     bool unsavedInput = false;    // the user typed or chose something a reload would lose
     bool fromPost = false;        // the answer to a form: loading the URL again is another page
+    bool openWebSocket = false;   // a WebSocket of the page or its workers is not closed: a reload loses the session
 };
 
 struct Memory {

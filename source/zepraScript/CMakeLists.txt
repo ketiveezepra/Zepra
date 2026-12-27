@@ -129,7 +129,12 @@ set(ZEPRA_CORE_SOURCES
     builtins/generator.cpp
     builtins/intl.cpp
     builtins/intl_bindings.cpp
+    builtins/intl_datetime.cpp
+    builtins/intl_number.cpp
+    builtins/intl_text.cpp
+    builtins/intl_unicode_data.cpp
     builtins/typed_array.cpp
+    builtins/typed_array_prototype.cpp
     builtins/uint8array_text.cpp
     builtins/data_view.cpp
     builtins/temporal.cpp
@@ -232,6 +237,7 @@ set(ZEPRA_CORE_SOURCES
     # Regex Engine
     regex/regex_compiler.cpp
     regex/regex_engine.cpp
+    regex/regex_unicode.cpp
 
     # Threading
     threading/thread_pool.cpp

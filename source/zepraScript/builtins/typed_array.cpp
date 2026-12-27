@@ -2,18 +2,24 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file typed_array.cpp
- * @brief JavaScript ArrayBuffer and TypedArray builtin implementation
+ * @brief ArrayBuffer (ECMA-262 25.1), the typed array object and the element conversions
+ *
+ * %TypedArray% and the constructors are in typed_array_prototype.cpp.
  */
 
 #include "builtins/typed_array.hpp"
-#include "builtins/array.hpp"
+#include "builtins/bigint.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/typed_array_internal.hpp"
+#include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 
 namespace Zepra::Builtins {
 
@@ -33,6 +39,7 @@ size_t bytesPerElement(TypedArrayType type) {
             return 1;
         case TypedArrayType::Int16:
         case TypedArrayType::Uint16:
+        case TypedArrayType::Float16:
             return 2;
         case TypedArrayType::Int32:
         case TypedArrayType::Uint32:
@@ -59,6 +66,7 @@ const char* typedArrayName(TypedArrayType type) {
         case TypedArrayType::Float64: return "Float64Array";
         case TypedArrayType::BigInt64: return "BigInt64Array";
         case TypedArrayType::BigUint64: return "BigUint64Array";
+        case TypedArrayType::Float16: return "Float16Array";
     }
     return "TypedArray";
 }
@@ -99,7 +107,343 @@ bool parseIndex(const std::string& key, uint32_t& index) {
     return true;
 }
 
+// CanonicalNumericIndexString says the key is a number's text. Property names
+// seldom start like a number, so most keys are answered by their first character.
+bool isNumericName(const std::string& key) {
+    if (key.empty()) return false;
+    const char c = key[0];
+    if (!((c >= '0' && c <= '9') || c == '-' || c == 'I' || c == 'N')) return false;
+    double number;
+    return Runtime::Ops::isNumericKey(key, number);
+}
+
 } // namespace
+
+uint16_t doubleToFloat16Bits(double value) {
+    if (std::isnan(value)) return 0x7E00;
+    const uint16_t sign = std::signbit(value) ? 0x8000 : 0;
+    const double magnitude = std::fabs(value);
+    if (magnitude == 0) return sign;
+    // 65520 is halfway between the largest value (65504) and 2^16: the tie goes
+    // to the even side, which is infinity
+    if (magnitude >= 65520.0) return sign | 0x7C00;
+    int exponent;
+    std::frexp(magnitude, &exponent);   // magnitude = m * 2^exponent, m in [0.5, 1)
+    exponent -= 1;                      // magnitude = 1.f * 2^exponent
+    if (exponent < -14) {
+        // Subnormal: a count of 2^-24 steps. 1024 steps is the smallest normal
+        // value, whose bits are that same number.
+        const double steps = std::nearbyint(std::ldexp(magnitude, 24));
+        return sign | static_cast<uint16_t>(steps);
+    }
+    // 1.f as an integer in [1024, 2048], rounded to nearest, ties to even
+    double fraction = std::nearbyint(std::ldexp(magnitude, 10 - exponent));
+    if (fraction == 2048.0) {
+        fraction = 1024.0;
+        ++exponent;
+    }
+    if (exponent > 15) return sign | 0x7C00;
+    return sign | static_cast<uint16_t>((exponent + 15) << 10) | static_cast<uint16_t>(static_cast<int>(fraction) - 1024);
+}
+
+double float16BitsToDouble(uint16_t bits) {
+    const int exponent = (bits >> 10) & 0x1F;
+    const int fraction = bits & 0x3FF;
+    double magnitude;
+    if (exponent == 0) magnitude = std::ldexp(static_cast<double>(fraction), -24);
+    else if (exponent == 31) magnitude = fraction ? std::nan("") : HUGE_VAL;
+    else magnitude = std::ldexp(static_cast<double>(fraction + 1024), exponent - 25);
+    return (bits & 0x8000) ? -magnitude : magnitude;
+}
+
+Value readElement(TypedArrayType type, const uint8_t* ptr) {
+    switch (type) {
+        case TypedArrayType::Int8: {
+            int8_t v; std::memcpy(&v, ptr, 1); return Value::number(v);
+        }
+        case TypedArrayType::Uint8:
+        case TypedArrayType::Uint8Clamped:
+            return Value::number(*ptr);
+        case TypedArrayType::Int16: {
+            int16_t v; std::memcpy(&v, ptr, 2); return Value::number(v);
+        }
+        case TypedArrayType::Uint16: {
+            uint16_t v; std::memcpy(&v, ptr, 2); return Value::number(v);
+        }
+        case TypedArrayType::Int32: {
+            int32_t v; std::memcpy(&v, ptr, 4); return Value::number(v);
+        }
+        case TypedArrayType::Uint32: {
+            uint32_t v; std::memcpy(&v, ptr, 4); return Value::number(v);
+        }
+        case TypedArrayType::Float16: {
+            uint16_t v; std::memcpy(&v, ptr, 2); return Value::number(float16BitsToDouble(v));
+        }
+        case TypedArrayType::Float32: {
+            float v; std::memcpy(&v, ptr, 4); return Value::number(v);
+        }
+        case TypedArrayType::Float64: {
+            double v; std::memcpy(&v, ptr, 8); return Value::number(v);
+        }
+        case TypedArrayType::BigInt64: {
+            int64_t v; std::memcpy(&v, ptr, 8);
+            return Value::bigint(new Runtime::BigIntObject(v));
+        }
+        case TypedArrayType::BigUint64: {
+            uint64_t v; std::memcpy(&v, ptr, 8);
+            return Value::bigint(new Runtime::BigIntObject(Runtime::BigInt::fromUint64(v)));
+        }
+    }
+    return Value::undefined();
+}
+
+void writeElement(TypedArrayType type, uint8_t* ptr, const Value& numeric) {
+    if (isBigIntType(type)) {
+        // The low 64 bits in two's complement serve both: BigInt64 reads them signed
+        const uint64_t v = numeric.isBigInt() ? numeric.asBigInt()->value().toUint64() : 0;
+        std::memcpy(ptr, &v, 8);
+        return;
+    }
+    const double num = numeric.isNumber() ? numeric.asNumber() : 0;
+    switch (type) {
+        case TypedArrayType::Int8:
+        case TypedArrayType::Uint8:
+            *ptr = static_cast<uint8_t>(toModular(num, 8));
+            break;
+        case TypedArrayType::Uint8Clamped:
+            *ptr = toUint8Clamp(num);
+            break;
+        case TypedArrayType::Int16:
+        case TypedArrayType::Uint16: {
+            const auto v = static_cast<uint16_t>(toModular(num, 16));
+            std::memcpy(ptr, &v, 2);
+            break;
+        }
+        case TypedArrayType::Int32:
+        case TypedArrayType::Uint32: {
+            const auto v = static_cast<uint32_t>(toModular(num, 32));
+            std::memcpy(ptr, &v, 4);
+            break;
+        }
+        case TypedArrayType::Float16: {
+            const uint16_t v = doubleToFloat16Bits(num);
+            std::memcpy(ptr, &v, 2);
+            break;
+        }
+        case TypedArrayType::Float32: {
+            const auto v = static_cast<float>(num);
+            std::memcpy(ptr, &v, 4);
+            break;
+        }
+        case TypedArrayType::Float64:
+            std::memcpy(ptr, &num, 8);
+            break;
+        default:
+            break;
+    }
+}
+
+Value toElementValue(TypedArrayType type, const Value& value) {
+    if (isBigIntType(type)) return value.isBigInt() ? value : BigIntBuiltin::toBigInt(value);
+    return value.isNumber() ? value : Value::number(TypedArrays::toNumber(value));
+}
+
+// =============================================================================
+// Abstract operations
+// =============================================================================
+
+namespace TypedArrays {
+
+void throwType(const std::string& message) { throw JSError("TypeError", message); }
+void throwRange(const std::string& message) { throw JSError("RangeError", message); }
+
+VM& runningVM() {
+    VM* vm = VM::current();
+    if (!vm) throwType("Typed array method called outside a running script");
+    return *vm;
+}
+
+double toNumber(const Value& value) {
+    if (value.isNumber()) return value.asNumber();
+    Value primitive = value;
+    if (isObjectValue(value)) {
+        primitive = runningVM().toPrimitiveValue(value, false);
+        if (isObjectValue(primitive)) throwType("Cannot convert object to primitive value");
+    }
+    if (primitive.isSymbol()) throwType("Cannot convert a Symbol value to a number");
+    if (primitive.isBigInt()) throwType("Cannot convert a BigInt value to a number");
+    return primitive.toNumber();
+}
+
+double toIntegerOrInfinity(const Value& value) {
+    const double d = toNumber(value);
+    if (std::isnan(d)) return 0;
+    return std::trunc(d) + 0.0;   // -0 becomes +0
+}
+
+uint64_t toIndex(const Value& value, const char* what) {
+    if (value.isUndefined()) return 0;
+    const double d = toIntegerOrInfinity(value);
+    if (d < 0 || d > 9007199254740991.0) throwRange(std::string("Invalid ") + what);
+    return static_cast<uint64_t>(d);
+}
+
+uint64_t toLength(const Value& value) {
+    const double d = toIntegerOrInfinity(value);
+    if (d <= 0) return 0;
+    return d >= 9007199254740991.0 ? 9007199254740991ull : static_cast<uint64_t>(d);
+}
+
+std::string toStringValue(const Value& value) {
+    if (value.isString()) return value.asString()->value();
+    Value primitive = value;
+    if (isObjectValue(value)) {
+        primitive = runningVM().toPrimitiveValue(value, true);
+        if (isObjectValue(primitive)) throwType("Cannot convert object to primitive value");
+    }
+    if (primitive.isSymbol()) throwType("Cannot convert a Symbol value to a string");
+    return primitive.toString();
+}
+
+bool sameValueZero(const Value& a, const Value& b) {
+    if (a.isNumber() && b.isNumber()) {
+        const double x = a.asNumber(), y = b.asNumber();
+        return x == y || (std::isnan(x) && std::isnan(y));
+    }
+    return a.strictEquals(b);
+}
+
+uint64_t relativeIndex(const Value& argument, uint64_t length, uint64_t fallback) {
+    if (argument.isUndefined()) return fallback;
+    const double d = toIntegerOrInfinity(argument);
+    const double len = static_cast<double>(length);
+    if (d < 0) return d <= -len ? 0 : length - static_cast<uint64_t>(-d);
+    return d >= len ? length : static_cast<uint64_t>(d);
+}
+
+Function* requireCallable(const Value& value, const char* what) {
+    if (!isCallableValue(value)) {
+        throwType(std::string(what) + ": " + (isObjectValue(value) ? std::string("object") : value.isSymbol() ? std::string("Symbol()") : value.toString()) +
+                  " is not a function");
+    }
+    return static_cast<Function*>(value.asObject());
+}
+
+Function* getMethod(VM& vm, const Value& object, const std::string& key) {
+    const Value method = vm.getMember(object, key);
+    if (method.isNullOrUndefined()) return nullptr;
+    if (!isCallableValue(method)) throwType("The method is not a function");
+    return static_cast<Function*>(method.asObject());
+}
+
+std::vector<Value> iterateToList(VM& vm, const Value& iterable, Function* method) {
+    const Value iterator = vm.executeCallback(method, iterable, {});
+    if (!isObjectValue(iterator)) throwType("Result of the Symbol.iterator method is not an object");
+    const Value next = vm.getMember(iterator, "next");
+    std::vector<Value> values;
+    for (;;) {
+        if (!isCallableValue(next)) throwType("The iterator's next is not a function");
+        const Value result = vm.executeCallback(static_cast<Function*>(next.asObject()), iterator, {});
+        if (!isObjectValue(result)) throwType("Iterator result is not an object");
+        if (vm.getMember(result, "done").toBoolean()) break;
+        values.push_back(vm.getMember(result, "value"));
+        if (values.size() > kMaxByteLength) throwRange("Invalid typed array length");
+    }
+    return values;
+}
+
+Function* speciesConstructor(VM& vm, const Value& object, Function* fallback) {
+    const Value constructor = vm.getMember(object, "constructor");
+    if (constructor.isUndefined()) return fallback;
+    if (!isObjectValue(constructor)) throwType("object.constructor is not an object");
+    const Value species = vm.getMember(constructor, speciesKey());
+    if (species.isNullOrUndefined()) return fallback;
+    if (!isConstructorValue(species)) throwType("object.constructor[Symbol.species] is not a constructor");
+    return static_cast<Function*>(species.asObject());
+}
+
+Value constructWith(VM& vm, Function* constructor, const std::vector<Value>& args) {
+    if (!constructor || !constructor->isConstructor()) throwType("The value is not a constructor");
+    return vm.construct(constructor, args);
+}
+
+Function* makeFunction(Realm* realm, const std::string& name, RealmFn fn, size_t arity) {
+    auto* function = new Function(name, [realm, fn](const FunctionCallInfo& info) -> Value {
+        return fn(*realm, info);
+    }, arity);
+    function->setMethod();
+    function->retain(realm);
+    return function;
+}
+
+Function* defineRealmMethod(Object* target, Realm* realm, const std::string& key, const std::string& name,
+                            RealmFn fn, size_t arity) {
+    Function* function = makeFunction(realm, name, fn, arity);
+    defineHidden(target, key, Value::object(function));
+    return function;
+}
+
+void defineRealmGetter(Object* target, Realm* realm, const std::string& key, const std::string& name, RealmFn fn) {
+    Runtime::PropertyDescriptor desc;
+    desc.accessor = true;
+    desc.getter = Value::object(makeFunction(realm, "get " + name, fn, 0));
+    desc.attributes = Runtime::PropertyAttribute::Configurable;
+    target->defineProperty(key, desc);
+}
+
+const std::string& iteratorKey() {
+    static const std::string key = Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator);
+    return key;
+}
+
+const std::string& speciesKey() {
+    static const std::string key = Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Species);
+    return key;
+}
+
+const std::string& toStringTagKey() {
+    static const std::string key = Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag);
+    return key;
+}
+
+ArrayBufferObject* allocateBuffer(uint64_t byteLength, std::optional<uint64_t> maxByteLength, Object* prototype) {
+    if (byteLength > kMaxByteLength || (maxByteLength && *maxByteLength > kMaxByteLength)) {
+        throwRange("Array buffer allocation failed");
+    }
+    // The bytes first: a cell is made only once they are there
+    std::vector<uint8_t> bytes;
+    try {
+        bytes.resize(static_cast<size_t>(byteLength));
+    } catch (const std::exception&) {
+        throwRange("Array buffer allocation failed");
+    }
+    auto* buffer = maxByteLength ? new ArrayBufferObject(std::move(bytes), static_cast<size_t>(*maxByteLength))
+                                 : new ArrayBufferObject(std::move(bytes));
+    if (prototype) buffer->setPrototype(prototype);
+    return buffer;
+}
+
+TypedArrayObject* allocateTypedArray(TypedArrayType type, uint64_t length, Object* prototype, Object* bufferPrototype) {
+    const uint64_t elementSize = bytesPerElement(type);
+    if (length > kMaxByteLength / elementSize) throwRange("Invalid typed array length: " + std::to_string(length));
+    ArrayBufferObject* buffer = allocateBuffer(length * elementSize, std::nullopt, bufferPrototype);
+    auto* array = new TypedArrayObject(buffer, type, 0, static_cast<size_t>(length));
+    if (prototype) array->setPrototype(prototype);
+    return array;
+}
+
+TypedArrayObject* validateTypedArray(const Value& value, const char* method) {
+    TypedArrayObject* array = asTypedArray(value);
+    if (!array) throwType(std::string("%TypedArray%.prototype.") + method + " called on a value that is not a typed array");
+    if (array->isOutOfBounds()) {
+        throwType(std::string("%TypedArray%.prototype.") + method + ": the array's buffer is detached or too short");
+    }
+    return array;
+}
+
+} // namespace TypedArrays
+
+using namespace TypedArrays;
 
 // =============================================================================
 // ArrayBufferObject Implementation
@@ -108,7 +452,43 @@ bool parseIndex(const std::string& key, uint32_t& index) {
 ArrayBufferObject::ArrayBufferObject(size_t byteLength)
     : Object(ObjectType::ArrayBuffer)
     , data_(byteLength, 0) {
-    gcAddOwned(data_.capacity());
+    countBytes();
+}
+
+ArrayBufferObject::ArrayBufferObject(std::vector<uint8_t>&& bytes)
+    : Object(ObjectType::ArrayBuffer)
+    , data_(std::move(bytes)) {
+    countBytes();
+}
+
+ArrayBufferObject::ArrayBufferObject(std::vector<uint8_t>&& bytes, size_t maxByteLength)
+    : Object(ObjectType::ArrayBuffer)
+    , data_(std::move(bytes))
+    , maxByteLength_(maxByteLength)
+    , resizable_(true) {
+    countBytes();
+}
+
+void ArrayBufferObject::countBytes() {
+    if (data_.capacity() <= countedBytes_) return;
+    gcAddOwned(data_.capacity() - countedBytes_);
+    countedBytes_ = data_.capacity();
+}
+
+void ArrayBufferObject::detach() {
+    std::vector<uint8_t>().swap(data_);
+    maxByteLength_ = 0;
+    detached_ = true;
+}
+
+bool ArrayBufferObject::resize(size_t byteLength) {
+    try {
+        data_.resize(byteLength);   // bytes past the old length are zero
+    } catch (const std::exception&) {
+        return false;
+    }
+    countBytes();
+    return true;
 }
 
 void ArrayBufferObject::slice(size_t begin, size_t end, ArrayBufferObject* target) const {
@@ -129,643 +509,246 @@ void ArrayBufferObject::slice(size_t begin, size_t end, ArrayBufferObject* targe
 TypedArrayObject::TypedArrayObject(ArrayBufferObject* buffer, TypedArrayType type,
                                    size_t byteOffset, size_t length)
     : Object(ObjectType::TypedArray)
-    , buffer_(buffer)
-    , type_(type)
+    , buffer_(buffer ? buffer : new ArrayBufferObject(size_t(0)))
     , byteOffset_(byteOffset)
-    , length_(length) {
-    // Keeps the buffer reachable for the collector's reference walk
-    if (buffer_) setInternalSlot("ViewedArrayBuffer", Value::object(buffer_));
+    , length_(length)
+    , type_(type)
+    , elementSize_(static_cast<uint8_t>(Builtins::bytesPerElement(type)))
+    , lengthTracking_(false) {
+    gcWrite(buffer_);
+}
+
+TypedArrayObject::TypedArrayObject(ArrayBufferObject* buffer, TypedArrayType type,
+                                   size_t byteOffset, LengthTracking)
+    : Object(ObjectType::TypedArray)
+    , buffer_(buffer ? buffer : new ArrayBufferObject(size_t(0)))
+    , byteOffset_(byteOffset)
+    , length_(0)
+    , type_(type)
+    , elementSize_(static_cast<uint8_t>(Builtins::bytesPerElement(type)))
+    , lengthTracking_(true) {
+    gcWrite(buffer_);
 }
 
 Value TypedArrayObject::get(uint32_t index) const {
-    if (!buffer_ || index >= length_) return Value::undefined();
-
-    const uint8_t* ptr = data() + static_cast<size_t>(index) * bytesPerElement();
-    switch (type_) {
-        case TypedArrayType::Int8: {
-            int8_t v; std::memcpy(&v, ptr, 1); return Value::number(v);
-        }
-        case TypedArrayType::Uint8:
-        case TypedArrayType::Uint8Clamped:
-            return Value::number(*ptr);
-        case TypedArrayType::Int16: {
-            int16_t v; std::memcpy(&v, ptr, 2); return Value::number(v);
-        }
-        case TypedArrayType::Uint16: {
-            uint16_t v; std::memcpy(&v, ptr, 2); return Value::number(v);
-        }
-        case TypedArrayType::Int32: {
-            int32_t v; std::memcpy(&v, ptr, 4); return Value::number(v);
-        }
-        case TypedArrayType::Uint32: {
-            uint32_t v; std::memcpy(&v, ptr, 4); return Value::number(v);
-        }
-        case TypedArrayType::Float32: {
-            float v; std::memcpy(&v, ptr, 4); return Value::number(v);
-        }
-        case TypedArrayType::Float64: {
-            double v; std::memcpy(&v, ptr, 8); return Value::number(v);
-        }
-        default:
-            return Value::undefined();
-    }
+    if (index >= length()) return Value::undefined();
+    return readElement(type_, data() + static_cast<size_t>(index) * elementSize_);
 }
 
 bool TypedArrayObject::set(uint32_t index, Value value) {
-    // Writes past the end are ignored, as for any integer-indexed exotic object
-    const double num = value.toNumber();
-    if (!buffer_ || index >= length_) return true;
-
-    uint8_t* ptr = data() + static_cast<size_t>(index) * bytesPerElement();
-    switch (type_) {
-        case TypedArrayType::Int8:
-        case TypedArrayType::Uint8:
-            *ptr = static_cast<uint8_t>(toModular(num, 8));
-            break;
-        case TypedArrayType::Uint8Clamped:
-            *ptr = toUint8Clamp(num);
-            break;
-        case TypedArrayType::Int16:
-        case TypedArrayType::Uint16: {
-            const auto v = static_cast<uint16_t>(toModular(num, 16));
-            std::memcpy(ptr, &v, 2);
-            break;
-        }
-        case TypedArrayType::Int32:
-        case TypedArrayType::Uint32: {
-            const auto v = static_cast<uint32_t>(toModular(num, 32));
-            std::memcpy(ptr, &v, 4);
-            break;
-        }
-        case TypedArrayType::Float32: {
-            const auto v = static_cast<float>(num);
-            std::memcpy(ptr, &v, 4);
-            break;
-        }
-        case TypedArrayType::Float64:
-            std::memcpy(ptr, &num, 8);
-            break;
-        default:
-            break;
-    }
+    // The conversion comes first and may run script, which may shrink or
+    // detach the buffer; a write past the end is then ignored like any other
+    if (!value.isNumber() || isBigIntType(type_)) value = toElementValue(type_, value);
+    if (index < length()) writeElement(type_, data() + static_cast<size_t>(index) * elementSize_, value);
     return true;
 }
 
 bool TypedArrayObject::has(uint32_t index) const {
-    return index < length_;
+    return index < length();
+}
+
+bool TypedArrayObject::deleteProperty(uint32_t index) {
+    return index >= length();   // an element cannot be deleted; what is none is gone already
 }
 
 Value TypedArrayObject::get(const std::string& key) const {
     uint32_t index;
     if (parseIndex(key, index)) return get(index);
-    if (key == "length") return Value::number(static_cast<double>(length_));
+    if (isNumericName(key)) return Value::undefined();
+    if (key == "length" && !hasOwnProperty(key)) return Value::number(static_cast<double>(length()));
     return Object::get(key);
 }
 
 bool TypedArrayObject::set(const std::string& key, Value value) {
     uint32_t index;
     if (parseIndex(key, index)) return set(index, value);
+    if (isNumericName(key)) {
+        toElementValue(type_, value);   // converted, then dropped: no such element
+        return true;
+    }
     return Object::set(key, value);
 }
 
+bool TypedArrayObject::has(const std::string& key) const {
+    uint32_t index;
+    if (parseIndex(key, index)) return index < length();
+    if (isNumericName(key)) return false;
+    return Object::has(key);
+}
+
+bool TypedArrayObject::deleteProperty(const std::string& key) {
+    uint32_t index;
+    if (parseIndex(key, index)) return index >= length();
+    if (isNumericName(key)) return true;
+    return Object::deleteProperty(key);
+}
+
 TypedArrayObject* TypedArrayObject::subarray(size_t begin, size_t end) const {
-    if (begin >= length_) begin = length_;
-    if (end > length_) end = length_;
+    const size_t count = length();
+    if (begin >= count) begin = count;
+    if (end > count) end = count;
     if (begin > end) begin = end;
 
     auto* view = new TypedArrayObject(buffer_, type_,
-                                      byteOffset_ + begin * bytesPerElement(),
+                                      byteOffset_ + begin * elementSize_,
                                       end - begin);
     view->setPrototype(prototype());
     return view;
 }
 
 // =============================================================================
-// Argument helpers
+// ArrayBuffer
 // =============================================================================
 
 namespace {
 
-VM& runningVM(const char* what) {
-    VM* vm = VM::current();
-    if (!vm) throw JSError("TypeError", std::string(what) + " called outside a running script");
-    return *vm;
-}
-
-// ToIndex: an integer in [0, 2^53), RangeError otherwise
-size_t toIndex(const Value& value, const char* what) {
-    if (value.isUndefined()) return 0;
-    double d = value.toNumber();
-    d = std::isnan(d) ? 0 : std::trunc(d);
-    if (d < 0 || d > 9007199254740991.0) {
-        throw JSError("RangeError", std::string("Invalid ") + what);
-    }
-    return static_cast<size_t>(d);
-}
-
-// A relative index argument (negative counts from the end), clamped to [0, length]
-size_t relativeIndex(const Value& value, size_t length, size_t fallback) {
-    if (value.isUndefined()) return fallback;
-    double d = value.toNumber();
-    if (std::isnan(d)) return 0;
-    d = std::trunc(d);
-    const double len = static_cast<double>(length);
-    if (d < 0) d = std::max(0.0, len + d);
-    return static_cast<size_t>(std::min(d, len));
-}
-
-TypedArrayObject* thisTypedArray(const FunctionCallInfo& info, const char* method) {
-    const Value self = info.thisValue();
-    auto* ta = self.isObject() ? dynamic_cast<TypedArrayObject*>(self.asObject()) : nullptr;
-    if (!ta) {
-        throw JSError("TypeError", std::string("Method %TypedArray%.prototype.") + method +
-                                   " called on incompatible receiver " + (self.isObject() ? std::string("#<Object>") : self.toString()));
-    }
-    return ta;
-}
-
 ArrayBufferObject* thisArrayBuffer(const FunctionCallInfo& info, const char* method) {
-    const Value self = info.thisValue();
-    auto* buffer = self.isObject() ? dynamic_cast<ArrayBufferObject*>(self.asObject()) : nullptr;
+    ArrayBufferObject* buffer = asArrayBuffer(info.thisValue());
     if (!buffer) {
-        throw JSError("TypeError", std::string("Method ArrayBuffer.prototype.") + method +
-                                   " called on incompatible receiver " + (self.isObject() ? std::string("#<Object>") : self.toString()));
+        throwType(std::string("Method ArrayBuffer.prototype.") + method + " called on incompatible receiver");
     }
     return buffer;
 }
 
-Runtime::Function* callbackArgument(const Value& value, const char* method) {
-    if (!value.isObject() || !value.asObject()->isFunction()) {
-        throw JSError("TypeError", value.toString() + " is not a function (TypedArray." + method + ")");
+// ArrayBufferCopyAndDetach (25.1.3.14)
+Value copyAndDetach(Realm& realm, const FunctionCallInfo& info, const char* method, bool preserveResizability) {
+    ArrayBufferObject* buffer = thisArrayBuffer(info, method);
+    const Value newLength = info.argument(0);
+    const uint64_t newByteLength = newLength.isUndefined() ? buffer->byteLength() : toIndex(newLength, "array buffer length");
+    if (buffer->isDetached()) throwType(std::string("ArrayBuffer.prototype.") + method + ": the buffer is detached");
+    std::optional<uint64_t> maxByteLength;
+    if (preserveResizability && buffer->isResizable()) {
+        maxByteLength = buffer->maxByteLength();
+        if (newByteLength > *maxByteLength) throwRange("Invalid array buffer length");
     }
-    return static_cast<Runtime::Function*>(value.asObject());
+    ArrayBufferObject* copy = allocateBuffer(newByteLength, maxByteLength, realm.arrayBufferPrototype);
+    const size_t count = std::min<size_t>(static_cast<size_t>(newByteLength), buffer->byteLength());
+    if (count > 0) std::memcpy(copy->data(), buffer->data(), count);
+    buffer->detach();
+    return Value::object(copy);
 }
 
-// The ArrayBuffer prototype new buffers get: the one the source's buffer has
-Object* bufferPrototypeOf(const TypedArrayObject* ta) {
-    return ta->buffer() ? ta->buffer()->prototype() : nullptr;
-}
-
-// A new, zeroed array of the same type and prototype as `like`
-TypedArrayObject* makeLike(const TypedArrayObject* like, size_t length) {
-    auto* buffer = new ArrayBufferObject(length * like->bytesPerElement());
-    buffer->setPrototype(bufferPrototypeOf(like));
-    auto* ta = new TypedArrayObject(buffer, like->type(), 0, length);
-    ta->setPrototype(like->prototype());
-    return ta;
-}
-
-// The values an iterable or array-like produces
-std::vector<Value> collectValues(const Value& source) {
-    std::vector<Value> values;
-    Object* obj = source.isObject() && !source.isString() ? source.asObject() : nullptr;
-    if (obj && obj->isArray()) {
-        values.reserve(obj->length());
-        for (size_t i = 0; i < obj->length(); ++i) values.push_back(obj->get(static_cast<uint32_t>(i)));
-        return values;
+Value arrayBufferConstruct(Realm& realm, const FunctionCallInfo& info) {
+    // `new ArrayBuffer()` arrives with a fresh object inheriting from the prototype; a plain call does not
+    const Value self = info.thisValue();
+    if (!self.isObject() || !inheritsFrom(self.asObject(), realm.arrayBufferPrototype)) {
+        throwType("Constructor ArrayBuffer requires 'new'");
     }
-    VM& vm = runningVM("TypedArray constructor");
-    if (obj && vm.getMember(source, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator)).isUndefined()) {
-        // Before reading that many elements, not after
-        const double length = vm.getMember(source, "length").toNumber();
-        if (length > static_cast<double>(size_t(1) << 31)) throw JSError("RangeError", "Invalid typed array length");
+    const uint64_t byteLength = toIndex(info.argument(0), "array buffer length");
+    // GetArrayBufferMaxByteLengthOption
+    std::optional<uint64_t> maxByteLength;
+    const Value options = info.argument(1);
+    if (isObjectValue(options)) {
+        const Value max = runningVM().getMember(options, "maxByteLength");
+        if (!max.isUndefined()) maxByteLength = toIndex(max, "array buffer max length");
     }
-    vm.forOf(source, [&](const Value& v) {
-        values.push_back(v);
-        return true;
-    });
-    return values;
+    if (maxByteLength && byteLength > *maxByteLength) throwRange("Invalid array buffer max length");
+    return Value::object(allocateBuffer(byteLength, maxByteLength, self.asObject()->prototype()));
 }
 
-// Comparison used by the default sort: numeric, NaN last, -0 before +0
-bool defaultLess(double a, double b) {
-    if (std::isnan(b)) return !std::isnan(a);
-    if (std::isnan(a)) return false;
-    if (a < b) return true;
-    if (a > b) return false;
-    return std::signbit(a) && !std::signbit(b);
+Value arrayBufferSlice(Realm& realm, const FunctionCallInfo& info) {
+    ArrayBufferObject* buffer = thisArrayBuffer(info, "slice");
+    if (buffer->isDetached()) throwType("ArrayBuffer.prototype.slice: the buffer is detached");
+    const uint64_t length = buffer->byteLength();
+    const uint64_t first = relativeIndex(info.argument(0), length, 0);
+    const uint64_t last = relativeIndex(info.argument(1), length, length);
+    const uint64_t newLength = last > first ? last - first : 0;
+
+    VM& vm = runningVM();
+    Function* constructor = speciesConstructor(vm, info.thisValue(), realm.arrayBufferConstructor);
+    ArrayBufferObject* copy;
+    if (constructor == realm.arrayBufferConstructor) {
+        copy = allocateBuffer(newLength, std::nullopt, realm.arrayBufferPrototype);
+    } else {
+        const Value made = constructWith(vm, constructor, {Value::number(static_cast<double>(newLength))});
+        copy = asArrayBuffer(made);
+        if (!copy) throwType("ArrayBuffer.prototype.slice: the species constructor did not return an ArrayBuffer");
+        if (copy->isDetached()) throwType("ArrayBuffer.prototype.slice: the new buffer is detached");
+        if (copy == buffer) throwType("ArrayBuffer.prototype.slice: the species constructor returned the same buffer");
+        if (copy->byteLength() < newLength) throwType("ArrayBuffer.prototype.slice: the new buffer is too short");
+        // The constructor ran script
+        if (buffer->isDetached()) throwType("ArrayBuffer.prototype.slice: the buffer is detached");
+    }
+    const uint64_t current = buffer->byteLength();
+    if (first < current) {
+        const size_t count = static_cast<size_t>(std::min(newLength, current - first));
+        if (count > 0) std::memcpy(copy->data(), buffer->data() + first, count);
+    }
+    return Value::object(copy);
 }
 
-} // namespace
-
-// =============================================================================
-// Constructors
-// =============================================================================
-
-TypedArrayObject* TypedArrayBuiltin::construct(TypedArrayType type, const std::vector<Value>& args,
-                                               Object* prototype, Object* arrayBufferPrototype) {
-    const size_t elementSize = bytesPerElement(type);
-    auto allocate = [&](size_t length) {
-        if (length > (size_t(1) << 31) / elementSize) {
-            throw JSError("RangeError", "Invalid typed array length: " + std::to_string(length));
-        }
-        auto* buffer = new ArrayBufferObject(length * elementSize);
-        buffer->setPrototype(arrayBufferPrototype);
-        auto* ta = new TypedArrayObject(buffer, type, 0, length);
-        ta->setPrototype(prototype);
-        return ta;
-    };
-
-    const Value first = args.empty() ? Value::undefined() : args[0];
-    if (!first.isObject() || first.isString()) {
-        // new Float32Array(length)
-        return allocate(toIndex(first, "typed array length"));
-    }
-
-    Object* obj = first.asObject();
-    if (auto* buffer = dynamic_cast<ArrayBufferObject*>(obj)) {
-        // new Float32Array(buffer, byteOffset?, length?)
-        const size_t offset = toIndex(args.size() > 1 ? args[1] : Value::undefined(), "typed array offset");
-        if (offset % elementSize != 0) {
-            throw JSError("RangeError", std::string("start offset of ") + typedArrayName(type) +
-                                        " should be a multiple of " + std::to_string(elementSize));
-        }
-        size_t length;
-        const Value lengthArg = args.size() > 2 ? args[2] : Value::undefined();
-        if (lengthArg.isUndefined()) {
-            if (buffer->byteLength() % elementSize != 0) {
-                throw JSError("RangeError", std::string("byte length of ") + typedArrayName(type) +
-                                            " should be a multiple of " + std::to_string(elementSize));
-            }
-            if (offset > buffer->byteLength()) {
-                throw JSError("RangeError", "Start offset " + std::to_string(offset) + " is outside the bounds of the buffer");
-            }
-            length = (buffer->byteLength() - offset) / elementSize;
-        } else {
-            length = toIndex(lengthArg, "typed array length");
-            if (offset + length * elementSize > buffer->byteLength()) {
-                throw JSError("RangeError", "Invalid typed array length: " + std::to_string(length));
-            }
-        }
-        auto* ta = new TypedArrayObject(buffer, type, offset, length);
-        ta->setPrototype(prototype);
-        return ta;
-    }
-
-    if (auto* source = dynamic_cast<TypedArrayObject*>(obj)) {
-        // new Float32Array(typedArray): element-wise copy with conversion
-        TypedArrayObject* ta = allocate(source->length());
-        if (source->type() == type) {
-            // memcpy wants real pointers even for 0 bytes; an empty array has none
-            if (source->byteLength() > 0) std::memcpy(ta->data(), source->data(), source->byteLength());
-        } else {
-            for (uint32_t i = 0; i < source->length(); ++i) ta->set(i, source->get(i));
-        }
-        return ta;
-    }
-
-    // new Float32Array(iterable or array-like)
-    const std::vector<Value> values = collectValues(first);
-    TypedArrayObject* ta = allocate(values.size());
-    for (size_t i = 0; i < values.size(); ++i) ta->set(static_cast<uint32_t>(i), values[i]);
-    return ta;
+Value arrayBufferResize(Realm&, const FunctionCallInfo& info) {
+    ArrayBufferObject* buffer = thisArrayBuffer(info, "resize");
+    if (!buffer->isResizable()) throwType("ArrayBuffer.prototype.resize: the buffer is not resizable");
+    const uint64_t newByteLength = toIndex(info.argument(0), "array buffer length");
+    if (buffer->isDetached()) throwType("ArrayBuffer.prototype.resize: the buffer is detached");
+    if (newByteLength > buffer->maxByteLength()) throwRange("Invalid array buffer length");
+    if (!buffer->resize(static_cast<size_t>(newByteLength))) throwRange("Array buffer allocation failed");
+    return Value::undefined();
 }
 
-Runtime::Function* TypedArrayBuiltin::createTypedArrayConstructor(TypedArrayType type, Object* prototype,
-                                                                  Object* arrayBufferPrototype) {
-    const char* name = typedArrayName(type);
-    auto* constructor = Zepra::Runtime::retaining(new Function(name, [type, prototype, arrayBufferPrototype, name](const FunctionCallInfo& info) -> Value {
-        // `new Float32Array()` arrives with a fresh object inheriting from the prototype; a plain call does not
-        const Value self = info.thisValue();
-        if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
-            throw JSError("TypeError", std::string("Constructor ") + name + " requires 'new'");
-        }
-        std::vector<Value> args;
-        for (size_t i = 0; i < info.argumentCount(); ++i) args.push_back(info.argument(i));
-        TypedArrayObject* ta = construct(type, args, self.asObject()->prototype(), arrayBufferPrototype);
-        return Value::object(ta);
-    }, 3), prototype, arrayBufferPrototype);
-
-    defineHidden(constructor, "prototype", Value::object(prototype));
-    defineHidden(prototype, "constructor", Value::object(constructor));
-    const Value size = Value::number(static_cast<double>(bytesPerElement(type)));
-    defineConstant(constructor, "BYTES_PER_ELEMENT", size);
-    defineConstant(prototype, "BYTES_PER_ELEMENT", size);
-    defineConstant(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString(name));
-
-    // Float32Array.from(source, mapFn?, thisArg?)
-    Zepra::Runtime::retaining(defineMethod(constructor, "from", [type, prototype, arrayBufferPrototype](const FunctionCallInfo& info) -> Value {
-        const Value source = info.argument(0);
-        if (!source.isObject() && !source.isString()) throw JSError("TypeError", source.toString() + " is not iterable");
-        std::vector<Value> values = collectValues(source);
-        if (!info.argument(1).isUndefined()) {
-            Runtime::Function* mapFn = callbackArgument(info.argument(1), "from");
-            VM& vm = runningVM("TypedArray.from");
-            for (size_t i = 0; i < values.size(); ++i) {
-                values[i] = vm.executeCallback(mapFn, info.argument(2), {values[i], Value::number(static_cast<double>(i))});
-            }
-        }
-        TypedArrayObject* ta = construct(type, {Value::number(static_cast<double>(values.size()))},
-                                         prototype, arrayBufferPrototype);
-        for (size_t i = 0; i < values.size(); ++i) ta->set(static_cast<uint32_t>(i), values[i]);
-        return Value::object(ta);
-    }, 1), prototype, arrayBufferPrototype);
-
-    // Float32Array.of(...items)
-    Zepra::Runtime::retaining(defineMethod(constructor, "of", [type, prototype, arrayBufferPrototype](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = construct(type, {Value::number(static_cast<double>(info.argumentCount()))},
-                                         prototype, arrayBufferPrototype);
-        for (size_t i = 0; i < info.argumentCount(); ++i) ta->set(static_cast<uint32_t>(i), info.argument(i));
-        return Value::object(ta);
-    }, 0), prototype, arrayBufferPrototype);
-
-    return constructor;
-}
-
-Object* TypedArrayBuiltin::createArrayBufferPrototype() {
+void installArrayBuffer(Object* global, Realm* realm) {
     Object* proto = new Object();
+    proto->setPrototype(realm->objectPrototype);
+    realm->keep(realm->arrayBufferPrototype, proto);
 
-    Runtime::PropertyDescriptor byteLength;
-    byteLength.getter = Value::object(new Function("get byteLength", [](const FunctionCallInfo& info) -> Value {
-        return Value::number(static_cast<double>(thisArrayBuffer(info, "byteLength")->byteLength()));
-    }, 0));
-    byteLength.attributes = Runtime::PropertyAttribute::Configurable;
-    proto->defineProperty("byteLength", byteLength);
+    auto* constructor = new Function("ArrayBuffer", [realm](const FunctionCallInfo& info) -> Value {
+        return arrayBufferConstruct(*realm, info);
+    }, 1);
+    constructor->retain(realm);
+    realm->keep(realm->arrayBufferConstructor, constructor);
+    defineConstant(constructor, "prototype", Value::object(proto));
+    defineHidden(proto, "constructor", Value::object(constructor));
 
-    // slice(begin?, end?) copies into a new buffer
-    defineMethod(proto, "slice", [](const FunctionCallInfo& info) -> Value {
-        ArrayBufferObject* buffer = thisArrayBuffer(info, "slice");
-        const size_t length = buffer->byteLength();
-        const size_t begin = relativeIndex(info.argument(0), length, 0);
-        const size_t end = relativeIndex(info.argument(1), length, length);
-        auto* copy = new ArrayBufferObject(end > begin ? end - begin : 0);
-        copy->setPrototype(buffer->prototype());
-        buffer->slice(begin, end, copy);
-        return Value::object(copy);
-    }, 2);
-
-    defineConstant(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("ArrayBuffer"));
-    return proto;
-}
-
-Runtime::Function* TypedArrayBuiltin::createArrayBufferConstructor(Object* prototype) {
-    auto* constructor = Zepra::Runtime::retaining(new Function("ArrayBuffer", [prototype](const FunctionCallInfo& info) -> Value {
-        const Value self = info.thisValue();
-        if (!self.isObject() || !inheritsFrom(self.asObject(), prototype)) {
-            throw JSError("TypeError", "Constructor ArrayBuffer requires 'new'");
-        }
-        const size_t byteLength = toIndex(info.argument(0), "array buffer length");
-        if (byteLength > (size_t(1) << 31)) {
-            throw JSError("RangeError", "Array buffer allocation failed");
-        }
-        auto* buffer = new ArrayBufferObject(byteLength);
-        buffer->setPrototype(self.asObject()->prototype());
-        return Value::object(buffer);
-    }, 1), prototype);
-
-    defineHidden(constructor, "prototype", Value::object(prototype));
-    defineHidden(prototype, "constructor", Value::object(constructor));
-
-    defineMethod(constructor, "isView", [](const FunctionCallInfo& info) -> Value {
+    defineRealmMethod(constructor, realm, "isView", [](Realm&, const FunctionCallInfo& info) -> Value {
         const Value arg = info.argument(0);
         return Value::boolean(arg.isObject() &&
             (arg.asObject()->objectType() == ObjectType::TypedArray ||
              arg.asObject()->objectType() == ObjectType::DataView));
     }, 1);
-    return constructor;
+    defineRealmGetter(constructor, realm, speciesKey(), "[Symbol.species]", [](Realm&, const FunctionCallInfo& info) -> Value {
+        return info.thisValue();
+    });
+
+    defineRealmGetter(proto, realm, "byteLength", "byteLength", [](Realm&, const FunctionCallInfo& info) -> Value {
+        return Value::number(static_cast<double>(thisArrayBuffer(info, "byteLength")->byteLength()));
+    });
+    defineRealmGetter(proto, realm, "maxByteLength", "maxByteLength", [](Realm&, const FunctionCallInfo& info) -> Value {
+        return Value::number(static_cast<double>(thisArrayBuffer(info, "maxByteLength")->maxByteLength()));
+    });
+    defineRealmGetter(proto, realm, "resizable", "resizable", [](Realm&, const FunctionCallInfo& info) -> Value {
+        return Value::boolean(thisArrayBuffer(info, "resizable")->isResizable());
+    });
+    defineRealmGetter(proto, realm, "detached", "detached", [](Realm&, const FunctionCallInfo& info) -> Value {
+        return Value::boolean(thisArrayBuffer(info, "detached")->isDetached());
+    });
+
+    defineRealmMethod(proto, realm, "slice", arrayBufferSlice, 2);
+    defineRealmMethod(proto, realm, "resize", arrayBufferResize, 1);
+    defineRealmMethod(proto, realm, "transfer", [](Realm& r, const FunctionCallInfo& info) -> Value {
+        return copyAndDetach(r, info, "transfer", true);
+    }, 0);
+    defineRealmMethod(proto, realm, "transferToFixedLength", [](Realm& r, const FunctionCallInfo& info) -> Value {
+        return copyAndDetach(r, info, "transferToFixedLength", false);
+    }, 0);
+
+    defineHiddenReadOnly(proto, toStringTagKey(), makeString("ArrayBuffer"));
+    defineHidden(global, "ArrayBuffer", Value::object(constructor));
 }
 
+} // namespace
+
 // =============================================================================
-// %TypedArray%.prototype
+// Installation
 // =============================================================================
 
-Object* TypedArrayBuiltin::createTypedArrayPrototype() {
-    Object* proto = new Object();
-
-    auto accessor = [proto](const char* name, Value (*read)(TypedArrayObject*)) {
-        Runtime::PropertyDescriptor desc;
-        desc.getter = Value::object(new Function(std::string("get ") + name,
-            [name, read](const FunctionCallInfo& info) -> Value {
-                return read(thisTypedArray(info, name));
-            }, 0));
-        desc.attributes = Runtime::PropertyAttribute::Configurable;
-        proto->defineProperty(name, desc);
-    };
-    accessor("length", [](TypedArrayObject* ta) { return Value::number(static_cast<double>(ta->length())); });
-    accessor("byteLength", [](TypedArrayObject* ta) { return Value::number(static_cast<double>(ta->byteLength())); });
-    accessor("byteOffset", [](TypedArrayObject* ta) { return Value::number(static_cast<double>(ta->byteOffset())); });
-    accessor("buffer", [](TypedArrayObject* ta) { return Value::object(ta->buffer()); });
-
-    // set(source, offset?): copies an array, array-like or typed array in
-    defineMethod(proto, "set", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "set");
-        const size_t offset = toIndex(info.argument(1), "offset");
-        const Value source = info.argument(0);
-        std::vector<Value> values;
-        if (auto* src = source.isObject() ? dynamic_cast<TypedArrayObject*>(source.asObject()) : nullptr) {
-            values.reserve(src->length());
-            for (uint32_t i = 0; i < src->length(); ++i) values.push_back(src->get(i));
-        } else if (source.isObject() && !source.isString()) {
-            Object* obj = source.asObject();
-            const size_t length = obj->isArray() ? obj->length()
-                : static_cast<size_t>(std::max(0.0, runningVM("set").getMember(source, "length").toNumber()));
-            values.reserve(length);
-            for (size_t i = 0; i < length; ++i) values.push_back(obj->get(static_cast<uint32_t>(i)));
-        } else {
-            throw JSError("TypeError", "invalid_argument");
-        }
-        if (offset > ta->length() || values.size() > ta->length() - offset) {
-            throw JSError("RangeError", "offset is out of bounds");
-        }
-        for (size_t i = 0; i < values.size(); ++i) ta->set(static_cast<uint32_t>(offset + i), values[i]);
-        return Value::undefined();
-    }, 1);
-
-    defineMethod(proto, "subarray", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "subarray");
-        const size_t begin = relativeIndex(info.argument(0), ta->length(), 0);
-        const size_t end = relativeIndex(info.argument(1), ta->length(), ta->length());
-        return Value::object(ta->subarray(begin, end));
-    }, 2);
-
-    defineMethod(proto, "slice", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "slice");
-        const size_t begin = relativeIndex(info.argument(0), ta->length(), 0);
-        const size_t end = std::max(begin, relativeIndex(info.argument(1), ta->length(), ta->length()));
-        TypedArrayObject* copy = makeLike(ta, end - begin);
-        if (copy->byteLength() > 0) {  // an empty slice has no buffer to copy from or into
-            std::memcpy(copy->data(), ta->data() + begin * ta->bytesPerElement(), copy->byteLength());
-        }
-        return Value::object(copy);
-    }, 2);
-
-    defineMethod(proto, "fill", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "fill");
-        const Value value = Value::number(info.argument(0).toNumber());
-        const size_t start = relativeIndex(info.argument(1), ta->length(), 0);
-        const size_t end = relativeIndex(info.argument(2), ta->length(), ta->length());
-        for (size_t i = start; i < end; ++i) ta->set(static_cast<uint32_t>(i), value);
-        return info.thisValue();
-    }, 1);
-
-    defineMethod(proto, "indexOf", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "indexOf");
-        const Value target = info.argument(0);
-        for (size_t i = relativeIndex(info.argument(1), ta->length(), 0); i < ta->length(); ++i) {
-            if (ta->get(static_cast<uint32_t>(i)).strictEquals(target)) return Value::number(static_cast<double>(i));
-        }
-        return Value::number(-1);
-    }, 1);
-
-    defineMethod(proto, "lastIndexOf", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "lastIndexOf");
-        if (ta->length() == 0) return Value::number(-1);
-        const Value target = info.argument(0);
-        double from = info.argumentCount() > 1 ? std::trunc(info.argument(1).toNumber()) : ta->length() - 1.0;
-        if (std::isnan(from)) from = 0;
-        if (from < 0) from += static_cast<double>(ta->length());
-        from = std::min(from, ta->length() - 1.0);
-        for (double i = from; i >= 0; --i) {
-            if (ta->get(static_cast<uint32_t>(i)).strictEquals(target)) return Value::number(i);
-        }
-        return Value::number(-1);
-    }, 1);
-
-    defineMethod(proto, "includes", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "includes");
-        const Value target = info.argument(0);
-        const bool findNaN = target.isNumber() && std::isnan(target.asNumber());
-        for (size_t i = relativeIndex(info.argument(1), ta->length(), 0); i < ta->length(); ++i) {
-            const Value v = ta->get(static_cast<uint32_t>(i));
-            if (v.strictEquals(target) || (findNaN && std::isnan(v.asNumber()))) return Value::boolean(true);
-        }
-        return Value::boolean(false);
-    }, 1);
-
-    auto join = [](TypedArrayObject* ta, const std::string& separator) {
-        std::string out;
-        for (size_t i = 0; i < ta->length(); ++i) {
-            if (i) out += separator;
-            out += ta->get(static_cast<uint32_t>(i)).toString();
-        }
-        return makeString(out);
-    };
-    defineMethod(proto, "join", [join](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "join");
-        return join(ta, info.argument(0).isUndefined() ? "," : info.argument(0).toString());
-    }, 1);
-    defineMethod(proto, "toString", [join](const FunctionCallInfo& info) -> Value {
-        return join(thisTypedArray(info, "toString"), ",");
-    }, 0);
-
-    defineMethod(proto, "at", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "at");
-        double index = std::trunc(info.argument(0).toNumber());
-        if (std::isnan(index)) index = 0;
-        if (index < 0) index += static_cast<double>(ta->length());
-        if (index < 0 || index >= static_cast<double>(ta->length())) return Value::undefined();
-        return ta->get(static_cast<uint32_t>(index));
-    }, 1);
-
-    defineMethod(proto, "reverse", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "reverse");
-        const size_t n = ta->length();
-        for (size_t i = 0; i < n / 2; ++i) {
-            const Value a = ta->get(static_cast<uint32_t>(i));
-            ta->set(static_cast<uint32_t>(i), ta->get(static_cast<uint32_t>(n - 1 - i)));
-            ta->set(static_cast<uint32_t>(n - 1 - i), a);
-        }
-        return info.thisValue();
-    }, 0);
-
-    defineMethod(proto, "sort", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "sort");
-        std::vector<double> values(ta->length());
-        for (size_t i = 0; i < values.size(); ++i) values[i] = ta->get(static_cast<uint32_t>(i)).asNumber();
-        if (info.argument(0).isUndefined()) {
-            std::stable_sort(values.begin(), values.end(), defaultLess);
-        } else {
-            Runtime::Function* compare = callbackArgument(info.argument(0), "sort");
-            VM& vm = runningVM("sort");
-            std::stable_sort(values.begin(), values.end(), [&](double a, double b) {
-                const double r = vm.executeCallback(compare, Value::undefined(),
-                                                    {Value::number(a), Value::number(b)}).toNumber();
-                return r < 0;
-            });
-        }
-        for (size_t i = 0; i < values.size(); ++i) ta->set(static_cast<uint32_t>(i), Value::number(values[i]));
-        return info.thisValue();
-    }, 1);
-
-    // Callback methods: fn(value, index, array) with an optional thisArg
-    enum class Each { ForEach, Map, Filter, Every, Some, Find, FindIndex };
-    auto iterate = [proto](const char* name, Each kind) {
-        defineMethod(proto, name, [name, kind](const FunctionCallInfo& info) -> Value {
-            TypedArrayObject* ta = thisTypedArray(info, name);
-            Runtime::Function* fn = callbackArgument(info.argument(0), name);
-            VM& vm = runningVM(name);
-            const Value thisArg = info.argument(1);
-            TypedArrayObject* mapped = kind == Each::Map ? makeLike(ta, ta->length()) : nullptr;
-            std::vector<Value> kept;
-            for (size_t i = 0; i < ta->length(); ++i) {
-                const Value v = ta->get(static_cast<uint32_t>(i));
-                const Value r = vm.executeCallback(fn, thisArg, {v, Value::number(static_cast<double>(i)), info.thisValue()});
-                switch (kind) {
-                    case Each::ForEach: break;
-                    case Each::Map: mapped->set(static_cast<uint32_t>(i), r); break;
-                    case Each::Filter: if (r.toBoolean()) kept.push_back(v); break;
-                    case Each::Every: if (!r.toBoolean()) return Value::boolean(false); break;
-                    case Each::Some: if (r.toBoolean()) return Value::boolean(true); break;
-                    case Each::Find: if (r.toBoolean()) return v; break;
-                    case Each::FindIndex: if (r.toBoolean()) return Value::number(static_cast<double>(i)); break;
-                }
-            }
-            switch (kind) {
-                case Each::Map: return Value::object(mapped);
-                case Each::Filter: {
-                    TypedArrayObject* out = makeLike(ta, kept.size());
-                    for (size_t i = 0; i < kept.size(); ++i) out->set(static_cast<uint32_t>(i), kept[i]);
-                    return Value::object(out);
-                }
-                case Each::Every: return Value::boolean(true);
-                case Each::Some: return Value::boolean(false);
-                case Each::FindIndex: return Value::number(-1);
-                default: return Value::undefined();
-            }
-        }, 1);
-    };
-    iterate("forEach", Each::ForEach);
-    iterate("map", Each::Map);
-    iterate("filter", Each::Filter);
-    iterate("every", Each::Every);
-    iterate("some", Each::Some);
-    iterate("find", Each::Find);
-    iterate("findIndex", Each::FindIndex);
-
-    defineMethod(proto, "reduce", [](const FunctionCallInfo& info) -> Value {
-        TypedArrayObject* ta = thisTypedArray(info, "reduce");
-        Runtime::Function* fn = callbackArgument(info.argument(0), "reduce");
-        VM& vm = runningVM("reduce");
-        size_t i = 0;
-        Value acc;
-        if (info.argumentCount() > 1) {
-            acc = info.argument(1);
-        } else {
-            if (ta->length() == 0) throw JSError("TypeError", "Reduce of empty array with no initial value");
-            acc = ta->get(0u);
-            i = 1;
-        }
-        for (; i < ta->length(); ++i) {
-            acc = vm.executeCallback(fn, Value::undefined(),
-                {acc, ta->get(static_cast<uint32_t>(i)), Value::number(static_cast<double>(i)), info.thisValue()});
-        }
-        return acc;
-    }, 1);
-
-    // values is also Symbol.iterator
-    using IteratorKind = ArrayBuiltin::IteratorKind;
-    auto listMethod = [](const char* name, IteratorKind kind) {
-        return [name, kind](const FunctionCallInfo& info) -> Value {
-            thisTypedArray(info, name);
-            return ArrayBuiltin::createIterator(info.thisValue(), kind);
-        };
-    };
-    defineMethod(proto, "keys", listMethod("keys", IteratorKind::Keys), 0);
-    Function* values = defineMethod(proto, "values", listMethod("values", IteratorKind::Values), 0);
-    defineMethod(proto, "entries", listMethod("entries", IteratorKind::Entries), 0);
-    defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Value::object(values));
-
-    return proto;
+void TypedArrayBuiltin::install(Object* global, Object* objectPrototype, Object* arrayPrototype) {
+    auto* realm = new Realm();
+    realm->keep(realm->objectPrototype, objectPrototype);
+    installArrayBuffer(global, realm);
+    installTypedArrays(global, realm, arrayPrototype);
+    installDataView(global, realm);
+    installAtomics(global, realm);
 }
 
 } // namespace Zepra::Builtins

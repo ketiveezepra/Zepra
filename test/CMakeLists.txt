@@ -300,6 +300,74 @@ if(TARGET webcore)
     set_tests_properties(WebCoreWorkerTestsGCCheck PROPERTIES
         ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
 
+    # BroadcastChannel, Web Locks, CompressionStream, navigator.clipboard/storage/permissions/onLine,
+    # structuredClone({ transfer }): the hub, the codec, and pages and workers from script
+    add_executable(webcore_platform_apis_tests webcore_platform_apis_tests.cpp)
+    target_link_libraries(webcore_platform_apis_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_platform_apis_tests pthread)
+    endif()
+    add_test(NAME WebCorePlatformApisTests COMMAND webcore_platform_apis_tests)
+    add_test(NAME WebCorePlatformApisTestsGCVerify COMMAND webcore_platform_apis_tests)
+    set_tests_properties(WebCorePlatformApisTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    add_test(NAME WebCorePlatformApisTestsGCCheck COMMAND webcore_platform_apis_tests)
+    set_tests_properties(WebCorePlatformApisTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
+
+    # Server-sent events and beacons: the event-stream parser, EventSource, navigator.sendBeacon
+    add_executable(webcore_eventsource_tests webcore_eventsource_tests.cpp)
+    target_link_libraries(webcore_eventsource_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_eventsource_tests pthread)
+    endif()
+    add_test(NAME WebCoreEventSourceTests COMMAND webcore_eventsource_tests)
+    add_test(NAME WebCoreEventSourceTestsGCVerify COMMAND webcore_eventsource_tests)
+    set_tests_properties(WebCoreEventSourceTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    add_test(NAME WebCoreEventSourceTestsGCCheck COMMAND webcore_eventsource_tests)
+    set_tests_properties(WebCoreEventSourceTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
+
+    # crypto.subtle: the algorithms against published vectors, SubtleCrypto and CryptoKey in pages and workers
+    add_executable(webcore_webcrypto_tests webcore_webcrypto_tests.cpp)
+    target_link_libraries(webcore_webcrypto_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_webcrypto_tests pthread)
+    endif()
+    add_test(NAME WebCoreWebCryptoTests COMMAND webcore_webcrypto_tests)
+    add_test(NAME WebCoreWebCryptoTestsGCVerify COMMAND webcore_webcrypto_tests)
+    set_tests_properties(WebCoreWebCryptoTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+
+    # WebSocket: the protocol against a loopback server, the script interface in pages and workers
+    add_executable(webcore_websocket_tests webcore_websocket_tests.cpp)
+    target_link_libraries(webcore_websocket_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_websocket_tests pthread)
+    endif()
+    add_test(NAME WebCoreWebSocketTests COMMAND webcore_websocket_tests)
+    add_test(NAME WebCoreWebSocketTestsGCVerify COMMAND webcore_websocket_tests)
+    set_tests_properties(WebCoreWebSocketTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    add_test(NAME WebCoreWebSocketTestsGCCheck COMMAND webcore_websocket_tests)
+    set_tests_properties(WebCoreWebSocketTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
+
+    # indexedDB: the store, and from script keys, key paths, transactions, cursors, indexes, versions, two pages, the disk
+    add_executable(webcore_indexeddb_tests webcore_indexeddb_tests.cpp)
+    target_link_libraries(webcore_indexeddb_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_indexeddb_tests pthread)
+    endif()
+    add_test(NAME WebCoreIndexedDbTests COMMAND webcore_indexeddb_tests)
+    add_test(NAME WebCoreIndexedDbTestsGCVerify COMMAND webcore_indexeddb_tests)
+    set_tests_properties(WebCoreIndexedDbTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    add_test(NAME WebCoreIndexedDbTestsGCCheck COMMAND webcore_indexeddb_tests)
+    set_tests_properties(WebCoreIndexedDbTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
+
     # Media queries: parsing and matching, @media rules as the viewport changes, matchMedia()
     add_executable(webcore_media_query_tests webcore_media_query_tests.cpp)
     target_link_libraries(webcore_media_query_tests webcore GTest::gtest GTest::gtest_main)

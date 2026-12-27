@@ -2,37 +2,38 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file intl_bindings.cpp
- * @brief The global Intl object
+ * @brief The global Intl object (ECMA-402)
  *
  * Script-facing Intl: NumberFormat, DateTimeFormat, Collator, PluralRules,
  * ListFormat, RelativeTimeFormat, Segmenter, DisplayNames and Locale, plus
- * Intl.getCanonicalLocales / supportedValuesOf.
- *
- * There is no CLDR data in the engine. Number and date formatting follow
- * en-US patterns, with per-language separators and date-field order for the
- * common locales, which is what pages mostly rely on (thousands separators,
- * currency, compact "1.2K", "Jan 5, 2024", resolvedOptions().timeZone).
- * Locale negotiation and the simpler services reuse Runtime::Intl*.
+ * Intl.getCanonicalLocales and Intl.supportedValuesOf. This file reads and
+ * checks the options as the specification says and keeps the resolved
+ * options in the objects; the formatting itself and the locale data are in
+ * intl.cpp, intl_number.cpp, intl_datetime.cpp and intl_text.cpp. A service
+ * resolves to, and reports, only locales its tables have.
  */
 
 #include "builtins/intl_bindings.hpp"
 #include "builtins/intl.hpp"
+#include "builtins/intl_datetime.hpp"
+#include "builtins/intl_number.hpp"
+#include "builtins/intl_text.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/date.hpp"
 #include "builtins/list_iterator.hpp"
+#include "runtime/builtins_api/bigint_object.hpp"
+#include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
-#include "runtime/objects/string_utf16.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <fstream>
-#include <map>
-#include <unistd.h>
+#include <functional>
+#include <optional>
+#include <tuple>
 
 namespace Zepra::Builtins {
 
@@ -40,89 +41,312 @@ using Runtime::Array;
 using Runtime::Context;
 using Runtime::FunctionCallInfo;
 using Runtime::JSError;
+namespace Core = Zepra::IntlCore;
+using Core::Service;
 
 namespace {
 
-// ---- option reading ---------------------------------------------------------
+// ---- values --------------------------------------------------------------------
 
-Value optionValue(const Value& options, const char* name) {
-    if (!options.isObject()) return Value::undefined();
-    if (Runtime::VM* vm = Runtime::VM::current()) return vm->getMember(options, name);
-    return options.asObject()->get(name);
+Value member(const Value& object, const std::string& name) {
+    if (!object.isObject()) return Value::undefined();
+    if (Runtime::VM* vm = Runtime::VM::current()) return vm->getMember(object, name);
+    return object.asObject()->get(name);
 }
 
-std::string stringOption(const Value& options, const char* name, const std::string& fallback = "") {
-    Value v = optionValue(options, name);
-    return v.isUndefined() ? fallback : v.toString();
-}
-
-int intOption(const Value& options, const char* name, int fallback, int lo, int hi) {
-    Value v = optionValue(options, name);
-    if (v.isUndefined()) return fallback;
-    double d = v.toNumber();
-    if (std::isnan(d) || d < lo || d > hi) throw JSError("RangeError", std::string(name) + " value is out of range.");
-    return static_cast<int>(std::floor(d));
-}
-
-std::vector<std::string> localeList(const Value& locales) {
-    std::vector<std::string> out;
-    if (locales.isUndefined()) return out;
-    if (locales.isString()) {
-        out.push_back(locales.toString());
-    } else if (locales.isObject()) {
-        if (auto* locale = dynamic_cast<Runtime::IntlLocale*>(locales.asObject())) {
-            out.push_back(locale->toString());
-        } else if (auto* array = dynamic_cast<Array*>(locales.asObject())) {
-            for (size_t i = 0; i < array->length(); ++i) out.push_back(array->at(i).toString());
-        }
+// ToString; an object is asked through its own toString
+std::string stringOf(const Value& v) {
+    if (v.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a string");
+    if (v.isObject() && !v.isBigInt()) {
+        if (Runtime::VM* vm = Runtime::VM::current()) return vm->toPrimitiveValue(v, true).toString();
     }
-    return Runtime::Locale::getCanonicalLocales(out);
+    return v.toString();
 }
 
-// The locale a service uses: the first requested one the engine knows
-// (by language), else the default
-std::string resolveLocale(const Value& locales) {
-    std::vector<std::string> requested = localeList(locales);
-    if (requested.empty()) {
-        std::string def = Runtime::IntlUtils::defaultLocale();
-        if (def.empty() || def == "C" || def == "POSIX" || def == "C-UTF-8") def = "en-US";
-        return def;
+Value primitiveNumeric(const Value& v) {
+    if (v.isObject() && !v.isBigInt()) {
+        if (Runtime::VM* vm = Runtime::VM::current()) return vm->toPrimitiveValue(v, false);
     }
-    for (const auto& tag : requested) {
-        Runtime::Locale locale = Runtime::Locale::parse(tag);
-        for (const auto& known : Runtime::IntlUtils::availableLocales()) {
-            if (Runtime::Locale::parse(known).language == locale.language) return tag;
-        }
-    }
-    return "en-US";
+    return v;
 }
 
-std::string languageOf(const std::string& tag) { return Runtime::Locale::parse(tag).language; }
+// ToNumber
+double numberOf(const Value& v) {
+    const Value primitive = primitiveNumeric(v);
+    if (primitive.isBigInt()) throw JSError("TypeError", "Cannot convert a BigInt value to a number");
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a number");
+    return primitive.toNumber();
+}
+
+// ToIntlMathematicalValue: a BigInt or a decimal string keeps all its digits
+Core::Decimal decimalOf(const Value& v) {
+    const Value primitive = primitiveNumeric(v);
+    Core::Decimal d;
+    if (primitive.isBigInt()) {
+        if (Core::Decimal::fromString(primitive.asBigInt()->toString(10), d)) return d;
+    } else if (primitive.isString()) {
+        if (Core::Decimal::fromString(primitive.toString(), d)) return d;
+    }
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a number");
+    return Core::Decimal::fromDouble(primitive.toNumber());
+}
 
 Value makeArray(const std::vector<std::string>& items) {
     std::vector<Value> values;
+    values.reserve(items.size());
     for (const auto& s : items) values.push_back(makeString(s));
-    return Value::object(Runtime::collectable(new Array(std::move(values))));
+    return Value::object(new Array(std::move(values)));
 }
 
-Value partsArray(const std::vector<std::pair<std::string, std::string>>& parts) {
+Value partsArray(const std::vector<Core::Part>& parts) {
     std::vector<Value> values;
     for (const auto& [type, value] : parts) {
-        auto* part = Runtime::collectable(new Object());
+        auto* part = new Object();
         part->set("type", makeString(type));
         part->set("value", makeString(value));
         values.push_back(Value::object(part));
     }
-    return Value::object(Runtime::collectable(new Array(std::move(values))));
+    return Value::object(new Array(std::move(values)));
 }
 
-// A function bound to `self`, as the spec's format/compare getters return
-Value boundMethod(Object* self, const std::string& name,
-                  std::function<Value(Object*, const FunctionCallInfo&)> body, size_t arity) {
-    // Made for one object at run time: freed with it
-    return Value::object(Zepra::Runtime::retaining(Runtime::collectable(new Runtime::Function(name,
-        [self, body](const FunctionCallInfo& info) -> Value { return body(self, info); }, arity)), self));
+Value rangePartsArray(const std::vector<Core::RangePart>& parts) {
+    std::vector<Value> values;
+    for (const Core::RangePart& p : parts) {
+        auto* part = new Object();
+        part->set("type", makeString(p.type));
+        part->set("value", makeString(p.value));
+        part->set("source", makeString(p.source));
+        values.push_back(Value::object(part));
+    }
+    return Value::object(new Array(std::move(values)));
 }
+
+template <typename Parts>
+std::string joinParts(const Parts& parts) {
+    std::string out;
+    for (const auto& p : parts) out += std::get<1>(p);
+    return out;
+}
+
+std::string joinRange(const std::vector<Core::RangePart>& parts) {
+    std::string out;
+    for (const Core::RangePart& p : parts) out += p.value;
+    return out;
+}
+
+void defineGetter(Object* target, const std::string& name, Runtime::BuiltinFn fn) {
+    Runtime::PropertyDescriptor desc;
+    desc.accessor = true;
+    desc.getter = Value::object(new Function("get " + name, std::move(fn), 0));
+    desc.attributes = Runtime::PropertyAttribute::Configurable;
+    target->defineProperty(name, desc);
+}
+
+// ---- options (ECMA-402 9.2) -------------------------------------------------------
+
+// GetOptionsObject / CoerceOptionsToObject: undefined and primitives have no options
+Value optionsObject(const Value& options) {
+    if (options.isNull()) throw JSError("TypeError", "Cannot convert null to an object");
+    return options.isObject() && !options.isBigInt() ? options : Value::undefined();
+}
+
+bool isOneOf(const std::string& value, const char* list) {
+    const std::vector<std::string> items = Core::splitList(list);
+    return std::find(items.begin(), items.end(), value) != items.end();
+}
+
+// GetOption for strings: `allowed` is "a|b|c", or null for any string
+std::string stringOption(const Value& options, const char* name, const char* allowed, const std::string& fallback) {
+    const Value v = member(options, name);
+    if (v.isUndefined()) return fallback;
+    const std::string text = stringOf(v);
+    if (allowed && !isOneOf(text, allowed)) {
+        throw JSError("RangeError", "Value " + text + " out of range for Intl option \"" + name + "\"");
+    }
+    return text;
+}
+
+// GetOption for booleans: -1 when absent
+int booleanOption(const Value& options, const char* name) {
+    const Value v = member(options, name);
+    return v.isUndefined() ? -1 : v.toBoolean() ? 1 : 0;
+}
+
+// DefaultNumberOption
+int numberOption(const Value& v, const char* name, int minimum, int maximum, int fallback) {
+    if (v.isUndefined()) return fallback;
+    const double d = numberOf(v);
+    if (std::isnan(d) || d < minimum || d > maximum) {
+        throw JSError("RangeError", std::string(name) + " value is out of range.");
+    }
+    return static_cast<int>(std::floor(d));
+}
+
+// A value of a Unicode extension keyword: groups of three to eight letters or digits
+bool isKeywordType(const std::string& text) {
+    size_t run = 0;
+    for (char c : text) {
+        if (c == '-') {
+            if (run < 3) return false;
+            run = 0;
+            continue;
+        }
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum || ++run > 8) return false;
+    }
+    return run >= 3;
+}
+
+class LocaleObject : public Object {
+public:
+    Core::LocaleId id;
+};
+
+std::string canonicalTag(const std::string& tag) {
+    Core::LocaleId id;
+    if (!Core::parseLocale(tag, id)) throw JSError("RangeError", "Incorrect locale information provided");
+    return id.toString();
+}
+
+// CanonicalizeLocaleList
+std::vector<std::string> localeList(const Value& locales) {
+    std::vector<std::string> out;
+    auto add = [&out](const Value& item) {
+        std::string tag;
+        if (item.isString()) {
+            tag = canonicalTag(item.toString());
+        } else if (item.isObject() && !item.isBigInt()) {
+            if (auto* locale = dynamic_cast<LocaleObject*>(item.asObject())) tag = locale->id.toString();
+            else tag = canonicalTag(stringOf(item));
+        } else {
+            throw JSError("TypeError", "A locale must be a string or an object");
+        }
+        if (std::find(out.begin(), out.end(), tag) == out.end()) out.push_back(tag);
+    };
+    if (locales.isUndefined()) return out;
+    if (locales.isNull()) throw JSError("TypeError", "Cannot convert null to an object");
+    if (locales.isString() || (locales.isObject() && dynamic_cast<LocaleObject*>(locales.asObject()))) {
+        add(locales);
+        return out;
+    }
+    if (!locales.isObject() || locales.isBigInt()) return out;   // a number or boolean has no elements
+    if (auto* array = dynamic_cast<Array*>(locales.asObject())) {
+        for (size_t i = 0; i < array->length(); ++i) add(array->at(i));
+        return out;
+    }
+    const Value length = member(locales, "length");
+    const double n = length.isUndefined() ? 0 : numberOf(length);
+    for (double i = 0; i < n && i < 4294967295.0; ++i) {
+        const Value item = member(locales, std::to_string(static_cast<unsigned long long>(i)));
+        if (!item.isUndefined()) add(item);
+    }
+    return out;
+}
+
+// base + "-u-key-value..." for the keywords the locale itself asked for and got
+std::string withKeywords(const std::string& base, std::vector<std::pair<std::string, std::string>> keywords) {
+    if (keywords.empty()) return base;
+    std::sort(keywords.begin(), keywords.end());
+    std::string out = base + "-u";
+    for (const auto& [key, value] : keywords) {
+        out += "-" + key;
+        if (!value.empty() && value != "true") out += "-" + value;
+    }
+    return out;
+}
+
+void checkLocaleMatcher(const Value& options) { stringOption(options, "localeMatcher", "lookup|best fit", "best fit"); }
+
+// The numbering system: the option, else the locale's -u-nu-, else the locale's default.
+// `keywords` gets nu when the locale's own request is the one that is used.
+std::string resolveNumberingSystem(const Value& options, const Core::ResolvedLocale& resolved,
+                                   const std::string& fallback,
+                                   std::vector<std::pair<std::string, std::string>>& keywords) {
+    const Value option = member(options, "numberingSystem");
+    std::string requested;
+    if (!option.isUndefined()) {
+        requested = stringOf(option);
+        if (!isKeywordType(requested)) throw JSError("RangeError", "Invalid numberingSystem: " + requested);
+        std::transform(requested.begin(), requested.end(), requested.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    }
+    const std::string* extension = resolved.requested.keyword("nu");
+    const bool extensionKnown = extension && Core::isNumberingSystem(*extension);
+    if (!requested.empty() && Core::isNumberingSystem(requested)) {
+        if (extensionKnown && *extension == requested) keywords.emplace_back("nu", requested);
+        return requested;
+    }
+    if (extensionKnown) {
+        keywords.emplace_back("nu", *extension);
+        return *extension;
+    }
+    return fallback;
+}
+
+// ---- Intl objects ---------------------------------------------------------------------
+
+// An Intl object whose format or compare getter hands out one bound function
+class BoundHolder : public Object {
+public:
+    Value bound() const { return bound_.empty() ? Value::undefined() : bound_[0]; }
+    void setBound(const Value& fn) {
+        bound_.assign(1, fn);
+        gcWrite(fn);
+    }
+    void trace(Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.values(bound_);
+    }
+
+private:
+    std::vector<Value> bound_;
+};
+
+class NumberFormatObject : public BoundHolder {
+public:
+    Core::NumberOptions options;
+    std::string locale;
+};
+
+class DateTimeFormatObject : public BoundHolder {
+public:
+    Core::DateTimeFormatter formatter;
+    std::string locale;
+};
+
+class CollatorObject : public BoundHolder {
+public:
+    Core::CollatorOptions options;
+    std::string locale;
+};
+
+class PluralRulesObject : public Object {
+public:
+    Core::NumberOptions digits;
+    std::string locale;
+    bool ordinal = false;
+};
+
+class ListFormatObject : public Object {
+public:
+    Core::ListOptions options;
+};
+
+class RelativeTimeFormatObject : public Object {
+public:
+    Core::RelativeTimeOptions options;
+};
+
+class SegmenterObject : public Object {
+public:
+    std::string locale;
+    std::string granularity = "grapheme";
+};
+
+class DisplayNamesObject : public Object {
+public:
+    std::string locale, type, style = "long", fallback = "code", languageDisplay = "dialect";
+};
 
 template <typename T>
 T* thisAs(const FunctionCallInfo& info, const char* what) {
@@ -131,496 +355,923 @@ T* thisAs(const FunctionCallInfo& info, const char* what) {
     return object;
 }
 
-// ---- number formatting -------------------------------------------------------
-
-struct Separators {
-    std::string group = ",";
-    std::string decimal = ".";
-};
-
-Separators separatorsFor(const std::string& language) {
-    static const std::map<std::string, Separators> table = {
-        {"de", {".", ","}}, {"es", {".", ","}}, {"it", {".", ","}}, {"nl", {".", ","}},
-        {"pt", {".", ","}}, {"id", {".", ","}}, {"tr", {".", ","}}, {"da", {".", ","}},
-        {"fr", {" ", ","}}, {"ru", {" ", ","}}, {"pl", {" ", ","}},
-        {"sv", {" ", ","}}, {"nb", {" ", ","}}, {"fi", {" ", ","}},
-        {"cs", {" ", ","}}, {"uk", {" ", ","}},
-    };
-    auto it = table.find(language);
-    return it != table.end() ? it->second : Separators{};
+// An accessor on `proto` that returns a function bound to the object, the same one each time
+template <typename T>
+void defineBoundGetter(Object* proto, const char* name, size_t arity,
+                       std::function<Value(T*, const FunctionCallInfo&)> body) {
+    defineGetter(proto, name, [name, arity, body](const FunctionCallInfo& info) -> Value {
+        T* self = thisAs<T>(info, name);
+        if (self->bound().isUndefined()) {
+            auto* fn = Runtime::retaining(new Function("", [self, body](const FunctionCallInfo& call) -> Value {
+                return body(self, call);
+            }, arity), self);
+            self->setBound(Value::object(fn));
+        }
+        return self->bound();
+    });
 }
 
-class NumberFormat : public Object {
-public:
-    std::string locale;
-    std::string style = "decimal";
-    std::string currency, currencyDisplay = "symbol", unit, unitDisplay = "short";
-    std::string notation = "standard", compactDisplay = "short", signDisplay = "auto";
-    std::string useGrouping = "auto";
-    int minimumIntegerDigits = 1;
-    int minimumFractionDigits = 0, maximumFractionDigits = 3;
-    int minimumSignificantDigits = 0, maximumSignificantDigits = 0;  // 0: not used
-    Separators separators;
+// ---- NumberFormat -------------------------------------------------------------------------
 
-    NumberFormat() : Object(Runtime::ObjectType::Ordinary) {}
+// SetNumberFormatDigitOptions
+void readDigitOptions(const Value& options, Core::NumberOptions& o, int minFractionDefault, int maxFractionDefault) {
+    o.minimumIntegerDigits = numberOption(member(options, "minimumIntegerDigits"), "minimumIntegerDigits", 1, 21, 1);
+    const Value minFraction = member(options, "minimumFractionDigits");
+    const Value maxFraction = member(options, "maximumFractionDigits");
+    const Value minSignificant = member(options, "minimumSignificantDigits");
+    const Value maxSignificant = member(options, "maximumSignificantDigits");
+    o.roundingIncrement = numberOption(member(options, "roundingIncrement"), "roundingIncrement", 1, 5000, 1);
+    static const int increments[] = {1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000};
+    if (std::find(std::begin(increments), std::end(increments), o.roundingIncrement) == std::end(increments)) {
+        throw JSError("RangeError", "roundingIncrement value is out of range.");
+    }
+    o.roundingMode = stringOption(options, "roundingMode",
+                                  "ceil|floor|expand|trunc|halfCeil|halfFloor|halfExpand|halfTrunc|halfEven", "halfExpand");
+    const std::string priority = stringOption(options, "roundingPriority", "auto|morePrecision|lessPrecision", "auto");
+    o.trailingZeroDisplay = stringOption(options, "trailingZeroDisplay", "auto|stripIfInteger", "auto");
+    if (o.roundingIncrement != 1) maxFractionDefault = minFractionDefault;
 
-    // Digits of |value| rounded per the options: integer and fraction parts
-    void digits(double value, std::string& integer, std::string& fraction) const {
-        char buf[512];
-        if (maximumSignificantDigits > 0) {
-            std::snprintf(buf, sizeof(buf), "%.*e", maximumSignificantDigits - 1, value);
-            double rounded = std::strtod(buf, nullptr);
-            int exponent = rounded == 0 ? 0 : static_cast<int>(std::floor(std::log10(rounded)));
-            int fractionDigits = std::max(0, maximumSignificantDigits - 1 - exponent);
-            std::snprintf(buf, sizeof(buf), "%.*f", fractionDigits, rounded);
-            split(buf, integer, fraction);
-            const int minFraction = std::max(0, minimumSignificantDigits - 1 - exponent);
-            trimFraction(fraction, minFraction);
+    const bool hasSignificant = !minSignificant.isUndefined() || !maxSignificant.isUndefined();
+    const bool hasFraction = !minFraction.isUndefined() || !maxFraction.isUndefined();
+    bool needSignificant = true, needFraction = true;
+    if (priority == "auto") {
+        needSignificant = hasSignificant;
+        if (needSignificant || (!hasFraction && o.notation == "compact")) needFraction = false;
+    }
+    if (needSignificant) {
+        if (hasSignificant) {
+            o.minimumSignificantDigits = numberOption(minSignificant, "minimumSignificantDigits", 1, 21, 1);
+            o.maximumSignificantDigits = numberOption(maxSignificant, "maximumSignificantDigits",
+                                                      o.minimumSignificantDigits, 21, 21);
         } else {
-            std::snprintf(buf, sizeof(buf), "%.*f", maximumFractionDigits, value);
-            split(buf, integer, fraction);
-            trimFraction(fraction, minimumFractionDigits);
-        }
-        while (static_cast<int>(integer.size()) < minimumIntegerDigits) integer = "0" + integer;
-    }
-
-    static void split(const char* text, std::string& integer, std::string& fraction) {
-        std::string s(text);
-        size_t dot = s.find('.');
-        integer = s.substr(0, dot);
-        fraction = dot == std::string::npos ? "" : s.substr(dot + 1);
-    }
-
-    static void trimFraction(std::string& fraction, int minimum) {
-        while (static_cast<int>(fraction.size()) > minimum && !fraction.empty() && fraction.back() == '0') {
-            fraction.pop_back();
+            o.minimumSignificantDigits = 1;
+            o.maximumSignificantDigits = 21;
         }
     }
-
-    std::string grouped(const std::string& integer) const {
-        if (useGrouping == "false" || (useGrouping == "min2" && integer.size() < 5)) return integer;
-        // Spanish and Polish leave four-digit numbers ungrouped
-        if ((languageOf(locale) == "es" || languageOf(locale) == "pl") && integer.size() <= 4) return integer;
-        std::string out;
-        int count = 0;
-        for (size_t i = integer.size(); i-- > 0;) {
-            if (count && count % 3 == 0) out.insert(0, separators.group);
-            out.insert(out.begin(), integer[i]);
-            ++count;
-        }
-        return out;
-    }
-
-    std::string currencySymbol() const {
-        if (currencyDisplay == "code") return currency;
-        if (currencyDisplay == "name") return Runtime::IntlUtils::getCurrencyInfo(currency).name;
-        const auto& info = Runtime::IntlUtils::getCurrencyInfo(currency);
-        std::string symbol = currencyDisplay == "narrowSymbol" ? info.narrowSymbol : info.symbol;
-        return symbol.empty() ? currency : symbol;
-    }
-
-    std::vector<std::pair<std::string, std::string>> parts(double value) const {
-        std::vector<std::pair<std::string, std::string>> out;
-        const bool negative = std::signbit(value) && !(value == 0 && signDisplay == "auto");
-        double magnitude = std::fabs(value);
-        if (style == "percent") magnitude *= 100;
-
-        std::string suffix;
-        if (notation == "compact" && std::isfinite(magnitude)) {
-            static const struct { double scale; const char* shortName; const char* longName; } steps[] = {
-                {1e12, "T", " trillion"}, {1e9, "B", " billion"}, {1e6, "M", " million"}, {1e3, "K", " thousand"}};
-            for (const auto& step : steps) {
-                if (magnitude >= step.scale) {
-                    magnitude /= step.scale;
-                    suffix = compactDisplay == "long" ? step.longName : step.shortName;
-                    break;
-                }
-            }
-        }
-
-        const bool showSign = signDisplay == "always" || (signDisplay == "exceptZero" && value != 0);
-        if (negative && signDisplay != "never") out.push_back({"minusSign", "-"});
-        else if (showSign && !negative) out.push_back({"plusSign", "+"});
-
-        const bool currencyFirst = style == "currency" && separators.decimal == ".";
-        if (currencyFirst) out.push_back({"currency", currencySymbol()});
-
-        if (std::isnan(value)) {
-            out.push_back({"nan", "NaN"});
-        } else if (std::isinf(value)) {
-            out.push_back({"infinity", "∞"});
-        } else {
-            std::string integer, fraction;
-            digits(magnitude, integer, fraction);
-            out.push_back({"integer", grouped(integer)});
-            if (!fraction.empty()) {
-                out.push_back({"decimal", separators.decimal});
-                out.push_back({"fraction", fraction});
-            }
-        }
-        if (!suffix.empty()) out.push_back({"compact", suffix});
-        if (style == "percent") out.push_back({"percentSign", "%"});
-        if (style == "currency" && !currencyFirst) {
-            out.push_back({"literal", " "});
-            out.push_back({"currency", currencySymbol()});
-        }
-        if (style == "unit") {
-            const auto& info = Runtime::IntlUtils::getUnitInfo(unit);
-            std::string name = unitDisplay == "long" ? info.longName : unitDisplay == "narrow" ? info.narrowName : info.shortName;
-            if (name.empty()) name = unit;
-            if (unitDisplay != "narrow") out.push_back({"literal", " "});
-            out.push_back({"unit", name});
-        }
-        return out;
-    }
-
-    std::string format(double value) const {
-        std::string out;
-        for (const auto& part : parts(value)) out += part.second;
-        return out;
-    }
-};
-
-double numberArgument(const Value& v) {
-    if (v.isObject()) {
-        if (Runtime::VM* vm = Runtime::VM::current()) return vm->toPrimitiveValue(v, false).toNumber();
-    }
-    return v.toNumber();
-}
-
-Value makeNumberFormat(const Value& locales, const Value& options) {
-    auto* nf = Runtime::collectable(new NumberFormat());
-    nf->locale = resolveLocale(locales);
-    nf->separators = separatorsFor(languageOf(nf->locale));
-    nf->style = stringOption(options, "style", "decimal");
-    nf->currency = stringOption(options, "currency");
-    std::transform(nf->currency.begin(), nf->currency.end(), nf->currency.begin(), ::toupper);
-    if (nf->style == "currency" && nf->currency.empty()) throw JSError("TypeError", "Currency code is required with currency style.");
-    nf->currencyDisplay = stringOption(options, "currencyDisplay", "symbol");
-    nf->unit = stringOption(options, "unit");
-    nf->unitDisplay = stringOption(options, "unitDisplay", "short");
-    nf->notation = stringOption(options, "notation", "standard");
-    nf->compactDisplay = stringOption(options, "compactDisplay", "short");
-    nf->signDisplay = stringOption(options, "signDisplay", "auto");
-    Value grouping = optionValue(options, "useGrouping");
-    nf->useGrouping = grouping.isUndefined() ? (nf->notation == "compact" ? "min2" : "auto")
-                    : grouping.isBoolean() ? (grouping.asBoolean() ? "always" : "false") : grouping.toString();
-    nf->minimumIntegerDigits = intOption(options, "minimumIntegerDigits", 1, 1, 21);
-    const int defaultMin = nf->style == "currency" ? 2 : 0;
-    const int defaultMax = nf->style == "currency" ? 2 : nf->style == "percent" ? 0 : 3;
-    nf->minimumFractionDigits = intOption(options, "minimumFractionDigits", defaultMin, 0, 100);
-    nf->maximumFractionDigits = intOption(options, "maximumFractionDigits",
-                                          std::max(nf->minimumFractionDigits, defaultMax), 0, 100);
-    if (nf->maximumFractionDigits < nf->minimumFractionDigits) {
-        if (optionValue(options, "maximumFractionDigits").isUndefined()) nf->maximumFractionDigits = nf->minimumFractionDigits;
-        else throw JSError("RangeError", "maximumFractionDigits value is out of range.");
-    }
-    if (!optionValue(options, "maximumSignificantDigits").isUndefined() ||
-        !optionValue(options, "minimumSignificantDigits").isUndefined()) {
-        nf->minimumSignificantDigits = intOption(options, "minimumSignificantDigits", 1, 1, 21);
-        nf->maximumSignificantDigits = intOption(options, "maximumSignificantDigits", 21, nf->minimumSignificantDigits, 21);
-    } else if (nf->notation == "compact" && optionValue(options, "maximumFractionDigits").isUndefined()) {
-        // compact rounds to 2 significant digits for small mantissas ("1.2K", "12K", "123K")
-        nf->minimumSignificantDigits = 1;
-        nf->maximumSignificantDigits = 2;
-    }
-
-    nf->set("format", boundMethod(nf, "format", [](Object* self, const FunctionCallInfo& info) {
-        return makeString(static_cast<NumberFormat*>(self)->format(numberArgument(info.argument(0))));
-    }, 1));
-    return Value::object(nf);
-}
-
-Value numberFormatResolvedOptions(NumberFormat* nf) {
-    auto* o = Runtime::collectable(new Object());
-    o->set("locale", makeString(nf->locale));
-    o->set("numberingSystem", makeString("latn"));
-    o->set("style", makeString(nf->style));
-    if (nf->style == "currency") {
-        o->set("currency", makeString(nf->currency));
-        o->set("currencyDisplay", makeString(nf->currencyDisplay));
-    }
-    if (nf->style == "unit") {
-        o->set("unit", makeString(nf->unit));
-        o->set("unitDisplay", makeString(nf->unitDisplay));
-    }
-    o->set("minimumIntegerDigits", Value::number(nf->minimumIntegerDigits));
-    o->set("minimumFractionDigits", Value::number(nf->minimumFractionDigits));
-    o->set("maximumFractionDigits", Value::number(nf->maximumFractionDigits));
-    if (nf->maximumSignificantDigits > 0) {
-        o->set("minimumSignificantDigits", Value::number(nf->minimumSignificantDigits));
-        o->set("maximumSignificantDigits", Value::number(nf->maximumSignificantDigits));
-    }
-    o->set("useGrouping", nf->useGrouping == "false" ? Value::boolean(false) : makeString(nf->useGrouping));
-    o->set("notation", makeString(nf->notation));
-    if (nf->notation == "compact") o->set("compactDisplay", makeString(nf->compactDisplay));
-    o->set("signDisplay", makeString(nf->signDisplay));
-    return Value::object(o);
-}
-
-// ---- date formatting ------------------------------------------------------------
-
-// The host's IANA zone name ("Europe/Berlin"), from TZ or /etc/localtime
-std::string hostTimeZone() {
-    static std::string cached = [] {
-        if (const char* tz = std::getenv("TZ")) {
-            std::string s = tz;
-            if (!s.empty() && s[0] == ':') s = s.substr(1);
-            if (s.find('/') != std::string::npos && s[0] != '/') return s;
-            if (s == "UTC" || s == "GMT") return std::string("UTC");
-        }
-#ifndef _WIN32
-        char buf[512];
-        ssize_t n = readlink("/etc/localtime", buf, sizeof(buf) - 1);
-        if (n > 0) {
-            std::string link(buf, static_cast<size_t>(n));
-            size_t at = link.find("zoneinfo/");
-            if (at != std::string::npos) return link.substr(at + 9);
-        }
-        std::ifstream tzfile("/etc/timezone");
-        std::string line;
-        if (tzfile && std::getline(tzfile, line) && !line.empty()) return line;
-#endif
-        return std::string("UTC");
-    }();
-    return cached;
-}
-
-bool isUtcZone(const std::string& zone) {
-    return zone == "UTC" || zone == "Etc/UTC" || zone == "GMT" || zone == "Etc/GMT" || zone == "Z" ||
-           zone == "Etc/Universal" || zone == "Universal" || zone == "Zulu";
-}
-
-const char* const kMonthLong[] = {"January", "February", "March", "April", "May", "June", "July",
-                                  "August", "September", "October", "November", "December"};
-const char* const kMonthShort[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-const char* const kDayLong[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-const char* const kDayShort[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-
-class DateTimeFormat : public Object {
-public:
-    std::string locale, timeZone, calendar = "gregory";
-    std::string weekday, era, year, month, day, hour, minute, second, timeZoneName;
-    std::string dateStyle, timeStyle, hourCycle;
-    int fractionalSecondDigits = 0;
-    bool utc = false;
-
-    DateTimeFormat() : Object(Runtime::ObjectType::Ordinary) {}
-
-    struct Fields { int year, month, day, weekday, hour, minute, second, ms; double offsetMinutes; };
-
-    Fields fieldsAt(double t) const {
-        DateObject d(t);
-        if (utc) {
-            return {d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(), d.getUTCHours(),
-                    d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds(), 0};
-        }
-        return {d.getFullYear(), d.getMonth(), d.getDate(), d.getDay(), d.getHours(), d.getMinutes(),
-                d.getSeconds(), d.getMilliseconds(), -static_cast<double>(d.getTimezoneOffset())};
-    }
-
-    static std::string two(int v) { char b[8]; std::snprintf(b, sizeof(b), "%02d", v); return b; }
-
-    std::vector<std::pair<std::string, std::string>> parts(double t) const {
-        std::vector<std::pair<std::string, std::string>> out;
-        if (std::isnan(t)) throw JSError("RangeError", "Invalid time value");
-        const Fields f = fieldsAt(t);
-        const std::string lang = languageOf(locale);
-        const bool usOrder = lang == "en" && Runtime::Locale::parse(locale).region != "GB" &&
-                             Runtime::Locale::parse(locale).region != "AU" && Runtime::Locale::parse(locale).region != "IN";
-        const bool ymd = lang == "ja" || lang == "zh" || lang == "ko" || lang == "sv" || lang == "hu" || lang == "lt";
-        const char* numericSep = (lang == "de" || lang == "ru" || lang == "pl" || lang == "fi" || lang == "cs" ||
-                                  lang == "nb" || lang == "tr" || lang == "uk") ? "." : (ymd && lang == "sv") ? "-" : "/";
-
-        std::string y = year, mo = month, d = day, wd = weekday, h = hour, mi = minute, s = second;
-        if (!dateStyle.empty()) {
-            if (dateStyle == "full") { wd = "long"; y = "numeric"; mo = "long"; d = "numeric"; }
-            else if (dateStyle == "long") { y = "numeric"; mo = "long"; d = "numeric"; }
-            else if (dateStyle == "medium") { y = "numeric"; mo = "short"; d = "numeric"; }
-            else { y = "2-digit"; mo = "numeric"; d = "numeric"; }
-        }
-        if (!timeStyle.empty()) {
-            h = "numeric"; mi = "2-digit";
-            if (timeStyle != "short") s = "2-digit";
-        }
-        if (dateStyle.empty() && timeStyle.empty() && y.empty() && mo.empty() && d.empty() && wd.empty() &&
-            h.empty() && mi.empty() && s.empty()) {
-            y = "numeric"; mo = "numeric"; d = "numeric";
-        }
-
-        auto lit = [&](const std::string& text) { out.push_back({"literal", text}); };
-        const bool hasDate = !y.empty() || !mo.empty() || !d.empty();
-        const bool textMonth = mo == "long" || mo == "short" || mo == "narrow";
-
-        if (!wd.empty()) {
-            out.push_back({"weekday", wd == "long" ? kDayLong[f.weekday] : wd == "narrow"
-                                     ? std::string(1, kDayLong[f.weekday][0]) : kDayShort[f.weekday]});
-            if (hasDate) lit(", ");
-        }
-        auto yearText = [&]() { return y == "2-digit" ? two(((f.year % 100) + 100) % 100) : std::to_string(f.year); };
-        auto dayText = [&]() { return d == "2-digit" ? two(f.day) : std::to_string(f.day); };
-        if (hasDate) {
-            if (textMonth) {
-                std::string name = mo == "long" ? kMonthLong[f.month] : mo == "narrow"
-                                 ? std::string(1, kMonthLong[f.month][0]) : kMonthShort[f.month];
-                if (usOrder || ymd) {
-                    out.push_back({"month", name});
-                    if (!d.empty()) { lit(" "); out.push_back({"day", dayText()}); }
-                    if (!y.empty()) { lit(d.empty() ? " " : ", "); out.push_back({"year", yearText()}); }
-                } else {
-                    if (!d.empty()) { out.push_back({"day", dayText()}); lit(lang == "de" ? ". " : " "); }
-                    out.push_back({"month", name});
-                    if (!y.empty()) { lit(" "); out.push_back({"year", yearText()}); }
-                }
+    if (needFraction) {
+        if (hasFraction) {
+            const int min = numberOption(minFraction, "minimumFractionDigits", 0, 100, -1);
+            const int max = numberOption(maxFraction, "maximumFractionDigits", 0, 100, -1);
+            if (min < 0) {
+                o.maximumFractionDigits = max;
+                o.minimumFractionDigits = std::min(minFractionDefault, max);
+            } else if (max < 0) {
+                o.minimumFractionDigits = min;
+                o.maximumFractionDigits = std::max(maxFractionDefault, min);
             } else {
-                std::string m = mo == "2-digit" ? two(f.month + 1) : std::to_string(f.month + 1);
-                std::vector<std::pair<std::string, std::string>> fields;
-                if (ymd) {
-                    if (!y.empty()) fields.push_back({"year", yearText()});
-                    if (!mo.empty()) fields.push_back({"month", lang == "sv" ? two(f.month + 1) : m});
-                    if (!d.empty()) fields.push_back({"day", lang == "sv" ? two(f.day) : dayText()});
-                } else if (usOrder) {
-                    if (!mo.empty()) fields.push_back({"month", m});
-                    if (!d.empty()) fields.push_back({"day", dayText()});
-                    if (!y.empty()) fields.push_back({"year", yearText()});
-                } else {
-                    const bool pad = lang == "en" || lang == "fr" || lang == "es" || lang == "it" || lang == "pt" || lang == "ru";
-                    if (!d.empty()) fields.push_back({"day", pad && d == "numeric" ? two(f.day) : dayText()});
-                    if (!mo.empty()) fields.push_back({"month", pad && mo == "numeric" ? two(f.month + 1) : m});
-                    if (!y.empty()) fields.push_back({"year", yearText()});
-                }
-                for (size_t i = 0; i < fields.size(); ++i) {
-                    if (i) lit(numericSep);
-                    out.push_back(fields[i]);
-                }
+                if (min > max) throw JSError("RangeError", "maximumFractionDigits value is out of range.");
+                o.minimumFractionDigits = min;
+                o.maximumFractionDigits = max;
             }
+        } else {
+            o.minimumFractionDigits = minFractionDefault;
+            o.maximumFractionDigits = maxFractionDefault;
         }
-        if (!h.empty() || !mi.empty() || !s.empty()) {
-            if (hasDate || !wd.empty()) lit(usOrder && !dateStyle.empty() && (dateStyle == "full" || dateStyle == "long") ? " at " : ", ");
-            bool twelve = hourCycle.empty() ? (lang == "en" && usOrder) || lang == "hi" || lang == "ar" || lang == "ko"
-                                            : (hourCycle == "h12" || hourCycle == "h11");
-            int hourValue = f.hour;
-            if (twelve) hourValue = f.hour % 12 == 0 ? 12 : f.hour % 12;
-            if (!h.empty()) {
-                out.push_back({"hour", (h == "2-digit" || !twelve) ? two(hourValue) : std::to_string(hourValue)});
-            }
-            if (!mi.empty()) {
-                if (!h.empty()) lit(":");
-                out.push_back({"minute", two(f.minute)});
-            }
-            if (!s.empty()) {
-                if (!h.empty() || !mi.empty()) lit(":");
-                out.push_back({"second", two(f.second)});
-                if (fractionalSecondDigits > 0) {
-                    lit(".");
-                    char b[8];
-                    std::snprintf(b, sizeof(b), "%03d", f.ms);
-                    out.push_back({"fractionalSecond", std::string(b, static_cast<size_t>(fractionalSecondDigits))});
-                }
-            }
-            if (twelve && !h.empty()) {
-                lit(" ");
-                out.push_back({"dayPeriod", f.hour < 12 ? "AM" : "PM"});
-            }
-            std::string zoneStyle = timeZoneName;
-            if (zoneStyle.empty() && (timeStyle == "full" || timeStyle == "long")) zoneStyle = "short";
-            if (!zoneStyle.empty()) {
-                lit(" ");
-                std::string zone = "UTC";
-                if (!utc) {
-                    const int total = static_cast<int>(f.offsetMinutes);
-                    zone = "GMT";
-                    if (total) {
-                        zone += total < 0 ? "-" : "+";
-                        zone += std::to_string(std::abs(total) / 60);
-                        if (std::abs(total) % 60) zone += ":" + two(std::abs(total) % 60);
-                    }
-                }
-                out.push_back({"timeZoneName", zone});
-            }
+    }
+    if (!needSignificant && !needFraction) {
+        // Compact notation without digit options: whole numbers, but two digits of small ones
+        o.minimumFractionDigits = 0;
+        o.maximumFractionDigits = 0;
+        o.minimumSignificantDigits = 1;
+        o.maximumSignificantDigits = 2;
+        o.roundingType = "morePrecision";
+        o.roundingPriority = "morePrecision";
+    } else if (priority == "morePrecision" || priority == "lessPrecision") {
+        o.roundingType = priority;
+        o.roundingPriority = priority;
+    } else {
+        o.roundingType = hasSignificant ? "significantDigits" : "fractionDigits";
+        o.roundingPriority = "auto";
+    }
+    if (o.roundingIncrement != 1) {
+        if (o.roundingType != "fractionDigits") {
+            throw JSError("TypeError", "roundingIncrement cannot be used with significant digits or a rounding priority");
         }
-        return out;
+        if (o.maximumFractionDigits != o.minimumFractionDigits) {
+            throw JSError("RangeError", "With roundingIncrement, maximumFractionDigits and minimumFractionDigits must be equal");
+        }
     }
+}
 
-    std::string format(double t) const {
-        std::string out;
-        for (const auto& p : parts(t)) out += p.second;
-        return out;
+// InitializeNumberFormat: the resolved options and the locale that is reported
+Core::NumberOptions readNumberFormat(const Value& locales, const Value& optionsValue, std::string& locale) {
+    const std::vector<std::string> requested = localeList(locales);
+    const Value options = optionsObject(optionsValue);
+    checkLocaleMatcher(options);
+    const Core::ResolvedLocale resolved = Core::resolveLocale(Service::NumberFormat, requested);
+    Core::NumberOptions o;
+    o.locale = resolved.dataLocale;
+    std::vector<std::pair<std::string, std::string>> keywords;
+    o.numberingSystem = resolveNumberingSystem(options, resolved, Core::defaultNumberingSystem(o.locale), keywords);
+    locale = withKeywords(resolved.dataLocale, keywords);
+
+    o.style = stringOption(options, "style", "decimal|percent|currency|unit", "decimal");
+    const Value currency = member(options, "currency");
+    if (!currency.isUndefined()) {
+        std::string code = stringOf(currency);
+        const bool wellFormed = code.size() == 3 && std::all_of(code.begin(), code.end(), [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        });
+        if (!wellFormed) throw JSError("RangeError", "Invalid currency code: " + code);
+        std::transform(code.begin(), code.end(), code.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        if (o.style == "currency") o.currency = code;
+    } else if (o.style == "currency") {
+        throw JSError("TypeError", "Currency code is required with currency style.");
     }
-};
+    const std::string currencyDisplay = stringOption(options, "currencyDisplay", "code|symbol|narrowSymbol|name", "symbol");
+    const std::string currencySign = stringOption(options, "currencySign", "standard|accounting", "standard");
+    const Value unit = member(options, "unit");
+    if (!unit.isUndefined()) {
+        const std::string id = stringOf(unit);
+        if (!Core::isWellFormedUnit(id)) throw JSError("RangeError", "Invalid unit argument for Intl.NumberFormat() 'unit'");
+        if (o.style == "unit") o.unit = id;
+    } else if (o.style == "unit") {
+        throw JSError("TypeError", "Unit is required with unit style.");
+    }
+    const std::string unitDisplay = stringOption(options, "unitDisplay", "short|narrow|long", "short");
+    if (o.style == "currency") {
+        o.currencyDisplay = currencyDisplay;
+        o.currencySign = currencySign;
+    }
+    if (o.style == "unit") o.unitDisplay = unitDisplay;
 
+    o.notation = stringOption(options, "notation", "standard|scientific|engineering|compact", "standard");
+    int minFractionDefault = 0, maxFractionDefault = o.style == "percent" ? 0 : 3;
+    if (o.style == "currency" && o.notation == "standard") {
+        minFractionDefault = maxFractionDefault = Core::currencyDigits(o.currency);
+    }
+    readDigitOptions(options, o, minFractionDefault, maxFractionDefault);
+    const std::string compactDisplay = stringOption(options, "compactDisplay", "short|long", "short");
+    if (o.notation == "compact") o.compactDisplay = compactDisplay;
+
+    // useGrouping: a boolean, or one of the strings
+    const std::string groupingDefault = o.notation == "compact" ? "min2" : "auto";
+    const Value grouping = member(options, "useGrouping");
+    if (grouping.isUndefined()) {
+        o.useGrouping = groupingDefault;
+    } else if (grouping.isBoolean() && grouping.toBoolean()) {
+        o.useGrouping = "always";
+    } else if (!grouping.toBoolean()) {
+        o.useGrouping = "false";   // false, 0, "" and null all turn grouping off
+    } else {
+        const std::string text = stringOf(grouping);
+        if (text == "true" || text == "false") o.useGrouping = groupingDefault;
+        else if (isOneOf(text, "min2|auto|always")) o.useGrouping = text;
+        else throw JSError("RangeError", "Value " + text + " out of range for Intl option \"useGrouping\"");
+    }
+    o.signDisplay = stringOption(options, "signDisplay", "auto|never|always|exceptZero|negative", "auto");
+    return o;
+}
+
+void setDigitOptions(Object* out, const Core::NumberOptions& o) {
+    out->set("minimumIntegerDigits", Value::number(o.minimumIntegerDigits));
+    if (o.roundingType != "significantDigits") {
+        out->set("minimumFractionDigits", Value::number(o.minimumFractionDigits));
+        out->set("maximumFractionDigits", Value::number(o.maximumFractionDigits));
+    }
+    if (o.roundingType != "fractionDigits") {
+        out->set("minimumSignificantDigits", Value::number(o.minimumSignificantDigits));
+        out->set("maximumSignificantDigits", Value::number(o.maximumSignificantDigits));
+    }
+}
+
+void setRoundingOptions(Object* out, const Core::NumberOptions& o) {
+    out->set("roundingIncrement", Value::number(o.roundingIncrement));
+    out->set("roundingMode", makeString(o.roundingMode));
+    out->set("roundingPriority", makeString(o.roundingPriority));
+    out->set("trailingZeroDisplay", makeString(o.trailingZeroDisplay));
+}
+
+Value numberFormatResolvedOptions(const NumberFormatObject* nf) {
+    const Core::NumberOptions& o = nf->options;
+    auto* out = new Object();
+    out->set("locale", makeString(nf->locale));
+    out->set("numberingSystem", makeString(o.numberingSystem));
+    out->set("style", makeString(o.style));
+    if (o.style == "currency") {
+        out->set("currency", makeString(o.currency));
+        out->set("currencyDisplay", makeString(o.currencyDisplay));
+        out->set("currencySign", makeString(o.currencySign));
+    }
+    if (o.style == "unit") {
+        out->set("unit", makeString(o.unit));
+        out->set("unitDisplay", makeString(o.unitDisplay));
+    }
+    setDigitOptions(out, o);
+    out->set("useGrouping", o.useGrouping == "false" ? Value::boolean(false) : makeString(o.useGrouping));
+    out->set("notation", makeString(o.notation));
+    if (o.notation == "compact") out->set("compactDisplay", makeString(o.compactDisplay));
+    out->set("signDisplay", makeString(o.signDisplay));
+    setRoundingOptions(out, o);
+    return Value::object(out);
+}
+
+// The two ends of formatRange: neither may be undefined or NaN
+void rangeArguments(const FunctionCallInfo& info, Core::Decimal& start, Core::Decimal& end) {
+    if (info.argument(0).isUndefined() || info.argument(1).isUndefined()) {
+        throw JSError("TypeError", "start and end of a range are required");
+    }
+    start = decimalOf(info.argument(0));
+    end = decimalOf(info.argument(1));
+    if (start.kind == Core::Decimal::Kind::NaN || end.kind == Core::Decimal::Kind::NaN) {
+        throw JSError("RangeError", "Invalid number for a range");
+    }
+}
+
+// ---- DateTimeFormat --------------------------------------------------------------------------
+
+double currentTime() {
+    return static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// The time value to format: now for undefined; RangeError for an invalid date
 double dateArgument(const Value& v) {
+    double t;
     if (v.isUndefined()) {
-        return static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
+        t = currentTime();
+    } else if (v.isObject() && dynamic_cast<DateObject*>(v.asObject())) {
+        t = static_cast<DateObject*>(v.asObject())->getTime();
+    } else {
+        t = numberOf(v);
     }
-    if (v.isObject()) {
-        if (auto* d = dynamic_cast<DateObject*>(v.asObject())) return d->getTime();
-    }
-    return numberArgument(v);
+    if (!std::isfinite(t) || std::fabs(t) > 8.64e15) throw JSError("RangeError", "Invalid time value");
+    return std::trunc(t) + 0.0;
 }
 
-Value makeDateTimeFormat(const Value& locales, const Value& options) {
-    auto* f = Runtime::collectable(new DateTimeFormat());
-    f->locale = resolveLocale(locales);
-    f->weekday = stringOption(options, "weekday");
-    f->era = stringOption(options, "era");
-    f->year = stringOption(options, "year");
-    f->month = stringOption(options, "month");
-    f->day = stringOption(options, "day");
-    f->hour = stringOption(options, "hour");
-    f->minute = stringOption(options, "minute");
-    f->second = stringOption(options, "second");
-    f->timeZoneName = stringOption(options, "timeZoneName");
-    f->dateStyle = stringOption(options, "dateStyle");
-    f->timeStyle = stringOption(options, "timeStyle");
-    f->fractionalSecondDigits = intOption(options, "fractionalSecondDigits", 0, 1, 3);
-    f->hourCycle = stringOption(options, "hourCycle");
-    Value hour12 = optionValue(options, "hour12");
-    if (!hour12.isUndefined()) f->hourCycle = hour12.toBoolean() ? "h12" : "h23";
-    std::string zone = stringOption(options, "timeZone");
-    if (zone.empty()) zone = hostTimeZone();
-    // Without a time zone database, zones other than UTC format in host local time
-    f->utc = isUtcZone(zone);
-    if (isUtcZone(zone)) zone = "UTC";
-    f->timeZone = zone;
-    f->set("format", boundMethod(f, "format", [](Object* self, const FunctionCallInfo& info) {
-        return makeString(static_cast<DateTimeFormat*>(self)->format(dateArgument(info.argument(0))));
-    }, 1));
-    return Value::object(f);
+// CreateDateTimeFormat. `required` and `defaults` are as in the specification:
+// DateFields::All stands for "any" as required and "all" as defaults.
+Core::DateTimeFormatter readDateTimeFormat(const Value& locales, const Value& optionsValue, DateFields required,
+                                           DateFields defaults, std::string& locale) {
+    const std::vector<std::string> requested = localeList(locales);
+    const Value options = optionsObject(optionsValue);
+    checkLocaleMatcher(options);
+    const Value calendar = member(options, "calendar");
+    if (!calendar.isUndefined() && !isKeywordType(stringOf(calendar))) {
+        throw JSError("RangeError", "Invalid calendar: " + stringOf(calendar));
+    }
+    const Core::ResolvedLocale resolved = Core::resolveLocale(Service::DateTimeFormat, requested);
+    Core::DateTimeOptions o;
+    o.locale = resolved.dataLocale;
+    std::vector<std::pair<std::string, std::string>> keywords;
+    o.numberingSystem = resolveNumberingSystem(options, resolved, Core::defaultDateNumberingSystem(o.locale), keywords);
+    o.hour12 = booleanOption(options, "hour12");
+    o.hourCycle = stringOption(options, "hourCycle", "h11|h12|h23|h24", "");
+    if (o.hour12 >= 0) {
+        o.hourCycle.clear();
+    } else if (o.hourCycle.empty()) {
+        const std::string* hc = resolved.requested.keyword("hc");
+        if (hc && isOneOf(*hc, "h11|h12|h23|h24")) {
+            o.hourCycle = *hc;
+            keywords.emplace_back("hc", *hc);
+        }
+    }
+    const std::string* ca = resolved.requested.keyword("ca");
+    if (ca && *ca == "gregory") keywords.emplace_back("ca", *ca);
+    locale = withKeywords(resolved.dataLocale, keywords);
+
+    const Value zone = member(options, "timeZone");
+    if (zone.isUndefined()) {
+        o.timeZone = Core::hostTimeZone();
+    } else {
+        const std::string name = stringOf(zone);
+        if (!Core::canonicalTimeZone(name, o.timeZone)) throw JSError("RangeError", "Invalid time zone specified: " + name);
+    }
+
+    o.weekday = stringOption(options, "weekday", "narrow|short|long", "");
+    o.era = stringOption(options, "era", "narrow|short|long", "");
+    o.year = stringOption(options, "year", "2-digit|numeric", "");
+    o.month = stringOption(options, "month", "2-digit|numeric|narrow|short|long", "");
+    o.day = stringOption(options, "day", "2-digit|numeric", "");
+    const std::string dayPeriod = stringOption(options, "dayPeriod", "narrow|short|long", "");
+    o.hour = stringOption(options, "hour", "2-digit|numeric", "");
+    o.minute = stringOption(options, "minute", "2-digit|numeric", "");
+    o.second = stringOption(options, "second", "2-digit|numeric", "");
+    o.fractionalSecondDigits = numberOption(member(options, "fractionalSecondDigits"), "fractionalSecondDigits", 1, 3, 0);
+    o.timeZoneName = stringOption(options, "timeZoneName",
+                                  "short|long|shortOffset|longOffset|shortGeneric|longGeneric", "");
+    stringOption(options, "formatMatcher", "basic|best fit", "best fit");
+    o.dateStyle = stringOption(options, "dateStyle", "full|long|medium|short", "");
+    o.timeStyle = stringOption(options, "timeStyle", "full|long|medium|short", "");
+
+    const bool dateFields = !o.weekday.empty() || !o.year.empty() || !o.month.empty() || !o.day.empty();
+    const bool timeFields = !dayPeriod.empty() || !o.hour.empty() || !o.minute.empty() || !o.second.empty() ||
+                            o.fractionalSecondDigits > 0;
+    if (!o.dateStyle.empty() || !o.timeStyle.empty()) {
+        if (dateFields || timeFields || !o.era.empty() || !o.timeZoneName.empty()) {
+            throw JSError("TypeError", "dateStyle and timeStyle cannot be used with other date and time options");
+        }
+        if (required == DateFields::Date && !o.timeStyle.empty()) {
+            throw JSError("TypeError", "timeStyle cannot be used with toLocaleDateString");
+        }
+        if (required == DateFields::Time && !o.dateStyle.empty()) {
+            throw JSError("TypeError", "dateStyle cannot be used with toLocaleTimeString");
+        }
+    } else {
+        bool needDefaults = true;
+        if (required != DateFields::Time && dateFields) needDefaults = false;
+        if (required != DateFields::Date && timeFields) needDefaults = false;
+        if (needDefaults && defaults != DateFields::Time) o.year = o.month = o.day = "numeric";
+        if (needDefaults && defaults != DateFields::Date) o.hour = o.minute = o.second = "numeric";
+    }
+    return Core::makeDateTimeFormatter(o);
 }
 
-// ---- constructors ---------------------------------------------------------------
+Value dateTimeResolvedOptions(const DateTimeFormatObject* f) {
+    const Core::DateTimeOptions& r = f->formatter.resolved;
+    auto* out = new Object();
+    out->set("locale", makeString(f->locale));
+    out->set("calendar", makeString("gregory"));
+    out->set("numberingSystem", makeString(r.numberingSystem));
+    out->set("timeZone", makeString(r.timeZone));
+    if (!r.hourCycle.empty()) {
+        out->set("hourCycle", makeString(r.hourCycle));
+        out->set("hour12", Value::boolean(r.hourCycle == "h11" || r.hourCycle == "h12"));
+    }
+    const std::pair<const char*, const std::string*> fields[] = {
+        {"weekday", &r.weekday}, {"era", &r.era}, {"year", &r.year}, {"month", &r.month}, {"day", &r.day},
+        {"hour", &r.hour}, {"minute", &r.minute}, {"second", &r.second},
+    };
+    for (const auto& [name, value] : fields) {
+        if (!value->empty()) out->set(name, makeString(*value));
+    }
+    if (r.fractionalSecondDigits > 0) out->set("fractionalSecondDigits", Value::number(r.fractionalSecondDigits));
+    if (!r.timeZoneName.empty()) out->set("timeZoneName", makeString(r.timeZoneName));
+    if (!r.dateStyle.empty()) out->set("dateStyle", makeString(r.dateStyle));
+    if (!r.timeStyle.empty()) out->set("timeStyle", makeString(r.timeStyle));
+    return Value::object(out);
+}
 
-// Defines Intl.<name> with `prototype`; `make(locales, options)` builds an instance
-Object* defineService(Object* intl, Object* objectPrototype, const char* name,
-                      std::function<Value(const Value&, const Value&)> make) {
+// ---- lists of strings -----------------------------------------------------------------------------
+
+// StringListFromIterable: the strings an iterable yields; anything that is not a string is a TypeError
+std::vector<std::string> stringList(const Value& list) {
+    std::vector<std::string> out;
+    if (list.isUndefined()) return out;
+    auto add = [&out](const Value& item) {
+        if (!item.isString()) throw JSError("TypeError", "Iterable yielded a value that is not a string");
+        out.push_back(item.toString());
+    };
+    const bool object = list.isObject() && !list.isBigInt();
+    if (!list.isString() && !object) throw JSError("TypeError", "The list is not iterable");
+    if (Runtime::VM* vm = Runtime::VM::current()) {
+        // The iterator protocol; a value that is not a string closes the iterator
+        vm->forOf(list, [&add](const Value& item) {
+            add(item);
+            return true;
+        });
+        return out;
+    }
+    // Without a running VM: strings, arrays and array-likes
+    if (list.isString()) {
+        // A string is iterated by code point
+        const std::vector<uint32_t> codePoints = Core::decodeUtf8(list.toString());
+        for (size_t i = 0; i < codePoints.size(); ++i) out.push_back(Core::encodeUtf8(codePoints, i, i + 1));
+        return out;
+    }
+    if (auto* array = dynamic_cast<Array*>(list.asObject())) {
+        for (size_t i = 0; i < array->length(); ++i) add(array->at(i));
+        return out;
+    }
+    const Value length = member(list, "length");
+    if (length.isUndefined()) throw JSError("TypeError", "The list is not iterable");
+    const double n = numberOf(length);
+    for (double i = 0; i < n && i < 4294967295.0; ++i) {
+        add(member(list, std::to_string(static_cast<unsigned long long>(i))));
+    }
+    return out;
+}
+
+// ---- constructors -------------------------------------------------------------------------------------
+
+// Defines Intl.<name> with a prototype; `make(locales, options)` builds an instance
+// A service that negotiates locales gets supportedLocalesOf
+Object* defineService(Object* intl, Object* objectPrototype, const char* name, std::optional<Service> service,
+                      size_t arity, std::function<Value(const Value&, const Value&)> make) {
     auto* proto = new Object();
     proto->setPrototype(objectPrototype);
-    auto* ctor = Zepra::Runtime::retaining(Runtime::createNativeFunction(name,
+    auto* ctor = Runtime::retaining(Runtime::createNativeFunction(name,
         [proto, make](Context*, const std::vector<Value>& args) -> Value {
             Value instance = make(args.size() > 0 ? args[0] : Value::undefined(),
                                   args.size() > 1 ? args[1] : Value::undefined());
             if (instance.isObject()) instance.asObject()->setPrototype(proto);
             return instance;
-        }, 0), proto);
+        }, arity), proto);
     defineHidden(ctor, "prototype", Value::object(proto));
     defineHidden(proto, "constructor", Value::object(ctor));
-    defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
-                 makeString(std::string("Intl.") + name));
-    defineMethod(ctor, "supportedLocalesOf", [](const FunctionCallInfo& info) -> Value {
-        std::vector<std::string> out;
-        for (const auto& tag : localeList(info.argument(0))) {
-            const std::string lang = languageOf(tag);
-            for (const auto& known : Runtime::IntlUtils::availableLocales()) {
-                if (languageOf(known) == lang) { out.push_back(tag); break; }
-            }
-        }
-        return makeArray(out);
-    }, 1);
+    defineHiddenReadOnly(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
+                         makeString(std::string("Intl.") + name));
+    if (service) {
+        defineMethod(ctor, "supportedLocalesOf", [service](const FunctionCallInfo& info) -> Value {
+            const std::vector<std::string> requested = localeList(info.argument(0));
+            checkLocaleMatcher(optionsObject(info.argument(1)));
+            return makeArray(Core::supportedLocales(*service, requested));
+        }, 1);
+    }
     defineHidden(intl, name, Value::object(ctor));
     return proto;
+}
+
+void installNumberFormat(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "NumberFormat", Service::NumberFormat, 0,
+        [](const Value& locales, const Value& options) {
+            std::string locale;
+            const Core::NumberOptions resolved = readNumberFormat(locales, options, locale);
+            auto* nf = new NumberFormatObject();
+            nf->options = resolved;
+            nf->locale = locale;
+            return Value::object(nf);
+        });
+    defineBoundGetter<NumberFormatObject>(proto, "format", 1, [](NumberFormatObject* nf, const FunctionCallInfo& info) {
+        return makeString(Core::formatNumber(nf->options, decimalOf(info.argument(0))));
+    });
+    defineMethod(proto, "formatToParts", [](const FunctionCallInfo& info) -> Value {
+        auto* nf = thisAs<NumberFormatObject>(info, "formatToParts");
+        return partsArray(Core::formatNumberToParts(nf->options, decimalOf(info.argument(0))));
+    }, 1);
+    defineMethod(proto, "formatRange", [](const FunctionCallInfo& info) -> Value {
+        auto* nf = thisAs<NumberFormatObject>(info, "formatRange");
+        Core::Decimal start, end;
+        rangeArguments(info, start, end);
+        return makeString(joinRange(Core::formatNumberRangeToParts(nf->options, start, end)));
+    }, 2);
+    defineMethod(proto, "formatRangeToParts", [](const FunctionCallInfo& info) -> Value {
+        auto* nf = thisAs<NumberFormatObject>(info, "formatRangeToParts");
+        Core::Decimal start, end;
+        rangeArguments(info, start, end);
+        return rangePartsArray(Core::formatNumberRangeToParts(nf->options, start, end));
+    }, 2);
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        return numberFormatResolvedOptions(thisAs<NumberFormatObject>(info, "resolvedOptions"));
+    }, 0);
+}
+
+void installDateTimeFormat(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "DateTimeFormat", Service::DateTimeFormat, 0,
+        [](const Value& locales, const Value& options) {
+            std::string locale;
+            const Core::DateTimeFormatter formatter =
+                readDateTimeFormat(locales, options, DateFields::All, DateFields::Date, locale);
+            auto* f = new DateTimeFormatObject();
+            f->formatter = formatter;
+            f->locale = locale;
+            return Value::object(f);
+        });
+    defineBoundGetter<DateTimeFormatObject>(proto, "format", 1, [](DateTimeFormatObject* f, const FunctionCallInfo& info) {
+        return makeString(joinParts(Core::formatDateTimeToParts(f->formatter, dateArgument(info.argument(0)))));
+    });
+    defineMethod(proto, "formatToParts", [](const FunctionCallInfo& info) -> Value {
+        auto* f = thisAs<DateTimeFormatObject>(info, "formatToParts");
+        return partsArray(Core::formatDateTimeToParts(f->formatter, dateArgument(info.argument(0))));
+    }, 1);
+    auto range = [](const FunctionCallInfo& info, const char* method) {
+        auto* f = thisAs<DateTimeFormatObject>(info, method);
+        if (info.argument(0).isUndefined() || info.argument(1).isUndefined()) {
+            throw JSError("TypeError", "startDate and endDate are required");
+        }
+        const double start = dateArgument(info.argument(0));
+        const double end = dateArgument(info.argument(1));
+        return Core::formatDateTimeRangeToParts(f->formatter, start, end);
+    };
+    defineMethod(proto, "formatRange", [range](const FunctionCallInfo& info) -> Value {
+        return makeString(joinRange(range(info, "formatRange")));
+    }, 2);
+    defineMethod(proto, "formatRangeToParts", [range](const FunctionCallInfo& info) -> Value {
+        return rangePartsArray(range(info, "formatRangeToParts"));
+    }, 2);
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        return dateTimeResolvedOptions(thisAs<DateTimeFormatObject>(info, "resolvedOptions"));
+    }, 0);
+}
+
+void installCollator(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "Collator", Service::Collator, 0,
+        [](const Value& locales, const Value& optionsValue) {
+            const std::vector<std::string> requested = localeList(locales);
+            const Value options = optionsObject(optionsValue);
+            Core::CollatorOptions o;
+            o.usage = stringOption(options, "usage", "sort|search", "sort");
+            checkLocaleMatcher(options);
+            const Value collation = member(options, "collation");
+            if (!collation.isUndefined() && !isKeywordType(stringOf(collation))) {
+                throw JSError("RangeError", "Invalid collation: " + stringOf(collation));
+            }
+            const int numeric = booleanOption(options, "numeric");
+            const std::string caseFirst = stringOption(options, "caseFirst", "upper|lower|false", "");
+            const Core::ResolvedLocale resolved = Core::resolveLocale(Service::Collator, requested);
+            o.locale = resolved.dataLocale;
+            std::vector<std::pair<std::string, std::string>> keywords;
+            const std::string* kn = resolved.requested.keyword("kn");
+            const bool knValue = kn && (kn->empty() || *kn == "true");
+            const bool knKnown = kn && (knValue || *kn == "false");
+            if (numeric >= 0) {
+                o.numeric = numeric == 1;
+                if (knKnown && knValue == o.numeric) keywords.emplace_back("kn", knValue ? "" : "false");
+            } else if (knKnown) {
+                o.numeric = knValue;
+                keywords.emplace_back("kn", knValue ? "" : "false");
+            }
+            const std::string* kf = resolved.requested.keyword("kf");
+            const bool kfKnown = kf && isOneOf(*kf, "upper|lower|false");
+            if (!caseFirst.empty()) {
+                o.caseFirst = caseFirst;
+                if (kfKnown && *kf == caseFirst) keywords.emplace_back("kf", *kf);
+            } else if (kfKnown) {
+                o.caseFirst = *kf;
+                keywords.emplace_back("kf", *kf);
+            }
+            o.sensitivity = stringOption(options, "sensitivity", "base|accent|case|variant", "variant");
+            const int ignorePunctuation = booleanOption(options, "ignorePunctuation");
+            o.ignorePunctuation = ignorePunctuation == 1;
+            auto* collator = new CollatorObject();
+            collator->options = o;
+            collator->locale = withKeywords(resolved.dataLocale, keywords);
+            return Value::object(collator);
+        });
+    defineBoundGetter<CollatorObject>(proto, "compare", 2, [](CollatorObject* collator, const FunctionCallInfo& info) {
+        const std::string a = stringOf(info.argument(0));
+        const std::string b = stringOf(info.argument(1));
+        const int r = Core::collate(collator->options, a, b);
+        return Value::number(r < 0 ? -1 : r > 0 ? 1 : 0);
+    });
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        auto* collator = thisAs<CollatorObject>(info, "resolvedOptions");
+        const Core::CollatorOptions& o = collator->options;
+        auto* out = new Object();
+        out->set("locale", makeString(collator->locale));
+        out->set("usage", makeString(o.usage));
+        out->set("sensitivity", makeString(o.sensitivity));
+        out->set("ignorePunctuation", Value::boolean(o.ignorePunctuation));
+        out->set("collation", makeString("default"));
+        out->set("numeric", Value::boolean(o.numeric));
+        out->set("caseFirst", makeString(o.caseFirst));
+        return Value::object(out);
+    }, 0);
+}
+
+void installPluralRules(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "PluralRules", Service::PluralRules, 0,
+        [](const Value& locales, const Value& optionsValue) {
+            const std::vector<std::string> requested = localeList(locales);
+            const Value options = optionsObject(optionsValue);
+            checkLocaleMatcher(options);
+            const std::string type = stringOption(options, "type", "cardinal|ordinal", "cardinal");
+            Core::NumberOptions digits;
+            readDigitOptions(options, digits, 0, 3);
+            const Core::ResolvedLocale resolved = Core::resolveLocale(Service::PluralRules, requested);
+            auto* rules = new PluralRulesObject();
+            rules->digits = digits;
+            rules->locale = resolved.dataLocale;
+            rules->ordinal = type == "ordinal";
+            return Value::object(rules);
+        });
+    defineMethod(proto, "select", [](const FunctionCallInfo& info) -> Value {
+        auto* rules = thisAs<PluralRulesObject>(info, "select");
+        const Core::Decimal n = Core::Decimal::fromDouble(numberOf(info.argument(0)));
+        return makeString(Core::pluralCategory(rules->locale, rules->ordinal, Core::roundedDecimalString(rules->digits, n)));
+    }, 1);
+    defineMethod(proto, "selectRange", [](const FunctionCallInfo& info) -> Value {
+        auto* rules = thisAs<PluralRulesObject>(info, "selectRange");
+        if (info.argument(0).isUndefined() || info.argument(1).isUndefined()) {
+            throw JSError("TypeError", "start and end of a range are required");
+        }
+        const double start = numberOf(info.argument(0));
+        const double end = numberOf(info.argument(1));
+        if (std::isnan(start) || std::isnan(end)) throw JSError("RangeError", "Invalid number for a range");
+        return makeString(Core::pluralRangeCategory(rules->locale, rules->ordinal,
+            Core::roundedDecimalString(rules->digits, Core::Decimal::fromDouble(start)),
+            Core::roundedDecimalString(rules->digits, Core::Decimal::fromDouble(end))));
+    }, 2);
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        auto* rules = thisAs<PluralRulesObject>(info, "resolvedOptions");
+        auto* out = new Object();
+        out->set("locale", makeString(rules->locale));
+        out->set("type", makeString(rules->ordinal ? "ordinal" : "cardinal"));
+        setDigitOptions(out, rules->digits);
+        out->set("pluralCategories", makeArray(Core::pluralCategories(rules->locale, rules->ordinal)));
+        setRoundingOptions(out, rules->digits);
+        return Value::object(out);
+    }, 0);
+}
+
+void installListFormat(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "ListFormat", Service::ListFormat, 0,
+        [](const Value& locales, const Value& optionsValue) {
+            const std::vector<std::string> requested = localeList(locales);
+            if (!optionsValue.isUndefined() && !optionsValue.isObject()) {
+                throw JSError("TypeError", "Intl.ListFormat options must be an object");
+            }
+            const Value options = optionsObject(optionsValue);
+            checkLocaleMatcher(options);
+            Core::ListOptions o;
+            o.type = stringOption(options, "type", "conjunction|disjunction|unit", "conjunction");
+            o.style = stringOption(options, "style", "long|short|narrow", "long");
+            o.locale = Core::resolveLocale(Service::ListFormat, requested).dataLocale;
+            auto* list = new ListFormatObject();
+            list->options = o;
+            return Value::object(list);
+        });
+    defineMethod(proto, "format", [](const FunctionCallInfo& info) -> Value {
+        auto* list = thisAs<ListFormatObject>(info, "format");
+        return makeString(joinParts(Core::formatList(list->options, stringList(info.argument(0)))));
+    }, 1);
+    defineMethod(proto, "formatToParts", [](const FunctionCallInfo& info) -> Value {
+        auto* list = thisAs<ListFormatObject>(info, "formatToParts");
+        return partsArray(Core::formatList(list->options, stringList(info.argument(0))));
+    }, 1);
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        auto* list = thisAs<ListFormatObject>(info, "resolvedOptions");
+        auto* out = new Object();
+        out->set("locale", makeString(list->options.locale));
+        out->set("type", makeString(list->options.type));
+        out->set("style", makeString(list->options.style));
+        return Value::object(out);
+    }, 0);
+}
+
+void installRelativeTimeFormat(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "RelativeTimeFormat", Service::RelativeTimeFormat, 0,
+        [](const Value& locales, const Value& optionsValue) {
+            const std::vector<std::string> requested = localeList(locales);
+            const Value options = optionsObject(optionsValue);
+            checkLocaleMatcher(options);
+            const Core::ResolvedLocale resolved = Core::resolveLocale(Service::RelativeTimeFormat, requested);
+            Core::RelativeTimeOptions o;
+            o.locale = resolved.dataLocale;
+            std::vector<std::pair<std::string, std::string>> keywords;
+            o.numberingSystem = resolveNumberingSystem(options, resolved, "latn", keywords);
+            o.style = stringOption(options, "style", "long|short|narrow", "long");
+            o.numeric = stringOption(options, "numeric", "always|auto", "always");
+            auto* format = new RelativeTimeFormatObject();
+            format->options = o;
+            return Value::object(format);
+        });
+    // The parts of format(value, unit); `unit` is left in its singular form
+    auto parts = [](const FunctionCallInfo& info, const char* method, std::string& unit) {
+        auto* format = thisAs<RelativeTimeFormatObject>(info, method);
+        const double value = numberOf(info.argument(0));
+        unit = stringOf(info.argument(1));
+        if (!std::isfinite(value)) throw JSError("RangeError", "Invalid value for Intl.RelativeTimeFormat");
+        const std::string given = unit;
+        if (!Core::singularRelativeTimeUnit(unit)) throw JSError("RangeError", "Invalid unit argument: " + given);
+        return Core::formatRelativeTime(format->options, value, unit);
+    };
+    defineMethod(proto, "format", [parts](const FunctionCallInfo& info) -> Value {
+        std::string unit;
+        return makeString(joinParts(parts(info, "format", unit)));
+    }, 2);
+    defineMethod(proto, "formatToParts", [parts](const FunctionCallInfo& info) -> Value {
+        std::string unit;
+        std::vector<Value> values;
+        for (const auto& [type, value] : parts(info, "formatToParts", unit)) {
+            auto* part = new Object();
+            part->set("type", makeString(type));
+            part->set("value", makeString(value));
+            if (type != "literal") part->set("unit", makeString(unit));
+            values.push_back(Value::object(part));
+        }
+        return Value::object(new Array(std::move(values)));
+    }, 2);
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        auto* format = thisAs<RelativeTimeFormatObject>(info, "resolvedOptions");
+        auto* out = new Object();
+        out->set("locale", makeString(format->options.locale));
+        out->set("style", makeString(format->options.style));
+        out->set("numeric", makeString(format->options.numeric));
+        out->set("numberingSystem", makeString(format->options.numberingSystem));
+        return Value::object(out);
+    }, 0);
+}
+
+void installSegmenter(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "Segmenter", Service::Segmenter, 0,
+        [](const Value& locales, const Value& optionsValue) {
+            const std::vector<std::string> requested = localeList(locales);
+            if (!optionsValue.isUndefined() && !optionsValue.isObject()) {
+                throw JSError("TypeError", "Intl.Segmenter options must be an object");
+            }
+            const Value options = optionsObject(optionsValue);
+            checkLocaleMatcher(options);
+            const std::string granularity = stringOption(options, "granularity", "grapheme|word|sentence", "grapheme");
+            auto* segmenter = new SegmenterObject();
+            segmenter->locale = Core::resolveLocale(Service::Segmenter, requested).dataLocale;
+            segmenter->granularity = granularity;
+            return Value::object(segmenter);
+        });
+    // segment(text) is a Segments object: iterable over { segment, index, input }, with containing(index)
+    Runtime::retaining(defineMethod(proto, "segment", [objectPrototype](const FunctionCallInfo& info) -> Value {
+        auto* segmenter = thisAs<SegmenterObject>(info, "segment");
+        const std::string text = stringOf(info.argument(0));
+        const bool words = segmenter->granularity == "word";
+        const Core::Granularity granularity = words ? Core::Granularity::Word
+            : segmenter->granularity == "sentence" ? Core::Granularity::Sentence : Core::Granularity::Grapheme;
+        const std::vector<Core::Segment> pieces = Core::segmentText(text, granularity);
+        const Value input = makeString(text);
+        std::vector<Value> segments;
+        segments.reserve(pieces.size());
+        for (const Core::Segment& piece : pieces) {
+            auto* data = new Object();
+            data->set("segment", makeString(text.substr(piece.byteStart, piece.byteEnd - piece.byteStart)));
+            data->set("index", Value::number(static_cast<double>(piece.utf16Start)));
+            data->set("input", input);
+            if (words) data->set("isWordLike", Value::boolean(piece.wordLike));
+            segments.push_back(Value::object(data));
+        }
+        auto* result = new Object();
+        result->setPrototype(objectPrototype);
+        Runtime::retaining(defineMethod(result, "containing", [pieces, segments](const FunctionCallInfo& call) -> Value {
+            double index = call.argument(0).isUndefined() ? 0 : numberOf(call.argument(0));
+            index = std::isnan(index) ? 0 : std::trunc(index);
+            if (index < 0) return Value::undefined();
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                if (index < static_cast<double>(pieces[i].utf16End)) return segments[i];
+            }
+            return Value::undefined();
+        }, 1), segments);
+        Runtime::retaining(defineMethod(result, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator),
+            [segments](const FunctionCallInfo&) -> Value {
+                return IteratorBuiltin::makeListIterator(segments, ListIteratorKind::Segments);
+            }, 0), segments);
+        return Value::object(result);
+    }, 1), objectPrototype);
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        auto* segmenter = thisAs<SegmenterObject>(info, "resolvedOptions");
+        auto* out = new Object();
+        out->set("locale", makeString(segmenter->locale));
+        out->set("granularity", makeString(segmenter->granularity));
+        return Value::object(out);
+    }, 0);
+}
+
+// The code in its canonical form; RangeError when it is not a code of that type
+std::string canonicalDisplayCode(const std::string& type, const std::string& code) {
+    auto alpha = [](const std::string& s) {
+        return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
+    };
+    auto digits = [](const std::string& s) { return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; }); };
+    auto lower = [](std::string s) { for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return s; };
+    auto upper = [](std::string s) { for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c))); return s; };
+    bool valid = false;
+    std::string canonical = code;
+    if (type == "language") {
+        Core::LocaleId id;
+        valid = Core::parseLocale(code, id) && id.keywords.empty() && id.attributes.empty() && id.otherExtensions.empty();
+        if (valid) canonical = id.toString();
+    } else if (type == "region") {
+        valid = (code.size() == 2 && alpha(code)) || (code.size() == 3 && digits(code));
+        canonical = upper(code);
+    } else if (type == "script") {
+        valid = code.size() == 4 && alpha(code);
+        canonical = lower(code);
+        if (valid) canonical[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(canonical[0])));
+    } else if (type == "currency") {
+        valid = code.size() == 3 && alpha(code);
+        canonical = upper(code);
+    } else if (type == "calendar") {
+        valid = isKeywordType(code);
+        canonical = lower(code);
+    } else if (type == "dateTimeField") {
+        valid = isOneOf(code, "era|year|quarter|month|weekOfYear|weekday|day|dayPeriod|hour|minute|second|timeZoneName");
+    }
+    if (!valid) throw JSError("RangeError", "Invalid code for Intl.DisplayNames.prototype.of: " + code);
+    return canonical;
+}
+
+void installDisplayNames(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "DisplayNames", Service::DisplayNames, 2,
+        [](const Value& locales, const Value& optionsValue) {
+            const std::vector<std::string> requested = localeList(locales);
+            if (!optionsValue.isObject()) throw JSError("TypeError", "Intl.DisplayNames needs an options object with a type");
+            const Value options = optionsObject(optionsValue);
+            checkLocaleMatcher(options);
+            const std::string style = stringOption(options, "style", "narrow|short|long", "long");
+            const std::string type = stringOption(options, "type", "language|region|script|currency|calendar|dateTimeField", "");
+            if (type.empty()) throw JSError("TypeError", "Intl.DisplayNames needs a type");
+            const std::string fallback = stringOption(options, "fallback", "code|none", "code");
+            const std::string languageDisplay = stringOption(options, "languageDisplay", "dialect|standard", "dialect");
+            auto* names = new DisplayNamesObject();
+            names->locale = Core::resolveLocale(Service::DisplayNames, requested).dataLocale;
+            names->type = type;
+            names->style = style;
+            names->fallback = fallback;
+            names->languageDisplay = languageDisplay;
+            return Value::object(names);
+        });
+    defineMethod(proto, "of", [](const FunctionCallInfo& info) -> Value {
+        auto* names = thisAs<DisplayNamesObject>(info, "of");
+        const std::string code = canonicalDisplayCode(names->type, stringOf(info.argument(0)));
+        const std::string name = Core::displayName(names->type, names->style, code);
+        if (!name.empty()) return makeString(name);
+        return names->fallback == "code" ? makeString(code) : Value::undefined();
+    }, 1);
+    defineMethod(proto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
+        auto* names = thisAs<DisplayNamesObject>(info, "resolvedOptions");
+        auto* out = new Object();
+        out->set("locale", makeString(names->locale));
+        out->set("style", makeString(names->style));
+        out->set("type", makeString(names->type));
+        out->set("fallback", makeString(names->fallback));
+        if (names->type == "language") out->set("languageDisplay", makeString(names->languageDisplay));
+        return Value::object(out);
+    }, 0);
+}
+
+void installLocale(Object* intl, Object* objectPrototype) {
+    Object* proto = defineService(intl, objectPrototype, "Locale", std::nullopt, 1,
+        [](const Value& tag, const Value& optionsValue) {
+            if (!tag.isString() && !(tag.isObject() && !tag.isBigInt())) {
+                throw JSError("TypeError", "First argument to the Intl.Locale constructor must be a string or an object");
+            }
+            Core::LocaleId id;
+            if (tag.isObject() && dynamic_cast<LocaleObject*>(tag.asObject())) {
+                id = static_cast<LocaleObject*>(tag.asObject())->id;
+            } else if (!Core::parseLocale(stringOf(tag), id)) {
+                throw JSError("RangeError", "Incorrect locale information provided");
+            }
+            const Value options = optionsObject(optionsValue);
+            // language, script and region replace the subtags of the tag. Each is
+            // checked by parsing it in its place: "en-" + script, "en-Latn-" + region.
+            auto subtag = [&options](const char* name, const std::string& prefix, std::string Core::LocaleId::*field,
+                                     Core::LocaleId& target) {
+                const Value v = member(options, name);
+                if (v.isUndefined()) return;
+                const std::string text = stringOf(v);
+                Core::LocaleId probe;
+                const bool valid = text.find('-') == std::string::npos && Core::parseLocale(prefix + text, probe) &&
+                                   !(probe.*field).empty() && probe.variants.empty();
+                if (!valid) throw JSError("RangeError", std::string("Invalid ") + name + ": " + text);
+                target.*field = probe.*field;
+            };
+            subtag("language", "", &Core::LocaleId::language, id);
+            subtag("script", "en-", &Core::LocaleId::script, id);
+            subtag("region", "en-Latn-", &Core::LocaleId::region, id);
+            // The keyword options replace -u- keywords
+            auto keyword = [&options, &id](const char* name, const char* key, const char* allowed) {
+                const Value v = member(options, name);
+                if (v.isUndefined()) return;
+                std::string text = stringOf(v);
+                if (allowed ? !isOneOf(text, allowed) : !isKeywordType(text)) {
+                    throw JSError("RangeError", std::string("Invalid ") + name + ": " + text);
+                }
+                std::transform(text.begin(), text.end(), text.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                id.setKeyword(key, text);
+            };
+            keyword("calendar", "ca", nullptr);
+            keyword("collation", "co", nullptr);
+            keyword("hourCycle", "hc", "h11|h12|h23|h24");
+            keyword("caseFirst", "kf", "upper|lower|false");
+            const int numeric = booleanOption(options, "numeric");
+            if (numeric >= 0) id.setKeyword("kn", numeric ? "true" : "false");
+            keyword("numberingSystem", "nu", nullptr);
+            auto* locale = new LocaleObject();
+            locale->id = id;
+            return Value::object(locale);
+        });
+
+    auto textGetter = [proto](const char* name, std::function<std::string(const Core::LocaleId&)> read) {
+        defineGetter(proto, name, [name, read](const FunctionCallInfo& info) -> Value {
+            const std::string text = read(thisAs<LocaleObject>(info, name)->id);
+            return text.empty() ? Value::undefined() : makeString(text);
+        });
+    };
+    auto keywordGetter = [&textGetter](const char* name, const char* key) {
+        textGetter(name, [key](const Core::LocaleId& id) {
+            const std::string* value = id.keyword(key);
+            return value ? *value : std::string();
+        });
+    };
+    defineGetter(proto, "baseName", [](const FunctionCallInfo& info) -> Value {
+        return makeString(thisAs<LocaleObject>(info, "baseName")->id.baseName());
+    });
+    defineGetter(proto, "language", [](const FunctionCallInfo& info) -> Value {
+        return makeString(thisAs<LocaleObject>(info, "language")->id.language);
+    });
+    textGetter("script", [](const Core::LocaleId& id) { return id.script; });
+    textGetter("region", [](const Core::LocaleId& id) { return id.region; });
+    keywordGetter("calendar", "ca");
+    keywordGetter("collation", "co");
+    keywordGetter("hourCycle", "hc");
+    keywordGetter("caseFirst", "kf");
+    keywordGetter("numberingSystem", "nu");
+    defineGetter(proto, "numeric", [](const FunctionCallInfo& info) -> Value {
+        const std::string* kn = thisAs<LocaleObject>(info, "numeric")->id.keyword("kn");
+        return Value::boolean(kn && (kn->empty() || *kn == "true"));
+    });
+    defineMethod(proto, "toString", [](const FunctionCallInfo& info) -> Value {
+        return makeString(thisAs<LocaleObject>(info, "toString")->id.toString());
+    }, 0);
+    auto derived = [proto](const char* name, Core::LocaleId (*change)(const Core::LocaleId&)) {
+        Runtime::retaining(defineMethod(proto, name, [proto, name, change](const FunctionCallInfo& info) -> Value {
+            const Core::LocaleId changed = change(thisAs<LocaleObject>(info, name)->id);
+            auto* locale = new LocaleObject();
+            locale->id = changed;
+            locale->setPrototype(proto);
+            return Value::object(locale);
+        }, 0), proto);
+    };
+    derived("maximize", &Core::maximizeLocale);
+    derived("minimize", &Core::minimizeLocale);
 }
 
 } // namespace
@@ -628,212 +1279,45 @@ Object* defineService(Object* intl, Object* objectPrototype, const char* name,
 Object* createIntlObject(Object* objectPrototype) {
     auto* intl = new Object();
     intl->setPrototype(objectPrototype);
-    defineHidden(intl, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("Intl"));
+    defineHiddenReadOnly(intl, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("Intl"));
 
     defineMethod(intl, "getCanonicalLocales", [](const FunctionCallInfo& info) -> Value {
         return makeArray(localeList(info.argument(0)));
     }, 1);
     defineMethod(intl, "supportedValuesOf", [](const FunctionCallInfo& info) -> Value {
-        return makeArray(Runtime::IntlObject::supportedValuesOf(info.argument(0).toString()));
+        const std::string key = stringOf(info.argument(0));
+        if (key == "calendar") return makeArray({"gregory"});
+        if (key == "collation") return makeArray({});   // only the default collation, which is not listed
+        if (key == "currency") return makeArray(Core::knownCurrencies());
+        if (key == "numberingSystem") return makeArray(Core::numberingSystems());
+        if (key == "timeZone") return makeArray(Core::timeZoneNames());
+        if (key == "unit") return makeArray(Core::sanctionedUnits());
+        throw JSError("RangeError", "Invalid key: " + key);
     }, 1);
 
-    // NumberFormat
-    Object* nfProto = defineService(intl, objectPrototype, "NumberFormat", makeNumberFormat);
-    defineMethod(nfProto, "formatToParts", [](const FunctionCallInfo& info) -> Value {
-        return partsArray(thisAs<NumberFormat>(info, "formatToParts")->parts(numberArgument(info.argument(0))));
-    }, 1);
-    defineMethod(nfProto, "formatRange", [](const FunctionCallInfo& info) -> Value {
-        auto* nf = thisAs<NumberFormat>(info, "formatRange");
-        return makeString(nf->format(numberArgument(info.argument(0))) + "–" + nf->format(numberArgument(info.argument(1))));
-    }, 2);
-    defineMethod(nfProto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
-        return numberFormatResolvedOptions(thisAs<NumberFormat>(info, "resolvedOptions"));
-    }, 0);
-
-    // DateTimeFormat
-    Object* dtfProto = defineService(intl, objectPrototype, "DateTimeFormat", makeDateTimeFormat);
-    defineMethod(dtfProto, "formatToParts", [](const FunctionCallInfo& info) -> Value {
-        return partsArray(thisAs<DateTimeFormat>(info, "formatToParts")->parts(dateArgument(info.argument(0))));
-    }, 1);
-    defineMethod(dtfProto, "formatRange", [](const FunctionCallInfo& info) -> Value {
-        auto* f = thisAs<DateTimeFormat>(info, "formatRange");
-        return makeString(f->format(dateArgument(info.argument(0))) + " – " + f->format(dateArgument(info.argument(1))));
-    }, 2);
-    defineMethod(dtfProto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
-        auto* f = thisAs<DateTimeFormat>(info, "resolvedOptions");
-        auto* o = Runtime::collectable(new Object());
-        o->set("locale", makeString(f->locale));
-        o->set("calendar", makeString("gregory"));
-        o->set("numberingSystem", makeString("latn"));
-        o->set("timeZone", makeString(f->timeZone));
-        const char* names[] = {"weekday", "era", "year", "month", "day", "hour", "minute", "second", "timeZoneName",
-                               "dateStyle", "timeStyle"};
-        const std::string* values[] = {&f->weekday, &f->era, &f->year, &f->month, &f->day, &f->hour, &f->minute,
-                                       &f->second, &f->timeZoneName, &f->dateStyle, &f->timeStyle};
-        bool any = false;
-        for (size_t i = 0; i < 11; ++i) {
-            if (!values[i]->empty()) { o->set(names[i], makeString(*values[i])); any = true; }
-        }
-        if (!any) {
-            o->set("year", makeString("numeric"));
-            o->set("month", makeString("numeric"));
-            o->set("day", makeString("numeric"));
-        }
-        if (!f->hour.empty() || !f->timeStyle.empty()) {
-            const bool twelve = f->hourCycle.empty() ? languageOf(f->locale) == "en" : f->hourCycle == "h12" || f->hourCycle == "h11";
-            o->set("hourCycle", makeString(twelve ? "h12" : "h23"));
-            o->set("hour12", Value::boolean(twelve));
-        }
-        return Value::object(o);
-    }, 0);
-
-    // Collator
-    Object* collatorProto = defineService(intl, objectPrototype, "Collator", [](const Value& locales, const Value& options) {
-        Runtime::CollatorOptions opts;
-        opts.usage = stringOption(options, "usage", "sort");
-        opts.sensitivity = stringOption(options, "sensitivity", "variant");
-        opts.numeric = optionValue(options, "numeric").toBoolean();
-        opts.ignorePunctuation = optionValue(options, "ignorePunctuation").toBoolean();
-        opts.caseFirst = stringOption(options, "caseFirst", "false");
-        std::vector<std::string> list = localeList(locales);
-        auto* collator = Runtime::collectable(new Runtime::IntlCollator(list, opts));
-        collator->set("compare", boundMethod(collator, "compare", [](Object* self, const FunctionCallInfo& info) {
-            int r = static_cast<Runtime::IntlCollator*>(self)->compare(info.argument(0).toString(), info.argument(1).toString());
-            return Value::number(r < 0 ? -1 : r > 0 ? 1 : 0);
-        }, 2));
-        return Value::object(collator);
-    });
-    defineMethod(collatorProto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
-        return Value::object(thisAs<Runtime::IntlCollator>(info, "resolvedOptions")->resolvedOptions());
-    }, 0);
-
-    // PluralRules
-    Object* pluralProto = defineService(intl, objectPrototype, "PluralRules", [](const Value& locales, const Value& options) {
-        std::map<std::string, Value> opts;
-        if (!optionValue(options, "type").isUndefined()) opts["type"] = makeString(stringOption(options, "type"));
-        return Value::object(Runtime::collectable(new Runtime::IntlPluralRules(localeList(locales), opts)));
-    });
-    defineMethod(pluralProto, "select", [](const FunctionCallInfo& info) -> Value {
-        return makeString(thisAs<Runtime::IntlPluralRules>(info, "select")->select(numberArgument(info.argument(0))));
-    }, 1);
-    defineMethod(pluralProto, "resolvedOptions", [](const FunctionCallInfo& info) -> Value {
-        auto* rules = thisAs<Runtime::IntlPluralRules>(info, "resolvedOptions");
-        auto* o = Runtime::collectable(new Object());
-        o->set("locale", makeString(resolveLocale(Value::undefined())));
-        o->set("pluralCategories", makeArray(rules->resolvedOptions()));
-        return Value::object(o);
-    }, 0);
-
-    // ListFormat
-    Object* listProto = defineService(intl, objectPrototype, "ListFormat", [](const Value& locales, const Value& options) {
-        std::map<std::string, Value> opts;
-        if (!optionValue(options, "type").isUndefined()) opts["type"] = makeString(stringOption(options, "type"));
-        if (!optionValue(options, "style").isUndefined()) opts["style"] = makeString(stringOption(options, "style"));
-        return Value::object(Runtime::collectable(new Runtime::IntlListFormat(localeList(locales), opts)));
-    });
-    auto listItems = [](const Value& v) {
-        std::vector<std::string> items;
-        if (v.isObject()) {
-            if (auto* array = dynamic_cast<Array*>(v.asObject())) {
-                for (size_t i = 0; i < array->length(); ++i) items.push_back(array->at(i).toString());
-            }
-        }
-        return items;
-    };
-    defineMethod(listProto, "format", [listItems](const FunctionCallInfo& info) -> Value {
-        return makeString(thisAs<Runtime::IntlListFormat>(info, "format")->format(listItems(info.argument(0))));
-    }, 1);
-    defineMethod(listProto, "formatToParts", [listItems](const FunctionCallInfo& info) -> Value {
-        return partsArray(thisAs<Runtime::IntlListFormat>(info, "formatToParts")->formatToParts(listItems(info.argument(0))));
-    }, 1);
-
-    // RelativeTimeFormat
-    Object* rtfProto = defineService(intl, objectPrototype, "RelativeTimeFormat", [](const Value& locales, const Value& options) {
-        std::map<std::string, Value> opts;
-        if (!optionValue(options, "style").isUndefined()) opts["style"] = makeString(stringOption(options, "style"));
-        if (!optionValue(options, "numeric").isUndefined()) opts["numeric"] = makeString(stringOption(options, "numeric"));
-        return Value::object(Runtime::collectable(new Runtime::IntlRelativeTimeFormat(localeList(locales), opts)));
-    });
-    defineMethod(rtfProto, "format", [](const FunctionCallInfo& info) -> Value {
-        std::string unit = info.argument(1).toString();
-        if (unit.size() > 1 && unit.back() == 's') unit.pop_back();
-        return makeString(thisAs<Runtime::IntlRelativeTimeFormat>(info, "format")->format(numberArgument(info.argument(0)), unit));
-    }, 2);
-    defineMethod(rtfProto, "formatToParts", [](const FunctionCallInfo& info) -> Value {
-        std::string unit = info.argument(1).toString();
-        if (unit.size() > 1 && unit.back() == 's') unit.pop_back();
-        return partsArray(thisAs<Runtime::IntlRelativeTimeFormat>(info, "formatToParts")->formatToParts(numberArgument(info.argument(0)), unit));
-    }, 2);
-
-    // Segmenter: segment(text) is iterable over { segment, index, input }
-    Object* segProto = defineService(intl, objectPrototype, "Segmenter", [](const Value& locales, const Value& options) {
-        std::map<std::string, Value> opts;
-        if (!optionValue(options, "granularity").isUndefined()) opts["granularity"] = makeString(stringOption(options, "granularity"));
-        return Value::object(Runtime::collectable(new Runtime::IntlSegmenter(localeList(locales), opts)));
-    });
-    defineMethod(segProto, "segment", [](const FunctionCallInfo& info) -> Value {
-        const std::string text = info.argument(0).toString();
-        std::vector<std::string> pieces = thisAs<Runtime::IntlSegmenter>(info, "segment")->segment(text);
-        std::vector<Value> segments;
-        size_t index = 0;
-        for (const auto& piece : pieces) {
-            auto* seg = Runtime::collectable(new Object());
-            seg->set("segment", makeString(piece));
-            seg->set("index", Value::number(static_cast<double>(index)));
-            seg->set("input", makeString(text));
-            segments.push_back(Value::object(seg));
-            index += Runtime::Utf16::length(piece);
-        }
-        auto* result = Runtime::collectable(new Array(segments));
-        Zepra::Runtime::retaining(defineMethod(result, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator),
-                     [segments](const FunctionCallInfo&) -> Value {
-            return IteratorBuiltin::makeListIterator(segments, ListIteratorKind::Segments);
-        }, 0), segments);
-        return Value::object(result);
-    }, 1);
-
-    // DisplayNames
-    Object* dnProto = defineService(intl, objectPrototype, "DisplayNames", [](const Value& locales, const Value& options) {
-        std::map<std::string, Value> opts;
-        for (const char* key : {"type", "style", "fallback", "languageDisplay"}) {
-            if (!optionValue(options, key).isUndefined()) opts[key] = makeString(stringOption(options, key));
-        }
-        return Value::object(Runtime::collectable(new Runtime::IntlDisplayNames(localeList(locales), opts)));
-    });
-    defineMethod(dnProto, "of", [](const FunctionCallInfo& info) -> Value {
-        return makeString(thisAs<Runtime::IntlDisplayNames>(info, "of")->of(info.argument(0).toString()));
-    }, 1);
-
-    // Locale
-    Object* localeProto = defineService(intl, objectPrototype, "Locale", [](const Value& tag, const Value&) {
-        std::string text = tag.isObject() && dynamic_cast<Runtime::IntlLocale*>(tag.asObject())
-                         ? static_cast<Runtime::IntlLocale*>(tag.asObject())->toString() : tag.toString();
-        auto* locale = Runtime::collectable(new Runtime::IntlLocale(text));
-        locale->set("baseName", makeString(locale->baseName()));
-        locale->set("language", makeString(locale->language()));
-        if (!locale->script().empty()) locale->set("script", makeString(locale->script()));
-        if (!locale->region().empty()) locale->set("region", makeString(locale->region()));
-        return Value::object(locale);
-    });
-    defineMethod(localeProto, "toString", [](const FunctionCallInfo& info) -> Value {
-        return makeString(thisAs<Runtime::IntlLocale>(info, "toString")->toString());
-    }, 0);
-    Zepra::Runtime::retaining(defineMethod(localeProto, "maximize", [localeProto](const FunctionCallInfo& info) -> Value {
-        Runtime::IntlLocale* max = thisAs<Runtime::IntlLocale>(info, "maximize")->maximize();
-        max->setPrototype(localeProto);
-        max->set("baseName", makeString(max->baseName()));
-        max->set("language", makeString(max->language()));
-        return Value::object(max);
-    }, 0), localeProto);
-    Zepra::Runtime::retaining(defineMethod(localeProto, "minimize", [localeProto](const FunctionCallInfo& info) -> Value {
-        Runtime::IntlLocale* min = thisAs<Runtime::IntlLocale>(info, "minimize")->minimize();
-        min->setPrototype(localeProto);
-        min->set("baseName", makeString(min->baseName()));
-        min->set("language", makeString(min->language()));
-        return Value::object(min);
-    }, 0), localeProto);
-
+    installNumberFormat(intl, objectPrototype);
+    installDateTimeFormat(intl, objectPrototype);
+    installCollator(intl, objectPrototype);
+    installPluralRules(intl, objectPrototype);
+    installListFormat(intl, objectPrototype);
+    installRelativeTimeFormat(intl, objectPrototype);
+    installSegmenter(intl, objectPrototype);
+    installDisplayNames(intl, objectPrototype);
+    installLocale(intl, objectPrototype);
     return intl;
+}
+
+std::string numberToLocaleString(const Value& value, const Value& locales, const Value& options) {
+    std::string locale;
+    const Core::NumberOptions resolved = readNumberFormat(locales, options, locale);
+    return Core::formatNumber(resolved, decimalOf(value));
+}
+
+std::string dateToLocaleString(double timeValue, const Value& locales, const Value& options, DateFields fields) {
+    if (std::isnan(timeValue)) return "Invalid Date";
+    std::string locale;
+    const Core::DateTimeFormatter formatter = readDateTimeFormat(locales, options, fields, fields, locale);
+    return joinParts(Core::formatDateTimeToParts(formatter, timeValue));
 }
 
 } // namespace Zepra::Builtins

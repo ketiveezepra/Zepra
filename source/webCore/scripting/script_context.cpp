@@ -22,6 +22,11 @@
 #include "scripting/web_api_scripts.hpp"
 #include "scripting/web_storage.hpp"
 #include "scripting/worker_bindings.hpp"
+#include "scripting/eventsource_bindings.hpp"
+#include "scripting/websocket_bindings.hpp"
+#include "scripting/platform_apis_realm.hpp"
+#include "scripting/indexeddb_bindings.hpp"
+#include "scripting/webcrypto_bindings.hpp"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -590,6 +595,10 @@ void ScriptContext::clearInterval(int id) {
 void ScriptContext::processTimers() {
     if (scriptsHeld()) return;
     processNetworkResponses();
+    pumpEventSources(eventSourceHost_.get());
+    pumpWebSockets(webSocketRealm_.get());
+    pumpPlatformApis(platformRealm_.get());
+    pumpIndexedDb(indexedDbHost_.get());
     settleDynamicImports();
     // Scripts whose source arrived run before the timers that came due
     runReadyScripts();
@@ -625,6 +634,10 @@ void ScriptContext::backgroundTick(bool runTimers) {
         return;
     }
     processNetworkResponses();
+    pumpEventSources(eventSourceHost_.get());
+    pumpWebSockets(webSocketRealm_.get());
+    pumpPlatformApis(platformRealm_.get());
+    pumpIndexedDb(indexedDbHost_.get());
     settleDynamicImports();
     runMessageTasks();
     if (mediaRegistry_) mediaRegistry_->pump();
@@ -737,6 +750,8 @@ void ScriptContext::setPageUrl(const std::string& url) {
     storageOrigin_ = storageOriginOf(url);
     pageUrl_ = url.empty() ? "about:blank" : url;
     setGlobal("__pageUrl__", url);
+    // navigator.locks, .storage and .clipboard are for secure contexts only
+    platformPageUrlChanged(platformRealm_.get());
 }
 
 void ScriptContext::setGlobal(const std::string& name, const std::string& value) {
@@ -871,6 +886,15 @@ void ScriptContext::setupGlobals() {
     if (!shims.success) {
         std::cerr << "[ScriptContext] platform shims failed to install: " << shims.error << std::endl;
     }
+    // BroadcastChannel, navigator.locks, CompressionStream, navigator.clipboard,
+    // navigator.storage and navigator.permissions (platform_apis_realm.cpp)
+    platformRealm_ = installPlatformApis(*this, {[this](const std::function<void()>& task, const char* what) { runTask(task, what); },
+                                                 [this] { return activationQuery_ && activationQuery_(false); }});
+    // indexedDB and the IDB* interfaces (indexeddb_bindings.cpp)
+    indexedDbHost_ = installIndexedDb(*this, {[this] { return storageOrigin_; },
+                                              [this](const std::function<void()>& task, const char* what) { runTask(task, what); }});
+    // crypto.subtle, SubtleCrypto and CryptoKey (webcrypto_bindings.cpp)
+    installWebCrypto(*this);
     ScriptResult permissions = evaluate(kPermissionShims, "<zepra-permissions>");
     if (!permissions.success) {
         std::cerr << "[ScriptContext] permission APIs failed to install: " << permissions.error << std::endl;
@@ -1262,6 +1286,14 @@ void ScriptContext::setupWindowGlobals() {
                                          [this](const std::function<void()>& task, const char* what) { runTask(task, what); },
                                          [this](ConsoleMessage message) { emitConsole(std::move(message)); }});
 
+    // EventSource and navigator.sendBeacon (eventsource_bindings.cpp)
+    eventSourceHost_ = installEventSource(*this, {[this] { return fetchHandler_; },
+                                                  [this](const std::function<void()>& task, const char* what) { runTask(task, what); }});
+
+    // WebSocket and CloseEvent (websocket_bindings.cpp)
+    webSocketRealm_ = installWebSockets(*this, {[this](const std::function<void()>& task, const char* what) { runTask(task, what); },
+                                                [this](const std::string& level, const std::string& text) { emitConsole(level, text); }});
+
     std::cout << "[ScriptContext] Window globals registered (alert, console, setTimeout, navigator, location, JSON, localStorage, history)" << std::endl;
 }
 
@@ -1597,7 +1629,7 @@ const char* const kPlatformShims = R"JS(
     };
     AbortSignal.any = function (signals) {
       var s = makeSignal();
-      signals.forEach(function (o) {
+      Array.from(signals).forEach(function (o) {
         if (o.aborted) abortSignal(s, o.reason);
         else o.addEventListener('abort', function () { abortSignal(s, o.reason); });
       });
@@ -1951,11 +1983,6 @@ const char* const kPlatformShims = R"JS(
     proto(PerformanceObserver, { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } });
     PerformanceObserver.supportedEntryTypes = [];
     def('PerformanceObserver', PerformanceObserver);
-  }
-  if (!has('BroadcastChannel')) {
-    var BroadcastChannel = function BroadcastChannel(name) { this.name = String(name); this.onmessage = null; };
-    proto(BroadcastChannel, { postMessage: function () {}, close: function () {}, addEventListener: function () {}, removeEventListener: function () {} });
-    def('BroadcastChannel', BroadcastChannel);
   }
   if (typeof escape === 'undefined') {
     def('escape', function (s) {

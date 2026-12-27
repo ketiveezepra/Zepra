@@ -238,11 +238,20 @@ private:
     // §12.6
     void maximize() {
         if (space_.constraint == Constraint::MinContent) return;
-        if (space_.available < 0 || space_.constraint == Constraint::MaxContent) {
-            for (size_t i = 0; i < tracks_.size(); ++i) base_[i] = std::max(base_[i], limit_[i]);
-            return;
+        float available = space_.available;
+        if (available < 0 || space_.constraint == Constraint::MaxContent) {
+            // Indefinite space: every track reaches its limit, unless the
+            // grid then passes the container's maximum size, which is
+            // shared out instead
+            float total = gapsIn(0, tracks_.size());
+            for (size_t i = 0; i < tracks_.size(); ++i) total += std::max(base_[i], limit_[i]);
+            if (space_.constraint == Constraint::MaxContent || space_.maximum < 0 || total <= space_.maximum) {
+                for (size_t i = 0; i < tracks_.size(); ++i) base_[i] = std::max(base_[i], limit_[i]);
+                return;
+            }
+            available = space_.maximum;
         }
-        float free = space_.available - gapsIn(0, tracks_.size()) - used();
+        float free = available - gapsIn(0, tracks_.size()) - used();
         for (size_t pass = 0; pass <= tracks_.size() && free > kEpsilon; ++pass) {
             std::vector<size_t> open;
             for (size_t i = 0; i < tracks_.size(); ++i)

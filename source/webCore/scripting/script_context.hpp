@@ -118,6 +118,8 @@ struct FetchRequest {
     /// Set when the page gives the request up (XMLHttpRequest.abort): a
     /// request that has not started yet is not sent
     std::shared_ptr<std::atomic<bool>> aborted;
+    /// navigator.sendBeacon: the request is still sent when its page is gone
+    bool keepalive = false;
 };
 
 /**
@@ -349,6 +351,10 @@ public:
     void processNetworkResponses();
     /// Requests handed to the handler whose response has not been settled yet
     int pendingFetchCount() const;
+    /// EventSource and navigator.sendBeacon (eventsource_bindings.hpp)
+    class EventSourceHost* eventSourceHost() const { return eventSourceHost_.get(); }
+    /// WebSocket (websocket_bindings.hpp)
+    class WebSocketRealm* webSocketRealm() const { return webSocketRealm_.get(); }
 
     /// Runs the requestAnimationFrame callbacks registered before this frame,
     /// passing the performance.now() timestamp
@@ -817,6 +823,14 @@ private:
 
     // new Worker() (worker_bindings.cpp); last, so it goes before everything it uses
     std::shared_ptr<class WorkerHost> workerHost_;
+    // EventSource and sendBeacon (eventsource_bindings.cpp); also goes before what it uses
+    std::shared_ptr<class EventSourceHost> eventSourceHost_;
+    // BroadcastChannel, Web Locks, clipboard, ... (platform_apis_realm.cpp); goes before the VM too
+    std::shared_ptr<class PlatformRealm> platformRealm_;
+    // indexedDB (indexeddb_bindings.cpp); goes before the VM too
+    std::shared_ptr<class IndexedDbHost> indexedDbHost_;
+    // WebSocket (websocket_bindings.cpp); goes before the VM too, and gives its connections up
+    std::shared_ptr<class WebSocketRealm> webSocketRealm_;
 };
 
 // ... DevTools classes ...

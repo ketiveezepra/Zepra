@@ -2,545 +2,388 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file regex_engine.cpp
- * @brief NFA/backtracking regex execution engine
+ * @brief Backtracking matcher for compiled regular expressions
  *
- * Executes RegexProgram bytecode against input strings.
- * Uses a Spencer-style backtracking NFA with stack-based threads.
- *
- * Supports: exec, test, matchAll, replace, replaceAll, split.
- *
+ * One position in the text and one program counter. Every choice (a Split, a
+ * loop that may stop or go on) pushes where to resume; every write to a
+ * capture or a loop counter pushes the old value. A failure pops entries,
+ * undoing the writes, until it finds a place to resume. A lookaround runs
+ * its body as a match of its own on top of the same stack.
  */
 
 #include "regex/regex_engine.h"
-#include <algorithm>
-#include <cctype>
-#include <cstring>
-#include <sstream>
+#include "regex/regex_unicode.h"
 
 namespace Zepra::Regex {
 
-RegexEngine::RegexEngine(const RegexProgram& program, const RegexFlags& flags)
-    : program_(program), flags_(flags) {}
-
-// =============================================================================
-// Public API
-// =============================================================================
-
 namespace {
+
 // A pattern like (a*)*b on a long run of 'a' backtracks without end. Stopping
 // after this many instructions in one exec() turns a frozen page into an error.
 constexpr uint64_t kStepBudget = 50'000'000;
-}
+// Entries of the backtrack stack (16 bytes each)
+constexpr size_t kMaxStackEntries = size_t(4) << 20;
+constexpr uint32_t kMaxLookDepth = 256;
 
-MatchResult RegexEngine::exec(const std::string& input, int32_t startPos) {
-    result_ = MatchResult{};
+enum : uint32_t {
+    kChoice,    // a: pc, b: position
+    kSlot,      // a: slot, b: old value
+    kCounter,   // a: loop, b: old count
+    kMark,      // a: loop, b: old position
+    kRun,       // a: pc of the GreedyRun, b: position reached, c: position it may not go below
+};
+
+bool isLead(char32_t c) { return c >= 0xD800 && c <= 0xDBFF; }
+bool isTrail(char32_t c) { return c >= 0xDC00 && c <= 0xDFFF; }
+bool isLineTerminator(char32_t c) { return c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029; }
+
+} // namespace
+
+RegexEngine::RegexEngine(const RegexProgram& program) : program_(program) {}
+
+bool RegexEngine::exec(const RegexSubject& subject, size_t start, bool sticky, std::vector<int32_t>& slots) {
+    text_ = subject;
+    const size_t length = text_.length;
+    if (start > length || program_.code.empty()) return false;
+    // A position between the halves of a pair stands for the pair's code point
+    if (program_.unicode && start > 0 && start < length && isTrail(text_.at(start)) && isLead(text_.at(start - 1))) {
+        --start;
+    }
+    slots_.assign(static_cast<size_t>(program_.numGroups) * 2, -1);
+    counters_.assign(program_.loops.size(), 0);
+    marks_.assign(program_.loops.size(), 0);
     steps_ = 0;
+    lookDepth_ = 0;
 
-    int32_t len = static_cast<int32_t>(input.size());
-    int32_t start = (startPos >= 0) ? startPos : 0;
-
-    for (int32_t i = start; i <= len; ++i) {
-        if (execute(input, i)) {
-            return result_;
+    for (size_t at = start;;) {
+        if (program_.firstUnit >= 0 && !sticky) {
+            const char16_t first = static_cast<char16_t>(program_.firstUnit);
+            while (at < length && text_.at(at) != first) ++at;
+            if (at >= length) return false;
         }
-        if (flags_.sticky) break; // Sticky only tries at startPos
+        if (program_.anchoredAtStart && at > 0) return false;
+        stack_.clear();
+        pos_ = at;
+        if (run(0, 0)) {
+            slots = slots_;
+            return true;
+        }
+        if (sticky || at >= length) return false;
+        at += (program_.unicode && isLead(text_.at(at)) && at + 1 < length && isTrail(text_.at(at + 1))) ? 2 : 1;
     }
-
-    return result_;
 }
 
-bool RegexEngine::test(const std::string& input, int32_t startPos) {
-    return exec(input, startPos).success;
+void RegexEngine::push(uint32_t tag, uint32_t a, uint32_t b, uint32_t c) {
+    if (stack_.size() >= kMaxStackEntries) throw RegexBudgetExceeded();
+    stack_.push_back({tag, a, b, c});
 }
 
-std::vector<MatchResult> RegexEngine::matchAll(const std::string& input) {
-    std::vector<MatchResult> results;
-    int32_t pos = 0;
-    int32_t len = static_cast<int32_t>(input.size());
-
-    while (pos <= len) {
-        MatchResult m = exec(input, pos);
-        if (!m.success) break;
-
-        results.push_back(m);
-
-        // Advance past match (or by 1 for empty matches)
-        if (m.matchEnd > m.matchStart) {
-            pos = m.matchEnd;
-        } else {
-            pos = m.matchEnd + 1;
+// The character at the position, which moves past it; false at the end
+bool RegexEngine::next(char32_t& c) {
+    if (pos_ >= text_.length) return false;
+    c = text_.at(pos_++);
+    if (program_.unicode && isLead(c) && pos_ < text_.length) {
+        const char32_t trail = text_.at(pos_);
+        if (isTrail(trail)) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (trail - 0xDC00);
+            ++pos_;
         }
-    }
-
-    return results;
-}
-
-std::string RegexEngine::replace(const std::string& input, const std::string& replacement) {
-    MatchResult m = exec(input, 0);
-    if (!m.success) return input;
-
-    std::string result;
-    result.append(input, 0, m.matchStart);
-
-    // Process replacement string (handle $1, $2, etc.)
-    for (size_t i = 0; i < replacement.size(); ++i) {
-        if (replacement[i] == '$' && i + 1 < replacement.size()) {
-            char next = replacement[i + 1];
-            if (next == '&') {
-                // $& = entire match
-                result.append(input, m.matchStart, m.matchEnd - m.matchStart);
-                i++;
-            } else if (next == '`') {
-                // $` = before match
-                result.append(input, 0, m.matchStart);
-                i++;
-            } else if (next == '\'') {
-                // $' = after match
-                result.append(input, m.matchEnd);
-                i++;
-            } else if (next >= '1' && next <= '9') {
-                // $1..$9 = capture group
-                uint32_t groupIdx = next - '0';
-                // Check for two-digit group ($10..$99)
-                if (i + 2 < replacement.size() && replacement[i + 2] >= '0' && replacement[i + 2] <= '9') {
-                    uint32_t twoDigit = groupIdx * 10 + (replacement[i + 2] - '0');
-                    if (twoDigit < m.captures.size()) {
-                        groupIdx = twoDigit;
-                        i++;
-                    }
-                }
-                if (groupIdx < m.captures.size() && m.captures[groupIdx].matched()) {
-                    const auto& cap = m.captures[groupIdx];
-                    result.append(input, cap.start, cap.end - cap.start);
-                }
-                i++;
-            } else if (next == '$') {
-                result += '$';
-                i++;
-            } else {
-                result += '$';
-            }
-        } else {
-            result += replacement[i];
-        }
-    }
-
-    result.append(input, m.matchEnd);
-    return result;
-}
-
-std::string RegexEngine::replaceAll(const std::string& input, const std::string& replacement) {
-    std::string result;
-    int32_t lastEnd = 0;
-    int32_t pos = 0;
-    int32_t len = static_cast<int32_t>(input.size());
-
-    while (pos <= len) {
-        MatchResult m = exec(input, pos);
-        if (!m.success) break;
-
-        // Append text before match
-        result.append(input, lastEnd, m.matchStart - lastEnd);
-
-        // Process replacement
-        for (size_t i = 0; i < replacement.size(); ++i) {
-            if (replacement[i] == '$' && i + 1 < replacement.size()) {
-                char next = replacement[i + 1];
-                if (next == '&') {
-                    result.append(input, m.matchStart, m.matchEnd - m.matchStart);
-                    i++;
-                } else if (next >= '1' && next <= '9') {
-                    uint32_t groupIdx = next - '0';
-                    if (groupIdx < m.captures.size() && m.captures[groupIdx].matched()) {
-                        const auto& cap = m.captures[groupIdx];
-                        result.append(input, cap.start, cap.end - cap.start);
-                    }
-                    i++;
-                } else if (next == '$') {
-                    result += '$';
-                    i++;
-                } else {
-                    result += '$';
-                }
-            } else {
-                result += replacement[i];
-            }
-        }
-
-        lastEnd = m.matchEnd;
-        pos = (m.matchEnd > m.matchStart) ? m.matchEnd : m.matchEnd + 1;
-    }
-
-    result.append(input, lastEnd);
-    return result;
-}
-
-std::vector<std::string> RegexEngine::split(const std::string& input, int32_t limit) {
-    std::vector<std::string> parts;
-    int32_t lastEnd = 0;
-    int32_t pos = 0;
-    int32_t len = static_cast<int32_t>(input.size());
-    int32_t count = 0;
-
-    while (pos <= len && (limit < 0 || count < limit - 1)) {
-        MatchResult m = exec(input, pos);
-        if (!m.success || m.matchStart >= len) break;
-
-        // Don't split on empty match at same position
-        if (m.matchEnd == lastEnd && m.matchEnd == m.matchStart) {
-            pos++;
-            continue;
-        }
-
-        parts.push_back(input.substr(lastEnd, m.matchStart - lastEnd));
-        count++;
-
-        // Add capture groups to result
-        for (size_t i = 1; i < m.captures.size(); ++i) {
-            if (m.captures[i].matched()) {
-                parts.push_back(m.captures[i].extract(input));
-            } else {
-                parts.emplace_back("");
-            }
-        }
-
-        lastEnd = m.matchEnd;
-        pos = (m.matchEnd > m.matchStart) ? m.matchEnd : m.matchEnd + 1;
-    }
-
-    if (limit < 0 || count < limit) {
-        parts.push_back(input.substr(lastEnd));
-    }
-
-    return parts;
-}
-
-// =============================================================================
-// NFA Execution (backtracking)
-// =============================================================================
-
-bool RegexEngine::execute(const std::string& input, int32_t startPos) {
-    Thread initial;
-    initial.pc = 0;
-    initial.inputPos = startPos;
-    initial.captures.resize(program_.numGroups);
-
-    Thread done;
-    if (!run(input, std::move(initial), SIZE_MAX, -1, done)) return false;
-    result_.success = true;
-    result_.captures = done.captures;
-    if (!done.captures.empty() && done.captures[0].matched()) {
-        result_.matchStart = done.captures[0].start;
-        result_.matchEnd = done.captures[0].end;
-    } else {
-        result_.matchStart = startPos;
-        result_.matchEnd = done.inputPos;
     }
     return true;
 }
 
-// The pc of the Lookahead/LookbehindEnd closing the assertion opened at `pc`
-size_t RegexEngine::assertionEnd(size_t pc) const {
-    int depth = 0;
-    for (size_t i = pc; i < program_.size(); ++i) {
-        const RegexOp op = program_.at(i).op;
-        if (op == RegexOp::LookaheadStart || op == RegexOp::LookbehindStart) ++depth;
-        else if (op == RegexOp::LookaheadEnd || op == RegexOp::LookbehindEnd) {
-            if (--depth == 0) return i;
+// The character before the position, which moves before it; false at the start
+bool RegexEngine::previous(char32_t& c) {
+    if (pos_ == 0) return false;
+    c = text_.at(--pos_);
+    if (program_.unicode && isTrail(c) && pos_ > 0) {
+        const char32_t lead = text_.at(pos_ - 1);
+        if (isLead(lead)) {
+            c = 0x10000 + ((lead - 0xD800) << 10) + (c - 0xDC00);
+            --pos_;
         }
     }
-    return program_.size();
+    return true;
 }
 
-// Backtracking run from `initial` until the program's Match, or until a
-// thread reaches `stopPc` (an assertion's end), at input position
-// `requiredEnd` when that is >= 0. `out` receives the successful thread.
-bool RegexEngine::run(const std::string& input, Thread initial, size_t stopPc,
-                      int32_t requiredEnd, Thread& out) {
-    std::vector<Thread> stack;
-    stack.push_back(std::move(initial));
-
-    while (!stack.empty()) {
-        Thread t = std::move(stack.back());
-        stack.pop_back();
-
-        bool dead = false;
-
-        while (!dead && t.pc < program_.size()) {
-            if (++steps_ > kStepBudget) throw RegexBudgetExceeded();
-            if (t.pc == stopPc) {
-                if (requiredEnd >= 0 && t.inputPos != requiredEnd) { dead = true; break; }
-                out = std::move(t);
-                return true;
-            }
-            const RegexInstr& instr = program_.at(t.pc);
-
-            switch (instr.op) {
-                case RegexOp::Char: {
-                    if (t.inputPos >= static_cast<int32_t>(input.size())) { dead = true; break; }
-                    char32_t c = charAt(input, t.inputPos);
-                    if (c != instr.ch) { dead = true; break; }
-                    t.inputPos += charLength(input, t.inputPos);
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::CharIgnoreCase: {
-                    if (t.inputPos >= static_cast<int32_t>(input.size())) { dead = true; break; }
-                    char32_t c = charAt(input, t.inputPos);
-                    if (std::tolower(c) != std::tolower(instr.ch)) { dead = true; break; }
-                    t.inputPos += charLength(input, t.inputPos);
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::AnyChar: {
-                    if (t.inputPos >= static_cast<int32_t>(input.size())) { dead = true; break; }
-                    char32_t c = charAt(input, t.inputPos);
-                    if (!flags_.dotAll && c == '\n') { dead = true; break; }
-                    t.inputPos += charLength(input, t.inputPos);
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::CharClass:
-                case RegexOp::NegCharClass: {
-                    if (t.inputPos >= static_cast<int32_t>(input.size())) { dead = true; break; }
-                    char32_t c = charAt(input, t.inputPos);
-                    const CharClass& cc = program_.classes[instr.classIdx];
-                    bool match = cc.contains(c);
-                    if (flags_.ignoreCase && c < 0x80) {
-                        // Case-folded: [a-z] matches 'A' under /i, [^a] rejects 'A'
-                        const char32_t lower = static_cast<char32_t>(std::tolower(static_cast<int>(c)));
-                        const char32_t upper = static_cast<char32_t>(std::toupper(static_cast<int>(c)));
-                        bool inRange = false;
-                        for (const auto& r : cc.ranges) {
-                            if (r.contains(c) || r.contains(lower) || r.contains(upper)) { inRange = true; break; }
-                        }
-                        match = cc.negated ? !inRange : inRange;
-                    }
-                    if (!match) { dead = true; break; }
-                    t.inputPos += charLength(input, t.inputPos);
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::Split: {
-                    // Fork: push second path, continue with first
-                    Thread fork = t;
-                    fork.pc = t.pc + instr.split.offsetB;
-                    stack.push_back(std::move(fork));
-                    t.pc = t.pc + instr.split.offsetA;
-                    break;
-                }
-
-                case RegexOp::Jump: {
-                    t.pc = t.pc + instr.offset;
-                    break;
-                }
-
-                case RegexOp::LineStart: {
-                    if (flags_.multiline) {
-                        if (t.inputPos > 0 && input[t.inputPos - 1] != '\n') {
-                            dead = true; break;
-                        }
-                    } else {
-                        if (t.inputPos != 0) { dead = true; break; }
-                    }
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::LineEnd: {
-                    if (flags_.multiline) {
-                        if (t.inputPos < static_cast<int32_t>(input.size()) &&
-                            input[t.inputPos] != '\n') {
-                            dead = true; break;
-                        }
-                    } else {
-                        if (t.inputPos != static_cast<int32_t>(input.size())) {
-                            dead = true; break;
-                        }
-                    }
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::WordBoundary: {
-                    bool leftWord = (t.inputPos > 0) &&
-                                    isWordChar(charAt(input, t.inputPos - 1));
-                    bool rightWord = (t.inputPos < static_cast<int32_t>(input.size())) &&
-                                     isWordChar(charAt(input, t.inputPos));
-                    if (leftWord == rightWord) { dead = true; break; }
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::NotWordBoundary: {
-                    bool leftWord = (t.inputPos > 0) &&
-                                    isWordChar(charAt(input, t.inputPos - 1));
-                    bool rightWord = (t.inputPos < static_cast<int32_t>(input.size())) &&
-                                     isWordChar(charAt(input, t.inputPos));
-                    if (leftWord != rightWord) { dead = true; break; }
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::SaveStart: {
-                    if (instr.groupIdx < t.captures.size()) {
-                        t.captures[instr.groupIdx].start = t.inputPos;
-                    }
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::SaveEnd: {
-                    if (instr.groupIdx < t.captures.size()) {
-                        t.captures[instr.groupIdx].end = t.inputPos;
-                    }
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::BackRef: {
-                    // A group that did not take part matches the empty string
-                    if (instr.groupIdx >= t.captures.size() ||
-                        !t.captures[instr.groupIdx].matched() || t.captures[instr.groupIdx].end < 0) {
-                        t.pc++;
-                        break;
-                    }
-                    const auto& cap = t.captures[instr.groupIdx];
-                    int32_t refLen = cap.end - cap.start;
-                    if (t.inputPos + refLen > static_cast<int32_t>(input.size())) {
-                        dead = true; break;
-                    }
-                    // Compare captured text with current position
-                    bool matches = true;
-                    for (int32_t j = 0; j < refLen; ++j) {
-                        char32_t a = charAt(input, cap.start + j);
-                        char32_t b = charAt(input, t.inputPos + j);
-                        if (flags_.ignoreCase) {
-                            if (std::tolower(a) != std::tolower(b)) { matches = false; break; }
-                        } else {
-                            if (a != b) { matches = false; break; }
-                        }
-                    }
-                    if (!matches) { dead = true; break; }
-                    t.inputPos += refLen;
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::Progress: {
-                    // Prevent infinite loops on empty matches
-                    // Track last position for this PC; if same, fail
-                    t.pc++;
-                    break;
-                }
-
-                case RegexOp::LookaheadStart: {
-                    // (?=...) / (?!...): run the body from here on its own
-                    const bool negative = instr.ch != 0;
-                    const size_t end = assertionEnd(t.pc);
-                    Thread probe = t;
-                    probe.pc = t.pc + 1;
-                    Thread matched;
-                    const bool found = run(input, std::move(probe), end, -1, matched);
-                    if (found == negative) { dead = true; break; }
-                    if (found) t.captures = matched.captures;
-                    t.pc = end + 1;
-                    break;
-                }
-
-                case RegexOp::LookbehindStart: {
-                    // (?<=...) / (?<!...): some start at or before here from
-                    // which the body ends exactly here
-                    const bool negative = instr.ch != 0;
-                    const size_t end = assertionEnd(t.pc);
-                    bool found = false;
-                    Thread matched;
-                    for (int32_t from = t.inputPos; from >= 0 && !found; --from) {
-                        if (from < static_cast<int32_t>(input.size()) &&
-                            (static_cast<unsigned char>(input[from]) & 0xC0) == 0x80) continue;
-                        Thread probe = t;
-                        probe.pc = t.pc + 1;
-                        probe.inputPos = from;
-                        found = run(input, std::move(probe), end, t.inputPos, matched);
-                    }
-                    if (found == negative) { dead = true; break; }
-                    if (found) t.captures = matched.captures;
-                    t.pc = end + 1;
-                    break;
-                }
-
-                case RegexOp::LookaheadEnd:
-                case RegexOp::LookbehindEnd:
-                    t.pc++;
-                    break;
-
-                case RegexOp::RepeatStart:
-                case RegexOp::RepeatEnd:
-                    t.pc++;
-                    break;
-
-                case RegexOp::Match: {
-                    if (stopPc != SIZE_MAX) { dead = true; break; }
-                    out = std::move(t);
-                    return true;
-                }
-
-                case RegexOp::Fail: {
-                    dead = true;
-                    break;
-                }
-            }
-        }
+bool RegexEngine::matchesOne(const RegexInstr& instr, char32_t c) const {
+    switch (instr.op) {
+        case RegexOp::Char: return c == instr.a;
+        case RegexOp::CharNoCase: return Unicode::canonicalize(c, program_.unicode) == instr.a;
+        case RegexOp::Any: return !isLineTerminator(c);
+        case RegexOp::AnyAll: return true;
+        case RegexOp::Class: return program_.classes[instr.a].contains(c);
+        default: return false;
     }
-
-    return false;
 }
 
-bool RegexEngine::backtrack(const std::string& input) {
-    (void)input;
-    // Handled by the stack in execute()
-    return false;
+// \w at `index`; `extended` adds the two characters that fold to a word character
+bool RegexEngine::isWordAt(size_t index, bool extended) const {
+    if (index >= text_.length) return false;
+    const char16_t c = text_.at(index);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') return true;
+    return extended && (c == 0x17F || c == 0x212A);
 }
 
-// =============================================================================
-// Helpers
-// =============================================================================
-
-// Bytes in the UTF-8 sequence at `pos` (1 for ASCII and stray bytes)
-int32_t RegexEngine::charLength(const std::string& input, int32_t pos) const {
-    const unsigned char c = static_cast<unsigned char>(input[pos]);
-    int32_t n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
-    return pos + n <= static_cast<int32_t>(input.size()) ? n : 1;
-}
-
-char32_t RegexEngine::charAt(const std::string& input, int32_t pos) const {
-    if (pos < 0 || pos >= static_cast<int32_t>(input.size())) return 0;
-    // Simple ASCII; full Unicode would need UTF-8 decoding
-    unsigned char c = input[pos];
-    if (c < 0x80) return c;
-
-    // UTF-8 decode
-    if ((c & 0xE0) == 0xC0 && pos + 1 < static_cast<int32_t>(input.size())) {
-        return ((c & 0x1F) << 6) | (input[pos + 1] & 0x3F);
-    }
-    if ((c & 0xF0) == 0xE0 && pos + 2 < static_cast<int32_t>(input.size())) {
-        return ((c & 0x0F) << 12) | ((input[pos + 1] & 0x3F) << 6) |
-               (input[pos + 2] & 0x3F);
-    }
-    if ((c & 0xF8) == 0xF0 && pos + 3 < static_cast<int32_t>(input.size())) {
-        return ((c & 0x07) << 18) | ((input[pos + 1] & 0x3F) << 12) |
-               ((input[pos + 2] & 0x3F) << 6) | (input[pos + 3] & 0x3F);
+char32_t RegexEngine::codePointAt(size_t index, size_t end, size_t& width) const {
+    char32_t c = text_.at(index);
+    width = 1;
+    if (program_.unicode && isLead(c) && index + 1 < end && isTrail(text_.at(index + 1))) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (text_.at(index + 1) - 0xDC00);
+        width = 2;
     }
     return c;
 }
 
-bool RegexEngine::isWordChar(char32_t c) const {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_';
+// Matches again what a group matched; a group that took no part matches nothing
+bool RegexEngine::backReference(const RegexInstr& instr) {
+    int32_t from = -1, to = -1;
+    for (uint32_t group : program_.references[instr.a].groups) {
+        const int32_t start = slots_[group * 2];
+        const int32_t end = slots_[group * 2 + 1];
+        if (start >= 0 && end >= 0) {
+            from = start;
+            to = end;
+            break;
+        }
+    }
+    if (from < 0) return true;
+    const size_t length = static_cast<size_t>(to - from);
+    size_t at;
+    if (instr.flags & kBackward) {
+        if (pos_ < length) return false;
+        at = pos_ - length;
+    } else {
+        if (text_.length - pos_ < length) return false;
+        at = pos_;
+    }
+    if (instr.flags & kNoCase) {
+        const size_t captureEnd = static_cast<size_t>(to);
+        const size_t textEnd = at + length;
+        size_t i = static_cast<size_t>(from), k = at;
+        while (i < captureEnd && k < textEnd) {
+            size_t wi, wk;
+            const char32_t a = codePointAt(i, captureEnd, wi);
+            const char32_t b = codePointAt(k, textEnd, wk);
+            if (a != b && Unicode::canonicalize(a, program_.unicode) != Unicode::canonicalize(b, program_.unicode)) {
+                return false;
+            }
+            i += wi;
+            k += wk;
+        }
+        if (i != captureEnd || k != textEnd) return false;
+    } else {
+        for (size_t i = 0; i < length; ++i) {
+            if (text_.at(static_cast<size_t>(from) + i) != text_.at(at + i)) return false;
+        }
+    }
+    pos_ = (instr.flags & kBackward) ? at : at + length;
+    return true;
+}
+
+// Undoes writes down to the newest place to resume; false when `base` is reached
+bool RegexEngine::backtrack(size_t base, uint32_t& pc) {
+    while (stack_.size() > base) {
+        Entry& entry = stack_.back();
+        switch (entry.tag) {
+            case kSlot:
+                slots_[entry.a] = static_cast<int32_t>(entry.b);
+                stack_.pop_back();
+                break;
+            case kCounter:
+                counters_[entry.a] = entry.b;
+                stack_.pop_back();
+                break;
+            case kMark:
+                marks_[entry.a] = entry.b;
+                stack_.pop_back();
+                break;
+            case kChoice:
+                pc = entry.a;
+                pos_ = entry.b;
+                stack_.pop_back();
+                return true;
+            default: {  // kRun: give back one character
+                size_t at = entry.b;
+                const size_t floor = entry.c;
+                if (program_.unicode && at >= floor + 2 && isTrail(text_.at(at - 1)) && isLead(text_.at(at - 2))) at -= 2;
+                else at -= 1;
+                pc = entry.a + 2;
+                pos_ = at;
+                if (at > floor) entry.b = static_cast<uint32_t>(at);
+                else stack_.pop_back();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Runs from `pc` until Match or LookEnd (true), or until nothing above `base`
+// is left to try (false: every write since is undone)
+bool RegexEngine::run(uint32_t pc, size_t base) {
+    const RegexInstr* code = program_.code.data();
+    for (;;) {
+        if (++steps_ > kStepBudget) throw RegexBudgetExceeded();
+        const RegexInstr& instr = code[pc];
+        bool ok = true;
+        switch (instr.op) {
+            case RegexOp::Char:
+            case RegexOp::CharNoCase:
+            case RegexOp::Any:
+            case RegexOp::AnyAll:
+            case RegexOp::Class: {
+                char32_t c;
+                ok = ((instr.flags & kBackward) ? previous(c) : next(c)) && matchesOne(instr, c);
+                ++pc;
+                break;
+            }
+            case RegexOp::LineStart:
+                ok = pos_ == 0 || ((instr.flags & kMultiline) && isLineTerminator(text_.at(pos_ - 1)));
+                ++pc;
+                break;
+            case RegexOp::LineEnd:
+                ok = pos_ == text_.length || ((instr.flags & kMultiline) && isLineTerminator(text_.at(pos_)));
+                ++pc;
+                break;
+            case RegexOp::WordBoundary:
+            case RegexOp::NotWordBoundary: {
+                const bool extended = instr.flags & kNoCase;
+                const bool before = pos_ > 0 && isWordAt(pos_ - 1, extended);
+                const bool after = isWordAt(pos_, extended);
+                ok = (before != after) == (instr.op == RegexOp::WordBoundary);
+                ++pc;
+                break;
+            }
+            case RegexOp::Save:
+                push(kSlot, instr.a, static_cast<uint32_t>(slots_[instr.a]));
+                slots_[instr.a] = static_cast<int32_t>(pos_);
+                ++pc;
+                break;
+            case RegexOp::ResetGroups:
+                for (uint32_t slot = instr.a * 2; slot <= instr.b * 2 + 1; ++slot) {
+                    if (slots_[slot] < 0) continue;
+                    push(kSlot, slot, static_cast<uint32_t>(slots_[slot]));
+                    slots_[slot] = -1;
+                }
+                ++pc;
+                break;
+            case RegexOp::BackRef:
+                ok = backReference(instr);
+                ++pc;
+                break;
+            case RegexOp::Split:
+                push(kChoice, instr.b, static_cast<uint32_t>(pos_));
+                pc = instr.a;
+                break;
+            case RegexOp::Jump:
+                pc = instr.a;
+                break;
+            case RegexOp::LoopInit:
+                push(kCounter, instr.a, counters_[instr.a]);
+                counters_[instr.a] = 0;
+                ++pc;
+                break;
+            case RegexOp::LoopHead: {
+                const RegexLoop& loop = program_.loops[instr.a];
+                const uint32_t count = counters_[instr.a];
+                if (count < loop.min) {
+                    ++pc;
+                } else if (loop.max != kRegexUnbounded && count >= loop.max) {
+                    pc = loop.exit;
+                } else if (loop.greedy) {
+                    push(kChoice, loop.exit, static_cast<uint32_t>(pos_));
+                    ++pc;
+                } else {
+                    push(kChoice, pc + 1, static_cast<uint32_t>(pos_));
+                    pc = loop.exit;
+                }
+                break;
+            }
+            case RegexOp::MarkPosition:
+                push(kMark, instr.a, marks_[instr.a]);
+                marks_[instr.a] = static_cast<uint32_t>(pos_);
+                ++pc;
+                break;
+            case RegexOp::LoopNext: {
+                const RegexLoop& loop = program_.loops[instr.a];
+                const uint32_t count = counters_[instr.a];
+                // An iteration beyond the required ones that matched nothing
+                if (loop.checksEmpty && count >= loop.min && marks_[instr.a] == pos_) {
+                    ok = false;
+                    break;
+                }
+                push(kCounter, instr.a, count);
+                if (count != kRegexUnbounded - 1) counters_[instr.a] = count + 1;
+                pc = loop.head;
+                break;
+            }
+            case RegexOp::GreedyRun: {
+                const RegexLoop& loop = program_.loops[instr.a];
+                const RegexInstr& one = code[pc + 1];
+                uint32_t count = 0;
+                size_t floor = pos_;
+                while (loop.max == kRegexUnbounded || count < loop.max) {
+                    const size_t before = pos_;
+                    char32_t c;
+                    if (!next(c) || !matchesOne(one, c)) {
+                        pos_ = before;
+                        break;
+                    }
+                    if (++count == loop.min) floor = pos_;
+                }
+                steps_ += count;
+                if (count < loop.min) {
+                    ok = false;
+                    break;
+                }
+                if (pos_ > floor) push(kRun, pc, static_cast<uint32_t>(pos_), static_cast<uint32_t>(floor));
+                pc += 2;
+                break;
+            }
+            case RegexOp::Look: {
+                const size_t mark = stack_.size();
+                const size_t saved = pos_;
+                if (lookDepth_ >= kMaxLookDepth) throw RegexBudgetExceeded();
+                ++lookDepth_;
+                const bool found = run(pc + 1, mark);
+                --lookDepth_;
+                if (instr.flags & kNegative) {
+                    if (found) {
+                        // Nothing a negative lookaround matched is kept
+                        while (stack_.size() > mark) {
+                            const Entry& entry = stack_.back();
+                            if (entry.tag == kSlot) slots_[entry.a] = static_cast<int32_t>(entry.b);
+                            else if (entry.tag == kCounter) counters_[entry.a] = entry.b;
+                            else if (entry.tag == kMark) marks_[entry.a] = entry.b;
+                            stack_.pop_back();
+                        }
+                        ok = false;
+                    }
+                } else if (!found) {
+                    ok = false;
+                } else {
+                    // The body is not entered again; its writes stay undoable
+                    size_t kept = mark;
+                    for (size_t i = mark; i < stack_.size(); ++i) {
+                        if (stack_[i].tag != kChoice && stack_[i].tag != kRun) stack_[kept++] = stack_[i];
+                    }
+                    stack_.resize(kept);
+                }
+                pos_ = saved;
+                pc = instr.a;
+                break;
+            }
+            case RegexOp::LookEnd:
+            case RegexOp::Match:
+                return true;
+            case RegexOp::Fail:
+            default:
+                ok = false;
+                break;
+        }
+        if (!ok && !backtrack(base, pc)) return false;
+    }
 }
 
 } // namespace Zepra::Regex
