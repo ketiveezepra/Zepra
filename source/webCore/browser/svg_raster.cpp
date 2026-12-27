@@ -597,6 +597,30 @@ std::string prepare(const std::string& svg, const Options& options) {
     return out;
 }
 
+std::string withRootFill(const std::string& svg, const std::string& fill) {
+    // (a value that could not be written back as an attribute is left out)
+    if (fill.empty() || fill.find_first_of("<>;") != std::string::npos ||
+        (fill.find('"') != std::string::npos && fill.find('\'') != std::string::npos))
+        return svg;
+    Node doc;
+    parseXml(svg, doc);
+    Node* root = findSvg(doc);
+    if (!root) return svg;
+    // The computed value is the cascade's answer for the root: it replaces
+    // the fill attribute, and goes last in the style attribute so that it
+    // also wins over a fill written there
+    root->removeAttr("fill");
+    const std::string* declared = root->attr("style");
+    std::string style = declared ? *declared : std::string();
+    while (!style.empty() && (style.back() == ';' || std::isspace((unsigned char)style.back()))) style.pop_back();
+    if (!style.empty()) style += ';';
+    style += "fill:" + fill;
+    root->setAttr("style", style);
+    std::string out;
+    serialize(*root, out);
+    return out;
+}
+
 bool intrinsicSize(const std::string& svg, float& width, float& height) {
     Node doc;
     Node* root = nullptr;

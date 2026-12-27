@@ -129,7 +129,12 @@ set(ZEPRA_CORE_SOURCES
     builtins/generator.cpp
     builtins/intl.cpp
     builtins/intl_bindings.cpp
+    builtins/intl_datetime.cpp
+    builtins/intl_number.cpp
+    builtins/intl_text.cpp
+    builtins/intl_unicode_data.cpp
     builtins/typed_array.cpp
+    builtins/typed_array_prototype.cpp
     builtins/uint8array_text.cpp
     builtins/data_view.cpp
     builtins/temporal.cpp
@@ -232,6 +237,7 @@ set(ZEPRA_CORE_SOURCES
     # Regex Engine
     regex/regex_compiler.cpp
     regex/regex_engine.cpp
+    regex/regex_unicode.cpp
 
     # Threading
     threading/thread_pool.cpp
@@ -308,6 +314,26 @@ endif()
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(zepra-core PUBLIC dl)
+endif()
+
+# zepra::os, the one place that talks to the operating system
+# (source/platform/src/os, docs/neolyxos/PORTING.md). Linux links the zepra_os
+# library of source/neolyx (by name: that folder is added after this one).
+# Windows and macOS have no zepra_os yet (no os_win32.cpp, and os_posix.cpp
+# is built on Linux only): they compile the file calls of zepra/os/fs.h
+# through the C++ library, from os_common.cpp. PUBLIC, so webcore and the
+# programs that link zepra-core get the headers and the library too.
+target_include_directories(zepra-core PUBLIC ${ZEPRA_SOURCE_ROOT}/platform/include)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(zepra-core PUBLIC zepra_os)
+else()
+    # One spelling of the path (no ".."), so the property lands on the file
+    # the target compiles
+    get_filename_component(ZEPRA_OS_COMMON_SOURCE
+        "${ZEPRA_SOURCE_ROOT}/platform/src/os/os_common.cpp" ABSOLUTE)
+    target_sources(zepra-core PRIVATE ${ZEPRA_OS_COMMON_SOURCE})
+    set_source_files_properties(${ZEPRA_OS_COMMON_SOURCE}
+        PROPERTIES COMPILE_DEFINITIONS ZEPRA_OS_GENERIC_FILES=1)
 endif()
 
 if(WIN32)

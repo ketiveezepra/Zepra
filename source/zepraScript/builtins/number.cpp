@@ -7,6 +7,7 @@
 
 #include "builtins/number.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/intl_bindings.hpp"
 #include "runtime/objects/number_conversion.hpp"
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/execution/vm.hpp"
@@ -67,57 +68,10 @@ double integerOrInfinity(const Value& value) {
     return std::trunc(d);
 }
 
-std::string groupThousands(const std::string& digits) {
-    std::string out;
-    const size_t first = digits.size() % 3;
-    for (size_t i = 0; i < digits.size(); ++i) {
-        if (i != 0 && (i % 3) == first) out += ',';
-        out += digits[i];
-    }
-    return out;
-}
-
 } // namespace
 
 std::string NumberBuiltin::toLocaleString(double value, const Value& options) {
-    if (std::isnan(value)) return "NaN";
-    if (std::isinf(value)) return value > 0 ? "\xE2\x88\x9E" : "-\xE2\x88\x9E";
-
-    int minFraction = 0;
-    int maxFraction = 3;
-    if (options.isObject()) {
-        const Value minOption = options.asObject()->get("minimumFractionDigits");
-        const Value maxOption = options.asObject()->get("maximumFractionDigits");
-        if (!minOption.isUndefined()) {
-            double d = integerOrInfinity(minOption);
-            requireDigitRange(d, 0, 100, "minimumFractionDigits");
-            minFraction = static_cast<int>(d);
-            maxFraction = std::max(minFraction, maxFraction);
-        }
-        if (!maxOption.isUndefined()) {
-            double d = integerOrInfinity(maxOption);
-            requireDigitRange(d, 0, 100, "maximumFractionDigits");
-            maxFraction = static_cast<int>(d);
-            if (minOption.isUndefined()) minFraction = std::min(minFraction, maxFraction);
-        }
-        if (minFraction > maxFraction) {
-            throw JSError("RangeError", "maximumFractionDigits value is out of range.");
-        }
-    }
-
-    std::string fixed = NC::toFixed(std::fabs(value), maxFraction);
-    std::string integer = fixed;
-    std::string fraction;
-    const size_t point = fixed.find('.');
-    if (point != std::string::npos) {
-        integer = fixed.substr(0, point);
-        fraction = fixed.substr(point + 1);
-    }
-    while (static_cast<int>(fraction.size()) > minFraction && fraction.back() == '0') fraction.pop_back();
-
-    std::string out = groupThousands(integer);
-    if (!fraction.empty()) out += "." + fraction;
-    return std::signbit(value) ? "-" + out : out;
+    return numberToLocaleString(Value::number(value), Value::undefined(), options);
 }
 
 Object* NumberBuiltin::createNumberPrototype() {
@@ -162,7 +116,9 @@ Object* NumberBuiltin::createNumberPrototype() {
     }, 0);
 
     defineMethod(prototype, "toLocaleString", [](const FunctionCallInfo& info) -> Value {
-        return makeString(NumberBuiltin::toLocaleString(thisNumber(info, "toLocaleString"), info.argument(1)));
+        // Intl.NumberFormat(locales, options).format(this)
+        return makeString(numberToLocaleString(Value::number(thisNumber(info, "toLocaleString")), info.argument(0),
+                                               info.argument(1)));
     }, 0);
 
     return prototype;

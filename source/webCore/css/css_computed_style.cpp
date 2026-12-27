@@ -200,6 +200,7 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.visibility = parent.visibility;
     style.cursor = parent.cursor;
     style.pointerEvents = parent.pointerEvents;
+    style.fill = parent.fill;
     style.borderSpacingH = parent.borderSpacingH;
     style.borderSpacingV = parent.borderSpacingV;
     style.borderCollapse = parent.borderCollapse;

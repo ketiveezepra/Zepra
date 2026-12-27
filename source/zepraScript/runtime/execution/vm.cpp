@@ -2538,7 +2538,7 @@ static bool makesItsOwnObject(const Function* constructor) {
     if (!constructor->isBuiltin()) return false;
     static const std::unordered_set<std::string> names = {
         "Array", "ArrayBuffer", "AggregateError", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date",
-        "Error", "EvalError", "FinalizationRegistry", "Float32Array", "Float64Array", "Int16Array", "Int32Array",
+        "Error", "EvalError", "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array", "Int16Array", "Int32Array",
         "Int8Array", "Map", "Number", "Object", "Promise", "RangeError", "ReferenceError", "RegExp", "Set",
         "SharedArrayBuffer", "String", "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
         "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet"};

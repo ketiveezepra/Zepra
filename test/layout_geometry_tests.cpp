@@ -21,10 +21,17 @@
 #include "scripting/page_geometry.hpp"
 #include "scripting/script_context.hpp"
 
+#include "runtime/execution/Sandbox.h"
+#include "runtime/execution/vm.hpp"
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
 int g_width = 1280;
@@ -56,10 +63,13 @@ public:
     PageLayout page;
     LayoutGeometryIndex index;
     int queries = 0;
+    /// Runs at the start of each query (a test's stand-in for a slow layout)
+    std::function<void()> onQuery;
 
     void reindex() { index.build(page); }
     ElementGeometry elementGeometry(const DOMElement* element, bool withScrollSize) override {
         queries++;
+        if (onQuery) onQuery();
         return index.geometryOf(page, element, withScrollSize);
     }
     /// Everything, scroll size included (what the index tests check)
@@ -444,6 +454,31 @@ TEST(ScriptGeometry, ScrollIntoView) {
     page.geometry.page.scrollY = 0;
     page.eval("document.getElementById('inner').scrollIntoView(null)");
     EXPECT_FLOAT_EQ(page.geometry.page.scrollY, 170);
+}
+
+// The browser laying the page out again for a geometry read is not the
+// script running: that time stays off the run's time limit (3 s, there to
+// stop a runaway loop). YouTube's player reads clientWidth a dozen times as
+// it starts; with each layout charged to it the run was stopped, and its
+// queued promise jobs (the page's icons among them) went with it.
+TEST(ScriptGeometry, LayoutTimeIsNotChargedToTheScriptsTimeLimit) {
+    Page page;
+    const auto layoutTime = std::chrono::milliseconds(400);
+    // What the run has been charged so far, as each query arrives
+    std::vector<std::chrono::steady_clock::duration> charged;
+    page.geometry.onQuery = [&] {
+        Zepra::Runtime::ResourceMonitor* monitor = page.script->vm()->resourceMonitor();
+        if (monitor) charged.push_back(monitor->elapsedTime());
+        std::this_thread::sleep_for(layoutTime);
+    };
+    EXPECT_EQ(page.eval("var b = document.getElementById('box');"
+                        "b.getBoundingClientRect(); b.getBoundingClientRect();"
+                        "b.getBoundingClientRect().width"), "300");
+    page.geometry.onQuery = nullptr;
+    // Every query ran inside the script's run, and by the third one two
+    // layouts (800 ms) had been spent, none of it charged
+    ASSERT_GE(charged.size(), 3u);
+    EXPECT_LT(charged.back(), layoutTime);
 }
 
 TEST(ScriptGeometry, WithoutLayoutEverythingIsZero) {

@@ -29,7 +29,7 @@ TEST(TabUnload, IdleTabsPastTheLimit) {
 
 TEST(TabUnload, ProtectedTabsStayUnderAnyCondition) {
     for (bool TabState::*reason : {&TabState::active, &TabState::loading, &TabState::playingMedia,
-                                   &TabState::unsavedInput, &TabState::fromPost}) {
+                                   &TabState::unsavedInput, &TabState::fromPost, &TabState::openWebSocket}) {
         TabState t = tab(1, 600);
         t.*reason = true;
         EXPECT_TRUE(choose({t}, kPlenty, {}).empty());

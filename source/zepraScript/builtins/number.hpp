@@ -68,9 +68,8 @@ public:
     static Function* createIsFinite();
 
     /**
-     * en-US Number.prototype.toLocaleString: digits grouped by commas, at
-     * most three fraction digits by default. Honours the minimumFractionDigits
-     * and maximumFractionDigits options; other options are ignored.
+     * Number.prototype.toLocaleString in the default locale: `value` as
+     * Intl.NumberFormat(undefined, options) formats it.
      */
     static std::string toLocaleString(double value, const Value& options);
 };

@@ -7,11 +7,12 @@
  *        repeat() with counts, auto-fill and auto-fit, line names),
  *        grid-template-areas, line-based and named placement, auto
  *        placement (row or column flow, sparse or dense), implicit tracks,
- *        gaps, and item and content alignment. Tracks are sized in
+ *        gaps, item and content alignment, right-to-left columns and the
+ *        grid areas of absolutely positioned children. Tracks are sized in
  *        layout_grid_tracks.cpp.
  *
  * Simplifications: subgrid and masonry are not supported; baseline
- * alignment is start; lines before the explicit grid count as its first.
+ * alignment is start.
  */
 
 #include "browser/layout_engine.h"
@@ -20,7 +21,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -52,6 +55,7 @@ struct TrackList {
     bool autoFit = false;
     std::vector<Track> autoTracks;
     std::vector<std::vector<std::string>> autoNames;  // names before each repeated track, + after the last
+    int autoCount = 0;  // tracks the repetition became (set by expandAutoRepeat)
 };
 
 std::string lower(std::string s) {
@@ -238,8 +242,10 @@ GridTrack resolveTrack(const Track& t, float available) {
     return out;
 }
 
-// Expands an auto repetition to fill `available` (CSS Grid §7.2.3.2)
-void expandAutoRepeat(TrackList& list, float available, float gap) {
+// Expands an auto repetition (CSS Grid §7.2.3.2): as many repetitions as
+// fit `available` (the container's size or maximum size), or with `atLeast`
+// the fewest that fill it (its minimum size); one when it is indefinite
+void expandAutoRepeat(TrackList& list, float available, float gap, bool atLeast = false) {
     if (list.autoAt < 0) return;
     int count = 1;
     if (available >= 0) {
@@ -264,7 +270,8 @@ void expandAutoRepeat(TrackList& list, float available, float gap) {
             // Largest count whose tracks and gaps fit
             float free = available - others - gap * static_cast<float>(fixedCount);
             float per = repeatSize + gap * static_cast<float>(n);
-            count = std::max(1, static_cast<int>(std::floor((free + gap) / per)));
+            const float fit = (free + gap) / per;
+            count = std::max(1, static_cast<int>(atLeast ? std::ceil(fit) : std::floor(fit)));
             count = std::min(count, 10000);
         }
     }
@@ -282,6 +289,7 @@ void expandAutoRepeat(TrackList& list, float available, float gap) {
         tracks.push_back(list.tracks[i]);
         names.push_back(list.names[i + 1]);
     }
+    list.autoCount = count * static_cast<int>(list.autoTracks.size());
     list.tracks = std::move(tracks);
     list.names = std::move(names);
 }
@@ -324,8 +332,11 @@ bool parseAreas(const std::string& text, std::map<std::string, Area>& areas, int
     }
     if (grid.empty()) return false;
     cols = static_cast<int>(grid[0].size());
-    for (const auto& r : grid)
-        if (static_cast<int>(r.size()) != cols) return false;  // rows must match
+    for (const auto& r : grid) {
+        if (static_cast<int>(r.size()) == cols && cols > 0) continue;
+        cols = 0;  // rows must match and have cells, else the value is invalid
+        return false;
+    }
     rows = static_cast<int>(grid.size());
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < cols; ++c) {
@@ -335,8 +346,23 @@ bool parseAreas(const std::string& text, std::map<std::string, Area>& areas, int
             if (it == areas.end()) areas[name] = {r, r + 1, c, c + 1};
             else {
                 it->second.rowEnd = std::max(it->second.rowEnd, r + 1);
+                it->second.colStart = std::min(it->second.colStart, c);
                 it->second.colEnd = std::max(it->second.colEnd, c + 1);
             }
+        }
+    }
+    // Every area is one rectangle of its own cells, else the value is invalid (§7.3)
+    for (const auto& [name, a] : areas) {
+        int cells = 0;
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) cells += grid[r][c] == name;
+        bool filled = cells == (a.rowEnd - a.rowStart) * (a.colEnd - a.colStart);
+        for (int r = a.rowStart; r < a.rowEnd && filled; ++r)
+            for (int c = a.colStart; c < a.colEnd && filled; ++c) filled = grid[r][c] == name;
+        if (!filled) {
+            areas.clear();
+            rows = cols = 0;
+            return false;
         }
     }
     return true;
@@ -375,61 +401,109 @@ LineSpec parseLine(const std::string& text) {
     return s;
 }
 
+constexpr int kAutoLine = INT_MIN;  // no definite line: auto, or a span
+constexpr int kMaxLine = 10000;     // lines past this are clamped (§7.9 allows a limit)
+constexpr int kMaxSpan = 1000;
+
 struct Item {
     LayoutBox* box;
+    // 0-based tracks of the implicit grid; a start is -1 until auto placement sets it
     int rowStart = -1, rowSpan = 1, colStart = -1, colSpan = 1;
 };
 
-// Resolves one axis of an item against the explicit grid; start = -1 when
-// it is to be auto-placed (span is still set)
-void resolveAxis(const LineSpec& start, const LineSpec& end, int explicitTracks, const TrackList& tracks,
-                 const std::map<std::string, Area>& areas, bool rowsAxis, int& outStart, int& outSpan) {
-    auto namedLine = [&](const std::string& name, bool isStart) -> int {
-        auto it = areas.find(name);
-        if (it != areas.end()) {
-            const Area& a = it->second;
-            return rowsAxis ? (isStart ? a.rowStart : a.rowEnd) : (isStart ? a.colStart : a.colEnd);
-        }
-        std::string suffixed = name + (isStart ? "-start" : "-end");
-        for (size_t i = 0; i < tracks.names.size(); ++i)
-            for (const auto& n : tracks.names[i])
-                if (n == name || n == suffixed) return static_cast<int>(i);
-        // area-start / area-end written out
-        auto cut = name.rfind(isStart ? "-start" : "-end");
-        if (cut != std::string::npos) {
-            auto it2 = areas.find(name.substr(0, cut));
-            if (it2 != areas.end()) {
-                const Area& a = it2->second;
-                return rowsAxis ? (isStart ? a.rowStart : a.rowEnd) : (isStart ? a.colStart : a.colEnd);
-            }
-        }
-        return explicitTracks + 1;  // no such line: every implicit line has the name (§8.3)
-    };
-    auto lineIndex = [&](const LineSpec& s, bool isStart) -> int {
-        if (s.span > 0 || s.isAuto) return -1;
-        if (!s.name.empty()) return namedLine(s.name, isStart);
-        if (s.line > 0) return s.line - 1;
-        if (s.line < 0) return std::max(0, explicitTracks + 1 + s.line);
-        return -1;
-    };
-    int a = lineIndex(start, true), b = lineIndex(end, false);
-    if (a >= 0 && b >= 0) {
+// The explicit lines of one axis with their names, those the areas give
+// (name-start and name-end, §7.3.2) included
+struct AxisLines {
+    int explicitTracks = 0;
+    std::vector<std::vector<std::string>> names;  // names[i]: line i (explicitTracks + 1 of them)
+};
+
+AxisLines axisLines(const TrackList& tracks, int explicitTracks, const std::map<std::string, Area>& areas,
+                    bool rowsAxis) {
+    AxisLines ax;
+    ax.explicitTracks = explicitTracks;
+    ax.names = tracks.names;
+    ax.names.resize(static_cast<size_t>(explicitTracks) + 1);
+    for (const auto& [name, a] : areas) {
+        ax.names[static_cast<size_t>(rowsAxis ? a.rowStart : a.colStart)].push_back(name + "-start");
+        ax.names[static_cast<size_t>(rowsAxis ? a.rowEnd : a.colEnd)].push_back(name + "-end");
+    }
+    return ax;
+}
+
+// The explicit lines called `name`, first to last
+std::vector<int> linesNamed(const AxisLines& ax, const std::string& name) {
+    std::vector<int> out;
+    for (size_t i = 0; i < ax.names.size(); ++i)
+        if (std::find(ax.names[i].begin(), ax.names[i].end(), name) != ax.names[i].end()) out.push_back(static_cast<int>(i));
+    return out;
+}
+
+// The nth line called `name` (negative: counted from the end). Where the
+// explicit grid has too few, every implicit line has the name (§8.3)
+int nthLine(const AxisLines& ax, const std::string& name, int n) {
+    const std::vector<int> lines = linesNamed(ax, name);
+    const int count = static_cast<int>(lines.size());
+    if (n > 0) return n <= count ? lines[static_cast<size_t>(n - 1)] : ax.explicitTracks + (n - count);
+    return -n <= count ? lines[static_cast<size_t>(count + n)] : -(-n - count);
+}
+
+// span <name> <count>: the count-th line called `name` after `from` (before
+// it for a start line); implicit lines on that side all have the name
+int spanToNamed(const AxisLines& ax, const std::string& name, int count, int from, bool forward) {
+    const std::vector<int> lines = linesNamed(ax, name);
+    if (forward) {
+        for (int l : lines)
+            if (l > from && --count == 0) return l;
+        return std::max(ax.explicitTracks, from) + count;
+    }
+    for (auto it = lines.rbegin(); it != lines.rend(); ++it)
+        if (*it < from && --count == 0) return *it;
+    return std::min(0, from) - count;
+}
+
+// The 0-based line a start or end value names (negative: before the
+// explicit grid); kAutoLine for auto and spans (§8.3)
+int definiteLine(const LineSpec& s, bool isStart, const AxisLines& ax) {
+    if (s.isAuto || s.span > 0) return kAutoLine;
+    int line;
+    if (s.name.empty()) {
+        line = s.line > 0 ? s.line - 1 : ax.explicitTracks + 1 + s.line;
+    } else if (s.line != 0) {
+        line = nthLine(ax, s.name, s.line);
+    } else {
+        // A name alone is its area's edge when there is one, else the first line of that name
+        const std::vector<int> edge = linesNamed(ax, s.name + (isStart ? "-start" : "-end"));
+        line = edge.empty() ? nthLine(ax, s.name, 1) : edge.front();
+    }
+    return std::clamp(line, -kMaxLine, kMaxLine);
+}
+
+// Resolves one axis of an item against the explicit grid: its first track
+// (negative: before the explicit grid) and span; the start is kAutoLine
+// when it is to be auto-placed (§8.3.1)
+void resolveAxis(const LineSpec& start, const LineSpec& end, const AxisLines& ax, int& outStart, int& outSpan) {
+    int a = definiteLine(start, true, ax), b = definiteLine(end, false, ax);
+    if (a != kAutoLine && b != kAutoLine) {
         if (b < a) std::swap(a, b);
         if (a == b) b = a + 1;
-        outStart = a;
-        outSpan = b - a;
-    } else if (a >= 0) {
-        outStart = a;
-        outSpan = end.span > 0 ? end.span : 1;
-    } else if (b >= 0) {
-        int span = start.span > 0 ? start.span : 1;
-        outStart = std::max(0, b - span);
-        outSpan = b - outStart;
+    } else if (a != kAutoLine) {
+        b = end.span > 0 && !end.name.empty() ? spanToNamed(ax, end.name, end.span, a, true)
+                                              : a + std::clamp(end.span, 1, kMaxSpan);
+    } else if (b != kAutoLine) {
+        a = start.span > 0 && !start.name.empty() ? spanToNamed(ax, start.name, start.span, b, false)
+                                                  : b - std::clamp(start.span, 1, kMaxSpan);
     } else {
-        outStart = -1;
-        outSpan = start.span > 0 ? start.span : (end.span > 0 ? end.span : 1);
+        // Two spans: the end one is dropped; a span to a named line is 1
+        const LineSpec& s = start.span > 0 ? start : end;
+        outStart = kAutoLine;
+        outSpan = s.span > 0 && s.name.empty() ? std::min(s.span, kMaxSpan) : 1;
+        return;
     }
-    outSpan = std::clamp(outSpan, 1, 1000);
+    a = std::clamp(a, -kMaxLine, kMaxLine - 1);
+    b = std::clamp(b, a + 1, kMaxLine);
+    outStart = a;
+    outSpan = b - a;
 }
 
 // Occupied cells; the implicit grid grows on either axis as needed
@@ -558,9 +632,12 @@ struct GridSetup {
     TrackList cols, rows;
     std::vector<Track> autoCols, autoRows;
     std::map<std::string, Area> areas;
+    AxisLines colNames, rowNames;
     std::vector<Item> items;
     int explicitCols = 0, explicitRows = 0;
+    int colsBefore = 0, rowsBefore = 0;  // implicit tracks before the explicit grid
     int colCount = 0, rowCount = 0;
+    std::vector<Track> colDefs, rowDefs;  // each track's sizing functions as written
     std::vector<GridTrack> colTracks, rowTracks;
 };
 
@@ -574,13 +651,24 @@ bool inFlowItem(const LayoutBox& child) {
     return child.type != LayoutType::None && child.positionType != 2 && child.positionType != 3;
 }
 
-// Parses the container, places its items and lists the tracks
-void setupGrid(LayoutBox& box, float availableWidth, float availableHeight, GridSetup& g) {
+bool hasPercentage(const Track& t) {
+    auto percent = [](const TrackSize& s) {
+        return (s.kind == TrackSize::Length || s.kind == TrackSize::FitContent) && s.length.isPercent();
+    };
+    return percent(t.min) || percent(t.max);
+}
+
+// Parses the container, places its items and lists the tracks. Row
+// repetitions of a container without a definite height fill rowRepeatSpace:
+// its max-height, or with rowRepeatAtLeast its min-height
+void setupGrid(LayoutBox& box, float availableWidth, float availableHeight, GridSetup& g, float rowRepeatSpace = -1,
+               bool rowRepeatAtLeast = false) {
     float fs = box.fontSize;
     g.cols = parseTrackList(box.gridTemplateColumns, fs);
     g.rows = parseTrackList(box.gridTemplateRows, fs);
     expandAutoRepeat(g.cols, availableWidth, box.columnGap);
-    expandAutoRepeat(g.rows, availableHeight, box.rowGap);
+    if (availableHeight >= 0) expandAutoRepeat(g.rows, availableHeight, box.rowGap);
+    else expandAutoRepeat(g.rows, rowRepeatSpace, box.rowGap, rowRepeatAtLeast);
     g.autoCols = autoTrackList(box.gridAutoColumns, fs);
     g.autoRows = autoTrackList(box.gridAutoRows, fs);
     int areaRows = 0, areaCols = 0;
@@ -588,6 +676,8 @@ void setupGrid(LayoutBox& box, float availableWidth, float availableHeight, Grid
         parseAreas(box.gridTemplateAreas, g.areas, areaRows, areaCols);
     g.explicitCols = std::max(static_cast<int>(g.cols.tracks.size()), areaCols);
     g.explicitRows = std::max(static_cast<int>(g.rows.tracks.size()), areaRows);
+    g.colNames = axisLines(g.cols, g.explicitCols, g.areas, false);
+    g.rowNames = axisLines(g.rows, g.explicitRows, g.areas, true);
 
     std::vector<LayoutBox*> boxes;
     for (auto& child : box.children)
@@ -595,32 +685,62 @@ void setupGrid(LayoutBox& box, float availableWidth, float availableHeight, Grid
     std::stable_sort(boxes.begin(), boxes.end(), [](const LayoutBox* a, const LayoutBox* b) { return a->order < b->order; });
     for (LayoutBox* child : boxes) {
         Item it{child};
-        resolveAxis(parseLine(child->gridColumnStart), parseLine(child->gridColumnEnd), g.explicitCols, g.cols, g.areas,
-                    false, it.colStart, it.colSpan);
-        resolveAxis(parseLine(child->gridRowStart), parseLine(child->gridRowEnd), g.explicitRows, g.rows, g.areas, true,
-                    it.rowStart, it.rowSpan);
+        resolveAxis(parseLine(child->gridColumnStart), parseLine(child->gridColumnEnd), g.colNames, it.colStart,
+                    it.colSpan);
+        resolveAxis(parseLine(child->gridRowStart), parseLine(child->gridRowEnd), g.rowNames, it.rowStart, it.rowSpan);
         g.items.push_back(it);
     }
-    g.colCount = g.explicitCols;
-    g.rowCount = g.explicitRows;
+
+    // Items placed before the first explicit line add implicit tracks there
+    // (§7.5): tracks are numbered from the first of those from here on
     for (const Item& it : g.items) {
+        if (it.colStart != kAutoLine) g.colsBefore = std::max(g.colsBefore, -it.colStart);
+        if (it.rowStart != kAutoLine) g.rowsBefore = std::max(g.rowsBefore, -it.rowStart);
+    }
+    g.colCount = g.colsBefore + g.explicitCols;
+    g.rowCount = g.rowsBefore + g.explicitRows;
+    for (Item& it : g.items) {
+        it.colStart = it.colStart == kAutoLine ? -1 : it.colStart + g.colsBefore;
+        it.rowStart = it.rowStart == kAutoLine ? -1 : it.rowStart + g.rowsBefore;
         if (it.colStart >= 0) g.colCount = std::max(g.colCount, it.colStart + it.colSpan);
         if (it.rowStart >= 0) g.rowCount = std::max(g.rowCount, it.rowStart + it.rowSpan);
     }
     placeItems(g.items, box.gridAutoFlowColumn, box.gridAutoFlowDense, g.rowCount, g.colCount);
 
-    auto trackAt = [](const TrackList& list, int explicitCount, const std::vector<Track>& autos, int i) {
-        if (i < static_cast<int>(list.tracks.size())) return list.tracks[i];
-        int k = i - explicitCount;
-        if (k < 0) k = i - static_cast<int>(list.tracks.size());  // area-only explicit tracks are auto-sized
-        return autos[static_cast<size_t>(std::max(0, k)) % autos.size()];
+    // Tracks the template does not size take grid-auto-rows/-columns in
+    // turn: forwards after the template's last track, backwards before its
+    // first (§7.6)
+    auto trackAt = [](const TrackList& list, int before, const std::vector<Track>& autos, int i) {
+        const int count = static_cast<int>(autos.size());
+        const int k = i - before;
+        if (k < 0) return autos[static_cast<size_t>((count - (-k) % count) % count)];
+        if (k < static_cast<int>(list.tracks.size())) return list.tracks[static_cast<size_t>(k)];
+        return autos[static_cast<size_t>((k - static_cast<int>(list.tracks.size())) % count)];
     };
-    for (int i = 0; i < g.colCount; ++i) 
-        g.colTracks.push_back(resolveTrack(trackAt(g.cols, g.explicitCols, g.autoCols, i), availableWidth));
-    for (int i = 0; i < g.rowCount; ++i) 
-        g.rowTracks.push_back(resolveTrack(trackAt(g.rows, g.explicitRows, g.autoRows, i), availableHeight));
+    for (int i = 0; i < g.colCount; ++i) {
+        g.colDefs.push_back(trackAt(g.cols, g.colsBefore, g.autoCols, i));
+        g.colTracks.push_back(resolveTrack(g.colDefs.back(), availableWidth));
+    }
+    for (int i = 0; i < g.rowCount; ++i) {
+        g.rowDefs.push_back(trackAt(g.rows, g.rowsBefore, g.autoRows, i));
+        g.rowTracks.push_back(resolveTrack(g.rowDefs.back(), availableHeight));
+    }
 
-    // (the empty auto-fit ones are collapsed by markAutoFit)
+    // The tracks of an auto-fit repetition that no item is in collapse (§7.2.3.2)
+    auto collapse = [&](const TrackList& list, int before, std::vector<GridTrack>& tracks, bool cols) {
+        if (list.autoAt < 0 || !list.autoFit) return;
+        std::vector<bool> used(tracks.size(), false);
+        for (const Item& it : g.items) {
+            const int s = cols ? it.colStart : it.rowStart, n = cols ? it.colSpan : it.rowSpan;
+            for (int i = std::max(0, s); i < s + n && i < static_cast<int>(used.size()); ++i)
+                used[static_cast<size_t>(i)] = true;
+        }
+        const int from = before + list.autoAt;
+        for (int i = from; i < from + list.autoCount && i < static_cast<int>(tracks.size()); ++i)
+            if (!used[static_cast<size_t>(i)]) tracks[static_cast<size_t>(i)].collapsed = true;
+    };
+    collapse(g.cols, g.colsBefore, g.colTracks, true);
+    collapse(g.rows, g.rowsBefore, g.rowTracks, false);
 }
 
 int alignOf(const LayoutBox& item, int containerValue) {
@@ -744,35 +864,6 @@ float placeInArea(float free, bool autoBefore, bool autoAfter, int align, float&
 
 } // namespace
 
-// Records the tracks an auto-fit repetition added so empty ones collapse
-static void markAutoFit(GridSetup& g, const std::string& colText, const std::string& rowText, float fs,
-                        float availableWidth, float availableHeight, float colGap, float rowGap) {
-    auto range = [&](const std::string& text, float available, float gap, int& from, int& to) {
-        TrackList raw = parseTrackList(text, fs);
-        from = to = -1;
-        if (raw.autoAt < 0 || !raw.autoFit) return;
-        size_t before = raw.tracks.size();
-        expandAutoRepeat(raw, available, gap);
-        from = raw.autoAt;
-        to = from + static_cast<int>(raw.tracks.size() - before);
-    };
-    int c0, c1, r0, r1;
-    range(colText, availableWidth, colGap, c0, c1);
-    range(rowText, availableHeight, rowGap, r0, r1);
-    auto apply = [&](int from, int to, std::vector<GridTrack>& tracks, bool cols) {
-        if (from < 0) return;
-        std::vector<bool> used(tracks.size(), false);
-        for (const Item& it : g.items) {
-            int s = cols ? it.colStart : it.rowStart, n = cols ? it.colSpan : it.rowSpan;
-            for (int i = s; i < s + n && i < static_cast<int>(used.size()); ++i) used[static_cast<size_t>(i)] = true;
-        }
-        for (int i = from; i < to && i < static_cast<int>(tracks.size()); ++i)
-            if (!used[static_cast<size_t>(i)]) tracks[static_cast<size_t>(i)].collapsed = true;
-    };
-    apply(c0, c1, g.colTracks, true);
-    apply(r0, r1, g.rowTracks, false);
-}
-
 void gridIntrinsicWidths(const LayoutBox& constBox, float& minW, float& maxW) {
     LayoutBox& box = const_cast<LayoutBox&>(constBox);  // placement reads children only
     GridSetup g;
@@ -782,7 +873,9 @@ void gridIntrinsicWidths(const LayoutBox& constBox, float& minW, float& maxW) {
         GridSpace space;
         space.gap = box.columnGap;
         space.constraint = constraint;
-        float s = box.columnGap * static_cast<float>(std::max(0, g.colCount - 1));
+        int open = 0;
+        for (const GridTrack& t : g.colTracks) open += !t.collapsed;
+        float s = box.columnGap * static_cast<float>(std::max(0, open - 1));
         for (float v : sizeGridTracks(g.colTracks, items, space)) s += v;
         return s;
     };
@@ -806,9 +899,7 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
     }
 
     GridSetup g;
-    setupGrid(box, contentWidth, height, g);
-    markAutoFit(g, box.gridTemplateColumns, box.gridTemplateRows, box.fontSize, contentWidth, height, box.columnGap,
-                box.rowGap);
+    setupGrid(box, contentWidth, height, g, maxHeight >= 0 ? maxHeight : minHeight > 0 ? minHeight : -1, maxHeight < 0);
 
     GridSpace columns;
     columns.available = contentWidth;
@@ -851,19 +942,37 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
     rows.maximum = maxHeight;
     rows.gap = box.rowGap;
     rows.stretch = box.alignContent == 0;
-    const std::vector<float> rowSizes = sizeGridTracks(g.rowTracks, heights, rows);
+    std::vector<float> rowSizes = sizeGridTracks(g.rowTracks, heights, rows);
+    // Percentage rows of a container whose height comes from its rows are
+    // auto while that height is found, then are percentages of it (§7.2.1)
+    float contentHeight = -1;
+    if (height < 0 && std::any_of(g.rowDefs.begin(), g.rowDefs.end(), hasPercentage)) {
+        contentHeight = trackOffsets(rowSizes, g.rowTracks, box.rowGap, -1, 0).back();
+        if (maxHeight >= 0) contentHeight = std::min(contentHeight, maxHeight);
+        contentHeight = std::max(contentHeight, minHeight);
+        for (size_t i = 0; i < g.rowTracks.size(); ++i) {
+            const bool collapsed = g.rowTracks[i].collapsed;
+            g.rowTracks[i] = resolveTrack(g.rowDefs[i], contentHeight);
+            g.rowTracks[i].collapsed = collapsed;
+        }
+        rows.available = contentHeight;
+        rowSizes = sizeGridTracks(g.rowTracks, heights, rows);
+    }
     // align-content: 0 normal, 1 start, 2 end, 3 center, 4 space-between,
     // 5 space-around, 6 space-evenly (trackOffsets numbers them from start)
     static const int kRowAlign[] = {0, 0, 1, 2, 3, 4, 5};
     const int rowAlign = box.alignContent >= 0 && box.alignContent <= 6 ? kRowAlign[box.alignContent] : 0;
-    float alignHeight = height;
-    if (height < 0 && minHeight > 0) {
+    float alignHeight = contentHeight >= 0 ? contentHeight : height;
+    if (alignHeight < 0 && minHeight > 0) {
         const std::vector<float> packed = trackOffsets(rowSizes, g.rowTracks, box.rowGap, -1, 0);
         alignHeight = std::max(minHeight, packed.back());
     }
     const std::vector<float> rowLines = trackOffsets(rowSizes, g.rowTracks, box.rowGap, alignHeight, rowAlign);
 
-    // Place and align each item in its area
+    // Place and align each item in its area. Columns run from the right
+    // edge when the container is right to left: the inline-start margin and
+    // the start of the area are then the right ones
+    const bool rtl = box.rtl;
     for (size_t k = 0; k < g.items.size(); ++k) {
         Item& it = g.items[k];
         LayoutBox& c = *it.box;
@@ -876,10 +985,13 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
 
         const float y = placeInArea(ah - c.height - m.top - m.bottom, c.marginTopAuto, c.marginBottomAuto, align, m.top,
                                     m.bottom);
-        const float x = placeInArea(aw - c.width - m.left - m.right, c.marginLeftAuto, c.marginRightAuto, justify, m.left,
-                                    m.right);
+        float& inlineStart = rtl ? m.right : m.left;
+        float& inlineEnd = rtl ? m.left : m.right;
+        const float x = placeInArea(aw - c.width - m.left - m.right, rtl ? c.marginRightAuto : c.marginLeftAuto,
+                                    rtl ? c.marginLeftAuto : c.marginRightAuto, justify, inlineStart, inlineEnd);
         c.marginTop = m.top; c.marginRight = m.right; c.marginBottom = m.bottom; c.marginLeft = m.left;
-        c.x = contentX + colLines[static_cast<size_t>(it.colStart)] + x;
+        const float fromStart = colLines[static_cast<size_t>(it.colStart)] + x;
+        c.x = rtl ? contentX + contentWidth - fromStart - c.width : contentX + fromStart;
         c.y = contentY + rowLines[static_cast<size_t>(it.rowStart)] + y;
     }
 
@@ -892,7 +1004,77 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
     }
     if (first) takeItemBaseline(box, *first->box);
 
+    // Absolutely positioned children: the grid area their placement names
+    // is their containing block, each auto edge being the container's
+    // padding edge (§9.1), when the container is the one that holds them.
+    // They take no part in placement or track sizing, and a line the grid
+    // does not have is auto. Without insets they stay at the start of that
+    // area, or of the content box (§9.2)
+    const bool holds = isAbsoluteContainer(box);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    auto areaEdges = [&](const LayoutBox& c, bool rowsAxis, float& start, float& end) {
+        const AxisLines& names = rowsAxis ? g.rowNames : g.colNames;
+        const std::vector<float>& lines = rowsAxis ? rowLines : colLines;
+        const std::vector<float>& sizes = rowsAxis ? rowSizes : colSizes;
+        const int before = rowsAxis ? g.rowsBefore : g.colsBefore, count = static_cast<int>(sizes.size());
+        const LineSpec from = parseLine(rowsAxis ? c.gridRowStart : c.gridColumnStart);
+        const LineSpec to = parseLine(rowsAxis ? c.gridRowEnd : c.gridColumnEnd);
+        int a = definiteLine(from, true, names), b = definiteLine(to, false, names);
+        // A span counts from the other line when that is one; alone it is auto
+        if (a != kAutoLine && b == kAutoLine && to.span > 0)
+            b = to.name.empty() ? a + std::min(to.span, kMaxSpan) : spanToNamed(names, to.name, to.span, a, true);
+        else if (b != kAutoLine && a == kAutoLine && from.span > 0)
+            a = from.name.empty() ? b - std::min(from.span, kMaxSpan) : spanToNamed(names, from.name, from.span, b, false);
+        auto inGrid = [&](int& line) {
+            if (line == kAutoLine) return;
+            line += before;
+            if (line < 0 || line > count) line = kAutoLine;
+        };
+        inGrid(a);
+        inGrid(b);
+        if (a != kAutoLine && b != kAutoLine) {
+            if (b < a) std::swap(a, b);
+            if (a == b) b = kAutoLine;  // (the end line is the one dropped)
+        }
+        // A start line is where its track begins, an end line where the
+        // track before it ends: neither takes the gutter between
+        start = a == kAutoLine ? nan : lines[static_cast<size_t>(a)];
+        end = b == kAutoLine ? nan : b == 0 ? lines[0] : lines[static_cast<size_t>(b - 1)] + sizes[static_cast<size_t>(b - 1)];
+    };
+    for (LayoutBox& c : box.children) {
+        if (c.type == LayoutType::None || (c.positionType != 2 && c.positionType != 3)) continue;
+        float left = nan, right = nan, top = nan, bottom = nan;
+        if (holds && c.positionType == 2) {
+            areaEdges(c, false, left, right);
+            areaEdges(c, true, top, bottom);
+        }
+        if (rtl) {
+            const float l = contentWidth - right, r = contentWidth - left;  // (NaN stays NaN)
+            left = l;
+            right = r;
+        }
+        c.gridAreaSet = !(std::isnan(left) && std::isnan(right) && std::isnan(top) && std::isnan(bottom));
+        c.gridAreaLeft = contentX + left;
+        c.gridAreaRight = contentX + right;
+        c.gridAreaTop = contentY + top;
+        c.gridAreaBottom = contentY + bottom;
+        c.staticX = std::isnan(left) ? contentX : c.gridAreaLeft;
+        c.staticY = std::isnan(top) ? contentY : c.gridAreaTop;
+    }
+
+    if (contentHeight >= 0) return contentY + contentHeight;
     return contentY + (rowLines.empty() ? 0 : rowLines.back());
+}
+
+void gridAbsoluteArea(const LayoutBox& child, float gridX, float gridY, float& x, float& y, float& width,
+                      float& height) {
+    if (!child.gridAreaSet) return;
+    const float right = std::isnan(child.gridAreaRight) ? x + width : gridX + child.gridAreaRight;
+    const float bottom = std::isnan(child.gridAreaBottom) ? y + height : gridY + child.gridAreaBottom;
+    if (!std::isnan(child.gridAreaLeft)) x = gridX + child.gridAreaLeft;
+    if (!std::isnan(child.gridAreaTop)) y = gridY + child.gridAreaTop;
+    width = std::max(0.0f, right - x);
+    height = std::max(0.0f, bottom - y);
 }
 
 } // namespace ZepraBrowser

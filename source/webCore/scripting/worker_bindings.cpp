@@ -22,8 +22,11 @@
 #include "scripting/main_thread_wake.hpp"
 #include "scripting/console_format.hpp"
 #include "scripting/page_url.hpp"
+#include "scripting/platform_apis_realm.hpp"
+#include "scripting/websocket_bindings.hpp"
 #include "scripting/request_body.hpp"
 #include "scripting/web_api_scripts.hpp"
+#include "scripting/webcrypto_bindings.hpp"
 
 #include "builtins/boolean.hpp"
 #include "builtins/data_view.hpp"
@@ -155,6 +158,9 @@ struct SNode {
     size_t offset = 0, length = 0;
     bool isFile = false;
 };
+
+/// In an Array node's items: no element here (a hole), instead of a node index
+constexpr uint32_t kHoleItem = UINT32_MAX;
 
 /// A serialized value: nodes[0] is the root; nodes refer to each other by index
 struct Serialized {
@@ -301,7 +307,14 @@ private:
         if (source->isArray()) {
             uint32_t i = reserve(SNode::Kind::Array, source);
             const size_t length = source->length();
+            auto* dense = dynamic_cast<Array*>(source);
             for (size_t k = 0; k < length; ++k) {
+                // A hole is not an own property, so it is not copied: the
+                // clone has a hole there too
+                if (dense && dense->isHole(k)) {
+                    out_.nodes[i].items.push_back(kHoleItem);
+                    continue;
+                }
                 uint32_t item = write(source->get(static_cast<uint32_t>(k)), depth + 1);
                 out_.nodes[i].items.push_back(item);
             }
@@ -474,7 +487,14 @@ private:
         case K::Array: {
             auto* array = new Array();
             remember(index, array);
-            for (uint32_t item : n.items) array->push(read(item));
+            for (size_t k = 0; k < n.items.size(); ++k) {
+                if (n.items[k] == kHoleItem) {
+                    array->push(Value::undefined());
+                    array->markHoles(k, k + 1);
+                } else {
+                    array->push(read(n.items[k]));
+                }
+            }
             for (const auto& [key, item] : n.props) static_cast<Object*>(array)->set(key, read(item));
             return built_[index];
         }
@@ -1113,9 +1133,6 @@ const char* const kWorkerScopeScript = R"JS(
     a.__other = b; b.__other = a;
     this.port1 = a; this.port2 = b;
   };
-  var BroadcastChannel = function BroadcastChannel(name) { this.name = String(name); this.onmessage = null; };
-  BroadcastChannel.prototype = Object.create(EventTarget.prototype);
-  methods(BroadcastChannel, { postMessage: function () {}, close: function () {} });
 
   // ---- hooks the host calls ----
   hooks.dispatch = function (kind, data) {
@@ -1137,7 +1154,7 @@ const char* const kWorkerScopeScript = R"JS(
     WorkerGlobalScope: WorkerGlobalScope, DedicatedWorkerGlobalScope: DedicatedWorkerGlobalScope,
     WorkerLocation: WorkerLocation, WorkerNavigator: WorkerNavigator, location: location, navigator: navigator,
     performance: performance, Headers: Headers, Request: Request, Response: Response, fetch: fetch,
-    XMLHttpRequest: XMLHttpRequest, MessagePort: MessagePort, MessageChannel: MessageChannel, BroadcastChannel: BroadcastChannel
+    XMLHttpRequest: XMLHttpRequest, MessagePort: MessagePort, MessageChannel: MessageChannel
   };
   for (var g in globals) __zepraDefineGlobal(g, globals[g]);
   self.name = info.name; self.origin = info.location.origin;
@@ -1246,6 +1263,11 @@ struct WorkerInstance {
     int consoleDepth = 0;
     std::unordered_map<std::string, double> consoleTimers;
     std::unordered_map<std::string, int> consoleCounts;
+
+    // BroadcastChannel, Web Locks, ... (platform_apis_realm.cpp); declared after the VM, so it goes first
+    std::shared_ptr<PlatformRealm> platform;
+    // WebSocket (websocket_bindings.cpp); also goes before the VM, and gives its connections up
+    std::shared_ptr<WebSocketRealm> webSockets;
 };
 
 class WorkerHost : public std::enable_shared_from_this<WorkerHost> {
@@ -1590,6 +1612,22 @@ void WorkerHost::setupRealm(WorkerInstance& w) {
     if (!shims.empty()) evaluateInternal(w, shims, "<zepra-worker-platform-shims>");
     evaluateInternal(w, kWorkerScopeScript, "<zepra-worker-scope>");
     evaluateInternal(w, webApiScripts(), "<zepra-worker-web-api-scripts>");
+    // Its tasks are dropped once the worker is ending
+    w.platform = installWorkerPlatformApis(vm, page_, [this, worker](const std::function<void()>& task) {
+        if (worker->terminated || worker->closing || worker->state != WorkerInstance::State::Running) return;
+        runTask(*worker, task);
+    });
+    evaluateInternal(w, platformApisScript(), "<zepra-worker-platform-apis>");
+    // crypto.subtle, SubtleCrypto and CryptoKey (webcrypto_bindings.cpp)
+    installWorkerWebCrypto(vm, page_);
+    evaluateInternal(w, webCryptoScript(), "<zepra-worker-webcrypto>");
+    // Relative WebSocket URLs are resolved against the worker's script
+    w.webSockets = installWorkerWebSockets(vm, page_, [this, worker] { return resolve(*worker, ""); },
+                                           [this, worker](const std::function<void()>& task) {
+        if (worker->terminated || worker->closing || worker->state != WorkerInstance::State::Running) return;
+        runTask(*worker, task);
+    });
+    evaluateInternal(w, webSocketScript(), "<zepra-worker-websocket>");
 }
 
 Object* WorkerHost::workerInfo(WorkerInstance& w) {
@@ -2347,6 +2385,20 @@ Value WorkerHost::loadModule(WorkerInstance& w, const std::string& url, const st
     }, thrown);
     if (!ok) fail(thrown);
     return Value::object(ns);
+}
+
+// Structured clone for the other bindings (platform_apis_realm.hpp)
+ClonedMessage serializeForRealms(VM* vm, const Value& value, const std::string& what) {
+    try {
+        return std::make_shared<const Serialized>(Serializer(vm).run(value));
+    } catch (const DataCloneFailure& failure) {
+        throwDomException(vm, "DataCloneError", what + failure.what);
+    }
+}
+
+Value deserializeInRealm(VM* vm, const ClonedMessage& message) {
+    if (!message) return Value::undefined();
+    return Deserializer(vm, *std::static_pointer_cast<const Serialized>(message)).run();
 }
 
 std::shared_ptr<WorkerHost> installWorkers(ScriptContext& page, WorkerHostHooks hooks) {

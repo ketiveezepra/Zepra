@@ -85,12 +85,16 @@
 #include "html/responsive_image.hpp"
 #include "scripting/script_context.hpp"
 #include "scripting/main_thread_wake.hpp"
+#include "scripting/eventsource_stream.hpp"
+#include "scripting/websocket_bindings.hpp"
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/media_bindings.hpp"
 #include "nxmedia/media_element.h"
 #include "../UI/browser/media_controls.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/web_storage.hpp"
+#include "scripting/indexeddb_store.hpp"
+#include "scripting/platform_apis_hub.hpp"
 #include "nxmedia/media_element.h"
 #include "networking/cookie_manager.hpp"
 #include "dom/form_controls.hpp"
@@ -2542,7 +2546,13 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                 if (t.id == pageTabId) { t.logConsole(msg); break; }
             }
         });
-    
+    // navigator.userActivation and navigator.clipboard: the tab's user
+    // activation, which a new page starts without
+    ZepraBrowser::UA::resetForNewPage(pageTabId);
+    g_scriptContext->setActivationQuery([pageTabId](bool sticky) {
+        return sticky ? ZepraBrowser::UA::hasBeenActive(pageTabId) : ZepraBrowser::UA::hasTransientActivation(pageTabId);
+    });
+
     g_scriptContext->initialize(g_document.get());
     g_scriptContext->setPageGeometry(pageGeometry());
 
@@ -2750,6 +2760,22 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             });
         });
     
+    // EventSource: its response body is needed while it arrives, so each
+    // stream has a connection and thread of its own (scripting/eventsource_stream.cpp)
+    {
+        Zepra::WebCore::EventStreamPolicy streamPolicy;
+        // Asked on the stream's thread: both checks only read their arguments.
+        // An http: stream of an https: page is mixed content, as for fetch().
+        streamPolicy.mayLoad = [](const std::string& page, const std::string& url) {
+            namespace Sec = ZepraBrowser::Security;
+            return Sec::pageMayLoad(page, url, Sec::RequestKind::Fetch) &&
+                   Sec::mixedContentCheck(page, url, Sec::RequestKind::Fetch) == Sec::MixedContent::Allow;
+        };
+        streamPolicy.userAgent = Zepra::Networking::kUserAgent;
+        Zepra::WebCore::setEventStreamHandler(*g_scriptContext,
+                                              Zepra::WebCore::networkEventStreamHandler(std::move(streamPolicy)));
+    }
+
     // Form submissions no listener canceled navigate this tab (or open a new
     // one for target=_blank) once the script task that made them is over
     g_scriptContext->setSubmitHandler([pageTabId, pageUrl = g_currentUrl](const Zepra::WebCore::FormSubmission& form) {
@@ -4540,6 +4566,8 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     svgBox->naturalHeight = dim.height;
                     if (const CSSComputedStyle* svgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                         applyBoxStyle(svgBox, *svgStyle);  // its color is currentColor
+                        // CSS fill reaches the shapes through the root (icons: fill: currentcolor around the <svg>)
+                        svgBox->svgData = ZepraBrowser::SvgRaster::withRootFill(svgStr, svgStyle->fill);
                         svgBox->type = isBlockOutside(*svgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
                         placeInFlow(svgBox, *svgStyle, *parentBox);
                     }
@@ -6141,6 +6169,7 @@ static void unloadIdleTabs() {
         state.loading = tab.isLoading;
         state.fromPost = tab.fromPost;
         state.unsavedInput = tab.pageTookTyping || Zepra::WebCore::hasUnsavedInput(tab.document.get());
+        state.openWebSocket = tab.scriptContext && Zepra::WebCore::openWebSocketCount(*tab.scriptContext) > 0;
         if (auto* media = tab.scriptContext ? tab.scriptContext->media() : nullptr) {
             for (const auto& entry : media->elements()) {
                 if (entry.media && !entry.media->paused()) state.playingMedia = true;
@@ -6523,6 +6552,8 @@ void render() {
     if (!pageScriptPaused()) fireLinkEvents();
     // localStorage changes reach the disk (at most once a second per origin)
     Zepra::WebCore::flushLocalStorage();
+    // and so do committed indexedDB transactions
+    Zepra::WebCore::flushIndexedDb();
     freeClosedPages();
     returnFreedMemory();
     // Cookies and HSTS hosts that changed (at most every 30 s)
@@ -8841,6 +8872,11 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     NXRender::setAfterFrameCallback(paintPictureInPicture);
     // Background results wake the main loop, which sleeps while nothing changes
     Zepra::WebCore::setMainThreadWaker(&NXRender::wake);
+    // navigator.clipboard writes and reads the system clipboard (text)
+    Zepra::WebCore::PlatformHub::instance().setClipboardAccess(
+        {[](const std::string& text) { return ZepraBrowser::Clipboard::instance().copy(text); },
+         [](std::string& text) { text = ZepraBrowser::Clipboard::instance().paste(); return true; },
+         nullptr});
     fetchPool().setJobDoneHook(&NXRender::wake);
     ZepraBrowser::g_lazyImageLoader.setResultNotifier(&NXRender::wake);
     std::cout << "[Init] Render callback registered" << std::endl;
@@ -8880,10 +8916,14 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     if (ZepraBrowser::Recovery::active()) {
         Zepra::WebCore::setLocalStorageDirectory(
             (std::filesystem::path(ZepraBrowser::UserData::profileDir()) / "localStorage").string());
+        Zepra::WebCore::setIndexedDbDirectory(
+            (std::filesystem::path(ZepraBrowser::UserData::profileDir()) / "IndexedDB").string());
     } else if (std::string config = isMainAccount() ? Zepra::Platform::getUserConfigDirectory()
                                                  : ZepraBrowser::UserData::profileDir(); !config.empty()) {
         Zepra::WebCore::setLocalStorageDirectory(
             (std::filesystem::path(config) / "localStorage").string());
+        Zepra::WebCore::setIndexedDbDirectory(
+            (std::filesystem::path(config) / "IndexedDB").string());
     }
 
     // Tabs left open by a run that did not quit normally: offered on the
@@ -8993,6 +9033,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     std::cout << "[Session] Saved (clean exit)" << std::endl;
     saveHistoryNow();
     Zepra::WebCore::flushLocalStorage(true);
+    Zepra::WebCore::flushIndexedDb(true);
     saveNetworkState(true);
 
     // Cleanup: the pages go first, while everything they use still exists.

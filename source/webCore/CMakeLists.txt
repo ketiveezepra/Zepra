@@ -112,11 +112,41 @@ else()
         # Link with Networking (document.cookie reads its jar). By name: NXNet
         # is added after this directory, so if(TARGET) would never see it
         target_link_libraries(webcore PUBLIC networking)
+        if(WIN32)
+            # Winsock, after networking on the link line: WebSocket and EventSource
+            # use its DNS resolver, which calls inet_ntop and gai_strerror
+            target_link_libraries(webcore PUBLIC ws2_32)
+        endif()
 
         # NXRender: the Canvas 2D context behind <canvas> (scripting/canvas_bindings.cpp)
         target_link_libraries(webcore PUBLIC nxrender)
         # NXMedia: playback behind <video>/<audio> (scripting/media_bindings.cpp)
         target_link_libraries(webcore PUBLIC nxmedia)
+        # OpenSSL's libcrypto: crypto.subtle (scripting/webcrypto_algorithms.cpp)
+        if(NOT TARGET OpenSSL::Crypto)
+            find_package(OpenSSL QUIET)
+        endif()
+        if(TARGET OpenSSL::Crypto)
+            target_link_libraries(webcore PUBLIC OpenSSL::Crypto)
+        elseif(OPENSSL_LIBRARIES)
+            if(OPENSSL_INCLUDE_DIRS)
+                target_include_directories(webcore PUBLIC ${OPENSSL_INCLUDE_DIRS})
+            endif()
+            target_link_libraries(webcore PUBLIC ${OPENSSL_LIBRARIES})
+        endif()
+        # zlib: CompressionStream and DecompressionStream (scripting/platform_apis_compression.cpp),
+        # which leaves them out where zlib.h is missing
+        find_package(ZLIB QUIET)
+        if(ZLIB_FOUND)
+            target_link_libraries(webcore PUBLIC ZLIB::ZLIB)
+        else()
+            # Only when the library is there: without zlib's development files
+            # the code is compiled out and -lz would not link
+            find_library(ZEPRA_WEBCORE_ZLIB z)
+            if(ZEPRA_WEBCORE_ZLIB)
+                target_link_libraries(webcore PUBLIC ${ZEPRA_WEBCORE_ZLIB})
+            endif()
+        endif()
         
         if(OpenGL_FOUND)
             target_link_libraries(webcore PUBLIC OpenGL::GL)

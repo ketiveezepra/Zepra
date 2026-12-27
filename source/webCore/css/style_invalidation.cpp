@@ -678,7 +678,7 @@ bool isStyleBearingAttribute(const std::string& name) {
         "cellspacing", "color", "face", "size", "width", "height", "hspace", "vspace", "nowrap",
         "text", "link", "vlink", "alink", "marginheight", "marginwidth", "leftmargin", "topmargin",
         "rightmargin", "bottommargin", "hidden", "dir", "lang", "type", "frameborder", "start",
-        "reversed", "clear", "noshade", "rules", "frame", "char", "span", "cols", "rows",
+        "reversed", "clear", "noshade", "rules", "frame", "char", "span", "cols", "rows", "fill",
     };
     return kNames.count(name) > 0;
 }

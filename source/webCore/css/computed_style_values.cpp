@@ -384,6 +384,17 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     if (everything || !s.content.empty()) add("content", contentStr(s.content));
     add("cursor", s.cursor);
     add("pointer-events", s.pointerEvents);
+    // fill: black unless declared; currentcolor is the element's color
+    if (s.fill.empty()) {
+        add("fill", "rgb(0, 0, 0)");
+    } else {
+        std::string paint = s.fill;
+        std::transform(paint.begin(), paint.end(), paint.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        CSSColor color;
+        if (paint == "currentcolor") add("fill", colorStr(s.color));
+        else if (CSSColor::tryParse(s.fill, color)) add("fill", colorStr(color));
+        else add("fill", s.fill);
+    }
     if (everything || !s.boxShadow.empty()) add("box-shadow", s.boxShadow);
     // transform: its resolved value is the matrix (CSS Transforms 1 §11),
     // percentages taken against an empty box here (DOMBindings resolves

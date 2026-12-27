@@ -64,6 +64,19 @@ size_t skipString(const std::string& s, size_t i) {
     return std::string::npos;
 }
 
+// What may touch a substituted value without running into it: white space
+// and the punctuation that ends a token on its own. Anything else next to
+// the value (a number, a name, a ')' as in "color-mix(...)" followed by
+// "0%") gets a space between
+bool standsApartBefore(char c) {
+    return std::isspace(static_cast<unsigned char>(c)) || c == '(' || c == ',' || c == '/' || c == ':' || c == '[' ||
+           c == '{';
+}
+bool standsApartAfter(char c) {
+    return std::isspace(static_cast<unsigned char>(c)) || c == ')' || c == ',' || c == '/' || c == ';' || c == ']' ||
+           c == '}' || c == '!';
+}
+
 bool substitute(const std::string& value, const Lookup& lookup, std::string& out, int depth) {
     if (depth > kMaxDepth) return false;
     size_t i = 0;
@@ -112,6 +125,11 @@ bool substitute(const std::string& value, const Lookup& lookup, std::string& out
         std::string name = trim(value.substr(argsStart, nameEnd - argsStart));
         if (!isCustomPropertyName(name)) return false;
 
+        // Substitution works on tokens: the value's first and last token stay
+        // tokens of their own next to what surrounds the var(). In text that
+        // takes a space where two of them would run together, as in
+        // "var(--white)85%" with --white: #fff, which is "#fff 85%", not "#fff85%"
+        size_t before = out.size();
         if (const std::string* found = lookup(name)) {
             out += *found;
         } else if (comma != std::string::npos) {
@@ -120,6 +138,10 @@ bool substitute(const std::string& value, const Lookup& lookup, std::string& out
             out += trim(fallback);
         } else {
             return false;
+        }
+        if (out.size() > before) {
+            if (before > 0 && !standsApartBefore(out[before - 1])) out.insert(before, 1, ' ');
+            if (j + 1 < value.size() && !standsApartAfter(value[j + 1])) out += ' ';
         }
         if (out.size() > kMaxValueLength) return false;
         i = j + 1;

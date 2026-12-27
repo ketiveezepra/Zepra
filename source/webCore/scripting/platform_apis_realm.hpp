@@ -1,0 +1,85 @@
+// Copyright (c) 2026 KetiveeAI. All rights reserved.
+// Licensed under KPL-2.0. See LICENSE file for details.
+/**
+ * @file platform_apis_realm.hpp
+ * @brief BroadcastChannel, navigator.locks, CompressionStream and
+ *        DecompressionStream, navigator.clipboard, navigator.storage,
+ *        navigator.permissions and navigator.onLine for a page or a worker
+ *
+ * The classes are script (platformApisScript) over natives on one object,
+ * __zepraPlatform. Every callback and promise stays in the script's own
+ * tables, so C++ keeps no script value between tasks. What another realm
+ * causes (a channel message, a granted lock) reaches the script as a task
+ * of the realm's event loop, through __zepraPlatform.deliver. The natives
+ * are reachable by page script, so each one checks for itself what the page
+ * may do (its own storage key, a secure context, user activation).
+ *
+ * The same script replaces structuredClone with the realm-to-realm
+ * serializer (binary data, Blob, { transfer }).
+ *
+ * A realm that goes away (the page closes or navigates, the worker ends)
+ * leaves the hub: its channels close and its locks are released.
+ */
+
+#pragma once
+
+#include "scripting/platform_apis_hub.hpp"
+#include "scripting/script_context.hpp"
+
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace Zepra::WebCore {
+
+class PlatformRealm;
+
+/// What a page's realm needs from its ScriptContext that is not public
+struct PlatformPageHooks {
+    /// Runs page script work as a task (run limits, errors reported, microtasks after)
+    std::function<void(const std::function<void()>&, const char*)> runTask;
+    /// Whether the page has transient activation (navigator.clipboard needs it)
+    std::function<bool()> transientActivation;
+};
+
+/**
+ * @brief Defines the APIs on the page's global object. The realm lives as
+ * long as the returned pointer: destroy it before the page's VM. Null when
+ * the page has no VM.
+ */
+std::shared_ptr<PlatformRealm> installPlatformApis(ScriptContext& page, PlatformPageHooks hooks);
+
+/**
+ * @brief Installs the natives in a worker of `page` (its VM is `vm`); the
+ * caller then evaluates platformApisScript() in the worker. `runTask` runs
+ * worker script work as a task, or drops it once the worker is ending. The
+ * realm must go before the worker's VM does, or with it.
+ */
+std::shared_ptr<PlatformRealm> installWorkerPlatformApis(Zepra::Runtime::VM* vm, ScriptContext& page,
+                                                         std::function<void(const std::function<void()>&)> runTask);
+
+/**
+ * @brief Runs what waits for the page's realm and for its workers' realms
+ * (channel messages, lock answers, online/offline), each as a task. Called
+ * from the page's event loop; null does nothing.
+ */
+void pumpPlatformApis(PlatformRealm* realm);
+
+/**
+ * @brief The page's URL was set: navigator.locks, navigator.storage and
+ * navigator.clipboard are defined when the page is a secure context and
+ * removed when it is not. Runs no script; null does nothing.
+ */
+void platformPageUrlChanged(PlatformRealm* realm);
+
+/// The script that defines the classes; evaluated once per realm, after the
+/// natives are in place and after EventTarget, DOMException and the streams
+const char* platformApisScript();
+
+/// StructuredSerialize in `vm`'s realm (worker_bindings.cpp). Throws a
+/// "DataCloneError" DOMException there, its message starting with `what`.
+ClonedMessage serializeForRealms(Zepra::Runtime::VM* vm, const Zepra::Runtime::Value& value, const std::string& what);
+/// StructuredDeserialize into `vm`'s realm; throws when a value cannot be made there
+Zepra::Runtime::Value deserializeInRealm(Zepra::Runtime::VM* vm, const ClonedMessage& message);
+
+} // namespace Zepra::WebCore

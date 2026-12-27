@@ -165,6 +165,42 @@ TEST(PresentationalHints, AuthorRulesWinOverHints) {
     EXPECT_EQ(d.style("c")->backgroundColor.r, 0x00);
 }
 
+// CSS fill (SVG 2 §13.4) is inherited, from HTML elements too: icons are
+// coloured by fill: currentcolor on a wrapper around the <svg>. The fill
+// attribute is a presentational hint: under any rule, over the inherited value.
+TEST(SvgFill, InheritedIntoInlineSvgAndFillAttributeIsAHint) {
+    StyledDoc d("<!doctype html><div id=wrap style='fill: currentcolor'><svg id=icon><path id=shape></path>"
+                "<path id=red fill='#ff0033'></path></svg></div>"
+                "<svg id=plain><path id=blank></path></svg>"
+                "<div class=tint><svg id=outline fill=none><g id=group></g></svg></div>"
+                "<svg id=ruled fill=none><g id=inner></g></svg>"
+                "<p id=html fill=red>x</p>"
+                "<div style='fill: red'><div id=bad style='fill: 12px'></div>"
+                "<svg id=clock><animate id=anim fill=freeze></animate></svg></div>",
+                ".tint { fill: blue; } #ruled { fill: green; } #inner { fill: initial; }");
+    EXPECT_EQ(d.style("wrap")->fill, "currentcolor");
+    EXPECT_EQ(d.style("icon")->fill, "currentcolor");
+    EXPECT_EQ(d.style("shape")->fill, "currentcolor");
+    // A colour computes to the colour
+    EXPECT_EQ(d.style("red")->fill, "rgb(255, 0, 51)");
+    // Nothing declared: empty (the initial value, black)
+    EXPECT_EQ(d.style("plain")->fill, "");
+    EXPECT_EQ(d.style("blank")->fill, "");
+    // The attribute beats what is inherited, and is inherited in turn
+    EXPECT_EQ(d.style("outline")->fill, "none");
+    EXPECT_EQ(d.style("group")->fill, "none");
+    // A rule beats the attribute; initial clears it
+    EXPECT_EQ(d.style("ruled")->fill, "rgb(0, 128, 0)");
+    EXPECT_EQ(d.style("inner")->fill, "");
+    // fill="" means nothing on an HTML element
+    EXPECT_EQ(d.style("html")->fill, "");
+    // A value that is no paint is passed over, and so is fill="freeze" on an
+    // animation element (not a presentation attribute there)
+    EXPECT_EQ(d.style("bad")->fill, "rgb(255, 0, 0)");
+    EXPECT_EQ(d.style("clock")->fill, "rgb(255, 0, 0)");
+    EXPECT_EQ(d.style("anim")->fill, "rgb(255, 0, 0)");
+}
+
 TEST(PresentationalHints, FontAndCenter) {
     StyledDoc d("<!doctype html><center id=ce><font id=f size=5 color=#123456>x</font></center>");
     EXPECT_EQ(d.style("ce")->textAlign, TextAlign::Center);
@@ -1029,6 +1065,29 @@ using RGBA = std::array<int, 4>;
 }
 
 using RGBA = std::array<int, 4>;
+
+// "in oklab" and friends (CSS Images 4) are not a colour stop: Tailwind writes
+// every gradient as "to bottom in oklab, ..."
+TEST(GradientRaster, InterpolationColorSpaceIsNotAStop) {
+    for (const char* image : {"linear-gradient(to right in oklab, #f00, #00f)",
+                              "linear-gradient(in oklab to right, #f00, #00f)",
+                              "linear-gradient(to right in hsl longer hue, #f00, #00f)",
+                              "linear-gradient(90deg in srgb, #f00 0%, #00f 100%)"}) {
+        Raster r = raster(image, 100, 10);
+        EXPECT_TRUE(near(r.at(0, 5), RGBA{254, 0, 1, 255}, 6)) << image;
+        EXPECT_TRUE(near(r.at(99, 5), RGBA{1, 0, 254, 255}, 6)) << image;
+    }
+    // A position right after the colour's ')'
+    Raster tight = raster("linear-gradient(to right,rgb(255,0,0)0%,rgb(0,0,255)100%)", 100, 10);
+    EXPECT_TRUE(near(tight.at(0, 5), RGBA{254, 0, 1, 255}, 6));
+    EXPECT_TRUE(near(tight.at(99, 5), RGBA{1, 0, 254, 255}, 6));
+    // Alone it leaves the default direction, top to bottom
+    Raster down = raster("linear-gradient(in oklab, #f00, #00f)", 10, 100);
+    EXPECT_TRUE(near(down.at(5, 0), RGBA{254, 0, 1, 255}, 6));
+    EXPECT_TRUE(near(down.at(5, 99), RGBA{1, 0, 254, 255}, 6));
+    Raster radial = raster("radial-gradient(circle at center in oklab, #f00, #00f)", 100, 100);
+    EXPECT_TRUE(near(radial.at(50, 50), RGBA{254, 0, 1, 255}, 8));
+}
 
 TEST(GradientRaster, LinearRunsAlongItsAngle) {
     Raster r = raster("linear-gradient(to right, #000, #fff)", 100, 10);
@@ -4125,4 +4184,217 @@ TEST(Bidi, LeftToRightTextIsLaidOutAsBefore) {
     ZepraBrowser::layoutBlock(block, 300, 0);
     EXPECT_TRUE(run.textLines.empty());
     EXPECT_FLOAT_EQ(run.width, 88);
+}
+
+// ---------------------------------------------------------------------------
+// CSS Grid: named lines, implicit tracks, right-to-left columns, percentage
+// rows and absolutely positioned children
+// ---------------------------------------------------------------------------
+
+TEST(GridLayout, NamedLinesAreCountedAndSpannedTo) {
+    // Lines (0-based): 0 [a], 1 [b], 2 [a], 3 [b], 4; every column is 40px
+    LayoutBox grid = makeGrid("[a] 40px [b] 40px [a] 40px [b] 40px");
+    LayoutBox& second = addItem(grid, 20);
+    second.gridColumnStart = "a 2";      // the second line called a: line 2, x = 2 * 40
+    LayoutBox& span = addItem(grid, 20);
+    span.gridColumnStart = "1";
+    span.gridColumnEnd = "span b 2";     // from line 0 to the second b after it: line 3, 3 * 40 wide
+    LayoutBox& last = addItem(grid, 20);
+    last.gridColumnStart = "b -1";       // the last line called b: line 3, x = 3 * 40
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(second.x, 80);
+    EXPECT_FLOAT_EQ(second.width, 40);
+    EXPECT_FLOAT_EQ(second.y, 0);
+    // Its column is before the cursor's (column 3): the next row
+    EXPECT_FLOAT_EQ(span.x, 0);
+    EXPECT_FLOAT_EQ(span.width, 120);
+    EXPECT_FLOAT_EQ(span.y, 20);
+    // Column 4 is after the cursor's and free in that row
+    EXPECT_FLOAT_EQ(last.x, 120);
+    EXPECT_FLOAT_EQ(last.width, 40);
+    EXPECT_FLOAT_EQ(last.y, 20);
+}
+
+TEST(GridLayout, ItemsBeforeTheExplicitGridAddImplicitTracks) {
+    // Two explicit columns of 100px. Lines counted from the end: -1 is the
+    // last (0-based 2), -3 the first (0), -4 and -5 are one and two implicit
+    // lines before it. The implicit column next to the explicit grid takes
+    // the last grid-auto-columns size (50px), the one before it the first
+    // (30px): columns are 30, 50, 100, 100
+    LayoutBox grid = makeGrid("100px 100px");
+    grid.gridAutoColumns = "30px 50px";
+    LayoutBox& near = addItem(grid, 10);
+    near.gridColumnEnd = "1";            // ends at the first line, one column wide
+    near.gridRowStart = "1";
+    LayoutBox& far = addItem(grid, 10);
+    far.gridColumnStart = "-5";
+    far.gridRowStart = "1";
+    LayoutBox& first = addItem(grid, 10);
+    first.gridColumnStart = "1";
+    first.gridRowStart = "1";
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(far.x, 0);
+    EXPECT_FLOAT_EQ(far.width, 30);
+    EXPECT_FLOAT_EQ(near.x, 30);
+    EXPECT_FLOAT_EQ(near.width, 50);
+    EXPECT_FLOAT_EQ(first.x, 80);
+    EXPECT_FLOAT_EQ(first.width, 100);
+    EXPECT_FLOAT_EQ(first.y, 0);
+}
+
+TEST(GridLayout, AutoColumnSizesFollowTheTemplatesLastTrack) {
+    // The areas make three explicit columns and the template sizes the
+    // first (100px); grid-auto-columns sizes the rest in turn, into the
+    // implicit grid: 100, 20, 30, 20
+    LayoutBox grid = makeGrid("100px");
+    grid.gridTemplateAreas = "\"a b c\"";
+    grid.gridAutoColumns = "20px 30px";
+    LayoutBox& a = addItem(grid, 10);
+    LayoutBox& b = addItem(grid, 10);
+    LayoutBox& c = addItem(grid, 10);
+    LayoutBox& d = addItem(grid, 10);
+    d.gridColumnStart = "4";
+    d.gridRowStart = "1";
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(a.width, 100);
+    EXPECT_FLOAT_EQ(b.x, 100);
+    EXPECT_FLOAT_EQ(b.width, 20);
+    EXPECT_FLOAT_EQ(c.x, 120);
+    EXPECT_FLOAT_EQ(c.width, 30);
+    EXPECT_FLOAT_EQ(d.x, 150);
+    EXPECT_FLOAT_EQ(d.width, 20);
+    EXPECT_FLOAT_EQ(d.y, 0);
+}
+
+TEST(GridLayout, AreasThatAreNotRectanglesAreIgnored) {
+    // "a" covers three cells of an L: the whole value is invalid, so there
+    // are no explicit columns and the items stack in one implicit column
+    LayoutBox grid = makeGrid("");
+    grid.gridTemplateAreas = "\"a a b\" \"a b b\"";
+    LayoutBox& first = addItem(grid, 10);
+    LayoutBox& second = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 300, 0);
+    EXPECT_FLOAT_EQ(first.width, 300);
+    EXPECT_FLOAT_EQ(second.x, 0);
+    EXPECT_FLOAT_EQ(second.y, 10);
+}
+
+TEST(GridLayout, RightToLeftColumnsStartAtTheRightEdge) {
+    // Columns 100px and 50px in a 400px container: the first one's right
+    // edge is the container's (x = 400 - 100), the second is left of it
+    // (x = 300 - 50)
+    LayoutBox grid = makeGrid("100px 50px");
+    grid.rtl = true;
+    LayoutBox& a = addItem(grid, 10);
+    LayoutBox& b = addItem(grid, 10);
+    LayoutBox& c = addItem(grid, 0, "abc");  // 24px of text
+    c.justifySelf = 1;  // start: the right edge of its column
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(a.x, 300);
+    EXPECT_FLOAT_EQ(a.width, 100);
+    EXPECT_FLOAT_EQ(b.x, 250);
+    EXPECT_FLOAT_EQ(b.width, 50);
+    EXPECT_FLOAT_EQ(c.width, 24);
+    EXPECT_FLOAT_EQ(c.x, 400 - 24);
+    EXPECT_FLOAT_EQ(c.y, 10);
+}
+
+TEST(GridLayout, PercentageRowsOfAnAutoHeightAreOfTheContentHeight) {
+    // Sized as auto the rows are 40 and 20: the container is 60 high. The
+    // rows are then 50% of that each
+    LayoutBox grid = makeGrid("100px", "50% 50%");
+    LayoutBox& a = addItem(grid, 40);
+    LayoutBox& b = addItem(grid, 20);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(grid.height, 60);
+    EXPECT_FLOAT_EQ(a.y, 0);
+    EXPECT_FLOAT_EQ(a.height, 40);
+    EXPECT_FLOAT_EQ(b.y, 30);
+}
+
+TEST(GridLayout, AbsolutelyPositionedChildIsPlacedInItsGridArea) {
+    // Border 5px; columns 100 and 200, rows 50 and 70, gaps 10. From the
+    // border box, column 2 starts at 5 + 100 + 10 = 115 and row 2 at
+    // 5 + 50 + 10 = 65, ending at 65 + 70 = 135
+    LayoutBox grid = makeGrid("100px 200px", "50px 70px", 10);
+    grid.positionType = 1;
+    grid.borderLeft = grid.borderRight = grid.borderTop = grid.borderBottom = 5;
+    // Column line 2 to auto: the padding box's right edge, 400 - 5 = 395
+    LayoutBox& fill = addBox(grid, LayoutType::Block);
+    fill.positionType = 2;
+    fill.gridColumnStart = "2";
+    fill.gridRowStart = "2";
+    fill.gridRowEnd = "3";
+    fill.cssTop = fill.cssRight = fill.cssBottom = fill.cssLeft = LayoutLength::px(0);
+    // No insets: it stays at the start of its area
+    LayoutBox& still = addBox(grid, LayoutType::Block);
+    still.positionType = 2;
+    still.gridColumnStart = "2";
+    still.gridRowStart = "2";
+    still.cssWidth = LayoutLength::px(20);
+    still.cssHeight = LayoutLength::px(10);
+    // No placement: the padding box, as in any other container
+    LayoutBox& corner = addBox(grid, LayoutType::Block);
+    corner.positionType = 2;
+    corner.cssRight = corner.cssBottom = LayoutLength::px(0);
+    corner.cssWidth = LayoutLength::px(20);
+    corner.cssHeight = LayoutLength::px(10);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(grid.height, 5 + 50 + 10 + 70 + 5);
+    EXPECT_FLOAT_EQ(fill.x, 115);
+    EXPECT_FLOAT_EQ(fill.y, 65);
+    EXPECT_FLOAT_EQ(fill.width, 395 - 115);
+    EXPECT_FLOAT_EQ(fill.height, 70);
+    EXPECT_FLOAT_EQ(still.x, 115);
+    EXPECT_FLOAT_EQ(still.y, 65);
+    EXPECT_FLOAT_EQ(corner.x, 395 - 20);
+    EXPECT_FLOAT_EQ(corner.y, 135 - 10);
+}
+
+TEST(GridLayout, AreaRowsOfDifferentLengthsAreIgnored) {
+    // The second row has one cell and the first two: the value is invalid,
+    // so it makes no explicit columns and the items stack in one implicit
+    // column as wide as the container
+    LayoutBox grid = makeGrid("");
+    grid.gridTemplateAreas = "\"a b\" \"c\"";
+    LayoutBox& first = addItem(grid, 10);
+    LayoutBox& second = addItem(grid, 10);
+    ZepraBrowser::layoutBlock(grid, 300, 0);
+    EXPECT_FLOAT_EQ(first.width, 300);
+    EXPECT_FLOAT_EQ(second.x, 0);
+    EXPECT_FLOAT_EQ(second.y, 10);
+}
+
+TEST(GridLayout, RowsGrowOnlyToTheMaximumHeight) {
+    // Two rows of minmax(10px, 50px) would grow to 50 + 50 = 100, more than
+    // the max-height of 60: the 60 - (10 + 10) = 40 left over their minimums
+    // is shared equally, 10 + 20 = 30 each
+    LayoutBox grid = makeGrid("100px", "minmax(10px, 50px) minmax(10px, 50px)");
+    grid.cssMaxHeight = LayoutLength::px(60);
+    LayoutBox& a = addItem(grid);
+    LayoutBox& b = addItem(grid);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(a.y, 0);
+    EXPECT_FLOAT_EQ(a.height, 30);
+    EXPECT_FLOAT_EQ(b.y, 30);
+    EXPECT_FLOAT_EQ(b.height, 30);
+}
+
+TEST(GridLayout, AbsolutelyPositionedChildOfARightToLeftGridUsesMirroredColumns) {
+    // Columns 100 and 200 from the right edge of a 400px container: the
+    // first covers x = 300..400. Rows are auto for the child (the padding
+    // box, 50 high)
+    LayoutBox grid = makeGrid("100px 200px", "50px");
+    grid.positionType = 1;
+    grid.rtl = true;
+    LayoutBox& fill = addBox(grid, LayoutType::Block);
+    fill.positionType = 2;
+    fill.gridColumnStart = "1";
+    fill.gridColumnEnd = "2";
+    fill.cssTop = fill.cssRight = fill.cssBottom = fill.cssLeft = LayoutLength::px(0);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(fill.x, 300);
+    EXPECT_FLOAT_EQ(fill.width, 100);
+    EXPECT_FLOAT_EQ(fill.y, 0);
+    EXPECT_FLOAT_EQ(fill.height, 50);
 }

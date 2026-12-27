@@ -139,6 +139,17 @@ jobs:
       - name: Security policy tests
         run: ctest --test-dir build/test -R "SecurityPolicyTests|CookieStoreHstsTests|CookiePolicyTests" --output-on-failure
 
+      # Web APIs for apps: WebSocket and EventSource against loopback servers,
+      # crypto.subtle against published vectors, indexedDB, BroadcastChannel, Web
+      # Locks and CompressionStream; each also under GC stress. Grid layout and
+      # the rule that keeps a tab with an open socket loaded
+      - name: Web API tests
+        run: ctest --test-dir build/test -R "WebCoreWebSocketTests|WebCoreEventSourceTests|WebCoreWebCryptoTests|WebCoreIndexedDbTests|WebCorePlatformApisTests|WebCoreLayoutTests|TabUnloadTests" --output-on-failure --timeout 900
+
+      # The script engine's typed arrays, RegExp and Intl
+      - name: Script built-in tests
+        run: timeout 900 build/bin/zeprascript-unit-tests --gtest_filter='TypedArray*:RegexEngine*:RegExp*:Intl*'
+
       # No source file may turn TLS certificate verification off
       - name: TLS verification check
         run: tools/ci_security_grep.sh
@@ -192,6 +203,8 @@ jobs:
           devtools_style_rules_tests devtools_network_tests devtools_console_input_tests
           devtools_text_field_tests devtools_dom_edit_tests webcore_css_import_tests webcore_font_matching_tests
           zeprascript-unit-tests zeprascript-integration-tests neolyx_port_tests
+          webcore_websocket_tests webcore_eventsource_tests webcore_webcrypto_tests
+          webcore_indexeddb_tests webcore_platform_apis_tests tab_unload_tests
 
       # Leak reports are off for now: the engine's GC heap is torn down at exit only
       # in part, so every suite would fail on leaks before reaching real errors
@@ -209,7 +222,9 @@ jobs:
                    webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests \
                    devtools_style_rules_tests devtools_network_tests devtools_console_input_tests \
                    devtools_text_field_tests devtools_dom_edit_tests webcore_css_import_tests webcore_font_matching_tests zeprascript-integration-tests \
-                   neolyx_port_tests; do
+                   neolyx_port_tests \
+                   webcore_websocket_tests webcore_eventsource_tests webcore_webcrypto_tests \
+                   webcore_indexeddb_tests webcore_platform_apis_tests tab_unload_tests; do
             echo "::group::$t"
             timeout 900 ./$t
             echo "::endgroup::"

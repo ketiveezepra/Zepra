@@ -164,6 +164,13 @@ TypedArrayObject& thisUint8Array(const FunctionCallInfo& info, const char* metho
     return *array;
 }
 
+// The array's bytes can be used: TypeError once its buffer is detached or too short
+void requireInBounds(const TypedArrayObject& array, const char* method) {
+    if (array.isOutOfBounds()) {
+        throw JSError("TypeError", std::string("Uint8Array.prototype.") + method + ": the array's buffer is detached or too short");
+    }
+}
+
 const Runtime::String& textArgument(const FunctionCallInfo& info) {
     if (!info.argument(0).isString()) throw JSError("TypeError", "The text to decode is not a string");
     return *info.argument(0).asString();
@@ -190,6 +197,8 @@ Decoded decodeWithOptions(const FunctionCallInfo& info, const std::string& text,
     const bool url = urlAlphabet(vm, info.argument(1));
     const auto lastChunk = static_cast<LastChunk>(
         option(vm, info.argument(1), "lastChunkHandling", {"loose", "strict", "stop-before-partial"}));
+    // Reading the options ran script
+    if (into) requireInBounds(*into, "setFromBase64");
     return decodeBase64(text, url, lastChunk, into ? into->length() : kNoLimit);
 }
 
@@ -219,6 +228,8 @@ Value toBase64(const FunctionCallInfo& info) {
     const Value options = info.argument(0);
     const bool url = urlAlphabet(vm, options);
     const bool pad = options.isUndefined() || !vm.getMember(options, "omitPadding").toBoolean();
+    // Reading the options ran script
+    requireInBounds(array, "toBase64");
     const char* const last = url ? "-_" : "+/";
     auto digit = [last](uint32_t value) {
         value &= 63;
@@ -245,6 +256,7 @@ Value toBase64(const FunctionCallInfo& info) {
 
 Value toHex(const FunctionCallInfo& info) {
     const TypedArrayObject& array = thisUint8Array(info, "toHex");
+    requireInBounds(array, "toHex");
     static const char kDigits[] = "0123456789abcdef";
     const uint8_t* bytes = array.data();
     std::string text;
@@ -276,6 +288,7 @@ void installUint8ArrayText(Function* constructor, Object* prototype) {
     defineStandardMethod(prototype, "setFromHex", [](const FunctionCallInfo& info) {
         TypedArrayObject& array = thisUint8Array(info, "setFromHex");
         const Runtime::String& text = textArgument(info);
+        requireInBounds(array, "setFromHex");
         return writeInto(array, decodeHex(text.value(), text.length(), array.length()));
     }, 1);
     defineStandardMethod(prototype, "toBase64", toBase64, 0);

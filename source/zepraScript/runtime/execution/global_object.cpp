@@ -537,45 +537,11 @@ void GlobalObject::initializeGlobalFunctions() {
     // RegExp constructor + prototype
     Object* regexpProto = Builtins::RegExpBuiltin::createRegExpPrototype();
     regexpProto->setPrototype(objectPrototype_);
-    Object* regexpCtor = Zepra::Runtime::retaining(createNativeFunction("RegExp",
-        [regexpProto](Context* ctx, const std::vector<Value>& args) -> Value {
-            Value result = Builtins::RegExpBuiltin::constructor(ctx, args);
-            if (result.isObject()) {
-                result.asObject()->setPrototype(regexpProto);
-            }
-            return result;
-        }, 2), regexpProto);
-    Builtins::defineHidden(regexpCtor, "prototype", Value::object(regexpProto));
-    Builtins::defineHidden(regexpProto, "constructor", Value::object(regexpCtor));
+    Object* regexpCtor = Builtins::RegExpBuiltin::createConstructor(regexpProto);
     set("RegExp", Value::object(regexpCtor));
 
-    // ArrayBuffer + TypedArray constructors: one %TypedArray%.prototype per
-    // global, and a prototype per element type inheriting from it
-    Object* arrayBufferProto = Builtins::TypedArrayBuiltin::createArrayBufferPrototype();
-    arrayBufferProto->setPrototype(objectPrototype_);
-    set("ArrayBuffer", Value::object(Builtins::TypedArrayBuiltin::createArrayBufferConstructor(arrayBufferProto)));
-    Builtins::defineHidden(this, "DataView", Value::object(Builtins::DataViewBuiltin::createConstructor(objectPrototype_)));
-
-    Object* typedArrayProto = Builtins::TypedArrayBuiltin::createTypedArrayPrototype();
-    typedArrayProto->setPrototype(objectPrototype_);
-    // %TypedArray%, which the constructors inherit from (ECMA-262 23.2.1)
-    auto* typedArray = new Function("TypedArray", [](const FunctionCallInfo&) -> Value {
-        throw JSError("TypeError", "Abstract class TypedArray not directly constructable");
-    }, 0);
-    Builtins::defineConstant(typedArray, "prototype", Value::object(typedArrayProto));
-    Builtins::defineHidden(typedArrayProto, "constructor", Value::object(typedArray));
-    for (auto type : {Builtins::TypedArrayType::Int8, Builtins::TypedArrayType::Uint8,
-                      Builtins::TypedArrayType::Uint8Clamped, Builtins::TypedArrayType::Int16,
-                      Builtins::TypedArrayType::Uint16, Builtins::TypedArrayType::Int32,
-                      Builtins::TypedArrayType::Uint32, Builtins::TypedArrayType::Float32,
-                      Builtins::TypedArrayType::Float64}) {
-        Object* proto = new Object();
-        proto->setPrototype(typedArrayProto);
-        Function* constructor = Builtins::TypedArrayBuiltin::createTypedArrayConstructor(type, proto, arrayBufferProto);
-        constructor->setPrototype(typedArray);
-        if (type == Builtins::TypedArrayType::Uint8) Builtins::installUint8ArrayText(constructor, proto);
-        set(Builtins::typedArrayName(type), Value::object(constructor));
-    }
+    // ArrayBuffer, DataView, %TypedArray% with its twelve constructors, Atomics
+    Builtins::TypedArrayBuiltin::install(this, objectPrototype_, arrayPrototype_);
 
     // Proxy constructor
     auto proxyArguments = [](const FunctionCallInfo& info) {

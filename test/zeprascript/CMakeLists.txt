@@ -56,6 +56,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/early_error_tests.cpp
     unit/syntax_error_tests.cpp
     unit/regexp_syntax_tests.cpp
+    unit/regexp_tests.cpp
     unit/language_gaps_tests.cpp
     unit/native_recursion_tests.cpp
     unit/engine_memory_tests.cpp
@@ -65,6 +66,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/uninitialized_binding_tests.cpp
     unit/vm_stack_tests.cpp
     unit/iterator_helpers_tests.cpp
+    unit/intl_tests.cpp
 )
 
 add_executable(zeprascript-unit-tests ${ZEPRASCRIPT_UNIT_TEST_SOURCES})

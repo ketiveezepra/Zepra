@@ -22,6 +22,11 @@
 #include "scripting/web_api_scripts.hpp"
 #include "scripting/web_storage.hpp"
 #include "scripting/worker_bindings.hpp"
+#include "scripting/eventsource_bindings.hpp"
+#include "scripting/websocket_bindings.hpp"
+#include "scripting/platform_apis_realm.hpp"
+#include "scripting/indexeddb_bindings.hpp"
+#include "scripting/webcrypto_bindings.hpp"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -59,17 +64,42 @@ namespace {
 // browser or exhausting the machine's memory.
 class ScriptRunGuard {
 public:
-    explicit ScriptRunGuard(Zepra::Runtime::VM* vm) : vm_(vm), monitor_(limits()) {
+    explicit ScriptRunGuard(Zepra::Runtime::VM* vm) : vm_(vm), monitor_(limits()), outer_(current_) {
         if (vm_) {
             previous_ = vm_->resourceMonitor();
             vm_->setSandbox(&monitor_);
         }
+        current_ = this;
     }
     ~ScriptRunGuard() {
+        current_ = outer_;
         if (vm_) vm_->setSandbox(previous_);
     }
     ScriptRunGuard(const ScriptRunGuard&) = delete;
     ScriptRunGuard& operator=(const ScriptRunGuard&) = delete;
+
+    /// The most engine work one run is not charged for: with the 3 s of
+    /// script below, a run holds the UI thread for 10 s at the very most
+    static constexpr std::chrono::seconds kMaxEngineWork{7};
+
+    /// Time the browser spent on its own work in the middle of the running
+    /// script (laying the page out again for getBoundingClientRect() or
+    /// clientWidth, restyling for getComputedStyle()) is not the script
+    /// running: it is not charged to the run's time limit, up to
+    /// kMaxEngineWork. The limit is there to stop a runaway loop, and a page
+    /// that reads its layout a dozen times while it starts up is not one.
+    static void excludeEngineWork(std::chrono::steady_clock::duration spent) {
+        if (spent <= std::chrono::steady_clock::duration::zero()) return;
+        // The runs this one is nested in were not running either: their
+        // clocks go on while the inner run has the VM
+        for (ScriptRunGuard* run = current_; run; run = run->outer_) {
+            const std::chrono::steady_clock::duration left = kMaxEngineWork - run->engineWork_;
+            const std::chrono::steady_clock::duration excluded = std::min(spent, left);
+            if (excluded <= std::chrono::steady_clock::duration::zero()) continue;
+            run->engineWork_ += excluded;
+            run->monitor_.excludeTime(excluded);
+        }
+    }
 
 private:
     static Zepra::Runtime::ExecutionLimits limits() {
@@ -85,7 +115,60 @@ private:
     Zepra::Runtime::VM* vm_;
     Zepra::Runtime::ResourceMonitor monitor_;
     Zepra::Runtime::ResourceMonitor* previous_ = nullptr;
+    // The innermost run on this thread (a script can start another one, e.g.
+    // by inserting a <script>), and the one it is nested in
+    static inline thread_local ScriptRunGuard* current_ = nullptr;
+    ScriptRunGuard* outer_;
+    std::chrono::steady_clock::duration engineWork_{};
 };
+
+/// Measures a piece of the browser's own work inside a script run
+struct EngineWorkTimer {
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    EngineWorkTimer() = default;
+    EngineWorkTimer(const EngineWorkTimer&) = delete;
+    EngineWorkTimer& operator=(const EngineWorkTimer&) = delete;
+    ~EngineWorkTimer() { ScriptRunGuard::excludeEngineWork(std::chrono::steady_clock::now() - started); }
+};
+
+/// The page's layout as the browser gave it, with the time of the queries
+/// that can lay the page out again kept off the running script's time limit
+class TimedPageGeometry : public PageGeometry {
+public:
+    explicit TimedPageGeometry(PageGeometry* page) : page_(page) {}
+    ElementGeometry elementGeometry(const DOMElement* element, bool withScrollSize) override {
+        EngineWorkTimer timer;
+        return page_->elementGeometry(element, withScrollSize);
+    }
+    double viewportWidth() override { return page_->viewportWidth(); }
+    double viewportHeight() override { return page_->viewportHeight(); }
+    double screenWidth() override { return page_->screenWidth(); }
+    double screenHeight() override { return page_->screenHeight(); }
+    double scrollX() override { return page_->scrollX(); }
+    double scrollY() override { return page_->scrollY(); }
+    void scrollTo(double x, double y) override {
+        EngineWorkTimer timer;
+        page_->scrollTo(x, y);
+    }
+    void scrollElementTo(const DOMElement* element, double x, double y) override {
+        EngineWorkTimer timer;
+        page_->scrollElementTo(element, x, y);
+    }
+
+private:
+    PageGeometry* page_;
+};
+
+/// A computed-style source whose restyling is kept off the running script's
+/// time limit; no source stays no source
+template <typename Result, typename... Args>
+std::function<Result(Args...)> asEngineWork(std::function<Result(Args...)> source) {
+    if (!source) return source;
+    return [source = std::move(source)](Args... args) -> Result {
+        EngineWorkTimer timer;
+        return source(args...);
+    };
+}
 
 // A Storage object (localStorage / sessionStorage): getItem, setItem,
 // removeItem, clear, key(n) and length over the area `area()` returns (looked
@@ -590,6 +673,10 @@ void ScriptContext::clearInterval(int id) {
 void ScriptContext::processTimers() {
     if (scriptsHeld()) return;
     processNetworkResponses();
+    pumpEventSources(eventSourceHost_.get());
+    pumpWebSockets(webSocketRealm_.get());
+    pumpPlatformApis(platformRealm_.get());
+    pumpIndexedDb(indexedDbHost_.get());
     settleDynamicImports();
     // Scripts whose source arrived run before the timers that came due
     runReadyScripts();
@@ -625,6 +712,10 @@ void ScriptContext::backgroundTick(bool runTimers) {
         return;
     }
     processNetworkResponses();
+    pumpEventSources(eventSourceHost_.get());
+    pumpWebSockets(webSocketRealm_.get());
+    pumpPlatformApis(platformRealm_.get());
+    pumpIndexedDb(indexedDbHost_.get());
     settleDynamicImports();
     runMessageTasks();
     if (mediaRegistry_) mediaRegistry_->pump();
@@ -737,6 +828,8 @@ void ScriptContext::setPageUrl(const std::string& url) {
     storageOrigin_ = storageOriginOf(url);
     pageUrl_ = url.empty() ? "about:blank" : url;
     setGlobal("__pageUrl__", url);
+    // navigator.locks, .storage and .clipboard are for secure contexts only
+    platformPageUrlChanged(platformRealm_.get());
 }
 
 void ScriptContext::setGlobal(const std::string& name, const std::string& value) {
@@ -790,7 +883,10 @@ void ScriptContext::releaseDetachedNodes() {
 }
 
 void ScriptContext::setPageGeometry(PageGeometry* geometry) {
-    if (domBindings_) domBindings_->setPageGeometry(geometry);
+    if (!domBindings_) return;
+    // Scripts read it through a wrapper that times the layout queries
+    timedGeometry_ = geometry ? std::make_shared<TimedPageGeometry>(geometry) : nullptr;
+    domBindings_->setPageGeometry(timedGeometry_.get());
 }
 
 void ScriptContext::addEventListener(const std::string& eventType, std::function<void()> callback) {
@@ -835,13 +931,13 @@ std::optional<std::string> ScriptContext::prompt(const std::string& message, con
 
 void ScriptContext::setComputedStyleSource(std::function<const CSSComputedStyle*(DOMElement*)> source) {
     computedStyleSource_ = std::move(source);
-    if (domBindings_) domBindings_->setComputedStyleSource(computedStyleSource_);
+    if (domBindings_) domBindings_->setComputedStyleSource(asEngineWork(computedStyleSource_));
 }
 
 void ScriptContext::setPseudoElementStyleSource(
     std::function<const CSSComputedStyle*(DOMElement*, const std::string&)> source) {
     pseudoStyleSource_ = std::move(source);
-    if (domBindings_) domBindings_->setPseudoElementStyleSource(pseudoStyleSource_);
+    if (domBindings_) domBindings_->setPseudoElementStyleSource(asEngineWork(pseudoStyleSource_));
 }
 
 void ScriptContext::setupGlobals() {
@@ -850,8 +946,8 @@ void ScriptContext::setupGlobals() {
         domBindings_ = std::make_unique<DOMBindings>(vm_, [this](const std::string& message) {
             emitConsole("error", message);
         });
-        domBindings_->setComputedStyleSource(computedStyleSource_);
-        domBindings_->setPseudoElementStyleSource(pseudoStyleSource_);
+        domBindings_->setComputedStyleSource(asEngineWork(computedStyleSource_));
+        domBindings_->setPseudoElementStyleSource(asEngineWork(pseudoStyleSource_));
         domBindings_->setSubmitHandler([this](const FormSubmission& submission) {
             if (submitHandler_) submitHandler_(submission);
         });
@@ -871,6 +967,15 @@ void ScriptContext::setupGlobals() {
     if (!shims.success) {
         std::cerr << "[ScriptContext] platform shims failed to install: " << shims.error << std::endl;
     }
+    // BroadcastChannel, navigator.locks, CompressionStream, navigator.clipboard,
+    // navigator.storage and navigator.permissions (platform_apis_realm.cpp)
+    platformRealm_ = installPlatformApis(*this, {[this](const std::function<void()>& task, const char* what) { runTask(task, what); },
+                                                 [this] { return activationQuery_ && activationQuery_(false); }});
+    // indexedDB and the IDB* interfaces (indexeddb_bindings.cpp)
+    indexedDbHost_ = installIndexedDb(*this, {[this] { return storageOrigin_; },
+                                              [this](const std::function<void()>& task, const char* what) { runTask(task, what); }});
+    // crypto.subtle, SubtleCrypto and CryptoKey (webcrypto_bindings.cpp)
+    installWebCrypto(*this);
     ScriptResult permissions = evaluate(kPermissionShims, "<zepra-permissions>");
     if (!permissions.success) {
         std::cerr << "[ScriptContext] permission APIs failed to install: " << permissions.error << std::endl;
@@ -1262,6 +1367,14 @@ void ScriptContext::setupWindowGlobals() {
                                          [this](const std::function<void()>& task, const char* what) { runTask(task, what); },
                                          [this](ConsoleMessage message) { emitConsole(std::move(message)); }});
 
+    // EventSource and navigator.sendBeacon (eventsource_bindings.cpp)
+    eventSourceHost_ = installEventSource(*this, {[this] { return fetchHandler_; },
+                                                  [this](const std::function<void()>& task, const char* what) { runTask(task, what); }});
+
+    // WebSocket and CloseEvent (websocket_bindings.cpp)
+    webSocketRealm_ = installWebSockets(*this, {[this](const std::function<void()>& task, const char* what) { runTask(task, what); },
+                                                [this](const std::string& level, const std::string& text) { emitConsole(level, text); }});
+
     std::cout << "[ScriptContext] Window globals registered (alert, console, setTimeout, navigator, location, JSON, localStorage, history)" << std::endl;
 }
 
@@ -1597,7 +1710,7 @@ const char* const kPlatformShims = R"JS(
     };
     AbortSignal.any = function (signals) {
       var s = makeSignal();
-      signals.forEach(function (o) {
+      Array.from(signals).forEach(function (o) {
         if (o.aborted) abortSignal(s, o.reason);
         else o.addEventListener('abort', function () { abortSignal(s, o.reason); });
       });
@@ -1951,11 +2064,6 @@ const char* const kPlatformShims = R"JS(
     proto(PerformanceObserver, { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } });
     PerformanceObserver.supportedEntryTypes = [];
     def('PerformanceObserver', PerformanceObserver);
-  }
-  if (!has('BroadcastChannel')) {
-    var BroadcastChannel = function BroadcastChannel(name) { this.name = String(name); this.onmessage = null; };
-    proto(BroadcastChannel, { postMessage: function () {}, close: function () {}, addEventListener: function () {}, removeEventListener: function () {} });
-    def('BroadcastChannel', BroadcastChannel);
   }
   if (typeof escape === 'undefined') {
     def('escape', function (s) {

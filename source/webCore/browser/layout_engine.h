@@ -356,6 +356,11 @@ struct LayoutBox {
     // Grid item properties: grid-row/column-start/end as CSS text
     std::string gridColumnStart, gridColumnEnd, gridRowStart, gridRowEnd;
     int justifySelf = -1;             // -1=auto, then as justifyItems
+    /// An absolutely positioned child of a grid container: the edges of the
+    /// grid area it is placed in, from the container's border box (NaN: the
+    /// container's padding edge). Set by layoutGrid (CSS Grid 2 §9.1)
+    bool gridAreaSet = false;
+    float gridAreaLeft = 0, gridAreaTop = 0, gridAreaRight = 0, gridAreaBottom = 0;
     
     /// The text-decoration lines on this box's text: its element's own, over
     /// those of the elements around it (CSS Text Decoration 3 §2)
@@ -743,6 +748,13 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
 
 /// Min-/max-content widths of a Grid container's content (no edges)
 void gridIntrinsicWidths(const LayoutBox& box, float& minWidth, float& maxWidth);
+
+/// Narrows the containing block (x, y, width, height: the grid container's
+/// padding box) of a grid container's absolutely positioned child to its
+/// grid area, when its placement names one. The container's border box is
+/// at (gridX, gridY) in the same coordinates
+void gridAbsoluteArea(const LayoutBox& child, float gridX, float gridY, float& x, float& y, float& width,
+                      float& height);
 
 /**
  * @brief Lay out a Flex container's items (CSS Flexbox 1) in its content

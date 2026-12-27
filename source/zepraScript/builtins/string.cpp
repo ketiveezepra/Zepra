@@ -9,7 +9,6 @@
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/list_iterator.hpp"
 #include "builtins/regexp.hpp"
-#include "frontend/regexp_syntax.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/number_conversion.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
@@ -236,86 +235,89 @@ std::string substringOf(const std::string& text, size_t from, size_t to) {
     return from < to ? text.substr(from, to - from) : std::string();
 }
 
-// ---- regular expression matching -------------------------------------------
+// ---- the regular expression protocol ----------------------------------------
+//
+// match, matchAll, replace, replaceAll, search and split hand the work to the
+// argument's Symbol.match (...) method when it is an object that has one
+// (ECMA-262 22.1.3); RegExp.prototype has them all (regexp.cpp).
 
-struct Match {
-    size_t index = 0;
-    std::string matched;
-    std::vector<Value> captures;  // groups 1..n, undefined when they did not take part
-    Value result;                 // the exec() array
-};
+bool isObjectValue(const Value& value) { return value.isObject() && !value.isBigInt(); }
+bool isFunction(const Value& value) { return value.isObject() && value.asObject()->isCallable(); }
 
-// First match at or after `from`. `re` must be global so that lastIndex applies.
-// `from` and out.index are byte offsets into the WTF-8 text; the exec()
-// array in out.result reports UTF-16 indices
-bool findMatch(RegExpObject& re, const std::string& text, size_t from, Match& out, bool ascii,
-               Value input = Value::undefined()) {
-    if (from > text.size()) return false;
-    size_t start = 0;
-    const Value result = re.execAt(text, from, ascii, &start, nullptr, input);
-    if (!result.isObject()) return false;
-    auto* array = static_cast<Array*>(result.asObject());
-    out.result = result;
-    out.matched = array->get(static_cast<uint32_t>(0)).toString();
-    out.index = start;
-    const auto& elements = array->elements();
-    out.captures.assign(elements.begin() + 1, elements.end());
-    return true;
+VM& runningVM(const char* method) {
+    VM* vm = VM::current();
+    if (!vm) throw JSError("TypeError", std::string(method) + " called outside a running script");
+    return *vm;
 }
 
-// Every match, left to right; empty matches advance by one code point
-// (`input`: the text as a value, shared by every match's exec() array)
-std::vector<Match> allMatches(RegExpObject& re, const std::string& text, const Value& input) {
-    const bool ascii = Utf16::isAscii(text);
-    std::vector<Match> matches;
-    size_t from = 0;
-    Match match;
-    while (findMatch(re, text, from, match, ascii, input)) {
-        const size_t end = match.index + match.matched.size();
-        from = match.matched.empty() ? (match.index < text.size() ? match.index + stepOver(text, match.index)
-                                                                   : text.size() + 1)
-                                     : end;
-        matches.push_back(std::move(match));
-        match = Match();
+// The `this` of a method, which may not be null or undefined
+Value coercibleThis(const FunctionCallInfo& info, const char* method) {
+    const Value self = info.thisValue();
+    if (self.isNull() || self.isUndefined()) {
+        throw JSError("TypeError", std::string("String.prototype.") + method + " called on null or undefined");
     }
-    re.setLastIndex(0);
-    return matches;
+    return self;
 }
 
-// A global copy of `re` for scanning, or `re` itself when it already is global
-class Scanner {
-public:
-    explicit Scanner(RegExpObject* re) {
-        if (re->global()) {
-            re_ = re;
-        } else {
-            std::string flags = re->flags();
-            flags.erase(std::remove(flags.begin(), flags.end(), 'y'), flags.end());
-            owned_ = std::make_unique<RegExpObject>(re->pattern(), flags + "g");
-            re_ = owned_.get();
-        }
-    }
-    RegExpObject& get() { return *re_; }
+const std::string& textOfValue(const Value& string) { return string.asString()->value(); }
 
-private:
-    RegExpObject* re_;
-    std::unique_ptr<RegExpObject> owned_;
-};
-
-std::unique_ptr<RegExpObject> compileRegExp(const std::string& pattern, const std::string& flags) {
-    const std::string invalid = Frontend::regExpSyntaxError(pattern, flags);
-    if (!invalid.empty()) throw JSError("SyntaxError", invalid);
-    auto re = std::make_unique<RegExpObject>(pattern, flags);
-    if (!re->isValid()) {
-        throw JSError("SyntaxError", "Invalid regular expression: /" + pattern + "/: pattern is not valid");
+// ToString, as a string value
+Value toStringValue(const Value& value) {
+    if (value.isString()) return value;
+    Value primitive = value;
+    if (isObjectValue(value)) {
+        if (VM* vm = VM::current()) primitive = vm->toPrimitiveValue(value, true);
     }
-    return re;
+    if (primitive.isString()) return primitive;
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return makeString(toText(primitive));
 }
 
-// $$, $&, $`, $', $1..$99 in a replacement string
-std::string expandReplacement(const std::string& pattern, const std::string& text, size_t position,
-                              const std::string& matched, const std::vector<Value>& captures) {
+// GetMethod(value, @@symbol): null when the property is undefined or null
+Runtime::Function* protocolMethod(VM& vm, const Value& value, uint32_t symbol) {
+    const Value method = vm.getMember(value, Runtime::symbolPropertyKey(symbol));
+    if (method.isNullOrUndefined()) return nullptr;
+    if (!isFunction(method)) throw JSError("TypeError", "The Symbol method of the argument is not a function");
+    return static_cast<Runtime::Function*>(method.asObject());
+}
+
+// Invoke(regexp, @@symbol, args)
+Value invokeProtocol(VM& vm, const Value& regexp, uint32_t symbol, const std::vector<Value>& args) {
+    const Value method = vm.getMember(regexp, Runtime::symbolPropertyKey(symbol));
+    if (!isFunction(method)) throw JSError("TypeError", "The regular expression has no such Symbol method");
+    return vm.executeCallback(static_cast<Runtime::Function*>(method.asObject()), regexp, args);
+}
+
+// matchAll and replaceAll refuse a regular expression without the g flag
+void requireGlobalFlag(VM& vm, const Value& regexp, const char* method) {
+    if (!RegExpBuiltin::isRegExp(vm, regexp)) return;
+    const Value flags = vm.getMember(regexp, "flags");
+    if (flags.isNullOrUndefined()) {
+        throw JSError("TypeError", std::string("String.prototype.") + method + ": the flags of the argument are missing");
+    }
+    if (textOfValue(toStringValue(flags)).find('g') == std::string::npos) {
+        throw JSError("TypeError", std::string("String.prototype.") + method + " called with a non-global RegExp argument");
+    }
+}
+
+// Code units [from, to) of `text`
+std::string unitsOf(const String* text, size_t from, size_t to) {
+    if (from >= to) return std::string();
+    return text->isAscii() ? text->value().substr(from, to - from) : text->substringUnits(from, to);
+}
+
+// out += piece; a lone lead surrogate and the trail that follows it become one character
+void appendJoining(std::string& out, const std::string& piece) {
+    if (Utf16::needsSurrogateJoin(out, piece)) out = Utf16::joinSurrogates(out, piece);
+    else out += piece;
+}
+
+// GetSubstitution for a match without captures: $$, $&, $` and $'.
+// `position` and `matchLength` are in code units
+std::string expandReplacement(const std::string& pattern, const String* text, size_t position,
+                              const std::string& matched, size_t matchLength) {
     std::string out;
+    const size_t length = text->length();
     for (size_t i = 0; i < pattern.size(); ++i) {
         if (pattern[i] != '$' || i + 1 >= pattern.size()) {
             out += pattern[i];
@@ -323,109 +325,89 @@ std::string expandReplacement(const std::string& pattern, const std::string& tex
         }
         const char next = pattern[i + 1];
         if (next == '$') { out += '$'; ++i; }
-        else if (next == '&') { out += matched; ++i; }
-        else if (next == '`') { out += text.substr(0, position); ++i; }
-        else if (next == '\'') { out += text.substr(std::min(text.size(), position + matched.size())); ++i; }
-        else if (next >= '0' && next <= '9') {
-            size_t digits = 1;
-            size_t number = static_cast<size_t>(next - '0');
-            if (i + 2 < pattern.size() && pattern[i + 2] >= '0' && pattern[i + 2] <= '9') {
-                const size_t two = number * 10 + static_cast<size_t>(pattern[i + 2] - '0');
-                if (two >= 1 && two <= captures.size()) { number = two; digits = 2; }
-            }
-            if (number >= 1 && number <= captures.size()) {
-                const Value& capture = captures[number - 1];
-                if (!capture.isUndefined()) out += capture.toString();
-                i += digits;
-            } else {
-                out += '$';
-            }
-        } else {
-            out += '$';
-        }
+        else if (next == '&') { appendJoining(out, matched); ++i; }
+        else if (next == '`') { appendJoining(out, unitsOf(text, 0, position)); ++i; }
+        else if (next == '\'') { appendJoining(out, unitsOf(text, std::min(length, position + matchLength), length)); ++i; }
+        else out += '$';
     }
     return out;
 }
-
-// What replaces one match: the replacer function's result or the expanded template.
-// `input` is `text` as a value: every call gets the same one. Nothing is collected
-// while replace() is on the native stack, so a copy per match would add up to
-// matches x text (1.5 GB for 8,500 matches in a 180 KB ad response)
-std::string replacementFor(const Value& replacer, const std::string& templateText, const std::string& text,
-                           const Value& input, size_t position, const std::string& matched, const std::vector<Value>& captures) {
-    if (!(replacer.isObject() && replacer.asObject()->isFunction())) {
-        return expandReplacement(templateText, text, position, matched, captures);
-    }
-    VM* vm = VM::current();
-    if (!vm) throw JSError("TypeError", "replace called outside a running script");
-    std::vector<Value> args;
-    args.push_back(makeString(matched));
-    args.insert(args.end(), captures.begin(), captures.end());
-    // `position` is a byte offset into the WTF-8 text; the callback sees code units
-    const double unitPosition = Utf16::isAscii(text.data(), position)
-        ? static_cast<double>(position) : static_cast<double>(Utf16::unitOffsetOfByte(text, position));
-    args.push_back(Value::number(unitPosition));
-    args.push_back(input);
-    return toText(vm->executeCallback(static_cast<Runtime::Function*>(replacer.asObject()), Value::undefined(), args));
-}
-
-bool isFunction(const Value& value) { return value.isObject() && value.asObject()->isFunction(); }
 
 // ---- the methods ------------------------------------------------------------
 
 Value replaceImpl(const FunctionCallInfo& info, bool all) {
     const char* method = all ? "replaceAll" : "replace";
-    const std::string text = thisString(info, method);
+    const Value self = coercibleThis(info, method);
+    VM& vm = runningVM(method);
     const Value search = info.argument(0);
     const Value replacer = info.argument(1);
-    const std::string templateText = isFunction(replacer) ? std::string() : toText(replacer);
-    const Value input = sharedString(info.thisValue(), text);
-
-    if (RegExpObject* re = asRegExp(search)) {
-        if (all && !re->global()) {
-            throw JSError("TypeError", "replaceAll must be called with a global RegExp");
+    if (isObjectValue(search)) {
+        if (all) requireGlobalFlag(vm, search, method);
+        if (Runtime::Function* replace = protocolMethod(vm, search, Runtime::WellKnownSymbols::Replace)) {
+            return vm.executeCallback(replace, search, {self, replacer});
         }
-        std::vector<Match> matches;
-        if (re->global()) {
-            matches = allMatches(*re, text, input);
-        } else {
-            Match match;
-            if (findMatch(*re, text, 0, match, Utf16::isAscii(text), input)) matches.push_back(std::move(match));
-        }
-        std::string out;
-        size_t last = 0;
-        for (const Match& match : matches) {
-            out += text.substr(last, match.index - last);
-            out += replacementFor(replacer, templateText, text, input, match.index, match.matched, match.captures);
-            last = match.index + match.matched.size();
-        }
-        out += text.substr(last);
-        return makeString(out);
     }
 
-    const std::string needle = toText(search);
+    const Value input = toStringValue(self);
+    const String* text = input.asString();
+    const std::string needle = textOfValue(toStringValue(search));
+    const bool functional = isFunction(replacer);
+    const std::string templateText = functional ? std::string() : textOfValue(toStringValue(replacer));
+    const size_t length = text->length();
+    const size_t needleLength = Utf16::length(needle);
+
+    // Index in code units of the needle at or after `from`
+    const bool ascii = text->isAscii();
+    const std::u16string needleUnits = ascii ? std::u16string() : Utf16::toUtf16(needle);
+    const auto find = [&](size_t from) -> size_t {
+        if (from > length) return std::string::npos;
+        if (!ascii) return text->utf16().find(needleUnits, from);
+        return Utf16::isAscii(needle) ? text->value().find(needle, from) : std::string::npos;
+    };
+
     std::string out;
     size_t last = 0;
-    size_t from = 0;
-    while (from <= text.size()) {
-        const size_t found = text.find(needle, from);
-        if (found == std::string::npos) break;
-        out += text.substr(last, found - last);
-        out += replacementFor(replacer, templateText, text, input, found, needle, {});
-        last = found + needle.size();
+    bool found = false;
+    for (size_t position = find(0); position != std::string::npos;
+         position = find(position + std::max<size_t>(1, needleLength))) {
+        found = true;
+        std::string replacement;
+        if (functional) {
+            const Value replaced = vm.executeCallback(static_cast<Runtime::Function*>(replacer.asObject()), Value::undefined(),
+                                                      {makeString(needle), Value::number(static_cast<double>(position)), input});
+            replacement = textOfValue(toStringValue(replaced));
+        } else {
+            replacement = expandReplacement(templateText, text, position, needle, needleLength);
+        }
+        appendJoining(out, unitsOf(text, last, position));
+        appendJoining(out, replacement);
+        last = position + needleLength;
         if (!all) break;
-        from = needle.empty() ? (found < text.size() ? found + stepOver(text, found) : text.size() + 1) : last;
     }
-    out += text.substr(std::min(last, text.size()));
+    if (!found) return input;
+    appendJoining(out, unitsOf(text, last, length));
     return makeString(out);
 }
 
 Value splitImpl(const FunctionCallInfo& info) {
-    const std::string text = thisString(info, "split");
+    const Value self = coercibleThis(info, "split");
     const Value separator = info.argument(0);
-    double limitValue = info.argument(1).isUndefined() ? 4294967295.0 : std::fmod(integerOf(info.argument(1)), 4294967296.0);
-    if (limitValue < 0) limitValue += 4294967296.0;
+    if (isObjectValue(separator)) {
+        VM& vm = runningVM("split");
+        if (Runtime::Function* split = protocolMethod(vm, separator, Runtime::WellKnownSymbols::Split)) {
+            return vm.executeCallback(split, separator, {self, info.argument(1)});
+        }
+    }
+
+    const std::string text = textOfValue(toStringValue(self));
+    double limitValue = 4294967295.0;
+    if (!info.argument(1).isUndefined()) {
+        const double number = integerOf(info.argument(1));
+        limitValue = std::isfinite(number) ? std::fmod(number, 4294967296.0) : 0;
+        if (limitValue < 0) limitValue += 4294967296.0;
+    }
     const size_t limit = static_cast<size_t>(limitValue);
+    const std::string needle = textOfValue(toStringValue(separator));
 
     std::vector<Value> parts;
     if (limit == 0) return Value::object(Runtime::collectable(new Array(std::move(parts))));
@@ -434,41 +416,6 @@ Value splitImpl(const FunctionCallInfo& info) {
         return Value::object(Runtime::collectable(new Array(std::move(parts))));
     }
 
-    if (RegExpObject* re = asRegExp(separator)) {
-        Scanner scanner(re);
-        if (text.empty()) {
-            Match match;
-            if (!findMatch(scanner.get(), text, 0, match, true)) parts.push_back(makeString(text));
-            scanner.get().setLastIndex(0);
-            return Value::object(Runtime::collectable(new Array(std::move(parts))));
-        }
-        size_t last = 0;   // start of the piece being built
-        size_t from = 0;   // where to look for the next match
-        Match match;
-        const bool ascii = Utf16::isAscii(text);
-        const Value input = sharedString(info.thisValue(), text);
-        while (from < text.size() && findMatch(scanner.get(), text, from, match, ascii, input)) {
-            const size_t end = match.index + match.matched.size();
-            if (match.index >= text.size()) break;
-            if (end == last) {  // an empty match right after the previous cut splits nothing
-                from = match.index + stepOver(text, match.index);
-                continue;
-            }
-            parts.push_back(makeString(text.substr(last, match.index - last)));
-            if (parts.size() == limit) { scanner.get().setLastIndex(0); return Value::object(Runtime::collectable(new Array(std::move(parts)))); }
-            for (const Value& capture : match.captures) {
-                parts.push_back(capture);
-                if (parts.size() == limit) { scanner.get().setLastIndex(0); return Value::object(Runtime::collectable(new Array(std::move(parts)))); }
-            }
-            last = end;
-            from = match.matched.empty() ? match.index + stepOver(text, match.index) : end;
-        }
-        scanner.get().setLastIndex(0);
-        parts.push_back(makeString(text.substr(last)));
-        return Value::object(Runtime::collectable(new Array(std::move(parts))));
-    }
-
-    const std::string needle = toText(separator);
     if (needle.empty()) {
         // One part per UTF-16 code unit (a pair splits into two lone halves)
         for (size_t i = 0; i < text.size() && parts.size() < limit;) {
@@ -502,55 +449,31 @@ Value splitImpl(const FunctionCallInfo& info) {
     return Value::object(Runtime::collectable(new Array(std::move(parts))));
 }
 
-// The RegExp a match/matchAll/search argument stands for
-std::unique_ptr<RegExpObject> regExpFromArgument(const Value& argument, const std::string& flags) {
-    return compileRegExp(argument.isUndefined() ? "(?:)" : toText(argument), flags);
+// match, matchAll and search: the argument's own method, or that of the
+// RegExp made from the argument (with `flags`)
+Value delegateToRegExp(const FunctionCallInfo& info, const char* method, uint32_t symbol, const char* flags) {
+    const Value self = coercibleThis(info, method);
+    VM& vm = runningVM(method);
+    const Value regexp = info.argument(0);
+    if (isObjectValue(regexp)) {
+        if (symbol == Runtime::WellKnownSymbols::MatchAll) requireGlobalFlag(vm, regexp, method);
+        if (Runtime::Function* own = protocolMethod(vm, regexp, symbol)) return vm.executeCallback(own, regexp, {self});
+    }
+    const Value input = toStringValue(self);
+    const Value created = RegExpBuiltin::create(vm, regexp, flags ? makeString(flags) : Value::undefined());
+    return invokeProtocol(vm, created, symbol, {input});
 }
 
 Value matchImpl(const FunctionCallInfo& info) {
-    const std::string text = thisString(info, "match");
-    std::unique_ptr<RegExpObject> owned;
-    RegExpObject* re = asRegExp(info.argument(0));
-    if (!re) {
-        owned = regExpFromArgument(info.argument(0), "");
-        re = owned.get();
-    }
-    if (!re->global()) {
-        re->setLastIndex(0);
-        return re->exec(text, sharedString(info.thisValue(), text));
-    }
-    const std::vector<Match> matches = allMatches(*re, text, sharedString(info.thisValue(), text));
-    if (matches.empty()) return Value::null();
-    std::vector<Value> found;
-    for (const Match& match : matches) found.push_back(makeString(match.matched));
-    return Value::object(Runtime::collectable(new Array(std::move(found))));
+    return delegateToRegExp(info, "match", Runtime::WellKnownSymbols::Match, nullptr);
 }
 
 Value matchAllImpl(const FunctionCallInfo& info) {
-    const std::string text = thisString(info, "matchAll");
-    std::unique_ptr<RegExpObject> owned;
-    RegExpObject* re = asRegExp(info.argument(0));
-    if (re) {
-        if (!re->global()) throw JSError("TypeError", "String.prototype.matchAll called with a non-global RegExp argument");
-    } else {
-        owned = regExpFromArgument(info.argument(0), "g");
-        re = owned.get();
-    }
-    std::vector<Value> results;
-    const Value input = sharedString(info.thisValue(), text);
-    for (const Match& match : allMatches(*re, text, input)) results.push_back(match.result);
-    return IteratorBuiltin::makeListIterator(std::move(results), ListIteratorKind::RegExpString);
+    return delegateToRegExp(info, "matchAll", Runtime::WellKnownSymbols::MatchAll, "g");
 }
 
 Value searchImpl(const FunctionCallInfo& info) {
-    const std::string text = thisString(info, "search");
-    std::unique_ptr<RegExpObject> owned;
-    RegExpObject* re = asRegExp(info.argument(0));
-    if (!re) {
-        owned = regExpFromArgument(info.argument(0), "");
-        re = owned.get();
-    }
-    return Value::number(static_cast<double>(re->search(text)));
+    return delegateToRegExp(info, "search", Runtime::WellKnownSymbols::Search, nullptr);
 }
 
 [[noreturn]] void regExpNotAllowed(const char* method) {

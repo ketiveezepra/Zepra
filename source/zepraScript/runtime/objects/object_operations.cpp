@@ -284,7 +284,7 @@ bool defineOwnProperty(Object* object, const std::string& key, const DescriptorF
             number >= static_cast<double>(object->length())) return false;
         if ((fields.hasConfigurable && !fields.configurable) || (fields.hasEnumerable && !fields.enumerable) ||
             fields.isAccessor() || (fields.hasWritable && !fields.writable)) return false;
-        if (fields.hasValue) object->set(static_cast<uint32_t>(number), Value::number(toNumber(fields.value)));
+        if (fields.hasValue) object->set(static_cast<uint32_t>(number), fields.value);   // converts by element type
         return true;
     }
 

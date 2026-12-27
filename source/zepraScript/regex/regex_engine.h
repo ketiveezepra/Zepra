@@ -2,86 +2,79 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file regex_engine.h
- * @brief NFA/backtracking regex execution engine
+ * @brief Backtracking matcher for compiled regular expressions
  */
 
 #pragma once
 
 #include "regex_bytecode.h"
-#include <stdexcept>
-#include <string>
+
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
-#include <optional>
 
 namespace Zepra::Regex {
 
-struct MatchCapture {
-    int32_t start = -1;
-    int32_t end = -1;
-    bool matched() const { return start >= 0; }
-    std::string extract(const std::string& input) const {
-        if (!matched()) return "";
-        return input.substr(start, end - start);
-    }
-};
-
-/** Thrown when a pattern backtracks past the step budget (a catastrophic pattern). */
+/** Thrown when a pattern backtracks past the step or memory budget (a catastrophic pattern). */
 class RegexBudgetExceeded : public std::runtime_error {
 public:
     RegexBudgetExceeded() : std::runtime_error("Regular expression is too complex: backtracking limit exceeded") {}
 };
 
-struct MatchResult {
-    bool success = false;
-    int32_t matchStart = -1;
-    int32_t matchEnd = -1;
-    std::vector<MatchCapture> captures;
+/**
+ * The text to match, as UTF-16 code units: `units`, or `bytes` when every
+ * code unit is ASCII (one byte each). The text must outlive the match.
+ */
+struct RegexSubject {
+    const char* bytes = nullptr;
+    const char16_t* units = nullptr;
+    size_t length = 0;
 
-    std::string group(uint32_t i) const {
-        if (i >= captures.size() || !captures[i].matched()) return "";
-        return "";
+    char16_t at(size_t i) const {
+        return bytes ? static_cast<char16_t>(static_cast<unsigned char>(bytes[i])) : units[i];
     }
 };
 
 class RegexEngine {
 public:
-    explicit RegexEngine(const RegexProgram& program, const RegexFlags& flags = {});
+    explicit RegexEngine(const RegexProgram& program);
 
-    MatchResult exec(const std::string& input, int32_t startPos = 0);
-    bool test(const std::string& input, int32_t startPos = 0);
-
-    // Global search: find all matches
-    std::vector<MatchResult> matchAll(const std::string& input);
-
-    // Replace
-    std::string replace(const std::string& input, const std::string& replacement);
-    std::string replaceAll(const std::string& input, const std::string& replacement);
-
-    // Split
-    std::vector<std::string> split(const std::string& input, int32_t limit = -1);
+    /**
+     * The first match that starts at code unit `start` or later (only at
+     * `start` when `sticky`). On success `slots` holds two code unit offsets
+     * per group, start and end, -1 for a group that took no part.
+     */
+    bool exec(const RegexSubject& subject, size_t start, bool sticky, std::vector<int32_t>& slots);
 
 private:
-    bool execute(const std::string& input, int32_t startPos);
-    bool backtrack(const std::string& input);
-
-    struct Thread {
-        size_t pc;
-        std::vector<MatchCapture> captures;
-        int32_t inputPos;
-        std::vector<int32_t> counters; // For counted repetition
+    // What a failure undoes or resumes, newest last
+    struct Entry {
+        uint32_t tag;
+        uint32_t a;
+        uint32_t b;
+        uint32_t c;
     };
 
-    char32_t charAt(const std::string& input, int32_t pos) const;
-    int32_t charLength(const std::string& input, int32_t pos) const;
-    bool run(const std::string& input, Thread initial, size_t stopPc, int32_t requiredEnd, Thread& out);
-    size_t assertionEnd(size_t pc) const;
-    bool isWordChar(char32_t c) const;
+    bool run(uint32_t pc, size_t base);
+    bool backtrack(size_t base, uint32_t& pc);
+    void push(uint32_t tag, uint32_t a, uint32_t b, uint32_t c = 0);
+    bool next(char32_t& c);
+    bool previous(char32_t& c);
+    bool matchesOne(const RegexInstr& instr, char32_t c) const;
+    bool isWordAt(size_t index, bool extended) const;
+    bool backReference(const RegexInstr& instr);
+    char32_t codePointAt(size_t index, size_t end, size_t& width) const;
 
     const RegexProgram& program_;
-    RegexFlags flags_;
-    MatchResult result_;
-    uint64_t steps_ = 0;  // instructions run by the current exec(), bounded by kStepBudget
+    RegexSubject text_;
+    size_t pos_ = 0;
+    std::vector<int32_t> slots_;
+    std::vector<uint32_t> counters_;   // by loop: iterations done
+    std::vector<uint32_t> marks_;      // by loop: where the iteration began
+    std::vector<Entry> stack_;
+    uint64_t steps_ = 0;               // instructions run by the current exec()
+    uint32_t lookDepth_ = 0;
 };
 
 } // namespace Zepra::Regex

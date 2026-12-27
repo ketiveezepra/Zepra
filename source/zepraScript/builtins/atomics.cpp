@@ -2,457 +2,187 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file atomics.cpp
- * @brief Atomics and SharedArrayBuffer implementation (ES2017)
+ * @brief The Atomics object (ECMA-262 25.4)
+ *
+ * No buffer is shared between threads here (there is no SharedArrayBuffer),
+ * and script runs on its heap's one thread, so every operation is atomic as
+ * it stands. Atomics.wait needs a shared buffer and so always throws;
+ * Atomics.notify finds no waiter.
  */
 
-#include "builtins/atomics.hpp"
-#include <algorithm>
-#include "runtime/objects/function.hpp"
-#include <thread>
-#include <chrono>
+#include "builtins/typed_array_internal.hpp"
+
+#include <cmath>
 #include <cstring>
-#include <climits>
 
-namespace Zepra::Builtins {
+namespace Zepra::Builtins::TypedArrays {
 
-// Static members
-std::mutex AtomicsBuiltin::waitListMutex_;
-std::unordered_map<void*, std::vector<WaitEntry*>> AtomicsBuiltin::waitLists_;
+namespace {
 
-// =============================================================================
-// SharedArrayBufferObject
-// =============================================================================
-
-SharedArrayBufferObject::SharedArrayBufferObject(size_t byteLength)
-    : Runtime::Object(Runtime::ObjectType::ArrayBuffer)
-    , byteLength_(byteLength)
-    , maxByteLength_(byteLength)
-{
-    data_ = new uint8_t[byteLength]();
+/// ValidateIntegerTypedArray (25.4.3.1)
+TypedArrayObject* integerArray(const Value& value, const char* method, bool waitable) {
+    TypedArrayObject* array = asTypedArray(value);
+    if (!array) throwType(std::string("Atomics.") + method + ": the first argument is not a typed array");
+    if (array->isOutOfBounds()) throwType(std::string("Atomics.") + method + ": the array's buffer is detached or too short");
+    const TypedArrayType type = array->type();
+    const bool allowed = waitable
+        ? type == TypedArrayType::Int32 || type == TypedArrayType::BigInt64
+        : type != TypedArrayType::Float16 && type != TypedArrayType::Float32 && type != TypedArrayType::Float64 &&
+          type != TypedArrayType::Uint8Clamped;
+    if (!allowed) throwType(std::string("Atomics.") + method + ": the array's element type is not allowed");
+    return array;
 }
 
-SharedArrayBufferObject::~SharedArrayBufferObject() {
-    delete[] data_;
+/// ValidateAtomicAccess (25.4.3.2): the element index
+uint64_t accessIndex(TypedArrayObject* array, const Value& requestIndex) {
+    const uint64_t length = array->length();
+    const uint64_t index = toIndex(requestIndex, "atomic access index");
+    if (index >= length) throwRange("Invalid atomic access index");
+    return index;
 }
 
-void SharedArrayBufferObject::release() {
-    if (--refCount_ == 0) {
-        delete this;
+/// RevalidateAtomicAccess (25.4.3.4): the element's bytes, after conversions ran script
+uint8_t* accessBytes(TypedArrayObject* array, uint64_t index, const char* method) {
+    if (array->isOutOfBounds()) throwType(std::string("Atomics.") + method + ": the array's buffer is detached or too short");
+    if (index >= array->length()) throwRange("Invalid atomic access index");
+    return array->data() + index * array->bytesPerElement();
+}
+
+/// The value to store: a BigInt, or an integral Number (never -0)
+Value integerOperand(TypedArrayType type, const Value& value) {
+    if (isBigIntType(type)) return toElementValue(type, value);
+    return Value::number(toIntegerOrInfinity(value));
+}
+
+uint64_t loadBits(const uint8_t* bytes, size_t size) {
+    switch (size) {
+        case 1: return *bytes;
+        case 2: { uint16_t v; std::memcpy(&v, bytes, 2); return v; }
+        case 4: { uint32_t v; std::memcpy(&v, bytes, 4); return v; }
+        default: { uint64_t v; std::memcpy(&v, bytes, 8); return v; }
     }
 }
 
-bool SharedArrayBufferObject::grow(size_t newByteLength) {
-    if (newByteLength <= byteLength_ || newByteLength > maxByteLength_) {
-        return false;
+void storeBits(uint8_t* bytes, size_t size, uint64_t bits) {
+    switch (size) {
+        case 1: *bytes = static_cast<uint8_t>(bits); break;
+        case 2: { const auto v = static_cast<uint16_t>(bits); std::memcpy(bytes, &v, 2); break; }
+        case 4: { const auto v = static_cast<uint32_t>(bits); std::memcpy(bytes, &v, 4); break; }
+        default: std::memcpy(bytes, &bits, 8); break;
     }
-    
-    uint8_t* newData = new uint8_t[newByteLength]();
-    std::memcpy(newData, data_, byteLength_);
-    delete[] data_;
-    data_ = newData;
-    byteLength_ = newByteLength;
-    return true;
 }
 
-// =============================================================================
-// AtomicsBuiltin - Helper functions
-// =============================================================================
-
-bool AtomicsBuiltin::validateTypedArray(const Runtime::Value& arg, TypedArrayObject*& out) {
-    if (!arg.isObject()) return false;
-    out = dynamic_cast<TypedArrayObject*>(arg.asObject());
-    return out != nullptr;
+/// `operand` as the bits an element of `type` holds
+uint64_t operandBits(TypedArrayType type, const Value& operand) {
+    uint8_t raw[8] = {};
+    writeElement(type, raw, operand);
+    return loadBits(raw, bytesPerElement(type));
 }
 
-bool AtomicsBuiltin::validateSharedArray(const Runtime::Value& arg, TypedArrayObject*& out) {
-    if (!validateTypedArray(arg, out)) return false;
-    // For now, allow any typed array (SharedArrayBuffer check would go here)
-    return true;
-}
+enum class Operation { Add, And, Exchange, Or, Sub, Xor };
 
-// =============================================================================
-// AtomicsBuiltin - Atomic operations
-// =============================================================================
-
-Runtime::Value AtomicsBuiltin::add(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t value = static_cast<int32_t>(args[2].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    // Atomic add (simplified - actual impl uses std::atomic)
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    int32_t oldValue = atomicPtr->fetch_add(value, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(oldValue);
-}
-
-Runtime::Value AtomicsBuiltin::and_(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t value = static_cast<int32_t>(args[2].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    int32_t oldValue = atomicPtr->fetch_and(value, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(oldValue);
-}
-
-Runtime::Value AtomicsBuiltin::compareExchange(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 4) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t expected = static_cast<int32_t>(args[2].toNumber());
-    int32_t replacement = static_cast<int32_t>(args[3].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    atomicPtr->compare_exchange_strong(expected, replacement, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(expected);
-}
-
-Runtime::Value AtomicsBuiltin::exchange(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t value = static_cast<int32_t>(args[2].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    int32_t oldValue = atomicPtr->exchange(value, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(oldValue);
-}
-
-Runtime::Value AtomicsBuiltin::isLockFree(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.empty()) return Runtime::Value::boolean(false);
-    
-    int size = static_cast<int>(args[0].toNumber());
-    
-    // Standard lock-free sizes
-    return Runtime::Value::boolean(size == 1 || size == 2 || size == 4 || size == 8);
-}
-
-Runtime::Value AtomicsBuiltin::load(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 2) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    int32_t value = atomicPtr->load(std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(value);
-}
-
-Runtime::Value AtomicsBuiltin::or_(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t value = static_cast<int32_t>(args[2].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    int32_t oldValue = atomicPtr->fetch_or(value, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(oldValue);
-}
-
-Runtime::Value AtomicsBuiltin::store(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t value = static_cast<int32_t>(args[2].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    atomicPtr->store(value, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(value);
-}
-
-Runtime::Value AtomicsBuiltin::sub(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t value = static_cast<int32_t>(args[2].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    int32_t oldValue = atomicPtr->fetch_sub(value, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(oldValue);
-}
-
-Runtime::Value AtomicsBuiltin::xor_(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::undefined();
-    
-    TypedArrayObject* ta;
-    if (!validateTypedArray(args[0], ta)) return Runtime::Value::undefined();
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t value = static_cast<int32_t>(args[2].toNumber());
-    
-    if (index >= ta->length()) return Runtime::Value::undefined();
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    int32_t oldValue = atomicPtr->fetch_xor(value, std::memory_order_seq_cst);
-    
-    return Runtime::Value::number(oldValue);
-}
-
-// =============================================================================
-// AtomicsBuiltin - Wait/notify
-// =============================================================================
-
-Runtime::Value AtomicsBuiltin::wait(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 3) return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
-    
-    TypedArrayObject* ta;
-    if (!validateSharedArray(args[0], ta)) {
-        return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
+/// AtomicReadModifyWrite (25.4.3.14)
+template<Operation operation>
+Value readModifyWrite(Realm&, const FunctionCallInfo& info) {
+    static const char* const names[] = {"add", "and", "exchange", "or", "sub", "xor"};
+    const char* name = names[static_cast<size_t>(operation)];
+    TypedArrayObject* array = integerArray(info.argument(0), name, false);
+    const uint64_t index = accessIndex(array, info.argument(1));
+    const TypedArrayType type = array->type();
+    const Value operand = integerOperand(type, info.argument(2));
+    uint8_t* bytes = accessBytes(array, index, name);
+    const size_t size = bytesPerElement(type);
+    const Value old = readElement(type, bytes);
+    const uint64_t before = loadBits(bytes, size), bits = operandBits(type, operand);
+    uint64_t after = bits;
+    switch (operation) {
+        case Operation::Add: after = before + bits; break;
+        case Operation::And: after = before & bits; break;
+        case Operation::Exchange: break;
+        case Operation::Or: after = before | bits; break;
+        case Operation::Sub: after = before - bits; break;
+        case Operation::Xor: after = before ^ bits; break;
     }
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int32_t expected = static_cast<int32_t>(args[2].toNumber());
-    int64_t timeout = args.size() > 3 ? static_cast<int64_t>(args[3].toNumber()) : -1;
-    
-    if (index >= ta->length()) {
-        return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
-    }
-    
-    // Load current value
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    std::atomic<int32_t>* atomicPtr = reinterpret_cast<std::atomic<int32_t>*>(ptr);
-    
-    if (atomicPtr->load() != expected) {
-        return Runtime::Value::string(Runtime::collectable(new Runtime::String("not-equal")));
-    }
-    
-    // Create wait entry
-    WaitEntry entry;
-    
-    {
-        std::lock_guard<std::mutex> lock(waitListMutex_);
-        waitLists_[ptr].push_back(&entry);
-    }
-    
-    // Wait
-    std::unique_lock<std::mutex> waitLock(entry.mutex);
-    
-    if (timeout < 0) {
-        entry.cv.wait(waitLock, [&] { return entry.notified; });
-    } else {
-        auto result = entry.cv.wait_for(waitLock, std::chrono::milliseconds(timeout),
-                                        [&] { return entry.notified; });
-        if (!result) {
-            // Remove from wait list
-            std::lock_guard<std::mutex> lock(waitListMutex_);
-            auto& list = waitLists_[ptr];
-            list.erase(std::remove(list.begin(), list.end(), &entry), list.end());
-            return Runtime::Value::string(Runtime::collectable(new Runtime::String("timed-out")));
+    storeBits(bytes, size, after);
+    return old;
+}
+
+Value compareExchange(Realm&, const FunctionCallInfo& info) {
+    TypedArrayObject* array = integerArray(info.argument(0), "compareExchange", false);
+    const uint64_t index = accessIndex(array, info.argument(1));
+    const TypedArrayType type = array->type();
+    const Value expected = integerOperand(type, info.argument(2));
+    const Value replacement = integerOperand(type, info.argument(3));
+    uint8_t* bytes = accessBytes(array, index, "compareExchange");
+    const size_t size = bytesPerElement(type);
+    const Value old = readElement(type, bytes);
+    if (loadBits(bytes, size) == operandBits(type, expected)) storeBits(bytes, size, operandBits(type, replacement));
+    return old;
+}
+
+Value load(Realm&, const FunctionCallInfo& info) {
+    TypedArrayObject* array = integerArray(info.argument(0), "load", false);
+    const uint64_t index = accessIndex(array, info.argument(1));
+    return readElement(array->type(), accessBytes(array, index, "load"));
+}
+
+Value store(Realm&, const FunctionCallInfo& info) {
+    TypedArrayObject* array = integerArray(info.argument(0), "store", false);
+    const uint64_t index = accessIndex(array, info.argument(1));
+    const Value operand = integerOperand(array->type(), info.argument(2));
+    writeElement(array->type(), accessBytes(array, index, "store"), operand);
+    return operand;
+}
+
+Value isLockFree(Realm&, const FunctionCallInfo& info) {
+    const double size = toIntegerOrInfinity(info.argument(0));
+    return Value::boolean(size == 1 || size == 2 || size == 4 || size == 8);
+}
+
+Value wait(Realm&, const FunctionCallInfo& info) {
+    TypedArrayObject* array = integerArray(info.argument(0), "wait", true);
+    (void)array;
+    throwType("Atomics.wait: the array's buffer is not shared");
+}
+
+Value notify(Realm&, const FunctionCallInfo& info) {
+    TypedArrayObject* array = integerArray(info.argument(0), "notify", true);
+    accessIndex(array, info.argument(1));
+    if (!info.argument(2).isUndefined()) toIntegerOrInfinity(info.argument(2));
+    return Value::number(0);   // nothing waits on a buffer that is not shared
+}
+
+Value pause(Realm&, const FunctionCallInfo& info) {
+    const Value iterations = info.argument(0);
+    if (!iterations.isUndefined()) {
+        if (!iterations.isNumber() || !std::isfinite(iterations.asNumber()) ||
+            std::trunc(iterations.asNumber()) != iterations.asNumber()) {
+            throwType("Atomics.pause: the argument must be an integral number");
         }
     }
-    
-    return Runtime::Value::string(Runtime::collectable(new Runtime::String("ok")));
+    return Value::undefined();
 }
 
-Runtime::Value AtomicsBuiltin::waitAsync(Runtime::Context*, const std::vector<Runtime::Value>&) {
-    // Returns a Promise that resolves when notified
-    // Simplified implementation - actual impl would create a Promise
-    return Runtime::Value::undefined();
+} // namespace
+
+void installAtomics(Object* global, Realm* realm) {
+    auto* atomics = new Object();
+    atomics->setPrototype(realm->objectPrototype);
+    defineRealmMethod(atomics, realm, "add", readModifyWrite<Operation::Add>, 3);
+    defineRealmMethod(atomics, realm, "and", readModifyWrite<Operation::And>, 3);
+    defineRealmMethod(atomics, realm, "compareExchange", compareExchange, 4);
+    defineRealmMethod(atomics, realm, "exchange", readModifyWrite<Operation::Exchange>, 3);
+    defineRealmMethod(atomics, realm, "isLockFree", isLockFree, 1);
+    defineRealmMethod(atomics, realm, "load", load, 2);
+    defineRealmMethod(atomics, realm, "notify", notify, 3);
+    defineRealmMethod(atomics, realm, "or", readModifyWrite<Operation::Or>, 3);
+    defineRealmMethod(atomics, realm, "pause", pause, 0);
+    defineRealmMethod(atomics, realm, "store", store, 3);
+    defineRealmMethod(atomics, realm, "sub", readModifyWrite<Operation::Sub>, 3);
+    defineRealmMethod(atomics, realm, "wait", wait, 4);
+    defineRealmMethod(atomics, realm, "xor", readModifyWrite<Operation::Xor>, 3);
+    defineHiddenReadOnly(atomics, toStringTagKey(), makeString("Atomics"));
+    defineHidden(global, "Atomics", Value::object(atomics));
 }
 
-Runtime::Value AtomicsBuiltin::notify(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    if (args.size() < 2) return Runtime::Value::number(0);
-    
-    TypedArrayObject* ta;
-    if (!validateSharedArray(args[0], ta)) {
-        return Runtime::Value::number(0);
-    }
-    
-    size_t index = static_cast<size_t>(args[1].toNumber());
-    int count = args.size() > 2 ? static_cast<int>(args[2].toNumber()) : INT_MAX;
-    
-    if (index >= ta->length()) return Runtime::Value::number(0);
-    
-    int32_t* ptr = reinterpret_cast<int32_t*>(ta->buffer()->data() + ta->byteOffset() + index * 4);
-    
-    int woken = 0;
-    
-    {
-        std::lock_guard<std::mutex> lock(waitListMutex_);
-        auto it = waitLists_.find(ptr);
-        if (it != waitLists_.end()) {
-            auto& list = it->second;
-            while (!list.empty() && woken < count) {
-                WaitEntry* entry = list.front();
-                list.erase(list.begin());
-                
-                {
-                    std::lock_guard<std::mutex> entryLock(entry->mutex);
-                    entry->notified = true;
-                }
-                entry->cv.notify_one();
-                woken++;
-            }
-        }
-    }
-    
-    return Runtime::Value::number(woken);
-}
-
-// =============================================================================
-// AtomicsBuiltin - Constructor and registration
-// =============================================================================
-
-Runtime::Value AtomicsBuiltin::sharedArrayBufferConstructor(Runtime::Context*, const std::vector<Runtime::Value>& args) {
-    size_t byteLength = args.empty() ? 0 : static_cast<size_t>(args[0].toNumber());
-    return Runtime::Value::object(new SharedArrayBufferObject(byteLength));
-}
-
-Runtime::Object* AtomicsBuiltin::createAtomicsObject(Runtime::Context*) {
-    Runtime::Object* atomics = new Runtime::Object();
-    
-    atomics->set("add", Runtime::Value::object(
-        new Runtime::Function("add", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::add(nullptr, args);
-        }, 3)));
-    
-    atomics->set("and", Runtime::Value::object(
-        new Runtime::Function("and", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::and_(nullptr, args);
-        }, 3)));
-    
-    atomics->set("compareExchange", Runtime::Value::object(
-        new Runtime::Function("compareExchange", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::compareExchange(nullptr, args);
-        }, 4)));
-    
-    atomics->set("exchange", Runtime::Value::object(
-        new Runtime::Function("exchange", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::exchange(nullptr, args);
-        }, 3)));
-    
-    atomics->set("isLockFree", Runtime::Value::object(
-        new Runtime::Function("isLockFree", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::isLockFree(nullptr, args);
-        }, 1)));
-    
-    atomics->set("load", Runtime::Value::object(
-        new Runtime::Function("load", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::load(nullptr, args);
-        }, 2)));
-    
-    atomics->set("or", Runtime::Value::object(
-        new Runtime::Function("or", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::or_(nullptr, args);
-        }, 3)));
-    
-    atomics->set("store", Runtime::Value::object(
-        new Runtime::Function("store", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::store(nullptr, args);
-        }, 3)));
-    
-    atomics->set("sub", Runtime::Value::object(
-        new Runtime::Function("sub", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::sub(nullptr, args);
-        }, 3)));
-    
-    atomics->set("wait", Runtime::Value::object(
-        new Runtime::Function("wait", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::wait(nullptr, args);
-        }, 4)));
-    
-    atomics->set("notify", Runtime::Value::object(
-        new Runtime::Function("notify", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::notify(nullptr, args);
-        }, 3)));
-    
-    atomics->set("xor", Runtime::Value::object(
-        new Runtime::Function("xor", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::xor_(nullptr, args);
-        }, 3)));
-    
-    return atomics;
-}
-
-void AtomicsBuiltin::registerGlobal(Runtime::Object* global) {
-    global->set("Atomics", Runtime::Value::object(createAtomicsObject(nullptr)));
-    global->set("SharedArrayBuffer", Runtime::Value::object(
-        new Runtime::Function("SharedArrayBuffer", [](const Runtime::FunctionCallInfo& info) -> Runtime::Value {
-            std::vector<Runtime::Value> args;
-            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
-            return AtomicsBuiltin::sharedArrayBufferConstructor(nullptr, args);
-        }, 1)));
-}
-
-} // namespace Zepra::Builtins
+} // namespace Zepra::Builtins::TypedArrays
