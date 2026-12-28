@@ -189,7 +189,7 @@ void ScriptContext::setupWindowOpenAndPermissions(Object* windowObj, Object* nav
             }
         }
         if (!windowOpenHandler_) return Value::null();
-        WindowOpenRequest request{url, target, features};
+        WindowOpenRequest request{url, target, features, noOpener};
         const int handle = windowOpenHandler_(request);
         if (handle <= 0) return Value::null();
         if (targetName != "_blank") {

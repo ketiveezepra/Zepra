@@ -43,9 +43,10 @@ std::string sanitizeFilename(const std::string& name);
 std::string extensionForMimeType(const std::string& mimeType);
 
 /// The name to save a response as: Content-Disposition, else the URL, with an
-/// extension from the MIME type when the name has none
+/// extension from the MIME type when the name has none. `linkName`, what the
+/// download attribute of the link says, comes before the URL.
 std::string suggestedFilename(const std::string& url, const std::string& contentDisposition,
-                              const std::string& mimeType);
+                              const std::string& mimeType, const std::string& linkName = "");
 
 /// A path in dir that does not exist yet: "a.zip", then "a (1).zip", "a (2).zip"…
 std::string uniquePath(const std::string& dir, const std::string& filename);
@@ -132,13 +133,14 @@ public:
     int connections() const;
 
     /// Starts downloading url into the download folder; filename "" picks one
-    /// from the server's answer. Returns the download's id.
-    int start(const std::string& url, const std::string& filename = "");
+    /// from the server's answer, or `linkName` when that has none and is of
+    /// the URL's origin. Returns the download's id.
+    int start(const std::string& url, const std::string& filename = "", const std::string& linkName = "");
 
     /// Saves a response the browser already has (a navigation that turned out
     /// to be a file). Returns the download's id.
     int saveResponse(const std::string& url, const std::string& mimeType, const std::string& contentDisposition,
-                     std::string body);
+                     std::string body, const std::string& linkName = "");
 
     void cancel(int id);
     /// A completed dangerous download the user keeps: the .part file takes

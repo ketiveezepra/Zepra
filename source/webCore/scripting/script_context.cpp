@@ -195,6 +195,66 @@ std::function<Result(Args...)> asEngineWork(std::function<Result(Args...)> sourc
     };
 }
 
+// The Storage interface, and localStorage.name for the entries (HTML 12.2.1):
+// the interface's own members win when read; what is set is an entry. The
+// methods are the prototype's, where pages put wrappers of theirs around them
+const char* const kStorageScript = R"JS(
+(function (local, session) {
+  'use strict';
+  var both, natives = [local.getItem, local.setItem, local.removeItem, local.key,
+                       session.getItem, session.setItem, session.removeItem, session.key];
+  var Storage = function Storage() { throw new TypeError('Illegal constructor'); };
+  Object.defineProperty(Storage, Symbol.hasInstance, { value: function (x) { return x != null && both.indexOf(x) >= 0; } });
+  var R = Reflect;
+  ['getItem', 'setItem', 'removeItem', 'clear', 'key'].forEach(function (m) {
+    var ofLocal = local[m], ofSession = session[m];
+    delete local[m]; delete session[m];
+    Object.defineProperty(Storage.prototype, m, { value: function () {
+      if (this !== both[0] && this !== both[1]) throw new TypeError('Illegal invocation');
+      return R.apply(this === both[1] ? ofSession : ofLocal, this, arguments);
+    }, writable: true, configurable: true });
+  });
+  Object.defineProperty(Storage.prototype, Symbol.toStringTag, { value: 'Storage', configurable: true });
+  Object.defineProperty(globalThis, 'Storage', { value: Storage, writable: true, configurable: true });
+  var named = function (area, getItem, setItem, removeItem, key) {
+    Object.setPrototypeOf(area, Storage.prototype);
+    var entry = function (k) { return typeof k === 'string' && !(k in area) ? getItem.call(area, k) : null; };
+    return new Proxy(area, {
+      get: function (t, k) { var v = entry(k); return v === null ? t[k] : v; },
+      set: function (t, k, v) {
+        if (typeof k === 'symbol') return R.set(t, k, v);
+        setItem.call(t, k, v);
+        return true;
+      },
+      has: function (t, k) { return k in t || entry(k) !== null; },
+      deleteProperty: function (t, k) {
+        if (typeof k === 'symbol') return R.deleteProperty(t, k);
+        if (entry(k) !== null) removeItem.call(t, k);
+        return true;
+      },
+      ownKeys: function (t) {
+        var keys = [];
+        for (var i = 0, n = t.length; i < n; i++) keys[i] = key.call(t, i);
+        return keys;
+      },
+      getOwnPropertyDescriptor: function (t, k) {
+        if (typeof k === 'symbol') return R.getOwnPropertyDescriptor(t, k);
+        var v = entry(k);
+        return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true };
+      },
+      defineProperty: function (t, k, d) {
+        if (typeof k === 'symbol') return R.defineProperty(t, k, d);
+        if (!('value' in d)) return false;
+        setItem.call(t, k, d.value);
+        return true;
+      }
+    });
+  };
+  return both = [named(local, natives[0], natives[1], natives[2], natives[3]),
+                 named(session, natives[4], natives[5], natives[6], natives[7])];
+})
+)JS";
+
 // A Storage object (localStorage / sessionStorage): getItem, setItem,
 // removeItem, clear, key(n) and length over the area `area()` returns (looked
 // up on each call: the page's origin can change before its scripts run)
@@ -304,7 +364,6 @@ void ScriptContext::traceRoots(Zepra::Runtime::Tracer& tracer) const {
         tracer.cell(o);
     }
     for (const auto& pending : pendingDynamicImports_) tracer.cell(pending.promise);
-    traceMessaging(tracer);
 }
 
 ScriptContext::~ScriptContext() {
@@ -815,6 +874,18 @@ void ScriptContext::setVisible(bool visible) {
     runTask([&] { domBindings_->fireEvent(document_, "visibilitychange", true, false); }, "visibilitychange listener");
 }
 
+void ScriptContext::setWindowFocus(bool inDocument, bool ownWindow, WindowFocusEvents events) {
+    if (!domBindings_ || scriptsHeld()) return;
+    const bool changed = domBindings_->windowFocused() != ownWindow;
+    domBindings_->setWindowFocused(inDocument, ownWindow);
+    if (!changed || events == WindowFocusEvents::Silent || !vm_ || !document_) return;
+    runTask([&] { domBindings_->fireWindowFocus(ownWindow, events == WindowFocusEvents::WindowAndElement); }, "window focus listener");
+}
+
+bool ScriptContext::documentFocused() const { return !domBindings_ || domBindings_->documentFocused(); }
+
+bool ScriptContext::windowFocused() const { return !domBindings_ || domBindings_->windowFocused(); }
+
 double ScriptContext::nextTimerDeadlineMs() const {
     double earliest = std::numeric_limits<double>::infinity();
     for (const auto& t : timers_) earliest = std::min(earliest, t.scheduledTime);
@@ -965,6 +1036,7 @@ void ScriptContext::fireLoadEventNow() {
         setDocumentReadiness("complete");
         runTask([this] { domBindings_->fireEvent(nullptr, "load", false, false); }, "load listener");
     }
+    completelyLoaded_ = true;
     for (const auto& listener : std::vector<std::function<void()>>(loadListeners_)) {
         if (listener) listener();
     }
@@ -1068,7 +1140,8 @@ void ScriptContext::setupGlobals() {
         domBindings_->setSubmitHandler([this](const FormSubmission& submission) {
             if (submitHandler_) submitHandler_(submission);
         });
-        domBindings_->setLinkHandler([this](const std::string& href, const std::string& target, bool download) {
+        domBindings_->setLinkHandler([this](const std::string& href, const std::string& target,
+                                             const std::optional<std::string>& download) {
             if (linkHandler_) linkHandler_(href, target, download);
         });
         domBindings_->setImageLoader([this](Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url) {
@@ -1403,6 +1476,20 @@ void ScriptContext::setupWindowGlobals() {
     // (updateOrigin() shares the one of a frame around with the same origin)
     if (!sessionStorage_) sessionStorage_ = std::make_shared<StorageArea>();
     auto* sessionStorageObj = keep(makeWebStorage(vm_, [this]() { return sessionStorage_.get(); }));
+    {
+        // Storage, and the entries as properties of the two
+        CellHeap::Hold hold;
+        Value wrap;
+        const ScriptResult made = run(kStorageScript, "<zepra-storage>", &wrap);
+        if (made.success && wrap.isObject() && wrap.asObject()->isFunction()) {
+            const Value both = vm_->call(static_cast<Function*>(wrap.asObject()), Value::undefined(),
+                                         {Value::object(localStorageObj), Value::object(sessionStorageObj)});
+            localStorageObj = keep(both.asObject()->get(0u).asObject());
+            sessionStorageObj = keep(both.asObject()->get(1u).asObject());
+        } else {
+            std::cerr << "[ScriptContext] Storage failed to install: " << made.error << std::endl;
+        }
+    }
     vm_->setGlobal("localStorage", Value::object(localStorageObj));
     vm_->setGlobal("sessionStorage", Value::object(sessionStorageObj));
     windowObj->set("localStorage", Value::object(localStorageObj));
@@ -1519,8 +1606,7 @@ void ScriptContext::setupWindowGlobals() {
 
 namespace {
 
-// MessageChannel/MessagePort, window.postMessage, IntersectionObserver and
-// ResizeObserver, written in script on two native hooks:
+// IntersectionObserver and ResizeObserver, written in script on two native hooks:
 //  - __zepraPostTask(fn) queues fn as a task (drained by processTimers()
 //    within a time budget, so a scheduler that posts itself a message per
 //    slice, like React's, gets several slices per frame, unclamped)
@@ -1530,131 +1616,8 @@ namespace {
 //    observed target is always reported on the next frame (IO: whether it
 //    intersects; RO: its size), as the specs' initial observation requires.
 const char* const kWebTaskApis = R"JS(
-var MessagePort, MessageChannel, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry;
+var IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry;
 (function () {
-  var post = __zepraPostTask;
-  // Ends of the pipes that ports use once one has moved to another realm
-  var ends = window.__zepraPorts;
-  delete window.__zepraPorts;
-  var isBuffer = function (v) { return Object.prototype.toString.call(v) === '[object ArrayBuffer]'; };
-  var isPort = function (v) { return v !== null && typeof v === 'object' && typeof v.__deliver === 'function' && '__end' in v; };
-  var notCloned = function (what, why) { return new DOMException(what + why, 'DataCloneError'); };
-  // The transfer list of postMessage(message, transfer) or (message, { transfer })
-  var transferList = function (given, what) {
-    if (given === undefined || given === null) return [];
-    if (typeof given === 'object' && typeof given[Symbol.iterator] !== 'function') given = given.transfer;
-    if (given === undefined) return [];
-    if (given === null || typeof given !== 'object' || typeof given[Symbol.iterator] !== 'function') {
-      throw new TypeError(what + "The provided value cannot be converted to a sequence.");
-    }
-    var list = Array.from(given);
-    list.forEach(function (item, i) {
-      if (!isPort(item) && !isBuffer(item)) throw notCloned(what, 'Value at index ' + i + ' does not have a transferable type.');
-      if (list.indexOf(item) !== i) throw notCloned(what, 'Value at index ' + i + ' is a duplicate of an earlier one.');
-      if (isPort(item) ? item.__moved || item.__closed : item.detached) throw notCloned(what, 'Value at index ' + i + ' is already detached.');
-    });
-    return list;
-  };
-
-  MessagePort = function MessagePort() {
-    this.__other = null; this.__listeners = []; this.__started = false;
-    this.__queue = []; this.__onmessage = null; this.__closed = false;
-    this.__end = null; this.__moved = null;
-    this.__coming = [];   // sent, with a task each that delivers the first
-  };
-  // Takes a port out of this realm: its pipe end, with what it had not read
-  var detachPort = function (port) {
-    if (!port.__end) {
-      var pair = ends.pipe(), other = port.__other;
-      port.__end = pair[0];
-      if (other && !other.__closed && !other.__moved) {
-        other.__other = null; other.__end = pair[1];
-        ends.attach(pair[1], other);
-      } else {
-        ends.close(pair[1]);
-      }
-    }
-    var end = port.__end, unread = port.__queue.concat(port.__coming);
-    ends.detach(end);
-    port.__other = null; port.__end = null; port.__moved = end; port.__queue = []; port.__coming = [];
-    unread.forEach(function (m) { ends.put(end, m[0], m[1]); });
-    return end;
-  };
-  var receivePort = function (end) {
-    var port = new MessagePort();
-    port.__end = end;
-    ends.attach(end, port);
-    return port;
-  };
-  Object.defineProperty(MessagePort.prototype, 'onmessage', {
-    get: function () { return this.__onmessage; },
-    set: function (f) { this.__onmessage = f; this.start(); },
-    configurable: true
-  });
-  var arrive = function (port) {
-    post(function () {
-      var m = port.__coming.shift();
-      if (m) port.__deliver(m[0], m[1]);
-    });
-  };
-  MessagePort.prototype.postMessage = function (data, options) {
-    var what = "Failed to execute 'postMessage' on 'MessagePort': ";
-    var list = transferList(options, what);
-    if (list.indexOf(this) >= 0) throw notCloned(what, 'Port at index ' + list.indexOf(this) + ' contains the source port.');
-    if (this.__closed) return;
-    if (this.__end) { ends.send(this.__end, data, list); return; }
-    var target = this.__other;
-    if (!target) return;
-    target.__coming.push([ends.clone(data, list, what), list.filter(isPort)]);
-    arrive(target);
-  };
-  MessagePort.prototype.__deliver = function (data, ports) {
-    if (this.__closed) return;
-    ports = ports || [];
-    if (this.__moved) { ends.put(this.__moved, data, ports); return; }
-    if (!this.__started) { this.__queue.push([data, ports]); return; }
-    var ev;
-    try { ev = new MessageEvent('message'); } catch (e) { ev = { type: 'message' }; }
-    try { Object.defineProperty(ev, 'data', { value: data, configurable: true }); } catch (e) { ev.data = data; }
-    ev.ports = ports; ev.origin = ''; ev.lastEventId = ''; ev.source = null;
-    ends.trust(ev);
-    if (typeof this.__onmessage === 'function') this.__onmessage.call(this, ev);
-    var listeners = this.__listeners.slice();
-    for (var i = 0; i < listeners.length; i++) {
-      var l = listeners[i];
-      if (typeof l === 'function') l.call(this, ev);
-      else if (l && typeof l.handleEvent === 'function') l.handleEvent(ev);
-    }
-  };
-  MessagePort.prototype.start = function () {
-    if (this.__started) return;
-    this.__started = true;
-    var queued = this.__queue;
-    this.__queue = [];
-    this.__coming = queued.concat(this.__coming);
-    for (var i = 0; i < queued.length; i++) arrive(this);
-  };
-  MessagePort.prototype.close = function () {
-    this.__closed = true;
-    if (this.__end) ends.close(this.__end);
-  };
-  MessagePort.prototype.addEventListener = function (type, l) {
-    if (type === 'message' && l && this.__listeners.indexOf(l) < 0) this.__listeners.push(l);
-  };
-  MessagePort.prototype.removeEventListener = function (type, l) {
-    var i = this.__listeners.indexOf(l);
-    if (i >= 0) this.__listeners.splice(i, 1);
-  };
-  MessagePort.prototype.dispatchEvent = function () { return true; };
-
-  MessageChannel = function MessageChannel() {
-    var a = new MessagePort(), b = new MessagePort();
-    a.__other = b; b.__other = a;
-    this.port1 = a; this.port2 = b;
-  };
-
-  ends.hooks(transferList, detachPort, receivePort);
-
   // ---- observers ----
   var observers = [];
   var now = function () { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); };
@@ -1815,7 +1778,6 @@ var MessagePort, MessageChannel, IntersectionObserver, IntersectionObserverEntry
     }
   };
 
-  window.MessagePort = MessagePort; window.MessageChannel = MessageChannel;
   window.IntersectionObserver = IntersectionObserver; window.IntersectionObserverEntry = IntersectionObserverEntry;
   window.ResizeObserver = ResizeObserver; window.ResizeObserverEntry = ResizeObserverEntry;
 })();
@@ -2756,18 +2718,6 @@ const char* const kPlatformShims = R"JS(
       def('SVGAnimatedString', SAS);
     }
   })();
-
-  // ---- Storage: the interface of localStorage and sessionStorage ----
-  if (!has('Storage')) {
-    var Storage = function Storage() { throw new TypeError('Illegal constructor'); };
-    Object.defineProperty(Storage, Symbol.hasInstance, { value: function (x) {
-      try { return x != null && (x === window.localStorage || x === window.sessionStorage); } catch (e) { return false; }
-    } });
-    ['getItem', 'setItem', 'removeItem', 'clear', 'key'].forEach(function (m) {
-      Object.defineProperty(Storage.prototype, m, { value: function () { return window.localStorage[m].apply(this, arguments); }, writable: true, configurable: true });
-    });
-    def('Storage', Storage);
-  }
 
   // ---- NodeList and HTMLCollection ----
   // DOM lists are arrays with item() (HTMLCollections also namedItem());
@@ -3875,7 +3825,7 @@ void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {
             return Value::undefined();
         }, 2);
     vm_->setGlobal("__zepraDefineGlobal", Value::object(defineGlobal));
-    // window.postMessage and __zepraPorts (frame_bindings.cpp)
+    // window.postMessage (frame_bindings.cpp), MessageChannel and MessagePort (message_ports.cpp)
     installMessaging(windowObj);
     ScriptResult result = evaluate(kWebTaskApis, "<zepra-web-apis>");
     if (!result.success) {

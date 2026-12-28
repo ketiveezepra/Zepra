@@ -382,6 +382,9 @@ static float drawSiteInfoPanel(float x, float y, float w) {
             a->clear();
             Zepra::WebCore::flushLocalStorage(true);
         }
+        // The sessionStorage of its pages is the tabs', and outlives them
+        for (Tab& tab : g_tabs)
+            if (auto kept = tab.sessionAreas.find(origin); kept != tab.sessionAreas.end()) kept->second->clear();
         showNotice("Cookies and storage cleared for " + site);
     }, false, true);
     y += 40;

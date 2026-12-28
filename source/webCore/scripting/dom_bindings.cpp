@@ -3072,7 +3072,9 @@ void DOMBindings::installDocumentInterface() {
             return result;
         }), 2))));
     installHitTesting(p);
-    method(p, "hasFocus", 0, on<DOMDocument>("hasFocus", [](DOMDocument&, const Info&) { return Value::boolean(true); }));
+    method(p, "hasFocus", 0, on<DOMDocument>("hasFocus", [this](DOMDocument& d, const Info&) {
+        return Value::boolean(&d == document_ && documentFocused_);
+    }));
     accessor(p, "title",
         on<DOMDocument>("title", [](DOMDocument& d, const Info&) {
             std::string title = d.title();
@@ -3176,7 +3178,6 @@ void DOMBindings::installDocumentInterface() {
         accessor(p, "all", [this](const FunctionCallInfo&) -> Value { return Value::object(allCollection_); });
     }
 
-    method(p, "hasFocus", 0, [](const FunctionCallInfo&) -> Value { return Value::boolean(true); });
     // document.write()/writeln(): the arguments joined, into the page's
     // parser at its insertion point (ScriptContext::documentWrite)
     for (bool line : {false, true}) {
@@ -5760,7 +5761,7 @@ void DOMBindings::releaseDetachedNodes() {
         for (DOMElement** p : {&pressed_, &pointer_}) {
             if (*p && root->contains(*p)) *p = nullptr;
         }
-        for (DOMElement** p : {&state.hovered, &state.active, &state.focused}) {
+        for (DOMElement** p : {&state.hovered, &state.active, &state.focused, &state.focusStart}) {
             if (*p && root->contains(*p)) *p = nullptr;
         }
         auto& forced = state.forced;
@@ -5906,12 +5907,18 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY, Clic
     if (!target || (!(run && run->anywhere) && !isConnectedTo(target, document_))) return true;
     if (isDisabledControl(target)) return true;   // disabled controls get no click
     if (run) run->fired = true;
-    // The element whose activation behavior runs: the target or the
-    // nearest ancestor with one
+    // The element whose activation behavior runs: the target or the nearest
+    // one with one on the event's way (out of shadow trees, through slots)
     DOMElement* activator = nullptr;
-    for (DOMNode* n = target; n && !activator; n = n->parentNode()) {
+    bool inControl = false;   // a link or control in a <summary> takes the click itself
+    for (DOMNode* n = target; n && !activator; n = eventParentOf(n, true)) {
         DOMElement* e = asElement(n);
-        if (e && (isCheckable(e) || isSubmitButton(e) || isResetButton(e) || lower(e->tagName()) == "label")) activator = e;
+        if (!e) continue;
+        if (isCheckable(e) || isSubmitButton(e) || isResetButton(e) || lower(e->tagName()) == "label") activator = e;
+        else if (isDetailsSummary(e)) {
+            if (inControl) break;
+            activator = e;
+        } else inControl = inControl || isFocusable(e);
     }
     if (activator && isDisabledControl(activator)) activator = nullptr;
 
@@ -5943,15 +5950,25 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY, Clic
         return notCanceled;
     }
     if (!notCanceled) return false;
+    if (isDetailsSummary(activator)) {
+        toggleDetails(activator);
+        return true;
+    }
     if (lower(activator->tagName()) == "label") {
         // The labeled control: for="id", else the first one inside
         DOMElement* control = nullptr;
         if (activator->hasAttribute("for")) {
             control = document_ ? document_->getElementById(activator->getAttribute("for")) : nullptr;
+            static const std::unordered_set<std::string> labelable = {"button", "input", "meter", "output",
+                                                                      "progress", "select", "textarea"};
+            if (control && !labelable.count(lower(control->tagName()))) control = nullptr;   // (HTML 4.10.4)
         } else {
             for (DOMElement* e : selectDescendants(activator, "input, button, select, textarea", true)) control = e;
         }
-        if (control && control != target && !control->contains(target)) {
+        // (a click in the control itself has done what it does)
+        bool inside = false;
+        for (DOMNode* n = target; n && !inside; n = eventParentOf(n, true)) inside = n == control;
+        if (control && !inside) {
             setFocus(control);
             click(control, clientX, clientY);
         }
@@ -5962,6 +5979,21 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY, Clic
         else resetForm(form);
     }
     return true;
+}
+
+void DOMBindings::toggleDetails(DOMElement* summary) {
+    DOMElement* details = asElement(summary->parentNode());
+    if (!details) return;
+    const bool open = !details->hasAttribute("open");
+    if (open) details->setAttribute("open", "");
+    else details->removeAttribute("open");
+    // Its toggle event comes after the click's listeners
+    Value wrapper = Value::object(wrapperOf(details));
+    vm_->enqueueJob([this, wrapper, open]() {
+        DOMNode* node = nodeOf(wrapper.asObject());
+        if (!node) return;
+        fireEvent(node, "toggle", false, false, {{"oldState", str(open ? "closed" : "open")}, {"newState", str(open ? "open" : "closed")}});
+    }, {wrapper.asObject()});
 }
 
 DOMElement* DOMBindings::linkElementOf(DOMElement* target, bool bubbles) const {
@@ -5996,7 +6028,8 @@ DOMBindings::ClickedLink DOMBindings::linkOf(DOMElement* link) const {
         auto* fragment = dynamic_cast<DOMDocumentFragment*>(root);
         if (link->ownerDocument() != document_ || (fragment && fragment->templateHost()) || lower(link->tagName()) != "a") return {};
     }
-    return {true, link->getAttribute(href), link->getAttribute("target"), link->hasAttribute("download")};
+    return {true, link->getAttribute(href), link->getAttribute("target"),
+            link->hasAttribute("download") ? std::optional<std::string>(link->getAttribute("download")) : std::nullopt};
 }
 
 void DOMBindings::followLink(DOMElement* link) {
@@ -6070,6 +6103,24 @@ bool DOMBindings::fireFocusEvent(DOMElement* target, const std::string& type, DO
     return dispatch(wrap(target).asObject(), e);
 }
 
+void DOMBindings::fireWindowFocus(bool gained, bool withElement) {
+    // (a frame's element has no event: the focus is in the frame)
+    auto focusEvents = [&](const char* type, const char* bubbling) {
+        DOMElement* focused = withElement ? focusedElement() : nullptr;
+        const std::string tag = focused ? lower(focused->tagName()) : std::string();
+        if (!focused || tag == "iframe" || tag == "frame") return;
+        fireFocusEvent(focused, type, nullptr);
+        if (focusedElement() == focused) fireFocusEvent(focused, bubbling, nullptr);
+    };
+    if (!gained) focusEvents("blur", "focusout");
+    EventObject* e = newEvent(focusEventProto_, gained ? "focus" : "blur", Value::undefined());
+    e->trusted = true;
+    e->set("view", Value::object(windowProxy()));
+    e->set("relatedTarget", Value::null());
+    dispatch(global_, e);
+    if (gained) focusEvents("focus", "focusin");
+}
+
 DOMElement* DOMBindings::focusedElement() const {
     DOMElement* focused = nullptr;
     inPage([&] { focused = interactionState().focused; });
@@ -6103,7 +6154,12 @@ void DOMBindings::moveFocus(DOMElement* element) {
         if (interactionState().focused) return;
     }
     if (!element || !isConnectedTo(element, document_)) return;
-    interactionState().focused = element;
+    InteractionState& state = interactionState();
+    state.focused = state.focusStart = element;
+    // (in a frame the focus is on something of its page: that has the ring, not the frame)
+    const std::string tag = lower(element->tagName());
+    state.focusVisible = tag != "iframe" && tag != "frame" &&
+                         (!focusByMouse_ || isTextControl(element) || element->hasAttribute("contenteditable"));
     valueAtFocus_ = formControlValue(element);
     fireFocusEvent(element, "focus", old);
     if (interactionState().focused == element) fireFocusEvent(element, "focusin", old);

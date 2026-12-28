@@ -43,9 +43,10 @@ static void runInBackgroundPage(size_t index, const std::function<void()>& work)
     auto* frontFocus = g_focusedBox;
     const auto frontCanvas = std::make_tuple(g_hasCanvasBg, g_canvasBgColor, g_canvasBgAlpha);
 
+    const std::string url = shownUrl(g_tabs[index]);
     swapPage();
     g_activeTabId = pageId;
-    g_currentUrl = g_tabs[index].url;
+    g_currentUrl = url;
     g_focusedBox = nullptr;
     Zepra::WebCore::interactionState() = {};
     if (g_tabs[index].changedInBackground) Zepra::WebCore::noteDomMutation();

@@ -25,6 +25,7 @@
 
 #include "scripting/platform_apis_hub.hpp"
 #include "scripting/script_context.hpp"
+#include "runtime/objects/value.hpp"   // whole, for the default arguments below
 
 #include <functional>
 #include <memory>

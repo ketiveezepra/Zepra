@@ -1019,7 +1019,7 @@ void forEachValue(VM& vm, const Value& iterable, const std::function<void(const 
     if (method.isUndefined()) throw JSError("TypeError", "The value is not iterable");
     if (iterable.isObject() && iterable.asObject()->isArray()) {
         // An array with the built-in iterator: no result object per element
-        const Value builtin = vm.getMember(Value::object(vm.intrinsic(VM::Intrinsic::Array)), "values");
+        const Value builtin = vm.getMember(Value::object(vm.homeOf(iterable.asObject()).intrinsic(VM::Intrinsic::Array)), "values");
         if (builtin.isObject() && builtin.asObject() == method.asObject()) {
             vm.forOf(iterable, [&each](const Value& value) { each(value); return true; });
             return;

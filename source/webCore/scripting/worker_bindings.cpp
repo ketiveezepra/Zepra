@@ -21,6 +21,7 @@
 #include "scripting/worker_bindings.hpp"
 #include "scripting/main_thread_wake.hpp"
 #include "scripting/console_format.hpp"
+#include "scripting/message_ports.hpp"
 #include "scripting/page_url.hpp"
 #include "scripting/platform_apis_realm.hpp"
 #include "scripting/websocket_bindings.hpp"
@@ -220,10 +221,6 @@ private:
         return name.isString() ? name.toString() : "";
     }
 
-    /// Whether it is a page's MessagePort, of any realm: a class written in
-    /// script, whose constructor gives each one these
-    static bool isPort(Object* object) { return object->hasOwnProperty("__end") && object->hasOwnProperty("__coming"); }
-
     /// Whether it is this realm's DOMException (which is written in script too)
     bool isDomException(Object* object) const {
         if (!vm_->domException()) return false;
@@ -259,7 +256,7 @@ private:
                                        : "function " + static_cast<Function*>(source)->name() + "() could not be cloned."};
         }
         if (source->objectType() == ObjectType::Proxy) throw DataCloneFailure{"#<Object> could not be cloned."};
-        if (isPort(source)) throw DataCloneFailure{"A MessagePort could not be cloned."};
+        if (isMessagePort(source)) throw DataCloneFailure{"A MessagePort could not be cloned because it was not transferred."};
 
         if (auto* box = dynamic_cast<B::NumberObject*>(source)) {
             uint32_t i = reserve(SNode::Kind::NumberBox, source);
@@ -775,7 +772,7 @@ const char* const kPageWorkerScript = R"JS(
   });
   hidden(Worker.prototype, '__deliver', function (kind, a, b, c, d) {
     if (kind === 'message' || kind === 'messageerror') {
-      this.dispatchEvent(makeEvent(kind, 'MessageEvent', { data: kind === 'message' ? a : null, origin: '', lastEventId: '', source: null, ports: [] }, false));
+      this.dispatchEvent(makeEvent(kind, 'MessageEvent', { data: kind === 'message' ? a : null, origin: '', lastEventId: '', source: null, ports: b || [] }, false));
       return false;
     }
     if (kind === 'error') {
@@ -792,7 +789,7 @@ const char* const kPageWorkerScript = R"JS(
 )JS";
 
 // The worker's own scope: events, WorkerGlobalScope, location, navigator,
-// performance, fetch's classes, XMLHttpRequest and MessageChannel
+// performance, fetch's classes and XMLHttpRequest
 const char* const kWorkerScopeScript = R"JS(
 (function (self) {
   var hooks = self[' worker'], info = hooks.info;
@@ -1126,48 +1123,9 @@ const char* const kWorkerScopeScript = R"JS(
     overrideMimeType: function () {}
   });
 
-  // ---- MessageChannel / MessagePort (inside this worker) ----
-  var MessagePort = function MessagePort() {
-    hidden(this, '__other', null); hidden(this, '__started', false); hidden(this, '__queue', []); hidden(this, '__closed', false);
-    hidden(this, '__onmessage', null);
-  };
-  MessagePort.prototype = Object.create(EventTarget.prototype);
-  hidden(MessagePort.prototype, 'constructor', MessagePort);
-  Object.defineProperty(MessagePort.prototype, 'onmessage', {
-    get: function () { return this.__onmessage; },
-    set: function (f) { this.__onmessage = f; this.start(); }, configurable: true
-  });
-  methods(MessagePort, {
-    postMessage: function (data) {
-      var target = this.__other;
-      if (!target || this.__closed) return;
-      var payload = structuredClone(data);
-      hooks.postTask(function () { target.__deliver(payload); });
-    },
-    __deliver: function (data) {
-      if (this.__closed) return;
-      if (!this.__started) { this.__queue.push(data); return; }
-      fire(this, new MessageEvent('message', { data: data }), true);
-      if (typeof this.__onmessage === 'function') { try { this.__onmessage.call(this, new MessageEvent('message', { data: data })); } catch (e) { report(e); } }
-    },
-    start: function () {
-      if (this.__started) return;
-      this.__started = true;
-      var queued = this.__queue, port = this;
-      hidden(this, '__queue', []);
-      queued.forEach(function (d) { hooks.postTask(function () { port.__deliver(d); }); });
-    },
-    close: function () { this.__closed = true; }
-  });
-  var MessageChannel = function MessageChannel() {
-    var a = new MessagePort(), b = new MessagePort();
-    a.__other = b; b.__other = a;
-    this.port1 = a; this.port2 = b;
-  };
-
   // ---- hooks the host calls ----
-  hooks.dispatch = function (kind, data) {
-    fire(self, new MessageEvent(kind, { data: kind === 'message' ? data : null }), false);
+  hooks.dispatch = function (kind, data, ports) {
+    fire(self, new MessageEvent(kind, { data: kind === 'message' ? data : null, ports: ports }), false);
   };
   hooks.onerror = function (message, filename, lineno, colno, error) {
     var handled = false;
@@ -1185,7 +1143,7 @@ const char* const kWorkerScopeScript = R"JS(
     WorkerGlobalScope: WorkerGlobalScope, DedicatedWorkerGlobalScope: DedicatedWorkerGlobalScope,
     WorkerLocation: WorkerLocation, WorkerNavigator: WorkerNavigator, location: location, navigator: navigator,
     performance: performance, Headers: Headers, Request: Request, Response: Response, fetch: fetch,
-    XMLHttpRequest: XMLHttpRequest, MessagePort: MessagePort, MessageChannel: MessageChannel
+    XMLHttpRequest: XMLHttpRequest
   };
   for (var g in globals) __zepraDefineGlobal(g, globals[g]);
   self.name = info.name; self.origin = info.location.origin;
@@ -1242,7 +1200,7 @@ struct NetworkInbox {
 /// A message or an error on its way from a worker to the page
 struct ToPage {
     enum class Kind { Message, MessageError, Error } kind = Kind::Message;
-    Serialized data;
+    PortMessage data;
     std::string message, filename;
     int line = 0, column = 0;
 };
@@ -1280,12 +1238,11 @@ struct WorkerInstance {
     Object* hooks = nullptr;    // self[' worker']: callbacks, timers, the script hooks
     double timeOrigin = 0;
 
-    std::deque<Serialized> inbox;   // from the page
+    std::deque<PortMessage> inbox;  // from the page
     std::deque<ToPage> outbox;      // to the page
     std::vector<WorkerTimer> timers;
     int nextTimer = 1;
-    std::deque<int> tasks;          // hooks.postTask
-    int nextTask = 1;
+    std::deque<std::function<void()>> tasks;   // its ports' messages
     std::shared_ptr<NetworkInbox> network = std::make_shared<NetworkInbox>();
     int nextFetch = 1;
     std::unordered_map<std::string, Object*> modules;   // namespaces, by URL
@@ -1295,7 +1252,9 @@ struct WorkerInstance {
     std::unordered_map<std::string, double> consoleTimers;
     std::unordered_map<std::string, int> consoleCounts;
 
-    // BroadcastChannel, Web Locks, ... (platform_apis_realm.cpp); declared after the VM, so it goes first
+    // MessagePorts (message_ports.cpp); like the realms below declared after the VM, so it goes first
+    std::shared_ptr<MessagingRealm> messaging;
+    // BroadcastChannel, Web Locks, ... (platform_apis_realm.cpp)
     std::shared_ptr<PlatformRealm> platform;
     // WebSocket (websocket_bindings.cpp); also goes before the VM, and gives its connections up
     std::shared_ptr<WebSocketRealm> webSockets;
@@ -1320,6 +1279,7 @@ private:
     void start(WorkerInstance& w, const std::string& source);
     void setupRealm(WorkerInstance& w);
     void installNatives(WorkerInstance& w);
+    void installMessaging(WorkerInstance& w);
     Object* workerInfo(WorkerInstance& w);
     void evaluateInternal(WorkerInstance& w, const std::string& code, const char* name);
     ExecutionResult compileAndRun(WorkerInstance& w, const std::string& code, const std::string& name, std::string& syntaxError);
@@ -1369,13 +1329,11 @@ void WorkerHost::install() {
             auto host = weak.lock();
             if (!host || args.empty()) return Value::undefined();
             auto it = host->workers_.find(static_cast<int>(args[0].toNumber()));
-            Serialized data;
-            try {
-                data = Serializer(host->pageVm_).run(args.size() > 1 ? args[1] : Value::undefined());
-            } catch (const DataCloneFailure& failure) {
-                throwDomException(host->pageVm_, "DataCloneError",
-                                  "Failed to execute 'postMessage' on 'Worker': " + failure.what);
-            }
+            MessagingRealm* messaging = MessagingRealm::of(host->pageVm_);
+            if (!messaging) return Value::undefined();
+            PortMessage data = messaging->send(args.size() > 1 ? args[1] : Value::undefined(),
+                                               args.size() > 2 ? args[2] : Value::undefined(),
+                                               "Failed to execute 'postMessage' on 'Worker': ");
             if (it == host->workers_.end() || it->second->terminated || it->second->closing) return Value::undefined();
             it->second->inbox.push_back(std::move(data));
             host->ensurePump();
@@ -1393,6 +1351,7 @@ void WorkerHost::install() {
                 w.outbox.clear();
                 w.timers.clear();
                 w.tasks.clear();
+                if (w.messaging) w.messaging->leave();
             }
             return Value::undefined();
         }, 1)));
@@ -1548,13 +1507,18 @@ void WorkerHost::flushToPage(WorkerInstance& w) {
                                      Value::number(item.line), Value::number(item.column)}).isTruthy();
                 return;
             }
-            Value data;
-            bool ok = item.kind == ToPage::Kind::Message;
-            if (ok) {
+            std::vector<Value> args{str("messageerror")};
+            {
+                CellHeap::Hold hold;
+                MessagingRealm* messaging = MessagingRealm::of(pageVm_);
+                MessagingRealm::Received made;
                 Value thrown;
-                ok = catchAsValue(pageVm_, [&] { data = Deserializer(pageVm_, item.data).run(); }, thrown);
+                if (messaging && item.kind == ToPage::Kind::Message &&
+                    catchAsValue(pageVm_, [&] { made = messaging->receive(item.data); }, thrown)) {
+                    args = {str("message"), made.data, made.ports};
+                }
             }
-            callValue(pageVm_, deliver, wrapper, {str(ok ? "message" : "messageerror"), data});
+            callValue(pageVm_, deliver, wrapper, args);
         }, item.kind == ToPage::Kind::Error ? "worker error" : "worker message");
         if (item.kind == ToPage::Kind::Error && !handled && hooks_.console) {
             ConsoleMessage m;
@@ -1647,6 +1611,7 @@ void WorkerHost::setupRealm(WorkerInstance& w) {
     if (!shims.empty()) evaluateInternal(w, shims, "<zepra-worker-platform-shims>");
     if (const Value made = vm->getGlobal("DOMException"); made.isObject()) vm->setDomException(made.asObject());
     evaluateInternal(w, kWorkerScopeScript, "<zepra-worker-scope>");
+    installMessaging(w);
     evaluateInternal(w, webApiScripts(), "<zepra-worker-web-api-scripts>");
     // Its tasks are dropped once the worker is ending
     w.platform = installWorkerPlatformApis(vm, page_, [this, worker](const std::function<void()>& task) {
@@ -1664,6 +1629,27 @@ void WorkerHost::setupRealm(WorkerInstance& w) {
         runTask(*worker, task);
     });
     evaluateInternal(w, webSocketScript(), "<zepra-worker-websocket>");
+}
+
+// MessageChannel and MessagePort, and the worker's end of what crosses to it
+void WorkerHost::installMessaging(WorkerInstance& w) {
+    WorkerInstance* worker = &w;
+    w.messaging = std::make_shared<MessagingRealm>(w.vm.get(), MessagingRealm::Host{
+        [worker](std::function<void()> task) {
+            if (worker->terminated || worker->closing) return;
+            worker->tasks.push_back(std::move(task));
+            wakeMainThread();   // the page's pump runs it
+        },
+        [](Object* event) { event->set("isTrusted", Value::boolean(true)); }});
+    CellHeap::Hold hold;
+    std::string syntaxError;
+    WorkerRunGuard guard(w.vm.get());
+    ExecutionResult made = compileAndRun(w, messagePortScript(), "<zepra-worker-message-ports>", syntaxError);
+    if (!syntaxError.empty() || made.status != ExecutionResult::Status::Success) {
+        std::cerr << "[Workers] MessagePort failed to install: " << (syntaxError.empty() ? made.error : syntaxError) << std::endl;
+        return;
+    }
+    w.messaging->install(made.value);
 }
 
 Object* WorkerHost::workerInfo(WorkerInstance& w) {
@@ -1745,13 +1731,8 @@ void WorkerHost::installNatives(WorkerInstance& w) {
         if (args.empty()) {
             throw JSError("TypeError", "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.");
         }
-        Serialized data;
-        try {
-            data = Serializer(worker->vm.get()).run(args[0]);
-        } catch (const DataCloneFailure& failure) {
-            throwDomException(worker->vm.get(), "DataCloneError",
-                              "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': " + failure.what);
-        }
+        PortMessage data = worker->messaging->send(args[0], args.size() > 1 ? args[1] : Value::undefined(),
+                                                   "Failed to execute 'postMessage' on 'DedicatedWorkerGlobalScope': ");
         if (worker->terminated) return Value::undefined();
         ToPage item;
         item.data = std::move(data);
@@ -1893,13 +1874,6 @@ void WorkerHost::installNatives(WorkerInstance& w) {
         std::string url = resolve(*worker, reference);
         if (url.empty()) throw JSError("TypeError", "Failed to parse URL from " + reference);
         return str(url);
-    });
-    defineMethod(w.hooks, "postTask", 1, [worker](Context*, const std::vector<Value>& args) -> Value {
-        if (args.empty() || !isFunction(args[0])) return Value::undefined();
-        const int id = worker->nextTask++;
-        worker->hooks->set("p" + std::to_string(id), args[0]);
-        worker->tasks.push_back(id);
-        return Value::undefined();
     });
     // fetch(method, url, headers, body, callback): the response comes back
     // as a task (deliverNetwork)
@@ -2062,6 +2036,7 @@ void WorkerHost::finishTask(WorkerInstance& w) {
     w.timers.clear();
     w.tasks.clear();
     w.inbox.clear();
+    if (w.messaging) w.messaging->leave();
 }
 
 void WorkerHost::reportError(WorkerInstance& w, const Value& thrown, const std::string& text) {
@@ -2147,12 +2122,9 @@ void WorkerHost::runTimers(WorkerInstance& w) {
 void WorkerHost::runPostedTasks(WorkerInstance& w, std::chrono::steady_clock::time_point deadline) {
     size_t count = w.tasks.size();   // tasks posted meanwhile wait for the next pump
     while (count-- > 0 && !w.tasks.empty() && !w.closing && !w.terminated) {
-        const int id = w.tasks.front();
+        const std::function<void()> task = std::move(w.tasks.front());
         w.tasks.pop_front();
-        const std::string key = "p" + std::to_string(id);
-        Value fn = w.hooks->get(key);
-        w.hooks->deleteProperty(key);
-        runTask(w, [&] { callValue(w.vm.get(), fn, Value::undefined(), {}); });
+        runTask(w, task);
         if (std::chrono::steady_clock::now() > deadline) break;
     }
 }
@@ -2178,14 +2150,20 @@ void WorkerHost::deliverNetwork(WorkerInstance& w) {
 
 void WorkerHost::deliverInbox(WorkerInstance& w, std::chrono::steady_clock::time_point deadline) {
     while (!w.inbox.empty() && !w.closing && !w.terminated) {
-        Serialized data = std::move(w.inbox.front());
+        const PortMessage data = std::move(w.inbox.front());
         w.inbox.pop_front();
         runTask(w, [&] {
             Value dispatch = w.hooks->get("dispatch");
             if (!isFunction(dispatch)) return;
-            Value value, thrown;
-            bool ok = catchAsValue(w.vm.get(), [&] { value = Deserializer(w.vm.get(), data).run(); }, thrown);
-            callValue(w.vm.get(), dispatch, Value::undefined(), {str(ok ? "message" : "messageerror"), value});
+            std::vector<Value> args;
+            {
+                CellHeap::Hold hold;
+                MessagingRealm::Received made;
+                Value thrown;
+                const bool ok = catchAsValue(w.vm.get(), [&] { made = w.messaging->receive(data); }, thrown);
+                args = {str(ok ? "message" : "messageerror"), made.data, ok ? made.ports : Value::object(new Array())};
+            }
+            callValue(w.vm.get(), dispatch, Value::undefined(), args);
         });
         if (std::chrono::steady_clock::now() > deadline) break;
     }

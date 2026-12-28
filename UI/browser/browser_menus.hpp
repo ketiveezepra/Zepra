@@ -203,12 +203,13 @@ static void duplicateTab(int id) {
     if (i < 0) return;
     std::string url = tabAddress(g_tabs[i]);
     if (!duplicableAddress(url)) return;
-    auto back = g_tabs[i].backStack, forward = g_tabs[i].forwardStack;
+    ZepraBrowser::PagesAround around = pagesAroundTab(g_tabs[i]);
     int copy = openBackgroundTab(url, "", id);
     if (!copy) return;
     if (int j = tabIndexOf(copy); j >= 0) {
-        g_tabs[j].backStack = std::move(back);
-        g_tabs[j].forwardStack = std::move(forward);
+        copySessionStorage(id, copy);
+        g_tabs[j].backStack = std::move(around.back);
+        g_tabs[j].forwardStack = std::move(around.forward);
     }
     onSelectTab(copy);
 }

@@ -90,7 +90,7 @@ bool matchesInteraction(DOMElement* element, const std::string& name) {
     if (name == "hover") matches = state.hovered && isSelfOrAncestorOf(state.hovered);
     else if (name == "active") matches = state.active && isSelfOrAncestorOf(state.active);
     else if (name == "focus-within") matches = state.focused && isSelfOrAncestorOf(state.focused);
-    else matches = state.focused == element;
+    else matches = state.focused == element && (name != "focus-visible" || state.focusVisible);
     if (matches || state.forced.empty()) return matches;
     // DevTools-forced states: :hover, :active and :focus-within also match
     // the forced element's ancestors, :focus only it

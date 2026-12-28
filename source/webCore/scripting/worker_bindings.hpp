@@ -8,7 +8,8 @@
  * (self, postMessage, onmessage, importScripts, close, timers, console,
  * fetch, XMLHttpRequest, location, navigator, TextEncoder/TextDecoder, URL,
  * Blob, ...). Messages cross between the page and its workers as structured
- * clones and are delivered as tasks, never inside the postMessage call.
+ * clones and are delivered as tasks, never inside the postMessage call; the
+ * ports and ArrayBuffers of a transfer list move with them (message_ports.hpp).
  *
  * The worker VMs run on the page's thread, driven by its event loop (a
  * timer of the page's ScriptContext pumps them): ZepraScript keeps state

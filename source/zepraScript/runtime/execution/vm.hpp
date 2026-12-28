@@ -445,7 +445,7 @@ public:
         if (currentVM_ && currentVM_->realm_ == realm) return currentVM_;
         return realm ? findRealm(realm) : nullptr;
     }
-    /// The realm a function made now belongs to: the running VM's, else that
+    /// The realm a function or array made now belongs to: the running VM's, else that
     /// of the innermost HostScope, else none
     static uint32_t realmOfNewFunctions() { return currentVM_ ? currentVM_->realm_ : hostRealm_; }
 
@@ -474,7 +474,7 @@ public:
     void setEmbedder(void* embedder) { embedder_ = embedder; }
     void* embedder() const { return embedder_; }
 
-    /// Functions made meanwhile belong to no realm: what a thread's realms share
+    /// Functions and arrays made meanwhile belong to no realm: what a thread's realms share
     class NoRealm {
     public:
         NoRealm() : previous_(currentVM_), previousRealm_(hostRealm_) { currentVM_ = nullptr; hostRealm_ = 0; }
@@ -508,6 +508,14 @@ public:
      * link. Null at the end of a chain.
      */
     Object* prototypeOf(Object* object);
+    /// The VM of the realm an array was made in: its built-in prototype is that
+    /// one's. This VM for an array of no realm, or of one that is gone.
+    VM& homeOf(const Object* array) {
+        const uint32_t realm = static_cast<const Array*>(array)->realm();
+        if (realm == realm_ || realm == 0) [[likely]] return *this;
+        VM* home = ofRealm(realm);
+        return home ? *home : *this;
+    }
     /// Whether an index `object` lacks may be found on its prototype chain
     /// (rare: neither Array.prototype nor Object.prototype has any)
     bool inheritsIndices(Object* object);

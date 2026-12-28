@@ -394,76 +394,98 @@ static std::string timeOfDay(std::time_t t) {
 // ---------------------------------------------------------------------------
 
 static bool g_sessionHistoryNavigation = false;   // onNavigate is going back or forward
+static int g_sessionHistorySteps = 0;             // how many pages that is; 0: a reload
+static bool g_navigationReplaces = false;         // the navigation takes the entry of the page shown (location.replace)
 
-/// A step to an entry the shown page made itself (history.pushState, a
-/// fragment): the document stays and the page is told with popstate, as a
-/// single-page app expects of Back and Forward
-static bool pageCanTraverse(int delta) { return g_scriptContext && g_scriptContext->canTraverseHistory(delta); }
+// The steps the shown page and its frames made come first (Tab::joint,
+// page_history.hpp): the page stays for those
+static bool canStep(int direction) {
+    const Tab* t = activeTab();
+    if (!t) return false;
+    const auto& pages = direction < 0 ? t->backStack : t->forwardStack;
+    // On the way to a page back or forward, the next step goes on from there
+    if (const int under = t->isLoading ? t->pendingMove.steps : 0)
+        return (under < 0) != (direction < 0) || pages.size() > (size_t)std::abs(under);
+    return t->joint.canGo(direction) || !pages.empty();
+}
+static bool canGoBack() { return canStep(-1); }
+static bool canGoForward() { return canStep(1); }
+/// The user's step back or forward
+static void goInHistory(int delta);
 
-static bool canGoBack() { Tab* t = activeTab(); return t && (!t->backStack.empty() || pageCanTraverse(-1)); }
-static bool canGoForward() { Tab* t = activeTab(); return t && (!t->forwardStack.empty() || pageCanTraverse(1)); }
+// The page in a tab need not be the one of its address: until the next one is
+// there it is Tab::previousUrl's
+static bool showsPreviousPage(const Tab& tab) { return tab.isLoading || tab.parked || tab.pendingLoad; }
 
-/// The page a tab shows now, as a Back/Forward entry
-static ZepraBrowser::UserData::SessionPage currentHistoryPage(const Tab& tab) {
-    return {tab.url, tab.title, tab.scrollY};
+/// The URL of the page that is in a background tab
+static const std::string& shownUrl(const Tab& tab) {
+    return showsPreviousPage(tab) && tab.document && !tab.previousUrl.empty() ? tab.previousUrl : tab.url;
 }
 
-/// Loads a Back/Forward entry in the active tab; the page goes back to where
-/// it was scrolled once it is tall enough (Tab::unloaded, at commit)
-static void goToHistoryPage(Tab& t, const ZepraBrowser::UserData::SessionPage& page) {
+/// The address of the page in the tab changed, not its document
+static void noteShownUrl(Tab& tab, const std::string& url) {
+    (showsPreviousPage(tab) ? tab.previousUrl : tab.url) = url;
+}
+
+/// Loads a Back/Forward entry in the active tab, `steps` from the page shown;
+/// the page goes back to where it was scrolled once it is tall enough
+/// (Tab::unloaded, at commit)
+static void goToHistoryPage(Tab& t, const ZepraBrowser::UserData::SessionPage& page, int steps) {
     Tab::Unloaded where;
     where.url = page.url;
     where.scrollY = page.scrollY;
     t.unloaded = std::move(where);
     g_sessionHistoryNavigation = true;
+    g_sessionHistorySteps = steps;
     onNavigate(page.url);
+    g_sessionHistorySteps = 0;
     g_sessionHistoryNavigation = false;
 }
 
-static void goBack() {
+/// Leaves the page of the active tab for the one `pages` before it (negative)
+/// or after it. Nothing happens when there are not that many.
+static void goToOtherPage(int pages) {
     Tab* t = activeTab();
-    if (!t) return;
-    if (pageCanTraverse(-1)) {
-        if (afterPausedScript(t->id, [] { goBack(); })) return;
-        g_scriptContext->traverseHistory(-1);
-        return;
-    }
-    if (t->backStack.empty()) return;
-    if (afterPausedScript(t->id, [] { goBack(); })) return;
-    if (!confirmLeavingPage() || !(t = activeTab()) || t->backStack.empty()) return;   // RELEASE-HOOK WP5
-    ZepraBrowser::UserData::SessionPage page = std::move(t->backStack.back());
-    t->backStack.pop_back();
-    t->forwardStack.push_back(currentHistoryPage(*t));
-    goToHistoryPage(*t, page);
+    const size_t count = (size_t)std::abs(pages);
+    auto from = [pages](Tab& tab) -> auto& { return pages < 0 ? tab.backStack : tab.forwardStack; };
+    if (!t || count == 0 || from(*t).size() < count) return;
+    if (afterPausedScript(t->id, [pages] { goToOtherPage(pages); })) return;
+    if (!confirmLeavingPage() || !(t = activeTab()) || from(*t).size() < count) return;   // RELEASE-HOOK WP5
+    const auto& there = from(*t);
+    const ZepraBrowser::UserData::SessionPage page = there[there.size() - count];
+    goToHistoryPage(*t, page, pages);
+}
+
+static void goBack() {
+    if (!canGoBack() || afterPausedScript(g_activeTabId, [] { goBack(); })) return;
+    goInHistory(-1);
 }
 
 static void goForward() {
-    Tab* t = activeTab();
-    if (!t) return;
-    if (pageCanTraverse(1)) {
-        if (afterPausedScript(t->id, [] { goForward(); })) return;
-        g_scriptContext->traverseHistory(1);
-        return;
-    }
-    if (t->forwardStack.empty()) return;
-    if (afterPausedScript(t->id, [] { goForward(); })) return;
-    if (!confirmLeavingPage() || !(t = activeTab()) || t->forwardStack.empty()) return;   // RELEASE-HOOK WP5
-    ZepraBrowser::UserData::SessionPage page = std::move(t->forwardStack.back());
-    t->forwardStack.pop_back();
-    t->backStack.push_back(currentHistoryPage(*t));
-    goToHistoryPage(*t, page);
+    if (!canGoForward() || afterPausedScript(g_activeTabId, [] { goForward(); })) return;
+    goInHistory(1);
 }
 
 /// Called by onNavigate before the tab's URL changes
 static void noteNavigation(Tab& tab, const std::string& url) {
-    tab.previousUrl = tab.url;
-    tab.previousTitle = tab.title;
-    tab.pushedBack = false;
-    if (g_sessionHistoryNavigation || tab.url.empty() || tab.url == url) return;
-    tab.backStack.push_back(currentHistoryPage(tab));
-    if (tab.backStack.size() > 100) tab.backStack.erase(tab.backStack.begin());
-    tab.forwardStack.clear();
-    tab.pushedBack = true;
+    if (!tab.isLoading) {   // (one that was still under way showed nothing)
+        tab.previousUrl = tab.url;
+        tab.previousTitle = tab.title;
+    }
+    tab.pendingMove = {};
+    if (g_sessionHistoryNavigation) tab.pendingMove.steps = g_sessionHistorySteps;
+    else tab.pendingMove.push = !g_navigationReplaces && !tab.previousUrl.empty() && tab.previousUrl != url;
+}
+
+/// The page the tab was on its way to is there (its address is Tab::url)
+static void navigationAccepted(Tab& tab);   // page_history.hpp
+/// The entries the page of a tab made become pages of the tab: it is unloaded
+static void keepOwnEntries(Tab& tab);
+
+/// It does not come: the page shown stays (its address is Tab::url again)
+static void navigationDropped(Tab& tab) {
+    tab.pendingMove = {};
+    if (tab.unloaded && tab.unloaded->url != tab.url) tab.unloaded.reset();   // where to scroll in that one
 }
 
 // ---------------------------------------------------------------------------

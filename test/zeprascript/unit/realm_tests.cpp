@@ -130,12 +130,80 @@ TEST_F(Realms, ObjectsAndFunctionsHaveTheirRealmsPrototypes) {
               "false,true,false,true,true");
 }
 
-// Not so yet: an array finds its built-in prototype through the VM that runs,
-// not through its own realm
-TEST_F(Realms, DISABLED_ArraysHaveTheirRealmsPrototype) {
+TEST_F(Realms, ArraysHaveTheirRealmsPrototype) {
     give("function make() { return [1]; } var theirArray = Array; Array.prototype.mine = 'away';", {"make", "theirArray"});
     EXPECT_EQ(home->run("var a = make(); r = [Array.isArray(a), a instanceof Array, a instanceof theirArray, a.mine].join();"),
               "true,false,true,away");
+}
+
+TEST_F(Realms, BuiltInsMakeArraysOfTheirRealm) {
+    give("var makers = {rest: function (...all) { return all; }, spread: function () { return [...'ab']; },"
+         " split: function () { return 'a,b'.split(','); }, keys: function () { return Object.keys({a: 1}); },"
+         " entry: function () { return Object.entries({a: 1})[0]; }, json: function () { return JSON.parse('[1]'); },"
+         " match: function () { return /a/.exec('a'); }, all: function () { return 'aa'.match(/a/g); },"
+         " from: function () { return Array.from('ab'); }, of: function () { return Array.of(1); },"
+         " sized: function () { return Array(2); }, made: function () { return new Array(1, 2); },"
+         " map: function () { return [1].map(function (v) { return v; }); }, slice: function () { return [1].slice(); }};"
+         " function args() { return arguments; } var theirArray = Array, theirObject = Object;",
+         {"makers", "args", "theirArray", "theirObject"});
+    EXPECT_EQ(home->run("r = Object.keys(makers).filter(function (name) { var a = makers[name]();"
+                        " return !Array.isArray(a) || Object.getPrototypeOf(a) !== theirArray.prototype || a instanceof Array; }).join();"),
+              "");
+    EXPECT_EQ(home->run("var a = args(1); r = [Object.getPrototypeOf(a) === theirObject.prototype,"
+                        " a[Symbol.iterator] === theirArray.prototype.values, [...a].length].join();"), "true,true,1");
+    // Ours stay ours when they travel
+    home->run("var ours = [1];");
+    away->vm.setGlobal("ours", home->vm.getGlobal("ours"));
+    EXPECT_EQ(away->run("r = [ours instanceof Array, Array.isArray(ours), ours.map === Array.prototype.map].join();"),
+              "false,true,false");
+}
+
+// ECMA-262 23.1.3.1.1 step 5: another realm's %Array% as the constructor counts as none
+TEST_F(Realms, ArraySpeciesOfAnotherRealm) {
+    give("var theirs = [1, 2], theirArray = Array, theirMap = Array.prototype.map; function same(v) { return v; }",
+         {"theirs", "theirArray", "theirMap", "same"});
+    EXPECT_EQ(home->run("r = [theirs.map(same) instanceof theirArray, Array.prototype.map.call(theirs, same) instanceof Array,"
+                        " theirMap.call([1], same) instanceof theirArray, [0].concat(theirs) instanceof Array].join();"),
+              "true,true,true,true");
+    // A constructor that is called for makes an array of its own realm
+    EXPECT_EQ(home->run("r = [Array.from.call(theirArray, [1]) instanceof theirArray, Array.of.call(theirArray, 1) instanceof theirArray,"
+                        " new theirArray(3) instanceof theirArray].join();"), "true,true,true");
+    EXPECT_EQ(home->run("class Mine extends theirArray {} var m = Mine.from([1, 2]).map(same);"
+                        " r = [m instanceof Mine, m instanceof theirArray, m instanceof Array, m.length].join();"), "true,true,false,2");
+    // Its species is not even read
+    away->run("Object.defineProperty(Array, Symbol.species, {get: function () { throw new Error('read'); }});");
+    EXPECT_EQ(home->run("r = Array.prototype.slice.call(theirs, 1) instanceof Array;"), "true");
+    EXPECT_EQ(home->run("try { theirs.slice(1); r = 'none'; } catch (e) { r = e.message; }"), "read");
+}
+
+TEST_F(Realms, ArraysOfAnotherRealmInheritFromTheirsOnly) {
+    give("var theirs = [1, 2];", {"theirs"});
+    home->run("Array.prototype.late = 'home'; Array.prototype[3] = 'ours';");
+    EXPECT_EQ(home->run("r = [theirs.late, theirs[3], 3 in theirs, [].late, [][3]].join();"), ",,false,home,ours");
+    away->run("Array.prototype.late = 'away'; Array.prototype[4] = 'their';"
+              " Object.defineProperty(Array.prototype, 'kept', {set: function (v) { got = who + v; }}); var got;");
+    EXPECT_EQ(home->run("theirs.kept = 1; r = [theirs.late, theirs[4], 4 in theirs, [].late, [][4]].join();"),
+              "away,their,true,home,");
+    EXPECT_EQ(away->read("got"), "away1");
+}
+
+TEST_F(Realms, IteratingArraysOfAnotherRealm) {
+    give("var theirs = [1, 2];", {"theirs"});
+    const std::string iterate = "var out = [...theirs]; for (var v of theirs) out.push(v); var [first] = theirs; out.push(first);"
+                                " out.push(Array.from(theirs).length, new Uint8Array(theirs).length, new Set(theirs).size); r = out.join();";
+    EXPECT_EQ(home->run(iterate), "1,2,1,2,1,2,2,2");
+    // Their own iterator counts, not that of the realm that reads them
+    home->run("Array.prototype[Symbol.iterator] = function* () { yield 'home'; };");
+    EXPECT_EQ(home->run(iterate), "1,2,1,2,1,2,2,2");
+    away->run("Array.prototype[Symbol.iterator] = function* () { yield 7; };");
+    EXPECT_EQ(home->run(iterate), "7,7,7,1,1,1");
+}
+
+TEST_F(Realms, ArraysOfARealmThatIsGone) {
+    give("var theirs = [3, 1, 2];", {"theirs"});
+    away.reset();
+    EXPECT_EQ(home->run("r = [theirs instanceof Array, theirs.length, theirs.map(function (v) { return v * 2; }).join('-'),"
+                        " [...theirs].length].join();"), "true,3,6-2-4,3");
 }
 
 TEST_F(Realms, EvalAndFunctionOfAnotherRealm) {

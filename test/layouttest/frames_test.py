@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -476,6 +477,334 @@ f.onload = function () { steps.push(f.contentWindow.location.pathname + f.conten
     compare("parent.location", got, {"depth": [True, True, 1, 0]}, log)
 
 
+# --- Session history of a page and its frames ------------------------------------------
+
+def history(display, browser):
+    # Documents a frame went to, and its page's scroll position and state
+    def documents():
+        return {
+            "/": page("""<iframe id=f src="/one"></iframe><script>
+var f = document.getElementById('f'), states = [], paths = [], lengths = [], base, turn = 0;
+var plan = [
+  function () { base = history.length; f.contentWindow.scrollTo(0, 300); f.contentDocument.getElementById('link').click(); },
+  function () { history.back(); },
+  function () { until(function () { return f.contentWindow.scrollY === 300; }, function () {
+    R.scrolled = f.contentWindow.scrollY; f.contentWindow.history.forward(); }); },
+  function () { f.contentWindow.history.back(); },
+  function () { f.contentWindow.location.replace('/three'); },
+  function () { history.forward(); },
+  function () { history.back(); },
+  function () { R.paths = paths; R.lengths = lengths; R.states = states; R.page = [location.pathname, stays]; done(); }];
+var stays = 1;
+f.onload = function () { paths.push(f.contentWindow.location.pathname); setTimeout(function () {
+  if (turn) lengths.push(history.length - base, f.contentWindow.history.length - base); plan[turn++](); }, 0); };
+</script>"""),
+            "/one": bare("""<a id=link href=/two>x</a><div style="height:3000px"></div><script>
+parent.states.push(history.state && history.state.at); history.replaceState({at: 'one'}, '');</script>"""),
+            "/two": bare("<p>two</p>"), "/three": bare("<p>three</p>"),
+        }
+    got, server, log = run(display, browser, documents)
+    compare("history of a frame's documents", got, {
+        "paths": ["/one", "/two", "/one", "/two", "/one", "/three", "/two", "/three"], "lengths": [1] * 14,
+        "states": [None, "one", "one"], "scrolled": 300, "page": ["/", 1],
+    }, log)
+
+    # Entries the parent and the frame made in turn
+    def states():
+        return {
+            "/": page("""<iframe id=f src="/child"></iframe><script>
+var log = [], w;
+function step(go, count, then) { var from = log.length; go(); until(function () { return log.length >= from + count; }, then); }
+onpopstate = function (e) { log.push('page ' + e.state); };
+onload = function () { setTimeout(function () {
+  w = document.getElementById('f').contentWindow;
+  var base = history.length, h = w.history, back = function () { history.back(); }, frameBack = function () { h.back(); };
+  history.pushState('p1', ''); h.pushState('f1', '', '?f1'); history.pushState('p2', ''); h.pushState('f2', '', '?f2');
+  R.pushed = [history.length - base, h.length - base];
+  step(back, 1, function () { step(frameBack, 1, function () { step(back, 1, function () { step(frameBack, 1, function () {
+    R.back = log; R.address = w.location.search; log = [];
+    step(function () { history.go(4); }, 2, function () {
+      R.forward = log.slice().sort(); R.kept = history.length - base;
+      history.back(); history.back(); R.later = [history.state, h.state];
+      until(function () { return history.state === 'p1' && h.state === 'f1'; }, function () {
+        R.twice = [history.state, h.state, w.location.search];
+        h.pushState('f3', ''); R.dropped = [history.length - base, h.length - base];
+        history.forward();
+        setTimeout(function () { R.nothing = [history.state, h.state]; done(); }, 300);
+      });
+    });
+  }); }); }); });
+}, 0); };</script>"""),
+            "/child": bare("<script>onpopstate = function (e) { parent.log.push('frame ' + e.state); };</script>"),
+        }
+    got, server, log = run(display, browser, states)
+    compare("history of a page and its frame", got, {
+        "pushed": [4, 4], "back": ["frame f1", "page p1", "frame null", "page null"], "address": "",
+        "forward": ["frame f2", "page p2"], "kept": 4, "later": ["p2", "f2"], "twice": ["p1", "f1", "?f1"],
+        "dropped": [3, 3], "nothing": ["p1", "f3"],
+    }, log)
+
+    # What adds an entry and what takes the one there is
+    def replaced():
+        return {
+            "/": page("""<iframe id=f src="/early"></iframe><script>
+var f = document.getElementById('f'), base = history.length, turned = 0, lengths = {};
+function turn() { if (!turned++) f.src = '/turned'; }
+function there(path, then) { until(function () { return f.contentWindow.location.pathname === path && f.contentDocument.readyState === 'complete'; },
+  function () { setTimeout(function () { lengths[path] = history.length - base; then(); }, 50); }); }
+there('/turned', function () { f.src = '/src';
+there('/src', function () { f.contentWindow.location.replace('/replaced');
+there('/replaced', function () { f.contentWindow.location.href = '/hops';
+there('/landed', function () { f.src = '/empty';
+setTimeout(function () { lengths.empty = [f.contentWindow.location.pathname, history.length - base]; history.back();
+there('/replaced', function () { R.lengths = lengths; done(); });
+}, 500); }); }); }); });
+</script>"""),
+            "/early": bare("<script>parent.turn();</script>"),
+            "/hops": bare("<script>location.href = '/landed';</script>"),
+            "/empty": lambda request: (204, [], ""),
+            **{p: bare("<p>x</p>") for p in ("/turned", "/src", "/replaced", "/landed")},
+        }
+    got, server, log = run(display, browser, replaced)
+    compare("history: what adds an entry", got, {
+        "lengths": {"/turned": 0, "/src": 1, "/replaced": 2, "/landed": 2, "empty": ["/landed", 2]},
+    }, log)
+
+    # A frame that is gone takes its steps with it (HTML 7.4.1.1; in Chrome the
+    # step stays and does nothing: "removed" is [] there), and one that may not move the page around it
+    def limits():
+        return {
+            "/": page("""<iframe id=gone src="/x?1"></iframe><iframe id=s sandbox="allow-scripts allow-same-origin" src="/x?2"></iframe><script>
+var pops = [];
+onpopstate = function (e) { pops.push(e.state); };
+onload = function () { setTimeout(function () {
+  var gone = document.getElementById('gone'), s = document.getElementById('s').contentWindow;
+  history.pushState('first', ''); history.pushState('second', '');
+  s.history.back();
+  setTimeout(function () {
+    R.sandboxed = [history.state, pops.length];
+    history.back();
+    until(function () { return pops.length; }, function () {
+      gone.onload = function () { setTimeout(function () {
+        gone.remove(); pops = []; history.back();
+        until(function () { return pops.length; }, function () { R.removed = pops; done(); });
+      }, 0); };
+      gone.src = '/x?3';
+    });
+  }, 300);
+}, 0); };</script>"""),
+            "/x": bare("<p>x</p>"),
+        }
+    got, server, log = run(display, browser, limits)
+    compare("history: limits", got, {"sandboxed": ["second", 0], "removed": [None]}, log)
+
+    # Past the steps of the document, on to the page before
+    def pages():
+        return {
+            "/": page("""<script>onpageshow = function (e) { if (e.persisted) location.reload(); };   // (kept as it was: once more)
+onload = function () { setTimeout(function () {
+  if (!localStorage.first) { localStorage.first = history.length; location.href = '/second'; }
+  else { localStorage.again = history.length; location.replace('/third'); }
+}, 0); };</script>"""),
+            "/second": page("""<iframe id=f src="/x"></iframe><script>onload = function () { setTimeout(function () {
+  document.getElementById('f').contentWindow.history.pushState(1, '');
+  localStorage.second = history.length - localStorage.first;
+  document.getElementById('f').contentWindow.history.go(-2);
+}, 0); };</script>"""),
+            "/x": bare("<p>x</p>"),
+            "/third": page("""<script>R.second = +localStorage.second; R.replaced = history.length - localStorage.again; done();</script>"""),
+        }
+    got, server, log = run(display, browser, pages)
+    compare("history: the page before", got, {"second": 2, "replaced": 0}, log)
+
+
+# --- History: addresses and entries when documents change ----------------------------------
+
+def leaving(display, browser):
+    # The document a frame's entries are of now comes from another origin: the
+    # step back loads the old one again, and does not give this one its address
+    def redirected():
+        visits = {"/one": 0}
+        fresh = [("Cache-Control", "no-store")]   # (each visit is to get its own answer)
+
+        def one(request):
+            visits["/one"] += 1
+            if visits["/one"] > 1:
+                return (200, *bare("<script>parent.postMessage({again: location.href}, '*');</script>", fresh))
+            return (200, *bare("""<script>onload = function () { setTimeout(function () {
+  history.pushState(1, '', '/two'); location.reload(); }, 0); };</script>""", fresh))
+        return {
+            "/": page("""<iframe src="OTHER/one"></iframe><script>
+R.popped = 0;
+addEventListener('message', function (e) {
+  if (e.data.app) { R.app = e.data.app; setTimeout(function () { history.back(); }, 50); }
+  if (e.data.popped) R.popped = e.data.popped;
+  if (e.data.again) { R.again = e.data.again; done(); }
+});</script>"""),
+            "/one": one,
+            "/two": lambda request: (302, [("Location", SITE + "/app"), ("Cache-Control", "no-store")], ""),
+            "/app": bare("""<script>onpopstate = function () { parent.postMessage({popped: [location.href, document.baseURI]}, '*'); };
+parent.postMessage({app: [location.href, history.state]}, '*');</script>"""),
+        }
+    got, server, log = run(display, browser, redirected)
+    compare("leaving: another origin in the frame", got,
+            {"app": [SITE + "/app", None], "popped": 0, "again": OTHER + "/one"}, log)
+
+    # The next page waits for its style sheet, and the one before goes on changing its address
+    def slow(seconds):
+        def sheet(request):
+            time.sleep(seconds)
+            return 200, [("Content-Type", "text/css")], "p { color: red }"
+        return sheet
+
+    def waiting():
+        return {
+            "/": page("""<script>var n = 0; onload = function () { setTimeout(function () {
+  localStorage.whose = 'the first page';
+  setInterval(function () { history.pushState(0, '', '/?' + ++n); }, 20); location.href = 'OTHER/next'; }, 0); };</script>"""),
+            "/next": page("""<link rel=stylesheet href="/slow.css"><script>
+R.href = location.href; R.origin = origin; R.storage = localStorage.whose === undefined; fetch('/hit').then(done);</script>"""),
+            "/slow.css": slow(0.6),
+        }
+    got, server, log = run(display, browser, waiting)
+    compare("leaving: a page that waits for its style sheet", got,
+            {"href": OTHER + "/next", "origin": OTHER, "storage": True}, log)
+    checks.equal("leaving: its requests are its own", [r.host for r in server.seen("/hit")], [OTHER[len("http://"):]])
+
+    # ... and the user goes back from it
+    if has_input("leaving: Back"):
+        def stepped():
+            return {
+                "/": page("""<script>onload = function () { setTimeout(function () {
+  history.pushState(1, '', '/two'); location.href = 'OTHER/next'; }, 0); };</script>"""),
+                "/two": page("<script>R.at = location.pathname; done();</script>"),
+                "/next": page("""<link rel=stylesheet href="/slow.css"><script>R.at = location.href; done();</script>"""),
+                "/slow.css": slow(3),
+            }
+        state = {"screen": None}
+
+        def back(server):
+            if state["screen"] or not server.seen("/slow.css"):
+                return
+            state["screen"] = Screen(display.name)
+            state["screen"].keys.focus_browser()
+            time.sleep(0.2)
+            state["screen"].keys.combo("alt+Left")
+
+        got, server, log = run(display, browser, stepped, step=back)
+        if state["screen"]:
+            state["screen"].close()
+        compare("leaving: Back while the next page waits", got, {"at": "/two"}, log)
+
+    # The entries a page made are still there once it was left
+    def entries():
+        walk = page("""<script>onpageshow = function (e) { if (e.persisted) location.reload(); };   // (kept in memory)
+onload = function () { setTimeout(function () {
+  var log = JSON.parse(localStorage.log || '[]'), at = location.pathname + location.hash;
+  if (!log.length && at === '/') { location.href = '/a'; return; }
+  log.push(at); localStorage.log = JSON.stringify(log);
+  if (log.length === 1) {
+    localStorage.base = history.length; location.hash = 'one'; location.hash = 'two'; location.href = '/b';
+  } else if (at === '/') { R.log = log; R.grown = +localStorage.grown; done(); }
+  else { if (at === '/b') localStorage.grown = history.length - localStorage.base; history.back(); }
+}, 0); };</script>""")
+        return {"/": walk, "/a": walk, "/b": walk}
+    got, server, log = run(display, browser, entries)
+    compare("leaving: the entries of a page that was left", got,
+            {"log": ["/a", "/b", "/a#two", "/a#one", "/a", "/"], "grown": 3}, log)
+
+    # A step that ends without a document changes nothing: a frame's, then the tab's
+    def dropped():
+        visits = {"/one": 0, "/": 0}
+
+        def one(request):
+            visits["/one"] += 1
+            return (204, [], "") if visits["/one"] == 2 else (200, *bare("<p>one</p>", [("Cache-Control", "no-store")]))
+
+        def first(request):
+            visits["/"] += 1
+            if visits["/"] == 2:
+                return 200, [("Content-Type", "application/octet-stream"), ("Content-Disposition", "attachment; filename=x")], "x"
+            headers, text = page("""<script>onload = function () { setTimeout(function () {
+  if (!localStorage.steps) location.href = '/a';
+  else { R.steps = JSON.parse(localStorage.steps); R.forward = history.length - localStorage.length_; done(); } }, 0); };</script>""")
+            return 200, headers + [("Cache-Control", "no-store")], text
+        return {
+            "/": first,
+            "/one": one, "/two": bare("<p>two</p>"),
+            "/a": page("""<iframe id=f src="/one"></iframe><script>
+var f = document.getElementById('f'), steps = [], loads = 0;
+function at() { steps.push(f.contentWindow.location.pathname, history.length - localStorage.length_); }
+f.onload = function () { setTimeout(function () {
+  loads++;
+  if (loads === 1) { localStorage.length_ = history.length; f.contentWindow.location.href = '/two'; }
+  else if (loads === 2) { history.back(); setTimeout(function () { at(); history.back(); }, 400); }
+  else {
+    at(); localStorage.steps = JSON.stringify(steps);
+    history.back(); setTimeout(function () { history.back(); }, 500);
+  }
+}, 0); };</script>"""),
+        }
+    got, server, log = run(display, browser, dropped)
+    compare("leaving: steps without a document", got, {"steps": ["/two", 1, "/one", 1], "forward": 0}, log)
+    checks.equal("leaving: the first page is asked for again after the download", len(server.seen("/")), 3)
+
+    # A form is sent once: the step back to its answer asks for the address alone
+    def posted():
+        return {
+            "/": page("""<iframe id=f src="/form"></iframe><script>
+var f = document.getElementById('f'), turn = 0, plan = [
+  function () { f.contentDocument.forms[0].submit(); },
+  function () { f.contentWindow.location.href = '/two'; },
+  function () { history.back(); },
+  function () { R.at = f.contentWindow.location.pathname; done(); }];
+f.onload = function () { setTimeout(function () { plan[turn++](); }, 0); };</script>"""),
+            "/form": bare("<form method=post action='/order'><input name=a value=1></form>"),
+            "/order": bare("<p>thanks</p>", [("Cache-Control", "no-store")]), "/two": bare("<p>two</p>"),
+        }
+    got, server, log = run(display, browser, posted)
+    compare("leaving: a frame's form", got, {"at": "/order"}, log)
+    checks.equal("leaving: it is sent once", [r.method for r in server.seen("/order")], ["POST", "GET"])
+
+    # A page that submits its form while it loads leaves no entry (HTML 4.10.22.3)
+    def forwarded():
+        return {
+            "/": page("""<script>onload = function () { setTimeout(function () {
+  sessionStorage.base = history.length; location.href = '/sends'; }, 0); };</script>"""),
+            "/sends": bare("<form method=post action='/done'></form><script>document.forms[0].submit();</script>"),
+            "/done": page("<script>R.entries = history.length - sessionStorage.base; done();</script>"),
+        }
+    got, server, log = run(display, browser, forwarded)
+    compare("leaving: a form that submits itself", got, {"entries": 1}, log)
+
+    # The page scrolls back to an entry after its popstate listeners and the frame that follows, once
+    def scrolled():
+        return {
+            "/": page("""<div id=list style="height:4000px"></div><script>
+var list = document.getElementById('list');
+function show() { list.style.display = 'block'; }
+function visit(then) {   // the list, scrolled down; a view that fits the window; and back
+  scrollTo(0, 1500); history.pushState(1, ''); list.style.display = 'none'; scrollTo(0, 0);
+  setTimeout(function () { history.back(); setTimeout(function () { var y = scrollY; show(); then(y); }, 600); }, 150);
+}
+onload = function () { setTimeout(function () {
+  onpopstate = show;
+  visit(function (y) { R.atOnce = y;
+    onpopstate = function () { setTimeout(show, 100); };
+    visit(function (y) { R.later = y;
+      onpopstate = function () { show(); scrollTo(0, 70); };
+      visit(function (y) { R.own = y;
+        onpopstate = function () { requestAnimationFrame(show); };
+        visit(function (y) { R.nextFrame = y; done(); });
+      });
+    });
+  });
+}, 0); };</script>"""),
+        }
+    got, server, log = run(display, browser, scrolled)
+    compare("leaving: scrolling back within a page", got, {"atOnce": 1500, "later": 0, "own": 1500, "nextFrame": 1500}, log)
+
+
 # --- Focus across frames ------------------------------------------------------------------
 
 def focus(display, browser):
@@ -593,6 +922,25 @@ function measure() { var r = function (id) { return document.getElementById(id).
         "events": ["change false", "resize"], "resized": [600, "11,300,60,150,0,0", True],
     }, log)
     checks.equal("viewport: a lazy frame far below is not loaded", hits(server), [])
+
+
+# --- Web Storage across the pages of a tab ------------------------------------------------
+
+def storage(display, browser):
+    def routes():
+        return {
+            "/": page("""<script>sessionStorage.step = 'one'; localStorage.kept = 1; sessionStorage.setItem('n', 2);
+onload = function () { setTimeout(function () { location.href = '/two'; }, 0); };</script>"""),
+            "/two": page("""<iframe src="/inner"></iframe><script>
+onload = function () {
+  R.values = [sessionStorage.step, localStorage.kept, sessionStorage.length];
+  R.frame = [sessionStorage.inner, frames[0].sessionStorage.step, typeof Storage, localStorage instanceof Storage];
+  done();
+};</script>"""),
+            "/inner": bare("<script>sessionStorage.inner = 'in';</script>"),
+        }
+    got, server, log = run(display, browser, routes)
+    compare("storage", got, {"values": ["one", "1", 3], "frame": ["in", "one", "function", True]}, log)
 
 
 # --- The tab's own scrollbar ---------------------------------------------------------------
@@ -753,8 +1101,226 @@ document.getElementById('i').oninput = function () {{ if (this.value.length < 2)
     }, log)
 
 
-CASES = {"basics": basics, "cross": cross, "sandbox": sandbox, "policies": policies, "cookies": cookies, "dynamic": dynamic,
-         "navigation": navigation, "focus": focus, "made": made, "viewport": viewport, "scrollbar": scrollbar, "painting": painting}
+# --- The keyboard: Tab, window focus, downloads -----------------------------------------------
+
+def has_input(case):
+    try:
+        ctypes.CDLL("libXtst.so.6")
+        return True
+    except OSError:
+        print(f"{case}: libXtst is not installed, skipped")
+        return False
+
+
+def tabbing(display, browser):
+    if not has_input("tabbing"):
+        return
+
+    def routes():
+        return {
+            "/": page("""<style>#gone { display: none } #unseen { visibility: hidden }</style>
+<input id=two value=some><input id=gone><input id=unseen><button disabled>x</button><button id=skip tabindex=-1>x</button>
+<input id=r1 type=radio name=g><input id=r2 type=radio name=g checked><button id=first tabindex=1>x</button>
+<iframe id=f src="OTHER/inner"></iframe><div style="height:3000px"></div><a id=last href="#here">x</a><script>
+var log = [], wins = [];
+function note(id) { log.push(id); if (log.length === 11) { R.order = log; R.windows = wins; setTimeout(done, 200); } }
+// (the frame's element is no stop: the focus is in its page)
+document.addEventListener('focusin', function (e) { if (e.target.id !== 'f') note(e.target.id); });
+document.addEventListener('keydown', function (e) {
+  var at = document.activeElement;
+  if (at.id === 'two' && !e.shiftKey) R.field = [at.selectionStart, at.selectionEnd, at.matches(':focus-visible'), getComputedStyle(at).outlineStyle];
+  if (at.id === 'last' && !e.shiftKey) { var r = at.getBoundingClientRect(); R.last = [scrollY > 0, r.top >= 0 && r.bottom <= innerHeight]; }
+});
+addEventListener('blur', function () { wins.push('blur'); }); addEventListener('focus', function () { wins.push('focus'); });
+addEventListener('message', function (e) {
+  if (e.data[0] === 'x' && !R.inside) R.inside = [e.data[1], document.hasFocus(), document.activeElement.id];
+  note(e.data[0]);
+});
+onload = function () { setTimeout(function () { fetch('/hit?ready'); }, 500); };</script>"""),
+            "/inner": bare("""<input id=x><p>text</p><button id=y>y</button><script>
+document.addEventListener('focusin', function (e) { parent.postMessage([e.target.id, document.hasFocus()], '*'); });</script>"""),
+        }
+
+    state = {"screen": None}
+
+    def step(server):
+        if state["screen"] or "ready" not in hits(server):
+            return
+        state["screen"] = Screen(display.name)
+        keys = state["screen"].keys
+        keys.focus_browser()
+        time.sleep(0.3)
+        for combo in ["Tab"] * 7 + ["shift+Tab"] * 4:
+            keys.combo(combo)
+            time.sleep(0.2)
+
+    got, server, log = run(display, browser, routes, step=step)
+    if state["screen"]:
+        state["screen"].close()
+    compare("tabbing", got, {
+        "order": ["first", "two", "r2", "x", "y", "last", "first", "last", "y", "x", "r2"],
+        "field": [0, 4, True, "auto"], "last": [True, True], "inside": [True, True, "f"],
+        "windows": ["blur", "focus", "blur", "focus"],
+    }, log)
+
+
+def windowfocus(display, browser):
+    if not has_input("windowfocus"):
+        return
+
+    def routes():
+        return {
+            "/": page("""<input id=i><script>
+var log = [], i = document.getElementById('i');
+onload = function () {
+  i.focus();
+  ['focus', 'blur'].forEach(function (t) {
+    addEventListener(t, function () { log.push('window ' + t + ' ' + document.hasFocus()); if (t === 'blur') fetch('/hit?blurred'); });
+    i.addEventListener(t, function () { log.push('field ' + t); if (t === 'focus') { R.log = log; R.active = document.activeElement.id; done(); } });
+  });
+  setTimeout(function () { fetch('/hit?ready'); }, 300);
+};</script>"""),
+        }
+
+    state = {"screen": None, "back": False}
+
+    def step(server):
+        seen = hits(server)
+        if "ready" in seen and not state["screen"]:
+            state["screen"] = Screen(display.name)
+            keys = state["screen"].keys
+            keys.focus_browser()
+            time.sleep(0.3)
+            keys.x11.XSetInputFocus(keys.dpy, 0, 0, 0)   # nobody has the keyboard
+            keys.x11.XSync(keys.dpy, 0)
+        elif "blurred" in seen and not state["back"]:
+            state["back"] = True
+            state["screen"].keys.focus_browser()
+
+    got, server, log = run(display, browser, routes, step=step)
+    if state["screen"]:
+        state["screen"].close()
+    compare("windowfocus", got, {
+        "log": ["field blur", "window blur false", "window focus true", "field focus"], "active": "i",
+    }, log)
+
+
+def downloads(display, browser):
+    if not has_input("downloads"):
+        return
+
+    def routes():
+        return {
+            "/": page("""<a id=own href="/own" download="own.txt">x</a><button id=b>x</button>
+<iframe src="/away"></iframe><iframe id=box sandbox="allow-scripts" src="/boxed"></iframe><script>
+function save(href, name) { var a = document.createElement('a'); a.href = href; a.download = name; a.click(); }
+var presses = [function () {
+  var url = URL.createObjectURL(new Blob(['of a blob'], {type: 'text/plain'}));
+  save(url, 'a/b.txt'); URL.revokeObjectURL(url);
+}, function () { save('data:text/plain,of%20data', 'note.txt');
+}, function () { save('/named', 'given.txt');
+}, function () {   // one press is good for one file
+  save('/header', 'given.txt'); save('data:text/plain,more1', 'more1.txt'); save('data:text/plain,more2', 'more2.txt');
+  setTimeout(done, 1500);
+}];
+document.getElementById('b').onclick = function () { presses.shift()(); };
+onload = function () { save('data:text/plain,early', 'early.txt'); setTimeout(function () { fetch('/hit?ready'); }, 500); };</script>"""),
+            "/own": ([("Content-Type", "text/plain")], "the user's"),
+            "/named": ([("Content-Type", "text/plain")], "of the server"),
+            "/header": ([("Content-Type", "text/plain"), ("Content-Disposition", "attachment; filename=header.txt")], "with a name"),
+            # Another origin: the attribute does not count, the link is followed
+            "/away": bare("""<script>onload = function () { var a = document.createElement('a'); a.href = 'OTHER/landed'; a.download = 'no.txt'; a.click(); };</script>"""),
+            "/landed": bare("landed"),
+            "/boxed": bare("""<script>var a = document.createElement('a'); a.href = 'data:text/plain,no'; a.download = 'boxed.txt'; a.click();</script>"""),
+        }
+
+    folder = tempfile.mkdtemp(prefix="zepra-downloads-")
+    before = os.environ.get("XDG_DOWNLOAD_DIR")
+    os.environ["XDG_DOWNLOAD_DIR"] = folder
+    state = {"screen": None, "files": {}}
+    want = {"own.txt": "the user's", "a_b.txt": "of a blob", "note.txt": "of data", "given.txt": "of the server", "header.txt": "with a name"}
+
+    def step(server):
+        if not state["screen"] and "ready" in hits(server):
+            state["screen"] = Screen(display.name)
+            keys = state["screen"].keys
+            keys.focus_browser()
+            time.sleep(0.3)
+            for combo in ("Tab", "Return", "Tab") + ("Return",) * 4:   # the link, then the button
+                keys.combo(combo)
+                time.sleep(0.3)
+        state["files"] = {name: open(os.path.join(folder, name)).read() for name in os.listdir(folder) if not name.endswith(".part")}
+
+    try:
+        got, server, log = run(display, browser, routes, step=step)
+    finally:
+        if before is None:
+            del os.environ["XDG_DOWNLOAD_DIR"]
+        else:
+            os.environ["XDG_DOWNLOAD_DIR"] = before
+        if state["screen"]:
+            state["screen"].close()
+        shutil.rmtree(folder, ignore_errors=True)
+    checks.equal("downloads: the files", state["files"], want)
+    checks.equal("downloads: another origin's link is followed", len(server.seen("/landed")), 1)
+    checks.equal("downloads: without a click the user is asked", "Asking before data:text/plain,early" in log, True)
+    checks.equal("downloads: for a second file of one press too", "Asking before data:text/plain,more1" in log, True)
+    checks.equal("downloads: a sandboxed frame does not even ask", "data:text/plain,no" in log, False)
+
+
+# --- MessagePorts of frames and workers --------------------------------------------
+
+def ports(display, browser):
+    def routes():
+        return {
+            "/": page("""<iframe id=x src="OTHER/asks"></iframe><script>
+var w = new Worker('/doubler.js');
+addEventListener('message', function (e) {
+  if (e.data === 'port') { R.same = e.ports.length === 1 && e.ports[0] instanceof MessagePort; w.postMessage({p: e.ports[0]}, [e.ports[0]]); }
+  else { R.answers = e.data; R.again = nameOf(function () { w.postMessage(0, [c.port2]); }); done(); }
+});
+w.onmessage = function (e) { R.worker = e.data; };
+var c = new MessageChannel();
+w.postMessage({p: c.port2}, [c.port2]);
+</script>"""),
+            "/asks": bare("""<script>
+var c = new MessageChannel(), got = [];
+c.port1.onmessage = function (e) { got.push(e.data); if (got.length === 3) parent.postMessage(got, '*'); };
+c.port1.postMessage(1);
+onload = function () {
+  parent.postMessage('port', '*', [c.port2]);
+  c.port1.postMessage(2);
+  setTimeout(function () { c.port1.postMessage(3); }, 700);   // the browser is idle by then
+};</script>"""),
+            "/doubler.js": ([("Content-Type", "text/javascript")], """onmessage = function (e) {
+  var p = e.ports[0];
+  postMessage([e.data.p === p, Object.isFrozen(e.ports)]);
+  p.onmessage = function (m) { p.postMessage(m.data * 2); };
+};"""),
+        }
+    got, server, log = run(display, browser, routes)
+    compare("ports", got, {"same": True, "worker": [True, True], "answers": [2, 4, 6], "again": "DataCloneError"}, log)
+
+
+def unpainted(display, browser):
+    """What a frame that is not painted posts to itself comes, without a timer or an answer from outside"""
+    def routes():
+        return {
+            "/": page("""<iframe style="display:none" src="/hidden"></iframe><script>
+function got(what) { R[what] = true; if (R.window && R.port) done(); }</script>"""),
+            "/hidden": bare("""<iframe src="/inner"></iframe><script>
+onmessage = function () { parent.got('window'); };
+var c = new MessageChannel(); c.port1.onmessage = function () { parent.got('port'); };
+onload = function () { postMessage('go', '*'); c.port2.postMessage('go'); };</script>"""),
+            "/inner": bare("<p>x"),
+        }
+    got, server, log = run(display, browser, routes)
+    compare("unpainted", got, {"window": True, "port": True}, log)
+
+
+CASES = {"basics": basics, "ports": ports, "unpainted": unpainted, "cross": cross, "sandbox": sandbox, "policies": policies, "cookies": cookies, "dynamic": dynamic,
+         "navigation": navigation, "history": history, "leaving": leaving, "focus": focus, "made": made, "viewport": viewport, "scrollbar": scrollbar, "storage": storage, "painting": painting,
+         "tabbing": tabbing, "windowfocus": windowfocus, "downloads": downloads}
 
 
 def main():

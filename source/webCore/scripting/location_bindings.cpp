@@ -16,19 +16,31 @@
  * history.back()/forward()/go() move between those entries as a task that
  * changes the URL and history.state and fires popstate (HTML 7.4.6.4, "update
  * document for history step application"), then hashchange when the fragment
- * changed. A step that leaves the document is the browser's and is not made
- * here. States are structured clones of the values given.
+ * changed. States are structured clones of the values given.
+ *
+ * In the browser the entries are the browser's (HistoryHost): those of a tab
+ * and its frames are one list, which also has the documents before and after
+ * this one. It is told of each entry, asked for the length and for steps, and
+ * shows the entry a step leads to with showHistoryRecord(). Without it the
+ * entries of this document are kept here, and a step that leaves it is not made.
  */
 
 #include "scripting/script_context.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/page_url.hpp"
+#include "scripting/platform_apis_realm.hpp"
 
 #include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace Zepra::WebCore {
 
@@ -79,41 +91,53 @@ void ScriptContext::navigateFromScript(const std::string& url, NavigationKind ki
     if (kind != NavigationKind::Reload && current.valid && next.valid && next.hasFragment &&
         current.withoutFragment() == next.withoutFragment()) {
         // Navigating to a fragment: nothing loads
-        const std::string oldUrl = current.href();
-        const std::string newUrl = next.href();
-        if (oldUrl == newUrl) return;
-        // A new session history entry without a state (location.replace():
-        // the current one)
-        ensureHistoryEntry();
-        setPageUrl(newUrl);
-        commitHistoryEntry(newUrl, Value::null(), kind != NavigationKind::Replace);
-        if (navigationHandler_) navigationHandler_({newUrl, NavigationKind::SameDocument});
-        scheduleTimer(nextTimerId_++, [this, oldUrl, newUrl] {
-            if (!domBindings_) return;
-            // The document's entry changed: popstate, with the new entry's
-            // (null) state, then hashchange, as browsers fire them
-            runTask([this] { domBindings_->fireEvent(nullptr, "popstate", false, false, {{"state", Value::null()}}); },
-                    "popstate listener");
-            if (!domBindings_) return;
-            runTask([this, oldUrl, newUrl] {
-                domBindings_->fireEvent(nullptr, "hashchange", false, false,
-                                        {{"oldURL", str(oldUrl)}, {"newURL", str(newUrl)}});
-            }, "hashchange listener");
-        }, 0, false);
+        moveToFragment(current.href(), next.href(), kind == NavigationKind::Replace || navigationReplaces());
         return;
     }
     if (navigationHandler_) navigationHandler_({kind == NavigationKind::Reload ? pageUrl_ : url, kind});
 }
 
+void ScriptContext::moveToFragment(const std::string& oldUrl, const std::string& newUrl, bool replace) {
+    if (oldUrl == newUrl) return;
+    // A new session history entry without a state (location.replace(): the
+    // current one)
+    ensureHistoryEntry();
+    setPageUrl(newUrl);
+    commitHistoryEntry(newUrl, Value::null(), nullptr, !replace);
+    if (navigationHandler_) navigationHandler_({newUrl, NavigationKind::SameDocument});
+    scheduleTimer(nextTimerId_++, [this, oldUrl, newUrl] {
+        if (!domBindings_) return;
+        // The document's entry changed: popstate, with the new entry's
+        // (null) state, then hashchange, as browsers fire them
+        runTask([this] { domBindings_->fireEvent(nullptr, "popstate", false, false, {{"state", Value::null()}}); },
+                "popstate listener");
+        if (!domBindings_) return;
+        runTask([this, oldUrl, newUrl] {
+            domBindings_->fireEvent(nullptr, "hashchange", false, false,
+                                    {{"oldURL", str(oldUrl)}, {"newURL", str(newUrl)}});
+        }, "hashchange listener");
+    }, 0, false);
+}
+
+bool ScriptContext::navigationReplaces() const {
+    return historyHost_ && !completelyLoaded_ && !(activationQuery_ && activationQuery_(false));
+}
+
 void ScriptContext::ensureHistoryEntry() {
-    if (!historyEntries_.empty() || !historyObject_) return;
+    if (historyHost_ || !historyEntries_.empty() || !historyObject_) return;
     if (!historyStates_) historyStates_ = Zepra::Runtime::collectable(new Object());
     historyEntries_.push_back({pageUrl_, nextHistoryEntryId_++});
     historyIndex_ = 0;
     historyStates_->set(std::to_string(historyEntries_[0].id), historyObject_->get("state"));
 }
 
-void ScriptContext::commitHistoryEntry(const std::string& url, const Value& state, bool push) {
+void ScriptContext::commitHistoryEntry(const std::string& url, const Value& state,
+                                       const std::shared_ptr<const void>& serialized, bool push) {
+    if (historyHost_) {
+        historyHost_.commit({url, serialized, manualScroll_}, push);
+        if (historyObject_) historyObject_->set("state", state);
+        return;
+    }
     ensureHistoryEntry();
     if (historyEntries_.empty()) return;
     if (push) {
@@ -140,6 +164,10 @@ bool ScriptContext::canTraverseHistory(int delta) const {
 }
 
 bool ScriptContext::traverseHistory(int delta) {
+    if (historyHost_) {
+        historyHost_.traverse(delta);
+        return true;
+    }
     if (!canTraverseHistory(delta) || !domBindings_) return false;
     // Traversal is a task: the script that asked sees the old URL until it
     // is over. Steps asked for before that add up (back(); back()).
@@ -149,27 +177,60 @@ bool ScriptContext::traverseHistory(int delta) {
         const long target = (long)historyIndex_ + delta;
         // The entries may have changed since (a pushState in between)
         if (!domBindings_ || !historyObject_ || target < 0 || target >= (long)historyEntries_.size()) return;
-        const std::string oldUrl = pageUrl_;
         historyIndex_ = (size_t)target;
-        const std::string newUrl = historyEntries_[historyIndex_].url;
-        const Value state = historyStates_->get(std::to_string(historyEntries_[historyIndex_].id));
-        if (newUrl != oldUrl) {
-            setPageUrl(newUrl);
-            if (navigationHandler_) navigationHandler_({newUrl, NavigationKind::SameDocument});
-        }
-        historyObject_->set("state", state);
-        runTask([this, state] { domBindings_->fireEvent(nullptr, "popstate", false, false, {{"state", state}}); },
-                "popstate listener");
-        if (!domBindings_) return;
-        const PageUrl before = PageUrl::parse(oldUrl), after = PageUrl::parse(newUrl);
-        if (before.hash() != after.hash() && before.withoutFragment() == after.withoutFragment()) {
-            runTask([this, oldUrl, newUrl] {
-                domBindings_->fireEvent(nullptr, "hashchange", false, false,
-                                        {{"oldURL", str(oldUrl)}, {"newURL", str(newUrl)}});
-            }, "hashchange listener");
-        }
+        showHistoryEntry(std::string(historyEntries_[historyIndex_].url),
+                         historyStates_->get(std::to_string(historyEntries_[historyIndex_].id)));
     }, 0, false);
     return true;
+}
+
+void ScriptContext::showHistoryEntry(const std::string& newUrl, const Value& state) {
+    const std::string oldUrl = pageUrl_;
+    if (newUrl != oldUrl) {
+        setPageUrl(newUrl);
+        if (navigationHandler_) navigationHandler_({newUrl, NavigationKind::SameDocument});
+    }
+    if (!historyObject_ || !domBindings_) return;
+    // (a listener may replace history.state)
+    GCRoot<Object> rootedState(state.isObject() ? state.asObject() : nullptr);
+    historyObject_->set("state", state);
+    runTask([this, state] { domBindings_->fireEvent(nullptr, "popstate", false, false, {{"state", state}}); },
+            "popstate listener");
+    if (!domBindings_) return;
+    const PageUrl before = PageUrl::parse(oldUrl), after = PageUrl::parse(newUrl);
+    if (before.hash() != after.hash() && before.withoutFragment() == after.withoutFragment()) {
+        runTask([this, oldUrl, newUrl] {
+            domBindings_->fireEvent(nullptr, "hashchange", false, false,
+                                    {{"oldURL", str(oldUrl)}, {"newURL", str(newUrl)}});
+        }, "hashchange listener");
+    }
+}
+
+Value ScriptContext::stateOf(const HistoryRecord& record) {
+    if (!record.state || !vm_) return Value::null();
+    try {
+        return deserializeInRealm(vm_, record.state);
+    } catch (const std::exception&) {   // HTML 7.4.6.2: one that cannot be made here is null
+        return Value::null();
+    }
+}
+
+void ScriptContext::startFromHistoryRecord(const HistoryRecord& record) {
+    if (discarded_) return;
+    Entry entry(*this);
+    manualScroll_ = record.manualScroll;
+    if (historyObject_) historyObject_->set("state", stateOf(record));
+}
+
+void ScriptContext::showHistoryRecord(const HistoryRecord& record) {
+    if (discarded_) return;
+    if (!isInPlace()) {
+        inPlace([&] { showHistoryRecord(record); });
+        return;
+    }
+    Entry entry(*this);
+    manualScroll_ = record.manualScroll;
+    showHistoryEntry(record.url, stateOf(record));
 }
 
 void ScriptContext::setupLocationAndHistory(Object* windowObj) {
@@ -276,23 +337,31 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
     historyObject_ = history;
     history->set("state", Value::null());
     defineAccessor(history, "length", [this](Context*, const std::vector<Value>&) -> Value {
-        return Value::number(historyLength_);
+        return Value::number(historyHost_ ? historyHost_.length() : historyLength_);
     }, nullptr);
-    // Kept for the page to read back (routers save, set and restore it): a
-    // step within the document never scrolls here, as with "manual"
-    auto scrollRestoration = std::make_shared<std::string>("auto");
-    defineAccessor(history, "scrollRestoration", [scrollRestoration](Context*, const std::vector<Value>&) -> Value {
-        return str(*scrollRestoration);
-    }, [scrollRestoration](Context*, const std::vector<Value>& args) -> Value {
+    // Routers save, set and restore it. The browser scrolls back when it
+    // shows an entry, unless this is "manual" there.
+    defineAccessor(history, "scrollRestoration", [this](Context*, const std::vector<Value>&) -> Value {
+        return str(manualScroll_ ? "manual" : "auto");
+    }, [this](Context*, const std::vector<Value>& args) -> Value {
         const std::string value = argText(args, 0);
-        if (value == "auto" || value == "manual") *scrollRestoration = value;
+        if (value != "auto" && value != "manual") return Value::undefined();
+        manualScroll_ = value == "manual";
+        if (historyHost_) historyHost_.scrollRestoration(manualScroll_);
         return Value::undefined();
     });
     auto changeState = [this](const std::vector<Value>& args, bool push) {
         // The state is a structured clone (HTML 7.4.4 step 5): changing the
         // object later changes no entry, and a function in it throws
         Value state = args.empty() ? Value::null() : args[0];
-        if (state.isObject()) {
+        std::shared_ptr<const void> serialized;   // what outlives the document, for the browser
+        if (historyHost_) {
+            if (!state.isNull()) {
+                serialized = serializeForRealms(vm_, state, std::string("Failed to execute '") +
+                                                                (push ? "pushState" : "replaceState") + "' on 'History': ");
+            }
+            if (state.isObject()) state = deserializeInRealm(vm_, serialized);
+        } else if (state.isObject()) {
             Value clone = vm_->getGlobal("structuredClone");
             if (clone.isObject() && clone.asObject()->isFunction()) {
                 state = vm_->call(static_cast<Function*>(clone.asObject()), Value::undefined(), {state});
@@ -318,7 +387,7 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
                 if (navigationHandler_) navigationHandler_({target.href(), NavigationKind::SameDocument});
             }
         }
-        commitHistoryEntry(pageUrl_, state, push);
+        commitHistoryEntry(pageUrl_, state, serialized, push);
     };
     defineMethod(history, "pushState", 2, [changeState](Context*, const std::vector<Value>& args) -> Value {
         changeState(args, true);
@@ -328,8 +397,8 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
         changeState(args, false);
         return Value::undefined();
     }, true);
-    // Moving through the entries of this document (pushState, fragments).
-    // A step that leaves the document is the browser's (not wired yet).
+    // Moving through the entries of this document (pushState, fragments), and
+    // in the browser on to those of the frames and of the pages before and after
     defineMethod(history, "back", 0, [this](Context*, const std::vector<Value>&) -> Value {
         traverseHistory(-1);
         return Value::undefined();

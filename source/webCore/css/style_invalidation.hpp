@@ -65,8 +65,9 @@ public:
 
     /// Adds the features of a selector list ("a.b > c, d:hover")
     void addSelectorList(const std::string& selectorList);
-    /// Adds another set's features
-    void merge(const SelectorFeatures& other);
+    /// Adds another set's features. Without `places`, that some of them are
+    /// about the place among siblings is left out
+    void merge(const SelectorFeatures& other, bool places = true);
     void clear();
 
     uint8_t classPositions(const std::string& name) const { return lookup(classes_, name); }

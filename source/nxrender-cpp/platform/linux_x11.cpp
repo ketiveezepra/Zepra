@@ -273,8 +273,17 @@ public:
                 event.window.width = ev.xconfigure.width;
                 event.window.height = ev.xconfigure.height;
                 NXRender::dispatchEvent(event);
-            } else if (ev.type == FocusOut) {
-                keysDown_.reset();   // their releases go to another window
+            } else if (ev.type == FocusIn || ev.type == FocusOut) {
+                if (ev.type == FocusOut) keysDown_.reset();   // their releases go to another window
+                // Not while a menu or the window manager grabs the keyboard
+                // for a moment, nor for the pointer coming over the window
+                const int mode = ev.xfocus.mode, detail = ev.xfocus.detail;
+                if (ev.xfocus.window == window_ && mode != NotifyGrab && mode != NotifyUngrab &&
+                    detail != NotifyInferior && detail != NotifyPointer) {
+                    Event event;
+                    event.type = ev.type == FocusIn ? EventType::Focus : EventType::Blur;
+                    NXRender::dispatchEvent(event);
+                }
             } else if (ev.type == PropertyNotify) {
                 if (ev.xproperty.atom == netWmState_) readFullscreen();
             } else if (ev.type == MotionNotify) {

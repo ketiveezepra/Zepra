@@ -350,6 +350,42 @@ TEST(FrameSandboxAttribute, AFrameInsideASandboxGetsNoMoreThanThat) {
 }
 
 // ---------------------------------------------------------------------------
+// history of a frame, used by the page around it
+// ---------------------------------------------------------------------------
+
+TEST_F(Frames, TheHistoryOfAFrameIsAskedForItsOwnSteps) {
+    std::vector<std::string> told;
+    const std::map<FrameId, std::string> names = {{page, "page"}, {same, "kid"}};
+    for (const auto& entry : names) {
+        const std::string name = entry.second;
+        HistoryHost host;
+        host.commit = [&told, name](const HistoryRecord& record, bool push) {
+            told.push_back(name + (push ? " push " : " replace ") + record.url);
+        };
+        host.length = [] { return 3; };
+        host.traverse = [&told, name](int delta) { told.push_back(name + " " + std::to_string(delta)); };
+        host.scrollRestoration = [](bool) {};
+        tree.script(entry.first).setHistoryHost(host);
+    }
+    tree.script(same).fireLoadEvent();
+    EXPECT_EQ(eval("kid.history.pushState({ n: 1 }, '', 'next'); history.back(); kid.history.go(-2); kid.location.hash = 'x';"
+                   " [kid.history.length, kid.location.pathname].join()"), "3,/inner/next");
+    EXPECT_EQ(told, (std::vector<std::string>{"kid push https://a.test/inner/next", "page -1", "kid -2",
+                                              "kid push https://a.test/inner/next#x"}));
+    // A document that is gone tells nobody
+    told.clear();
+    eval("var old = kid.history;");
+    tree.remove(same);
+    eval("try { old.pushState(null, '', 'late'); old.back(); } catch (e) {}");
+    EXPECT_TRUE(told.empty());
+}
+
+TEST_F(Frames, AReloadIsTheFramesOwn) {
+    eval("kid.location.reload()");
+    EXPECT_EQ(tree.log, (std::vector<std::string>{"self " + std::to_string(same) + " https://a.test/inner/same"}));
+}
+
+// ---------------------------------------------------------------------------
 // Windows of one origin
 // ---------------------------------------------------------------------------
 
@@ -393,6 +429,17 @@ TEST_F(Frames, NodesMoveBetweenDocumentsOfOneOrigin) {
               "true,true,true,true,kept,");
     EXPECT_EQ(thrown("document.body.appendChild(kid.document)"), "HierarchyRequestError");
     EXPECT_EQ(thrown("document.adoptNode(kid.document)"), "NotSupportedError");
+}
+
+// dataset and style have no functions of the frame's: the page's script is
+// the one that runs while the record is made
+TEST_F(Frames, MutationRecordsAreOfTheObserversRealm) {
+    tree.eval(same, "var seen = []; new MutationObserver(function (records) { records.forEach(function (r) {"
+                    "  seen.push([r.attributeName, r instanceof MutationRecord, r.addedNodes instanceof Object, r.removedNodes instanceof Object]); });"
+                    "}).observe(document.body, { attributes: true });");
+    eval("kid.document.body.dataset.x = '1'; kid.document.body.style.color = 'red'; kid.document.body.setAttribute('title', 't');");
+    tree.pump();
+    EXPECT_EQ(tree.eval(same, "seen.join('|')"), "data-x,true,true,true|style,true,true,true|title,true,true,true");
 }
 
 TEST_F(Frames, AFrameKeepsItsNameAndTheParentCanReplaceProperties) {
@@ -853,6 +900,48 @@ TEST_F(Frames, PortsAndBuffersMoveToTheOtherFrame) {
          " w.postMessage({buf: new ArrayBuffer(1)}, {targetOrigin: '*', transfer: [c2.port2]}); c2.port1.postMessage(21);");
     tree.pump(40);
     EXPECT_EQ(eval("got"), "42");
+}
+
+TEST_F(Frames, APortOfAFrameGoesOnToAWorkerOfItsParent) {
+    // Runs the frames until the page has the answers it waits for
+    auto until = [&](const std::string& condition) {
+        for (int i = 0; i < 200 && eval(condition) != "true"; ++i) tree.pump(5);
+        return eval(condition) == "true";
+    };
+    tree.eval(cross, "var got = [], c = new MessageChannel(); c.port1.onmessage = function (e) { got.push(e.data); parent.postMessage('got', '*'); };"
+                     " c.port1.postMessage(1); parent.postMessage('port', '*', [c.port2]);");
+    eval("var answers = 0, worker = new Worker('data:text/javascript,' + encodeURIComponent('onmessage = function (e) { var p = e.ports[0];"
+         " p.onmessage = function (m) { p.postMessage(m.data * 2); }; };'));"
+         " addEventListener('message', function (e) { if (e.data === 'port') worker.postMessage(0, [e.ports[0]]); else answers++; });");
+    ASSERT_TRUE(until("answers === 1"));
+    tree.eval(cross, "c.port1.postMessage(2); c.port1.postMessage(3);");
+    ASSERT_TRUE(until("answers === 3"));
+    EXPECT_EQ(tree.eval(cross, "got.join()"), "2,4,6");
+    // The worker's port talks to nobody once the frame has gone
+    tree.eval(cross, "c.port1.postMessage(4);");
+    tree.remove(cross);
+    tree.pump(40);
+    EXPECT_EQ(eval("answers"), "3");
+}
+
+TEST_F(Frames, PortsOfADocumentThatIsGoneAreDead) {
+    eval("var got = [], c = new MessageChannel(), kidWindow = document.getElementById('same').contentWindow;"
+         " c.port1.onmessage = function (e) { got.push(e.data); };"
+         " var other = new kidWindow.MessageChannel();");   // the kid's, sent by this page
+    tree.eval(same, "window.onmessage = function (e) { var p = e.ports[0]; p.onmessage = function (m) { p.postMessage('kid ' + m.data); }; };");
+    eval("kidWindow.postMessage(0, '*', [c.port2]); c.port1.postMessage(1);");
+    tree.pump(40);
+    EXPECT_EQ(eval("got.join()"), "kid 1");
+    EXPECT_EQ(eval("other.port2.postMessage('through'); got.push(other.port1 instanceof MessagePort);"
+                   " var mine = structuredClone(other.port1, {transfer: [other.port1]});"
+                   " mine.onmessage = function (e) { got.push(e.data); }; mine instanceof MessagePort"), "true");
+    tree.pump(40);
+    EXPECT_EQ(eval("got.join()"), "kid 1,false,through");
+    eval("c.port1.postMessage(2);");
+    tree.load(same, "https://a.test/inner/next");
+    eval("c.port1.postMessage(3); other.port2.postMessage('dead'); c.port1.postMessage(4, [new MessageChannel().port1]);");
+    tree.pump(40);
+    EXPECT_EQ(eval("got.join()"), "kid 1,false,through");
 }
 
 // ---------------------------------------------------------------------------

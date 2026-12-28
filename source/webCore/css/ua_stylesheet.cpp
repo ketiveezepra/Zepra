@@ -442,6 +442,17 @@ summary {
     cursor: pointer;
 }
 
+/* What a closed one holds is not shown, whatever its own display is. Rules of
+   this sheet about the place among siblings need a part in the style pass
+   (StyleResolver::selectorFeatures), which has one for these. */
+details:not([open]) > :not(summary), details:not([open]) > summary ~ summary {
+    display: none !important;
+}
+
+:focus-visible {
+    outline: auto 1px #101010;
+}
+
 dialog {
     display: none;
     position: absolute;

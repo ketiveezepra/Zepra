@@ -283,6 +283,10 @@ TEST(DownloadNames, FromUrlSanitizedAndSuggested) {
     EXPECT_EQ(suggestedFilename("https://h.com/get?id=3", "", "application/pdf"), "get.pdf");
     EXPECT_EQ(suggestedFilename("https://h.com/", "", "application/octet-stream"), "download");
     EXPECT_EQ(suggestedFilename("https://h.com/x", "attachment; filename=\"/tmp/evil.sh\"", ""), "evil.sh");
+    // What a link's download attribute says comes before the URL, after the server
+    EXPECT_EQ(suggestedFilename("https://h.com/x", "", "text/plain", "a/b.txt"), "a_b.txt");
+    EXPECT_EQ(suggestedFilename("https://h.com/x", "attachment; filename=s.txt", "", "a.txt"), "s.txt");
+    EXPECT_EQ(suggestedFilename("data:text/csv,a/b", "", "text/csv"), "download" + extensionForMimeType("text/csv"));
 }
 
 TEST(DownloadNames, UniquePath) {
@@ -421,6 +425,27 @@ TEST(DownloadEngine, ServerWithoutRangesAndDispositionName) {
     EXPECT_EQ(info.filename, "greeting (1).txt");
     EXPECT_EQ(readAll(dir.file("greeting (1).txt")), "hello world");
     EXPECT_EQ(readAll(dir.file("greeting.txt")), "old");
+}
+
+// The name a link gives counts for its own origin's file, not for one of
+// another origin it was redirected to
+TEST(DownloadEngine, TheLinksNameIsForItsOwnOrigin) {
+    for (const auto& [landed, name] : std::vector<std::pair<std::string, std::string>>{
+             {"https://a.example/files/9", "invoice.pdf"}, {"https://b.example/account", "account"}}) {
+        TempDir dir;
+        auto server = std::make_shared<FakeServer>();
+        server->file = "data";
+        Downloads::Manager m;
+        m.setDownloadDir(dir.path.string());
+        m.setFetcher([server, landed = landed](const std::string& u, int64_t f, int64_t t) {
+            auto answer = (*server)(u, f, t);
+            answer.finalUrl = landed;
+            return answer;
+        });
+        m.start("https://a.example/out", "", "invoice.pdf");
+        ASSERT_TRUE(m.waitIdle(5000));
+        EXPECT_EQ(m.list()[0].filename, name) << landed;
+    }
 }
 
 TEST(DownloadEngine, FailureRemovesPartialFile) {
