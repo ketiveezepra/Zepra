@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 /**
  * @file dom.hpp
  * @brief Document Object Model implementation
@@ -46,6 +48,12 @@ void setStyleAttributeSelectorsInUse(bool used);
 /// False when no element was ever given `text` as its id or name (true may be
 /// a coincidence): scripts ask the window for names no element has all the time
 bool mayNameAnElement(const std::string& text);
+/// Another name the window may be asked for: one a frame's page gave itself
+void noteElementName(const std::string& text);
+class DOMDocument;
+/// False when no <iframe> or <frame> belongs to the document, in its tree or
+/// not (true may be wrong): most pages need not be looked through for them
+bool mayHaveFrameElements(const DOMDocument* document);
 bool styleAttributeSelectorsInUse();
 /// opacity, transform, transform-origin, translate, rotate, scale
 bool isPaintOnlyProperty(const std::string& property);
@@ -288,6 +296,10 @@ public:
         return it != attributes_.end() ? it->second : empty;
     }
     
+    /// How often `srcdoc`, or `src` without a `srcdoc`, was set, to the same
+    /// value too: each time an <iframe> navigates (HTML 4.8.5)
+    uint32_t sourceSets() const { return sourceSets_; }
+
     // ID/Class shortcuts
     std::string id() const { return getAttribute("id"); }
     void setId(const std::string& id) { setAttribute("id", id); }
@@ -441,6 +453,7 @@ private:
     std::unique_ptr<DOMShadowRoot> shadowRoot_;
     std::unique_ptr<DOMDocumentFragment> templateContent_;
     CustomElementState ceState_ = CustomElementState::Uncustomized;
+    uint32_t sourceSets_ = 0;
     bool svgNamespace_ = false;
     bool valueDirty_ = false;
     bool userEdited_ = false;
@@ -542,6 +555,10 @@ public:
     /// Quirks mode, chosen by the parser from the doctype (no doctype = quirks)
     bool quirksMode() const { return quirksMode_; }
     void setQuirksMode(bool quirks) { quirksMode_ = quirks; }
+    /// The document was parsed without scripting (sandboxed, DOMParser):
+    /// <noscript> holds elements, which are shown, instead of text
+    bool scriptingDisabled() const { return scriptingDisabled_; }
+    void setScriptingDisabled(bool disabled) { scriptingDisabled_ = disabled; }
     
     // Element creation
     std::unique_ptr<DOMElement> createElement(const std::string& tagName);
@@ -572,6 +589,7 @@ public:
 private:
     DOMElement* documentElement_ = nullptr;
     bool quirksMode_ = false;
+    bool scriptingDisabled_ = false;
 };
 
 

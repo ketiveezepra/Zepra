@@ -66,6 +66,7 @@ struct MouseEventInit {
     DOMElement* relatedTarget = nullptr; // mouseover/out/enter/leave: the other element
     bool bubbles = true;
     bool cancelable = true;
+    bool anywhere = false;              // also at an element that is in no document
     Zepra::Runtime::Object* dataTransfer = nullptr; // drag events: the event is a DragEvent carrying it
 };
 
@@ -119,6 +120,10 @@ public:
 
     /// The page's window object (filled in by ScriptContext)
     Zepra::Runtime::Object* window() const;
+    /// What scripts get as the window: the window itself, or the WindowProxy
+    /// of the frame it is shown in (frame_bindings.cpp)
+    Zepra::Runtime::Object* windowProxy() const { return windowProxy_ ? windowProxy_ : global_; }
+    void setWindowProxy(Zepra::Runtime::Object* proxy) { windowProxy_ = proxy; }
 
     /// Puts `document` on the global object and window
     void installDocument(DOMDocument* document);
@@ -185,6 +190,47 @@ public:
     void setCurrentScript(DOMElement* script) { currentScript_ = script; }
     /// The document's URL, which script.src resolves against
     void setDocumentUrlSource(std::function<std::string()> source) { documentUrlSource_ = std::move(source); }
+    /// The URL whose cookies document.cookie reads and sets (the document's
+    /// when there is none); it may throw a SecurityError
+    void setCookieUrlSource(std::function<std::string()> source) { cookieUrlSource_ = std::move(source); }
+    /// The URL SameSite cookies are judged by for a page with that cookie URL
+    /// (the same one when there is no source)
+    void setCookieInitiatorSource(std::function<std::string(const std::string& url)> source) {
+        cookieInitiatorSource_ = std::move(source);
+    }
+    /// document.referrer
+    void setReferrer(const std::string& referrer) { referrer_ = referrer; }
+
+    /// What the page's frames give its scripts (frame_bindings.cpp)
+    struct FrameHooks {
+        /// iframe.contentWindow and contentDocument (null where there is none)
+        std::function<Zepra::Runtime::Value(DOMElement* element)> window;
+        std::function<Zepra::Runtime::Value(DOMElement* element)> document;
+        /// window[index] and window[name]; false for no such frame
+        std::function<bool(uint32_t index, Zepra::Runtime::Value& out)> at;
+        std::function<bool(const std::string& name, Zepra::Runtime::Value& out)> named;
+        /// A script put an <iframe> or <frame> into the page's document
+        std::function<void(DOMElement* element)> inserted;
+        /// A script set the src of one that is in the document
+        std::function<void(DOMElement* element)> sourceSet;
+        /// Whether the browser has this page in place: its layout, and its
+        /// interactionState(). A script of another frame may call when not
+        std::function<bool()> placed;
+        /// Runs `work` with it in place; not at all when the page may not run
+        std::function<void(const std::function<void()>& work)> place;
+        /// A script gave an element of the page focus (it has it by now)
+        std::function<void(DOMElement* element)> focused;
+    };
+    /// Without hooks frames have no window or document here
+    void setFrameHooks(FrameHooks hooks);
+
+    /// The bindings that wrap the nodes of `node`'s document: those of the
+    /// page or frame it belongs to; null for a document of no page
+    static DOMBindings* bindingsOf(const DOMNode* node);
+    /// The page's document as scripts see it (null before installDocument)
+    Zepra::Runtime::Value documentObject();
+    /// Throws a DOMException of this realm
+    [[noreturn]] void raise(const std::string& name, const std::string& message) { throwDOMException(name, message); }
 
     /// The JS object of a node: made on first use, the same one afterwards
     Zepra::Runtime::Value wrap(DOMNode* node);
@@ -197,6 +243,11 @@ public:
     /// The same, with extra fields on the event (hashchange's oldURL/newURL)
     bool fireEvent(DOMNode* target, const std::string& type, bool bubbles, bool cancelable,
                    const std::vector<std::pair<std::string, Zepra::Runtime::Value>>& fields);
+    /// Fires the `message` event of window.postMessage at the window (HTML 9.3.3)
+    void fireMessageEvent(const Zepra::Runtime::Value& data, const Zepra::Runtime::Value& origin,
+                          const Zepra::Runtime::Value& source, const Zepra::Runtime::Value& ports);
+    /// The browser makes this event, not the page: isTrusted is true. Nothing for another object
+    static void markTrusted(Zepra::Runtime::Object* event);
     /// "Report an exception" (HTML 8.1.4.6): when the page listens for it,
     /// fires `error` (an ErrorEvent with message, filename, lineno, colno and
     /// error) at the window. True when the page handled it (preventDefault,
@@ -237,7 +288,28 @@ public:
     /// toggles before listeners run and back when one cancels; otherwise it
     /// gets input and change, a submit button submits its form, a reset
     /// button resets it, a <label> clicks its control. False when canceled.
-    bool click(DOMElement* target, double clientX, double clientY);
+    struct ClickRun {
+        bool anywhere = false;   ///< in: also an element that is in no document (element.click())
+        bool fired = false;      ///< out: a click event went out (none does at a disabled control)
+    };
+    bool click(DOMElement* target, double clientX, double clientY, ClickRun* run = nullptr);
+    /// A link to follow, as its attributes say
+    struct ClickedLink {
+        bool found = false;
+        std::string href, target;
+        bool download = false;
+    };
+    /// The <a> or <area> a click on `target` activates; null: none, or something in it takes the click
+    DOMElement* linkElementOf(DOMElement* target, bool bubbles = true) const;
+    /// Where it goes now; not `found` when it may not (of a document that is not shown)
+    ClickedLink linkOf(DOMElement* link) const;
+    /// Follows it (a script clicked: what the user clicks, the browser follows itself)
+    void followLink(DOMElement* link);
+    /// element.click()
+    void scriptClick(DOMElement* element);
+    void setLinkHandler(std::function<void(const std::string& href, const std::string& target, bool download)> handler) {
+        linkHandler_ = std::move(handler);
+    }
     /// Fires keydown, keypress or keyup at a connected element; false when canceled
     bool fireKeyboardEvent(DOMElement* target, const std::string& type, const KeyEventInit& key);
     /// Fires beforeinput (cancelable) or input at a connected element, with
@@ -295,6 +367,7 @@ private:
     friend class CustomElements;
     friend class NodeWrapper;
     friend class WrapperTable;
+    friend class WindowObject;
     using Args = std::vector<Zepra::Runtime::Value>;
     using Info = Zepra::Runtime::FunctionCallInfo;
 
@@ -332,15 +405,23 @@ private:
     std::string readyState_ = "loading";
     bool pageHidden_ = false;
     SubmitHandler submitHandler_;
+    std::function<void(const std::string&, const std::string&, bool)> linkHandler_;
     ScriptElementHook scriptHook_;
     DocumentStreamHooks streamHooks_;
     DOMElement* currentScript_ = nullptr;
     std::function<std::string()> documentUrlSource_;
+    std::function<std::string()> cookieUrlSource_;
+    std::function<std::string(const std::string&)> cookieInitiatorSource_;
+    std::string referrer_;
+    FrameHooks frameHooks_;
     /// The focused control's value when it got focus (or last committed);
     /// a different value when it loses focus fires change
     std::string valueAtFocus_;
 
     Zepra::Runtime::Object* global_ = nullptr;   // window
+    Zepra::Runtime::Object* windowProxy_ = nullptr;   // null: global_ itself
+    /// An event target as scripts get it
+    Zepra::Runtime::Value shown(Zepra::Runtime::Object* target) const;
     Zepra::Runtime::Object* eventTargetProto_ = nullptr;
     Zepra::Runtime::Object* nodeProto_ = nullptr;
     Zepra::Runtime::Object* elementProto_ = nullptr;
@@ -375,6 +456,7 @@ private:
     Zepra::Runtime::Object* inputEventProto_ = nullptr;
     Zepra::Runtime::Object* focusEventProto_ = nullptr;
     Zepra::Runtime::Object* submitEventProto_ = nullptr;
+    Zepra::Runtime::Object* messageEventProto_ = nullptr;
     Zepra::Runtime::Object* errorEventProto_ = nullptr;
     Zepra::Runtime::Object* promiseRejectionEventProto_ = nullptr;
     bool reportingError_ = false;   ///< an error or unhandledrejection event is being dispatched
@@ -450,6 +532,10 @@ private:
     NodeWrapper* wrapperOf(DOMNode* node);
     DOMNode* nodeArg(const Info& info, size_t index, const char* method, bool nullable);
     std::unique_ptr<DOMNode> take(DOMNode* node);
+    /// DOM "adopt": the tree at `node`, of another frame's document, becomes
+    /// this one's. The wrappers stay the same objects, looked after here from
+    /// now on, with this realm's prototypes
+    void adopt(DOMNode* node);
     /// The wrapper of a new node no tree holds; the wrapper keeps it
     Zepra::Runtime::Value own(std::unique_ptr<DOMNode> node);
     void park(std::unique_ptr<DOMNode> root);
@@ -460,6 +546,9 @@ private:
     void nodesInserted(DOMNode* parent, const std::vector<DOMNode*>& nodes);
     void scriptChildrenChanged(DOMNode* node);
     void scriptAttributeChanged(DOMElement* element, const std::string& name);
+    void frameSourceSet(DOMElement* element);
+    std::unordered_set<DOMElement*> clicking_;   // whose click() runs
+    Zepra::Runtime::Object* uiEventProto_ = nullptr;
     void imageSourceChanged(DOMElement* element);
     /// Loads an <img>'s source for scripts; `quiet`: without its events
     void loadImage(DOMElement* element, bool quiet);
@@ -473,6 +562,31 @@ private:
     std::function<double()> cssAnimationsClock_;
     ImageWaiter imageWaiter_;
     std::string documentUrl() const;
+    /// Runs `work` with this page's interactionState() in place. False when
+    /// the page may not run: `work` did not either
+    template <typename Work>
+    bool inPage(const Work& work) const {
+        if (!frameHooks_.placed || frameHooks_.placed()) {
+            work();
+            return true;
+        }
+        bool ran = false;
+        frameHooks_.place([&] {
+            ran = true;
+            work();
+        });
+        return ran;
+    }
+    /// Runs `work`, which matches `selector`, so that :hover, :active and
+    /// :focus are those of this page
+    template <typename Work>
+    void matching(const std::string& selector, const Work& work) const {
+        if (!selectorAsksInteraction(selector) || !inPage(work)) work();
+    }
+    static bool selectorAsksInteraction(const std::string& selector);
+    /// element.focus()
+    void focusByScript(DOMElement* element);
+    void moveFocus(DOMElement* element);
     std::vector<std::unique_ptr<DOMNode>> parseFragment(const std::string& html, DOMNode* context);
     void setText(DOMNode* node, const std::string& text);
     Zepra::Runtime::Value nodeList(const std::vector<DOMNode*>& nodes);

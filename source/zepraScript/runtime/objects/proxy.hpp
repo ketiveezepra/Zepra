@@ -56,7 +56,8 @@ class Proxy : public Object {
 public:
     Proxy(Object* target, Object* handler);
 
-    Object* target() const { return target_; }
+    /// What operations go to; for a redirecting proxy that depends on who asks
+    Object* target() const { return redirects_ ? destination() : target_; }
     Object* handlerObject() const { return handler_; }
 
     bool isRevoked() const { return revoked_; }
@@ -75,6 +76,12 @@ public:
     // for the page's own live objects (dataset, style), which only answer
     // get/set themselves
     static Proxy* from(Object* object);
+    // What a redirecting proxy stands for now, else the object itself: for
+    // native code that needs the object behind (an event target, ...)
+    static Object* behind(Object* object) {
+        auto* proxy = object && object->objectType() == ObjectType::Proxy ? dynamic_cast<Proxy*>(object) : nullptr;
+        return proxy && proxy->redirects_ ? proxy->destination() : object;
+    }
     static Value getThrough(Object* object, const std::string& key, const Value& receiver);
     static bool setThrough(Object* object, const std::string& key, const Value& value, const Value& receiver);
     bool set(uint32_t index, Value value) override { return set(std::to_string(index), value); }
@@ -104,6 +111,19 @@ public:
     static Object* create(Object* target, Object* handler);
     static std::pair<Object*, std::function<void()>> createRevocable(Object* target, Object* handler);
 
+protected:
+    /**
+     * @brief A proxy without a handler that sends every operation to
+     * destination(), with itself as the receiver
+     *
+     * For host objects that keep their identity while what they stand for
+     * changes (the WindowProxy of a frame). As HTML has it for those, the
+     * prototype cannot be set and the object is always extensible.
+     */
+    Proxy() : Proxy(nullptr, nullptr) { redirects_ = true; }
+    /// Called for each operation, never null; may throw a JSError
+    virtual Object* destination() const { return target_; }
+
 private:
     // The handler's trap `name`, or null; TypeError once revoked
     Function* trap(const std::string& name) const;
@@ -113,6 +133,7 @@ private:
     Object* target_;
     Object* handler_;
     bool revoked_ = false;
+    bool redirects_ = false;
 
 public:
     // Every cell and value this object holds (the GC traces through it)

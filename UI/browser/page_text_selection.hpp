@@ -36,9 +36,8 @@ static const std::vector<SEL::Run>& selRuns() {
         // Painting leaves out what is off screen, so those boxes still have
         // the place they had when last seen, or none
         PageFrame frame = pageFrame();
-        Tab* tab = activeTab();
-        ZepraBrowser::placeBoxes(*g_layoutRoot, g_pageView.x + frame.originX, g_pageView.y + frame.originY,
-                                 tab ? tab->scrollY : 0);
+        ZepraBrowser::placeBoxes(*g_layoutRoot, pageOriginX() + frame.originX, pageOriginY() + frame.originY,
+                                 pageScrollY());
         g_selRunsCache = SEL::collectRuns(*g_layoutRoot, selWidth());
         g_selRunsStale = false;
     }

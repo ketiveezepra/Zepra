@@ -31,6 +31,7 @@
 #include "runtime/execution/js_error.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
+#include "runtime/objects/proxy.hpp"
 #include "runtime/objects/value.hpp"
 
 #include <algorithm>
@@ -70,6 +71,7 @@ static bool signalAborted(VM* vm, const Value& signal) {
 /// window, nodes and `new EventTarget()`: an object with event listeners
 class EventTargetObject : public Object {
 public:
+    EventTargetObject() : Object(ObjectType::Host) {}
     std::vector<std::shared_ptr<Listener>> listeners;
 
     // Every cell and value this object holds (the GC traces through it)
@@ -101,6 +103,7 @@ class NodeWrapper final : public EventTargetObject, public NodeBinding {
 public:
     explicit NodeWrapper(DOMNode* n) : node(n) {}
     void nodeDestroyed() override {
+        if (bindings && node == bindings->document_) bindings->document_ = nullptr;
         if (bindings && bindings->canvases_) bindings->canvases_->forget(node);
         node = nullptr;
     }
@@ -212,6 +215,30 @@ public:
     }
 };
 
+/// The window. Its child frames, by index and by name, and the elements it
+/// names answer to the scripts of other frames too, which have no part in
+/// this realm's own name lookup
+class WindowObject final : public EventTargetObject {
+public:
+    explicit WindowObject(DOMBindings* b) : bindings(b) {}
+    DOMBindings* bindings;   // null once they are gone
+
+    using Object::get;
+    using Object::has;
+    Value get(uint32_t index) const override {
+        Value frame;
+        if (bindings && bindings->frameHooks_.at && bindings->frameHooks_.at(index, frame)) return frame;
+        return Object::get(index);
+    }
+    bool has(uint32_t index) const override {
+        Value frame;
+        return (bindings && bindings->frameHooks_.at && bindings->frameHooks_.at(index, frame)) || Object::has(index);
+    }
+    bool namedProperty(const std::string& name, Value& out) const override {
+        return bindings && VM::current() != bindings->vm_ && bindings->namedGlobal(name, out);
+    }
+};
+
 class EventObject final : public Object {
 public:
     std::string type;
@@ -312,10 +339,10 @@ std::string argString(const FunctionCallInfo& info, size_t index) {
     return info.argument(index).toString();
 }
 
-/// document.cookie on the page `url`: no HttpOnly cookies, in or out
-Zepra::Networking::CookieContext scriptCookies(const std::string& url) {
+/// document.cookie for the page `initiator`: no HttpOnly cookies, in or out
+Zepra::Networking::CookieContext scriptCookies(const std::string& initiator) {
     Zepra::Networking::CookieContext context;
-    context.initiator = url;
+    context.initiator = initiator;
     context.script = true;
     return context;
 }
@@ -332,11 +359,9 @@ size_t unsignedLong(const Value& value) {
 
 bool isFunction(const Value& v) { return v.isObject() && v.asObject()->isFunction(); }
 
-/// Throws a DOMException-like error: an Error whose name is `name`
+/// Throws a DOMException (the realm's own, else an Error with that name)
 [[noreturn]] void throwDOMError(VM* vm, const std::string& name, const std::string& message) {
-    Value error = vm->newError("Error", message);
-    if (error.isObject()) error.asObject()->set("name", str(name));
-    throw ThrownException(error);
+    throw ThrownException(vm->newDomException(name, message));
 }
 
 [[noreturn]] void illegalInvocation(const char* name) {
@@ -348,6 +373,11 @@ NodeWrapper* thisWrapper(const FunctionCallInfo& info, const char* name) {
     auto* w = t.isObject() ? dynamic_cast<NodeWrapper*>(t.asObject()) : nullptr;
     if (!w) illegalInvocation(name);
     return w;
+}
+
+bool hasPrototype(const Object* object, const Object* wanted) {
+    for (const Object* p = object->prototype(); p; p = p->prototype()) if (p == wanted) return true;
+    return false;
 }
 
 /// A method or accessor of nodes of type T: `this` must wrap such a node.
@@ -415,6 +445,17 @@ bool isScriptElement(const DOMNode* node) {
 void collectScripts(DOMNode* node, std::vector<DOMElement*>& out) {
     if (isScriptElement(node)) out.push_back(static_cast<DOMElement*>(node));
     for (const auto& c : node->childNodes()) collectScripts(c.get(), out);
+}
+
+// The <iframe> and <frame> elements of a subtree (`node` included), in tree order
+void collectFrames(DOMNode* node, std::vector<DOMElement*>& out) {
+    if (node->nodeType() == NodeType::Element) {
+        const std::string& tag = static_cast<DOMElement*>(node)->tagName();
+        if ((tag.size() == 6 || tag.size() == 5) && (lower(tag) == "iframe" || lower(tag) == "frame")) {
+            out.push_back(static_cast<DOMElement*>(node));
+        }
+    }
+    for (const auto& c : node->childNodes()) collectFrames(c.get(), out);
 }
 
 void collectImages(DOMNode* node, std::vector<DOMElement*>& out) {
@@ -945,12 +986,12 @@ TokenListObject* thisTokenList(const FunctionCallInfo& info, const char* name) {
 
 void checkToken(const std::string& token, const char* method) {
     if (token.empty()) {
-        throw JSError("SyntaxError", std::string("Failed to execute '") + method +
+        VM::throwDomException("SyntaxError", std::string("Failed to execute '") + method +
                       "' on 'DOMTokenList': The token provided must not be empty.");
     }
     for (char c : token) {
         if (std::isspace(static_cast<unsigned char>(c))) {
-            throw JSError("SyntaxError", std::string("Failed to execute '") + method + "' on 'DOMTokenList': The token provided ('" +
+            VM::throwDomException("SyntaxError", std::string("Failed to execute '") + method + "' on 'DOMTokenList': The token provided ('" +
                           token + "') contains HTML space characters, which are not valid in tokens.");
         }
     }
@@ -998,6 +1039,7 @@ constexpr TagInterface kTagInterfaces[] = {
     {"data", "HTMLDataElement"}, {"datalist", "HTMLDataListElement"}, {"details", "HTMLDetailsElement"},
     {"dialog", "HTMLDialogElement"}, {"div", "HTMLDivElement"}, {"dl", "HTMLDListElement"},
     {"embed", "HTMLEmbedElement"}, {"fieldset", "HTMLFieldSetElement"}, {"form", "HTMLFormElement"},
+    {"frame", "HTMLFrameElement"}, {"frameset", "HTMLFrameSetElement"},
     {"h1", "HTMLHeadingElement"}, {"h2", "HTMLHeadingElement"}, {"h3", "HTMLHeadingElement"},
     {"h4", "HTMLHeadingElement"}, {"h5", "HTMLHeadingElement"}, {"h6", "HTMLHeadingElement"},
     {"head", "HTMLHeadElement"}, {"hr", "HTMLHRElement"}, {"html", "HTMLHtmlElement"},
@@ -1020,6 +1062,34 @@ constexpr TagInterface kTagInterfaces[] = {
 }  // namespace
 
 // ============================================================================
+// Whose document is whose
+// ============================================================================
+
+namespace {
+
+// The documents of the thread's pages and frames, by address
+std::unordered_map<const DOMNode*, DOMBindings*>& documentOwners() {
+    static thread_local std::unordered_map<const DOMNode*, DOMBindings*> owners;
+    return owners;
+}
+
+void forgetDocumentsOf(const DOMBindings* bindings) {
+    auto& owners = documentOwners();
+    for (auto it = owners.begin(); it != owners.end();) it = it->second == bindings ? owners.erase(it) : std::next(it);
+}
+
+}  // namespace
+
+DOMBindings* DOMBindings::bindingsOf(const DOMNode* node) {
+    if (!node) return nullptr;
+    if (const NodeBinding* bound = node->binding()) return static_cast<const NodeWrapper*>(bound)->bindings;
+    const auto& owners = documentOwners();
+    auto found = owners.find(node->nodeType() == NodeType::Document ? node : node->ownerDocument());
+    if (found == owners.end()) found = owners.find(shadowIncludingRoot(node));
+    return found == owners.end() ? nullptr : found->second;
+}
+
+// ============================================================================
 // Setup
 // ============================================================================
 
@@ -1027,7 +1097,7 @@ DOMBindings::DOMBindings(VM* vm, ErrorReporter reportError) : vm_(vm), reportErr
     installEventTarget();
     // The window is an event target of its own kind
     Object* windowProto = makeInterface("Window", eventTargetProto_);
-    auto* window = new EventTargetObject();
+    auto* window = new WindowObject(this);
     window->setPrototype(windowProto);
     global_ = window;
     // makeInterface put Window and EventTarget on the global object only
@@ -1067,6 +1137,8 @@ DOMBindings::DOMBindings(VM* vm, ErrorReporter reportError) : vm_(vm), reportErr
 
 DOMBindings::~DOMBindings() {
     vm_->setNamedGlobals(nullptr);
+    if (auto* window = dynamic_cast<WindowObject*>(global_)) window->bindings = nullptr;
+    forgetDocumentsOf(this);
     // No more records or reactions once the page's scripts are gone (the
     // custom elements sink passes records on to the observers: it goes first)
     customElements_.reset();
@@ -1091,13 +1163,15 @@ Object* DOMBindings::window() const { return global_; }
 
 void DOMBindings::traceRoots(Tracer& tracer) const {
     tracer.cell(global_);
+    tracer.cell(windowProxy_);
     for (const Object* proto : {eventTargetProto_, nodeProto_, elementProto_, htmlElementProto_,
                                 characterDataProto_, textProto_, commentProto_, documentProto_,
                                 htmlDocumentProto_, fragmentProto_, shadowRootProto_, svgElementProto_,
-                                tokenListProto_, eventProto_, mouseEventProto_, dragEventProto_,
+                                tokenListProto_, eventProto_, uiEventProto_, mouseEventProto_, dragEventProto_,
                                 pointerEventProto_, wheelEventProto_, touchEventProto_,
                                 styleDeclarationProto_, domRectProto_, matrixProto_, pointProto_, keyboardEventProto_, inputEventProto_,
-                                focusEventProto_, submitEventProto_, errorEventProto_, promiseRejectionEventProto_,
+                                focusEventProto_, submitEventProto_, messageEventProto_, errorEventProto_,
+                                promiseRejectionEventProto_,
                                 listItemFn_, listNamedItemFn_,
                                 attrNamedItemFn_, allCollection_, mediaQueryListEventProto_}) {
         tracer.cell(proto);
@@ -1162,7 +1236,8 @@ void DOMBindings::installEventTarget() {
 
     auto thisTarget = [](const FunctionCallInfo& info, const char* name) {
         Value t = info.thisValue();
-        auto* target = t.isObject() ? dynamic_cast<EventTargetObject*>(t.asObject()) : nullptr;
+        // (a WindowProxy stands for its window)
+        auto* target = t.isObject() ? dynamic_cast<EventTargetObject*>(Zepra::Runtime::Proxy::behind(t.asObject())) : nullptr;
         if (!target) illegalInvocation(name);
         return target;
     };
@@ -1230,7 +1305,15 @@ void DOMBindings::installEventTarget() {
             throw JSError("TypeError", "Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
         }
         event->trusted = false;
-        return Value::boolean(dispatch(target, event));
+        // A made-up click follows a link too (DOM "legacy activation behavior")
+        DOMElement* link = nullptr;
+        if (event->type == "click" && hasPrototype(event, mouseEventProto_)) {
+            if (auto* w = dynamic_cast<NodeWrapper*>(static_cast<Object*>(target)); w && w->node)
+                link = linkElementOf(asElement(w->node), event->bubbles);
+        }
+        const bool notCanceled = dispatch(target, event);
+        if (notCanceled) followLink(link);
+        return Value::boolean(notCanceled);
     });
 }
 
@@ -1438,12 +1521,15 @@ void DOMBindings::installNode() {
         }));
         method(proto, "querySelector", 1, on<DOMNode>("querySelector", [this](DOMNode& n, const Info& info) {
             const std::string selector = readSelector(info, "querySelector", n);
-            auto found = selectDescendants(&n, selector, true);
+            std::vector<DOMElement*> found;
+            matching(selector, [&] { found = selectDescendants(&n, selector, true); });
             return found.empty() ? Value::null() : wrap(found.front());
         }));
         method(proto, "querySelectorAll", 1, on<DOMNode>("querySelectorAll", [this](DOMNode& n, const Info& info) {
             const std::string selector = readSelector(info, "querySelectorAll", n);
-            return elementList(selectDescendants(&n, selector));
+            std::vector<DOMElement*> found;
+            matching(selector, [&] { found = selectDescendants(&n, selector); });
+            return elementList(found);
         }));
         method(proto, "getElementsByTagName", 1, on<DOMNode>("getElementsByTagName", [this](DOMNode& n, const Info& info) {
             std::vector<DOMElement*> found;
@@ -1658,12 +1744,13 @@ void DOMBindings::installElement() {
         return str(svgInterfaceOf(&e) ? "http://www.w3.org/2000/svg" : "http://www.w3.org/1999/xhtml");
     }));
     // Reflected string attributes: element.id = "x" sets id="x"
-    auto reflect = [](Object* proto, const char* property, const char* attribute) {
+    auto reflect = [this](Object* proto, const char* property, const char* attribute) {
         std::string attr = attribute;
         accessor(proto, property,
             on<DOMElement>(property, [attr](DOMElement& e, const Info&) { return str(e.getAttribute(attr)); }),
-            on<DOMElement>(property, [attr](DOMElement& e, const Info& info) {
+            on<DOMElement>(property, [this, attr](DOMElement& e, const Info& info) {
                 e.setAttribute(attr, info.argument(0).toString());
+                if (attr == "src") frameSourceSet(&e);
                 return Value::undefined();
             }));
     };
@@ -1834,15 +1921,21 @@ void DOMBindings::installElement() {
     }));
 
     method(p, "matches", 1, on<DOMElement>("matches", [this](DOMElement& e, const Info& info) {
-        return Value::boolean(selectorMatches(&e, readSelector(info, "matches", e)));
+        const std::string selector = readSelector(info, "matches", e);
+        bool matches = false;
+        matching(selector, [&] { matches = selectorMatches(&e, selector); });
+        return Value::boolean(matches);
     }));
     defineHidden(p, "webkitMatchesSelector", p->get("matches"));
     method(p, "closest", 1, on<DOMElement>("closest", [this](DOMElement& e, const Info& info) {
         const std::string selector = readSelector(info, "closest", e);
-        for (DOMNode* n = &e; n; n = n->parentNode()) {
-            if (DOMElement* el = asElement(n); el && selectorMatches(el, selector)) return wrap(el);
-        }
-        return Value::null();
+        DOMElement* found = nullptr;
+        matching(selector, [&] {
+            for (DOMNode* n = &e; n && !found; n = n->parentNode()) {
+                if (DOMElement* el = asElement(n); el && selectorMatches(el, selector)) found = el;
+            }
+        });
+        return wrap(found);
     }));
 
     // ChildNode members
@@ -2014,11 +2107,11 @@ void DOMBindings::installElement() {
     }));
 
     method(h, "click", 0, on<DOMElement>("click", [this](DOMElement& e, const Info&) {
-        click(&e, 0, 0);
+        scriptClick(&e);
         return Value::undefined();
     }));
     method(h, "focus", 0, on<DOMElement>("focus", [this](DOMElement& e, const Info&) {
-        setFocus(&e);
+        focusByScript(&e);
         return Value::undefined();
     }));
     method(h, "blur", 0, on<DOMElement>("blur", [this](DOMElement& e, const Info&) {
@@ -2105,7 +2198,7 @@ void DOMBindings::installElement() {
     struct Reflected { const char* property; const char* attribute; std::initializer_list<const char*> interfaces; };
     const Reflected strings[] = {
         {"href", "href", {"HTMLAnchorElement", "HTMLAreaElement", "HTMLLinkElement", "HTMLBaseElement"}},
-        {"src", "src", {"HTMLImageElement", "HTMLScriptElement", "HTMLIFrameElement", "HTMLEmbedElement",
+        {"src", "src", {"HTMLImageElement", "HTMLScriptElement", "HTMLIFrameElement", "HTMLFrameElement", "HTMLEmbedElement",
                         "HTMLInputElement", "HTMLSourceElement", "HTMLTrackElement", "HTMLMediaElement"}},
         {"alt", "alt", {"HTMLImageElement", "HTMLAreaElement", "HTMLInputElement"}},
         {"srcset", "srcset", {"HTMLImageElement", "HTMLSourceElement"}},
@@ -2115,7 +2208,7 @@ void DOMBindings::installElement() {
                           "HTMLInputElement", "HTMLEmbedElement", "HTMLObjectElement", "HTMLSourceElement",
                           "HTMLOListElement", "HTMLStyleElement"}},
         {"name", "name", {"HTMLAnchorElement", "HTMLButtonElement", "HTMLFieldSetElement", "HTMLFormElement",
-                          "HTMLIFrameElement", "HTMLImageElement", "HTMLInputElement", "HTMLMapElement",
+                          "HTMLIFrameElement", "HTMLFrameElement", "HTMLImageElement", "HTMLInputElement", "HTMLMapElement",
                           "HTMLMetaElement", "HTMLObjectElement", "HTMLOutputElement", "HTMLSelectElement",
                           "HTMLSlotElement", "HTMLTextAreaElement", "HTMLEmbedElement"}},
         {"placeholder", "placeholder", {"HTMLInputElement", "HTMLTextAreaElement"}},
@@ -2134,6 +2227,12 @@ void DOMBindings::installElement() {
         {"step", "step", {"HTMLInputElement"}},
         {"label", "label", {"HTMLOptionElement", "HTMLOptGroupElement", "HTMLTrackElement"}},
         {"download", "download", {"HTMLAnchorElement", "HTMLAreaElement"}},
+        {"srcdoc", "srcdoc", {"HTMLIFrameElement"}},
+        {"allow", "allow", {"HTMLIFrameElement"}},
+        {"width", "width", {"HTMLIFrameElement"}},
+        {"height", "height", {"HTMLIFrameElement"}},
+        {"scrolling", "scrolling", {"HTMLIFrameElement", "HTMLFrameElement"}},
+        {"frameBorder", "frameborder", {"HTMLIFrameElement", "HTMLFrameElement"}},
     };
     for (const auto& r : strings) {
         for (Object* proto : protosOf(r.interfaces)) reflect(proto, r.property, r.attribute);
@@ -2168,6 +2267,11 @@ void DOMBindings::installElement() {
                "text", "text");
     enumerated("HTMLButtonElement", "type", "type", {"submit", "reset", "button"}, "submit", "submit");
     enumerated("HTMLFormElement", "method", "method", {"get", "post", "dialog"}, "get", "get");
+    enumerated("HTMLIFrameElement", "loading", "loading", {"lazy", "eager"}, "eager", "eager");
+    enumerated("HTMLIFrameElement", "referrerPolicy", "referrerpolicy",
+               {"no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin",
+                "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"},
+               "", "");
     for (Object* proto : protosOf({"HTMLTextAreaElement"})) {
         accessor(proto, "type", on<DOMElement>("type", [](DOMElement&, const Info&) { return str("textarea"); }));
     }
@@ -2187,6 +2291,7 @@ void DOMBindings::installElement() {
         {"loop", "loop", {"HTMLMediaElement"}},
         {"muted", "muted", {"HTMLMediaElement"}},
         {"autoplay", "autoplay", {"HTMLMediaElement"}},
+        {"allowFullscreen", "allowfullscreen", {"HTMLIFrameElement"}},
     };
     for (const auto& r : booleans) {
         for (Object* proto : protosOf(r.interfaces)) reflectBool(proto, r.property, r.attribute);
@@ -2561,7 +2666,7 @@ void DOMBindings::installGeometry() {
     }));
     // client*: the padding box (no scrollbars here); the viewport for <html>
     accessor(p, "clientWidth", on<DOMElement>("clientWidth", [this](DOMElement& e, const Info&) {
-        if (isScrollingElement(&e)) return Value::number(roundPx(geometry_ ? geometry_->viewportWidth() : 0));
+        if (isScrollingElement(&e)) return Value::number(roundPx(geometry_ ? geometry_->viewportWidth() - geometry_->scrollbarWidth() : 0));
         ElementGeometry g = geometryOf(&e);
         if (!g.hasBox || g.inlineBox) return Value::number(0);
         return Value::number(roundPx(std::max(0.0, g.rects[0].width - g.borderLeft - g.borderRight)));
@@ -2999,8 +3104,13 @@ void DOMBindings::installDocumentInterface() {
     };
     accessor(p, "URL", on<DOMDocument>("URL", [pageUrl](DOMDocument&, const Info&) { return str(pageUrl()); }));
     accessor(p, "documentURI", on<DOMDocument>("documentURI", [pageUrl](DOMDocument&, const Info&) { return str(pageUrl()); }));
-    accessor(p, "defaultView", on<DOMDocument>("defaultView", [this](DOMDocument&, const Info&) {
-        return Value::object(global_);
+    accessor(p, "referrer", on<DOMDocument>("referrer", [this](DOMDocument& d, const Info&) {
+        return str(&d == document_ ? referrer_ : std::string());
+    }));
+    accessor(p, "defaultView", on<DOMDocument>("defaultView", [this](DOMDocument& d, const Info&) {
+        // (with frames, a document that no window shows has none)
+        if (frameHooks_.window && &d != document_) return Value::null();
+        return Value::object(windowProxy());
     }));
     accessor(p, "location", on<DOMDocument>("location", [this](DOMDocument&, const Info&) {
         return vm_->getMember(Value::object(global_), "location");
@@ -3139,7 +3249,11 @@ void DOMBindings::installDocumentInterface() {
         if (asShadowRoot(node)) {
             throwDOMException("HierarchyRequestError", "Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.");
         }
-        if (DOMNode* parent = node->parentNode()) wrapperOf(node)->owned = parent->removeChild(node);
+        if (DOMNode* parent = node->parentNode()) {
+            std::unique_ptr<DOMNode> removed = parent->removeChild(node);
+            wrapperOf(node)->owned = std::move(removed);
+        }
+        if (bindingsOf(node) != this) adopt(node);
         return info.argument(0);
     }));
     auto own = [this](std::unique_ptr<DOMNode> node) -> Value {
@@ -3204,12 +3318,16 @@ void DOMBindings::installDocumentInterface() {
     // may set is the jar's decision (RFC 6265bis). Only http(s) pages have any.
     accessor(p, "cookie",
         on<DOMDocument>("cookie", [this](DOMDocument&, const Info&) {
-            const std::string url = documentUrl();
-            return str(Zepra::Networking::getCookieManager().getCookiesForUrl(url, scriptCookies(url)));
+            const std::string url = cookieUrlSource_ ? cookieUrlSource_() : documentUrl();
+            if (url.empty()) return str("");
+            const std::string initiator = cookieInitiatorSource_ ? cookieInitiatorSource_(url) : url;
+            return str(Zepra::Networking::getCookieManager().getCookiesForUrl(url, scriptCookies(initiator)));
         }),
         on<DOMDocument>("cookie", [this](DOMDocument&, const Info& info) {
-            const std::string url = documentUrl();
-            Zepra::Networking::getCookieManager().setCookie(argString(info, 0), url, scriptCookies(url));
+            const std::string url = cookieUrlSource_ ? cookieUrlSource_() : documentUrl();
+            if (url.empty()) return Value::undefined();
+            const std::string initiator = cookieInitiatorSource_ ? cookieInitiatorSource_(url) : url;
+            Zepra::Networking::getCookieManager().setCookie(argString(info, 0), url, scriptCookies(initiator));
             return Value::undefined();
         }));
     method(p, "getElementsByName", 1, on<DOMDocument>("getElementsByName", [this](DOMDocument& d, const Info& info) {
@@ -3224,6 +3342,7 @@ void DOMBindings::installDocumentInterface() {
 void DOMBindings::installDocument(DOMDocument* document) {
     document_ = document;
     if (!document_) return;
+    documentOwners()[document_] = this;
     document_->setMutationSink(customElements_->sink(mutationObservers_.get()));
     Value doc = wrap(document_);
     vm_->setGlobal("document", doc);
@@ -3806,7 +3925,7 @@ void DOMBindings::installEvents() {
         const DOMNode* viewer = asking ? asking->node : nullptr;
         for (size_t i = 0; i < e->path.size(); i++) {
             auto* w = dynamic_cast<NodeWrapper*>(e->path[i]);
-            if (!w || !w->node || !closedTreeHides(w->node, viewer)) list->push(Value::object(e->path[i]));
+            if (!w || !w->node || !closedTreeHides(w->node, viewer)) list->push(shown(e->path[i]));
             // The path holds only nodes that can have listeners: the others
             // up to the next of them (or the end) belong in the answer
             if (!w || !w->node) continue;
@@ -3858,6 +3977,7 @@ void DOMBindings::installEvents() {
         return Value::undefined();
     });
     Object* ui = eventInterface("UIEvent", eventProto_);
+    uiEventProto_ = ui;
     mouseEventProto_ = eventInterface("MouseEvent", ui);
     // offsetX and offsetY: the position from the target's padding edge (CSSOM
     // View §8), worked out when a script asks. In an SVG image it is from the
@@ -3927,7 +4047,7 @@ void DOMBindings::installEvents() {
     promiseRejectionEventProto_ = eventInterface("PromiseRejectionEvent", eventProto_);
     eventInterface("HashChangeEvent", eventProto_);
     eventInterface("PopStateEvent", eventProto_);
-    eventInterface("MessageEvent", eventProto_);
+    messageEventProto_ = eventInterface("MessageEvent", eventProto_);
     eventInterface("AnimationEvent", eventProto_);
     eventInterface("TransitionEvent", eventProto_);
     submitEventProto_ = eventInterface("SubmitEvent", eventProto_);
@@ -3978,6 +4098,7 @@ EventObject* DOMBindings::newEvent(Object* proto, const std::string& type, const
         for (const char* k : {"altKey", "ctrlKey", "shiftKey", "metaKey"}) e->set(k, Value::boolean(false));
         e->set("relatedTarget", Value::null());
     }
+    if (proto == uiEventProto_ || proto->prototype() == uiEventProto_ || mouseFamily) e->set("view", Value::null());
     if (proto == pointerEventProto_) {
         for (const char* k : {"pointerId", "pressure", "tangentialPressure", "tiltX", "tiltY", "twist"}) e->set(k, Value::number(0));
         for (const char* k : {"width", "height"}) e->set(k, Value::number(1));
@@ -4215,8 +4336,12 @@ void DOMBindings::installMediaQueries() {
     accessor(proto, "media", [thisList](const FunctionCallInfo& info) -> Value {
         return str(thisList(info, "media")->list->mediaText());
     });
-    accessor(proto, "matches", [thisList](const FunctionCallInfo& info) -> Value {
-        return Value::boolean(thisList(info, "matches")->list->matches());
+    // (another frame's script may ask: the viewport is this page's)
+    accessor(proto, "matches", [this, thisList](const FunctionCallInfo& info) -> Value {
+        MediaQueryListObject* list = thisList(info, "matches");
+        bool matches = list->reportedMatches;
+        inPage([&] { matches = list->list->matches(); });
+        return Value::boolean(matches);
     });
     // The legacy addListener/removeListener: addEventListener('change', ...)
     auto forward = [this, thisList](const char* legacy, const char* method) {
@@ -4249,7 +4374,7 @@ void DOMBindings::installMediaQueries() {
         auto* list = new MediaQueryListObject();
         list->setPrototype(proto);
         list->list = MediaQueryList::parse(info.argument(0).toString());
-        list->reportedMatches = list->list->matches();
+        inPage([&] { list->reportedMatches = list->list->matches(); });
         mediaQueryLists_.push_back(list);
         holdsWeakly(list);
         return Value::object(list);
@@ -4845,6 +4970,7 @@ void DOMBindings::installTraversal() {
     implementation->setPrototype(implProto);
     method(implProto, "createHTMLDocument", 0, [this](const Info& info) -> Value {
         auto doc = std::make_unique<DOMDocument>();
+        doc->setScriptingDisabled(true);   // (it has no browsing context)
         auto html = doc->createElement("html");
         DOMElement* htmlEl = html.get();
         doc->appendChild(std::move(html));
@@ -4856,6 +4982,7 @@ void DOMBindings::installTraversal() {
         }
         htmlEl->appendChild(doc->createElement("body"));
         DOMDocument* raw = doc.get();
+        documentOwners()[raw] = this;
         extraDocuments_.push_back(std::move(doc));
         return wrap(raw);
     });
@@ -4870,6 +4997,7 @@ void DOMBindings::installTraversal() {
             // elements with SVG's names, "/>" closes them. Markup without a
             // root element gives the <parsererror> document.
             doc = std::make_unique<DOMDocument>();
+            doc->setScriptingDisabled(true);
             std::unique_ptr<DOMNode> root;
             for (auto& node : parser.parseFragmentNodes(argString(info, 0), "svg", true)) {
                 if (node->nodeType() == NodeType::Element) { root = std::move(node); break; }
@@ -4891,6 +5019,7 @@ void DOMBindings::installTraversal() {
         collectScripts(doc.get(), scripts);
         for (DOMElement* script : scripts) script->setScriptAlreadyStarted(true);
         DOMDocument* raw = doc.get();
+        documentOwners()[raw] = this;
         extraDocuments_.push_back(std::move(doc));
         return wrap(raw);
     });
@@ -5059,8 +5188,12 @@ size_t DOMBindings::mutationObserverCount() const { return mutationObservers_ ? 
 
 Value DOMBindings::wrap(DOMNode* node) {
     if (!node) return Value::null();
-    // The page's bindings are the only ones that bind nodes
+    // One wrapper per node, whichever frame's script asks: its document's
+    // bindings make it
     if (NodeBinding* bound = node->binding()) return Value::object(static_cast<NodeWrapper*>(bound));
+    if (node->ownerDocument() != document_ || !document_) {
+        if (DOMBindings* home = bindingsOf(node); home && home != this) return home->wrap(node);
+    }
     // Alive while its node is (traceRoots) or JS holds it
     auto* w = new NodeWrapper(node);
     w->bindings = this;
@@ -5145,7 +5278,60 @@ void DOMBindings::removeAllChildren(DOMNode* parent) {
     while (DOMNode* last = parent->lastChild()) park(parent->removeChild(last));
 }
 
+Value DOMBindings::documentObject() { return wrap(document_); }
+
+void DOMBindings::adopt(DOMNode* node) {
+    if (node->nodeType() == NodeType::Document || !document_) {
+        throwDOMException("NotSupportedError", "The node may not be moved to this document.");
+    }
+    node->setOwnerDocument(document_);
+    if (auto* w = static_cast<NodeWrapper*>(node->binding()); w && w->bindings != this) {
+        if (DOMBindings* from = w->bindings) {
+            // What the old page remembers of the node
+            for (DOMElement** p : {&from->pressed_, &from->pointer_, &from->currentScript_}) {
+                if (*p == node) *p = nullptr;
+            }
+            if (DOMElement* element = asElement(node)) from->pendingPopoverToggles_.erase(element);
+            if (from->canvases_) from->canvases_->forget(node);
+            from->wrappers_.erase(w);
+            // (a custom element keeps the prototype of its class)
+            if (w->prototype() == from->prototypeFor(node)) w->setPrototype(prototypeFor(node));
+        }
+        w->bindings = this;
+        wrappers_.insert(w);
+        holdsWeakly(w);
+    }
+    if (DOMElement* element = asElement(node)) {
+        if (DOMShadowRoot* shadow = element->shadowRoot()) adopt(shadow);
+        if (DOMNode* content = element->existingTemplateContent()) adopt(content);
+    }
+    for (const auto& c : node->childNodes()) adopt(c.get());
+}
+
+void DOMBindings::setFrameHooks(FrameHooks hooks) {
+    frameHooks_ = std::move(hooks);
+    for (const char* tag : {"iframe", "frame"}) {
+        Object* proto = tagInterfaces_[tag].second;
+        if (!proto) continue;
+        accessor(proto, "contentWindow", on<DOMElement>("contentWindow", [this](DOMElement& e, const Info&) {
+            return frameHooks_.window ? frameHooks_.window(&e) : Value::null();
+        }));
+        accessor(proto, "contentDocument", on<DOMElement>("contentDocument", [this](DOMElement& e, const Info&) {
+            return frameHooks_.document ? frameHooks_.document(&e) : Value::null();
+        }));
+        if (std::strcmp(tag, "iframe") != 0) continue;
+        method(proto, "getSVGDocument", 0, on<DOMElement>("getSVGDocument", [this](DOMElement& e, const Info&) {
+            return frameHooks_.document ? frameHooks_.document(&e) : Value::null();
+        }));
+    }
+}
+
 void DOMBindings::insert(DOMNode* parent, DOMNode* child, DOMNode* before, const char* method) {
+    // Into another frame's document: its own bindings look after it
+    if (DOMBindings* home = bindingsOf(parent); home && home != this) {
+        home->insert(parent, child, before, method);
+        return;
+    }
     auto fail = [method](const std::string& name, const std::string& why) {
         return std::make_pair(name, std::string("Failed to execute '") + method + "' on 'Node': " + why);
     };
@@ -5167,6 +5353,14 @@ void DOMBindings::insert(DOMNode* parent, DOMNode* child, DOMNode* before, const
     }
     if (!error.first.empty()) throwDOMException(error.first, error.second);
 
+    if (DOMBindings* from = bindingsOf(child); from && from != this) {
+        // Taken out of the other frame's page first
+        if (DOMNode* old = child->parentNode()) {
+            std::unique_ptr<DOMNode> removed = old->removeChild(child);
+            from->wrapperOf(child)->owned = std::move(removed);
+        }
+        adopt(child);
+    }
     if (child->nodeType() == NodeType::DocumentFragment) {
         std::vector<DOMNode*> moved;
         while (DOMNode* first = child->firstChild()) {
@@ -5188,6 +5382,12 @@ void DOMBindings::insert(DOMNode* parent, DOMNode* child, DOMNode* before, const
 // nodes brought into the document, get prepared. This runs once the whole
 // insertion is done, so a script that runs here sees the final tree.
 void DOMBindings::nodesInserted(DOMNode* parent, const std::vector<DOMNode*>& nodes) {
+    if (frameHooks_.inserted && mayHaveFrameElements(document_) && isConnectedTo(parent, document_)) {
+        std::vector<DOMElement*> frames;
+        for (DOMNode* n : nodes) collectFrames(n, frames);
+        // (a load listener of an earlier one may have taken a later one out)
+        for (DOMElement* frame : frames) if (isConnectedTo(frame, document_)) frameHooks_.inserted(frame);
+    }
     if (!scriptHook_) return;
     if (isScriptElement(parent)) scriptChildrenChanged(parent);
     if (!isConnectedTo(parent, document_)) return;
@@ -5205,10 +5405,17 @@ void DOMBindings::scriptChildrenChanged(DOMNode* node) {
     }
 }
 
+void DOMBindings::frameSourceSet(DOMElement* element) {
+    if (!frameHooks_.sourceSet || !element || !isConnectedTo(element, document_)) return;
+    const std::string tag = lower(element->tagName());
+    if (tag == "iframe" || tag == "frame") frameHooks_.sourceSet(element);
+}
+
 // A src (or async) attribute set on a <script>: one that is connected and has
 // not run yet gets prepared, as setting src on an empty connected script does
 void DOMBindings::scriptAttributeChanged(DOMElement* element, const std::string& name) {
     if ((name == "src" || name == "srcset") && element && element->tagName() == "img") imageSourceChanged(element);
+    if (name == "src") frameSourceSet(element);
     if (!isScriptElement(element)) return;
     if (name == "async") element->setScriptForceAsync(false);
     if (name == "src") scriptChildrenChanged(element);
@@ -5325,6 +5532,15 @@ std::string DOMBindings::readSelector(const Info& info, const char* method, cons
     return selector;
 }
 
+bool DOMBindings::selectorAsksInteraction(const std::string& selector) {
+    if (selector.find(':') == std::string::npos) return false;
+    const std::string text = lower(selector);
+    for (const char* name : {":hover", ":active", ":focus"}) {
+        if (text.find(name) != std::string::npos) return true;
+    }
+    return false;
+}
+
 std::string DOMBindings::documentUrl() const {
     return documentUrlSource_ ? documentUrlSource_() : std::string();
 }
@@ -5348,8 +5564,10 @@ void DOMBindings::insertNodes(DOMNode* parent, const Info& info, DOMNode* before
 std::vector<std::unique_ptr<DOMNode>> DOMBindings::parseFragment(const std::string& html, DOMNode* context) {
     DOMElement* el = asElement(context);
     HTMLParser parser;
+    const DOMDocument* owner = context ? context->ownerDocument() : nullptr;
     std::vector<std::unique_ptr<DOMNode>> nodes =
-        parser.parseFragmentNodes(html, el ? el->tagName() : "div", HTMLParser::isSvgFragmentContext(el));
+        parser.parseFragmentNodes(html, el ? el->tagName() : "div", HTMLParser::isSvgFragmentContext(el),
+                                  !owner || !owner->scriptingDisabled());
     // Scripts from innerHTML, outerHTML and insertAdjacentHTML never run
     std::vector<DOMElement*> scripts;
     for (const auto& n : nodes) collectScripts(n.get(), scripts);
@@ -5411,7 +5629,11 @@ Value DOMBindings::nodeList(const std::vector<DOMNode*>& nodes) {
 }
 
 bool DOMBindings::namedGlobal(const std::string& name, Value& out) {
-    if (!document_ || !document_->documentElement() || name.empty() || !mayNameAnElement(name)) return false;
+    // Child frames come before elements (HTML 7.2.2.3)
+    // (frame names are among the names mayNameAnElement() knows)
+    if (name.empty() || !mayNameAnElement(name)) return false;
+    if (frameHooks_.named && frameHooks_.named(name, out)) return true;
+    if (!document_ || !document_->documentElement()) return false;
     if (namedElementsOf_ != document_ || namedElementsVersion_ != domMutationVersion()) {
         namedElementsOf_ = document_;
         namedElementsVersion_ = domMutationVersion();
@@ -5582,7 +5804,7 @@ bool DOMBindings::fireMouseEvent(DOMElement* target, const std::string& type, do
 
 bool DOMBindings::fireMouseEvent(DOMElement* target, const std::string& type, double clientX, double clientY,
                                  const MouseEventInit& init) {
-    if (!target || !isConnectedTo(target, document_)) return true;
+    if (!target || (!init.anywhere && !isConnectedTo(target, document_))) return true;
     // How far the mouse went since the last move (0 for the other events)
     double movementX = 0, movementY = 0;
     if (type == "mousemove") {
@@ -5608,6 +5830,7 @@ bool DOMBindings::fireMouseEvent(DOMElement* target, const std::string& type, do
         e->set("movementY", Value::number(movementY));
         e->set("pageX", Value::number(clientX + sx));
         e->set("pageY", Value::number(clientY + sy));
+        e->set("view", Value::object(windowProxy()));
         e->set("detail", Value::number(init.detail));
         e->set("button", Value::number(init.button));
         e->set("buttons", Value::number(init.buttons));
@@ -5663,6 +5886,7 @@ bool DOMBindings::fireWheelEvent(DOMElement* target, double clientX, double clie
     for (const char* k : {"clientY", "screenY", "y"}) e->set(k, Value::number(clientY));
     e->set("pageX", Value::number(clientX + sx));
     e->set("pageY", Value::number(clientY + sy));
+    e->set("view", Value::object(windowProxy()));
     e->set("which", Value::number(0));
     // The distance in CSS pixels the browser would scroll (deltaMode 0)
     e->set("deltaX", Value::number(deltaX));
@@ -5678,9 +5902,10 @@ bool DOMBindings::isConnected(const DOMElement* element) const {
     return element && isConnectedTo(element, document_);
 }
 
-bool DOMBindings::click(DOMElement* target, double clientX, double clientY) {
-    if (!target || !isConnectedTo(target, document_)) return true;
+bool DOMBindings::click(DOMElement* target, double clientX, double clientY, ClickRun* run) {
+    if (!target || (!(run && run->anywhere) && !isConnectedTo(target, document_))) return true;
     if (isDisabledControl(target)) return true;   // disabled controls get no click
+    if (run) run->fired = true;
     // The element whose activation behavior runs: the target or the
     // nearest ancestor with one
     DOMElement* activator = nullptr;
@@ -5700,7 +5925,10 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY) {
     }
     if (checkable) setFormControlChecked(activator, radio ? true : !wasChecked);
 
-    bool notCanceled = fireMouseEvent(target, "click", clientX, clientY);
+    MouseEventInit init;
+    init.detail = 1;
+    init.anywhere = run && run->anywhere;
+    bool notCanceled = fireMouseEvent(target, "click", clientX, clientY, init);
     if (!activator) return notCanceled;
     if (checkable) {
         if (!notCanceled) {
@@ -5736,11 +5964,67 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY) {
     return true;
 }
 
+DOMElement* DOMBindings::linkElementOf(DOMElement* target, bool bubbles) const {
+    // The nearest element with an activation behavior decides, along the
+    // event's way: out of shadow trees, and through slots
+    for (DOMNode* n = target; n; n = bubbles ? eventParentOf(n, true) : nullptr) {
+        DOMElement* e = asElement(n);
+        if (!e) continue;
+        // (a button without a form, or a label without a control, does nothing: the link around it is followed)
+        if (isCheckable(e) || ((isSubmitButton(e) || isResetButton(e)) && formOwner(e))) return nullptr;
+        const std::string tag = lower(e->tagName());
+        if (tag == "label" && (e->hasAttribute("for") || !selectDescendants(e, "input, button, select, textarea", true).empty()))
+            return nullptr;
+        if ((tag == "a" || tag == "area") && (e->hasAttribute("href") || e->hasAttribute("xlink:href"))) return e;
+    }
+    return nullptr;
+}
+
+DOMBindings::ClickedLink DOMBindings::linkOf(DOMElement* link) const {
+    if (!link) return {};
+    const char* href = link->hasAttribute("href") ? "href" : "xlink:href";
+    if (!link->hasAttribute(href)) return {};   // (a listener took it away)
+    // HTML "cannot navigate": of a document that is not shown, or an <area> outside of one
+    DOMNode* root = link;
+    for (;;) {
+        if (DOMShadowRoot* shadow = asShadowRoot(root)) root = shadow->host();
+        else if (root->parentNode()) root = root->parentNode();
+        else break;
+        if (!root) return {};
+    }
+    if (root != document_) {
+        auto* fragment = dynamic_cast<DOMDocumentFragment*>(root);
+        if (link->ownerDocument() != document_ || (fragment && fragment->templateHost()) || lower(link->tagName()) != "a") return {};
+    }
+    return {true, link->getAttribute(href), link->getAttribute("target"), link->hasAttribute("download")};
+}
+
+void DOMBindings::followLink(DOMElement* link) {
+    if (!link || !linkHandler_) return;
+    const ClickedLink clicked = linkOf(link);
+    if (clicked.found) linkHandler_(clicked.href, clicked.target, clicked.download);
+}
+
+void DOMBindings::scriptClick(DOMElement* element) {
+    // "click in progress": a listener that clicks the element again gets nothing
+    if (!clicking_.insert(element).second) return;
+    struct Done {
+        std::unordered_set<DOMElement*>& set;
+        DOMElement* element;
+        ~Done() { set.erase(element); }
+    } done{clicking_, element};
+    DOMElement* link = linkElementOf(element, true);
+    ClickRun run;
+    run.anywhere = true;
+    if (click(element, 0, 0, &run) && run.fired) followLink(link);
+}
+
 bool DOMBindings::fireKeyboardEvent(DOMElement* target, const std::string& type, const KeyEventInit& key) {
     if (!target || !isConnectedTo(target, document_)) return true;
     EventObject* e = newEvent(keyboardEventProto_, type, Value::undefined());
     e->bubbles = e->cancelable = e->composed = true;
     e->trusted = true;
+    e->set("view", Value::object(windowProxy()));
     e->set("key", str(key.key));
     e->set("code", str(key.code));
     e->set("location", Value::number(key.location));
@@ -5768,6 +6052,7 @@ bool DOMBindings::fireInputEvent(DOMElement* target, const std::string& type, co
     e->bubbles = e->composed = true;
     e->cancelable = type == "beforeinput";
     e->trusted = true;
+    e->set("view", Value::object(windowProxy()));
     e->set("inputType", str(inputType));
     e->set("data", data.empty() ? Value::null() : str(data));
     return dispatch(wrap(target).asObject(), e);
@@ -5780,16 +6065,31 @@ bool DOMBindings::fireFocusEvent(DOMElement* target, const std::string& type, DO
     e->bubbles = type == "focusin" || type == "focusout";
     e->composed = true;
     e->trusted = true;
+    e->set("view", Value::object(windowProxy()));
     e->set("relatedTarget", related ? wrap(related) : Value::null());
     return dispatch(wrap(target).asObject(), e);
 }
 
 DOMElement* DOMBindings::focusedElement() const {
-    DOMElement* focused = interactionState().focused;
+    DOMElement* focused = nullptr;
+    inPage([&] { focused = interactionState().focused; });
     return focused && isConnectedTo(focused, document_) ? focused : nullptr;
 }
 
 void DOMBindings::setFocus(DOMElement* element) {
+    inPage([&] { moveFocus(element); });
+}
+
+void DOMBindings::focusByScript(DOMElement* element) {
+    // (the function may be one of another frame's realm)
+    DOMBindings* home = bindingsOf(element);
+    if (!home) return;
+    home->setFocus(element);
+    // The frame gets the keyboard, also when the element had focus in it before
+    if (home->frameHooks_.focused && home->focusedElement() == element) home->frameHooks_.focused(element);
+}
+
+void DOMBindings::moveFocus(DOMElement* element) {
     if (element && (!isFocusable(element) || !isConnectedTo(element, document_))) return;
     DOMElement* old = focusedElement();
     if (old == element) return;
@@ -5854,8 +6154,8 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
         throwDOMException("InvalidStateError", "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched.");
     }
     e->dispatching = true;
-    e->target = Value::object(target);
-    e->gcWrite(target);
+    e->target = shown(target);
+    e->gcWrite(e->target);
     // window.event while its listeners run
     struct CurrentEvent {
         EventObject*& slot;
@@ -5922,7 +6222,7 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
     }
 
     const Value originalTarget = e->target;
-    auto isTargetAt = [&](size_t i) { return e->pathTargets[i].isObject() && e->pathTargets[i].asObject() == path[i]; };
+    auto isTargetAt = [&](size_t i) { return e->pathTargets[i].isObject() && e->pathTargets[i].asObject() == shown(path[i]).asObject(); };
     for (size_t i = path.size(); i-- > 1 && !e->stopped;) {
         // A host whose shadow tree the event came from is a target too
         e->phase = isTargetAt(i) ? 2 : 1;
@@ -5957,8 +6257,9 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
 }
 
 void DOMBindings::invokeListeners(Object* target, EventObject* e, bool capturePhase) {
-    e->currentTarget = Value::object(target);
-    e->gcWrite(target);
+    const Value self = shown(target);
+    e->currentTarget = self;
+    e->gcWrite(self);
     auto* et = dynamic_cast<EventTargetObject*>(target);
     if (et && !et->listeners.empty()) {
         // Listeners added while this runs wait for the next event
@@ -5978,7 +6279,7 @@ void DOMBindings::invokeListeners(Object* target, EventObject* e, bool capturePh
             e->inPassiveListener = l->passive;
             try {
                 if (isFunction(l->callback)) {
-                    vm_->call(static_cast<Function*>(l->callback.asObject()), Value::object(target), {Value::object(e)});
+                    vm_->call(static_cast<Function*>(l->callback.asObject()), self, {Value::object(e)});
                 } else {
                     Value handle = vm_->getMember(l->callback, "handleEvent");
                     if (isFunction(handle)) {
@@ -6035,13 +6336,13 @@ void DOMBindings::callHandler(Object* target, EventObject* e, bool) {
         // called with (message, source, lineno, colno, error); returning
         // true says the error was handled
         if (target == global_ && e->type == "error" && e->prototype() == errorEventProto_) {
-            Value result = vm_->call(static_cast<Function*>(handler.asObject()), Value::object(target),
+            Value result = vm_->call(static_cast<Function*>(handler.asObject()), shown(target),
                                      {e->get("message"), e->get("filename"), e->get("lineno"), e->get("colno"),
                                       e->get("error")});
             if (result.isBoolean() && result.toBoolean() && e->cancelable) e->canceled = true;
             return;
         }
-        Value result = vm_->call(static_cast<Function*>(handler.asObject()), Value::object(target), {Value::object(e)});
+        Value result = vm_->call(static_cast<Function*>(handler.asObject()), shown(target), {Value::object(e)});
         if (result.isBoolean() && !result.toBoolean() && e->cancelable) e->canceled = true;
     } catch (const ThrownException& ex) {
         reportException(ex);
@@ -6077,6 +6378,25 @@ bool DOMBindings::windowListensFor(const std::string& type) const {
     const std::string name = "on" + type;
     if (auto own = global_->getOwnPropertyDescriptor(name); own && isFunction(own->value)) return true;
     return isFunction(vm_->getGlobal(name));
+}
+
+Value DOMBindings::shown(Object* target) const {
+    return Value::object(target == global_ ? windowProxy() : target);
+}
+
+void DOMBindings::markTrusted(Object* event) {
+    if (auto* e = dynamic_cast<EventObject*>(event)) e->trusted = true;
+}
+
+void DOMBindings::fireMessageEvent(const Value& data, const Value& origin, const Value& source, const Value& ports) {
+    EventObject* e = newEvent(messageEventProto_, "message", Value::undefined());
+    e->trusted = true;
+    e->set("data", data);
+    e->set("origin", origin);
+    e->set("lastEventId", str(""));
+    e->set("source", source);
+    e->set("ports", ports);
+    dispatch(global_, e);
 }
 
 bool DOMBindings::fireErrorEvent(const std::string& message, const Value& error, const std::string& file,

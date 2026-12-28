@@ -103,6 +103,7 @@ std::unique_ptr<DOMDocument> HTML5TreeConstructor::construct(const std::string& 
     pendingText_.clear();
     framesetOk_ = true;
     quirksMode_ = false;
+    doc_->setScriptingDisabled(!scriptingEnabled_);
 
     HTML5Tokenizer tok(html);
     tokenizer_ = &tok;
@@ -120,7 +121,8 @@ std::unique_ptr<DOMDocument> HTML5TreeConstructor::construct(const std::string& 
     return std::move(ownedDoc_);
 }
 
-void HTML5TreeConstructor::beginIncremental(const std::string& input, DOMDocument* target, bool inputClosed) {
+void HTML5TreeConstructor::beginIncremental(const std::string& input, DOMDocument* target, bool inputClosed,
+                                             bool scripting) {
     if (target) {
         ownedDoc_.reset();
         doc_ = target;
@@ -141,7 +143,8 @@ void HTML5TreeConstructor::beginIncremental(const std::string& input, DOMDocumen
     framesetOk_ = true;
     skipNextNewline_ = false;
     quirksMode_ = false;
-    scriptingEnabled_ = true;  // a page's own parse: its scripts run
+    scriptingEnabled_ = scripting;
+    doc_->setScriptingDisabled(!scripting);
     pausedScript_ = nullptr;
     ownedTokenizer_ = std::make_unique<HTML5Tokenizer>(input);
     ownedTokenizer_->setInputClosed(inputClosed);

@@ -464,7 +464,8 @@ void ScriptContext::fetchMedia(const std::string& url, std::function<void(nxmedi
     }
     FetchRequest req;
     req.url = url;
-    req.initiator = pageUrl_;
+    req.initiator = initiatorUrl();
+    req.pageUrl = originUrl();
     req.media = true;
     req.mode = "no-cors";
     req.credentials = "include";

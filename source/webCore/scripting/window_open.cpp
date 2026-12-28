@@ -18,6 +18,8 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/dom_bindings.hpp"
+#include "scripting/frame_bindings.hpp"
 #include "scripting/page_url.hpp"
 
 #include "runtime/execution/js_error.hpp"
@@ -98,7 +100,7 @@ void ScriptContext::setupWindowOpenAndPermissions(Object* windowObj, Object* nav
     auto control = [this](int handle, WindowControl what, const std::string& url) {
         return windowControlHandler_ ? windowControlHandler_(handle, what, url) : what == WindowControl::IsClosed;
     };
-    auto makeProxy = [this, control, windowObj](int handle) -> Value {
+    auto makeProxy = [this, control](int handle) -> Value {
         auto* proxy = new Object();
         defineAccessor(proxy, "closed", [control, handle](Context*, const std::vector<Value>&) -> Value {
             return Value::boolean(control(handle, WindowControl::IsClosed, ""));
@@ -119,8 +121,8 @@ void ScriptContext::setupWindowOpenAndPermissions(Object* windowObj, Object* nav
         // proxy.location = url, proxy.location.href = url, .assign(url), .replace(url)
         auto navigate = [this, control, handle](const std::vector<Value>& args) {
             const std::string text = argText(args, 0, "undefined");
-            PageUrl target = PageUrl::resolve(pageUrl_, text);
-            if (!target.valid) throw JSError("SyntaxError", "'" + text + "' is not a valid URL.");
+            PageUrl target = PageUrl::resolve(baseUrl(), text);
+            if (!target.valid) domBindings_->raise("SyntaxError", "'" + text + "' is not a valid URL.");
             control(handle, WindowControl::Navigate, target.href());
         };
         defineAccessor(proxy, "location", [navigate](Context*, const std::vector<Value>&) -> Value {
@@ -142,7 +144,7 @@ void ScriptContext::setupWindowOpenAndPermissions(Object* windowObj, Object* nav
             navigate(args);
             return Value::undefined();
         });
-        proxy->set("opener", Value::object(windowObj));
+        proxy->set("opener", Value::object(domBindings_->windowProxy()));
         proxy->set("self", Value::object(proxy));
         proxy->set("window", Value::object(proxy));
         return Value::object(proxy);
@@ -150,21 +152,32 @@ void ScriptContext::setupWindowOpenAndPermissions(Object* windowObj, Object* nav
 
     // window.open(url, target, features)
     auto named = std::make_shared<std::unordered_map<std::string, int>>();
-    defineMethod(windowObj, "open", 0, [this, control, makeProxy, named, windowObj](Context*, const std::vector<Value>& args) -> Value {
+    defineMethod(windowObj, "open", 0, [this, control, makeProxy, named](Context*, const std::vector<Value>& args) -> Value {
         const std::string text = argText(args, 0);
         std::string target = argText(args, 1, "_blank");
         if (target.empty()) target = "_blank";
         const std::string features = argText(args, 2);
         std::string url;
         if (!text.empty()) {
-            PageUrl resolved = PageUrl::resolve(pageUrl_, text);
-            if (!resolved.valid) throw JSError("SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '" + text + "'.");
+            PageUrl resolved = PageUrl::resolve(baseUrl(), text);
+            if (!resolved.valid) domBindings_->raise("SyntaxError", "Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '" + text + "'.");
             url = resolved.href();
         }
         const std::string targetName = lower(target);
+        if (discarded_ || (frames_ && !frames_->active())) return Value::null();
+        // A frame of this tab: _self, _parent, _top or its name
+        if (const FrameId frame = frameNamed(target)) {
+            if (!url.empty()) {
+                if (frame == frameId()) navigateFromScript(url, NavigationKind::Assign);
+                else frames_->navigate(frame, url, false);
+            }
+            if (hasFeature(features, "noopener") || hasFeature(features, "noreferrer")) return Value::null();
+            return frames_->windowFor(frame);
+        }
+        if (frames_ && frames_->sandbox().popups) return Value::null();
         if (targetName == "_self" || targetName == "_top" || targetName == "_parent") {
             if (!url.empty()) navigateFromScript(url, NavigationKind::Assign);
-            return Value::object(windowObj);
+            return Value::object(domBindings_->windowProxy());
         }
         const bool noOpener = hasFeature(features, "noopener") || hasFeature(features, "noreferrer");
         // A name opened before (and still open) is navigated, not opened again

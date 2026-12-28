@@ -86,6 +86,11 @@ bool isActiveContent(RequestKind kind);
 /// phishing tool). An empty initiator is the browser itself and may load anything.
 bool pageMayLoad(const std::string& initiator, const std::string& target, RequestKind kind);
 
+/// The initiator of what a page with an opaque origin (a sandboxed frame's)
+/// asks for, instead of its URL: its requests say `Origin: null`, have no
+/// Referer, and are of another site than anything
+inline constexpr const char* kOpaqueInitiator = "about:srcdoc";
+
 /// Mixed content (W3C Mixed Content): an https page's http subresources
 enum class MixedContent { Allow, Block, Upgrade };
 MixedContent mixedContentCheck(const std::string& pageUrl, const std::string& target, RequestKind kind);

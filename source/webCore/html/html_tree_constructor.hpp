@@ -106,7 +106,7 @@ public:
      * calls) into `target`, or into a new document when `target` is null.
      * `inputClosed` false: more input may be appended (document.open).
      */
-    void beginIncremental(const std::string& input, DOMDocument* target, bool inputClosed);
+    void beginIncremental(const std::string& input, DOMDocument* target, bool inputClosed, bool scripting = true);
     /**
      * @brief Tokenizes and builds the tree until a </script> end tag was
      * processed (Paused: takePausedScript() names the script), the offset
@@ -115,7 +115,7 @@ public:
      */
     HTML5Tokenizer::RunResult resume(size_t limit = std::string::npos);
     /// The scripting flag (HTML §13.2.4.5): <noscript> content is text, not
-    /// elements. On for a page's incremental parse; construct() has it off
+    /// elements. beginIncremental() takes its own; construct() has it off
     /// unless set, as for DOMParser's documents.
     void setScriptingEnabled(bool enabled) { scriptingEnabled_ = enabled; }
     /// The script element whose end tag made resume() pause, once

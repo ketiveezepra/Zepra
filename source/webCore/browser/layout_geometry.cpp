@@ -19,8 +19,8 @@ using Zepra::WebCore::ElementGeometry;
 using Zepra::WebCore::GeometryRect;
 
 float documentWidth(const PageLayout& page) {
-    // The browser does not scroll sideways: the page is as wide as the viewport
-    return page.viewportWidth;
+    // The browser does not scroll sideways: the page is as wide as the viewport beside its scrollbar
+    return std::max(0.0f, page.viewportWidth - page.scrollbarWidth);
 }
 
 float documentHeight(const PageLayout& page) {

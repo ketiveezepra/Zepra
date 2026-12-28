@@ -235,6 +235,8 @@ void ScriptContext::focusElement(DOMElement* element) {
 
 void ScriptContext::setSubmitHandler(SubmitHandler handler) { submitHandler_ = std::move(handler); }
 
+void ScriptContext::setLinkHandler(LinkHandler handler) { linkHandler_ = std::move(handler); }
+
 bool ScriptContext::pressElement(DOMElement* target, double clientX, double clientY) {
     if (scriptsHeld()) return false;
     if (!vm_ || !domBindings_ || !target) return true;
@@ -288,7 +290,16 @@ MouseUpResult ScriptContext::mouseUp(DOMElement* target, double clientX, double 
         }
         if (!clickTarget) return;
         result.clicked = true;
-        result.canceled = !domBindings_->click(clickTarget, clientX, clientY);
+        // (looked up first: a listener may replace what the link holds; it may also change where it goes)
+        DOMElement* linkElement = domBindings_->linkElementOf(clickTarget);
+        DOMBindings::ClickRun run;
+        result.canceled = !domBindings_->click(clickTarget, clientX, clientY, &run);
+        if (!result.canceled && run.fired) {
+            DOMBindings::ClickedLink link = domBindings_->linkOf(linkElement);
+            result.onLink = link.found;
+            result.linkHref = std::move(link.href);
+            result.linkTarget = std::move(link.target);
+        }
     }, "event listener");
     return result;
 }

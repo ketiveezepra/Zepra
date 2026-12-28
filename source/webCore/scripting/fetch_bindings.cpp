@@ -385,11 +385,12 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
             Value signal = Value::undefined();
             Value thrown;
             bool ok = catchAsValue(vm_, [&] {
-                RequestData data = readRequest(vm_, pageUrl_, args[0],
+                RequestData data = readRequest(vm_, baseUrl(), args[0],
                                                args.size() > 1 ? args[1] : Value::undefined());
                 signal = data.signal;
                 req = toFetchRequest(data);
-                req.initiator = pageUrl_;
+                req.initiator = initiatorUrl();
+                req.pageUrl = originUrl();
             }, thrown);
             if (!ok) {
                 promise->reject(thrown);
@@ -468,7 +469,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
             if (args.empty()) {
                 throw JSError("TypeError", "Failed to construct 'Request': 1 argument required, but only 0 present.");
             }
-            RequestData data = readRequest(vm_, pageUrl_, args[0], args.size() > 1 ? args[1] : Value::undefined());
+            RequestData data = readRequest(vm_, baseUrl(), args[0], args.size() > 1 ? args[1] : Value::undefined());
             return Value::object(makeRequestObject(vm_, requestProto, data));
         }, 1);
     requestCtor->set("prototype", Value::object(requestProto));
@@ -496,7 +497,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
         if (req->get("bodyUsed").toBoolean()) {
             throw JSError("TypeError", "Failed to execute 'clone' on 'Request': Request body is already used");
         }
-        RequestData data = readRequest(vm_, pageUrl_, Value::object(req), Value::undefined());
+        RequestData data = readRequest(vm_, baseUrl(), Value::object(req), Value::undefined());
         return Value::object(makeRequestObject(vm_, requestProto, data));
     });
     requestMethod("text", [thisRequest, consumeRequest](const FunctionCallInfo& info) -> Value {
@@ -597,7 +598,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
             auto response = std::make_shared<FetchResponse>();
             response->status = status;
             std::string target = args.empty() ? std::string() : args[0].toString();
-            PageUrl resolved = PageUrl::resolve(pageUrl_, target);
+            PageUrl resolved = PageUrl::resolve(baseUrl(), target);
             response->headers.emplace_back("Location", resolved.valid ? resolved.href() : target);
             Object* res = makeFetchResponse(response);
             res->set("type", str("default"));
@@ -679,7 +680,8 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                 req.url = state->url;
                 req.headers = state->requestHeaders;
                 req.xhr = true;
-                req.initiator = pageUrl_;
+                req.initiator = initiatorUrl();
+                req.pageUrl = originUrl();
                 req.synchronous = !state->async;
                 req.credentials = xhr->get("withCredentials").toBoolean() ? "include" : "same-origin";
                 req.aborted = state->aborted = std::make_shared<std::atomic<bool>>(false);

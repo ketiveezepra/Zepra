@@ -357,6 +357,7 @@ private:
             Proxy* proxy = Proxy::from(object);
             if (!proxy) return object->set(key, v);
             if (proxy->isRevoked()) throwType("Cannot perform 'defineProperty' on a proxy that has been revoked");
+            if (!proxy->handlerObject()) return defineOn(proxy->target(), key, i, v);   // (a host's, without traps)
             const Value handler = Value::object(proxy->handlerObject());
             Object* target = proxy->target();
             Function* trap = getMethod(vm_, handler, "defineProperty");

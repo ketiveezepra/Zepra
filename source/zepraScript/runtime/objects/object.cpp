@@ -664,6 +664,7 @@ void Object::setInternalSlot(const std::string& name, Value value) {
 static Object* getStringPrototype() {
     static thread_local GCRoot<Object>* root = nullptr;  // a root: nothing else holds it
     if (!root) {
+        VM::NoRealm shared;   // every realm of the thread uses them
         root = new GCRoot<Object>(new Object());
         Object* stringProto = root->get();
         

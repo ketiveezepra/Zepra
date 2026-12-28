@@ -125,6 +125,72 @@ std::string PageUrl::href() const {
     return withoutFragment() + (hasFragment ? "#" + fragment : "");
 }
 
+/// Whether `text` is an IPv6 address (without the brackets)
+static bool isIpv6(const std::string& text) {
+    size_t groups = 0, i = 0;
+    bool gap = false;
+    if (text.compare(0, 2, "::") == 0) { gap = true; i = 2; }
+    else if (text.empty() || text[0] == ':') return false;
+    while (i < text.size()) {
+        const size_t end = std::min(text.find(':', i), text.size());
+        const std::string piece = text.substr(i, end - i);
+        if (piece.find('.') != std::string::npos) {
+            // The last 32 bits as an IPv4 address
+            size_t parts = 0, at = 0;
+            if (end != text.size()) return false;
+            for (;;) {
+                const size_t dot = std::min(piece.find('.', at), piece.size());
+                const std::string number = piece.substr(at, dot - at);
+                if (number.empty() || number.size() > 3 || number.find_first_not_of("0123456789") != std::string::npos ||
+                    (number.size() > 1 && number[0] == '0') || std::stoi(number) > 255) return false;
+                ++parts;
+                if (dot == piece.size()) break;
+                at = dot + 1;
+            }
+            if (parts != 4) return false;
+            groups += 2;
+            break;
+        }
+        if (piece.empty() || piece.size() > 4 || piece.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+        ++groups;
+        if (end == text.size()) break;
+        i = end + 1;
+        if (i == text.size()) return false;   // "1:"
+        if (text[i] == ':') {
+            if (gap) return false;
+            gap = true;
+            ++i;
+        }
+    }
+    return gap ? groups < 8 : groups == 8;
+}
+
+/// The host parser's checks (URL 3.5); a special scheme's host is percent-decoded here
+static bool cleanHost(std::string& host, bool special) {
+    if (!host.empty() && host.front() == '[') return host.back() == ']' && isIpv6(host.substr(1, host.size() - 2));
+    if (special && host.find('%') != std::string::npos) {
+        std::string decoded;
+        const auto hex = [](char c) {
+            return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        };
+        for (size_t i = 0; i < host.size(); ++i) {
+            if (host[i] == '%' && i + 2 < host.size() && hex(host[i + 1]) >= 0 && hex(host[i + 2]) >= 0) {
+                decoded += static_cast<char>(hex(host[i + 1]) * 16 + hex(host[i + 2]));
+                i += 2;
+            } else {
+                decoded += host[i];
+            }
+        }
+        host = decoded;
+    }
+    for (const char c : host) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u == 0 || std::string("\t\n\r #/:<>?@[\\]^|").find(c) != std::string::npos) return false;
+        if (special && (u < 0x20 || c == '%' || u == 0x7F)) return false;
+    }
+    return true;
+}
+
 PageUrl PageUrl::parse(const std::string& input) {
     PageUrl url;
     std::string text = clean(input);
@@ -143,6 +209,13 @@ PageUrl PageUrl::parse(const std::string& input) {
         size_t end = rest.find_first_of("/?#", start);
         if (end == std::string::npos) end = rest.size();
         std::string authority = rest.substr(start, end - start);
+        if (url.protocol == "file:" && authority.size() == 2 && std::isalpha(static_cast<unsigned char>(authority[0])) &&
+            (authority[1] == ':' || authority[1] == '|')) {
+            // file://C:/x is file:///C:/x
+            authority.clear();
+            rest = rest.substr(0, start) + "/" + rest[start] + ":" + rest.substr(end);
+            end = start;
+        }
         size_t at = authority.rfind('@');
         if (at != std::string::npos) {
             std::string userinfo = authority.substr(0, at);
@@ -165,6 +238,7 @@ PageUrl PageUrl::parse(const std::string& input) {
             const char* fallback = defaultPort(url.protocol);
             if (fallback && url.port == fallback) url.port.clear();
         }
+        if (!cleanHost(authority, special)) return PageUrl{};
         url.hostname = special ? lower(authority) : authority;
         if (url.hostname.empty() && special && url.protocol != "file:") return PageUrl{};
         url.hierarchical = true;

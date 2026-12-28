@@ -97,6 +97,7 @@
 #include "scripting/platform_apis_hub.hpp"
 #include "nxmedia/media_element.h"
 #include "networking/cookie_manager.hpp"
+#include "networking/site.hpp"
 #include "dom/form_controls.hpp"
 #include "page_keys.hpp"
 #include "select_popup.hpp"
@@ -129,6 +130,8 @@
 #include "frame_scheduler.hpp"
 #include "http_cache_glue.hpp"
 #include "security_policy.hpp"
+#include "frame_policy.hpp"
+#include "scripting/frame_host.hpp"
 #include "hsts_store.hpp"
 #include "idn.hpp"
 #include "nxgfx/canvas2d/canvas_context.h"
@@ -583,6 +586,12 @@ static struct PendingSubmission {
     NavigationPost post;
     std::string initiator;   // the page the form is on
 } g_pendingSubmission;
+// The new tabs asked for in that task: each opens, whatever the page itself does
+static std::vector<PendingSubmission> g_pendingNewTabs;
+static void submitLater(PendingSubmission submission) {
+    if (submission.newTab) g_pendingNewTabs.push_back(std::move(submission));
+    else g_pendingSubmission = std::move(submission);
+}
 // A location.href/assign/replace/reload waiting for the end of the script task
 static struct PendingScriptNavigation {
     std::string url;
@@ -594,15 +603,17 @@ static std::string g_externalLinkPrompt;
 static void paintExternalLinkPrompt();
 static bool handleExternalLinkPromptClick(float mx, float my);
 // What pages ask of the user: dialogs, pop-ups, downloads (UI/browser/page_dialogs.hpp)
-static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl);
+/// (`pageId`: the page's own id, which user activation goes by: the tab's or a frame's)
+static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl, int pageId);
 static void pageAskingTabChanged(int tabId, bool closed);
-static void installPageMedia(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl);   // tab_media.hpp
+static void installPageMedia(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl, int pageId);   // tab_media.hpp
 // A background tab whose page runs in the page globals for a moment
 // (picture_in_picture.hpp): it is not the tab in front, whatever g_activeTabId says
 static int g_backgroundTurnTabId = 0;
 static bool tabInFront(int tabId);
-static bool mayOpenPopup(int tabId, const std::string& pageUrl);
+static bool mayOpenPopup(int tabId, const std::string& pageUrl, int pageId = 0);
 static void notePopupBlocked(int tabId, const std::string& url);
+static void followScriptedLink(int pageId, int tabId, const std::string& href, const std::string& target, bool download);   // page_frames.hpp
 static bool confirmLeavingPage();
 static void syncPageFocus();
 // A script DevTools' debugger paused (UI/browser/script_debugger.hpp)
@@ -688,6 +699,8 @@ struct PageLoadResult {
     std::string mimeType;
     std::string contentDisposition;
     bool replayed = false;  // a parked background-tab page, shown now (history already has it)
+    ZepraBrowser::FramePolicy::ContentPolicies policies;   // what its headers say about frames
+    std::string referrer;   // its document.referrer
 };
 static std::vector<PageLoadResult> g_loadResults;
 
@@ -726,6 +739,87 @@ static uint32_t g_canvasBgColor = 0xFFFFFF;
 static uint8_t g_canvasBgAlpha = 255;
 // Box screen positions are set while painting; hit-testing waits for a paint
 static bool g_layoutPainted = false;
+// A press on the page waiting for its release (the click and link follow then)
+struct PagePress {
+    bool active = false;
+    float x = 0, y = 0;
+};
+PagePress g_pagePress;
+// A press in a text field places the caret there; dragging with the button
+// held selects from that point
+struct FieldDrag {
+    DOMElement* field = nullptr;
+    size_t anchor = 0;
+};
+static FieldDrag g_fieldDrag;
+
+// ============================================================================
+// FRAMES (UI/browser/page_frames.hpp)
+// ============================================================================
+// The page in an <iframe> has everything a tab's page has: a document, styles,
+// boxes, scripts. The page globals (g_document, g_layoutRoot, g_currentUrl,
+// ...) hold one page at a time, the tab's most of the time; a PageScope puts
+// another one there for a while. A frame's id comes from the same counter as
+// the tabs' ids, and g_activeTabId is that id while its page is in place.
+struct FramePage;
+static FramePage* g_frame = nullptr;   ///< whose page is in place; null: the tab's
+
+/// Puts the page `pageId` (0: the tab's) in the page globals while it lives.
+/// False when there is no such page, or when `documentId` is given and the
+/// frame shows another document by now: nothing was exchanged then.
+class PageScope {
+public:
+    explicit PageScope(int pageId, uint64_t documentId = 0);
+    ~PageScope();
+    PageScope(const PageScope&) = delete;
+    PageScope& operator=(const PageScope&) = delete;
+    explicit operator bool() const { return entered_; }
+    /// The painting state kept aside; null when the page was in place already
+    ZepraBrowser::NestedLayout* nested() { return nested_.get(); }
+
+private:
+    bool entered_ = false;
+    FramePage* from_ = nullptr;
+    FramePage* to_ = nullptr;
+    uint64_t fontPage_ = 0;
+    std::unique_ptr<ZepraBrowser::NestedLayout> nested_;
+    std::optional<NoScriptPause> noPause_;   // DevTools' debugger shows the tab's page
+};
+
+/// The tab whose page, or a frame of whose page, is in place
+static int frontTabId();
+/// The tab of a page (a tab's id is its own). Safe to call from any thread.
+static int tabOfPage(int pageId);
+static std::string cookieInitiator(int pageId, const std::string& initiator);
+static bool frameHasOpaqueOrigin();
+/// The sandbox of the frame in place has no allow-scripts
+static bool frameForbidsScripts();
+/// How far the page in place is scrolled, and where its viewport starts in
+/// the coordinates its boxes are painted at
+static float pageScrollY();
+static void setPageScrollY(float y);
+static float pageOriginX();
+static float pageOriginY();
+/// The page with keyboard focus: the tab's, or the innermost frame's
+static int focusedPageId();
+/// A click or key of the user's on a page: also on those around it
+static void notifyPageActivation(int pageId);
+static bool tabHasFrames(int tabId);
+/// What the links of the page in place resolve against when it has no <base href>
+static std::string pageFallbackBase();
+/// Undescribed style changes (a bare noteDomMutation()) made while one of
+/// these lives are only about the page in place
+struct OwnChanges {
+    static inline uint64_t total = 0;
+    static uint64_t undescribed() {
+        return Zepra::WebCore::domMutationVersion() - Zepra::WebCore::describedStyleChangeCount();
+    }
+    const uint64_t before = undescribed();
+    OwnChanges() = default;
+    ~OwnChanges() { total += undescribed() - before; }
+    OwnChanges(const OwnChanges&) = delete;
+    OwnChanges& operator=(const OwnChanges&) = delete;
+};
 
 // Forward declarations
 void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inAnchor, const std::string& anchorHref, const std::string& anchorTarget);
@@ -748,6 +842,7 @@ struct HttpResponse {
     std::string error;
     std::string finalUrl;                                          // after redirects
     std::vector<std::pair<std::string, std::string>> headers;      // response headers
+    std::string referrer;                                          // the Referer the request was sent with
     size_t transferred = 0;                                        // bytes off the wire
     Zepra::Networking::NetErrorKind errorKind{};   // NetErrorKind::None (X11 defines None) until no answer came
     bool blocked = false;                                          // refused by the security policy
@@ -762,7 +857,10 @@ struct HttpRequestOptions {
     Zepra::WebCore::ResourceKind kind = Zepra::WebCore::ResourceKind::Other;
     int tabId = -1;   // -1: the active tab
     std::string initiator;   // the page that asks, empty for the user: decides which cookies go with it
+    std::string pageUrl;     // the URL of the page the load rules go by (its origin may be opaque); empty: the initiator, else tabId's
     bool useCookies = true;  // false: a cross-origin fetch() without credentials:'include'
+    bool frame = false;      // a Document for a frame: the page that asks may be refused it
+    std::string referrerPolicy;   // a frame's; empty: strict-origin-when-cross-origin
     /// The caller's rule for each redirect (fetch/XHR: CORS), after the
     /// browser's own (scheme gate, mixed content); false stops it
     std::function<bool(Zepra::Networking::RedirectHop&)> onRedirect;
@@ -770,6 +868,7 @@ struct HttpRequestOptions {
 
 /// The initiator for requests of the page shown now; the browser's own pages act for the user
 static std::string pageInitiator() {
+    if (frameHasOpaqueOrigin()) return ZepraBrowser::Security::kOpaqueInitiator;
     return g_currentUrl.rfind("zepra:", 0) == 0 ? std::string() : g_currentUrl;
 }
 
@@ -778,7 +877,7 @@ static std::string pageInitiator() {
 class TabNetworkRecorder : public Zepra::WebCore::NetworkRecorder {
 public:
     uint64_t willSendRequest(const Zepra::WebCore::ResourceRequestInfo& request) override {
-        int tabId = request.tabId >= 0 ? request.tabId : g_activeTabId;
+        int tabId = tabOfPage(request.tabId >= 0 ? request.tabId : g_activeTabId);
         std::shared_ptr<zepra::NetworkMonitor> monitor = monitorForTab(tabId);
         zepra::NetworkRequest req;
         req.method = request.method;
@@ -944,6 +1043,41 @@ static ZepraBrowser::Security::RequestKind securityKind(Zepra::WebCore::Resource
     }
 }
 
+// The Referer of a request to `url` from the page `initiator` (Referrer
+// Policy §8.3); an empty or unknown policy is the default one
+static std::string referrerUnder(const std::string& policy, const std::string& initiator, const std::string& url) {
+    namespace Sec = ZepraBrowser::Security;
+    if (policy == "no-referrer" || !Sec::isHttpScheme(initiator)) return {};
+    const bool same = Sec::sameOrigin(initiator, url);
+    const bool downgrade = Sec::schemeOf(initiator) == "https" && Sec::schemeOf(url) != "https";
+    const std::string whole = Sec::withoutUserinfo(Sec::withoutFragment(initiator));
+    const std::string origin = Sec::originOf(initiator).serialize() + "/";
+    if (policy == "unsafe-url") return whole;
+    if (policy == "origin") return origin;
+    if (policy == "origin-when-cross-origin") return same ? whole : origin;
+    if (policy == "same-origin") return same ? whole : std::string();
+    if (policy == "strict-origin") return downgrade ? std::string() : origin;
+    if (policy == "no-referrer-when-downgrade") return downgrade ? std::string() : whole;
+    return Sec::referrerFor(initiator, url);
+}
+
+// The Referer a frame's referrerpolicy attribute asks for, in place of the
+// one the default policy gave
+static void applyReferrerPolicy(ZepraBrowser::Security::HeaderList& headers, const std::string& policy,
+                                const std::string& initiator, const std::string& url) {
+    if (policy.empty() || policy == "strict-origin-when-cross-origin") return;
+    std::erase_if(headers, [](const auto& header) { return strcasecmp(header.first.c_str(), "Referer") == 0; });
+    const std::string referrer = referrerUnder(policy, initiator, url);
+    if (!referrer.empty()) headers.emplace_back("Referer", referrer);
+}
+
+// document.referrer of the page an answer is: the Referer it was asked for
+// with, as the policy leaves it for the URL a redirect ended at
+static std::string documentReferrer(const HttpResponse& response, const std::string& policy = {}) {
+    if (response.referrer.empty() || response.finalUrl.empty()) return response.referrer;
+    return referrerUnder(policy, response.referrer, response.finalUrl);
+}
+
 HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptions& options) {
     HttpResponse response;
     const bool logNet = ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net);
@@ -953,12 +1087,19 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
     // web) and mixed content (an https page's http scripts are blocked, its
     // images and media asked for over https). The page is the tab's.
     std::string url = requestedUrl;
-    const Sec::RequestKind requestKind = securityKind(options.kind);
-    const int pageTab = options.tabId >= 0 ? options.tabId : g_activeTabId;
+    const Sec::RequestKind requestKind = options.frame ? Sec::RequestKind::Frame : securityKind(options.kind);
+    const int pageTab = tabOfPage(options.tabId >= 0 ? options.tabId : g_activeTabId);
+    const bool topLevel = options.kind == Zepra::WebCore::ResourceKind::Document && !options.frame;
     std::string pageUrl;
     std::string blockedReason;
-    if (options.kind != Zepra::WebCore::ResourceKind::Document) {
-        pageUrl = options.initiator.empty() ? Sec::tabPage(pageTab) : options.initiator;
+    if (!topLevel) {
+        // What a page may load does not change with an opaque origin
+        pageUrl = !options.pageUrl.empty() ? options.pageUrl
+                : options.initiator.empty() ? Sec::tabPage(pageTab) : options.initiator;
+        if (pageUrl == Sec::kOpaqueInitiator) {
+            const std::string shown = Sec::tabPage(options.tabId);
+            if (!shown.empty()) pageUrl = shown;
+        }
         if (!pageUrl.empty()) {
             if (!Sec::pageMayLoad(pageUrl, url, requestKind)) {
                 blockedReason = "Not allowed to load local resource: " + url;
@@ -1100,8 +1241,11 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
     // Origin and Referer (a Vary: Origin answer is matched on these)
     std::vector<std::pair<std::string, std::string>> headers = options.headers;
     Sec::applyInitiatorHeaders(headers, options.method,
-                               options.kind == Zepra::WebCore::ResourceKind::Document ? options.initiator : pageUrl,
-                               url, requestKind);
+                               topLevel || !options.initiator.empty() ? options.initiator : pageUrl, url, requestKind);
+    if (options.frame) applyReferrerPolicy(headers, options.referrerPolicy, options.initiator, url);
+    if (options.kind == Zepra::WebCore::ResourceKind::Document) {
+        for (const auto& [name, value] : headers) if (strcasecmp(name.c_str(), "Referer") == 0) response.referrer = value;
+    }
 
     // The HTTP cache answers GETs it holds fresh, and revalidates stale ones.
     // Not for ranges and media (byte offsets), credentials, or a request
@@ -1110,7 +1254,14 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
     // the user's cookies and may be personal, so it is not handed to another site.
     namespace HC = ZepraBrowser::HttpCache;
     const bool httpUrl = url.compare(0, 7, "http://") == 0 || url.compare(0, 8, "https://") == 0;
-    const bool cacheable = httpUrl && options.method == "GET" && options.body.empty() && options.useCookies &&
+    // Nor for what a page of another site around the frame could look into
+    // through it: a stored answer may have come with SameSite cookies.
+    const std::string cookiesFor = topLevel ? options.initiator : cookieInitiator(options.tabId, options.initiator);
+    const bool acrossSites = options.frame ? !cookiesFor.empty() && !Zepra::Networking::isSameSite(cookiesFor, url)
+                                           : cookiesFor != options.initiator &&
+                                                 (options.kind == Zepra::WebCore::ResourceKind::Fetch ||
+                                                  options.kind == Zepra::WebCore::ResourceKind::Xhr);
+    const bool cacheable = httpUrl && !acrossSites && options.method == "GET" && options.body.empty() && options.useCookies &&
                            options.kind != Zepra::WebCore::ResourceKind::Media &&
                            !HC::hasHeader(options.headers, "Range") && !HC::hasHeader(options.headers, "Authorization") &&
                            !HC::hasHeader(options.headers, "If-None-Match") &&
@@ -1119,7 +1270,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
     // DevTools "Disable cache" skips it altogether; a hard reload skips
     // reading it but stores the fresh answers
     const bool cacheDisabled = Zepra::WebCore::cacheDisabled();
-    const bool readCache = cacheable && !cacheDisabled && !requestCacheControl.noStore && !HC::tabBypass(options.tabId);
+    const bool readCache = cacheable && !cacheDisabled && !requestCacheControl.noStore && !HC::tabBypass(tabOfPage(options.tabId));
     const int64_t requestTime = HC::nowSeconds();
     HC::Store::Lookup cached;
     if (readCache) {
@@ -1187,14 +1338,14 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         config.verifySsl = true;  // reject untrusted or mismatched certificates
         config.userAgent = Zepra::Networking::kUserAgent;
         config.useCookies = options.useCookies;
-        config.cookieContext.initiator = options.initiator;
-        config.cookieContext.topLevelNavigation = options.kind == Zepra::WebCore::ResourceKind::Document;
+        config.cookieContext.initiator = cookiesFor;
+        config.cookieContext.topLevelNavigation = topLevel;
         
         Zepra::Networking::HttpClient client(config);
         Zepra::Networking::HttpRequest request(httpMethodFromString(options.method), url);
         for (const auto& [name, value] : headers) request.setHeader(name, value);
         if (!request.hasHeader("Accept-Encoding")) request.setHeader("Accept-Encoding", acceptEncodingFor(options));
-        if (cacheDisabled || (cacheable && HC::tabBypass(options.tabId))) {   // "Disable cache", hard reload
+        if (cacheDisabled || (cacheable && HC::tabBypass(tabOfPage(options.tabId)))) {   // "Disable cache", hard reload
             request.setHeader("Cache-Control", "no-cache");
             request.setHeader("Pragma", "no-cache");
         }
@@ -1785,14 +1936,20 @@ static void setMaskImage(LayoutBox* box, const CSSComputedStyle& style) {
 static uint64_t g_layoutDomVersion = 0;
 // CSS animations and transitions of the active page, sampled at the frame's
 // time (milliseconds of a steady clock, set at the start of each frame)
-static Zepra::WebCore::CSSAnimationController g_cssAnimations;
+static Zepra::WebCore::CSSAnimationController g_tabAnimations;
+static Zepra::WebCore::CSSAnimationController* g_animations = &g_tabAnimations;   // a frame's page has its own
 static double g_frameTimeMs = 0;
 static double steadyMs() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
-// Bumped by every layout pass over g_layoutRoot: positions may have moved
+// Another number after every layout pass over g_layoutRoot: positions may have
+// moved. No two passes share one, not even those of different pages.
 static uint64_t g_layoutPass = 0;
+static uint64_t nextLayoutPass() {
+    static uint64_t last = 0;
+    return ++last;
+}
 static bool g_layoutPending = true;  // the tree was rebuilt and not laid out since
 
 // The page's sheets follow its <style>/<link> elements (defined with the loader)
@@ -1803,6 +1960,28 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style);
 static void buildLayoutBoxes();
 static void forgetPaintOnlyBackgrounds();
 
+// Paint-only changes to elements of other pages than the one that took them:
+// they wait until that page takes its own
+static std::vector<DOMElement*> g_paintOnlyElsewhere;
+
+/// The paint-only changes since the last call, of the page in place
+static std::vector<DOMElement*> takePagePaintOnlyChanges() {
+    std::vector<DOMElement*> changed = Zepra::WebCore::takePaintOnlyChanges();
+    const DOMDocument* document = g_document.get();
+    auto elsewhere = [document](DOMElement* element) { return element->ownerDocument() != document; };
+    if (!g_paintOnlyElsewhere.empty()) {
+        auto mine = std::stable_partition(g_paintOnlyElsewhere.begin(), g_paintOnlyElsewhere.end(), elsewhere);
+        changed.insert(changed.end(), mine, g_paintOnlyElsewhere.end());
+        g_paintOnlyElsewhere.erase(mine, g_paintOnlyElsewhere.end());
+    }
+    auto other = std::stable_partition(changed.begin(), changed.end(), [&](DOMElement* e) { return !elsewhere(e); });
+    if (other != changed.end()) {
+        if (tabHasFrames(frontTabId())) g_paintOnlyElsewhere.insert(g_paintOnlyElsewhere.end(), other, changed.end());
+        changed.erase(other, changed.end());
+    }
+    return changed;
+}
+
 // What the last style pass cost (ZEPRA_STYLE_STATS)
 static std::chrono::steady_clock::time_point g_styleStart;
 static uint64_t g_stylesComputedBefore = 0;
@@ -1810,7 +1989,7 @@ static uint64_t g_stylesComputedBefore = 0;
 // Computes every element's style (shadow trees bring their own <style> sheets)
 static void restyleDocument() {
     // The new boxes take every element's current style
-    Zepra::WebCore::takePaintOnlyChanges();
+    takePagePaintOnlyChanges();
     forgetPaintOnlyBackgrounds();
     syncPageStyleSheets();
     g_cssEngine->syncShadowStyles(g_document.get());
@@ -1826,18 +2005,19 @@ static void restyleDocument() {
 // shows the unanimated style.
 static void rebuildLayoutTree() {
     if (!g_document || !g_cssEngine) return;
+    OwnChanges animated;
     // The boxes waiting for images are replaced (their loads go on)
     ZepraBrowser::g_lazyImageLoader.layoutTreeReplaced(g_activeTabId);
     // (a page load restyles before the frame's time is taken)
     const double now = std::max(g_frameTimeMs, steadyMs());
     restyleDocument();
     const uint64_t styledVersion = Zepra::WebCore::domMutationVersion();
-    g_cssAnimations.update(g_document.get(), g_cssEngine->resolver(), now);
-    g_cssAnimations.tick(now);
+    g_animations->update(g_document.get(), g_cssEngine->resolver(), now);
+    g_animations->tick(now);
     const bool animatedLayout = Zepra::WebCore::domMutationVersion() != styledVersion;
     if (animatedLayout) restyleDocument();
     buildLayoutBoxes();
-    if (animatedLayout) g_cssAnimations.update(g_document.get(), g_cssEngine->resolver(), now);
+    if (animatedLayout) g_animations->update(g_document.get(), g_cssEngine->resolver(), now);
 }
 
 // How a list numbers its next item
@@ -1950,7 +2130,7 @@ static void buildLayoutBoxes() {
     }
     // Scroll positions of elements that are no longer scroll containers
     // (removed or restyled) are dropped; the others carry over to the new boxes
-    ZepraBrowser::elementScrollOffsets().prune(*g_layoutRoot);
+    ZepraBrowser::elementScrollOffsets().prune(*g_layoutRoot, g_document.get());
 
     // Recorded after building, so any DOM writes made while building cannot
     // trigger a relayout on every frame
@@ -1986,14 +2166,15 @@ static void forgetPaintOnlyBackgrounds() { g_paintOnlyBgBefore.clear(); }
 // them. A background change on a box built with other rules (form controls,
 // the root) restyles the page on the next frame instead.
 static void applyPaintOnlyChanges() {
-    std::vector<DOMElement*> changed = Zepra::WebCore::takePaintOnlyChanges();
+    std::vector<DOMElement*> changed = takePagePaintOnlyChanges();
     if (changed.empty() || !g_layoutRoot || !g_cssEngine) return;
     if (Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) return;
     // Their transitions start (el.style.opacity = 0 under transition: opacity)
     // and take their first values now
-    g_cssAnimations.updateElements(g_document.get(), changed, g_cssEngine->resolver(), g_frameTimeMs);
-    g_cssAnimations.tick(g_frameTimeMs);
-    for (DOMElement* element : Zepra::WebCore::takePaintOnlyChanges()) {
+    OwnChanges animated;
+    g_animations->updateElements(g_document.get(), changed, g_cssEngine->resolver(), g_frameTimeMs);
+    g_animations->tick(g_frameTimeMs);
+    for (DOMElement* element : takePagePaintOnlyChanges()) {
         if (std::find(changed.begin(), changed.end(), element) == changed.end()) changed.push_back(element);
     }
     // A transition of something else than opacity or transforms restyles
@@ -2059,7 +2240,7 @@ static void applyPaintOnlyChanges() {
     }
     if (restyle) Zepra::WebCore::noteDomMutation();
     // Script geometry follows transforms: its index is built again
-    g_layoutPass++;
+    g_layoutPass = nextLayoutPass();
 }
 
 static LayoutBox* findBoxForElement(LayoutBox* box, DOMElement* element) {
@@ -2099,12 +2280,15 @@ static void collectLiveTextures(const LayoutBox* root, std::unordered_set<uint32
     }
 }
 
+static void collectFrameTextures(std::unordered_set<uint32_t>& live);   // page_frames.hpp
+
 // Frees cached image textures that no tab's boxes show: those of closed
 // tabs (`dropOrphans`) and, over the budget, the least recently used
 static void trimImageTextures(bool dropOrphans) {
     std::unordered_set<uint32_t> live;
     collectLiveTextures(g_layoutRoot.get(), live);
     for (const Tab& tab : g_tabs) collectLiveTextures(tab.layoutRoot.get(), live);
+    collectFrameTextures(live);
     const size_t freed = ZepraBrowser::g_lazyImageLoader.trimTextures(
         [&live](uint32_t texture) { return live.count(texture) > 0; }, dropOrphans);
     if (freed && ZepraBrowser::Log::enabled(ZepraBrowser::Log::Perf)) {
@@ -2194,12 +2378,15 @@ static const std::unordered_map<std::string, HttpResponse>* pageFontDownloads() 
     return res ? &res->fonts : nullptr;
 }
 
+static bool otherFramesUseStyleAttributeSelectors();   // page_frames.hpp
+
 static void syncPageStyleSheets() {
     PageResources* res = activePageResources();
     if (!res || !g_document || !g_cssEngine) return;
     if (res->styles->sync(g_document.get(), g_cssEngine.get())) res->fontsDirty = true;
     // Adding a style attribute restyles only for pages that select on it
-    Zepra::WebCore::setStyleAttributeSelectorsInUse(g_cssEngine->usesStyleAttributeSelectors());
+    Zepra::WebCore::setStyleAttributeSelectorsInUse(g_cssEngine->usesStyleAttributeSelectors() ||
+                                                    otherFramesUseStyleAttributeSelectors());
 }
 
 static bool responseOk(const HttpResponse& r) {
@@ -2249,7 +2436,7 @@ static void takeArrivedResources() {
         if (g_arrivedResources.empty()) return;
         arrived.swap(g_arrivedResources);
     }
-    bool restyle = false;
+    std::vector<int> restyle;   // the pages, by id
     for (ArrivedResource& a : arrived) {
         auto it = g_pageResources.find(a.tabId);
         if (it == g_pageResources.end() || it->second.pageId != a.pageId) continue;   // an old page's
@@ -2266,7 +2453,7 @@ static void takeArrivedResources() {
                 !ZepraBrowser::Security::sameOrigin(a.url, a.response.finalUrl)) continue;
             Zepra::WebCore::HTMLParser parser;
             res.sprites[a.url] = parser.parse("<!doctype html><body>" + a.response.data);
-            if (a.tabId == g_activeTabId && res.committed) restyle = true;
+            if (res.committed) restyle.push_back(a.tabId);
             continue;
         }
         if (!responseOk(a.response)) {
@@ -2276,9 +2463,14 @@ static void takeArrivedResources() {
         }
         bool ok = responseOk(a.response);
         res.styles->resourceArrived(a.url, ok, std::move(a.response.data), a.response.finalUrl);
-        if (a.tabId == g_activeTabId && res.committed) restyle = true;
+        if (res.committed) restyle.push_back(a.tabId);
     }
-    if (restyle && g_layoutRoot) relayoutDocument(true);
+    std::sort(restyle.begin(), restyle.end());
+    restyle.erase(std::unique(restyle.begin(), restyle.end()), restyle.end());
+    for (int pageId : restyle) {
+        PageScope page(pageId);
+        if (page && g_layoutRoot) relayoutDocument(true);
+    }
 }
 
 // The text a page shows, for @font-face unicode-range
@@ -2424,11 +2616,11 @@ static void pumpPageLoad() {
     }
     if (!parsed) return;
     ZepraBrowser::LoadTrace::mark("DOMContentLoaded");
-    g_traceLoadPending = true;
+    if (!g_frame) g_traceLoadPending = true;
     std::cout << "[JS] DOMContentLoaded fired; window load "
               << (g_scriptContext->pendingScriptCount() ? "waits for " + std::to_string(g_scriptContext->pendingScriptCount()) + " script(s)" : std::string("fired"))
               << std::endl;
-    g_pageLoads.erase(it);
+    g_pageLoads.erase(g_activeTabId);   // (scripts may have added frames, which load too: `it` is old)
 }
 
 // Starts loading `html` as the active tab's page (see PAGE LOADING): parses
@@ -2449,11 +2641,13 @@ void parseWithWebCore(const std::string& html) {
         const char* v = std::getenv("ZEPRA_PARSE_WHOLE");
         return v && *v && *v != '0';
     }();
+    // Without scripts the content of <noscript> is part of the page
+    const bool scripting = !frameForbidsScripts();
     if (parseWhole) {
         HTMLParser parser;
-        load.document = parser.parse(html, true);
+        load.document = parser.parse(html, scripting);
     } else {
-        load.parser = std::make_unique<Zepra::WebCore::HTMLDocumentParser>(html);
+        load.parser = std::make_unique<Zepra::WebCore::HTMLDocumentParser>(html, scripting);
         load.parser->pump();
         load.document = load.parser->releaseDocument();
         if (load.parser->done()) {
@@ -2462,7 +2656,7 @@ void parseWithWebCore(const std::string& html) {
             // The preload scan and the render-blocking sheets look at the
             // whole page, as a browser's preload scanner does
             HTMLParser lookahead;
-            load.lookahead = lookahead.parse(html, true);
+            load.lookahead = lookahead.parse(html, scripting);
         }
     }
     if (!load.document) {
@@ -2474,7 +2668,7 @@ void parseWithWebCore(const std::string& html) {
     // Preload scan: every sheet and script the document names, requested
     // now and in parallel (render-blocking sheets first); the loads below
     // find them on the way or done
-    dropPrefetches();
+    if (!g_frame) dropPrefetches();
     size_t sheets = 0, scripts = 0;
     bool hasStyleElement = false;
     {
@@ -2497,7 +2691,7 @@ void parseWithWebCore(const std::string& html) {
                                (rel.find("preload") != std::string::npos && as == "style")) {
                         prefetchResource(resolveUrl(g_currentUrl, href), ResourceKind::Stylesheet, tabId, Priority::High);
                         sheets++;
-                    } else if (rel.find("preload") != std::string::npos && as == "script") {
+                    } else if (scripting && rel.find("preload") != std::string::npos && as == "script") {
                         prefetchResource(resolveUrl(g_currentUrl, href), ResourceKind::Script, tabId, Priority::Normal);
                         scripts++;
                     }
@@ -2505,7 +2699,7 @@ void parseWithWebCore(const std::string& html) {
                     std::string type = el->getAttribute("type");
                     std::string src = el->getAttribute("src");
                     bool runnable = type.empty() || type == "text/javascript" || type == "application/javascript" || type == "module";
-                    if (runnable && !src.empty()) {
+                    if (scripting && runnable && !src.empty()) {
                         prefetchResource(resolveUrl(g_currentUrl, src), ResourceKind::Script, tabId,
                                          el->hasAttribute("async") ? Priority::Low : Priority::Normal);
                         scripts++;
@@ -2542,13 +2736,31 @@ void parseWithWebCore(const std::string& html) {
                                   std::to_string(scripts) + " script(s)");
 
     g_pageLoads[tabId] = std::move(load);
-    takeArrivedResources();
+    if (!g_frame) takeArrivedResources();   // (a frame may be made while a script runs: no page is laid out now)
     pumpPageLoad();
 }
+
+// Of page_frames.hpp: what a commit in a frame, or in a tab with frames, does besides
+static void dropPagesOfTab(int tabId, std::unique_ptr<DOMDocument>& document, std::unique_ptr<CSSEngine>& css,
+                           std::unique_ptr<LayoutBox>& boxes, std::unique_ptr<ScriptContext>& scripts);
+static bool frameWaitsForScripts();
+static void connectFrameScripts();
+static bool frameHasOpaqueOrigin();
+static bool frameForbidsForms();
+static std::string frameDocumentUrl();
+static Zepra::WebCore::PageGeometry* geometryOfPage();
+static bool frameTargeted(int pageId, const std::string& target);
+static void submitToFrame(int pageId, const std::string& url, const std::string& target, const NavigationPost* post);
+static bool frameShowsDocument(int pageId, uint64_t documentId);
+static bool noteFrameNavigation(int pageId, uint64_t documentId, const Zepra::WebCore::NavigationRequest& request);
+static void frameDocumentCommitted(uint64_t documentId);
+static void startPageScripts(int tabId, PageLoad& load);
 
 // The load's document becomes the page: styles, boxes, script context
 static void commitPageLoad(int tabId, PageLoad& load) {
     PageResources& res = g_pageResources[tabId];
+    // The pages in the old page's frames, and what they share with it, go as one
+    if (!g_frame) dropPagesOfTab(tabId, g_document, g_cssEngine, g_layoutRoot, g_scriptContext);
     updateMediaViewport();
     Zepra::WebCore::clearContainers();  // the old page's elements are going
     // CRITICAL: Cancel this tab's pending image loads before clearing its layout boxes
@@ -2559,7 +2771,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     ZepraBrowser::g_lazyImageLoader.newPageLoad();
     // The old document's elements are about to be destroyed
     Zepra::WebCore::interactionState() = {};
-    g_cssAnimations.clear();
+    g_animations->clear();
     // A new page starts at the top; a reload stays where it was
     for (Tab& t : g_tabs) {
         if (t.id != tabId) continue;
@@ -2567,7 +2779,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         t.keepScrollOnCommit = false;
     }
     g_document = std::move(load.document);
-    const std::string& html = *load.html;
+    if (g_frame) frameDocumentCommitted(load.pageId);
 
     // Initialize CSS engine
     g_cssEngine = std::make_unique<CSSEngine>();
@@ -2590,10 +2802,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
 
     // The author sheets come in with the style pass (PageStyleSheets::sync)
     rebuildLayoutTree();
-    ZepraBrowser::LoadTrace::documentLaidOut();
+    if (!g_frame) ZepraBrowser::LoadTrace::documentLaidOut();
 
     // Debug DOM children
-    if (g_document->body()) {
+    if (!g_frame && g_document->body()) {
         std::cout << "[DOM] body has " << g_document->body()->childNodes().size() << " children" << std::endl;
         for (size_t i = 0; i < g_document->body()->childNodes().size(); i++) {
             if (auto* el = dynamic_cast<DOMElement*>(g_document->body()->childNodes()[i].get())) {
@@ -2604,12 +2816,30 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         }
     }
     
+    // The blank page a frame starts with gets a window only when a script asks for it
+    if (g_frame && frameWaitsForScripts()) {
+        load.phase = PageLoad::Phase::Scripts;
+        return;
+    }
+    startPageScripts(tabId, load);
+}
+
+// The page's window: its ScriptContext with everything the browser answers
+// for it, and its parser scripts started. `pageId` is the tab's id, or a frame's.
+static void startPageScripts(int pageId, PageLoad& load) {
+    const std::string& html = *load.html;
+    const uint64_t documentId = load.pageId;
+    const bool framed = g_frame != nullptr;
     // Initialize ScriptContext and execute inline <script> tags
     forgetMediaOfPage();   // the old page's players go with its context
     g_scriptContext = std::make_unique<ScriptContext>();
+    connectFrameScripts();
     
     // Route console output to this page's tab (by id: g_tabs reallocates as tabs open)
-    int pageTabId = tabId;
+    const int pageTabId = tabOfPage(pageId);
+    // Whose geometry and styles scripts read: this page's, whichever is in place then
+    const int scopeId = framed ? pageId : 0;
+    const uint64_t scopeDocument = framed ? documentId : 0;
     g_scriptContext->setConsoleMessageHandler(
         [pageTabId](const Zepra::WebCore::ConsoleMessage& msg) {
             for (Tab& t : g_tabs) {
@@ -2618,20 +2848,23 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         });
     // navigator.userActivation and navigator.clipboard: the tab's user
     // activation, which a new page starts without
-    ZepraBrowser::UA::resetForNewPage(pageTabId);
-    g_scriptContext->setActivationQuery([pageTabId](bool sticky) {
-        return sticky ? ZepraBrowser::UA::hasBeenActive(pageTabId) : ZepraBrowser::UA::hasTransientActivation(pageTabId);
+    ZepraBrowser::UA::resetForNewPage(pageId);
+    g_scriptContext->setActivationQuery([pageId](bool sticky) {
+        return sticky ? ZepraBrowser::UA::hasBeenActive(pageId) : ZepraBrowser::UA::hasTransientActivation(pageId);
     });
 
     g_scriptContext->initialize(g_document.get());
-    g_scriptContext->setPageGeometry(pageGeometry());
-    g_scriptContext->setCssAnimations(&g_cssAnimations, [] { return std::max(g_frameTimeMs, steadyMs()); });
+    g_scriptContext->setPageGeometry(geometryOfPage());
+    g_scriptContext->setCssAnimations(g_animations, [] { return std::max(g_frameTimeMs, steadyMs()); });
 
     // getComputedStyle(): this page's styles, recomputed (not relaid out)
     // when scripts changed the DOM since they were computed
     CSSEngine* pageCss = g_cssEngine.get();
     g_scriptContext->setComputedStyleSource(
-        [pageCss, styledVersion = g_layoutDomVersion](DOMElement* element) mutable -> const CSSComputedStyle* {
+        [pageCss, scopeId, scopeDocument,
+         styledVersion = g_layoutDomVersion](DOMElement* element) mutable -> const CSSComputedStyle* {
+            PageScope page(scopeId, scopeDocument);
+            if (!page) return pageCss->getComputedStyle(element);
             uint64_t version = Zepra::WebCore::domMutationVersion();
             if (version != g_layoutDomVersion && version != styledVersion) {
                 if (pageCss == g_cssEngine.get()) {
@@ -2644,8 +2877,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             return pageCss->getComputedStyle(element);
         });
     g_scriptContext->setPseudoElementStyleSource(
-        [pageCss, styledVersion = g_layoutDomVersion](DOMElement* element, const std::string& pseudo) mutable
-            -> const CSSComputedStyle* {
+        [pageCss, scopeId, scopeDocument, styledVersion = g_layoutDomVersion](
+            DOMElement* element, const std::string& pseudo) mutable -> const CSSComputedStyle* {
+            PageScope page(scopeId, scopeDocument);
+            if (!page) return pageCss->getPseudoElementStyle(element, pseudo);
             uint64_t version = Zepra::WebCore::domMutationVersion();
             if (version != g_layoutDomVersion && version != styledVersion) {
                 if (pageCss == g_cssEngine.get()) {
@@ -2667,8 +2902,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     // Requests are judged by the page that made them (its origin), not by
     // whatever the tab shows when they run
     const std::string fetchPageUrl = g_currentUrl;
+    // A sandboxed frame's origin is like no other: every URL is of another one
+    const bool opaqueOrigin = frameHasOpaqueOrigin();
     g_scriptContext->setFetchHandler(
-        [pageTabId, pageAlive, fetchPageUrl](const Zepra::WebCore::FetchRequest& request, Zepra::WebCore::FetchDone done) {
+        [pageId, pageAlive, fetchPageUrl, opaqueOrigin](const Zepra::WebCore::FetchRequest& request, Zepra::WebCore::FetchDone done) {
             namespace Sec = ZepraBrowser::Security;
             auto fail = [&done](const std::string& why) {
                 Zepra::WebCore::FetchResponse response;
@@ -2686,7 +2923,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                 return fail("Failed to fetch: not allowed to load " + url);
             }
             const bool dataUrl = Sec::schemeOf(url) == "data";
-            const bool crossOrigin = !dataUrl && !Sec::sameOrigin(fetchPageUrl, url);
+            const bool crossOrigin = !dataUrl && (opaqueOrigin || !Sec::sameOrigin(fetchPageUrl, url));
             if (crossOrigin && request.mode == "same-origin") {
                 return fail("Failed to fetch: mode 'same-origin' does not allow " + url);
             }
@@ -2696,20 +2933,22 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             const bool noCors = request.mode == "no-cors" && !mediaLoad;
             const bool withCredentials =
                 request.credentials == "include" || (!crossOrigin && request.credentials != "omit");
-            const std::string pageOrigin = Sec::originOf(fetchPageUrl).serialize();
+            const std::string pageOrigin = opaqueOrigin ? "null" : Sec::originOf(fetchPageUrl).serialize();
 
             HttpRequestOptions options;
             options.method = request.method;
             // Cookie, Host, Origin, Referer, Proxy-*, Sec-* are the browser's to set
             options.headers = Sec::withoutForbiddenHeaders(request.headers);
+            if (opaqueOrigin && crossOrigin && !mediaLoad && !noCors) options.headers.emplace_back("Origin", "null");
             options.body = request.body;
             options.kind = request.image ? Zepra::WebCore::ResourceKind::Image
                          : mediaLoad ? Zepra::WebCore::ResourceKind::Media
                          : request.xhr ? Zepra::WebCore::ResourceKind::Xhr : Zepra::WebCore::ResourceKind::Fetch;
-            options.tabId = pageTabId;
+            options.tabId = pageId;
             options.initiator = request.initiator.empty() ? fetchPageUrl : request.initiator;
+            options.pageUrl = fetchPageUrl;
             options.useCookies = withCredentials;
-            const bool simple = Sec::isSimpleCorsRequest(options.method, options.headers);
+            const bool simple = Sec::isSimpleCorsRequest(options.method, Sec::withoutForbiddenHeaders(options.headers));
             if (crossOrigin && noCors && !simple) {
                 return fail("Failed to fetch: mode 'no-cors' allows only simple requests");
             }
@@ -2724,13 +2963,14 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                     std::vector<std::pair<std::string, std::string>> headers;   // the next request's
                 };
                 auto hops = std::make_shared<Hops>();
-                hops->headers = options.headers;
+                hops->headers = Sec::withoutForbiddenHeaders(options.headers);
                 const std::string mode = request.mode, credentials = request.credentials;
-                options.onRedirect = [hops, fetchPageUrl, mode, credentials, noCors,
+                options.onRedirect = [hops, fetchPageUrl, opaqueOrigin, mode, credentials, noCors,
                                       method = options.method](Zepra::Networking::RedirectHop& hop) {
                     namespace Sec = ZepraBrowser::Security;
                     if (!hop.keepsHeaders) hops->headers.clear();   // NXNet sends none of them on
-                    const bool hopCross = Sec::schemeOf(hop.toUrl) != "data" && !Sec::sameOrigin(fetchPageUrl, hop.toUrl);
+                    const bool hopCross = Sec::schemeOf(hop.toUrl) != "data" &&
+                                          (opaqueOrigin || !Sec::sameOrigin(fetchPageUrl, hop.toUrl));
                     if (!hopCross) return true;
                     if (mode == "same-origin") {
                         hop.blockReason = "Failed to fetch: mode 'same-origin' does not allow the redirect to " + hop.toUrl;
@@ -2773,14 +3013,16 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                     check.kind = options.kind;
                     check.tabId = options.tabId;
                     check.initiator = options.initiator;
+                    check.pageUrl = options.pageUrl;
                     check.useCookies = false;
+                    if (pageOrigin == "null") check.headers.emplace_back("Origin", "null");
                     // A preflight is never redirected (Fetch, CORS-preflight fetch)
                     check.onRedirect = [](Zepra::Networking::RedirectHop& hop) {
                         hop.blockReason = "CORS preflight for " + hop.fromUrl + " was redirected";
                         return false;
                     };
                     std::string names;
-                    for (const auto& [name, value] : options.headers) {
+                    for (const auto& [name, value] : ZepraBrowser::Security::withoutForbiddenHeaders(options.headers)) {
                         std::vector<std::pair<std::string, std::string>> one{{name, value}};
                         if (ZepraBrowser::Security::isSimpleCorsRequest("GET", one)) continue;
                         std::string lowered = name;
@@ -2857,14 +3099,46 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                    Sec::mixedContentCheck(page, url, Sec::RequestKind::Fetch) == Sec::MixedContent::Allow;
         };
         streamPolicy.userAgent = Zepra::Networking::kUserAgent;
-        Zepra::WebCore::setEventStreamHandler(*g_scriptContext,
-                                              Zepra::WebCore::networkEventStreamHandler(std::move(streamPolicy)));
+        Zepra::WebCore::setEventStreamHandler(*g_scriptContext, Zepra::WebCore::networkEventStreamHandler(std::move(streamPolicy)));
+    }
+    if (framed) {   // which cookies its WebSockets send and may set depends on the pages around it
+        auto httpUrlOf = [](const std::string& url) {
+            return url.compare(0, 2, "ws") == 0 ? "http" + url.substr(2) : url;   // ws: is http:, wss: is https:
+        };
+        Zepra::WebCore::WebSocketPolicy sockets;
+        sockets.cookiesFor = [pageId, httpUrlOf](const std::string& url, const std::string& page) {
+            Zepra::Networking::CookieContext context;
+            context.initiator = cookieInitiator(pageId, page);
+            return Zepra::Networking::getCookieManager().getCookiesForUrl(httpUrlOf(url), context);
+        };
+        sockets.storeCookies = [pageId, httpUrlOf](const std::string& url, const std::string& page,
+                                                   const std::vector<std::string>& setCookies) {
+            Zepra::Networking::CookieContext context;
+            context.initiator = cookieInitiator(pageId, page);
+            for (const std::string& cookie : setCookies)
+                Zepra::Networking::getCookieManager().setCookie(cookie, httpUrlOf(url), context);
+        };
+        Zepra::WebCore::setWebSocketPolicy(*g_scriptContext, std::move(sockets));
     }
 
     // Form submissions no listener canceled navigate this tab (or open a new
     // one for target=_blank) once the script task that made them is over
-    g_scriptContext->setSubmitHandler([pageTabId, pageUrl = g_currentUrl](const Zepra::WebCore::FormSubmission& form) {
+    g_scriptContext->setSubmitHandler([pageId, documentId, framed, pageTabId, pageUrl = g_currentUrl,
+                                       forbidden = frameForbidsForms()](const Zepra::WebCore::FormSubmission& form) {
+        if (forbidden) {
+            std::cerr << "[Security] a sandboxed frame may not submit forms" << std::endl;
+            return;
+        }
+        if (framed && !frameShowsDocument(pageId, documentId)) return;   // the form's page is gone
         std::string action = resolveUrl(pageUrl, form.action.empty() ? pageUrl : form.action);
+        // In a frame, or into one
+        if (frameTargeted(pageId, form.target)) {
+            const NavigationPost post{form.body, form.contentType};
+            if (form.method == "post") submitToFrame(pageId, action, form.target, &post);
+            else if (form.method == "get")
+                submitToFrame(pageId, Zepra::WebCore::formSubmissionUrl(action, form.body), form.target, nullptr);
+            return;
+        }
         // A new tab needs a click or key press, as window.open does (RELEASE-HOOK WP5)
         if (form.target == "_blank" && !mayOpenPopup(pageTabId, pageUrl)) {
             if (form.method != "post") notePopupBlocked(pageTabId, Zepra::WebCore::formSubmissionUrl(action, form.body));
@@ -2873,21 +3147,33 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         }
         if (form.method == "post") {
             // The action URL as it is (its query stays), the data in the body
-            g_pendingSubmission = {action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}, pageInitiator()};
+            submitLater({action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}, pageInitiator()});
             return;
         }
         if (form.method != "get") {
             std::cout << "[Form] " << form.method << " submissions are not supported yet: " << action << std::endl;
             return;
         }
-        g_pendingSubmission = {Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId, false, {}, pageInitiator()};
+        submitLater({Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId, false, {}, pageInitiator()});
+    });
+
+    // Links a script clicked, by the same rules
+    g_scriptContext->setLinkHandler([pageId, documentId, framed, pageTabId](const std::string& href, const std::string& target,
+                                                                            bool download) {
+        if (framed && !frameShowsDocument(pageId, documentId)) return;
+        PageScope page(framed ? pageId : 0);
+        if (!page) return;
+        followScriptedLink(pageId, pageTabId, href, target, download);
     });
 
     // location.href = ..., assign/replace/reload load once the script task is
     // over; a fragment change or history.pushState only changes the address
-    g_scriptContext->setNavigationHandler([pageTabId, pageUrl = g_currentUrl](const Zepra::WebCore::NavigationRequest& request) {
+    g_scriptContext->setNavigationHandler([pageId, documentId, framed, pageTabId,
+                                           pageUrl = g_currentUrl](const Zepra::WebCore::NavigationRequest& request) {
+        if (noteFrameNavigation(pageId, documentId, request) || framed) return;   // a frame's, also one that is gone
         if (request.kind == Zepra::WebCore::NavigationKind::SameDocument) {
-            if (pageTabId != g_activeTabId) return;
+            if (pageTabId != frontTabId()) return;
+            PageScope page(0);   // (a script of a frame may be the one that asks)
             // pushState stays within the page's origin (the bindings check it too)
             if (!ZepraBrowser::Security::sameOrigin(pageUrl, request.url)) return;
             g_currentUrl = request.url;
@@ -2912,17 +3198,17 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     });
 
     // alert/confirm/prompt, window.open, navigator.userActivation (RELEASE-HOOK WP5)
-    pageAskingTabChanged(pageTabId, false);
-    installPageDialogs(*g_scriptContext, pageTabId, g_currentUrl);
+    if (!framed) pageAskingTabChanged(pageTabId, false);
+    installPageDialogs(*g_scriptContext, pageTabId, g_currentUrl, pageId);
     // The tab's mute, autoplay policy, picture-in-picture requests (RELEASE-HOOK WP6)
-    installPageMedia(*g_scriptContext, pageTabId, g_currentUrl);
+    installPageMedia(*g_scriptContext, pageTabId, g_currentUrl, pageId);
     
     // Set location globals from current URL
-    g_scriptContext->setPageUrl(g_currentUrl);
+    g_scriptContext->setPageUrl(framed ? frameDocumentUrl() : g_currentUrl);
 
     // An unloaded tab that comes back: its session storage and scroll position
     for (Tab& tab : g_tabs) {
-        if (tab.id != tabId) continue;
+        if (tab.id != pageId) continue;
         tab.pageTookTyping = false;
         tab.scrollTo = 0;
         if (tab.unloaded && tab.unloaded->url == load.url) {
@@ -2943,8 +3229,9 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     // fetch pool (a preloaded one is picked up there); the script context runs them from its queue
     // (prepareScript / runReadyScripts), never inside the call that asked
     g_scriptContext->setScriptFetcher(
-        [pageTabId](const std::string& url, Zepra::WebCore::ScriptFetchDone done) {
-            fetchAsync(url, Zepra::WebCore::ResourceKind::Script, pageTabId, ZepraBrowser::FetchPool::Priority::Normal,
+        [pageId, scopeId, scopeDocument](const std::string& url, Zepra::WebCore::ScriptFetchDone done) {
+            PageScope page(scopeId, scopeDocument);   // the request is this page's
+            fetchAsync(url, Zepra::WebCore::ResourceKind::Script, pageId, ZepraBrowser::FetchPool::Priority::Normal,
                        [done = std::move(done)](HttpResponse response) {
                 Zepra::WebCore::ScriptFetchResult result;
                 result.ok = response.success;
@@ -2960,7 +3247,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     // Execute page scripts (inline + external). The document's text is kept
     // for the DevTools source view (inline scripts point into it).
     g_scriptContext->registerSource(load.url, html);
-    syncDebugger(g_scriptContext.get(), tabId);   // breakpoints hold from its first script on
+    if (!framed) syncDebugger(g_scriptContext.get(), pageId);   // breakpoints hold from its first script on
     // The parser's scripts, in document order (<head> ones define the
     // globals — ytcfg, __next_f, polyfills — that <body> ones call).
     // script_elements.cpp decides what runs now, after parsing, or once
@@ -4062,9 +4349,11 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
     
     // Skip invisible elements (but keep svg - may contain visible content)
     if (tag == "script" || tag == "style" || tag == "head" || tag == "meta" || 
-        tag == "link" || tag == "title" || tag == "noscript" || tag == "template") {
+        tag == "link" || tag == "title" || tag == "template") {
         return;
     }
+    // (its content is shown where the page's scripts are disabled)
+    if (tag == "noscript" && (!element->ownerDocument() || !element->ownerDocument()->scriptingDisabled())) return;
     
     // Get computed style
     const CSSComputedStyle* style = g_cssEngine ? g_cssEngine->getComputedStyle(element) : nullptr;
@@ -4715,6 +5004,23 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     applyBoxStyle(canvasBox, *cs);
                     canvasBox->type = isBlockOutside(*cs) ? LayoutType::Block : LayoutType::InlineBlock;
                     placeInFlow(canvasBox, *cs, *parentBox);
+                }
+                continue;
+            }
+            // <iframe>: a replaced box 300 by 150 without a ratio, whose page
+            // layout_gfx_canvas paints (page_frames.hpp)
+            if (childTag == "iframe" || childTag == "frame") {
+                LayoutBox* frameBox = addChild(parentBox);
+                frameBox->type = LayoutType::InlineBlock;
+                frameBox->isImage = true;
+                frameBox->isCanvas = true;
+                frameBox->noNaturalRatio = true;
+                frameBox->naturalWidth = 300;
+                frameBox->naturalHeight = 150;
+                if (const CSSComputedStyle* cs = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
+                    applyBoxStyle(frameBox, *cs);
+                    frameBox->type = isBlockOutside(*cs) ? LayoutType::Block : LayoutType::InlineBlock;
+                    placeInFlow(frameBox, *cs, *parentBox);
                 }
                 continue;
             }
@@ -5708,10 +6014,14 @@ static ZepraBrowser::Media::Painter mediaPainter() {
 
 static void keepPictureInPicture();   // picture_in_picture.hpp
 static void syncPageVisibility();     // tab_media.hpp
+static std::vector<Zepra::WebCore::MediaRegistry*> frameMedia(int tabId);   // page_frames.hpp
 static void mediaFrameStart() {
     keepPictureInPicture();
     syncPageVisibility();
     auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
+    std::vector<Zepra::WebCore::MediaRegistry*> framed = frameMedia(g_activeTabId);
+    for (auto* page : framed) page->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
+    g_mediaControls.setFramePages(std::move(framed));
     if (media) media->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
     g_mediaControls.beginFrame(media, steadyMs() / 1000.0);
 }
@@ -5811,9 +6121,17 @@ static void layout_gfx_hgradient(float x, float y, float w, float h, uint32_t c1
                              true);
 }
 
-// Paints a <canvas> of the active page. Its bitmap is uploaded to a texture
+static bool isFrameElement(const DOMElement* element);   // page_frames.hpp
+static void paintFrame(DOMElement* element, float x, float y, float w, float h);
+
+// Paints a <canvas> of the active page, or what else is painted like one: a
+// player, the page in a frame. A canvas's bitmap is uploaded to a texture
 // again only when the page has drawn into it since the last upload.
 static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* canvas) {
+    if (isFrameElement(canvas)) {
+        paintFrame(canvas, x, y, w, h);
+        return;
+    }
     // From here on in window pixels (the players' controls are not zoomed)
     NXRender::Rect at = zoomed(x, y, w, h);
     x = at.x; y = at.y; w = at.width; h = at.height;
@@ -5857,6 +6175,9 @@ static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* ca
     }
     gfx::texture(x, y, w, h, surface->textureId);
 }
+
+static void forgetElementOfFrames(DOMElement* element);   // page_frames.hpp
+static bool notePaintOnlyInFrame(DOMElement* element);
 
 // Initialize layout engine callbacks
 static void initLayoutEngine() {
@@ -5970,10 +6291,12 @@ static void initLayoutEngine() {
         return font ? font->measureText("0", 0, 0) : 0.0f;
     });
     Zepra::WebCore::setElementDestroyedListener([](DOMElement* element) {
-        g_cssAnimations.forget(element);
+        g_animations->forget(element);
         ZepraBrowser::elementScrollOffsets().forget(element);
+        forgetElementOfFrames(element);
     });
     Zepra::WebCore::setPaintOnlyChangeListener([](DOMElement* element) {
+        if (g_document && element && element->ownerDocument() != g_document.get() && notePaintOnlyInFrame(element)) return;
         if (!g_cssEngine) return;
         // Its background before the change, to tell whether that changed
         notePaintOnlyBackground(element, g_cssEngine->getComputedStyle(element));
@@ -6071,22 +6394,27 @@ static float contentAreaHeight() {
 }
 
 // The page's viewport in CSS pixels: the content area, less for a zoomed page
-static float pageViewportHeight() { return contentAreaHeight() / g_pageView.zoom; }
-static float pageViewportWidth() { return (g_width - getSidebarOffset()) / g_pageView.zoom; }
+// (a frame's page: the content box of its element)
+static float frameWidth();
+static float frameHeight();
+static bool pageScrolls();
+static float pageViewportHeight() { return g_frame ? frameHeight() : contentAreaHeight() / g_pageView.zoom; }
+static float pageViewportWidth() { return g_frame ? frameWidth() : (g_width - getSidebarOffset()) / g_pageView.zoom; }
 
 // How tall the page is for scrolling (pageContentHeight walks every box, so
 // once per layout pass, not on each of the frame's several reads)
+struct PageHeightCache {
+    const LayoutBox* root = nullptr;
+    uint64_t pass = ~0ull;
+    float height = 0;
+};
+static PageHeightCache g_pageHeightCache;
 static float pageHeight() {
-    static const LayoutBox* root = nullptr;
-    static uint64_t pass = ~0ull;
-    static float height = 0;
+    PageHeightCache& known = g_pageHeightCache;
     if (!g_layoutRoot) return 0;
-    if (root != g_layoutRoot.get() || pass != g_layoutPass) {
-        root = g_layoutRoot.get();
-        pass = g_layoutPass;
-        height = ZepraBrowser::pageContentHeight(*g_layoutRoot);
-    }
-    return height;
+    if (known.root != g_layoutRoot.get() || known.pass != g_layoutPass)
+        known = {g_layoutRoot.get(), g_layoutPass, ZepraBrowser::pageContentHeight(*g_layoutRoot)};
+    return known.height;
 }
 
 // The page's vertical scrollbar: shown while the page is taller than the
@@ -6095,9 +6423,24 @@ static float pageHeight() {
 // containing block of fixed boxes). The height is the last layout's, which
 // runs every frame.
 static constexpr float kPageScrollbarWidth = 15;
+// `scrollbar-width` of the root element: the viewport's (CSS Scrollbars 1)
+static bool pageHidesScrollbar() {
+#ifdef USE_WEBCORE
+    DOMElement* root = g_document ? g_document->documentElement() : nullptr;
+    const auto* style = root && g_cssEngine ? g_cssEngine->getComputedStyle(root) : nullptr;
+    return style && style->scrollbarWidth == "none";
+#else
+    return false;
+#endif
+}
 static float pageScrollbarWidth() {
+    if (g_layoutRoot && pageHidesScrollbar()) return 0;
+    if (g_frame) {
+        // (its scroll bar is part of the page around it, and zoomed with that)
+        return g_layoutRoot && pageScrolls() && pageHeight() > pageViewportHeight() + 0.5f ? kPageScrollbarWidth : 0;
+    }
     bool isStart = g_currentUrl == "zepra://start" || g_currentUrl.empty();
-    if (isStart || !g_layoutRoot) return 0;
+    if (isStart || !g_layoutRoot || !pageScrolls()) return 0;
     return pageHeight() > pageViewportHeight() + 0.5f ? kPageScrollbarWidth / g_pageView.zoom : 0;
 }
 
@@ -6123,8 +6466,10 @@ static void updateMediaViewport() {
         if (info.screenWidth() <= 0) info.queryFromOS();
         return std::make_pair((double)std::max(0, (int)info.screenWidth()), (double)std::max(0, (int)info.screenHeight()));
     }();
+    OwnChanges ofThisPage;
     ZepraBrowser::updatePageMediaEnvironment(std::max(0.0f, pageViewportWidth()),
-                                             std::max(0.0f, pageViewportHeight()), dpr, screen.first, screen.second);
+                                             std::max(0.0f, pageViewportHeight()), dpr, screen.first, screen.second,
+                                             !frameForbidsScripts());
 }
 
 // What a layout pass depends on besides the box tree: when none of it
@@ -6147,11 +6492,12 @@ static void layoutPage() {
                                     pageScrollbarWidth());
     ZepraBrowser::layoutBlock(*g_layoutRoot, frame.layoutWidth, 0);
     g_layoutPending = false;
-    g_layoutPass++;
+    g_layoutPass = nextLayoutPass();
     if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Perf)) {
         std::cout << "[Perf] layout pass " << g_layoutPass << " at " << frame.layoutWidth << "px" << std::endl;
     }
     // Container queries see the containers' new sizes (restyling next frame)
+    OwnChanges ofThisPage;
     ZepraBrowser::reportPageContainers(*g_layoutRoot, [](DOMElement* e) { return g_cssEngine ? g_cssEngine->getComputedStyle(e) : nullptr; });
 }
 
@@ -6177,50 +6523,71 @@ static Tab* activeTab() {
 // change restyles and lays the page out first, as other browsers do.
 class BrowserPageGeometry : public Zepra::WebCore::PageGeometry {
 public:
+    /// Of the tab's page, or of the document `documentId` in the frame `pageId`
+    /// (which answers nothing once the frame shows another one)
+    explicit BrowserPageGeometry(int pageId = 0, uint64_t documentId = 0) : pageId_(pageId), documentId_(documentId) {}
+
     Zepra::WebCore::ElementGeometry elementGeometry(const DOMElement* element, bool withScrollSize) override {
-        if (!updateLayout()) return {};
+        PageScope scope(pageId_, documentId_);
+        if (!scope || !updateLayout()) return {};
         reindex();
         return index_.geometryOf(currentPage(), element, withScrollSize);
     }
-    double viewportWidth() override { return pageViewportWidth(); }
-    double viewportHeight() override { return pageViewportHeight(); }
+    double viewportWidth() override {
+        PageScope scope(pageId_, documentId_);
+        return scope ? pageViewportWidth() : 0;
+    }
+    double scrollbarWidth() override {
+        PageScope scope(pageId_, documentId_);
+        return scope && updateLayout() ? pageScrollbarWidth() : 0;
+    }
+    double viewportHeight() override {
+        PageScope scope(pageId_, documentId_);
+        return scope ? pageViewportHeight() : 0;
+    }
     // The monitor's resolution, asked of the OS once (the window when unknown)
     double screenWidth() override { return screenSize().first; }
     double screenHeight() override { return screenSize().second; }
     double scrollX() override { return 0; }
     double scrollY() override {
-        Tab* tab = activeTab();
-        return tab ? tab->scrollY : 0;
+        PageScope scope(pageId_, documentId_);
+        return scope ? pageScrollY() : 0;
     }
     void scrollTo(double, double y) override {
-        Tab* tab = activeTab();
-        if (!tab || std::isnan(y)) return;
+        PageScope scope(pageId_, documentId_);
+        if (!scope || std::isnan(y)) return;
         float maxScroll = updateLayout() ? std::max(0.0f, pageHeight() - pageViewportHeight()) : 0.0f;
-        tab->scrollY = std::clamp((float)y, 0.0f, maxScroll);
+        setPageScrollY(std::clamp((float)y, 0.0f, maxScroll));
     }
     void scrollElementTo(const DOMElement* element, double x, double y) override {
-        if (!updateLayout()) return;
+        PageScope scope(pageId_, documentId_);
+        if (!scope || !updateLayout()) return;
         reindex();
         // The next frame paints (and hit-tests) the content at the new position
         if (const LayoutBox* box = index_.principalBox(element)) ZepraBrowser::scrollContainerTo(*box, (float)x, (float)y);
     }
     std::vector<const DOMElement*> elementsAt(double x, double y) override {
-        if (!updateLayout()) return {};
+        PageScope scope(pageId_, documentId_);
+        if (!scope || !updateLayout()) return {};
         reindex();
         return index_.elementsAt(currentPage(), (float)x, (float)y);
     }
     std::vector<Zepra::WebCore::GeometryRect> textRects(const Zepra::WebCore::DOMNode* text, size_t start, size_t end) override {
-        if (!updateLayout()) return {};
+        PageScope scope(pageId_, documentId_);
+        if (!scope || !updateLayout()) return {};
         reindex();
         return index_.textRects(currentPage(), text, start, end);
     }
     Zepra::WebCore::TextPosition caretAt(double x, double y) override {
-        if (!updateLayout()) return {};
+        PageScope scope(pageId_, documentId_);
+        if (!scope || !updateLayout()) return {};
         reindex();
         return index_.caretAt(currentPage(), (float)x, (float)y);
     }
 
 private:
+    const int pageId_;
+    const uint64_t documentId_;
     ZepraBrowser::LayoutGeometryIndex index_;
 
     static std::pair<double, double> screenSize() {
@@ -6262,12 +6629,12 @@ private:
         page.documentElement = g_document ? g_document->documentElement() : nullptr;
         page.originX = frame.originX;
         page.originY = frame.originY;
-        Tab* tab = activeTab();
-        page.scrollY = tab ? tab->scrollY : 0;
+        page.scrollY = pageScrollY();
         page.viewportWidth = pageViewportWidth();
+        page.scrollbarWidth = pageScrollbarWidth();
         page.viewportHeight = pageViewportHeight();
-        page.viewX = g_pageView.x;
-        page.viewY = g_pageView.y;
+        page.viewX = pageOriginX();
+        page.viewY = pageOriginY();
         return page;
     }
 };
@@ -6284,14 +6651,16 @@ static void placeUnpaintedBoxes() {
     if (!g_layoutRoot || g_layoutPainted) return;
     layoutPageIfNeeded();
     PageFrame frame = pageFrame();
-    Tab* tab = activeTab();
-    ZepraBrowser::placeBoxes(*g_layoutRoot, g_pageView.x + frame.originX, g_pageView.y + frame.originY,
-                             tab ? tab->scrollY : 0);
+    ZepraBrowser::placeBoxes(*g_layoutRoot, pageOriginX() + frame.originX, pageOriginY() + frame.originY, pageScrollY());
     g_layoutPainted = true;
 }
 
 // The open drop-down of a <select>, if any
 static ZepraBrowser::SelectPopup g_selectPopup;
+static int g_selectPopupPage = 0;   // the page the <select> is on
+
+/// Where a box of the page in place is in the window
+static NXRender::Rect boxInWindow(const LayoutBox& box);
 
 // Where the page's content area is on screen (the popup stays inside it)
 static float pageViewportTop() { return pageTop(); }
@@ -6303,7 +6672,8 @@ static void openSelectPopup(DOMElement* select) {
     if (!g_layoutRoot || !Zepra::WebCore::isSingleSelect(select) || Zepra::WebCore::isDisabledControl(select)) return;
     LayoutBox* box = findBoxForElement(g_layoutRoot.get(), select);
     if (!box) return;
-    NXRender::Rect at = zoomed(box->screenX, box->screenY, box->width, box->height);
+    NXRender::Rect at = boxInWindow(*box);
+    g_selectPopupPage = g_activeTabId;
     g_selectPopup.open(select, at.x, at.y, at.width, at.height, pageViewportTop(), pageViewportBottom(),
                        zoomedFontSize(box->fontSize > 0 ? box->fontSize : 14),
                        [](const std::string& s, float size) { return textWidth(s, size); });
@@ -6314,7 +6684,8 @@ static void pickFromSelectPopup() {
     DOMElement* select = g_selectPopup.select();
     long option = g_selectPopup.highlightedOption();
     g_selectPopup.close();
-    if (select && option >= 0 && g_scriptContext) {
+    PageScope page(g_selectPopupPage);
+    if (page && select && option >= 0 && g_scriptContext) {
         g_scriptContext->chooseOption(select, option);
         placeUnpaintedBoxes();
     }
@@ -6323,8 +6694,12 @@ static void pickFromSelectPopup() {
 // Follows the select's box each frame; closes when the select is gone
 static void paintSelectPopup() {
     if (!g_selectPopup.isOpen()) return;
-    LayoutBox* box = g_layoutRoot ? findBoxForElement(g_layoutRoot.get(), g_selectPopup.select()) : nullptr;
-    NXRender::Rect at = box ? zoomed(box->screenX, box->screenY, box->width, box->height) : NXRender::Rect(0, 0, 0, 0);
+    LayoutBox* box = nullptr;
+    NXRender::Rect at(0, 0, 0, 0);
+    if (PageScope page(g_selectPopupPage); page) {
+        if (g_layoutRoot) box = findBoxForElement(g_layoutRoot.get(), g_selectPopup.select());
+        if (box) at = boxInWindow(*box);
+    }
     if (!box || at.y + at.height < pageViewportTop() || at.y > pageViewportBottom()) {
         g_selectPopup.close();
         return;
@@ -6360,6 +6735,7 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/customize_panel.hpp"
 #include "../UI/browser/packs_ui.hpp"
 #include "../UI/browser/page_text_selection.hpp"
+#include "../UI/browser/page_frames.hpp"
 #include "../UI/browser/site_panel.hpp"
 #include "../UI/browser/page_zoom.hpp"
 #include "../UI/browser/picture_in_picture.hpp"
@@ -6506,10 +6882,12 @@ static void returnFreedMemory() {
 // Whether a tab's page plays audio or video (it keeps running in the background)
 static bool tabPlaysMedia(Tab& tab) {
     ScriptContext* context = tab.id == g_activeTabId ? g_scriptContext.get() : tab.scriptContext.get();
-    Zepra::WebCore::MediaRegistry* media = context ? context->media() : nullptr;
-    if (!media) return false;
-    for (const auto& entry : media->elements()) {
-        if (entry.media && !entry.media->paused() && !entry.media->ended()) return true;
+    std::vector<Zepra::WebCore::MediaRegistry*> pages = frameMedia(tab.id);
+    if (context && context->media()) pages.push_back(context->media());
+    for (Zepra::WebCore::MediaRegistry* media : pages) {
+        for (const auto& entry : media->elements()) {
+            if (entry.media && !entry.media->paused() && !entry.media->ended()) return true;
+        }
     }
     return false;
 }
@@ -6610,6 +6988,8 @@ static void unloadTab(Tab& tab) {
     g_pageLoads.erase(tab.id);
     g_pageResources.erase(tab.id);
     dropTabMonitor(tab.id);  // its network log: the reload records a new one
+    dropPagesOfTab(tab.id, tab.document, tab.cssEngine, tab.layoutRoot, tab.scriptContext);
+    g_pageFrames.erase(tab.id);
     // As when a tab closes: scripts first, the document they use last
     tab.scriptContext.reset();
     tab.layoutRoot.reset();
@@ -6638,7 +7018,10 @@ static void unloadIdleTabs() {
         state.fromPost = tab.fromPost;
         state.unsavedInput = tab.pageTookTyping || Zepra::WebCore::hasUnsavedInput(tab.document.get());
         state.openWebSocket = tab.scriptContext && Zepra::WebCore::openWebSocketCount(*tab.scriptContext) > 0;
-        if (auto* media = tab.scriptContext ? tab.scriptContext->media() : nullptr) {
+        if (framesHoldState(tab.id, state.openWebSocket)) state.unsavedInput = true;
+        std::vector<Zepra::WebCore::MediaRegistry*> players = frameMedia(tab.id);
+        if (tab.scriptContext && tab.scriptContext->media()) players.push_back(tab.scriptContext->media());
+        for (Zepra::WebCore::MediaRegistry* media : players) {
             for (const auto& entry : media->elements()) {
                 if (entry.media && !entry.media->paused()) state.playingMedia = true;
             }
@@ -6834,6 +7217,8 @@ void render() {
             g_loadError = loadedError;
 
             // Apply loaded content to globals
+            g_pageFrames[g_activeTabId].nextPolicies = std::move(result.policies);
+            g_pageFrames[g_activeTabId].nextReferrer = result.error.empty() ? std::move(result.referrer) : std::string();
             g_currentUrl = loadedUrl;
             g_displayUrl = getDisplayUrl(loadedUrl);
             if (!g_addressFocused) g_addressInput = g_displayUrl;   // keep what is being typed
@@ -6986,17 +7371,20 @@ void render() {
                 const DOMElement* element = scrolls.nextScrolled();
                 if (!element) break;
                 // (a listener paused, and another tab's frames ran meanwhile)
-                if (element->ownerDocument() != g_document.get()) continue;
-                g_scriptContext->fireElementEvent(const_cast<DOMElement*>(element), "scroll");
+                const int owner = pageOfDocument(element->ownerDocument());
+                if (!owner || tabOfPage(owner) != g_activeTabId) continue;
+                PageScope page(owner);
+                if (page && g_scriptContext)
+                    g_scriptContext->fireElementEvent(const_cast<DOMElement*>(element), "scroll");
             }
         }
         g_scriptContext->runAnimationFrames();
         // CSS animations and transitions take this frame's values; their
         // events go out after (CSS Animations 1 §4.2: with the frame)
         if (g_layoutRoot) {
-            g_cssAnimations.tick(g_frameTimeMs);
+            g_animations->tick(g_frameTimeMs);
             Zepra::WebCore::CSSAnimationEvent event;
-            for (size_t n = g_cssAnimations.queuedEvents(); n > 0 && g_cssAnimations.nextEvent(event); --n)
+            for (size_t n = g_animations->queuedEvents(); n > 0 && g_animations->nextEvent(event); --n)
                 g_scriptContext->fireAnimationEvent(event.target, event.type, event.name, event.elapsedSeconds);
         }
         if (g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) {
@@ -7034,14 +7422,18 @@ void render() {
         PendingSubmission submission = std::move(g_pendingSubmission);
         g_pendingSubmission = {};
         const NavigationPost* post = submission.isPost ? &submission.post : nullptr;
-        if (submission.newTab) openNewTab(submission.url, post, submission.initiator);
-        else if (submission.tabId == g_activeTabId) navigateFromPage(submission.url, submission.initiator, post);
+        if (submission.tabId == g_activeTabId) navigateFromPage(submission.url, submission.initiator, post);
     }
     // A navigation a script asked for during the last script task
     if (!g_pendingScriptNavigation.url.empty()) {
         PendingScriptNavigation navigation = std::move(g_pendingScriptNavigation);
         g_pendingScriptNavigation = {};
         if (navigation.tabId == g_activeTabId) navigateFromPage(navigation.url, navigation.initiator);
+    }
+    // New tabs come after what the page itself does: they become the tab in front
+    if (!g_pendingNewTabs.empty()) {
+        for (const PendingSubmission& submission : std::exchange(g_pendingNewTabs, {}))
+            openNewTab(submission.url, submission.isPost ? &submission.post : nullptr, submission.initiator);
     }
     // window.open and what WindowProxies asked for (RELEASE-HOOK WP5)
     if (!pageScriptPaused()) runQueuedWindowWork();
@@ -7050,13 +7442,17 @@ void render() {
     // Process completed background image loads and create textures
     {
         // Images that arrived change their boxes' sizes: lay the page out again
-        if (ZepraBrowser::g_lazyImageLoader.pollCompleted() > 0) g_layoutPending = true;
+        const bool imagesCame = ZepraBrowser::g_lazyImageLoader.pollCompleted() > 0;
+        if (imagesCame) g_layoutPending = true;
         // Over the texture budget: free images no box shows (at most once a second)
         static double lastTrimMs = 0;
         if (ZepraBrowser::g_lazyImageLoader.texturesOverBudget() && g_frameTimeMs - lastTrimMs > 1000) {
             lastTrimMs = g_frameTimeMs;
             trimImageTextures(false);
         }
+
+        // === FRAMES: the pages in <iframe>s load, run and are laid out ===
+        stepFrames(imagesCame);
     }
 
     }   // !jsDialogModalRunning() (RELEASE-HOOK WP5)
@@ -7070,6 +7466,7 @@ void render() {
         return;
     }
     
+    ++g_paintSerial;
     gfx::set2D();
     gfx::clear(g_theme.bg_primary);
     
@@ -7302,6 +7699,7 @@ void render() {
             break;
         }
     }
+    if (!isOverLink) isOverLink = overFrameLink();
 #endif
     // Cursor switching based on UI state (the window system is told only on a change)
     NXRender::CursorType cursor = NXRender::CursorType::Arrow;
@@ -7342,17 +7740,18 @@ static void scheduleNextFrame() {
                        // a collection's destructors run in slices over the next frames
                        Zepra::Runtime::CellHeap::current().pendingFinalization() != 0 ||
                        Zepra::Runtime::CellHeap::current().majorInProgress() ||   // and its marking
-                       !g_pendingSubmission.url.empty() || !g_pendingScriptNavigation.url.empty() ||
+                       !g_pendingSubmission.url.empty() || !g_pendingNewTabs.empty() || !g_pendingScriptNavigation.url.empty() ||
                        (!paused && hasQueuedWindowWork()) ||   // RELEASE-HOOK WP5
                        ZepraBrowser::g_lazyImageLoader.takeAnimationPainted() ||
                        TabStrip::wantsAnimation() ||   // RELEASE-HOOK WP1: a tab's spinner
                        Glass::moving();
     if (g_scriptContext && !paused) {
         demand.animating = demand.animating || g_scriptContext->wantsFrame() ||
-                           (g_layoutRoot && g_cssAnimations.active());
+                           (g_layoutRoot && g_animations->active());
         if (Tab* tab = activeTab()) demand.animating = demand.animating || tabPlaysMedia(*tab);
         demand.nextDeadlineMs = g_scriptContext->nextTimerDeadlineMs();
     }
+    if (!paused) addFramesDemand(demand);
     // A notice (site_panel.hpp) goes away on its own
     if (!g_notice.empty()) {
         double hideAt = now + std::chrono::duration<double, std::milli>(g_noticeUntil - std::chrono::steady_clock::now()).count();
@@ -7440,6 +7839,7 @@ static void saveActiveTabState() {
     // front (never paused there: this is halfway through a tab switch)
     NoScriptPause noPause;
     if (g_scriptContext) g_scriptContext->setVisible(false);
+    hideFramesOfTab(g_activeTabId);
     // Changes the page has not been laid out for since
     const bool changed = g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion;
     for (Tab& t : g_tabs) {
@@ -7575,6 +7975,9 @@ void onCloseTab(int tabId) {
             if (it->loadCancel) it->loadCancel->store(true);   // its load is not wanted any more
             closedIndex = it - g_tabs.begin();
             rememberClosedTab(*it, closedIndex);
+            if (tabId == g_activeTabId) dropPagesOfTab(tabId, g_document, g_cssEngine, g_layoutRoot, g_scriptContext);
+            else dropPagesOfTab(tabId, it->document, it->cssEngine, it->layoutRoot, it->scriptContext);
+            forgetFramesOfTab(tabId);
             g_tabs.erase(it);
             dropTabMonitor(tabId);
             break;
@@ -7609,6 +8012,7 @@ static void dropBackgroundPage(Tab& tab) {
     if (!tab.document && !tab.scriptContext && !tab.layoutRoot && !tab.cssEngine) return;
     ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
     ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
+    dropPagesOfTab(tab.id, tab.document, tab.cssEngine, tab.layoutRoot, tab.scriptContext);
     std::unique_ptr<DOMDocument> document = std::move(tab.document);
     auto cssEngine = std::move(tab.cssEngine);
     auto layoutRoot = std::move(tab.layoutRoot);
@@ -7859,6 +8263,8 @@ static void startDocumentFetch(const std::string& url, int tabId, std::optional<
             result.title = std::move(pendingTitle);
             result.content = std::move(pendingContent);
             result.error = std::move(pendingError);
+            result.policies = ZepraBrowser::FramePolicy::policiesOf(resp.headers);
+            result.referrer = documentReferrer(resp);
             {
                 using NK = Zepra::Networking::NetErrorKind;
                 using EK = ZepraBrowser::Security::ErrorKind;
@@ -7929,6 +8335,10 @@ static std::string buildStartPage(std::string html) {
 // Loads `url` in the active tab. `initiator` is the page that asked (empty:
 // the user): it sends the Referer/Origin and decides the SameSite cookies.
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker) {
+    if (auto page = g_pageFrames.find(g_activeTabId); page != g_pageFrames.end()) {
+        page->second.nextPolicies.clear();
+        page->second.nextReferrer.clear();
+    }
     if (scriptPausedIn(g_activeTabId)) {
         std::optional<NavigationPost> posted;
         if (post) posted = *post;
@@ -8151,14 +8561,16 @@ int openBackgroundTab(const std::string& rawUrl, const std::string& initiator, i
 // PAGE-INITIATED NAVIGATION
 // ============================================================================
 
-// The document's base URL: its first <base href>, resolved against the page URL
+// The document's base URL: its first <base href>, resolved against the page
+// URL (a blank or srcdoc frame's: the base URL of the page that made it)
 static std::string documentBaseUrl() {
+    const std::string own = pageFallbackBase();
 #ifdef USE_WEBCORE
     if (g_document) {
         for (DOMElement* base : g_document->getElementsByTagName("base")) {
             std::string href = base->getAttribute("href");
             if (href.empty()) continue;
-            std::string resolved = ZepraBrowser::Security::resolveUrl(g_currentUrl, href);
+            std::string resolved = ZepraBrowser::Security::resolveUrl(own, href);
             // A base may not point the page's links at a privileged scheme
             if (!resolved.empty() && !ZepraBrowser::Security::isPrivilegedScheme(resolved) &&
                 ZepraBrowser::Security::schemeOf(resolved) != "javascript" &&
@@ -8169,17 +8581,15 @@ static std::string documentBaseUrl() {
         }
     }
 #endif
-    return g_currentUrl;
+    return own;
 }
 
 // Scrolls the active page to the element a #fragment names (an id, or an
 // <a name>); "#" and "#top" go to the top. False when nothing matches.
 static bool scrollToFragment(const std::string& fragment) {
 #ifdef USE_WEBCORE
-    Tab* tab = activeTab();
-    if (!tab) return false;
     if (fragment.empty() || strcasecmp(fragment.c_str(), "top") == 0) {
-        tab->scrollY = 0;
+        setPageScrollY(0);
         return true;
     }
     if (!g_document || !g_layoutRoot) return false;
@@ -8193,7 +8603,7 @@ static bool scrollToFragment(const std::string& fragment) {
         }
     }
     if (!target) return false;
-    Zepra::WebCore::PageGeometry* geometry = pageGeometry();
+    Zepra::WebCore::PageGeometry* geometry = geometryOfPage();
     Zepra::WebCore::ElementGeometry box = geometry->elementGeometry(target, false);
     if (!box.hasBox) return false;
     geometry->scrollTo(0, geometry->scrollY() + box.bounds().y);
@@ -8204,11 +8614,12 @@ static bool scrollToFragment(const std::string& fragment) {
 #endif
 }
 
-// A javascript: URL from a link or location: its code runs in the page, and
-// nothing navigates
-static void runJavascriptUrl(const std::string& url, const std::string& initiator) {
+// A javascript: URL from a link or location: its code runs in the page. Gives
+// the string it ended with, if it did: the HTML of the page to show instead
+// (a frame does; a tab's page stays)
+static std::optional<std::string> runJavascriptUrl(const std::string& url, const std::string& initiator) {
 #ifdef USE_WEBCORE
-    if (!g_scriptContext || initiator != g_currentUrl) return;
+    if (!g_scriptContext || initiator != g_currentUrl) return std::nullopt;
     std::string code;
     const std::string raw = url.substr(url.find(':') + 1);
     for (size_t i = 0; i < raw.size(); ++i) {
@@ -8223,11 +8634,14 @@ static void runJavascriptUrl(const std::string& url, const std::string& initiato
             code += raw[i];
         }
     }
-    if (!code.empty()) g_scriptContext->evaluate(code, "javascript:");
+    if (code.empty()) return std::nullopt;
+    Zepra::WebCore::ScriptResult result = g_scriptContext->evaluate(code, "javascript:");
+    if (result.success && result.returnedString) return std::move(result.value);
 #else
     (void)url;
     (void)initiator;
 #endif
+    return std::nullopt;
 }
 
 void navigateFromPage(const std::string& absUrl, const std::string& initiator, const NavigationPost* post) {
@@ -8374,6 +8788,7 @@ void stopLoading() {
             commitPageLoad(tab->id, load->second);
         }
     }
+    stopFrameLoads(tab->id);
     g_isLoading = false;
     g_asyncLoadPending = false;
     NXRender::requestFrame();
@@ -8417,18 +8832,54 @@ void onSearch(const std::string& query) {
     onNavigate(query);
 }
 
-// A press on the page waiting for its release (the click and link follow then)
-struct PagePress {
-    bool active = false;
-    float x = 0, y = 0;
-};
-PagePress g_pagePress;
 static void dropPagePress() { g_pagePress = {}; }
 
 #ifdef USE_WEBCORE
+// Follows a link of the page in place (its href and target attributes)
+static void followLinkTo(const std::string& href, const std::string& target, const NXRender::Modifiers& mods = {}) {
+    // The error page's own buttons (only on a page the browser generated)
+    Tab* tab = activeTab();
+    if (tab && tab->showingErrorPage) {
+        if (href == ZepraBrowser::Security::kErrorRetryUrl) {
+            reload(false);
+            return;
+        }
+        if (href == ZepraBrowser::Security::kErrorBackUrl) {
+            if (canGoBack()) goBack();
+            else onNavigate(ZepraBrowser::UI::kStartPageUrl);
+            return;
+        }
+    }
+
+    // Resolved against the document's base URL (<base href>, else the page's)
+    std::string targetUrl = resolveUrl(documentBaseUrl(), href);
+    if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net)) {
+        std::cout << "[Browser] link " << targetUrl << " (target=" << target << ")" << std::endl;
+    }
+    if (targetUrl.empty()) return;   // nothing to go to (an href relative to about:blank)
+    const std::string initiator = g_currentUrl;
+    const bool newTabKey = ZepraBrowser::Shortcuts::kMac ? mods.meta : mods.ctrl;
+    if (g_frame || (!newTabKey && frameTargeted(g_activeTabId, target))) {
+        // In a frame, or into one
+        const bool newTab = newTabKey && ZepraBrowser::Security::schemeOf(targetUrl) != "javascript";
+        followFrameLink(href, targetUrl, target, newTab, mods.shift);
+        return;
+    }
+    if (newTabKey && ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
+        if (mods.shift) openNewTab(targetUrl, nullptr, initiator);
+        else openBackgroundTab(targetUrl, initiator, g_activeTabId);
+    } else if (strcasecmp(target.c_str(), "_blank") == 0 &&
+        ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
+        openNewTab(targetUrl, nullptr, initiator);
+    } else {
+        navigateFromPage(targetUrl, initiator);
+    }
+}
+
 // Follows the link under (mx, my) when the press at (pressX, pressY) was on
 // that same link; true when one was followed. With Ctrl (Cmd on macOS) held
 // the link opens in a background tab, with Shift too in a foreground tab.
+// Points are window pixels as the page in place is painted (see windowPoint).
 bool followLinkAt(float mx, float my, float pressX, float pressY, const NXRender::Modifiers& mods = {}) {
     // Last painted is on top (fixed headers and overlays paint last)
     for (auto it = g_linkHitBoxes.rbegin(); it != g_linkHitBoxes.rend(); ++it) {
@@ -8438,43 +8889,13 @@ bool followLinkAt(float mx, float my, float pressX, float pressY, const NXRender
         };
         if (!inside(mx, my) || !inside(pressX, pressY)) continue;
 
-        // The error page's own buttons (only on a page the browser generated)
-        Tab* tab = activeTab();
-        if (tab && tab->showingErrorPage) {
-            if (linkBox.href == ZepraBrowser::Security::kErrorRetryUrl) {
-                reload(false);
-                return true;
-            }
-            if (linkBox.href == ZepraBrowser::Security::kErrorBackUrl) {
-                if (canGoBack()) goBack();
-                else onNavigate(ZepraBrowser::UI::kStartPageUrl);
-                return true;
-            }
-        }
-
-        // Resolved against the document's base URL (<base href>, else the page's)
-        std::string targetUrl = resolveUrl(documentBaseUrl(), linkBox.href);
-        if (ZepraBrowser::Log::enabled(ZepraBrowser::Log::Net)) {
-            std::cout << "[Browser] link " << targetUrl << " (target=" << linkBox.target << ")" << std::endl;
-        }
-        if (targetUrl.empty()) return true;   // nothing to go to (an href relative to about:blank)
-        const std::string initiator = g_currentUrl;
-        const bool newTabKey = ZepraBrowser::Shortcuts::kMac ? mods.meta : mods.ctrl;
-        if (newTabKey && ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
-            if (mods.shift) openNewTab(targetUrl, nullptr, initiator);
-            else openBackgroundTab(targetUrl, initiator, g_activeTabId);
-        } else if (strcasecmp(linkBox.target.c_str(), "_blank") == 0 &&
-            ZepraBrowser::Security::schemeOf(targetUrl) != "javascript") {
-            openNewTab(targetUrl, nullptr, initiator);
-        } else {
-            navigateFromPage(targetUrl, initiator);
-        }
+        followLinkTo(linkBox.href, linkBox.target, mods);
         return true;
     }
     return false;
 }
 
-/// The link painted on top at (mx, my) in window pixels, resolved; empty when none
+/// The link of the page in place painted on top at (mx, my), resolved; empty when none
 static std::string linkUrlAt(float mx, float my) {
     for (auto it = g_linkHitBoxes.rbegin(); it != g_linkHitBoxes.rend(); ++it) {
         if (mx >= it->x && mx <= it->x + it->w && my >= it->y && my <= it->y + it->h) {
@@ -8482,6 +8903,17 @@ static std::string linkUrlAt(float mx, float my) {
         }
     }
     return {};
+}
+
+/// The link under a point of the window, on the tab's page or in a frame.
+/// `initiator`: the page it is on
+static std::string linkUnderPointer(float mx, float my, std::string* initiator = nullptr) {
+    const PagePoint at = pagePointAt(g_pageView.toPageX(mx), g_pageView.toPageY(my));
+    PageScope page(at.pageId);
+    if (!page) return {};
+    if (initiator) *initiator = pageInitiator();
+    const NXRender::Point in = windowPoint(at, mx, my);
+    return linkUrlAt(in.x, in.y);
 }
 #endif
 
@@ -8518,12 +8950,22 @@ void handleClick(float mx, float my) {
     // submit button submits). preventDefault() on the click keeps links from
     // navigating. Nodes a listener removes stay alive until the next
     // relayout, so the boxes below are safe.
-    const float px = g_pageView.toPageX(mx), py = g_pageView.toPageY(my);
+    // In a frame the press is the frame's, and the frame has the focus.
+    PagePoint at{0, g_pageView.toPageX(mx), g_pageView.toPageY(my)};
+    if (my > chromeBottom()) {
+        at = pagePointAt(at.x, at.y);
+        moveFocusToPage(at.pageId);
+        g_pressPage = at.pageId;
+    }
+    PageScope page(at.pageId);
+    if (!page) return;
+    const float px = at.x, py = at.y;
+    const NXRender::Point inWindow = windowPoint(at, mx, my);
     if (my > chromeBottom() && g_layoutRoot && g_scriptContext) {
         DOMElement* target = findElementAt(g_layoutRoot.get(), px, py);
         bool pressed = false;
-        ZepraBrowser::UA::notifyActivation(g_activeTabId);   // a trusted press (RELEASE-HOOK WP5)
-        if (target) pressed = g_scriptContext->mouseDown(target, px - g_pageView.x, py - g_pageView.y);
+        notifyPageActivation(g_activeTabId);   // a trusted press (RELEASE-HOOK WP5)
+        if (target) pressed = g_scriptContext->mouseDown(target, px - pageOriginX(), py - pageOriginY());
         else g_scriptContext->focusElement(nullptr);
         // A drop-down opens on the press (unless a listener canceled it)
         DOMElement* control = pressed ? Zepra::WebCore::focusableSelfOrAncestor(target) : nullptr;
@@ -8537,7 +8979,7 @@ void handleClick(float mx, float my) {
         syncPageFocus();
         placeCaretAt(px, py);
         // The click, and the link it may follow, wait for the release
-        g_pagePress = {true, mx, my};
+        g_pagePress = {true, inWindow.x, inWindow.y};
     }
     
     // Check web content layout tree for inputs (HTML-rendered search box)
@@ -8555,7 +8997,7 @@ void handleClick(float mx, float my) {
     }
 #ifdef USE_WEBCORE
     // Without page scripts a press on a link follows it right away
-    if (!g_scriptContext) followLinkAt(mx, my, mx, my, g_mouseModifiers);
+    if (!g_scriptContext) followLinkAt(inWindow.x, inWindow.y, inWindow.x, inWindow.y, g_mouseModifiers);
 #endif
 }
 
@@ -8660,7 +9102,12 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     // canceled or its field used goes no further.
     if (!g_addressFocused && !g_searchFocused && !g_findFocused && g_panelField == PanelField::NoField &&
         !g_devTools.textInputFocused() && g_scriptContext && g_layoutRoot) {
+        // (the page, or the frame in it, that has the focus)
+        PageScope page(focusedPageId());
         Zepra::WebCore::KeyResult result;
+        if (!page || !g_scriptContext || !g_layoutRoot) {
+            // a frame that shows nothing yet
+        } else
         if (key == NXRender::KeyCode::Unknown) {
             // Text without a key (IME, characters outside ASCII)
             result.consumed = g_scriptContext->insertText(text);
@@ -8669,14 +9116,14 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
             const bool modifierOnly = key == NXRender::KeyCode::Shift || key == NXRender::KeyCode::Ctrl ||
                                       key == NXRender::KeyCode::Alt || key == NXRender::KeyCode::Meta;
             if (!repeat && !modifierOnly && key != NXRender::KeyCode::Escape)
-                ZepraBrowser::UA::notifyActivation(g_activeTabId);
+                notifyPageActivation(g_activeTabId);
             result = g_scriptContext->keyDown(ZepraBrowser::domKeyFor(key, text, mods, repeat), typing ? text : "");
         }
         if (result.canceled && typing && !text.empty()) {
-            if (Tab* tab = activeTab()) tab->pageTookTyping = true;
+            if (Tab* tab = tabById(frontTabId())) tab->pageTookTyping = true;
         }
         syncPageFocus();
-        if (result.openPicker) openSelectPopup(g_scriptContext->focusedElement());
+        if (result.openPicker && g_scriptContext) openSelectPopup(g_scriptContext->focusedElement());
         if (result.canceled || result.consumed) return;
     }
 
@@ -8777,18 +9224,12 @@ static void syncPageFocus() {
     }
 }
 
-// A press in a text field places the caret there; dragging with the button
-// held selects from that point
-struct FieldDrag {
-    DOMElement* field = nullptr;
-    size_t anchor = 0;
-};
-static FieldDrag g_fieldDrag;
-
 // A button released while a page's dialog was open: the press it ended
 // neither drags nor clicks (RELEASE-HOOK WP5)
 static void resetPagePressAfterDialog() {
     g_mouseDown = false;
+    PageScope page(std::exchange(g_pressPage, 0));
+    if (!page) return;
     g_pagePress = {};
     g_fieldDrag = {};
     g_selPressed = false;
@@ -8843,6 +9284,10 @@ static void dragCaretTo(float mx, float my) {
 // Tells the painter which field shows the caret. The caret blinks, and stays
 // lit for a moment after each edit or move so it is easy to follow.
 static void markFocusedTextField() {
+    if (g_activeTabId != focusedPageId()) {   // the caret is in another frame
+        ZepraBrowser::setFocusedTextField(nullptr, false);
+        return;
+    }
     static const DOMElement* lastField = nullptr;
     static std::string lastState;
     DOMElement* focused = (g_addressFocused || g_findFocused || g_devTools.textInputFocused()) ? nullptr : pageFocusedElement();
@@ -8902,12 +9347,13 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
         lockScreenEvent(event);
     } else if (event.isKeyboard()) {
         bool down = (event.type == NXRender::EventType::KeyDown);
+        const Zepra::WebCore::MediaRegistry* player = down ? g_mediaControls.pageOfKeys() : nullptr;
         if (down && !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused() &&
             (g_mediaControls.fullscreenActive() || !pageFocusedElement()) &&
             g_mediaControls.key(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, event.textInput, event.key.modifiers).key,
                                 event.key.modifiers.ctrl || event.key.modifiers.meta)) {
-            // the player took it: a user gesture on the page (RELEASE-HOOK WP6)
-            ZepraBrowser::UA::notifyActivation(g_activeTabId);
+            // the player took it: a user gesture on its page (RELEASE-HOOK WP6)
+            notifyMediaActivation(player);
         } else if (down) {
             std::string text = event.textInput;
             handleKeyPress((NXRender::KeyCode)event.key.key, text, 
@@ -8918,7 +9364,9 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
             handleKeyPress(NXRender::KeyCode::Unknown, event.textInput, false, false);
         } else if (event.type == NXRender::EventType::KeyUp && g_scriptContext && g_layoutRoot &&
                    !g_addressFocused && !g_searchFocused && !g_findFocused && !g_devTools.textInputFocused()) {
-            g_scriptContext->keyUp(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, "", event.key.modifiers));
+            PageScope page(focusedPageId());
+            if (page && g_scriptContext)
+                g_scriptContext->keyUp(ZepraBrowser::domKeyFor((NXRender::KeyCode)event.key.key, "", event.key.modifiers));
         }
     } else if (event.type == NXRender::EventType::FileDrop) {
         // File dropped on browser - navigate to first file
@@ -8945,11 +9393,13 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
             using ZepraBrowser::Media::MouseAction;
             bool left = event.mouse.button == NXRender::MouseButton::Left;
             bool used = false;
+            const Zepra::WebCore::MediaRegistry* player =
+                event.type == NXRender::EventType::MouseDown ? g_mediaControls.pageAt(x, y) : nullptr;
             if (event.type == NXRender::EventType::MouseMove) used = g_mediaControls.mouse(MouseAction::Move, x, y);
             else if (event.type == NXRender::EventType::MouseDown && left) used = g_mediaControls.mouse(MouseAction::Down, x, y);
             else if (event.type == NXRender::EventType::MouseUp && left) used = g_mediaControls.mouse(MouseAction::Up, x, y);
-            // A click on the page's player is a user gesture there (it may play sound) (RELEASE-HOOK WP6)
-            if (used && event.type == NXRender::EventType::MouseDown) ZepraBrowser::UA::notifyActivation(g_activeTabId);
+            // A click on a page's player is a user gesture there (it may play sound) (RELEASE-HOOK WP6)
+            if (used && event.type == NXRender::EventType::MouseDown) notifyMediaActivation(player);
             if (used || (g_mediaControls.fullscreenActive() && event.type != NXRender::EventType::MouseMove)) {
                 g_mouseX = x;
                 g_mouseY = y;
@@ -8961,28 +9411,35 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
              if (g_selectPopup.isOpen()) g_selectPopup.hover(x, y);
              if (g_contextMenu.visible) g_contextMenu.hover(x, y);
              if (tabDragMove(x, y)) return;   // a tab being moved has the pointer
-             if (g_mouseDown) pageSelectionMove(px, py);
              g_mouseX = x; 
              g_mouseY = y;
+             // The page under the pointer, or the one a drag started on
+             const bool overPage = y > chromeBottom() && !g_devTools.contains(x, y) && !tabOverviewOpen();
+             PagePoint at{0, px, py};
+             if (g_mouseDown) at = pointInPage(g_pressPage, px, py);
+             else if (overPage && !g_devTools.pickerActive()) at = pagePointAt(px, py);
+             if (!g_mouseDown) hoverPage(at, px, py);
+             PageScope page(at.pageId);
+             if (!page) return;
+             if (g_mouseDown) pageSelectionMove(at.x, at.y);
              
              // :hover state (content area only)
              if (g_layoutRoot && g_layoutPainted) {
                  const auto& state = Zepra::WebCore::interactionState();
-                 bool overPage = y > chromeBottom() && !g_devTools.contains(x, y) && !tabOverviewOpen();
-                 DOMElement* hovered = overPage ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
+                 DOMElement* hovered = overPage ? elementUnder(at) : nullptr;
                  setInteractionState(hovered, state.active, state.focused);
                  // mouseover/out, mouseenter/leave and mousemove for the page
                  if (g_scriptContext) {
-                     g_scriptContext->mouseMove(hovered, px - g_pageView.x, py - g_pageView.y, g_mouseDown);
+                     g_scriptContext->mouseMove(hovered, at.x - pageOriginX(), at.y - pageOriginY(), g_mouseDown);
                      placeUnpaintedBoxes();
                  }
-                 if (g_mouseDown && g_fieldDrag.field) dragCaretTo(px, py);
+                 if (g_mouseDown && g_fieldDrag.field) dragCaretTo(at.x, at.y);
                  if (g_devTools.pickerActive()) g_devTools.pickerHover(hovered);
              }
 
              // Link hover detection - show URL in status bar
              if (g_layoutRoot && !g_devTools.contains(x, y) && !tabOverviewOpen()) {
-                 LayoutBox* hoverBox = findBoxAt(g_layoutRoot.get(), px, py);
+                 LayoutBox* hoverBox = findBoxAt(g_layoutRoot.get(), at.x, at.y);
                  if (hoverBox && hoverBox->isLink && !hoverBox->href.empty()) {
                      g_hoverUrl = hoverBox->href;
                      g_currentCursorIsHand = true;
@@ -9025,21 +9482,25 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                      g_mouseDown = true;
                  } else {
                  g_devTools.blurInputs();
+                 g_pressPage = 0;   // handleClick sets it
                  // Call main click handler (handles address bar, search, tabs, etc.)
                  extern void handleClick(float, float);
                  handleClick(x, y);
                  g_mouseDown = true;
                  // Text selection starts on the page, not on a field or a panel over it
+                 const PagePoint at = pointInPage(g_pressPage, px, py);
+                 PageScope page(at.pageId);
+                 if (!page) return;
                  bool onPage = y > chromeBottom() && x > (panelOpen() ? panelX() + kPanelWidth : getSidebarOffset()) &&
                                !g_devTools.contains(x, y) && !g_addressFocused && !tabOverviewOpen() &&
-                               !g_findFocused && !(g_focusedBox && g_focusedBox->isInput && boxContains(g_focusedBox, px, py));
-                 if (onPage) pageSelectionPress(px, py);
+                               !g_findFocused && !(g_focusedBox && g_focusedBox->isInput && boxContains(g_focusedBox, at.x, at.y));
+                 if (onPage) pageSelectionPress(at.x, at.y);
                  else if (y > chromeBottom()) g_selPressed = false;
 
                  // :active on the pressed element; :focus follows the focused input
                  if (g_layoutRoot && g_layoutPainted) {
                      const auto& state = Zepra::WebCore::interactionState();
-                     DOMElement* pressed = (y > chromeBottom() && !tabOverviewOpen()) ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
+                     DOMElement* pressed = (y > chromeBottom() && !tabOverviewOpen()) ? findElementAt(g_layoutRoot.get(), at.x, at.y) : nullptr;
                      setInteractionState(state.hovered, pressed, pageFocusedElement());
                  }
                  }
@@ -9066,6 +9527,10 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
              } else if (event.mouse.button == NXRender::MouseButton::Left) {
                  g_devTools.onMouseUp(x, y);
                  g_mouseDown = false;
+                 // To the page the button went down on
+                 const PagePoint at = pointInPage(std::exchange(g_pressPage, 0), px, py);
+                 PageScope page(at.pageId);
+                 if (!page) return;
                  bool selectedByDrag = pageSelectionRelease();
                  g_fieldDrag = {};
                  // The page press ends: mouseup, then the click where press and
@@ -9075,18 +9540,23 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                      PagePress press = g_pagePress;
                      g_pagePress = {};
                      bool overPage = y > chromeBottom() && !g_devTools.contains(x, y);
-                     DOMElement* released = (overPage && g_layoutRoot && g_layoutPainted)
-                                                ? findElementAt(g_layoutRoot.get(), px, py) : nullptr;
+                     DOMElement* released = (overPage && g_layoutRoot && g_layoutPainted) ? elementUnder(at) : nullptr;
                      Zepra::WebCore::MouseUpResult up;
                      if (g_scriptContext) {
-                         ZepraBrowser::UA::notifyActivation(g_activeTabId);   // pointerup (RELEASE-HOOK WP5)
-                         up = g_scriptContext->mouseUp(released, px - g_pageView.x, py - g_pageView.y);
+                         notifyPageActivation(g_activeTabId);   // pointerup (RELEASE-HOOK WP5)
+                         up = g_scriptContext->mouseUp(released, at.x - pageOriginX(), at.y - pageOriginY());
                          placeUnpaintedBoxes();
                          syncPageFocus();
                      }
 #ifdef USE_WEBCORE
-                     if (overPage && up.clicked && !up.canceled && !selectedByDrag)
-                         followLinkAt(x, y, press.x, press.y, event.mouse.modifiers);
+                     if (overPage && up.clicked && !up.canceled && !selectedByDrag) {
+                         // With scripts the click's way through the page tells the link, with the
+                         // address it has now; the painted boxes know neither what lies over them
+                         // nor a link without text
+                         const NXRender::Point in = windowPoint(at, x, y);
+                         if (!g_scriptContext) followLinkAt(in.x, in.y, press.x, press.y, event.mouse.modifiers);
+                         else if (up.onLink) followLinkTo(up.linkHref, up.linkTarget, event.mouse.modifiers);
+                     }
 #endif
                  }
                  if (g_layoutRoot) {
@@ -9109,41 +9579,30 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                  zoomPage(event.mouse.wheelDelta > 0 ? 1 : -1);
                  return;
              }
+             const float wheelDy = -event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
+             int innermost = 0;   // the page under the pointer
              // The page hears the wheel first (`wheel`, cancelable): a
              // listener that cancels it does the scrolling itself
              if (g_layoutRoot && g_layoutPainted && g_scriptContext && !pageScriptPaused() && y > chromeBottom() &&
                  !g_devTools.contains(x, y)) {
-                 DOMElement* wheelTarget = findElementAt(g_layoutRoot.get(), px, py);
-                 const float wheelDy = -event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
-                 if (wheelTarget &&
-                     !g_scriptContext->wheel(wheelTarget, px - g_pageView.x, py - g_pageView.y, 0, wheelDy)) {
+                 const PagePoint at = pagePointAt(px, py);
+                 innermost = at.pageId;
+                 PageScope page(at.pageId);
+                 DOMElement* wheelTarget = page && g_layoutRoot ? findElementAt(g_layoutRoot.get(), at.x, at.y) : nullptr;
+                 if (wheelTarget && g_scriptContext &&
+                     !g_scriptContext->wheel(wheelTarget, at.x - pageOriginX(), at.y - pageOriginY(), 0, wheelDy)) {
                      placeUnpaintedBoxes();
                      return;
                  }
                  placeUnpaintedBoxes();
              }
              // The innermost scroll container under the pointer that can
-             // still move that way scrolls; otherwise the page does
-             if (g_layoutRoot && g_layoutPainted) {
-                 float dy = -event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
-                 if (const LayoutBox* box = ZepraBrowser::userScrollContainerAt(*g_layoutRoot, px, py, 0, dy)) {
-                     ZepraBrowser::ScrollOffset at = ZepraBrowser::scrollOffsetOf(*box);
-                     ZepraBrowser::scrollContainerTo(*box, at.x, at.y + dy);
-                     return;
-                 }
-             }
-             for (auto& tab : g_tabs) {
-                 if (tab.id == g_activeTabId) {
-                     tab.scrollY -= event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
-                     if (tab.scrollY < 0) tab.scrollY = 0;
-                     // Clamp to max scroll (page height - viewport height)
-                     if (g_layoutRoot) {
-                         float viewH = pageViewportHeight();
-                         float maxScroll = std::max(0.0f, pageHeight() - viewH);
-                         if (tab.scrollY > maxScroll) tab.scrollY = maxScroll;
-                     }
-                     break;
-                 }
+             // still move that way scrolls; otherwise the page does, and for
+             // a frame at its end the page around it
+             for (int id = innermost;; id = pageAround(id)) {
+                 const PagePoint at = pointInPage(id, px, py);
+                 PageScope page(at.pageId);
+                 if ((page && wheelScrollsPage(at.x, at.y, wheelDy)) || at.pageId == 0) break;
              }
         }
     }
@@ -9384,14 +9843,14 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     NXRender::setRenderCallback(renderFrame);
     NXRender::setAfterFrameCallback(paintPictureInPicture);
     // Background results wake the main loop, which sleeps while nothing changes
-    Zepra::WebCore::setMainThreadWaker(&NXRender::wake);
+    Zepra::WebCore::setMainThreadWaker(&wakeForResults);
     // navigator.clipboard writes and reads the system clipboard (text)
     Zepra::WebCore::PlatformHub::instance().setClipboardAccess(
         {[](const std::string& text) { return ZepraBrowser::Clipboard::instance().copy(text); },
          [](std::string& text) { text = ZepraBrowser::Clipboard::instance().paste(); return true; },
          nullptr});
-    fetchPool().setJobDoneHook(&NXRender::wake);
-    ZepraBrowser::g_lazyImageLoader.setResultNotifier(&NXRender::wake);
+    fetchPool().setJobDoneHook(&wakeForResults);
+    ZepraBrowser::g_lazyImageLoader.setResultNotifier(&wakeForResults);
     std::cout << "[Init] Render callback registered" << std::endl;
 
 
@@ -9555,6 +10014,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
     // Left to the end of the program, globals and statics are destroyed in
     // an order nothing controls (a page's CSS engine outlived its document)
     ZepraBrowser::g_lazyImageLoader.stop();
+    closeAllFrames();
     g_focusedBox = nullptr;
     g_scriptContext.reset();
     g_layoutRoot.reset();

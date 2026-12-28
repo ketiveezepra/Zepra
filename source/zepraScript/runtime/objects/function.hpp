@@ -221,6 +221,12 @@ public:
         return !code_->isArrow && !code_->isMethod && !code_->isAsync && !code_->isGenerator;
     }
     
+    /// The realm (VM::realm()) it was made in: it runs there, with that realm's
+    /// globals and intrinsics, whichever VM calls it (ECMA-262 10.2, [[Realm]]).
+    /// 0: made outside any realm, it runs in its caller's
+    uint32_t realm() const { return realm_; }
+    void setRealm(uint32_t realm) { realm_ = realm; }
+
     // Closure access
     Environment* closure() const { return rare_ ? rare_->environment : nullptr; }
     
@@ -416,10 +422,12 @@ private:
 
     explicit Function(std::shared_ptr<Code> code);
 
+    uint32_t realm_ = realmOfNewFunctions();   // first: it fits in the padding at the end of Object
     std::shared_ptr<Code> code_;
     std::vector<RuntimeUpvalue*> upvalues_;   // captured variables
     Object* homeObject_ = nullptr;
     std::unique_ptr<Rare> rare_;
+    static uint32_t realmOfNewFunctions();   // VM::realmOfNewFunctions()
 
 public:
     // Every cell and value this object holds (the GC traces through it)

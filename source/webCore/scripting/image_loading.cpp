@@ -186,15 +186,13 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
         else if (domBindings_) runTask(answer, "image load");
         if (callbackStore_) callbackStore_->deleteProperty(key);
         // The window's load event waited for the last of them
-        if (loadEventDelayed_ && !answeringImage_ && imageLoads_.empty() && pendingScriptCount() == 0) {
-            loadEventDelayed_ = false;
-            fireLoadEventNow();
-        }
+        if (!answeringImage_) fireDelayedLoadEvent();
     };
 
     FetchRequest fetch;
     fetch.url = url;
-    fetch.initiator = pageUrl_;
+    fetch.initiator = initiatorUrl();
+    fetch.pageUrl = originUrl();
     // An image of another origin loads without its permission, unless the
     // crossorigin attribute asks for it; a page then learns its size only
     fetch.image = true;

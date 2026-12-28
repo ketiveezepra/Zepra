@@ -23,6 +23,8 @@ static std::string* browserTypedBuffer() {
 /// browser-typed field, or the page's selected text
 static bool copyFromFocus(bool cut) {
     std::string copied;
+    PageScope page(focusedPageId());
+    if (!page) return true;
     if (std::string* buffer = browserTypedBuffer()) {
         copied = *buffer;
         if (cut) {
@@ -56,6 +58,8 @@ static void pasteIntoFocused(const std::string& pasted) {
         g_devTools.insertText(pasted);
         return;
     }
+    PageScope page(focusedPageId());
+    if (!page) return;
     std::string oneLine = pasted;
     while (!oneLine.empty() && (oneLine.back() == '\n' || oneLine.back() == '\r')) oneLine.pop_back();
     if (std::string* buffer = browserTypedBuffer()) {
@@ -74,6 +78,8 @@ static void selectAllInFocus() {
         g_addressField.selectAll();
         return;
     }
+    PageScope page(focusedPageId());
+    if (!page) return;
     DOMElement* field = g_devTools.textInputFocused() ? nullptr : pageFocusedElement();
     if (field && Zepra::WebCore::isTextControl(field)) {
         Zepra::WebCore::setFormControlSelection(field, 0, Zepra::WebCore::formControlValue(field).size());
@@ -85,33 +91,38 @@ static void selectAllInFocus() {
 // -- Keyboard scrolling ---------------------------------------------------------
 
 /// Scrolls the scroll container under the pointer that can still move that
-/// way, else the page
+/// way, else the page with focus; from a frame at its end, the page around it
 static void scrollPageByKey(float dy) {
-    Tab* tab = activeTab();
-    if (!tab || !g_layoutRoot) return;
-    if (g_layoutPainted && g_mouseY > chromeBottom()) {
-        const float px = g_pageView.toPageX(g_mouseX), py = g_pageView.toPageY(g_mouseY);
-        if (const LayoutBox* box = ZepraBrowser::userScrollContainerAt(*g_layoutRoot, px, py, 0, dy)) {
-            ZepraBrowser::ScrollOffset at = ZepraBrowser::scrollOffsetOf(*box);
-            ZepraBrowser::scrollContainerTo(*box, at.x, at.y + dy);
-            return;
+    for (int id = g_activeTabId; id; id = pageAround(id)) {
+        PageScope page(id);
+        if (!page || !g_layoutRoot) continue;
+        if (g_layoutPainted && g_mouseY > chromeBottom()) {
+            const PagePoint at = pointInPage(id, g_pageView.toPageX(g_mouseX), g_pageView.toPageY(g_mouseY));
+            if (const LayoutBox* box = ZepraBrowser::userScrollContainerAt(*g_layoutRoot, at.x, at.y, 0, dy)) {
+                ZepraBrowser::ScrollOffset from = ZepraBrowser::scrollOffsetOf(*box);
+                ZepraBrowser::scrollContainerTo(*box, from.x, from.y + dy);
+                return;
+            }
         }
+        const float reach = std::max(0.0f, pageHeight() - pageViewportHeight());
+        const float to = std::clamp(pageScrollY() + dy, 0.0f, reach);
+        if (!pageScrolls() || (g_frame && to == pageScrollY())) continue;
+        setPageScrollY(to);
+        return;
     }
-    float reach = std::max(0.0f, pageHeight() - pageViewportHeight());
-    tab->scrollY = std::clamp(tab->scrollY + dy, 0.0f, reach);
 }
 
 static void scrollPageToEnd(bool bottom) {
-    Tab* tab = activeTab();
-    if (!tab || !g_layoutRoot) return;
-    tab->scrollY = bottom ? std::max(0.0f, pageHeight() - pageViewportHeight()) : 0.0f;
+    if (!g_layoutRoot || !pageScrolls()) return;
+    setPageScrollY(bottom ? std::max(0.0f, pageHeight() - pageViewportHeight()) : 0.0f);
 }
 
 /// Arrows, Space, Page Up/Down, Home/End move the page when no text control
 /// has focus (the page did not cancel the key: the caller checked)
 static bool keyboardScroll(NXRender::KeyCode key, bool shift, bool primary, bool alt, bool ctrl, bool mac) {
     using K = NXRender::KeyCode;
-    if (!g_layoutRoot || alt) return false;
+    PageScope focusedPage(focusedPageId());
+    if (!focusedPage || !g_layoutRoot || alt) return false;
     if (g_addressFocused || g_searchFocused || g_findFocused || g_panelField != PanelField::NoField ||
         g_devTools.textInputFocused())
         return false;
@@ -233,6 +244,7 @@ static void registerReleaseShortcuts(SC::Table& t) {
             if (g_findOpen) { closeFindBar(); return true; }
             if (g_devTools.pickerActive()) { g_devTools.setPickerActive(false); return true; }
             if (g_devTools.visible()) { g_devTools.hide(); return true; }
+            if (frameLoadsUnderWay(g_activeTabId)) { stopLoading(); return true; }
             return false;
         });
     add("zoom.in", {{K::Equals, Pr}, {K::Plus, Pr}, {K::Equals, (uint8_t)(Pr | Sh)}, {K::Plus, (uint8_t)(Pr | Sh)}},

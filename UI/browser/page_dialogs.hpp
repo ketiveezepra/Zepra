@@ -67,6 +67,7 @@ static void runJsDialogModal(JD::Dialog& dialog) {
     g_contextMenu.hide();
     if (g_selectPopup.isOpen()) g_selectPopup.close();
     NXRender::requestFrame();
+    PageScope top(0);   // a frame's script may ask: the window shows the tab's page
     NXRender::runWhile([&dialog] { return !dialog.done; });
 }
 
@@ -268,7 +269,7 @@ static JD::Answer askUser(JD::Kind kind, int tabId, const std::string& pageUrl, 
     request.origin = JD::originLabel(pageUrl);
     request.message = message;
     request.defaultValue = defaultValue;
-    return JD::controller().run(request, g_activeTabId, history);
+    return JD::controller().run(request, frontTabId(), history);
 }
 
 // ---------------------------------------------------------------------------
@@ -283,15 +284,17 @@ static bool sitePopupsAllowed(const std::string& pageUrl) {
 
 /// Whether the tab's page may open a new tab now: a click or key the
 /// user just gave it (used up by this), or the site allowed pop-ups
-static bool mayOpenPopup(int tabId, const std::string& pageUrl) {
-    if (tabId != g_activeTabId) return false;
-    return ZepraBrowser::UA::consume(tabId) || sitePopupsAllowed(pageUrl);
+/// (`pageId`: the frame that asks; the site is the tab's)
+static bool mayOpenPopup(int tabId, const std::string& pageUrl, int pageId) {
+    if (tabId != frontTabId()) return false;
+    if (!pageId) pageId = tabId;
+    return consumePageActivation(pageId) || sitePopupsAllowed(pageId == tabId ? pageUrl : urlOfPage(tabId));
 }
 
 /// A pop-up the tab's page may not open: the bar offers it (an empty URL,
 /// a form's POST, is only reported: it cannot be sent again from the bar)
 static void notePopupBlocked(int tabId, const std::string& url) {
-    if (tabId == g_activeTabId && !url.empty()) g_popupBlocker.note(tabId, url);
+    if (tabId == frontTabId() && !url.empty()) g_popupBlocker.note(tabId, url);
     logToTab(tabId, "warning", "A pop-up was blocked (opening a new tab needs a click or key press)" +
                                    (url.empty() ? std::string() : ": " + url));
     NXRender::requestFrame();
@@ -347,8 +350,9 @@ static void runQueuedWindowWork() {
 
 static bool hasQueuedWindowWork() { return g_openedWindows.hasPending() || !g_windowActions.empty(); }
 
-/// window.open, WindowProxy and navigator.userActivation for a page, and its dialogs
-static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl) {
+/// window.open, WindowProxy and navigator.userActivation for a page (the
+/// tab's, or the frame `pageId` in it), and its dialogs
+static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl, int pageId) {
     using namespace Zepra::WebCore;
     ScriptContext* page = &scripts;   // the handlers live in it, so it outlives them
     scripts.setAlertHandler([page, tabId, pageUrl](const std::string& message) {
@@ -363,24 +367,28 @@ static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId
         if (!answer.accepted) return std::nullopt;
         return answer.text;
     });
-    scripts.setActivationQuery([tabId](bool sticky) {
-        return sticky ? ZepraBrowser::UA::hasBeenActive(tabId) : ZepraBrowser::UA::hasTransientActivation(tabId);
+    scripts.setActivationQuery([pageId](bool sticky) {
+        return sticky ? ZepraBrowser::UA::hasBeenActive(pageId) : ZepraBrowser::UA::hasTransientActivation(pageId);
     });
-    scripts.setWindowOpenHandler([tabId, pageUrl](const WindowOpenRequest& request) -> int {
+    scripts.setWindowOpenHandler([tabId, pageUrl, pageId](const WindowOpenRequest& request) -> int {
         if (!request.url.empty() &&
             !ZepraBrowser::Security::pageMayLoad(pageUrl, request.url, ZepraBrowser::Security::RequestKind::Navigation)) {
             logToTab(tabId, "error", "Not allowed to open " + request.url);
             return 0;
         }
-        if (!mayOpenPopup(tabId, pageUrl)) {
+        if (frameMayNotOpenTabs(framePage(pageId))) {
+            logToTab(tabId, "error", "A sandboxed frame may not open a new tab for " + request.url);
+            return 0;
+        }
+        if (!mayOpenPopup(tabId, pageUrl, pageId)) {
             notePopupBlocked(tabId, request.url.empty() ? std::string(ZepraBrowser::UI::kStartPageUrl) : request.url);
             return 0;
         }
         const int handle = g_openedWindows.reserve(tabId);
-        g_openedWindows.queue({handle, tabId, request.url, pageUrl});
+        g_openedWindows.queue({handle, tabId, request.url, framePage(pageId) ? initiatorOf(pageId) : pageUrl});
         return handle;
     });
-    scripts.setWindowControlHandler([tabId, pageUrl](int handle, WindowControl control, const std::string& url) -> bool {
+    scripts.setWindowControlHandler([tabId, pageUrl, pageId](int handle, WindowControl control, const std::string& url) -> bool {
         const int target = g_openedWindows.tabFor(handle);
         switch (control) {
             case WindowControl::IsClosed: return target < 0 || (target > 0 && !tabById(target));
@@ -389,12 +397,12 @@ static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId
                 if (target > 0 && g_openedWindows.openerOf(handle) == tabId) g_windowActions.push_back({WindowAction::Close, target, {}, {}});
                 return true;
             case WindowControl::Focus:
-                if (target > 0 && tabId == g_activeTabId) g_windowActions.push_back({WindowAction::Focus, target, {}, {}});
+                if (target > 0 && tabId == frontTabId()) g_windowActions.push_back({WindowAction::Focus, target, {}, {}});
                 return true;
             case WindowControl::Navigate:
                 if (!ZepraBrowser::Security::pageMayLoad(pageUrl, url, ZepraBrowser::Security::RequestKind::Navigation)) return false;
                 if (target == 0) return g_openedWindows.retarget(handle, url);
-                if (target > 0) g_windowActions.push_back({WindowAction::Navigate, target, url, pageUrl});
+                if (target > 0) g_windowActions.push_back({WindowAction::Navigate, target, url, framePage(pageId) ? initiatorOf(pageId) : pageUrl});
                 return target > 0;
         }
         return false;
@@ -446,6 +454,29 @@ static void askToDownload(DownloadRequest request) {
     std::cout << "[Downloads] Asking before " << request.url << " (no user gesture)" << std::endl;
     g_downloadRequests.push_back(std::move(request));
     NXRender::requestFrame();
+}
+
+/// A file that came for a frame: saved when the user clicked, else asked about first
+static void saveFrameDownload(int tabId, const std::string& url, const std::string& pageUrl, HttpResponse& response,
+                              const std::string& disposition, bool gesture) {
+    if (!siteAllowsDownloads(pageUrl)) {
+        showNotice("Download blocked: " + siteOfUrl(pageUrl) + " may not download files");
+        return;
+    }
+    if (gesture) {
+        g_downloads.saveResponse(url, response.contentType, disposition, std::move(response.data));
+        openPanel(SidebarPanel::Downloads);
+        return;
+    }
+    DownloadRequest request;
+    request.tabId = tabId;
+    request.url = url;
+    request.pageUrl = pageUrl;
+    request.haveBody = true;
+    request.mimeType = response.contentType;
+    request.contentDisposition = disposition;
+    request.body = std::make_shared<std::string>(std::move(response.data));
+    askToDownload(std::move(request));
 }
 
 static void answerDownloadRequest(int tabId, bool allow) {

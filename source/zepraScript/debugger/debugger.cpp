@@ -226,8 +226,9 @@ void Debugger::pause(Reason reason, size_t offset) {
         // builtin below may hold a value nobody else does.
         struct Running {
             VM* saved = VM::currentVM_;
-            Running() { VM::currentVM_ = nullptr; }
-            ~Running() { VM::currentVM_ = saved; }
+            size_t hosted = VM::hostedInScript_;
+            Running() { VM::currentVM_ = nullptr; VM::hostedInScript_ = 0; }
+            ~Running() { VM::currentVM_ = saved; VM::hostedInScript_ = hosted; }
         } running;
         std::optional<Runtime::CellHeap::Hold> hold;
         if (vm_->runDepth_ != vm_->safepointRunDepth_) hold.emplace();

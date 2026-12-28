@@ -109,7 +109,8 @@ public:
     /// PromiseResolve(%Promise%, value): a built-in promise itself, else a new one resolved with it
     static Promise* promiseResolve(const Value& value);
 
-    /// The VM whose queue runs this promise's jobs (null outside any VM)
+    /// The VM whose queue runs this promise's jobs: the one it was made in,
+    /// else (that one is gone) the running one. Null outside any VM
     VM* vm() const;
 
 private:
@@ -144,7 +145,7 @@ private:
     std::vector<Reaction> reactions_;
     bool alreadyResolved_ = false;  // record used by resolve()/reject()
     bool isHandled_ = false;
-    VM* vm_ = nullptr;
+    uint32_t realm_ = 0;   // VM::realm() of the VM it was made in
 
 public:
     // Every cell and value this object holds (the GC traces through it)

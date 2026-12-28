@@ -61,8 +61,10 @@ void defineMethod(Object* target, const std::string& name, size_t arity, NativeF
 }
 
 // The DOMException browsers throw for a URL that does not parse
-[[noreturn]] void throwBadUrl(const std::string& url) {
-    throw JSError("SyntaxError", "'" + url + "' is not a valid URL.");
+[[noreturn]] void throwBadUrl(DOMBindings* page, const std::string& url) {
+    const std::string message = "'" + url + "' is not a valid URL.";
+    if (page) page->raise("SyntaxError", message);
+    throw JSError("SyntaxError", message);
 }
 
 std::string stripLeading(const std::string& text, char c) {
@@ -171,12 +173,13 @@ bool ScriptContext::traverseHistory(int delta) {
 }
 
 void ScriptContext::setupLocationAndHistory(Object* windowObj) {
-    auto* location = keep(new Object());
+    auto* location = keep(new Object(ObjectType::Host));
 
     // Resolves `text` against the page and navigates there
     auto go = [this](const std::string& text, NavigationKind kind) {
-        PageUrl target = PageUrl::resolve(pageUrl_, text);
-        if (!target.valid) throwBadUrl(text);
+        if (navigateForCaller(text, kind)) return;
+        PageUrl target = PageUrl::resolve(baseUrl(), text);
+        if (!target.valid) throwBadUrl(domBindings_.get(), text);
         navigateFromScript(target.href(), kind);
     };
     // A component getter, and a setter that navigates to the URL with that
@@ -189,6 +192,7 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
                 PageUrl url = PageUrl::parse(pageUrl_);
                 if (!url.valid) return Value::undefined();
                 write(url, argText(args, 0));
+                if (navigateForCaller(url.href(), NavigationKind::Assign)) return Value::undefined();
                 navigateFromScript(url.href(), NavigationKind::Assign);
                 return Value::undefined();
             };
@@ -252,7 +256,7 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
         return Value::undefined();
     });
     defineMethod(location, "reload", 0, [this](Context*, const std::vector<Value>&) -> Value {
-        navigateFromScript(pageUrl_, NavigationKind::Reload);
+        if (!navigateForCaller(pageUrl_, NavigationKind::Reload)) navigateFromScript(pageUrl_, NavigationKind::Reload);
         return Value::undefined();
     });
     defineMethod(location, "toString", 0, [this](Context*, const std::vector<Value>&) -> Value {
@@ -300,7 +304,7 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
             const std::string text = args[2].toString();
             PageUrl current = PageUrl::parse(pageUrl_);
             PageUrl target = PageUrl::resolve(pageUrl_, text);
-            if (!target.valid) throwBadUrl(text);
+            if (!target.valid) throwBadUrl(domBindings_.get(), text);
             // Same origin; local files may push other local paths
             const bool sameOrigin = target.origin() != "null" ? target.origin() == current.origin()
                                                               : target.protocol == "file:" && current.protocol == "file:";

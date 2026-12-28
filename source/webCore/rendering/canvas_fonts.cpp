@@ -16,7 +16,11 @@ void connectCanvasFonts() {
     connected = true;
 
     NXRender::Canvas2D::FontResolver resolver;
-    resolver.generation = [] { return FontManager::instance().webFontGeneration(); };
+    // (the pages of frames have web fonts of their own)
+    resolver.generation = [] {
+        const FontManager& fonts = FontManager::instance();
+        return fonts.webFontGeneration() ^ (fonts.webFontSet() << 40);
+    };
     resolver.find = [](const std::string& family, int weight, bool italic, float size) {
         NXRender::Canvas2D::FontFile file;
         const RegisteredFont* font = FontManager::instance().match("\"" + family + "\"", weight, italic);

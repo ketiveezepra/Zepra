@@ -215,11 +215,11 @@ private:
     void deliver(const Pending& item);
 
     /// The origin as a MessageEvent gives it ("null" when opaque)
-    std::string origin() const { return PageUrl::parse(page_.pageUrl()).origin(); }
+    std::string origin() const { return page_.originText(); }
     /// The origin storage is kept under; empty for a page without one
-    std::string storageOrigin() const { return storageOriginOf(page_.pageUrl()); }
+    std::string storageOrigin() const { return page_.storageOrigin(); }
     bool opaque() const { return storageOrigin().empty(); }
-    bool secure() const { return isSecureContextUrl(page_.pageUrl()); }
+    bool secure() const { return isSecureContextUrl(page_.originUrl()); }
     /// The storage key of channels and locks. A page with an opaque origin
     /// gets a key no other page has; its workers share it.
     std::string key() const {

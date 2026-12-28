@@ -362,6 +362,11 @@ std::string presentationalHintStyle(const DOMElement* el) {
         if ((tag == "img" || tag == "object") && readAttr(el, "border", v) && parseNonNegativeInt(v, n)) {
             addBorderWidth(w, n, "solid");
         }
+        // frameborder: 0, or what is no number, takes the frame's border away
+        if (tag == "iframe" && readAttr(el, "frameborder", v) && std::atoi(v.c_str()) == 0) {
+            for (const char* side : {"border-top-width", "border-right-width", "border-bottom-width", "border-left-width"})
+                w.add(side, "0");
+        }
         if (readAttr(el, "align", v)) {
             std::string a = toLower(trim(v));
             if (a == "left" || a == "right") w.add("float", a);

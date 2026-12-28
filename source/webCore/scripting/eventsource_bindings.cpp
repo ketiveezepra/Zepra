@@ -91,14 +91,7 @@ bool isSafelistedContentType(const std::string& value) {
 
 /// Throws a DOMException (the realm's own, else an Error with that name)
 [[noreturn]] void throwDomException(VM* vm, const std::string& name, const std::string& message) {
-    Value ctor = vm->getGlobal("DOMException");
-    if (isFunction(ctor)) {
-        Value error = vm->construct(static_cast<Function*>(ctor.asObject()), {str(message), str(name)});
-        throw ThrownException(error);
-    }
-    Value error = vm->newError("Error", message);
-    if (error.isObject()) error.asObject()->set("name", str(name));
-    throw ThrownException(error);
+    throw ThrownException(vm->newDomException(name, message));
 }
 
 // EventSource and navigator.sendBeacon on the native hooks
@@ -397,7 +390,7 @@ void EventSourceHost::install() {
 Value EventSourceHost::open(const std::vector<Value>& args) {
     if (args.size() < 3 || !args[0].isObject() || !args[1].isObject()) return Value::undefined();
     const std::string given = args[2].toString();
-    PageUrl resolved = PageUrl::resolve(page_.pageUrl(), given);
+    PageUrl resolved = PageUrl::resolve(page_.baseUrl(), given);
     if (!resolved.valid) {
         throwDomException(vm_, "SyntaxError", "Failed to construct 'EventSource': Cannot open an EventSource to '" +
                                               given + "'. The URL is invalid.");
@@ -444,7 +437,7 @@ void EventSourceHost::connect(int id) {
     s->aborted = std::make_shared<std::atomic<bool>>(false);
 
     const PageUrl target = PageUrl::parse(s->url);
-    const PageUrl pageUrl = PageUrl::parse(page_.pageUrl());
+    const PageUrl pageUrl = PageUrl::parse(page_.initiatorUrl());
     FetchRequest request;
     request.method = "GET";
     request.url = target.withoutFragment();
@@ -458,7 +451,9 @@ void EventSourceHost::connect(int id) {
     if (!s->lastEventId.empty()) request.headers.emplace_back("Last-Event-ID", s->lastEventId);
     request.mode = "cors";
     request.credentials = s->withCredentials ? "include" : "same-origin";
-    request.initiator = page_.pageUrl();
+    request.initiator = page_.initiatorUrl();
+    request.cookieInitiator = page_.cookieInitiator();
+    request.pageUrl = page_.originUrl();
     request.aborted = s->aborted;
 
     std::weak_ptr<StreamInbox> inbox = inbox_;
@@ -652,7 +647,7 @@ void EventSourceHost::deliver(int id, const std::vector<Value>& args) {
 // navigator.sendBeacon(url, data) (Beacon, "sendBeacon() method")
 Value EventSourceHost::sendBeacon(const std::vector<Value>& args) {
     const std::string given = args.empty() ? std::string("undefined") : args[0].toString();
-    PageUrl target = PageUrl::resolve(page_.pageUrl(), given);
+    PageUrl target = PageUrl::resolve(page_.baseUrl(), given);
     if (!target.valid) {
         throw JSError("TypeError", "Failed to execute 'sendBeacon' on 'Navigator': The URL '" + given + "' is invalid.");
     }
@@ -665,7 +660,8 @@ Value EventSourceHost::sendBeacon(const std::vector<Value>& args) {
     request.mode = "no-cors";
     request.credentials = "include";
     request.keepalive = true;
-    request.initiator = page_.pageUrl();
+    request.initiator = page_.initiatorUrl();
+    request.pageUrl = page_.originUrl();
     if (args.size() > 1 && !args[1].isNullOrUndefined()) {
         std::string contentType;
         extractBody(vm_, args[1], request.body, contentType);

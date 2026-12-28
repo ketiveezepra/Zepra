@@ -32,14 +32,14 @@ std::unique_ptr<DOMDocument> HTMLParser::parse(const std::string& html, bool scr
 // HTMLDocumentParser — a document's incremental parser
 // ============================================================================
 
-HTMLDocumentParser::HTMLDocumentParser(std::string html)
+HTMLDocumentParser::HTMLDocumentParser(std::string html, bool scripting)
     : input_(std::move(html)), tree_(std::make_unique<HTML5TreeConstructor>()) {
-    tree_->beginIncremental(input_, nullptr, true);
+    tree_->beginIncremental(input_, nullptr, true, scripting);
 }
 
 HTMLDocumentParser::HTMLDocumentParser(DOMDocument* document)
     : tree_(std::make_unique<HTML5TreeConstructor>()), scriptCreated_(true) {
-    tree_->beginIncremental(input_, document, false);
+    tree_->beginIncremental(input_, document, false, !document->scriptingDisabled());
     insertionPointDefined_ = true;
 }
 
@@ -166,7 +166,7 @@ bool HTMLParser::isSvgFragmentContext(const DOMElement* context) {
 
 std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::string& html,
                                                                      const std::string& contextTag,
-                                                                     bool svgContext) {
+                                                                     bool svgContext, bool scripting) {
     // The content is parsed inside a marked wrapper of the kind its context
     // allows: table rows need a table around them, options a select
     std::string tag = contextTag;
@@ -176,7 +176,7 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
     // parsing algorithm, step 4): script.innerHTML = "for(;r<t;)" is all
     // script, not a <t> tag (BBC's consent stub lost its tail)
     if (tag == "script" || tag == "style" || tag == "xmp" || tag == "iframe" || tag == "noembed" ||
-        tag == "noframes" || tag == "noscript" || tag == "plaintext" || tag == "textarea" || tag == "title") {
+        tag == "noframes" || (tag == "noscript" && scripting) || tag == "plaintext" || tag == "textarea" || tag == "title") {
         std::vector<std::unique_ptr<DOMNode>> text;
         if (html.empty()) return text;
         bool rcdata = tag == "textarea" || tag == "title";
@@ -189,7 +189,7 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
     if (tag == "html" && !svgContext) {
         std::vector<std::unique_ptr<DOMNode>> parts;
         HTML5TreeConstructor whole;
-        whole.setScriptingEnabled(true);
+        whole.setScriptingEnabled(scripting);
         auto page = whole.construct("<!DOCTYPE html><html>" + html);
         DOMElement* root = page ? page->documentElement() : nullptr;
         if (!root) return parts;
@@ -222,7 +222,7 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
 
     std::vector<std::unique_ptr<DOMNode>> nodes;
     HTML5TreeConstructor constructor;
-    constructor.setScriptingEnabled(true);  // the context is a page's element
+    constructor.setScriptingEnabled(scripting);
     auto doc = constructor.construct("<!DOCTYPE html><body>" + open + html + close);
     if (!doc) return nodes;
 

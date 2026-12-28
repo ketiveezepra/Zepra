@@ -8,6 +8,7 @@
 #include "utils/native_stack.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/execution/js_error.hpp"
+#include <unordered_map>
 #include <fstream>
 #include <cstdlib>
 #include <cstdio>
@@ -47,6 +48,7 @@
 #include "builtins/date.hpp"
 #include "builtins/promise_builtin.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <iostream>
@@ -61,6 +63,131 @@ using Zepra::Bytecode::BytecodeChunk;
 
 // Thread-local current VM for callback execution
 thread_local VM* VM::currentVM_ = nullptr;
+
+// =============================================================================
+// Realms
+// =============================================================================
+
+thread_local uint32_t VM::hostRealm_ = 0;
+thread_local size_t VM::hostedInScript_ = 0;
+thread_local uintptr_t VM::nativeStackBase_ = 0;
+thread_local size_t VM::threadRuns_ = 0;
+
+// The living VMs of a thread. It exists while there are any, so a VM that a
+// static object destroys late finds it too.
+struct VM::ThreadRealms {
+    std::unordered_map<uint32_t, VM*> vms;
+    std::vector<VM*> withWork;   // jobs queued, or rejections to report
+    uint64_t jobSequence = 0;
+    static thread_local ThreadRealms* own;
+};
+thread_local VM::ThreadRealms* VM::ThreadRealms::own = nullptr;
+
+VM::ThreadRealms& VM::threadRealms() {
+    if (!ThreadRealms::own) ThreadRealms::own = new ThreadRealms();
+    return *ThreadRealms::own;
+}
+
+static uint32_t nextRealm() {
+    static std::atomic<uint32_t> last{0};
+    return ++last;
+}
+
+VM* VM::findRealm(uint32_t realm) {
+    if (!ThreadRealms::own) return nullptr;
+    const auto& vms = ThreadRealms::own->vms;
+    auto found = vms.find(realm);
+    return found == vms.end() ? nullptr : found->second;
+}
+
+uint64_t VM::nextJobSequence() { return ++threadRealms().jobSequence; }
+
+void VM::listWork() {
+    listedWork_ = true;
+    threadRealms().withWork.push_back(this);
+}
+
+VM::HostScope::HostScope(VM& vm)
+    : previous_(currentVM_), previousRealm_(hostRealm_), switched_(previous_ && previous_ != &vm) {
+    hostRealm_ = vm.realm_;
+    if (!switched_) return;
+    inScript_ = previous_->busy();
+    if (inScript_) ++hostedInScript_;
+    currentVM_ = &vm;
+}
+
+VM::HostScope::~HostScope() {
+    hostRealm_ = previousRealm_;
+    if (!switched_) return;
+    if (inScript_) --hostedInScript_;
+    currentVM_ = previous_;
+}
+
+inline bool VM::isForeign(const Function* fn) const { return fn->realm() != realm_ && fn->realm() != 0; }
+
+// `home` runs something for `caller` (null: for the host), within the
+// caller's limits
+class VM::RealmEntry {
+public:
+    RealmEntry(VM* caller, VM& home)
+        : caller_(caller), home_(home), previous_(currentVM_), monitor_(home.resourceMonitor_),
+          idle_(home.callDepth() == 0 && home.runDepth_ == 0), calledFrom_(home.calledFrom_),
+          calledAtDepth_(home.calledAtDepth_) {
+        home.calledFrom_ = caller;
+        home.calledAtDepth_ = home.callDepth();
+        if (idle_) home.terminationRequested_ = false;
+        if (caller && caller->resourceMonitor_) home.resourceMonitor_ = caller->resourceMonitor_;
+        currentVM_ = &home;
+    }
+    ~RealmEntry() {
+        currentVM_ = previous_;
+        home_.calledFrom_ = calledFrom_;
+        home_.calledAtDepth_ = calledAtDepth_;
+        home_.resourceMonitor_ = monitor_;
+        if (!caller_) return;
+        if (home_.terminationRequested_) {
+            // The limit was the caller's: its script ends too
+            caller_->terminationRequested_ = true;
+            if (idle_) home_.terminationRequested_ = false;
+        }
+        if (idle_ && !home_.keptDuringJob_.empty()) {
+            caller_->keptDuringJob_.merge(home_.keptDuringJob_);
+            home_.keptDuringJob_.clear();
+        }
+    }
+    RealmEntry(const RealmEntry&) = delete;
+    RealmEntry& operator=(const RealmEntry&) = delete;
+
+private:
+    VM* const caller_;
+    VM& home_;
+    VM* const previous_;
+    ResourceMonitor* const monitor_;
+    const bool idle_;
+    VM* const calledFrom_;
+    const size_t calledAtDepth_;
+};
+
+[[gnu::noinline]] Value VM::inRealmOf(Function* fn, const std::function<Value(VM&)>& body) {
+    VM* home = ofRealm(fn->realm());
+    if (!home) throw JSError("TypeError", "Cannot call '" + fn->name() + "': its page is gone");
+    RealmEntry entry(this, *home);
+    Value result, thrown;
+    // An error the engine detects is one of the function's own realm
+    if (!catchAsValue(home, [&] { result = body(*home); }, thrown)) throw ThrownException(thrown);
+    return result;
+}
+
+void VM::inRealm(uint32_t realm, const std::function<void(VM&)>& body) {
+    VM* home = ofRealm(realm);
+    if (!home) return;
+    if (home == currentVM_) {
+        body(*home);
+        return;
+    }
+    RealmEntry entry(currentVM_, *home);
+    body(*home);
+}
 
 ThrownException::ThrownException(Value value)
     : std::runtime_error([&value] {
@@ -376,7 +503,8 @@ public:
 
 } // namespace
 
-VM::VM(Context* context) : context_(context), jit_(this) {
+VM::VM(Context* context) : realm_(nextRealm()), context_(context), jit_(this) {
+    threadRealms().vms.emplace(realm_, this);
     // Register JS spec globals so they're always available
     setGlobal("undefined", Value::undefined());
     setGlobal("NaN", Value::number(std::nan("")));
@@ -386,6 +514,15 @@ VM::VM(Context* context) : context_(context), jit_(this) {
 VM::~VM() {
     if (debugger_) debugger_->detach();
     globals_.clear();
+    if (ThreadRealms* realms = ThreadRealms::own) {
+        realms->vms.erase(realm_);
+        realms->withWork.erase(std::remove(realms->withWork.begin(), realms->withWork.end(), this),
+                               realms->withWork.end());
+        if (realms->vms.empty()) {
+            ThreadRealms::own = nullptr;
+            delete realms;
+        }
+    }
     // Its objects stay until the host's next collectClosedRealms()
     CellHeap::current().realmClosed();
 }
@@ -717,6 +854,7 @@ void VM::toNumericOperands(Value& a, Value& b) {
 
 void VM::setGlobalObject(Object* object) {
     globalObject_ = object;
+    globalThis_ = nullptr;
     if (!object) return;
     for (const auto& entry : globals_) {
         if (object->hasOwnProperty(entry.first)) continue;
@@ -744,7 +882,7 @@ bool VM::lookupGlobal(const std::string& name, Value& out) {
         return true;
     }
     if (globalObject_ && globalObject_->has(name)) {
-        out = getProperty(Value::object(globalObject_), name);
+        out = getProperty(Value::object(globalObject_), name, Value::object(globalThis()));
         return true;
     }
     return globalObject_ && namedGlobals_ && namedGlobals_(name, out);
@@ -773,7 +911,7 @@ bool VM::assignGlobal(const std::string& name, const Value& value, bool strict) 
         if (strict && !globalObject_->has(name) && !(namedGlobals_ && namedGlobals_(name, named))) {
             throw JSError("ReferenceError", name + " is not defined");
         }
-        return setProperty(Value::object(globalObject_), name, value);
+        return setProperty(Value::object(globalObject_), name, value, Value::object(globalThis()));
     }
     if (strict) throw JSError("ReferenceError", name + " is not defined");
     globals_[name] = value;
@@ -874,18 +1012,40 @@ void VM::initializeLexicalGlobal(const std::string& name, const Value& value, bo
     binding.isConst = isConst;
 }
 
+// The legacy code of a DOMException name (Web IDL, "DOMException names"); 0: a newer name has none, -1: no such name
+static int domExceptionCode(const std::string& name) {
+    static const std::unordered_map<std::string, int> codes = {
+        {"IndexSizeError", 1}, {"HierarchyRequestError", 3}, {"WrongDocumentError", 4}, {"InvalidCharacterError", 5},
+        {"NoModificationAllowedError", 7}, {"NotFoundError", 8}, {"NotSupportedError", 9}, {"InUseAttributeError", 10},
+        {"InvalidStateError", 11}, {"InvalidModificationError", 13}, {"NamespaceError", 14}, {"InvalidAccessError", 15},
+        {"TypeMismatchError", 17}, {"SecurityError", 18}, {"NetworkError", 19}, {"AbortError", 20},
+        {"URLMismatchError", 21}, {"QuotaExceededError", 22}, {"TimeoutError", 23}, {"InvalidNodeTypeError", 24},
+        {"DataCloneError", 25}, {"EncodingError", 0}, {"NotReadableError", 0}, {"UnknownError", 0}, {"ConstraintError", 0},
+        {"DataError", 0}, {"TransactionInactiveError", 0}, {"ReadOnlyError", 0}, {"VersionError", 0},
+        {"OperationError", 0}, {"NotAllowedError", 0}, {"OptOutError", 0}};
+    auto it = codes.find(name);
+    return it == codes.end() ? -1 : it->second;
+}
+
 Value VM::makeError(const std::string& type, const std::string& message) {
     auto* error = new Error(message, type);
     Object* prototype = nullptr;
-    Value ctor = getGlobal(type);
-    if (ctor.isObject()) {
-        Value proto = ctor.asObject()->get("prototype");
+    const int domCode = domException_ ? domExceptionCode(type) : -1;
+    if (domCode >= 0) {
+        const Value proto = domException_->get("prototype");
+        if (proto.isObject()) prototype = proto.asObject();
+        PropertyDescriptor code;
+        code.value = Value::number(domCode);
+        code.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
+        error->defineProperty("code", code);
+    } else if (Value ctor = getGlobal(type); ctor.isObject()) {
+        const Value proto = ctor.asObject()->get("prototype");
         if (proto.isObject()) prototype = proto.asObject();
     }
-    if (!prototype) {
-        // No global constructor of that type (a bare VM): the base Error
-        // prototype, with the type named on the object itself
-        prototype = intrinsic(Intrinsic::Error);
+    if (!prototype || domCode >= 0) {
+        // No global constructor of that type: the base Error prototype, with
+        // the type named on the object itself
+        if (!prototype) prototype = intrinsic(Intrinsic::Error);
         PropertyDescriptor name;
         name.value = Value::string(collectable(new String(type)));
         name.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
@@ -899,6 +1059,22 @@ Value VM::makeError(const std::string& type, const std::string& message) {
     stack.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
     error->defineProperty("stack", stack);
     return Value::object(error);
+}
+
+Value VM::newDomException(const std::string& name, const std::string& message) {
+    if (domException_ && domException_->isFunction()) {
+        return construct(static_cast<Function*>(domException_), {Value::string(collectable(new String(message))),
+                                                                 Value::string(collectable(new String(name)))});
+    }
+    Value error = makeError("Error", message);
+    error.asObject()->set("name", Value::string(collectable(new String(name))));
+    return error;
+}
+
+void VM::throwDomException(const std::string& name, const std::string& message) {
+    VM* vm = current();
+    if (!vm) throw JSError(name, message);
+    throw ThrownException(vm->newDomException(name, message));
 }
 
 bool VM::shouldTerminate() const {
@@ -1000,7 +1176,7 @@ void VM::dispatch(Opcode op) {
             const Value receiver = pop();
             if (receiver.isNull() || receiver.isUndefined()) {
                 Value global;
-                if (globalObject_) global = Value::object(globalObject_);
+                if (globalObject_) global = Value::object(globalThis());
                 else if (!lookupGlobal("globalThis", global)) global = Value::undefined();
                 push(global);
             } else if (!Ops::isObject(receiver)) {
@@ -2567,7 +2743,7 @@ void VM::dispatch(Opcode op) {
                 const std::string name = propertyKeyName(key);
                 Value named;
                 found = Ops::hasProperty(target, name) ||
-                        (target == globalObject_ && namedGlobals_ && namedGlobals_(name, named));
+                        ((target == globalObject_ || target == globalThis_) && namedGlobals_ && namedGlobals_(name, named));
             }
             push(Value::boolean(found));
             break;
@@ -2886,6 +3062,9 @@ Value VM::executeCallback(Function* fn, Value thisValue, const std::vector<Value
     // A builtin that ends up calling itself (through a getter or toString)
     // never reaches runCompiled's check
     if (Utils::nativeStackLow()) throw JSError("RangeError", "Maximum call stack size exceeded");
+    if (isForeign(fn)) [[unlikely]] {
+        return inRealmOf(fn, [&](VM& home) { return home.executeCallback(fn, thisValue, callArgs); });
+    }
     if (fn->isBuiltin()) {
         FunctionCallInfo info(context_, thisValue, callArgs);
         return fn->builtinFunction()(info);
@@ -2918,7 +3097,7 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
     // The count alone assumes small frames: a sanitizer build's frames are
     // several times larger, so the native stack used is bounded too
     const auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-    if (nestedRuns_ == 0) nativeStackBase_ = here;
+    if (threadRuns_ == 0) nativeStackBase_ = here;
     const bool deepStack = nativeStackBase_ > here && nativeStackBase_ - here > kMaxNestedNativeStack;
     if (nestedRuns_ >= kMaxNestedRuns || deepStack) {
         throw std::runtime_error("Maximum call stack size exceeded");
@@ -2927,7 +3106,7 @@ Value VM::runCompiled(Function* fn, Value thisValue, const std::vector<Value>& c
         size_t& n;
         explicit NestedRun(size_t& count) : n(count) { ++n; }
         ~NestedRun() { --n; }
-    } nestedRun(nestedRuns_);
+    } nestedRun(nestedRuns_), threadRun(threadRuns_);
     VM* previousVM = currentVM_;
     currentVM_ = this;
     const Bytecode::BytecodeChunk* savedChunk = chunk_;
@@ -3013,6 +3192,9 @@ Value VM::construct(Function* constructor, const std::vector<Value>& args, Objec
     if (!constructor->isConstructor()) {
         throw std::runtime_error(constructor->name() + " is not a constructor");
     }
+    if (isForeign(constructor)) [[unlikely]] {
+        return inRealmOf(constructor, [&](VM& home) { return home.construct(constructor, callArgs, newTarget); });
+    }
     if (constructor->isCallableProxy()) {
         return Proxy::from(constructor)->constructThrough(callArgs, newTarget ? newTarget : constructor);
     }
@@ -3050,6 +3232,11 @@ void VM::invoke(Function* fn, Value thisValue, std::vector<Value> args) {
         args = std::move(combined);
         thisValue = fn->boundThis();
         fn = fn->boundTarget();
+    }
+    if (isForeign(fn)) [[unlikely]] {
+        if (Utils::nativeStackLow()) throw JSError("RangeError", "Maximum call stack size exceeded");
+        push(inRealmOf(fn, [&](VM& home) { return home.executeCallback(fn, thisValue, args); }));
+        return;
     }
     if (fn->isBuiltin()) {
         FunctionCallInfo info(context_, thisValue, args);
@@ -3090,6 +3277,11 @@ void VM::constructValue(const Value& callee, std::vector<Value> args) {
     if (!ctor->isConstructor()) {
         throw std::runtime_error((ctor->name().empty() ? "function" : ctor->name()) +
                                  " is not a constructor");
+    }
+    if (isForeign(ctor)) [[unlikely]] {
+        if (Utils::nativeStackLow()) throw JSError("RangeError", "Maximum call stack size exceeded");
+        push(inRealmOf(ctor, [&](VM& home) { return home.construct(ctor, args, nullptr); }));
+        return;
     }
     if (ctor->isCallableProxy()) {
         push(Proxy::from(ctor)->constructThrough(args, ctor));
@@ -3136,6 +3328,22 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
     if (!parent->isConstructor()) {
         throw JSError("TypeError", "Super constructor " + describeForError(superclass) + " is not a constructor");
     }
+    if (isForeign(parent)) [[unlikely]] {
+        if (Utils::nativeStackLow()) throw JSError("RangeError", "Maximum call stack size exceeded");
+        Object* const newTarget = newTargetOf(thisValue, parent);
+        const bool native = parent->isNative() && !parent->isCallableProxy();
+        const Value result = inRealmOf(parent, [&](VM& home) {
+            if (parent->isCallableProxy()) return Proxy::from(parent)->constructThrough(args, newTarget);
+            if (native) return home.superConstructNative(parent, thisValue, args);
+            return home.runCompiled(parent, thisValue, args, newTarget);
+        });
+        if (result.isObject() && thisValue.isObject() && result.asObject() != thisValue.asObject()) {
+            if (native) result.asObject()->setPrototype(thisValue.asObject()->prototype());
+            rebindConstructedThis(thisValue.asObject(), result.asObject());
+        }
+        push(result);
+        return;
+    }
     if (parent->isBuiltin() || parent->isNative()) {
         if (parent->isCallableProxy()) {
             // Made for the derived class; what a trap returns is used as it is
@@ -3144,20 +3352,7 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
             push(result);
             return;
         }
-        Value result;
-        if (parent->isBuiltin()) {
-            Value self = thisValue;
-            if (makesItsOwnObject(parent) && thisValue.isObject()) {
-                auto* fresh = new Object();
-                fresh->setPrototype(ensurePrototypeObject(parent));
-                self = Value::object(fresh);
-            }
-            FunctionCallInfo info(context_, self, args);
-            result = parent->builtinFunction()(info);
-            if (!result.isObject()) result = self;
-        } else {
-            result = parent->nativeFunction()(context_, args);
-        }
+        const Value result = superConstructNative(parent, thisValue, args);
         // A built-in parent (Error, Array, Map...) makes its own object:
         // that object becomes this, with the derived class's prototype
         if (result.isObject() && thisValue.isObject() && result.asObject() != thisValue.asObject()) {
@@ -3171,6 +3366,20 @@ void VM::superConstruct(const Value& superclass, const Value& thisValue, std::ve
         throw std::runtime_error("Function '" + parent->name() + "' has no compiled body");
     }
     enterFrame(parent, thisValue, args, newTargetOf(thisValue, parent), ip_);
+}
+
+// The built-in or native parent constructor called for super(...)
+Value VM::superConstructNative(Function* parent, const Value& thisValue, const std::vector<Value>& args) {
+    if (!parent->isBuiltin()) return parent->nativeFunction()(context_, args);
+    Value self = thisValue;
+    if (makesItsOwnObject(parent) && thisValue.isObject()) {
+        auto* fresh = new Object();
+        fresh->setPrototype(ensurePrototypeObject(parent));
+        self = Value::object(fresh);
+    }
+    FunctionCallInfo info(context_, self, args);
+    const Value result = parent->builtinFunction()(info);
+    return result.isObject() ? result : self;
 }
 
 // The new.target of the constructors building `thisValue`: super(...) hands on
@@ -3330,6 +3539,7 @@ Object* VM::defaultGeneratorPrototype(bool isAsync) {
     // One per thread: each thread collects its own cells. Never destroyed
     static thread_local GCRoot<Object>* fallback = nullptr;
     if (!value.isObject() && !fallback) {
+        NoRealm shared;
         fallback = new GCRoot<Object>(Builtins::GeneratorBuiltin::createGeneratorPrototype());
     }
     Object* proto = value.isObject() ? value.asObject() : fallback->get();
@@ -3385,6 +3595,12 @@ Object* VM::intrinsic(Intrinsic kind) {
     Object*& slot = intrinsics_[static_cast<size_t>(kind)];
     if (slot) return slot;
 
+    // Its functions are this realm's, whoever asks first
+    struct Current {
+        VM* const previous = currentVM_;
+        ~Current() { currentVM_ = previous; }
+    } current;
+    currentVM_ = this;
     switch (kind) {
         case Intrinsic::Object:
             slot = Builtins::ObjectBuiltin::createObjectPrototype(nullptr);
@@ -3457,8 +3673,14 @@ Object* VM::prototypeOf(Object* object) {
     // Arrays and functions inherit from their built-in prototype without storing a link
     // (an arguments object is kept as an array and inherits from Object.prototype)
     if (object->isArray()) return intrinsic(object->isArguments() ? Intrinsic::Object : Intrinsic::Array);
-    if (object->isFunction()) return intrinsic(Intrinsic::Function);
+    if (object->isFunction()) return functionPrototypeOf(static_cast<const Function*>(object));
     return nullptr;
+}
+
+// A function inherits from its own realm's Function.prototype
+Object* VM::functionPrototypeOf(const Function* fn) {
+    VM* home = isForeign(fn) ? ofRealm(fn->realm()) : this;
+    return (home ? home : this)->intrinsic(Intrinsic::Function);
 }
 
 // OrdinaryHasInstance (ECMA-262 7.3.21)
@@ -3555,6 +3777,9 @@ std::string VM::captureStackTrace() const {
 // A function's `prototype` object, created on first use: most functions are
 // never constructors, so building one per closure would waste an object.
 Object* VM::ensurePrototypeObject(Function* fn) {
+    if (isForeign(fn)) [[unlikely]] {
+        if (VM* home = ofRealm(fn->realm())) return home->ensurePrototypeObject(fn);
+    }
     if (!fn->isCompiled()) {
         // Built-in constructors bring their own prototype
         Value existing = fn->get("prototype");
@@ -3730,7 +3955,7 @@ Object* VM::unstoredPrototype(Object* object) {
     }
     if (end->hasNullPrototype()) return nullptr;
     if (end->isArray()) return intrinsic(end->isArguments() ? Intrinsic::Object : Intrinsic::Array);
-    return end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
+    return end->isFunction() ? functionPrototypeOf(static_cast<const Function*>(end)) : nullptr;
 }
 
 // lookupProperty() for a write: what the unstored prototype has counts too
@@ -3931,7 +4156,7 @@ Value VM::getElement(const Value& target, const Value& key) {
     std::vector<Value> args = argCount == 255 ? arrayElements(pop()) : takeArguments(argCount);
     const Value callee = pop();
     Function* target = functionOrThrow(callee, describeCallee(callee));
-    if (!target->isIntrinsicEval()) {
+    if (!target->isIntrinsicEval() || isForeign(target)) {   // another realm's eval is an indirect one
         invoke(target, Value::undefined(), std::move(args));
         return;
     }
@@ -4060,7 +4285,7 @@ void VM::setPrivateMember(Object* object, const Value& receiver, const std::stri
 
 // False when the write is refused (a read-only property, an accessor without a
 // setter, a non-extensible object, a primitive), which strict code reports
-bool VM::setProperty(const Value& target, const std::string& name, const Value& value) {
+bool VM::setProperty(const Value& target, const std::string& name, const Value& value, const Value& receiver) {
     if (!target.isObject() || target.isBigInt()) {
         if (target.isNull() || target.isUndefined()) {
             throw std::runtime_error("Cannot set properties of " + describeForError(target) +
@@ -4086,11 +4311,11 @@ bool VM::setProperty(const Value& target, const std::string& name, const Value& 
         bool readOnly = false;
         const bool found = lookupInherited(obj, name, existing, accessor, &proxy, &readOnly);
         if (proxy && !(obj->isArray() && name == "length")) {
-            return Proxy::setThrough(proxy, name, value, target);
+            return Proxy::setThrough(proxy, name, value, receiver);
         }
         if (found && accessor) {
             if (!accessor->setter.isObject() || !accessor->setter.asObject()->isFunction()) return false;
-            executeCallback(static_cast<Function*>(accessor->setter.asObject()), target, {value});
+            executeCallback(static_cast<Function*>(accessor->setter.asObject()), receiver, {value});
             return true;
         }
         // Read-only, here or on a prototype (OrdinarySet, 10.1.9.2 step 2.a)
@@ -4486,6 +4711,9 @@ bool VM::stepDelegate(GeneratorFrame* frame, Resume& kind, Value& value) {
 
 Value VM::resumeGenerator(GeneratorFrame* frame, Value yieldVal, const std::vector<Value>& args,
                           Resume kind) {
+    if (frame && frame->function && isForeign(frame->function)) [[unlikely]] {
+        return inRealmOf(frame->function, [&](VM& home) { return home.resumeGenerator(frame, yieldVal, args, kind); });
+    }
     // Its own body (or something it called) resumes it: the frame is in use
     if (frame && frame->isRunning) throw JSError("TypeError", "Generator is already running");
     if (!frame || frame->isCompleted) {
@@ -4737,8 +4965,12 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
         return;
     }
     awaited->addNativeReactions(
-        [this, state](const Value& settled) { asyncStep(state, settled, false); },
-        [this, state](const Value& reason) { asyncStep(state, reason, true); },
+        [realm = realm_, state](const Value& settled) {
+            inRealm(realm, [&](VM& vm) { vm.asyncStep(state, settled, false); });
+        },
+        [realm = realm_, state](const Value& reason) {
+            inRealm(realm, [&](VM& vm) { vm.asyncStep(state, reason, true); });
+        },
         {state});
 }
 
@@ -4825,8 +5057,12 @@ void VM::asyncGeneratorAwait(Builtins::AsyncGeneratorObject* generator, const Va
         return;
     }
     awaited->addNativeReactions(
-        [this, generator, onFulfilled](const Value& settled) { asyncGeneratorStep(generator, onFulfilled, settled); },
-        [this, generator](const Value& reason) { asyncGeneratorStep(generator, Resume::Throw, reason); },
+        [realm = realm_, generator, onFulfilled](const Value& settled) {
+            inRealm(realm, [&](VM& vm) { vm.asyncGeneratorStep(generator, onFulfilled, settled); });
+        },
+        [realm = realm_, generator](const Value& reason) {
+            inRealm(realm, [&](VM& vm) { vm.asyncGeneratorStep(generator, Resume::Throw, reason); });
+        },
         {generator});
 }
 
@@ -4864,9 +5100,11 @@ void VM::asyncGeneratorAwaitReturn(Builtins::AsyncGeneratorObject* generator) {
         return;
     }
     auto finish = [this, generator](bool rejects) {
-        return [this, generator, rejects](const Value& settled) {
-            asyncGeneratorAnswer(generator, rejects, settled, true);
-            asyncGeneratorDrain(generator);
+        return [realm = realm_, generator, rejects](const Value& settled) {
+            inRealm(realm, [&](VM& vm) {
+                vm.asyncGeneratorAnswer(generator, rejects, settled, true);
+                vm.asyncGeneratorDrain(generator);
+            });
         };
     };
     awaited->addNativeReactions(finish(false), finish(true), {generator});
@@ -4884,6 +5122,7 @@ Value VM::makeAsyncIterator(const Value& iterable) {
         // Called by the engine alone, so made once per thread and never destroyed
         static thread_local GCRoot<Object>* methods = nullptr;
         if (!methods) {
+            NoRealm shared;
             auto method = [](Resume kind) {
                 return [kind](const FunctionCallInfo& info) -> Value {
                     std::vector<Value> args;
@@ -4956,10 +5195,14 @@ Value VM::asyncFromSyncStep(const Value& target, Resume kind, const std::vector<
         return Value::object(promise);
     }
     awaited->addNativeReactions(
-        [this, promise, done](const Value& settled) { promise->resolve(iteratorResult(settled, done)); },
-        [this, promise, closes, syncValue](const Value& reason) {
-            if (closes) closeIteratorAfterThrow(syncValue);
-            promise->reject(reason);
+        [realm = realm_, promise, done](const Value& settled) {
+            inRealm(realm, [&](VM& vm) { promise->resolve(vm.iteratorResult(settled, done)); });
+        },
+        [realm = realm_, promise, closes, syncValue](const Value& reason) {
+            inRealm(realm, [&](VM& vm) {
+                if (closes) vm.closeIteratorAfterThrow(syncValue);
+                promise->reject(reason);
+            });
         },
         {promise, sync});
     return Value::object(promise);
@@ -5004,7 +5247,9 @@ void VM::traceRoots(Tracer& tracer) const {
     tracer.mapValues(globals_);
     for (const auto& [_, lexical] : lexicalGlobals_) tracer.value(lexical.value);
     tracer.cell(globalObject_);
+    tracer.cell(globalThis_);
     for (const Object* intrinsic : intrinsics_) tracer.cell(intrinsic);
+    tracer.cell(domException_);
     for (const auto& [_, upvalue] : openUpvalues_) tracer.cell(upvalue);
     tracer.value(exceptionValue_);
     tracer.value(yieldedValue_);
@@ -5030,108 +5275,195 @@ bool VM::stoppedByRunLimit() const {
            (!resourceMonitor_->checkTimeout() || !resourceMonitor_->checkInstructionLimit());
 }
 
-void VM::runMicrotasks() {
-    if (drainingJobs_ || callDepth() > 0) return;
-    drainingJobs_ = true;
-    struct Restore {
-        VM* vm;
-        VM* previous;
-        ~Restore() {
-            vm->drainingJobs_ = false;
-            currentVM_ = previous;
-            vm->releaseIdleStack();   // a job (an async body) may have gone deep
-        }
-    } restore{this, currentVM_};
-    currentVM_ = this;
-
-    // A run of its own: the task before it is over, stopped or not, and its
-    // time is not this checkpoint's
-    terminationRequested_ = false;
-    if (resourceMonitor_ && (!jobs_.empty() || !pendingRejections_.empty())) resourceMonitor_->restart();
-
+// One microtask checkpoint, run by `host` for every realm of its thread that
+// has jobs and no script on the stack
+struct VM::Checkpoint {
     // Each job may be short, so the run loop's own limit checks would never
     // fire for an endless chain of them: the drain checks the limits itself
     static constexpr size_t LIMIT_CHECK_JOBS = 256;
+
+    VM& host;
+    VM* const previous;   // the VM running when the checkpoint began
+    struct Guest {
+        uint32_t realm;
+        ResourceMonitor* monitor;   // its own one: its jobs run under the host's
+    };
+    std::vector<Guest> guests;
     size_t ran = 0;
     // A job stopped by its limit ends like a stopped task: the jobs behind
     // it still run, under a limit that starts again. Once per checkpoint,
     // and only for a job among the first ones: a second stop, or a stop
     // after hundreds of jobs, is a queue that does not end.
     bool jobStopped = false;
-    auto continueAfterStop = [&]() {
-        if (jobStopped || ran >= LIMIT_CHECK_JOBS || !stoppedByRunLimit()) return false;
+
+    explicit Checkpoint(VM& vm) : host(vm), previous(currentVM_) {
+        host.drainedBy_ = &host;
+        currentVM_ = &host;
+    }
+    ~Checkpoint() {
+        for (const Guest& guest : guests) {
+            VM* vm = findRealm(guest.realm);
+            if (!vm) continue;
+            vm->drainedBy_ = nullptr;
+            vm->resourceMonitor_ = guest.monitor;
+            vm->keptDuringJob_.clear();
+            vm->releaseIdleStack();
+        }
+        host.drainedBy_ = nullptr;
+        currentVM_ = previous;
+        host.releaseIdleStack();   // a job (an async body) may have gone deep
+        // Off the list: every VM with nothing left to do
+        auto& listed = threadRealms().withWork;
+        listed.erase(std::remove_if(listed.begin(), listed.end(), [](VM* vm) {
+            vm->listedWork_ = !vm->jobs_.empty() || !vm->pendingRejections_.empty();
+            return !vm->listedWork_;
+        }), listed.end());
+    }
+
+    // A VM stopped in the debugger, or in the middle of a script below the
+    // host's call, keeps its jobs
+    bool takes(VM* vm) const { return !vm->jobsHeld_ && (vm->drainedBy_ == &host || !vm->busy()); }
+
+    void join(VM* vm) {
+        if (vm->drainedBy_ == &host) return;
+        guests.push_back({vm->realm_, vm->resourceMonitor_});
+        vm->drainedBy_ = &host;
+        vm->terminationRequested_ = false;
+        if (host.resourceMonitor_) vm->resourceMonitor_ = host.resourceMonitor_;
+    }
+
+    bool hasWork() const {
+        for (VM* vm : threadRealms().withWork) {
+            if ((!vm->jobs_.empty() || !vm->pendingRejections_.empty()) && takes(vm)) return true;
+        }
+        return false;
+    }
+
+    // The VM whose first job was queued before every other's
+    VM* next() const {
+        VM* first = nullptr;
+        for (VM* vm : threadRealms().withWork) {
+            if (vm->jobs_.empty() || !takes(vm)) continue;
+            if (!first || vm->jobs_.front().sequence < first->jobs_.front().sequence) first = vm;
+        }
+        return first;
+    }
+
+    bool continueAfterStop(VM& vm) {
+        if (jobStopped || ran >= LIMIT_CHECK_JOBS || !vm.stoppedByRunLimit()) return false;
         jobStopped = true;
-        terminationRequested_ = false;
-        resourceMonitor_->restart();
-        reportError("Uncaught Execution limit exceeded: a promise job ran too long and was stopped");
+        vm.terminationRequested_ = false;
+        vm.resourceMonitor_->restart();
+        vm.reportError("Uncaught Execution limit exceeded: a promise job ran too long and was stopped");
         return true;
-    };
-    try {
-        while (!jobs_.empty()) {
-            keptDuringJob_.clear();  // the script or job before this one is done
+    }
+
+    void drain() {
+        while (VM* found = next()) {
+            join(found);
+            VM& vm = *found;
+            host.keptDuringJob_.clear();  // the script or job before this one is done
+            vm.keptDuringJob_.clear();
             // Between jobs of the outermost drain no script runs on the thread
-            if (!restore.previous && callDepth() == 0) {
+            if (!previous && vm.callDepth() == 0) {
                 auto paused = std::chrono::steady_clock::now();
                 CellHeap::current().taskBoundary();
-                if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
+                if (vm.resourceMonitor_) vm.resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
             }
-            std::function<void()> job = std::move(jobs_.front().run);
-            jobs_.pop_front();
-            if (++ran % LIMIT_CHECK_JOBS == 0 && resourceMonitor_ && !resourceMonitor_->checkLimits()) {
-                terminationRequested_ = true;
+            std::function<void()> job = std::move(vm.jobs_.front().run);
+            vm.jobs_.pop_front();
+            currentVM_ = &vm;
+            if (++ran % LIMIT_CHECK_JOBS == 0 && vm.resourceMonitor_ && !vm.resourceMonitor_->checkLimits()) {
+                vm.terminationRequested_ = true;
                 std::fprintf(stderr, "[JS limit] stopped after %zu microtasks in one drain\n", ran);
                 throw SecurityError(SecurityError::Type::Timeout, "Execution limit exceeded");
             }
             try {
                 job();
             } catch (const SecurityError&) {
-                if (!continueAfterStop()) throw;
+                if (!continueAfterStop(vm)) throw;
             } catch (const ThrownException& e) {
-                reportError(std::string("Uncaught ") + e.what(), e.value());
+                vm.reportError(std::string("Uncaught ") + e.what(), e.value());
             } catch (const JSError& e) {
-                reportError("Uncaught " + e.type() + ": " + e.what());
+                vm.reportError("Uncaught " + e.type() + ": " + e.what());
             } catch (const std::exception& e) {
-                if (terminationRequested_) {
-                    if (!continueAfterStop()) throw;
+                if (vm.terminationRequested_) {
+                    if (!continueAfterStop(vm)) throw;
                 } else {
-                    reportError(std::string("Uncaught ") + e.what());
+                    vm.reportError(std::string("Uncaught ") + e.what());
                 }
             }
+            currentVM_ = &host;
         }
-    } catch (...) {
-        // A stopped checkpoint takes its queued work with it
-        jobs_.clear();
-        pendingRejections_.clear();
-        keptDuringJob_.clear();
-        throw;
     }
-    keptDuringJob_.clear();
 
-    std::vector<Promise*> rejected;
-    rejected.swap(pendingRejections_);
-    if (rejected.empty()) return;
-    {
+    // A stopped checkpoint takes the queued work with it
+    void abandon() {
+        for (VM* vm : threadRealms().withWork) {
+            if (!takes(vm)) continue;
+            if (vm != &host && vm->terminationRequested_) {
+                host.terminationRequested_ = true;
+                vm->terminationRequested_ = false;
+            }
+            vm->discardJobs();
+        }
+        host.keptDuringJob_.clear();
+    }
+
+    // Reports the promises still rejected with no handler; false when there were none
+    bool reportRejections() {
+        std::vector<std::pair<VM*, std::vector<Promise*>>> rejected;
+        for (VM* vm : threadRealms().withWork) {
+            if (!vm->pendingRejections_.empty() && takes(vm)) rejected.emplace_back(vm, std::move(vm->pendingRejections_));
+        }
+        if (rejected.empty()) return false;
         // The host's handler may run script (unhandledrejection listeners),
         // and nothing else may hold these promises
-        RootTracer held([&](Tracer& tracer) { tracer.cells(rejected); });
-        for (Promise* promise : rejected) {
-            if (promise->isHandled()) continue;
-            if (rejectionHandler_ && rejectionHandler_(promise)) continue;
-            reportError(std::string("Uncaught (in promise) ") + ThrownException(promise->result()).what(),
-                        promise->result());
+        RootTracer held([&](Tracer& tracer) {
+            for (const auto& entry : rejected) tracer.cells(entry.second);
+        });
+        for (auto& [vm, promises] : rejected) {
+            vm->pendingRejections_.clear();
+            join(vm);
+            currentVM_ = vm;
+            for (Promise* promise : promises) {
+                if (promise->isHandled()) continue;
+                if (vm->rejectionHandler_ && vm->rejectionHandler_(promise)) continue;
+                vm->reportError(std::string("Uncaught (in promise) ") + ThrownException(promise->result()).what(),
+                                promise->result());
+            }
         }
+        currentVM_ = &host;
+        return true;
     }
-    // The jobs those listeners queued belong to this checkpoint: one more
-    // round (not more: a listener that rejects again waits for the next one)
-    if (!jobs_.empty() && !rejectionRound_) {
-        rejectionRound_ = true;
-        struct Clear {
-            bool& flag;
-            ~Clear() { flag = false; }
-        } clear{rejectionRound_};
-        drainingJobs_ = false;
-        runMicrotasks();
+};
+
+void VM::runMicrotasks() {
+    if (busy()) return;
+    // The script that called the host, or the checkpoint that runs, has the
+    // jobs of every realm run when it is done
+    if (hostedInScript_ > 0 || (currentVM_ && currentVM_ != this && currentVM_->busy())) return;
+    // A run of its own: the task before it is over, stopped or not, and its
+    // time is not this checkpoint's
+    terminationRequested_ = false;
+    Checkpoint checkpoint(*this);
+    // The jobs that unhandledrejection listeners queue belong to this
+    // checkpoint: one more round (not more: a listener that rejects again
+    // waits for the next one)
+    for (int round = 0; round < 2 && checkpoint.hasWork(); ++round) {
+        if (resourceMonitor_) resourceMonitor_->restart();
+        checkpoint.ran = 0;
+        checkpoint.jobStopped = false;
+        try {
+            checkpoint.drain();
+        } catch (...) {
+            checkpoint.abandon();
+            throw;
+        }
+        keptDuringJob_.clear();
+        if (!checkpoint.reportRejections() || !checkpoint.next()) break;
     }
+    keptDuringJob_.clear();
 }
 
 void VM::reportError(const std::string& message, const Value& thrown) {
@@ -5144,7 +5476,9 @@ void VM::reportError(const std::string& message, const Value& thrown) {
 
 void VM::trackPromiseRejection(Promise* promise, bool handled) {
     if (!handled) {
+        if (jobsClosed_) return;
         pendingRejections_.push_back(promise);
+        if (!listedWork_) listWork();
     } else {
         pendingRejections_.erase(std::remove(pendingRejections_.begin(), pendingRejections_.end(), promise),
                                  pendingRejections_.end());

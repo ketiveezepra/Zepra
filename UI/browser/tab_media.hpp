@@ -18,6 +18,13 @@ static Zepra::WebCore::MediaRegistry* tabMedia(const Tab& tab) {
     return scripts ? scripts->media() : nullptr;
 }
 
+/// ... and those of its frames
+static std::vector<Zepra::WebCore::MediaRegistry*> allTabMedia(const Tab& tab) {
+    std::vector<Zepra::WebCore::MediaRegistry*> pages = frameMedia(tab.id);
+    if (Zepra::WebCore::MediaRegistry* media = tabMedia(tab)) pages.push_back(media);
+    return pages;
+}
+
 /// Whether the tab plays sound (or did a moment ago): checked every
 /// AudibleTracker::kRecheckMs
 static bool tabIsAudible(int tabId) {
@@ -25,8 +32,9 @@ static bool tabIsAudible(int tabId) {
     if (!tab) return false;
     const double now = steadyMs();
     if (g_tabAudible.due(tabId, now)) {
-        Zepra::WebCore::MediaRegistry* media = tabMedia(*tab);
-        g_tabAudible.update(tabId, media && media->audible(), now);
+        bool audible = false;
+        for (Zepra::WebCore::MediaRegistry* media : allTabMedia(*tab)) audible = audible || media->audible();
+        g_tabAudible.update(tabId, audible, now);
     }
     return g_tabAudible.recentlyAudible(tabId, now);
 }
@@ -56,21 +64,26 @@ static void setTabMuted(int tabId, bool muted) {
     Tab* tab = tabById(tabId);
     if (!tab) return;
     tab->muted = muted;
-    if (Zepra::WebCore::MediaRegistry* media = tabMedia(*tab)) media->setTabMuted(muted);
+    for (Zepra::WebCore::MediaRegistry* media : allTabMedia(*tab)) media->setTabMuted(muted);
     NXRender::requestFrame();
 }
 
 static void toggleTabMuted(int tabId) { setTabMuted(tabId, !tabMuted(tabId)); }
 
-/// Whether the page of `tabId` may start playing sound without a click now
-static bool pageMayPlaySound(int tabId, const std::string& pageUrl) {
+/// Whether the page `pageId` (a tab's, a frame's) may start playing sound
+/// without a click now. A click on the page around a frame counts for it when
+/// that page lets it (a poster that makes way for the player's frame).
+static bool pageMayPlaySound(int pageId, const std::string& pageUrl) {
     const std::string site = siteOfUrl(pageUrl);
     const bool siteAllowed =
         !site.empty() && g_sitePermissions.get(site, UD::SitePermission::Autoplay) == UD::PermissionSetting::Allow;
     // A media file opened directly plays in the browser's own player page
     const bool browserPage = pageUrl.rfind("zepra:", 0) == 0 || ZepraBrowser::Media::isPlayableMedia(pageUrl, "");
-    return TA::mayPlayAudible(TA::autoplayFromString(g_settings.autoplay), siteAllowed,
-                              ZepraBrowser::UA::hasBeenActive(tabId), browserPage);
+    if (TA::mayPlayAudible(TA::autoplayFromString(g_settings.autoplay), siteAllowed,
+                           ZepraBrowser::UA::hasBeenActive(pageId), browserPage))
+        return true;
+    const FramePage* frame = framePage(pageId);
+    return frame && frameGetsAutoplay(*frame) && pageMayPlaySound(frame->parent, urlOfPage(frame->parent));
 }
 
 /// The size a new picture-in-picture window opens at (the platform's first
@@ -86,12 +99,12 @@ static void pipOpeningSize(Zepra::WebCore::MediaRegistry* media, Zepra::WebCore:
 
 /// A new page's media: the tab's mute, the autoplay policy, and its
 /// requestPictureInPicture() / exitPictureInPicture()
-static void installPageMedia(ScriptContext& scripts, int tabId, const std::string& pageUrl) {
+static void installPageMedia(ScriptContext& scripts, int tabId, const std::string& pageUrl, int pageId) {
     Zepra::WebCore::MediaRegistry* media = scripts.media();
     if (!media) return;
     media->setTabMuted(tabMuted(tabId));
-    media->setAudiblePlaybackPolicy([tabId, pageUrl] { return pageMayPlaySound(tabId, pageUrl); });
-    media->setPipHandler([tabId, media](Zepra::WebCore::DOMElement* el, bool enter) {
+    media->setAudiblePlaybackPolicy([pageId, pageUrl] { return pageMayPlaySound(pageId, pageUrl); });
+    media->setPipHandler([tabId, pageId, media](Zepra::WebCore::DOMElement* el, bool enter) {
         using Answer = Zepra::WebCore::MediaRegistry::PipAnswer;
         using PipClose = ZepraBrowser::Media::Controls::PipClose;
         if (!enter) {
@@ -99,7 +112,7 @@ static void installPageMedia(ScriptContext& scripts, int tabId, const std::strin
             return Answer{};
         }
         // Only the page in front, and only right after the user clicked or typed in it
-        if (!tabInFront(tabId) || !ZepraBrowser::UA::hasTransientActivation(tabId)) return Answer{"NotAllowedError"};
+        if (!tabInFront(tabId) || !ZepraBrowser::UA::hasTransientActivation(pageId)) return Answer{"NotAllowedError"};
         if (!g_mediaControls.enterPip(el)) return Answer{"InvalidStateError"};
         Answer answer;
         pipOpeningSize(media, el, answer.width, answer.height);
@@ -110,10 +123,12 @@ static void installPageMedia(ScriptContext& scripts, int tabId, const std::strin
 
 // -- The video and audio rows of the context menu --------------------------------
 
-/// The element, if it is still the page in front's
+/// The element, if it is still the page in front's, or one of its frames'
 static nxmedia::MediaElement* liveMedia(Zepra::WebCore::MediaRegistry* media, Zepra::WebCore::DOMElement* el) {
-    if (!g_scriptContext || g_scriptContext->media() != media || !media) return nullptr;
-    return media->find(el);
+    const Tab* tab = tabById(frontTabId());
+    if (!media || !tab) return nullptr;
+    const std::vector<Zepra::WebCore::MediaRegistry*> pages = allTabMedia(*tab);
+    return std::find(pages.begin(), pages.end(), media) != pages.end() ? media->find(el) : nullptr;
 }
 
 static void appendVideoMenuItems(ZepraBrowser::ContextMenu& menu, const CM::ContextInfo& info) {
@@ -122,9 +137,9 @@ static void appendVideoMenuItems(ZepraBrowser::ContextMenu& menu, const CM::Cont
     nxmedia::MediaElement* m = el && media ? media->find(el) : nullptr;
     if (!m) return;
     const bool video = info.mediaIsVideo;
-    auto act = [media, el](std::function<void(nxmedia::MediaElement&)> f) {
-        return [media, el, f = std::move(f)] {
-            ZepraBrowser::UA::notifyActivation(g_activeTabId);   // the user chose it: a gesture on the page
+    auto act = [media, el, pageId = g_activeTabId](std::function<void(nxmedia::MediaElement&)> f) {
+        return [media, el, pageId, f = std::move(f)] {
+            notifyPageActivation(pageId);   // the user chose it: a gesture on the page
             if (nxmedia::MediaElement* now = liveMedia(media, el)) f(*now);
             NXRender::requestFrame();
         };

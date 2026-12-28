@@ -15,6 +15,7 @@
 #include <cctype>
 #include <functional>
 #include <unordered_map>
+#include <vector>
 
 namespace Zepra::WebCore {
 
@@ -156,6 +157,31 @@ static size_t elementNameSlot(const std::string& text) {
     return std::hash<std::string>{}(text) % s_elementNames.size();
 }
 bool mayNameAnElement(const std::string& text) { return s_elementNames.test(elementNameSlot(text)); }
+void noteElementName(const std::string& text) { s_elementNames.set(elementNameSlot(text)); }
+
+namespace {
+bool namesFrameElement(const std::string& tag) {
+    if (tag.size() != 5 && tag.size() != 6) return false;
+    const char* name = tag.size() == 6 ? "iframe" : "frame";
+    for (char c : tag) {
+        if (std::tolower(static_cast<unsigned char>(c)) != *name++) return false;
+    }
+    return true;
+}
+// Every <iframe> and <frame> alive. Never destroyed: documents held by
+// globals go while the program exits
+std::vector<const DOMElement*>& frameElements() {
+    static auto* elements = new std::vector<const DOMElement*>();
+    return *elements;
+}
+}  // namespace
+
+bool mayHaveFrameElements(const DOMDocument* document) {
+    const auto& elements = frameElements();
+    return std::any_of(elements.begin(), elements.end(), [document](const DOMElement* element) {
+        return !element->ownerDocument() || element->ownerDocument() == document;
+    });
+}
 
 namespace {
 struct PaintOnlyChanges {
@@ -391,9 +417,12 @@ std::unique_ptr<DOMNode> DOMDocumentFragment::cloneNode(bool deep) const {
 DOMElement::DOMElement(const std::string& tagName)
     : DOMNode(NodeType::Element), tagName_(tagName),
       ceState_(isValidCustomElementName(tagName) ? CustomElementState::Undefined
-                                                 : CustomElementState::Uncustomized) {}
+                                                 : CustomElementState::Uncustomized) {
+    if (namesFrameElement(tagName_)) frameElements().push_back(this);
+}
 
 DOMElement::~DOMElement() {
+    if (namesFrameElement(tagName_)) std::erase(frameElements(), this);
     forgetPaintOnlyChange(this);
     if (paintOnlyChanges().destroyed) paintOnlyChanges().destroyed(this);
 }
@@ -434,7 +463,8 @@ std::string DOMElement::getAttribute(const std::string& name) const {
 }
 
 void DOMElement::setAttribute(const std::string& name, const std::string& value) {
-    if (name == "id" || name == "name") s_elementNames.set(elementNameSlot(value));
+    if (name == "id" || name == "name") noteElementName(value);
+    if (name == "srcdoc" || (name == "src" && !hasAttribute("srcdoc"))) ++sourceSets_;
     DOMMutationSink* sink = sinkOf(this);
     if (!sink && name != "class" && name != "id") {
         attributes_[name] = value;
@@ -528,7 +558,12 @@ void serializeChildren(const DOMElement& element, std::string& out) {
     // Text the parser takes as it is comes back as it is (HTML §13.3)
     static const std::unordered_set<std::string> rawText = {
         "script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"};
-    const bool raw = rawText.count(element.tagName()) != 0;
+    bool raw = rawText.count(element.tagName()) != 0;
+    // (<noscript> holds text only where scripting is on)
+    if (raw && element.tagName() == "noscript") {
+        const DOMDocument* document = element.ownerDocument();
+        raw = !document || !document->scriptingDisabled();
+    }
     // A <template> serializes its contents (HTML §13.3, step 3)
     const DOMNode* parent = &element;
     if (const DOMDocumentFragment* content = element.existingTemplateContent()) parent = content;
@@ -574,7 +609,9 @@ void DOMElement::setInnerHTML(const std::string& html) {
     while (DOMNode* last = target->lastChild()) target->removeChild(last);
     noteSubtreeStyleChange(this);
     HTMLParser parser;
-    for (auto& node : parser.parseFragmentNodes(html, tagName_, HTMLParser::isSvgFragmentContext(this)))
+    const DOMDocument* document = ownerDocument();
+    for (auto& node : parser.parseFragmentNodes(html, tagName_, HTMLParser::isSvgFragmentContext(this),
+                                                !document || !document->scriptingDisabled()))
         target->appendChild(std::move(node));
 }
 

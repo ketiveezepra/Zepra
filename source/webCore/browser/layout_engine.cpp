@@ -594,8 +594,12 @@ const Zepra::WebCore::DOMElement* ElementScrollOffsets::nextScrolled() {
     return element;
 }
 
-void ElementScrollOffsets::prune(const LayoutBox& root) {
+void ElementScrollOffsets::prune(const LayoutBox& root, const Zepra::WebCore::DOMDocument* document) {
     if (offsets_.empty()) return;
+    // (the elements are all alive: a destroyed one is forgotten at once)
+    auto elsewhere = [document](const Zepra::WebCore::DOMElement* element) {
+        return document && element->ownerDocument() != document;
+    };
     std::vector<const Zepra::WebCore::DOMElement*> live;
     std::vector<const LayoutBox*> stack{&root};
     while (!stack.empty()) {
@@ -606,13 +610,15 @@ void ElementScrollOffsets::prune(const LayoutBox& root) {
     }
     offsets_.erase(std::remove_if(offsets_.begin(), offsets_.end(),
                                   [&](const auto& entry) {
-                                      return std::find(live.begin(), live.end(), entry.first) == live.end();
+                                      return std::find(live.begin(), live.end(), entry.first) == live.end() &&
+                                             !elsewhere(entry.first);
                                   }),
                    offsets_.end());
     // An element that stopped being a scroll container gets no event
     scrolled_.erase(std::remove_if(scrolled_.begin(), scrolled_.end(),
                                    [&](const auto* element) {
-                                       return std::find(live.begin(), live.end(), element) == live.end();
+                                       return std::find(live.begin(), live.end(), element) == live.end() &&
+                                              !elsewhere(element);
                                    }),
                     scrolled_.end());
 }
@@ -1105,6 +1111,7 @@ void imageSize(const LayoutBox& img, float containingWidth, float& width, float&
     // of the box that box-sizing names
     const bool ownRatio = img.aspectRatio > 0;
     if (ownRatio) ratio = img.aspectRatio;
+    else if (img.noNaturalRatio) ratio = 0;
     const float outerW = ownRatio && img.boxSizing == 1 ? edgesW : 0, outerH = ownRatio && img.boxSizing == 1 ? edgesH : 0;
     auto heightFor = [&](float width) { return std::max(0.0f, (width + outerW) / ratio - outerH); };
     auto widthFor = [&](float height) { return std::max(0.0f, (height + outerH) * ratio - outerW); };
@@ -1123,9 +1130,9 @@ void imageSize(const LayoutBox& img, float containingWidth, float& width, float&
             h = img.fontSize + 4;
         }
     } else if (!hasW) {
-        w = ratio > 0 ? widthFor(h) : pending ? 0 : h;
+        w = ratio > 0 ? widthFor(h) : img.noNaturalRatio ? img.naturalWidth : pending ? 0 : h;
     } else if (!hasH) {
-        h = ratio > 0 ? heightFor(w) : pending ? 0 : w;
+        h = ratio > 0 ? heightFor(w) : img.noNaturalRatio ? img.naturalHeight : pending ? 0 : w;
     }
 
     // min/max constraints keep the aspect ratio of a dimension that was not given
@@ -1301,13 +1308,15 @@ void offsetRelative(LayoutBox& box, float contentWidth, float contentHeight) {
     else if (shift(box.cssRight, contentWidth, d)) box.x -= d;
 }
 
+// How many blocks are being laid out inside each other
+static thread_local int s_depth = 0;
+
 void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     const FlowOrigin* outer = t_flowOrigin;
     t_flowOrigin = nullptr;
     const FlowOrigin around = outer ? *outer : FlowOrigin();
     // Guards the stack. Component frameworks nest well past a hundred boxes;
     // each level takes one or two of these frames
-    static thread_local int s_depth = 0;
     if (s_depth == 0 && !outer && s_font_metrics) applyFontMetrics(box);
     if (++s_depth > 1024) { --s_depth; return; }
     struct DepthGuard { ~DepthGuard() { --s_depth; } } guard;
@@ -4177,8 +4186,19 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
     // Draw a canvas bitmap (stretched to the content box, as CSS sizes it)
     if (box.isCanvas) {
         if (s_gfx_canvas && box.domElement) {
+            // The page in a frame stays inside its rounded corners
+            ShapeClip shape;
+            const float right = screenX + box.width - box.borderRight, bottom = screenY + box.height - box.borderBottom;
+            float radii[8];
+            const bool rounded = box.noNaturalRatio && innerClipRadii(box, radii);
+            if (rounded) {
+                ClipRect clip{screenX + box.borderLeft, screenY + box.borderTop, right, bottom};
+                roundClip(box, clip.x0, clip.y0, right, bottom, nullptr, clip);
+                shape = beginShapeClip(clip);
+            }
             s_gfx_canvas(screenX + box.borderLeft + box.paddingLeft, screenY + box.borderTop + box.paddingTop,
                          box.contentWidth(), box.contentHeight(), box.domElement);
+            if (rounded) endShapeClip(shape);
         }
     } else if (box.isImage) {
         // The image fills the content box; padding and border surround it
@@ -4404,6 +4424,132 @@ std::string getTextInRect(const LayoutBox& root, float x, float y, float w, floa
     }
     
     return s;
+}
+
+// =============================================================================
+// PAGES INSIDE PAGES
+// =============================================================================
+
+struct PageLayoutState::State {
+    float viewportW = 0, viewportH = 0, rootOffsetX = 0, rootOffsetY = 0, scrollbarW = 0;
+    float rootPercentageBase = -1;
+    FocusedField field;
+};
+
+PageLayoutState::PageLayoutState() : state_(std::make_unique<State>()) {}
+PageLayoutState::~PageLayoutState() = default;
+
+void PageLayoutState::swap() {
+    std::swap(state_->viewportW, s_viewportW);
+    std::swap(state_->viewportH, s_viewportH);
+    std::swap(state_->rootOffsetX, s_rootOffsetX);
+    std::swap(state_->rootOffsetY, s_rootOffsetY);
+    std::swap(state_->scrollbarW, s_scrollbarW);
+    std::swap(state_->rootPercentageBase, s_rootPercentageBase);
+    std::swap(state_->field, s_field);
+    setTransformViewport(layoutViewportWidth(), layoutViewportHeight());
+}
+
+struct NestedLayout::Around {
+    // Layout
+    float percentHeightBase = s_percentHeightBase, percentWidthBase = s_percentWidthBase;
+    const FlowOrigin* flowOrigin = t_flowOrigin;
+    FlowResult flowResult = t_flowResult;
+    int depth = s_depth;
+    // Painting (s_layoutPass and the caches it guards only move forward)
+    float paintScale = s_paintScale;
+    PaintTransform transform = t_transform;
+    std::vector<ClipRect> clips = std::move(t_clipStack);
+    PaintFrame frame = std::move(t_frame);
+    Placed3d placed = t_placed;
+    bool in3d = t_in3d;
+    Matrix4 space3d = t_space3d;
+    ClipTextBackground* clipText = s_clipText;
+    const LayoutBox* filterPass = t_filterPass;
+    const LayoutBox* clipInMask = t_clipInMask;
+    const LayoutBox* opacityInLayer = t_opacityInLayer;
+    // Hit tests
+    std::vector<const LayoutBox*>* allHits = t_allHits;
+};
+
+static void clearNestedState() {
+    s_percentHeightBase = s_percentWidthBase = -1;
+    t_flowOrigin = nullptr;
+    t_flowResult = {};
+    s_depth = 0;
+    t_transform = {};
+    t_clipStack.clear();
+    t_frame = {};
+    t_placed = {};
+    t_in3d = false;
+    t_space3d = {};
+    s_clipText = nullptr;
+    t_filterPass = t_clipInMask = t_opacityInLayer = nullptr;
+    t_allHits = nullptr;
+}
+
+NestedLayout::NestedLayout() : around_(std::make_unique<Around>()) { clearNestedState(); }
+
+NestedLayout::~NestedLayout() {
+    Around& a = *around_;
+    s_percentHeightBase = a.percentHeightBase;
+    s_percentWidthBase = a.percentWidthBase;
+    t_flowOrigin = a.flowOrigin;
+    t_flowResult = a.flowResult;
+    s_depth = a.depth;
+    s_paintScale = a.paintScale;
+    t_transform = a.transform;
+    t_clipStack = std::move(a.clips);
+    t_frame = std::move(a.frame);
+    t_placed = a.placed;
+    t_in3d = a.in3d;
+    t_space3d = a.space3d;
+    s_clipText = a.clipText;
+    t_filterPass = a.filterPass;
+    t_clipInMask = a.clipInMask;
+    t_opacityInLayer = a.opacityInLayer;
+    t_allHits = a.allHits;
+}
+
+void NestedLayout::transformAround(float matrix[9]) const {
+    const Affine m = around_->transform.active ? around_->transform.matrix : Affine();
+    const float values[9] = {m.a, m.b, m.c, m.d, m.e, m.f, m.g, m.h, m.i};
+    std::copy(values, values + 9, matrix);
+}
+
+float NestedLayout::opacityAround() const { return around_->frame.active ? around_->frame.opacity : 1.0f; }
+
+void NestedLayout::paintInside(float x, float y, float w, float h, const std::function<void()>& draw) {
+    // (inside the clip of the box around, whose rounding stays its own)
+    t_transform = around_->transform;
+    t_clipStack.clear();
+    if (!around_->clips.empty()) t_clipStack.push_back(around_->clips.back());
+    float cx = x, cy = y, cw = w, ch = h;
+    if (insideClip(cx, cy, cw, ch)) {
+        ClipRect clip;
+        clip.x0 = clip.left = cx;
+        clip.y0 = clip.top = cy;
+        clip.x1 = clip.right = cx + cw;
+        clip.y1 = clip.bottom = cy + ch;
+        t_clipStack.push_back(clip);
+        if (s_push_clip) s_push_clip(cx, cy, cw, ch);
+        draw();
+        if (s_push_clip && s_pop_clip) s_pop_clip();
+    }
+    clearNestedState();
+}
+
+void NestedLayout::paintPage(const LayoutBox& root, float x, float y, float w, float h, float scrollX, float scrollY) {
+    paintInside(x, y, w, h, [&] {
+        t_frame.active = true;
+        t_frame.viewX = x;
+        t_frame.viewY = y;
+        t_frame.viewW = layoutViewportWidth();
+        t_frame.viewBottom = y + h;
+        t_frame.root = &root;
+        t_frame.opacity = opacityAround();
+        paintBoxImpl(root, x + s_rootOffsetX - scrollX, y + s_rootOffsetY, y + h, scrollY);
+    });
 }
 
 } // namespace ZepraBrowser

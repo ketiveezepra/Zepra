@@ -100,7 +100,7 @@ void startWatchingDesktop() {
 }  // namespace
 
 void updatePageMediaEnvironment(double viewportWidth, double viewportHeight, double devicePixelRatio,
-                                double screenWidth, double screenHeight) {
+                                double screenWidth, double screenHeight, bool scripting) {
     startWatchingDesktop();
     MediaEnvironment env = Zepra::WebCore::mediaEnvironment();
     env.width = viewportWidth > 0 ? viewportWidth : 0;
@@ -108,6 +108,7 @@ void updatePageMediaEnvironment(double viewportWidth, double viewportHeight, dou
     if (devicePixelRatio > 0) env.devicePixelRatio = devicePixelRatio;
     env.screenWidth = screenWidth;
     env.screenHeight = screenHeight;
+    env.scripting = scripting;
 
     const DesktopPreferences& p = desktop();
     static const int scheme = envFlag("ZEPRA_COLOR_SCHEME");

@@ -29,6 +29,7 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/frame_bindings.hpp"
 #include "scripting/main_thread_wake.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "scripting/page_url.hpp"
@@ -135,16 +136,19 @@ void ScriptContext::setupScriptElements() {
     pendingScriptStore_ = new Object();
     vm_->setGlobal("__zepraPendingScripts__", Value::object(pendingScriptStore_));
     domBindings_->setScriptElementHook([this](DOMElement* script) { prepareScript(script, false); });
-    domBindings_->setDocumentUrlSource([this] { return pageUrl_; });
+    domBindings_->setDocumentUrlSource([this] { return baseUrl(); });
     DOMBindings::DocumentStreamHooks hooks;
-    hooks.write = [this](const std::string& text) { documentWrite(text); };
-    hooks.open = [this] { documentOpen(); };
-    hooks.close = [this] { documentClose(); };
+    // (a script of another frame may write, with its own page in place)
+    hooks.write = [this](const std::string& text) { inPlace([&] { documentWrite(text); }); };
+    hooks.open = [this] { inPlace([this] { documentOpen(); }); };
+    hooks.close = [this] { inPlace([this] { documentClose(); }); };
     domBindings_->setDocumentStreamHooks(std::move(hooks));
 }
 
 void ScriptContext::prepareScript(DOMElement* element, bool parserInserted, uint32_t firstLine) {
     if (!element || !vm_ || !domBindings_ || element->scriptAlreadyStarted()) return;
+    if (discarded_ || scriptingDisabled()) return;
+    Entry entry(*this);
     const bool hasSrc = element->hasAttribute("src");
     std::string text = childText(element);
     // An empty script waits for its text or src (it is prepared again then)
@@ -176,7 +180,7 @@ void ScriptContext::prepareScript(DOMElement* element, bool parserInserted, uint
         script->external = true;
         std::string src = element->getAttribute("src");
         PageUrl url = src.find_first_not_of(" \t\n\r\f") == std::string::npos
-            ? PageUrl() : PageUrl::resolve(pageUrl_, src);
+            ? PageUrl() : PageUrl::resolve(baseUrl(), src);
         if (!url.valid) {
             // An empty or unusable src: an error event, as a task
             script->failed = script->ready = true;
@@ -315,6 +319,7 @@ bool ScriptContext::advanceDeferredScripts(bool wait, std::chrono::steady_clock:
 }
 
 void ScriptContext::runParserScripts(const std::function<uint32_t(DOMElement*)>& firstLineOf) {
+    Entry entry(*this);
     collectParserScripts(firstLineOf);
     advanceParserScripts(true, {});
     parsePhase_ = ParsePhase::Idle;
@@ -371,7 +376,8 @@ void ScriptContext::parseWrittenInput() {
 }
 
 void ScriptContext::documentWrite(const std::string& text) {
-    if (!document_ || !domBindings_) return;
+    if (!document_ || !domBindings_ || discarded_) return;
+    Entry entry(*this);
     if (!parser_ || !parser_->hasInsertionPoint()) {
         if (ignoreDestructiveWrites_ > 0 || activeParser()) {
             // An async or deferred external script, a timer during the load:
@@ -391,7 +397,8 @@ void ScriptContext::documentWrite(const std::string& text) {
 }
 
 void ScriptContext::documentOpen() {
-    if (!document_ || !domBindings_ || !vm_) return;
+    if (!document_ || !domBindings_ || !vm_ || discarded_) return;
+    Entry entry(*this);
     // The page's parser is still at work: open() does nothing; an open
     // stream stays open
     if (activeParser()) return;
@@ -402,13 +409,17 @@ void ScriptContext::documentOpen() {
 }
 
 void ScriptContext::documentClose() {
-    if (!parser_ || !parser_->scriptCreated() || parser_->done()) return;
+    if (discarded_ || !parser_ || !parser_->scriptCreated() || parser_->done()) return;
+    Entry entry(*this);
     parser_->closeInput();
     parseWrittenInput();
     if (parser_ && parser_->done()) {
         pendingScriptStore_->deleteProperty("parserRefs");
         setDocumentReadiness("interactive");
-        setDocumentReadiness("complete");
+        // What a script wrote into a frame loads like a page: `load` at its
+        // window and at the frame's element
+        if (frames_ && frames_->nested()) fireLoadEvent();
+        else setDocumentReadiness("complete");
     }
 }
 
@@ -423,6 +434,7 @@ void ScriptContext::setDocumentReadiness(const std::string& state) {
 
 bool ScriptContext::advanceParsing(std::chrono::steady_clock::time_point deadline) {
     if (scriptsHeld()) return false;
+    Entry entry(*this);
     if (parsePhase_ == ParsePhase::ParserScripts) {
         if (!advanceParserScripts(false, deadline)) return false;
         parsePhase_ = ParsePhase::DeferredScripts;
@@ -575,12 +587,14 @@ void ScriptContext::executeScriptElement(PendingScript& script) {
 }
 
 void ScriptContext::runDeferredScripts() {
+    Entry entry(*this);
     advanceDeferredScripts(true, {});
 }
 
 void ScriptContext::runReadyScripts() {
     if (scriptsHeld()) return;
     if (runningReadyScripts_ || !vm_) return;
+    Entry entry(*this);
     runningReadyScripts_ = true;
     for (;;) {
         collectArrivedScripts();
@@ -601,10 +615,7 @@ void ScriptContext::runReadyScripts() {
         runTask([&] { executeScriptElement(*next); }, "script");
     }
     runningReadyScripts_ = false;
-    if (loadEventDelayed_ && imageLoads_.empty() && asyncScripts_.empty() && orderedScripts_.empty() && deferredScripts_.empty()) {
-        loadEventDelayed_ = false;
-        fireLoadEventNow();
-    }
+    fireDelayedLoadEvent();
 }
 
 void ScriptContext::fireElementEvent(DOMElement* element, const std::string& type) {

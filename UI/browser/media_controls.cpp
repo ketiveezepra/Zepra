@@ -123,8 +123,18 @@ void Controls::setPage(MediaRegistry* registry) {
     registry_ = registry;
 }
 
+void Controls::setFramePages(std::vector<MediaRegistry*> registries) { framePages_ = std::move(registries); }
+
+MediaRegistry* Controls::pageOf(const DOMElement* el) const {
+    if (!el) return nullptr;
+    if (registry_ && registry_->find(el)) return registry_;
+    for (MediaRegistry* page : framePages_) if (page->find(el)) return page;
+    return nullptr;
+}
+
 void Controls::forgetPage(const MediaRegistry* registry) {
     if (!registry) return;
+    if (std::erase(framePages_, registry) > 0) reset();   // (its players' controls may be among those shown)
     if (registry_ == registry) setPage(nullptr);
     if (pipReturn_ == registry) pipReturn_ = nullptr;
     pips_.erase(std::remove_if(pips_.begin(), pips_.end(), [&](const PipEntry& e) { return e.registry == registry; }),
@@ -136,7 +146,7 @@ void Controls::beginFrame(MediaRegistry* registry, double now) {
     now_ = now;
     hits_.swap(building_);
     building_.clear();
-    auto alive = [&](DOMElement* el) { return el && registry_ && registry_->find(el); };
+    auto alive = [&](DOMElement* el) { return pageOf(el) != nullptr; };
     if (!alive(fullscreen_)) fullscreen_ = nullptr;
     if (!alive(hovered_)) hovered_ = nullptr;
     if (!alive(lastUsed_)) lastUsed_ = nullptr;
@@ -177,6 +187,7 @@ size_t Controls::pipIndexOfWindow(int window) const {
 
 MediaRegistry* Controls::registryOf(DOMElement* el) const {
     for (const auto& e : pips_) if (el && e.element == el) return e.registry;
+    if (!framePages_.empty()) if (MediaRegistry* page = pageOf(el)) return page;
     return registry_;
 }
 
@@ -251,19 +262,21 @@ void Controls::volumeFromX(DOMElement* el, float x, float trackX, float trackW) 
 }
 
 void Controls::toggleFullscreen(DOMElement* el) {
-    if (!el || !registry_ || !registry_->find(el)) return;   // only the page in front's
+    MediaRegistry* page = pageOf(el);
+    if (!page) return;   // only the page in front's
     fullscreen_ = fullscreen_ == el ? nullptr : el;
     if (fullscreen_ && isPip(el)) closePip(el, PipClose::Keep);
     ui(el).lastActivity = now_;
-    registry_->dispatch(el, "fullscreenchange");
+    page->dispatch(el, "fullscreenchange");
 }
 
 bool Controls::enterPip(DOMElement* el) {
-    if (!el || !registry_ || !registry_->find(el) || lower(el->tagName()) != "video") return false;
+    MediaRegistry* page = pageOf(el);
+    if (!page || lower(el->tagName()) != "video") return false;
     if (isPip(el)) return true;
     // One per page: the page's other video goes back into it
     for (size_t i = 0; i < pips_.size(); ++i) {
-        if (pips_[i].registry == registry_) {
+        if (pips_[i].registry == page) {
             closePipAt(i, PipClose::Keep);
             break;
         }
@@ -271,13 +284,13 @@ bool Controls::enterPip(DOMElement* el) {
     if (pips_.size() >= kMaxPip) closePipAt(0, PipClose::Pause);
     PipEntry entry;
     entry.element = el;
-    entry.registry = registry_;
+    entry.registry = page;
     pips_.push_back(std::move(entry));
     if (fullscreen_ == el) {
         fullscreen_ = nullptr;
-        registry_->dispatch(el, "fullscreenchange");
+        page->dispatch(el, "fullscreenchange");
     }
-    registry_->notePictureInPicture(el, true);
+    page->notePictureInPicture(el, true);
     return true;
 }
 
@@ -765,6 +778,16 @@ void Controls::pipPlayPause(size_t i) {
 }
 
 // ------------------------------------------------------------------ input
+
+MediaRegistry* Controls::pageAt(float x, float y) const {
+    const Hit* h = hitAt(x, y);
+    return h ? registryOf(h->element) : nullptr;
+}
+
+MediaRegistry* Controls::pageOfKeys() const {
+    DOMElement* el = keyTarget();
+    return el ? registryOf(el) : nullptr;
+}
 
 DOMElement* Controls::keyTarget() const {
     if (fullscreen_) return fullscreen_;

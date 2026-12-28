@@ -300,6 +300,21 @@ if(TARGET webcore)
     set_tests_properties(WebCoreWorkerTestsGCCheck PROPERTIES
         ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
 
+    # The frames of a page: window relations, WindowProxy across origins, postMessage, sandbox
+    add_executable(webcore_frames_tests webcore_frames_tests.cpp)
+    target_link_libraries(webcore_frames_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(webcore_frames_tests pthread)
+    endif()
+    add_test(NAME WebCoreFramesTests COMMAND webcore_frames_tests)
+    # Objects of several pages in one heap: again with checked collections
+    add_test(NAME WebCoreFramesTestsGCVerify COMMAND webcore_frames_tests)
+    set_tests_properties(WebCoreFramesTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    add_test(NAME WebCoreFramesTestsGCCheck COMMAND webcore_frames_tests)
+    set_tests_properties(WebCoreFramesTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
+
     # BroadcastChannel, Web Locks, CompressionStream, navigator.clipboard/storage/permissions/onLine,
     # structuredClone({ transfer }): the hub, the codec, and pages and workers from script
     add_executable(webcore_platform_apis_tests webcore_platform_apis_tests.cpp)
@@ -814,6 +829,10 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/${page}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserLayout.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
     endforeach()
+    # <iframe> and <frame>: loading, origins, sandbox, cookies, painting and input
+    add_test(NAME BrowserLayout.frames
+             COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/frames_test.py $<TARGET_FILE:zepra_browser>)
+    set_tests_properties(BrowserLayout.frames PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RESOURCE_LOCK xvfb_harness)
 endif()
 
 # =============================================================================
@@ -897,6 +916,17 @@ if(NOT WIN32)
     target_link_libraries(security_policy_test pthread)
 endif()
 add_test(NAME SecurityPolicyTests COMMAND security_policy_test)
+
+# Which pages may be shown in a frame: X-Frame-Options and CSP
+add_executable(frame_policy_test frame_policy_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/frame_policy.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
+target_include_directories(frame_policy_test PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(frame_policy_test networking GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(frame_policy_test pthread)
+endif()
+add_test(NAME FramePolicyTests COMMAND frame_policy_test)
 
 # The persistent cookie file (attributes kept, 0600, atomic) and the HSTS store
 add_executable(cookie_store_hsts_test cookie_store_hsts_test.cpp)

@@ -77,13 +77,17 @@ void PromiseCapability::doReject(const Value& reason) const {
 // ============================================================================
 
 Promise::Promise()
-    : state_(PromiseState::Pending), result_(Value::undefined()), vm_(VM::current()) {
+    : state_(PromiseState::Pending), result_(Value::undefined()) {
     objectType_ = ObjectType::Promise;
-    if (vm_) setPrototype(vm_->intrinsic(VM::Intrinsic::Promise));
+    if (VM* vm = VM::current()) {
+        realm_ = vm->realm();
+        setPrototype(vm->intrinsic(VM::Intrinsic::Promise));
+    }
 }
 
 VM* Promise::vm() const {
-    return vm_ ? vm_ : VM::current();
+    VM* home = VM::ofRealm(realm_);
+    return home ? home : VM::current();
 }
 
 std::vector<const GCCell*> Promise::Reaction::cells() const {
@@ -208,6 +212,10 @@ void Promise::enqueueReaction(const Reaction& reaction) {
             else reaction.capability.doReject(argument);
             return;
         }
+        // The job of a handler whose page is gone does not run (HTML
+        // HostEnqueuePromiseJob: its document is not fully active)
+        const uint32_t home = handler.asObject()->isFunction() ? static_cast<Function*>(handler.asObject())->realm() : 0;
+        if (home && !VM::ofRealm(home)) return;
         Value handlerResult;
         Value thrown;
         if (catchAsValue(owner, [&] {

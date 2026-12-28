@@ -96,7 +96,7 @@ void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, flo
             // A percentage height is of the containing block here (§10.5)
             float h = std::max(0.0f, box.cssHeight.resolve(cb.height, box.fontSize, vpW, vpH));
             height = box.boxSizing == 1 ? std::max(h, edgesV) : h + edgesV;
-            if (!given(box.cssWidth) && box.naturalWidth > 0 && box.naturalHeight > 0)
+            if (!given(box.cssWidth) && !box.noNaturalRatio && box.naturalWidth > 0 && box.naturalHeight > 0)
                 width = (height - edgesV) * box.naturalWidth / box.naturalHeight + edgesH;
         }
         box.width = width;
