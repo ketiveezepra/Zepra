@@ -100,6 +100,8 @@ public:
     void setPickerActive(bool on) { picker_ = on; if (!on) pickHover_ = nullptr; }
     void pickerHover(Zepra::WebCore::DOMElement* element) { pickHover_ = element; }
     void pickerSelect(Zepra::WebCore::DOMElement* element);
+    /// "Inspect Element": opens the Inspector on the element
+    void inspect(Zepra::WebCore::DOMElement* element, const Page& page);
 
     /// Selects a node in the Inspector (expands its ancestors, scrolls it into view)
     void selectNode(Zepra::WebCore::DOMNode* node);

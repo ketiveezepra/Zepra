@@ -58,6 +58,8 @@ Point hitTest(const std::vector<Run>& runs, float x, float y, const WidthFn& wid
 
 /// The word around a boundary (letters, digits, _ and any non-ASCII), as [start, end)
 std::pair<size_t, size_t> wordAt(const std::string& text, size_t offset);
+/// The line around a boundary, without its line break, as [start, end)
+std::pair<size_t, size_t> lineAt(const std::string& text, size_t offset);
 
 /// The text between two points (either order). Lines of one block join
 /// with a space, different blocks with a newline.

@@ -1012,6 +1012,12 @@ TEST(PageSelection, WordAt) {
     EXPECT_EQ(Selection::wordAt(t, 5), (std::pair<size_t, size_t>{0, 5}));     // right after a word
     EXPECT_EQ(Selection::wordAt(t, 9), (std::pair<size_t, size_t>{7, 17}));
     EXPECT_EQ(Selection::wordAt(t, 6), (std::pair<size_t, size_t>{6, 7}));     // the space alone
+    const std::string lines = "one\ntwo words\n";
+    EXPECT_EQ(Selection::lineAt(lines, 0), (std::pair<size_t, size_t>{0, 3}));
+    EXPECT_EQ(Selection::lineAt(lines, 3), (std::pair<size_t, size_t>{0, 3}));    // at its end
+    EXPECT_EQ(Selection::lineAt(lines, 4), (std::pair<size_t, size_t>{4, 13}));   // at its start
+    EXPECT_EQ(Selection::lineAt(lines, 14), (std::pair<size_t, size_t>{14, 14})); // the empty last one
+    EXPECT_EQ(Selection::lineAt("", 5), (std::pair<size_t, size_t>{0, 0}));
     EXPECT_EQ(Selection::wordAt("naïve café", 2), (std::pair<size_t, size_t>{0, 6}));
 }
 

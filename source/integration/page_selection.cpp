@@ -155,6 +155,13 @@ std::pair<size_t, size_t> wordAt(const std::string& text, size_t offset) {
     return {start, end};
 }
 
+std::pair<size_t, size_t> lineAt(const std::string& text, size_t offset) {
+    offset = std::min(offset, text.size());
+    size_t before = offset > 0 ? text.rfind('\n', offset - 1) : std::string::npos;
+    size_t start = before == std::string::npos ? 0 : before + 1;
+    return {start, std::min(text.find('\n', offset), text.size())};
+}
+
 std::string textBetween(const std::vector<Run>& runs, Point a, Point b) {
     if (!a.valid() || !b.valid()) return "";
     if (b < a) std::swap(a, b);

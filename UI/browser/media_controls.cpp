@@ -117,11 +117,22 @@ void Controls::naturalSize(MediaRegistry* registry, DOMElement* el, float& w, fl
 
 // ------------------------------------------------------------------ state
 
+void Controls::setPage(MediaRegistry* registry) {
+    if (registry == registry_) return;
+    reset();
+    registry_ = registry;
+}
+
+void Controls::forgetPage(const MediaRegistry* registry) {
+    if (!registry) return;
+    if (registry_ == registry) setPage(nullptr);
+    if (pipReturn_ == registry) pipReturn_ = nullptr;
+    pips_.erase(std::remove_if(pips_.begin(), pips_.end(), [&](const PipEntry& e) { return e.registry == registry; }),
+                pips_.end());
+}
+
 void Controls::beginFrame(MediaRegistry* registry, double now) {
-    if (registry != registry_) {
-        reset();
-        registry_ = registry;
-    }
+    setPage(registry);
     now_ = now;
     hits_.swap(building_);
     building_.clear();
