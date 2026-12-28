@@ -145,11 +145,13 @@ static CM::PageActions pageActions(float x, float y) {
     a.paste = [] { pasteIntoFocused(ZepraBrowser::Clipboard::instance().paste()); };
     a.selectAll = [] { selectAllInFocus(); };
     a.inspect = [x, y] {
-        g_devTools.show();
-        g_devTools.setActiveTab(ZepraBrowser::DevTools::PanelTab::Inspector);
+        DOMElement* under = nullptr;
         if (g_layoutRoot) {
-            g_devTools.pickerSelect(findElementAt(g_layoutRoot.get(), g_pageView.toPageX(x), g_pageView.toPageY(y)));
+            under = findElementAt(g_layoutRoot.get(), g_pageView.toPageX(x), g_pageView.toPageY(y));
+            // The empty part of a page is its body's
+            if (!under && g_document) under = g_document->body();
         }
+        g_devTools.inspect(under, devToolsPage());
     };
     a.mediaItems = g_mediaMenuItems;
     a.shortcut = shortcutKeysFor;

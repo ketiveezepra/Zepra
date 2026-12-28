@@ -71,9 +71,20 @@ static double g_movingUntilMs = 0;  // when the last glide under way lands
 static int g_lastWidth = 0, g_lastHeight = 0;
 static bool g_snap = false;         // this frame's targets are taken at once (the window was resized)
 
+/// Where this frame's floating panels, menus and lists are
+static std::vector<NXRender::Rect> g_panels;
+
+/// A floating panel, menu or list of the browser covers the point
+static bool overPanel(float x, float y) {
+    for (const auto& r : g_panels)
+        if (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height) return true;
+    return false;
+}
+
 /// Once a frame, before anything of the browser's own UI is laid out
 static void beginFrame() {
     g_frame++;
+    g_panels.clear();
     g_nowMs = steadyMs();
     g_snap = g_width != g_lastWidth || g_height != g_lastHeight;
     g_lastWidth = g_width;
@@ -304,6 +315,7 @@ static void panel(const std::string& key, float x, float y, float w, float h, fl
     if (tint == 0) tint = g_panelTint;
     x = std::round(x); y = std::round(y); w = std::round(w); h = std::round(h);
     if (w <= 0 || h <= 0) return;
+    if (key != "tooltip") g_panels.push_back({x, y, w, h});   // a hint takes no clicks
     if (withShadow) {
         shadow(x, y, w, h, r, 40, 14, 54);
         shadow(x, y, w, h, r, 5, 1, 36);
