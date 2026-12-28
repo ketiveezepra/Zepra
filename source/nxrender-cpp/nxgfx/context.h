@@ -67,6 +67,9 @@ public:
     /// y' = b*x + d*y + f) into the current transform: what is drawn next
     /// goes through it, then through the ones before it
     void multiplyTransform(float a, float b, float c, float d, float e, float f);
+    /// The same with a perspective: x' and y' are divided by g*x + h*y + i,
+    /// and points where that is negative (behind the viewer) are not drawn
+    void multiplyProjective(float a, float b, float c, float d, float e, float f, float g, float h, float i);
     void scale(float sx, float sy);
     void rotate(float radians);
     
@@ -137,6 +140,11 @@ public:
     /// `opaque` ignores the texture's alpha.
     void drawRenderTarget(TextureId texture, const Rect& dest, bool premultiplied, bool opaque);
     void drawTexture(TextureId texture, const Rect& src, const Rect& dest);
+    /// A texture of what is drawn in the rectangle (framebuffer pixels, y
+    /// from the bottom as readPixels has it), copied without leaving the GPU.
+    /// 0 when it cannot be made. Its rows run bottom-up: drawCopy draws it.
+    TextureId copyPixels(int x, int y, int width, int height);
+    void drawCopy(TextureId texture, const Rect& dest, float alpha);
     void destroyTexture(TextureId texture);
     
     // Render Targets

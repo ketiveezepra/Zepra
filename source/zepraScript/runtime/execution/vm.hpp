@@ -30,6 +30,7 @@ namespace Zepra::Runtime {
 // Forward declarations
 class Context;
 class Object;
+class Array;
 class Function;
 class RuntimeUpvalue;
 class ResourceMonitor;
@@ -89,6 +90,7 @@ struct VMCallFrame {
     const Bytecode::BytecodeChunk* savedChunk = nullptr;  // Caller's chunk for iterative calls
     size_t callerIP = 0;       // Where the caller was in savedChunk (also across a native boundary)
     Object* newTarget = nullptr;  // new.target, null unless 'new' or super() made the call
+    uint64_t serial = 0;       // Names this call for its mapped arguments object (0: has none)
 
     // A constructor: a non-object return yields 'this'
     bool isConstruct() const { return newTarget != nullptr; }
@@ -233,15 +235,33 @@ public:
     void keepDuringJob(const Value& value) {
         if (value.isObject()) keptDuringJob_.insert(value.asObject());
     }
+    /// The parameter slot that element `index` of a mapped arguments object
+    /// stands for, null once the call that made the object is over or the
+    /// element left the map (ECMA-262 10.4.4)
+    Value* mappedParameter(const Array* arguments, size_t index);
     bool hasPendingJobs() const { return !jobs_.empty(); }
-    /// Drops queued jobs and pending rejections (a run stopped by its limits)
+    /// Drops queued jobs and pending rejections (a page being closed or held,
+    /// a run that was terminated from outside or ran out of memory)
     void discardJobs() { jobs_.clear(); keptDuringJob_.clear(); pendingRejections_.clear(); }
+
+    /// The run that just ended was stopped because it ran past its time or
+    /// instruction limit (not terminated from outside, not out of memory). Like a slow
+    /// script the user interrupts in other browsers, that ends the one task:
+    /// the jobs it had queued and the page's later tasks still run.
+    bool stoppedByRunLimit() const;
 
     /**
      * @brief Microtask checkpoint: runs queued jobs, and the jobs they queue,
      * until none are left, then reports rejections nobody handled. Does
      * nothing while script code is on the stack or a checkpoint is running.
-     * Execution limits (SecurityError) end it and discard the queue.
+     *
+     * A checkpoint is a run of its own: it is not charged for the task
+     * before it (the resource monitor is restarted), and a task that was
+     * stopped does not stop it. A job among the first ones that runs past
+     * the limit is stopped and reported, and the jobs behind it run under a
+     * new limit; a second such stop in one checkpoint, or an endless chain
+     * of short jobs, ends the checkpoint and discards the queue
+     * (SecurityError).
      */
     void runMicrotasks();
 
@@ -251,6 +271,11 @@ public:
      */
     /// Receives uncaught errors of jobs and unhandled rejections, with the thrown value (undefined when none)
     void setErrorReporter(std::function<void(const std::string&, const Value&)> reporter) { errorReporter_ = std::move(reporter); }
+    /// Asked, at the end of a microtask checkpoint, about each rejected
+    /// promise that still has no handler, before it is reported: true when
+    /// the host dealt with it (a page's unhandledrejection listener canceled
+    /// the event). The handler may run script.
+    void setRejectionHandler(std::function<bool(Promise*)> handler) { rejectionHandler_ = std::move(handler); }
     void reportError(const std::string& message, const Value& thrown = Value::undefined());
 
     /// HostPromiseRejectionTracker: a promise was rejected unhandled, or got its first handler
@@ -341,6 +366,17 @@ public:
     void setGlobalObject(Object* object);
     Object* globalObject() const { return globalObject_; }
 
+    /**
+     * @brief Names the global object answers for that are no properties of it
+     *
+     * A page's elements by id and name (HTML 7.2.2.3, named access on the
+     * Window object). Asked last, for a bare name and for window.name and
+     * `name in window`: any variable or property of that name hides them,
+     * and they do not count as declared.
+     */
+    using NamedGlobals = std::function<bool(const std::string& name, Value& out)>;
+    void setNamedGlobals(NamedGlobals lookup) { namedGlobals_ = std::move(lookup); }
+
     /** The names of every global variable (unordered) */
     std::vector<std::string> globalNames() const {
         std::vector<std::string> names;
@@ -397,7 +433,7 @@ public:
     bool inheritsIndices(Object* object);
     Object* unstoredPrototype(Object* object);
     bool lookupInherited(Object* object, const std::string& name, Value& value, const PropertyDescriptor*& accessor,
-                         Object** proxy);
+                         Object** proxy, bool* readOnly = nullptr);
     Object* primitivePrototypeOf(const Value& value) { return primitivePrototype(value); }
 
     /**
@@ -407,6 +443,8 @@ public:
      * user-defined properties (an Error subclass's `name`, a custom `length`).
      */
     Value getMember(const Value& target, const std::string& name) { return getProperty(target, name); }
+    /// target[index]
+    Value getIndexed(const Value& target, uint32_t index) { return getElement(target, Value::number(index)); }
     /// With an explicit receiver for getters (Reflect.get(target, key, receiver))
     Value getMember(const Value& target, const std::string& name, const Value& receiver) {
         return getProperty(target, name, receiver);
@@ -417,6 +455,8 @@ public:
 
     /** ToPrimitive: objects run valueOf()/toString() (toString first when `preferString`). */
     Value toPrimitiveValue(const Value& value, bool preferString) { return toPrimitive(value, preferString); }
+    /** ToPrimitive (ECMA-262 7.1.1) with its hint: "default", "number" or "string". */
+    Value toPrimitiveHinted(const Value& value, const char* hint) { return toPrimitiveWithHint(value, hint); }
 
     // new Function(...) / eval: allowed unless the embedder turns them off
     // (the equivalent of a CSP without 'unsafe-eval')
@@ -455,6 +495,10 @@ public:
      * innermost first. Error objects store it as `stack`.
      */
     std::string captureStackTrace() const;
+    /// fn.caller: the function whose code made the running call of `fn`, or
+    /// null (it is not running, or a script or a strict function called it).
+    /// A builtin in between, such as forEach, is not seen.
+    Value callerOf(const Function* fn) const;
     void reportLimitStack() const;
 
     /**
@@ -547,6 +591,13 @@ private:
                     Object* newTarget, size_t returnAddress);
     void pushArguments(Function* fn, const std::vector<Value>& args);
     std::vector<Value> takeArguments(size_t count);
+    /// OP_DIRECT_EVAL; `scope` is its constant
+    void directEval(size_t scope, uint8_t argCount);
+    /// ToPropertyKey: a string, number or symbol
+    Value toPropertyKey(const Value& key);
+    void readReference();                  // OP_DUP2_REFERENCE
+    void superElement(bool keep);          // OP_SUPER_ELEMENT
+    void superUpdate(uint8_t flags);       // OP_SUPER_UPDATE
     std::vector<Value> arrayElements(const Value& array);
     Function* functionOrThrow(const Value& callee, const std::string& what);
     Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, Object* newTarget,
@@ -579,9 +630,12 @@ private:
     // A getter found on target runs with receiver as `this` (super.x)
     Value getProperty(const Value& target, const std::string& name, const Value& receiver);
     Value getElement(const Value& target, const Value& key);
-    void superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
-    void setProperty(const Value& target, const std::string& name, const Value& value);
-    void setElement(const Value& target, const Value& key, const Value& value);
+    bool superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
+    [[noreturn]] void throwRefusedWrite(const Value& target, const std::string& name);
+    [[noreturn]] void throwRefusedDelete(const std::string& name);
+    bool setProperty(const Value& target, const std::string& name, const Value& value);
+    void setPrivateMember(Object* object, const Value& receiver, const std::string& name, const Value& value);
+    bool setElement(const Value& target, const Value& key, const Value& value);
     bool deleteProperty(const Value& target, const Value& key);
     bool mayHoldNamedIndex(Object* object);
     void initProperty(Object* object, const Value& key, const Value& value);
@@ -598,6 +652,9 @@ private:
     Value toPrimitive(const Value& value, bool preferString);
     Value toPrimitiveWithHint(const Value& value, const char* hint);
     void toPrimitiveOperands(Value& a, Value& b);
+    void toNumericOperands(Value& a, Value& b);
+    void toComparable(Value& a, Value& b);
+    [[noreturn]] static void throwSymbolOperand(bool string);
 
     // Exceptions
     void throwValue(Value exception);
@@ -686,10 +743,13 @@ private:
     std::unordered_map<std::string, Value> globals_;
     // The global object (a page's window), when the embedder attached one
     Object* globalObject_ = nullptr;
+    NamedGlobals namedGlobals_;
 
     // Global variable access for the interpreter (runs accessors)
     bool lookupGlobal(const std::string& name, Value& out);
-    void assignGlobal(const std::string& name, const Value& value);
+    /// False when a property of the global object refused the value. Strict
+    /// code gets a ReferenceError for a name that exists nowhere
+    bool assignGlobal(const std::string& name, const Value& value, bool strict);
 
     // let/const/class declared at the top level of a script: globals every
     // script sees, but not properties of the global object (ECMA-262's
@@ -701,6 +761,20 @@ private:
     };
     std::unordered_map<std::string, LexicalGlobal> lexicalGlobals_;
     void declareLexicalGlobal(const std::string& name);
+    // The global object's part of the global environment record (ECMA-262
+    // 9.1.1.4.15-18): var and function declarations of scripts and of eval
+    // code. `deletable` is true for eval code only.
+    uint64_t frameSerial_ = 0;   // VMCallFrame::serial of the last call that mapped its arguments
+    // The global environment record's [[VarNames]] (ECMA-262 9.1.1.4): the
+    // names var and function declarations made, also those eval code may
+    // delete again (a deleted one no longer counts: its property is gone)
+    std::unordered_set<std::string> globalVarNames_;
+    /// A let/const/class of a script may not take the name (16.1.7 step 3)
+    bool globalNameTaken(const std::string& name) const;
+    bool canDeclareGlobalVar(const std::string& name) const;
+    bool canDeclareGlobalFunction(const std::string& name) const;
+    void createGlobalVarBinding(const std::string& name, bool deletable);
+    void createGlobalFunctionBinding(const std::string& name, const Value& function, bool deletable);
     /// The running instruction's variable (a local, or a captured one) is
     /// read or set before its declaration ran
     [[noreturn]] void throwUninitialized(size_t slot, bool captured);
@@ -755,6 +829,8 @@ private:
     bool drainingJobs_ = false;
     std::vector<Promise*> pendingRejections_;     // Rejected with no handler yet
     std::function<void(const std::string&, const Value&)> errorReporter_;
+    std::function<bool(Promise*)> rejectionHandler_;
+    bool rejectionRound_ = false;  // draining the jobs a rejection handler queued
     
     // Sandbox/Security support
     ResourceMonitor* resourceMonitor_ = nullptr;  // Resource limit tracking

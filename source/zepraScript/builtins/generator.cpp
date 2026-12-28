@@ -11,6 +11,9 @@
  */
 
 #include "builtins/generator.hpp"
+#include "builtins/disposable_stack.hpp"
+#include "builtins/builtin_helpers.hpp"
+#include "builtins/list_iterator.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/execution/js_error.hpp"
 #include "runtime/execution/vm.hpp"
@@ -68,26 +71,19 @@ Runtime::Value GeneratorBuiltin::next(const Runtime::FunctionCallInfo& info) {
         throw std::runtime_error("Generator.prototype.next called on incompatible receiver");
     }
 
-    if (genObj->frame.isCompleted) {
-        Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
-        iterResult->set("value", Runtime::Value::undefined());
-        iterResult->set("done", Runtime::Value::boolean(true));
-        return Runtime::Value::object(iterResult);
-    }
-
     // The generator body runs on the VM executing the caller, with its globals
     Runtime::VM* vm = Runtime::VM::current();
     if (!vm) {
         throw std::runtime_error("Generator.prototype.next called outside a running script");
     }
+    // The result is an ordinary object: it inherits from Object.prototype
+    // (CreateIteratorResultObject, ECMA-262 7.4.14)
+    if (genObj->frame.isCompleted) return iterationResult(*vm, Runtime::Value::undefined(), true);
     Runtime::Value yieldVal = info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
 
     Runtime::Value result = vm->resumeGenerator(&(genObj->frame), yieldVal, genObj->initialArgs);
 
-    Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
-    iterResult->set("value", result);
-    iterResult->set("done", Runtime::Value::boolean(genObj->frame.isCompleted));
-    return Runtime::Value::object(iterResult);
+    return iterationResult(*vm, result, genObj->frame.isCompleted);
 }
 
 // ES2024 §27.5.3.4 Generator.prototype.return(value)
@@ -111,10 +107,7 @@ Runtime::Value GeneratorBuiltin::return_(const Runtime::FunctionCallInfo& info) 
     Runtime::Value result = vm->resumeGenerator(&genObj->frame, retVal, genObj->initialArgs,
                                                 Runtime::VM::Resume::Return);
 
-    Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
-    iterResult->set("value", result);
-    iterResult->set("done", Runtime::Value::boolean(genObj->frame.isCompleted));
-    return Runtime::Value::object(iterResult);
+    return iterationResult(*vm, result, genObj->frame.isCompleted);
 }
 
 // ES2024 §27.5.3.3 Generator.prototype.throw(exception)
@@ -136,35 +129,32 @@ Runtime::Value GeneratorBuiltin::throw_(const Runtime::FunctionCallInfo& info) {
     const Runtime::Value exception = info.argumentCount() > 0 ? info.argument(0) : Runtime::Value::undefined();
     Runtime::Value result = vm->resumeGenerator(&genObj->frame, exception, genObj->initialArgs, Runtime::VM::Resume::Throw);
 
-    Runtime::Object* iterResult = Runtime::collectable(new Runtime::Object());
-    iterResult->set("value", result);
-    iterResult->set("done", Runtime::Value::boolean(genObj->frame.isCompleted));
-    return Runtime::Value::object(iterResult);
+    return iterationResult(*vm, result, genObj->frame.isCompleted);
 }
 
 Runtime::Object* GeneratorBuiltin::createGeneratorPrototype() {
     Runtime::Object* proto = new Runtime::Object();
 
-    proto->set("next", Runtime::Value::object(
-        new Runtime::Function("next", next, 1)));
-    proto->set("return", Runtime::Value::object(
-        new Runtime::Function("return", return_, 1)));
-    proto->set("throw", Runtime::Value::object(
-        new Runtime::Function("throw", throw_, 1)));
+    // Methods of a built-in: not enumerable, not constructors
+    defineMethod(proto, "next", next, 1);
+    defineMethod(proto, "return", return_, 1);
+    defineMethod(proto, "throw", throw_, 1);
 
     // [Symbol.iterator] comes from %IteratorPrototype%, which the caller makes its prototype
     // ES2024 §27.5.3.6 Generator.prototype[@@toStringTag]
-    proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
-               Runtime::Value::string(new Runtime::String("Generator")));
+    defineHiddenReadOnly(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
+                         makeString("Generator"));
 
     return proto;
 }
 
 Runtime::Object* GeneratorBuiltin::createAsyncIteratorPrototype() {
     auto* proto = new Runtime::Object();
-    proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::AsyncIterator), Runtime::Value::object(
-        new Runtime::Function("[Symbol.asyncIterator]",
-            [](const Runtime::FunctionCallInfo& info) -> Runtime::Value { return info.thisValue(); }, 0)));
+    auto* self = new Runtime::Function("[Symbol.asyncIterator]",
+        [](const Runtime::FunctionCallInfo& info) -> Runtime::Value { return info.thisValue(); }, 0);
+    self->setMethod();
+    defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::AsyncIterator), Runtime::Value::object(self));
+    defineAsyncIteratorDispose(proto);
     return proto;
 }
 
@@ -179,11 +169,11 @@ static Runtime::Value asyncGeneratorMethod(const Runtime::FunctionCallInfo& info
 Runtime::Object* GeneratorBuiltin::createAsyncGeneratorPrototype() {
     using Resume = Runtime::VM::Resume;
     auto* proto = new Runtime::Object();
-    proto->set("next", Runtime::Value::object(new Runtime::Function("next", asyncGeneratorMethod<Resume::Next>, 1)));
-    proto->set("return", Runtime::Value::object(new Runtime::Function("return", asyncGeneratorMethod<Resume::Return>, 1)));
-    proto->set("throw", Runtime::Value::object(new Runtime::Function("throw", asyncGeneratorMethod<Resume::Throw>, 1)));
-    proto->set(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
-               Runtime::Value::string(new Runtime::String("AsyncGenerator")));
+    defineMethod(proto, "next", asyncGeneratorMethod<Resume::Next>, 1);
+    defineMethod(proto, "return", asyncGeneratorMethod<Resume::Return>, 1);
+    defineMethod(proto, "throw", asyncGeneratorMethod<Resume::Throw>, 1);
+    defineHiddenReadOnly(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag),
+                         makeString("AsyncGenerator"));
     return proto;
 }
 

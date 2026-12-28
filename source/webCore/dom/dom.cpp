@@ -11,6 +11,7 @@
 #include "css/css_engine.hpp"
 #include "html/html_parser.hpp"
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <functional>
 #include <unordered_map>
@@ -21,15 +22,24 @@ namespace Zepra::WebCore {
 // Selector queries
 // ============================================================================
 
+/// Matches selectors as the style cascade does, for scripts' queries; it
+/// keeps the parsed selectors between calls
+static CSSCascade& queryCascade() {
+    static CSSCascade cascade;
+    return cascade;
+}
+
 bool selectorMatches(DOMElement* element, const std::string& selector) {
-    static CSSCascade cascade;  // keeps the parsed selectors between calls
+    CSSCascade& cascade = queryCascade();
     cascade.setScopeRoot(element);
     return cascade.selectorMatches(element, selector);
 }
 
+bool selectorValid(const std::string& selector) { return queryCascade().selectorValid(selector); }
+
 std::vector<DOMElement*> selectDescendants(const DOMNode* root, const std::string& selector, bool firstOnly) {
     std::vector<DOMElement*> found;
-    static CSSCascade cascade;  // matches selectors as the style cascade does
+    CSSCascade& cascade = queryCascade();
     cascade.setScopeRoot(root && root->nodeType() == NodeType::Element
                              ? const_cast<DOMElement*>(static_cast<const DOMElement*>(root)) : nullptr);
     std::function<bool(const DOMNode*)> visit = [&](const DOMNode* node) {
@@ -139,6 +149,13 @@ DOMNode* DOMNode::nextSibling() const {
 static uint64_t s_domMutationVersion = 0;
 uint64_t domMutationVersion() { return s_domMutationVersion; }
 void noteDomMutation() { ++s_domMutationVersion; }
+
+// The ids and names given so far, by hash: it only ever fills up
+static std::bitset<1 << 16> s_elementNames;
+static size_t elementNameSlot(const std::string& text) {
+    return std::hash<std::string>{}(text) % s_elementNames.size();
+}
+bool mayNameAnElement(const std::string& text) { return s_elementNames.test(elementNameSlot(text)); }
 
 namespace {
 struct PaintOnlyChanges {
@@ -417,6 +434,7 @@ std::string DOMElement::getAttribute(const std::string& name) const {
 }
 
 void DOMElement::setAttribute(const std::string& name, const std::string& value) {
+    if (name == "id" || name == "name") s_elementNames.set(elementNameSlot(value));
     DOMMutationSink* sink = sinkOf(this);
     if (!sink && name != "class" && name != "id") {
         attributes_[name] = value;
@@ -467,8 +485,9 @@ std::string escapeHtml(const std::string& text, bool attribute) {
         switch (c) {
             case '&': out += "&amp;"; break;
             case '"': out += attribute ? "&quot;" : "\""; break;
-            case '<': out += attribute ? "<" : "&lt;"; break;
-            case '>': out += attribute ? ">" : "&gt;"; break;
+            // In attributes too (HTML §13.3, since 2025)
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
             default: out += c;
         }
     }
@@ -555,7 +574,8 @@ void DOMElement::setInnerHTML(const std::string& html) {
     while (DOMNode* last = target->lastChild()) target->removeChild(last);
     noteSubtreeStyleChange(this);
     HTMLParser parser;
-    for (auto& node : parser.parseFragmentNodes(html, tagName_)) target->appendChild(std::move(node));
+    for (auto& node : parser.parseFragmentNodes(html, tagName_, HTMLParser::isSvgFragmentContext(this)))
+        target->appendChild(std::move(node));
 }
 
 std::string DOMElement::textContent() const {

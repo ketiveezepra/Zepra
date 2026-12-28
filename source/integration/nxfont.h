@@ -39,6 +39,7 @@
 #include <unordered_set>
 
 #include "rendering/font_manager.hpp"
+#include "nxgfx/font_variations_freetype.h"
 
 #ifdef __APPLE__
 #  ifndef GL_SILENCE_DEPRECATION
@@ -77,6 +78,12 @@ public:
     /// `syntheticBold` / `syntheticItalic` draw the face emboldened or slanted,
     /// for a weight or style the family has no face for
     bool load(const std::string& path, int size = 16, bool syntheticBold = false, bool syntheticItalic = false) {
+        return load(path, size, NXRender::FontVariations(), syntheticItalic, [&](const auto&) { return syntheticBold; });
+    }
+    /// The same with a variable font's axes set; `bold` is given what they
+    /// are and says whether the text is emboldened
+    template <typename Bold>
+    bool load(const std::string& path, int size, const NXRender::FontVariations& variations, bool syntheticItalic, Bold bold) {
         if (FT_Init_FreeType(&ft_)) {
             std::cerr << "[NxFont] Failed to init FreeType\n";
             return false;
@@ -88,12 +95,13 @@ public:
             ft_ = nullptr;
             return false;
         }
-        return finishLoad(path, size, syntheticBold, syntheticItalic);
+        return finishLoad(path, size, bold(NXRender::setFontVariations(ft_, face_, variations)), syntheticItalic);
     }
 
-    /// A font from bytes in memory (a web font); `data` must outlive the font
+    /// A font from bytes in memory (a web font), kept as long as the font
+    template <typename Bold>
     bool loadMemory(std::shared_ptr<const std::vector<uint8_t>> data, const std::string& name, int size,
-                    bool syntheticBold = false, bool syntheticItalic = false) {
+                    const NXRender::FontVariations& variations, bool syntheticItalic, Bold bold) {
         if (!data || data->empty() || FT_Init_FreeType(&ft_)) return false;
         if (FT_New_Memory_Face(ft_, data->data(), static_cast<FT_Long>(data->size()), 0, &face_)) {
             FT_Done_FreeType(ft_);
@@ -101,7 +109,7 @@ public:
             return false;
         }
         memory_ = std::move(data);
-        return finishLoad(name, size, syntheticBold, syntheticItalic);
+        return finishLoad(name, size, bold(NXRender::setFontVariations(ft_, face_, variations)), syntheticItalic);
     }
 
 private:
@@ -187,9 +195,10 @@ public:
                 // Calculate position
                 // x is pen position, bearingX is horizontal offset
                 // y is baseline, bearingY is distance from baseline to top of glyph
-                // The pen is fractional; the bitmap goes on a whole pixel
+                // The pen and the baseline are fractional; the bitmap goes on whole
+                // pixels (between two, its first or last row would be lost)
                 float xpos = std::round(x + glyph.bearingX * glyph.scale);
-                float ypos = y - glyph.bearingY * glyph.scale;  // Baseline - bearingY = top of glyph
+                float ypos = std::round(y) - glyph.bearingY * glyph.scale;  // Baseline - bearingY = top of glyph
                 float w = (float)glyph.width * glyph.scale;
                 float h = (float)glyph.height * glyph.scale;
                 
@@ -286,7 +295,7 @@ public:
             if (!plain) continue;
             const Glyph* outline = strokeGlyphFor(c, strokeWidth);
             if (outline && outline->textureId) {
-                float xpos = std::round(x + outline->bearingX), ypos = y - outline->bearingY;
+                float xpos = std::round(x + outline->bearingX), ypos = std::round(y) - outline->bearingY;
                 glBindTexture(GL_TEXTURE_2D, outline->textureId);
                 glColor4ub(red, green, blue, alpha);
                 glBegin(GL_QUADS);
@@ -1139,7 +1148,9 @@ public:
     /// against the installed fonts; a weight of 600 or more is bold. A family
     /// with no bold or italic face is drawn emboldened or slanted. Text whose
     /// families aren't installed uses the system font (in the wanted style).
-    Font* getFontFor(const std::string& families, int weight, bool italic, int size) {
+    /// `axes` (may be null): font-stretch and the axes of a variable font.
+    Font* getFontFor(const std::string& families, int weight, bool italic, int size,
+                     const Zepra::Fonts::FontAxes* axes = nullptr) {
         // The page's @font-face fonts changed: what a family maps to may have too
         uint64_t generation = Zepra::Fonts::FontManager::instance().webFontGeneration();
         if (generation != webFontGeneration_) {
@@ -1147,22 +1158,24 @@ public:
             webFontGeneration_ = generation;
         }
         std::string key = families + '\x1f' + std::to_string(weight) + (italic ? "i" : "n") + std::to_string(size);
+        if (axes) key += '\x1f' + axes->key;
         if (auto* cached = styled_.find(key)) return *cached ? cached->get() : getSystemFont(size);
 
         bool bold = weight >= 600;
         auto& registry = Zepra::Fonts::FontManager::instance();
-        const auto* reg = registry.match(families, weight, italic);
+        const float stretch = axes ? axes->stretch : 100;
+        const auto* reg = registry.match(families, weight, italic, stretch);
         // No family of the list is installed: the font of the initial
         // font-family (sans-serif, html's in the UA style sheet)
         if (!reg) reg = registry.match("sans-serif", weight, italic);
         std::unique_ptr<Font> font;
         if (reg) {
-            bool regBold = reg->weight >= Zepra::Fonts::FontWeight::SemiBold;
+            const NXRender::FontVariations variations =
+                Zepra::Fonts::fontVariationsFor(*reg, weight, italic, axes, static_cast<float>(size));
+            auto embolden = [&](const NXRender::FontAxisInfo& face) { return Zepra::Fonts::needsSyntheticBold(*reg, weight, face); };
             font = std::make_unique<Font>();
-            bool ok = reg->data.empty()
-                ? font->load(reg->path, size, bold && !regBold, italic && !reg->italic)
-                : font->loadMemory(std::make_shared<const std::vector<uint8_t>>(reg->data), reg->displayName,
-                                   size, bold && !regBold, italic && !reg->italic);
+            bool ok = reg->data ? font->loadMemory(reg->data, reg->displayName, size, variations, italic && !reg->italic, embolden)
+                                : font->load(reg->path, size, variations, italic && !reg->italic, embolden);
             if (!ok) font.reset();
         }
         if (!font && (bold || italic)) {

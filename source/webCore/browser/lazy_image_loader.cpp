@@ -94,6 +94,7 @@ static void applyImage(LayoutBox* box, bool background, uint32_t textureId, cons
     box->color = 0x000000;  // an SVG image is its own document: currentColor starts black
     box->naturalWidth = (float)width;
     box->naturalHeight = (float)height;
+    box->naturalRatioOnly = !svgData.empty() && SvgRaster::hasOnlyRatio(svgData);
     box->text = "";
     box->hasBgColor = false;  // drop the loading placeholder's grey box
     box->isImage = true;
@@ -285,12 +286,10 @@ void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url, int pri
     if (FailedImage failed; findFailed(url, failed)) {
         invalidateIntrinsicWidths();  // table columns measured the placeholder
         box->text = failed.text;
-        box->color = failed.color;
         return;
     }
     enqueue(box, url, priority, tabId, pageUrl, false, false, boxW, boxH);
     box->text = "[IMG: Loading...]";
-    box->color = 0xAAAAAA;
 }
 
 void LazyImageLoader::queueImageWithViewport(LayoutBox* box, const std::string& url, bool inViewport, int tabId,
@@ -329,7 +328,6 @@ int LazyImageLoader::pollCompleted() {
                 if (waiter.background || waiter.mask) continue;
                 invalidateIntrinsicWidths();  // table columns measured the placeholder
                 waiter.box->text = raw.errorText;
-                waiter.box->color = raw.errorColor;
                 boxesChanged++;
             }
             continue;
@@ -353,6 +351,7 @@ int LazyImageLoader::pollCompleted() {
         if (raw.svg) {
             // Painted by the main thread at box size
             entry.svgData.assign(raw.pixels.begin(), raw.pixels.end());
+            if (svgRewriter_) entry.svgData = svgRewriter_(entry.svgData);
             entry.bytes = entry.svgData.size();
         } else if (hadPrevious && previous.textureId && !previous.animated && raw.delaysMs.size() <= 1 &&
                    textureUpdater_ && !raw.pixels.empty()) {
@@ -392,7 +391,6 @@ int LazyImageLoader::pollCompleted() {
                 for (const Waiter& waiter : waiters) {
                     if (waiter.background || waiter.mask) continue;
                     waiter.box->text = "[IMG: GPU Error]";
-                    waiter.box->color = 0xFF0000;
                     boxesChanged++;
                 }
                 continue;

@@ -50,4 +50,8 @@ struct WorkerHostHooks {
  */
 std::shared_ptr<WorkerHost> installWorkers(ScriptContext& page, WorkerHostHooks hooks);
 
+/// What a blob: URL made in `vm` or a data: URL holds; false for any other
+/// URL, a revoked blob: URL or malformed data
+bool readInMemoryUrl(Zepra::Runtime::VM* vm, const std::string& url, std::string& body, std::string& mediaType);
+
 } // namespace Zepra::WebCore

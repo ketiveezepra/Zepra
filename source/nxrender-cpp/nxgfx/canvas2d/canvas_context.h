@@ -3,12 +3,14 @@
 
 #pragma once
 
+#include "nxgfx/font_variations.h"
 #include "nxgfx/color.h"
 #include "nxgfx/math/transform2d.h"
 #include <vector>
 #include <string>
 #include <cstdint>
 #include <memory>
+#include <functional>
 
 namespace NXRender {
 
@@ -84,6 +86,7 @@ struct CanvasPattern {
     std::shared_ptr<const CanvasImage> image;
     RepeatMode repeat = RepeatMode::Repeat;
     CanvasMatrix transform;
+    bool smooth = true;  // bilinear sampling; false = nearest pixel (imageSmoothingEnabled)
 };
 
 struct CanvasFillStyle {
@@ -144,9 +147,13 @@ public:
     void rect(float x, float y, float w, float h);
     void roundRect(float x, float y, float w, float h,
                    float tl, float tr, float br, float bl);
+    /// Elliptical corners: rx[i], ry[i] for top-left, top-right, bottom-right, bottom-left
+    void roundRect(float x, float y, float w, float h, const float rx[4], const float ry[4]);
     void closePath();
 
     void addPath(const Path2D& other);
+    /// other's outline mapped through m (curves become line segments)
+    void addPath(const Path2D& other, const CanvasMatrix& m);
 
     struct Command {
         enum Type {
@@ -164,7 +171,53 @@ private:
     void parseSVGPathData(const std::string& d);
 };
 
-namespace Canvas2D { struct FlatPath; struct ClipMask; }
+namespace Canvas2D {
+struct FlatPath;
+struct ClipMask;
+
+/// A PNG file (8-bit RGBA, not interlaced) of unpremultiplied pixels
+std::vector<uint8_t> encodePng(const uint8_t* rgba, int width, int height);
+/// A baseline JPEG file (4:4:4) of unpremultiplied pixels over black, at a
+/// quality of 0 to 1
+std::vector<uint8_t> encodeJpeg(const uint8_t* rgba, int width, int height, double quality);
+
+/// A font file: its path, or its bytes. Empty: none.
+struct FontFile {
+    std::string path;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+    FontVariations variations;   ///< the axis values to set when it is variable
+};
+/// Finds the font of a family that is not one of the few canvas text knows by
+/// itself: the page's web fonts and the other installed ones. `generation`
+/// changes whenever its answers may; both are called on the thread that draws.
+struct FontResolver {
+    std::function<FontFile(const std::string& family, int weight, bool italic, float size)> find;
+    std::function<uint64_t()> generation;
+};
+void setFontResolver(FontResolver resolver);
+
+/// A line of text as an outline, its pen origin at (0, 0) and its baseline at y = 0
+struct TextOutline {
+    std::string path;               ///< SVG path data ("" when nothing is drawn)
+    float width = 0;                ///< its advance
+    float ascent = 0, descent = 0;  ///< of the font; both positive
+};
+/// `font` is a CSS font shorthand; false when it is not valid
+bool outlineText(const std::string& font, const std::string& text, float letterSpacing, float wordSpacing, TextOutline& out);
+
+/// One function of a CSS <filter-value-list>, as canvas's filter takes it
+struct FilterOp {
+    enum class Type { Blur, Brightness, Contrast, Grayscale, HueRotate, Invert, Opacity, Saturate, Sepia, DropShadow };
+    Type type = Type::Blur;
+    float amount = 0;          // px for blur, degrees for hue-rotate, else a factor
+    float dx = 0, dy = 0;      // drop-shadow offset (blur radius in amount)
+    Color color = Color(0, 0, 0, 255);
+};
+/// False when `value` is not "none" or a list of filter functions this
+/// parser knows; "none" gives an empty list
+bool parseFilter(const std::string& value, std::vector<FilterOp>& out,
+                 const std::function<bool(const std::string&, Color&)>& parseColor = {});
+}
 
 // ==================================================================
 // CanvasRenderingContext2D
@@ -185,6 +238,10 @@ public:
     const uint8_t* pixels() const { return pixels_.data(); }
     /// Writes the bitmap unpremultiplied (for a GL_RGBA texture) to out
     void copyUnpremultiplied(uint8_t* out) const;
+    /// getContext's {alpha: false}: the bitmap starts, and is cleared to, black
+    void setOpaque(bool opaque);
+    /// Blanks the bitmap; the state stays (OffscreenCanvas.transferToImageBitmap)
+    void clearBitmap();
     /// Increases whenever the bitmap changes
     uint64_t version() const { return version_; }
 
@@ -233,11 +290,21 @@ public:
     void setLineDashOffset(float offset);
     float lineDashOffset() const { return state_.lineDashOffset; }
 
-    // Shadow (stored; shadows are not drawn yet)
+    // Shadow
     void setShadowColor(const Color& color);
     void setShadowBlur(float blur);
     void setShadowOffsetX(float x);
     void setShadowOffsetY(float y);
+    const Color& shadowColor() const { return state_.shadowColor; }
+    float shadowBlur() const { return state_.shadowBlur; }
+    float shadowOffsetX() const { return state_.shadowOffsetX; }
+    float shadowOffsetY() const { return state_.shadowOffsetY; }
+
+    // Image smoothing
+    void setImageSmoothingEnabled(bool on) { state_.imageSmoothing = on; }
+    bool imageSmoothingEnabled() const { return state_.imageSmoothing; }
+    void setImageSmoothingQuality(const std::string& q) { state_.imageSmoothingQuality = q; }
+    const std::string& imageSmoothingQuality() const { return state_.imageSmoothingQuality; }
 
     // Text
     /// Returns false (and keeps the old font) when the value can't be parsed
@@ -248,6 +315,12 @@ public:
     void setTextBaseline(TextBaseline baseline);
     TextBaseline textBaseline() const { return state_.textBaseline; }
     void setDirection(const std::string& dir);
+    const std::string& direction() const { return state_.direction; }
+    /// Extra advance after each character / each space, in CSS px
+    void setLetterSpacing(float px) { state_.letterSpacing = px; }
+    float letterSpacing() const { return state_.letterSpacing; }
+    void setWordSpacing(float px) { state_.wordSpacing = px; }
+    float wordSpacing() const { return state_.wordSpacing; }
 
     // Path operations
     void beginPath();
@@ -263,6 +336,7 @@ public:
     void rect(float x, float y, float w, float h);
     void roundRect(float x, float y, float w, float h,
                    float tl, float tr = -1, float br = -1, float bl = -1);
+    void roundRect(float x, float y, float w, float h, const float rx[4], const float ry[4]);
 
     // Drawing paths
     void fill(FillRule rule = FillRule::NonZero);
@@ -274,6 +348,8 @@ public:
     /// x, y in canvas pixels (not transformed), as the spec says
     bool isPointInPath(float x, float y, FillRule rule = FillRule::NonZero);
     bool isPointInStroke(float x, float y);
+    bool isPointInPath(const Path2D& path, float x, float y, FillRule rule = FillRule::NonZero);
+    bool isPointInStroke(const Path2D& path, float x, float y);
 
     // Rectangles
     void clearRect(float x, float y, float w, float h);
@@ -290,7 +366,8 @@ public:
     void drawImage(const CanvasImage& image, float dx, float dy, float dw, float dh);
     void drawImage(const CanvasImage& image, float sx, float sy, float sw, float sh,
                    float dx, float dy, float dw, float dh);
-    /// The current bitmap as a drawImage/pattern source
+    /// The current bitmap as a drawImage/pattern source (the same copy until
+    /// the bitmap changes)
     std::shared_ptr<CanvasImage> snapshot() const;
 
     // Pixel manipulation
@@ -307,13 +384,23 @@ public:
     CanvasGradient createConicGradient(float startAngle, float x, float y);
     CanvasPattern createPattern(std::shared_ptr<const CanvasImage> image, RepeatMode repeat);
 
-    // Filter (stored; filters are not applied yet)
-    void setFilter(const std::string& filter);
+    // Filter: "none" or a list of CSS filter functions. A value that does
+    // not parse is ignored (false), as the spec says
+    bool setFilter(const std::string& filter);
+    /// With the functions already parsed (drop-shadow colours need a CSS colour parser)
+    void setFilter(const std::string& filter, std::vector<Canvas2D::FilterOp> ops);
+    const std::string& filter() const { return state_.filter; }
+
+    /// The bitmap as a PNG file
+    std::vector<uint8_t> toPng() const;
 
 private:
     int width_, height_;
     std::vector<uint8_t> pixels_;
     uint64_t version_ = 1;
+    bool opaque_ = false;
+    mutable std::shared_ptr<CanvasImage> snapshot_;
+    mutable uint64_t snapshotVersion_ = 0;
 
     // State stack
     struct State {
@@ -334,8 +421,12 @@ private:
         std::string font = "10px sans-serif";
         TextAlign2D textAlign = TextAlign2D::Start;
         TextBaseline textBaseline = TextBaseline::Alphabetic;
-        std::string direction = "ltr";
+        std::string direction = "inherit";
         std::string filter = "none";
+        std::vector<Canvas2D::FilterOp> filterOps;
+        bool imageSmoothing = true;
+        std::string imageSmoothingQuality = "low";
+        float letterSpacing = 0, wordSpacing = 0;
         std::shared_ptr<const Canvas2D::ClipMask> clip;  // null = no clip
     };
 
@@ -348,11 +439,17 @@ private:
     /// fn(y, x0, x1, coverage) for each covered run of pixels
     template <typename Spans>
     void paintCoverage(Spans&& spans, const CanvasFillStyle& style);
+    /// The same through an intermediate layer, for the filter and the shadow
+    template <typename Spans>
+    void paintLayered(Spans&& spans, const CanvasFillStyle& style);
+    bool needsLayer() const;
     /// The device rectangle of a user-space one, when the transform keeps it
     /// axis-aligned
     bool deviceRect(float x, float y, float w, float h, float out[4]) const;
     void strokePath(const Canvas2D::FlatPath& path);
     void drawText(const std::string& text, float x, float y, float maxWidth, bool stroke);
+    /// After drawing: a canvas without alpha keeps none, whatever the operator took away
+    void stayOpaque();
     void changed() { ++version_; }
 };
 

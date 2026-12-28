@@ -378,3 +378,16 @@ TEST_F(RegExpTest, SplitUsesTheSpeciesConstructorAndAStickyCopy) {
     EXPECT_EQ(run(R"(r = "a,b".split(",").join("|") + "abc".split("").join("|") + "ab".split().length + "ab".split("b", 0).length;)"),
               "a|ba|b|c10");
 }
+
+TEST_F(RegExpTest, LegacyStaticsDescribeTheLastMatch) {
+    EXPECT_EQ(run(R"(r = [RegExp.$1 === "", RegExp.lastMatch === "", RegExp.input === ""].join();)"), "true,true,true");
+    EXPECT_EQ(run(R"(/(b)(c)?(x)?/.test("abcd");
+                     r = [RegExp.$1, RegExp.$2, RegExp.$3 === "", RegExp.lastMatch, RegExp["$&"], RegExp.leftContext,
+                          RegExp["$'"], RegExp.input, RegExp["$+"] === ""].join();)"),
+              "b,c,true,bc,bc,a,d,abcd,true");
+    // A match that fails leaves them; String.prototype.match and a replace callback set them
+    EXPECT_EQ(run(R"(/(z)/.exec("abc"); r = RegExp.$1; "M10".match(/^([a-zA-Z])/); r += RegExp.$1;
+                     "k=v".replace(/(\w)=(\w)/, function() { r += RegExp.$2; });)"),
+              "bMv");
+    EXPECT_EQ(run(R"(RegExp.$1 = "no"; RegExp.input = "in"; r = RegExp.$1 + RegExp.$_ + Object.keys(RegExp).length;)"), "kin0");
+}

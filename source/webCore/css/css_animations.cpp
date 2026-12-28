@@ -7,10 +7,15 @@
 
 #include "css/css_animations.hpp"
 
+#include "browser/box_shadow.h"
+#include "browser/box_transform.h"
+#include "browser/clip_path.h"
 #include "browser/dom.hpp"
 #include "css/computed_style_values.hpp"
 #include "css/css_engine.hpp"
 #include "css/css_rule.hpp"
+#include "css/css_style_declaration.hpp"
+#include "css/custom_properties.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -157,6 +162,7 @@ std::string identityOf(const std::string& list) {
         std::string identity;
         if (name == "matrix") identity = "1, 0, 0, 1, 0, 0";
         else if (name == "matrix3d") identity = "1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1";
+        else if (name == "perspective") identity = "none";   // (a distance of 0 is the strongest one)
         else if (name == "rotate3d" && args.size() == 4) identity = args[0] + ", " + args[1] + ", " + args[2] + ", 0deg";
         else {
             for (size_t i = 0; i < args.size(); i++) {
@@ -171,6 +177,157 @@ std::string identityOf(const std::string& list) {
         pos = close + 1;
     }
     return out;
+}
+
+// The functions of a transform list, each as "name(arguments)"
+std::vector<std::string> transformFunctions(const std::string& list) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < list.size()) {
+        while (pos < list.size() && std::isspace((unsigned char)list[pos])) pos++;
+        size_t open = list.find('(', pos);
+        if (open == std::string::npos) break;
+        int depth = 1;
+        size_t close = open + 1;
+        for (; close < list.size() && depth > 0; close++) {
+            if (list[close] == '(') depth++;
+            else if (list[close] == ')') depth--;
+        }
+        if (depth != 0) break;
+        out.push_back(list.substr(pos, close - pos));
+        pos = close;
+    }
+    return out;
+}
+
+// translate, rotate and scale: the value that does nothing, with as many
+// parts as `other` ("10px 20px" -> "0px 0px", "45deg" -> "0deg", "2 3" -> "1 1")
+std::string individualIdentityOf(const std::string& property, const std::string& other) {
+    std::string out, token;
+    auto flush = [&] {
+        if (token.empty()) return;
+        Shape s = shapeOf(token);
+        std::string part = token;
+        if (property == "scale") part = "1";
+        else if (s.numbers.size() == 1 && s.text[0].empty()) part = "0" + s.text[1];
+        if (!out.empty()) out += ' ';
+        out += part;
+        token.clear();
+    };
+    for (char c : other) {
+        if (std::isspace((unsigned char)c)) flush();
+        else token += c;
+    }
+    flush();
+    return out;
+}
+
+// CSS Transforms 1 §12.1 "Interpolation of 2D matrices": each matrix as a
+// translation, a scale, an angle and what is left of its 2x2 part; those
+// are interpolated and put together again
+struct Decomposed {
+    double tx, ty, sx, sy, angle, m11, m12, m21, m22;
+};
+
+const double kPi = 3.14159265358979323846;
+
+Decomposed decompose(const ZepraBrowser::Affine& m) {
+    double a = m.a, b = m.b, c = m.c, d = m.d;
+    double sx = std::sqrt(a * a + b * b), sy = std::sqrt(c * c + d * d);
+    if (a * d - b * c < 0) {
+        if (a < d) sx = -sx;
+        else sy = -sy;
+    }
+    if (sx != 0) { a /= sx; b /= sx; }
+    if (sy != 0) { c /= sy; d /= sy; }
+    double angle = std::atan2(b, a);
+    if (angle != 0) {
+        double sn = -b, cs = a, m11 = a, m12 = b, m21 = c, m22 = d;
+        a = cs * m11 + sn * m21;
+        b = cs * m12 + sn * m22;
+        c = -sn * m11 + cs * m21;
+        d = -sn * m12 + cs * m22;
+    }
+    return {m.e, m.f, sx, sy, angle * 180.0 / kPi, a, b, c, d};
+}
+
+std::string interpolateMatrices(const ZepraBrowser::Affine& from, const ZepraBrowser::Affine& to, double t) {
+    Decomposed A = decompose(from), B = decompose(to);
+    if ((A.sx < 0 && B.sy < 0) || (A.sy < 0 && B.sx < 0)) {
+        A.sx = -A.sx;
+        A.sy = -A.sy;
+        A.angle += A.angle < 0 ? 180 : -180;
+    }
+    // Not the long way around
+    if (A.angle == 0) A.angle = 360;
+    if (B.angle == 0) B.angle = 360;
+    if (std::fabs(A.angle - B.angle) > 180) {
+        if (A.angle > B.angle) A.angle -= 360;
+        else B.angle -= 360;
+    }
+    auto mix = [t](double x, double y) { return x + (y - x) * t; };
+    double tx = mix(A.tx, B.tx), ty = mix(A.ty, B.ty), sx = mix(A.sx, B.sx), sy = mix(A.sy, B.sy);
+    double rad = mix(A.angle, B.angle) * kPi / 180.0, cs = std::cos(rad), sn = std::sin(rad);
+    double m11 = mix(A.m11, B.m11), m12 = mix(A.m12, B.m12), m21 = mix(A.m21, B.m21), m22 = mix(A.m22, B.m22);
+    double e = tx * m11 + ty * m21, f = tx * m12 + ty * m22;
+    double r11 = m11 * cs + m21 * sn, r12 = m12 * cs + m22 * sn;
+    double r21 = -m11 * sn + m21 * cs, r22 = -m12 * sn + m22 * cs;
+    return "matrix(" + number(r11 * sx) + ", " + number(r12 * sx) + ", " + number(r21 * sy) + ", " + number(r22 * sy) +
+           ", " + number(e) + ", " + number(f) + ")";
+}
+
+// linear(<stop>#) (CSS Easing 2 §2): the stops as (input, output) points.
+// A stop is an output with up to two input percentages; stops without one
+// are spread evenly between their neighbours; inputs never go backwards.
+bool linearStops(const std::vector<std::string>& args, std::vector<std::pair<double, double>>& points) {
+    struct Stop {
+        double out, in;
+        bool hasIn;
+    };
+    std::vector<Stop> stops;
+    for (const std::string& arg : args) {
+        std::vector<std::string> tokens;
+        std::string token;
+        for (char c : arg + " ") {
+            if (std::isspace((unsigned char)c)) {
+                if (!token.empty()) tokens.push_back(token);
+                token.clear();
+            } else {
+                token += c;
+            }
+        }
+        if (tokens.empty() || tokens.size() > 3) return false;
+        char* end = nullptr;
+        double out = std::strtod(tokens[0].c_str(), &end);
+        if (end == tokens[0].c_str() || *end) return false;
+        if (tokens.size() == 1) stops.push_back({out, 0, false});
+        for (size_t i = 1; i < tokens.size(); i++) {
+            double in = std::strtod(tokens[i].c_str(), &end);
+            if (end == tokens[i].c_str() || std::string(end) != "%") return false;
+            stops.push_back({out, in / 100.0, true});
+        }
+    }
+    if (stops.size() < 2) return false;
+    if (!stops.front().hasIn) stops.front() = {stops.front().out, 0, true};
+    if (!stops.back().hasIn) stops.back() = {stops.back().out, 1, true};
+    double largest = -INFINITY;
+    for (Stop& s : stops) {
+        if (s.hasIn) s.in = largest = std::max(s.in, largest);
+    }
+    for (size_t i = 1; i < stops.size();) {
+        if (stops[i].hasIn) {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (!stops[j].hasIn) j++;
+        double a = stops[i - 1].in, b = stops[j].in;
+        for (size_t k = i; k < j; k++) stops[k].in = a + (b - a) * (double)(k - i + 1) / (double)(j - i + 1);
+        i = j;
+    }
+    points.clear();
+    for (const Stop& s : stops) points.emplace_back(s.in, s.out);
+    return true;
 }
 
 }  // namespace
@@ -226,16 +383,60 @@ double cssEasing(const std::string& function, double t, bool before) {
         (void)jumpEnd;
         return current / jumps;
     }
-    if (name == "linear" && args.size() >= 2) {
-        // linear(): straight segments between the stops (equal spacing)
-        std::vector<double> ys;
-        for (const std::string& a : args) ys.push_back(std::strtod(a.c_str(), nullptr));
-        double x = std::clamp(t, 0.0, 1.0) * (ys.size() - 1);
-        size_t i = std::min((size_t)x, ys.size() - 2);
-        return ys[i] + (ys[i + 1] - ys[i]) * (x - i);
+    if (name == "linear") {
+        // linear(): straight segments between the stops; past the ends the
+        // first and last segments go on (CSS Easing 2 §2.2)
+        std::vector<std::pair<double, double>> points;
+        if (!linearStops(args, points)) return t;
+        size_t at = 0;
+        for (size_t i = 0; i < points.size(); i++) {
+            if (points[i].first <= t) at = i;
+        }
+        if (at == points.size() - 1) at--;
+        const auto& a = points[at];
+        const auto& b = points[at + 1];
+        if (a.first == b.first) return b.second;
+        return a.second + (t - a.first) / (b.first - a.first) * (b.second - a.second);
     }
     return t;
 }
+
+namespace {
+
+// Two transform lists with the same functions, perspective() among them. That
+// one goes by its matrix, whose only entry is -1/distance (CSS Transforms 2
+// §10): from none it starts infinitely far away. False when they differ.
+bool mixPerspectiveLists(const std::string& a, const std::string& b, double t, std::string& out) {
+    const std::vector<std::string> fa = transformFunctions(a), fb = transformFunctions(b);
+    if (fa.empty() || fa.size() != fb.size()) return false;
+    auto nameOf = [](const std::string& f) { return lower(trim(f.substr(0, f.find('(')))); };
+    auto nearness = [](const std::string& f, double& v) {
+        const size_t open = f.find('(');
+        const std::string distance = lower(trim(f.substr(open + 1, f.size() - open - 2)));
+        ZepraBrowser::TransformLength px;
+        v = 0;
+        if (distance == "none") return true;
+        if (!ZepraBrowser::parseTransformLength(distance, 16, px) || px.px < 0) return false;
+        v = 1.0 / std::max(1.0f, px.px);
+        return true;
+    };
+    for (size_t i = 0; i < fa.size(); i++) if (nameOf(fa[i]) != nameOf(fb[i])) return false;
+    out.clear();
+    for (size_t i = 0; i < fa.size(); i++) {
+        if (i) out += ' ';
+        if (nameOf(fa[i]) != "perspective") {
+            out += interpolateCssValue("transform", fa[i], fb[i], t);
+            continue;
+        }
+        double from = 0, to = 0;
+        if (!nearness(fa[i], from) || !nearness(fb[i], to)) return false;
+        const double mixed = from + (to - from) * t;
+        out += mixed > 1e-9 ? "perspective(" + number(1.0 / mixed) + "px)" : "perspective(none)";
+    }
+    return true;
+}
+
+}  // namespace
 
 std::string interpolateCssValue(const std::string& property, const std::string& from, const std::string& to, double t) {
     std::string a = trim(from), b = trim(to);
@@ -255,9 +456,43 @@ std::string interpolateCssValue(const std::string& property, const std::string& 
                       (int)channel(ca.b, cb.b), number(alpha).c_str());
         return buf;
     }
+    if (property == "box-shadow") {
+        std::vector<ZepraBrowser::BoxShadow> mixed;
+        if (ZepraBrowser::mixBoxShadows(ZepraBrowser::parseBoxShadow(a, 0), ZepraBrowser::parseBoxShadow(b, 0), t, mixed))
+            return ZepraBrowser::boxShadowText(mixed);
+        return t < 0.5 ? from : to;
+    }
+    if (property == "clip-path" || property == "-webkit-clip-path") ZepraBrowser::matchClipPaths(a, b);
+    // visibility: visible for the whole of the way when either end is
+    // (CSS Transitions 1 §7.1 "visibility")
+    if (property == "visibility" && (lower(a) == "visible" || lower(b) == "visible")) {
+        return t <= 0 ? a : t >= 1 ? b : "visible";
+    }
     if (isTransformProperty(property)) {
         if (lower(a) == "none" && lower(b) != "none") a = identityOf(b);
         else if (lower(b) == "none" && lower(a) != "none") b = identityOf(a);
+        else {
+            // A list that is the start of the other one is padded with the
+            // identities of the functions it lacks (CSS Transforms 1 §10)
+            std::vector<std::string> fa = transformFunctions(a), fb = transformFunctions(b);
+            const auto& shorter = fa.size() < fb.size() ? fa : fb;
+            const auto& longer = fa.size() < fb.size() ? fb : fa;
+            bool prefix = !shorter.empty() && shorter.size() != longer.size();
+            auto nameOf = [](const std::string& f) { return lower(trim(f.substr(0, f.find('(')))); };
+            for (size_t i = 0; prefix && i < shorter.size(); i++) prefix = nameOf(shorter[i]) == nameOf(longer[i]);
+            if (prefix) {
+                std::string rest;
+                for (size_t i = shorter.size(); i < longer.size(); i++) rest += (rest.empty() ? "" : " ") + longer[i];
+                (fa.size() < fb.size() ? a : b) += " " + identityOf(rest);
+            }
+        }
+        if (a.find("erspective(") != std::string::npos) {
+            std::string mixed;
+            if (mixPerspectiveLists(a, b, t, mixed)) return mixed;
+        }
+    } else if (property == "translate" || property == "rotate" || property == "scale") {
+        if (lower(a) == "none" && lower(b) != "none") a = individualIdentityOf(property, b);
+        else if (lower(b) == "none" && lower(a) != "none") b = individualIdentityOf(property, a);
     }
     Shape sa = shapeOf(a), sb = shapeOf(b);
     // A bare 0 is a length of the other side's unit: translateX(0) and
@@ -279,7 +514,14 @@ std::string interpolateCssValue(const std::string& property, const std::string& 
         if (lower(trim(sa.text[i])) != lower(trim(sb.text[i]))) same = false;
     }
     if (!same) {
-        // A bare 0 against a length: 0 takes the other side's unit
+        // Transform lists that do not match function for function go by
+        // their matrices (percentages count as 0 here: the box is not known)
+        if (isTransformProperty(property)) {
+            ZepraBrowser::Affine ma, mb;
+            if (ZepraBrowser::parseTransformList(a, 0, 0, 16, ma) && ZepraBrowser::parseTransformList(b, 0, 0, 16, mb)) {
+                return interpolateMatrices(ma, mb, t);
+            }
+        }
         return t < 0.5 ? from : to;
     }
     std::string out;
@@ -322,6 +564,11 @@ const DOMElement* parentElementOf(const DOMElement* element) {
 std::map<std::string, std::string> valuesOf(const CSSComputedStyle& style) {
     std::map<std::string, std::string> out;
     for (auto& [name, value] : computedStyleProperties(style)) out.emplace(name, value);
+    // transform as the list of functions it computes to, not the matrix
+    // getComputedStyle resolves it to: a list interpolates function by
+    // function (a rotation turns, percentages stay percentages), and a
+    // matrix has lost both (CSS Transforms 1 §10)
+    out["transform"] = trim(style.transform).empty() ? "none" : style.transform;
     return out;
 }
 
@@ -344,12 +591,13 @@ const std::vector<std::string>& longhandsOf(const std::string& name) {
 // Properties CSS transitions animate (discrete ones such as display do not
 // transition by default, CSS Transitions 2 §3)
 bool transitionable(const std::string& name, const std::string& a, const std::string& b) {
-    if (name == "display" || name == "position" || name == "visibility" || name == "font-family" ||
+    if (name == "visibility") return lower(trim(a)) == "visible" || lower(trim(b)) == "visible";
+    if (name == "display" || name == "position" || name == "font-family" ||
         name == "content" || name == "cursor" || name == "pointer-events" || name == "white-space" ||
         name == "float" || name == "overflow-x" || name == "overflow-y" || name == "box-sizing" ||
         name.rfind("--", 0) == 0 || name.find("style") != std::string::npos)
         return false;
-    if (isColorProperty(name) || name == "transform") return true;
+    if (isColorProperty(name) || name == "transform" || name == "box-shadow") return true;
     return !shapeOf(a).numbers.empty() && !shapeOf(b).numbers.empty();
 }
 
@@ -358,14 +606,18 @@ bool transitionable(const std::string& name, const std::string& a, const std::st
 void CSSAnimationController::clear() {
     states_.clear();
     events_.clear();
+    given_.clear();
+    finished_.clear();
     document_ = nullptr;
 }
 
 bool CSSAnimationController::active() const {
     for (const auto& [element, state] : states_) {
-        if (!state.transitions.empty()) return true;
+        for (const Transition& t : state.transitions) {
+            if (!t.paused && t.rate != 0) return true;
+        }
         for (const Animation& a : state.animations) {
-            if (!a.paused && a.phase != 2) return true;
+            if (!a.paused && a.phase != 2 && a.rate != 0) return true;
         }
     }
     return false;
@@ -384,8 +636,21 @@ bool CSSAnimationController::nextEvent(CSSAnimationEvent& event) {
     return true;
 }
 
+// A box-shadow with its colours and lengths resolved on the element whose
+// computed values are `base`; empty when it is not a list of shadows
+static std::string computedShadow(const std::string& value, const std::map<std::string, std::string>& base) {
+    auto color = base.find("color"), size = base.find("font-size");
+    CSSColor own;
+    if (color != base.end()) CSSColor::tryParse(color->second, own);
+    const float fontSize = size != base.end() ? std::strtof(size->second.c_str(), nullptr) : 16.0f;
+    const uint32_t current = ((uint32_t)own.r << 16) | ((uint32_t)own.g << 8) | own.b;
+    const auto shadows = ZepraBrowser::parseBoxShadow(value, current, fontSize);
+    return shadows.empty() ? std::string() : ZepraBrowser::boxShadowText(shadows);
+}
+
 std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesFor(
-    const std::string& name, const std::map<std::string, std::string>& base, StyleResolver& resolver) const {
+    const std::string& name, const std::map<std::string, std::string>& base, const CustomPropertyMap* variables,
+    StyleResolver& resolver) const {
     std::vector<Keyframe> frames;
     const CSSKeyframesRule* rule = resolver.keyframesRule(name);
     CSSRuleList* list = rule ? rule->cssRules() : nullptr;
@@ -407,7 +672,22 @@ std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesF
                     it->easing = decl.getPropertyValue(prop);
                     continue;
                 }
-                it->values[prop] = decl.getPropertyValue(prop);
+                std::string value = decl.getPropertyValue(prop);
+                // var() is of the element's custom properties; a value it
+                // leaves invalid is no value (CSS Variables 1 §3)
+                if (containsVarFunction(value)) {
+                    static const CustomPropertyMap kNone;
+                    std::string substituted;
+                    if (!substituteVarFunctions(value, variables ? *variables : kNone, substituted)) continue;
+                    value = std::move(substituted);
+                }
+                // Shadows interpolate as computed: colours (currentcolor is
+                // the element's) and lengths (em) resolved
+                if (prop == "box-shadow") {
+                    const std::string resolved = computedShadow(value, base);
+                    if (!resolved.empty()) value = resolved;
+                }
+                it->values[prop] = value;
                 properties.insert(prop);
             }
         }
@@ -461,7 +741,10 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             auto old = std::find_if(state.animations.begin(), state.animations.end(),
                                     [&](const Animation& x) { return x.name == name; });
             if (old != state.animations.end()) a = *old;
-            else a.startMs = nowMs;
+            else {
+                a.startMs = nowMs;
+                a.id = ++lastId_;
+            }
             a.name = name;
             a.durationMs = std::max(0.0, cssTimeMs(at(durations, i, "0s")));
             a.delayMs = cssTimeMs(at(delays, i, "0s"));
@@ -471,11 +754,24 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             a.fill = lower(at(fills, i, "none"));
             a.easing = at(easings, i, "ease");
             bool paused = lower(at(states, i, "running")) == "paused";
-            if (paused && !a.paused) a.pausedAtMs = nowMs;
-            if (!paused && a.paused) a.startMs += nowMs - a.pausedAtMs;  // resumes where it stopped
-            a.paused = paused;
-            a.keyframes = keyframesFor(name, base, resolver);
+            // (what a script paused or played stays so until the property changes)
+            if (paused != a.stylePaused) {
+                if (paused && !a.paused) a.pausedAtMs = nowMs;
+                if (!paused && a.paused) a.startMs += nowMs - a.pausedAtMs;  // resumes where it stopped
+                a.paused = a.stylePaused = paused;
+            }
+            a.keyframes = keyframesFor(name, base, baseStyle.customProperties.get(), resolver);
             next.push_back(std::move(a));
+        }
+        // An animation that is no longer named, before its end: animationcancel
+        // (CSS Animations 2 §4.2), with the time it had been active
+        for (const Animation& old : state.animations) {
+            if (old.phase == 2 || old.phase < 0) continue;
+            bool kept = std::any_of(next.begin(), next.end(), [&](const Animation& x) { return x.name == old.name; });
+            if (kept) continue;
+            double local = old.currentMs(nowMs) - old.delayMs;
+            double active = old.durationMs <= 0 || old.iterations == 0 ? 0 : old.durationMs * old.iterations;
+            events_.push_back({element, "animationcancel", old.name, std::max(0.0, std::min(local, active)) / 1000.0});
         }
         state.animations = std::move(next);
         state.animationKey = key;
@@ -489,7 +785,7 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
     auto tDurations = commaList(style.transitionDuration), tDelays = commaList(style.transitionDelay);
     auto tEasings = commaList(style.transitionTimingFunction);
     for (size_t i = 0; i < properties.size(); i++) {
-        std::string p = lower(properties[i]);
+        std::string p = standardPropertyName(lower(properties[i]));
         if (p == "all") {
             for (const auto& [name, value] : base) {
                 watched.insert(name);
@@ -505,7 +801,15 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             indexOf[p] = i;
         }
     }
-    // Transitions of properties no longer transitioned are cancelled (§3)
+    // Transitions of properties no longer transitioned are cancelled (§3):
+    // transitioncancel, with the time since the delay ended (§6.1)
+    auto cancelled = [&](const Transition& t) {
+        events_.push_back({element, "transitioncancel", t.property,
+                           std::max(0.0, std::min(t.currentMs(nowMs) - t.delayMs, t.durationMs)) / 1000.0});
+    };
+    for (const Transition& t : state.transitions) {
+        if (!watched.count(t.property)) cancelled(t);
+    }
     state.transitions.erase(std::remove_if(state.transitions.begin(), state.transitions.end(),
                                            [&](const Transition& t) { return !watched.count(t.property); }),
                             state.transitions.end());
@@ -527,10 +831,13 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             // From the running transition's current value
             auto applied = state.applied.find(name);
             if (applied != state.applied.end()) from = applied->second;
+            // The one it interrupts is cancelled
+            cancelled(*running);
             state.transitions.erase(running);
         }
         if (duration + delay <= 0 || !transitionable(name, from, now->second)) continue;
         Transition t;
+        t.id = ++lastId_;
         t.property = name;
         t.from = from;
         t.to = now->second;
@@ -609,11 +916,13 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
     std::map<std::string, std::string> values;
     // Animations, later names over earlier ones (§4.2)
     for (Animation& a : state.animations) {
-        double now = a.paused ? a.pausedAtMs : nowMs;
-        double local = now - a.startMs - a.delayMs;
+        if (a.cancelled) continue;
+        double local = a.currentMs(nowMs) - a.delayMs;
         double active = a.durationMs * a.iterations;
         if (a.durationMs <= 0 || a.iterations == 0) active = 0;
         int phase = local < 0 ? 0 : (std::isfinite(active) && local >= active) ? 2 : 1;
+        // Played backwards it ends at its beginning
+        const bool backAtStart = a.rate < 0 && local + a.delayMs <= 0;
         // Iteration progress (Web Animations 1 §4.8)
         double overall = 0;
         if (phase == 0) overall = 0;
@@ -633,7 +942,11 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
         // Events (§4.6): start on leaving the before phase, iteration on a
         // new iteration while active, end on reaching the after phase
         double elapsed = std::max(0.0, std::min(local, std::isfinite(active) ? active : local)) / 1000.0;
-        if (phase != a.phase) {
+        if (backAtStart) {
+            if (a.phase != 2) events_.push_back({element, "animationend", a.name, 0});
+            a.phase = 2;
+            phase = 0;
+        } else if (phase != a.phase) {
             if ((a.phase <= 0) && phase >= 1) events_.push_back({element, "animationstart", a.name, 0});
             if (phase == 2) events_.push_back({element, "animationend", a.name, elapsed});
             a.phase = phase;
@@ -646,30 +959,41 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
         bool applies = phase == 1 || (phase == 0 && (a.fill == "backwards" || a.fill == "both")) ||
                        (phase == 2 && (a.fill == "forwards" || a.fill == "both"));
         if (!applies || a.keyframes.empty()) continue;
-        // The keyframes around the progress, eased between them by the
-        // first one's timing function (§3.9.1)
-        size_t k = 0;
-        while (k + 2 < a.keyframes.size() && a.keyframes[k + 1].offset <= directed) k++;
-        const Keyframe& from = a.keyframes[k];
-        const Keyframe& to = a.keyframes[std::min(k + 1, a.keyframes.size() - 1)];
-        double span = to.offset - from.offset;
-        double local01 = span > 0 ? (directed - from.offset) / span : 1.0;
-        double eased = cssEasing(from.easing.empty() ? a.easing : from.easing, local01, !forward);
-        for (const auto& [prop, fromValue] : from.values) {
-            auto toValue = to.values.find(prop);
-            values[prop] = toValue == to.values.end() ? fromValue
-                                                      : interpolateCssValue(prop, fromValue, toValue->second, eased);
+        // Each property goes between the keyframes around the progress that
+        // name it, eased by the first one's timing function (§3.9.1); the
+        // first and the last keyframe have a value for every property
+        for (const auto& first : a.keyframes.front().values) {
+            const std::string& prop = first.first;
+            const Keyframe* from = &a.keyframes.front();
+            const Keyframe* to = nullptr;
+            for (size_t k = 1; k < a.keyframes.size(); k++) {
+                const Keyframe& frame = a.keyframes[k];
+                if (!frame.values.count(prop)) continue;
+                to = &frame;
+                if (frame.offset > directed || k + 1 == a.keyframes.size()) break;
+                from = &frame;
+            }
+            const std::string& fromValue = from->values.at(prop);
+            if (!to || to == from) {
+                values[prop] = fromValue;
+                continue;
+            }
+            const double span = to->offset - from->offset;
+            const double local01 = span > 0 ? (directed - from->offset) / span : 1.0;
+            const double eased = cssEasing(from->easing.empty() ? a.easing : from->easing, local01, !forward);
+            values[prop] = interpolateCssValue(prop, fromValue, to->values.at(prop), eased);
         }
     }
     // Transitions over animations (CSS Cascade 5 §6.2)
     for (auto it = state.transitions.begin(); it != state.transitions.end();) {
         Transition& t = *it;
-        double local = nowMs - t.startMs - t.delayMs;
+        double local = t.currentMs(nowMs) - t.delayMs;
         if (local >= 0 && !t.started) {
             t.started = true;
             events_.push_back({element, "transitionstart", t.property, 0});
         }
-        if (local >= t.durationMs) {
+        if (t.rate < 0 ? local + t.delayMs <= 0 : local >= t.durationMs) {
+            if (given_.erase(t.id)) finished_.insert(t.id);
             events_.push_back({element, "transitionend", t.property, t.durationMs / 1000.0});
             it = state.transitions.erase(it);
             continue;
@@ -697,6 +1021,175 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
     }
     if (!css.empty()) css.pop_back();
     element->setCssAnimationStyle(css, paintOnly);
+}
+
+CSSAnimationInfo CSSAnimationController::infoOf(DOMElement* element, const Animation& a, double nowMs, bool keyframes) {
+    CSSAnimationInfo info;
+    info.id = a.id;
+    info.element = element;
+    info.name = a.name;
+    info.rate = a.rate;
+    info.paused = a.paused;
+    info.durationMs = a.durationMs;
+    info.delayMs = a.delayMs;
+    info.iterations = a.iterations;
+    info.direction = a.direction;
+    info.fill = a.fill;
+    info.easing = a.easing;
+    const double end = std::max(0.0, a.delayMs + (a.durationMs <= 0 || a.iterations == 0 ? 0 : a.durationMs * a.iterations));
+    info.currentMs = a.currentMs(nowMs);
+    info.ended = a.rate < 0 ? info.currentMs <= 0 : info.currentMs >= end;
+    if (info.ended && !a.paused) info.currentMs = a.rate < 0 ? 0 : end;
+    if (keyframes) {
+        for (const Keyframe& k : a.keyframes) info.keyframes.push_back({k.offset, k.easing.empty() ? a.easing : k.easing, k.values});
+    }
+    return info;
+}
+
+CSSAnimationInfo CSSAnimationController::infoOf(DOMElement* element, const Transition& t, double nowMs, bool keyframes) {
+    CSSAnimationInfo info;
+    info.id = t.id;
+    info.element = element;
+    info.transition = true;
+    info.name = t.property;
+    info.rate = t.rate;
+    info.paused = t.paused;
+    info.durationMs = t.durationMs;
+    info.delayMs = t.delayMs;
+    info.fill = "backwards";
+    info.easing = t.easing;
+    const double end = std::max(0.0, t.delayMs + t.durationMs);
+    info.currentMs = t.currentMs(nowMs);
+    info.ended = t.rate < 0 ? info.currentMs <= 0 : info.currentMs >= end;
+    if (info.ended && !t.paused) info.currentMs = t.rate < 0 ? 0 : end;
+    if (keyframes) info.keyframes = {{0.0, "linear", {{t.property, t.from}}}, {1.0, "linear", {{t.property, t.to}}}};
+    return info;
+}
+
+std::vector<CSSAnimationInfo> CSSAnimationController::animations(const DOMNode* root, bool subtree, double nowMs) {
+    std::vector<CSSAnimationInfo> transitions, animations;
+    if (!root || states_.empty()) return transitions;
+    const auto add = [&](DOMElement* element) {
+        auto found = states_.find(element);
+        if (found == states_.end()) return;
+        const ElementState& state = found->second;
+        // Transitions: by when they started, then by property (CSS Transitions 2 §2.1)
+        std::vector<const Transition*> order;
+        for (const Transition& t : state.transitions) order.push_back(&t);
+        std::sort(order.begin(), order.end(), [](const Transition* a, const Transition* b) {
+            return a->startMs != b->startMs ? a->startMs < b->startMs : a->property < b->property;
+        });
+        for (const Transition* t : order) {
+            given_.insert(t->id);
+            transitions.push_back(infoOf(element, *t, nowMs, true));
+        }
+        for (const Animation& a : state.animations) {
+            if (a.cancelled) continue;
+            CSSAnimationInfo info = infoOf(element, a, nowMs, true);
+            // One at its end counts while it fills
+            const char* fills = a.rate < 0 ? "backwards" : "forwards";
+            if (info.ended && a.fill != fills && a.fill != "both") continue;
+            animations.push_back(std::move(info));
+        }
+    };
+    std::vector<const DOMNode*> stack{root};
+    while (!stack.empty()) {
+        const DOMNode* node = stack.back();
+        stack.pop_back();
+        if (node->nodeType() == NodeType::Element) {
+            auto* element = static_cast<DOMElement*>(const_cast<DOMNode*>(node));
+            add(element);
+            if (subtree && element->shadowRoot()) stack.push_back(element->shadowRoot());
+        }
+        if (!subtree) break;
+        const auto& children = node->childNodes();
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            if ((*it)->nodeType() == NodeType::Element) stack.push_back(it->get());
+        }
+    }
+    transitions.insert(transitions.end(), std::make_move_iterator(animations.begin()), std::make_move_iterator(animations.end()));
+    return transitions;
+}
+
+bool CSSAnimationController::read(uint64_t id, double nowMs, CSSAnimationInfo& out) const {
+    for (const auto& [element, state] : states_) {
+        for (const Transition& t : state.transitions) {
+            if (t.id != id) continue;
+            out = infoOf(element, t, nowMs, false);
+            return true;
+        }
+        for (const Animation& a : state.animations) {
+            if (a.id != id || a.cancelled) continue;
+            out = infoOf(element, a, nowMs, false);
+            return true;
+        }
+    }
+    return false;
+}
+
+void CSSAnimationController::control(uint64_t id, Control what, double value, double nowMs) {
+    const auto apply = [&](Clock& clock, double endMs) {
+        const double at = clock.currentMs(nowMs);
+        switch (what) {
+        case Control::Pause:
+            if (!clock.paused) clock.pausedAtMs = nowMs;
+            clock.paused = true;
+            break;
+        case Control::Play:
+            if (clock.paused) clock.startMs += nowMs - clock.pausedAtMs;
+            clock.paused = false;
+            // From the other end when it is at (or past) its end
+            if (clock.rate > 0 && (at < 0 || at >= endMs)) clock.seek(0, nowMs);
+            else if (clock.rate < 0 && (at <= 0 || at > endMs) && std::isfinite(endMs)) clock.seek(endMs, nowMs);
+            break;
+        case Control::Finish:
+            if (clock.paused) clock.startMs += nowMs - clock.pausedAtMs;
+            clock.paused = false;
+            if (clock.rate >= 0 && !std::isfinite(endMs)) break;
+            clock.seek(clock.rate < 0 ? 0 : endMs, nowMs);
+            break;
+        case Control::Seek:
+            clock.seek(value, nowMs);
+            break;
+        case Control::Rate:
+            clock.rate = value;
+            clock.seek(at, nowMs);
+            break;
+        case Control::Cancel:
+            break;
+        }
+    };
+    for (auto& [element, state] : states_) {
+        for (auto it = state.transitions.begin(); it != state.transitions.end(); ++it) {
+            if (it->id != id) continue;
+            if (what == Control::Cancel) {
+                const double active = std::max(0.0, std::min(it->currentMs(nowMs) - it->delayMs, it->durationMs));
+                events_.push_back({element, "transitioncancel", it->property, active / 1000.0});
+                state.transitions.erase(it);
+            } else {
+                apply(*it, std::max(0.0, it->delayMs + it->durationMs));
+            }
+            sample(element, state, nowMs);
+            return;
+        }
+        for (Animation& a : state.animations) {
+            if (a.id != id || a.cancelled) continue;
+            const double active = a.durationMs <= 0 || a.iterations == 0 ? 0 : a.durationMs * a.iterations;
+            if (what == Control::Cancel) {
+                if (a.phase == 0 || a.phase == 1) {
+                    const double local = std::max(0.0, std::min(a.currentMs(nowMs) - a.delayMs, active));
+                    events_.push_back({element, "animationcancel", a.name, local / 1000.0});
+                }
+                a.cancelled = true;
+                a.phase = 2;
+            } else {
+                apply(a, std::max(0.0, a.delayMs + active));
+                if (what != Control::Pause && a.phase == 2) a.phase = 0;   // it may run again
+            }
+            sample(element, state, nowMs);
+            return;
+        }
+    }
 }
 
 void CSSAnimationController::tick(double nowMs) {

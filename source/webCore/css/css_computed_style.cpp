@@ -6,6 +6,7 @@
  */
 
 #include "css/css_computed_style.hpp"
+#include "css/css_color_spaces.hpp"
 #include "css/media_query.hpp"
 #include <cctype>
 #include <cstdlib>
@@ -173,9 +174,12 @@ CSSComputedStyle::CSSComputedStyle() = default;
 CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     CSSComputedStyle style;
     style.color = parent.color;
+    style.colorFromScheme = parent.colorFromScheme;
+    style.colorScheme = parent.colorScheme;
     style.fontFamily = parent.fontFamily;
     style.fontSize = parent.fontSize;
     style.fontWeight = parent.fontWeight;
+    style.fontAxes = parent.fontAxes;
     style.fontStyle = parent.fontStyle;
     style.lineHeight = parent.lineHeight;
     style.lineHeightNormal = parent.lineHeightNormal;
@@ -201,6 +205,7 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.cursor = parent.cursor;
     style.pointerEvents = parent.pointerEvents;
     style.fill = parent.fill;
+    style.svgPaint = parent.svgPaint;
     style.borderSpacingH = parent.borderSpacingH;
     style.borderSpacingV = parent.borderSpacingV;
     style.borderCollapse = parent.borderCollapse;
@@ -337,6 +342,43 @@ bool lengthUnit(const std::string& u, CSSLength::Unit& out) {
     return true;
 }
 
+ZeroAdvanceSource s_zeroAdvance = nullptr;
+
+// The units that take more than the font size and the viewport, in px of the
+// context, and Q: `scale` of `out` each. False for any other unit.
+bool contextUnit(const std::string& u, const CSSLengthContext& ctx, CSSLength::Unit& out, double& scale) {
+    using Unit = CSSLength::Unit;
+    if (u.empty() || u == "px" || u == "%" || u == "em" || u == "rem" || u == "vw" || u == "vh") return false;
+    out = Unit::Px;
+    if (u == "ch") {
+        if (!s_zeroAdvance || !ctx.fontFamily) return false;
+        scale = s_zeroAdvance(*ctx.fontFamily, ctx.fontSize, ctx.fontWeight, ctx.italic);
+        return scale > 0;
+    }
+    if (u == "lh") { scale = ctx.lineHeight > 0 ? ctx.lineHeight : 1.2 * ctx.fontSize; return true; }
+    if (u == "rlh") { scale = ctx.rootLineHeight > 0 ? ctx.rootLineHeight : 1.2 * ctx.rootFontSize; return true; }
+    if (u == "q") { scale = 96.0 / 101.6; return true; }
+    // Without font metrics: the cap height, and the width of an ideograph
+    if (u == "cap") { out = Unit::Em; scale = 0.7; return true; }
+    if (u == "ic") { out = Unit::Em; scale = 1; return true; }
+    if (u == "rcap") { out = Unit::Rem; scale = 0.7; return true; }
+    if (u == "ric") { out = Unit::Rem; scale = 1; return true; }
+    if (u == "rex" || u == "rch") { out = Unit::Rem; scale = 0.5; return true; }
+    if (u.compare(0, 2, "cq") != 0) return false;
+    noteContainerUnitUse();
+    const bool width = ctx.containerWidth >= 0, height = ctx.containerHeight >= 0;
+    if (!width && !height) return false;   // the viewport's units
+    // An axis no container has is the small viewport's
+    const double w = (width ? ctx.containerWidth : ctx.viewportWidth) / 100.0;
+    const double h = (height ? ctx.containerHeight : ctx.viewportHeight) / 100.0;
+    if (u == "cqw" || u == "cqi") scale = w;
+    else if (u == "cqh" || u == "cqb") scale = h;
+    else if (u == "cqmin") scale = std::min(w, h);
+    else if (u == "cqmax") scale = std::max(w, h);
+    else return false;
+    return true;
+}
+
 std::string lowerAscii(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -345,7 +387,7 @@ std::string lowerAscii(std::string s) {
 // A number followed by a unit, or false for no number. Uses strtof, so
 // "3.40282e38px" and "1e99px" read (the latter as the largest length) where
 // std::stof threw. An unknown suffix is taken as px, as before.
-bool readDimension(const std::string& s, float& value, CSSLength::Unit& unit) {
+bool readDimension(const std::string& s, const CSSLengthContext& ctx, float& value, CSSLength::Unit& unit) {
     // A digit, sign or point first: strtof would also read "inf" and "nan"
     if (s.empty() || !(std::isdigit(static_cast<unsigned char>(s[0])) || s[0] == '.' || s[0] == '-' || s[0] == '+')) {
         return false;
@@ -354,7 +396,9 @@ bool readDimension(const std::string& s, float& value, CSSLength::Unit& unit) {
     char* end = nullptr;
     value = std::strtof(begin, &end);  // out of range: +-infinity, clamped below
     if (end == begin) return false;
-    if (!lengthUnit(lowerAscii(s.substr(static_cast<size_t>(end - begin))), unit)) unit = CSSLength::Unit::Px;
+    const std::string suffix = lowerAscii(s.substr(static_cast<size_t>(end - begin)));
+    if (double scale; contextUnit(suffix, ctx, unit, scale)) value = static_cast<float>(value * scale);
+    else if (!lengthUnit(suffix, unit)) unit = CSSLength::Unit::Px;
     value = clampLength(value);
     return true;
 }
@@ -459,6 +503,11 @@ private:
             ws();
             char op = peek();
             if (op != '+' && op != '-') return true;
+            // White space is required on both sides (CSS Values 4 §10.8):
+            // "1px +2px" is two values
+            if (i_ == 0 || !std::isspace(static_cast<unsigned char>(s_[i_ - 1])) || i_ + 1 >= s_.size() ||
+                !std::isspace(static_cast<unsigned char>(s_[i_ + 1])))
+                return false;
             i_++;
             Term rhs;
             if (!product(rhs)) return false;
@@ -522,6 +571,9 @@ private:
         } else if (double perUnit; angleSuffix(suffix, perUnit)) {
             out.hasNumber = true;
             out.number = v * perUnit;
+        } else if (double scale; contextUnit(suffix, ctx_, out.unit, scale)) {
+            out.hasLength = true;
+            out.length = v * scale;
         } else if (lengthUnit(suffix, out.unit) && out.unit != CSSLength::Unit::Fr) {
             out.hasLength = true;
             out.length = v;
@@ -661,9 +713,14 @@ private:
                 strategy.clear();
             }
         }
+        bool open[3] = {false, false, false};   // clamp()'s bounds may be none
         for (;;) {
             Term t;
-            if (!sum(t)) return false;
+            ws();
+            if (name == "clamp" && args.size() < 3 && args.size() != 1 && lowerAscii(s_.substr(i_, 4)) == "none") {
+                i_ += 4;
+                open[args.size()] = true;
+            } else if (!sum(t)) return false;
             args.push_back(t);
             ws();
             if (peek() == ',') { i_++; continue; }
@@ -684,8 +741,9 @@ private:
             Term low = args[0], high = args[2];
             // max(MIN, min(VAL, MAX))
             std::vector<Term> inner = {args[1], high};
-            Term mid;
-            if (!pick(inner, -1, mid)) return false;
+            Term mid = args[1];
+            if (!open[2] && !pick(inner, -1, mid)) return false;
+            if (open[0]) { out = mid; return true; }
             std::vector<Term> outer = {low, mid};
             return pick(outer, 1, out);
         }
@@ -794,6 +852,8 @@ bool evaluateCSSMath(const std::string& value, const CSSLengthContext& ctx, CSSM
     return true;
 }
 
+void setZeroAdvanceSource(ZeroAdvanceSource source) { s_zeroAdvance = source; }
+
 CSSLength CSSLength::parse(const std::string& str, const CSSLengthContext& ctx) {
     if (str.empty() || str == "auto") return auto_();
 
@@ -806,7 +866,7 @@ CSSLength CSSLength::parse(const std::string& str, const CSSLengthContext& ctx) 
 
     float val;
     Unit unit;
-    if (readDimension(str, val, unit)) return {val, unit};
+    if (readDimension(str, ctx, val, unit)) return {val, unit};
     std::string keyword = lowerAscii(str);
     if (keyword.compare(0, 5, "-moz-") == 0) keyword.erase(0, 5);
     else if (keyword.compare(0, 8, "-webkit-") == 0) keyword.erase(0, 8);
@@ -834,6 +894,8 @@ static bool parseColorFunction(const std::string& text, CSSColor& out) {
     std::string inner = text.substr(open + 1, text.size() - open - 2);
 
     if (name == "light-dark") {
+        // (one call deeper for each one inside another)
+        if (std::count(inner.begin(), inner.end(), '(') > 64) return false;
         auto args = splitArguments(inner);
         if (args.size() != 2) return false;
         out = CSSColor::parse(args[0]);
@@ -1259,6 +1321,13 @@ bool CSSColor::tryParse(const std::string& str, CSSColor& out) {
         out = it->second;
         return true;
     }
+    // color-mix(), relative colours, math in the channels and the wide-gamut
+    // spaces are computed in floating point (css_color_spaces.cpp)
+    switch (parseColorLevel5(text, out)) {
+        case ColorLevel5::Ok: return true;
+        case ColorLevel5::Invalid: return false;
+        case ColorLevel5::NotThisForm: break;
+    }
     if (text.rfind("color-mix(", 0) == 0) return parseColorMix(text, out);
     if (parseColorFunction(text, out)) return true;
     // Math in the channels: read by the lenient path in parse()
@@ -1279,6 +1348,7 @@ CSSColor CSSColor::parse(const std::string& str) {
         std::string lower = trimmed(str);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
         CSSColor color;
+        if (lower.find('(') != std::string::npos && parseColorLevel5(lower, color) == ColorLevel5::Ok) return color;
         if (lower.find('(') != std::string::npos && lower.rfind("color-mix(", 0) != 0 &&
             parseColorFunction(lower, color)) {
             return color;

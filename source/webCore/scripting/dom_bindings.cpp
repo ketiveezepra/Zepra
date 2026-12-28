@@ -5,6 +5,7 @@
  * @brief Live DOM wrappers and DOM events for page scripts (see dom_bindings.hpp)
  */
 
+#include "browser/svg_text.hpp"
 #include "browser/box_transform.h"
 #include <typeinfo>
 #include <cstdlib>
@@ -15,11 +16,14 @@
 #include "scripting/custom_elements.hpp"
 #include "scripting/mutation_observer.hpp"
 #include "scripting/page_url.hpp"
+#include "css/css_value_text.hpp"
 #include "css/computed_style_values.hpp"
+#include "css/css_animations.hpp"
 #include "css/css_engine.hpp"
 #include "css/css_style_declaration.hpp"
 #include "css/css_supports.hpp"
 #include "html/html_parser.hpp"
+#include "html/responsive_image.hpp"
 #include "networking/cookie_manager.hpp"
 
 #include "runtime/objects/well_known_symbols.hpp"
@@ -96,7 +100,10 @@ public:
 class NodeWrapper final : public EventTargetObject, public NodeBinding {
 public:
     explicit NodeWrapper(DOMNode* n) : node(n) {}
-    void nodeDestroyed() override { node = nullptr; }
+    void nodeDestroyed() override {
+        if (bindings && bindings->canvases_) bindings->canvases_->forget(node);
+        node = nullptr;
+    }
 
     /// Found dead by a collection. Its node forgets it at once, since its
     /// destructor may run later and the node must not hand it out meanwhile.
@@ -104,6 +111,7 @@ public:
     /// removed trees once no layout box points into it
     void unbind() {
         if (node) node->setBinding(nullptr);
+        if (node && bindings && bindings->canvases_) bindings->canvases_->forget(node);
         node = nullptr;
         if (owned && bindings) bindings->graveyard_.push_back(std::move(owned));
         bindings = nullptr;
@@ -119,10 +127,21 @@ public:
     Object* dataset = nullptr;
     /// on* attribute source and the function compiled from it
     std::unordered_map<std::string, std::pair<std::string, Value>> inlineHandlers;
+    std::vector<const Zepra::Runtime::GCCell*> kept;   // keepWithNode()
     /// <img> loads a script asked for: none yet, loading, loaded or broken
     enum class ImageState { None, Loading, Loaded, Broken } imageState = ImageState::None;
     uint64_t imageRequest = 0;
+    bool imageQuiet = false;       // its load event is over already, as far as the page can tell
+    bool pageImage = false;        // came with the page's HTML: window's load event waits for it
     int naturalWidth = 0, naturalHeight = 0;
+    std::string imageFile;                             // until the image is decoded
+    std::shared_ptr<const ImagePixels> imagePixels;    // for canvases, once one asked
+
+    /// form[0], select[0] (their controls and options), form.email (the
+    /// control of that id or name; what every form has goes first)
+    using Object::get;
+    Value get(uint32_t index) const override;
+    bool namedProperty(const std::string& name, Value& out) const override;
 
     /// The wrapper that keeps the tree `n` is in (its root's wrapper owns
     /// it), or null when something else keeps it (a document, the graveyard)
@@ -142,6 +161,7 @@ public:
         tracer.cell(classList);
         for (const auto& [_, list] : tokenLists) tracer.cell(list);
         tracer.cell(dataset);
+        tracer.cells(kept);
         for (const auto& [_, handler] : inlineHandlers) tracer.value(handler.second);
         if (node) tracer.cell(keeperOf(node));
         if (owned) traceSubtree(tracer, owned.get());
@@ -204,6 +224,7 @@ public:
     bool stoppedImmediately = false;
     bool dispatching = false;
     bool inPassiveListener = false;
+    bool pathComposed = false;   // the path goes on from a shadow root to its host
     int phase = 0;
     Value target = Value::null();
     Value currentTarget = Value::null();
@@ -396,6 +417,14 @@ void collectScripts(DOMNode* node, std::vector<DOMElement*>& out) {
     for (const auto& c : node->childNodes()) collectScripts(c.get(), out);
 }
 
+void collectImages(DOMNode* node, std::vector<DOMElement*>& out) {
+    for (const auto& c : node->childNodes()) {
+        if (c->nodeType() != NodeType::Element) continue;
+        if (auto* e = static_cast<DOMElement*>(c.get()); e->tagName() == "img") out.push_back(e);
+        else collectImages(c.get(), out);
+    }
+}
+
 std::string textOf(const DOMNode& node) {
     if (node.nodeType() == NodeType::Text || node.nodeType() == NodeType::Comment) return node.nodeValue();
     std::string out;
@@ -464,8 +493,8 @@ std::string kebabToCamel(const std::string& name) {
 std::string cssPropertyName(const std::string& key) {
     if (key == "cssFloat") return "float";
     if (key.rfind("--", 0) == 0) return key;  // custom properties keep their case
-    if (key.find('-') != std::string::npos) return lower(key);
-    return camelToKebab(key, true);
+    if (key.find('-') != std::string::npos) return standardPropertyName(lower(key));
+    return standardPropertyName(camelToKebab(key, true));
 }
 
 bool looksLikeCssProperty(const std::string& key) {
@@ -474,11 +503,6 @@ bool looksLikeCssProperty(const std::string& key) {
         if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-') return false;
     }
     return true;
-}
-
-std::unique_ptr<CSSStyleDeclaration> parseInlineStyle(const DOMElement& element) {
-    CSSParser parser;
-    return parser.parseInlineStyle(element.getAttribute("style"));
 }
 
 // Whether two declaration blocks differ only in paint-only properties
@@ -498,28 +522,21 @@ bool differsInPaintOnly(const CSSStyleDeclaration& before, const CSSStyleDeclara
     return true;
 }
 
-// Writes the style attribute from `decl`. `before` is the declaration block
-// the attribute held: when only paint-only properties changed (and the
-// attribute stays, so [style] selectors match as they did) the page is not
-// restyled.
-void writeInlineStyle(DOMElement& element, const CSSStyleDeclaration& decl,
-                      const CSSStyleDeclaration* before = nullptr) {
-    std::string text = decl.cssText();
-    while (!text.empty() && text.back() == ' ') text.pop_back();
-    if (text.empty()) {
-        element.removeAttribute("style");
-    } else if (text != element.getAttribute("style")) {
-        if (before && (element.hasAttribute("style") || !styleAttributeSelectorsInUse()) &&
-            differsInPaintOnly(*before, decl))
-            element.setStyleAttributePaintOnly(text);
-        else
-            element.setAttribute("style", text);
-    }
-}
-
 // ----------------------------------------------------------------------------
 // element.style: reads and writes the style attribute
 // ----------------------------------------------------------------------------
+
+/// "0", "12", ...: an array index (no sign, no leading zeros)
+bool arrayIndex(const std::string& key, uint32_t& index) {
+    if (key.empty() || key.size() > 9 || (key.size() > 1 && key[0] == '0')) return false;
+    uint32_t n = 0;
+    for (char c : key) {
+        if (c < '0' || c > '9') return false;
+        n = n * 10 + static_cast<uint32_t>(c - '0');
+    }
+    index = n;
+    return true;
+}
 
 class StyleObject final : public Object {
 public:
@@ -532,22 +549,60 @@ public:
 
     DOMElement* element() const { return asElement(owner_->node); }
 
+    /// The declarations of the style attribute, taken apart again only when
+    /// something else wrote the attribute
+    const InlineStyleBlock& block() const {
+        DOMElement* el = element();
+        std::string text = el ? el->getAttribute("style") : std::string();
+        if (text != blockText_) {
+            block_ = InlineStyleBlock(text, inQuirks(el));
+            blockText_ = std::move(text);
+        }
+        return block_;
+    }
+
+    /// Declares the property and writes the attribute. An invalid value
+    /// changes nothing; "" removes the declaration (CSSOM 1 §6.6.1).
+    void setProperty(const std::string& name, const std::string& value, bool important) {
+        if (value.find_first_not_of(" \t\r\n\f") == std::string::npos) {
+            // (a custom property may be white space)
+            if (value.empty() || name.compare(0, 2, "--") != 0) { removeProperty(name); return; }
+        }
+        // (without an attribute there was nothing to take apart)
+        if (!block().length()) block_ = InlineStyleBlock("", inQuirks(element()));
+        if (block_.set(name, value, important)) write(name);
+    }
+
+    std::string removeProperty(const std::string& name) {
+        const size_t before = block().length();
+        std::string old = block_.remove(name);
+        if (block_.length() != before) write(name);
+        return old;
+    }
+
+    void setText(const std::string& text) {
+        DOMElement* el = element();
+        if (!el) return;
+        block_ = InlineStyleBlock(text, inQuirks(el));
+        blockText_ = block_.text();
+        el->setAttribute("style", std::string(blockText_));
+    }
+
     Value get(const std::string& key) const override {
         Value m = methods_->get(key);
         if (!m.isUndefined()) return m;
-        DOMElement* el = element();
-        if (key == "cssText") return str(el ? el->getAttribute("style") : "");
-        if (key == "length") return Value::number(el ? static_cast<double>(parseInlineStyle(*el)->length()) : 0);
+        if (key == "cssText") return str(block().text());
+        if (key == "length") return Value::number(static_cast<double>(block().length()));
         if (key == "parentRule") return Value::null();
-        if (!looksLikeCssProperty(key)) return Object::get(key);
-        return str(el ? parseInlineStyle(*el)->getPropertyValue(cssPropertyName(key)) : "");
+        uint32_t index;
+        if (arrayIndex(key, index)) return get(index);
+        if (!isStyleProperty(key)) return Object::get(key);
+        return str(block().value(cssPropertyName(key)));
     }
 
     Value get(uint32_t index) const override {
-        DOMElement* el = element();
-        if (!el) return Value::undefined();
-        auto decl = parseInlineStyle(*el);
-        return index < decl->length() ? str(decl->item(index)) : Value::undefined();
+        const InlineStyleBlock& b = block();
+        return index < b.length() ? str(b.at(index).name) : Value::undefined();
     }
 
     // style.x = v and delete style.x are [CEReactions] (CSSOM): the
@@ -562,7 +617,10 @@ public:
     }
 
     bool has(const std::string& key) const override {
-        return methods_->has(key) || looksLikeCssProperty(key) || Object::has(key);
+        uint32_t index;
+        if (arrayIndex(key, index)) return index < block().length();
+        return methods_->has(key) || key == "cssText" || key == "length" || key == "parentRule" ||
+               isStyleProperty(key) || Object::has(key);
     }
 
     bool deleteProperty(const std::string& key) override {
@@ -573,37 +631,50 @@ public:
     }
 
 private:
+    static bool inQuirks(DOMElement* el) {
+        return el && el->ownerDocument() && el->ownerDocument()->quirksMode();
+    }
+
+    /// A property by its camelCase or CSS name. Custom properties are only
+    /// reached by setProperty(); any other name is an ordinary property.
+    static bool isStyleProperty(const std::string& key) {
+        return looksLikeCssProperty(key) && key.compare(0, 2, "--") != 0 && isKnownCssProperty(cssPropertyName(key));
+    }
+
     bool setStyle(const std::string& key, Value value) {
-        DOMElement* el = element();
-        if (!el) return true;
         if (key == "cssText") {
-            std::string text = value.isNullOrUndefined() ? "" : value.toString();
-            if (text.empty()) el->removeAttribute("style");
-            else el->setAttribute("style", text);
+            setText(value.isNull() ? "" : value.toString());
             return true;
         }
-        if (!looksLikeCssProperty(key)) return Object::set(key, value);
-        auto decl = parseInlineStyle(*el);
-        std::string name = cssPropertyName(key);
-        std::unique_ptr<CSSStyleDeclaration> before;
-        if (isPaintOnlyProperty(name)) before = parseInlineStyle(*el);
-        std::string text = value.isNull() ? "" : value.toString();
-        if (text.empty()) decl->removeProperty(name);
-        else decl->setProperty(name, text, "");
-        writeInlineStyle(*el, *decl, before.get());
+        if (!isStyleProperty(key)) return Object::set(key, value);
+        if (!element()) return true;
+        setProperty(cssPropertyName(key), value.isNull() ? "" : value.toString(), false);
         return true;
     }
 
     bool deleteStyle(const std::string& key) {
-        if (DOMElement* el = element(); el && looksLikeCssProperty(key)) {
-            auto decl = parseInlineStyle(*el);
-            decl->removeProperty(cssPropertyName(key));
-            writeInlineStyle(*el, *decl);
-            return true;
-        }
+        // An attribute of the interface: deleting it does nothing
+        if (isStyleProperty(key)) return true;
         return Object::deleteProperty(key);
     }
 
+    /// Writes the attribute after a change of `changed`. A paint-only
+    /// property (opacity, the transforms) repaints the element without
+    /// restyling the page, as long as [style] selectors match as they did.
+    void write(const std::string& changed) {
+        DOMElement* el = element();
+        std::string text = block_.text();
+        if (text == blockText_) return;
+        blockText_ = text;
+        if (isPaintOnlyProperty(changed) && !text.empty() &&
+            (el->hasAttribute("style") || !styleAttributeSelectorsInUse()))
+            el->setStyleAttributePaintOnly(text);
+        else
+            el->setAttribute("style", text);
+    }
+
+    mutable InlineStyleBlock block_;
+    mutable std::string blockText_;   // the attribute's text block_ was made of
     NodeWrapper* owner_;
     Object* methods_;
 
@@ -627,23 +698,13 @@ StyleObject* thisStyle(const FunctionCallInfo& info, const char* name) {
 // getComputedStyle(): an element's resolved style, read-only and live
 // ----------------------------------------------------------------------------
 
-/// "0", "12", ...: an array index (no sign, no leading zeros)
-bool arrayIndex(const std::string& key, uint32_t& index) {
-    if (key.empty() || key.size() > 9 || (key.size() > 1 && key[0] == '0')) return false;
-    uint32_t n = 0;
-    for (char c : key) {
-        if (c < '0' || c > '9') return false;
-        n = n * 10 + static_cast<uint32_t>(c - '0');
-    }
-    index = n;
-    return true;
-}
-
 /// A property getComputedStyle() can answer (by camelCase or CSS name)
 bool isComputedProperty(const std::string& key) {
     static const std::unordered_set<std::string> names(computedStylePropertyNames().begin(),
                                                        computedStylePropertyNames().end());
-    return looksLikeCssProperty(key) && names.count(cssPropertyName(key)) > 0;
+    if (!looksLikeCssProperty(key)) return false;
+    const std::string name = cssPropertyName(key);
+    return names.count(name) > 0 || isComputedShorthand(name) || names.count(computedLonghandName(name, false)) > 0;
 }
 
 [[noreturn]] void throwComputedReadOnly(VM* vm, const std::string& what, const std::string& property) {
@@ -667,17 +728,38 @@ public:
 
     /// Read again on every access, so the object follows style changes.
     /// An argument that names no pseudo-element reads as empty.
-    std::vector<std::pair<std::string, std::string>> values() const {
+    std::vector<std::pair<std::string, std::string>> values(bool everything = true) const {
         DOMElement* el = asElement(owner_->node);
         if (!el || pseudo_ == kInvalidPseudo) return {};
-        auto values = bindings_->computedValues(el, pseudo_);
+        auto values = bindings_->computedValues(el, pseudo_, everything);
         if (pseudo_.empty()) bindings_->resolveUsedSizes(el, values);
+        bindings_->resolveUrls(values);
         return values;
     }
 
     std::string value(const std::string& property) const {
-        for (const auto& [name, v] : values()) {
-            if (name == property) return v;
+        // Most scripts ask for one of the common properties
+        for (bool everything : {false, true}) {
+            const auto all = values(everything);
+            if (all.empty()) return "";
+            auto find = [&](const std::string& wanted) -> const std::string* {
+                for (const auto& [name, v] : all) if (name == wanted) return &v;
+                return nullptr;
+            };
+            auto resolved = [&](const std::string& wanted) -> std::string {
+                const std::string* v = find(wanted);
+                std::string used;
+                if (v && pseudo_.empty() && (wanted == "top" || wanted == "right" || wanted == "bottom" || wanted == "left") &&
+                    bindings_->usedInset(asElement(owner_->node), wanted, all, used))
+                    return used;
+                return v ? *v : std::string();
+            };
+            if (find(property)) return resolved(property);
+            if (property.compare(0, 2, "--") == 0) return "";
+            if (!everything) continue;
+            if (isComputedShorthand(property)) return computedShorthand(property, resolved);
+            const std::string* direction = find("direction");
+            return resolved(computedLonghandName(property, direction && *direction == "rtl"));
         }
         return "";
     }
@@ -840,6 +922,16 @@ public:
         tracer.cell(owner);  // a collectable wrapper
     }
 
+    // The tokens are its indexed properties: list[0], and what for...of,
+    // spread and Array.from read
+    using Object::get;
+    using Object::has;
+    Value get(uint32_t index) const override {
+        const auto all = tokens();
+        return index < all.size() ? str(all[index]) : Value::undefined();
+    }
+    bool has(uint32_t index) const override { return index < tokens().size(); }
+
     NodeWrapper* owner;
     const char* attribute;  // a string literal
 };
@@ -862,6 +954,35 @@ void checkToken(const std::string& token, const char* method) {
                           token + "') contains HTML space characters, which are not valid in tokens.");
         }
     }
+}
+
+// Where an event goes after a node (DOM §2.9, "get the parent")
+DOMNode* eventParentOf(DOMNode* n, bool composed) {
+    if (DOMShadowRoot* shadow = asShadowRoot(n)) return composed ? shadow->host() : nullptr;
+    if (DOMElement* slot = assignedSlot(n)) return slot;
+    return n->parentNode();
+}
+
+// Whether `n` is in a closed shadow tree that `viewer` (null: the window) is
+// not in ("closed-shadow-hidden", DOM §4.8)
+bool closedTreeHides(DOMNode* n, const DOMNode* viewer) {
+    while (n) {
+        DOMNode* root = n;
+        while (DOMNode* parent = root->parentNode()) root = parent;
+        DOMShadowRoot* shadow = asShadowRoot(root);
+        if (!shadow) return false;
+        if (!shadow->isOpen()) {
+            bool inside = false;
+            for (const DOMNode* v = viewer; v && !inside;) {
+                inside = v == shadow;
+                const DOMShadowRoot* around = asShadowRoot(v);
+                v = around ? around->host() : v->parentNode();
+            }
+            if (!inside) return true;
+        }
+        n = shadow->host();
+    }
+    return false;
 }
 
 double nowMs() {
@@ -931,6 +1052,8 @@ DOMBindings::DOMBindings(VM* vm, ErrorReporter reportError) : vm_(vm), reportErr
     installSVG();
     installTraversal();
 
+    vm_->setNamedGlobals([this](const std::string& name, Value& out) { return namedGlobal(name, out); });
+
     // Bare addEventListener(...) and friends act on the window
     // (the engine's global object is not the window yet)
     for (const char* name : {"addEventListener", "removeEventListener", "dispatchEvent"}) {
@@ -943,6 +1066,7 @@ DOMBindings::DOMBindings(VM* vm, ErrorReporter reportError) : vm_(vm), reportErr
 }
 
 DOMBindings::~DOMBindings() {
+    vm_->setNamedGlobals(nullptr);
     // No more records or reactions once the page's scripts are gone (the
     // custom elements sink passes records on to the observers: it goes first)
     customElements_.reset();
@@ -971,8 +1095,10 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
                                 characterDataProto_, textProto_, commentProto_, documentProto_,
                                 htmlDocumentProto_, fragmentProto_, shadowRootProto_, svgElementProto_,
                                 tokenListProto_, eventProto_, mouseEventProto_, dragEventProto_,
-                                styleDeclarationProto_, domRectProto_, keyboardEventProto_, inputEventProto_,
-                                focusEventProto_, submitEventProto_, listItemFn_, listNamedItemFn_,
+                                pointerEventProto_, wheelEventProto_, touchEventProto_,
+                                styleDeclarationProto_, domRectProto_, matrixProto_, pointProto_, keyboardEventProto_, inputEventProto_,
+                                focusEventProto_, submitEventProto_, errorEventProto_, promiseRejectionEventProto_,
+                                listItemFn_, listNamedItemFn_,
                                 attrNamedItemFn_, allCollection_, mediaQueryListEventProto_}) {
         tracer.cell(proto);
     }
@@ -1072,7 +1198,13 @@ void DOMBindings::installEventTarget() {
         }
         target->gcWrite(l->callback);
         target->gcWrite(l->signal);
+        const bool imageEvent = l->type == "load" || l->type == "error";
         target->listeners.push_back(std::move(l));
+        if (imageEvent) {
+            auto* w = dynamic_cast<NodeWrapper*>(target);
+            DOMElement* e = w ? asElement(w->node) : nullptr;
+            if (e && e->tagName() == "img") withImage(e);
+        }
         return Value::undefined();
     });
     method(eventTargetProto_, "removeEventListener", 2, [thisTarget, readOptions, sameCallback](const FunctionCallInfo& info) -> Value {
@@ -1156,12 +1288,15 @@ void DOMBindings::installNode() {
         if (!t.isObject() || info.argumentCount() == 0) return Value::null();
         // getNamedItemNS(namespace, localName) passes the name second
         const bool ns = info.argumentCount() > 1;
-        std::string want = lower(info.argument(ns ? 1 : 0).toString());
+        // (the name as given first: an SVG element's viewBox keeps its case)
+        const std::string given = info.argument(ns ? 1 : 0).toString();
         Object* list = t.asObject();
         const size_t n = list->length();
-        for (size_t i = 0; i < n; ++i) {
-            Value attr = list->get(static_cast<uint32_t>(i));
-            if (attr.isObject() && attr.asObject()->get("name").toString() == want) return attr;
+        for (const std::string& want : {given, lower(given)}) {
+            for (size_t i = 0; i < n; ++i) {
+                Value attr = list->get(static_cast<uint32_t>(i));
+                if (attr.isObject() && attr.asObject()->get("name").toString() == want) return attr;
+            }
         }
         return Value::null();
     }, 1);
@@ -1171,7 +1306,9 @@ void DOMBindings::installNode() {
         return Value::number(static_cast<double>(n.nodeType()));
     }));
     accessor(p, "nodeName", on<DOMNode>("nodeName", [](DOMNode& n, const Info&) {
-        return str(n.nodeType() == NodeType::Element ? upper(n.nodeName()) : n.nodeName());
+        // (an HTML element's name is in upper case; an SVG element's is as it is)
+        if (n.nodeType() == NodeType::Element && !static_cast<DOMElement&>(n).svgNamespace()) return str(upper(n.nodeName()));
+        return str(n.nodeName());
     }));
     accessor(p, "nodeValue",
         on<DOMNode>("nodeValue", [](DOMNode& n, const Info&) {
@@ -1300,11 +1437,13 @@ void DOMBindings::installNode() {
             return wrap(lastElementChild(n));
         }));
         method(proto, "querySelector", 1, on<DOMNode>("querySelector", [this](DOMNode& n, const Info& info) {
-            auto found = selectDescendants(&n, argString(info, 0), true);
+            const std::string selector = readSelector(info, "querySelector", n);
+            auto found = selectDescendants(&n, selector, true);
             return found.empty() ? Value::null() : wrap(found.front());
         }));
         method(proto, "querySelectorAll", 1, on<DOMNode>("querySelectorAll", [this](DOMNode& n, const Info& info) {
-            return elementList(selectDescendants(&n, argString(info, 0)));
+            const std::string selector = readSelector(info, "querySelectorAll", n);
+            return elementList(selectDescendants(&n, selector));
         }));
         method(proto, "getElementsByTagName", 1, on<DOMNode>("getElementsByTagName", [this](DOMNode& n, const Info& info) {
             std::vector<DOMElement*> found;
@@ -1323,6 +1462,7 @@ void DOMBindings::installNode() {
             return Value::undefined();
         }));
         method(proto, "replaceChildren", 0, on<DOMNode>("replaceChildren", [this](DOMNode& n, const Info& info) {
+            MutationObservers::ReplaceScope replacing(mutationObservers_.get(), &n);
             removeAllChildren(&n);
             insertNodes(&n, info, nullptr, "replaceChildren");
             return Value::undefined();
@@ -1352,16 +1492,138 @@ void DOMBindings::installCharacterData() {
             n.setNodeValue(v.isNull() ? "" : v.toString());
             return Value::undefined();
         }));
+    // Offsets and counts are in UTF-16 code units (DOM §4.10); the data is UTF-8
+    static const auto unitCount = [](const std::string& text) {
+        size_t units = 0;
+        for (unsigned char c : text) {
+            if ((c & 0xC0) == 0x80) continue;      // a continuation byte
+            units += c >= 0xF0 ? 2 : 1;            // outside the BMP: a surrogate pair
+        }
+        return units;
+    };
+    // The byte where code unit `offset` starts (the end when it is past it;
+    // an offset inside a surrogate pair is the start of that character)
+    static const auto byteAt = [](const std::string& text, size_t offset) {
+        size_t units = 0, i = 0;
+        while (i < text.size()) {
+            const unsigned char c = static_cast<unsigned char>(text[i]);
+            const size_t width = c >= 0xF0 ? 2 : 1;
+            if (units + width > offset) break;
+            units += width;
+            i++;
+            while (i < text.size() && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80) i++;
+        }
+        return i;
+    };
+    // Web IDL "unsigned long": NaN is 0, a negative number wraps round
+    static const auto unsignedLong = [](const Value& v) -> double {
+        const double n = std::trunc(v.toNumber());
+        if (!std::isfinite(n)) return 0;
+        const double wrapped = std::fmod(n, 4294967296.0);
+        return wrapped < 0 ? wrapped + 4294967296.0 : wrapped;
+    };
+    // "Replace data" (DOM §4.10): `count` units from `offset` become `with`
+    auto replaceData = [this](DOMNode& n, const char* method, double offset, double count,
+                                       const std::string& with) {
+        const std::string text = n.nodeValue();
+        const size_t length = unitCount(text);
+        if (!(offset >= 0) || offset > static_cast<double>(length)) {
+            throwDOMException("IndexSizeError", std::string("Failed to execute '") + method +
+                              "' on 'CharacterData': The offset " + std::to_string(static_cast<long long>(offset)) +
+                              " is larger than the node's length (" + std::to_string(length) + ").");
+        }
+        const size_t from = static_cast<size_t>(offset);
+        const size_t to = !(count >= 0) || count > static_cast<double>(length - from) ? length : from + static_cast<size_t>(count);
+        const size_t a = byteAt(text, from), b = byteAt(text, to);
+        n.setNodeValue(text.substr(0, a) + with + text.substr(b));
+    };
     accessor(p, "length", on<DOMNode>("length", [](DOMNode& n, const Info&) {
-        return Value::number(static_cast<double>(n.nodeValue().size()));
+        return Value::number(static_cast<double>(unitCount(n.nodeValue())));
     }));
     method(p, "appendData", 1, on<DOMNode>("appendData", [](DOMNode& n, const Info& info) {
         n.setNodeValue(n.nodeValue() + argString(info, 0));
         return Value::undefined();
     }));
-    // ChildNode members of text and comments
+    method(p, "substringData", 2, on<DOMNode>("substringData", [this](DOMNode& n, const Info& info) {
+        const std::string text = n.nodeValue();
+        const size_t length = unitCount(text);
+        const double offset = unsignedLong(info.argument(0)), count = unsignedLong(info.argument(1));
+        if (!(offset >= 0) || offset > static_cast<double>(length)) {
+            throwDOMException("IndexSizeError", "Failed to execute 'substringData' on 'CharacterData': The offset " +
+                              std::to_string(static_cast<long long>(offset)) + " is larger than the node's length (" +
+                              std::to_string(length) + ").");
+        }
+        const size_t from = static_cast<size_t>(offset);
+        const size_t to = !(count >= 0) || count > static_cast<double>(length - from) ? length : from + static_cast<size_t>(count);
+        const size_t a = byteAt(text, from), b = byteAt(text, to);
+        return str(text.substr(a, b - a));
+    }));
+    method(p, "insertData", 2, on<DOMNode>("insertData", [replaceData](DOMNode& n, const Info& info) {
+        replaceData(n, "insertData", unsignedLong(info.argument(0)), 0, argString(info, 1));
+        return Value::undefined();
+    }));
+    method(p, "deleteData", 2, on<DOMNode>("deleteData", [replaceData](DOMNode& n, const Info& info) {
+        replaceData(n, "deleteData", unsignedLong(info.argument(0)), unsignedLong(info.argument(1)), "");
+        return Value::undefined();
+    }));
+    method(p, "replaceData", 3, on<DOMNode>("replaceData", [replaceData](DOMNode& n, const Info& info) {
+        replaceData(n, "replaceData", unsignedLong(info.argument(0)), unsignedLong(info.argument(1)), argString(info, 2));
+        return Value::undefined();
+    }));
+    // Text.splitText(offset): the data from `offset` on moves to a new text
+    // node, which follows this one in its parent
+    method(textProto_, "splitText", 1, on<DOMNode>("splitText", [this](DOMNode& n, const Info& info) {
+        const std::string text = n.nodeValue();
+        const size_t length = unitCount(text);
+        const double offset = unsignedLong(info.argument(0));
+        if (!(offset >= 0) || offset > static_cast<double>(length)) {
+            throwDOMException("IndexSizeError", "Failed to execute 'splitText' on 'Text': The offset " +
+                              std::to_string(static_cast<long long>(offset)) + " is larger than the Text node's length.");
+        }
+        const size_t at = byteAt(text, static_cast<size_t>(offset));
+        std::unique_ptr<DOMNode> tail = std::make_unique<DOMText>(text.substr(at));
+        DOMNode* made = tail.get();
+        if (DOMNode* parent = n.parentNode()) {
+            parent->insertBefore(std::move(tail), n.nextSibling());
+            scriptChildrenChanged(parent);
+        } else {
+            wrapperOf(made)->owned = std::move(tail);
+        }
+        n.setNodeValue(text.substr(0, at));
+        return wrap(made);
+    }));
+    // ChildNode members of text and comments (DOM §4.2.8): Svelte and other
+    // compilers place nodes with anchor.before(node) on a text or comment anchor
     method(p, "remove", 0, on<DOMNode>("remove", [this](DOMNode& n, const Info&) {
         if (DOMNode* parent = n.parentNode()) wrapperOf(&n)->owned = parent->removeChild(&n);
+        return Value::undefined();
+    }));
+    // Where the arguments go when they replace or follow this node: its first
+    // following sibling that is not one of them
+    auto viableNextSibling = [](DOMNode& n, const Info& info) {
+        std::unordered_set<DOMNode*> args;
+        for (size_t i = 0; i < info.argumentCount(); i++) {
+            Value v = info.argument(i);
+            if (auto* w = v.isObject() ? dynamic_cast<NodeWrapper*>(v.asObject()) : nullptr) args.insert(w->node);
+        }
+        DOMNode* next = n.nextSibling();
+        while (next && args.count(next)) next = next->nextSibling();
+        return next;
+    };
+    method(p, "before", 0, on<DOMNode>("before", [this](DOMNode& n, const Info& info) {
+        if (DOMNode* parent = n.parentNode()) insertNodes(parent, info, &n, "before");
+        return Value::undefined();
+    }));
+    method(p, "after", 0, on<DOMNode>("after", [this, viableNextSibling](DOMNode& n, const Info& info) {
+        if (DOMNode* parent = n.parentNode()) insertNodes(parent, info, viableNextSibling(n, info), "after");
+        return Value::undefined();
+    }));
+    method(p, "replaceWith", 0, on<DOMNode>("replaceWith", [this, viableNextSibling](DOMNode& n, const Info& info) {
+        DOMNode* parent = n.parentNode();
+        if (!parent) return Value::undefined();
+        DOMNode* next = viableNextSibling(n, info);
+        if (n.parentNode() == parent) wrapperOf(&n)->owned = parent->removeChild(&n);
+        insertNodes(parent, info, next, "replaceWith");
         return Value::undefined();
     }));
     accessor(p, "previousElementSibling", on<DOMNode>("previousElementSibling", [this](DOMNode& n, const Info&) {
@@ -1384,8 +1646,14 @@ void DOMBindings::installCharacterData() {
 void DOMBindings::installElement() {
     Object* p = elementProto_;
 
-    accessor(p, "tagName", on<DOMElement>("tagName", [](DOMElement& e, const Info&) { return str(upper(e.tagName())); }));
-    accessor(p, "localName", on<DOMElement>("localName", [](DOMElement& e, const Info&) { return str(lower(e.tagName())); }));
+    // Names in the SVG namespace keep their case (DOM §4.9: tagName is upper
+    // case only for HTML elements; linearGradient, viewBox)
+    accessor(p, "tagName", on<DOMElement>("tagName", [](DOMElement& e, const Info&) {
+        return str(e.svgNamespace() ? e.tagName() : upper(e.tagName()));
+    }));
+    accessor(p, "localName", on<DOMElement>("localName", [](DOMElement& e, const Info&) {
+        return str(e.svgNamespace() ? e.tagName() : lower(e.tagName()));
+    }));
     accessor(p, "namespaceURI", on<DOMElement>("namespaceURI", [this](DOMElement& e, const Info&) {
         return str(svgInterfaceOf(&e) ? "http://www.w3.org/2000/svg" : "http://www.w3.org/1999/xhtml");
     }));
@@ -1437,16 +1705,21 @@ void DOMBindings::installElement() {
         defineHidden(list, "getNamedItemNS", Value::object(attrNamedItemFn_));
         return Value::object(list);
     }));
+    // An attribute name is lowercased on an HTML element only (DOM §4.9.2):
+    // on an SVG element viewBox stays viewBox
+    static const auto attrName = [](const DOMElement& e, std::string name) {
+        return e.svgNamespace() ? name : lower(std::move(name));
+    };
     method(p, "getAttribute", 1, on<DOMElement>("getAttribute", [](DOMElement& e, const Info& info) {
-        std::string name = lower(argString(info, 0));
+        std::string name = attrName(e, argString(info, 0));
         return e.hasAttribute(name) ? str(e.getAttribute(name)) : Value::null();
     }));
     method(p, "getAttributeNS", 2, on<DOMElement>("getAttributeNS", [](DOMElement& e, const Info& info) {
-        std::string name = lower(argString(info, 1));
+        std::string name = attrName(e, argString(info, 1));
         return e.hasAttribute(name) ? str(e.getAttribute(name)) : Value::null();
     }));
     method(p, "setAttribute", 2, on<DOMElement>("setAttribute", [this](DOMElement& e, const Info& info) {
-        std::string name = lower(argString(info, 0));
+        std::string name = attrName(e, argString(info, 0));
         if (name.empty()) {
             throwDOMException("InvalidCharacterError", "Failed to execute 'setAttribute' on 'Element': '' is not a valid attribute name.");
         }
@@ -1456,23 +1729,26 @@ void DOMBindings::installElement() {
         return Value::undefined();
     }));
     method(p, "setAttributeNS", 3, on<DOMElement>("setAttributeNS", [this](DOMElement& e, const Info& info) {
-        std::string name = lower(argString(info, 1));
+        std::string name = attrName(e, argString(info, 1));
         e.setAttribute(name, argString(info, 2));
         if (canvases_) canvases_->attributeChanged(&e, name);
         return Value::undefined();
     }));
-    method(p, "removeAttribute", 1, on<DOMElement>("removeAttribute", [](DOMElement& e, const Info& info) {
-        e.removeAttribute(lower(argString(info, 0)));
+    method(p, "removeAttribute", 1, on<DOMElement>("removeAttribute", [this](DOMElement& e, const Info& info) {
+        const std::string name = attrName(e, argString(info, 0));
+        const bool had = e.hasAttribute(name);
+        e.removeAttribute(name);
+        if (canvases_ && had) canvases_->attributeChanged(&e, name);
         return Value::undefined();
     }));
     method(p, "hasAttribute", 1, on<DOMElement>("hasAttribute", [](DOMElement& e, const Info& info) {
-        return Value::boolean(e.hasAttribute(lower(argString(info, 0))));
+        return Value::boolean(e.hasAttribute(attrName(e, argString(info, 0))));
     }));
     method(p, "hasAttributes", 0, on<DOMElement>("hasAttributes", [](DOMElement& e, const Info&) {
         return Value::boolean(!e.attributes().empty());
     }));
     method(p, "toggleAttribute", 1, on<DOMElement>("toggleAttribute", [](DOMElement& e, const Info& info) {
-        std::string name = lower(argString(info, 0));
+        std::string name = attrName(e, argString(info, 0));
         bool present = e.hasAttribute(name);
         bool want = info.argumentCount() > 1 ? info.argument(1).toBoolean() : !present;
         if (want && !present) e.setAttribute(name, "");
@@ -1492,8 +1768,10 @@ void DOMBindings::installElement() {
             // A template's markup goes to its contents
             DOMNode* target = &e;
             if (DOMDocumentFragment* content = e.templateContent()) target = content;
+            auto nodes = parseFragment(v.isNull() ? "" : v.toString(), &e);
+            MutationObservers::ReplaceScope replacing(mutationObservers_.get(), target);
             removeAllChildren(target);
-            for (auto& node : parseFragment(v.isNull() ? "" : v.toString(), &e)) target->appendChild(std::move(node));
+            for (auto& node : nodes) target->appendChild(std::move(node));
             scriptChildrenChanged(&e);
             return Value::undefined();
         }));
@@ -1555,12 +1833,12 @@ void DOMBindings::installElement() {
         return Value::undefined();
     }));
 
-    method(p, "matches", 1, on<DOMElement>("matches", [](DOMElement& e, const Info& info) {
-        return Value::boolean(selectorMatches(&e, argString(info, 0)));
+    method(p, "matches", 1, on<DOMElement>("matches", [this](DOMElement& e, const Info& info) {
+        return Value::boolean(selectorMatches(&e, readSelector(info, "matches", e)));
     }));
     defineHidden(p, "webkitMatchesSelector", p->get("matches"));
     method(p, "closest", 1, on<DOMElement>("closest", [this](DOMElement& e, const Info& info) {
-        std::string selector = argString(info, 0);
+        const std::string selector = readSelector(info, "closest", e);
         for (DOMNode* n = &e; n; n = n->parentNode()) {
             if (DOMElement* el = asElement(n); el && selectorMatches(el, selector)) return wrap(el);
         }
@@ -1691,43 +1969,27 @@ void DOMBindings::installElement() {
     // element.style
     Object* styleMethods = keep(new Object());
     method(styleMethods, "getPropertyValue", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "getPropertyValue");
-        DOMElement* el = s->element();
-        return str(el ? parseInlineStyle(*el)->getPropertyValue(cssPropertyName(argString(info, 0))) : "");
+        return str(thisStyle(info, "getPropertyValue")->block().value(cssPropertyName(argString(info, 0))));
     });
     method(styleMethods, "getPropertyPriority", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "getPropertyPriority");
-        DOMElement* el = s->element();
-        return str(el ? parseInlineStyle(*el)->getPropertyPriority(cssPropertyName(argString(info, 0))) : "");
+        return str(thisStyle(info, "getPropertyPriority")->block().priority(cssPropertyName(argString(info, 0))));
     });
     method(styleMethods, "setProperty", 2, [](const FunctionCallInfo& info) -> Value {
         StyleObject* s = thisStyle(info, "setProperty");
-        DOMElement* el = s->element();
-        if (!el) return Value::undefined();
-        auto decl = parseInlineStyle(*el);
-        std::string name = cssPropertyName(argString(info, 0));
-        std::string value = info.argument(1).isNullOrUndefined() ? "" : info.argument(1).toString();
-        std::unique_ptr<CSSStyleDeclaration> before;
-        if (isPaintOnlyProperty(name)) before = parseInlineStyle(*el);
-        if (value.empty()) decl->removeProperty(name);
-        else decl->setProperty(name, value, lower(info.argument(2).isUndefined() ? "" : argString(info, 2)));
-        writeInlineStyle(*el, *decl, before.get());
+        const std::string name = cssPropertyName(argString(info, 0));
+        const std::string value = info.argument(1).isNull() ? "" : info.argument(1).toString();
+        const std::string priority = info.argument(2).isNullOrUndefined() ? "" : lower(argString(info, 2));
+        if (!s->element() || (!priority.empty() && priority != "important")) return Value::undefined();
+        s->setProperty(name, value, !priority.empty());
         return Value::undefined();
     });
     method(styleMethods, "removeProperty", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "removeProperty");
-        DOMElement* el = s->element();
-        if (!el) return str("");
-        auto decl = parseInlineStyle(*el);
-        std::string old = decl->removeProperty(cssPropertyName(argString(info, 0)));
-        writeInlineStyle(*el, *decl);
-        return str(old);
+        return str(thisStyle(info, "removeProperty")->removeProperty(cssPropertyName(argString(info, 0))));
     });
     method(styleMethods, "item", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "item");
-        DOMElement* el = s->element();
-        if (!el) return str("");
-        return str(parseInlineStyle(*el)->item(static_cast<size_t>(info.argument(0).toNumber())));
+        const InlineStyleBlock& b = thisStyle(info, "item")->block();
+        const double index = info.argument(0).toNumber();
+        return str(index >= 0 && index < static_cast<double>(b.length()) ? b.at(static_cast<size_t>(index)).name : "");
     });
     method(styleMethods, "toString", 0, [](const FunctionCallInfo&) -> Value { return str("[object CSSStyleDeclaration]"); });
     accessor(h, "style", on<DOMElement>("style", [this, styleMethods](DOMElement&, const Info& info) {
@@ -1846,6 +2108,9 @@ void DOMBindings::installElement() {
         {"src", "src", {"HTMLImageElement", "HTMLScriptElement", "HTMLIFrameElement", "HTMLEmbedElement",
                         "HTMLInputElement", "HTMLSourceElement", "HTMLTrackElement", "HTMLMediaElement"}},
         {"alt", "alt", {"HTMLImageElement", "HTMLAreaElement", "HTMLInputElement"}},
+        {"srcset", "srcset", {"HTMLImageElement", "HTMLSourceElement"}},
+        {"sizes", "sizes", {"HTMLImageElement", "HTMLSourceElement"}},
+        {"useMap", "usemap", {"HTMLImageElement"}},
         {"type", "type", {"HTMLAnchorElement", "HTMLLinkElement", "HTMLScriptElement", "HTMLButtonElement",
                           "HTMLInputElement", "HTMLEmbedElement", "HTMLObjectElement", "HTMLSourceElement",
                           "HTMLOListElement", "HTMLStyleElement"}},
@@ -1872,6 +2137,39 @@ void DOMBindings::installElement() {
     };
     for (const auto& r : strings) {
         for (Object* proto : protosOf(r.interfaces)) reflect(proto, r.property, r.attribute);
+    }
+    // Enumerated attributes read back as one of their keywords (HTML
+    // 2.6.1 "limited to only known values"): an <input> without a type is
+    // "text", a <button> "submit". React asks element.type how to listen
+    // for an input's changes; an empty type left onChange without events.
+    auto enumerated = [&protosOf](const char* iface, const char* property, const char* attribute,
+                                  std::vector<std::string> keywords, const char* missing, const char* invalid) {
+        const std::string attr = attribute, whenMissing = missing, whenInvalid = invalid;
+        for (Object* proto : protosOf({iface})) {
+            accessor(proto, property,
+                on<DOMElement>(property, [attr, keywords, whenMissing, whenInvalid](DOMElement& e, const Info&) {
+                    if (!e.hasAttribute(attr)) return str(whenMissing);
+                    const std::string value = lower(e.getAttribute(attr));
+                    for (const std::string& keyword : keywords) {
+                        if (keyword == value) return str(keyword);
+                    }
+                    return str(whenInvalid);
+                }),
+                on<DOMElement>(property, [attr](DOMElement& e, const Info& info) {
+                    e.setAttribute(attr, info.argument(0).toString());
+                    return Value::undefined();
+                }));
+        }
+    };
+    enumerated("HTMLInputElement", "type", "type",
+               {"hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time",
+                "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset",
+                "button"},
+               "text", "text");
+    enumerated("HTMLButtonElement", "type", "type", {"submit", "reset", "button"}, "submit", "submit");
+    enumerated("HTMLFormElement", "method", "method", {"get", "post", "dialog"}, "get", "get");
+    for (Object* proto : protosOf({"HTMLTextAreaElement"})) {
+        accessor(proto, "type", on<DOMElement>("type", [](DOMElement&, const Info&) { return str("textarea"); }));
     }
     const Reflected booleans[] = {
         {"disabled", "disabled", {"HTMLButtonElement", "HTMLFieldSetElement", "HTMLInputElement", "HTMLOptGroupElement",
@@ -2071,7 +2369,119 @@ double finiteOrZero(double v) { return std::isfinite(v) ? v : 0; }
 
 ElementGeometry DOMBindings::geometryOf(const DOMElement* element, bool withScrollSize) {
     if (!geometry_ || !element || !isConnectedTo(element, document_)) return {};
-    return geometry_->elementGeometry(element, withScrollSize);
+    ElementGeometry g = geometry_->elementGeometry(element, withScrollSize);
+    if (g.hasBox) return g;
+    // What is drawn inside an <svg> has no box of its own: its fill box as it
+    // appears in the window (CSSOM View §6 "elements with an associated SVG
+    // layout box")
+    const DOMElement* outer = SvgGeometry::viewportElement(element);
+    if (!outer) return g;
+    static const std::unordered_set<std::string> kDrawn = {
+        "g", "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "tspan", "textpath",
+        "use", "image", "a", "switch", "svg", "foreignobject"};
+    if (!kDrawn.count(lower(element->tagName()))) return g;
+    // (what a gradient, clip path, symbol or <defs> holds is not drawn itself)
+    for (const DOMNode* n = element->parentNode(); n && n->nodeType() == NodeType::Element; n = n->parentNode()) {
+        if (!kDrawn.count(lower(static_cast<const DOMElement*>(n)->tagName()))) return g;
+        if (n == outer) {
+            const DOMElement* next = SvgGeometry::viewportElement(outer);
+            if (!next) break;
+            outer = next;
+        }
+    }
+    if (!geometry_->elementGeometry(outer, false).hasBox) return g;
+    ZepraBrowser::Affine toClient;
+    const SvgGeometry::Box root = svgContentBox(outer, &toClient);
+    const SvgGeometry::StyleLookup styles = svgStyles();
+    SvgGeometry::Box box;
+    if (!SvgGeometry::boundingBox(element, styles, SvgGeometry::viewportOf(SvgGeometry::viewportElement(element), root), box))
+        return g;
+    float x = static_cast<float>(box.x), y = static_cast<float>(box.y);
+    float w = static_cast<float>(box.width), h = static_cast<float>(box.height);
+    (toClient * SvgGeometry::toRoot(element, styles, root)).mapRect(x, y, w, h);
+    g.hasBox = true;
+    g.inlineBox = true;   // (client* are 0)
+    g.rects.push_back({x, y, w, h});
+    g.boxWidth = w;
+    g.boxHeight = h;
+    return g;
+}
+
+SvgGeometry::StyleLookup DOMBindings::svgStyles() const {
+    return [this](const DOMElement* element) -> const CSSComputedStyle* {
+        if (!computedStyleSource_ || !isConnectedTo(element, document_)) return nullptr;
+        return computedStyleSource_(const_cast<DOMElement*>(element));
+    };
+}
+
+SvgGeometry::Box DOMBindings::svgContentBox(const DOMElement* svg, ZepraBrowser::Affine* toClient) const {
+    ElementGeometry g;
+    if (geometry_ && isConnectedTo(svg, document_)) g = geometry_->elementGeometry(svg, false);
+    if (!g.hasBox || g.rects.empty()) {
+        // Not laid out: its size attributes, or the default object size
+        const double w = std::strtod(svg->getAttribute("width").c_str(), nullptr);
+        const double h = std::strtod(svg->getAttribute("height").c_str(), nullptr);
+        return {0, 0, w > 0 ? w : 300, h > 0 ? h : 150};
+    }
+    double left = g.borderLeft, top = g.borderTop, right = g.borderRight, bottom = g.borderBottom;
+    if (const CSSComputedStyle* style = svgStyles()(svg)) {
+        auto px = [&](const CSSLength& l) { return l.unit == CSSLength::Unit::Px ? l.value : 0.0f; };
+        left += px(style->paddingLeft);
+        right += px(style->paddingRight);
+        top += px(style->paddingTop);
+        bottom += px(style->paddingBottom);
+    }
+    if (toClient && g.boxWidth > 0 && g.boxHeight > 0) {
+        // (a transform that turns the <svg> is followed by its bounds only)
+        const double sx = g.rects[0].width / g.boxWidth, sy = g.rects[0].height / g.boxHeight;
+        *toClient = {static_cast<float>(sx), 0, 0, static_cast<float>(sy),
+                     static_cast<float>(g.rects[0].x + left * sx), static_cast<float>(g.rects[0].y + top * sy)};
+    }
+    return {0, 0, std::max(0.0, g.boxWidth - left - right), std::max(0.0, g.boxHeight - top - bottom)};
+}
+
+// The outermost <svg> around an element (itself when it is that one)
+static const DOMElement* outermostSvg(const DOMElement* element) {
+    while (const DOMElement* outer = SvgGeometry::viewportElement(element)) element = outer;
+    return element;
+}
+
+std::vector<SvgGeometry::Segment> DOMBindings::svgOutline(const DOMElement& element) const {
+    std::vector<SvgGeometry::Segment> out;
+    const DOMElement* root = outermostSvg(&element);
+    const SvgGeometry::Box size = root == &element ? SvgGeometry::Box{0, 0, 300, 150} : svgContentBox(root, nullptr);
+    SvgGeometry::outlineOf(&element, svgStyles()(&element),
+                           SvgGeometry::viewportOf(SvgGeometry::viewportElement(&element), size), out);
+    return out;
+}
+
+void DOMBindings::keepGeometryInterfaces() {
+    auto prototypeOf = [this](const char* name) -> Object* {
+        const Value made = vm_->getMember(Value::object(global_), name);
+        const Value proto = made.isObject() ? vm_->getMember(made, "prototype") : Value::undefined();
+        return proto.isObject() ? proto.asObject() : nullptr;
+    };
+    matrixProto_ = prototypeOf("DOMMatrix");
+    pointProto_ = prototypeOf("DOMPoint");
+}
+
+Value DOMBindings::matrixObject(const ZepraBrowser::Affine& m) {
+    auto* numbers = Zepra::Runtime::collectable(new Array());
+    for (float v : {m.a, m.b, 0.f, 0.f, m.c, m.d, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, m.e, m.f, 0.f, 1.f})
+        numbers->push(Value::number(v));
+    auto* matrix = Zepra::Runtime::collectable(new Object());
+    matrix->setPrototype(matrixProto_ ? matrixProto_ : vm_->intrinsic(VM::Intrinsic::Object));
+    defineHidden(matrix, "_m", Value::object(numbers));
+    return Value::object(matrix);
+}
+
+Value DOMBindings::pointObject(double x, double y) {
+    auto* numbers = Zepra::Runtime::collectable(new Array());
+    for (double v : {x, y, 0.0, 1.0}) numbers->push(Value::number(v));
+    auto* point = Zepra::Runtime::collectable(new Object());
+    point->setPrototype(pointProto_ ? pointProto_ : vm_->intrinsic(VM::Intrinsic::Object));
+    defineHidden(point, "_p", Value::object(numbers));
+    return Value::object(point);
 }
 
 bool DOMBindings::isScrollingElement(const DOMElement* element) const {
@@ -2081,9 +2491,9 @@ bool DOMBindings::isScrollingElement(const DOMElement* element) const {
 Value DOMBindings::rectObject(const GeometryRect& r) {
     auto* rect = Zepra::Runtime::collectable(new Object());
     rect->setPrototype(domRectProto_);
+    // (top, right, bottom and left follow from these: DOMRectReadOnly.prototype)
     const std::pair<const char*, double> fields[] = {
-        {"x", r.x}, {"y", r.y}, {"width", r.width}, {"height", r.height},
-        {"top", r.y}, {"right", r.x + r.width}, {"bottom", r.y + r.height}, {"left", r.x}};
+        {"x", r.x}, {"y", r.y}, {"width", r.width}, {"height", r.height}};
     for (const auto& [name, value] : fields) rect->set(name, Value::number(value));
     return Value::object(rect);
 }
@@ -2111,13 +2521,28 @@ void DOMBindings::scrollPage(double x, double y) {
 
 
 void DOMBindings::installGeometry() {
-    domRectProto_ = makeInterface("DOMRect", nullptr);
-    method(domRectProto_, "toJSON", 0, [](const FunctionCallInfo& info) -> Value {
-        Value self = info.thisValue();
-        auto* json = new Object();
-        if (self.isObject()) {
+    // Geometry Interfaces 1 §3 (the constructors: geometry_interfaces.cpp)
+    Object* rectReadOnly = makeInterface("DOMRectReadOnly", nullptr);
+    domRectProto_ = makeInterface("DOMRect", rectReadOnly);
+    // A rectangle may have a negative width or height: left is the lesser edge
+    auto edge = [](const char* start, const char* size, bool far) {
+        return [start, size, far](const FunctionCallInfo& info) -> Value {
+            const Value self = info.thisValue();
+            if (!self.isObject()) return Value::undefined();
+            const double a = self.asObject()->get(start).toNumber(), b = a + self.asObject()->get(size).toNumber();
+            return Value::number(far ? std::max(a, b) : std::min(a, b));
+        };
+    };
+    accessor(rectReadOnly, "top", edge("y", "height", false));
+    accessor(rectReadOnly, "right", edge("x", "width", true));
+    accessor(rectReadOnly, "bottom", edge("y", "height", true));
+    accessor(rectReadOnly, "left", edge("x", "width", false));
+    method(rectReadOnly, "toJSON", 0, [this](const FunctionCallInfo& info) -> Value {
+        auto* json = Zepra::Runtime::collectable(new Object());
+        json->setPrototype(vm_->intrinsic(VM::Intrinsic::Object));
+        if (info.thisValue().isObject()) {
             for (const char* k : {"x", "y", "width", "height", "top", "right", "bottom", "left"}) {
-                json->set(k, self.asObject()->get(k));
+                json->set(k, vm_->getMember(info.thisValue(), k));
             }
         }
         return Value::object(json);
@@ -2279,14 +2704,35 @@ void DOMBindings::installGeometry() {
         ElementGeometry g = geometryOf(&e);
         // <body> sits at the page origin as far as offset* go (CSSOM View §7)
         if (!g.hasBox || isTag(&e, "body")) return 0;
-        double edge = vertical ? g.rects[0].y : g.rects[0].x;
+        // Where layout put the box: a transform does not change offset*
+        auto first = [](const ElementGeometry& of) -> const GeometryRect& {
+            return of.layoutRects.empty() ? of.rects[0] : of.layoutRects[0];
+        };
+        double edge = vertical ? first(g).y : first(g).x;
+        // A fixed box is placed in the viewport: scrolling the page does not
+        // change where it is
+        if (g.position == 3) return edge;
         DOMElement* parent = offsetParentOf(&e);
         if (!parent || isTag(parent, "body")) {
             return edge + (vertical ? geometry_->scrollY() : geometry_->scrollX());
         }
         ElementGeometry pg = geometryOf(parent);
         if (!pg.hasBox) return edge;
-        return vertical ? edge - (pg.rects[0].y + pg.borderTop) : edge - (pg.rects[0].x + pg.borderLeft);
+        return vertical ? edge - (first(pg).y + pg.borderTop) : edge - (first(pg).x + pg.borderLeft);
+    };
+    // offsetWidth/offsetHeight: the border box as laid out (CSSOM View §7),
+    // not as a transform shows it (scale() leaves them alone)
+    auto layoutSize = [](const ElementGeometry& g, bool vertical) -> double {
+        if (g.layoutRects.empty()) return vertical ? g.bounds().height : g.bounds().width;
+        double low = 0, high = 0;
+        bool any = false;
+        for (const GeometryRect& r : g.layoutRects) {
+            const double a = vertical ? r.y : r.x, b = a + (vertical ? r.height : r.width);
+            low = any ? std::min(low, a) : a;
+            high = any ? std::max(high, b) : b;
+            any = true;
+        }
+        return high - low;
     };
     accessor(h, "offsetTop", on<DOMElement>("offsetTop", [offsetOrigin](DOMElement& e, const Info&) {
         return Value::number(roundPx(offsetOrigin(e, true)));
@@ -2294,11 +2740,11 @@ void DOMBindings::installGeometry() {
     accessor(h, "offsetLeft", on<DOMElement>("offsetLeft", [offsetOrigin](DOMElement& e, const Info&) {
         return Value::number(roundPx(offsetOrigin(e, false)));
     }));
-    accessor(h, "offsetWidth", on<DOMElement>("offsetWidth", [this](DOMElement& e, const Info&) {
-        return Value::number(roundPx(geometryOf(&e).bounds().width));
+    accessor(h, "offsetWidth", on<DOMElement>("offsetWidth", [this, layoutSize](DOMElement& e, const Info&) {
+        return Value::number(roundPx(layoutSize(geometryOf(&e), false)));
     }));
-    accessor(h, "offsetHeight", on<DOMElement>("offsetHeight", [this](DOMElement& e, const Info&) {
-        return Value::number(roundPx(geometryOf(&e).bounds().height));
+    accessor(h, "offsetHeight", on<DOMElement>("offsetHeight", [this, layoutSize](DOMElement& e, const Info&) {
+        return Value::number(roundPx(layoutSize(geometryOf(&e), true)));
     }));
 
     // The CSS namespace: feature queries and identifier escaping
@@ -2331,6 +2777,9 @@ void DOMBindings::installGeometry() {
             return Value::undefined();
         };
     };
+    accessor(w, "event", [this](const Info&) -> Value {
+        return currentEvent_ ? Value::object(currentEvent_) : Value::undefined();
+    }, replaceable("event"));
     accessor(w, "innerWidth", [this](const Info&) -> Value {
         return Value::number(geometry_ ? geometry_->viewportWidth() : kDefaultViewportWidth);
     }, replaceable("innerWidth"));
@@ -2385,6 +2834,79 @@ void DOMBindings::installGeometry() {
 // Document
 // ----------------------------------------------------------------------------
 
+namespace {
+
+// UTF-16 code units of UTF-8 text, and the byte where unit `offset` starts
+// (the end when it is past it)
+size_t utf16Length(const std::string& text) {
+    size_t units = 0;
+    for (unsigned char c : text) {
+        if ((c & 0xC0) != 0x80) units += c >= 0xF0 ? 2 : 1;
+    }
+    return units;
+}
+
+size_t utf8Offset(const std::string& text, size_t offset) {
+    size_t units = 0, i = 0;
+    while (i < text.size()) {
+        units += static_cast<unsigned char>(text[i]) >= 0xF0 ? 2 : 1;
+        if (units > offset) break;
+        for (i++; i < text.size() && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80;) i++;
+    }
+    return i;
+}
+
+// What `node` is to the tree `other` is in: itself, or the host of the
+// outermost shadow tree around it that `other` is not in (DOM §4.8)
+DOMNode* retargeted(DOMNode* node, const DOMNode* other) {
+    while (DOMShadowRoot* shadow = asShadowRoot(treeRoot(node))) {
+        for (const DOMNode* n = other; n;) {
+            if (n == shadow) return node;
+            const DOMShadowRoot* around = asShadowRoot(n);
+            n = around ? around->host() : n->parentNode();
+        }
+        node = shadow->host();
+    }
+    return node;
+}
+
+}  // namespace
+
+// elementFromPoint() and elementsFromPoint() of documents and shadow roots
+// (CSSOM View §5, CSS Scoping): what a press at the point would land on
+void DOMBindings::installHitTesting(Object* proto) {
+    const auto hits = [this](DOMNode& root, const Info& info, const char* method) {
+        std::vector<DOMElement*> found;
+        double at[2];
+        for (size_t i = 0; i < 2; i++) {
+            at[i] = info.argument(i).toNumber();
+            if (std::isfinite(at[i])) continue;
+            throw JSError("TypeError", std::string("Failed to execute '") + method + "' on 'Document': " +
+                          (info.argumentCount() < 2 ? "2 arguments required, but only " + std::to_string(info.argumentCount()) + " present."
+                                                    : "The provided double value is non-finite."));
+        }
+        const DOMNode* tree = &root;
+        while (const DOMShadowRoot* shadow = asShadowRoot(const_cast<DOMNode*>(tree))) tree = treeRoot(shadow->host());
+        if (!geometry_ || tree != document_) return found;
+        for (const DOMElement* hit : geometry_->elementsAt(at[0], at[1])) {
+            if (!isConnectedTo(hit, document_)) continue;   // (the layout is the tab in front's)
+            DOMElement* element = asElement(retargeted(const_cast<DOMElement*>(hit), &root));
+            if (element && std::find(found.begin(), found.end(), element) == found.end()) found.push_back(element);
+        }
+        return found;
+    };
+    method(proto, "elementFromPoint", 2, on<DOMNode>("elementFromPoint", [this, hits](DOMNode& root, const Info& info) {
+        const std::vector<DOMElement*> found = hits(root, info, "elementFromPoint");
+        return found.empty() ? Value::null() : wrap(found.front());
+    }));
+    method(proto, "elementsFromPoint", 2, on<DOMNode>("elementsFromPoint", [this, hits](DOMNode& root, const Info& info) {
+        auto* list = Zepra::Runtime::collectable(new Array());
+        const Value result = Value::object(list);
+        for (DOMElement* element : hits(root, info, "elementsFromPoint")) list->push(wrap(element));
+        return result;
+    }));
+}
+
 void DOMBindings::installDocumentInterface() {
     Object* p = documentProto_;
     htmlDocumentProto_ = makeInterface("HTMLDocument", documentProto_);
@@ -2393,14 +2915,58 @@ void DOMBindings::installDocumentInterface() {
         return wrap(d.documentElement());
     }));
     accessor(p, "head", on<DOMDocument>("head", [this](DOMDocument& d, const Info&) { return wrap(d.head()); }));
-    accessor(p, "body", on<DOMDocument>("body", [this](DOMDocument& d, const Info&) { return wrap(d.body()); }));
+    accessor(p, "body", on<DOMDocument>("body", [this](DOMDocument& d, const Info&) { return wrap(d.body()); }),
+        on<DOMDocument>("body", [this](DOMDocument& d, const Info& info) {
+            // The new <body> takes the place of the current one (HTML §3.1.4)
+            DOMElement* element = info.argument(0).isObject() ? asElement(nodeOf(info.argument(0).asObject())) : nullptr;
+            if (!element || !(isTag(element, "body") || isTag(element, "frameset"))) {
+                throwDOMException("HierarchyRequestError", "Failed to set the 'body' property on 'Document': The new body element is of a type other than 'body' or 'frameset'.");
+            }
+            DOMElement* current = d.body();
+            if (current == element) return Value::undefined();
+            DOMNode* parent = current ? current->parentNode() : d.documentElement();
+            if (!parent) throwDOMException("HierarchyRequestError", "Failed to set the 'body' property on 'Document': No document element exists.");
+            insert(parent, element, current, "body");
+            if (current && current->parentNode() == parent) wrapperOf(current)->owned = parent->removeChild(current);
+            return Value::undefined();
+        }));
     accessor(p, "scrollingElement", on<DOMDocument>("scrollingElement", [this](DOMDocument& d, const Info&) {
         return wrap(d.documentElement());
     }));
     accessor(p, "activeElement", on<DOMDocument>("activeElement", [this](DOMDocument& d, const Info&) {
         DOMElement* focused = focusedElement();
-        return wrap(focused ? focused : d.body());
+        // (inside a shadow tree: its host)
+        return wrap(focused ? retargeted(focused, &d) : d.body());
     }));
+    // Where a run of a text node is, and the place between characters nearest
+    // to a point: the Range script takes these away (kPlatformShims)
+    defineHidden(p, "__zepraTextRects", Value::object(keep(new Function("textRects", on<DOMDocument>("textRects",
+        [this](DOMDocument&, const Info& info) {
+            auto* list = Zepra::Runtime::collectable(new Array());
+            const Value result = Value::object(list);
+            const DOMNode* text = info.argument(0).isObject() ? nodeOf(info.argument(0).asObject()) : nullptr;
+            if (!geometry_ || !text || text->nodeType() != NodeType::Text || !isConnectedTo(text, document_)) return result;
+            const std::string data = text->nodeValue();
+            const size_t start = utf8Offset(data, static_cast<size_t>(std::max(0.0, finiteOrZero(info.argument(1).toNumber()))));
+            const size_t end = utf8Offset(data, static_cast<size_t>(std::max(0.0, finiteOrZero(info.argument(2).toNumber()))));
+            for (const GeometryRect& r : geometry_->textRects(text, start, end)) list->push(rectObject(r));
+            return result;
+        }), 3))));
+    defineHidden(p, "__zepraCaretAt", Value::object(keep(new Function("caretAt", on<DOMDocument>("caretAt",
+        [this](DOMDocument&, const Info& info) {
+            const double x = info.argument(0).toNumber(), y = info.argument(1).toNumber();
+            const TextPosition at = geometry_ && std::isfinite(x) && std::isfinite(y) ? geometry_->caretAt(x, y) : TextPosition{};
+            if (!at.node || !isConnectedTo(at.node, document_)) return Value::null();
+            auto* pair = Zepra::Runtime::collectable(new Array());
+            const Value result = Value::object(pair);
+            DOMNode* node = const_cast<DOMNode*>(at.node);
+            const DOMNode* seen = retargeted(node, document_);
+            pair->push(wrap(const_cast<DOMNode*>(seen)));
+            const bool inText = seen == node && node->nodeType() == NodeType::Text;
+            pair->push(Value::number(inText ? static_cast<double>(utf16Length(node->nodeValue().substr(0, at.offset))) : 0));
+            return result;
+        }), 2))));
+    installHitTesting(p);
     method(p, "hasFocus", 0, on<DOMDocument>("hasFocus", [](DOMDocument&, const Info&) { return Value::boolean(true); }));
     accessor(p, "title",
         on<DOMDocument>("title", [](DOMDocument& d, const Info&) {
@@ -2438,6 +3004,9 @@ void DOMBindings::installDocumentInterface() {
     }));
     accessor(p, "location", on<DOMDocument>("location", [this](DOMDocument&, const Info&) {
         return vm_->getMember(Value::object(global_), "location");
+    }), on<DOMDocument>("location", [this](DOMDocument&, const Info& info) {   // [PutForwards=href]
+        vm_->setMember(Value::object(global_), "location", info.argument(0));
+        return Value::undefined();
     }));
     accessor(p, "compatMode", on<DOMDocument>("compatMode", [](DOMDocument& d, const Info&) {
         return str(d.quirksMode() ? "BackCompat" : "CSS1Compat");
@@ -2521,7 +3090,8 @@ void DOMBindings::installDocumentInterface() {
         if (tag.empty()) {
             throwDOMException("InvalidCharacterError", "Failed to execute 'createElement' on 'Document': The tag name provided ('') is not a valid name.");
         }
-        std::string localName = lower(tag);
+        // (a name in the SVG namespace keeps its case: linearGradient, clipPath)
+        std::string localName = svg ? tag : lower(tag);
         // A defined custom element is made by its class
         if (!svg) {
             Value custom = customElements_->create(localName);
@@ -2587,6 +3157,21 @@ void DOMBindings::installDocumentInterface() {
     method(p, "createDocumentFragment", 0, on<DOMDocument>("createDocumentFragment", [own](DOMDocument& d, const Info&) {
         return own(d.createDocumentFragment());
     }));
+    // new Text(data), new Comment(data), new DocumentFragment(): nodes of the
+    // page's document (DOM §4.7, §4.11, §4.14)
+    auto nodeConstructor = [this, own](const char* name, Object* proto, std::function<std::unique_ptr<DOMNode>(const std::string&)> make) {
+        auto* ctor = new Function(name, [this, own, name, make](const FunctionCallInfo& info) -> Value {
+            if (!document_) throw JSError("TypeError", std::string("Illegal constructor: ") + name);
+            return own(make(info.argument(0).isUndefined() ? std::string() : info.argument(0).toString()));
+        }, 0);
+        ctor->set("prototype", Value::object(proto));
+        defineHidden(proto, "constructor", Value::object(ctor));
+        vm_->setGlobal(name, Value::object(ctor));
+        if (global_) defineHidden(global_, name, Value::object(ctor));
+    };
+    nodeConstructor("Text", textProto_, [this](const std::string& data) -> std::unique_ptr<DOMNode> { return document_->createTextNode(data); });
+    nodeConstructor("Comment", commentProto_, [this](const std::string& data) -> std::unique_ptr<DOMNode> { return document_->createComment(data); });
+    nodeConstructor("DocumentFragment", fragmentProto_, [this](const std::string&) -> std::unique_ptr<DOMNode> { return document_->createDocumentFragment(); });
     method(p, "createEvent", 1, on<DOMDocument>("createEvent", [this](DOMDocument&, const Info& info) {
         std::string kind = lower(argString(info, 0));
         Object* proto = kind.rfind("mouse", 0) == 0 ? mouseEventProto_ : eventProto_;
@@ -2675,7 +3260,7 @@ void DOMBindings::installForms() {
     }));
     // checkValidity/reportValidity: the platform shims' constraint validation
     accessor(form, "elements", on<DOMElement>("elements", [this](DOMElement& f, const Info&) {
-        return elementList(formControls(&f));
+        return namedElementList(formControls(&f));
     }));
     accessor(form, "length", on<DOMElement>("length", [](DOMElement& f, const Info&) {
         return Value::number(static_cast<double>(formControls(&f).size()));
@@ -2708,6 +3293,18 @@ void DOMBindings::installForms() {
     }));
     accessor(select, "length", on<DOMElement>("length", [](DOMElement& e, const Info&) {
         return Value::number(static_cast<double>(selectOptions(&e).size()));
+    }), on<DOMElement>("length", [this](DOMElement& e, const Info& info) {
+        // Fewer: the last options go. More: empty options are added
+        const double wanted = info.argument(0).toNumber();
+        std::vector<DOMElement*> options = selectOptions(&e);
+        if (!(wanted >= 0) || (wanted > static_cast<double>(options.size()) && wanted > 100000)) return Value::undefined();
+        const size_t count = static_cast<size_t>(wanted);
+        for (; options.size() > count; options.pop_back()) {
+            DOMElement* last = options.back();
+            if (DOMNode* parent = last->parentNode()) wrapperOf(last)->owned = parent->removeChild(last);
+        }
+        for (size_t i = options.size(); i < count && document_; ++i) e.appendChild(document_->createElement("option"));
+        return Value::undefined();
     }));
     accessor(select, "type", on<DOMElement>("type", [](DOMElement& e, const Info&) {
         return str(isSingleSelect(&e) ? "select-one" : "select-multiple");
@@ -2854,11 +3451,25 @@ void DOMBindings::installForms() {
             for (const auto& [name, part] : parts) {
                 std::string property = name;
                 BuiltinFn setter = nullptr;
-                if (property == "pathname" || property == "search" || property == "hash") {
+                if (property != "origin") {
                     setter = on<DOMElement>(name, [parsed, property](DOMElement& e, const Info& info) {
                         PageUrl url = parsed(e);
                         if (!url.valid) return Value::undefined();
                         std::string v = info.argument(0).toString();
+                        if (property == "protocol") {
+                            const std::string scheme = v.substr(0, v.find(':'));
+                            PageUrl changed = PageUrl::parse(scheme + ":" + url.href().substr(url.protocol.size()));
+                            if (scheme.empty() || !changed.valid) return Value::undefined();
+                            url = changed;
+                        }
+                        if (property == "host" || property == "hostname" || property == "port") {
+                            PageUrl changed = PageUrl::parse(url.protocol + "//" + (property == "port" ? url.hostname + ":" + v : v));
+                            if (!changed.valid || !url.hierarchical) return Value::undefined();
+                            if (property != "port") url.hostname = changed.hostname;
+                            if (property == "port" || (property == "host" && !changed.port.empty())) url.port = changed.port;
+                        }
+                        if (property == "username") url.username = v;
+                        if (property == "password") url.password = v;
                         if (!v.empty() && v[0] == (property == "search" ? '?' : '#')) v.erase(0, 1);
                         if (property == "pathname") url.pathname = v.empty() || v[0] != '/' ? "/" + v : v;
                         if (property == "search") { url.query = v; url.hasQuery = !v.empty(); }
@@ -2936,10 +3547,22 @@ void DOMBindings::installForms() {
                 scriptAttributeChanged(&e, "src");
                 return Value::undefined();
             }));
-        auto imageOf = [this](DOMElement& e) { return wrapperOf(&e); };
+        auto imageOf = [this](DOMElement& e) { return withImage(&e); };
         accessor(img, "complete", on<DOMElement>("complete", [imageOf](DOMElement& e, const Info&) {
             NodeWrapper* w = imageOf(e);
             return Value::boolean(!w || w->imageState != NodeWrapper::ImageState::Loading);
+        }));
+        accessor(img, "srcset", on<DOMElement>("srcset", [](DOMElement& e, const Info&) { return str(e.getAttribute("srcset")); }),
+            on<DOMElement>("srcset", [this](DOMElement& e, const Info& info) {
+                e.setAttribute("srcset", info.argument(0).toString());
+                scriptAttributeChanged(&e, "srcset");
+                return Value::undefined();
+            }));
+        accessor(img, "currentSrc", on<DOMElement>("currentSrc", [this](DOMElement& e, const Info&) {
+            const std::string shown = selectImageSource(&e);
+            if (shown.empty()) return str("");
+            const PageUrl url = PageUrl::resolve(documentUrl(), shown);
+            return str(url.valid ? url.href() : shown);
         }));
         accessor(img, "naturalWidth", on<DOMElement>("naturalWidth", [imageOf](DOMElement& e, const Info&) {
             NodeWrapper* w = imageOf(e);
@@ -2953,7 +3576,16 @@ void DOMBindings::installForms() {
             const std::string name = dim;
             const bool isWidth = name == "width";
             accessor(img, dim,
-                on<DOMElement>(dim, [imageOf, name, isWidth](DOMElement& e, const Info&) {
+                on<DOMElement>(dim, [this, imageOf, name, isWidth](DOMElement& e, const Info&) {
+                    // Its size on the page while it is shown (its content box)
+                    if (geometry_ && isConnectedTo(&e, document_)) {
+                        const ElementGeometry g = geometryOf(&e);
+                        if (g.hasBox && !g.rects.empty()) {
+                            const GeometryRect& r = g.layoutRects.empty() ? g.rects[0] : g.layoutRects[0];
+                            const double size = isWidth ? r.width - g.borderLeft - g.borderRight : r.height - g.borderTop - g.borderBottom;
+                            if (size > 0) return Value::number(roundPx(size));
+                        }
+                    }
                     if (e.hasAttribute(name)) {
                         const std::string v = e.getAttribute(name);
                         char* end = nullptr;
@@ -2968,6 +3600,22 @@ void DOMBindings::installForms() {
                     return Value::undefined();
                 }));
         }
+    }
+    // An image from the page's HTML is loaded for scripts once one listens
+    // for it: addEventListener() asks for it, and so do these two
+    for (const char* handler : {"onload", "onerror"}) {
+        const std::string name = handler;
+        accessor(tagInterfaces_["img"].second, handler,
+            on<DOMElement>(handler, [](DOMElement&, const Info&) { return Value::null(); }),
+            on<DOMElement>(handler, [this, name](DOMElement& e, const Info& info) {
+                NodeWrapper* w = wrapperOf(&e);
+                PropertyDescriptor own;
+                own.value = info.argument(0);
+                own.attributes = PropertyAttribute::Writable | PropertyAttribute::Enumerable | PropertyAttribute::Configurable;
+                w->defineProperty(name, own);
+                if (isFunction(own.value)) withImage(&e);
+                return Value::undefined();
+            }));
     }
     // new Image(width, height): an <img> element (YouTube's ytcsi beacon
     // code threw "Image is not defined")
@@ -3149,9 +3797,28 @@ void DOMBindings::installEvents() {
         e->stopped = e->stoppedImmediately = true;
         return Value::undefined();
     });
-    method(p, "composedPath", 0, [](const FunctionCallInfo& info) -> Value {
+    method(p, "composedPath", 0, [this](const FunctionCallInfo& info) -> Value {
+        EventObject* e = thisEvent(info, "composedPath");
         auto* list = Zepra::Runtime::collectable(new Array());
-        for (Object* o : thisEvent(info, "composedPath")->path) list->push(Value::object(o));
+        GCRoot<Object> rootedList(list);
+        // Who asks: what is in a closed shadow tree is there only for listeners in it
+        auto* asking = e->currentTarget.isObject() ? dynamic_cast<NodeWrapper*>(e->currentTarget.asObject()) : nullptr;
+        const DOMNode* viewer = asking ? asking->node : nullptr;
+        for (size_t i = 0; i < e->path.size(); i++) {
+            auto* w = dynamic_cast<NodeWrapper*>(e->path[i]);
+            if (!w || !w->node || !closedTreeHides(w->node, viewer)) list->push(Value::object(e->path[i]));
+            // The path holds only nodes that can have listeners: the others
+            // up to the next of them (or the end) belong in the answer
+            if (!w || !w->node) continue;
+            auto* next = i + 1 < e->path.size() ? dynamic_cast<NodeWrapper*>(e->path[i + 1]) : nullptr;
+            std::vector<DOMNode*> between;
+            DOMNode* n = eventParentOf(w->node, e->pathComposed);
+            for (; n && !(next && n == next->node); n = eventParentOf(n, e->pathComposed)) between.push_back(n);
+            if (next && !n) continue;   // a listener moved the nodes
+            for (DOMNode* node : between) {
+                if (!closedTreeHides(node, viewer)) list->push(wrap(node));
+            }
+        }
         return Value::object(list);
     });
     method(p, "initEvent", 3, [](const FunctionCallInfo& info) -> Value {
@@ -3192,16 +3859,72 @@ void DOMBindings::installEvents() {
     });
     Object* ui = eventInterface("UIEvent", eventProto_);
     mouseEventProto_ = eventInterface("MouseEvent", ui);
+    // offsetX and offsetY: the position from the target's padding edge (CSSOM
+    // View §8), worked out when a script asks. In an SVG image it is from the
+    // outermost <svg>.
+    for (const bool horizontal : {true, false}) {
+        accessor(mouseEventProto_, horizontal ? "offsetX" : "offsetY", [this, horizontal](const FunctionCallInfo& info) -> Value {
+            EventObject* e = thisEvent(info, horizontal ? "offsetX" : "offsetY");
+            const double client = e->get(horizontal ? "clientX" : "clientY").toNumber();
+            DOMElement* target = e->target.isObject() ? asElement(nodeOf(e->target.asObject())) : nullptr;
+            if (!target) return e->get(horizontal ? "pageX" : "pageY");
+            ElementGeometry g = geometryOf(outermostSvg(target));
+            if (!g.hasBox || g.rects.empty()) return Value::number(client);
+            const GeometryRect& r = g.rects[0];
+            // (a transform that turns the box is followed by its bounds only)
+            const double size = horizontal ? g.boxWidth : g.boxHeight, drawn = horizontal ? r.width : r.height;
+            const double scale = size > 0 && drawn > 0 ? drawn / size : 1;
+            return Value::number((client - (horizontal ? r.x : r.y)) / scale - (horizontal ? g.borderLeft : g.borderTop));
+        });
+    }
     Object* pointer = eventInterface("PointerEvent", mouseEventProto_);
-    eventInterface("WheelEvent", mouseEventProto_);
+    pointerEventProto_ = pointer;
+    method(pointer, "getCoalescedEvents", 0, [](const FunctionCallInfo&) -> Value {
+        return Value::object(Zepra::Runtime::collectable(new Array()));
+    });
+    method(pointer, "getPredictedEvents", 0, [](const FunctionCallInfo&) -> Value {
+        return Value::object(Zepra::Runtime::collectable(new Array()));
+    });
+    wheelEventProto_ = eventInterface("WheelEvent", mouseEventProto_);
+    {
+        const std::pair<const char*, double> kDeltaModes[] = {{"DOM_DELTA_PIXEL", 0}, {"DOM_DELTA_LINE", 1}, {"DOM_DELTA_PAGE", 2}};
+        for (const auto& [name, value] : kDeltaModes) {
+            constant(wheelEventProto_, name, value);
+            if (Value ctor = vm_->getGlobal("WheelEvent"); ctor.isObject()) constant(ctor.asObject(), name, value);
+        }
+    }
     dragEventProto_ = eventInterface("DragEvent", mouseEventProto_);
     keyboardEventProto_ = eventInterface("KeyboardEvent", ui);
     focusEventProto_ = eventInterface("FocusEvent", ui);
     inputEventProto_ = eventInterface("InputEvent", ui);
     eventInterface("CompositionEvent", ui);
-    eventInterface("TouchEvent", ui);
+    touchEventProto_ = eventInterface("TouchEvent", ui);
+    // new Touch({identifier, target, clientX, ...}) (Touch Events §5.1)
+    {
+        Object* proto = keep(new Object());
+        auto* ctor = new Function("Touch", [proto](const FunctionCallInfo& info) -> Value {
+            const Value init = info.argument(0);
+            if (!init.isObject() || init.asObject()->get("identifier").isUndefined() || !init.asObject()->get("target").isObject()) {
+                throw JSError("TypeError", "Failed to construct 'Touch': The provided value is not of type 'TouchInit'.");
+            }
+            auto* touch = new Object();
+            touch->setPrototype(proto);
+            for (const char* k : {"identifier", "clientX", "clientY", "screenX", "screenY", "pageX", "pageY", "radiusX", "radiusY",
+                                  "rotationAngle", "force"}) {
+                const Value v = init.asObject()->get(k);
+                touch->set(k, Value::number(v.isUndefined() ? 0 : v.toNumber()));
+            }
+            touch->set("target", init.asObject()->get("target"));
+            return Value::object(touch);
+        }, 1);
+        ctor->set("prototype", Value::object(proto));
+        defineHidden(proto, "constructor", Value::object(ctor));
+        vm_->setGlobal("Touch", Value::object(ctor));
+        defineHidden(global_, "Touch", Value::object(ctor));
+    }
     eventInterface("ProgressEvent", eventProto_);
-    eventInterface("ErrorEvent", eventProto_);
+    errorEventProto_ = eventInterface("ErrorEvent", eventProto_);
+    promiseRejectionEventProto_ = eventInterface("PromiseRejectionEvent", eventProto_);
     eventInterface("HashChangeEvent", eventProto_);
     eventInterface("PopStateEvent", eventProto_);
     eventInterface("MessageEvent", eventProto_);
@@ -3243,6 +3966,31 @@ EventObject* DOMBindings::newEvent(Object* proto, const std::string& type, const
     if (proto != eventProto_) {
         e->set("detail", proto == mouseEventProto_ || proto == dragEventProto_ ? Value::number(0) : Value::null());
     }
+    // MouseEvent and the interfaces on top of it (UI Events §5.3, Pointer
+    // Events 3 §4, UI Events §5.4): every member has a value, whatever the
+    // init dictionary leaves out
+    const bool mouseFamily = proto == mouseEventProto_ || proto == dragEventProto_ || proto == pointerEventProto_ ||
+                             proto == wheelEventProto_;
+    if (mouseFamily) {
+        for (const char* k : {"clientX", "clientY", "screenX", "screenY", "pageX", "pageY", "x", "y", "movementX", "movementY", "button", "buttons", "detail"}) {
+            e->set(k, Value::number(0));
+        }
+        for (const char* k : {"altKey", "ctrlKey", "shiftKey", "metaKey"}) e->set(k, Value::boolean(false));
+        e->set("relatedTarget", Value::null());
+    }
+    if (proto == pointerEventProto_) {
+        for (const char* k : {"pointerId", "pressure", "tangentialPressure", "tiltX", "tiltY", "twist"}) e->set(k, Value::number(0));
+        for (const char* k : {"width", "height"}) e->set(k, Value::number(1));
+        e->set("pointerType", str(""));
+        e->set("isPrimary", Value::boolean(false));
+    } else if (proto == wheelEventProto_) {
+        for (const char* k : {"deltaX", "deltaY", "deltaZ", "deltaMode"}) e->set(k, Value::number(0));
+    }
+    if (proto == touchEventProto_) {
+        for (const char* k : {"touches", "targetTouches", "changedTouches"}) e->set(k, Value::object(new Array()));
+        for (const char* k : {"altKey", "ctrlKey", "shiftKey", "metaKey"}) e->set(k, Value::boolean(false));
+        e->set("detail", Value::number(0));
+    }
     if (proto == dragEventProto_) {
         const Value given = init.isObject() ? vm_->getMember(init, "dataTransfer") : Value::undefined();
         e->set("dataTransfer", given.isObject() ? given : Value::null());
@@ -3262,6 +4010,13 @@ EventObject* DOMBindings::newEvent(Object* proto, const std::string& type, const
         e->set("detail", Value::number(0));
     } else if (proto == submitEventProto_) {
         e->set("submitter", Value::null());
+    } else if (proto == errorEventProto_) {
+        for (const char* k : {"message", "filename"}) e->set(k, str(""));
+        for (const char* k : {"lineno", "colno"}) e->set(k, Value::number(0));
+        e->set("error", Value::undefined());
+    } else if (proto == promiseRejectionEventProto_) {
+        e->set("promise", Value::undefined());
+        e->set("reason", Value::undefined());
     }
     if (init.isObject()) {
         Object* o = init.asObject();
@@ -3270,7 +4025,17 @@ EventObject* DOMBindings::newEvent(Object* proto, const std::string& type, const
             if (key == "bubbles") e->bubbles = v.toBoolean();
             else if (key == "cancelable") e->cancelable = v.toBoolean();
             else if (key == "composed") e->composed = v.toBoolean();
+            else if (mouseFamily && (key == "offsetX" || key == "offsetY")) continue;  // no member of the dictionary
             else if (proto != eventProto_) e->set(key, v);
+        }
+        // x, y, pageX and pageY follow the client position an init gives
+        if (mouseFamily) {
+            double sx = geometry_ ? geometry_->scrollX() : 0, sy = geometry_ ? geometry_->scrollY() : 0;
+            const double cx = e->get("clientX").toNumber(), cy = e->get("clientY").toNumber();
+            if (!o->hasOwnProperty("x")) e->set("x", Value::number(cx));
+            if (!o->hasOwnProperty("y")) e->set("y", Value::number(cy));
+            if (!o->hasOwnProperty("pageX")) e->set("pageX", Value::number(cx + sx));
+            if (!o->hasOwnProperty("pageY")) e->set("pageY", Value::number(cy + sy));
         }
     }
     return e;
@@ -3363,6 +4128,75 @@ void DOMBindings::installComputedStyle() {
         return Value::undefined();
     }, 2);
     vm_->setGlobal("__zepraSetAnimatedStyle", Value::object(animated));
+
+    // __zepraCssAnimations(what, ...): the CSS animations and transitions
+    // behind CSSAnimation and CSSTransition objects (web_animations.cpp).
+    //   ('list', node, subtree) -> [[id, element, transition, name, duration, delay, iterations, direction, fill,
+    //                                easing, [[offset, easing, property, value, ...], ...]], ...]
+    //   ('read', id) -> [currentTime, rate, paused, ended], or whether one that is gone finished
+    //   ('play'|'pause'|'cancel'|'finish'|'seek'|'rate', id, value)
+    auto* cssAnimations = new Function("__zepraCssAnimations", [this](const FunctionCallInfo& info) -> Value {
+        const std::string what = argString(info, 0);
+        const bool list = what == "list";
+        auto* found = list ? Zepra::Runtime::collectable(new Array()) : nullptr;
+        const Value result = list ? Value::object(found) : Value::boolean(false);
+        if (!cssAnimations_ || !document_) return result;
+        // A style change the script just made starts or ends some
+        if (list && geometry_ && document_->documentElement()) geometry_->elementGeometry(document_->documentElement(), false);
+        if (cssAnimations_->document() != document_) return result;
+        const double now = cssAnimationsClock_ ? cssAnimationsClock_() : 0;
+        if (list) {
+            const DOMNode* root = info.argument(1).isObject() ? nodeOf(info.argument(1).asObject()) : nullptr;
+            for (const CSSAnimationInfo& a : cssAnimations_->animations(root, info.argument(2).toBoolean(), now)) {
+                auto* entry = Zepra::Runtime::collectable(new Array());
+                found->push(Value::object(entry));
+                entry->push(Value::number(static_cast<double>(a.id)));
+                entry->push(wrap(a.element));
+                entry->push(Value::boolean(a.transition));
+                entry->push(str(a.name));
+                entry->push(Value::number(a.durationMs));
+                entry->push(Value::number(a.delayMs));
+                entry->push(Value::number(a.iterations));
+                entry->push(str(a.direction));
+                entry->push(str(a.fill));
+                entry->push(str(a.easing));
+                auto* frames = Zepra::Runtime::collectable(new Array());
+                entry->push(Value::object(frames));
+                for (const auto& k : a.keyframes) {
+                    auto* frame = Zepra::Runtime::collectable(new Array());
+                    frames->push(Value::object(frame));
+                    frame->push(Value::number(k.offset));
+                    frame->push(str(k.easing));
+                    for (const auto& [property, value] : k.values) {
+                        frame->push(str(property));
+                        frame->push(str(value));
+                    }
+                }
+            }
+            return result;
+        }
+        const auto id = static_cast<uint64_t>(std::max(0.0, finiteOrZero(info.argument(1).toNumber())));
+        if (what == "read") {
+            CSSAnimationInfo a;
+            if (!cssAnimations_->read(id, now, a)) return Value::boolean(cssAnimations_->finished(id));
+            auto* state = Zepra::Runtime::collectable(new Array());
+            const Value kept = Value::object(state);
+            state->push(Value::number(a.currentMs));
+            state->push(Value::number(a.rate));
+            state->push(Value::boolean(a.paused));
+            state->push(Value::boolean(a.ended));
+            return kept;
+        }
+        using Control = CSSAnimationController::Control;
+        static const std::map<std::string, Control> controls = {
+            {"play", Control::Play}, {"pause", Control::Pause}, {"cancel", Control::Cancel},
+            {"finish", Control::Finish}, {"seek", Control::Seek}, {"rate", Control::Rate}};
+        if (auto it = controls.find(what); it != controls.end()) {
+            cssAnimations_->control(id, it->second, finiteOrZero(info.argument(2).toNumber()), now);
+        }
+        return Value::undefined();
+    }, 2);
+    vm_->setGlobal("__zepraCssAnimations", Value::object(cssAnimations));
 }
 
 // ----------------------------------------------------------------------------
@@ -3472,6 +4306,50 @@ void DOMBindings::resolveUsedSizes(DOMElement* element,
         if (!v || v->size() < 3 || v->compare(v->size() - 2, 2, "px") != 0) return 0.0;
         try { return std::stod(v->substr(0, v->size() - 2)); } catch (...) { return 0.0; }
     };
+    // Percentages of margins and padding, and auto margins, are used values
+    // too: of the containing block's width, here the parent's content box
+    // (a box taken out of the flow has another one, and keeps them)
+    std::string* placed = find("position");
+    if (DOMElement* parent = flatTreeParentElement(element);
+        parent && computedStyleSource_ && placed && *placed != "absolute" && *placed != "fixed") {
+        static const char* const kBoxSides[] = {"margin-top",  "margin-right",  "margin-bottom",  "margin-left",
+                                                "padding-top", "padding-right", "padding-bottom", "padding-left"};
+        std::string *left = find("margin-left"), *right = find("margin-right");
+        bool percent = false;
+        for (const char* side : kBoxSides) {
+            const std::string* v = find(side);
+            percent = percent || (v && !v->empty() && v->back() == '%');
+        }
+        const bool autoLeft = left && *left == "auto", autoRight = right && *right == "auto";
+        // (of a block in the flow: an auto margin of anything else is 0, or
+        // takes the free space of a flex line)
+        static const std::unordered_set<std::string> kBlocks = {"block", "flex", "grid", "table", "flow-root", "list-item"};
+        const std::string* floated = find("float");
+        const bool spare = (autoLeft || autoRight) && kBlocks.count(*display) && (!floated || *floated == "none");
+        ElementGeometry pg;
+        // (laid out first: that may restyle the page, freeing styles)
+        if (percent || spare) pg = geometry_->elementGeometry(parent, false);
+        const CSSComputedStyle* ps = pg.hasBox && !pg.inlineBox ? computedStyleSource_(parent) : nullptr;
+        // (a grid item's percentages are of its grid area)
+        if (ps && ps->display != DisplayValue::Grid && ps->display != DisplayValue::InlineGrid && ps->paddingLeft.unit == CSSLength::Unit::Px && ps->paddingRight.unit == CSSLength::Unit::Px) {
+            const double around = pg.boxWidth - pg.borderLeft - pg.borderRight - ps->paddingLeft.value - ps->paddingRight.value;
+            for (const char* side : kBoxSides) {
+                std::string* v = find(side);
+                if (v && !v->empty() && v->back() == '%')
+                    *v = computedNumberText((float)(std::strtod(v->c_str(), nullptr) / 100 * around)) + "px";
+            }
+            if (spare && ps->display == DisplayValue::Block) {
+                const ElementGeometry own = geometry_->elementGeometry(element, false);
+                if (own.hasBox && !own.inlineBox) {
+                    // (px() of an auto margin is 0)
+                    const double free = std::max(0.0, around - own.boxWidth - px("margin-left") - px("margin-right"));
+                    const std::string share = computedNumberText((float)(autoLeft && autoRight ? free / 2 : free)) + "px";
+                    if (autoLeft) *left = share;
+                    if (autoRight) *right = share;
+                }
+            }
+        }
+    }
     const double padding[4] = {px("padding-top"), px("padding-right"), px("padding-bottom"), px("padding-left")};
     static const std::unordered_set<std::string> kReplaced = {
         "img", "video", "canvas", "iframe", "embed", "object", "input", "textarea", "select", "button", "svg",
@@ -3479,26 +4357,119 @@ void DOMBindings::resolveUsedSizes(DOMElement* element,
     const bool replaced = kReplaced.count(lower(element->tagName())) > 0;
     ElementGeometry g = geometry_->elementGeometry(element, false);
     if (!g.hasBox || g.rects.empty() || (g.inlineBox && !replaced)) return;
+    if (g.gridTracks && (*display == "grid" || *display == "inline-grid")) {
+        auto list = [&](const char* name, const GridTracks::Axis& axis) {
+            std::string text;
+            auto add = [&](const std::string& part) { text += (text.empty() ? "" : " ") + part; };
+            for (size_t i = 0; i <= axis.sizes.size(); i++) {
+                if (i < axis.names.size() && !axis.names[i].empty()) {
+                    std::string names;
+                    for (const std::string& n : axis.names[i]) names += (names.empty() ? "" : " ") + n;
+                    add("[" + names + "]");
+                }
+                if (i < axis.sizes.size()) add(computedNumberText(axis.sizes[i]) + "px");
+            }
+            if (text.empty()) text = "none";
+            if (std::string* v = find(name)) *v = text;
+            else values.push_back({name, text});
+        };
+        list("grid-template-columns", g.gridTracks->columns);
+        list("grid-template-rows", g.gridTracks->rows);
+    }
     double w = g.rects[0].width, h = g.rects[0].height;
     if (boxSizing != "border-box") {
         w -= g.borderLeft + g.borderRight + padding[1] + padding[3];
         h -= g.borderTop + g.borderBottom + padding[0] + padding[2];
     }
-    *width = formatComputedNumber((float)std::max(0.0, w)) + "px";
-    *height = formatComputedNumber((float)std::max(0.0, h)) + "px";
+    // The origins are points of the border box, in px (CSS Transforms 1 §11)
+    for (const char* name : {"transform-origin", "perspective-origin"}) {
+        std::string* origin = find(name);
+        if (!origin) continue;
+        float x = 0, y = 0;
+        ZepraBrowser::parseTransformOrigin(*origin, (float)g.boxWidth, (float)g.boxHeight, (float)px("font-size"), x, y);
+        const size_t depth = origin->find(' ', origin->find(' ') + 1);
+        const std::string z = origin->find(' ') != std::string::npos && depth != std::string::npos ? origin->substr(depth) : "";
+        *origin = computedNumberText(x) + "px " + computedNumberText(y) + "px" + (z == " 0px" || z == " 0" ? "" : z);
+    }
+    *width = computedNumberText((float)std::max(0.0, w)) + "px";
+    *height = computedNumberText((float)std::max(0.0, h)) + "px";
+}
+
+// top, right, bottom and left are used values on a positioned element with a
+// box (CSSOM 1 §9): how far the margin box is from the containing block's
+// padding box, or how far a relatively positioned box is moved. False leaves
+// the computed value (static and sticky boxes, no box).
+bool DOMBindings::usedInset(DOMElement* element, const std::string& side,
+                            const std::vector<std::pair<std::string, std::string>>& values, std::string& out) const {
+    if (!geometry_ || !element) return false;
+    auto value = [&](const std::string& name) -> std::string {
+        for (const auto& [n, v] : values) if (n == name) return v;
+        return "";
+    };
+    auto px = [](const std::string& v) { return std::strtod(v.c_str(), nullptr); };
+    const std::string position = value("position"), own = value(side);
+    const bool given = own != "auto" && !own.empty() && own.back() != '%';
+    const bool vertical = side == "top" || side == "bottom";
+    if (position == "relative") {
+        if (given) return false;
+        const std::string opposite = value(side == "top" ? "bottom" : side == "bottom" ? "top" : side == "left" ? "right" : "left");
+        if (own == "auto" && opposite.size() > 2 && opposite.compare(opposite.size() - 2, 2, "px") == 0) {
+            out = computedNumberText(static_cast<float>(0 - px(opposite))) + "px";
+            return true;
+        }
+        if (own == "auto" && opposite == "auto") { out = "0px"; return true; }
+        return false;
+    }
+    if (given || (position != "absolute" && position != "fixed")) return false;
+    const ElementGeometry g = geometry_->elementGeometry(element, false);
+    if (!g.hasBox || g.rects.empty()) return false;
+    // (all in viewport coordinates, before transforms)
+    auto place = [](const ElementGeometry& e) { return e.layoutRects.empty() ? e.rects[0] : e.layoutRects[0]; };
+    const GeometryRect box = place(g);
+    double left = 0, top = 0, right = geometry_->viewportWidth(), bottom = geometry_->viewportHeight();
+    if (position == "absolute") {
+        left = -geometry_->scrollX();
+        top = -geometry_->scrollY();
+        right += left;
+        bottom += top;
+        for (DOMElement* up = flatTreeParentElement(element); up; up = flatTreeParentElement(up)) {
+            const ElementGeometry u = geometry_->elementGeometry(up, false);
+            if (!u.hasBox || u.rects.empty() || (u.position == 0 && u.layoutRects.empty())) continue;
+            if (u.position == 0) {
+                // (a transform of its own makes it the containing block)
+                const CSSComputedStyle* style = computedStyleSource_ ? computedStyleSource_(up) : nullptr;
+                if (!style || style->transform.empty() || style->transform == "none") continue;
+            }
+            const GeometryRect r = place(u);
+            left = r.x + u.borderLeft - u.scrollLeft;
+            top = r.y + u.borderTop - u.scrollTop;
+            right = left + r.width - u.borderLeft - u.borderRight;
+            bottom = top + r.height - u.borderTop - u.borderBottom;
+            break;
+        }
+    }
+    if (own.size() > 1 && own.back() == '%') {
+        out = computedNumberText(static_cast<float>(px(own) / 100 * (vertical ? bottom - top : right - left))) + "px";
+        return true;
+    }
+    const double margin = px(value("margin-" + side));
+    const double distance = side == "left" ? box.x - margin - left : side == "top" ? box.y - margin - top
+                          : side == "right" ? right - (box.x + box.width + margin) : bottom - (box.y + box.height + margin);
+    out = computedNumberText(static_cast<float>(distance)) + "px";
+    return true;
 }
 
 std::vector<std::pair<std::string, std::string>> DOMBindings::computedValues(DOMElement* element,
-                                                                         const std::string& pseudo) const {
+                                                                         const std::string& pseudo, bool everything) const {
     if (!element || !isConnectedTo(element, document_)) return {};
     if (!pseudo.empty()) {
         const CSSComputedStyle* style = pseudoStyleSource_ ? pseudoStyleSource_(element, pseudo) : nullptr;
-        return style ? computedStyleProperties(*style) : std::vector<std::pair<std::string, std::string>>{};
+        return style ? computedStyleProperties(*style, everything) : std::vector<std::pair<std::string, std::string>>{};
     }
     if (!computedStyleSource_) return {};
     const CSSComputedStyle* style = computedStyleSource_(element);
     if (!style) return {};
-    auto values = computedStyleProperties(*style);
+    auto values = computedStyleProperties(*style, everything);
     // A transform's percentages are of the element's border box: resolve
     // them against its laid-out size (no box: none apply)
     // (copied first: laying the page out may restyle it, freeing `style`)
@@ -3528,6 +4499,17 @@ std::vector<std::pair<std::string, std::string>> DOMBindings::computedValues(DOM
     return values;
 }
 
+// url() reads as an absolute URL (CSSOM §9); the ones of a stylesheet file
+// are resolved against it when they are applied
+void DOMBindings::resolveUrls(std::vector<std::pair<std::string, std::string>>& values) const {
+    std::string base;
+    for (auto& [name, value] : values) {
+        if (value.find("url(") == std::string::npos || name.compare(0, 2, "--") == 0) continue;
+        if (base.empty() && (base = documentUrl()).empty()) return;
+        value = withAbsoluteUrls(value, base);
+    }
+}
+
 // ============================================================================
 // Shadow DOM, <template> contents and <slot>
 // ============================================================================
@@ -3535,6 +4517,7 @@ std::vector<std::pair<std::string, std::string>> DOMBindings::computedValues(DOM
 void DOMBindings::installShadowDOM() {
     shadowRootProto_ = makeInterface("ShadowRoot", fragmentProto_);
     Object* p = shadowRootProto_;
+    installHitTesting(p);
     accessor(p, "host", on<DOMShadowRoot>("host", [this](DOMShadowRoot& r, const Info&) { return wrap(r.host()); }));
     accessor(p, "mode", on<DOMShadowRoot>("mode", [](DOMShadowRoot& r, const Info&) {
         return str(r.isOpen() ? "open" : "closed");
@@ -3547,10 +4530,27 @@ void DOMBindings::installShadowDOM() {
         on<DOMShadowRoot>("innerHTML", [](DOMShadowRoot& r, const Info&) { return str(serializeChildNodes(&r)); }),
         on<DOMShadowRoot>("innerHTML", [this](DOMShadowRoot& r, const Info& info) {
             Value v = info.argument(0);
+            auto nodes = parseFragment(v.isNull() ? "" : v.toString(), r.host());
+            MutationObservers::ReplaceScope replacing(mutationObservers_.get(), &r);
             removeAllChildren(&r);
-            for (auto& node : parseFragment(v.isNull() ? "" : v.toString(), r.host())) r.appendChild(std::move(node));
+            for (auto& node : nodes) r.appendChild(std::move(node));
             return Value::undefined();
         }));
+    // adoptedStyleSheets (script_context.cpp) hands the sheets' text over
+    method(p, "__zepraSetAdoptedStyles", 1, on<DOMShadowRoot>("adoptedStyleSheets", [this](DOMShadowRoot& r, const Info& info) {
+        std::vector<std::string> styles;
+        if (info.argument(0).isObject()) {
+            Object* list = info.argument(0).asObject();
+            const size_t count = std::min<size_t>(list->length(), 1 << 16);   // (a page may call this with any object)
+            for (uint32_t i = 0; i < count; i++) {
+                if (const Value css = list->get(i); css.isString()) styles.push_back(css.toString());
+            }
+        }
+        if (styles == r.adoptedStyles()) return Value::undefined();
+        r.setAdoptedStyles(std::move(styles));
+        noteSubtreeStyleChange(r.host());
+        return Value::undefined();
+    }));
     accessor(p, "activeElement", on<DOMShadowRoot>("activeElement", [this](DOMShadowRoot& r, const Info&) {
         // The focused element retargeted to this tree: itself or a host in it
         for (DOMNode* n = focusedElement(); n;) {
@@ -3863,7 +4863,29 @@ void DOMBindings::installTraversal() {
     // markup, built by the page parser; its scripts never run
     method(implProto, "__zepraParseHTML", 1, [this](const Info& info) -> Value {
         HTMLParser parser;
-        std::unique_ptr<DOMDocument> doc = parser.parse(argString(info, 0));
+        std::unique_ptr<DOMDocument> doc;
+        if (info.argumentCount() > 1 && argString(info, 1) == "image/svg+xml") {
+            // An SVG document: its root element is the documentElement (icon
+            // loaders import doc.documentElement), its elements are SVG
+            // elements with SVG's names, "/>" closes them. Markup without a
+            // root element gives the <parsererror> document.
+            doc = std::make_unique<DOMDocument>();
+            std::unique_ptr<DOMNode> root;
+            for (auto& node : parser.parseFragmentNodes(argString(info, 0), "svg", true)) {
+                if (node->nodeType() == NodeType::Element) { root = std::move(node); break; }
+            }
+            if (!root) root = doc->createElement("parsererror");
+            std::function<void(DOMNode*)> adopt = [&](DOMNode* n) {
+                n->setOwnerDocument(doc.get());
+                for (const auto& c : n->childNodes()) adopt(c.get());
+            };
+            adopt(root.get());
+            DOMElement* rootElement = static_cast<DOMElement*>(root.get());
+            doc->appendChild(std::move(root));
+            doc->setDocumentElement(rootElement);
+        } else {
+            doc = parser.parse(argString(info, 0));
+        }
         if (!doc) return Value::null();
         std::vector<DOMElement*> scripts;
         collectScripts(doc.get(), scripts);
@@ -3890,19 +4912,57 @@ void DOMBindings::installSVG() {
     }
     Object* graphics = makeInterface("SVGGraphicsElement", svgElementProto_);
     method(graphics, "getBBox", 0, on<DOMElement>("getBBox", [this](DOMElement& el, const Info&) {
-        GeometryRect r = geometryOf(&el).bounds();
-        auto* box = new Object();
-        box->setPrototype(vm_->intrinsic(VM::Intrinsic::Object));
-        box->set("x", Value::number(0));
-        box->set("y", Value::number(0));
-        box->set("width", Value::number(r.width));
-        box->set("height", Value::number(r.height));
-        return Value::object(box);
+        // In the element's own user units, before its transform (SVG 2 §4.6.4)
+        const DOMElement* outer = outermostSvg(&el);
+        const SvgGeometry::Box size = svgContentBox(outer, nullptr);
+        SvgGeometry::Box box;
+        if (outer == &el) {
+            // The content of the <svg> itself, in the units its viewBox makes
+            SvgGeometry::boundingBox(&el, svgStyles(), size, box);
+        } else {
+            SvgGeometry::boundingBox(&el, svgStyles(),
+                                     SvgGeometry::viewportOf(SvgGeometry::viewportElement(&el), size), box);
+        }
+        return rectObject({box.x, box.y, box.width, box.height});
     }));
+    method(graphics, "getCTM", 0, on<DOMElement>("getCTM", [this](DOMElement& el, const Info&) {
+        const SvgGeometry::Box size = svgContentBox(outermostSvg(&el), nullptr);
+        return matrixObject(SvgGeometry::toViewport(&el, svgStyles(), size));
+    }));
+    method(graphics, "getScreenCTM", 0, on<DOMElement>("getScreenCTM", [this](DOMElement& el, const Info&) {
+        ZepraBrowser::Affine toClient;
+        const SvgGeometry::Box size = svgContentBox(outermostSvg(&el), &toClient);
+        return matrixObject(toClient * SvgGeometry::toRoot(&el, svgStyles(), size));
+    }));
+    for (const char* name : {"ownerSVGElement", "viewportElement"}) {
+        accessor(svgElementProto_, name, on<DOMElement>(name, [this](DOMElement& el, const Info&) {
+            return wrap(const_cast<DOMElement*>(SvgGeometry::viewportElement(&el)));
+        }));
+    }
     Object* geometry = makeInterface("SVGGeometryElement", graphics);
-    method(geometry, "getTotalLength", 0, [](const FunctionCallInfo&) -> Value { return Value::number(0); });
+    method(geometry, "getTotalLength", 0, on<DOMElement>("getTotalLength", [this](DOMElement& el, const Info&) {
+        return Value::number(SvgGeometry::totalLength(svgOutline(el)));
+    }));
+    method(geometry, "getPointAtLength", 1, on<DOMElement>("getPointAtLength", [this](DOMElement& el, const Info& info) {
+        const double distance = finiteOrZero(info.argument(0).toNumber());
+        const SvgGeometry::Point p = SvgGeometry::pointAtLength(svgOutline(el), distance);
+        return pointObject(p.x, p.y);
+    }));
     Object* gradient = makeInterface("SVGGradientElement", svgElementProto_);
     Object* textContent = makeInterface("SVGTextContentElement", graphics);
+    // SVGTextContentElement (SVG 2 §11.10.1): the advance of the text, and its characters
+    for (const bool length : {true, false}) {
+        const char* name = length ? "getComputedTextLength" : "getNumberOfChars";
+        method(textContent, name, 0, on<DOMElement>(name, [this, length](DOMElement& el, const Info&) {
+            const SvgGeometry::Box size = svgContentBox(outermostSvg(&el), nullptr);
+            SvgGeometry::Box box;
+            double advance = 0;
+            size_t characters = 0;
+            SvgGeometry::textExtent(&el, svgStyles(), SvgGeometry::viewportOf(SvgGeometry::viewportElement(&el), size), box,
+                                    advance, characters);
+            return Value::number(length ? advance : static_cast<double>(characters));
+        }));
+    }
 
     struct SvgInterface { const char* tag; const char* name; Object* parent; };
     const SvgInterface kSvg[] = {
@@ -4005,13 +5065,24 @@ Value DOMBindings::wrap(DOMNode* node) {
     auto* w = new NodeWrapper(node);
     w->bindings = this;
     w->setPrototype(prototypeFor(node));
+    if (const DOMElement* e = asElement(node)) w->pageImage = e->pageImage();
     node->setBinding(w);
     wrappers_.insert(w);
     holdsWeakly(w);
-    if (canvases_) {
-        if (DOMElement* el = asElement(node); el && lower(el->tagName()) == "canvas") canvases_->decorate(w, el);
-    }
     return Value::object(w);
+}
+
+void DOMBindings::setCanvases(CanvasRegistry* canvases) {
+    canvases_ = canvases;
+    auto canvas = tagInterfaces_.find("canvas");
+    if (canvases_ && canvas != tagInterfaces_.end()) canvases_->installElement(canvas->second.second);
+}
+
+void DOMBindings::keepWithNode(Object* wrapper, const Zepra::Runtime::GCCell* cell) {
+    auto* w = dynamic_cast<NodeWrapper*>(wrapper);
+    if (!w || !cell) return;
+    w->kept.push_back(cell);
+    w->gcWrite(cell);
 }
 
 DOMNode* DOMBindings::nodeOf(const Object* object) {
@@ -4137,7 +5208,7 @@ void DOMBindings::scriptChildrenChanged(DOMNode* node) {
 // A src (or async) attribute set on a <script>: one that is connected and has
 // not run yet gets prepared, as setting src on an empty connected script does
 void DOMBindings::scriptAttributeChanged(DOMElement* element, const std::string& name) {
-    if (name == "src" && element && element->tagName() == "img") imageSourceChanged(element);
+    if ((name == "src" || name == "srcset") && element && element->tagName() == "img") imageSourceChanged(element);
     if (!isScriptElement(element)) return;
     if (name == "async") element->setScriptForceAsync(false);
     if (name == "src") scriptChildrenChanged(element);
@@ -4145,12 +5216,67 @@ void DOMBindings::scriptAttributeChanged(DOMElement* element, const std::string&
 
 // A script set an <img>'s src: load it for the script's sake (the page's
 // own image loading is the layout's, and knows nothing of elements)
+// The wrapper of an <img> a script asks about. One that came with HTML has
+// been loaded for painting only: its first use by a script loads it for them.
+// Before the window's load event that is a load like any other (complete is
+// false, a load event follows). After it the page may take the images of its
+// HTML as there, so the answer is waited for (it is in the HTTP cache as a
+// rule; ScriptContext::awaitImage limits the wait) and no event follows.
+NodeWrapper* DOMBindings::withImage(DOMElement* element) {
+    NodeWrapper* w = wrapperOf(element);
+    const auto waitFor = [this, w] {
+        if (imageWaiter_ && !imageWaiter_(w)) w->imageQuiet = false;
+    };
+    if (w->imageState == NodeWrapper::ImageState::Loading && w->imageQuiet) waitFor();
+    if (w->imageState != NodeWrapper::ImageState::None || !imageLoader_) return w;
+    if (selectImageSource(element).empty()) return w;
+    const bool late = readyState() == "complete" && w->pageImage;
+    const auto lazy = [](const DOMElement& e) { return lower(e.getAttribute("loading")) == "lazy"; };
+    if (!late || lazy(*element)) {
+        loadImage(element, false);
+        return w;
+    }
+    // Together: a page that asks about one asks about the others next
+    std::vector<DOMElement*> images;
+    for (NodeWrapper* other : wrappers_) {
+        if (other->gcSwept() || !other->node) continue;
+        DOMElement* e = other->pageImage && other->imageState == NodeWrapper::ImageState::None ? asElement(other->node) : nullptr;
+        if (e && !lazy(*e) && !selectImageSource(e).empty()) images.push_back(e);
+    }
+    for (DOMElement* e : images) loadImage(e, true);
+    waitFor();
+    return w;
+}
+
+void DOMBindings::pageParsed() {
+    if (!document_) return;
+    std::vector<DOMElement*> images;
+    collectImages(document_, images);
+    for (DOMElement* image : images) {
+        image->setPageImage(true);
+        if (auto* w = static_cast<NodeWrapper*>(image->binding())) w->pageImage = true;
+        // (its handlers in the HTML hear of it as well)
+        if (image->hasAttribute("onload") || image->hasAttribute("onerror")) withImage(image);
+    }
+}
+
 void DOMBindings::imageSourceChanged(DOMElement* element) {
+    loadImage(element, false);
+}
+
+void DOMBindings::loadImage(DOMElement* element, bool quiet) {
     NodeWrapper* w = wrapperOf(element);
     if (!w) return;
     w->imageRequest++;
+    w->imageQuiet = quiet;
     w->naturalWidth = w->naturalHeight = 0;
+    w->imageFile.clear();
+    w->imagePixels.reset();
     std::string src = element->getAttribute("src");
+    // <picture>, srcset and sizes: the candidate that is shown
+    if (element->hasAttribute("srcset") || element->parentNode()) {
+        if (std::string shown = selectImageSource(element); !shown.empty()) src = std::move(shown);
+    }
     std::string url;
     if (!src.empty()) {
         PageUrl resolved = PageUrl::resolve(documentUrl(), src);
@@ -4164,13 +5290,39 @@ void DOMBindings::imageSourceChanged(DOMElement* element) {
     }
 }
 
-void DOMBindings::imageLoaded(Object* wrapper, uint64_t request, bool ok, int width, int height) {
+void DOMBindings::imageLoaded(Object* wrapper, uint64_t request, bool ok, int width, int height, const std::string& file) {
     auto* w = wrapper ? dynamic_cast<NodeWrapper*>(wrapper) : nullptr;
     if (!w || !w->node || w->imageRequest != request) return;
     w->imageState = ok ? NodeWrapper::ImageState::Loaded : NodeWrapper::ImageState::Broken;
     w->naturalWidth = ok ? width : 0;
     w->naturalHeight = ok ? height : 0;
+    if (ok) w->imageFile = file;
+    if (w->imageQuiet) return;
     fireEvent(w->node, ok ? "load" : "error", false, false);
+}
+
+bool DOMBindings::imagePixels(Object* wrapper, std::shared_ptr<const ImagePixels>& out) {
+    auto* w = wrapper ? dynamic_cast<NodeWrapper*>(wrapper) : nullptr;
+    auto* element = w ? asElement(w->node) : nullptr;
+    if (!element || lower(element->tagName()) != "img") return false;
+    withImage(element);
+    if (!w->imageFile.empty()) {
+        w->imagePixels = decodeImage(w->imageFile);
+        w->imageFile = std::string();
+    }
+    out = w->imagePixels;
+    return true;
+}
+
+std::string DOMBindings::readSelector(const Info& info, const char* method, const DOMNode& on) {
+    const std::string selector = argString(info, 0);
+    if (selectorValid(selector)) return selector;
+    const char* owner = on.nodeType() == NodeType::Element ? "Element"
+                          : on.nodeType() == NodeType::Document ? "Document" : "DocumentFragment";
+    throwDOMException("SyntaxError", std::string("Failed to execute '") + method + "' on '" + owner + "': " +
+                      (selector.empty() ? "The provided selector is empty."
+                                        : "'" + selector + "' is not a valid selector."));
+    return selector;
 }
 
 std::string DOMBindings::documentUrl() const {
@@ -4196,11 +5348,19 @@ void DOMBindings::insertNodes(DOMNode* parent, const Info& info, DOMNode* before
 std::vector<std::unique_ptr<DOMNode>> DOMBindings::parseFragment(const std::string& html, DOMNode* context) {
     DOMElement* el = asElement(context);
     HTMLParser parser;
-    std::vector<std::unique_ptr<DOMNode>> nodes = parser.parseFragmentNodes(html, el ? el->tagName() : "div");
+    std::vector<std::unique_ptr<DOMNode>> nodes =
+        parser.parseFragmentNodes(html, el ? el->tagName() : "div", HTMLParser::isSvgFragmentContext(el));
     // Scripts from innerHTML, outerHTML and insertAdjacentHTML never run
     std::vector<DOMElement*> scripts;
     for (const auto& n : nodes) collectScripts(n.get(), scripts);
     for (DOMElement* script : scripts) script->setScriptAlreadyStarted(true);
+    // <img onload>, <img onerror>: they are loaded for their handlers
+    std::vector<DOMElement*> images;
+    for (const auto& n : nodes) {
+        if (n->nodeType() != NodeType::Element) continue;
+        if (auto* e = static_cast<DOMElement*>(n.get()); e->tagName() == "img") images.push_back(e);
+        else collectImages(n.get(), images);
+    }
     // Parsed custom elements with a definition are upgraded when the DOM
     // call returns, connected or not; not inside template contents (inert)
     DOMNode* root = context ? treeRoot(context) : nullptr;
@@ -4209,6 +5369,11 @@ std::vector<std::unique_ptr<DOMNode>> DOMBindings::parseFragment(const std::stri
                   static_cast<DOMDocumentFragment*>(root)->templateHost());
     if (customElements_ && !inert) {
         for (auto& node : nodes) customElements_->enqueueUpgrades(node.get());
+    }
+    if (!inert) {
+        for (DOMElement* e : images) {
+            if (e->hasAttribute("onload") || e->hasAttribute("onerror")) withImage(e);
+        }
     }
     return nodes;
 }
@@ -4231,6 +5396,7 @@ void DOMBindings::setText(DOMNode* node, const std::string& text) {
         scriptChildrenChanged(node);
         return;
     }
+    MutationObservers::ReplaceScope replacing(mutationObservers_.get(), node);
     removeAllChildren(node);
     if (!text.empty()) node->appendChild(std::make_unique<DOMText>(text));
     scriptChildrenChanged(node);
@@ -4244,6 +5410,36 @@ Value DOMBindings::nodeList(const std::vector<DOMNode*>& nodes) {
     return Value::object(list);
 }
 
+bool DOMBindings::namedGlobal(const std::string& name, Value& out) {
+    if (!document_ || !document_->documentElement() || name.empty() || !mayNameAnElement(name)) return false;
+    if (namedElementsOf_ != document_ || namedElementsVersion_ != domMutationVersion()) {
+        namedElementsOf_ = document_;
+        namedElementsVersion_ = domMutationVersion();
+        namedElements_.clear();
+        std::vector<DOMElement*> pending{document_->documentElement()};
+        while (!pending.empty()) {
+            DOMElement* el = pending.back();
+            pending.pop_back();
+            const std::string id = el->id();
+            if (!id.empty()) namedElements_[id].push_back(el);
+            const std::string byName = el->getAttribute("name");
+            if (!byName.empty() && byName != id) {
+                const std::string tag = lower(el->tagName());
+                if (tag == "embed" || tag == "form" || tag == "img" || tag == "object") namedElements_[byName].push_back(el);
+            }
+            // Tree order: the first child is looked at next
+            const auto& children = el->childNodes();
+            for (auto child = children.rbegin(); child != children.rend(); ++child) {
+                if (DOMElement* inner = asElement(child->get())) pending.push_back(inner);
+            }
+        }
+    }
+    auto found = namedElements_.find(name);
+    if (found == namedElements_.end()) return false;
+    out = found->second.size() == 1 ? wrap(found->second.front()) : elementList(found->second);
+    return true;
+}
+
 Value DOMBindings::elementList(const std::vector<DOMElement*>& elements) {
     auto* list = Zepra::Runtime::collectable(new Array());
     for (DOMElement* e : elements) list->push(wrap(e));
@@ -4251,6 +5447,69 @@ Value DOMBindings::elementList(const std::vector<DOMElement*>& elements) {
     defineHidden(list, "namedItem", Value::object(listNamedItemFn_));
     defineHidden(list, Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag), str("NodeList"));
     return Value::object(list);
+}
+
+Value NodeWrapper::get(uint32_t index) const {
+    if (DOMElement* el = bindings ? asElement(node) : nullptr) {
+        const bool form = el->tagName() == "form";
+        if (form || el->tagName() == "select") {
+            const std::vector<DOMElement*> items = form ? formControls(el) : selectOptions(el);
+            if (index < items.size()) return bindings->wrap(items[index]);
+        }
+    }
+    return Object::get(index);
+}
+
+bool NodeWrapper::namedProperty(const std::string& name, Value& out) const {
+    DOMElement* el = bindings ? asElement(node) : nullptr;
+    return el && el->tagName() == "form" && !name.empty() && mayNameAnElement(name) &&
+           bindings->namedControl(el, name, out);
+}
+
+bool DOMBindings::namedControl(DOMElement* form, const std::string& name, Value& out) {
+    std::vector<DOMElement*> found;
+    for (DOMElement* control : formControls(form)) {
+        if (control->attributeRef("id") == name || control->attributeRef("name") == name) found.push_back(control);
+    }
+    if (found.empty()) return false;
+    out = controlsValue(found);
+    return true;
+}
+
+Value DOMBindings::controlsValue(const std::vector<DOMElement*>& found) {
+    if (found.size() == 1) return wrap(found.front());
+    Value out = elementList(found);
+    // RadioNodeList.value: the checked button's
+    std::string checked;
+    for (DOMElement* control : found) {
+        if (lower(control->getAttribute("type")) != "radio" || !formControlChecked(control)) continue;
+        checked = control->hasAttribute("value") ? control->getAttribute("value") : "on";
+        break;
+    }
+    defineHidden(out.asObject(), "value", str(checked));
+    return out;
+}
+
+Value DOMBindings::namedElementList(const std::vector<DOMElement*>& elements) {
+    Value list = elementList(elements);
+    GCRoot<Object> rootedList(list.asObject());
+    // (what every object has is not hidden by a control's name)
+    static const std::unordered_set<std::string> kKept = {
+        "", "length", "item", "namedItem", "constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty",
+        "isPrototypeOf", "propertyIsEnumerable", "__proto__"};
+    std::vector<std::string> names;   // in tree order
+    std::unordered_map<std::string, std::vector<DOMElement*>> named;
+    for (DOMElement* element : elements) {
+        for (const char* attribute : {"id", "name"}) {
+            const std::string name = element->getAttribute(attribute);
+            if (kKept.count(name) || std::isdigit(static_cast<unsigned char>(name[0]))) continue;
+            std::vector<DOMElement*>& same = named[name];
+            if (same.empty()) names.push_back(name);
+            if (same.empty() || same.back() != element) same.push_back(element);
+        }
+    }
+    for (const std::string& name : names) defineHidden(list.asObject(), name, controlsValue(named[name]));
+    return list;
 }
 
 void DOMBindings::throwDOMException(const std::string& name, const std::string& message) {
@@ -4324,25 +5583,94 @@ bool DOMBindings::fireMouseEvent(DOMElement* target, const std::string& type, do
 bool DOMBindings::fireMouseEvent(DOMElement* target, const std::string& type, double clientX, double clientY,
                                  const MouseEventInit& init) {
     if (!target || !isConnectedTo(target, document_)) return true;
+    // How far the mouse went since the last move (0 for the other events)
+    double movementX = 0, movementY = 0;
+    if (type == "mousemove") {
+        if (mouseMoved_) {
+            movementX = clientX - lastMouseX_;
+            movementY = clientY - lastMouseY_;
+        }
+        mouseMoved_ = true;
+        lastMouseX_ = clientX;
+        lastMouseY_ = clientY;
+    }
+    // What every event of the mouse carries
+    auto fill = [&](EventObject* e) {
+        e->bubbles = init.bubbles;
+        e->cancelable = init.cancelable;
+        e->composed = true;
+        e->trusted = true;
+        // pageX/Y count from the document's origin: the client position plus the page scroll
+        double sx = geometry_ ? geometry_->scrollX() : 0, sy = geometry_ ? geometry_->scrollY() : 0;
+        for (const char* k : {"clientX", "screenX", "x"}) e->set(k, Value::number(clientX));
+        for (const char* k : {"clientY", "screenY", "y"}) e->set(k, Value::number(clientY));
+        e->set("movementX", Value::number(movementX));
+        e->set("movementY", Value::number(movementY));
+        e->set("pageX", Value::number(clientX + sx));
+        e->set("pageY", Value::number(clientY + sy));
+        e->set("detail", Value::number(init.detail));
+        e->set("button", Value::number(init.button));
+        e->set("buttons", Value::number(init.buttons));
+        e->set("which", Value::number(init.button + 1));
+        for (const char* k : {"altKey", "ctrlKey", "shiftKey", "metaKey"}) e->set(k, Value::boolean(false));
+        DOMElement* related = init.relatedTarget && isConnectedTo(init.relatedTarget, document_) ? init.relatedTarget : nullptr;
+        e->set("relatedTarget", related ? wrap(related) : Value::null());
+    };
+    // The pointer event of the mouse goes first (Pointer Events 3 §11: the
+    // mouse is pointer 1, the primary one). Canceling pointerdown keeps the
+    // mousedown, mousemove and mouseup of that press from being fired.
+    static const std::pair<const char*, const char*> kPointerTypes[] = {
+        {"mousedown", "pointerdown"}, {"mouseup", "pointerup"},     {"mousemove", "pointermove"},
+        {"mouseover", "pointerover"}, {"mouseout", "pointerout"},   {"mouseenter", "pointerenter"},
+        {"mouseleave", "pointerleave"}};
+    const char* pointerType = nullptr;
+    if (!init.dataTransfer) {
+        for (const auto& [mouse, pointer] : kPointerTypes) if (type == mouse) pointerType = pointer;
+    }
+    if (pointerType && pointerEventProto_) {
+        const bool down = type == "mousedown", up = type == "mouseup";
+        EventObject* p = newEvent(pointerEventProto_, pointerType, Value::undefined());
+        fill(p);
+        p->set("detail", Value::number(0));
+        // (button is -1 when no button changed with this event)
+        if (!down && !up) p->set("button", Value::number(-1));
+        p->set("pointerId", Value::number(1));
+        p->set("pointerType", str("mouse"));
+        p->set("isPrimary", Value::boolean(true));
+        p->set("pressure", Value::number(init.buttons ? 0.5 : 0));
+        const bool pointerNotCanceled = dispatch(wrap(target).asObject(), p);
+        if (down) compatMouseSuppressed_ = !pointerNotCanceled;
+        const bool suppressed = compatMouseSuppressed_ && (down || up || type == "mousemove");
+        if (up) compatMouseSuppressed_ = false;
+        // (a pointer listener may have taken the target out of the page)
+        if (suppressed || !isConnectedTo(target, document_)) return true;
+    }
     EventObject* e = newEvent(init.dataTransfer ? dragEventProto_ : mouseEventProto_, type, Value::undefined());
     if (init.dataTransfer) e->set("dataTransfer", Value::object(init.dataTransfer));
-    e->bubbles = init.bubbles;
-    e->cancelable = init.cancelable;
+    fill(e);
+    return dispatch(wrap(target).asObject(), e);
+}
+
+bool DOMBindings::fireWheelEvent(DOMElement* target, double clientX, double clientY, double deltaX, double deltaY) {
+    if (!target || !isConnectedTo(target, document_) || !wheelEventProto_) return true;
+    EventObject* e = newEvent(wheelEventProto_, "wheel", Value::undefined());
+    e->bubbles = true;
+    e->cancelable = true;
     e->composed = true;
     e->trusted = true;
-    // pageX/Y count from the document's origin: the client position plus the page scroll
     double sx = geometry_ ? geometry_->scrollX() : 0, sy = geometry_ ? geometry_->scrollY() : 0;
-    for (const char* k : {"clientX", "screenX", "x", "offsetX"}) e->set(k, Value::number(clientX));
-    for (const char* k : {"clientY", "screenY", "y", "offsetY"}) e->set(k, Value::number(clientY));
+    for (const char* k : {"clientX", "screenX", "x"}) e->set(k, Value::number(clientX));
+    for (const char* k : {"clientY", "screenY", "y"}) e->set(k, Value::number(clientY));
     e->set("pageX", Value::number(clientX + sx));
     e->set("pageY", Value::number(clientY + sy));
-    e->set("detail", Value::number(init.detail));
-    e->set("button", Value::number(init.button));
-    e->set("buttons", Value::number(init.buttons));
-    e->set("which", Value::number(init.button + 1));
-    for (const char* k : {"altKey", "ctrlKey", "shiftKey", "metaKey"}) e->set(k, Value::boolean(false));
-    DOMElement* related = init.relatedTarget && isConnectedTo(init.relatedTarget, document_) ? init.relatedTarget : nullptr;
-    e->set("relatedTarget", related ? wrap(related) : Value::null());
+    e->set("which", Value::number(0));
+    // The distance in CSS pixels the browser would scroll (deltaMode 0)
+    e->set("deltaX", Value::number(deltaX));
+    e->set("deltaY", Value::number(deltaY));
+    // The legacy mousewheel values: 120 per notch, positive away from the user
+    e->set("wheelDeltaX", Value::number(-deltaX * 3));
+    e->set("wheelDeltaY", Value::number(-deltaY * 3));
+    e->set("wheelDelta", Value::number(deltaY != 0 ? -deltaY * 3 : -deltaX * 3));
     return dispatch(wrap(target).asObject(), e);
 }
 
@@ -4528,6 +5856,13 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
     e->dispatching = true;
     e->target = Value::object(target);
     e->gcWrite(target);
+    // window.event while its listeners run
+    struct CurrentEvent {
+        EventObject*& slot;
+        EventObject* outer;
+        ~CurrentEvent() { slot = outer; }
+    } current{currentEvent_, currentEvent_};
+    currentEvent_ = e;
 
     // The path: the target, its ancestors that can have listeners (wrapped,
     // or with an on<type> attribute), and the window above a connected node.
@@ -4537,11 +5872,8 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
         "load", "error", "abort", "change", "submit", "reset", "scroll", "select", "toggle", "slotchange",
         "readystatechange", "DOMContentLoaded", "invalid", "cancel", "close"};
     const bool composed = e->composed || (e->trusted && !kNotComposed.count(e->type));
-    auto eventParent = [composed](DOMNode* n) -> DOMNode* {
-        if (DOMShadowRoot* shadow = asShadowRoot(n)) return composed ? shadow->host() : nullptr;
-        if (DOMElement* slot = assignedSlot(n)) return slot;
-        return n->parentNode();
-    };
+    e->pathComposed = composed;
+    auto eventParent = [composed](DOMNode* n) { return eventParentOf(n, composed); };
     std::vector<Object*> path{target};
     std::vector<DOMNode*> pathNodes{nullptr};
     DOMNode* targetNode = nullptr;
@@ -4590,8 +5922,10 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
     }
 
     const Value originalTarget = e->target;
+    auto isTargetAt = [&](size_t i) { return e->pathTargets[i].isObject() && e->pathTargets[i].asObject() == path[i]; };
     for (size_t i = path.size(); i-- > 1 && !e->stopped;) {
-        e->phase = 1;
+        // A host whose shadow tree the event came from is a target too
+        e->phase = isTargetAt(i) ? 2 : 1;
         e->target = e->pathTargets[i];
         invokeListeners(path[i], e, true);
     }
@@ -4601,9 +5935,10 @@ bool DOMBindings::dispatch(Object* target, EventObject* e) {
         invokeListeners(path[0], e, true);
         if (!e->stopped) invokeListeners(path[0], e, false);
     }
-    if (e->bubbles) {
+    {
         for (size_t i = 1; i < path.size() && !e->stopped; i++) {
-            e->phase = 3;
+            if (!e->bubbles && !isTargetAt(i)) continue;
+            e->phase = isTargetAt(i) ? 2 : 3;
             e->target = e->pathTargets[i];
             invokeListeners(path[i], e, false);
         }
@@ -4696,6 +6031,16 @@ void DOMBindings::callHandler(Object* target, EventObject* e, bool) {
     }
     if (!isFunction(handler)) return;
     try {
+        // window.onerror for an ErrorEvent (HTML 8.1.8.1, OnErrorEventHandler):
+        // called with (message, source, lineno, colno, error); returning
+        // true says the error was handled
+        if (target == global_ && e->type == "error" && e->prototype() == errorEventProto_) {
+            Value result = vm_->call(static_cast<Function*>(handler.asObject()), Value::object(target),
+                                     {e->get("message"), e->get("filename"), e->get("lineno"), e->get("colno"),
+                                      e->get("error")});
+            if (result.isBoolean() && result.toBoolean() && e->cancelable) e->canceled = true;
+            return;
+        }
         Value result = vm_->call(static_cast<Function*>(handler.asObject()), Value::object(target), {Value::object(e)});
         if (result.isBoolean() && !result.toBoolean() && e->cancelable) e->canceled = true;
     } catch (const ThrownException& ex) {
@@ -4714,7 +6059,67 @@ void DOMBindings::reportException(const std::exception& ex) {
             if (stack.isString()) std::cerr << "[JS stack] " << stack.toString() << std::endl;
         }
     }
-    if (reportError_) reportError_(std::string("Uncaught ") + ex.what());
+    const std::string message = std::string("Uncaught ") + ex.what();
+    // The page's own error handling comes first (window.onerror, 'error' listeners)
+    if (const auto* thrown = dynamic_cast<const ThrownException*>(&ex); thrown && uncaughtHandler_) {
+        if (uncaughtHandler_(message, thrown->value())) return;
+    }
+    if (reportError_) reportError_(message);
+}
+
+bool DOMBindings::windowListensFor(const std::string& type) const {
+    if (!global_) return false;
+    if (const auto* et = dynamic_cast<const EventTargetObject*>(global_)) {
+        for (const auto& l : et->listeners) {
+            if (!l->removed && l->type == type) return true;
+        }
+    }
+    const std::string name = "on" + type;
+    if (auto own = global_->getOwnPropertyDescriptor(name); own && isFunction(own->value)) return true;
+    return isFunction(vm_->getGlobal(name));
+}
+
+bool DOMBindings::fireErrorEvent(const std::string& message, const Value& error, const std::string& file,
+                                 uint32_t line) {
+    // "In error reporting mode": an error thrown by an error handler goes
+    // to the console only
+    if (reportingError_ || !errorEventProto_ || !windowListensFor("error")) return false;
+    reportingError_ = true;
+    struct Done {
+        bool& flag;
+        ~Done() { flag = false; }
+    } done{reportingError_};
+    try {
+        EventObject* e = newEvent(errorEventProto_, "error", Value::undefined());
+        e->cancelable = true;
+        e->trusted = true;
+        e->set("message", str(message));
+        e->set("filename", str(file));
+        e->set("lineno", Value::number(line));
+        e->set("error", error);
+        return !dispatch(global_, e);
+    } catch (const std::exception&) {
+        return false;   // the run was stopped (its limits): the console has the error
+    }
+}
+
+bool DOMBindings::fireUnhandledRejection(const Value& promise, const Value& reason) {
+    if (reportingError_ || !promiseRejectionEventProto_ || !windowListensFor("unhandledrejection")) return false;
+    reportingError_ = true;
+    struct Done {
+        bool& flag;
+        ~Done() { flag = false; }
+    } done{reportingError_};
+    try {
+        EventObject* e = newEvent(promiseRejectionEventProto_, "unhandledrejection", Value::undefined());
+        e->cancelable = true;
+        e->trusted = true;
+        e->set("promise", promise);
+        e->set("reason", reason);
+        return !dispatch(global_, e);
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 } // namespace Zepra::WebCore

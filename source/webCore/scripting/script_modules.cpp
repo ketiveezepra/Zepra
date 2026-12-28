@@ -23,6 +23,7 @@
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/worker_bindings.hpp"
 #include "scripting/page_url.hpp"
 
 #include "frontend/parser.hpp"
@@ -192,7 +193,13 @@ void ScriptContext::registerImportMap(const std::string& json) {
               << importMapScopes_.size() << " scope(s)" << std::endl;
 }
 
+// blob: and data: modules are in memory: nothing is fetched
+static bool inMemoryModule(const std::string& url) {
+    return url.rfind("blob:", 0) == 0 || url.rfind("data:", 0) == 0;
+}
+
 void ScriptContext::prefetchModule(const std::string& url) {
+    if (inMemoryModule(url)) return;
     if (modules_.count(url) || modulePrefetch_.count(url) || !scriptFetcher_) return;
     auto promise = std::make_shared<std::promise<ScriptFetchResult>>();
     modulePrefetch_[url] = promise->get_future().share();
@@ -207,8 +214,14 @@ void ScriptContext::prefetchModule(const std::string& url) {
 }
 
 ScriptFetchResult ScriptContext::fetchModuleSource(const std::string& url) {
-    prefetchModule(url);
     ScriptFetchResult result;
+    if (inMemoryModule(url)) {
+        std::string mediaType;
+        result.ok = readInMemoryUrl(vm_, url, result.body, mediaType);
+        if (!result.ok) result.error = "no such blob, or malformed data";
+        return result;
+    }
+    prefetchModule(url);
     auto it = modulePrefetch_.find(url);
     if (it == modulePrefetch_.end()) {
         result.error = "no network for scripts";

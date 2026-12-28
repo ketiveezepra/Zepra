@@ -175,7 +175,8 @@ public:
 
     /// The element is a plain data property in the element storage
     bool stored(uint64_t i) const {
-        return array_ && i < array_->length() && !array_->hasKeyedIndices() && !array_->isHole(static_cast<size_t>(i));
+        return array_ && i < array_->elements().size() && !array_->hasKeyedIndices() &&
+               !array_->isHole(static_cast<size_t>(i));
     }
 
     Value get(uint64_t i) const {
@@ -193,6 +194,8 @@ public:
                 break;
         }
         poll();
+        // As value[i] reads it: a host list (classList) answers by number
+        if (i < kMaxArrayLength) return vm_.getIndexed(value, static_cast<uint32_t>(i));
         return vm_.getMember(value, std::to_string(i));
     }
 
@@ -213,13 +216,13 @@ public:
             if (o->objectType() == ObjectType::String && i < static_cast<Runtime::String*>(o)->length()) return true;
             if (o->describeOwnProperty(key)) return true;
         }
-        return false;
+        return !array_ && i < kMaxArrayLength && object_->has(static_cast<uint32_t>(i));
     }
 
     /// Set(O, i, v, true)
     void set(uint64_t i, const Value& v) {
         // A sealed or frozen array is never extensible
-        if (array_ && i < array_->length() && !array_->hasKeyedIndices() && array_->isExtensible() &&
+        if (array_ && i < array_->elements().size() && !array_->hasKeyedIndices() && array_->isExtensible() &&
             (!array_->isHole(static_cast<size_t>(i)) || !vm_.inheritsIndices(array_))) {
             store(static_cast<size_t>(i), v);
             return;
@@ -285,7 +288,6 @@ public:
             if (n > kMaxArrayLength) throwRange("Invalid array length");
             if (array_->isLengthReadOnly()) throwReadOnly("length");
             if (n == array_->length()) return;
-            if (n > array_->length() + kMaxStoredLength) throwRange("Array length too large");
             array_->setLength(static_cast<size_t>(n));
             if (array_->length() != n) throwType("Cannot delete property '" + std::to_string(array_->length() - 1) + "' of [object Array]");
             return;
@@ -517,7 +519,13 @@ public:
             object_->define(i, v);
             return;
         }
-        if (i != values_.size()) skipTo(i);
+        if (i != values_.size()) {
+            skipTo(i);
+            if (object_) {
+                object_->define(i, v);
+                return;
+            }
+        }
         values_.push_back(v);
     }
 
@@ -564,7 +572,12 @@ private:
 
     void skipTo(uint64_t n) {
         if (n > kMaxArrayLength) throwRange("Invalid array length");
-        if (n > kMaxStoredLength) throwRange("Array length too large");
+        if (n > kMaxStoredLength) {
+            // A sparse array from here on, as slice() of one gives
+            object_.emplace(runningVM(), take());
+            object_->setLength(n);
+            return;
+        }
         const size_t from = values_.size();
         values_.resize(static_cast<size_t>(n), Value::undefined());
         if (n > from) holes_.emplace_back(from, static_cast<size_t>(n));
@@ -739,6 +752,10 @@ public:
         if (source_.isUndefined()) return iterationResult(vm, Value::undefined(), true);
         const ArrayLike source(vm, source_);
         const uint64_t index = index_;   // a length getter may call next()
+        if (source.object()->objectType() == ObjectType::TypedArray &&
+            static_cast<const TypedArrayObject*>(source.object())->isOutOfBounds()) {
+            throwType("The typed array of this iterator is detached or out of bounds");
+        }
         const uint64_t length = source.object()->objectType() == ObjectType::TypedArray ? source.object()->length()
                                                                                         : source.length();
         if (index >= length) {
@@ -1443,8 +1460,9 @@ Value ArrayBuiltin::concat(const FunctionCallInfo& info) {
         const ArrayLike source(vm, item);
         const uint64_t length = source.length();
         if (at + length > kMaxSafeLength) throwType("Invalid array length");
-        if (result.isPlain() && source.readsStorageOnly()) {
-            result.setLength(at);
+        const bool stored = source.readsStorageOnly();
+        if (stored && result.isPlain()) result.setLength(at);   // may make it a sparse array
+        if (stored && result.isPlain()) {
             result.append(source.array(), 0, length);
         } else {
             for (uint64_t i = 0; i < length; i++) {
@@ -1870,7 +1888,6 @@ Function* ArrayBuiltin::createArrayConstructor(Object* prototype) {
         if (!(length >= 0) || length != std::floor(length) || length > static_cast<double>(kMaxArrayLength)) {
             throwRange("Invalid array length");
         }
-        if (length > static_cast<double>(1u << 22)) throwRange("Array length too large");
         auto* array = new Array();
         array->setLength(static_cast<size_t>(length));
         return Value::object(array);

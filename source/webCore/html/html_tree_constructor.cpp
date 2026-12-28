@@ -11,6 +11,8 @@
 #include "html/html_tokenizer.hpp"
 #include <algorithm>
 #include <cctype>
+#include <initializer_list>
+#include <unordered_map>
 
 namespace Zepra::WebCore {
 
@@ -196,6 +198,16 @@ void HTML5TreeConstructor::processToken(HTML5Token tok) {
         tok.data.erase(0, 1);
         if (tok.data.empty()) return;
     }
+    // The tree construction dispatcher (HTML §13.2.6): inside an <svg> the
+    // foreign content rules apply
+    if (tokenIsForeignContent(tok)) {
+        processInForeignContent(tok);
+        return;
+    }
+    processByInsertionMode(tok);
+}
+
+void HTML5TreeConstructor::processByInsertionMode(HTML5Token& tok) {
     switch (mode_) {
     case InsertionMode::Initial:           processInitial(tok); break;
     case InsertionMode::BeforeHTML:        processBeforeHTML(tok); break;
@@ -221,6 +233,155 @@ void HTML5TreeConstructor::processToken(HTML5Token tok) {
     case InsertionMode::AfterAfterBody:    processAfterAfterBody(tok); break;
     case InsertionMode::AfterAfterFrameset:processAfterAfterFrameset(tok); break;
     }
+}
+
+// ============================================================================
+// Foreign content: SVG in HTML (HTML §13.2.6.5)
+// ============================================================================
+
+namespace {
+
+std::string asciiLower(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+// The tokenizer lowercases names; SVG's mixed-case ones get their case back
+// ("adjust SVG attributes" and the tag name table of the "any other start
+// tag" entry of the foreign content rules)
+const std::string& adjustedSvgName(const std::string& lowered, bool attribute) {
+    static const auto build = [](std::initializer_list<const char*> names) {
+        std::unordered_map<std::string, std::string> m;
+        for (const char* name : names) m.emplace(asciiLower(name), name);
+        return m;
+    };
+    static const std::unordered_map<std::string, std::string> tags = build({
+        "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion", "animateTransform",
+        "clipPath", "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix",
+        "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood", "feFuncA",
+        "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode",
+        "feMorphology", "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile",
+        "feTurbulence", "foreignObject", "glyphRef", "linearGradient", "radialGradient", "textPath"});
+    static const std::unordered_map<std::string, std::string> attributes = build({
+        "attributeName", "attributeType", "baseFrequency", "baseProfile", "calcMode", "clipPathUnits",
+        "diffuseConstant", "edgeMode", "filterUnits", "glyphRef", "gradientTransform", "gradientUnits",
+        "kernelMatrix", "kernelUnitLength", "keyPoints", "keySplines", "keyTimes", "lengthAdjust",
+        "limitingConeAngle", "markerHeight", "markerUnits", "markerWidth", "maskContentUnits", "maskUnits",
+        "numOctaves", "pathLength", "patternContentUnits", "patternTransform", "patternUnits", "pointsAtX",
+        "pointsAtY", "pointsAtZ", "preserveAlpha", "preserveAspectRatio", "primitiveUnits", "refX", "refY",
+        "repeatCount", "repeatDur", "requiredExtensions", "requiredFeatures", "specularConstant",
+        "specularExponent", "spreadMethod", "startOffset", "stdDeviation", "stitchTiles", "surfaceScale",
+        "systemLanguage", "tableValues", "targetX", "targetY", "textLength", "viewBox", "viewTarget",
+        "xChannelSelector", "yChannelSelector", "zoomAndPan"});
+    const auto& table = attribute ? attributes : tags;
+    auto it = table.find(lowered);
+    return it != table.end() ? it->second : lowered;
+}
+
+// A start tag with one of these names ends the foreign content: the markup
+// is HTML that was written inside an <svg> by mistake
+bool breaksOutOfForeignContent(const HTML5Token& tok) {
+    static const std::unordered_set<std::string> names = {
+        "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta",
+        "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup", "table",
+        "tt", "u", "ul", "var"};
+    if (tok.type == HTML5TokenType::EndTag) return tok.tagName == "br" || tok.tagName == "p";
+    if (names.count(tok.tagName)) return true;
+    if (tok.tagName != "font") return false;
+    for (const auto& attr : tok.attributes)
+        if (attr.first == "color" || attr.first == "face" || attr.first == "size") return true;
+    return false;
+}
+
+}  // namespace
+
+bool HTML5TreeConstructor::isHtmlIntegrationPoint(const DOMElement* el) {
+    if (!el || !el->svgNamespace()) return false;
+    const std::string& tag = el->tagName();
+    return tag == "foreignObject" || tag == "desc" || tag == "title";
+}
+
+bool HTML5TreeConstructor::tokenIsForeignContent(const HTML5Token& tok) const {
+    const DOMElement* node = adjustedCurrentNode();
+    if (!node || !node->svgNamespace()) return false;
+    if (tok.type == HTML5TokenType::EndOfFile) return false;
+    if (isHtmlIntegrationPoint(node) &&
+        (tok.type == HTML5TokenType::StartTag || tok.type == HTML5TokenType::Character))
+        return false;
+    return true;
+}
+
+DOMElement* HTML5TreeConstructor::insertSvgElementForToken(const HTML5Token& tok) {
+    std::vector<std::pair<std::string, std::string>> attrs;
+    attrs.reserve(tok.attributes.size());
+    for (const auto& attr : tok.attributes) attrs.emplace_back(adjustedSvgName(attr.first, true), attr.second);
+    DOMElement* el = insertElement(adjustedSvgName(tok.tagName, false), attrs);
+    el->setSvgNamespace(true);
+    return el;
+}
+
+void HTML5TreeConstructor::processInForeignContent(HTML5Token& tok) {
+    switch (tok.type) {
+    case HTML5TokenType::Character:
+        for (char c : tok.data) {
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f') { framesetOk_ = false; break; }
+        }
+        if (!tok.data.empty() && tok.data[0] == '\0') insertCharacters("\xEF\xBF\xBD");
+        else insertCharacters(tok.data);
+        return;
+    case HTML5TokenType::Comment:
+        insertComment(tok.data);
+        return;
+    case HTML5TokenType::DOCTYPE:
+        return;
+    case HTML5TokenType::StartTag:
+        if (breaksOutOfForeignContent(tok)) {
+            // (the content of an SVG element being parsed, svg.innerHTML =
+            // '<div>': there is no HTML to go back to, the tag is an SVG
+            // element like any other; HTMLParser::parseFragmentNodes marks
+            // the context)
+            bool fragmentOfSvg = false;
+            for (const DOMElement* open : openElements_)
+                fragmentOfSvg = fragmentOfSvg || (open->svgNamespace() && open->hasAttribute("data-zepra-fragment"));
+            if (!fragmentOfSvg) break;
+        }
+        // <script> and <style> keep the HTML rules: their text is raw (the
+        // tokenizer has no CDATA sections, which SVG stylesheets are often
+        // wrapped in), and an inline script runs as it does in HTML
+        if (tok.tagName == "script" || tok.tagName == "style") {
+            processByInsertionMode(tok);
+            return;
+        }
+        insertSvgElementForToken(tok);
+        // "/>" closes an element in foreign content: <path d="..."/> has no children
+        if (tok.selfClosing) openElements_.pop_back();
+        return;
+    case HTML5TokenType::EndTag: {
+        if (breaksOutOfForeignContent(tok)) break;
+        // The nearest open SVG element of that name closes, with all above
+        // it; an HTML element on the way takes the tag by its own rules
+        for (size_t i = openElements_.size(); i-- > 0;) {
+            if (i == 0) return;
+            if (asciiLower(openElements_[i]->tagName()) == tok.tagName) {
+                openElements_.resize(i);
+                return;
+            }
+            if (!openElements_[i - 1]->svgNamespace()) {
+                processByInsertionMode(tok);
+                return;
+            }
+        }
+        return;
+    }
+    default:
+        return;
+    }
+    // An HTML tag inside the <svg>: the SVG elements close (up to an HTML
+    // integration point or an HTML element) and the token is HTML
+    while (openElements_.size() > 1 && currentNode()->svgNamespace() && !isHtmlIntegrationPoint(currentNode()))
+        openElements_.pop_back();
+    processByInsertionMode(tok);
 }
 
 // ============================================================================
@@ -1310,7 +1471,10 @@ void HTML5TreeConstructor::inBodyStartTag(HTML5Token& tok) {
     // ── Math, SVG ──
     if (tag == "math" || tag == "svg") {
         reconstructActiveFormattingElements();
-        insertElementForToken(tok);
+        // An <svg> starts foreign content: its descendants are SVG elements
+        // (processInForeignContent)
+        if (tag == "svg") insertSvgElementForToken(tok);
+        else insertElementForToken(tok);
         if (tok.selfClosing) openElements_.pop_back();
         return;
     }
@@ -1437,12 +1601,14 @@ void HTML5TreeConstructor::inBodyEndTag(HTML5Token& tok) {
 
     // Default: find matching element in stack and pop to it
     for (auto it = openElements_.rbegin(); it != openElements_.rend(); ++it) {
-        if ((*it)->tagName() == tag) {
+        // (an SVG element's name has SVG's case: </foreignobject> closes <foreignObject>)
+        if ((*it)->tagName() == tag || ((*it)->svgNamespace() && asciiLower((*it)->tagName()) == tag)) {
             generateImpliedEndTags(tag);
             openElements_.erase((it+1).base(), openElements_.end());
             break;
         }
-        if (isSpecialElement((*it)->tagName())) break; // no match in scope
+        // (SVG's foreignObject, desc and title are special too)
+        if (isSpecialElement((*it)->tagName()) || isHtmlIntegrationPoint(*it)) break; // no match in scope
     }
 }
 

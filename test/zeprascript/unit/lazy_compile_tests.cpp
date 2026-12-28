@@ -174,7 +174,9 @@ TEST_F(LazyCompile, AJumpedOverArrowKeepsTheMethodsSuper) {
 // Early errors are still the script's: it fails to load, as before
 TEST_F(LazyCompile, EarlyErrorsAreReportedWhenTheScriptLoads) {
     EXPECT_EQ(vm_.compile("function f() { let a = 1; let a = 2; }", "lazy_compile_test"), nullptr);
-    EXPECT_EQ(vm_.compile("function g() { const c = 1; c = 2; }", "lazy_compile_test"), nullptr);
+    // Assigning to a const is not one: it throws when it runs (ECMA-262 9.1.1.1.5)
+    EXPECT_EQ(run("function g() { const c = 1; c = 2; } try { g(); r = 'no error'; } catch (e) { r = e.name; }"),
+              "TypeError");
 }
 
 // A body compiled on the first call of a closure the collector made old

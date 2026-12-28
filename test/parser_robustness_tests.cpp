@@ -184,6 +184,89 @@ TEST(HtmlParserRobustness, ShallowNestingIsUnchanged) {
     EXPECT_EQ(treeDepth(doc.get()), 103u);
 }
 
+// SVG in HTML follows the foreign content rules (HTML §13.2.6.5): "/>"
+// closes an element, names keep SVG's case, title and foreignObject hold
+// HTML, and an HTML tag written inside the <svg> ends it
+TEST(HtmlParserForeignContent, SelfClosingNamesIntegrationPointsAndBreakout) {
+    HTMLParser parser;
+    auto doc = parser.parse("<!doctype html><body><svg id=s viewbox='0 0 4 4'><g id=g><path id=p d='M0 0'/>"
+                            "<title id=t>a<b>c</b></title><clippath id=cp CLIPPATHUNITS=userSpaceOnUse></clippath>"
+                            "<foreignobject id=fo><div id=h>x<br>y</div></foreignobject></g>"
+                            "<p id=out>text<svg id=n><circle/><circle/></svg>tail</p>");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(doc->body(), nullptr);
+    DOMElement* g = doc->getElementById("g");
+    DOMElement* path = doc->getElementById("p");
+    ASSERT_NE(g, nullptr);
+    ASSERT_NE(path, nullptr);
+    EXPECT_EQ(path->parentNode(), g);
+    EXPECT_TRUE(path->childNodes().empty());
+    EXPECT_TRUE(path->svgNamespace());
+    // Names: the tokenizer's lower case is adjusted to SVG's
+    EXPECT_EQ(doc->getElementById("s")->getAttribute("viewBox"), "0 0 4 4");
+    EXPECT_FALSE(doc->getElementById("s")->hasAttribute("viewbox"));
+    EXPECT_EQ(doc->getElementById("cp")->tagName(), "clipPath");
+    EXPECT_EQ(doc->getElementById("cp")->getAttribute("clipPathUnits"), "userSpaceOnUse");
+    EXPECT_EQ(doc->getElementById("fo")->tagName(), "foreignObject");
+    // HTML integration points: their content is HTML
+    DOMElement* title = doc->getElementById("t");
+    ASSERT_NE(title, nullptr);
+    EXPECT_TRUE(title->svgNamespace());
+    ASSERT_EQ(title->getElementsByTagName("b").size(), 1u);
+    EXPECT_FALSE(title->getElementsByTagName("b")[0]->svgNamespace());
+    DOMElement* div = doc->getElementById("h");
+    ASSERT_NE(div, nullptr);
+    EXPECT_FALSE(div->svgNamespace());
+    EXPECT_EQ(div->parentNode(), doc->getElementById("fo"));
+    EXPECT_EQ(div->getElementsByTagName("br").size(), 1u);
+    // <p> is not SVG: the <svg> ends there
+    DOMElement* out = doc->getElementById("out");
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(out->parentNode(), doc->body());
+    EXPECT_FALSE(out->svgNamespace());
+    DOMElement* nested = doc->getElementById("n");
+    ASSERT_NE(nested, nullptr);
+    EXPECT_EQ(nested->parentNode(), out);
+    EXPECT_EQ(nested->getElementsByTagName("circle").size(), 2u);
+    EXPECT_EQ(nested->childNodes().size(), 2u);
+    EXPECT_EQ(doc->body()->innerHTML(),
+              "<svg id=\"s\" viewBox=\"0 0 4 4\"><g id=\"g\"><path id=\"p\" d=\"M0 0\"></path>"
+              "<title id=\"t\">a<b>c</b></title><clipPath id=\"cp\" clipPathUnits=\"userSpaceOnUse\"></clipPath>"
+              "<foreignObject id=\"fo\"><div id=\"h\">x<br>y</div></foreignObject></g></svg>"
+              "<p id=\"out\">text<svg id=\"n\"><circle></circle><circle></circle></svg>tail</p>");
+}
+
+TEST(HtmlParserForeignContent, FragmentsOfAnSvgElementAreSvg) {
+    HTMLParser parser;
+    auto nodes = parser.parseFragmentNodes("<path d='M0 0'/><circle r='2'/><lineargradient id='lg'><stop/></lineargradient>",
+                                           "svg", true);
+    ASSERT_EQ(nodes.size(), 3u);
+    for (const auto& node : nodes) {
+        ASSERT_EQ(node->nodeType(), NodeType::Element);
+        EXPECT_TRUE(static_cast<DOMElement*>(node.get())->svgNamespace());
+    }
+    EXPECT_TRUE(nodes[0]->childNodes().empty());
+    EXPECT_EQ(static_cast<DOMElement*>(nodes[2].get())->tagName(), "linearGradient");
+    EXPECT_EQ(nodes[2]->childNodes().size(), 1u);
+    // There is no HTML to break out to: an HTML tag name is an SVG element here
+    auto named = parser.parseFragmentNodes("<div><circle/></div><path/>", "svg", true);
+    ASSERT_EQ(named.size(), 2u);
+    EXPECT_TRUE(static_cast<DOMElement*>(named[0].get())->svgNamespace());
+    EXPECT_EQ(named[0]->childNodes().size(), 1u);
+    // In an HTML element the same markup is HTML: unknown elements, "/>" ignored
+    auto html = parser.parseFragmentNodes("<path d='M0 0'/><circle r='2'/>", "div");
+    ASSERT_EQ(html.size(), 1u);
+    EXPECT_FALSE(static_cast<DOMElement*>(html[0].get())->svgNamespace());
+}
+
+TEST(HtmlParserForeignContent, DeepSvgNestingIsCapped) {
+    HTMLParser parser;
+    auto doc = parser.parse("<html><body><svg>" + repeat("<g>", 50000) + "<path/></body></html>");
+    ASSERT_NE(doc, nullptr);
+    EXPECT_LE(treeDepth(doc.get()), 520u);
+    doc.reset();
+}
+
 // "&name" that isn't a character reference stays in the attribute it was in.
 // It used to leave the attribute and land in the page text, so Google Fonts
 // links ("?family=A&family=B") lost every family after the first.

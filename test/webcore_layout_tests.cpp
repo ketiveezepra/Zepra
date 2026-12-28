@@ -9,11 +9,13 @@
  */
 
 #include <gtest/gtest.h>
+#include <functional>
 
 #include <algorithm>
 
 #include <array>
 
+#include "browser/border_raster.h"
 #include "browser/css_utils.h"
 #include "browser/blend_modes.h"
 #include "browser/dom.hpp"
@@ -21,11 +23,15 @@
 #include "browser/box_transform.h"
 #include "browser/gradient_raster.h"
 #include "browser/bidi.h"
+#include "browser/css_filter.h"
 #include "browser/layout_engine.h"
 #include "css/css_engine.hpp"
 #include "css/presentational_hints.hpp"
 #include "css/ua_stylesheet.h"
 #include "html/html_parser.hpp"
+#include "browser/svg_inline.hpp"
+#include "browser/svg_raster.h"
+#include "../UI/browser/svg_extract.h"
 
 #include <cmath>
 #include <memory>
@@ -199,6 +205,217 @@ TEST(SvgFill, InheritedIntoInlineSvgAndFillAttributeIsAHint) {
     EXPECT_EQ(d.style("bad")->fill, "rgb(255, 0, 0)");
     EXPECT_EQ(d.style("clock")->fill, "rgb(255, 0, 0)");
     EXPECT_EQ(d.style("anim")->fill, "rgb(255, 0, 0)");
+}
+
+// The other SVG painting properties are CSS properties as well: a rule aimed
+// at a shape inside an inline <svg> applies to it, the presentation
+// attributes are hints below every rule, and all of them inherit (icon sets
+// put fill="none" stroke="currentColor" stroke-width="2" on the <svg>).
+TEST(SvgPaint, RulesAttributesAndInheritance) {
+    StyledDoc d("<!doctype html><div class=btn>"
+                "<svg id=s class=icon fill=none stroke=green stroke-width=2 stroke-linejoin=round>"
+                "<path id=p /><circle id=c /><g id=g stroke-width=3><rect id=r class=dash fill='#00f'/></g></svg></div>"
+                "<p id=out stroke=red>x</p>",
+                ".icon path { fill: red } svg circle { stroke: currentColor; stroke-width: 4 } "
+                ".btn { color: rgb(0, 0, 255) } "
+                ".dash { stroke-dasharray: 4 2; stroke-linecap: ROUND; fill-opacity: 50%; fill-rule: evenodd; "
+                "stroke-width: -1; stroke-opacity: .25; stroke-miterlimit: 2; stroke-dashoffset: 1.5px }");
+    // "/>" closes an SVG element: the shapes are siblings
+    EXPECT_EQ(d.doc->getElementById("c")->parentNode(), d.doc->getElementById("s"));
+    EXPECT_EQ(d.doc->getElementById("g")->parentNode(), d.doc->getElementById("s"));
+
+    const CSSComputedStyle* path = d.style("p");
+    ASSERT_NE(path->svgPaint, nullptr);
+    EXPECT_EQ(path->fill, "rgb(255, 0, 0)");              // the rule, over the inherited fill="none"
+    EXPECT_EQ(path->svgPaint->stroke, "rgb(0, 128, 0)");  // inherited from the root's attribute
+    EXPECT_EQ(path->svgPaint->strokeWidth, "2");
+    EXPECT_EQ(path->svgPaint->strokeLinejoin, "round");
+
+    const CSSComputedStyle* circle = d.style("c");
+    ASSERT_NE(circle->svgPaint, nullptr);
+    EXPECT_EQ(circle->fill, "none");
+    EXPECT_EQ(circle->svgPaint->stroke, "currentcolor");
+    EXPECT_EQ(circle->svgPaint->strokeWidth, "4");
+    EXPECT_EQ(circle->color.b, 0xff);
+
+    const CSSComputedStyle* rect = d.style("r");
+    ASSERT_NE(rect->svgPaint, nullptr);
+    EXPECT_EQ(rect->fill, "rgb(0, 0, 255)");
+    EXPECT_EQ(rect->svgPaint->strokeWidth, "3");          // -1 is invalid: the group's value stays
+    EXPECT_EQ(rect->svgPaint->strokeDasharray, "4 2");
+    EXPECT_EQ(rect->svgPaint->strokeLinecap, "round");
+    EXPECT_EQ(rect->svgPaint->strokeLinejoin, "round");
+    EXPECT_EQ(rect->svgPaint->fillOpacity, "0.5");
+    EXPECT_EQ(rect->svgPaint->strokeOpacity, "0.25");
+    EXPECT_EQ(rect->svgPaint->strokeMiterlimit, "2");
+    EXPECT_EQ(rect->svgPaint->strokeDashoffset, "1.5px");
+    EXPECT_EQ(rect->svgPaint->fillRule, "evenodd");
+
+    // stroke="" means nothing on an HTML element
+    const CSSComputedStyle* html = d.style("out");
+    EXPECT_TRUE(!html->svgPaint || html->svgPaint->stroke.empty());
+}
+
+namespace {
+
+struct SvgPixel {
+    int r, g, b, a;
+};
+
+// The inline <svg> as the browser draws it: serialized with the computed
+// painting properties, rasterized into a width x height box of CSS px
+struct InlineSvgImage {
+    std::string text;
+    int width = 0, height = 0;
+    std::vector<uint8_t> rgba;
+
+    InlineSvgImage(StyledDoc& d, const std::string& id, int w, int h, uint32_t currentColor = 0) : width(w), height(h) {
+        DOMDocument* doc = d.doc.get();
+        text = SvgInline::serialize(doc->getElementById(id), d.css.get(),
+                                    [doc](const std::string& name) -> const DOMElement* { return doc->getElementById(name); });
+        ZepraBrowser::SvgRaster::Options options;
+        options.currentColor = currentColor;
+        options.viewportWidth = (float)w;
+        options.viewportHeight = (float)h;
+        EXPECT_TRUE(ZepraBrowser::SvgRaster::rasterize(text, w, h, options, rgba)) << text;
+        if (rgba.size() != (size_t)w * h * 4) rgba.assign((size_t)w * h * 4, 0);
+    }
+    SvgPixel at(int x, int y) const {
+        const uint8_t* p = &rgba[((size_t)y * width + x) * 4];
+        return {p[0], p[1], p[2], p[3]};
+    }
+};
+
+void expectSvgColor(const SvgPixel& p, int r, int g, int b, const std::string& text) {
+    EXPECT_NEAR(p.r, r, 3) << text;
+    EXPECT_NEAR(p.g, g, 3) << text;
+    EXPECT_NEAR(p.b, b, 3) << text;
+    EXPECT_NEAR(p.a, 255, 3) << text;
+}
+
+}  // namespace
+
+// What reaches the rasterizer: each shape with the values it computes to
+// (.icon path { fill }, a stroke in currentColor of the button around the
+// icon, a group's fill attribute, display: none on one shape)
+TEST(SvgInline, ShapesAreDrawnWithWhatTheyComputeTo) {
+    StyledDoc d("<!doctype html><div class=tool><svg id=s class=icon width=30 height=10 viewBox='0 0 30 10'>"
+                "<path d='M0 0h10v10H0z'/><rect class=ring x=12 y=2 width=6 height=6 />"
+                "<g fill='#0f0'><rect x=20 width=10 height=10 /><rect class=hide x=20 width=10 height=10 fill='#000'/></g>"
+                "</svg></div>",
+                ".icon path { fill: #f00 } .ring { stroke: currentColor; stroke-width: 4; fill: none } "
+                ".tool { color: #00f } .hide { display: none }");
+    InlineSvgImage img(d, "s", 30, 10);
+    EXPECT_NE(img.text.find("viewBox=\"0 0 30 10\""), std::string::npos) << img.text;
+    expectSvgColor(img.at(5, 5), 255, 0, 0, img.text);     // the rule's fill
+    expectSvgColor(img.at(12, 5), 0, 0, 255, img.text);    // the ring's stroke: the button's color
+    EXPECT_EQ(img.at(15, 5).a, 0) << img.text;             // fill: none inside the ring
+    expectSvgColor(img.at(25, 5), 0, 255, 0, img.text);    // the group's fill; the hidden rect is not drawn
+}
+
+// CSS moves and sizes shapes: transform (once, not again from the style
+// attribute), geometry properties, and dashes measured in pathLength
+TEST(SvgInline, CssTransformsAndGeometryPropertiesAreDrawn) {
+    StyledDoc d("<!doctype html><svg id=s width=40 height=20 viewBox='0 0 40 20'>"
+                "<rect id=r width=10 height=10 fill=red style='transform: translate(20px, 5px)' transform='translate(0 10)'/>"
+                "<circle class=dot cx=2 cy=2 r=1 fill=blue />"
+                "<path id=p d='M0 19H40' stroke=lime stroke-width=2 pathLength=1 stroke-dasharray='0.5 1'/></svg>",
+                ".dot { cx: 5px; cy: 5px; r: 4px }");
+    InlineSvgImage image(d, "s", 40, 20);
+    expectSvgColor(image.at(25, 10), 255, 0, 0, image.text);
+    EXPECT_EQ(image.at(35, 10).a, 0) << image.text;
+    EXPECT_EQ(image.at(15, 12).a, 0) << image.text;
+    expectSvgColor(image.at(7, 5), 0, 0, 255, image.text);
+    expectSvgColor(image.at(10, 18), 0, 255, 0, image.text);
+    EXPECT_EQ(image.at(30, 18).a, 0) << image.text;
+}
+
+// <text> is drawn: placed by x, y, dy and text-anchor, in the font size and
+// the fill of its presentation attributes and rules
+TEST(SvgInline, TextIsDrawnAsOutlines) {
+    StyledDoc d("<!doctype html><svg id=s width=120 height=60 viewBox='0 0 120 60'>"
+                "<g fill=none font-size=20 font-family=sans-serif text-anchor=middle>"
+                "<text id=t fill=red x=60 y=20 dy='0.5em'>HHH<tspan id=u x=20 class=b>\n HH </tspan></text></g></svg>",
+                ".b { fill: #00f }");
+    const std::vector<SvgGeometry::TextRun> runs = SvgGeometry::layoutText(
+        d.doc->getElementById("t"), [&d](const DOMElement* e) { return d.css->getComputedStyle(const_cast<DOMElement*>(e)); },
+        {0, 0, 120, 60});
+    ASSERT_EQ(runs.size(), 2u);
+    EXPECT_NEAR(runs[0].x + runs[0].width / 2, 60, 0.01);
+    EXPECT_NEAR(runs[0].y, 30, 0.01);
+    EXPECT_NEAR(runs[1].x + runs[1].width / 2, 20, 6);   // (its leading space is part of the chunk)
+    if (runs[0].path.empty()) GTEST_SKIP() << "no system font";
+    InlineSvgImage image(d, "s", 120, 60);
+    int red = 0, blue = 0, outside = 0;
+    for (int y = 0; y < 60; y++) {
+        for (int x = 0; x < 120; x++) {
+            const SvgPixel p = image.at(x, y);
+            if (p.a < 200) continue;
+            if (y < 14 || y > 31) outside++;
+            else if (p.r > 200 && x > 35 && x < 85) red++;
+            else if (p.b > 200 && x < 40) blue++;
+        }
+    }
+    EXPECT_GT(red, 60) << image.text;
+    EXPECT_GT(blue, 40) << image.text;
+    EXPECT_EQ(outside, 0) << image.text;
+}
+
+// An icon from a sprite: <use> names a <symbol> in another <svg> of the
+// page, the <svg> is sized by CSS alone and has no viewBox. The symbol fills
+// the box and takes the colour around the <use>.
+TEST(SvgInline, UseTakesASymbolFromAnotherSvgOfThePage) {
+    StyledDoc d("<!doctype html><svg style='display:none'><symbol id=sq viewBox='0 0 10 10'>"
+                "<rect width=10 height=10 fill=currentColor /></symbol></svg>"
+                "<span class=a><svg id=one class=i><use href='#sq'/></svg></span>",
+                ".a { color: #f00 } .i { width: 20px; height: 20px }");
+    InlineSvgImage img(d, "one", 20, 20, 0xFF0000);
+    EXPECT_NE(img.text.find("<symbol"), std::string::npos) << img.text;
+    expectSvgColor(img.at(3, 3), 255, 0, 0, img.text);
+    expectSvgColor(img.at(16, 16), 255, 0, 0, img.text);
+}
+
+// width and height of the outermost <svg> size its box, in any CSS unit
+// (react-icons: width="1em" height="1em")
+TEST(PresentationalHints, SvgWidthAndHeightAreTheBoxSize) {
+    StyledDoc d("<!doctype html><svg id=em width=1em height=1.5em viewBox='0 0 24 24'></svg>"
+                "<svg id=pct width=100% height=30></svg>"
+                "<svg id=outer width=40 height=20><svg id=nested width=7 height=8></svg></svg>"
+                "<svg id=bad width=auto height=-4></svg>");
+    auto hint = [&](const char* id) { return presentationalHintStyle(d.doc->getElementById(id)); };
+    EXPECT_NE(hint("em").find("width: 1em;"), std::string::npos) << hint("em");
+    EXPECT_NE(hint("em").find("height: 1.5em;"), std::string::npos) << hint("em");
+    EXPECT_NE(hint("pct").find("width: 100%;"), std::string::npos) << hint("pct");
+    EXPECT_NE(hint("pct").find("height: 30px;"), std::string::npos) << hint("pct");
+    EXPECT_NE(hint("outer").find("width: 40px;"), std::string::npos) << hint("outer");
+    // A nested <svg>'s size is not a box's; auto and negative sizes are no lengths
+    EXPECT_EQ(hint("nested"), "");
+    EXPECT_EQ(hint("bad"), "");
+}
+
+// The natural size of an inline <svg>: a missing side follows the viewBox's
+// ratio, sizes that are not px leave the ratio, nothing at all is 300x150
+TEST(SvgSize, InlineNaturalSize) {
+    HTMLParser parser;
+    auto doc = parser.parse("<!doctype html><svg id=a width=30 viewBox='0 0 48 24'></svg>"
+                            "<svg id=b height=30 viewBox='0,0,48,24'></svg><svg id=c viewBox='0 0 48 24'></svg>"
+                            "<svg id=d width=1em height=1em viewBox='0 0 24 12'></svg><svg id=e></svg>"
+                            "<svg id=f width=40 height=20 viewBox='0 0 24 24'></svg><svg id=g width=16px></svg>");
+    auto size = [&](const char* id) { return ZepraBrowser::UI::getSvgDimensions(doc->getElementById(id)); };
+    EXPECT_FLOAT_EQ(size("a").width, 30);
+    EXPECT_FLOAT_EQ(size("a").height, 15);
+    EXPECT_FLOAT_EQ(size("b").width, 60);
+    EXPECT_FLOAT_EQ(size("b").height, 30);
+    EXPECT_FLOAT_EQ(size("c").width, 48);
+    EXPECT_FLOAT_EQ(size("c").height, 24);
+    EXPECT_FLOAT_EQ(size("d").width, 24);
+    EXPECT_FLOAT_EQ(size("d").height, 12);
+    EXPECT_FLOAT_EQ(size("e").width, 300);
+    EXPECT_FLOAT_EQ(size("e").height, 150);
+    EXPECT_FLOAT_EQ(size("f").width, 40);
+    EXPECT_FLOAT_EQ(size("f").height, 20);
+    EXPECT_FLOAT_EQ(size("g").width, 16);
+    EXPECT_FLOAT_EQ(size("g").height, 150);
 }
 
 TEST(PresentationalHints, FontAndCenter) {
@@ -609,6 +826,31 @@ LayoutBox& addImage(LayoutBox& parent, float naturalW, float naturalH) {
     return img;
 }
 
+// height: 100% on an image or canvas that stands in a line (CSS 2.1 §10.5)
+TEST(ReplacedLayout, PercentageHeightOfAnInlineImage) {
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    block.cssWidth = LayoutLength::px(200);
+    block.cssHeight = LayoutLength::px(300);
+    LayoutBox& image = addImage(block, 300, 150);
+    image.cssWidth = LayoutLength::pct(100);
+    image.cssHeight = LayoutLength::pct(100);
+    ZepraBrowser::layoutBlock(block, 800, 0);
+    EXPECT_FLOAT_EQ(image.width, 200);
+    EXPECT_FLOAT_EQ(image.height, 300);
+    EXPECT_TRUE(image.cssHeight.isPercent());
+
+    // Without a height to take it of, it is auto
+    LayoutBox open;
+    open.type = LayoutType::Block;
+    open.cssWidth = LayoutLength::px(200);
+    LayoutBox& other = addImage(open, 300, 150);
+    other.cssWidth = LayoutLength::pct(100);
+    other.cssHeight = LayoutLength::pct(100);
+    ZepraBrowser::layoutBlock(open, 800, 0);
+    EXPECT_FLOAT_EQ(other.height, 100);
+}
+
 TEST(AbsoluteLayout, InsetsStretchAnAutoSizedBox) {
     LayoutBox parent;
     parent.type = LayoutType::Block;
@@ -822,9 +1064,9 @@ TEST(ImageLayout, CssSizeAndMarginsInAFlexRow) {
 TEST(ImageLayout, PlaceholderUntilLoaded) {
     LayoutBox block;
     LayoutBox& img = addImage(block, 0, 0);
-    img.text = "[IMG]";  // 40px
+    img.text = "[IMG]";
     ZepraBrowser::layoutBlock(block, 500, 0);
-    EXPECT_FLOAT_EQ(img.width, 40);
+    EXPECT_FLOAT_EQ(img.width, 0);   // no room is taken before the picture is there (as in Chrome)
     img.cssWidth = img.cssHeight = LayoutLength::px(30);
     ZepraBrowser::layoutBlock(block, 500, 0);
     EXPECT_FLOAT_EQ(img.width, 30);
@@ -1069,24 +1311,25 @@ using RGBA = std::array<int, 4>;
 // "in oklab" and friends (CSS Images 4) are not a colour stop: Tailwind writes
 // every gradient as "to bottom in oklab, ..."
 TEST(GradientRaster, InterpolationColorSpaceIsNotAStop) {
+    // (half a pixel from its end an Oklab mix of red and blue already has a little green)
     for (const char* image : {"linear-gradient(to right in oklab, #f00, #00f)",
                               "linear-gradient(in oklab to right, #f00, #00f)",
                               "linear-gradient(to right in hsl longer hue, #f00, #00f)",
                               "linear-gradient(90deg in srgb, #f00 0%, #00f 100%)"}) {
         Raster r = raster(image, 100, 10);
-        EXPECT_TRUE(near(r.at(0, 5), RGBA{254, 0, 1, 255}, 6)) << image;
-        EXPECT_TRUE(near(r.at(99, 5), RGBA{1, 0, 254, 255}, 6)) << image;
+        EXPECT_TRUE(near(r.at(0, 5), RGBA{254, 0, 1, 255}, 12)) << image;
+        EXPECT_TRUE(near(r.at(99, 5), RGBA{1, 0, 254, 255}, 12)) << image;
     }
     // A position right after the colour's ')'
     Raster tight = raster("linear-gradient(to right,rgb(255,0,0)0%,rgb(0,0,255)100%)", 100, 10);
-    EXPECT_TRUE(near(tight.at(0, 5), RGBA{254, 0, 1, 255}, 6));
-    EXPECT_TRUE(near(tight.at(99, 5), RGBA{1, 0, 254, 255}, 6));
+    EXPECT_TRUE(near(tight.at(0, 5), RGBA{254, 0, 1, 255}, 12));
+    EXPECT_TRUE(near(tight.at(99, 5), RGBA{1, 0, 254, 255}, 12));
     // Alone it leaves the default direction, top to bottom
     Raster down = raster("linear-gradient(in oklab, #f00, #00f)", 10, 100);
-    EXPECT_TRUE(near(down.at(5, 0), RGBA{254, 0, 1, 255}, 6));
-    EXPECT_TRUE(near(down.at(5, 99), RGBA{1, 0, 254, 255}, 6));
+    EXPECT_TRUE(near(down.at(5, 0), RGBA{254, 0, 1, 255}, 12));
+    EXPECT_TRUE(near(down.at(5, 99), RGBA{1, 0, 254, 255}, 12));
     Raster radial = raster("radial-gradient(circle at center in oklab, #f00, #00f)", 100, 100);
-    EXPECT_TRUE(near(radial.at(50, 50), RGBA{254, 0, 1, 255}, 8));
+    EXPECT_TRUE(near(radial.at(50, 50), RGBA{254, 0, 1, 255}, 18));
 }
 
 TEST(GradientRaster, LinearRunsAlongItsAngle) {
@@ -2823,8 +3066,33 @@ TEST(ShadowTrees, FlatTreeSlotsAndScopedStyles) {
     // The document's rules win over :host for the host
     EXPECT_FLOAT_EQ(d.css->getComputedStyle(host)->borderTopWidth, 1.0f);
     EXPECT_FLOAT_EQ(d.css->getComputedStyle(host)->paddingLeft.value, 7.0f);
-    // A slotted element keeps the document's rules (shadow rules don't reach it)
+    // A slotted element keeps the document's rules (the tree has no ::slotted())
     EXPECT_EQ(d.css->getComputedStyle(d.doc->getElementById("named"))->color.r, 0xff);
+}
+
+// ::slotted() reaches a slot's nodes from inside, ::part() a tree's parts
+// from outside; the outer tree wins in both (CSS Scoping §3.3)
+TEST(ShadowTrees, SlottedAndPart) {
+    StyledDoc d("<!doctype html><div id=host><span id=a class=x>n</span><span id=b>p</span></div>",
+                "#b { font-size: 11px; } #host::part(label):not(:hover) { } #host::part(label) { padding-left: 9px; } "
+                "#host::part(label big) { color: #00ff00; } i { padding-left: 1px; }");
+    DOMElement* host = d.doc->getElementById("host");
+    DOMShadowRoot* root = host->attachShadow(true);
+    HTMLParser parser;
+    for (auto& n : parser.parseFragmentNodes(
+             "<style>::slotted(span) { font-size: 30px; } slot::slotted(.x) { padding-left: 4px; } i { padding-left: 2px; }"
+             "::slotted(b) { padding-left: 50px; }</style><i part='label small'></i><slot></slot>", "div")) {
+        root->appendChild(std::move(n));
+    }
+    d.css->syncShadowStyles(d.doc.get());
+    d.css->invalidate();
+    EXPECT_FLOAT_EQ(d.style("a")->fontSize, 30.0f);
+    EXPECT_FLOAT_EQ(d.style("a")->paddingLeft.value, 4.0f);
+    EXPECT_FLOAT_EQ(d.style("b")->fontSize, 11.0f);   // the document's rule wins
+    EXPECT_FLOAT_EQ(d.style("b")->paddingLeft.value, 0.0f);
+    auto* part = static_cast<DOMElement*>(flatTreeChildren(host)[1]);
+    EXPECT_FLOAT_EQ(d.css->getComputedStyle(part)->paddingLeft.value, 9.0f);
+    EXPECT_NE(d.css->getComputedStyle(part)->color.g, 0xff);   // it has only one of the two names
 }
 
 // ---------------------------------------------------------------------------
@@ -3286,6 +3554,41 @@ TEST(PaintTransform, HitTestingMapsThePointIntoTheBox) {
     EXPECT_TRUE(near(x, 90) && near(y, 35));
     box.transform = "scale(0)";
     EXPECT_FALSE(ZepraBrowser::toBoxSpace(box, x, y));
+}
+
+// 3D functions multiply before they are flattened, and perspective() sizes
+TEST(PaintTransform, ThreeDimensionalListsFlattenAsAWhole) {
+    ZepraBrowser::Affine m;
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("rotateX(60deg) rotateX(-60deg)", 0, 0, 16, m));
+    EXPECT_TRUE(near(m.a, 1) && near(m.d, 1));
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("rotateY(60deg)", 0, 0, 16, m));
+    EXPECT_TRUE(near(m.a, 0.5f) && near(m.d, 1));
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("perspective(100px) translateZ(50px)", 0, 0, 16, m));
+    EXPECT_TRUE(near(m.a, 2) && near(m.d, 2) && near(m.e, 0));
+    EXPECT_FALSE(ZepraBrowser::parseTransformList("perspective(-1px)", 0, 0, 16, m));
+    ZepraBrowser::Matrix4 turned, mirrored;
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("rotateY(180deg)", 0, 0, 16, turned));
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("scaleX(-1)", 0, 0, 16, mirrored));
+    EXPECT_TRUE(turned.showsBack());
+    EXPECT_FALSE((turned * turned).showsBack());
+    EXPECT_FALSE(mirrored.showsBack());
+}
+
+// A flip card: the face turned away is not there for the pointer
+TEST(HitTesting, AHiddenBackFaceIsNotHit) {
+    LayoutBox root, card, front, back;
+    for (LayoutBox* b : {&root, &card, &front, &back}) { b->type = LayoutType::Block; b->width = 100; b->height = 100; }
+    card.preserve3d = true;
+    front.backfaceHidden = back.backfaceHidden = true;
+    back.transform = "rotateY(180deg)";
+    card.children.push_back(front);
+    card.children.push_back(back);
+    root.children.push_back(card);
+    const LayoutBox* hit = ZepraBrowser::boxAtPoint(root, 50, 50);
+    EXPECT_EQ(hit, &root.children.front().children.front());
+    root.children.front().transform = "rotateY(180deg)";
+    hit = ZepraBrowser::boxAtPoint(root, 50, 50);
+    EXPECT_EQ(hit, &root.children.front().children.back());
 }
 
 TEST(HitTesting, PointerEventsNoneLetsPressesThrough) {
@@ -4397,4 +4700,711 @@ TEST(GridLayout, AbsolutelyPositionedChildOfARightToLeftGridUsesMirroredColumns)
     EXPECT_FLOAT_EQ(fill.width, 100);
     EXPECT_FLOAT_EQ(fill.y, 0);
     EXPECT_FLOAT_EQ(fill.height, 50);
+}
+
+// align-content on a block container (CSS Align 3 §5.1.1), which is also how
+// a button centres its content
+TEST(BlockLayout, AlignContentPlacesTheContentOfATallBox) {
+    auto childAt = [](int alignContent, float contentHeight) {
+        LayoutBox box;
+        box.type = LayoutType::Block;
+        box.cssHeight = LayoutLength::px(40);
+        box.alignContent = alignContent;
+        LayoutBox& child = addBox(box, LayoutType::Block);
+        child.cssHeight = LayoutLength::px(contentHeight);
+        ZepraBrowser::layoutBlock(box, 100, 0);
+        EXPECT_FLOAT_EQ(box.height, 40);
+        return box.children.front().y;
+    };
+    EXPECT_FLOAT_EQ(childAt(0, 24), 0);
+    EXPECT_FLOAT_EQ(childAt(3, 24), 8);
+    EXPECT_FLOAT_EQ(childAt(2, 24), 16);
+    EXPECT_FLOAT_EQ(childAt(3, 60), 0);   // no free space: at the start
+}
+
+TEST(UAStylesheet, ButtonsAreBorderBoxes) {
+    StyledDoc d("<!doctype html><button id=b>x</button><input id=s type=SUBMIT><input id=t type=text>");
+    EXPECT_EQ(d.style("b")->boxSizing, d.style("s")->boxSizing);
+    EXPECT_NE(d.style("b")->boxSizing, d.style("t")->boxSizing);
+}
+
+// CSS Masking 1 §5: what a clip-path cuts off takes no pointer events, nor
+// does the content there, so a closed "circle(0)" menu lets clicks through
+TEST(HitTesting, ClipPathCutsOff) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    root.width = root.height = 200;
+    LayoutBox& menu = addBox(root, LayoutType::Block);
+    menu.width = menu.height = 100;
+    LayoutBox& item = addBox(menu, LayoutType::Block);
+    item.width = item.height = 100;
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 50), &item);
+    menu.clipPath = "circle(0)";
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 50), &root);
+    menu.clipPath = "circle(20px)";
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 50), &item);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 5, 5), &root);
+}
+
+// ---------------------------------------------------------------------------
+// Perspective and 3D rendering contexts (CSS Transforms 2)
+// ---------------------------------------------------------------------------
+
+TEST(BoxTransform, PerspectiveForeshortens) {
+    // The numbers Chrome gives for a 100px square with perspective(200px) rotateY(45deg)
+    LayoutBox box;
+    box.width = box.height = 100;
+    box.transform = "perspective(200px) rotateY(45deg)";
+    ZepraBrowser::Affine m;
+    ASSERT_TRUE(ZepraBrowser::boxTransform(box, 0, 0, m));
+    EXPECT_TRUE(m.isProjective());
+    float x = 0, y = 0, w = 100, h = 100;
+    m.mapRect(x, y, w, h);
+    EXPECT_NEAR(x, 7.1f, 0.1f);
+    EXPECT_NEAR(y, -10.7f, 0.1f);
+    EXPECT_NEAR(w, 73.0f, 0.1f);
+    EXPECT_NEAR(h, 121.5f, 0.1f);
+    // Back through the matrix
+    ZepraBrowser::Affine back;
+    ASSERT_TRUE(m.invert(back));
+    float px = 20, py = 80;
+    m.map(px, py);
+    back.map(px, py);
+    EXPECT_NEAR(px, 20, 0.05f);
+    EXPECT_NEAR(py, 80, 0.05f);
+}
+
+TEST(BoxTransform, TheParentsPerspectiveIsSeenFromItsOrigin) {
+    LayoutBox parent, child;
+    parent.width = parent.height = 100;
+    parent.perspective = 100;
+    child.width = child.height = 100;
+    child.transform = "translateZ(50px)";   // twice as large
+    ZepraBrowser::Matrix4 m;
+    ASSERT_TRUE(ZepraBrowser::boxMatrix(child, 0, 0, &parent, 0, 0, m));
+    float x = 0, y = 0;
+    m.flatten().map(x, y);
+    EXPECT_NEAR(x, -50, 0.01f);
+    EXPECT_NEAR(y, -50, 0.01f);
+    parent.perspectiveOrigin = "0 0";
+    ASSERT_TRUE(ZepraBrowser::boxMatrix(child, 0, 0, &parent, 0, 0, m));
+    x = 100; y = 0;
+    m.flatten().map(x, y);
+    EXPECT_NEAR(x, 200, 0.01f);
+    EXPECT_NEAR(y, 0, 0.01f);
+}
+
+TEST(BoxTransform, DepthOrder) {
+    auto plane = [](const char* transform) {
+        ZepraBrowser::Matrix4 m;
+        EXPECT_TRUE(ZepraBrowser::parseTransformList(transform, 100, 100, 16, m)) << transform;
+        return ZepraBrowser::projectBox(m, -50, -50, 100, 100);
+    };
+    using Order = std::vector<int>;
+    EXPECT_EQ(ZepraBrowser::depthOrder({plane("translateZ(20px)"), plane("translateZ(-20px)")}), (Order{1, 0}));
+    // In one plane: as they come
+    EXPECT_EQ(ZepraBrowser::depthOrder({plane("none"), plane("translateX(10px)"), plane("none")}), (Order{0, 1, 2}));
+    // The front of a cube is over its back whichever comes first
+    EXPECT_EQ(ZepraBrowser::depthOrder({plane("translateZ(50px)"), plane("rotateY(180deg) translateZ(50px)")}), (Order{1, 0}));
+    EXPECT_EQ(ZepraBrowser::depthOrder({plane("rotateY(180deg) translateZ(50px)"), plane("translateZ(50px)")}), (Order{0, 1}));
+}
+
+TEST(PaintTransform, A3DContextPaintsBackToFront) {
+    installRecorder();
+    LayoutBox root;
+    root.width = 800; root.height = 600;
+    LayoutBox& scene = addBox(root, LayoutType::Block);
+    scene.width = scene.height = 100;
+    scene.preserve3d = true;
+    textBox(scene, "near", 0, 0, 100, 100).transform = "translateZ(40px)";
+    textBox(scene, "far", 0, 0, 100, 100).transform = "translateZ(-40px)";
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    EXPECT_EQ(g_paint.texts, (std::vector<std::string>{"far", "near"}));
+    EXPECT_EQ((size_t)g_paint.pops, g_paint.pushes.size());
+    // Without preserve-3d they are flat: document order
+    g_paint = {};
+    scene.preserve3d = false;
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    removeRecorder();
+    EXPECT_EQ(g_paint.texts, (std::vector<std::string>{"near", "far"}));
+}
+
+// An element without transform-style: preserve-3d flattens what is in it: its
+// child lies in the scene's plane, under a sibling a little nearer than that
+TEST(PaintTransform, AFlatElementEndsThe3DContext) {
+    installRecorder();
+    LayoutBox root;
+    root.width = 800; root.height = 600;
+    LayoutBox& scene = addBox(root, LayoutType::Block);
+    scene.width = scene.height = 100;
+    scene.preserve3d = true;
+    LayoutBox& wrapper = addBox(scene, LayoutType::Block);
+    wrapper.width = wrapper.height = 100;
+    textBox(wrapper, "flattened", 0, 0, 100, 100).transform = "translateZ(40px)";
+    textBox(scene, "nearer", 0, 0, 100, 100).transform = "translateZ(20px)";
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    removeRecorder();
+    EXPECT_EQ(g_paint.texts, (std::vector<std::string>{"flattened", "nearer"}));
+}
+
+TEST(HitTesting, TheNearerPlaneAndTheShapeSeen) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    root.width = root.height = 300;
+    LayoutBox& scene = addBox(root, LayoutType::Block);
+    scene.width = scene.height = 100;
+    scene.preserve3d = true;
+    LayoutBox& nearer = addBox(scene, LayoutType::Block);
+    LayoutBox& farther = addBox(scene, LayoutType::Block);
+    nearer.width = nearer.height = farther.width = farther.height = 100;
+    nearer.transform = "translateZ(40px)";
+    farther.transform = "translateZ(-40px)";
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 50), &nearer);
+    // Tilted by a perspective: narrower than it was laid out
+    farther.type = LayoutType::None;
+    scene.preserve3d = false;
+    nearer.transform = "perspective(200px) rotateY(45deg)";
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 50), &nearer);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 95, 50), &scene);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 3, 50), &scene);
+}
+
+// opacity: 0 hides a box, but it is still there to be clicked
+TEST(HitTesting, ATransparentPlaneIsHit) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    root.width = root.height = 300;
+    LayoutBox& scene = addBox(root, LayoutType::Block);
+    scene.width = scene.height = 100;
+    scene.preserve3d = true;
+    LayoutBox& face = addBox(scene, LayoutType::Block);
+    face.width = face.height = 100;
+    face.transform = "translateZ(40px)";
+    face.opacity = 0;
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 50), &face);
+}
+
+TEST(BoxTransform, DepthsThatOverflowStillSort) {
+    ZepraBrowser::Matrix4 m;
+    std::string list;
+    for (int i = 0; i < 12; i++) list += "scale3d(1e38, 1e38, 1e38) ";
+    ASSERT_TRUE(ZepraBrowser::parseTransformList(list + "translateZ(1px)", 100, 100, 16, m));
+    const ZepraBrowser::ProjectedBox box = ZepraBrowser::projectBox(m, 0, 0, 100, 100);
+    EXPECT_FALSE(box.whole);
+    for (int k = 0; k < 4; k++) EXPECT_TRUE(std::isfinite(box.x[k]) && std::isfinite(box.y[k]) && std::isfinite(box.z[k]));
+    EXPECT_EQ(ZepraBrowser::depthOrder(std::vector<ZepraBrowser::ProjectedBox>(300, box)).size(), 300u);
+}
+
+// ---------------------------------------------------------------------------
+// The layer a clip-path, a filter and a blend mode are painted as
+// ---------------------------------------------------------------------------
+
+namespace {
+std::vector<std::vector<ZepraBrowser::FilterOp>> g_layerOps;
+
+// Paints one 100 x 100 box at (50, 50) and returns the functions of its layer
+// (none: it was painted without one)
+std::vector<ZepraBrowser::FilterOp> layerOpsOf(const std::function<void(LayoutBox&)>& set) {
+    using ZepraBrowser::FilterOp;
+    installRecorder();
+    g_layerOps.clear();
+    ZepraBrowser::setFilterLayerCallback([](int step, float, float, float, float, const std::vector<FilterOp>* ops) {
+        if (step == 2 && ops) g_layerOps.push_back(*ops);
+        return true;
+    });
+    LayoutBox root;
+    root.width = 800; root.height = 600;
+    set(textBox(root, "box", 50, 50, 100, 100));
+    ZepraBrowser::setLayoutViewport(1000, 600);
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    ZepraBrowser::setLayoutViewport(0, 0);
+    ZepraBrowser::setFilterLayerCallback(nullptr);
+    removeRecorder();
+    return g_layerOps.empty() ? std::vector<FilterOp>() : g_layerOps.back();
+}
+}  // namespace
+
+TEST(PaintLayers, ARectangularClipPathIsAMaskOnlyWhenItMustBe) {
+    using Kind = ZepraBrowser::FilterOp::Kind;
+    EXPECT_TRUE(layerOpsOf([](LayoutBox& b) { b.clipPath = "inset(0 50% 0 0)"; }).empty());
+    ASSERT_FALSE(g_paint.clips.empty());
+    EXPECT_FLOAT_EQ(g_paint.clips.back()[2], 50);
+    // Turned: the renderer's clips are upright
+    auto turned = layerOpsOf([](LayoutBox& b) { b.clipPath = "inset(0 50% 0 0)"; b.transform = "rotate(30deg)"; });
+    ASSERT_EQ(turned.size(), 1u);
+    EXPECT_EQ(turned[0].kind, Kind::Mask);
+    // The filter comes first: its shadow is clipped, not made of what is left
+    auto filtered = layerOpsOf([](LayoutBox& b) { b.clipPath = "inset(0 50% 0 0)"; b.filter = "blur(4px)"; });
+    ASSERT_EQ(filtered.size(), 2u);
+    EXPECT_EQ(filtered[0].kind, Kind::Blur);
+    EXPECT_EQ(filtered[1].kind, Kind::Mask);
+    for (const auto& clip : g_paint.clips) EXPECT_GT(clip[2], 100);
+    // Nothing to show: no layer
+    EXPECT_TRUE(layerOpsOf([](LayoutBox& b) { b.clipPath = "circle(0)"; }).empty());
+    EXPECT_TRUE(g_paint.texts.empty());
+}
+
+// A section with a curved edge is a circle many times its size: the mask is
+// of the part the box paints, or its cells would be larger than pixels
+TEST(PaintLayers, TheMaskOfAHugeShapeIsOfTheBox) {
+    auto ops = layerOpsOf([](LayoutBox& b) { b.clipPath = "circle(50000px at 50% -49920px)"; });
+    ASSERT_EQ(ops.size(), 1u);
+    EXPECT_LE(ops[0].maskWidth, 110);
+    EXPECT_LE(ops[0].maskHeight, 110);
+    ASSERT_TRUE(ops[0].mask);
+    const auto at = [&](float x, float y) {
+        const int i = (int)(x / ops[0].maskWidth * ops[0].maskPixelWidth), j = (int)(y / ops[0].maskHeight * ops[0].maskPixelHeight);
+        return (*ops[0].mask)[(size_t)j * ops[0].maskPixelWidth + i];
+    };
+    EXPECT_EQ(at(50, 70), 255);
+    // From what the text may paint above the box, a quarter of its font size
+    // and one pixel, down to the edge of the circle, 80px into the box
+    EXPECT_NEAR(ops[0].maskHeight, 80 + 4 + 1, 0.5f);
+}
+
+TEST(PaintLayers, ABlendedBoxWithContentIsALayer) {
+    auto ops = layerOpsOf([](LayoutBox& b) { b.blendMode = (uint8_t)ZepraBrowser::parseBlendMode("multiply"); });
+    ASSERT_EQ(ops.size(), 1u);
+    EXPECT_EQ(ops[0].kind, ZepraBrowser::FilterOp::Kind::Blend);
+    EXPECT_NE(ops[0].blendMode, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Filter lists, blending and elliptical corners
+// ---------------------------------------------------------------------------
+
+TEST(CssFilter, ListsAreValidAsAWhole) {
+    std::vector<ZepraBrowser::FilterOp> ops;
+    ASSERT_TRUE(ZepraBrowser::parseFilterList("drop-shadow(0 4px 8px red)", 16, 0, ops));
+    ASSERT_EQ(ops.size(), 1u);
+    EXPECT_FLOAT_EQ(ops[0].amount, 8);   // a standard deviation, not a blur radius
+    EXPECT_FALSE(ZepraBrowser::parseFilterList("blur(4px) bogus(1)", 16, 0, ops));
+    StyledDoc d("<!doctype html><div id=a></div><div id=b></div>",
+                "#a { filter: blur(4px); filter: blur(4px) bogus(1) }"
+                "#b { filter: url(#f); backdrop-filter: grayscale(1) }");
+    EXPECT_EQ(d.style("a")->filter, "blur(4px)");
+    EXPECT_EQ(d.style("b")->filter, "url(#f)");
+    EXPECT_EQ(d.style("b")->backdropFilter, "grayscale(1)");
+}
+
+// Lengths a page may write that no layer is as large as
+TEST(CssFilter, HugeLengths) {
+    std::vector<ZepraBrowser::FilterOp> ops;
+    ASSERT_TRUE(ZepraBrowser::parseFilterList("blur(1e30px) drop-shadow(1e30px -1e30px 1e30px red)", 16, 0, ops));
+    std::vector<float> layer(8 * 8 * 4, 1.0f);
+    ZepraBrowser::applyFilters(layer, 8, 8, ops, 1);
+    EXPECT_NEAR(layer[0], 1, 0.01f);
+}
+
+TEST(CssFilter, ALayerIsBlendedWithWhatIsUnderIt) {
+    // Opaque yellow, half transparent yellow, nothing; over cyan
+    const std::vector<float> layer = {1, 1, 0, 1, 0.5f, 0.5f, 0, 0.5f, 0, 0, 0, 0};
+    const uint8_t under[9] = {0, 255, 255, 0, 255, 255, 0, 255, 255};
+    std::vector<uint8_t> out;
+    ZepraBrowser::compositeLayerOver(layer, under, 3, out, (uint8_t)ZepraBrowser::parseBlendMode("multiply"));
+    ASSERT_EQ(out.size(), 12u);
+    EXPECT_EQ(out[0], 0);
+    EXPECT_EQ(out[1], 255);
+    EXPECT_EQ(out[2], 0);
+    EXPECT_NEAR(out[6], 127, 2);
+    EXPECT_EQ(out[10], 255);
+    ZepraBrowser::compositeLayerOver(layer, under, 3, out);
+    EXPECT_EQ(out[0], 255);   // without a mode: source over
+}
+
+TEST(Backgrounds, APercentRadiusMakesEllipses) {
+    ZepraBrowser::GradientBackground bg;
+    bg.width = 100;
+    bg.height = 50;
+    bg.colorR = 255;
+    bg.colorA = 255;
+    bg.radiusPercent = 50;
+    std::vector<uint8_t> px;
+    ASSERT_TRUE(ZepraBrowser::rasterizeGradientBackground(bg, 100, 50, px));
+    auto alpha = [&](int x, int y) { return px[(size_t)(y * 100 + x) * 4 + 3]; };
+    EXPECT_EQ(alpha(50, 25), 255);
+    EXPECT_EQ(alpha(16, 16), 255);
+    EXPECT_EQ(alpha(9, 8), 0);   // inside a pill's end, outside the ellipse
+}
+
+// ---------------------------------------------------------------------------
+// SVG images with only a ratio, text in SVG files, sprites
+// ---------------------------------------------------------------------------
+
+TEST(ReplacedLayout, AnSvgWithOnlyAViewBoxFillsItsContainer) {
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    LayoutBox& img = addImage(block, 20, 10);
+    img.type = LayoutType::Block;
+    img.naturalRatioOnly = true;
+    ZepraBrowser::layoutBlock(block, 300, 0);
+    EXPECT_FLOAT_EQ(img.width, 300);
+    EXPECT_FLOAT_EQ(img.height, 150);
+    float w = 0, h = 0;
+    img.cssHeight = ZepraBrowser::LayoutLength::px(40);
+    ZepraBrowser::imageSize(img, 300, w, h);   // one size given: the ratio, as before
+    EXPECT_FLOAT_EQ(w, 80);
+    EXPECT_FLOAT_EQ(h, 40);
+}
+
+TEST(SvgInline, UseTakesASymbolFromAnotherFile) {
+    HTMLParser parser;
+    auto file = parser.parse("<!doctype html><body><svg xmlns='http://www.w3.org/2000/svg'><linearGradient id=g>"
+                             "<stop stop-color='#00f'/></linearGradient><symbol id=sq viewBox='0 0 10 10'>"
+                             "<rect width=10 height=10 fill=currentColor /><path id=p fill='url(#g)' d='M0 0h1'/></symbol></svg>");
+    static const DOMDocument* sprite;
+    sprite = file.get();
+    SvgInline::externalLookup() = [](const std::string& href) -> const DOMElement* {
+        return href == "icons.svg#sq" ? const_cast<DOMDocument*>(sprite)->getElementById("sq") : nullptr;
+    };
+    StyledDoc d("<!doctype html><svg id=one class=i><use href='icons.svg#sq'/></svg>"
+                "<svg id=two class=i><use href='other.svg#sq'/></svg>",
+                ".i { color: #f00; width: 20px; height: 20px }");
+    InlineSvgImage img(d, "one", 20, 20, 0xFF0000);
+    const std::string missing = SvgInline::serialize(d.doc->getElementById("two"), d.css.get());
+    SvgInline::externalLookup() = nullptr;
+    EXPECT_NE(img.text.find("href=\"#sq\""), std::string::npos) << img.text;
+    EXPECT_NE(img.text.find("<linearGradient"), std::string::npos) << img.text;
+    expectSvgColor(img.at(10, 10), 255, 0, 0, img.text);
+    EXPECT_EQ(missing.find("other.svg"), std::string::npos) << missing;
+}
+
+// A sprite whose symbol names its own file does not write itself for ever
+TEST(SvgInline, ASpriteThatNamesItself) {
+    HTMLParser parser;
+    auto file = parser.parse("<!doctype html><body><svg><symbol id=a><use href='s.svg#a'/><rect width=1 height=1 /></symbol></svg>");
+    static const DOMDocument* sprite;
+    sprite = file.get();
+    SvgInline::externalLookup() = [](const std::string&) -> const DOMElement* {
+        return const_cast<DOMDocument*>(sprite)->getElementById("a");
+    };
+    StyledDoc d("<!doctype html><svg id=one><use href='s.svg#a'/></svg>", "");
+    const std::string text = SvgInline::serialize(d.doc->getElementById("one"), d.css.get());
+    SvgInline::externalLookup() = nullptr;
+    const size_t first = text.find("<rect");
+    ASSERT_NE(first, std::string::npos) << text;
+    EXPECT_EQ(text.find("<rect", first + 1), std::string::npos) << text;
+}
+
+TEST(SvgInline, TextInAnImageFileBecomesPaths) {
+    const std::string svg = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 20'>"
+                            "<!-- <text>no</text> --><style>.b{fill:#00f}</style><rect id='r' width='5' height='5'/>"
+                            "<text x='50' y='15' class='b'>Hi</text><path id='last' d='M0 0h1'/></svg>";
+    const std::string out = SvgInline::withTextAsPaths(svg);
+    EXPECT_NE(out.find("<!-- <text>no</text> -->"), std::string::npos) << out;
+    EXPECT_EQ(out.find("class='b'"), std::string::npos) << out;
+    EXPECT_NE(out.find("<rect id='r' width='5' height='5'/><g"), std::string::npos) << out;
+    EXPECT_NE(out.find("</g><path id='last' d='M0 0h1'/></svg>"), std::string::npos) << out;
+    // Nothing to do, or not well formed: as it was
+    for (const char* same : {"<svg viewBox='0 0 1 1'/>", "<svg><text x='1'>open</svg>"}) EXPECT_EQ(SvgInline::withTextAsPaths(same), same);
+}
+
+// ---------------------------------------------------------------------------
+// Borders as bitmaps, elliptical corners, group opacity, images
+// ---------------------------------------------------------------------------
+
+namespace {
+
+uint32_t borderPixel(const ZepraBrowser::BorderSpec& spec, int x, int y, int* alpha = nullptr) {
+    std::vector<uint8_t> rgba;
+    if (!ZepraBrowser::rasterizeBorder(spec, x, y, 1, 1, 1, rgba) || rgba.size() < 4) {
+        if (alpha) *alpha = 0;
+        return 0;
+    }
+    if (alpha) *alpha = rgba[3];
+    return rgba[0] << 16 | rgba[1] << 8 | rgba[2];
+}
+
+ZepraBrowser::BorderSpec borderOf(float width, float height, float thickness, uint32_t color, int style) {
+    ZepraBrowser::BorderSpec spec;
+    spec.width = width;
+    spec.height = height;
+    for (int i = 0; i < 4; i++) {
+        spec.widths[i] = thickness;
+        spec.colors[i] = color;
+        spec.styles[i] = style;
+    }
+    return spec;
+}
+
+}  // namespace
+
+// The two shades of a 3D border, as Chrome draws them
+TEST(BorderRaster, ShadesOfInsetAndOutset) {
+    using ZepraBrowser::BorderSpec;
+    EXPECT_EQ(ZepraBrowser::borderShade(0x808080, true), 0x2C2C2Cu);
+    EXPECT_EQ(ZepraBrowser::borderShade(0x808080, false), 0xD4D4D4u);
+    EXPECT_EQ(ZepraBrowser::borderShade(0xC02040, true), 0x6C1224u);
+    EXPECT_EQ(ZepraBrowser::borderShade(0xC02040, false), 0xFF2A55u);
+    const BorderSpec inset = borderOf(60, 40, 8, 0x808080, BorderSpec::Inset);
+    EXPECT_EQ(borderPixel(inset, 30, 3), 0x2C2C2Cu);    // top
+    EXPECT_EQ(borderPixel(inset, 3, 20), 0x2C2C2Cu);    // left
+    EXPECT_EQ(borderPixel(inset, 30, 37), 0xD4D4D4u);   // bottom
+    EXPECT_EQ(borderPixel(inset, 57, 20), 0xD4D4D4u);   // right
+    const BorderSpec groove = borderOf(60, 40, 8, 0x808080, BorderSpec::Groove);
+    EXPECT_EQ(borderPixel(groove, 30, 1), 0x2C2C2Cu);
+    EXPECT_EQ(borderPixel(groove, 30, 6), 0xD4D4D4u);
+}
+
+// A box without content and three transparent sides is a triangle
+TEST(BorderRaster, SidesMeetOnTheDiagonal) {
+    using ZepraBrowser::BorderSpec;
+    BorderSpec spec = borderOf(40, 40, 20, 0xFF0000, BorderSpec::Solid);
+    spec.alphas[0] = spec.alphas[1] = spec.alphas[3] = 0;
+    int alpha = 0;
+    EXPECT_EQ(borderPixel(spec, 20, 35, &alpha), 0xFF0000u);
+    EXPECT_EQ(alpha, 255);
+    borderPixel(spec, 20, 5, &alpha);
+    EXPECT_EQ(alpha, 0);
+    borderPixel(spec, 2, 30, &alpha);    // left of the diagonal
+    EXPECT_EQ(alpha, 0);
+    borderPixel(spec, 12, 37, &alpha);   // right of it
+    EXPECT_EQ(alpha, 255);
+}
+
+TEST(BorderRaster, EllipticalCorners) {
+    ZepraBrowser::BorderSpec spec = borderOf(100, 50, 5, 0, ZepraBrowser::BorderSpec::Solid);
+    for (int i = 0; i < 4; i++) { spec.radiusX[i] = 50; spec.radiusY[i] = 25; }
+    int alpha = 0;
+    borderPixel(spec, 3, 3, &alpha);     // outside the ellipse
+    EXPECT_EQ(alpha, 0);
+    borderPixel(spec, 50, 2, &alpha);
+    EXPECT_EQ(alpha, 255);
+    borderPixel(spec, 2, 25, &alpha);
+    EXPECT_EQ(alpha, 255);
+    borderPixel(spec, 50, 25, &alpha);   // inside
+    EXPECT_EQ(alpha, 0);
+}
+
+TEST(Backgrounds, TwoRadiiPerCorner) {
+    StyledDoc d("<!doctype html><div id=a></div><div id=b><p id=c></p></div>",
+                "#a { border-radius: 10px 20px / 5px } #b { border-radius: 8px / 50% } #c { border-radius: inherit;"
+                " border-top-left-radius: 3px }");
+    const CSSComputedStyle* a = d.style("a");
+    ASSERT_TRUE(a->effects && a->effects->verticalRadii);
+    EXPECT_FLOAT_EQ(a->borderTopRightRadius, 20);
+    EXPECT_FLOAT_EQ(a->effects->verticalRadius[1], 5);
+    const CSSComputedStyle* c = d.style("c");
+    ASSERT_TRUE(c->effects && c->effects->verticalRadii);
+    EXPECT_FLOAT_EQ(c->effects->verticalRadiusPercent[2], 50);
+    EXPECT_LT(c->effects->verticalRadius[0], 0);   // the longhand has one radius
+}
+
+// opacity on a box whose parts overlap applies to the group: it is painted
+// once and part of what was there is put back
+TEST(PaintLayers, OpacityOfAGroup) {
+    struct Region { bool masked; float opacity; };
+    static std::vector<Region> regions;
+    regions.clear();
+    installRecorder();
+    ZepraBrowser::setRegionCallbacks(
+        [](float, float, float, float, bool masked) { regions.push_back({masked, -1}); return 0; },
+        [](int, float opacity, const std::vector<uint8_t>*, int, int) { regions.back().opacity = opacity; });
+    auto paint = [](bool overlapping) {
+        LayoutBox root;
+        root.width = 800;
+        root.height = 600;
+        LayoutBox& group = addBox(root, LayoutType::Block);
+        group.x = group.y = 50;
+        group.width = group.height = 100;
+        group.hasBgColor = overlapping;
+        group.opacity = 0.5f;
+        LayoutBox& child = addBox(group, LayoutType::Block);
+        child.width = child.height = 50;
+        child.hasBgColor = true;
+        ZepraBrowser::setLayoutViewport(1000, 600);
+        ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+        ZepraBrowser::setLayoutViewport(0, 0);
+    };
+    paint(true);
+    ASSERT_EQ(regions.size(), 1u);
+    EXPECT_FALSE(regions[0].masked);
+    EXPECT_FLOAT_EQ(regions[0].opacity, 0.5f);
+    paint(false);   // one thing painted: its own alpha does it
+    EXPECT_EQ(regions.size(), 1u);
+    ZepraBrowser::setRegionCallbacks(nullptr, nullptr);
+    removeRecorder();
+}
+
+// A tile leaves out nothing of what its pixels have one by one (the middle
+// of a row is passed over)
+TEST(BorderRaster, TileIsItsPixels) {
+    ZepraBrowser::BorderSpec spec = borderOf(60, 34, 3, 0x336699, ZepraBrowser::BorderSpec::Solid);
+    const float rx[4] = {30, 12, 0, 20}, ry[4] = {17, 8, 0, 10};
+    for (int i = 0; i < 4; i++) { spec.radiusX[i] = rx[i]; spec.radiusY[i] = ry[i]; }
+    std::vector<uint8_t> tile;
+    ASSERT_TRUE(ZepraBrowser::rasterizeBorder(spec, 0, 0, 60, 34, 1, tile));
+    // Inside or outside the band of the border, by the two ellipses
+    auto inside = [&](float x, float y, float inset) {
+        const float left = inset, top = inset, right = 60 - inset, bottom = 34 - inset;
+        if (x < left || y < top || x >= right || y >= bottom) return false;
+        const float dx[4] = {x - left, right - x, right - x, x - left}, dy[4] = {y - top, y - top, bottom - y, bottom - y};
+        for (int i = 0; i < 4; i++) {
+            const float a = rx[i] - inset, b = ry[i] - inset;
+            if (a <= 0 || b <= 0 || dx[i] >= a || dy[i] >= b) continue;
+            if ((a - dx[i]) * (a - dx[i]) / (a * a) + (b - dy[i]) * (b - dy[i]) / (b * b) > 1) return false;
+        }
+        return true;
+    };
+    for (int y = 0; y < 34; y++) {
+        for (int x = 0; x < 60; x++) {
+            int covered = 0;
+            for (int s = 0; s < 16; s++) {
+                const float px = x + (s % 4 + 0.5f) / 4, py = y + (s / 4 + 0.5f) / 4;
+                covered += inside(px, py, 0) && !inside(px, py, 3);
+            }
+            ASSERT_NEAR(tile[(y * 60 + x) * 4 + 3], covered * 255 / 16.0, 16.5) << x << "," << y;
+        }
+    }
+}
+
+// A side of hardly any width does not make dashes without end
+TEST(BorderRaster, DashesOfAThinSideEnd) {
+    static int pieces;
+    pieces = 0;
+    installRecorder();
+    ZepraBrowser::setLayoutCallbacks([](float, float, float, float, uint32_t) { pieces++; },
+                                     [](float, float, float, float, uint32_t, float) {}, nullptr, nullptr, nullptr, nullptr);
+    LayoutBox root;
+    root.width = 800;
+    root.height = 600;
+    LayoutBox& box = addBox(root, LayoutType::Block);
+    box.width = 500;
+    box.height = 20;
+    box.borderTop = 1e-6f;
+    box.borderStyle = ZepraBrowser::BorderSpec::Dashed;
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    EXPECT_GT(pieces, 1);
+    EXPECT_LE(pieces, 200);
+    removeRecorder();
+}
+
+// The corners of a translucent dashed or dotted border are painted once
+TEST(BorderRaster, TranslucentDashedCornersArePaintedOnce) {
+    using ZepraBrowser::BorderSpec;
+    static int atCorner[4];
+    auto count = [](float x, float y, float w, float h, float, uint32_t, uint8_t) {
+        const float cx[4] = {4, 76, 76, 4}, cy[4] = {4, 4, 56, 56};
+        for (int i = 0; i < 4; i++) atCorner[i] += x < cx[i] && cx[i] < x + w && y < cy[i] && cy[i] < y + h;
+    };
+    for (const int style : {(int)BorderSpec::Dashed, (int)BorderSpec::Dotted}) {
+        std::fill(atCorner, atCorner + 4, 0);
+        installRecorder();
+        ZepraBrowser::setLayoutCallbacks2(count, nullptr, nullptr, nullptr);
+        ZepraBrowser::setRasterCallback([](const std::string&, float, float, int, int, const std::function<bool(std::vector<uint8_t>&)>&) {});
+        LayoutBox root;
+        root.width = 800;
+        root.height = 600;
+        LayoutBox& box = addBox(root, LayoutType::Block);
+        box.width = 80;
+        box.height = 60;
+        box.borderTop = box.borderRight = box.borderBottom = box.borderLeft = 8;
+        box.borderStyle = style;
+        box.borderAlpha = 128;
+        ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+        for (int i = 0; i < 4; i++) EXPECT_EQ(atCorner[i], 1) << "style " << style << " corner " << i;
+        ZepraBrowser::setRasterCallback(nullptr);
+        ZepraBrowser::setLayoutCallbacks2(nullptr, nullptr, nullptr, nullptr);
+        removeRecorder();
+    }
+}
+
+// A rounded clip under a transform that only resizes keeps its four corners,
+// as they are seen, and not all of the box
+TEST(PaintLayers, RoundedClipOfAScaledBox) {
+    static std::vector<std::array<float, 6>> saved;
+    static int restored, regions;
+    saved.clear();
+    restored = regions = 0;
+    installRecorder();
+    ZepraBrowser::setRoundedClipCallbacks([](float, float, float, float, float) { return -1; }, [](int) { restored++; });
+    ZepraBrowser::setUnevenRoundedClipCallback([](float x, float y, float w, float h, const float* radii) {
+        saved.push_back({x, y, w, h, radii[0], radii[4]});
+        return 0;
+    });
+    ZepraBrowser::setRegionCallbacks([](float, float, float, float, bool) { regions++; return -1; },
+                                     [](int, float, const std::vector<uint8_t>*, int, int) {});
+    LayoutBox root;
+    root.width = 800;
+    root.height = 600;
+    LayoutBox& card = addBox(root, LayoutType::Block);
+    card.x = card.y = 100;
+    card.width = card.height = 100;
+    card.borderRadius = 10;
+    card.overflowHidden = true;
+    Zepra::WebCore::DOMElement element("div");
+    card.domElement = &element;
+    card.overflowX = card.overflowY = ZepraBrowser::kOverflowHidden;
+    card.transform = "scale(2, 1.5)";   // about its middle
+    textBox(card, "in", 0, 0, 100, 20);
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    ASSERT_EQ(saved.size(), 1u);
+    const float expected[6] = {50, 75, 200, 150, 20, 15};
+    for (int i = 0; i < 6; i++) EXPECT_NEAR(saved[0][i], expected[i], 0.01) << i;
+    EXPECT_EQ(restored, 1);
+    EXPECT_EQ(regions, 0);
+    ZepraBrowser::setRegionCallbacks(nullptr, nullptr);
+    ZepraBrowser::setUnevenRoundedClipCallback(nullptr);
+    ZepraBrowser::setRoundedClipCallbacks(nullptr, nullptr);
+    removeRecorder();
+}
+
+// The declared radius outlives a paint of the box while it was small (an
+// image without its picture has no height)
+TEST(PaintLayers, RadiusComesBackWhenTheBoxGrows) {
+    installRecorder();
+    LayoutBox root;
+    root.width = 800;
+    root.height = 600;
+    LayoutBox& box = addBox(root, LayoutType::Block);
+    box.width = 100;
+    box.height = 0;
+    box.borderRadius = 12;
+    for (float& r : box.cornerRadius) r = 12;
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    box.height = 50;
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    EXPECT_FLOAT_EQ(box.borderRadius, 12);
+    removeRecorder();
+}
+
+// The text that stands for an image has a size once the image has failed,
+// not while it may still come (as Chrome lays it out)
+TEST(ReplacedLayout, AltTextTakesRoomAfterTheFailure) {
+    LayoutBox image;
+    image.isImage = true;
+    image.placeholder = "hello there";
+    float width = -1, height = -1;
+    image.text = "[IMG: Loading...]";
+    ZepraBrowser::imageSize(image, 800, width, height);
+    EXPECT_FLOAT_EQ(width, 0);
+    EXPECT_FLOAT_EQ(height, 0);
+    image.text = "[IMG: Load Failed]";
+    ZepraBrowser::imageSize(image, 800, width, height);
+    EXPECT_GT(width, 0);
+    EXPECT_GT(height, 0);
+}
+
+// aspect-ratio on an image (sizes as Chrome lays them out)
+TEST(ReplacedLayout, AspectRatioOfAnImage) {
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    LayoutBox& wide = addImage(block, 20, 20);
+    wide.cssWidth = LayoutLength::px(100);
+    wide.aspectRatio = 2;
+    LayoutBox& tall = addImage(block, 20, 20);
+    tall.cssHeight = LayoutLength::px(30);
+    tall.aspectRatio = 3;
+    LayoutBox& waiting = addImage(block, 0, 0);   // no picture yet: its attributes' ratio
+    waiting.text = "[IMG: Loading...]";
+    waiting.cssWidth = LayoutLength::px(80);
+    waiting.expectedRatio = 4;
+    LayoutBox& unknown = addImage(block, 0, 0);
+    unknown.text = "[IMG: Loading...]";
+    unknown.cssWidth = LayoutLength::px(50);
+    ZepraBrowser::layoutBlock(block, 800, 0);
+    EXPECT_FLOAT_EQ(wide.height, 50);
+    EXPECT_FLOAT_EQ(tall.width, 90);
+    EXPECT_FLOAT_EQ(waiting.height, 20);
+    EXPECT_FLOAT_EQ(unknown.height, 0);
 }

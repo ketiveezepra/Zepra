@@ -106,9 +106,11 @@ set(ZEPRA_CORE_SOURCES
     builtins/object_builtins.cpp
     builtins/array.cpp
     builtins/string.cpp
+    builtins/unicode_normalization.cpp
     builtins/number.cpp
     builtins/boolean.cpp
     builtins/bigint.cpp
+    builtins/disposable_stack.cpp
     builtins/error.cpp
     builtins/global_functions.cpp
     builtins/structured_clone.cpp

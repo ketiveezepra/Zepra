@@ -150,6 +150,33 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_SET_LOCAL_CHECKED: return "SET_LOCAL_CHECKED";
         case Opcode::OP_GET_UPVALUE_CHECKED: return "GET_UPVALUE_CHECKED";
         case Opcode::OP_SET_UPVALUE_CHECKED: return "SET_UPVALUE_CHECKED";
+        case Opcode::OP_CHECK_GLOBAL_VAR: return "CHECK_GLOBAL_VAR";
+        case Opcode::OP_CHECK_GLOBAL_FUNCTION: return "CHECK_GLOBAL_FUNCTION";
+        case Opcode::OP_CHECK_GLOBAL_LEXICAL: return "CHECK_GLOBAL_LEXICAL";
+        case Opcode::OP_DECLARE_GLOBAL_FUNCTION: return "DECLARE_GLOBAL_FUNCTION";
+        case Opcode::OP_DECLARE_GLOBAL_BLOCK_FUNCTION: return "DECLARE_GLOBAL_BLOCK_FUNCTION";
+        case Opcode::OP_SET_GLOBAL_BLOCK_FUNCTION: return "SET_GLOBAL_BLOCK_FUNCTION";
+        case Opcode::OP_REQUIRE_OBJECT: return "REQUIRE_OBJECT";
+        case Opcode::OP_TO_OBJECT: return "TO_OBJECT";
+        case Opcode::OP_WITH_HAS: return "WITH_HAS";
+        case Opcode::OP_THROW_UNINITIALIZED: return "THROW_UNINITIALIZED";
+        case Opcode::OP_CHECK_THIS: return "CHECK_THIS";
+        case Opcode::OP_DERIVED_RETURN: return "DERIVED_RETURN";
+        case Opcode::OP_SLOPPY_THIS: return "SLOPPY_THIS";
+        case Opcode::OP_SET_PARAMETER: return "SET_PARAMETER";
+        case Opcode::OP_DIRECT_EVAL: return "DIRECT_EVAL";
+        case Opcode::OP_NEW_SCOPE_OBJECT: return "NEW_SCOPE_OBJECT";
+        case Opcode::OP_TO_STRING: return "TO_STRING";
+        case Opcode::OP_THROW_CONST_ASSIGN: return "THROW_CONST_ASSIGN";
+        case Opcode::OP_WITH_RECEIVER: return "WITH_RECEIVER";
+        case Opcode::OP_PROPERTY_KEY: return "PROPERTY_KEY";
+        case Opcode::OP_DUP2_REFERENCE: return "DUP2_REFERENCE";
+        case Opcode::OP_SUPER_ELEMENT: return "SUPER_ELEMENT";
+        case Opcode::OP_SUPER_UPDATE: return "SUPER_UPDATE";
+        case Opcode::OP_SET_FUNCTION_NAME: return "SET_FUNCTION_NAME";
+        case Opcode::OP_SET_STATIC_HOME: return "SET_STATIC_HOME";
+        case Opcode::OP_THROW_REFERENCE: return "THROW_REFERENCE";
+        case Opcode::OP_DELETE_GLOBAL: return "DELETE_GLOBAL";
         case Opcode::OP_END: return "END";
         default: return "UNKNOWN";
     }
@@ -168,6 +195,9 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_OBJECT_REST:
         case Opcode::OP_DEFINE_MEMBER:
         case Opcode::OP_GET_SUPER_BASE:
+        case Opcode::OP_CHECK_THIS:
+        case Opcode::OP_SUPER_ELEMENT:
+        case Opcode::OP_SUPER_UPDATE:
             return 1;
         // 2-byte operand: constant-pool index, local/upvalue slot or count
         case Opcode::OP_CONSTANT_LONG:
@@ -184,6 +214,12 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_SET_GLOBAL:
         case Opcode::OP_DEFINE_GLOBAL:
         case Opcode::OP_DECLARE_GLOBAL:
+        case Opcode::OP_CHECK_GLOBAL_VAR:
+        case Opcode::OP_CHECK_GLOBAL_FUNCTION:
+        case Opcode::OP_CHECK_GLOBAL_LEXICAL:
+        case Opcode::OP_DECLARE_GLOBAL_FUNCTION:
+        case Opcode::OP_DECLARE_GLOBAL_BLOCK_FUNCTION:
+        case Opcode::OP_SET_GLOBAL_BLOCK_FUNCTION:
         case Opcode::OP_DECLARE_LEXICAL:
         case Opcode::OP_INIT_LEXICAL:
         case Opcode::OP_INIT_CONST:
@@ -202,6 +238,12 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_LINE:
         case Opcode::OP_FRESH_BINDINGS:
         case Opcode::OP_RESUMED:
+        case Opcode::OP_WITH_HAS:
+        case Opcode::OP_THROW_UNINITIALIZED:
+        case Opcode::OP_SET_PARAMETER:
+        case Opcode::OP_THROW_CONST_ASSIGN:
+        case Opcode::OP_THROW_REFERENCE:
+        case Opcode::OP_DELETE_GLOBAL:
             return 2;
         // 4-byte jump offset
         case Opcode::OP_JUMP:
@@ -219,6 +261,8 @@ int opcodeOperandCount(Opcode op) {
             return 4;
         // Method name index (2 bytes) + argument count (1 byte)
         case Opcode::OP_CALL_METHOD:
+        // Scope constant index (2 bytes) + argument count (1 byte)
+        case Opcode::OP_DIRECT_EVAL:
             return 3;
         // Function index (2 bytes) + upvalue count (2 bytes), then three bytes
         // (isLocal, 16-bit index) per upvalue
@@ -234,6 +278,7 @@ int opcodeStackEffect(Opcode op) {
     // depend on their operands and report 0 here.
     switch (op) {
         case Opcode::OP_DUP2:
+        case Opcode::OP_DUP2_REFERENCE:
             return 2;
         case Opcode::OP_CONSTANT:
         case Opcode::OP_CONSTANT_LONG:
@@ -254,6 +299,7 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_GET_LOCAL_CHECKED:
         case Opcode::OP_GET_UPVALUE_CHECKED:
         case Opcode::OP_CREATE_OBJECT:
+        case Opcode::OP_NEW_SCOPE_OBJECT:
         case Opcode::OP_CLOSURE:
         case Opcode::OP_IMPORT:
         case Opcode::OP_CATCH:
@@ -262,9 +308,13 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_ASYNC_ITERATOR_RETURN:
         case Opcode::OP_ASYNC_DELEGATE_RESULT:
         case Opcode::OP_INITIAL_YIELD:
+        case Opcode::OP_WITH_HAS:
+        case Opcode::OP_DELETE_GLOBAL:
             return 1;
         case Opcode::OP_POP:
         case Opcode::OP_DEFINE_GLOBAL:
+        case Opcode::OP_DECLARE_GLOBAL_FUNCTION:
+        case Opcode::OP_SET_GLOBAL_BLOCK_FUNCTION:
         case Opcode::OP_INIT_LEXICAL:
         case Opcode::OP_INIT_CONST:
         case Opcode::OP_CLOSE_UPVALUE:

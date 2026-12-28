@@ -22,7 +22,8 @@
 #include <memory>
 #include <cstdint>
 
-namespace Zepra::WebCore { class DOMElement; }
+namespace Zepra::WebCore { class DOMElement; class DOMNode; struct GridTracks; }
+namespace Zepra::Fonts { struct FontAxes; }
 
 namespace ZepraBrowser {
 
@@ -170,6 +171,9 @@ struct LayoutBox {
     
     // Content (for text nodes)
     std::string text;
+    /// Of a text node's run: the node. Only to be followed while the tree is
+    /// up to date with the DOM (a script may have removed the node since).
+    const Zepra::WebCore::DOMNode* textNode = nullptr;
     
     // Style properties for rendering
     uint32_t color = 0x000000;
@@ -179,6 +183,13 @@ struct LayoutBox {
     bool borderVisible = true;   // false for a transparent border colour (it still takes space)
     uint8_t borderAlpha = 255;   // the border colour's alpha (rgba(), #rrggbbaa)
     int borderStyle = 2;         // Zepra::WebCore::BorderStyle of the painted sides: 2 solid, 3 dashed, 4 dotted, 5 double
+    // Sides that are not all drawn alike (a spinner's border-top-color, a
+    // CSS triangle): each side's own colour, alpha and style, in the order
+    // top, right, bottom, left, used instead of the four above
+    bool sidesDiffer = false;
+    uint32_t sideColor[4] = {0, 0, 0, 0};
+    uint8_t sideAlpha[4] = {0, 0, 0, 0};
+    uint8_t sideStyle[4] = {2, 2, 2, 2};
     float fontSize = 16.0f;
     float lineHeight = 0;        // used line-height in px; 0 = normal
     // The font's ascent, descent and line gap in whole px (set from the
@@ -216,6 +227,7 @@ struct LayoutBox {
     bool italic = false;
     std::string fontFamily;      // CSS font-family list ("" = the system font)
     int fontWeight = 400;        // 100..900; bold is set too at 600 and above
+    std::shared_ptr<const Zepra::Fonts::FontAxes> fontAxes;  // font-stretch, font-variation-settings, ...; null: initial
     float letterSpacing = 0;     // px added after each character (text runs)
     float wordSpacing = 0;       // px added to each space
     bool hasBgColor = false;
@@ -226,12 +238,28 @@ struct LayoutBox {
     float outlineWidth = 0;      // 0: none
     float outlineOffset = 0;
     uint32_t outlineColor = 0x000000;
+    uint8_t outlineAlpha = 255;
     int outlineStyle = 2;        // as borderStyle
 
     // Border radius (uniform for now); a percentage radius is resolved
     // against the box's size when it is painted
     mutable float borderRadius = 0;
     float borderRadiusPercent = 0;
+    // Corners that are not all alike (rounded-t-lg, a button group's ends):
+    // the four radii as declared, top-left, top-right, bottom-right,
+    // bottom-left (px, or a percentage of the box's width when that is
+    // > 0), and the used ones once painted (CSS Backgrounds 3 §5.5).
+    // borderRadius is then the largest used radius.
+    // The vertical radii are the same (percentages: of the height) unless
+    // cornerRadiusY >= 0 (border-radius: 50% / 20%).
+    bool unevenRadii = false;
+    float cornerRadius[4] = {0, 0, 0, 0};
+    float cornerRadiusPercent[4] = {0, 0, 0, 0};
+    float cornerRadiusY[4] = {-1, -1, -1, -1};
+    float cornerRadiusPercentY[4] = {0, 0, 0, 0};
+    mutable float usedCornerRadius[4] = {0, 0, 0, 0};
+    mutable float usedCornerRadiusY[4] = {0, 0, 0, 0};
+    mutable bool ellipticRadii = false;  // a used corner is not a circle's
     
     // Opacity (0.0 = transparent, 1.0 = opaque)
     float opacity = 1.0f;
@@ -245,11 +273,22 @@ struct LayoutBox {
     // geometry apply them (box_transform.h); layout does not.
     std::string transform;
     std::string transformOrigin;
+    // transform-style: preserve-3d and backface-visibility: hidden (CSS
+    // Transforms 2 §5, §6): a box turned away from the viewer, with the
+    // preserve-3d boxes around it, is neither painted nor hit
+    bool preserve3d = false;
+    bool backfaceHidden = false;
+    // perspective (px, 0 for none) and perspective-origin ("" is 50% 50%):
+    // how its children's transforms are seen (CSS Transforms 2 §4)
+    float perspective = 0;
+    std::string perspectiveOrigin;
     // backdrop-filter: blur(N) (Filter Effects 2 §3): what is painted under
     // the box shows through its background blurred by N px (0: none)
     float backdropBlur = 0;
+    // The whole list when it has functions other than blur() ("" otherwise)
+    std::string backdropFilter;
 
-    // mix-blend-mode of the box's background colour (blend_modes.h; 0 normal)
+    // mix-blend-mode (blend_modes.h; 0 normal)
     uint8_t blendMode = 0;
     // background-clip: text: the background shows through the text of the
     // box and its descendants only
@@ -266,9 +305,22 @@ struct LayoutBox {
     mutable float paintOpacity = 1.0f;
     // box-shadow (CSS text; drawn by setShadowPaintCallback)
     std::string boxShadow;
+    // filter (CSS text, "" for none; css_filter.h): the box and everything
+    // in it are painted as one layer the functions are applied to
+    std::string filter;
+    // mask-image when every layer is a gradient ("" otherwise): that layer
+    // shows through the gradients' alpha, laid out by maskSize,
+    // maskPosition and maskRepeat in the border box
+    std::string maskGradient;
+    // clip-path (CSS text, "" for none; clip_path.h): the box and everything
+    // in it show only inside the shape
+    std::string clipPath;
 
     // Background image / gradient (CSS string)
     std::string backgroundImage;
+    // background-clip and background-origin of its layers (comma lists of
+    // border-box, padding-box, content-box; "" for the initial values)
+    std::string bgClip, bgOrigin;
     bool hasBgGradient = false;  // backgroundImage is all gradients: drawn by setGradientPaintCallback
     // background-image: url(...), loaded by LazyImageLoader like an <img>
     // (texture, or SVG text painted at tile size), and how it is laid out
@@ -332,6 +384,7 @@ struct LayoutBox {
     int justifyContent = 0; // 0=start, 1=end, 2=center, 3=space-between, 4=space-around, 5=space-evenly
     int alignItems = 0;     // 0=stretch, 1=start, 2=end, 3=center, 4=baseline
     int alignContent = 0;   // 0=stretch, 1=start, 2=end, 3=center, 4=space-between, 5=space-around
+                            // (a block container: 2 and 3 only; a button's content is 3)
     bool flexWrap = false;
     bool wrapReverse = false;
     float gap = 0;
@@ -352,6 +405,7 @@ struct LayoutBox {
     bool gridAutoFlowColumn = false;  // grid-auto-flow: column
     bool gridAutoFlowDense = false;   // dense: items go back to fill holes
     int justifyItems = 0;             // 0=stretch (normal), 1=start, 2=end, 3=center
+    std::shared_ptr<const Zepra::WebCore::GridTracks> gridTracks;  ///< the laid-out tracks (set by layoutGrid)
 
     // Grid item properties: grid-row/column-start/end as CSS text
     std::string gridColumnStart, gridColumnEnd, gridRowStart, gridRowEnd;
@@ -453,6 +507,9 @@ struct LayoutBox {
 
     // Image properties
     bool isImage = false;
+    /// The ratio an image's width and height attributes give, for as long as
+    /// its picture is not there ("auto w / h")
+    float expectedRatio = 0;
     uint32_t textureId = 0; // 0 = no texture
     std::string svgData;    // Raw SVG string for NxSVG rendering on main thread
     mutable std::string svgKey; // Cached hash key for NxSVG
@@ -460,6 +517,9 @@ struct LayoutBox {
     // box from CSS width/height and this (CSS 2.1 §10.3.2, §10.6.2)
     float naturalWidth = 0;
     float naturalHeight = 0;
+    // An SVG with a viewBox but no size of its own: the natural size is only
+    // a ratio, and an auto width fills the containing block (CSS 2.1 §10.3.2)
+    bool naturalRatioOnly = false;
     // <canvas>: sized like an image (natural size = its width/height
     // attributes); the bitmap is painted by the gfx_canvas callback
     bool isCanvas = false;
@@ -501,6 +561,10 @@ enum : int { kOverflowVisible = 0, kOverflowHidden = 1, kOverflowScroll = 2, kOv
 /// Whether the box clips its content to its padding box: an element's block
 /// box whose overflow is not visible (text runs and inline boxes never clip)
 bool clipsContent(const LayoutBox& box);
+/// Whether the box's children share its 3D space: transform-style:
+/// preserve-3d, unless something flattens the box's content into one layer
+/// (clipping, opacity, a filter, a mask: CSS Transforms 2 §5.1)
+bool sharesSpace(const LayoutBox& box);
 
 /// Whether a press at the point (in the box's own space, toBoxSpace) lands on
 /// the box itself: not with pointer-events: none or visibility: hidden. Its
@@ -662,6 +726,10 @@ void setGradientPaintCallback(void (*gfx_gradient_bg)(float x, float y, const Gr
 /// corners afterwards, so the content is clipped to the curve
 void setRoundedClipCallbacks(int (*save_corners)(float x, float y, float w, float h, float radius),
                              void (*restore_corners)(int token));
+/// The same for a box whose four corners differ (`radii`: top-left,
+/// top-right, bottom-right, bottom-left); restored by restore_corners.
+/// Without it such a box clips to its rectangle.
+void setUnevenRoundedClipCallback(int (*save_corners)(float x, float y, float w, float h, const float radii[4]));
 /// Set the callback that fills a box's background colour with a
 /// mix-blend-mode (blend_modes.h) against what is already drawn under it
 void setBlendFillCallback(void (*gfx_blend_fill)(float x, float y, float w, float h, float radius, uint32_t color,
@@ -880,11 +948,47 @@ void paintBox(const LayoutBox& box, float offsetX, float offsetY,
 /// A transformed box paints between push (the matrix its content is drawn
 /// through, as CSS matrix(a, b, c, d, e, f), on top of the ones already
 /// pushed) and pop. Without them transforms are not painted.
-void setTransformCallbacks(void (*push_transform)(const float matrix[6]), void (*pop_transform)());
+/// `matrix` goes on with the perspective row g, h, i (Affine): 9 numbers.
+void setTransformCallbacks(void (*push_transform)(const float matrix[9]), void (*pop_transform)());
 
 /// Blurs what is already painted inside the rectangle (screen coordinates,
 /// rounded corners of `radius`) by a Gaussian of `blur` px (backdrop-filter)
 void setBackdropBlurCallback(void (*backdrop_blur)(float x, float y, float w, float h, float radius, float blur));
+struct FilterOp;
+/// Screen pixels to a CSS px (page zoom times the display's scale), before
+/// paintBox: what is drawn as a bitmap of CSS px is not used where it would
+/// be enlarged and there is another way
+void setPaintScale(float scale);
+
+/// The same for a list with other functions too
+void setBackdropFilterCallback(void (*backdrop_filter)(float x, float y, float w, float h, float radius,
+                                                       const std::vector<FilterOp>& ops));
+/// The same for a box of any shape (turned by a transform, elliptical
+/// corners) inside the screen rectangle: `mask` holds how much of each of
+/// its columns x rows cells the box covers, 0 to 255
+void setBackdropMaskCallback(void (*backdrop_mask)(float x, float y, float w, float h, const std::vector<FilterOp>& ops,
+                                                   const std::vector<uint8_t>& mask, int columns, int rows));
+
+/// What is on screen in the rectangle is kept, painted over and partly put
+/// back: how a group of boxes is drawn once and then clipped to a shape,
+/// masked, or made translucent as a whole. `save` returns a token (-1: it
+/// cannot) and restore() ends the last one: with a `mask` (columns x rows
+/// cells, 0 to 255: how much of what was painted stays), else `opacity` of
+/// it stays everywhere. `masked` says beforehand which it will be.
+void setRegionCallbacks(int (*save)(float x, float y, float w, float h, bool masked),
+                        void (*restore)(int token, float opacity, const std::vector<uint8_t>* mask, int columns, int rows));
+
+/// `filter`: a filtered box is painted twice inside the rectangle (screen
+/// coordinates) that holds it and what its filter adds around it. Step 0
+/// keeps what is painted there and clears it to black; step 1 reads the
+/// box's paint over black and clears the rectangle to white; step 2 reads
+/// its paint over white, puts back what was kept and draws the box's layer
+/// through `ops` over it (`ops` is given at step 2 only; its lengths are
+/// in the units of the rectangle). False from step 0: filters cannot be
+/// drawn there, and the box paints unfiltered. Without the callback
+/// filters are not painted.
+void setFilterLayerCallback(bool (*filter_layer)(int step, float x, float y, float w, float h,
+                                                 const std::vector<FilterOp>* ops));
 
 /// The position: fixed boxes under `root`, in paint order (bottom first:
 /// by z-index, then tree order).
@@ -894,6 +998,9 @@ std::vector<const LayoutBox*> fixedBoxesInPaintOrder(const LayoutBox& root);
 /// last placed: paint order backwards (z-index, stacking contexts, clips and
 /// transforms as paintBox has them). Null where there is none.
 const LayoutBox* boxAtPoint(const LayoutBox& root, float x, float y);
+/// Every box a press at the point would land on, the topmost first, as if
+/// the ones above it were not there
+std::vector<const LayoutBox*> boxesAtPoint(const LayoutBox& root, float x, float y);
 
 /**
  * @brief Calculate text width using current font

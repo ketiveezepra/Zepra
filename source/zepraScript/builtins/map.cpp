@@ -59,6 +59,7 @@ bool MapObject::deleteKey(const Value& key) {
     entry.value = Value::undefined();
     index_.erase(found);
     --live_;
+    while (firstLive_ < entries_.size() && !entries_[firstLive_].live) ++firstLive_;
     compact();
     return true;
 }
@@ -72,24 +73,49 @@ void MapObject::clear() {
         }
     } else {
         entries_.clear();
+        firstLive_ = 0;
+        // An open iterator has nothing left; entries added later are ahead of it
+        cursors_.forEach([](size_t& index) { index = 0; });
     }
     index_.clear();
     live_ = 0;
 }
 
 // Drops the dead entries once they outnumber the live ones, unless a
-// forEach is holding positions in entries_
+// forEach is holding positions in entries_. Open iterators move with their
+// entries.
 void MapObject::compact() {
     if (walking_ > 0 || entries_.size() < 32 || live_ * 2 >= entries_.size()) return;
+    const size_t oldSize = entries_.size();
+    // moved[i]: the new index of entry i, or of the next live entry after a dead one
+    std::vector<size_t> moved(oldSize + 1);
     std::vector<Entry> kept;
     kept.reserve(live_);
     index_.clear();
-    for (Entry& entry : entries_) {
+    for (size_t i = 0; i < oldSize; ++i) {
+        Entry& entry = entries_[i];
+        moved[i] = kept.size();
         if (!entry.live) continue;
         index_.emplace(CollectionKey::of(entry.key), kept.size());
         kept.push_back(std::move(entry));
     }
+    moved[oldSize] = kept.size();
     entries_ = std::move(kept);
+    firstLive_ = 0;
+    cursors_.forEach([&](size_t& index) { index = moved[std::min(index, oldSize)]; });
+}
+
+bool MapObject::step(CollectionCursor& cursor, Value& key, Value& value) const {
+    cursor.index = std::max(cursor.index, firstLive_);
+    while (cursor.index < entries_.size()) {
+        const Entry& entry = entries_[cursor.index++];
+        if (entry.live) {
+            key = entry.key;
+            value = entry.value;
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<std::pair<Value, Value>> MapObject::entries() const {
@@ -168,6 +194,18 @@ std::vector<Value> pair(const Value& key, const Value& value) {
 
 } // namespace
 
+Value MapBuiltin::makeIterator(MapObject* map, IterationKind kind) {
+    return IteratorBuiltin::makeLiveIterator(Value::object(map), map->openCursor(),
+        [map, kind](CollectionCursor& cursor, Value& out) {
+            Value key, value;
+            if (!map->step(cursor, key, value)) return false;
+            if (kind == IterationKind::Keys) out = key;
+            else if (kind == IterationKind::Values) out = value;
+            else out = Value::object(new Array(pair(key, value)));
+            return true;
+        }, ListIteratorKind::Map);
+}
+
 Object* MapBuiltin::createMapPrototype() {
     auto* prototype = new Object();
 
@@ -225,19 +263,15 @@ Object* MapBuiltin::createMapPrototype() {
     }, 1);
 
     defineMethod(prototype, "keys", [](const FunctionCallInfo& info) -> Value {
-        return IteratorBuiltin::makeListIterator(thisMap(info, "keys")->keys(), ListIteratorKind::Map);
+        return makeIterator(thisMap(info, "keys"), IterationKind::Keys);
     }, 0);
 
     defineMethod(prototype, "values", [](const FunctionCallInfo& info) -> Value {
-        return IteratorBuiltin::makeListIterator(thisMap(info, "values")->values(), ListIteratorKind::Map);
+        return makeIterator(thisMap(info, "values"), IterationKind::Values);
     }, 0);
 
     Function* entries = defineMethod(prototype, "entries", [](const FunctionCallInfo& info) -> Value {
-        std::vector<Value> items;
-        for (const auto& entry : thisMap(info, "entries")->entries()) {
-            items.push_back(Value::object(Runtime::collectable(new Array(pair(entry.first, entry.second)))));
-        }
-        return IteratorBuiltin::makeListIterator(std::move(items), ListIteratorKind::Map);
+        return makeIterator(thisMap(info, "entries"), IterationKind::Entries);
     }, 0);
     defineHidden(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator), Value::object(entries));
 
@@ -278,6 +312,13 @@ Function* MapBuiltin::createMapConstructor(Object* prototype) {
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
+
+    // get Map[Symbol.species]: the constructor itself (24.1.2.2)
+    Runtime::PropertyDescriptor species;
+    species.getter = Value::object(new Function("get [Symbol.species]",
+        [](const FunctionCallInfo& info) -> Value { return info.thisValue(); }, 0));
+    species.attributes = Runtime::PropertyAttribute::Configurable;
+    constructor->defineProperty(Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Species), species);
 
     // Map.groupBy(items, callback): key -> array of the items that produced it
     Zepra::Runtime::retaining(defineMethod(constructor, "groupBy", [prototype](const FunctionCallInfo& info) -> Value {

@@ -37,13 +37,11 @@ SymbolRegistry::SymbolRegistry() {
     metadata_            = createWellKnown("Symbol.metadata");
 }
 
-Value SymbolRegistry::createSymbol(const std::string& description) {
+Value SymbolRegistry::createSymbol(const std::optional<std::string>& description) {
     std::lock_guard<std::mutex> lock(mutex_);
     uint32_t id = nextId_++;
     Value symbol = Value::symbol(id);
-    if (!description.empty()) {
-        descriptions_[id] = description;
-    }
+    if (description) descriptions_[id] = *description;
     return symbol;
 }
 
@@ -73,10 +71,11 @@ std::optional<std::string> SymbolRegistry::symbolKeyFor(Value symbol) {
     return std::nullopt;
 }
 
-std::string SymbolRegistry::getDescription(uint32_t id) const {
+std::optional<std::string> SymbolRegistry::getDescription(uint32_t id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = descriptions_.find(id);
-    return it != descriptions_.end() ? it->second : "";
+    if (it == descriptions_.end()) return std::nullopt;
+    return it->second;
 }
 
 bool SymbolRegistry::isWellKnown(uint32_t id) const {
@@ -101,9 +100,7 @@ std::optional<std::string> symbolDescription(uint32_t id) {
         "Symbol.dispose", "Symbol.asyncDispose"};
     if (id >= 0xFFFF0001 && id <= 0xFFFF000F) return std::string(wellKnown[id - 0xFFFF0001]);
 
-    std::string description = SymbolRegistry::instance().getDescription(id);
-    if (description.empty()) return std::nullopt;
-    return description;
+    return SymbolRegistry::instance().getDescription(id);
 }
 
 std::string symbolDescriptiveString(uint32_t id) {

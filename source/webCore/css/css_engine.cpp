@@ -194,6 +194,10 @@ void CSSParser::parseDeclaration(CSSStyleDeclaration* decl) {
     while (!property.empty() && std::isspace(static_cast<unsigned char>(property.back()))) property.pop_back();
     while (!property.empty() && std::isspace(static_cast<unsigned char>(property.front()))) property.erase(property.begin());
 
+    // Property names are ASCII case-insensitive, a custom one's are not
+    if (property.compare(0, 2, "--") != 0)
+        for (char& c : property) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+
     if (property.empty() || !match(':')) {
         // Not a declaration: skip to the next one
         parsePropertyValue();
@@ -203,6 +207,7 @@ void CSSParser::parseDeclaration(CSSStyleDeclaration* decl) {
     std::string value = parsePropertyValue();
     bool important = false;
     const bool custom = property.compare(0, 2, "--") == 0;
+    bool stray = false;   // a '!' that is not !important's: invalid
     if (size_t bang = value.rfind('!'); bang != std::string::npos) {
         std::string word;
         for (size_t i = bang + 1; i < value.size(); i++) {
@@ -214,11 +219,42 @@ void CSSParser::parseDeclaration(CSSStyleDeclaration* decl) {
             value.resize(bang);
             while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
         }
+        char quote = 0;
+        int depth = 0;
+        for (size_t i = 0; i < value.size() && !stray; i++) {
+            const char c = value[i];
+            if (quote) {
+                if (c == '\\') i++;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+            } else {
+                stray = c == '!' && depth == 0;
+            }
+        }
     }
     // "--x:;" is a custom property with an empty value (CSS Variables 1 §2)
     if (value.empty() && custom) value = " ";
+    // Keywords are ASCII case-insensitive ("display: FLEX"); the properties
+    // whose single word may be the author's own name keep it as written
+    // (as does a dashed one: "--myName")
+    if (!custom && value.compare(0, 2, "--") != 0 && std::any_of(value.begin(), value.end(), [](char c) { return c >= 'A' && c <= 'Z'; }) &&
+        std::all_of(value.begin(), value.end(), [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '-'; })) {
+        static const std::unordered_set<std::string> named = {
+            "animation", "animation-name", "container", "container-name", "content", "counter-increment", "counter-reset",
+            "counter-set", "font", "font-family", "grid-area", "grid-column", "grid-column-end", "grid-column-start",
+            "grid-row", "grid-row-end", "grid-row-start", "list-style", "list-style-type", "page", "transition",
+            "transition-property", "view-transition-name", "will-change",
+        };
+        if (!named.count(property))
+            for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
     // An invalid declaration is dropped at parse time (CSS Syntax 3 §5.4.6)
-    if (!value.empty() && (custom || cssValueValid(property, value))) {
+    if (!value.empty() && !stray && (custom || descriptors_ || cssValueValid(property, value, quirks_))) {
         // The last one of a property counts, in its place, unless an earlier
         // one in the block is !important and it is not
         const bool declared = !decl->getPropertyValue(property).empty();
@@ -337,7 +373,9 @@ std::unique_ptr<CSSFontFaceRule> CSSParser::parseFontFaceRule() {
         return nullptr;
     }
     if (!match('{')) return nullptr;
+    descriptors_ = true;
     parseDeclarations(rule->style());
+    descriptors_ = false;
     if (peek() == '}') consume();
     rule->updateDescriptors();
     return rule;
@@ -679,13 +717,11 @@ void CSSParser::parseAtRule(CSSStyleSheet* sheet, const std::string* parent, int
         const std::string root = scope.start.empty() ? ":root" : ":where(" + scope.start + ")";
         parseScopeBlock(sheet, root);
         scopeStack_.pop_back();
-    } else if (word == "theme") {
-        // Tailwind v4's, when a page ships it uncompiled
-        consume();
-        parseGroupBlock(sheet, parent, depth);
     } else {
         // @starting-style, @page, @counter-style, @font-feature-values and
-        // whatever comes next: no effect here, block and all
+        // whatever comes next (a build tool's own at-rule left in the sheet,
+        // "@theme { --x: 1 }"): no effect here, block and all. An unknown
+        // at-rule's block is not a list of rules (CSS Syntax 3 §5.4.2)
         (void)start;
         skipInvalidRule();
     }
@@ -870,9 +906,16 @@ void CSSEngine::addSheetWithImports(const std::string& css, StyleOrigin origin, 
     // Deep enough for real sites (WordPress themes import two or three levels)
     constexpr size_t kMaxImportDepth = 16;
     noteStyleAttributeSelectors(css);
+    parser_.setQuirks(!document_ || document_->quirksMode());
     std::shared_ptr<CSSStyleSheet> sheet = parser_.parse(css);
     if (!sheet) return;
     sheet->setHref(href);
+    if (CSSRuleList* rules = sheet->cssRules(); rules && !href.empty()) {
+        // Relative URLs are of the sheet, not of the page (CSS Values 4 §4.5.2)
+        const auto base = std::make_shared<const std::string>(href);
+        for (size_t i = 0; i < rules->length(); i++)
+            if (auto* rule = dynamic_cast<CSSStyleRule*>(rules->item(i)); rule && rule->style()) rule->style()->setUrlBase(base);
+    }
 
     // The imported sheets come first in the cascade, in order, as if their
     // rules were written where the @import is
@@ -933,6 +976,16 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
     if (!document || (!shadowRootsExist() && !resolver_.hasShadowStyleSheets())) return;
     std::vector<std::pair<const DOMShadowRoot*, std::vector<std::shared_ptr<CSSStyleSheet>>>> scopes;
     std::unordered_set<std::string> used;
+    auto addSheet = [&](const std::string& css, std::vector<std::shared_ptr<CSSStyleSheet>>& sheets) {
+        auto& sheet = shadowSheetCache_[css];
+        if (!sheet) {
+            noteStyleAttributeSelectors(css);
+            parser_.setQuirks(document->quirksMode());
+            sheet = parser_.parse(css);
+        }
+        if (sheet) sheets.push_back(sheet);
+        used.insert(css);
+    };
     // The <style> elements of one shadow tree, in tree order (not those of
     // shadow trees nested in it, nor of template contents)
     std::function<void(const DOMNode*, std::vector<std::shared_ptr<CSSStyleSheet>>&)> collectStyles =
@@ -941,14 +994,7 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
                 if (child->nodeType() != NodeType::Element) continue;
                 auto* el = static_cast<const DOMElement*>(child.get());
                 if (el->tagName() == "style") {
-                    std::string css = el->textContent();
-                    auto& sheet = shadowSheetCache_[css];
-                    if (!sheet) {
-                        noteStyleAttributeSelectors(css);
-                        sheet = parser_.parse(css);
-                    }
-                    if (sheet) sheets.push_back(sheet);
-                    used.insert(css);
+                    addSheet(el->textContent(), sheets);
                     continue;
                 }
                 collectStyles(el, sheets);
@@ -961,6 +1007,7 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
             if (const DOMShadowRoot* shadow = el->shadowRoot()) {
                 std::vector<std::shared_ptr<CSSStyleSheet>> sheets;
                 collectStyles(shadow, sheets);
+                for (const std::string& css : shadow->adoptedStyles()) addSheet(css, sheets);
                 if (!sheets.empty()) scopes.push_back({shadow, std::move(sheets)});
                 findTrees(shadow);
             }

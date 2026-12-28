@@ -273,6 +273,23 @@ private:
 
     // ─── Helpers ──────────────────────────────────────────────────────────
 
+    // ─── Foreign content (SVG in HTML, HTML §13.2.6.5) ────────────────────
+
+    /** The token goes by the insertion mode's rules (processToken minus the
+     *  foreign content check) */
+    void processByInsertionMode(HTML5Token& tok);
+    /** The tree construction dispatcher: the current node is an SVG element
+     *  and the token is not one an HTML integration point takes as HTML */
+    bool tokenIsForeignContent(const HTML5Token& tok) const;
+    /** The "in foreign content" rules: "/>" closes the element, names get
+     *  their SVG case, HTML tags break out of the <svg> */
+    void processInForeignContent(HTML5Token& tok);
+    /** Inserts an SVG element for the token: the tag and attribute names
+     *  adjusted to SVG's case, the element marked as in the SVG namespace */
+    DOMElement* insertSvgElementForToken(const HTML5Token& tok);
+    /** SVG foreignObject, desc and title: their content is HTML */
+    static bool isHtmlIntegrationPoint(const DOMElement* el);
+
     /** Handle a start tag in "in body" mode (bulk of the logic) */
     void inBodyStartTag(HTML5Token& tok);
     /** Handle an end tag in "in body" mode */

@@ -161,6 +161,14 @@ bool allContainersMatch(const std::vector<std::shared_ptr<const ContainerQuery>>
 /// containers only then)
 bool containerQueriesUsed();
 
+/// A container query unit (cqw, cqi, ...) was read: from then on the layout
+/// reports containers, and styles are resolved against them
+void noteContainerUnitUse();
+bool containerUnitsUsed();
+/// The content width and height the units of `element` mean: of its nearest
+/// ancestor container with that axis, -1 without one
+void containerSizeFor(const DOMElement* element, float& width, float& height);
+
 /// After each layout the browser reports every size container (an element
 /// whose container-type is size or inline-size) with its content box, between
 /// beginContainerReport() and endContainerReport(). The latter returns true

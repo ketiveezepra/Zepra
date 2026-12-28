@@ -17,7 +17,7 @@
 #include <chrono>
 #include <string>
 
-namespace Zepra::Runtime { class Context; }
+namespace Zepra::Runtime { class Context; class Function; }
 
 namespace Zepra::Builtins {
 
@@ -86,6 +86,8 @@ public:
     static double parseDate(const std::string& text);
 
     static Object* createDatePrototype();
+    /// The Date constructor with now, parse and UTC; `prototype` gets its constructor
+    static Runtime::Function* createDateConstructor(Object* prototype);
 };
 
 } // namespace Zepra::Builtins

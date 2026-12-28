@@ -86,10 +86,15 @@ public:
 
     /**
      * @brief Parse HTML as the content of an element named `contextTag`
-     * (innerHTML): the top-level nodes, without a parent
+     * (innerHTML): the top-level nodes, without a parent. `svgContext`: the
+     * element is an SVG element whose content is SVG (not foreignObject,
+     * desc or title), so the markup is parsed as foreign content.
      */
     std::vector<std::unique_ptr<DOMNode>> parseFragmentNodes(const std::string& html,
-                                                             const std::string& contextTag);
+                                                             const std::string& contextTag,
+                                                             bool svgContext = false);
+    /// What parseFragmentNodes takes as `svgContext` for a context element
+    static bool isSvgFragmentContext(const DOMElement* context);
     
 private:
     // Tree construction

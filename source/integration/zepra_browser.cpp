@@ -170,6 +170,7 @@ extern "C" {
 #include "browser/gradient_raster.h"
 #include "browser/blend_modes.h"
 #include "browser/box_shadow.h"
+#include "browser/css_filter.h"
 #include "browser/clipboard.h"
 #include "browser/css_utils.h"
 #include "devtools/devtools_panel.hpp"
@@ -189,6 +190,7 @@ using ZepraBrowser::stripOuterTags;
 #include "browser/start_page.h"
 #include "browser/error_pages.h"
 #include "browser/svg_extract.h"
+#include "browser/svg_inline.hpp"
 #include "panels/zepra_webview_panel.h"
 
 // ===========================================================================
@@ -1503,6 +1505,11 @@ std::string extractTitle(const std::string& html) {
 void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink = false, 
                         const std::string& linkHref = "", const std::string& linkTarget = "");
 
+// The page's viewport in CSS px, what vw, vh, vmin and vmax are shares of:
+// not the window, which has the browser's own bars too
+static float cssViewportWidth() { return static_cast<float>(Zepra::WebCore::mediaEnvironment().width); }
+static float cssViewportHeight() { return static_cast<float>(Zepra::WebCore::mediaEnvironment().height); }
+
 // Convert CSS engine CSSLength → layout engine LayoutLength
 static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& css) {
     using CU = Zepra::WebCore::CSSLength::Unit;
@@ -1520,7 +1527,7 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
         case CU::Vw:      return {css.value, LL::Unit::Vw};
         case CU::Vh:      return {css.value, LL::Unit::Vh};
         // Absolute units and the others (ch, ex, vmin, vmax) resolve here
-        default:          return LL::px(css.toPx(16.0f, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0));
+        default:          return LL::px(css.toPx(16.0f, 16.0f, cssViewportWidth(), cssViewportHeight(), 0));
     }
 }
 
@@ -1531,7 +1538,7 @@ static void applyClipRect(ZepraBrowser::LayoutBox* box, const Zepra::WebCore::CS
     if (!box->hasClipRect) return;
     auto px = [&](const Zepra::WebCore::CSSLength& l) {
         if (l.isAuto()) return std::numeric_limits<float>::quiet_NaN();
-        return l.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        return l.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
     };
     box->clipTop = px(style.clipTop);
     box->clipRight = px(style.clipRight);
@@ -1680,6 +1687,8 @@ static void setBackgroundImage(LayoutBox* box, const CSSComputedStyle& style) {
     box->bgRepeat = style.backgroundRepeat;
     box->bgSize = style.backgroundSize;
     box->bgPosition = style.backgroundPosition;
+    box->bgClip = style.backgroundClip;
+    box->bgOrigin = style.backgroundOrigin;
     if (ZepraBrowser::isGradientBackground(style.backgroundImage)) {
         box->hasBgGradient = true;
         return;
@@ -1727,9 +1736,20 @@ static void svgNaturalSize(const std::string& svg, float& w, float& h) {
 // mask-image on a box (CSS Masking 1): a data: SVG is decoded here, a url()
 // loaded like a background image; only SVG masks are drawn
 static void setMaskImage(LayoutBox* box, const CSSComputedStyle& style) {
+    box->maskGradient.clear();
     if (style.maskImage.empty() || style.maskImage == "none") return;
     std::string url = ZepraBrowser::cssUrl(style.maskImage);
-    if (url.empty()) return;   // gradients as masks: not drawn (the box paints as before)
+    if (url.empty()) {
+        // Gradient layers only: the box and its content are painted as a
+        // layer that shows through their alpha (css_filter.h)
+        if (ZepraBrowser::isGradientBackground(style.maskImage)) {
+            box->maskGradient = style.maskImage;
+            box->maskRepeat = style.maskRepeat;
+            box->maskSize = style.maskSize;
+            box->maskPosition = style.maskPosition;
+        }
+        return;
+    }
     box->hasMask = true;
     box->maskRepeat = style.maskRepeat;
     box->maskSize = style.maskSize;
@@ -1980,6 +2000,13 @@ static void applyPaintOnlyChanges() {
     if (Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) return;
     std::unordered_map<const DOMElement*, const CSSComputedStyle*> styles;
     for (DOMElement* element : changed) styles.emplace(element, nullptr);
+    // What is inside an <svg> is in the picture its box paints: drawn again
+    std::unordered_set<const DOMElement*> newPictures;
+    for (DOMElement* element : changed) {
+        const DOMElement* svg = Zepra::WebCore::SvgGeometry::viewportElement(element);
+        while (const DOMElement* outer = svg ? Zepra::WebCore::SvgGeometry::viewportElement(svg) : nullptr) svg = outer;
+        if (svg) newPictures.insert(svg);
+    }
     // Elements whose background-color changed
     std::unordered_set<const DOMElement*> newBackground;
     bool restyle = false;
@@ -2003,6 +2030,10 @@ static void applyPaintOnlyChanges() {
         stack.pop_back();
         for (auto& child : box->children) stack.push_back(&child);
         if (!box->domElement || box->anonymous || box->type == LayoutType::Text) continue;
+        if (!box->svgData.empty() && newPictures.count(box->domElement)) {
+            box->svgData = Zepra::WebCore::SvgInline::serialize(box->domElement, g_cssEngine.get());
+            box->svgKey.clear();
+        }
         auto it = styles.find(box->domElement);
         if (it == styles.end()) continue;
         if (!it->second) it->second = g_cssEngine->getComputedStyle(box->domElement);
@@ -2113,6 +2144,9 @@ struct PageResources {
     bool committed = false;   // its document is the tab's document
     std::unique_ptr<ZepraBrowser::PageStyleSheets> styles;
     std::unordered_map<std::string, HttpResponse> fonts;   // downloaded, by URL
+    /// SVG files its <use href="sprite.svg#icon"> name, by URL: null while on
+    /// their way and when they could not be loaded
+    std::unordered_map<std::string, std::unique_ptr<DOMDocument>> sprites;
     std::unordered_set<std::string> fontsRequested;
     std::string fontsApplied;   // the font URLs the web fonts were last loaded from
     bool fontsDirty = false;    // sheets or downloads changed: check the fonts
@@ -2145,6 +2179,7 @@ struct ArrivedResource {
     bool font = false;
     std::string url;
     HttpResponse response;
+    bool sprite = false;
 };
 static std::mutex g_arrivedMutex;
 static std::vector<ArrivedResource> g_arrivedResources;
@@ -2182,6 +2217,29 @@ static void fetchPageResource(int tabId, uint64_t pageId, bool font, const std::
                });
 }
 
+// The element "sprite.svg#icon" names, for a <use> of the active page. The
+// first time a file is named it is requested (same origin only, as in other
+// browsers); the page is laid out again when it is there.
+static const DOMElement* spriteElement(const std::string& href) {
+    PageResources* res = activePageResources();
+    const size_t hash = href.rfind('#');
+    if (!res || hash == std::string::npos || hash == 0 || hash + 1 >= href.size()) return nullptr;
+    const std::string url = resolveUrl(g_currentUrl, href.substr(0, hash));
+    auto found = res->sprites.find(url);
+    if (found == res->sprites.end()) {
+        const bool local = url.compare(0, 5, "file:") == 0;
+        res->sprites.emplace(url, nullptr);
+        if (local ? g_currentUrl.compare(0, 5, "file:") != 0 : !ZepraBrowser::Security::sameOrigin(g_currentUrl, url)) return nullptr;
+        fetchAsync(url, Zepra::WebCore::ResourceKind::Image, g_activeTabId, ZepraBrowser::FetchPool::Priority::Normal,
+                   [tabId = g_activeTabId, pageId = res->pageId, url](HttpResponse response) {
+                       std::lock_guard<std::mutex> lock(g_arrivedMutex);
+                       g_arrivedResources.push_back({tabId, pageId, false, url, std::move(response), true});
+                   });
+        return nullptr;
+    }
+    return found->second ? found->second->getElementById(href.substr(hash + 1)) : nullptr;
+}
+
 // Hands the sheets and fonts that arrived to their pages; the active page
 // is laid out again when one of its sheets came
 static void takeArrivedResources() {
@@ -2199,6 +2257,16 @@ static void takeArrivedResources() {
         if (a.font) {
             res.fonts[a.url] = std::move(a.response);
             res.fontsDirty = true;
+            continue;
+        }
+        if (a.sprite) {
+            if (!responseOk(a.response)) continue;
+            // (a redirect may have left the origin)
+            if (!a.response.finalUrl.empty() && a.url.compare(0, 5, "file:") != 0 &&
+                !ZepraBrowser::Security::sameOrigin(a.url, a.response.finalUrl)) continue;
+            Zepra::WebCore::HTMLParser parser;
+            res.sprites[a.url] = parser.parse("<!doctype html><body>" + a.response.data);
+            if (a.tabId == g_activeTabId && res.committed) restyle = true;
             continue;
         }
         if (!responseOk(a.response)) {
@@ -2557,6 +2625,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
 
     g_scriptContext->initialize(g_document.get());
     g_scriptContext->setPageGeometry(pageGeometry());
+    g_scriptContext->setCssAnimations(&g_cssAnimations, [] { return std::max(g_frameTimeMs, steadyMs()); });
 
     // getComputedStyle(): this page's styles, recomputed (not relaid out)
     // when scripts changed the DOM since they were computed
@@ -2565,7 +2634,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         [pageCss, styledVersion = g_layoutDomVersion](DOMElement* element) mutable -> const CSSComputedStyle* {
             uint64_t version = Zepra::WebCore::domMutationVersion();
             if (version != g_layoutDomVersion && version != styledVersion) {
-                if (pageCss == g_cssEngine.get()) syncPageStyleSheets();
+                if (pageCss == g_cssEngine.get()) {
+                    syncPageStyleSheets();
+                    pageCss->syncShadowStyles(g_document.get());
+                }
                 pageCss->computeStyles();
                 styledVersion = version;
             }
@@ -2576,7 +2648,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             -> const CSSComputedStyle* {
             uint64_t version = Zepra::WebCore::domMutationVersion();
             if (version != g_layoutDomVersion && version != styledVersion) {
-                if (pageCss == g_cssEngine.get()) syncPageStyleSheets();
+                if (pageCss == g_cssEngine.get()) {
+                    syncPageStyleSheets();
+                    pageCss->syncShadowStyles(g_document.get());
+                }
                 pageCss->computeStyles();
                 styledVersion = version;
             }
@@ -2603,6 +2678,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             const std::string url = resolveUrl(fetchPageUrl, request.url);
             if (url.empty()) return fail("Failed to fetch: invalid URL " + request.url);
             const Sec::RequestKind kind = request.media ? Sec::RequestKind::Media
+                                        : request.image ? Sec::RequestKind::Image
                                         : request.xhr ? Sec::RequestKind::Xhr : Sec::RequestKind::Fetch;
             if (!Sec::pageMayLoad(fetchPageUrl, url, kind)) {
                 std::cerr << "[Security] blocked " << (request.media ? "media" : request.xhr ? "XHR" : "fetch") << " of "
@@ -2615,7 +2691,8 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                 return fail("Failed to fetch: mode 'same-origin' does not allow " + url);
             }
             // A media element's resource is the browser's to play, like an image's (RELEASE-HOOK WP6)
-            const bool mediaLoad = request.media;
+            const bool imageLoad = request.image && request.mode == "no-cors";
+            const bool mediaLoad = request.media || imageLoad;
             const bool noCors = request.mode == "no-cors" && !mediaLoad;
             const bool withCredentials =
                 request.credentials == "include" || (!crossOrigin && request.credentials != "omit");
@@ -2626,7 +2703,8 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             // Cookie, Host, Origin, Referer, Proxy-*, Sec-* are the browser's to set
             options.headers = Sec::withoutForbiddenHeaders(request.headers);
             options.body = request.body;
-            options.kind = mediaLoad ? Zepra::WebCore::ResourceKind::Media
+            options.kind = request.image ? Zepra::WebCore::ResourceKind::Image
+                         : mediaLoad ? Zepra::WebCore::ResourceKind::Media
                          : request.xhr ? Zepra::WebCore::ResourceKind::Xhr : Zepra::WebCore::ResourceKind::Fetch;
             options.tabId = pageTabId;
             options.initiator = request.initiator.empty() ? fetchPageUrl : request.initiator;
@@ -2681,7 +2759,7 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                                                       : ZepraBrowser::FetchPool::Priority::Normal;
             fetchPool().post(ZepraBrowser::FetchPool::hostOf(url), priority,
                              [url, options, alive, aborted = request.aborted, done = std::move(done), crossOrigin,
-                              noCors, mediaLoad, withCredentials, pageOrigin, preflight, fetchPageUrl]() mutable {
+                              noCors, mediaLoad, imageLoad, withCredentials, pageOrigin, preflight, fetchPageUrl]() mutable {
                 Zepra::WebCore::FetchResponse response;
                 if (alive.expired() || (aborted && aborted->load())) {
                     response.error = "Request cancelled";
@@ -2737,6 +2815,8 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                     response.status = http.statusCode;
                     response.statusText = http.statusText;
                     response.headers = ZepraBrowser::Security::responseHeadersForScript(http.headers, true);
+                    response.opaque = imageLoad && finalCrossOrigin &&
+                                      !ZepraBrowser::Security::corsAllows(http.headers, pageOrigin, withCredentials);
                     response.body = std::move(http.data);
                     done(std::move(response));
                     return;
@@ -2748,7 +2828,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
                     return;
                 }
                 if (finalCrossOrigin && !ZepraBrowser::Security::corsAllows(http.headers, pageOrigin, withCredentials)) {
-                    std::cerr << "[Security] CORS: " << response.url << " does not allow " << pageOrigin << std::endl;
+                    // (a request to another origin stays a CORS request when it is
+                    // redirected back to the page's origin: Fetch, HTTP-redirect fetch)
+                    std::cerr << "[Security] CORS: " << response.url << " does not allow " << pageOrigin
+                              << (response.url != url ? " (requested as " + url + ")" : std::string()) << std::endl;
                     response.error = "CORS: " + response.url + " has no Access-Control-Allow-Origin for " + pageOrigin;
                     response.url.clear();
                     done(std::move(response));
@@ -2915,19 +2998,54 @@ static int overflowKind(Zepra::WebCore::OverflowValue value) {
     }
 }
 
-static Zepra::WebCore::CSSColor usedBorderColor(const CSSComputedStyle& style) {
-    if (style.borderTopWidth > 0) return style.borderTopColor;
-    if (style.borderRightWidth > 0) return style.borderRightColor;
-    if (style.borderBottomWidth > 0) return style.borderBottomColor;
-    return style.borderLeftColor;
+// The border's colours and styles: one of each for the whole border while its
+// sides are alike, else each side's own
+static void setBorderPaint(LayoutBox* box, const CSSComputedStyle& style) {
+    const float widths[4] = {style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth};
+    const Zepra::WebCore::CSSColor colors[4] = {style.borderTopColor, style.borderRightColor, style.borderBottomColor,
+                                                style.borderLeftColor};
+    const Zepra::WebCore::BorderStyle styles[4] = {style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle,
+                                                   style.borderLeftStyle};
+    int first = -1;
+    box->sidesDiffer = false;
+    for (int i = 0; i < 4; i++) {
+        box->sideColor[i] = cssColorToRGB(colors[i]);
+        box->sideAlpha[i] = colors[i].a;
+        box->sideStyle[i] = (uint8_t)styles[i];
+        if (widths[i] <= 0) continue;
+        if (first < 0) first = i;
+        else if (box->sideAlpha[i] != box->sideAlpha[first] || box->sideStyle[i] != box->sideStyle[first] ||
+                 (box->sideAlpha[i] > 0 && box->sideColor[i] != box->sideColor[first]))
+            box->sidesDiffer = true;
+    }
+    if (first < 0) return;
+    box->borderColor = box->sideColor[first];
+    box->borderAlpha = box->sideAlpha[first];
+    box->borderVisible = box->borderAlpha > 0;
+    box->borderStyle = box->sideStyle[first];
 }
 
-// ... and one border style, the same side's
-static int usedBorderStyle(const CSSComputedStyle& style) {
-    if (style.borderTopWidth > 0) return (int)style.borderTopStyle;
-    if (style.borderRightWidth > 0) return (int)style.borderRightStyle;
-    if (style.borderBottomWidth > 0) return (int)style.borderBottomStyle;
-    return (int)style.borderLeftStyle;
+// The corner radii: one for all while the corners are alike, else each
+static void setCornerRadii(LayoutBox* box, const CSSComputedStyle& style) {
+    const float px[4] = {style.borderTopLeftRadius, style.borderTopRightRadius, style.borderBottomRightRadius,
+                         style.borderBottomLeftRadius};
+    const float percent[4] = {style.borderTopLeftRadiusPercent, style.borderTopRightRadiusPercent,
+                              style.borderBottomRightRadiusPercent, style.borderBottomLeftRadiusPercent};
+    const auto* vertical = style.effects && style.effects->verticalRadii ? style.effects.get() : nullptr;
+    box->borderRadius = px[0];
+    box->borderRadiusPercent = percent[0];
+    // (borderRadius is replaced by the used radius when the box is painted, so
+    // two radii a corner are always read from the declared ones)
+    box->unevenRadii = vertical != nullptr;
+    for (int i = 0; i < 4; i++) {
+        box->cornerRadius[i] = px[i];
+        box->cornerRadiusPercent[i] = percent[i];
+        box->cornerRadiusY[i] = vertical ? vertical->verticalRadius[i] : -1;
+        box->cornerRadiusPercentY[i] = vertical ? vertical->verticalRadiusPercent[i] : 0;
+        if (px[i] != px[0] || percent[i] != percent[0] || box->cornerRadiusY[i] != box->cornerRadiusY[0] ||
+            box->cornerRadiusPercentY[i] != box->cornerRadiusPercentY[0])
+            box->unevenRadii = true;
+    }
 }
 
 // outline-* on a box (an outline style of none or hidden draws nothing;
@@ -2935,6 +3053,16 @@ static int usedBorderStyle(const CSSComputedStyle& style) {
 // The box's transform (CSS Transforms 1/2): translate, rotate and scale
 // first, then the transform list; paint and hit testing apply it
 static void setTransform(LayoutBox* box, const CSSComputedStyle& style) {
+    // (each is as declared: the keywords are checked by the resolver)
+    box->preserve3d = style.effects && style.effects->transformStyle == "preserve-3d";
+    box->backfaceHidden = style.effects && style.effects->backfaceVisibility == "hidden";
+    box->perspective = 0;
+    if (!style.perspective.empty() && style.perspective != "none") {
+        ZepraBrowser::TransformLength distance;
+        if (ZepraBrowser::parseTransformLength(style.perspective, style.fontSize, distance) && distance.px >= 0)
+            box->perspective = std::max(1.0f, distance.px);
+        box->perspectiveOrigin = style.effects ? style.effects->perspectiveOrigin : std::string();
+    }
     std::string functions = ZepraBrowser::individualTransformFunctions(style.translate, style.rotate, style.scale);
     std::string list = style.transform;
     std::string lowered = list;
@@ -2950,7 +3078,7 @@ static void setTransform(LayoutBox* box, const CSSComputedStyle& style) {
 }
 
 // The blur(N) of a backdrop-filter list ("blur(12px) saturate(1.5)"), in
-// px; 0 when it has none. The other filter functions are not applied.
+// px; 0 when it has none.
 static float backdropBlurOf(const std::string& filter) {
     size_t at = filter.find("blur(");
     if (at == std::string::npos) return 0;
@@ -2972,6 +3100,7 @@ static void setOutline(LayoutBox* box, const CSSComputedStyle& style) {
     box->outlineWidth = style.outlineWidth;
     box->outlineOffset = style.outlineOffset;
     box->outlineColor = cssColorToRGB(style.outlineColor);
+    box->outlineAlpha = style.outlineColor.a;
     box->outlineStyle = (int)b;
 }
 
@@ -2982,6 +3111,8 @@ static void setOutline(LayoutBox* box, const CSSComputedStyle& style) {
 // draws it from its own size, background and border). Pages hide a real
 // control this way and paint a custom one (Wikipedia's menu toggles:
 // position: absolute; opacity: 0 over their label).
+static void applyPlacement(LayoutBox* box, const CSSComputedStyle& style);
+
 static void applyControlStyle(LayoutBox* box, DOMElement* element) {
     if (!box || !element || !g_cssEngine) return;
     const CSSComputedStyle* style = g_cssEngine->getComputedStyle(element);
@@ -3004,14 +3135,20 @@ static void applyControlStyle(LayoutBox* box, DOMElement* element) {
     box->zIndex = style->zIndex;
     box->zIndexAuto = style->zIndexAuto;
     applyClipRect(box, *style);
+    applyPlacement(box, *style);
+    deferBoxModelLengths(box, *style);
     // Absolutely positioned boxes are blockified (CSS 2.1 sec. 9.7)
     if (box->positionType == 2 || box->positionType == 3) box->type = LayoutType::Block;
 
     const bool toggle = box->inputType == "checkbox" || box->inputType == "radio";
-    if (!toggle) return;
-    // A checkbox or radio sized by the page (width: 100% over its label)
+    // The size the page gives it, percentages included
     if (!style->width.isAuto() && style->width.value > 0) box->cssWidth = cssToLayout(style->width);
     if (!style->height.isAuto() && style->height.value > 0) box->cssHeight = cssToLayout(style->height);
+    // A block of a set width stands by itself, where its margins put it (one
+    // of automatic width is as wide as the control, not as its container)
+    if (box->type == LayoutType::InlineBlock && box->cssWidth.isSet() && style->display == DisplayValue::Block)
+        box->type = LayoutType::Block;
+    if (!toggle) return;
     if (style->appearance == "none") {
         // No native look: the element's own box (CSS UI 4 sec. 7.1)
         box->text.clear();
@@ -3027,8 +3164,8 @@ static void applyControlStyle(LayoutBox* box, DOMElement* element) {
         box->borderRight = style->borderRightWidth;
         box->borderBottom = style->borderBottomWidth;
         box->borderLeft = style->borderLeftWidth;
-        if (style->borderTopWidth > 0) box->borderColor = cssColorToRGB(style->borderTopColor);
-        box->borderRadius = style->borderTopLeftRadius;
+        setBorderPaint(box, *style);
+        setCornerRadii(box, *style);
     }
 }
 
@@ -3097,6 +3234,7 @@ static LayoutBox* wrapInAnonymousBox(LayoutBox* parent, std::list<LayoutBox>::it
     box.italic = parent->italic;
     box.fontFamily = parent->fontFamily;
     box.fontWeight = parent->fontWeight;
+    box.fontAxes = parent->fontAxes;
     box.textAlign = parent->textAlign;
     box.rtl = parent->rtl;
     box.textIndent = parent->textIndent;
@@ -3282,6 +3420,62 @@ struct DecorationScope {
     DecorationScope& operator=(const DecorationScope&) = delete;
 };
 
+// How a box takes its place among others: margins, limits of its size, float,
+// and what a flex or grid container reads from its items. The same for every
+// box, form controls included.
+static void applyPlacement(LayoutBox* box, const CSSComputedStyle& style) {
+    using namespace Zepra::WebCore;
+    // Margins — transfer values and detect auto for centering
+    box->marginTop = style.marginTop.isAuto() ? 0 : style.marginTop.value;
+    box->marginBottom = style.marginBottom.isAuto() ? 0 : style.marginBottom.value;
+    box->marginLeft = style.marginLeft.isAuto() ? 0 : style.marginLeft.value;
+    box->marginRight = style.marginRight.isAuto() ? 0 : style.marginRight.value;
+    box->marginLeftAuto = style.marginLeft.isAuto();
+    box->marginRightAuto = style.marginRight.isAuto();
+    box->marginTopAuto = style.marginTop.isAuto();
+    box->marginBottomAuto = style.marginBottom.isAuto();
+
+    // Min/max constraints
+    box->cssMinWidth = cssToLayout(style.minWidth);
+    box->cssMinHeight = cssToLayout(style.minHeight);
+    box->cssMaxWidth = cssToLayout(style.maxWidth);
+    box->cssMaxHeight = cssToLayout(style.maxHeight);
+    box->aspectRatio = aspectRatioOf(style.aspectRatio, box->isImage);
+
+    // Float
+    box->floatType = style.cssFloat;
+    box->clearType = style.cssClear;
+
+    // Flex item properties — applied to ALL children of flex containers.
+    // The parent type isn't known here, so always store these; they're
+    // only consumed when the parent is LayoutType::Flex.
+    box->flexGrow = style.flexGrow;
+    box->flexShrink = style.flexShrink;
+    box->flexBasis = cssToLayout(style.flexBasis);
+    box->order = style.order;
+    // align-self: map to int (-1=auto, 0=stretch, 1=start, 2=end, 3=center)
+    switch (style.alignSelf) {
+        case JustifyAlign::Stretch: box->alignSelf = 0; break;
+        case JustifyAlign::FlexStart: case JustifyAlign::Start: box->alignSelf = 1; break;
+        case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignSelf = 2; break;
+        case JustifyAlign::Center: box->alignSelf = 3; break;
+        case JustifyAlign::Baseline: box->alignSelf = 4; break;
+        default: box->alignSelf = -1; break; // auto = inherit from parent
+    }
+    // Grid item placement, consumed when the parent is LayoutType::Grid
+    box->gridColumnStart = style.gridColumnStart;
+    box->gridColumnEnd = style.gridColumnEnd;
+    box->gridRowStart = style.gridRowStart;
+    box->gridRowEnd = style.gridRowEnd;
+    switch (style.justifySelf) {
+        case JustifyAlign::Stretch: box->justifySelf = 0; break;
+        case JustifyAlign::FlexStart: case JustifyAlign::Start: case JustifyAlign::Baseline: box->justifySelf = 1; break;
+        case JustifyAlign::FlexEnd: case JustifyAlign::End: box->justifySelf = 2; break;
+        case JustifyAlign::Center: box->justifySelf = 3; break;
+        default: box->justifySelf = -1; break;
+    }
+}
+
 // Everything a box takes from its element's (or pseudo-element's) computed
 // style, whatever the kind of element: an <img>, a ::before and a <div> are
 // sized, positioned, floated and painted by the same properties
@@ -3292,6 +3486,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->color = cssColorToRGB(style.color);
     box->colorAlpha = style.color.a;
     box->fontWeight = static_cast<int>(style.fontWeight);
+    box->fontAxes = style.fontAxes;
     box->fontFamily = style.fontFamily;
     box->bold = (box->fontWeight >= 600);
     box->italic = (style.fontStyle == FontStyle::Italic);
@@ -3302,21 +3497,24 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
         box->bgAlpha = style.backgroundColor.a;
         box->hasBgColor = true;
     }
+    // (the colour is clipped with the images)
+    box->bgClip = style.backgroundClip;
     if (!style.backgroundImage.empty() && style.backgroundImage != "none") {
         setBackgroundImage(box, style);
     }
     setMaskImage(box, style);
+    box->clipPath = style.effects && style.effects->clipPath != "none" ? style.effects->clipPath : std::string();
+    // clip-path: url(#id) of a <clipPath> in the page
+    if (box->clipPath.compare(0, 4, "url(") == 0) {
+        const std::string url = ZepraBrowser::cssUrl(box->clipPath);
+        const DOMElement* named = url.size() > 1 && url[0] == '#' && g_document ? g_document->getElementById(url.substr(1)) : nullptr;
+        // (one that names nothing does not clip)
+        box->clipPath = named ? Zepra::WebCore::SvgGeometry::clipPathOutline(named, [](const DOMElement* e) -> const CSSComputedStyle* {
+            return g_cssEngine ? g_cssEngine->getComputedStyle(const_cast<DOMElement*>(e)) : nullptr;
+        }) : std::string();
+    }
     
-    // Margins — transfer values and detect auto for centering
-    box->marginTop = style.marginTop.isAuto() ? 0 : style.marginTop.value;
-    box->marginBottom = style.marginBottom.isAuto() ? 0 : style.marginBottom.value;
-    box->marginLeft = style.marginLeft.isAuto() ? 0 : style.marginLeft.value;
-    box->marginRight = style.marginRight.isAuto() ? 0 : style.marginRight.value;
-    box->marginLeftAuto = style.marginLeft.isAuto();
-    box->marginRightAuto = style.marginRight.isAuto();
-    box->marginTopAuto = style.marginTop.isAuto();
-    box->marginBottomAuto = style.marginBottom.isAuto();
-    
+    applyPlacement(box, style);
     setWrapping(box, style);
     setInlineAlign(box, style);
     box->flowRoot = style.flowRoot;
@@ -3338,37 +3536,31 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->cssWidth = cssToLayout(style.width);
     box->cssHeight = cssToLayout(style.height);
     
-    // Min/max constraints
-    box->cssMinWidth = cssToLayout(style.minWidth);
-    box->cssMinHeight = cssToLayout(style.minHeight);
-    box->cssMaxWidth = cssToLayout(style.maxWidth);
-    box->cssMaxHeight = cssToLayout(style.maxHeight);
-    
     // Border
     box->borderTop = style.borderTopWidth;
     box->borderRight = style.borderRightWidth;
     box->borderBottom = style.borderBottomWidth;
     box->borderLeft = style.borderLeftWidth;
-    if (style.borderTopWidth > 0 || style.borderRightWidth > 0 ||
-        style.borderBottomWidth > 0 || style.borderLeftWidth > 0) {
-        Zepra::WebCore::CSSColor borderColor = usedBorderColor(style);
-        box->borderColor = cssColorToRGB(borderColor);
-        box->borderVisible = borderColor.a > 0;
-        box->borderAlpha = borderColor.a;
-        box->borderStyle = usedBorderStyle(style);
-    }
-    box->borderRadius = style.borderTopLeftRadius;
+    setBorderPaint(box, style);
+    setCornerRadii(box, style);
     box->blendMode = (uint8_t)ZepraBrowser::parseBlendMode(style.mixBlendMode);
     box->bgClipText = style.backgroundClipText;
     box->boxShadow = style.boxShadow;
+    // filter: "" unless it lists a function (Tailwind's composed value is
+    // only white space when no filter utility is set)
+    box->filter.clear();
+    if (style.filter.find('(') != std::string::npos) box->filter = style.filter;
     setOutline(box, style);
-    box->borderRadiusPercent = style.borderTopLeftRadiusPercent;
     
     // Visual
     box->opacity = style.opacity;
     box->pointerEventsNone = style.pointerEvents == "none";
     setTransform(box, style);
     box->backdropBlur = backdropBlurOf(style.backdropFilter);
+    // (blur() alone, the usual list, has a quicker way)
+    const bool blurOnly = box->backdropBlur > 0 &&
+        std::count(style.backdropFilter.begin(), style.backdropFilter.end(), '(') == 1;
+    box->backdropFilter = !blurOnly && style.backdropFilter.find('(') != std::string::npos ? style.backdropFilter : std::string();
     box->overflowHidden = (style.overflowX == OverflowValue::Hidden || 
                                 style.overflowY == OverflowValue::Hidden);
     // Clipping and scrolling (overflow other than visible): the
@@ -3396,10 +3588,6 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->zIndexAuto = style.zIndexAuto;
     applyClipRect(box, style);
     
-    // Float
-    box->floatType = style.cssFloat;
-    box->clearType = style.cssClear;
-    
     // Text alignment
     box->textAlign = textAlignOf(style);
     
@@ -3420,8 +3608,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
         box->flexWrap = style.flexWrap;
         box->wrapReverse = style.wrapReverse;
 
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
 
         // justify-content
         switch (style.justifyContent) {
@@ -3453,8 +3641,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
                style.display == DisplayValue::InlineGrid) {
         box->type = LayoutType::Grid;
         using namespace Zepra::WebCore;
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
         box->gridTemplateColumns = style.gridTemplateColumns;
         box->gridTemplateRows = style.gridTemplateRows;
         box->gridTemplateAreas = style.gridTemplateAreas;
@@ -3493,42 +3681,22 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     } else if (style.display == DisplayValue::InlineBlock) {
         box->type = LayoutType::InlineBlock;
     }
+    if (box->type != LayoutType::Flex && box->type != LayoutType::Grid) {
+        // A block container aligns its content too (CSS Align 3 §5.1.1)
+        using namespace Zepra::WebCore;
+        switch (style.alignContent) {
+            case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignContent = 2; break;
+            case JustifyAlign::Center: case JustifyAlign::SpaceAround: case JustifyAlign::SpaceEvenly:
+                box->alignContent = 3; break;
+            default: break;
+        }
+    }
     box->alignChildren = style.legacyAlign;
-
-    // Flex item properties — applied to ALL children of flex containers.
-    // The parent type isn't known here, so always store these; they're
-    // only consumed when the parent is LayoutType::Flex.
-    box->flexGrow = style.flexGrow;
-    box->flexShrink = style.flexShrink;
-    box->flexBasis = cssToLayout(style.flexBasis);
-    box->order = style.order;
-    // align-self: map to int (-1=auto, 0=stretch, 1=start, 2=end, 3=center)
-    switch (style.alignSelf) {
-        case JustifyAlign::Stretch: box->alignSelf = 0; break;
-        case JustifyAlign::FlexStart: case JustifyAlign::Start: box->alignSelf = 1; break;
-        case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignSelf = 2; break;
-        case JustifyAlign::Center: box->alignSelf = 3; break;
-        case JustifyAlign::Baseline: box->alignSelf = 4; break;
-        default: box->alignSelf = -1; break; // auto = inherit from parent
-    }
-    // Grid item placement, consumed when the parent is LayoutType::Grid
-    box->gridColumnStart = style.gridColumnStart;
-    box->gridColumnEnd = style.gridColumnEnd;
-    box->gridRowStart = style.gridRowStart;
-    box->gridRowEnd = style.gridRowEnd;
-    switch (style.justifySelf) {
-        case JustifyAlign::Stretch: box->justifySelf = 0; break;
-        case JustifyAlign::FlexStart: case JustifyAlign::Start: case JustifyAlign::Baseline: box->justifySelf = 1; break;
-        case JustifyAlign::FlexEnd: case JustifyAlign::End: box->justifySelf = 2; break;
-        case JustifyAlign::Center: box->justifySelf = 3; break;
-        default: box->justifySelf = -1; break;
-    }
 
     box->letterSpacing = style.letterSpacing;
     box->wordSpacing = style.wordSpacing;
     box->rtl = style.rtl;
     box->bidiIsolate = style.bidiIsolate;
-    box->aspectRatio = aspectRatioOf(style.aspectRatio, box->isImage);
     // What else holds absolutely positioned descendants (Filter Effects 1
     // §5, CSS Containment 2 §3.2, CSS Will Change 1 §3)
     auto named = [](const std::string& list, std::initializer_list<const char*> names) {
@@ -3538,7 +3706,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     };
     box->absoluteContainer = (!style.filter.empty() && style.filter != "none") ||
                              (!style.backdropFilter.empty() && style.backdropFilter != "none") ||
-                             (!style.perspective.empty() && style.perspective != "none") ||
+                             (!style.perspective.empty() && style.perspective != "none") || box->preserve3d ||
                              named(style.contain, {"layout", "paint", "strict", "content"}) ||
                              named(style.willChange, {"transform", "filter", "perspective"});
 }
@@ -3563,6 +3731,8 @@ static void makeInlineBox(LayoutBox* box) {
     box->marginTopAuto = box->marginBottomAuto = box->marginLeftAuto = box->marginRightAuto = false;
     box->textAlign = box->alignChildren = 0;
     box->transform.clear();
+    box->preserve3d = box->backfaceHidden = false;
+    box->perspective = 0;
     box->overflowHidden = false;
     box->overflowX = box->overflowY = ZepraBrowser::kOverflowVisible;
 }
@@ -3667,6 +3837,43 @@ static std::optional<std::string> generatedContentText(const std::string& value,
     return out;
 }
 
+// Text in an anonymous inline run of the block or inline-block that holds it
+static void addTextRun(LayoutBox* box, DOMElement* element, const std::string& text) {
+    LayoutBox* run = addChild(box);
+    *run = LayoutBox();
+    run->domElement = element;
+    run->pointerEventsNone = box->pointerEventsNone;
+    run->type = LayoutType::Inline;
+    run->text = text;
+    run->fontSize = box->fontSize;
+    run->lineHeight = box->lineHeight;
+    run->color = box->color;
+    run->colorAlpha = box->colorAlpha;
+    run->fontWeight = box->fontWeight;
+    run->fontAxes = box->fontAxes;
+    run->fontFamily = box->fontFamily;
+    run->bold = box->bold;
+    run->italic = box->italic;
+    run->decorations = g_textDecorations;
+    run->textShadow = box->textShadow;
+    run->smallCapsLower = box->smallCapsLower;
+    run->smallCapsUpper = box->smallCapsUpper;
+    run->letterSpacing = box->letterSpacing;
+    run->noWrap = true;
+    run->preserveSpaces = box->preserveSpaces;
+    run->tabSize = box->tabSize;
+    run->textAlign = box->textAlign;
+}
+
+// What makes a box a button's (HTML 15.5.2): its content is centred in its
+// height, and an auto width fits the content even where a block would fill
+// its container
+static void applyButtonLayout(LayoutBox* box, const CSSComputedStyle& style, const LayoutBox& parent) {
+    if (box->type != LayoutType::Flex && box->type != LayoutType::Grid && !box->alignContent) box->alignContent = 3;
+    const bool fills = !box->inlineLevel && isBlockLevel(box->type) && !isBlockified(style, parent);
+    if (fills && style.width.isAuto()) box->cssWidth = {0, ZepraBrowser::LayoutLength::Unit::FitContent};
+}
+
 // A ::before or ::after box (CSS 2.1 §12.1): the element's first or last
 // child, with the pseudo-element's style. Covers what pages lean on: the
 // clearfix's empty `display: table; clear: both` box, icon-font glyphs and
@@ -3716,30 +3923,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
         box->decorations = g_textDecorations;
         return;
     }
-    // A block or inline-block holds its text in an anonymous inline run
-    LayoutBox* run = addChild(box);
-    *run = LayoutBox();
-    run->domElement = element;
-    run->pointerEventsNone = box->pointerEventsNone;
-    run->type = LayoutType::Inline;
-    run->text = *text;
-    run->fontSize = box->fontSize;
-    run->lineHeight = box->lineHeight;
-    run->color = box->color;
-    run->colorAlpha = box->colorAlpha;
-    run->fontWeight = box->fontWeight;
-    run->fontFamily = box->fontFamily;
-    run->bold = box->bold;
-    run->italic = box->italic;
-    run->decorations = g_textDecorations;
-    run->textShadow = box->textShadow;
-    run->smallCapsLower = box->smallCapsLower;
-    run->smallCapsUpper = box->smallCapsUpper;
-    run->letterSpacing = box->letterSpacing;
-    run->noWrap = true;
-    run->preserveSpaces = box->preserveSpaces;
-    run->tabSize = box->tabSize;
-    run->textAlign = box->textAlign;
+    addTextRun(box, element, *text);
 }
 
 // ---------------------------------------------------------------------------
@@ -3854,6 +4038,7 @@ static void addListMarker(DOMElement* item, LayoutBox* itemBox, const CSSCompute
     marker->color = cssColorToRGB(ms.color);
     marker->colorAlpha = ms.color.a;
     marker->fontWeight = static_cast<int>(ms.fontWeight);
+    marker->fontAxes = ms.fontAxes;
     marker->fontFamily = ms.fontFamily;
     marker->bold = marker->fontWeight >= 600;
     marker->italic = ms.fontStyle == FontStyle::Italic;
@@ -3988,6 +4173,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             // CREATE LAYOUTBOX
             LayoutBox* box = addChild(parentBox);
             box->text = normalized;
+            box->textNode = textNode;
             box->type = LayoutType::Inline;
             box->spaceBefore = leadingSpace;
             box->spaceAfter = trailingSpace;
@@ -4005,6 +4191,10 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     if (style->textFillColor.a == 0) box->textFillTransparent = true;
                     else box->color = cssColorToRGB(style->textFillColor);
                     box->colorAlpha = style->textFillColor.a;
+                } else if (style->color.a == 0) {
+                    // color: transparent: the glyphs show a background-clip:
+                    // text ancestor's background, or nothing
+                    box->textFillTransparent = true;
                 }
                 if (style->textStrokeWidth > 0) {
                     const auto& stroke = style->hasTextStrokeColor ? style->textStrokeColor : style->color;
@@ -4013,6 +4203,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     box->textStrokeAlpha = stroke.a;
                 }
                 box->fontWeight = static_cast<int>(style->fontWeight);
+                box->fontAxes = style->fontAxes;
                 box->fontFamily = style->fontFamily;
                 box->letterSpacing = style->letterSpacing;
                 box->wordSpacing = style->wordSpacing;
@@ -4243,13 +4434,13 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         inputBox->borderLeft = style->borderLeftWidth;
                         if (style->borderTopWidth > 0 || style->borderRightWidth > 0 ||
                             style->borderBottomWidth > 0 || style->borderLeftWidth > 0) {
-                            inputBox->borderColor = cssColorToRGB(style->borderTopColor);
+                            setBorderPaint(inputBox, *style);
                         } else {
                             inputBox->borderColor = 0xCCCCCC;
                         }
                         
                         // Border radius — from CSS
-                        inputBox->borderRadius = style->borderTopLeftRadius;
+                        setCornerRadii(inputBox, *style);
                         
                         // Dimensions — CSS first, then size attribute, then type-based defaults
                         // Store deferred lengths for layout engine to resolve with viewport
@@ -4259,7 +4450,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->width.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->width = style->width.value;
                             else
-                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
                         } else {
                             std::string sizeAttr = childElement->getAttribute("size");
                             if (!sizeAttr.empty()) {
@@ -4278,7 +4469,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         // Max-width constraint (e.g. max-width: 90vw)
                         if (!style->maxWidth.isAuto() && style->maxWidth.value > 0) {
                             inputBox->cssMaxWidth = cssToLayout(style->maxWidth);
-                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
                             if (maxW > 0 && inputBox->width > maxW)
                                 inputBox->width = maxW;
                         }
@@ -4289,7 +4480,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->height.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->height = style->height.value;
                             else
-                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
                         } else {
                             inputBox->height = inputBox->fontSize + inputBox->paddingTop + inputBox->paddingBottom +
                                                inputBox->borderTop + inputBox->borderBottom;
@@ -4325,63 +4516,27 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             // Button-like inputs: a label from their value. (A <button> is an
             // ordinary container: its content, icons included, is laid out
             // below like any element's, with the UA sheet's look.)
-            if (childTag == "input" && (childElement->getAttribute("type") == "submit" || 
-                                        childElement->getAttribute("type") == "button" ||
-                                        childElement->getAttribute("type") == "reset")) {
-                LayoutBox* btnBox = addChild(parentBox);
-                btnBox->type = LayoutType::InlineBlock;
-                btnBox->text = childElement->getAttribute("value");
-                
-                // Default text by type
-                if (btnBox->text.empty()) {
-                    std::string btype = childElement->getAttribute("type");
-                    if (btype == "reset") btnBox->text = "Reset";
-                    else btnBox->text = "Submit";
-                }
-                
+            std::string buttonType = childTag == "input" ? childElement->getAttribute("type") : std::string();
+            std::transform(buttonType.begin(), buttonType.end(), buttonType.begin(), ::tolower);
+            if (buttonType == "submit" || buttonType == "button" || buttonType == "reset") {
                 const CSSComputedStyle* style = g_cssEngine->getComputedStyle(childElement);
+                LayoutBox* btnBox = addChild(parentBox);
+                btnBox->type = LayoutType::Block;
                 if (style) {
-                    btnBox->fontSize = style->fontSize > 0 ? style->fontSize : 14;
-                    btnBox->color = cssColorToRGB(style->color);
-                    // The page's (or the UA sheet's) background; a
-                    // transparent one paints nothing
-                    if (!style->backgroundColor.isTransparent()) {
-                        btnBox->bgColor = cssColorToRGB(style->backgroundColor);
-                        btnBox->bgAlpha = style->backgroundColor.a;
-                        btnBox->hasBgColor = true;
-                    }
-                    btnBox->fontWeight = static_cast<int>(style->fontWeight);
-                    btnBox->fontFamily = style->fontFamily;
-                    btnBox->bold = (btnBox->fontWeight >= 600);
-                    btnBox->paddingTop = style->paddingTop.value > 0 ? style->paddingTop.value : 8;
-                    btnBox->paddingBottom = style->paddingBottom.value > 0 ? style->paddingBottom.value : 8;
-                    btnBox->paddingLeft = style->paddingLeft.value > 0 ? style->paddingLeft.value : 16;
-                    btnBox->paddingRight = style->paddingRight.value > 0 ? style->paddingRight.value : 16;
-                    btnBox->borderRadius = style->borderTopLeftRadius > 0 ? style->borderTopLeftRadius : 4;
-                    if (style->borderTopWidth > 0) {
-                        btnBox->borderTop = style->borderTopWidth;
-                        btnBox->borderRight = style->borderRightWidth;
-                        btnBox->borderBottom = style->borderBottomWidth;
-                        btnBox->borderLeft = style->borderLeftWidth;
-                        btnBox->borderColor = cssColorToRGB(style->borderTopColor);
-                        btnBox->borderVisible = style->borderTopColor.a > 0;
-                    }
-                } else {
-                    btnBox->fontSize = 14;
-                    btnBox->color = 0xFFFFFF;
-                    btnBox->bgColor = 0x2563EB;
-                    btnBox->hasBgColor = true;
-                    btnBox->bold = true;
-                    btnBox->paddingTop = 8; btnBox->paddingBottom = 8;
-                    btnBox->paddingLeft = 16; btnBox->paddingRight = 16;
-                    btnBox->borderRadius = 4;
+                    applyBoxStyle(btnBox, *style);
+                    btnBox->bgFromStyle = true;   // see applyPaintOnlyChanges
+                    if (style->display == DisplayValue::Inline) btnBox->type = LayoutType::InlineBlock;
+                    placeInFlow(btnBox, *style, *parentBox);
+                    applyButtonLayout(btnBox, *style, *parentBox);
                 }
-                
-                // Compute dimensions from text + padding
-                float textW = btnBox->text.size() * btnBox->fontSize * 0.55f;
-                btnBox->width = textW + btnBox->paddingLeft + btnBox->paddingRight;
-                btnBox->height = btnBox->fontSize + btnBox->paddingTop + btnBox->paddingBottom;
-                
+                // Its value, or the default label of its type (a value="" is
+                // an empty button)
+                std::string label = childElement->getAttribute("value");
+                if (!childElement->hasAttribute("value") && buttonType != "button")
+                    label = buttonType == "reset" ? "Reset" : "Submit";
+                if (style && !style->textTransform.empty())
+                    label = ZepraBrowser::applyTextTransform(label, style->textTransform);
+                if (!label.empty()) addTextRun(btnBox, childElement, label);
                 continue;
             }
 
@@ -4413,7 +4568,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 selBox->paddingLeft = style && style->paddingLeft.value > 0 ? style->paddingLeft.value : 6;
                 // Room on the right for the arrow
                 selBox->paddingRight = (style && style->paddingRight.value > 0 ? style->paddingRight.value : 6) + 16;
-                selBox->borderRadius = style && style->borderTopLeftRadius > 0 ? style->borderTopLeftRadius : 3;
+                if (style && (style->borderTopLeftRadius > 0 || style->borderTopLeftRadiusPercent > 0 || style->appearance == "none"))
+                    setCornerRadii(selBox, *style);
+                else selBox->borderRadius = 3;
                 float border = style && style->borderTopWidth > 0 ? style->borderTopWidth : 1;
                 selBox->borderTop = selBox->borderRight = selBox->borderBottom = selBox->borderLeft = border;
                 selBox->borderColor = style && style->borderTopWidth > 0 ? cssColorToRGB(style->borderTopColor) : 0x8A8F98;
@@ -4459,12 +4616,12 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     taBox->paddingBottom = style->paddingBottom.value;
                     taBox->paddingLeft = style->paddingLeft.value;
                     taBox->paddingRight = style->paddingRight.value;
-                    taBox->borderRadius = style->borderTopLeftRadius;
+                    setCornerRadii(taBox, *style);
                     taBox->borderTop = style->borderTopWidth;
                     taBox->borderRight = style->borderRightWidth;
                     taBox->borderBottom = style->borderBottomWidth;
                     taBox->borderLeft = style->borderLeftWidth;
-                    taBox->borderColor = cssColorToRGB(style->borderTopColor);
+                    setBorderPaint(taBox, *style);
                 } else {
                     taBox->fontSize = 14;
                     taBox->color = 0x333333;
@@ -4494,24 +4651,31 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 // <picture> sources, srcset and sizes pick it for the viewport and DPR
                 std::string src = Zepra::WebCore::selectImageSource(childElement);
                 // std::cout << "[Layout] processing img src=" << src << std::endl;
-                if (!src.empty()) {
-                    src = resolveUrl(g_currentUrl, src);
-
+                {
+                    // Without a source it is a box as large as its style
+                    // says (a script gives it one later), or its text
                     LayoutBox* imgBox = addChild(parentBox);
                     imgBox->type = LayoutType::InlineBlock;
                     imgBox->isImage = true;
-                    imgBox->text = "[IMG: Loading...]";
-                    imgBox->color = 0xAAAAAA;
-                    imgBox->bgColor = 0xEEEEEE;
-                    imgBox->hasBgColor = true;
+                    imgBox->text = src.empty() ? "[IMG: No source]" : "[IMG: Loading...]";
+                    imgBox->placeholder = childElement->getAttribute("alt");
                     if (const CSSComputedStyle* imgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                         // width/height from CSS or the width/height attributes;
                         // layout sizes the box from these and the natural size
                         applyBoxStyle(imgBox, *imgStyle);
                         imgBox->type = isBlockOutside(*imgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
                         placeInFlow(imgBox, *imgStyle, *parentBox);
-                        imgBox->color = 0xAAAAAA;
                     }
+                    // What its height will be of a width that the style sets
+                    // (percentages say nothing about it)
+                    auto dimension = [&](const char* name) {
+                        const std::string value = childElement->getAttribute(name);
+                        return value.find('%') == std::string::npos ? std::strtof(value.c_str(), nullptr) : 0.0f;
+                    };
+                    const float ratioW = dimension("width"), ratioH = dimension("height");
+                    if (ratioW > 0 && ratioH > 0 && std::isfinite(ratioW / ratioH)) imgBox->expectedRatio = ratioW / ratioH;
+                    if (src.empty()) continue;
+                    src = resolveUrl(g_currentUrl, src);
 
                     // The most CSS px the box can be, when its style fixes it: a
                     // much larger image is decoded smaller
@@ -4557,7 +4721,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             // Embedded <svg> — extract and render via nxsvg
             if (childTag == "svg") {
                 auto dim = ZepraBrowser::UI::getSvgDimensions(childElement);
-                std::string svgStr = ZepraBrowser::UI::extractSvgString(childElement);
+                // The subtree with the painting properties each element computes to
+                // (fill, stroke, ... from CSS rules, attributes and inheritance)
+                std::string svgStr = Zepra::WebCore::SvgInline::serialize(childElement, g_cssEngine.get());
                 
                 if (!svgStr.empty()) {
                     LayoutBox* svgBox = addChild(parentBox);
@@ -4566,10 +4732,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     svgBox->svgData = svgStr;
                     svgBox->naturalWidth = dim.width;
                     svgBox->naturalHeight = dim.height;
+                    svgBox->naturalRatioOnly = dim.ratioOnly;
                     if (const CSSComputedStyle* svgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                         applyBoxStyle(svgBox, *svgStyle);  // its color is currentColor
-                        // CSS fill reaches the shapes through the root (icons: fill: currentcolor around the <svg>)
-                        svgBox->svgData = ZepraBrowser::SvgRaster::withRootFill(svgStr, svgStyle->fill);
                         svgBox->type = isBlockOutside(*svgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
                         placeInFlow(svgBox, *svgStyle, *parentBox);
                     }
@@ -4641,6 +4806,11 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 }
             }
             
+            // A button's box holds its content even where the page sets it
+            // `display: inline` (it is then an inline-block)
+            const bool inlineButton = childTag == "button" && !isBlockElement;
+            if (inlineButton) isBlockElement = true;
+
             // 2. HTML5 block elements fallback (when CSS doesn't specify)
             if (!isBlockElement) {
                 if (childTag == "div" || childTag == "p" || childTag == "article" ||
@@ -4674,7 +4844,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             applyTableDisplay(blockBox, childElement, childTag, childStyle);
                             break;
                     }
+                    if (inlineButton) blockBox->type = LayoutType::InlineBlock;
                     placeInFlow(blockBox, *childStyle, *parentBox);
+                    if (childTag == "button") applyButtonLayout(blockBox, *childStyle, *parentBox);
                     if (childStyle->display == DisplayValue::ListItem) addListMarker(childElement, blockBox, *childStyle);
                 } else {
                     // Fallback margins for common block tags (no CSS engine available)
@@ -4839,13 +5011,19 @@ static size_t g_svgTextureBytes = 0;
 static uint64_t g_svgUseClock = 0;
 static constexpr size_t kSvgCacheBytes = 48u << 20;
 
+// `cssWidth`, `cssHeight`: the box in CSS px for a page's SVG (an inline
+// <svg> without a viewBox draws its user units as these px); 0 otherwise
 void svgImage(const std::string& key, const std::string& svgText, float x, float y, float w, float h,
-              uint32_t currentColor, bool whiteIsCurrentColor) {
+              uint32_t currentColor, bool whiteIsCurrentColor, float cssWidth = 0, float cssHeight = 0) {
     int px = (int)std::lround(x), py = (int)std::lround(y);
     int pw = (int)std::lround(w), ph = (int)std::lround(h);
     if (pw <= 0 || ph <= 0 || svgText.empty()) return;
     std::string cacheKey = key + "|" + std::to_string(pw) + "x" + std::to_string(ph) + "|" +
                            std::to_string(currentColor & 0xFFFFFF) + (whiteIsCurrentColor ? "t" : "");
+    if (cssWidth > 0 && cssHeight > 0) {
+        cacheKey += "|" + std::to_string((int)std::lround(cssWidth * 16)) + "x" +
+                    std::to_string((int)std::lround(cssHeight * 16));
+    }
     auto it = g_svgTextures.find(cacheKey);
     if (it == g_svgTextures.end()) {
         SvgTexture tex;
@@ -4853,6 +5031,8 @@ void svgImage(const std::string& key, const std::string& svgText, float x, float
         ZepraBrowser::SvgRaster::Options options;
         options.currentColor = currentColor & 0xFFFFFF;
         options.whiteIsCurrentColor = whiteIsCurrentColor;
+        options.viewportWidth = cssWidth;
+        options.viewportHeight = cssHeight;
         if (ZepraBrowser::SvgRaster::rasterize(svgText, pw, ph, options, rgba)) {
             tex.id = g_nxGpu.createTexture(pw, ph, rgba.data());
             tex.bytes = rgba.size();
@@ -5102,61 +5282,283 @@ void backdropBlur(float x, float y, float w, float h, float radius, float blur) 
     g_nxGpu.destroyTexture(tex);
 }
 
+// The cell of a mask with `cells` across `pixels` that a pixel is in
+static int maskCell(int pixel, int pixels, int cells) {
+    return cells == pixels ? pixel : std::clamp((int)(((int64_t)pixel * cells) / std::max(1, pixels)), 0, cells - 1);
+}
+
+// backdrop-filter with other functions (setBackdropFilterCallback): the same
+// with the whole list applied (css_filter.cpp). `zoom`: window pixels in a CSS px.
+// `mask`, columns x rows cells over the rectangle, takes the place of the
+// rounded corners.
+void backdropFilter(float x, float y, float w, float h, float radius, const std::vector<ZepraBrowser::FilterOp>& ops,
+                    float zoom, const std::vector<uint8_t>* mask = nullptr, int columns = 0, int rows = 0) {
+    const float scale = g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f;
+    const int px = (int)std::floor(x * scale), py = (int)std::floor(y * scale);
+    const int pw = (int)std::ceil((x + w) * scale) - px, ph = (int)std::ceil((y + h) * scale) - py;
+    const int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
+    const int x0 = std::max(0, px), y0 = std::max(0, py), x1 = std::min(fbw, px + pw), y1 = std::min(fbh, py + ph);
+    if (x1 <= x0 || y1 <= y0) return;
+    const int rw = x1 - x0, rh = y1 - y0;
+    if ((size_t)rw * rh > (size_t)4000 * 1200) return;
+    std::vector<uint8_t> under;
+    if (!g_nxGpu.readPixels(x0, fbh - y1, rw, rh, under) || under.size() < (size_t)rw * rh * 3) return;
+    std::vector<float> layer((size_t)rw * rh * 4);
+    for (int j = 0; j < rh; j++) {
+        const uint8_t* src = &under[(size_t)(rh - 1 - j) * rw * 3];  // GL rows run bottom-up
+        float* row = &layer[(size_t)j * rw * 4];
+        for (int i = 0; i < rw; i++) {
+            for (int c = 0; c < 3; c++) row[i * 4 + c] = src[i * 3 + c] / 255.0f;
+            row[i * 4 + 3] = 1;
+        }
+    }
+    ZepraBrowser::applyFilters(layer, rw, rh, ops, scale * zoom);
+    const float r = std::min({radius, w / 2, h / 2}) * scale;
+    std::vector<uint8_t> rgba((size_t)rw * rh * 4);
+    for (int j = 0; j < rh; j++) {
+        for (int i = 0; i < rw; i++) {
+            const size_t at = ((size_t)j * rw + i) * 4;
+            const float alpha = std::clamp(layer[at + 3], 0.0f, 1.0f);
+            float inside = 1;
+            if (mask) {
+                inside = (*mask)[maskCell(x0 + i - px, pw, columns) + (size_t)maskCell(y0 + j - py, ph, rows) * columns] / 255.0f;
+            } else if (r > 0) {
+                const float cx = x0 + i + 0.5f - px, cy = y0 + j + 0.5f - py;
+                const float qx = std::clamp(cx, r, pw - r), qy = std::clamp(cy, r, ph - r);
+                inside = std::clamp(r - std::hypot(cx - qx, cy - qy) + 0.5f, 0.0f, 1.0f);
+            }
+            for (int c = 0; c < 3 && alpha > 0; c++)
+                rgba[at + c] = (uint8_t)std::lround(std::clamp(layer[at + c] / alpha, 0.0f, 1.0f) * 255);
+            rgba[at + 3] = (uint8_t)std::lround(inside * alpha * 255);
+        }
+    }
+    const uint32_t tex = g_nxGpu.createTexture(rw, rh, rgba.data());
+    if (!tex) return;
+    g_nxGpu.drawTexture(tex, NXRender::Rect(x0 / scale, y0 / scale, rw / scale, rh / scale));
+    g_nxGpu.destroyTexture(tex);
+}
+
+// filter (setFilterLayerCallback): the pixels inside the rectangle are kept
+// and cleared to black (step 0), the box's paint over black is read and the
+// rectangle cleared to white (step 1), then its paint over white is read,
+// the box's layer recovered from the two, filtered on the CPU and drawn
+// over what was kept (step 2). `zoom`: window pixels in a CSS px.
+struct FilterCapture {
+    int x0 = 0, y0 = 0, rw = 0, rh = 0;  // framebuffer pixels, y from the top
+    float scale = 1;
+    std::vector<uint8_t> under, black;   // RGB rows, top row first
+};
+static std::vector<FilterCapture> g_filterCaptures;
+
+// Reads framebuffer pixels (y from the top) as RGB rows, top row first
+static bool readRowsTopDown(int x0, int y0, int rw, int rh, std::vector<uint8_t>& rgb) {
+    std::vector<uint8_t> raw;
+    if (!g_nxGpu.readPixels(x0, g_nxGpu.height() - (y0 + rh), rw, rh, raw)) return false;
+    if (raw.size() < (size_t)rw * rh * 3) return false;
+    rgb.resize((size_t)rw * rh * 3);
+    for (int j = 0; j < rh; j++)  // GL rows run bottom-up
+        std::memcpy(&rgb[(size_t)j * rw * 3], &raw[(size_t)(rh - 1 - j) * rw * 3], (size_t)rw * 3);
+    return true;
+}
+
+static void drawOpaqueRows(const FilterCapture& c, const std::vector<uint8_t>& rgba) {
+    uint32_t tex = g_nxGpu.createTexture(c.rw, c.rh, rgba.data());
+    if (!tex) return;
+    g_nxGpu.drawTexture(tex, NXRender::Rect(c.x0 / c.scale, c.y0 / c.scale, c.rw / c.scale, c.rh / c.scale));
+    g_nxGpu.destroyTexture(tex);
+}
+
+bool filterLayer(int step, float x, float y, float w, float h, const std::vector<ZepraBrowser::FilterOp>* ops,
+                 float zoom) {
+    if (step == 0) {
+        FilterCapture c;
+        c.scale = g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f;
+        int px = (int)std::floor(x * c.scale), py = (int)std::floor(y * c.scale);
+        int pw = (int)std::ceil((x + w) * c.scale) - px, ph = (int)std::ceil((y + h) * c.scale) - py;
+        int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
+        int x0 = std::max(0, px), y0 = std::max(0, py), x1 = std::min(fbw, px + pw), y1 = std::min(fbh, py + ph);
+        if (x1 <= x0 || y1 <= y0) return false;
+        c.x0 = x0;
+        c.y0 = y0;
+        c.rw = x1 - x0;
+        c.rh = y1 - y0;
+        if ((size_t)c.rw * c.rh > (size_t)4000 * 2400 || g_filterCaptures.size() >= 8) return false;
+        if (!readRowsTopDown(c.x0, c.y0, c.rw, c.rh, c.under)) return false;
+        g_nxGpu.fillRect(NXRender::Rect(c.x0 / c.scale, c.y0 / c.scale, c.rw / c.scale, c.rh / c.scale),
+                         NXRender::Color(0x000000).withAlpha(255));
+        g_filterCaptures.push_back(std::move(c));
+        return true;
+    }
+    if (g_filterCaptures.empty()) return false;
+    if (step == 1) {
+        FilterCapture& c = g_filterCaptures.back();
+        if (!readRowsTopDown(c.x0, c.y0, c.rw, c.rh, c.black)) c.black.clear();
+        g_nxGpu.fillRect(NXRender::Rect(c.x0 / c.scale, c.y0 / c.scale, c.rw / c.scale, c.rh / c.scale),
+                         NXRender::Color(0xFFFFFF).withAlpha(255));
+        return true;
+    }
+    FilterCapture c = std::move(g_filterCaptures.back());
+    g_filterCaptures.pop_back();
+    const size_t pixels = (size_t)c.rw * c.rh;
+    std::vector<uint8_t> white, rgba;
+    std::vector<float> layer;
+    if (c.black.size() == pixels * 3 && readRowsTopDown(c.x0, c.y0, c.rw, c.rh, white)) {
+        ZepraBrowser::layerFromBlackAndWhite(c.black.data(), white.data(), pixels, layer);
+        if (ops) ZepraBrowser::applyFilters(layer, c.rw, c.rh, *ops, c.scale * zoom);
+    }
+    // Without a layer (a failed read) what was there is put back
+    const bool blend = ops && !ops->empty() && ops->back().kind == ZepraBrowser::FilterOp::Kind::Blend;
+    ZepraBrowser::compositeLayerOver(layer, c.under.data(), pixels, rgba, blend ? ops->back().blendMode : 0);
+    drawOpaqueRows(c, rgba);
+    return !layer.empty();
+}
+
+// What was drawn in a rectangle, kept while a group of boxes paints over it
+// (setRegionCallbacks): as a texture on the GPU, or read back when a mask
+// says how much of it returns
+struct SavedRegion {
+    int x0 = 0, y0 = 0, rw = 0, rh = 0;  // framebuffer pixels, y from the top
+    int px = 0, py = 0, pw = 0, ph = 0;  // the whole rectangle (the part above may be cut)
+    float scale = 1;
+    uint32_t texture = 0;
+    std::vector<uint8_t> rgb;            // top row first
+};
+static std::vector<SavedRegion> g_savedRegions;
+
+int saveRegion(float x, float y, float w, float h, bool masked) {
+    SavedRegion c;
+    c.scale = g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f;
+    c.px = (int)std::floor(x * c.scale + 0.001f);
+    c.py = (int)std::floor(y * c.scale + 0.001f);
+    c.pw = (int)std::ceil((x + w) * c.scale - 0.001f) - c.px;
+    c.ph = (int)std::ceil((y + h) * c.scale - 0.001f) - c.py;
+    const int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
+    const int x1 = std::min(fbw, c.px + c.pw), y1 = std::min(fbh, c.py + c.ph);
+    c.x0 = std::max(0, c.px);
+    c.y0 = std::max(0, c.py);
+    c.rw = x1 - c.x0;
+    c.rh = y1 - c.y0;
+    if (c.rw <= 0 || c.rh <= 0 || g_savedRegions.size() >= 16) return -1;
+    if (!masked) c.texture = g_nxGpu.copyPixels(c.x0, fbh - y1, c.rw, c.rh);
+    if (!c.texture && ((size_t)c.rw * c.rh > (size_t)4000 * 2400 || !readRowsTopDown(c.x0, c.y0, c.rw, c.rh, c.rgb))) return -1;
+    g_savedRegions.push_back(std::move(c));
+    return (int)g_savedRegions.size() - 1;
+}
+
+void restoreRegion(int token, float opacity, const std::vector<uint8_t>* mask, int columns, int rows) {
+    if (token < 0 || token >= (int)g_savedRegions.size()) return;
+    // (regions end in the order opposite to the one they began in)
+    while ((int)g_savedRegions.size() > token + 1) {
+        if (g_savedRegions.back().texture) g_nxGpu.destroyTexture(g_savedRegions.back().texture);
+        g_savedRegions.pop_back();
+    }
+    const SavedRegion c = std::move(g_savedRegions.back());
+    g_savedRegions.pop_back();
+    const NXRender::Rect at(c.x0 / c.scale, c.y0 / c.scale, c.rw / c.scale, c.rh / c.scale);
+    opacity = std::clamp(opacity, 0.0f, 1.0f);
+    if (c.texture) {
+        g_nxGpu.drawCopy(c.texture, at, 1 - opacity);
+        g_nxGpu.destroyTexture(c.texture);
+        return;
+    }
+    if (mask && (columns < 1 || rows < 1 || mask->size() < (size_t)columns * rows)) mask = nullptr;
+    std::vector<uint8_t> rgba((size_t)c.rw * c.rh * 4);
+    const uint8_t uniform = (uint8_t)std::lround((1 - opacity) * 255);
+    bool any = false;
+    for (int j = 0; j < c.rh; j++) {
+        const uint8_t* src = &c.rgb[(size_t)j * c.rw * 3];
+        const uint8_t* line = mask ? &(*mask)[(size_t)maskCell(c.y0 + j - c.py, c.ph, rows) * columns] : nullptr;
+        uint8_t* d = &rgba[(size_t)j * c.rw * 4];
+        for (int i = 0; i < c.rw; i++, src += 3, d += 4) {
+            const uint8_t back = line ? 255 - line[maskCell(c.x0 + i - c.px, c.pw, columns)] : uniform;
+            if (!back) continue;
+            d[0] = src[0]; d[1] = src[1]; d[2] = src[2]; d[3] = back;
+            any = true;
+        }
+    }
+    if (!any) return;
+    const uint32_t tex = g_nxGpu.createTexture(c.rw, c.rh, rgba.data());
+    if (!tex) return;
+    g_nxGpu.drawTexture(tex, at);
+    g_nxGpu.destroyTexture(tex);
+}
+
 // Rounded overflow clips: the four corner squares of a clipping box, read
 // before its content paints and drawn back outside the curve afterwards
 struct SavedCorners {
-    float x = 0, y = 0, w = 0, h = 0, r = 0, scale = 1;
-    int px[4] = {}, py[4] = {}, size = 0;  // framebuffer pixels, GL rows (bottom-up)
-    std::vector<uint8_t> rgb[4];
+    float x = 0, y = 0, w = 0, h = 0, scale = 1;
+    float rx[4] = {}, ry[4] = {};              // top-left, top-right, bottom-right, bottom-left
+    int px[4] = {}, py[4] = {}, pw[4] = {}, ph[4] = {};  // framebuffer pixels, y from the top
+    std::vector<uint8_t> rgb[4];               // top row first
 };
 static std::vector<SavedCorners> g_savedCorners;
 
-int saveCorners(float x, float y, float w, float h, float r) {
+// `radii`: the horizontal radii in that order, then the vertical ones
+int saveCorners4(float x, float y, float w, float h, const float radii[8]) {
     SavedCorners c;
     c.scale = g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f;
-    r = std::min({r, w / 2, h / 2});
-    c.x = x; c.y = y; c.w = w; c.h = h; c.r = r;
-    c.size = (int)std::ceil(r * c.scale) + 1;
-    int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
-    float sx[4] = {x, x + w - r, x, x + w - r}, sy[4] = {y, y, y + h - r, y + h - r};
+    c.x = x; c.y = y; c.w = w; c.h = h;
+    const int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
     for (int k = 0; k < 4; k++) {
-        c.px[k] = (int)std::floor(sx[k] * c.scale);
-        c.py[k] = (int)std::floor(sy[k] * c.scale);
-        // Only corners wholly in the framebuffer (others are left unclipped)
-        if (c.px[k] < 0 || c.py[k] < 0 || c.px[k] + c.size > fbw || c.py[k] + c.size > fbh ||
-            !g_nxGpu.readPixels(c.px[k], fbh - c.py[k] - c.size, c.size, c.size, c.rgb[k]))
-            c.rgb[k].clear();
+        c.rx[k] = std::clamp(radii[k], 0.0f, std::max(0.0f, w));
+        c.ry[k] = std::clamp(radii[k + 4], 0.0f, std::max(0.0f, h));
+        if (c.rx[k] <= 0.5f || c.ry[k] <= 0.5f) continue;  // a square corner
+        const bool right = k == 1 || k == 2, bottom = k >= 2;
+        const float left = right ? x + w - c.rx[k] : x, top = bottom ? y + h - c.ry[k] : y;
+        // The part of it that is in the framebuffer
+        const int x0 = std::max(0, (int)std::floor(left * c.scale)), y0 = std::max(0, (int)std::floor(top * c.scale));
+        const int x1 = std::min(fbw, (int)std::floor(left * c.scale) + (int)std::ceil(c.rx[k] * c.scale) + 1);
+        const int y1 = std::min(fbh, (int)std::floor(top * c.scale) + (int)std::ceil(c.ry[k] * c.scale) + 1);
+        if (x1 <= x0 || y1 <= y0) continue;
+        c.px[k] = x0;
+        c.py[k] = y0;
+        c.pw[k] = x1 - x0;
+        c.ph[k] = y1 - y0;
+        if (!readRowsTopDown(x0, y0, x1 - x0, y1 - y0, c.rgb[k])) c.rgb[k].clear();
     }
     g_savedCorners.push_back(std::move(c));
     return (int)g_savedCorners.size() - 1;
 }
 
+int saveCorners(float x, float y, float w, float h, float r) {
+    r = std::min({r, w / 2, h / 2});
+    const float radii[8] = {r, r, r, r, r, r, r, r};
+    return saveCorners4(x, y, w, h, radii);
+}
+
 void restoreCorners(int token) {
     if (token < 0 || token >= (int)g_savedCorners.size()) return;
     const SavedCorners& c = g_savedCorners[token];
-    float r = c.r * c.scale;
-    // Arc centres in framebuffer pixels
-    float cx[4] = {(c.x + c.r) * c.scale, (c.x + c.w - c.r) * c.scale, (c.x + c.r) * c.scale, (c.x + c.w - c.r) * c.scale};
-    float cy[4] = {(c.y + c.r) * c.scale, (c.y + c.r) * c.scale, (c.y + c.h - c.r) * c.scale, (c.y + c.h - c.r) * c.scale};
-    std::vector<uint8_t> rgba((size_t)c.size * c.size * 4);
+    float rx[4], ry[4];
+    for (int k = 0; k < 4; k++) {
+        rx[k] = c.rx[k] * c.scale;
+        ry[k] = c.ry[k] * c.scale;
+    }
     for (int k = 0; k < 4; k++) {
         if (c.rgb[k].empty()) continue;
-        bool right = k == 1 || k == 3, bottom = k >= 2;
-        for (int j = 0; j < c.size; j++) {
-            const uint8_t* src = &c.rgb[k][(size_t)(c.size - 1 - j) * c.size * 3];
-            for (int i = 0; i < c.size; i++) {
-                float px = c.px[k] + i + 0.5f, py = c.py[k] + j + 0.5f;
-                // Only the part of the square beyond the arc centre is a corner
-                bool beyond = (right ? px > cx[k] : px < cx[k]) && (bottom ? py > cy[k] : py < cy[k]);
-                float outside = beyond ? std::clamp(std::hypot(px - cx[k], py - cy[k]) - r + 0.5f, 0.0f, 1.0f) : 0.0f;
-                uint8_t* d = &rgba[((size_t)j * c.size + i) * 4];
+        const int columns = c.pw[k], rows = c.ph[k];
+        const bool right = k == 1 || k == 2, bottom = k >= 2;
+        // The middle of its ellipse in framebuffer pixels
+        const float cx = (right ? c.x + c.w - c.rx[k] : c.x + c.rx[k]) * c.scale;
+        const float cy = (bottom ? c.y + c.h - c.ry[k] : c.y + c.ry[k]) * c.scale;
+        std::vector<uint8_t> rgba((size_t)columns * rows * 4);
+        for (int j = 0; j < rows; j++) {
+            const uint8_t* src = &c.rgb[k][(size_t)j * columns * 3];
+            for (int i = 0; i < columns; i++) {
+                const float px = c.px[k] + i + 0.5f, py = c.py[k] + j + 0.5f;
+                // Only the part beyond the middle of the ellipse is a corner
+                const bool beyond = (right ? px > cx : px < cx) && (bottom ? py > cy : py < cy);
+                const float outside = beyond ? 1 - ZepraBrowser::cornerCoverage(px - c.x * c.scale, py - c.y * c.scale,
+                                                                                c.w * c.scale, c.h * c.scale, rx, ry)
+                                             : 0.0f;
+                uint8_t* d = &rgba[((size_t)j * columns + i) * 4];
                 d[0] = src[i * 3]; d[1] = src[i * 3 + 1]; d[2] = src[i * 3 + 2];
                 d[3] = (uint8_t)std::lround(outside * 255);
             }
         }
-        uint32_t tex = g_nxGpu.createTexture(c.size, c.size, rgba.data());
+        uint32_t tex = g_nxGpu.createTexture(columns, rows, rgba.data());
         if (!tex) continue;
-        g_nxGpu.drawTexture(tex, NXRender::Rect(c.px[k] / c.scale, c.py[k] / c.scale, c.size / c.scale, c.size / c.scale));
+        g_nxGpu.drawTexture(tex, NXRender::Rect(c.px[k] / c.scale, c.py[k] / c.scale, columns / c.scale, rows / c.scale));
         g_nxGpu.destroyTexture(tex);
     }
     g_savedCorners.resize(token);
@@ -5172,11 +5574,11 @@ void restoreCorners(int token) {
 // passes its box, whose CSS font-family, weight and style pick the font
 static nxfont::Font* fontFor(float size, const LayoutBox* style) {
     auto& fonts = nxfont::FontManager::instance();
-    if (!style || (style->fontFamily.empty() && style->fontWeight < 600 && !style->bold && !style->italic)) {
+    if (!style || (style->fontFamily.empty() && style->fontWeight < 600 && !style->bold && !style->italic && !style->fontAxes)) {
         return fonts.getSystemFont((int)size);
     }
-    int weight = style->bold ? std::max(style->fontWeight, 700) : style->fontWeight;
-    return fonts.getFontFor(style->fontFamily, weight, style->italic, (int)size);
+    int weight = style->bold && style->fontWeight < 600 ? 700 : style->fontWeight;
+    return fonts.getFontFor(style->fontFamily, weight, style->italic, (int)size, style->fontAxes.get());
 }
 
 // Text in colour `c`. With a page box (`style`), the fill takes the colour's
@@ -5424,6 +5826,7 @@ static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* ca
     Zepra::WebCore::CanvasSurface* surface = canvases ? canvases->find(canvas) : nullptr;
     NXRender::GpuContext* gpu = NXRender::gpu();
     if (!surface || !gpu) return;
+    canvases->releaseTextures();
     if (surface->webgl) {
         // WebGL: replay what the page recorded since the last paint into the
         // drawing buffer (an FBO), then composite that texture
@@ -5474,7 +5877,7 @@ static void initLayoutEngine() {
         [](float x, float y, float w, float h, const std::string& svgData, const std::string& svgKey,
            uint32_t currentColor) {
             NXRender::Rect at = zoomed(x, y, w, h);
-            gfx::svgImage(svgKey, svgData, at.x, at.y, at.width, at.height, currentColor, false);
+            gfx::svgImage(svgKey, svgData, at.x, at.y, at.width, at.height, currentColor, false, w, h);
         },
         layout_gfx_hgradient
     );
@@ -5501,6 +5904,12 @@ static void initLayoutEngine() {
         NXRender::Rect at = zoomed(x, y, w, h);
         return gfx::saveCorners(at.x, at.y, at.width, at.height, radius * g_pageView.zoom);
     }, gfx::restoreCorners);
+    ZepraBrowser::setUnevenRoundedClipCallback([](float x, float y, float w, float h, const float radii[4]) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        float scaled[8];
+        for (int i = 0; i < 8; i++) scaled[i] = radii[i] * g_pageView.zoom;
+        return gfx::saveCorners4(at.x, at.y, at.width, at.height, scaled);
+    });
     ZepraBrowser::setBlendFillCallback([](float x, float y, float w, float h, float radius, uint32_t color, uint8_t alpha,
                                           uint8_t mode) {
         NXRender::Rect at = zoomed(x, y, w, h);
@@ -5522,6 +5931,27 @@ static void initLayoutEngine() {
                                        const std::function<bool(std::vector<uint8_t>&)>& draw) {
         gfx::cachedRaster(key, width, height, zoomed(x, y, (float)width, (float)height), draw);
     });
+    ZepraBrowser::setFilterLayerCallback([](int step, float x, float y, float w, float h,
+                                            const std::vector<ZepraBrowser::FilterOp>* ops) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        return gfx::filterLayer(step, at.x, at.y, at.width, at.height, ops, g_pageView.zoom);
+    });
+    ZepraBrowser::setBackdropFilterCallback([](float x, float y, float w, float h, float radius,
+                                               const std::vector<ZepraBrowser::FilterOp>& ops) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::backdropFilter(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, ops, g_pageView.zoom);
+    });
+    ZepraBrowser::setBackdropMaskCallback([](float x, float y, float w, float h, const std::vector<ZepraBrowser::FilterOp>& ops,
+                                             const std::vector<uint8_t>& mask, int columns, int rows) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::backdropFilter(at.x, at.y, at.width, at.height, 0, ops, g_pageView.zoom, &mask, columns, rows);
+    });
+    ZepraBrowser::setRegionCallbacks(
+        [](float x, float y, float w, float h, bool masked) {
+            NXRender::Rect at = zoomed(x, y, w, h);
+            return gfx::saveRegion(at.x, at.y, at.width, at.height, masked);
+        },
+        gfx::restoreRegion);
     ZepraBrowser::setBackdropBlurCallback([](float x, float y, float w, float h, float radius, float blur) {
         NXRender::Rect at = zoomed(x, y, w, h);
         gfx::backdropBlur(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, blur * g_pageView.zoom);
@@ -5532,6 +5962,13 @@ static void initLayoutEngine() {
     // element's cached style at once, so getComputedStyle() reads it anew
     // CSS animations and transitions run over time (CSSAnimationController)
     Zepra::WebCore::setCssAnimationsDriven(true);
+    Zepra::WebCore::setZeroAdvanceSource([](const std::string& family, float size, int weight, bool italic) {
+        // The same choice as fontFor() makes for a box
+        auto& fonts = nxfont::FontManager::instance();
+        auto* font = family.empty() && weight < 600 && !italic ? fonts.getSystemFont((int)size)
+                                                               : fonts.getFontFor(family, weight, italic, (int)size);
+        return font ? font->measureText("0", 0, 0) : 0.0f;
+    });
     Zepra::WebCore::setElementDestroyedListener([](DOMElement* element) {
         g_cssAnimations.forget(element);
         ZepraBrowser::elementScrollOffsets().forget(element);
@@ -5543,13 +5980,20 @@ static void initLayoutEngine() {
         g_cssEngine->invalidate(element);
     });
     ZepraBrowser::setTransformCallbacks(
-        [](const float m[6]) {
+        [](const float m[9]) {
             g_nxGpu.pushTransform();
             // The matrix is for page coordinates, and what it carries comes in
-            // window ones: only the translation changes
+            // window ones (z * page + t): without a perspective only the
+            // translation changes
             const float z = g_pageView.zoom, tx = g_pageView.x * (1 - z), ty = g_pageView.y * (1 - z);
-            g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], z * m[4] + tx - m[0] * tx - m[2] * ty,
-                                      z * m[5] + ty - m[1] * tx - m[3] * ty);
+            const float e = z * m[4] - m[0] * tx - m[2] * ty, f = z * m[5] - m[1] * tx - m[3] * ty;
+            if (m[6] == 0 && m[7] == 0 && m[8] == 1) {
+                g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], e + tx, f + ty);
+                return;
+            }
+            const float g = m[6] / z, h = m[7] / z, i = m[8] - g * tx - h * ty;
+            g_nxGpu.multiplyProjective(m[0] + tx * g, m[1] + ty * g, m[2] + tx * h, m[3] + ty * h, e + tx * i,
+                                       f + ty * i, g, h, i);
         },
         [] { g_nxGpu.popTransform(); });
     
@@ -5760,6 +6204,21 @@ public:
         // The next frame paints (and hit-tests) the content at the new position
         if (const LayoutBox* box = index_.principalBox(element)) ZepraBrowser::scrollContainerTo(*box, (float)x, (float)y);
     }
+    std::vector<const DOMElement*> elementsAt(double x, double y) override {
+        if (!updateLayout()) return {};
+        reindex();
+        return index_.elementsAt(currentPage(), (float)x, (float)y);
+    }
+    std::vector<Zepra::WebCore::GeometryRect> textRects(const Zepra::WebCore::DOMNode* text, size_t start, size_t end) override {
+        if (!updateLayout()) return {};
+        reindex();
+        return index_.textRects(currentPage(), text, start, end);
+    }
+    Zepra::WebCore::TextPosition caretAt(double x, double y) override {
+        if (!updateLayout()) return {};
+        reindex();
+        return index_.caretAt(currentPage(), (float)x, (float)y);
+    }
 
 private:
     ZepraBrowser::LayoutGeometryIndex index_;
@@ -5807,6 +6266,8 @@ private:
         page.scrollY = tab ? tab->scrollY : 0;
         page.viewportWidth = pageViewportWidth();
         page.viewportHeight = pageViewportHeight();
+        page.viewX = g_pageView.x;
+        page.viewY = g_pageView.y;
         return page;
     }
 };
@@ -6513,6 +6974,9 @@ void render() {
             } else if (scrollY != reportedScrollY) {
                 reportedScrollY = scrollY;
                 g_scriptContext->fireViewportScroll();
+            } else {
+                // The viewport stood still for a frame: `scrollend`
+                g_scriptContext->viewportScrollSettled();
             }
             // Scroll containers that moved (wheel, scrollbar, scrollTop):
             // `scroll` at the element, not bubbling
@@ -6637,6 +7101,7 @@ void render() {
             if (tab.id == g_activeTabId) { scrollY = tab.scrollY; break; }
         }
         markFocusedTextField();
+        ZepraBrowser::setPaintScale(g_pageView.zoom * (g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f));
         ZepraBrowser::paintBox(*g_layoutRoot, contentX, contentY, contentY + viewH, scrollY);
         g_layoutPainted = true;
         paintPageSelection(contentY, contentY + viewH);
@@ -6694,6 +7159,7 @@ void render() {
                 }
                 PageFrame frame = pageFrame();
                 markFocusedTextField();
+                ZepraBrowser::setPaintScale(g_pageView.zoom * (g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f));
                 ZepraBrowser::paintBox(*g_layoutRoot, contentX + frame.originX, contentY + frame.originY, maxY, scrollY);
                 g_layoutPainted = true;
                 paintPageSelection(contentY, maxY);
@@ -8643,6 +9109,19 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                  zoomPage(event.mouse.wheelDelta > 0 ? 1 : -1);
                  return;
              }
+             // The page hears the wheel first (`wheel`, cancelable): a
+             // listener that cancels it does the scrolling itself
+             if (g_layoutRoot && g_layoutPainted && g_scriptContext && !pageScriptPaused() && y > chromeBottom() &&
+                 !g_devTools.contains(x, y)) {
+                 DOMElement* wheelTarget = findElementAt(g_layoutRoot.get(), px, py);
+                 const float wheelDy = -event.mouse.wheelDelta * 40.0f / g_pageView.zoom;
+                 if (wheelTarget &&
+                     !g_scriptContext->wheel(wheelTarget, px - g_pageView.x, py - g_pageView.y, 0, wheelDy)) {
+                     placeUnpaintedBoxes();
+                     return;
+                 }
+                 placeUnpaintedBoxes();
+             }
              // The innermost scroll container under the pointer that can
              // still move that way scrolls; otherwise the page does
              if (g_layoutRoot && g_layoutPainted) {
@@ -9009,6 +9488,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         }
         return 0;
     });
+    ZepraBrowser::g_lazyImageLoader.setSvgRewriter(&Zepra::WebCore::SvgInline::withTextAsPaths);
+    Zepra::WebCore::SvgInline::externalLookup() = &spriteElement;
     ZepraBrowser::g_lazyImageLoader.setTextureUpdater([](uint32_t texture, int w, int h, const uint8_t* pixels) {
         if (NXRender::gpu()) NXRender::gpu()->updateTexture(texture, w, h, pixels);
     });
@@ -9086,6 +9567,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         tab.document.reset();
     }
     g_tabs.clear();
+    g_pageResources.clear();   // (sprite files are documents too)
     NXRender::shutdown();
     // The temporary profile goes with the run (RELEASE-HOOK recovery)
     ZepraBrowser::Recovery::leave();

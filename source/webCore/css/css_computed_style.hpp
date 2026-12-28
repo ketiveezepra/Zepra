@@ -8,11 +8,14 @@
 #pragma once
 
 #include <string>
+#include <utility>
+#include <vector>
 #include <unordered_map>
 #include <optional>
 #include <cstdint>
 #include <memory>
 #include "css/custom_properties.hpp"
+#include "rendering/font_axes.hpp"
 
 namespace Zepra::WebCore {
 
@@ -23,7 +26,19 @@ struct CSSLengthContext {
     float rootFontSize = 16.0f;    ///< rem
     float viewportWidth = 1920.0f; ///< vw, vmin, vmax
     float viewportHeight = 1080.0f;
+    float lineHeight = 0;          ///< lh in px (0: not known, 1.2 font sizes)
+    float rootLineHeight = 0;      ///< rlh
+    float containerWidth = -1;     ///< cqw, cqi: the size of the nearest container that has it (-1: none, the viewport's)
+    float containerHeight = -1;    ///< cqh, cqb
+    const std::string* fontFamily = nullptr;  ///< with the weight and style, for ch
+    int fontWeight = 400;
+    bool italic = false;
 };
+
+/// The advance of "0" in a font, in px: what ch is (CSS Values 4 §6.1.2).
+/// Set by the browser, which has the fonts; half the font size without it.
+using ZeroAdvanceSource = float (*)(const std::string& family, float fontSize, int weight, bool italic);
+void setZeroAdvanceSource(ZeroAdvanceSource source);
 
 /**
  * @brief CSS length value with unit
@@ -365,6 +380,10 @@ public:
     // A percentage top-left radius ("50%"), resolved against the box at
     // paint time (0: the px radius above applies)
     float borderTopLeftRadiusPercent = 0;
+    // The same for the other three corners
+    float borderTopRightRadiusPercent = 0;
+    float borderBottomRightRadiusPercent = 0;
+    float borderBottomLeftRadiusPercent = 0;
 
     // Overflow
     OverflowValue overflowX = OverflowValue::Visible;
@@ -422,9 +441,23 @@ public:
     // =========================================================================
 
     CSSColor color;
+    /// True while no declaration set `color`, here or on an ancestor: it is
+    /// the initial value, CanvasText, which follows the colour scheme
+    bool colorFromScheme = true;
+    /// color-scheme (CSS Color Adjust 1 §2), inherited: the schemes the
+    /// element may be rendered in; 0 is `normal`
+    static constexpr uint8_t kSchemeLight = 1, kSchemeDark = 2;
+    uint8_t colorScheme = 0;
+    /// Whether the element is rendered in a dark scheme: it allows dark and
+    /// either does not allow light or the user prefers dark
+    bool usesDarkScheme(bool userPrefersDark) const {
+        return (colorScheme & kSchemeDark) && (!(colorScheme & kSchemeLight) || userPrefersDark);
+    }
     std::string fontFamily = "sans-serif";
     float fontSize = 16.0f;
     FontWeight fontWeight = FontWeight::Normal;
+    using FontAxes = Fonts::FontAxes;
+    std::shared_ptr<const FontAxes> fontAxes;   ///< font-stretch and the like (inherited); null: all initial
     FontStyle fontStyle = FontStyle::Normal;
     float lineHeight = 1.2f;         // as a multiple of font-size
     bool lineHeightNormal = true;    // line-height: normal (the font's own spacing)
@@ -507,6 +540,11 @@ public:
     std::string backgroundSize;
     std::string backgroundRepeat = "repeat";
     bool backgroundClipText = false;   // background-clip: text (only under the glyphs)
+    // background-clip and background-origin of the layers (comma lists of
+    // border-box, padding-box, content-box), "" while every layer has the
+    // initial value (border-box, padding-box)
+    std::string backgroundClip;
+    std::string backgroundOrigin;
 
     // mask-image and its layout (CSS Masking 1, one layer; -webkit-mask-*
     // too): the element shows only where the mask image is opaque
@@ -554,8 +592,48 @@ public:
     std::string pointerEvents = "auto";
     /// SVG `fill` as declared (SVG 2 §13.4: a colour, currentcolor, none or
     /// url(#id)); inherited. Empty: nothing declares it (the initial value,
-    /// black). An inline <svg> is painted with it (SvgRaster::withRootFill).
+    /// black). An inline <svg>'s shapes are painted with it (svg_inline.hpp).
     std::string fill;
+    /// The other SVG painting properties (SVG 2 §13), all inherited. Each is
+    /// kept as declared once checked, empty when nothing declares it (its
+    /// initial value: stroke none, stroke-width 1, butt caps, miter joins,
+    /// limit 4, no dashes, opacities 1, fill-rule nonzero). The group is
+    /// shared down the tree until an element declares one of them.
+    struct SvgPaint {
+        std::string stroke;            ///< like fill
+        std::string strokeWidth;       ///< a number, a length or a percentage
+        std::string strokeLinecap;     ///< butt, round, square
+        std::string strokeLinejoin;    ///< miter, round, bevel
+        std::string strokeMiterlimit;  ///< a number
+        std::string strokeDasharray;   ///< none, or lengths and percentages
+        std::string strokeDashoffset;  ///< a number, a length or a percentage
+        std::string fillOpacity;       ///< a number from 0 to 1
+        std::string strokeOpacity;     ///< a number from 0 to 1
+        std::string fillRule;          ///< nonzero, evenodd
+        std::string textAnchor;        ///< start, middle, end
+        std::string dominantBaseline;  ///< auto, middle, central, hanging, ...
+    };
+    std::shared_ptr<const SvgPaint> svgPaint;   ///< null: none of them is declared
+    /// Properties few elements declare, none of them inherited: 3D space and
+    /// clipping, and the SVG geometry properties (SVG 2 §7). As declared once
+    /// checked, empty when nothing declares it.
+    struct Effects {
+        std::string perspectiveOrigin;   ///< "" = 50% 50%
+        std::string transformStyle;      ///< flat, preserve-3d
+        std::string backfaceVisibility;  ///< visible, hidden
+        std::string transformBox;        ///< view-box, fill-box, ...
+        std::string clipPath;            ///< none, or a basic shape or url()
+        std::string cx, cy, r, x, y, rx, ry;  ///< a number, a length or a percentage
+        std::string d;                   ///< the path data inside path("...")
+        /// The vertical radii of the corners (top-left, top-right,
+        /// bottom-right, bottom-left) when some differ from the horizontal
+        /// ones: px, or a percentage where that is > 0; a corner below 0 has
+        /// the same radii both ways
+        bool verticalRadii = false;
+        float verticalRadius[4] = {-1, -1, -1, -1};
+        float verticalRadiusPercent[4] = {0, 0, 0, 0};
+    };
+    std::shared_ptr<const Effects> effects;   ///< null: none of them is declared
     
     // Tailwind/modern CSS properties
     std::string textOverflow;       // ellipsis, clip

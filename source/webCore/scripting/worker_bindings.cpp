@@ -308,7 +308,10 @@ private:
             uint32_t i = reserve(SNode::Kind::Array, source);
             const size_t length = source->length();
             auto* dense = dynamic_cast<Array*>(source);
-            for (size_t k = 0; k < length; ++k) {
+            // A sparse array (a[4e9] = 1) goes as its length and its keys
+            const bool sparse = dense && length > dense->elements().size();
+            if (sparse) out_.nodes[i].length = length;
+            for (size_t k = 0; !sparse && k < length; ++k) {
                 // A hole is not an own property, so it is not copied: the
                 // clone has a hole there too
                 if (dense && dense->isHole(k)) {
@@ -319,7 +322,7 @@ private:
                 out_.nodes[i].items.push_back(item);
             }
             for (const std::string& key : source->keys()) {
-                if (isIndex(key)) continue;
+                if (!sparse && isIndex(key)) continue;
                 uint32_t item = write(read(source, key), depth + 1);
                 out_.nodes[i].props.emplace_back(key, item);
             }
@@ -487,6 +490,7 @@ private:
         case K::Array: {
             auto* array = new Array();
             remember(index, array);
+            if (n.length) array->setLength(n.length);   // a sparse one: its elements are among the props
             for (size_t k = 0; k < n.items.size(); ++k) {
                 if (n.items[k] == kHoleItem) {
                     array->push(Value::undefined());
@@ -2405,6 +2409,11 @@ std::shared_ptr<WorkerHost> installWorkers(ScriptContext& page, WorkerHostHooks 
     auto host = std::make_shared<WorkerHost>(page, std::move(hooks));
     host->install();
     return host;
+}
+
+bool readInMemoryUrl(VM* vm, const std::string& url, std::string& body, std::string& mediaType) {
+    if (startsWith(url, "blob:")) return readBlobUrl(vm, url, body, mediaType);
+    return decodeDataUrl(url, body, mediaType);
 }
 
 } // namespace Zepra::WebCore

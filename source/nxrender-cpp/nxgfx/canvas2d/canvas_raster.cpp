@@ -3,7 +3,11 @@
 
 #include "canvas_raster.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <string>
 
 namespace NXRender {
 namespace Canvas2D {
@@ -15,6 +19,10 @@ constexpr float kTolerance = 0.025f;  // flattening error in device pixels
 
 bool finite(float v) { return std::isfinite(v); }
 bool samePoint(Pt a, Pt b) { return std::fabs(a.x - b.x) < 1e-6f && std::fabs(a.y - b.y) < 1e-6f; }
+/// How many pieces a curve is cut into: `n` rounded up, within lo and hi (NaN: lo)
+int pieces(float n, int lo, int hi) {
+    return n > static_cast<float>(lo) ? (n < static_cast<float>(hi) ? static_cast<int>(std::ceil(n)) : hi) : lo;
+}
 Pt map(const CanvasMatrix& m, float x, float y) {
     Pt p;
     m.map(x, y, p.x, p.y);
@@ -88,7 +96,7 @@ void PathBuilder::quadTo(const CanvasMatrix& m, float cpx, float cpy, float x, f
     ensureStart(m, cpx, cpy);
     Pt p0 = out_.currentPoint(), p1 = map(m, cpx, cpy), p2 = map(m, x, y);
     float dd = std::hypot(p0.x - 2 * p1.x + p2.x, p0.y - 2 * p1.y + p2.y);
-    int n = std::clamp(static_cast<int>(std::ceil(std::sqrt(dd / (4 * kTolerance)))), 1, 256);
+    int n = pieces(std::sqrt(dd / (4 * kTolerance)), 1, 256);
     for (int i = 1; i <= n; i++) {
         float t = static_cast<float>(i) / n, u = 1 - t;
         out_.lineTo({u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
@@ -103,7 +111,7 @@ void PathBuilder::cubicTo(const CanvasMatrix& m, float c1x, float c1y, float c2x
     Pt p0 = out_.currentPoint(), p1 = map(m, c1x, c1y), p2 = map(m, c2x, c2y), p3 = map(m, x, y);
     float dd = std::max(std::hypot(p0.x - 2 * p1.x + p2.x, p0.y - 2 * p1.y + p2.y),
                         std::hypot(p1.x - 2 * p2.x + p3.x, p1.y - 2 * p2.y + p3.y));
-    int n = std::clamp(static_cast<int>(std::ceil(std::sqrt(dd * 0.75f / kTolerance))), 1, 256);
+    int n = pieces(std::sqrt(dd * 0.75f / kTolerance), 1, 256);
     for (int i = 1; i <= n; i++) {
         float t = static_cast<float>(i) / n, u = 1 - t;
         float a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
@@ -138,7 +146,7 @@ void PathBuilder::ellipse(const CanvasMatrix& m, float cx, float cy, float rx, f
     out_.lineTo(point(start));
     float r = std::max(rx, ry) * m.scaleFactor();
     float step = r > kTolerance ? 2.0f * std::acos(std::max(-1.0f, 1.0f - kTolerance / r)) : kPi / 2;
-    int n = std::clamp(static_cast<int>(std::ceil(std::fabs(sweep) / step)), 1, 2048);
+    int n = pieces(std::fabs(sweep) / step, 1, 2048);
     for (int i = 1; i <= n; i++) out_.lineTo(point(start + sweep * i / n));
 }
 
@@ -256,6 +264,7 @@ void buildEdges(const FlatPath& path, std::vector<Edge>& edges, float& minY, flo
             if (a.y > b.y) std::swap(a, b);
             e.x0 = a.x; e.y0 = a.y; e.x1 = b.x; e.y1 = b.y;
             e.dxdy = (b.x - a.x) / (b.y - a.y);
+            if (!finite(e.dxdy)) continue;  // its crossings would be NaN, which cannot be sorted
             edges.push_back(e);
             minY = std::min(minY, a.y); maxY = std::max(maxY, b.y);
             minX = std::min({minX, a.x, b.x}); maxX = std::max({maxX, a.x, b.x});
@@ -287,7 +296,7 @@ void addPolygon(FlatPath& out, std::vector<Pt> pts) {
 void addCircle(FlatPath& out, Pt c, float r, float tolerance) {
     if (r <= 0) return;
     float step = r > tolerance ? 2.0f * std::acos(std::max(-1.0f, 1.0f - tolerance / r)) : kPi / 2;
-    int n = std::clamp(static_cast<int>(std::ceil(kTwoPi / step)), 8, 1024);
+    int n = pieces(kTwoPi / step, 8, 1024);
     std::vector<Pt> pts;
     pts.reserve(n);
     for (int i = 0; i < n; i++) {
@@ -297,13 +306,24 @@ void addCircle(FlatPath& out, Pt c, float r, float tolerance) {
     addPolygon(out, std::move(pts));
 }
 
+// `direction` is the way a dash without length faces: only its caps are drawn
 void strokePolyline(FlatPath& out, const std::vector<Pt>& input, bool closed, float hw,
-                    LineCap cap, LineJoin join, float miterLimit, float tolerance) {
+                    LineCap cap, LineJoin join, float miterLimit, float tolerance, Pt direction = {1, 0}) {
     std::vector<Pt> pts;
     for (const Pt& p : input) {
         if (pts.empty() || !samePoint(pts.back(), p)) pts.push_back(p);
     }
     size_t n = pts.size();
+    if (n == 1 && input.size() > 1) {
+        const Pt p = pts.front();
+        if (cap == LineCap::Round) {
+            addCircle(out, p, hw, tolerance);
+        } else if (cap == LineCap::Square) {
+            const Pt d{direction.x * hw, direction.y * hw};
+            addPolygon(out, {{p.x - d.x - d.y, p.y - d.y + d.x}, {p.x + d.x - d.y, p.y + d.y + d.x},
+                             {p.x + d.x + d.y, p.y + d.y - d.x}, {p.x - d.x + d.y, p.y - d.y - d.x}});
+        }
+    }
     if (n < 2) return;
     size_t segs = closed ? n : n - 1;
     std::vector<Pt> dirs(segs), normals(segs);
@@ -357,16 +377,36 @@ void strokePolyline(FlatPath& out, const std::vector<Pt>& input, bool closed, fl
     }
 }
 
+struct DashLine {
+    std::vector<Pt> pts;
+    Pt direction;  // of the segment it ends on, for a dash without length
+};
+
+/// More dashes than this in one line are not told apart: it is drawn solid
+constexpr float kMaxDashes = 200000;
+
 // Splits a polyline into the "on" parts of a dash pattern
 void dashPolyline(const std::vector<Pt>& pts, bool closed, const std::vector<float>& dash,
-                  float offset, std::vector<std::vector<Pt>>& outLines) {
+                  float offset, std::vector<DashLine>& outLines) {
     float total = 0;
     for (float d : dash) total += d;
-    if (total <= 0) return;
+    float length = 0;
+    for (size_t i = 0; i + (closed ? 0 : 1) < pts.size(); i++) {
+        const Pt a = pts[i], b = pts[(i + 1) % pts.size()];
+        length += std::hypot(b.x - a.x, b.y - a.y);
+    }
+    // (a pattern of zeros is a solid line too; so is one too long to add up)
+    if (!(total > 0) || !finite(total) || !(length / total * static_cast<float>(dash.size()) <= kMaxDashes)) {
+        std::vector<Pt> whole = pts;
+        if (closed) whole.push_back(pts.front());
+        outLines.push_back({std::move(whole), {1, 0}});
+        return;
+    }
     size_t idx = 0;
     float pos = std::fmod(offset, total);
     if (pos < 0) pos += total;
-    while (pos >= dash[idx]) {
+    // (a dash without length that starts right here is not skipped: it is a dot)
+    while (pos > dash[idx] || (pos == dash[idx] && pos > 0)) {
         pos -= dash[idx];
         idx = (idx + 1) % dash.size();
     }
@@ -379,12 +419,13 @@ void dashPolyline(const std::vector<Pt>& pts, bool closed, const std::vector<flo
     for (size_t i = 0; i < segs; i++) {
         Pt a = pts[i], b = pts[(i + 1) % n];
         float len = std::hypot(b.x - a.x, b.y - a.y), t = 0;
+        const Pt direction{(b.x - a.x) / len, (b.y - a.y) / len};
         while (len - t > remaining) {
             t += remaining;
             Pt p{a.x + (b.x - a.x) * t / len, a.y + (b.y - a.y) * t / len};
             if (on) {
                 current.push_back(p);
-                outLines.push_back(std::move(current));
+                outLines.push_back({std::move(current), direction});
                 current.clear();
             } else {
                 current.push_back(p);
@@ -396,7 +437,7 @@ void dashPolyline(const std::vector<Pt>& pts, bool closed, const std::vector<flo
         remaining -= len - t;
         if (on) current.push_back(b);
     }
-    if (on && current.size() > 1) outLines.push_back(std::move(current));
+    if (on && current.size() > 1) outLines.push_back({std::move(current), {1, 0}});
 }
 
 } // namespace
@@ -417,10 +458,10 @@ FlatPath strokeOutline(const FlatPath& path, float width, LineCap cap, LineJoin 
         if (pts.size() < 2) continue;
         if (closed && pts.size() < 3) closed = false;  // a closed line runs there and back
         if (!dash.empty()) {
-            std::vector<std::vector<Pt>> lines;
+            std::vector<DashLine> lines;
             dashPolyline(pts, closed, dash, dashOffset, lines);
             for (const auto& line : lines) {
-                strokePolyline(out, line, false, hw, cap, join, miterLimit, tolerance);
+                strokePolyline(out, line.pts, false, hw, cap, join, miterLimit, tolerance, line.direction);
             }
         } else {
             strokePolyline(out, pts, closed, hw, cap, join, miterLimit, tolerance);
@@ -504,7 +545,7 @@ Paint::Paint(const CanvasFillStyle& style, const CanvasMatrix& toUser, float glo
 }
 
 void Paint::gradientColor(float t, float out[4]) const {
-    t = std::clamp(t, 0.0f, 1.0f);
+    t = t > 0 ? std::min(t, 1.0f) : 0.0f;  // (NaN, from coordinates too large to square, is 0)
     const float* c = &lut_[static_cast<int>(t * (kLutSize - 1) + 0.5f) * 4];
     out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = c[3];
 }
@@ -570,6 +611,17 @@ void Paint::shade(int x, int y, float out[4]) const {
         out[0] = out[1] = out[2] = out[3] = 0;
         return;
     }
+    if (!p.smooth) {
+        // Nearest pixel (imageSmoothingEnabled = false)
+        int sx = static_cast<int>(std::floor(ix)), sy = static_cast<int>(std::floor(iy));
+        if (repX) { sx %= img.width; if (sx < 0) sx += img.width; }
+        else sx = std::clamp(sx, 0, img.width - 1);
+        if (repY) { sy %= img.height; if (sy < 0) sy += img.height; }
+        else sy = std::clamp(sy, 0, img.height - 1);
+        const uint8_t* t = &img.pixels[(static_cast<size_t>(sy) * img.width + sx) * 4];
+        for (int k = 0; k < 4; k++) out[k] = t[k] / 255.0f * alpha_;
+        return;
+    }
     float fx = ix - 0.5f, fy = iy - 0.5f;
     int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
     float tx = fx - x0, ty = fy - y0;
@@ -630,6 +682,62 @@ float blendChannel(CompositeOp op, float cb, float cs) {
         default: return cs;
     }
 }
+
+// The non-separable blend modes (Compositing and Blending Level 1, 10.2)
+float lum(const float c[3]) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+float sat(const float c[3]) { return std::max({c[0], c[1], c[2]}) - std::min({c[0], c[1], c[2]}); }
+
+void setLum(float c[3], float l) {
+    float d = l - lum(c);
+    for (int k = 0; k < 3; k++) c[k] += d;
+    float ll = lum(c), n = std::min({c[0], c[1], c[2]}), x = std::max({c[0], c[1], c[2]});
+    if (n < 0 && ll - n > 1e-6f) {
+        for (int k = 0; k < 3; k++) c[k] = ll + (c[k] - ll) * ll / (ll - n);
+    }
+    if (x > 1 && x - ll > 1e-6f) {
+        for (int k = 0; k < 3; k++) c[k] = ll + (c[k] - ll) * (1 - ll) / (x - ll);
+    }
+}
+
+void setSat(float c[3], float s) {
+    int mx = 0, mn = 0;
+    for (int k = 1; k < 3; k++) {
+        if (c[k] > c[mx]) mx = k;
+        if (c[k] < c[mn]) mn = k;
+    }
+    if (mx == mn) {  // all equal: no saturation to keep
+        c[0] = c[1] = c[2] = 0;
+        return;
+    }
+    int mid = 3 - mx - mn;
+    float range = c[mx] - c[mn];
+    c[mid] = (c[mid] - c[mn]) * s / range;
+    c[mx] = s;
+    c[mn] = 0;
+}
+
+void blendNonSeparable(CompositeOp op, const float cb[3], const float cs[3], float out[3]) {
+    switch (op) {
+        case CompositeOp::Hue:
+            for (int k = 0; k < 3; k++) out[k] = cs[k];
+            setSat(out, sat(cb));
+            setLum(out, lum(cb));
+            break;
+        case CompositeOp::Saturation:
+            for (int k = 0; k < 3; k++) out[k] = cb[k];
+            setSat(out, sat(cs));
+            setLum(out, lum(cb));
+            break;
+        case CompositeOp::ColorOp:
+            for (int k = 0; k < 3; k++) out[k] = cs[k];
+            setLum(out, lum(cb));
+            break;
+        default:  // Luminosity
+            for (int k = 0; k < 3; k++) out[k] = cb[k];
+            setLum(out, lum(cs));
+            break;
+    }
+}
 } // namespace
 
 void compositePixel(uint8_t* dst, const float src[4], float coverage, CompositeOp op) {
@@ -663,7 +771,19 @@ void compositePixel(uint8_t* dst, const float src[4], float coverage, CompositeO
             }
             r[3] = sa + da - sa * da;
             break;
-        default:  // non-separable modes are drawn as source-over
+        case CompositeOp::Hue: case CompositeOp::Saturation: case CompositeOp::ColorOp:
+        case CompositeOp::Luminosity: {
+            float cs[3], cb[3], b[3];
+            for (int k = 0; k < 3; k++) {
+                cs[k] = sa > 0 ? s[k] / sa : 0;
+                cb[k] = da > 0 ? d[k] / da : 0;
+            }
+            blendNonSeparable(op, cb, cs, b);
+            for (int k = 0; k < 3; k++) r[k] = s[k] * (1 - da) + d[k] * (1 - sa) + sa * da * b[k];
+            r[3] = sa + da - sa * da;
+            break;
+        }
+        default:
             porterDuff(1, 1 - sa);
             break;
     }
@@ -672,6 +792,301 @@ void compositePixel(uint8_t* dst, const float src[4], float coverage, CompositeO
     }
     // Premultiplied colour never exceeds alpha
     for (int k = 0; k < 3; k++) dst[k] = std::min(dst[k], dst[3]);
+}
+
+// ==================================================================
+// PNG
+// ==================================================================
+
+namespace {
+
+// Deflate bit stream: plain values go in least significant bit first,
+// Huffman codes most significant bit first (RFC 1951, 3.1.1)
+struct BitWriter {
+    std::vector<uint8_t>& out;
+    uint32_t acc = 0;
+    int count = 0;
+
+    void bits(uint32_t value, int n) {
+        acc |= value << count;
+        count += n;
+        while (count >= 8) {
+            out.push_back(static_cast<uint8_t>(acc & 0xFF));
+            acc >>= 8;
+            count -= 8;
+        }
+    }
+    void code(uint32_t value, int n) {
+        uint32_t reversed = 0;
+        for (int i = 0; i < n; i++) reversed |= ((value >> i) & 1u) << (n - 1 - i);
+        bits(reversed, n);
+    }
+    void flush() {
+        if (count > 0) out.push_back(static_cast<uint8_t>(acc & 0xFF));
+        acc = 0;
+        count = 0;
+    }
+};
+
+const uint16_t kLengthBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                                  35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+const uint8_t kLengthExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+                                  3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+const uint16_t kDistBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+                                1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+const uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+                                9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+// The fixed Huffman code of a literal or length symbol (RFC 1951, 3.2.6)
+void fixedSymbol(BitWriter& w, int symbol) {
+    if (symbol <= 143) w.code(0x30 + symbol, 8);
+    else if (symbol <= 255) w.code(0x190 + (symbol - 144), 9);
+    else if (symbol <= 279) w.code(symbol - 256, 7);
+    else w.code(0xC0 + (symbol - 280), 8);
+}
+
+// A zlib stream of `data`: one deflate block with the fixed Huffman codes
+// and greedy LZ77 matches found through a hash of three bytes
+void zlibCompress(const std::vector<uint8_t>& data, std::vector<uint8_t>& out) {
+    out.push_back(0x78);
+    out.push_back(0x01);
+    BitWriter w{out};
+    w.bits(1, 1);  // the last block
+    w.bits(1, 2);  // fixed Huffman codes
+    const size_t n = data.size();
+    constexpr int kHashBits = 15;
+    std::vector<uint32_t> head(size_t(1) << kHashBits, 0);  // position + 1 of the last such triple
+    auto hashAt = [&](size_t i) {
+        uint32_t v = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | data[i + 2];
+        return (v * 2654435761u) >> (32 - kHashBits);
+    };
+    size_t i = 0;
+    while (i < n) {
+        size_t bestLength = 0, bestDistance = 0;
+        if (i + 3 <= n) {
+            uint32_t h = hashAt(i);
+            size_t candidate = head[h];
+            head[h] = static_cast<uint32_t>(i + 1);
+            if (candidate > 0 && i - (candidate - 1) <= 32768) {
+                size_t from = candidate - 1;
+                size_t limit = std::min<size_t>(258, n - i), length = 0;
+                while (length < limit && data[from + length] == data[i + length]) length++;
+                if (length >= 3) {
+                    bestLength = length;
+                    bestDistance = i - from;
+                }
+            }
+        }
+        if (bestLength == 0) {
+            fixedSymbol(w, data[i]);
+            i++;
+            continue;
+        }
+        int lc = 28;
+        while (kLengthBase[lc] > bestLength) lc--;
+        fixedSymbol(w, 257 + lc);
+        if (kLengthExtra[lc]) w.bits(static_cast<uint32_t>(bestLength - kLengthBase[lc]), kLengthExtra[lc]);
+        int dc = 29;
+        while (kDistBase[dc] > bestDistance) dc--;
+        w.code(static_cast<uint32_t>(dc), 5);
+        if (kDistExtra[dc]) w.bits(static_cast<uint32_t>(bestDistance - kDistBase[dc]), kDistExtra[dc]);
+        // The positions a match covers are entered too, so later rows find them
+        for (size_t k = 1; k < bestLength && i + k + 3 <= n; k += 1) head[hashAt(i + k)] = static_cast<uint32_t>(i + k + 1);
+        i += bestLength;
+    }
+    fixedSymbol(w, 256);
+    w.flush();
+    uint32_t a = 1, b = 0;  // Adler-32 of the uncompressed bytes
+    for (uint8_t byte : data) {
+        a = (a + byte) % 65521;
+        b = (b + a) % 65521;
+    }
+    uint32_t adler = (b << 16) | a;
+    for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<uint8_t>(adler >> shift));
+}
+
+uint32_t crc32Of(const uint8_t* p, size_t n, uint32_t crc) {
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        ready = true;
+    }
+    for (size_t i = 0; i < n; i++) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    return crc;
+}
+
+void pngChunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& data) {
+    auto be32 = [&out](uint32_t v) {
+        for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<uint8_t>(v >> shift));
+    };
+    be32(static_cast<uint32_t>(data.size()));
+    uint32_t crc = crc32Of(reinterpret_cast<const uint8_t*>(type), 4, 0xFFFFFFFFu);
+    out.insert(out.end(), type, type + 4);
+    if (!data.empty()) {
+        crc = crc32Of(data.data(), data.size(), crc);
+        out.insert(out.end(), data.begin(), data.end());
+    }
+    be32(crc ^ 0xFFFFFFFFu);
+}
+
+} // namespace
+
+std::vector<uint8_t> encodePng(const uint8_t* rgba, int width, int height) {
+    std::vector<uint8_t> out;
+    if (!rgba || width <= 0 || height <= 0) return out;
+    static const uint8_t kSignature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    out.insert(out.end(), kSignature, kSignature + 8);
+    std::vector<uint8_t> header;
+    for (uint32_t v : {static_cast<uint32_t>(width), static_cast<uint32_t>(height)}) {
+        for (int shift = 24; shift >= 0; shift -= 8) header.push_back(static_cast<uint8_t>(v >> shift));
+    }
+    header.insert(header.end(), {8, 6, 0, 0, 0});  // 8 bits, RGBA, deflate, no filter method, no interlace
+    pngChunk(out, "IHDR", header);
+    // Each row: filter type 0 (None), then its pixels
+    const size_t stride = static_cast<size_t>(width) * 4;
+    std::vector<uint8_t> raw;
+    raw.reserve((stride + 1) * height);
+    for (int y = 0; y < height; y++) {
+        raw.push_back(0);
+        raw.insert(raw.end(), rgba + stride * y, rgba + stride * (y + 1));
+    }
+    std::vector<uint8_t> compressed;
+    zlibCompress(raw, compressed);
+    pngChunk(out, "IDAT", compressed);
+    pngChunk(out, "IEND", {});
+    return out;
+}
+
+// ==================================================================
+// Filters
+// ==================================================================
+
+bool parseFilter(const std::string& value, std::vector<FilterOp>& out,
+                 const std::function<bool(const std::string&, Color&)>& parseColor) {
+    out.clear();
+    std::string s;
+    for (char c : value) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    size_t a = s.find_first_not_of(" \t\n\r\f"), b = s.find_last_not_of(" \t\n\r\f");
+    if (a == std::string::npos) return false;
+    s = s.substr(a, b - a + 1);
+    if (s == "none") return true;
+    std::vector<FilterOp> ops;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) pos++;
+        if (pos >= s.size()) break;
+        size_t open = s.find('(', pos);
+        if (open == std::string::npos) return false;
+        std::string name = s.substr(pos, open - pos);
+        // The matching parenthesis (a drop-shadow colour may hold its own)
+        int depth = 0;
+        size_t close = open;
+        for (; close < s.size(); close++) {
+            if (s[close] == '(') depth++;
+            else if (s[close] == ')' && --depth == 0) break;
+        }
+        if (close >= s.size()) return false;
+        std::string arg = s.substr(open + 1, close - open - 1);
+        pos = close + 1;
+        size_t x = arg.find_first_not_of(" \t\n\r\f"), y = arg.find_last_not_of(" \t\n\r\f");
+        arg = x == std::string::npos ? std::string() : arg.substr(x, y - x + 1);
+
+        // A number with an optional unit; false when there is no number
+        auto number = [](const std::string& text, float& v, std::string& unit) {
+            char* end = nullptr;
+            v = std::strtof(text.c_str(), &end);
+            if (end == text.c_str() || !std::isfinite(v)) return false;
+            unit = end;
+            return true;
+        };
+        auto length = [&number](const std::string& text, float& px) {
+            std::string unit;
+            if (!number(text, px, unit)) return false;
+            if (unit == "px" || (unit.empty() && px == 0)) return true;
+            if (unit == "em" || unit == "rem") { px *= 16; return true; }
+            if (unit == "pt") { px *= 4.0f / 3.0f; return true; }
+            return false;
+        };
+        FilterOp op;
+        float v = 0;
+        std::string unit;
+        if (name == "blur") {
+            op.type = FilterOp::Type::Blur;
+            if (arg.empty()) v = 0;
+            else if (!length(arg, v) || v < 0) return false;
+            op.amount = v;
+        } else if (name == "hue-rotate") {
+            op.type = FilterOp::Type::HueRotate;
+            if (arg.empty()) v = 0;
+            else if (!number(arg, v, unit)) return false;
+            else if (unit == "deg" || (unit.empty() && v == 0)) {}
+            else if (unit == "rad") v *= 180.0f / kPi;
+            else if (unit == "turn") v *= 360.0f;
+            else if (unit == "grad") v *= 0.9f;
+            else return false;
+            op.amount = v;
+        } else if (name == "drop-shadow") {
+            op.type = FilterOp::Type::DropShadow;
+            // [<color>]? <dx> <dy> [<blur>]? [<color>]? : the tokens that are lengths, and the rest
+            std::vector<std::string> tokens;
+            std::string token;
+            int d = 0;
+            for (char c : arg) {
+                if (c == '(') d++;
+                if (c == ')') d--;
+                if (std::isspace(static_cast<unsigned char>(c)) && d == 0) {
+                    if (!token.empty()) tokens.push_back(token);
+                    token.clear();
+                } else {
+                    token.push_back(c);
+                }
+            }
+            if (!token.empty()) tokens.push_back(token);
+            std::vector<float> lengths;
+            std::string colour;
+            for (const std::string& t : tokens) {
+                float px;
+                if (length(t, px)) lengths.push_back(px);
+                else if (colour.empty()) colour = t;
+                else return false;
+            }
+            if (lengths.size() < 2 || lengths.size() > 3) return false;
+            op.dx = lengths[0];
+            op.dy = lengths[1];
+            op.amount = lengths.size() == 3 ? lengths[2] : 0;
+            if (op.amount < 0) return false;
+            if (!colour.empty() && (!parseColor || !parseColor(colour, op.color))) return false;
+        } else {
+            if (name == "brightness") op.type = FilterOp::Type::Brightness;
+            else if (name == "contrast") op.type = FilterOp::Type::Contrast;
+            else if (name == "grayscale") op.type = FilterOp::Type::Grayscale;
+            else if (name == "invert") op.type = FilterOp::Type::Invert;
+            else if (name == "opacity") op.type = FilterOp::Type::Opacity;
+            else if (name == "saturate") op.type = FilterOp::Type::Saturate;
+            else if (name == "sepia") op.type = FilterOp::Type::Sepia;
+            else return false;  // url() and anything unknown
+            if (arg.empty()) {
+                v = 1;
+            } else {
+                if (!number(arg, v, unit)) return false;
+                if (unit == "%") v /= 100.0f;
+                else if (!unit.empty()) return false;
+                if (v < 0) return false;
+            }
+            const bool capped = op.type == FilterOp::Type::Grayscale || op.type == FilterOp::Type::Invert ||
+                                op.type == FilterOp::Type::Opacity || op.type == FilterOp::Type::Sepia;
+            op.amount = capped ? std::min(v, 1.0f) : v;
+        }
+        ops.push_back(op);
+    }
+    if (ops.empty()) return false;
+    out = std::move(ops);
+    return true;
 }
 
 } // namespace Canvas2D

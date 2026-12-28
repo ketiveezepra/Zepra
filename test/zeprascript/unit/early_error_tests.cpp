@@ -158,11 +158,15 @@ TEST(EarlyErrors, StrictParametersFollowTheBodysDirective) {
 
 TEST(EarlyErrors, InvalidAssignmentTargets) {
     EXPECT_TRUE(Rejects("1 = 2;"));
-    EXPECT_TRUE(Rejects("f() = 1;"));
+    // Sloppy code throws a ReferenceError when it runs (Annex B); strict code is rejected
+    EXPECT_TRUE(Rejects("'use strict'; f() = 1;"));
+    EXPECT_TRUE(Accepts("f() = 1;"));
+    EXPECT_TRUE(Rejects("f() &&= 1;"));
+    EXPECT_TRUE(Rejects("[f()] = [1];"));
     EXPECT_TRUE(Rejects("(a + b) = 1;"));
     EXPECT_TRUE(Rejects("this = 1;"));
     EXPECT_TRUE(Rejects("++1;"));
-    EXPECT_TRUE(Rejects("f()++;"));
+    EXPECT_TRUE(Rejects("'use strict'; f()++;"));
     EXPECT_TRUE(Rejects("\"a\"--;"));
 }
 

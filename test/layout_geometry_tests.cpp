@@ -85,6 +85,11 @@ public:
     void scrollElementTo(const DOMElement* element, double x, double y) override {
         if (const LayoutBox* box = index.principalBox(element)) ZepraBrowser::scrollContainerTo(*box, (float)x, (float)y);
     }
+    std::vector<const DOMElement*> elementsAt(double x, double y) override { return index.elementsAt(page, (float)x, (float)y); }
+    std::vector<GeometryRect> textRects(const DOMNode* text, size_t start, size_t end) override {
+        return index.textRects(page, text, start, end);
+    }
+    TextPosition caretAt(double x, double y) override { return index.caretAt(page, (float)x, (float)y); }
 };
 
 const char* kPage = R"(<!DOCTYPE html><html><head></head><body>
@@ -155,6 +160,27 @@ struct Page {
 };
 
 }  // namespace
+
+// getBoundingClientRect under a parent's perspective is the bounds of what is
+// seen: a 100px square 50px nearer in a perspective of 100px is twice as large
+TEST(LayoutGeometryIndex, PerspectiveSizesTheRect) {
+    Page page;
+    LayoutBox& frame = *std::find_if(page.root.children.begin(), page.root.children.end(),
+                                     [&](const LayoutBox& b) { return b.domElement == page.byId("frame"); });
+    LayoutBox& inner = frame.children.front();
+    ElementGeometry flat = page.geometry.elementGeometry(page.byId("inner"));
+    ASSERT_EQ(flat.rects.size(), 1u);
+    frame.perspective = 100;
+    inner.transform = "translateZ(50px)";
+    page.geometry.reindex();
+    ElementGeometry g = page.geometry.elementGeometry(page.byId("inner"));
+    ASSERT_EQ(g.rects.size(), 1u);
+    EXPECT_NEAR(g.rects[0].width, 2 * flat.rects[0].width, 0.01);
+    EXPECT_NEAR(g.rects[0].height, 2 * flat.rects[0].height, 0.01);
+    // Away from the middle of the frame: 28 + 200, 140 + 100
+    EXPECT_NEAR(g.rects[0].x, 228 + 2 * (flat.rects[0].x - 228), 0.01);
+    EXPECT_NEAR(g.rects[0].y, 240 + 2 * (flat.rects[0].y - 240), 0.01);
+}
 
 // ---------------------------------------------------------------------------
 // Which boxes belong to an element, and where they are
@@ -751,6 +777,88 @@ TEST(LayoutGeometryIndex, TransformsMoveTheBoxesScriptsSee) {
               "128,300");
 }
 
+TEST(LayoutGeometryIndex, OffsetValuesAreOfTheBoxBeforeItsTransform) {
+    // CSSOM View §7: offsetWidth/Height/Top/Left are layout values; only
+    // getBoundingClientRect shows the transformed box (libraries divide one
+    // by the other to learn an element's scale)
+    Page page;
+    LayoutBox& frame = *std::next(page.root.children.begin());   // #frame: 400 x 200 at (8, 120), 5px border
+    const std::string before = page.eval(
+        "var f = document.getElementById('frame'), i = document.getElementById('inner');"
+        "[f.offsetWidth, f.offsetHeight, f.offsetLeft, f.offsetTop, i.offsetWidth, i.offsetLeft, i.offsetTop].join()");
+    EXPECT_EQ(before, "400,200,28,140,100,20,25");
+    frame.transform = "scale(0.5)";
+    page.geometry.reindex();
+    EXPECT_EQ(page.eval("[f.offsetWidth, f.offsetHeight, f.offsetLeft, f.offsetTop, i.offsetWidth, i.offsetLeft, i.offsetTop].join()"),
+              before);
+    EXPECT_EQ(page.eval("f.getBoundingClientRect().width + ',' + i.getBoundingClientRect().width"), "200,50");
+    ElementGeometry g = page.geometry.elementGeometry(page.byId("frame"));
+    ASSERT_EQ(g.layoutRects.size(), 1u);
+    EXPECT_DOUBLE_EQ(g.layoutRects[0].width, 400);
+    // No transform: the rects are the layout rects
+    EXPECT_TRUE(page.geometry.elementGeometry(page.byId("box")).layoutRects.empty());
+}
+
+TEST(LayoutGeometryIndex, FixedBoxesAreInTheViewportWhateverTheirAncestors) {
+    // position: fixed: the containing block is the viewport, so the box is
+    // where its own x/y say, not below the ancestor it is written in
+    Page page;
+    LayoutBox& frame = *std::next(page.root.children.begin());   // at (8, 120) in the body
+    LayoutBox& inner = frame.children.front();
+    inner.positionType = 3;
+    inner.x = 0; inner.y = 0;
+    addBox(inner, page.byId("hidden"), 5, 7, 10, 10);
+    page.geometry.reindex();
+    for (float scroll : {0.0f, 100.0f}) {
+        page.geometry.page.scrollY = scroll;
+        ElementGeometry bar = page.geometry.elementGeometry(page.byId("inner"));
+        ASSERT_EQ(bar.rects.size(), 1u);
+        EXPECT_DOUBLE_EQ(bar.rects[0].x, 0);
+        EXPECT_DOUBLE_EQ(bar.rects[0].y, 0) << "scrolled " << scroll;
+        // Its content is placed with it
+        ElementGeometry content = page.geometry.elementGeometry(page.byId("hidden"));
+        ASSERT_EQ(content.rects.size(), 1u);
+        EXPECT_DOUBLE_EQ(content.rects[0].x, 5);
+        EXPECT_DOUBLE_EQ(content.rects[0].y, 7) << "scrolled " << scroll;
+        // A fixed child of the body, and what scripts read
+        EXPECT_DOUBLE_EQ(page.geometry.elementGeometry(page.byId("fixed")).rects[0].x, 500);
+        EXPECT_DOUBLE_EQ(page.geometry.elementGeometry(page.byId("fixed")).rects[0].y, 0);
+        EXPECT_EQ(page.eval("var r = document.getElementById('inner').getBoundingClientRect();"
+                            "var f = document.getElementById('fixed');"
+                            "[r.left, r.top, f.getBoundingClientRect().top, f.offsetTop, f.offsetLeft].join()"),
+                  "0,0,0,0,500");
+    }
+    // The in-flow boxes around it still scroll
+    EXPECT_DOUBLE_EQ(page.geometry.elementGeometry(page.byId("frame")).rects[0].y, 20 + 120 - 100);
+}
+
+TEST(LayoutGeometryIndex, StickyBoxesAreWhereTheyArePainted) {
+    // position: sticky; top: 0 in #frame (200 tall, 5px border, at 140 in the
+    // viewport); the box is 40 tall, 30 below the frame's top
+    Page page;
+    LayoutBox& frame = *std::next(page.root.children.begin());
+    LayoutBox& inner = frame.children.front();
+    inner.positionType = 4;
+    inner.cssTop = ZepraBrowser::LayoutLength::px(0);
+    addBox(inner, page.byId("hidden"), 5, 7, 10, 10);
+    page.geometry.reindex();
+    auto top = [&](const char* id) { return page.geometry.elementGeometry(page.byId(id)).rects[0].y; };
+    // Not scrolled past: its place in the flow
+    EXPECT_DOUBLE_EQ(top("inner"), 170);
+    page.geometry.page.scrollY = 100;
+    EXPECT_DOUBLE_EQ(top("inner"), 70);
+    // Scrolled past: it stays at the top of the viewport, with its content
+    page.geometry.page.scrollY = 200;
+    EXPECT_DOUBLE_EQ(top("inner"), 0);
+    EXPECT_DOUBLE_EQ(top("hidden"), 7);
+    EXPECT_EQ(page.eval("document.getElementById('inner').getBoundingClientRect().top"), "0");
+    // It does not leave its parent's content box: the frame's content ends
+    // at 140 + 200 - 5 - 350 = -15, the box is 40 tall
+    page.geometry.page.scrollY = 350;
+    EXPECT_DOUBLE_EQ(top("inner"), -55);
+    EXPECT_DOUBLE_EQ(top("frame"), -210);
+}
+
 TEST(ScrollContainers, ADestroyedContainerGetsNoScrollEvent) {
     ScrollPage page;
     auto& offsets = ZepraBrowser::elementScrollOffsets();
@@ -814,4 +922,123 @@ TEST(ComputedStyleUsedSize, WidthAndHeightComeFromTheBox) {
     // A non-replaced inline box and an element without a box keep the computed value
     EXPECT_EQ(size("word"), "auto auto");
     EXPECT_EQ(size("hidden"), "50% auto");
+}
+
+// The tracks of a grid container are the laid-out ones (CSS Grid 1 §7.2.5)
+TEST(ComputedStyleUsedSize, GridTracks) {
+    Page page;
+    CSSEngine css;
+    css.initialize(page.doc.get());
+    css.addStyleSheet("#box { display: grid; grid-template-columns: [a] 100px [b c] 1fr [d]; grid-auto-rows: 20px }"
+                      "#hidden { display: none; grid-template-columns: 1fr 2fr }", StyleOrigin::Author);
+    page.script->setComputedStyleSource([&](DOMElement* element) {
+        css.computeStyles();
+        return css.getComputedStyle(element);
+    });
+    LayoutBox grid;
+    grid.type = LayoutType::Grid;
+    grid.cssWidth = ZepraBrowser::LayoutLength::px(300);
+    grid.gridTemplateColumns = "[a] 100px [b c] 1fr [d]";
+    grid.gridAutoRows = "20px";
+    for (int i = 0; i < 3; i++) {
+        grid.children.emplace_back();
+        grid.children.back().type = LayoutType::Block;
+    }
+    ZepraBrowser::layoutBlock(grid, 800, 0);
+    ASSERT_TRUE(grid.gridTracks);
+    const_cast<LayoutBox*>(page.geometry.index.principalBox(page.byId("box")))->gridTracks = grid.gridTracks;
+    EXPECT_EQ(page.eval("var cs = getComputedStyle(document.getElementById('box'));"
+                        "cs.gridTemplateColumns + '|' + cs.gridTemplateRows"),
+              "[a] 100px [b c] 200px [d]|20px 20px");
+    // Without a box it is as specified
+    EXPECT_EQ(page.eval("getComputedStyle(document.getElementById('hidden')).gridTemplateColumns"), "1fr 2fr");
+}
+
+// getComputedStyle gives percentages and auto margins in px (CSSOM §9), and
+// a shape inside an <svg> has the rectangle it is drawn in
+TEST(GeometryBindings, UsedMarginsAndShapes) {
+    std::string html = kPage;
+    html.insert(html.find("</body>"), "<svg id=\"s\" viewBox=\"0 0 100 50\"><g transform=\"translate(10 5)\">"
+                                      "<rect id=\"r\" width=\"20\" height=\"10\"/></g><defs><rect id=\"d\" width=\"9\" height=\"9\"/></defs></svg>");
+    Page page(html);
+    LayoutBox& svg = addBox(page.root, page.byId("s"), 100, 500, 200, 100);
+    svg.type = LayoutType::Block;
+    page.geometry.reindex();
+    CSSEngine css;
+    css.initialize(page.doc.get());
+    page.script->setComputedStyleSource([&](DOMElement* element) {
+        css.computeStyles();
+        return css.getComputedStyle(element);
+    });
+    page.eval("var b = document.getElementById('box'), cs = getComputedStyle(b);"
+              "document.documentElement.style.display = document.body.style.display = b.style.display = 'block';"
+              "document.body.style.padding = '8px'; b.style.margin = '10% auto 0'");
+    EXPECT_EQ(page.eval("[cs.marginTop, cs.marginLeft, cs.marginRight].join('|')"), "118.4px|442px|442px");
+    EXPECT_EQ(page.eval("b.style.marginRight = '84px'; cs.marginLeft"), "800px");
+    EXPECT_EQ(page.eval("b.style.cssFloat = 'left'; cs.marginLeft === '800px'"), "false");
+    // The 200 x 100 box at (20 + 100, 20 + 500), two px to a unit
+    EXPECT_EQ(page.eval("var r = document.getElementById('r').getBoundingClientRect(); [r.x, r.y, r.width, r.height].join()"),
+              "140,530,40,20");
+    EXPECT_EQ(page.eval("document.getElementById('d').getBoundingClientRect().width"), "0");
+}
+
+// offsetX and offsetY are from the padding edge of the target (CSSOM View §8),
+// also in an event a script makes
+TEST(MouseEvents, OffsetsAreFromTheTargetsPaddingEdge) {
+    Page page;
+    EXPECT_EQ(page.eval("var f = document.getElementById('frame'), r = f.getBoundingClientRect(), got = '';"
+                        "f.addEventListener('mousedown', function (e) { got = [e.offsetX, e.offsetY, e.clientX - r.left].join(); });"
+                        "f.dispatchEvent(new MouseEvent('mousedown', { clientX: r.left + 30, clientY: r.top + 25, offsetX: 3 })); got"),
+              "25,20,30");
+    // Without a target it is the position in the page
+    EXPECT_EQ(page.eval("typeof new MouseEvent('click', { clientX: 7 }).offsetX"), "number");
+    page.eval("var moves = []; document.addEventListener('mousemove', function (e) { moves.push(e.movementX + ':' + e.movementY); });");
+    page.script->domBindings()->fireMouseEvent(page.byId("box"), "mousemove", 40, 50);
+    page.script->domBindings()->fireMouseEvent(page.byId("box"), "mousemove", 45, 48);
+    EXPECT_EQ(page.eval("moves.join()"), "0:0,5:-2");
+}
+
+// ---------------------------------------------------------------------------
+// What is at a point, and where text is
+// ---------------------------------------------------------------------------
+
+TEST(LayoutGeometryBindings, ElementFromPointFindsTheTopmostElement) {
+    Page page;
+    const auto at = [&](const char* x, const char* y) {
+        return page.eval(std::string("var e = document.elementFromPoint(") + x + ", " + y + "); e && (e.id || e.localName)");
+    };
+    EXPECT_EQ(at("88", "45"), "word");     // origin 20 + 8 + 56, 20 + 8 + 12
+    EXPECT_EQ(at("300", "100"), "box");
+    EXPECT_EQ(at("60", "180"), "inner");
+    EXPECT_EQ(at("-1", "45"), "null");     // outside the viewport
+    EXPECT_EQ(at("88", "700"), "null");
+    EXPECT_EQ(page.eval("document.elementsFromPoint(88, 699).length > 0"), "true");
+    EXPECT_EQ(page.eval("document.elementsFromPoint(88, 45).map(function (e) { return e.id || e.localName; }).join()"),
+              "word,box,body,html");
+    EXPECT_EQ(page.eval("document.elementsFromPoint(-1, 0).length"), "0");
+    EXPECT_EQ(page.eval("try { document.elementFromPoint(NaN, 0); } catch (e) { e.name }"), "TypeError");
+    // Scrolled, another element is there
+    page.geometry.page.scrollY = 100;
+    EXPECT_EQ(at("60", "80"), "inner");
+}
+
+TEST(LayoutGeometryBindings, RangeRectsAreTheTexts) {
+    Page page;
+    const std::function<void(LayoutBox&)> mark = [&](LayoutBox& box) {
+        if (box.domElement == page.byId("word") && !box.text.empty()) box.textNode = page.byId("word")->firstChild();
+        for (LayoutBox& child : box.children) mark(child);
+    };
+    mark(page.root);
+    page.geometry.reindex();
+    // The text's rectangle, inside its line of 20px at (84, 40), not the box of #box
+    EXPECT_EQ(page.eval("var r = document.createRange(), t = document.getElementById('word').firstChild; r.selectNodeContents(t);"
+                        "var q = r.getBoundingClientRect(); [r.getClientRects().length, q.x, q.y >= 40 && q.bottom <= 60, q.width > 0 && q.width <= 50].join()"),
+              "1,84,true,true");
+    // Half of it is narrower and starts later; collapsed it has no width
+    EXPECT_EQ(page.eval("var w = q.width; r.setStart(t, 2); var h = r.getBoundingClientRect(); [h.x > 84, h.width < w, h.right <= 84 + w + 0.01].join()"),
+              "true,true,true");
+    EXPECT_EQ(page.eval("r.collapse(true); r.getBoundingClientRect().width"), "0");
+    // An element that is all in the range counts with its boxes
+    EXPECT_EQ(page.eval("r.selectNode(document.getElementById('inner')); q = r.getBoundingClientRect(); [q.x, q.y, q.width, q.height].join()"),
+              "53,170,100,40");
 }

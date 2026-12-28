@@ -8,6 +8,9 @@
 #include "box_shadow.h"
 
 #include "../css/css_computed_style.hpp"
+#include "border_raster.h"
+#include "gradient_raster.h"
+#include "layout_engine.h"
 
 #include <algorithm>
 #include <cctype>
@@ -46,17 +49,42 @@ std::vector<std::string> splitTop(const std::string& s, char sep) {
     return out;
 }
 
-bool parsePx(const std::string& t, float& px) {
+// A shadow length in px: any CSS length unit, or a math function of lengths
+// (Tailwind's ring is "0 0 0 calc(2px + var(--tw-ring-offset-width))").
+// Percentages are not lengths here.
+bool parsePx(const std::string& t, float& px, const Zepra::WebCore::CSSLengthContext& ctx) {
+    using Zepra::WebCore::CSSLength;
     if (t.empty()) return false;
-    char* end = nullptr;
-    float v = std::strtof(t.c_str(), &end);
-    if (end == t.c_str()) return false;
-    std::string unit(end);
-    for (char& c : unit) c = (char)std::tolower((unsigned char)c);
-    if (unit == "px" || (unit.empty() && v == 0)) px = v;
-    else if (unit == "em" || unit == "rem") px = v * 16;
-    else if (unit == "pt") px = v * 4.0f / 3.0f;
-    else return false;
+    CSSLength length;
+    if (Zepra::WebCore::isCSSMathFunction(t)) {
+        Zepra::WebCore::CSSMathValue math;
+        if (!Zepra::WebCore::evaluateCSSMath(t, ctx, math)) return false;
+        // calc(0) is a number; only zero is a length without a unit
+        if (math.isNumber) {
+            if (math.number != 0) return false;
+            px = 0;
+            return true;
+        }
+        length = math.length;
+    } else {
+        const unsigned char first = (unsigned char)t[0];
+        if (!std::isdigit(first) && first != '.' && first != '-' && first != '+') return false;
+        char* end = nullptr;
+        float v = std::strtof(t.c_str(), &end);
+        if (end == t.c_str()) return false;
+        if (*end == '\0') {
+            if (v != 0) return false;
+            px = 0;
+            return true;
+        }
+        length = CSSLength::parse(t, ctx);
+    }
+    if (length.isAuto() || length.unit == CSSLength::Unit::Percent || length.unit == CSSLength::Unit::Fr ||
+        length.math != 0)
+        return false;
+    float v = length.toPx(ctx.fontSize, ctx.rootFontSize, ctx.viewportWidth, ctx.viewportHeight, 0);
+    if (!std::isfinite(v)) return false;
+    px = v;
     return true;
 }
 
@@ -72,6 +100,21 @@ float coverage(float x, float y, float rx, float ry, float rw, float rh, float r
     float cx = std::clamp(x, rx + r, rx + rw - r), cy = std::clamp(y, ry + r, ry + rh - r);
     float d = std::hypot(x - cx, y - cy);
     return std::clamp(r - d + 0.5f, 0.0f, 1.0f);
+}
+
+// The same for corners of their own, elliptical ones too; `grow`: how far
+// the rectangle's edges are outside the ones the radii are of
+float cornersCoverage(float x, float y, float rx, float ry, float rw, float rh, const float radiusX[4],
+                      const float radiusY[4], const float grow[4], float scale) {
+    if (rw <= 0 || rh <= 0) return 0;
+    float across[4], down[4];
+    for (int i = 0; i < 4; i++) {
+        const bool square = radiusX[i] <= 0 || radiusY[i] <= 0;
+        across[i] = square ? 0 : std::max(0.0f, radiusX[i] + grow[i == 0 || i == 3 ? 3 : 1]) * scale;
+        down[i] = square ? 0 : std::max(0.0f, radiusY[i] + grow[i < 2 ? 0 : 2]) * scale;
+    }
+    fitCornerRadii(rw, rh, across, down);
+    return roundedRectCoverage(x - rx, y - ry, rw, rh, across, down);
 }
 
 // One box-blur pass of width 2*radius+1 along rows (or columns), the edges
@@ -113,8 +156,12 @@ void blurCoverage(std::vector<float>& coverage, int width, int height, float sig
     gaussian(coverage, width, height, sigma);
 }
 
-std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor) {
+std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor, float fontSize) {
     std::vector<BoxShadow> out;
+    Zepra::WebCore::CSSLengthContext ctx;
+    ctx.fontSize = fontSize > 0 ? fontSize : 16.0f;
+    ctx.viewportWidth = std::max(1.0f, layoutViewportWidth());
+    ctx.viewportHeight = std::max(1.0f, layoutViewportHeight());
     std::string v = trim(value);
     if (v.empty() || v == "none") return out;
     for (const std::string& layer : splitTop(v, ',')) {
@@ -129,7 +176,7 @@ std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t current
             for (char& c : t) c = (char)std::tolower((unsigned char)c);
             float px;
             if (t == "inset") s.inset = true;
-            else if (parsePx(t, px)) lengths.push_back(px);
+            else if (parsePx(t, px, ctx)) lengths.push_back(px);
             else if (t == "currentcolor") continue;
             else {
                 Zepra::WebCore::CSSColor c = Zepra::WebCore::CSSColor::parse(t);
@@ -145,6 +192,68 @@ std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t current
         out.push_back(s);
     }
     return out;
+}
+
+std::string boxShadowText(const std::vector<BoxShadow>& shadows) {
+    if (shadows.empty()) return "none";
+    std::string out;
+    for (const BoxShadow& s : shadows) {
+        char text[160];
+        if (s.a == 255) {
+            std::snprintf(text, sizeof text, "rgb(%d, %d, %d)", s.r, s.g, s.b);
+        } else {
+            // The fewest digits that name the stored alpha
+            char alpha[16];
+            for (int digits = 1; digits <= 3; digits++) {
+                std::snprintf(alpha, sizeof alpha, "%.*g", digits, s.a / 255.0);
+                if (std::fabs(std::atof(alpha) * 255.0 - s.a) < 1.0) break;
+            }
+            std::snprintf(text, sizeof text, "rgba(%d, %d, %d, %s)", s.r, s.g, s.b, alpha);
+        }
+        if (!out.empty()) out += ", ";
+        out += text;
+        std::snprintf(text, sizeof text, " %gpx %gpx %gpx %gpx", s.offsetX, s.offsetY, s.blur, s.spread);
+        out += text;
+        if (s.inset) out += " inset";
+    }
+    return out;
+}
+
+bool mixBoxShadows(std::vector<BoxShadow> from, std::vector<BoxShadow> to, double t, std::vector<BoxShadow>& out) {
+    auto pad = [](std::vector<BoxShadow>& list, const std::vector<BoxShadow>& other) {
+        for (size_t i = list.size(); i < other.size(); i++) {
+            BoxShadow none;
+            none.inset = other[i].inset;
+            none.a = 0;
+            list.push_back(none);
+        }
+    };
+    pad(from, to);
+    pad(to, from);
+    out.clear();
+    for (size_t i = 0; i < from.size(); i++) {
+        const BoxShadow &a = from[i], &b = to[i];
+        if (a.inset != b.inset) return false;
+        auto mix = [t](double x, double y) { return x + (y - x) * t; };
+        BoxShadow s;
+        s.inset = a.inset;
+        s.offsetX = (float)mix(a.offsetX, b.offsetX);
+        s.offsetY = (float)mix(a.offsetY, b.offsetY);
+        s.blur = (float)std::max(0.0, mix(a.blur, b.blur));
+        s.spread = (float)mix(a.spread, b.spread);
+        // Premultiplied, like any colour
+        const double alpha = std::clamp(mix(a.a, b.a), 0.0, 255.0);
+        auto channel = [&](uint8_t x, uint8_t y) {
+            if (alpha <= 0) return (uint8_t)0;
+            return (uint8_t)std::lround(std::clamp(mix(x * (double)a.a, y * (double)b.a) / alpha, 0.0, 255.0));
+        };
+        s.r = channel(a.r, b.r);
+        s.g = channel(a.g, b.g);
+        s.b = channel(a.b, b.b);
+        s.a = (uint8_t)std::lround(alpha);
+        out.push_back(s);
+    }
+    return true;
 }
 
 ShadowRect shadowRect(const ShadowBox& box, const BoxShadow& s) {
@@ -167,7 +276,11 @@ std::string shadowKey(const ShadowBox& box, const BoxShadow& s, int pixelWidth, 
                   pixelWidth, pixelHeight, box.width, box.height, box.borderTop, box.borderRight, box.borderBottom,
                   box.borderLeft, box.radius, s.inset ? 1 : 0, s.offsetX, s.offsetY, s.blur, s.spread, s.r, s.g,
                   s.b, s.a);
-    return key;
+    if (box.radiusX[0] < 0) return key;
+    char corners[160];
+    std::snprintf(corners, sizeof corners, "|%.2f,%.2f,%.2f,%.2f/%.2f,%.2f,%.2f,%.2f", box.radiusX[0], box.radiusX[1],
+                  box.radiusX[2], box.radiusX[3], box.radiusY[0], box.radiusY[1], box.radiusY[2], box.radiusY[3]);
+    return std::string(key) + corners;
 }
 
 bool rasterizeShadow(const ShadowBox& box, const BoxShadow& s, int pixelWidth, int pixelHeight,
@@ -198,10 +311,19 @@ bool rasterizeShadow(const ShadowBox& box, const BoxShadow& s, int pixelWidth, i
         sh = box.height + 2 * s.spread;
         sr = box.radius > 0 ? std::max(0.0f, box.radius + s.spread) : 0;
     }
+    const bool corners = box.radiusX[0] >= 0;
+    // The edges' distance outside the border box's: of the shadow's shape,
+    // of the padding box, and of the border box itself
+    const float shapeGrow[4] = {s.inset ? -box.borderTop - s.spread : s.spread, s.inset ? -box.borderRight - s.spread : s.spread,
+                                s.inset ? -box.borderBottom - s.spread : s.spread, s.inset ? -box.borderLeft - s.spread : s.spread};
+    const float paddingGrow[4] = {-box.borderTop, -box.borderRight, -box.borderBottom, -box.borderLeft};
+    const float noGrow[4] = {0, 0, 0, 0};
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) {
             float x = (i - margin + 0.5f) / scale, y = (j - margin + 0.5f) / scale;
-            float c = coverage(x * scale, y * scale, sx * scale, sy * scale, sw * scale, sh * scale, sr * scale);
+            float c = corners ? cornersCoverage(x * scale, y * scale, sx * scale, sy * scale, sw * scale, sh * scale,
+                                                box.radiusX, box.radiusY, shapeGrow, scale)
+                              : coverage(x * scale, y * scale, sx * scale, sy * scale, sw * scale, sh * scale, sr * scale);
             mask[(size_t)j * w + i] = s.inset ? 1 - c : c;
         }
     }
@@ -213,7 +335,16 @@ bool rasterizeShadow(const ShadowBox& box, const BoxShadow& s, int pixelWidth, i
         for (int i = 0; i < pixelWidth; i++) {
             float x = rect.x + (i + 0.5f) / scale, y = rect.y + (j + 0.5f) / scale;
             float a = mask[(size_t)(j + margin) * w + (i + margin)];
-            if (s.inset) {
+            if (corners) {
+                const float inner = s.inset
+                    ? cornersCoverage(x * scale, y * scale, box.borderLeft * scale, box.borderTop * scale,
+                                      (box.width - box.borderLeft - box.borderRight) * scale,
+                                      (box.height - box.borderTop - box.borderBottom) * scale, box.radiusX, box.radiusY,
+                                      paddingGrow, scale)
+                    : cornersCoverage(x * scale, y * scale, 0, 0, box.width * scale, box.height * scale, box.radiusX,
+                                      box.radiusY, noGrow, scale);
+                a *= s.inset ? inner : 1 - inner;
+            } else if (s.inset) {
                 // Only inside the padding box
                 a *= coverage(x * scale, y * scale, box.borderLeft * scale, box.borderTop * scale,
                               (box.width - box.borderLeft - box.borderRight) * scale,

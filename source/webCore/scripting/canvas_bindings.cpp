@@ -1,31 +1,24 @@
 // Copyright (c) 2026 KetiveeAI. All rights reserved.
 // Licensed under KPL-2.0. See LICENSE file for details.
 
-#include "scripting/canvas_bindings.hpp"
+#include "scripting/canvas_objects.hpp"
+#include "scripting/dom_bindings.hpp"
+#include "scripting/webgl_pixels.hpp"
 #include "browser/dom.hpp"
-#include "css/css_computed_style.hpp"
-#include "nxgfx/canvas2d/canvas_context.h"
-#include "nxgfx/webgl/webgl_context.h"
+#include "rendering/canvas_fonts.hpp"
 
 #include "builtins/typed_array.hpp"
-
+#include "runtime/async/promise.hpp"
 #include "runtime/execution/vm.hpp"
-#include "runtime/execution/js_error.hpp"
-#include "runtime/objects/function.hpp"
-#include "runtime/objects/object.hpp"
-#include "runtime/objects/value.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace Zepra::WebCore {
 
-using namespace Zepra::Runtime;
+using namespace CanvasObjects;
 using Args = std::vector<Value>;
 namespace NX = NXRender;
 
@@ -34,362 +27,56 @@ namespace {
 constexpr int kDefaultWidth = 300;
 constexpr int kDefaultHeight = 150;
 
-// JS objects that carry native data
-class CanvasGradientObject : public Object {
-public:
-    explicit CanvasGradientObject(NX::CanvasGradient g)
-        : gradient(std::make_shared<NX::CanvasGradient>(std::move(g))) {}
-    std::shared_ptr<NX::CanvasGradient> gradient;
-};
-
-class CanvasPatternObject : public Object {
-public:
-    explicit CanvasPatternObject(NX::CanvasPattern p) : pattern(std::move(p)) {}
-    NX::CanvasPattern pattern;
-};
-
-class Path2DObject : public Object {
-public:
-    Path2DObject() : path(std::make_shared<NX::Path2D>()) {}
-    std::shared_ptr<NX::Path2D> path;
-};
-
-// ------------------------------------------------------------------
-// Helpers
-// ------------------------------------------------------------------
-
-void defineHidden(Object* obj, const std::string& name, Value value) {
-    PropertyDescriptor desc;
-    desc.value = value;
-    desc.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
-    obj->defineProperty(name, desc);
-}
-
-void method(Object* obj, const char* name, size_t arity, NativeFn fn) {
-    defineHidden(obj, name, Value::object(retaining(createNativeFunction(name, std::move(fn), arity), obj)));
-}
-
-void accessor(Object* obj, const std::string& name, NativeFn getter, NativeFn setter) {
-    PropertyDescriptor desc;
-    desc.getter = Value::object(retaining(createNativeFunction("get " + name, std::move(getter), 0), obj));
-    if (setter) desc.setter = Value::object(retaining(createNativeFunction("set " + name, std::move(setter), 1), obj));
-    desc.attributes = PropertyAttribute::Configurable | PropertyAttribute::Enumerable;
-    obj->defineProperty(name, desc);
-}
-
-Value str(const std::string& s) { return Value::string(Zepra::Runtime::collectable(new String(s))); }
-
-void need(const Args& args, size_t n, const char* name) {
-    if (args.size() < n) {
-        throw JSError("TypeError", std::string("Failed to execute '") + name + "' on 'CanvasRenderingContext2D': " +
-                                       std::to_string(n) + " arguments required, but only " +
-                                       std::to_string(args.size()) + " present.");
-    }
-}
-
-float num(const Args& args, size_t i, float fallback = NAN) {
-    return i < args.size() ? static_cast<float>(args[i].toNumber()) : fallback;
-}
-
-template <typename T>
-T* objectAs(const Value& v) {
-    return v.isObject() ? dynamic_cast<T*>(v.asObject()) : nullptr;
-}
-
-// Length of an array or array-like object
-size_t lengthOf(Object* obj) {
-    if (obj->isArray()) return obj->length();
-    double n = obj->get("length").toNumber();
-    return n > 0 && std::isfinite(n) ? static_cast<size_t>(n) : 0;
-}
-
 std::string lowerAscii(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
-// rgb()/rgba()/hsl()/hsla() with comma or space syntax and an optional
-// alpha (number or percentage), rounded as browsers round it
-bool parseColorFunction(const std::string& s, NX::Color& out) {
-    size_t open = s.find('('), close = s.rfind(')');
-    if (open == std::string::npos || close == std::string::npos || close < open || close + 1 != s.size()) return false;
-    std::string name = s.substr(0, open);
-    bool hsl = name == "hsl" || name == "hsla";
-    if (!hsl && name != "rgb" && name != "rgba") return false;
-    std::string inner = s.substr(open + 1, close - open - 1);
-    for (char& c : inner) {
-        if (c == ',' || c == '/') c = ' ';
+std::string base64(const std::vector<uint8_t>& bytes) {
+    static const char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        const size_t left = bytes.size() - i;
+        const uint32_t v = uint32_t(bytes[i]) << 16 | (left > 1 ? uint32_t(bytes[i + 1]) << 8 : 0) | (left > 2 ? bytes[i + 2] : 0);
+        out += kDigits[v >> 18];
+        out += kDigits[(v >> 12) & 63];
+        out += left > 1 ? kDigits[(v >> 6) & 63] : '=';
+        out += left > 2 ? kDigits[v & 63] : '=';
     }
-    std::vector<std::pair<double, bool>> parts;  // value, is percentage
-    const char* p = inner.c_str();
-    while (*p) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-        char* end = nullptr;
-        double v = std::strtod(p, &end);
-        if (end == p) return false;
-        p = end;
-        bool percent = false;
-        if (*p == '%') { percent = true; p++; }
-        else if (hsl && parts.empty() && std::strncmp(p, "deg", 3) == 0) p += 3;
-        if (*p && *p != ' ') return false;
-        parts.push_back({v, percent});
-    }
-    if (parts.size() != 3 && parts.size() != 4) return false;
-    auto clamp01 = [](double v) { return std::clamp(v, 0.0, 1.0); };
-    double alpha = parts.size() == 4 ? clamp01(parts[3].second ? parts[3].first / 100 : parts[3].first) : 1.0;
-    double r, g, b;
-    if (!hsl) {
-        auto channel = [&](const std::pair<double, bool>& c) {
-            return clamp01(c.second ? c.first / 100 : c.first / 255);
-        };
-        r = channel(parts[0]); g = channel(parts[1]); b = channel(parts[2]);
-    } else {
-        double h = std::fmod(parts[0].first, 360.0);
-        if (h < 0) h += 360;
-        double sat = clamp01(parts[1].first / 100), light = clamp01(parts[2].first / 100);
-        auto f = [&](double n) {
-            double k = std::fmod(n + h / 30, 12.0);
-            double a = sat * std::min(light, 1 - light);
-            return light - a * std::max(-1.0, std::min({k - 3, 9 - k, 1.0}));
-        };
-        r = f(0); g = f(8); b = f(4);
-    }
-    auto byte = [](double v) { return static_cast<uint8_t>(std::lround(v * 255)); };
-    out = NX::Color(byte(r), byte(g), byte(b), byte(alpha));
-    return true;
+    return out;
 }
 
-// A CSS colour, or false when the string isn't one
-bool parseColor(const std::string& input, NX::Color& out) {
-    std::string s = lowerAscii(input);
-    s.erase(0, s.find_first_not_of(" \t\n\r\f"));
-    s.erase(s.find_last_not_of(" \t\n\r\f") + 1);
-    if (s.empty()) return false;
-    if (s == "transparent") {
-        out = NX::Color(0, 0, 0, 0);
-        return true;
-    }
-    if (s == "currentcolor") {
-        out = NX::Color(0, 0, 0);
-        return true;
-    }
-    if (s.rfind("rgb", 0) == 0 || s.rfind("hsl", 0) == 0) return parseColorFunction(s, out);
-    CSSColor c = CSSColor::parse(s);
-    // CSSColor::parse answers black for anything it doesn't know
-    bool isBlack = c.r == 0 && c.g == 0 && c.b == 0 && c.a == 255;
-    if (isBlack && s != "black" && s[0] != '#' && s.rfind("rgb", 0) != 0 && s.rfind("hsl", 0) != 0) return false;
-    if (s[0] == '#') {
-        size_t n = s.size() - 1;
-        if ((n != 3 && n != 4 && n != 6 && n != 8) ||
-            s.find_first_not_of("0123456789abcdef", 1) != std::string::npos) return false;
-    }
-    out = NX::Color(c.r, c.g, c.b, c.a);
-    return true;
+/// The <canvas> element a script object wraps, or null
+DOMElement* canvasElementOf(const Object* object) {
+    DOMNode* node = DOMBindings::nodeOf(object);
+    if (!node || node->nodeType() != NodeType::Element) return nullptr;
+    auto* element = static_cast<DOMElement*>(node);
+    return lowerAscii(element->tagName()) == "canvas" ? element : nullptr;
 }
 
-// The canvas spec's serialization: #rrggbb when opaque, else rgba(r, g, b, a)
-std::string serializeColor(const NX::Color& c) {
-    char buf[64];
-    if (c.a == 255) {
-        std::snprintf(buf, sizeof buf, "#%02x%02x%02x", c.r, c.g, c.b);
-        return buf;
+DOMElement& thisCanvas(const FunctionCallInfo& info) {
+    DOMElement* canvas = info.thisValue().isObject() ? canvasElementOf(info.thisValue().asObject()) : nullptr;
+    if (!canvas) throw JSError("TypeError", "Illegal invocation");
+    return *canvas;
+}
+
+/// toBlob()'s and convertToBlob()'s quality: 0.92 unless it is a number from 0 to 1
+double qualityOf(const Value& v) {
+    const double q = v.isNumber() ? v.toNumber() : NAN;
+    return q >= 0 && q <= 1 ? q : 0.92;
+}
+
+/// The image as a file of the type asked for. JPEG and PNG are written; any
+/// other type gives a PNG, as the standard says, and `type` says so.
+std::vector<uint8_t> encodeImage(const ImagePixels& image, std::string& type, double quality) {
+    type = lowerAscii(type);
+    if (type == "image/jpeg") {
+        std::vector<uint8_t> file = NX::Canvas2D::encodeJpeg(image.rgba.data(), image.width, image.height, quality);
+        if (!file.empty()) return file;
     }
-    // Shortest alpha that reads back as the same byte
-    std::string alpha = "0";
-    for (int digits = 1; digits <= 4; digits++) {
-        char a[16];
-        std::snprintf(a, sizeof a, "%.*f", digits, c.a / 255.0);
-        if (static_cast<int>(std::lround(std::atof(a) * 255)) == c.a || digits == 4) {
-            alpha = a;
-            while (alpha.size() > 1 && alpha.back() == '0') alpha.pop_back();
-            if (alpha.back() == '.') alpha.pop_back();
-            break;
-        }
-    }
-    std::snprintf(buf, sizeof buf, "rgba(%d, %d, %d, %s)", c.r, c.g, c.b, alpha.c_str());
-    return buf;
-}
-
-struct Named { const char* name; int value; };
-
-const Named kCompositeOps[] = {
-    {"source-over", int(NX::CompositeOp::SourceOver)}, {"source-in", int(NX::CompositeOp::SourceIn)},
-    {"source-out", int(NX::CompositeOp::SourceOut)}, {"source-atop", int(NX::CompositeOp::SourceAtop)},
-    {"destination-over", int(NX::CompositeOp::DestinationOver)}, {"destination-in", int(NX::CompositeOp::DestinationIn)},
-    {"destination-out", int(NX::CompositeOp::DestinationOut)}, {"destination-atop", int(NX::CompositeOp::DestinationAtop)},
-    {"lighter", int(NX::CompositeOp::Lighter)}, {"copy", int(NX::CompositeOp::Copy)}, {"xor", int(NX::CompositeOp::Xor)},
-    {"multiply", int(NX::CompositeOp::Multiply)}, {"screen", int(NX::CompositeOp::Screen)},
-    {"overlay", int(NX::CompositeOp::Overlay)}, {"darken", int(NX::CompositeOp::Darken)},
-    {"lighten", int(NX::CompositeOp::Lighten)}, {"color-dodge", int(NX::CompositeOp::ColorDodge)},
-    {"color-burn", int(NX::CompositeOp::ColorBurn)}, {"hard-light", int(NX::CompositeOp::HardLight)},
-    {"soft-light", int(NX::CompositeOp::SoftLight)}, {"difference", int(NX::CompositeOp::Difference)},
-    {"exclusion", int(NX::CompositeOp::Exclusion)}, {"hue", int(NX::CompositeOp::Hue)},
-    {"saturation", int(NX::CompositeOp::Saturation)}, {"color", int(NX::CompositeOp::ColorOp)},
-    {"luminosity", int(NX::CompositeOp::Luminosity)},
-};
-const Named kLineCaps[] = {{"butt", int(NX::LineCap::Butt)}, {"round", int(NX::LineCap::Round)},
-                           {"square", int(NX::LineCap::Square)}};
-const Named kLineJoins[] = {{"miter", int(NX::LineJoin::Miter)}, {"round", int(NX::LineJoin::Round)},
-                            {"bevel", int(NX::LineJoin::Bevel)}};
-const Named kTextAligns[] = {{"start", int(NX::TextAlign2D::Start)}, {"end", int(NX::TextAlign2D::End)},
-                             {"left", int(NX::TextAlign2D::Left)}, {"right", int(NX::TextAlign2D::Right)},
-                             {"center", int(NX::TextAlign2D::Center)}};
-const Named kBaselines[] = {{"top", int(NX::TextBaseline::Top)}, {"hanging", int(NX::TextBaseline::Hanging)},
-                            {"middle", int(NX::TextBaseline::Middle)}, {"alphabetic", int(NX::TextBaseline::Alphabetic)},
-                            {"ideographic", int(NX::TextBaseline::Ideographic)}, {"bottom", int(NX::TextBaseline::Bottom)}};
-
-template <size_t N>
-bool lookup(const Named (&table)[N], const std::string& name, int& out) {
-    for (const auto& entry : table) {
-        if (name == entry.name) {
-            out = entry.value;
-            return true;
-        }
-    }
-    return false;
-}
-
-template <size_t N>
-const char* nameOf(const Named (&table)[N], int value) {
-    for (const auto& entry : table) {
-        if (entry.value == value) return entry.name;
-    }
-    return table[0].name;
-}
-
-NX::FillRule fillRule(const Value& v) {
-    return v.isString() && v.toString() == "evenodd" ? NX::FillRule::EvenOdd : NX::FillRule::NonZero;
-}
-
-// Path methods shared by the context and Path2D objects; target() returns
-// the native object they draw into
-template <typename Target>
-void definePathMethods(Object* obj, Target target) {
-    method(obj, "closePath", 0, [target](Context*, const Args&) -> Value {
-        target()->closePath();
-        return Value::undefined();
-    });
-    method(obj, "moveTo", 2, [target](Context*, const Args& a) -> Value {
-        need(a, 2, "moveTo");
-        target()->moveTo(num(a, 0), num(a, 1));
-        return Value::undefined();
-    });
-    method(obj, "lineTo", 2, [target](Context*, const Args& a) -> Value {
-        need(a, 2, "lineTo");
-        target()->lineTo(num(a, 0), num(a, 1));
-        return Value::undefined();
-    });
-    method(obj, "quadraticCurveTo", 4, [target](Context*, const Args& a) -> Value {
-        need(a, 4, "quadraticCurveTo");
-        target()->quadraticCurveTo(num(a, 0), num(a, 1), num(a, 2), num(a, 3));
-        return Value::undefined();
-    });
-    method(obj, "bezierCurveTo", 6, [target](Context*, const Args& a) -> Value {
-        need(a, 6, "bezierCurveTo");
-        target()->bezierCurveTo(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5));
-        return Value::undefined();
-    });
-    method(obj, "arcTo", 5, [target](Context*, const Args& a) -> Value {
-        need(a, 5, "arcTo");
-        if (num(a, 4) < 0) throw JSError("RangeError", "The radius provided (" + a[4].toString() + ") is negative.");
-        target()->arcTo(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4));
-        return Value::undefined();
-    });
-    method(obj, "arc", 5, [target](Context*, const Args& a) -> Value {
-        need(a, 5, "arc");
-        if (num(a, 2) < 0) throw JSError("RangeError", "The radius provided (" + a[2].toString() + ") is negative.");
-        target()->arc(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), a.size() > 5 && a[5].toBoolean());
-        return Value::undefined();
-    });
-    method(obj, "ellipse", 7, [target](Context*, const Args& a) -> Value {
-        need(a, 7, "ellipse");
-        if (num(a, 2) < 0 || num(a, 3) < 0) throw JSError("RangeError", "The radius provided is negative.");
-        target()->ellipse(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5), num(a, 6),
-                          a.size() > 7 && a[7].toBoolean());
-        return Value::undefined();
-    });
-    method(obj, "rect", 4, [target](Context*, const Args& a) -> Value {
-        need(a, 4, "rect");
-        target()->rect(num(a, 0), num(a, 1), num(a, 2), num(a, 3));
-        return Value::undefined();
-    });
-    method(obj, "roundRect", 4, [target](Context*, const Args& a) -> Value {
-        need(a, 4, "roundRect");
-        // radii: a number or a list of 1-4 numbers (top-left first, clockwise)
-        float r[4] = {0, 0, 0, 0};
-        std::vector<float> list;
-        if (a.size() > 4 && a[4].isObject()) {
-            Object* arr = a[4].asObject();
-            size_t n = lengthOf(arr);
-            for (size_t i = 0; i < n && i < 4; i++) list.push_back(static_cast<float>(arr->get(static_cast<uint32_t>(i)).toNumber()));
-        } else if (a.size() > 4 && !a[4].isUndefined()) {
-            list.push_back(num(a, 4));
-        }
-        if (list.size() == 1) r[0] = r[1] = r[2] = r[3] = list[0];
-        else if (list.size() == 2) { r[0] = r[2] = list[0]; r[1] = r[3] = list[1]; }
-        else if (list.size() == 3) { r[0] = list[0]; r[1] = r[3] = list[1]; r[2] = list[2]; }
-        else if (list.size() == 4) { r[0] = list[0]; r[1] = list[1]; r[2] = list[2]; r[3] = list[3]; }
-        for (float v : r) {
-            if (v < 0) throw JSError("RangeError", "A radius provided to roundRect is negative.");
-        }
-        target()->roundRect(num(a, 0), num(a, 1), num(a, 2), num(a, 3), r[0], r[1], r[2], r[3]);
-        return Value::undefined();
-    });
-}
-
-// ImageData as a plain object: width, height and data (an array of bytes)
-// ImageData: width, height and a Uint8ClampedArray of RGBA bytes
-Object* makeImageData(CanvasRegistry& registry, const NX::ImageData& d) {
-    auto* obj = new Object();
-    obj->set("width", Value::number(d.width));
-    obj->set("height", Value::number(d.height));
-    Builtins::TypedArrayObject* bytes = registry.newTypedArray(Builtins::TypedArrayType::Uint8Clamped, d.data.size());
-    if (!d.data.empty()) std::memcpy(bytes->data(), d.data.data(), d.data.size());
-    obj->set("data", Value::object(bytes));
-    return obj;
-}
-
-bool readImageData(const Value& v, NX::ImageData& out) {
-    if (!v.isObject()) return false;
-    Object* obj = v.asObject();
-    int w = static_cast<int>(obj->get("width").toNumber());
-    int h = static_cast<int>(obj->get("height").toNumber());
-    Value data = obj->get("data");
-    if (w <= 0 || h <= 0 || !data.isObject()) return false;
-    out = NX::ImageData(w, h);
-    Object* bytes = data.asObject();
-    size_t n = static_cast<size_t>(w) * h * 4;
-    if (auto* typed = dynamic_cast<Builtins::TypedArrayObject*>(bytes)) {
-        if (typed->type() == Builtins::TypedArrayType::Uint8Clamped || typed->type() == Builtins::TypedArrayType::Uint8) {
-            std::memcpy(out.data.data(), typed->data(), std::min(n, typed->byteLength()));
-            return true;
-        }
-    }
-    for (size_t i = 0; i < n; i++) {
-        double b = bytes->get(static_cast<uint32_t>(i)).toNumber();
-        out.data[i] = static_cast<uint8_t>(std::isnan(b) ? 0 : std::clamp(std::lround(b), 0L, 255L));
-    }
-    return true;
-}
-
-Object* makeGradient(NX::CanvasGradient g) {
-    auto* obj = new CanvasGradientObject(std::move(g));
-    auto gradient = obj->gradient;
-    method(obj, "addColorStop", 2, [gradient](Context*, const Args& a) -> Value {
-        if (a.size() < 2) throw JSError("TypeError", "Failed to execute 'addColorStop' on 'CanvasGradient': 2 arguments required.");
-        double offset = a[0].toNumber();
-        if (!(offset >= 0 && offset <= 1)) {
-            throw JSError("IndexSizeError", "The provided value (" + a[0].toString() + ") is outside the range (0.0, 1.0).");
-        }
-        NX::Color color;
-        if (!parseColor(a[1].toString(), color)) {
-            throw JSError("SyntaxError", "The value provided ('" + a[1].toString() + "') could not be parsed as a color.");
-        }
-        gradient->addColorStop(static_cast<float>(offset), color);
-        return Value::undefined();
-    });
-    return obj;
+    type = "image/png";
+    return NX::Canvas2D::encodePng(image.rgba.data(), image.width, image.height);
 }
 
 } // namespace
@@ -399,48 +86,286 @@ Object* makeGradient(NX::CanvasGradient g) {
 // ==================================================================
 
 CanvasRegistry::CanvasRegistry(VM* vm, Object* window) : vm_(vm) {
-    // Context objects live as long as the page: rooted in a global
-    root_ = new Object();
+    Zepra::Fonts::connectCanvasFonts();
+    // WebGL contexts live as long as the page: rooted in a global
+    root_ = kept_.keep(new Object());
     if (vm_) vm_->setGlobal("__zepraCanvases__", Value::object(root_));
-
-    // Interface objects with prototypes: polyfills patch
-    // Path2D.prototype.roundRect (Twitch read it from an undefined prototype)
-    auto* path2dProto = new Object();
-    root_->set("path2dPrototype", Value::object(path2dProto));   // Path2D's natives capture it
-    root_->set("path2dPrototype", Value::object(path2dProto));
-    context2dPrototype_ = new Object();
-    root_->set("context2dPrototype", Value::object(context2dPrototype_));
-
-    // new Path2D(), new Path2D(path), new Path2D(svgPathData)
-    auto* path2dCtor = createNativeFunction("Path2D", [path2dProto](Context*, const Args& a) -> Value {
-        auto* obj = new Path2DObject();
-        obj->setPrototype(path2dProto);
-        if (!a.empty()) {
-            if (auto* other = objectAs<Path2DObject>(a[0])) *obj->path = *other->path;
-            else if (a[0].isString()) *obj->path = NX::Path2D(a[0].toString());
-        }
-        auto path = obj->path;
-        definePathMethods(obj, [path] { return path.get(); });
-        method(obj, "addPath", 1, [path](Context*, const Args& args) -> Value {
-            if (auto* other = !args.empty() ? objectAs<Path2DObject>(args[0]) : nullptr) path->addPath(*other->path);
-            return Value::undefined();
-        });
-        return Value::object(obj);
-    }, 1);
-    path2dCtor->set("prototype", Value::object(path2dProto));
-    defineHidden(path2dProto, "constructor", Value::object(path2dCtor));
-    if (vm_) vm_->setGlobal("Path2D", Value::object(path2dCtor));
-    if (window) window->set("Path2D", Value::object(path2dCtor));
-
-    // CanvasRenderingContext2D: not constructible; for instanceof and patching
-    auto* context2dCtor = createNativeFunction("CanvasRenderingContext2D", [](Context*, const Args&) -> Value {
-        throw JSError("TypeError", "Illegal constructor");
-    }, 0);
-    context2dCtor->set("prototype", Value::object(context2dPrototype_));
-    defineHidden(context2dPrototype_, "constructor", Value::object(context2dCtor));
-    if (vm_) vm_->setGlobal("CanvasRenderingContext2D", Value::object(context2dCtor));
-    if (window) window->set("CanvasRenderingContext2D", Value::object(context2dCtor));
+    install2D(window);
+    installImages(window);
+    installOffscreen(window);
     installWebGL(window);
+}
+
+// ImageData: width, height and a Uint8ClampedArray of RGBA bytes
+Object* CanvasRegistry::makeImageData(const NX::ImageData& d) {
+    auto* obj = new Object();
+    obj->setPrototype(imageDataPrototype_);
+    obj->set("width", Value::number(d.width));
+    obj->set("height", Value::number(d.height));
+    Builtins::TypedArrayObject* bytes = newTypedArray(Builtins::TypedArrayType::Uint8Clamped, d.data.size());
+    if (!d.data.empty()) std::memcpy(bytes->data(), d.data.data(), d.data.size());
+    obj->set("data", Value::object(bytes));
+    return obj;
+}
+
+bool CanvasRegistry::isCanvas(Object* source, CanvasSurface*& surface, int& width, int& height) {
+    if (auto* offscreen = dynamic_cast<OffscreenCanvasObject*>(source)) {
+        surface = &offscreen->surface;
+        width = offscreen->width;
+        height = offscreen->height;
+        return true;
+    }
+    const DOMElement* element = canvasElementOf(source);
+    if (!element) return false;
+    surface = find(element);
+    width = attributeSize(element, "width");
+    height = attributeSize(element, "height");
+    return true;
+}
+
+// ==================================================================
+// Images
+// ==================================================================
+
+// An ImageBitmap, an ImageData, a canvas of this page, or an <img> through the page's image loader
+bool CanvasRegistry::pixelsOf(const Value& v, ImagePixels& out) {
+    if (!v.isObject()) return false;
+    Object* source = v.asObject();
+    if (auto* bitmap = objectAs<ImageBitmapObject>(v)) {
+        out = bitmap->pixels;
+        return true;
+    }
+    CanvasSurface* s = nullptr;
+    int canvasWidth = 0, canvasHeight = 0;
+    if (isCanvas(source, s, canvasWidth, canvasHeight)) {
+        if (s && s->webgl) {
+            NX::WebGLRenderingContext& gl = *s->webgl;
+            out.width = gl.drawingBufferWidth();
+            out.height = gl.drawingBufferHeight();
+            const size_t row = static_cast<size_t>(out.width) * 4;
+            out.rgba.assign(row * static_cast<size_t>(out.height), 0);
+            if (!gl.readPixels(0, 0, out.width, out.height, out.rgba.data())) return true;  // no GL: transparent
+            webglFlipRows(out.rgba, row, static_cast<uint32_t>(out.height));                // GL's first row is the bottom one
+            if (gl.attributes().alpha && gl.attributes().premultipliedAlpha) {
+                for (size_t i = 0; i < out.rgba.size(); i += 4) {
+                    const uint32_t a = out.rgba[i + 3];
+                    if (a == 0 || a == 255) continue;
+                    for (int c = 0; c < 3; ++c) out.rgba[i + c] = static_cast<uint8_t>(std::min(255u, (out.rgba[i + c] * 255u + a / 2) / a));
+                }
+            }
+            return true;
+        }
+        if (s && s->context2d) {
+            out.width = s->context2d->width();
+            out.height = s->context2d->height();
+            out.rgba.resize(static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 4);
+            if (!out.rgba.empty()) s->context2d->copyUnpremultiplied(out.rgba.data());
+            return true;
+        }
+        // A canvas that has no context yet is transparent
+        if (static_cast<size_t>(canvasWidth) * static_cast<size_t>(canvasHeight) > kMaxImagePixels) canvasWidth = canvasHeight = 0;
+        out.width = canvasWidth;
+        out.height = canvasHeight;
+        out.rgba.assign(static_cast<size_t>(out.width) * static_cast<size_t>(out.height) * 4, 0);
+        return true;
+    }
+    std::shared_ptr<const ImagePixels> image;
+    if (imageReader_ && imageReader_(source, image)) {
+        if (image) out = *image;
+        else out = {};
+        return true;
+    }
+    const double width = source->get("width").toNumber(), height = source->get("height").toNumber();
+    auto* data = objectAs<Builtins::TypedArrayObject>(source->get("data"));
+    if (!data || !(width >= 1 && width <= 32768) || !(height >= 1 && height <= 32768)) return false;
+    const size_t need = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+    if (data->bytesPerElement() != 1 || data->byteLength() < need) return false;
+    out.width = static_cast<int>(width);
+    out.height = static_cast<int>(height);
+    out.rgba.assign(data->data(), data->data() + need);
+    return true;
+}
+
+std::shared_ptr<NX::CanvasImage> CanvasRegistry::canvasImageOf(const Value& v) {
+    if (!v.isObject()) return nullptr;
+    // A 2D canvas has the pixels as they are wanted
+    CanvasSurface* s = nullptr;
+    int width = 0, height = 0;
+    const bool canvas = isCanvas(v.asObject(), s, width, height);
+    if (canvas && s && s->context2d) return s->context2d->snapshot();
+    auto* bitmap = objectAs<ImageBitmapObject>(v);
+    if (bitmap && bitmap->closed) throw JSError("InvalidStateError", "The image source is detached.");
+    if (bitmap && bitmap->drawn) return bitmap->drawn;
+    std::shared_ptr<const ImagePixels> source;
+    const bool loaded = !canvas && !bitmap && imageReader_ && imageReader_(v.asObject(), source);
+    if (loaded && source) {
+        auto drawn = drawnImages_.find(source.get());
+        if (drawn != drawnImages_.end() && drawn->second.source.lock() == source) return drawn->second.image;
+    }
+    if (!loaded) {
+        ImagePixels pixels;
+        if (canvas || bitmap) {
+            pixelsOf(v, pixels);
+        } else {
+            // A <video> or an SVG <image> is an image source without pixels here: it
+            // draws nothing. An ImageData is put, not drawn, and is none, like all else.
+            const DOMNode* node = DOMBindings::nodeOf(v.asObject());
+            const std::string tag = node && node->nodeType() == NodeType::Element ? lowerAscii(static_cast<const DOMElement*>(node)->tagName()) : "";
+            if (tag != "video" && tag != "image") return nullptr;
+        }
+        source = std::make_shared<const ImagePixels>(std::move(pixels));
+    }
+    auto image = std::make_shared<NX::CanvasImage>();
+    if (!source) return image;  // not loaded yet: draws nothing
+    image->width = source->width;
+    image->height = source->height;
+    image->pixels = source->rgba;
+    webglPremultiply(image->pixels, 0x1908, 0x1401);  // RGBA, UNSIGNED_BYTE
+    if (loaded) {
+        std::erase_if(drawnImages_, [](const auto& entry) { return entry.second.source.expired(); });
+        drawnImages_[source.get()] = {source, image};
+    }
+    if (bitmap) bitmap->drawn = image;
+    return image;
+}
+
+namespace {
+
+// createImageBitmap(source[, sx, sy, sw, sh][, options]): the bitmap, or a throw
+Object* makeImageBitmap(CanvasRegistry& registry, const Args& a, Object* prototype) {
+    need(a, 1, "createImageBitmap");
+    ImagePixels source;
+    if (!registry.pixelsOf(a[0], source)) {
+        // A Blob: a script object with its bytes (script_context.cpp)
+        auto* bytes = a[0].isObject() ? objectAs<Builtins::TypedArrayObject>(a[0].asObject()->get("__blobBytes")) : nullptr;
+        if (!bytes) {
+            throw JSError("TypeError", "Failed to execute 'createImageBitmap' on 'Window': The provided value is not of type "
+                                       "'(Blob or HTMLCanvasElement or HTMLImageElement or ImageBitmap or ImageData)'.");
+        }
+        auto decoded = decodeImage(bytes->byteLength() ? std::string(reinterpret_cast<const char*>(bytes->data()), bytes->byteLength()) : std::string());
+        if (!decoded) throw JSError("InvalidStateError", "The source image could not be decoded.");
+        source = *decoded;
+    }
+    if (source.width <= 0 || source.height <= 0) throw JSError("InvalidStateError", "The source image could not be decoded.");
+    const bool part = a.size() >= 5;
+    long long x = 0, y = 0, w = source.width, h = source.height;
+    if (part) {
+        x = sizeArgument(num(a, 1));
+        y = sizeArgument(num(a, 2));
+        w = sizeArgument(num(a, 3));
+        h = sizeArgument(num(a, 4));
+        if (w == 0 || h == 0) throw JSError("RangeError", "The crop rect width or height is 0.");
+        if (w < 0) { x += w; w = -w; }
+        if (h < 0) { y += h; h = -h; }
+        checkImageSize(static_cast<int>(std::min(w, 0x7FFFFFFFLL)), static_cast<int>(std::min(h, 0x7FFFFFFFLL)));
+    }
+    const size_t at = part ? 5 : 1;
+    Object* options = a.size() > at && a[at].isObject() ? a[at].asObject() : nullptr;
+    auto option = [options](const char* name) {
+        const Value v = options ? options->get(name) : Value::undefined();
+        return v.isUndefined() ? std::string() : v.toString();
+    };
+    long long outW = w, outH = h;
+    const Value resizeW = options ? options->get("resizeWidth") : Value::undefined();
+    const Value resizeH = options ? options->get("resizeHeight") : Value::undefined();
+    if (!resizeW.isUndefined()) outW = sizeArgument(resizeW.toNumber());
+    if (!resizeH.isUndefined()) outH = sizeArgument(resizeH.toNumber());
+    if (resizeW.isUndefined() && !resizeH.isUndefined()) outW = (w * outH + h - 1) / h;
+    if (resizeH.isUndefined() && !resizeW.isUndefined()) outH = (h * outW + w - 1) / w;
+    if (outW <= 0 || outH <= 0) throw JSError("InvalidStateError", "The resize width or height is 0.");
+    checkImageSize(static_cast<int>(std::min(outW, 0x7FFFFFFFLL)), static_cast<int>(std::min(outH, 0x7FFFFFFFLL)));
+    const bool flip = option("imageOrientation") == "flipY";
+
+    auto* out = new ImageBitmapObject();
+    out->setPrototype(prototype);
+    ImagePixels& p = out->pixels;
+    p.bitmap = true;
+    p.premultiply = option("premultiplyAlpha") != "none";
+    p.width = static_cast<int>(outW);
+    p.height = static_cast<int>(outH);
+    p.rgba.assign(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4, 0);
+    for (long long row = 0; row < outH; ++row) {
+        const long long fromY = y + (2 * row + 1) * h / (2 * outH);
+        if (fromY < 0 || fromY >= source.height) continue;  // outside the image: transparent
+        uint8_t* to = p.rgba.data() + static_cast<size_t>(flip ? outH - 1 - row : row) * static_cast<size_t>(outW) * 4;
+        for (long long column = 0; column < outW; ++column, to += 4) {
+            const long long fromX = outW == w ? x + column : x + (2 * column + 1) * w / (2 * outW);
+            if (fromX < 0 || fromX >= source.width) continue;
+            std::memcpy(to, source.rgba.data() + (static_cast<size_t>(fromY) * static_cast<size_t>(source.width) + static_cast<size_t>(fromX)) * 4, 4);
+        }
+    }
+    out->countPixels();
+    return out;
+}
+
+} // namespace
+
+void CanvasRegistry::installImages(Object* window) {
+    // new ImageData(width, height), new ImageData(data, width[, height])
+    auto* imageData = createNativeFunction("ImageData", [this](Context*, const Args& a) -> Value {
+        if (a.size() < 2) throw JSError("TypeError", "Failed to construct 'ImageData': 2 arguments required, but only " + std::to_string(a.size()) + " present.");
+        if (!a[0].isObject()) {
+            const int w = sizeArgument(num(a, 0)), h = sizeArgument(num(a, 1));
+            if (w <= 0 || h <= 0) throw JSError("IndexSizeError", "Failed to construct 'ImageData': The source width or height is zero or not a number.");
+            checkImageSize(w, h);
+            return Value::object(makeImageData(NX::ImageData(w, h)));
+        }
+        auto* data = objectAs<Builtins::TypedArrayObject>(a[0]);
+        if (!data || data->type() != Builtins::TypedArrayType::Uint8Clamped) {
+            throw JSError("TypeError", "Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'.");
+        }
+        const size_t length = data->byteLength();
+        const int w = sizeArgument(num(a, 1));
+        if (length == 0 || length % 4) throw JSError("InvalidStateError", "Failed to construct 'ImageData': The input data length is not a multiple of 4.");
+        if (w <= 0 || (length / 4) % static_cast<size_t>(w)) {
+            throw JSError("IndexSizeError", "Failed to construct 'ImageData': The input data length is not a multiple of (4 * width).");
+        }
+        const size_t h = length / 4 / static_cast<size_t>(w);
+        if (a.size() > 2 && !a[2].isUndefined() && static_cast<double>(h) != std::trunc(a[2].toNumber())) {
+            throw JSError("IndexSizeError", "Failed to construct 'ImageData': The input data length is not equal to (4 * width * height).");
+        }
+        // It shares the array: writing to one is seen in the other
+        auto* obj = new Object();
+        obj->setPrototype(imageDataPrototype_);
+        obj->set("width", Value::number(w));
+        obj->set("height", Value::number(static_cast<double>(h)));
+        obj->set("data", a[0]);
+        return Value::object(obj);
+    }, 2);
+    imageDataPrototype_ = interfaceOf(window, "ImageData", imageData);
+    defineHidden(imageDataPrototype_, "colorSpace", str("srgb"));
+
+    imageBitmapPrototype_ = interfaceOf(window, "ImageBitmap", nullptr);
+    Object* bitmapProto = imageBitmapPrototype_;
+    for (const bool isWidth : {true, false}) {
+        PropertyDescriptor desc;
+        const std::string name = isWidth ? "width" : "height";
+        desc.getter = Value::object(new Function("get " + name, BuiltinFn([isWidth](const FunctionCallInfo& info) -> Value {
+            auto* bitmap = objectAs<ImageBitmapObject>(info.thisValue());
+            if (!bitmap) throw JSError("TypeError", "Illegal invocation");
+            return Value::number(isWidth ? bitmap->pixels.width : bitmap->pixels.height);
+        }), 0));
+        desc.attributes = PropertyAttribute::Configurable | PropertyAttribute::Enumerable;
+        bitmapProto->defineProperty(name, desc);
+    }
+    defineHidden(bitmapProto, "close", Value::object(new Function("close", BuiltinFn([](const FunctionCallInfo& info) -> Value {
+        auto* bitmap = objectAs<ImageBitmapObject>(info.thisValue());
+        if (!bitmap) throw JSError("TypeError", "Illegal invocation");
+        bitmap->pixels = {};
+        bitmap->drawn.reset();
+        bitmap->closed = true;
+        return Value::undefined();
+    }), 0)));
+    // What goes wrong rejects the promise, as with every function that returns one
+    auto* create = createNativeFunction("createImageBitmap", [this, bitmapProto](Context*, const Args& a) -> Value {
+        try {
+            return Value::object(Promise::resolved(Value::object(makeImageBitmap(*this, a, bitmapProto))));
+        } catch (const JSError& e) {
+            return Value::object(Promise::rejected(vm_ ? vm_->newError(e.type(), e.what()) : str(e.what())));
+        }
+    }, 1);
+    if (vm_) vm_->setGlobal("createImageBitmap", Value::object(create));
+    if (window) defineHidden(window, "createImageBitmap", Value::object(create));
 }
 
 CanvasSurface::CanvasSurface() = default;
@@ -458,10 +383,29 @@ Builtins::TypedArrayObject* CanvasRegistry::newTypedArray(Builtins::TypedArrayTy
 }
 
 CanvasRegistry::~CanvasRegistry() {
+    releaseTextures();
     if (!releaseTexture_) return;
     for (auto& entry : surfaces_) {
         if (entry.second->textureId) releaseTexture_(entry.second->textureId);
     }
+}
+
+void CanvasRegistry::forget(const DOMNode* canvas) {
+    auto it = surfaces_.find(canvas);
+    if (it == surfaces_.end()) return;
+    if (it->second->textureId) unusedTextures_.push_back(it->second->textureId);
+    // A WebGL context is rooted for the page's life and points into its surface,
+    // which stays, but not under the address of a node that may be made again
+    it->second->textureId = 0;
+    if (it->second->webgl) orphans_.push_back(std::move(it->second));
+    surfaces_.erase(it);
+}
+
+void CanvasRegistry::releaseTextures() {
+    if (releaseTexture_) {
+        for (uint32_t texture : unusedTextures_) releaseTexture_(texture);
+    }
+    unusedTextures_.clear();
 }
 
 int CanvasRegistry::attributeSize(const DOMElement* canvas, const char* name) {
@@ -482,536 +426,222 @@ int CanvasRegistry::attributeSize(const DOMElement* canvas, const char* name) {
     return static_cast<int>(n);
 }
 
-int CanvasRegistry::idFor(const DOMElement* canvas) {
-    for (const auto& [id, element] : elementsById_) {
-        if (element == canvas) return id;
-    }
-    int id = nextId_++;
-    elementsById_[id] = canvas;
-    return id;
-}
-
 CanvasSurface* CanvasRegistry::find(const DOMElement* canvas) {
     auto it = surfaces_.find(canvas);
     return it == surfaces_.end() ? nullptr : it->second.get();
 }
 
-CanvasSurface* CanvasRegistry::surfaceById(int id) {
-    auto it = elementsById_.find(id);
-    return it == elementsById_.end() ? nullptr : find(it->second);
-}
-
-CanvasSurface& CanvasRegistry::surfaceFor(DOMElement* canvas) {
-    auto& slot = surfaces_[canvas];
-    if (!slot) {
-        slot = std::make_unique<CanvasSurface>();
-        slot->id = idFor(canvas);
-    }
-    return *slot;
-}
-
 void CanvasRegistry::attributeChanged(DOMElement* canvas, const std::string& name) {
     if (name != "width" && name != "height") return;
-    if (CanvasSurface* s = find(canvas)) {
-        // Setting either dimension resets the bitmap and the context state
-        if (s->webgl) {
-            s->webgl->resize(attributeSize(canvas, "width"), attributeSize(canvas, "height"));
-            return;
-        }
-        if (s->context2d) s->context2d->resize(attributeSize(canvas, "width"), attributeSize(canvas, "height"));
-        if (s->jsContext) {
-            defineHidden(s->jsContext, "__fillStyle", Value::undefined());
-            defineHidden(s->jsContext, "__strokeStyle", Value::undefined());
-            defineHidden(s->jsContext, "__styleStack", Value::object(new Array()));
-        }
-    }
+    // Setting either dimension resets the bitmap and the context state
+    if (CanvasSurface* s = find(canvas)) resized(*s, attributeSize(canvas, "width"), attributeSize(canvas, "height"));
 }
 
-void CanvasRegistry::decorate(Object* wrapper, DOMElement* canvas) {
-    if (!wrapper || !canvas) return;
-    defineHidden(wrapper, "__canvasId", Value::number(idFor(canvas)));
+void CanvasRegistry::resized(CanvasSurface& surface, int width, int height) {
+    if (surface.webgl) surface.webgl->resize(width, height);
+    if (surface.context2d) surface.context2d->resize(width, height);
+    if (auto* context = dynamic_cast<Context2DObject*>(surface.jsContext)) context->resetState();
+}
+
+// ==================================================================
+// HTMLCanvasElement
+// ==================================================================
+
+void CanvasRegistry::installElement(Object* proto) {
     for (const char* dim : {"width", "height"}) {
-        std::string name = dim;
-        accessor(wrapper, name,
-            [canvas, name](Context*, const Args&) -> Value {
-                return Value::number(attributeSize(canvas, name.c_str()));
-            },
-            [this, canvas, name](Context*, const Args& a) -> Value {
-                double v = a.empty() ? 0 : a[0].toNumber();
-                long long n = std::isfinite(v) && v >= 0 && v <= 0x7fffffff ? static_cast<long long>(v) : 0;
-                canvas->setAttribute(name, std::to_string(n));
-                attributeChanged(canvas, name);
-                return Value::undefined();
-            });
+        const std::string name = dim;
+        PropertyDescriptor desc;
+        desc.accessor = true;
+        desc.getter = Value::object(new Function("get " + name, BuiltinFn([name](const FunctionCallInfo& info) -> Value {
+            return Value::number(attributeSize(&thisCanvas(info), name.c_str()));
+        }), 0));
+        desc.setter = Value::object(new Function("set " + name, BuiltinFn([this, name](const FunctionCallInfo& info) -> Value {
+            DOMElement& canvas = thisCanvas(info);
+            const double v = std::trunc(info.argument(0).toNumber());
+            // (a value out of range sets the default, as for every reflected unsigned long)
+            const long long n = v >= 0 && v <= 0x7fffffff ? static_cast<long long>(v)
+                              : std::isfinite(v) ? (name == "width" ? kDefaultWidth : kDefaultHeight) : 0;
+            canvas.setAttribute(name, std::to_string(n));
+            attributeChanged(&canvas, name);
+            return Value::undefined();
+        }), 1));
+        desc.attributes = PropertyAttribute::Configurable | PropertyAttribute::Enumerable;
+        proto->defineProperty(name, desc);
     }
-    method(wrapper, "getContext", 1, [this, canvas, wrapper](Context*, const Args& a) -> Value {
-        if (a.empty()) throw JSError("TypeError", "Failed to execute 'getContext' on 'HTMLCanvasElement': 1 argument required.");
-        std::string type = a[0].toString();
-        const bool webgl = type == "webgl" || type == "experimental-webgl";
-        if (type != "2d" && !webgl) return Value::null();  // webgl2, webgpu, bitmaprenderer: not supported
-        CanvasSurface& s = surfaceFor(canvas);
-        if (!s.jsContext) {
-            if (webgl) {
-                s.jsContext = createWebGLContext(s, wrapper, a.size() > 1 ? a[1] : Value::undefined());
-            } else {
-                s.context2d = std::make_unique<NX::CanvasRenderingContext2D>(
-                    attributeSize(canvas, "width"), attributeSize(canvas, "height"));
-                s.jsContext = createContext2D(s, wrapper);
-            }
-            root_->set("c" + std::to_string(s.id), Value::object(s.jsContext));
-        }
-        // A canvas keeps the kind of context it was first asked for
-        if (webgl != static_cast<bool>(s.webgl)) return Value::null();
-        return Value::object(s.jsContext);
+    auto define = [proto](const char* name, size_t arity, BuiltinFn fn) {
+        defineHidden(proto, name, Value::object(new Function(name, std::move(fn), arity)));
+    };
+    define("getContext", 1, [this](const FunctionCallInfo& info) -> Value {
+        DOMElement& canvas = thisCanvas(info);
+        need(info.arguments(), 1, "getContext' on 'HTMLCanvasElement");
+        auto& slot = surfaces_[&canvas];
+        if (!slot) slot = std::make_unique<CanvasSurface>();
+        CanvasSurface& s = *slot;
+        const bool first = !s.jsContext;
+        const Value context = contextOf(s, info.thisValue().asObject(), attributeSize(&canvas, "width"), attributeSize(&canvas, "height"),
+                                        info.argument(0).toString(), info.argument(1));
+        // The element keeps its context: a page may have no other reference to it
+        if (first && s.jsContext) DOMBindings::keepWithNode(info.thisValue().asObject(), s.jsContext);
+        return context;
     });
-    method(wrapper, "toDataURL", 0, [](Context*, const Args&) -> Value {
-        return str("data:,");  // encoding the bitmap is not supported yet
+    // (Every image a script can draw came with permission to read it, so no canvas is ever tainted)
+    define("toDataURL", 0, [this](const FunctionCallInfo& info) -> Value {
+        thisCanvas(info);
+        ImagePixels image;
+        if (!pixelsOf(info.thisValue(), image) || image.width <= 0 || image.height <= 0) return str("data:,");
+        std::string type = info.argument(0).isUndefined() ? "" : info.argument(0).toString();
+        const std::vector<uint8_t> file = encodeImage(image, type, qualityOf(info.argument(1)));
+        return str("data:" + type + ";base64," + base64(file));
+    });
+    define("toBlob", 1, [this](const FunctionCallInfo& info) -> Value {
+        thisCanvas(info);
+        const Value callback = info.argument(0);
+        if (!callback.isObject() || !callback.asObject()->isFunction()) {
+            throw JSError("TypeError", "Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'Function'.");
+        }
+        const Value blob = blobOf(info.thisValue(), info.argument(1), info.argument(2));
+        // The callback runs in a task of its own
+        const Value later = vm_ ? vm_->getGlobal("setTimeout") : Value::undefined();
+        if (!later.isObject() || !later.asObject()->isFunction()) return Value::undefined();
+        auto* call = retaining(createNativeFunction("", [this, callback, blob](Context*, const Args&) -> Value {
+            return vm_->executeCallback(static_cast<Function*>(callback.asObject()), Value::undefined(), {blob});
+        }), callback, blob);
+        vm_->executeCallback(static_cast<Function*>(later.asObject()), Value::undefined(), {Value::object(call), Value::number(0)});
+        return Value::undefined();
     });
 }
 
+Value CanvasRegistry::blobOf(const Value& canvas, const Value& typeArgument, const Value& quality) {
+    ImagePixels image;
+    if (!vm_ || !pixelsOf(canvas, image) || image.width <= 0 || image.height <= 0) return Value::null();
+    std::string type = typeArgument.isUndefined() ? "" : typeArgument.toString();
+    const std::vector<uint8_t> file = encodeImage(image, type, qualityOf(quality));
+    const Value blob = vm_->getGlobal("Blob");
+    if (file.empty() || !blob.isObject() || !blob.asObject()->isFunction()) return Value::null();
+    auto* bytes = newTypedArray(Builtins::TypedArrayType::Uint8, file.size());
+    std::memcpy(bytes->data(), file.data(), file.size());
+    auto* options = new Object();
+    options->set("type", str(type));
+    return vm_->construct(static_cast<Function*>(blob.asObject()),
+                          {Value::object(new Array({Value::object(bytes)})), Value::object(options)});
+}
+
+Value CanvasRegistry::contextOf(CanvasSurface& surface, Object* canvas, int width, int height, const std::string& type,
+                                const Value& options) {
+    using Kind = CanvasSurface::Kind;
+    const Kind kind = type == "2d" ? Kind::TwoD
+                    : type == "webgl" || type == "experimental-webgl" ? Kind::WebGL
+                    : type == "webgl2" ? Kind::WebGL2
+                    : type == "bitmaprenderer" ? Kind::Bitmap : Kind::None;
+    if (kind == Kind::None) return Value::null();  // webgpu: not supported
+    // A canvas keeps the kind of context it was first asked for
+    if (surface.jsContext) return surface.kind == kind ? Value::object(surface.jsContext) : Value::null();
+    if (kind == Kind::TwoD) {
+        surface.jsContext = createContext2D(surface, canvas, width, height, options);
+    } else if (kind == Kind::Bitmap) {
+        auto* obj = new BitmapContextObject();
+        obj->setPrototype(bitmapContextPrototype_);
+        surface.context2d = std::make_shared<NX::CanvasRenderingContext2D>(width, height);
+        obj->ctx = surface.context2d;
+        obj->canvas = Value::object(canvas);
+        surface.jsContext = obj;
+    } else {
+        surface.jsContext = createWebGLContext(surface, canvas, width, height, options, kind == Kind::WebGL2 ? 2 : 1);
+        if (!surface.jsContext) return Value::null();  // this GL can't: the canvas stays free for another kind
+        // An element's context is rooted for the page's life; an OffscreenCanvas owns its own
+        if (!dynamic_cast<OffscreenCanvasObject*>(canvas)) kept_.keep(surface.jsContext);
+    }
+    surface.kind = kind;
+    return Value::object(surface.jsContext);
+}
+
 // ==================================================================
-// CanvasRenderingContext2D object
+// OffscreenCanvas and ImageBitmapRenderingContext
 // ==================================================================
 
-Object* CanvasRegistry::createContext2D(CanvasSurface& surface, Object* canvasWrapper) {
-    auto* obj = new Object();
-    obj->setPrototype(context2dPrototype_);
-    NX::CanvasRenderingContext2D* ctx = surface.context2d.get();
-    // The JS values of fillStyle/strokeStyle (strings or gradient/pattern
-    // objects) and their save() stack, kept on the object so the collector sees them
-    defineHidden(obj, "__fillStyle", Value::undefined());
-    defineHidden(obj, "__strokeStyle", Value::undefined());
-    defineHidden(obj, "__styleStack", Value::object(new Array()));
-    defineHidden(obj, "canvas", Value::object(canvasWrapper));
-
-    // Gradients stay live after assignment: copy their stops in before drawing
-    auto syncStyles = [obj, ctx] {
-        if (auto* g = objectAs<CanvasGradientObject>(obj->get("__fillStyle"))) ctx->setFillStyle(*g->gradient);
-        if (auto* g = objectAs<CanvasGradientObject>(obj->get("__strokeStyle"))) ctx->setStrokeStyle(*g->gradient);
+void CanvasRegistry::installOffscreen(Object* window) {
+    // new OffscreenCanvas(width, height)
+    auto dimension = [](const Value& v) {
+        const double d = std::trunc(v.toNumber());
+        if (!(d >= 0 && d <= 0x7fffffff)) throw JSError("TypeError", "Failed to construct 'OffscreenCanvas': Value is outside the 'unsigned long long' value range.");
+        return static_cast<int>(d);
     };
-    auto setStyle = [obj, ctx](const Value& v, bool fill) {
-        const char* slot = fill ? "__fillStyle" : "__strokeStyle";
-        if (auto* g = objectAs<CanvasGradientObject>(v)) {
-            fill ? ctx->setFillStyle(*g->gradient) : ctx->setStrokeStyle(*g->gradient);
-            defineHidden(obj, slot, v);
-        } else if (auto* p = objectAs<CanvasPatternObject>(v)) {
-            fill ? ctx->setFillStyle(p->pattern) : ctx->setStrokeStyle(p->pattern);
-            defineHidden(obj, slot, v);
-        } else {
-            NX::Color color;
-            if (!parseColor(v.toString(), color)) return;  // invalid values are ignored
-            fill ? ctx->setFillStyle(color) : ctx->setStrokeStyle(color);
-            defineHidden(obj, slot, Value::undefined());
-        }
-    };
-    auto getStyle = [obj, ctx](bool fill) -> Value {
-        Value v = obj->get(fill ? "__fillStyle" : "__strokeStyle");
-        if (v.isObject()) return v;
-        const NX::CanvasFillStyle& s = fill ? ctx->fillStyle() : ctx->strokeStyle();
-        return str(serializeColor(s.color));
-    };
-
-    // --- State ---
-    method(obj, "save", 0, [obj, ctx](Context*, const Args&) -> Value {
-        ctx->save();
-        Value stack = obj->get("__styleStack");
-        if (auto* arr = objectAs<Array>(stack)) {
-            arr->push(obj->get("__fillStyle"));
-            arr->push(obj->get("__strokeStyle"));
-        }
-        return Value::undefined();
+    auto* offscreen = createNativeFunction("OffscreenCanvas", [this, dimension](Context*, const Args& a) -> Value {
+        need(a, 2, "OffscreenCanvas");
+        const int width = dimension(a[0]), height = dimension(a[1]);
+        auto* obj = new OffscreenCanvasObject();
+        obj->setPrototype(offscreenCanvasPrototype_);
+        obj->width = width;
+        obj->height = height;
+        return Value::object(obj);
+    }, 2);
+    offscreenCanvasPrototype_ = interfaceOf(window, "OffscreenCanvas", offscreen);
+    if (vm_) {
+        const Value target = vm_->getGlobal("EventTarget");
+        const Value proto = target.isObject() ? target.asObject()->get("prototype") : Value::undefined();
+        if (proto.isObject()) offscreenCanvasPrototype_->setPrototype(proto.asObject());
+    }
+    using Self = OffscreenCanvasObject;
+    Object* proto = offscreenCanvasPrototype_;
+    accessor<Self>(proto, "width", [](Self& self) { return Value::number(self.width); },
+                   [this, dimension](Self& self, const Value& v) {
+                       self.width = dimension(v);
+                       resized(self.surface, self.width, self.height);
+                   });
+    accessor<Self>(proto, "height", [](Self& self) { return Value::number(self.height); },
+                   [this, dimension](Self& self, const Value& v) {
+                       self.height = dimension(v);
+                       resized(self.surface, self.width, self.height);
+                   });
+    method<Self>(proto, "getContext", 1, [this](Self& self, const FunctionCallInfo& info) {
+        need(info.arguments(), 1, "getContext' on 'OffscreenCanvas");
+        const Value context = contextOf(self.surface, &self, self.width, self.height, info.argument(0).toString(), info.argument(1));
+        self.gcWrite(context);
+        return context;
     });
-    method(obj, "restore", 0, [obj, ctx](Context*, const Args&) -> Value {
-        ctx->restore();
-        if (auto* arr = objectAs<Array>(obj->get("__styleStack"))) {
-            if (arr->length() >= 2) {
-                Value stroke = arr->pop();
-                Value fill = arr->pop();
-                defineHidden(obj, "__strokeStyle", stroke);
-                defineHidden(obj, "__fillStyle", fill);
-            }
-        }
-        return Value::undefined();
+    method<Self>(proto, "transferToImageBitmap", 0, [this](Self& self, const FunctionCallInfo& info) {
+        if (!self.surface.jsContext) throw JSError("InvalidStateError", "Cannot transfer an ImageBitmap from an OffscreenCanvas with no context.");
+        auto* bitmap = new ImageBitmapObject();
+        bitmap->setPrototype(imageBitmapPrototype_);
+        pixelsOf(info.thisValue(), bitmap->pixels);
+        bitmap->pixels.bitmap = bitmap->pixels.premultiply = true;
+        bitmap->countPixels();
+        if (self.surface.context2d) self.surface.context2d->clearBitmap();
+        return Value::object(bitmap);
     });
-    method(obj, "reset", 0, [obj, ctx](Context*, const Args&) -> Value {
-        ctx->reset();
-        defineHidden(obj, "__fillStyle", Value::undefined());
-        defineHidden(obj, "__strokeStyle", Value::undefined());
-        defineHidden(obj, "__styleStack", Value::object(new Array()));
-        return Value::undefined();
-    });
-
-    // --- Transforms ---
-    method(obj, "scale", 2, [ctx](Context*, const Args& a) -> Value {
-        need(a, 2, "scale");
-        ctx->scale(num(a, 0), num(a, 1));
-        return Value::undefined();
-    });
-    method(obj, "rotate", 1, [ctx](Context*, const Args& a) -> Value {
-        need(a, 1, "rotate");
-        ctx->rotate(num(a, 0));
-        return Value::undefined();
-    });
-    method(obj, "translate", 2, [ctx](Context*, const Args& a) -> Value {
-        need(a, 2, "translate");
-        ctx->translate(num(a, 0), num(a, 1));
-        return Value::undefined();
-    });
-    method(obj, "transform", 6, [ctx](Context*, const Args& a) -> Value {
-        need(a, 6, "transform");
-        ctx->transform(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5));
-        return Value::undefined();
-    });
-    method(obj, "setTransform", 6, [ctx](Context*, const Args& a) -> Value {
-        if (a.empty() || a[0].isUndefined()) {
-            ctx->resetTransform();
-        } else if (a[0].isObject()) {
-            // A DOMMatrix-like object: a..f
-            Object* m = a[0].asObject();
-            auto field = [m](const char* k, float fallback) {
-                Value v = m->get(k);
-                return v.isUndefined() ? fallback : static_cast<float>(v.toNumber());
-            };
-            ctx->setTransform(field("a", 1), field("b", 0), field("c", 0), field("d", 1), field("e", 0), field("f", 0));
-        } else {
-            need(a, 6, "setTransform");
-            ctx->setTransform(num(a, 0), num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5));
-        }
-        return Value::undefined();
-    });
-    method(obj, "resetTransform", 0, [ctx](Context*, const Args&) -> Value {
-        ctx->resetTransform();
-        return Value::undefined();
-    });
-    method(obj, "getTransform", 0, [ctx](Context*, const Args&) -> Value {
-        const NX::CanvasMatrix& m = ctx->currentTransform();
-        auto* r = new Object();
-        const std::pair<const char*, float> fields[] = {
-            {"a", m.a}, {"b", m.b}, {"c", m.c}, {"d", m.d}, {"e", m.e}, {"f", m.f},
-            {"m11", m.a}, {"m12", m.b}, {"m21", m.c}, {"m22", m.d}, {"m41", m.e}, {"m42", m.f}};
-        for (const auto& [k, v] : fields) r->set(k, Value::number(v));
-        r->set("is2D", Value::boolean(true));
-        r->set("isIdentity", Value::boolean(m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 && m.e == 0 && m.f == 0));
-        return Value::object(r);
+    method<Self>(proto, "convertToBlob", 0, [this](Self&, const FunctionCallInfo& info) {
+        const Value options = info.argument(0);
+        const bool given = options.isObject();
+        const Value blob = blobOf(info.thisValue(), given ? options.asObject()->get("type") : Value::undefined(),
+                                  given ? options.asObject()->get("quality") : Value::undefined());
+        if (blob.isObject()) return Value::object(Promise::resolved(blob));
+        const char* why = "The size of the OffscreenCanvas is zero.";
+        return Value::object(Promise::rejected(vm_ ? vm_->newError("IndexSizeError", why) : str(why)));
     });
 
-    // --- Styles ---
-    accessor(obj, "fillStyle",
-        [getStyle](Context*, const Args&) -> Value { return getStyle(true); },
-        [setStyle](Context*, const Args& a) -> Value {
-            if (!a.empty()) setStyle(a[0], true);
-            return Value::undefined();
-        });
-    accessor(obj, "strokeStyle",
-        [getStyle](Context*, const Args&) -> Value { return getStyle(false); },
-        [setStyle](Context*, const Args& a) -> Value {
-            if (!a.empty()) setStyle(a[0], false);
-            return Value::undefined();
-        });
-
-    auto numberProperty = [obj](const char* name, std::function<float()> get, std::function<void(float)> set) {
-        accessor(obj, name,
-            [get](Context*, const Args&) -> Value { return Value::number(get()); },
-            [set](Context*, const Args& a) -> Value {
-                if (!a.empty()) set(static_cast<float>(a[0].toNumber()));
+    bitmapContextPrototype_ = interfaceOf(window, "ImageBitmapRenderingContext", nullptr);
+    accessor<BitmapContextObject>(bitmapContextPrototype_, "canvas", [](BitmapContextObject& self) { return self.canvas; }, nullptr);
+    method<BitmapContextObject>(bitmapContextPrototype_, "transferFromImageBitmap", 1,
+        [this](BitmapContextObject& self, const FunctionCallInfo& info) {
+            CanvasSurface* surface = nullptr;
+            int width = 0, height = 0;
+            if (info.argument(0).isNull()) {
+                if (self.canvas.isObject()) isCanvas(self.canvas.asObject(), surface, width, height);
+                self.ctx->resize(width, height);
                 return Value::undefined();
-            });
-    };
-    numberProperty("lineWidth", [ctx] { return ctx->lineWidth(); }, [ctx](float v) { ctx->setLineWidth(v); });
-    numberProperty("miterLimit", [ctx] { return ctx->miterLimit(); }, [ctx](float v) { ctx->setMiterLimit(v); });
-    numberProperty("lineDashOffset", [ctx] { return ctx->lineDashOffset(); }, [ctx](float v) { ctx->setLineDashOffset(v); });
-    numberProperty("globalAlpha", [ctx] { return ctx->globalAlpha(); }, [ctx](float v) { ctx->setGlobalAlpha(v); });
-
-    // Shadows are accepted (and read back) but not drawn yet
-    auto shadow = std::make_shared<std::array<float, 3>>(std::array<float, 3>{0, 0, 0});
-    auto shadowColor = std::make_shared<NX::Color>(0, 0, 0, 0);
-    numberProperty("shadowBlur", [shadow] { return (*shadow)[0]; },
-                   [shadow, ctx](float v) { if (std::isfinite(v) && v >= 0) { (*shadow)[0] = v; ctx->setShadowBlur(v); } });
-    numberProperty("shadowOffsetX", [shadow] { return (*shadow)[1]; },
-                   [shadow, ctx](float v) { if (std::isfinite(v)) { (*shadow)[1] = v; ctx->setShadowOffsetX(v); } });
-    numberProperty("shadowOffsetY", [shadow] { return (*shadow)[2]; },
-                   [shadow, ctx](float v) { if (std::isfinite(v)) { (*shadow)[2] = v; ctx->setShadowOffsetY(v); } });
-    accessor(obj, "shadowColor",
-        [shadowColor](Context*, const Args&) -> Value { return str(serializeColor(*shadowColor)); },
-        [shadowColor, ctx](Context*, const Args& a) -> Value {
-            NX::Color c;
-            if (!a.empty() && parseColor(a[0].toString(), c)) {
-                *shadowColor = c;
-                ctx->setShadowColor(c);
             }
+            auto* bitmap = objectAs<ImageBitmapObject>(info.argument(0));
+            if (!bitmap) throw JSError("TypeError", "Failed to execute 'transferFromImageBitmap': parameter 1 is not of type 'ImageBitmap'.");
+            if (bitmap->closed) throw JSError("InvalidStateError", "The input ImageBitmap has been detached");
+            NX::ImageData data(bitmap->pixels.width, bitmap->pixels.height);
+            data.data = std::move(bitmap->pixels.rgba);
+            self.ctx->resize(data.width, data.height);
+            self.ctx->putImageData(data, 0, 0);
+            bitmap->pixels = {};
+            bitmap->drawn.reset();
+            bitmap->closed = true;
             return Value::undefined();
         });
-
-    auto enumProperty = [obj](const char* name, auto& table, std::function<int()> get, std::function<void(int)> set) {
-        accessor(obj, name,
-            [&table, get](Context*, const Args&) -> Value { return str(nameOf(table, get())); },
-            [&table, set](Context*, const Args& a) -> Value {
-                int v;
-                if (!a.empty() && a[0].isString() && lookup(table, a[0].toString(), v)) set(v);
-                return Value::undefined();
-            });
-    };
-    enumProperty("lineCap", kLineCaps, [ctx] { return int(ctx->lineCap()); },
-                 [ctx](int v) { ctx->setLineCap(NX::LineCap(v)); });
-    enumProperty("lineJoin", kLineJoins, [ctx] { return int(ctx->lineJoin()); },
-                 [ctx](int v) { ctx->setLineJoin(NX::LineJoin(v)); });
-    enumProperty("globalCompositeOperation", kCompositeOps, [ctx] { return int(ctx->globalCompositeOperation()); },
-                 [ctx](int v) { ctx->setGlobalCompositeOperation(NX::CompositeOp(v)); });
-    enumProperty("textAlign", kTextAligns, [ctx] { return int(ctx->textAlign()); },
-                 [ctx](int v) { ctx->setTextAlign(NX::TextAlign2D(v)); });
-    enumProperty("textBaseline", kBaselines, [ctx] { return int(ctx->textBaseline()); },
-                 [ctx](int v) { ctx->setTextBaseline(NX::TextBaseline(v)); });
-
-    accessor(obj, "font",
-        [ctx](Context*, const Args&) -> Value { return str(ctx->font()); },
-        [ctx](Context*, const Args& a) -> Value {
-            if (!a.empty()) ctx->setFont(a[0].toString());
-            return Value::undefined();
-        });
-    auto direction = std::make_shared<std::string>("inherit");
-    accessor(obj, "direction",
-        [direction](Context*, const Args&) -> Value { return str(*direction); },
-        [direction, ctx](Context*, const Args& a) -> Value {
-            std::string d = a.empty() ? "" : a[0].toString();
-            if (d == "ltr" || d == "rtl" || d == "inherit") {
-                *direction = d;
-                ctx->setDirection(d == "rtl" ? "rtl" : "ltr");
-            }
-            return Value::undefined();
-        });
-    auto smoothing = std::make_shared<bool>(true);
-    accessor(obj, "imageSmoothingEnabled",
-        [smoothing](Context*, const Args&) -> Value { return Value::boolean(*smoothing); },
-        [smoothing](Context*, const Args& a) -> Value {
-            if (!a.empty()) *smoothing = a[0].toBoolean();
-            return Value::undefined();
-        });
-    auto filter = std::make_shared<std::string>("none");
-    accessor(obj, "filter",
-        [filter](Context*, const Args&) -> Value { return str(*filter); },
-        [filter, ctx](Context*, const Args& a) -> Value {
-            if (!a.empty()) {
-                *filter = a[0].toString();
-                ctx->setFilter(*filter);
-            }
-            return Value::undefined();
-        });
-
-    method(obj, "setLineDash", 1, [ctx](Context*, const Args& a) -> Value {
-        need(a, 1, "setLineDash");
-        std::vector<float> segments;
-        if (a[0].isObject()) {
-            Object* arr = a[0].asObject();
-            size_t n = lengthOf(arr);
-            for (size_t i = 0; i < n && i < 1024; i++) {
-                segments.push_back(static_cast<float>(arr->get(static_cast<uint32_t>(i)).toNumber()));
-            }
-        }
-        ctx->setLineDash(segments);
-        return Value::undefined();
-    });
-    method(obj, "getLineDash", 0, [ctx](Context*, const Args&) -> Value {
-        std::vector<Value> out;
-        for (float v : ctx->getLineDash()) out.push_back(Value::number(v));
-        return Value::object(new Array(std::move(out)));
-    });
-
-    // --- Paths ---
-    method(obj, "beginPath", 0, [ctx](Context*, const Args&) -> Value {
-        ctx->beginPath();
-        return Value::undefined();
-    });
-    definePathMethods(obj, [ctx] { return ctx; });
-
-    method(obj, "fill", 0, [ctx, syncStyles](Context*, const Args& a) -> Value {
-        syncStyles();
-        if (auto* p = !a.empty() ? objectAs<Path2DObject>(a[0]) : nullptr) {
-            ctx->fill(*p->path, fillRule(a.size() > 1 ? a[1] : Value::undefined()));
-        } else {
-            ctx->fill(fillRule(a.empty() ? Value::undefined() : a[0]));
-        }
-        return Value::undefined();
-    });
-    method(obj, "stroke", 0, [ctx, syncStyles](Context*, const Args& a) -> Value {
-        syncStyles();
-        if (auto* p = !a.empty() ? objectAs<Path2DObject>(a[0]) : nullptr) ctx->stroke(*p->path);
-        else ctx->stroke();
-        return Value::undefined();
-    });
-    method(obj, "clip", 0, [ctx](Context*, const Args& a) -> Value {
-        if (auto* p = !a.empty() ? objectAs<Path2DObject>(a[0]) : nullptr) {
-            ctx->clip(*p->path, fillRule(a.size() > 1 ? a[1] : Value::undefined()));
-        } else {
-            ctx->clip(fillRule(a.empty() ? Value::undefined() : a[0]));
-        }
-        return Value::undefined();
-    });
-    method(obj, "isPointInPath", 2, [ctx](Context*, const Args& a) -> Value {
-        if (!a.empty() && objectAs<Path2DObject>(a[0])) return Value::boolean(false);  // Path2D form: not supported
-        need(a, 2, "isPointInPath");
-        return Value::boolean(ctx->isPointInPath(num(a, 0), num(a, 1), fillRule(a.size() > 2 ? a[2] : Value::undefined())));
-    });
-    method(obj, "isPointInStroke", 2, [ctx](Context*, const Args& a) -> Value {
-        if (!a.empty() && objectAs<Path2DObject>(a[0])) return Value::boolean(false);
-        need(a, 2, "isPointInStroke");
-        return Value::boolean(ctx->isPointInStroke(num(a, 0), num(a, 1)));
-    });
-
-    // --- Rectangles ---
-    method(obj, "clearRect", 4, [ctx](Context*, const Args& a) -> Value {
-        need(a, 4, "clearRect");
-        ctx->clearRect(num(a, 0), num(a, 1), num(a, 2), num(a, 3));
-        return Value::undefined();
-    });
-    method(obj, "fillRect", 4, [ctx, syncStyles](Context*, const Args& a) -> Value {
-        need(a, 4, "fillRect");
-        syncStyles();
-        ctx->fillRect(num(a, 0), num(a, 1), num(a, 2), num(a, 3));
-        return Value::undefined();
-    });
-    method(obj, "strokeRect", 4, [ctx, syncStyles](Context*, const Args& a) -> Value {
-        need(a, 4, "strokeRect");
-        syncStyles();
-        ctx->strokeRect(num(a, 0), num(a, 1), num(a, 2), num(a, 3));
-        return Value::undefined();
-    });
-
-    // --- Text ---
-    auto textMethod = [ctx, syncStyles](bool stroke) {
-        return [ctx, syncStyles, stroke](Context*, const Args& a) -> Value {
-            need(a, 3, stroke ? "strokeText" : "fillText");
-            float maxWidth = -1;
-            if (a.size() > 3 && !a[3].isUndefined()) {
-                maxWidth = num(a, 3);
-                if (!(maxWidth > 0)) return Value::undefined();  // NaN, 0 or negative draws nothing
-            }
-            syncStyles();
-            if (stroke) ctx->strokeText(a[0].toString(), num(a, 1), num(a, 2), maxWidth);
-            else ctx->fillText(a[0].toString(), num(a, 1), num(a, 2), maxWidth);
-            return Value::undefined();
-        };
-    };
-    method(obj, "fillText", 3, textMethod(false));
-    method(obj, "strokeText", 3, textMethod(true));
-    method(obj, "measureText", 1, [ctx](Context*, const Args& a) -> Value {
-        need(a, 1, "measureText");
-        NX::CanvasTextMetrics m = ctx->measureText(a[0].toString());
-        auto* r = new Object();
-        const std::pair<const char*, float> fields[] = {
-            {"width", m.width}, {"actualBoundingBoxLeft", m.actualBoundingBoxLeft},
-            {"actualBoundingBoxRight", m.actualBoundingBoxRight}, {"actualBoundingBoxAscent", m.actualBoundingBoxAscent},
-            {"actualBoundingBoxDescent", m.actualBoundingBoxDescent}, {"fontBoundingBoxAscent", m.fontBoundingBoxAscent},
-            {"fontBoundingBoxDescent", m.fontBoundingBoxDescent}, {"emHeightAscent", m.emHeightAscent},
-            {"emHeightDescent", m.emHeightDescent}, {"hangingBaseline", m.hangingBaseline},
-            {"alphabeticBaseline", m.alphabeticBaseline}, {"ideographicBaseline", m.ideographicBaseline}};
-        for (const auto& [k, v] : fields) r->set(k, Value::number(v));
-        return Value::object(r);
-    });
-
-    // --- Gradients and patterns ---
-    method(obj, "createLinearGradient", 4, [ctx](Context*, const Args& a) -> Value {
-        need(a, 4, "createLinearGradient");
-        return Value::object(makeGradient(ctx->createLinearGradient(num(a, 0), num(a, 1), num(a, 2), num(a, 3))));
-    });
-    method(obj, "createRadialGradient", 6, [ctx](Context*, const Args& a) -> Value {
-        need(a, 6, "createRadialGradient");
-        if (num(a, 2) < 0 || num(a, 5) < 0) throw JSError("IndexSizeError", "The radius provided is negative.");
-        return Value::object(makeGradient(ctx->createRadialGradient(num(a, 0), num(a, 1), num(a, 2),
-                                                                     num(a, 3), num(a, 4), num(a, 5))));
-    });
-    method(obj, "createConicGradient", 3, [ctx](Context*, const Args& a) -> Value {
-        need(a, 3, "createConicGradient");
-        return Value::object(makeGradient(ctx->createConicGradient(num(a, 0), num(a, 1), num(a, 2))));
-    });
-    // The pixels of a canvas wrapper passed as an image (null for anything else)
-    auto imageOf = [this](const Value& v) -> std::shared_ptr<NX::CanvasImage> {
-        if (!v.isObject()) return nullptr;
-        Value id = v.asObject()->get("__canvasId");
-        if (!id.isNumber()) return nullptr;
-        CanvasSurface* s = surfaceById(static_cast<int>(id.toNumber()));
-        if (s && s->context2d) return s->context2d->snapshot();
-        // A canvas that has no context yet is transparent
-        auto blank = std::make_shared<NX::CanvasImage>();
-        return blank;
-    };
-    method(obj, "createPattern", 2, [ctx, imageOf](Context*, const Args& a) -> Value {
-        need(a, 2, "createPattern");
-        auto image = imageOf(a[0]);
-        if (!image || image->width == 0 || image->height == 0) return Value::null();
-        std::string rep = a[1].isNull() || a[1].isUndefined() ? "" : a[1].toString();
-        NX::RepeatMode mode;
-        if (rep.empty() || rep == "repeat") mode = NX::RepeatMode::Repeat;
-        else if (rep == "repeat-x") mode = NX::RepeatMode::RepeatX;
-        else if (rep == "repeat-y") mode = NX::RepeatMode::RepeatY;
-        else if (rep == "no-repeat") mode = NX::RepeatMode::NoRepeat;
-        else throw JSError("SyntaxError", "The provided type ('" + rep + "') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.");
-        auto* p = new CanvasPatternObject(ctx->createPattern(image, mode));
-        auto* pattern = &p->pattern;
-        method(p, "setTransform", 0, [pattern](Context*, const Args& args) -> Value {
-            NX::CanvasMatrix m;
-            if (!args.empty() && args[0].isObject()) {
-                Object* o = args[0].asObject();
-                auto field = [o](const char* k, float fallback) {
-                    Value v = o->get(k);
-                    return v.isUndefined() ? fallback : static_cast<float>(v.toNumber());
-                };
-                m = {field("a", 1), field("b", 0), field("c", 0), field("d", 1), field("e", 0), field("f", 0)};
-            }
-            // The pattern maps user space to image pixels through the inverse
-            if (m.invertible()) pattern->transform = m.inverse();
-            return Value::undefined();
-        });
-        return Value::object(p);
-    });
-    method(obj, "drawImage", 3, [ctx, imageOf](Context*, const Args& a) -> Value {
-        need(a, 3, "drawImage");
-        auto image = imageOf(a[0]);
-        if (!image || image->width == 0 || image->height == 0) return Value::undefined();  // <img> etc.: not supported
-        if (a.size() >= 9) {
-            ctx->drawImage(*image, num(a, 1), num(a, 2), num(a, 3), num(a, 4), num(a, 5), num(a, 6), num(a, 7), num(a, 8));
-        } else if (a.size() >= 5) {
-            ctx->drawImage(*image, num(a, 1), num(a, 2), num(a, 3), num(a, 4));
-        } else {
-            ctx->drawImage(*image, num(a, 1), num(a, 2));
-        }
-        return Value::undefined();
-    });
-
-    // --- Pixels ---
-    method(obj, "createImageData", 1, [this, ctx](Context*, const Args& a) -> Value {
-        need(a, 1, "createImageData");
-        int w, h;
-        if (a[0].isObject()) {
-            w = static_cast<int>(a[0].asObject()->get("width").toNumber());
-            h = static_cast<int>(a[0].asObject()->get("height").toNumber());
-        } else {
-            need(a, 2, "createImageData");
-            w = static_cast<int>(std::fabs(num(a, 0)));
-            h = static_cast<int>(std::fabs(num(a, 1)));
-        }
-        if (w <= 0 || h <= 0) throw JSError("IndexSizeError", "The source width or height is 0.");
-        return Value::object(makeImageData(*this, ctx->createImageData(w, h)));
-    });
-    method(obj, "getImageData", 4, [this, ctx](Context*, const Args& a) -> Value {
-        need(a, 4, "getImageData");
-        int sw = static_cast<int>(num(a, 2)), sh = static_cast<int>(num(a, 3));
-        if (sw == 0 || sh == 0) throw JSError("IndexSizeError", "The source width or height is 0.");
-        return Value::object(makeImageData(*this, ctx->getImageData(static_cast<int>(num(a, 0)), static_cast<int>(num(a, 1)), sw, sh)));
-    });
-    method(obj, "putImageData", 3, [ctx](Context*, const Args& a) -> Value {
-        need(a, 3, "putImageData");
-        NX::ImageData data;
-        if (!readImageData(a[0], data)) throw JSError("TypeError", "Failed to execute 'putImageData': parameter 1 is not of type 'ImageData'.");
-        int dx = static_cast<int>(num(a, 1)), dy = static_cast<int>(num(a, 2));
-        if (a.size() >= 7) {
-            ctx->putImageData(data, dx, dy, static_cast<int>(num(a, 3)), static_cast<int>(num(a, 4)),
-                              static_cast<int>(num(a, 5)), static_cast<int>(num(a, 6)));
-        } else {
-            ctx->putImageData(data, dx, dy);
-        }
-        return Value::undefined();
-    });
-    return obj;
 }
 
 } // namespace Zepra::WebCore

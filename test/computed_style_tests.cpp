@@ -18,9 +18,12 @@
 #include "html/html_parser.hpp"
 #include "scripting/script_context.hpp"
 
+#include <algorithm>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
 int g_width = 1280;
@@ -127,7 +130,7 @@ TEST(ComputedStyle, CamelCaseAndCssNames) {
 TEST(ComputedStyle, LengthAndItemListTheResolvedProperties) {
     Page page(kPage);
     DOMElement* box = page.doc->getElementById("box");
-    auto expected = computedStyleProperties(*page.css->getComputedStyle(box));
+    auto expected = computedStyleProperties(*page.css->getComputedStyle(box), true);
     ASSERT_FALSE(expected.empty());
     page.eval("var cs = getComputedStyle(document.getElementById('box'))");
     EXPECT_EQ(page.eval("cs.length"), std::to_string(expected.size()));
@@ -242,7 +245,7 @@ TEST(ComputedStyle, PseudoElementsTakeTheirOwnRules) {
     EXPECT_EQ(page.eval("getComputedStyle(box, '::first-line').fontWeight"), "700");
     // The element's own style is untouched by the pseudo-element rules
     EXPECT_EQ(page.eval("var cs = getComputedStyle(box); [cs.color, cs.display, cs.content].join('|')"),
-              "rgb(1, 1, 1)|block|");
+              "rgb(1, 1, 1)|block|normal");
 }
 
 TEST(ComputedStyle, PseudoElementCascade) {
@@ -520,6 +523,11 @@ TEST(CssAnimations, EasingAndInterpolation) {
     EXPECT_DOUBLE_EQ(cssTimeMs("150ms"), 150);
     EXPECT_EQ(interpolateCssValue("width", "10px", "30px", 0.5), "20px");
     EXPECT_EQ(interpolateCssValue("transform", "translateX(0)", "translateX(200px)", 0.25), "translateX(50px)");
+    // A perspective comes from infinitely far away, not from 0px
+    EXPECT_EQ(interpolateCssValue("transform", "none", "perspective(500px) rotateY(20deg)", 0.5),
+              "perspective(1000px) rotatey(10deg)");
+    EXPECT_EQ(interpolateCssValue("transform", "perspective(500px) rotateX(0deg)", "perspective(500px) rotateX(40deg)", 0.5),
+              "perspective(500px) rotateX(20deg)");
     EXPECT_EQ(interpolateCssValue("transform", "none", "translate(10px, 20%) scale(3)", 0.5),
               "translate(5px, 10%) scale(2)");
     EXPECT_EQ(interpolateCssValue("color", "rgb(0, 0, 0)", "rgb(200, 100, 0)", 0.5), "rgba(100, 50, 0, 1)");
@@ -619,10 +627,262 @@ TEST(CssAnimations, TransitionsStartFromTheOldValue) {
         std::vector<std::string> events;
         for (const auto& e : controller.takeEvents())
             if (e.name == "opacity") events.push_back(e.type);
-        EXPECT_EQ(events, (std::vector<std::string>{"transitionrun", "transitionstart", "transitionrun",
-                                                    "transitionstart", "transitionend"}));
+        // (the reversal cancels the transition it interrupts, CSS Transitions 2 §6.1)
+        EXPECT_EQ(events, (std::vector<std::string>{"transitionrun", "transitionstart", "transitioncancel",
+                                                    "transitionrun", "transitionstart", "transitionend"}));
     }
     setCssAnimationsDriven(false);
+}
+
+// What getAnimations() gives for the engine's own animations, and what its
+// objects do to them
+TEST(CssAnimations, ScriptsReadAndControlThem) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kTransformPage);
+        CSSAnimationController controller;
+        double now = 0;
+        page.script->setCssAnimations(&controller, [&now] { return now; });
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        page.eval("document.getElementById('tr').className = 'on'");
+        page.css->computeStyles();
+        controller.update(page.doc.get(), page.css->resolver(), now = 1000);
+        controller.tick(now = 1250);
+        // Transitions first, by property; then animations in tree order
+        EXPECT_EQ(page.eval("var all = document.getAnimations(), tr = document.getElementById('tr'), t = tr.getAnimations();"
+                            "all.map(function (a) { return a.transitionProperty || a.animationName; }).join()"),
+                  "background-color,opacity,slide,fade");
+        EXPECT_EQ(page.eval("[t.length, t[1] === all[1], t[1] instanceof CSSTransition, all[2] instanceof CSSAnimation, t[1] instanceof Animation,"
+                            " t[1].playState, t[1].currentTime, t[1].effect.target === tr, all[2].effect.getTiming().iterations].join()"),
+                  "2,true,true,true,true,running,250,true,2");
+        // Twice as fast from here: 250 + 2 * 125 ms of a second
+        page.eval("t[1].playbackRate = 2");
+        controller.tick(now = 1375);
+        EXPECT_EQ(page.eval("t[1].currentTime + '|' + getComputedStyle(tr).opacity"), "500|0.5");
+        // A script's pause outlives the next style pass
+        page.eval("all[3].pause()");
+        controller.update(page.doc.get(), page.css->resolver(), now = 1400);
+        controller.tick(now = 1900);
+        EXPECT_EQ(page.eval("all[3].playState + all[3].currentTime"), "paused1375");
+        // Its end is known after it left the engine
+        EXPECT_EQ(page.eval("t[1].playState + t[1].currentTime + tr.getAnimations().length"), "finished10001");
+        // finish() and cancel()
+        page.eval("all[2].finish(); all[3].cancel()");
+        EXPECT_EQ(page.eval("all[2].playState + all[2].currentTime + all[3].playState + all[3].currentTime"), "finished2000idlenull");
+        controller.update(page.doc.get(), page.css->resolver(), now = 1950);
+        EXPECT_EQ(page.eval("document.getElementById('f').getAnimations().length"), "0") << "a cancelled one does not come back";
+        page.script->setCssAnimations(nullptr, nullptr);
+    }
+    setCssAnimationsDriven(false);
+}
+
+// play(), reverse() and updatePlaybackRate() take effect with the next frame
+// (Web Animations 1 §4.4; the values are Chrome's)
+TEST(Animations, PlayIsPendingUntilTheNextFrame) {
+    Page page(kAnimationPage);
+    EXPECT_EQ(page.eval("var a = document.getElementById('w').animate([{opacity: 0}, {opacity: 1}], 400);"
+                        "function st() { return [a.playState, a.pending, a.currentTime, a.startTime === null, a.playbackRate].join(); } st()"),
+              "running,true,0,true,1");
+    EXPECT_EQ(page.eval("a.updatePlaybackRate(2); a.playbackRate = 2; a.reverse(); st()"), "running,true,400,true,2");
+    page.script->runAnimationFrames();
+    EXPECT_EQ(page.eval("[a.playState, a.pending, a.startTime === null, a.playbackRate].join()"), "running,false,false,-2");
+    EXPECT_EQ(page.eval("a.pause(); a.currentTime = 100; a.updatePlaybackRate(1); a.finish(); st()"), "finished,false,400,false,1");
+    page.eval("a.cancel()");
+}
+
+// linear() with stop positions (CSS Easing 2 §2): what spring easings of
+// animation libraries are written as
+TEST(CssAnimations, LinearEasingHonoursStopPositions) {
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 1)", 0.3), 0.3);
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 0.5 25%, 1)", 0.25), 0.5);
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 0.5 25%, 1)", 0.625), 0.75);
+    // Two positions on one stop: a flat stretch
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 1 50% 75%, 0)", 0.6), 1.0);
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 1 50% 75%, 0)", 0.875), 0.5);
+    // Stops without a position are spread evenly; overshoot is kept
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 1.5, 1)", 0.5), 1.5);
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 1.5, 1)", 0.25), 0.75);
+    // Past the ends the first and last segments go on
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0, 1)", 1.5), 1.5);
+    // Not valid: linear
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0)", 0.3), 0.3);
+    EXPECT_DOUBLE_EQ(cssEasing("linear(0 x, 1)", 0.3), 0.3);
+}
+
+// Transform lists that do not match go by their decomposed matrices (a
+// rotation turns instead of collapsing), translate/rotate/scale take none
+// as their identity, and visibility stays visible on the way
+TEST(CssAnimations, MismatchedTransformsIndividualPropertiesAndVisibility) {
+    EXPECT_EQ(interpolateCssValue("transform", "translateX(100px)", "rotate(90deg) translateX(100px)", 0.5),
+              "matrix(0.707107, 0.707107, -0.707107, 0.707107, 50, 50)");
+    EXPECT_EQ(interpolateCssValue("transform", "matrix(1, 0, 0, 1, 0, 0)", "rotate(90deg)", 0.5),
+              "matrix(0.707107, 0.707107, -0.707107, 0.707107, 0, 0)");
+    // A list that is the start of the other is padded with identity functions
+    EXPECT_EQ(interpolateCssValue("transform", "scale(1)", "scale(3) translateX(40px)", 0.5),
+              "scale(2) translatex(20px)");
+    EXPECT_EQ(interpolateCssValue("translate", "none", "10px 20%", 0.5), "5px 10%");
+    EXPECT_EQ(interpolateCssValue("rotate", "90deg", "none", 0.5), "45deg");
+    EXPECT_EQ(interpolateCssValue("scale", "none", "3 2", 0.5), "2 1.5");
+    EXPECT_EQ(interpolateCssValue("visibility", "hidden", "visible", 0.1), "visible");
+    EXPECT_EQ(interpolateCssValue("visibility", "visible", "hidden", 0.9), "visible");
+    EXPECT_EQ(interpolateCssValue("visibility", "visible", "hidden", 1), "hidden");
+    EXPECT_EQ(interpolateCssValue("visibility", "hidden", "collapse", 0.4), "hidden");
+}
+
+namespace {
+
+const char* kTransitionPage = R"(<!DOCTYPE html><html><head><style>
+#r { transition: transform 1s linear; transform: rotate(0deg) }
+#r.on { transform: rotate(180deg) }
+#p { transition: transform 1s linear; transform: translate(-100%) }
+#p.on { transform: translate(0%) }
+#v { transition: opacity 1s linear, visibility 1s linear; opacity: 1; visibility: visible }
+#v.on { opacity: 0; visibility: hidden }
+@keyframes spin { to { transform: rotate(360deg) } }
+#s { animation: spin 4s linear infinite }
+</style></head><body>
+<div id="r">r</div><div id="p">p</div><div id="v">v</div><div id="s">s</div>
+</body></html>)";
+
+}  // namespace
+
+// A transition of transform runs between the declared lists, not between
+// the matrices getComputedStyle shows: half way to rotate(180deg) is a
+// quarter turn (the two matrices would meet in a flattened box), and
+// percentages stay percentages of the box
+TEST(CssAnimations, TransformTransitionsKeepTheirFunctionLists) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kTransitionPage);
+        DOMElement* r = page.doc->getElementById("r");
+        DOMElement* p = page.doc->getElementById("p");
+        DOMElement* v = page.doc->getElementById("v");
+        CSSAnimationController controller;
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        controller.tick(0);
+        page.eval("['r', 'p', 'v'].forEach(function (id) { document.getElementById(id).className = 'on' })");
+        page.css->computeStyles();
+        controller.update(page.doc.get(), page.css->resolver(), 1000);
+        controller.tick(1500);
+        EXPECT_EQ(r->cssAnimationStyle(), "transform: rotate(90deg);");
+        EXPECT_EQ(p->cssAnimationStyle(), "transform: translate(-50%);");
+        // Fading out: the box stays visible until the transition ends
+        EXPECT_EQ(v->cssAnimationStyle(), "opacity: 0.5; visibility: visible;");
+        page.css->computeStyles();
+        EXPECT_EQ(page.eval("getComputedStyle(document.getElementById('r')).transform"), "matrix(0, 1, -1, 0, 0, 0)");
+        controller.tick(2100);
+        EXPECT_EQ(r->cssAnimationStyle(), "");
+        EXPECT_EQ(v->cssAnimationStyle(), "");
+        std::vector<std::string> events;
+        for (const auto& e : controller.takeEvents())
+            if (e.target == v) events.push_back(e.type + ":" + e.name);
+        std::sort(events.begin(), events.end());
+        EXPECT_EQ(events, (std::vector<std::string>{"transitionend:opacity", "transitionend:visibility",
+                                                    "transitionrun:opacity", "transitionrun:visibility",
+                                                    "transitionstart:opacity", "transitionstart:visibility"}));
+    }
+    setCssAnimationsDriven(false);
+}
+
+// transitioncancel when the property stops being transitioned, and
+// animationcancel when a running animation's name goes away
+TEST(CssAnimations, CancelEventsForDroppedTransitionsAndAnimations) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kTransitionPage);
+        DOMElement* r = page.doc->getElementById("r");
+        DOMElement* s = page.doc->getElementById("s");
+        CSSAnimationController controller;
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        controller.tick(0);
+        page.eval("document.getElementById('r').className = 'on'");
+        page.css->computeStyles();
+        controller.update(page.doc.get(), page.css->resolver(), 1000);
+        controller.tick(1250);
+        controller.takeEvents();
+        page.eval("document.getElementById('r').style.transitionProperty = 'none';"
+                  "document.getElementById('s').style.animationName = 'none'");
+        page.css->computeStyles();
+        controller.update(page.doc.get(), page.css->resolver(), 1500);
+        controller.tick(1500);
+        std::vector<std::string> events;
+        for (const auto& e : controller.takeEvents()) {
+            if (e.target != r && e.target != s) continue;
+            char elapsed[32];
+            std::snprintf(elapsed, sizeof elapsed, "%.2f", e.elapsedSeconds);
+            events.push_back(e.type + ":" + e.name + ":" + elapsed);
+        }
+        std::sort(events.begin(), events.end());
+        EXPECT_EQ(events, (std::vector<std::string>{"animationcancel:spin:1.50", "transitioncancel:transform:0.50"}));
+        EXPECT_EQ(r->cssAnimationStyle(), "");
+        EXPECT_EQ(s->cssAnimationStyle(), "");
+    }
+    setCssAnimationsDriven(false);
+}
+
+// element.animate(): linear() easings, transforms by function list and by
+// matrix, values the engine resolves (named colours), composite add,
+// pseudo-element effects, and the removal of replaced animations
+TEST(Animations, LinearEasingTransformListsAndResolvedValues) {
+    Page page(kAnimationPage);
+    page.eval("var w = document.getElementById('w');"
+              "function at(a, t) { a.pause(); a.currentTime = t; }");
+    page.eval("var a = w.animate({opacity: [0, 1]}, {duration: 1000, easing: 'linear(0, 0.5 25%, 1)'}); at(a, 250);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).opacity"), "0.5");
+    page.eval("at(a, 625)");
+    EXPECT_EQ(page.eval("getComputedStyle(w).opacity"), "0.75");
+    page.eval("a.cancel()");
+    EXPECT_EQ(page.eval("var r = []; ['linear()', 'linear(0)', 'linear(a, 1)'].forEach(function (e) {"
+                        "  try { w.animate({opacity: [0, 1]}, {easing: e}); r.push('ok') } catch (x) { r.push(x.name) } });"
+                        "r.join()"),
+              "TypeError,TypeError,TypeError");
+    // none is the identity of the other list; a shorter list is padded
+    page.eval("a = w.animate({transform: ['none', 'translateX(100px) rotate(90deg)']}, 1000); at(a, 500);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).transform"), "matrix(0.707107, 0.707107, -0.707107, 0.707107, 50, 0)");
+    page.eval("a.cancel(); a = w.animate({transform: ['scale(1)', 'scale(3) translateX(40px)']}, 1000); at(a, 500);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).transform"), "matrix(2, 0, 0, 2, 40, 0)");
+    // One keyframe: from the element's own value (none)
+    page.eval("a.cancel(); a = w.animate({transform: 'translateX(100px)'}, 1000); at(a, 250);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).transform"), "matrix(1, 0, 0, 1, 25, 0)");
+    // Lists that do not match: by matrix, so the box turns a quarter on the way
+    page.eval("a.cancel(); a = w.animate({transform: ['matrix(1, 0, 0, 1, 0, 0)', 'rotate(90deg)']}, 1000); at(a, 500);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).transform"), "matrix(0.707107, 0.707107, -0.707107, 0.707107, 0, 0)");
+    // Named colours are resolved by the engine before they are mixed
+    page.eval("a.cancel(); a = w.animate({color: ['red', 'blue']}, 1000); at(a, 500);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).color"), "rgb(128, 0, 128)");
+    page.eval("a.cancel(); a = w.animate({scale: ['none', '3 2'], visibility: ['hidden', 'visible']}, 1000); at(a, 500);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).scale + '|' + getComputedStyle(w).visibility"), "2 1.5|visible");
+    page.eval("a.cancel()");
+}
+
+TEST(Animations, CompositeAddPseudoElementsAndReplacedAnimations) {
+    Page page(kAnimationPage);
+    page.eval("var w = document.getElementById('w');"
+              "function at(a, t) { a.pause(); a.currentTime = t; }");
+    // add: on top of the animation below, and of the element's own value
+    page.eval("var a = w.animate({transform: ['translateX(0px)', 'translateX(100px)']}, {duration: 1000, fill: 'both'}); at(a, 500);"
+              "var b = w.animate({transform: ['rotate(0deg)', 'rotate(90deg)'], opacity: [0.25, 0.25]},"
+              "                  {duration: 1000, composite: 'add'}); at(b, 500);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).transform"), "matrix(0.707107, 0.707107, -0.707107, 0.707107, 50, 0)");
+    EXPECT_EQ(page.eval("getComputedStyle(w).opacity + '|' + b.effect.composite"), "0.25|add");
+    EXPECT_EQ(page.eval("try { w.animate({opacity: [0, 1]}, {composite: 'bogus'}); 'ok' } catch (e) { e.name }"), "TypeError");
+    page.eval("a.cancel(); b.cancel();");
+    // An effect on a pseudo-element leaves the element's own style alone
+    page.eval("var p = w.animate({opacity: [0.5, 1]}, {duration: 1000, pseudoElement: '::before'}); at(p, 0);");
+    EXPECT_EQ(page.eval("getComputedStyle(w).opacity + '|' + p.effect.pseudoElement"), "0|::before");
+    page.eval("p.cancel()");
+    // A finished animation every property of which a later one sets is removed
+    page.eval("var c1 = w.animate({opacity: [0, 0.25]}, {duration: 100, fill: 'forwards'});"
+              "var c2 = w.animate({opacity: [0, 0.5], width: ['0px', '10px']}, {duration: 100, fill: 'forwards'});"
+              "var c3 = w.animate({opacity: [0, 0.75]}, {duration: 100, fill: 'forwards'});"
+              "c1.finish(); c2.finish(); c3.finish();");
+    EXPECT_EQ(page.eval("[c1.replaceState, c2.replaceState, c3.replaceState, w.getAnimations().length,"
+                        " getComputedStyle(w).opacity].join()"),
+              "removed,active,active,2,0.75");
+    // persist() keeps one
+    page.eval("var c4 = w.animate({opacity: [0, 1]}, {duration: 100, fill: 'forwards'}); c4.persist();"
+              "var c5 = w.animate({opacity: [0, 1]}, {duration: 100, fill: 'forwards'}); c4.finish(); c5.finish();");
+    EXPECT_EQ(page.eval("[c3.replaceState, c4.replaceState, c5.replaceState].join()"), "removed,persisted,active");
 }
 
 // ============================================================================
@@ -880,5 +1140,258 @@ TEST(ComputedStyle, MaskProperties) {
                         "[a.getPropertyValue('mask-image').slice(0, 9), a.getPropertyValue('mask-repeat'), a.getPropertyValue('mask-position'),"
                         " a.getPropertyValue('mask-size'), b.getPropertyValue('mask-image'), b.getPropertyValue('mask-size'),"
                         " getComputedStyle(document.getElementById('n')).getPropertyValue('mask-image')].join('|')"),
-              "url(\"data|no-repeat|center|100% 100%|url(a.svg)|contain|none");
+              "url(\"data|no-repeat|50% 50%|100% 100%|url(\"a.svg\")|contain|none");
+}
+
+// What motion libraries read back: 3D matrices, resolved shadows, the
+// properties of 3D space, and the -webkit- names as aliases
+TEST(Transforms, ComputedValuesOfEffects) {
+    Page page("<html><head><style>#s { box-shadow: 1px 2px red, inset 0 0 .5em rgba(0, 0, 0, .5); color: red; font-size: 10px }"
+              "#p { perspective: 800px; transform-style: preserve-3d; -webkit-backface-visibility: hidden }"
+              "</style></head><body><div id=s></div><div id=p></div><div id=n></div></body></html>");
+    auto cs = [&](const char* id, const char* prop) {
+        return page.eval(std::string("getComputedStyle(document.getElementById('") + id + "'))." + prop);
+    };
+    EXPECT_EQ(cs("s", "boxShadow"), "rgb(255, 0, 0) 1px 2px 0px 0px, rgba(0, 0, 0, 0.5) 0px 0px 5px 0px inset");
+    EXPECT_EQ(cs("n", "boxShadow"), "none");
+    EXPECT_EQ(cs("p", "perspective"), "800px");
+    EXPECT_EQ(cs("p", "transformStyle"), "preserve-3d");
+    EXPECT_EQ(cs("p", "backfaceVisibility"), "hidden");
+    EXPECT_EQ(cs("n", "backfaceVisibility"), "visible");
+    EXPECT_EQ(cs("n", "clipPath"), "none");
+    page.eval("var n = document.getElementById('n'); n.style.translate = '0px 0px'; n.style.webkitTransform = 'rotateY(60deg)'");
+    EXPECT_EQ(cs("n", "translate"), "0px");
+    EXPECT_EQ(cs("n", "transform"), "matrix3d(0.5, 0, -0.866025, 0, 0, 1, 0, 0, 0.866025, 0, 0.5, 0, 0, 0, 0, 1)");
+    EXPECT_EQ(page.eval("n.style.transform + '|' + n.style.getPropertyValue('-webkit-transform')"), "rotateY(60deg)|rotateY(60deg)");
+    page.eval("n.style.transform = 'perspective(500px) translate3d(10px, 0, 5px)'");
+    EXPECT_EQ(cs("n", "transform"), "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.002, 10, 0, 5, 0.99)");
+    page.eval("n.style.transform = 'translate3d(1px, 2px, 0)'");
+    EXPECT_EQ(cs("n", "transform"), "matrix(1, 0, 0, 1, 1, 2)");
+}
+
+TEST(CssAnimations, ShadowsInterpolatePartByPart) {
+    EXPECT_EQ(interpolateCssValue("box-shadow", "none", "rgb(255, 0, 0) 10px 20px 4px 0px", 0.5),
+              "rgba(255, 0, 0, 0.5) 5px 10px 2px 0px");
+    EXPECT_EQ(interpolateCssValue("box-shadow", "0 0 2px rgba(0, 0, 0, 0)", "inset 0 0 2px red", 0.25), "0 0 2px rgba(0, 0, 0, 0)");
+}
+
+// A property left out of a keyframe goes on between the keyframes that have
+// it, and var() in a keyframe is of the element (CSS Animations 1 §3)
+TEST(CssAnimations, KeyframesPerPropertyAndVariables) {
+    setCssAnimationsDriven(true);
+    {
+        Page page("<html><head><style>@keyframes k { 0% { left: 0px; opacity: 0 } 50% { opacity: 1 } 100% { left: var(--to); opacity: 0 } }"
+                  "#a { --to: 100px; animation: k 1s linear both }</style></head><body><div id=a></div></body></html>");
+        DOMElement* a = page.doc->getElementById("a");
+        CSSAnimationController controller;
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        controller.tick(500);
+        EXPECT_EQ(a->cssAnimationStyle(), "left: 50px; opacity: 1;");
+        controller.tick(750);
+        EXPECT_EQ(a->cssAnimationStyle(), "left: 75px; opacity: 0.5;");
+        controller.clear();
+    }
+    setCssAnimationsDriven(false);
+}
+
+// A keyframe's shadow without a colour takes the element's, and em its font size
+TEST(CssAnimations, KeyframeShadowsAreResolvedOnTheElement) {
+    setCssAnimationsDriven(true);
+    {
+        Page page("<html><head><style>@keyframes k { from { box-shadow: 0 0 0 0 currentColor } to { box-shadow: 0 0 1em 0 } }"
+                  "#a { color: rgb(255, 0, 0); font-size: 20px; animation: k 1s linear both }</style></head><body><div id=a></div></body></html>");
+        DOMElement* a = page.doc->getElementById("a");
+        CSSAnimationController controller;
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        controller.tick(500);
+        EXPECT_EQ(a->cssAnimationStyle(), "box-shadow: rgb(255, 0, 0) 0px 0px 10px 0px;");
+        controller.clear();
+    }
+    setCssAnimationsDriven(false);
+}
+
+// <use> elements that double the content at every level, and a ring of them
+// measured through transform-box, are cut off instead of never ending
+TEST(Svg, MeasuringNestedReferencesEnds) {
+    std::string groups;
+    for (int i = 0; i < 40; i++) {
+        const std::string next = "<use href='#g" + std::to_string(i + 1) + "'/>";
+        groups += "<g id=g" + std::to_string(i) + ">" + next + next + "</g>";
+    }
+    Page page("<html><head><style>.ring { transform-box: fill-box; transform: rotate(10deg) }</style></head><body><svg>" + groups +
+              "<g id=g40><rect width=10 height=10 /></g>"
+              "<g id=a class=ring><rect width=5 height=5 /><use href='#b'/></g><g id=b class=ring><use href='#a'/></g></svg></body></html>");
+    EXPECT_EQ(page.eval("document.getElementById('g0').getBBox().width"), "10");
+    EXPECT_EQ(page.eval("isFinite(document.getElementById('a').getBBox().width)"), "true");
+}
+
+// Scripts read how long to wait for a transition or animation from these
+TEST(ComputedStyle, TransitionAndAnimationLonghands) {
+    Page page("<html><head><style>#a { transition: opacity 300ms ease-in 0.05s, transform 1s; animation: spin 1500ms linear infinite; user-select: none }"
+              "</style></head><body><div id=a></div><div id=b></div></body></html>");
+    EXPECT_EQ(page.eval("var A = getComputedStyle(document.getElementById('a')), B = getComputedStyle(document.getElementById('b'));"
+                        "[A.transitionProperty, A.transitionDuration, A.transitionDelay, A.transitionTimingFunction].join('|')"),
+              "opacity, transform|0.3s, 1s|0.05s, 0s|ease-in, ease");
+    EXPECT_EQ(page.eval("[A.animationName, A.animationDuration, A.animationDelay, A.animationIterationCount, A.userSelect].join('|')"),
+              "spin|1.5s|0s|infinite|none");
+    EXPECT_EQ(page.eval("[B.transitionProperty, B.transitionDuration, B.transitionDelay, B.animationName, B.animationDuration,"
+                        " B.animationPlayState, B.userSelect, B.willChange].join('|')"),
+              "all|0s|0s|none|0s|running|auto|auto");
+}
+
+// Adopted sheets style a shadow tree, after its <style> elements, and stay
+// when its content is replaced
+TEST(ComputedStyle, AdoptedSheetsOfAShadowRoot) {
+    Page page("<html><body><div id=host></div></body></html>");
+    page.eval("var root = document.getElementById('host').attachShadow({ mode: 'open' });"
+              "var sheet = new CSSStyleSheet(); sheet.replaceSync('p { color: rgb(1, 2, 3) }');"
+              "root.adoptedStyleSheets = [sheet]; root.innerHTML = '<style>p { color: red; opacity: 0.5 }</style><p>x</p>';");
+    page.css->syncShadowStyles(page.doc.get());
+    EXPECT_EQ(page.eval("var cs = getComputedStyle(root.querySelector('p')); cs.color + ' ' + cs.opacity"), "rgb(1, 2, 3) 0.5");
+    const uint64_t before = domMutationVersion();
+    page.eval("sheet.replaceSync('p { color: rgb(4, 5, 6) }');");
+    EXPECT_NE(domMutationVersion(), before);
+    page.css->syncShadowStyles(page.doc.get());
+    EXPECT_EQ(page.eval("getComputedStyle(root.querySelector('p')).color"), "rgb(4, 5, 6)");
+}
+
+// Shorthands are put together from the longhands, and every longhand answers
+TEST(ComputedStyle, ShorthandsAndInitialValues) {
+    Page page("<!doctype html><html><head><style>#a { margin: 1px 2px; padding: 3px; border: 2px solid red; gap: 4px 5px;"
+              " transition: opacity calc(150ms * 2); aspect-ratio: 16/9; width: 42.16px; float: left; margin-inline-end: 7px }"
+              "</style></head><body style='color: black'><div id=a></div><div id=b></div></body></html>");
+    page.eval("var A = getComputedStyle(document.getElementById('a')), B = getComputedStyle(document.getElementById('b'))");
+    EXPECT_EQ(page.eval("[A.margin, A.padding, A.border, A.borderWidth, A.gap, A.rowGap].join('|')"),
+              "1px 7px 1px 2px|3px|2px solid rgb(255, 0, 0)|2px|4px 5px|4px");
+    EXPECT_EQ(page.eval("[A.transition, A.transitionDuration, A.aspectRatio, A.width, A.marginInlineEnd].join('|')"),
+              "opacity 0.3s|0.3s|16 / 9|42.16px|7px");
+    EXPECT_EQ(page.eval("[B.transition, B.backgroundImage, B.gridTemplateColumns, B.objectFit, B.order, B.letterSpacing,"
+                        " B.scrollBehavior, B.borderTop, B.overflow].join('|')"),
+              "all|none|none|fill|0|normal|auto|0px none rgb(0, 0, 0)|visible");
+}
+
+// element.style as CSSOM has it: canonical text, invalid values ignored,
+// names that are no CSS property left to the page
+TEST(ComputedStyle, InlineStyleReadsBack) {
+    Page page("<!doctype html><body><div id=a></div></body>");
+    page.eval("var a = document.getElementById('a'), s = a.style");
+    EXPECT_EQ(page.eval("s.color = '#ff0000'; s.transform = 'translate(0,0)'; s.color = 'nope'; s.width = 5; s.width = undefined;"
+                        "s.color + '|' + s.transform + '|' + s.width + '|' + a.getAttribute('style')"),
+              "rgb(255, 0, 0)|translate(0px, 0px)||color: rgb(255, 0, 0); transform: translate(0px, 0px);");
+    EXPECT_EQ(page.eval("s.cssText = 'margin:0;foo:bar;transition:all .3s'; [s[0], s.margin, s.transition, s.cssText].join('|')"),
+              "margin-top|0px|0.3s|margin: 0px; transition: 0.3s;");
+    EXPECT_EQ(page.eval("['foo' in s, 'transform' in s, 'webkitTransform' in s, 'MozTransform' in s, typeof s.foo].join()"),
+              "false,true,true,false,undefined");
+    EXPECT_EQ(page.eval("s.foo = 1; s.margin = ''; s.transition = null; s.foo + '|' + s.length + '|' + s.cssText"), "1|0|");
+    // The attribute stays as written until a script changes the style
+    EXPECT_EQ(page.eval("a.setAttribute('style', 'COLOR:#F00'); s.cssText + a.getAttribute('style')"), "color: rgb(255, 0, 0);COLOR:#F00");
+}
+
+// The rules of a sheet as objects; changes reach the page's styles
+TEST(ComputedStyle, StyleSheetRules) {
+    Page page("<!doctype html><head><style id=st>a, b { color: red } @media (min-width:1px) { .m { color: red } }"
+              "@keyframes k { from { opacity: 0 } to { opacity: 1 } }</style></head><body><b id=b>x</b></body>");
+    page.eval("var sheet = document.getElementById('st').sheet, R = sheet.cssRules");
+    EXPECT_EQ(page.eval("[R.length, R[0] instanceof CSSStyleRule, R[1] instanceof CSSMediaRule, R[2].type, R[2].name,"
+                        " R[1].conditionText, R[1].cssRules[0].selectorText, R[2].cssRules[1].keyText, R === sheet.cssRules].join('|')"),
+              "3|true|true|7|k|(min-width: 1px)|.m|100%|true");
+    EXPECT_EQ(page.eval("R[0].style.color = '#010203'; R[0].cssText + '|' + document.getElementById('st').textContent.slice(0, 32)"),
+              "a, b { color: rgb(1, 2, 3); }|a, b { color: rgb(1, 2, 3); }\n@m");
+    EXPECT_EQ(page.eval("R[0].selectorText = 'i'; R[0].selectorText = 'i >'; R[1].insertRule('u { top: 0 }', 1);"
+                        "R[0].selectorText + R[1].cssRules.length"), "i2");
+    EXPECT_EQ(page.eval("var out = []; ['a:::b { }', 'foo', 'a {} b {}'].forEach(function (rule) {"
+                        "  try { sheet.insertRule(rule); } catch (e) { out.push(e.name); } }); out.join()"),
+              "SyntaxError,SyntaxError,SyntaxError");
+    EXPECT_EQ(page.eval("var c = new CSSStyleSheet(); document.adoptedStyleSheets.push(c); document.adoptedStyleSheets.length"), "1");
+    EXPECT_EQ(page.eval("sheet.disabled = true; var m = document.getElementById('st').getAttribute('media'); sheet.disabled = false;"
+                        "m + sheet.disabled + document.getElementById('st').hasAttribute('media')"), "not allfalsefalse");
+}
+
+// How computed values are written (the expected strings are Chrome's)
+TEST(ComputedStyle, ValuesAsBrowsersWriteThem) {
+    Page page("<!DOCTYPE html><html><head></head><body><div id=d></div></body></html>");
+    page.script->setPageUrl("https://site.test/dir/page.html");
+    auto read = [&](const std::string& css, const std::string& property) {
+        return page.eval("d.style.cssText = '" + css + "'; getComputedStyle(d).getPropertyValue('" + property + "')");
+    };
+    page.eval("var d = document.getElementById('d')");
+    const std::vector<std::vector<std::string>> cases = {
+        {"filter: blur(4rem) brightness(110%)", "filter", "blur(64px) brightness(1.1)"},
+        {"filter: hue-rotate(.5turn) drop-shadow(1px 2px red) opacity(.5) grayscale(100%)", "filter",
+         "hue-rotate(180deg) drop-shadow(rgb(255, 0, 0) 1px 2px 0px) opacity(0.5) grayscale(1)"},
+        {"color: rgb(1, 2, 3); filter: drop-shadow(1em 2px 3px)", "filter", "drop-shadow(rgb(1, 2, 3) 16px 2px 3px)"},
+        {"background-position: right 10px top 20px", "background-position", "calc(100% - 10px) 20px"},
+        {"background-position: center, left 1rem bottom", "background-position", "50% 50%, 16px 100%"},
+        {"background-position: right 1em bottom 25%", "background-position", "calc(100% - 16px) 75%"},
+        {"background-position: bottom", "background-position", "50% 100%"},
+        {"background-position: 10px", "background-position", "10px 50%"},
+        {"mask-image: linear-gradient(to bottom, #000, transparent)", "-webkit-mask-image",
+         "linear-gradient(rgb(0, 0, 0), rgba(0, 0, 0, 0))"},
+        {"mask-image: linear-gradient(to bottom, #000, transparent)", "mask", "linear-gradient(rgb(0, 0, 0), rgba(0, 0, 0, 0))"},
+        {"color: rgb(1, 2, 3); background-image: linear-gradient(currentcolor, transparent)", "background-image",
+         "linear-gradient(rgb(1, 2, 3), rgba(0, 0, 0, 0))"},
+        {"background-image: url(transparent.png)", "background-image", "url(\"https://site.test/dir/transparent.png\")"},
+        {"outline: 2px dashed red", "outline", "2px dashed rgb(255, 0, 0)"},
+        {"border-radius: 50%/20%", "border-radius", "50% / 20%"},
+        {"border-radius: 50%/20%", "border-top-left-radius", "50% 20%"},
+        {"border-radius: 10px 20px/5px", "border-radius", "10px 20px / 5px"},
+        {"border-radius: 10px 20px/5px", "border-top-right-radius", "20px 5px"},
+        {"border-top-left-radius: 4px 8px", "border-radius", "4px 0px 0px / 8px 0px 0px"},
+        {"border-top-left-radius: 4px 4px", "border-top-left-radius", "4px"},
+        {"background-image: url(../a.png)", "background-image", "url(\"https://site.test/a.png\")"},
+        {"background-image: url(#x)", "background-image", "url(\"#x\")"},
+        {"font-stretch: condensed", "font-stretch", "75%"},
+        {"font-variation-settings: \"wght\" 450, \"opsz\" 12", "font-variation-settings", "\"opsz\" 12, \"wght\" 450"},
+        {"font-variation-settings: \"wght\" 1, \"abcd\" 2, \"wght\" 3", "font-variation-settings", "\"abcd\" 2, \"wght\" 3"},
+        {"font-optical-sizing: none", "font-optical-sizing", "none"},
+    };
+    for (const auto& c : cases) EXPECT_EQ(read(c[0], c[1]), c[2]) << c[0] << " -> " << c[1];
+}
+
+// Values that are not valid are refused as a whole (as Chrome answers)
+TEST(ComputedStyle, InvalidValuesAreRefused) {
+    Page page("<!DOCTYPE html><html><head><style>#d { transform: scale(2); transform: rotate(1deg) bogus(1);"
+              "width: 30px; width: fit-content(200px) }</style></head><body><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval("var cs = getComputedStyle(document.getElementById('d')); cs.transform + '|' + cs.width"),
+              "matrix(2, 0, 0, 2, 0, 0)|30px");
+    const std::vector<std::vector<std::string>> cases = {
+        {"transform", "bogus(1)", "false"},
+        {"transform", "none rotate(1deg)", "false"},
+        {"transform", "translate(10px 20px)", "false"},
+        {"transform", "rotate(0)", "true"},
+        {"transform", "rotate(45)", "false"},
+        {"transform", "rotate(calc(45deg * 2))", "true"},
+        {"transform", "translateX(5)", "false"},
+        {"transform", "translate(1px,2px)rotate(3deg)", "true"},
+        {"transform", "translateX(calc(1px + 5%))", "true"},
+        {"transform", "scale(1, 2, 3)", "false"},
+        {"transform", "perspective(none)", "true"},
+        {"transform", "scale(1,)", "false"},
+        {"transform", "translate(1px,,2px)", "false"},
+        {"transform", "translate3d(1px,2px)", "false"},
+        {"transform", "matrix(1,0,0,1,0px,0)", "false"},
+        {"transform", "scale(50%)", "true"},
+        {"transform", "translateX(2ch)", "true"},
+        {"transform", "translateX(2cqw)", "true"},
+        {"transform", "translateX(2dvh)", "true"},
+        {"transform", "translateX(1cm)", "true"},
+        {"transform", "translateX(1lh)", "true"},
+        {"transform", "translateX(1foo)", "false"},
+        {"rotate", "0", "false"},
+        {"rotate", "x 45deg", "true"},
+        {"rotate", "1 0 0 45deg", "true"},
+        {"rotate", "45deg y", "true"},
+        {"rotate", "1 0 45deg", "false"},
+        {"transition-delay", "0", "false"},
+        {"transition-delay", "0s, 5ms", "true"},
+        {"transition-delay", "-1s", "true"},
+        {"transition-duration", "-1s", "false"},
+        {"animation-duration", "auto", "true"},
+        {"font-stretch", "-5%", "false"},
+        {"font-variation-settings", "\"wgh\" 4", "false"},
+        {"font-variation-settings", "\"wght\" 0x10", "false"},
+        {"font-variation-settings", "normal", "true"},
+    };
+    for (const auto& c : cases)
+        EXPECT_EQ(page.eval("CSS.supports('" + c[0] + "', '" + c[1] + "')"), c[2]) << c[0] << ": " << c[1];
 }

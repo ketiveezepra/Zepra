@@ -182,10 +182,11 @@ public:
      * property) or `accessor` (a getter/setter pair; `value` untouched).
      */
     /// A proxy on the chain answers for everything above it: the walk stops
-    /// there, returns false and reports it in `proxy`.
+    /// there, returns false and reports it in `proxy`. `readOnly` is set for a
+    /// data property that is not writable.
     bool lookupProperty(const std::string& key, Value& value,
                         const PropertyDescriptor*& accessor,
-                        Object** proxy = nullptr) const;
+                        Object** proxy = nullptr, bool* readOnly = nullptr) const;
 
     bool isAnyProxy() const { return objectType_ == ObjectType::Proxy || callableProxy_; }
     /// True once any object got a proxy as its prototype (index writes, which
@@ -226,7 +227,8 @@ public:
     /// anything else. (vm.cpp)
     void storeLazyPrototype() const;
     /// Likewise a function's own `length` and `name`: they are answered from
-    /// its code until something describes, changes or deletes them. (vm.cpp)
+    /// its code until something describes, changes or deletes them. For an
+    /// arguments object, its own Symbol.iterator (describeOwnProperty). (vm.cpp)
     void storeLazyNameAndLength() const;
     /// An `arguments` object, which is an array but does not say so
     void markArguments() { arguments_ = true; }
@@ -244,6 +246,12 @@ public:
     /// ones; false for ordinary objects
     virtual bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const {
         (void)out; (void)enumerableOnly;
+        return false;
+    }
+    /// The host's named properties (form.email): asked when neither the
+    /// object nor its prototype chain has `name`
+    virtual bool namedProperty(const std::string& name, Value& out) const {
+        (void)name; (void)out;
         return false;
     }
     /// The own string keys an ordinary object has (what keys() and
@@ -268,6 +276,10 @@ public:
         nullPrototype_ = true;
     }
     bool hasNullPrototype() const { return nullPrototype_; }
+    /// Holds the vars a direct eval added to a function: no object a script
+    /// can reach, so a function called from it by name has no receiver
+    void markVarScope() { varScope_ = true; }
+    bool isVarScope() const { return varScope_; }
 
     // Type checking
     bool isArray() const { return objectType_ == ObjectType::Array; }
@@ -326,6 +338,7 @@ protected:
     bool lengthReadOnly_ : 1 = false;   // An array's length
     bool arguments_ : 1 = false;        // See markArguments()
     bool nullPrototype_ : 1 = false;    // See setNullPrototype()
+    bool varScope_ : 1 = false;         // See markVarScope()
     mutable bool nameAndLengthStored_ : 1 = false;  // See storeLazyNameAndLength()
 };
 
@@ -481,7 +494,7 @@ public:
         }
     }
     
-    size_t length() const override { return elements_.size(); }
+    size_t length() const override { return std::max(elements_.size(), sparseLength_); }
     void setLength(size_t len) override;
     
     // Direct element access
@@ -565,6 +578,61 @@ private:
     };
 
     std::unique_ptr<HoleMarks> holes_;  // few arrays have any
+    /// The length of an array whose last elements, or its empty end, are too
+    /// far out for the element storage (a[5e6] = 1, a.length = 4e9), else 0.
+    /// It goes back to 0 once the storage reaches it, before that can shrink.
+    /// Its elements past the storage are kept by name, so while it is set,
+    /// hasKeyedIndices() is true and elements() is not the whole array.
+    size_t sparseLength_ = 0;
+    friend class Object;
+
+public:
+    // A mapped arguments object (ECMA-262 10.4.4): while the call that made it
+    // runs, each of its first elements and the parameter it stands for change
+    // together. `frame` names that call (VMCallFrame::serial); the VM writes
+    // both sides (OP_SET_PARAMETER, VM::setElement).
+    void mapArguments(uint64_t frame, size_t count) {
+        ArgumentsMap* map = argumentsMap();
+        if (!map || !frame || !count) return;
+        map->frame = frame;
+        map->mapped = count >= 64 ? ~uint64_t(0) : (uint64_t(1) << count) - 1;
+    }
+    /// The call whose parameters element `index` follows, 0 when it follows none
+    uint64_t mappedArgumentFrame(size_t index) const {
+        const ArgumentsMap* map = const_cast<Array*>(this)->argumentsMap();
+        if (!map || index >= 64 || !(map->mapped >> index & 1)) return 0;
+        return map->frame;
+    }
+    /// The element goes its own way from now on (it was deleted, or
+    /// redefined as an accessor or as read-only)
+    void unmapArgument(size_t index) {
+        ArgumentsMap* map = argumentsMap();
+        if (map && index < 64) map->mapped &= ~(uint64_t(1) << index);
+    }
+    /// The parameter that element `index` stands for takes `value`, while the
+    /// call that made this arguments object still runs. (vm.cpp)
+    void writeMappedParameter(size_t index, const Value& value) const;
+
+protected:
+    struct ArgumentsMap {
+        uint64_t frame = 0;
+        uint64_t mapped = 0;   // bit i: element i follows parameter i (the first 64 only)
+    };
+    /// Null for every array but a MappedArguments, so that a plain array
+    /// does not pay for the map
+    virtual ArgumentsMap* argumentsMap() { return nullptr; }
+};
+
+/// The arguments object of a sloppy function with simple parameters
+class MappedArguments final : public Array {
+public:
+    explicit MappedArguments(const std::vector<Value>& args) : Array(args) {}
+
+protected:
+    ArgumentsMap* argumentsMap() override { return &map_; }
+
+private:
+    ArgumentsMap map_;
 };
 
 /**

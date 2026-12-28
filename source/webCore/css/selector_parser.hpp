@@ -56,9 +56,18 @@ struct ComplexSelector {
     std::vector<char> combinators;       // ' ', '>', '+', '~'
     char leading = 0;                    // a relative selector's (":has(> a)") combinator
     std::string pseudoElement;           // the one it ends in, lower case
+    /// What ::slotted() or ::part() names, and the states after ::part()
+    struct PseudoArgument;
+    std::shared_ptr<const PseudoArgument> pseudoArgument;
     Selector::Specificity specificity;
     /// Hashes of the tags, ids and classes the element's ancestors must have
     std::vector<uint64_t> ancestorHashes;
+};
+
+struct ComplexSelector::PseudoArgument {
+    ComplexSelectorList slotted;           // ::slotted(<compound>)
+    std::vector<std::string> parts;        // ::part(<names>), all of them
+    std::vector<PseudoClassTest> states;   // ::part(x):hover
 };
 
 /// How unreadable selectors in a list are handled
@@ -71,6 +80,11 @@ enum class SelectorListKind {
 /// `relative` selectors may start with a combinator.
 bool parseSelectorList(const std::string& text, ComplexSelectorList& out,
                        SelectorListKind kind = SelectorListKind::Strict, bool relative = false);
+
+/// Whether the engine supports the selector, for @supports selector() and
+/// CSS.supports(): unlike in a rule, :is() and :where() forgive nothing
+/// (CSS Conditional 4 §2)
+bool selectorSupported(const std::string& text);
 
 /// A style rule's selector: its text, and what it parses to. Rules with the
 /// same text (in any sheet, shadow tree or tab) hold one of these, and it is

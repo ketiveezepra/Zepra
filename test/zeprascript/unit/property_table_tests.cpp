@@ -30,7 +30,7 @@ constexpr uint8_t kAll = static_cast<uint8_t>(PropertyAttribute::Default);
 // A third of what they were (336, 376, 408 and 688 bytes) at most
 TEST(PropertyTable, CellsAreSmall) {
     EXPECT_LE(sizeof(Object), 96u);
-    EXPECT_LE(sizeof(Array), 104u);
+    EXPECT_LE(sizeof(Array), 112u);   // (cells come in steps of 16 bytes)
     EXPECT_LE(sizeof(String), 136u);
     EXPECT_LE(sizeof(Function), 152u);
     EXPECT_EQ(sizeof(PropertyTable), sizeof(void*));

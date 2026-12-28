@@ -12,9 +12,12 @@
  */
 
 #include "runtime/objects/function.hpp"
+#include "builtins/collection_cursor.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 #include <array>
+#include <functional>
+#include <memory>
 #include <vector>
 
 namespace Zepra::Runtime { class VM; }
@@ -29,14 +32,37 @@ enum class ListIteratorKind : uint8_t { Array, Map, Set, String, RegExpString, S
 
 class ListIterator : public Object {
 public:
+    /** Reads the collection's next entry at the cursor and moves it on; false at the end. */
+    using LiveStep = std::function<bool(CollectionCursor& cursor, Value& out)>;
+
     explicit ListIterator(std::vector<Value> items, ListIteratorKind kind = ListIteratorKind::Array)
         : items_(std::move(items)), kind_(kind) {}
 
+    /**
+     * An iterator over a Map or Set as it is at each step (see
+     * collection_cursor.hpp). `collection` is kept alive; `step` reads it.
+     */
+    ListIterator(Value collection, std::shared_ptr<CollectionCursor> cursor, LiveStep step, ListIteratorKind kind)
+        : collection_(collection), cursor_(std::move(cursor)), step_(std::move(step)), kind_(kind) {}
+
     /** The next value, false once the list is exhausted. */
     bool next(Value& out) {
+        if (cursor_) {
+            if (step_(*cursor_, out)) return true;
+            // Exhausted for good: what is added from now on is not visited
+            finish();
+            return false;
+        }
         if (index_ >= items_.size()) return false;
         out = items_[index_++];
         return true;
+    }
+
+    /** Ends a walk early (a for-of left by break): the collection is let go. */
+    void finish() {
+        cursor_.reset();
+        step_ = nullptr;
+        collection_ = Value::undefined();
     }
 
     const std::vector<Value>& items() const { return items_; }
@@ -45,6 +71,9 @@ public:
 private:
     std::vector<Value> items_;
     size_t index_ = 0;
+    Value collection_;                          // the Map or Set of a live iterator
+    std::shared_ptr<CollectionCursor> cursor_;  // null for a list, and once a live walk has ended
+    LiveStep step_;
     ListIteratorKind kind_;
 
 public:
@@ -52,6 +81,7 @@ public:
     void trace(Runtime::Tracer& tracer) const override {
         Object::trace(tracer);
         tracer.values(items_);
+        tracer.value(collection_);
     }
 };
 
@@ -89,6 +119,10 @@ public:
 
     /** A new iterator over `items`, inheriting from the running VM's prototype for its kind. */
     static Value makeListIterator(std::vector<Value> items, ListIteratorKind kind = ListIteratorKind::Array);
+
+    /** A new iterator that reads `collection` (a Map or Set) through `step` as it walks. */
+    static Value makeLiveIterator(const Value& collection, std::shared_ptr<CollectionCursor> cursor,
+                                  ListIterator::LiveStep step, ListIteratorKind kind);
 };
 
 /** CreateIteratorResultObject: { value, done } */

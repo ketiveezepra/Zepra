@@ -20,6 +20,8 @@
 #pragma once
 
 #include "rendering/font_face.hpp"
+#include "rendering/font_axes.hpp"
+#include "nxgfx/font_variations.h"
 #include <string>
 #include <vector>
 #include <memory>
@@ -82,10 +84,23 @@ struct RegisteredFont {
     FontWeight    weight    = FontWeight::Normal;
     bool          italic    = false;
     bool          isSystem  = true;
-    std::vector<uint8_t> data;    ///< Non-empty for memory-loaded fonts
+    /// The bytes of a memory-loaded font, shared with the faces made from
+    /// it; null for a file
+    std::shared_ptr<const std::vector<uint8_t>> data;
     int           weightMin = 0;  ///< @font-face weight range (web fonts only)
     int           weightMax = 0;
+    float         stretchMin = 100, stretchMax = 100;  ///< its width range, percent
+    bool isWebFont() const { return weightMin > 0; }
 };
+
+/// The axis values that give `font` the wanted look if it is variable (CSS
+/// Fonts 4 §5.2 and §7): weight and width within the ranges its @font-face
+/// rule states, the optical size, the slope of an italic face, then
+/// font-variation-settings. `size` is in px; `axes` may be null.
+NXRender::FontVariations fontVariationsFor(const RegisteredFont& font, int weight, bool italic, const FontAxes* axes, float size);
+/// Whether text of `weight` in that font is emboldened: the family has no
+/// face, and the face no axis, that is bold
+bool needsSyntheticBold(const RegisteredFont& font, int weight, const NXRender::FontAxisInfo& face);
 
 /// What an @font-face rule says about its face, for registerWebFont()
 struct WebFontFaceInfo {
@@ -93,6 +108,7 @@ struct WebFontFaceInfo {
     int weightMin = 400;
     int weightMax = 400;
     bool italic = false;  ///< italic or oblique
+    float stretchMin = 100, stretchMax = 100;  ///< percent
 };
 
 // ============================================================================
@@ -237,7 +253,7 @@ public:
      *        and style within it. Null when no family in the list is installed.
      *        Initializes the manager on first use.
      */
-    const RegisteredFont* match(const std::string& families, int weight, bool italic);
+    const RegisteredFont* match(const std::string& families, int weight, bool italic, float stretch = 100);
 
     /**
      * @brief Set the default fallback font (used when nothing else matches)

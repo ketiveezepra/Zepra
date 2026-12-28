@@ -7,10 +7,14 @@
 
 #include "builtins/string.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/intl_bindings.hpp"
 #include "builtins/list_iterator.hpp"
 #include "builtins/regexp.hpp"
+#include "builtins/unicode_normalization.hpp"
+#include "regex/regex_unicode.h"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/number_conversion.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 #include "runtime/objects/string_utf16.hpp"
 
@@ -18,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace Zepra::Builtins {
 
@@ -81,55 +86,154 @@ size_t stepOver(const std::string& text, size_t i) {
 
 // ---- case mapping -----------------------------------------------------------
 
-uint32_t lowerCodePoint(uint32_t c) {
-    if (c < 0x80) return (c >= 'A' && c <= 'Z') ? c + 32 : c;
-    if (c >= 0xC0 && c <= 0xDE && c != 0xD7) return c + 32;
-    if (c >= 0x100 && c <= 0x137 && c != 0x130) return (c % 2 == 0) ? c + 1 : c;
-    if (c >= 0x139 && c <= 0x148) return (c % 2 == 1) ? c + 1 : c;
-    if (c >= 0x14A && c <= 0x177) return (c % 2 == 0) ? c + 1 : c;
-    if (c == 0x178) return 0xFF;
-    if (c >= 0x179 && c <= 0x17E) return (c % 2 == 1) ? c + 1 : c;
-    if (c == 0x386) return 0x3AC;
-    if (c >= 0x388 && c <= 0x38A) return c + 37;
-    if (c == 0x38C) return 0x3CC;
-    if (c == 0x38E || c == 0x38F) return c + 63;
-    if (c >= 0x391 && c <= 0x3A9 && c != 0x3A2) return c + 32;
-    if (c >= 0x400 && c <= 0x40F) return c + 80;
-    if (c >= 0x410 && c <= 0x42F) return c + 32;
-    return c;
+struct CaseMapping {
+    uint32_t code;
+    uint32_t mapped;
+};
+
+struct CaseExpansion {
+    uint32_t code;
+    uint32_t mapped[3];   // 0 ends the list
+};
+
+#include "builtins/string_case_data.inc"
+
+template <typename Entry, size_t N>
+const Entry* findCase(const Entry (&table)[N], uint32_t code) {
+    const Entry* end = table + N;
+    const Entry* entry = std::lower_bound(table, end, code, [](const Entry& e, uint32_t c) { return e.code < c; });
+    return entry != end && entry->code == code ? entry : nullptr;
 }
 
-uint32_t upperCodePoint(uint32_t c) {
-    if (c < 0x80) return (c >= 'a' && c <= 'z') ? c - 32 : c;
-    if (c >= 0xE0 && c <= 0xFE && c != 0xF7) return c - 32;
-    if (c == 0xFF) return 0x178;
-    if (c == 0x131) return 'I';
-    if (c == 0x17F) return 'S';
-    if (c >= 0x101 && c <= 0x137) return (c % 2 == 1) ? c - 1 : c;
-    if (c >= 0x13A && c <= 0x148) return (c % 2 == 0) ? c - 1 : c;
-    if (c >= 0x14B && c <= 0x177) return (c % 2 == 1) ? c - 1 : c;
-    if (c >= 0x17A && c <= 0x17E) return (c % 2 == 0) ? c - 1 : c;
-    if (c == 0x3AC) return 0x386;
-    if (c >= 0x3AD && c <= 0x3AF) return c - 37;
-    if (c == 0x3CC) return 0x38C;
-    if (c == 0x3CD || c == 0x3CE) return c - 63;
-    if (c == 0x3C2) return 0x3A3;
-    if (c >= 0x3B1 && c <= 0x3C9) return c - 32;
-    if (c >= 0x430 && c <= 0x44F) return c - 32;
-    if (c >= 0x450 && c <= 0x45F) return c - 80;
-    return c;
+bool hasProperty(const std::vector<Regex::CharRange>& ranges, uint32_t code) {
+    const auto at = std::lower_bound(ranges.begin(), ranges.end(), code,
+                                     [](const Regex::CharRange& r, uint32_t c) { return r.hi < c; });
+    return at != ranges.end() && at->lo <= code;
 }
 
-std::string mapCase(const std::string& text, bool upper) {
+std::vector<Regex::CharRange> propertyRanges(const char* name) {
+    std::vector<Regex::CharRange> ranges;
+    Regex::Unicode::propertySet(name, "", ranges);
+    return ranges;
+}
+
+// Final_Sigma (Unicode 3.13): the capital sigma at `i`, `length` bytes long,
+// follows a cased letter and none comes after it, case-ignorable characters
+// (marks, apostrophes) between them not counting
+bool isFinalSigma(const std::string& text, size_t i, size_t length) {
+    static const std::vector<Regex::CharRange> cased = propertyRanges("Cased");
+    static const std::vector<Regex::CharRange> ignorable = propertyRanges("Case_Ignorable");
+    bool preceded = false;
+    for (size_t at = i; at > 0;) {
+        do --at; while (at > 0 && isContinuation(static_cast<unsigned char>(text[at])));
+        size_t bytes;
+        const uint32_t code = decodeAt(text, at, bytes);
+        if (hasProperty(ignorable, code)) continue;
+        preceded = hasProperty(cased, code);
+        break;
+    }
+    if (!preceded) return false;
+    for (size_t at = i + length; at < text.size();) {
+        size_t bytes;
+        const uint32_t code = decodeAt(text, at, bytes);
+        if (!hasProperty(ignorable, code)) return !hasProperty(cased, code);
+        at += bytes;
+    }
+    return true;
+}
+
+// The languages whose letter i differs from the default mappings (SpecialCasing.txt)
+bool hasDotlessI(const std::string& language) { return language == "tr" || language == "az"; }
+
+constexpr uint32_t kDotAbove = 0x307;
+
+// Whether the letter before byte `i` has a mark of the class 230 (above) on it:
+// any (More_Above), or with `dot` a U+0307 before any other (Before_Dot)
+bool hasMarkAbove(const std::string& text, size_t i, bool dot) {
+    while (i < text.size()) {
+        size_t length;
+        const uint32_t code = decodeAt(text, i, length);
+        const uint8_t combining = canonicalCombiningClass(code);
+        if (combining == 230) return !dot || code == kDotAbove;
+        if (combining == 0) return false;
+        i += length;
+    }
+    return false;
+}
+
+// Lithuanian keeps the dot of i and j under other marks: a small letter shows
+// it as U+0307, a capital has none. False when `code` has no such rule.
+// `softDot`: the last letter was a small one with a dot, and no mark of the
+// class 230 has followed it.
+bool mapLithuanian(std::string& out, const std::string& text, size_t next, uint32_t code, bool upper, bool softDot) {
+    if (upper) return code == kDotAbove && softDot;
+    uint32_t letter = 0, mark = 0;
+    switch (code) {
+        case 'I': case 'J': case 0x12E:
+            if (!hasMarkAbove(text, next, false)) return false;
+            letter = code == 0x12E ? 0x12F : code + 32;
+            break;
+        case 0xCC: letter = 'i'; mark = 0x300; break;
+        case 0xCD: letter = 'i'; mark = 0x301; break;
+        case 0x128: letter = 'i'; mark = 0x303; break;
+        default: return false;
+    }
+    appendCodePoint(out, letter);
+    appendCodePoint(out, kDotAbove);
+    if (mark) appendCodePoint(out, mark);
+    return true;
+}
+
+// toLowercase and toUppercase of the Unicode Default Case Conversion
+// (ECMA-262 22.1.3.28), tailored to `language` for the toLocale... methods
+std::string mapCase(const std::string& text, bool upper, const std::string& language = std::string()) {
+    const bool turkic = hasDotlessI(language);
+    const bool lithuanian = language == "lt";
+    bool dropDot = false;   // the I before was one with a U+0307, which goes
+    bool softDot = false;   // see mapLithuanian
     std::string out;
     out.reserve(text.size());
     for (size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        if (lead < 0x80 && !turkic && !lithuanian) {
+            const bool changes = upper ? (lead >= 'a' && lead <= 'z') : (lead >= 'A' && lead <= 'Z');
+            out += static_cast<char>(changes ? lead ^ 0x20 : lead);
+            ++i;
+            continue;
+        }
         size_t length;
         const uint32_t code = decodeAt(text, i, length);
-        if (upper && code == 0xDF) {
-            out += "SS";  // sharp s has no single-letter capital
+        if (lithuanian) {
+            if (mapLithuanian(out, text, i + length, code, upper, softDot)) {
+                softDot = false;
+                i += length;
+                continue;
+            }
+            static const std::vector<Regex::CharRange> softDotted = propertyRanges("Soft_Dotted");
+            const uint8_t combining = canonicalCombiningClass(code);
+            if (combining == 0) softDot = hasProperty(softDotted, code);
+            else if (combining == 230) softDot = false;
+        }
+        if (turkic && upper && code == 'i') {
+            appendCodePoint(out, 0x130);
+        } else if (turkic && !upper && code == 0x130) {
+            out += 'i';
+        } else if (turkic && !upper && code == 'I') {
+            // I with a combining dot above is the capital of i
+            dropDot = hasMarkAbove(text, i + 1, true);
+            appendCodePoint(out, dropDot ? uint32_t('i') : 0x131);
+        } else if (dropDot && code == kDotAbove) {
+            dropDot = false;
+        } else if (!upper && code == 0x3A3) {
+            appendCodePoint(out, isFinalSigma(text, i, length) ? 0x3C2 : 0x3C3);
+        } else if (const CaseExpansion* several = upper ? findCase(kUpperCaseExpansions, code)
+                                                        : findCase(kLowerCaseExpansions, code)) {
+            for (uint32_t mapped : several->mapped) {
+                if (mapped) appendCodePoint(out, mapped);
+            }
         } else {
-            appendCodePoint(out, upper ? upperCodePoint(code) : lowerCodePoint(code));
+            const CaseMapping* one = upper ? findCase(kUpperCase, code) : findCase(kLowerCase, code);
+            appendCodePoint(out, one ? one->mapped : code);
         }
         i += length;
     }
@@ -141,11 +245,18 @@ std::string mapCase(const std::string& text, bool upper) {
 // ToString: strings and wrappers directly, other objects through valueOf/toString
 std::string toText(const Value& value) {
     if (value.isString()) return value.asString()->value();
-    if (value.isObject()) {
-        if (auto* wrapper = dynamic_cast<String*>(value.asObject())) return wrapper->value();
-        if (VM* vm = VM::current()) return vm->toPrimitiveValue(value, true).toString();
+    // ToString (ECMA-262 7.1.17): an object through ToPrimitive (its own
+    // toString may be replaced, also on a String wrapper); a Symbol throws
+    Value primitive = value;
+    if (value.isObject() && !value.isBigInt()) {
+        if (VM* vm = VM::current()) {
+            primitive = vm->toPrimitiveValue(value, true);
+        } else if (auto* wrapper = dynamic_cast<String*>(value.asObject())) {
+            return wrapper->value();
+        }
     }
-    return value.toString();
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return primitive.toString();
 }
 
 std::string thisString(const FunctionCallInfo& info, const char* method) {
@@ -225,6 +336,13 @@ size_t relativePosition(const Value& value, size_t length, size_t fallback) {
     double d = integerOf(value);
     if (d < 0) d = std::max(0.0, static_cast<double>(length) + d);
     return d > static_cast<double>(length) ? length : static_cast<size_t>(d);
+}
+
+// Code units [from, to) as a string value; the receiver itself when they are all of it
+Value partOf(const Value& self, const String& text, size_t from, size_t to) {
+    if (from >= to) return makeString("");
+    if (from == 0 && to == text.length() && self.isString()) return self;
+    return Value::string(text.substring(from, to));
 }
 
 RegExpObject* asRegExp(const Value& value) {
@@ -476,6 +594,16 @@ Value searchImpl(const FunctionCallInfo& info) {
     return delegateToRegExp(info, "search", Runtime::WellKnownSymbols::Search, nullptr);
 }
 
+// IsRegExp (ECMA-262 7.2.8): the Symbol.match property decides when it is set
+bool isRegExpArgument(const Value& value) {
+    if (!isObjectValue(value)) return false;
+    if (VM* vm = VM::current()) {
+        const Value matcher = vm->getMember(value, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Match));
+        if (!matcher.isUndefined()) return matcher.toBoolean();
+    }
+    return asRegExp(value) != nullptr;
+}
+
 [[noreturn]] void regExpNotAllowed(const char* method) {
     throw JSError("TypeError", std::string("First argument to String.prototype.") + method +
                                " must not be a regular expression");
@@ -536,23 +664,26 @@ std::string characterAt(const String& text, double index) {
     return text.substringUnits(i, i + 1);
 }
 
-// Primary comparison ignores case; on a tie lower case sorts before upper case
-int collate(const std::string& a, const std::string& b) {
-    size_t i = 0, j = 0;
-    int tertiary = 0;
-    while (i < a.size() && j < b.size()) {
-        size_t la, lb;
-        const uint32_t ca = decodeAt(a, i, la);
-        const uint32_t cb = decodeAt(b, j, lb);
-        const uint32_t pa = lowerCodePoint(ca), pb = lowerCodePoint(cb);
-        if (pa != pb) return pa < pb ? -1 : 1;
-        if (tertiary == 0 && ca != cb) tertiary = ca == pa ? -1 : 1;
-        i += la;
-        j += lb;
+// CreateHTML (ECMA-262 B.2.2.2.1): the receiver in a tag, with the first
+// argument as its attribute when there is one
+Value createHtml(const FunctionCallInfo& info, const char* method, const std::string& tag, const std::string& attribute) {
+    const std::string text = thisString(info, method);
+    std::string out = "<" + tag;
+    if (!attribute.empty()) {
+        out += " " + attribute + "=\"";
+        for (char c : toText(info.argument(0))) {
+            if (c == '"') out += "&quot;";
+            else out += c;
+        }
+        out += "\"";
     }
-    if (i < a.size()) return 1;
-    if (j < b.size()) return -1;
-    return tertiary;
+    return makeString(out + ">" + text + "</" + tag + ">");
+}
+
+// The language of the toLocale... case methods: the first locale asked for
+std::string caseLanguage(const FunctionCallInfo& info) {
+    const Value locales = info.argument(0);
+    return locales.isUndefined() ? std::string() : requestedLanguage(locales);
 }
 
 } // namespace
@@ -560,15 +691,17 @@ int collate(const std::string& a, const std::string& b) {
 Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
     auto* prototype = new Runtime::Object();
 
-    defineMethod(prototype, "toString", [](const FunctionCallInfo& info) -> Value {
-        const Value self = info.thisValue();
-        if (self.isString()) return self;
-        if (self.isObject()) {
-            if (auto* wrapper = dynamic_cast<String*>(self.asObject())) return makeString(wrapper->value());
-        }
-        throw JSError("TypeError", "String.prototype.toString requires that 'this' be a String");
-    }, 0);
-    prototype->defineProperty("valueOf", *prototype->getOwnPropertyDescriptor("toString"));
+    // thisStringValue (22.1.3): a string, or a String wrapper object
+    for (const char* name : {"toString", "valueOf"}) {
+        defineMethod(prototype, name, [name](const FunctionCallInfo& info) -> Value {
+            const Value self = info.thisValue();
+            if (self.isString()) return self;
+            if (self.isObject()) {
+                if (auto* wrapper = dynamic_cast<String*>(self.asObject())) return makeString(wrapper->value());
+            }
+            throw JSError("TypeError", std::string("String.prototype.") + name + " requires that 'this' be a String");
+        }, 0);
+    }
 
     defineMethod(prototype, "charAt", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "charAt");
@@ -613,7 +746,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
 
     defineMethod(prototype, "includes", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "includes");
-        if (asRegExp(info.argument(0))) regExpNotAllowed("includes");
+        if (isRegExpArgument(info.argument(0))) regExpNotAllowed("includes");
         const std::string needle = toText(info.argument(0));
         return Value::boolean(text.find(needle, clampPosition(info.argument(1), text.length(), 0)) != std::string::npos);
     }, 1);
@@ -636,7 +769,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
 
     defineMethod(prototype, "startsWith", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "startsWith");
-        if (asRegExp(info.argument(0))) regExpNotAllowed("startsWith");
+        if (isRegExpArgument(info.argument(0))) regExpNotAllowed("startsWith");
         const std::string needle = toText(info.argument(0));
         const size_t from = clampPosition(info.argument(1), text.length(), 0);
         const size_t units = text.unitLength(needle);
@@ -646,7 +779,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
 
     defineMethod(prototype, "endsWith", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "endsWith");
-        if (asRegExp(info.argument(0))) regExpNotAllowed("endsWith");
+        if (isRegExpArgument(info.argument(0))) regExpNotAllowed("endsWith");
         const std::string needle = toText(info.argument(0));
         const size_t end = clampPosition(info.argument(1), text.length(), text.length());
         const size_t units = text.unitLength(needle);
@@ -658,7 +791,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
         ThisText text(info, "slice");
         const size_t from = relativePosition(info.argument(0), text.length(), 0);
         const size_t to = relativePosition(info.argument(1), text.length(), text.length());
-        return makeString(text->substringUnits(from, to));
+        return partOf(info.thisValue(), *text, from, to);
     }, 2);
 
     defineMethod(prototype, "substring", [](const FunctionCallInfo& info) -> Value {
@@ -666,7 +799,7 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
         size_t from = clampPosition(info.argument(0), text.length(), 0);
         size_t to = clampPosition(info.argument(1), text.length(), text.length());
         if (from > to) std::swap(from, to);
-        return makeString(text->substringUnits(from, to));
+        return partOf(info.thisValue(), *text, from, to);
     }, 2);
 
     defineMethod(prototype, "substr", [](const FunctionCallInfo& info) -> Value {
@@ -675,21 +808,24 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
         const double length = info.argument(1).isUndefined() ? static_cast<double>(text.length())
                                                              : std::max(0.0, integerOf(info.argument(1)));
         const size_t to = static_cast<size_t>(std::min(static_cast<double>(text.length()), static_cast<double>(from) + length));
-        return makeString(text->substringUnits(from, to));
+        return partOf(info.thisValue(), *text, from, to);
     }, 2);
 
-    // Canonical composition is not implemented: text that is already in NFC
-    // (all ASCII, and nearly all real-world text) is returned unchanged
     defineMethod(prototype, "normalize", [](const FunctionCallInfo& info) -> Value {
         ThisText text(info, "normalize");
-        const Value form = info.argument(0);
-        if (!form.isUndefined()) {
-            const std::string name = toText(form);
-            if (name != "NFC" && name != "NFD" && name != "NFKC" && name != "NFKD") {
+        const Value argument = info.argument(0);
+        NormalizationForm form = NormalizationForm::NFC;
+        if (!argument.isUndefined()) {
+            const std::string name = toText(argument);
+            if (name == "NFD") form = NormalizationForm::NFD;
+            else if (name == "NFKC") form = NormalizationForm::NFKC;
+            else if (name == "NFKD") form = NormalizationForm::NFKD;
+            else if (name != "NFC") {
                 throw JSError("RangeError", "The normalization form should be one of NFC, NFD, NFKC, NFKD.");
             }
         }
-        return makeString(text.bytes());
+        if (text->isAscii()) return makeString(text.bytes());
+        return makeString(normalizeText(text.bytes(), form));
     }, 0);
 
     defineMethod(prototype, "isWellFormed", [](const FunctionCallInfo& info) -> Value {
@@ -703,6 +839,26 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
         return Value::boolean(true);
     }, 0);
 
+    // 22.1.3.31: each lone surrogate becomes U+FFFD
+    defineMethod(prototype, "toWellFormed", [](const FunctionCallInfo& info) -> Value {
+        ThisText text(info, "toWellFormed");
+        if (text->isAscii()) return makeString(text.bytes());
+        const std::u16string& units = text->utf16();
+        std::string out;
+        out.reserve(text.bytes().size());
+        for (size_t i = 0; i < units.size(); ++i) {
+            uint32_t code = units[i];
+            if (Utf16::isLeadSurrogate(code) && i + 1 < units.size() && Utf16::isTrailSurrogate(units[i + 1])) {
+                code = 0x10000 + ((code - 0xD800) << 10) + (units[i + 1] - 0xDC00);
+                ++i;
+            } else if (Utf16::isLeadSurrogate(code) || Utf16::isTrailSurrogate(code)) {
+                code = 0xFFFD;
+            }
+            appendCodePoint(out, code);
+        }
+        return makeString(out);
+    }, 0);
+
     defineMethod(prototype, "toLowerCase", [](const FunctionCallInfo& info) -> Value {
         return makeString(mapCase(thisString(info, "toLowerCase"), false));
     }, 0);
@@ -710,10 +866,12 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
         return makeString(mapCase(thisString(info, "toUpperCase"), true));
     }, 0);
     defineMethod(prototype, "toLocaleLowerCase", [](const FunctionCallInfo& info) -> Value {
-        return makeString(mapCase(thisString(info, "toLocaleLowerCase"), false));
+        const std::string text = thisString(info, "toLocaleLowerCase");
+        return makeString(mapCase(text, false, caseLanguage(info)));
     }, 0);
     defineMethod(prototype, "toLocaleUpperCase", [](const FunctionCallInfo& info) -> Value {
-        return makeString(mapCase(thisString(info, "toLocaleUpperCase"), true));
+        const std::string text = thisString(info, "toLocaleUpperCase");
+        return makeString(mapCase(text, true, caseLanguage(info)));
     }, 0);
 
     defineMethod(prototype, "trim", [](const FunctionCallInfo& info) -> Value {
@@ -728,8 +886,8 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
     defineHidden(prototype, "trimLeft", Value::object(trimStart));
     defineHidden(prototype, "trimRight", Value::object(trimEnd));
 
-    defineMethod(prototype, "padStart", [](const FunctionCallInfo& info) -> Value { return padImpl(info, true); }, 2);
-    defineMethod(prototype, "padEnd", [](const FunctionCallInfo& info) -> Value { return padImpl(info, false); }, 2);
+    defineMethod(prototype, "padStart", [](const FunctionCallInfo& info) -> Value { return padImpl(info, true); }, 1);
+    defineMethod(prototype, "padEnd", [](const FunctionCallInfo& info) -> Value { return padImpl(info, false); }, 1);
 
     defineMethod(prototype, "repeat", [](const FunctionCallInfo& info) -> Value {
         const std::string text = thisString(info, "repeat");
@@ -754,8 +912,23 @@ Runtime::Object* StringBuiltin::createStringPrototype(Runtime::Context*) {
     defineMethod(prototype, "search", searchImpl, 1);
 
     defineMethod(prototype, "localeCompare", [](const FunctionCallInfo& info) -> Value {
-        return Value::number(collate(thisString(info, "localeCompare"), toText(info.argument(0))));
+        const std::string text = thisString(info, "localeCompare");
+        const std::string other = toText(info.argument(0));
+        const int order = compareStringsInLocale(text, other, info.argument(1), info.argument(2));
+        return Value::number(order < 0 ? -1 : order > 0 ? 1 : 0);
     }, 1);
+
+    // B.2.2.2-B.2.2.14
+    static constexpr struct { const char* method; const char* tag; const char* attribute; } kHtmlMethods[] = {
+        {"anchor", "a", "name"}, {"big", "big", ""}, {"blink", "blink", ""}, {"bold", "b", ""},
+        {"fixed", "tt", ""}, {"fontcolor", "font", "color"}, {"fontsize", "font", "size"}, {"italics", "i", ""},
+        {"link", "a", "href"}, {"small", "small", ""}, {"strike", "strike", ""}, {"sub", "sub", ""}, {"sup", "sup", ""},
+    };
+    for (const auto& html : kHtmlMethods) {
+        defineMethod(prototype, html.method, [html](const FunctionCallInfo& info) -> Value {
+            return createHtml(info, html.method, html.tag, html.attribute);
+        }, *html.attribute ? 1 : 0);
+    }
 
     // for-of and spread read strings natively; this serves explicit str[Symbol.iterator]()
     defineMethod(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::Iterator),
@@ -808,14 +981,15 @@ void StringBuiltin::installStatics(Runtime::Function* constructor) {
 
     defineMethod(constructor, "raw", [](const FunctionCallInfo& info) -> Value {
         VM* vm = VM::current();
-        const Value strings = info.argument(0);
-        if (!strings.isObject()) throw JSError("TypeError", "Cannot convert undefined or null to object");
-        const Value raw = vm ? vm->getMember(strings, "raw") : strings.asObject()->get("raw");
-        if (!raw.isObject()) throw JSError("TypeError", "Cannot convert undefined or null to object");
-        const double length = (vm ? vm->getMember(raw, "length") : raw.asObject()->get("length")).toNumber();
+        // 22.1.2.4: ToObject on the template and on its `raw`, ToLength of the
+        // length, and each piece read with [[Get]] (it may be a getter)
+        if (!vm) throw JSError("TypeError", "String.raw called outside a running script");
+        const Value strings = Runtime::Ops::toObject(info.argument(0));
+        const Value raw = Runtime::Ops::toObject(vm->getMember(strings, "raw"));
+        const double length = integerOf(vm->getMember(raw, "length"));
         std::string out;
         for (uint32_t i = 0; i < length && i < (1u << 24); i++) {
-            out += toText(raw.asObject()->get(i));
+            out += toText(vm->getMember(raw, std::to_string(i)));
             if (i + 1 < length && i + 1 < info.argumentCount()) out += toText(info.argument(i + 1));
         }
         return makeString(out);

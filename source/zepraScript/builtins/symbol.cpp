@@ -7,6 +7,7 @@
 
 #include "builtins/symbol.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "runtime/execution/vm.hpp"
 #include "runtime/objects/symbol.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 
@@ -29,6 +30,16 @@ uint32_t thisSymbol(const FunctionCallInfo& info, const char* method) {
     return self.asSymbol();
 }
 
+// ToString (7.1.17): a Symbol is a TypeError, not its description
+std::string textOf(const Value& value) {
+    Value primitive = value;
+    if (value.isObject() && !value.isBigInt()) {
+        if (Runtime::VM* vm = Runtime::VM::current()) primitive = vm->toPrimitiveValue(value, true);
+    }
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return primitive.toString();
+}
+
 } // namespace
 
 Runtime::Object* SymbolBuiltin::createSymbolPrototype() {
@@ -42,8 +53,11 @@ Runtime::Object* SymbolBuiltin::createSymbolPrototype() {
         return Value::symbol(thisSymbol(info, "valueOf"));
     }, 0);
 
-    defineMethod(prototype, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToPrimitive),
-                 [](const FunctionCallInfo& info) -> Value { return Value::symbol(thisSymbol(info, "[Symbol.toPrimitive]")); }, 1);
+    const std::string toPrimitive = Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToPrimitive);
+    Function* convert = defineMethod(prototype, toPrimitive, [](const FunctionCallInfo& info) -> Value {
+        return Value::symbol(thisSymbol(info, "[Symbol.toPrimitive]"));
+    }, 1);
+    defineHiddenReadOnly(prototype, toPrimitive, Value::object(convert));
 
     // description is an accessor: undefined for a symbol made without one
     Runtime::PropertyDescriptor description;
@@ -64,15 +78,15 @@ Runtime::Function* SymbolBuiltin::createSymbolConstructor(Runtime::Object* proto
         if (self.isObject() && inheritsFrom(self.asObject(), prototype)) {
             throw JSError("TypeError", "Symbol is not a constructor");
         }
-        const std::string text = info.argument(0).isUndefined() ? std::string() : info.argument(0).toString();
-        return SymbolRegistry::instance().createSymbol(text);
+        if (info.argument(0).isUndefined()) return SymbolRegistry::instance().createSymbol();
+        return SymbolRegistry::instance().createSymbol(textOf(info.argument(0)));
     }, 0), prototype);
 
     defineHidden(constructor, "prototype", Value::object(prototype));
     defineHidden(prototype, "constructor", Value::object(constructor));
 
     defineMethod(constructor, "for", [](const FunctionCallInfo& info) -> Value {
-        return SymbolRegistry::instance().symbolFor(info.argument(0).toString());
+        return SymbolRegistry::instance().symbolFor(textOf(info.argument(0)));
     }, 1);
 
     defineMethod(constructor, "keyFor", [](const FunctionCallInfo& info) -> Value {

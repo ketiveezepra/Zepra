@@ -394,7 +394,19 @@ TEST(DomBindings, InlineStyle) {
     EXPECT_EQ(page.eval("[s.backgroundColor, s.getPropertyValue('margin-top'), s.color === '', 'opacity' in s].join()"),
               "red,4px,true,true");
     page.eval("s.cssText = 'color: blue'");
-    EXPECT_EQ(page.byId("root")->getAttribute("style"), "color: blue");
+    EXPECT_EQ(page.byId("root")->getAttribute("style"), "color: blue;");
+}
+
+// A refused write is a TypeError in strict code, so what has a setter in
+// browsers needs one here
+TEST(DomBindings, StrictCodeMaySetWhatHasASetter) {
+    Page page("<body></body>");
+    EXPECT_EQ(page.eval("(function(){ 'use strict'; var a = document.createElement('a'); a.href = 'http://a.test/x';"
+                        " a.protocol = 'https'; a.hostname = 'b.test'; window.onpointerdown = null;"
+                        " document.body = document.body; return a.href; })()"),
+              "https://b.test/x");
+    // document.location = url goes to window.location
+    EXPECT_EQ(page.eval("(function(){ 'use strict'; document.location = '#next'; return location.hash; })()"), "#next");
 }
 
 TEST(DomBindings, Selectors) {
@@ -762,6 +774,35 @@ TEST(FetchBindings, ScriptImageDataUrlsAndReplacedSources) {
     EXPECT_EQ(page.console[2], "log: empty error");
 }
 
+// An image of another origin that gives no permission: its size and its load
+// event are the page's to know, its pixels are not
+TEST(FetchBindings, OpaqueImagesHaveASizeAndNoPixels) {
+    Page page("<html><body><canvas id=c></canvas></body></html>");
+    page.script->setFetchHandler([](const FetchRequest&, FetchDone done) {
+        FetchResponse response;
+        response.status = 200;
+        response.opaque = true;
+        const unsigned char file[] = {'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0x80, 0, 0, 0xFF, 0, 0, 0xFF, 0xFF, 0xFF, 0x2C,
+                                      0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B};
+        response.body.assign(reinterpret_cast<const char*>(file), sizeof file);
+        done(std::move(response));
+    });
+    page.eval("var i = new Image(), seen = ''; i.onload = function () { seen = 'load ' + i.naturalWidth; }; i.src = 'https://other.test/x.gif';");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen"), "load 1");
+    EXPECT_EQ(page.eval("var x = document.getElementById('c').getContext('2d'); x.drawImage(i, 0, 0);"
+                        "x.getImageData(0, 0, 1, 1).data.join()"), "0,0,0,0");
+}
+
+TEST(FetchBindings, ImageElementAttributes) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var i = new Image(); JSON.stringify([i.crossOrigin, i.loading, i.srcset, i.currentSrc])"),
+              "[null,\"auto\",\"\",\"\"]");
+    EXPECT_EQ(page.eval("i.crossOrigin = 'x'; i.loading = 'LAZY'; i.sizes = '1px'; i.srcset = '/a.png 1x';"
+                        "i.crossOrigin + i.loading + i.outerHTML"),
+              "anonymouslazy<img crossorigin=\"x\" loading=\"LAZY\" sizes=\"1px\" srcset=\"/a.png 1x\">");
+}
+
 TEST(FetchBindings, WithoutAHandlerFetchRejects) {
     Page page(kPage);
     page.eval("fetch('/x').catch(function(e) { console.log('no net: ' + e.message); });");
@@ -1077,6 +1118,66 @@ TEST(History, PushAndReplaceStateChangeTheUrl) {
     EXPECT_EQ(page.eval("location.host"), "app.test");
 }
 
+TEST(History, BackAndForwardMoveBetweenPushedEntriesAndFirePopstate) {
+    // What a client-side router depends on: back() to a pushState entry
+    // changes the URL and history.state and fires popstate, as a task
+    LocationPage page("https://app.test/");
+    page.eval("var seen = [];"
+              "window.addEventListener('popstate', function (e) {"
+              "  seen.push('pop ' + JSON.stringify(e.state) + ' ' + location.pathname + location.hash + ' ' +"
+              "            (e.state === history.state)); });"
+              "window.addEventListener('hashchange', function (e) { seen.push('hash ' + location.hash); });"
+              "history.replaceState({ page: 0 }, '');"
+              "history.pushState({ page: 1 }, '', '/one');"
+              "history.pushState({ page: 2 }, '', '/two');");
+    page.eval("history.back()");
+    // Not yet: the traversal is a task
+    EXPECT_EQ(page.eval("[location.pathname, history.state.page, seen.length].join()"), "/two,2,0");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("[location.pathname, history.state.page, history.length].join()"), "/one,1,3");
+    EXPECT_EQ(page.eval("seen.join('; ')"), "pop {\"page\":1} /one true");
+    EXPECT_EQ(page.last(), "same-document https://app.test/one");
+    // Two steps at once, then forward again
+    page.eval("seen = []; history.back(); history.forward(); history.go(-1);");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join('; ') + ' | ' + location.pathname"),
+              "pop {\"page\":0} / true; pop {\"page\":1} /one true; pop {\"page\":0} / true | /");
+    page.eval("seen = []; history.go(2)");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join('; ')"), "pop {\"page\":2} /two true");
+    // Steps that leave the document's entries are not made here
+    EXPECT_FALSE(page.script->canTraverseHistory(1));
+    EXPECT_FALSE(page.script->traverseHistory(-3));
+    EXPECT_TRUE(page.script->canTraverseHistory(-2));
+    page.eval("seen = []; history.forward(); history.go(-5)");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.length + ' ' + location.pathname"), "0 /two");
+    // A push after going back drops the entries ahead
+    page.eval("history.back()");
+    page.script->processTimers();
+    page.eval("seen = []; history.pushState({ page: 3 }, '', '/three'); history.forward();");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("[seen.length, location.pathname, history.length, history.state.page].join()"),
+              "0,/three,3,3");
+}
+
+TEST(History, FragmentEntriesFirePopstateAndHashchange) {
+    LocationPage page("https://app.test/doc");
+    page.eval("var seen = [];"
+              "window.onpopstate = function (e) { seen.push('pop ' + e.state + ' ' + location.hash); };"
+              "window.onhashchange = function (e) { seen.push('hash ' + e.oldURL.split('/doc')[1] + '>' + location.hash); };"
+              "history.replaceState('first', '');"
+              "location.hash = 'a';");
+    page.script->processTimers();
+    // A fragment navigation: a new entry without a state
+    EXPECT_EQ(page.eval("seen.join('; ') + ' | ' + history.state + ' ' + history.length"),
+              "pop null #a; hash >#a | null 2");
+    page.eval("seen = []; history.back()");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join('; ') + ' | ' + history.state + ' ' + location.href"),
+              "pop first ; hash #a> | first https://app.test/doc");
+}
+
 // ============================================================================
 // <script> elements: prepare / execute (script_elements.cpp)
 // ============================================================================
@@ -1303,6 +1404,141 @@ TEST(Events, ViewportScrollFiresAtTheDocumentAndBubblesToTheWindow) {
     EXPECT_EQ(page.eval("seen.join(' ')"), "doc:true:true win:true");
 }
 
+// scrollend follows the last scroll, once the viewport stood still for a frame
+TEST(Events, ViewportScrollEndFollowsTheLastScroll) {
+    Page page(kPage);
+    page.eval("var seen = [];"
+              "document.addEventListener('scrollend', function (e) { seen.push('doc:' + (e.target === document) + ':' + e.bubbles) });"
+              "window.onscrollend = function (e) { seen.push('win:' + e.type) };"
+              "document.addEventListener('scroll', function () { seen.push('scroll') });");
+    EXPECT_EQ(page.eval("'onscrollend' in document"), "true");
+    page.script->viewportScrollSettled();   // nothing scrolled yet
+    EXPECT_EQ(page.eval("seen.join(' ')"), "");
+    page.script->fireViewportScroll();
+    page.script->fireViewportScroll();
+    page.script->viewportScrollSettled();
+    page.script->viewportScrollSettled();   // one scrollend per run of scrolls
+    EXPECT_EQ(page.eval("seen.join(' ')"), "scroll scroll doc:true:true win:scrollend");
+}
+
+// The wheel: a cancelable WheelEvent in pixels that bubbles to the window.
+// preventDefault() in a listener tells the browser not to scroll (smooth
+// scrolling libraries scroll the page themselves); a passive listener cannot.
+TEST(Events, WheelEventIsCancelableAndBubbles) {
+    Page page(kPage);
+    page.eval("var seen = [], cancel = false;"
+              "window.addEventListener('wheel', function (e) {"
+              "  seen.push([e.type, e instanceof WheelEvent, e instanceof MouseEvent, e.target.id, e.deltaX, e.deltaY, e.deltaZ,"
+              "             e.deltaMode, e.clientX, e.clientY, e.cancelable, e.bubbles, e.isTrusted, e.wheelDeltaY].join());"
+              "  if (cancel) e.preventDefault();"
+              "}, { passive: false });");
+    EXPECT_TRUE(page.script->wheel(page.byId("first"), 12, 34, 0, 40));
+    EXPECT_EQ(page.eval("seen.join(' ')"), "wheel,true,true,first,0,40,0,0,12,34,true,true,true,-120");
+    page.eval("cancel = true");
+    EXPECT_FALSE(page.script->wheel(page.byId("first"), 12, 34, 0, -40));
+    // A passive listener's preventDefault() does nothing
+    Page passive(kPage);
+    passive.eval("var n = 0; document.addEventListener('wheel', function (e) { n++; e.preventDefault(); }, { passive: true });"
+                 "document.getElementById('first').onwheel = function () { n += 10; };");
+    EXPECT_TRUE(passive.script->wheel(passive.byId("first"), 1, 1, 0, 40));
+    EXPECT_EQ(passive.eval("n + '|' + WheelEvent.DOM_DELTA_PIXEL + WheelEvent.DOM_DELTA_LINE + WheelEvent.DOM_DELTA_PAGE"
+                           " + '|' + ('onwheel' in document) + '|' + new WheelEvent('wheel', {deltaY: 3, deltaMode: 1}).deltaY"
+                           " + new WheelEvent('wheel').deltaMode"),
+              "11|012|true|30");
+}
+
+// The mouse is pointer 1: each mouse event has its pointer event ahead of
+// it (Pointer Events 3 §11). Canceling pointerdown keeps the mousedown,
+// mousemove and mouseup of that press away, not the click.
+TEST(Events, PointerEventsGoAheadOfTheMouseEvents) {
+    Page page(kPage);
+    page.eval("var seen = [], cancelDown = false;"
+              "['pointerover', 'pointerenter', 'pointermove', 'pointerdown', 'pointerup', 'pointerout', 'pointerleave',"
+              " 'mouseover', 'mouseenter', 'mousemove', 'mousedown', 'mouseup', 'mouseout', 'mouseleave', 'click'].forEach(function (t) {"
+              "  document.getElementById('first').addEventListener(t, function (e) {"
+              "    seen.push(t + (t.indexOf('pointer') === 0 ? ':' + [e instanceof PointerEvent, e.pointerId, e.pointerType,"
+              "              e.isPrimary, e.button, e.buttons, e.pressure, e.clientX, e.width].join() : ''));"
+              "    if (t === 'pointerdown' && cancelDown) e.preventDefault();"
+              "  });"
+              "});");
+    DOMElement* first = page.byId("first");
+    page.script->mouseMove(first, 5, 6, false);
+    EXPECT_EQ(page.eval("seen.join(' ')"),
+              "pointerover:true,1,mouse,true,-1,0,0,5,1 mouseover pointerenter:true,1,mouse,true,-1,0,0,5,1 mouseenter "
+              "pointermove:true,1,mouse,true,-1,0,0,5,1 mousemove");
+    page.eval("seen = []");
+    page.script->mouseDown(first, 5, 6);
+    page.script->mouseUp(first, 5, 6);
+    EXPECT_EQ(page.eval("seen.join(' ')"),
+              "pointerdown:true,1,mouse,true,0,1,0.5,5,1 mousedown pointerup:true,1,mouse,true,0,0,0,5,1 mouseup click");
+    // A canceled pointerdown: no compatibility mouse events until the release
+    page.eval("seen = []; cancelDown = true");
+    page.script->mouseDown(first, 5, 6);
+    page.script->mouseMove(first, 7, 6, true);
+    page.script->mouseUp(first, 7, 6);
+    page.eval("cancelDown = false");
+    page.script->mouseMove(first, 8, 6, false);
+    EXPECT_EQ(page.eval("seen.map(function (s) { return s.split(':')[0] }).join(' ')"),
+              "pointerdown pointermove pointerup click pointermove mousemove");
+    page.eval("seen = []");
+    page.script->mouseMove(page.byId("second"), 9, 9, false);
+    EXPECT_EQ(page.eval("seen.map(function (s) { return s.split(':')[0] }).join(' ')"),
+              "pointerout mouseout pointerleave mouseleave");
+    EXPECT_EQ(page.eval("('onpointerdown' in document) + '|' + ('onpointermove' in document.body) + '|' + ('ontouchstart' in document)"),
+              "true|true|false");
+}
+
+// Every member of a MouseEvent, PointerEvent or WheelEvent made by script
+// has a value; x, y, pageX and pageY follow the client position
+TEST(Events, MouseEventFamilyDefaults) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var m = new MouseEvent('click');"
+                        "[m.clientX, m.clientY, m.pageX, m.x, m.button, m.buttons, m.detail, m.ctrlKey, m.relatedTarget].join()"),
+              "0,0,0,0,0,0,0,false,");
+    EXPECT_EQ(page.eval("var q = new MouseEvent('click', {clientX: 7, clientY: 9, buttons: 1});"
+                        "[q.clientX, q.x, q.y, q.pageX, q.pageY, q.buttons].join()"),
+              "7,7,9,7,9,1");
+    EXPECT_EQ(page.eval("var p = new PointerEvent('pointerdown', {pointerId: 4, pointerType: 'pen', clientX: 3});"
+                        "[p.pointerId, p.pointerType, p.isPrimary, p.width, p.height, p.pressure, p.clientX, p.x,"
+                        " p instanceof MouseEvent, typeof p.getCoalescedEvents].join()"),
+              "4,pen,false,1,1,0,3,3,true,function");
+}
+
+// DOMMatrix, DOMMatrixReadOnly, DOMPoint and the legacy WebKitCSSMatrix
+// (Geometry Interfaces 1): what slider and drag libraries read the computed
+// transform with
+TEST(Geometry, DOMMatrixAndDOMPoint) {
+    Page page(kPage);
+    auto js = [&](const char* code) { return page.eval(code); };
+    EXPECT_EQ(js("new DOMMatrix().toString() + '|' + (WebKitCSSMatrix === DOMMatrix) + '|' + (new DOMMatrix() instanceof DOMMatrixReadOnly)"),
+              "matrix(1, 0, 0, 1, 0, 0)|true|true");
+    EXPECT_EQ(js("new WebKitCSSMatrix('matrix(1, 0, 0, 1, 30, 40)').m41 + ',' + new DOMMatrix('matrix(2, 0, 0, 3, 30, 40)').f"), "30,40");
+    EXPECT_EQ(js("var m = new DOMMatrix('translate(10px, 20px) scale(2)'); [m.a, m.b, m.c, m.d, m.e, m.f, m.is2D, m.isIdentity].join()"),
+              "2,0,0,2,10,20,true,false");
+    EXPECT_EQ(js("new DOMMatrix('none').isIdentity + '|' + new DOMMatrix('').isIdentity"), "true|true");
+    EXPECT_EQ(js("var p = new DOMMatrix().translate(10, 20).scale(2).transformPoint({x: 1, y: 1}); p.x + ',' + p.y + ',' + (p instanceof DOMPoint)"),
+              "12,22,true");
+    EXPECT_EQ(js("var m = new DOMMatrix().rotate(90); [Math.round(m.a), Math.round(m.b), Math.round(m.c), Math.round(m.d)].join()"),
+              "0,1,-1,0");
+    EXPECT_EQ(js("var m = new DOMMatrix([2, 0, 0, 4, 10, 20]).inverse(); [m.a, m.d, m.e, m.f].join()"), "0.5,0.25,-5,-5");
+    EXPECT_EQ(js("var a = new DOMMatrix([1, 0, 0, 1, 5, 0]), b = a.multiply(new DOMMatrix([2, 0, 0, 2, 0, 0]));"
+                 "a.e + '|' + [b.a, b.e].join() + '|' + a.multiplySelf(b).e"),
+              "5|2,5|10");
+    EXPECT_EQ(js("new DOMMatrix('translate3d(1px, 2px, 3px)').toString()"),
+              "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1)");
+    EXPECT_EQ(js("var r = []; [function () { new DOMMatrix('translate(10%)') }, function () { new DOMMatrix([1, 2, 3]) }]"
+                 ".forEach(function (f) { try { f(); r.push('ok') } catch (e) { r.push(e.name) } }); r.join()"),
+              "SyntaxError,TypeError");
+    EXPECT_EQ(js("var m = new DOMMatrix(); m.e = 7; m.m42 = 9; m.m41 + ',' + m.f"), "7,9");
+    EXPECT_EQ(js("var ro = new DOMMatrixReadOnly([1, 0, 0, 1, 3, 4]); typeof ro.translateSelf + '|' + ro.translate(1, 1).e"), "undefined|4");
+    EXPECT_EQ(js("var m = new DOMMatrix([0, 0, 0, 0, 0, 0]).inverse(); isNaN(m.a) + '|' + m.is2D"), "true|false");
+    EXPECT_EQ(js("var m = new DOMMatrix().scale(2, 2, 1, 10, 10); [m.a, m.e, m.f].join()"), "2,-10,-10");
+    EXPECT_EQ(js("var m = DOMMatrix.fromMatrix({a: 2, m42: 5}); m.a + ',' + m.f + ',' + new DOMMatrix().flipX().a"), "2,5,-1");
+    EXPECT_EQ(js("new DOMMatrix().setMatrixValue('scale(2) translateX(5px)').e"), "10");
+    EXPECT_EQ(js("JSON.stringify(new DOMPoint(1, 2).toJSON()) + new DOMPoint(1, 2).matrixTransform(new DOMMatrix().scale(3, 4)).y"),
+              "{\"x\":1,\"y\":2,\"z\":0,\"w\":1}8");
+}
+
 // Per-element reflected attributes live on their own interfaces: a custom
 // element's async/open/value/disabled are plain expandos (no attribute)
 TEST(DomBindings, ReflectedAttributesOnTheirInterfaces) {
@@ -1427,6 +1663,48 @@ struct StreamPage {
 };
 
 }  // namespace
+
+// An <img> of the page's HTML: its first use by a script loads it for them,
+// and window's load event waits for that
+TEST(FetchBindings, ImagesOfThePagesHtmlAreLoadedForScripts) {
+    const std::string gif = "data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///ywAAAAAAQABAAACAkQBADs=";
+    StreamPage page("<html><body><img id=a src='/a.png'><img id=late src='" + gif + "'><canvas id=c></canvas><script>"
+                    "var log = [], a = document.getElementById('a');"
+                    "a.onload = function () { log.push('a ' + a.naturalWidth + 'x' + a.naturalHeight); };"
+                    "log.push(a.complete); window.addEventListener('load', function () { log.push('window'); });"
+                    "</script></body></html>");
+    FakeNetwork net;
+    net.install(*page.script);
+    ASSERT_TRUE(page.advance());
+    ASSERT_EQ(net.requests.size(), 1u);
+    EXPECT_EQ(net.requests[0].url, "https://example.test/a.png");
+    EXPECT_TRUE(net.requests[0].image);
+    EXPECT_EQ(net.requests[0].mode, "no-cors");
+    EXPECT_EQ(page.eval("log.join()"), "false") << "the load event waits";
+    net.answer(0, 200, std::string("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x04\0\0\0\x03", 24), "image/png");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "false,a 4x3,window");
+    // After the load event the page's images are there at once
+    EXPECT_EQ(page.eval("var x = document.getElementById('c').getContext('2d'), l = document.getElementById('late');"
+                        "x.drawImage(l, 0, 0); [l.complete, l.naturalWidth, x.getImageData(0, 0, 1, 1).data.join()].join('|')"),
+              "true|1|255,0,0,255");
+}
+
+// An image that is waited for takes its own answer, not that of a fetch() with
+// the same number
+TEST(FetchBindings, WaitingForAnImageLeavesFetchesAlone) {
+    const std::string gif = "data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///ywAAAAAAQABAAACAkQBADs=";
+    StreamPage page("<html><body><img id=late src='" + gif + "'></body></html>");
+    FakeNetwork net;
+    net.install(*page.script);
+    ASSERT_TRUE(page.advance());
+    page.eval("var got = ''; fetch('/d').then(function (r) { return r.text(); }).then(function (t) { got = t; });");
+    ASSERT_EQ(net.requests.size(), 1u);
+    net.answer(0, 200, "text", "text/plain");
+    EXPECT_EQ(page.eval("document.getElementById('late').naturalWidth"), "1");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("got"), "text");
+}
 
 TEST(IncrementalParser, ScriptsSeeOnlyTheNodesBeforeThem) {
     StreamPage page(R"HTML(<!DOCTYPE html><html><head>
@@ -1716,12 +1994,21 @@ TEST(ConstructableStyleSheets, ReplaceInsertAndAdopt) {
         out.push(mirror.textContent, document.adoptedStyleSheets.length);
         var root = document.getElementById('host').attachShadow({ mode: 'open' });
         root.adoptedStyleSheets = [s];
-        out.push(root.lastChild.textContent);
+        out.push(root.childNodes.length + ',' + root.adoptedStyleSheets.length);   // its nodes stay the page's
         document.adoptedStyleSheets = [];
         out.push(document.querySelectorAll('style[data-zepra-adopted]').length);
         out.push('replace' in CSSStyleSheet.prototype, s instanceof CSSStyleSheet);
         out.join('|'))JS"),
-              "2|a|4|i { color: green }|2|STYLE|true|p { margin: 0 }|1|p { margin: 0 }|0|true|true");
+              "2|a|4|i { color: green; }|2|STYLE|true|p { margin: 0 }|1|0,1|0|true|true");
+    // The style engine reads the root's own copy, which follows the sheet
+    const DOMShadowRoot* root = page.byId("host")->shadowRoot();
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(root->adoptedStyles(), std::vector<std::string>{"p { margin: 0 }"});
+    page.eval("root.innerHTML = '<p>x</p>'; s.insertRule('b { color: red }', 1)");
+    ASSERT_EQ(root->adoptedStyles().size(), 1u);
+    EXPECT_NE(root->adoptedStyles()[0].find("b { color: red }"), std::string::npos);
+    page.eval("root.adoptedStyleSheets = []");
+    EXPECT_TRUE(root->adoptedStyles().empty());
     EXPECT_EQ(page.eval(R"JS(
         var errs = [];
         try { new CSSStyleSheet().deleteRule(0); } catch (e) { errs.push(e.name); }
@@ -1872,7 +2159,7 @@ TEST(Canvas, InterfacePrototypes) {
         CanvasRenderingContext2D.prototype.extra2 = function () { return 8; };
         [typeof Path2D.prototype.roundRect, new Path2D() instanceof Path2D, new Path2D().extra(),
          ctx instanceof CanvasRenderingContext2D, ctx.extra2(), typeof ctx.fillRect].join())JS"),
-              "undefined,true,7,true,8,function");
+              "function,true,7,true,8,function");
 }
 
 // BBC's consent stub arrives as markup: a "<" inside script text (r<t) is
@@ -1918,7 +2205,7 @@ TEST(PlatformShims, SurveyedDomApis) {
         r.push(ft.i.validity.valid, ft.i.validity.customError, ft.i.validationMessage);
         ft.i.setCustomValidity(''); r.push(ft.i.validity.valid, navigator.javaEnabled());
         r.join('|'))JS"),
-              "true|function|false|false||1|a=1|true|false|true|x.mp3|3|hi x|<p id=\"q\">hi <b>x</b></p>|T|<i>b</i>|false|true|bad|true|false");
+              "true|function|false|true||1|a=1|true|false|true|x.mp3|3|hi x|<p id=\"q\">hi <b>x</b></p>|T|<i>b</i>|false|true|bad|true|false");
 }
 
 // Streams, DataView BigInt accessors, blob: URLs and FinalizationRegistry
@@ -2050,6 +2337,137 @@ TEST(HtmlParser, TemplateInHeadKeepsBody) {
               "2,true,a,1");
 }
 
+// "Report an exception" (HTML 8.1.4.6): an uncaught exception fires `error`
+// (an ErrorEvent) at the window, for listeners and for window.onerror with
+// its five arguments, and reaches the console unless the page handled it
+namespace {
+size_t consoleCount(const Page& page, const std::string& text) {
+    size_t n = 0;
+    for (const std::string& line : page.console) n += line.find(text) != std::string::npos;
+    return n;
+}
+}  // namespace
+
+TEST(ErrorEvents, AnExceptionInAListenerFiresErrorAtTheWindow) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval(R"JS(
+        var seen = [];
+        window.addEventListener('error', function (e) {
+            seen.push([e.type, e.message, e.error instanceof TypeError, e instanceof ErrorEvent, e.cancelable,
+                       e.target === window, typeof e.filename, typeof e.lineno].join(':'));
+        });
+        window.onerror = function (message, source, line, column, error) {
+            seen.push(['onerror', arguments.length, message, error.message].join(':'));
+        };
+        document.body.addEventListener('ping', function () { throw new TypeError('boom'); });
+        document.body.addEventListener('ping', function () { seen.push('second listener'); });
+        document.body.dispatchEvent(new Event('ping'));
+        seen.join('|');
+    )JS"),
+              "error:Uncaught TypeError: boom:true:true:true:true:string:number|"
+              "onerror:5:Uncaught TypeError: boom:boom|second listener");
+    // Nobody handled it: the console has it too
+    EXPECT_EQ(consoleCount(page, "Uncaught TypeError: boom"), 1u);
+}
+
+TEST(ErrorEvents, AHandledErrorStaysOutOfTheConsole) {
+    Page page(kPage);
+    page.eval("var seen = []; window.onerror = function (m) { seen.push(m); return true; };"
+              "document.body.addEventListener('ping', function () { throw new Error('quiet'); });"
+              "document.body.dispatchEvent(new Event('ping'));");
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught Error: quiet");
+    EXPECT_EQ(consoleCount(page, "quiet"), 0u);
+    // preventDefault() in a listener does the same
+    page.eval("window.onerror = null; window.addEventListener('error', function (e) { seen.push('l'); e.preventDefault(); });"
+              "document.body.dispatchEvent(new Event('ping'));");
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught Error: quiet,l");
+    EXPECT_EQ(consoleCount(page, "quiet"), 0u);
+}
+
+TEST(ErrorEvents, TimersAndScriptsReportTheirExceptionsToo) {
+    Page page(kPage);
+    page.eval("var seen = []; window.addEventListener('error', function (e) { seen.push(e.message + '/' + e.error.name); });"
+              "setTimeout(function () { throw new RangeError('late'); }, 0);");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught RangeError: late/RangeError");
+    // A script that throws at its top level
+    ScriptResult r = page.script->evaluate("throw new SyntaxError('top');", "test.js");
+    EXPECT_FALSE(r.success);
+    EXPECT_EQ(page.eval("seen.join()"), "Uncaught RangeError: late/RangeError,Uncaught SyntaxError: top/SyntaxError");
+    // and a promise job
+    page.eval("queueMicrotask(function () { throw new Error('job'); });");
+    EXPECT_EQ(page.eval("seen[2]"), "Uncaught Error: job/Error");
+}
+
+TEST(ErrorEvents, AnErrorHandlerThatThrowsIsNotReportedToItself) {
+    Page page(kPage);
+    page.eval("var calls = 0; window.onerror = function () { calls++; throw new Error('handler failed'); };"
+              "document.body.addEventListener('ping', function () { throw new Error('first'); });"
+              "document.body.dispatchEvent(new Event('ping'));");
+    EXPECT_EQ(page.eval("calls"), "1");
+    EXPECT_EQ(consoleCount(page, "handler failed"), 1u);
+    EXPECT_EQ(consoleCount(page, "Uncaught Error: first"), 1u);
+}
+
+// Unhandled promise rejections (HTML 8.1.4.7): unhandledrejection at the
+// window with the promise and its reason; canceling it keeps the console quiet
+TEST(ErrorEvents, UnhandledRejectionsFireAtTheWindow) {
+    Page page(kPage);
+    page.eval(R"JS(
+        var seen = [];
+        window.addEventListener('unhandledrejection', function (e) {
+            seen.push([e.type, e.reason.message, e.promise instanceof Promise, e instanceof PromiseRejectionEvent,
+                       e.cancelable].join(':'));
+            Promise.resolve().then(function () { seen.push('job of the listener'); });
+            if (e.reason.message === 'quiet') e.preventDefault();
+        });
+        Promise.reject(new Error('quiet'));
+        Promise.reject(new Error('caught')).catch(function () {});
+        new Promise(function (resolve, reject) { reject(new Error('loud')); });
+    )JS");
+    EXPECT_EQ(page.eval("seen.join('|')"),
+              "unhandledrejection:quiet:true:true:true|unhandledrejection:loud:true:true:true|"
+              "job of the listener|job of the listener");
+    EXPECT_EQ(consoleCount(page, "quiet"), 0u);
+    EXPECT_EQ(consoleCount(page, "Error: caught"), 0u);
+    EXPECT_EQ(consoleCount(page, "Uncaught (in promise) Error: loud"), 1u);
+    // onunhandledrejection is called with the event
+    page.eval("window.onunhandledrejection = function (e) { seen.push('on:' + e.reason); e.preventDefault(); };"
+              "Promise.reject('plain');");
+    EXPECT_EQ(page.eval("seen.indexOf('on:plain') >= 0"), "true");
+    EXPECT_EQ(consoleCount(page, "plain"), 0u);
+}
+
+TEST(Observers, IntersectionObserverRootMarginReadsBackAsFourValues) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var f = function () {};"
+                        "[new IntersectionObserver(f).rootMargin, new IntersectionObserver(f, { rootMargin: '4000px 0px' }).rootMargin,"
+                        " new IntersectionObserver(f, { rootMargin: '10% 5px 2px' }).rootMargin].join('|')"),
+              "0px 0px 0px 0px|4000px 0px 4000px 0px|10% 5px 2px 5px");
+}
+
+// template.innerHTML is parsed "in template" (HTML 13.2.6.4.18): table rows,
+// cells and options stand on their own, as template libraries (lit) write them
+TEST(HtmlParser, TemplateInnerHtmlKeepsRowsCellsAndOptions) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval(R"JS(
+        var r = [], t = document.createElement('template');
+        t.innerHTML = '<tr><td>x</td></tr><!--c-->';
+        r.push(t.content.firstChild.nodeName, t.content.childNodes.length, t.innerHTML, t.childNodes.length);
+        t.innerHTML = '<td>cell</td><td>two</td>';
+        r.push(t.content.children.length, t.content.firstChild.nodeName);
+        t.innerHTML = '<option>a</option><div>plain</div>text';
+        r.push(t.content.childNodes.length, t.content.firstChild.nodeName, t.content.lastChild.nodeValue);
+        // a cloned row goes into a table as it is
+        t.innerHTML = '<tr><td>1</td><td>2</td></tr>';
+        var table = document.createElement('table'), body = table.appendChild(document.createElement('tbody'));
+        body.appendChild(t.content.cloneNode(true));
+        r.push(table.querySelectorAll('tbody > tr').length, table.querySelectorAll('tr > td').length);
+        r.join('|');
+    )JS"),
+              "TR|2|<tr><td>x</td></tr><!--c-->|0|2|TD|3|OPTION|text|1|2");
+}
+
 
 // CSSOM: document.styleSheets / shadowRoot.styleSheets and style.sheet,
 // with insertRule writing to the <style> (Nuxt UI walks styleSheets;
@@ -2067,6 +2485,27 @@ TEST(Cssom, StyleSheetsAndInsertRule) {
         r.push(root.styleSheets.length, root.styleSheets[0].cssRules[0].selectorText, typeof sheets.item);
         r.join('|'))JS"),
               "2|style|2|.a|4|x.css|0|true|3|true|4|1|.z|function");
+}
+
+// The elements that carry registerProperty() are not the page's sheets
+TEST(Cssom, RegisteredPropertiesAreNoSheet) {
+    Page page("<html><head><style>.a { color: red }</style></head><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        CSS.registerProperty({ name: '--tone', syntax: '<color>', inherits: false, initialValue: 'red' });
+        document.styleSheets.length)JS"),
+              "1");
+}
+
+// A document without a doctype is in quirks mode: a number alone is in px
+TEST(Cssom, StyleWritesInQuirksMode) {
+    const char* const script = R"JS(
+        var s = document.getElementById('a').style;
+        s.height = '20'; s.setProperty('foo', '1');
+        s.cssText)JS";
+    Page quirks("<html><body><div id=a style='width:100'></div></body></html>");
+    EXPECT_EQ(quirks.eval(script), "width: 100px; height: 20px;");
+    Page standard("<!doctype html><html><body><div id=a style='width:100'></div></body></html>");
+    EXPECT_EQ(standard.eval(script), "");
 }
 
 // =============================================================================
@@ -2487,4 +2926,465 @@ TEST(DomBindings, NoscriptIsTextWhereScriptsRunAndElementsWhereTheyDoNot) {
     Page live(kPage);
     EXPECT_EQ(live.eval("var d = document.createElement('div'); d.innerHTML = '<noscript><img src=a></noscript>';"
                         "d.querySelectorAll('img').length + d.innerHTML"), "0<noscript><img src=a></noscript>");
+}
+
+// Icon markup as libraries write it (lucide, heroicons): "/>" closes an SVG
+// element, and SVG's names keep their case in the DOM, in selectors and in
+// what is serialized
+TEST(DomBindings, SvgContentIsSvgElementsWithSvgNames) {
+    Page page("<html><body><svg id=s viewBox='0 0 24 24'><path id=a d='M0 0'/><circle id=b r=1 />"
+              "<linearGradient id=lg gradientUnits=userSpaceOnUse><stop offset=0 /></linearGradient>"
+              "<foreignObject id=fo><div id=h>x</div></foreignObject></svg><p id=after>t</p></body></html>");
+    page.eval("var $ = function (id) { return document.getElementById(id); }; var s = $('s'), lg = $('lg');");
+    EXPECT_EQ(page.eval("[s.children.length, $('a').parentNode === s, $('b').parentNode === s, $('a').childNodes.length,"
+                        " $('after').parentNode === document.body].join('|')"),
+              "4|true|true|0|true");
+    EXPECT_EQ(page.eval("[s.getAttribute('viewBox'), s.getAttribute('viewbox'), s.hasAttribute('viewBox'), s.tagName, s.nodeName,"
+                        " lg.tagName, lg.localName, lg.nodeName, lg.getAttribute('gradientUnits'), lg.namespaceURI,"
+                        " $('h').tagName, $('h').namespaceURI].map(String).join('|')"),
+              "0 0 24 24|null|true|svg|svg|linearGradient|linearGradient|linearGradient|userSpaceOnUse|"
+              "http://www.w3.org/2000/svg|DIV|http://www.w3.org/1999/xhtml");
+    EXPECT_EQ(page.eval("[document.querySelector('svg[viewBox]') === s, document.querySelector('linearGradient') === lg,"
+                        " document.querySelectorAll('svg > *').length, s.getElementsByTagName('linearGradient').length,"
+                        " s.innerHTML.indexOf('<path id=\"a\" d=\"M0 0\"></path><circle '), s.outerHTML.indexOf('<svg id=\"s\" viewBox=\"0 0 24 24\">')]"
+                        ".join('|')"),
+              "true|true|4|1|0|0");
+}
+
+// innerHTML of an SVG element is SVG content (lit and React set it on icons);
+// createElementNS and setAttribute keep the case they are given
+TEST(DomBindings, SvgInnerHtmlAndCreatedElements) {
+    Page page("<html><body><svg id=s></svg><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval("var s = document.getElementById('s');"
+                        "s.innerHTML = '<path d=\"M0 0\"/><circle r=\"2\"/><clipPath id=\"c\"><rect/></clipPath>';"
+                        "[s.children.length, s.firstChild.childNodes.length, s.lastChild.tagName, s.lastChild.namespaceURI,"
+                        " s.lastChild.children.length].join('|')"),
+              "3|0|clipPath|http://www.w3.org/2000/svg|1");
+    EXPECT_EQ(page.eval("var d = document.getElementById('d');"
+                        "d.innerHTML = '<svg viewBox=\"0 0 1 1\"><path/><path/></svg><b>x</b>';"
+                        "[d.children.length, d.firstChild.children.length, d.firstChild.getAttribute('viewBox'), d.lastChild.tagName].join('|')"),
+              "2|2|0 0 1 1|B");
+    EXPECT_EQ(page.eval("var ns = 'http://www.w3.org/2000/svg', e = document.createElementNS(ns, 'svg');"
+                        "e.setAttribute('viewBox', '0 0 2 2'); var g = document.createElementNS(ns, 'linearGradient'); e.appendChild(g);"
+                        "[e.outerHTML, e.getAttribute('viewBox'), e.hasAttribute('viewbox'), g.tagName,"
+                        " e.cloneNode(true).firstChild.localName].join('|')"),
+              "<svg viewBox=\"0 0 2 2\"><linearGradient></linearGradient></svg>|0 0 2 2|false|linearGradient|linearGradient");
+    // An HTML element's names are still lowercased
+    EXPECT_EQ(page.eval("d.setAttribute('DATA-Kind', 'x'); [d.getAttribute('data-kind'), d.hasAttribute('DATA-KIND'), d.tagName].join('|')"),
+              "x|true|DIV");
+}
+
+// DOMParser with image/svg+xml gives an SVG document: its root is the <svg>
+// (icon loaders import doc.documentElement into the page)
+TEST(DomBindings, DomParserMakesAnSvgDocument) {
+    Page page("<html><body><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval("var doc = new DOMParser().parseFromString('<?xml version=\"1.0\"?>"
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">"
+                        "<path d=\"M1 1\"/><circle r=\"3\"/></svg>', 'image/svg+xml');"
+                        "var root = doc.documentElement, copy = document.importNode(root, true);"
+                        "document.getElementById('d').appendChild(copy);"
+                        "[root.tagName, root.namespaceURI, root.children.length, root.getAttribute('viewBox'),"
+                        " doc.querySelector('circle').parentNode === root, copy.parentNode.id, copy.children.length,"
+                        " copy.getAttribute('width'), copy.ownerDocument === document].join('|')"),
+              "svg|http://www.w3.org/2000/svg|2|0 0 24 24|true|d|2|24|true");
+    EXPECT_EQ(page.eval("[new DOMParser().parseFromString('<p>x</p>', 'text/html').documentElement.tagName,"
+                        " new DOMParser().parseFromString('', 'image/svg+xml').documentElement.tagName.toLowerCase()].join('|')"),
+              "HTML|parsererror");
+}
+
+// classList is an indexed list: iterating it gives its tokens (smooth
+// scrolling libraries walk Array.from(root.classList))
+TEST(DomBindings, ClassListIterates) {
+    Page page("<html><body><div id=box class='a b  c'></div></body></html>");
+    EXPECT_EQ(page.eval("var l = document.getElementById('box').classList;"
+                        "[Array.from(l).join('+'), [...l].length, l[1], 1 in l, 3 in l, typeof l[3]].join('|')"),
+              "a+b+c|3|b|true|false|undefined");
+    EXPECT_EQ(page.eval("Array.prototype.map.call(l, function (t) { return t + t; }).join()"), "aa,bb,cc");
+}
+
+// Named access on the Window object (HTML §7.2.2.3)
+TEST(DomBindings, ElementsAreNamedOnTheWindow) {
+    Page page("<html><body><div id=boxOne></div><form name=formOne></form><p name=notNamed></p>"
+              "<div id=shadowed></div></body></html>");
+    EXPECT_EQ(page.eval("[boxOne.tagName, window.boxOne === boxOne, 'boxOne' in window, formOne.tagName,"
+                        " typeof notNamed, typeof window.missingName].join('|')"),
+              "DIV|true|true|FORM|undefined|undefined");
+    // A page's own variable is above the element of that name
+    EXPECT_EQ(page.eval("var shadowed = 5; [shadowed, window.shadowed].join('|')"), "5|5");
+    EXPECT_EQ(page.eval("boxOne.remove(); typeof window.boxOne"), "undefined");
+}
+
+TEST(Geometry, DOMRectAndDOMQuad) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var r = new DOMRect(10, 20, -4, 6);"
+                        "[r.left, r.right, r.top, r.bottom, r instanceof DOMRectReadOnly, DOMRect.fromRect({x: 3}).x,"
+                        " document.body.getBoundingClientRect() instanceof DOMRect].join('|')"),
+              "6|10|20|26|true|3|true");
+    EXPECT_EQ(page.eval("r.width = 5; r.right + '|' + JSON.stringify(r.toJSON())"),
+              "15|{\"x\":10,\"y\":20,\"width\":5,\"height\":6,\"top\":20,\"right\":15,\"bottom\":26,\"left\":10}");
+    EXPECT_EQ(page.eval("var b = DOMQuad.fromRect({x: 1, y: 2, width: 3, height: 4}).getBounds(); [b.x, b.y, b.right, b.bottom].join()"),
+              "1,2,4,6");
+    EXPECT_EQ(page.eval("new DOMMatrix('rotate(90deg)').toString()"), "matrix(0, 1, -1, 0, 0, 0)");
+}
+
+// The SVG DOM motion libraries measure and move shapes with
+TEST(Svg, BoxesLengthsAndMatrices) {
+    Page page("<html><body><svg id=s width=200 height=100 viewBox='0 0 100 50'><g id=g transform='translate(5 5)'>"
+              "<circle id=c cx=20 cy=20 r=10 /></g><path id=p d='M0 0 L30 40 h10'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var I = function (i) { return document.getElementById(i) };"
+                        "var B = function (i) { var b = I(i).getBBox(); return [b.x, b.y, b.width, b.height].join() };"
+                        "[B('c'), B('g'), B('p')].join('|')"),
+              "10,10,20,20|10,10,20,20|0,0,40,40");
+    EXPECT_EQ(page.eval("var q = I('p').getPointAtLength(25);"
+                        "[I('p').getTotalLength(), Math.round(q.x), Math.round(q.y), I('p').getPointAtLength(999).x].join('|')"),
+              "60|15|20|40");
+    EXPECT_EQ(page.eval("var m = I('c').getCTM(); [m.a, m.d, m.e, m.f, m instanceof DOMMatrix, m.inverse().a,"
+                        " I('c').ownerSVGElement === I('s'), I('s').ownerSVGElement].join('|')"),
+              "2|2|10|10|true|0.5|true|");
+}
+
+TEST(Svg, AnimatedValuesReadAndWriteTheAttributes) {
+    Page page("<html><body><svg id=s width=200 viewBox='0 0 100 50'><g id=g transform='translate(5,6)'></g>"
+              "<circle id=c cx=20 r=2em /><polygon id=pg points='1,2 3,4'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var I = function (i) { return document.getElementById(i) }, t = I('g').transform.baseVal, i = t.getItem(0);"
+                        "var before = [t.numberOfItems, i.type, i.matrix.e, i.matrix.f].join();"
+                        "i.setTranslate(7, 8); before + '|' + I('g').getAttribute('transform')"),
+              "1,2,5,6|translate(7 8)");
+    EXPECT_EQ(page.eval("t.appendItem(I('s').createSVGTransformFromMatrix(I('s').createSVGMatrix().scale(2)));"
+                        "var m = t.consolidate().matrix; [m.a, m.d, m.e, m.f, t.numberOfItems].join()"),
+              "2,2,7,8,1");
+    EXPECT_EQ(page.eval("I('g').setAttribute('transform', 'rotate(30 1 2)'); [t.getItem(0).type, t.getItem(0).angle].join()"), "4,30");
+    EXPECT_EQ(page.eval("t.clear(); var e; try { t.getItem(0) } catch (x) { e = x.name } [t.length, t.consolidate(), e].join('|')"),
+              "0||IndexSizeError");
+    EXPECT_EQ(page.eval("I('c').cx.baseVal.value = 33; [I('c').getAttribute('cx'), I('c').r.baseVal.unitType,"
+                        " I('c').r.baseVal.valueInSpecifiedUnits, I('s').viewBox.baseVal.width, I('s').width.baseVal.value,"
+                        " I('pg').points.numberOfItems, I('pg').points.getItem(1).y].join('|')"),
+              "33|3|2|100|200|2|4");
+}
+
+// The lists are indexed, and a point of a list writes its attribute
+TEST(Svg, ListsAreIndexed) {
+    Page page("<html><body><svg><g id=g transform='translate(5,6) rotate(30)'></g><polygon id=pg points='1,2 3,4'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var t = document.getElementById('g').transform.baseVal, p = document.getElementById('pg').points;"
+                        "[t[0].type, t[1].angle, typeof t[2], p[0].x, p[1].y].join('|')"),
+              "2|30|undefined|1|4");
+    EXPECT_EQ(page.eval("p[1].x = 50; document.getElementById('pg').getAttribute('points')"), "1,2 50,4");
+}
+
+// Matrices from the engine are the platform's, whatever the page puts in
+// the global's place; radii past the range of numbers make no endless arc
+TEST(Svg, MeasurementsDoNotDependOnPageGlobals) {
+    Page page("<html><body><svg><path id=p d='M0 0 A1e200 1e200 0 0 1 3 4'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var P = document.getElementById('p'); window.DOMMatrix = undefined; window.DOMPoint = 7;"
+                        "[P.getCTM().a, P.getCTM().inverse().d, P.getPointAtLength(0).x, P.getTotalLength()].join('|')"),
+              "1|1|0|5");
+}
+
+// ============================================================================
+// What app frameworks lean on: events across shadow trees, one record per
+// replaced content, forms by name, node constructors, XPath, scheduling
+// ============================================================================
+
+TEST(Events, ComposedPathIsWholeAndTheHostIsATarget) {
+    Page page("<html><body><section><div id=host></div></section></body></html>");
+    page.eval("var log = [], names; var host = document.getElementById('host');"
+              "var root = host.attachShadow({ mode: 'open' }); root.innerHTML = '<p><b></b></p>';"
+              "host.addEventListener('ping', function (e) {"
+              "  log.push(e.eventPhase + ':' + (e.target === host));"
+              "  names = e.composedPath().map(function (n) { return n === window ? 'window' : n.nodeName; }).join(); });"
+              "document.addEventListener('ping', function (e) { log.push('doc' + e.eventPhase); });"
+              "var b = root.querySelector('b');"
+              "b.dispatchEvent(new CustomEvent('ping', { bubbles: true, composed: true }));");
+    EXPECT_EQ(page.eval("log.join()"), "2:true,doc3");
+    EXPECT_EQ(page.eval("names"), "B,P,#document-fragment,DIV,SECTION,BODY,HTML,#document,window");
+    // Without bubbles the host still hears it, what is above does not
+    page.eval("log = []; b.dispatchEvent(new CustomEvent('ping', { composed: true }));");
+    EXPECT_EQ(page.eval("log.join()"), "2:true");
+}
+
+// What is in a closed shadow tree is in the path of its own listeners only
+TEST(Events, ComposedPathHidesClosedShadowTrees) {
+    Page page("<html><body><div id=host></div></body></html>");
+    page.eval("var out, inner, host = document.getElementById('host'), root = host.attachShadow({ mode: 'closed' });"
+              "var names = function (e) { return e.composedPath().map(function (n) { return n === window ? 'window' : n.nodeName; }).join(); };"
+              "root.innerHTML = '<p><b></b></p>';"
+              "root.firstChild.addEventListener('ping', function (e) { inner = names(e); });"
+              "host.addEventListener('ping', function (e) { out = names(e); });"
+              "var ev = new Event('ping', { bubbles: true, composed: true }); root.querySelector('b').dispatchEvent(ev);");
+    EXPECT_EQ(page.eval("inner"), "B,P,#document-fragment,DIV,BODY,HTML,#document,window");
+    EXPECT_EQ(page.eval("out"), "DIV,BODY,HTML,#document,window");
+    EXPECT_EQ(page.eval("ev.composedPath().length"), "0");
+}
+
+TEST(MutationObserver, ReplacedContentIsOneRecord) {
+    Page page("<html><body><div id=a><i>1</i><b>2</b><u>3</u></div></body></html>");
+    page.eval("var seen = [], a = document.getElementById('a');"
+              "var tags = function (l) { return Array.prototype.map.call(l, function (n) { return n.nodeName; }).join('+'); };"
+              "new MutationObserver(function (rs) { rs.forEach(function (r) {"
+              "  seen.push(tags(r.addedNodes) + '/' + tags(r.removedNodes) + '/' + r.previousSibling + '/' + r.nextSibling); }); })"
+              ".observe(a, { childList: true });"
+              "a.innerHTML = '<p></p><s></s>';");
+    EXPECT_EQ(page.eval("seen.join(' ')"), "P+S/I+B+U/null/null");
+    page.eval("seen = []; a.replaceChildren('x', document.createElement('em'));");
+    EXPECT_EQ(page.eval("seen.join(' ')"), "#text+EM/P+S/null/null");
+    page.eval("seen = []; a.textContent = 'y'; a.appendChild(document.createElement('q'));");
+    EXPECT_EQ(page.eval("seen.join(' ')"), "#text/#text+EM/null/null Q//[object Text]/null");
+}
+
+TEST(Forms, ControlsByIndexAndName) {
+    Page page("<html><body><form id=f name=login><input name=email value=e><input type=radio name=r value=1>"
+              "<input type=radio name=r value=2 checked><select id=s><option>x<option>y</select></form></body></html>");
+    EXPECT_EQ(page.eval("var f = document.getElementById('f');"
+                        "[f.email.value, f[0] === f.email, f.r.length, f.r.value, f.s[1].text, typeof f.nothing, typeof f[9],"
+                        " f.elements.email === f.email, f.elements['s'].id, f.elements.r.value, f.name,"
+                        " document.forms.login === f, Object.keys(f.elements).length].join('|')"),
+              "e|true|2|2|y|undefined|undefined|true|s|2|login|true|4");
+}
+
+// A control's name hides nothing every object has
+TEST(Forms, ElementsKeepTheirObjectMembers) {
+    Page page("<html><body><form id=f><input name=constructor><input name=length><input name=filter id=filter></form></body></html>");
+    EXPECT_EQ(page.eval("var e = document.getElementById('f').elements;"
+                        "[typeof e.constructor, e.length, e.filter.tagName].join('|')"),
+              "function|3|INPUT");
+}
+
+TEST(Forms, LabelsNumbersAndUrls) {
+    Page page("<html><body><form id=f><label for=n id=l>N</label><input id=n type=number min=1 max=10 step=3 value=1>"
+              "<label id=w>W<input id=d type=date value=2024-02-29 maxlength=4></label></form></body></html>");
+    page.script->setPageUrl("https://a.test/dir/page.html");
+    EXPECT_EQ(page.eval("var I = function (i) { return document.getElementById(i); };"
+                        "I('f').setAttribute('action', 'go?x=1');"
+                        "[I('l').control.id, I('w').control.id, I('n').labels[0].id, I('d').labels.length, I('f').action].join('|')"),
+              "n|d|l|1|https://a.test/dir/go?x=1");
+    EXPECT_EQ(page.eval("var n = I('n'), r = []; n.stepUp(); r.push(n.value); n.stepUp(5); r.push(n.value); n.valueAsNumber = 5;"
+                        "n.stepDown(); r.push(n.value); r.push(I('d').valueAsNumber, I('d').maxLength, n.maxLength);"
+                        "I('d').stepUp(); r.push(I('d').value); r.join('|')"),
+              "4|10|4|1709164800000|4|-1|2024-03-01");
+}
+
+TEST(DomBindings, NodeConstructorsAndDoctype) {
+    Page page("<!doctype html><html><body></body></html>");
+    EXPECT_EQ(page.eval("var t = new Text('a'), c = new Comment('b'), f = new DocumentFragment();"
+                        "f.append(t, c); document.body.appendChild(f);"
+                        "[document.body.innerHTML, t instanceof Text, c.constructor === Comment, new Text().data === '',"
+                        " document.doctype.name, document.doctype.nodeType].join('|')"),
+              "a<!--b-->|true|true|true|html|10");
+    // Attribute values are serialized with < and > escaped too
+    EXPECT_EQ(page.eval("var d = document.createElement('p'); d.title = 'a>b<\"&'; d.outerHTML"),
+              "<p title=\"a&gt;b&lt;&quot;&amp;\"></p>");
+}
+
+// Offsets and counts are Web IDL unsigned longs
+TEST(DomBindings, CharacterDataOffsetsAreUnsignedLongs) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("var t = document.createTextNode('abcd'), r = [t.substringData(NaN, 2), t.substringData(1, -1), t.substringData(1, NaN)];"
+                        "[1e300, -1, 5].forEach(function (at) { try { r.push(t.substringData(at, 1)); } catch (e) { r.push(e.name); } });"
+                        "t.insertData(undefined, 'x'); r.push(t.data); r.join('|')"),
+              "ab|bcd||a|IndexSizeError|IndexSizeError|xabcd");
+}
+
+TEST(XPath, SelectsNodesAndComputesValues) {
+    Page page("<html><body><ul id=u><li class=a>one</li><li>two <b hx-on:click=x>B</b></li><li>three</li></ul></body></html>");
+    page.eval("var ids = function (e, from) { var r = document.evaluate(e, from || document, null, 7, null), o = [];"
+              "  for (var i = 0; i < r.snapshotLength; i++) o.push(r.snapshotItem(i).nodeName); return o.join(); };"
+              "var val = function (e) { var r = document.evaluate(e, document, null, 0, null);"
+              "  return r.resultType === 1 ? r.numberValue : r.resultType === 2 ? r.stringValue : r.booleanValue; };");
+    EXPECT_EQ(page.eval("[ids('//li'), ids('/html/body/ul/li[last()]/text()'), ids('//b/ancestor::*'), ids('//li[1]/following-sibling::li[2]'),"
+                        " ids('.//b/..', document.getElementById('u')), ids('//b | //ul/@id')].join('|')"),
+              "LI,LI,LI|#text|HTML,BODY,UL,LI|LI|LI|id,B");
+    EXPECT_EQ(page.eval("[val('count(//li)'), val('1 + 2 * 3 - 4 div 2'), val('string(//li[@class=\"a\"])'), val('//li = \"three\"'),"
+                        " val('substring(\"12345\", 2, 3)'), val('not(//zz)'), val('concat(\"a\", 7 mod 4)')].join('|')"),
+              "3|5|one|true|234|true|a3");
+    EXPECT_EQ(page.eval("var r = new XPathEvaluator().createExpression('.//*[@*[ starts-with(name(), \"hx-on:\") ]]').evaluate(document);"
+                        "[r.iterateNext().nodeName, r.iterateNext()].join('|') + (function () {"
+                        "  try { document.evaluate('//li[', document); } catch (e) { return '|' + e.name; } })()"),
+              "B||SyntaxError");
+}
+
+// More nodes than are sorted one against another
+TEST(XPath, LongResultsAreInDocumentOrder) {
+    Page page("<html><body><div id=r></div></body></html>");
+    page.eval("var h = ''; for (var i = 0; i < 100; i++) h += '<p id=p' + i + '><i></i><b></b></p>';"
+              "document.getElementById('r').innerHTML = h;"
+              "var get = function (e) { var r = document.evaluate(e, document, null, 7, null), o = [];"
+              "  for (var i = 0; i < r.snapshotLength; i++) o.push(r.snapshotItem(i)); return o; };");
+    EXPECT_EQ(page.eval("var both = get('//b | //i'), ids = get('//p/@id');"
+                        "[both.length, both.every(function (n, i) { return n.nodeName === (i % 2 ? 'B' : 'I') && n.parentNode.id === 'p' + (i >> 1); }),"
+                        " ids.length, ids.every(function (a, i) { return a.value === 'p' + i; })].join('|')"),
+              "200|true|100|true");
+}
+
+TEST(WindowInterfaces, ObjectsHaveTheirInterfacesAndHandlersExist) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("[history instanceof History, location instanceof Location, navigator instanceof Navigator,"
+                        " performance instanceof Performance, 'onpopstate' in window, window.onerror === null, typeof window.focus,"
+                        " navigator.languages[0], new StorageEvent('storage', { key: 'k' }).key, CSSRule.MEDIA_RULE, visualViewport.scale].join('|')"),
+              "true|true|true|true|true|true|function|en-US|k|4|1");
+    // Routers and analytics wrap pushState, on the object or the interface
+    EXPECT_EQ(page.eval("var n = 0, push = History.prototype.pushState;"
+                        "History.prototype.pushState = function () { n++; return push.apply(this, arguments); };"
+                        "history.pushState(1, ''); var own = history.pushState;"
+                        "history.pushState = function () { n += 10; return own.apply(this, arguments); };"
+                        "history.pushState(2, ''); n + ' ' + history.state"),
+              "12 2");
+}
+
+TEST(WindowInterfaces, SchedulerRunsByPriority) {
+    Page page("<html><body></body></html>");
+    page.eval("var order = [];"
+              "scheduler.postTask(function () { order.push('background'); }, { priority: 'background' });"
+              "scheduler.postTask(function () { order.push('visible'); return 7; }).then(function (v) { order.push(v); });"
+              "scheduler.postTask(function () { order.push('blocking'); }, { priority: 'user-blocking' });"
+              "var ac = new AbortController();"
+              "scheduler.postTask(function () { order.push('never'); }, { signal: ac.signal }).catch(function (e) { order.push(e.name); });"
+              "ac.abort();");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("order.join()"), "AbortError,blocking,visible,7,background");
+}
+
+TEST(WindowInterfaces, ReportErrorIsSynchronous) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("var seen = []; window.onerror = function (m, f, l, c, e) { seen.push(e.message); return true; };"
+                        "reportError(new Error('told')); seen.push('after'); seen.join()"),
+              "told,after");
+}
+
+TEST(History, StateIsACloneAndScrollRestorationIsKept) {
+    LocationPage page("https://app.test/a?x=1#one");
+    EXPECT_EQ(page.eval("var s = { n: 1 }; history.pushState(s, ''); s.n = 2; var first = history.scrollRestoration;"
+                        "history.scrollRestoration = 'manual'; history.scrollRestoration = 'bogus'; var threw = '';"
+                        "try { history.pushState(function () {}, ''); } catch (e) { threw = e.name; }"
+                        "[history.state.n, first, history.scrollRestoration, threw, history.length].join('|')"),
+              "1|auto|manual|DataCloneError|2");
+    // hashchange only when nothing but the fragment differs
+    page.eval("var hashes = 0; window.addEventListener('hashchange', function () { hashes++; });"
+              "history.pushState(null, '', '/a?x=2#two'); history.back();");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("location.href + ' ' + hashes"), "https://app.test/a?x=1#one 0");
+}
+
+TEST(Url, FileUrlsKeepTheirPath) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("[new URL('file:///tmp/a/b.html').href, new URL('file:///tmp/a').host, new URL('../c', 'file:///tmp/a/b').href,"
+                        " new URL('file://localhost/x').href, new URL('https:////h.test/p').href].join('|')"),
+              "file:///tmp/a/b.html||file:///tmp/c|file:///x|https://h.test/p");
+}
+
+TEST(Modules, ImportsFromBlobAndDataUrls) {
+    Page page("<html><body></body></html>");
+    page.eval("var got = [];"
+              "var u = URL.createObjectURL(new Blob(['export const v = 5'], { type: 'text/javascript' }));"
+              "import(u).then(function (m) { got.push(m.v); }, function (e) { got.push(e.name); });"
+              "import('data:text/javascript,export default 6').then(function (m) { got.push(m.default); }, function (e) { got.push(e.name); });");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("got.sort().join()"), "5,6");
+}
+
+// ---------------------------------------------------------------------------
+// Selectors that are none, ranges, node iterators, window members
+// (expected values from Chrome)
+// ---------------------------------------------------------------------------
+
+TEST(DomBindings, InvalidSelectorsThrowSyntaxError) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("function err(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }"
+                        "[function () { document.querySelector('p:first'); }, function () { document.querySelectorAll('p:eq(0)'); },"
+                        " function () { document.body.matches(':jq'); }, function () { document.body.closest('p['); },"
+                        " function () { document.body.closest('p[x'); },"
+                        " function () { document.createDocumentFragment().querySelector(''); },"
+                        " function () { document.querySelector('#1a'); }, function () { document.querySelector('#\\\\31 a'); }].map(err).join()"),
+              "SyntaxError,SyntaxError,SyntaxError,SyntaxError,ok,SyntaxError,SyntaxError,ok");
+    EXPECT_EQ(page.eval("[CSS.supports('selector(:is(*,:nope))'), CSS.supports('selector(:is(*,p))'),"
+                        " document.querySelectorAll(':is(p,:nope)').length].join()"), "false,true,2");
+}
+
+TEST(DomBindings, RangesReadAndChangeTheTree) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var f = document.getElementById('first').firstChild, s = document.getElementById('second').firstChild;"
+                        "var r = document.createRange(); r.setStart(f, 1); r.setEnd(s, 2);"
+                        "[r.toString(), r.commonAncestorContainer.id, r.comparePoint(f, 0), r.isPointInRange(s, 1),"
+                        " r.intersectsNode(document.getElementById('list'))].join('|')"),
+              "netw|root|-1|true|false");
+    EXPECT_EQ(page.eval("var d = document.createElement('div'); d.appendChild(r.cloneContents()); d.innerHTML"),
+              "<p id=\"first\">ne</p><p id=\"second\" class=\"note\">tw</p>");
+    EXPECT_EQ(page.eval("r.deleteContents(); [document.getElementById('root').innerHTML, r.startContainer.id, r.startOffset, r.collapsed].join('|')"),
+              "<p id=\"first\">o</p><p id=\"second\" class=\"note\">o</p>|root|1|true");
+    EXPECT_EQ(page.eval("var list = document.getElementById('list'), l = list.firstChild.firstChild; r = new Range();"
+                        "r.selectNode(l); r.surroundContents(document.createElement('b')); list.innerHTML"),
+              "<li><b>a</b></li><li class=\"x\">b</li>");
+    EXPECT_EQ(page.eval("var sel = getSelection(); sel.setBaseAndExtent(list, 2, list, 0);"
+                        "[sel.anchorOffset, sel.focusOffset, sel.type].join()"), "2,0,Range");
+    EXPECT_EQ(page.eval("try { sel.getRangeAt(-1); } catch (e) { e.name }"), "IndexSizeError");
+    // An end that left the tree does not make the range throw
+    EXPECT_EQ(page.eval("var n = document.createElement('p'); n.textContent = 'gone'; list.appendChild(n); var g = new Range();"
+                        "g.setStart(list, 0); g.setEnd(n.firstChild, 2); n.remove(); g.cloneContents(); [typeof g.toString(), g.intersectsNode(document.body)].join()"),
+              "string,true");
+    EXPECT_EQ(page.eval("function err(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }"
+                        "[err(function () { r.setStart(l, 9); }), err(function () { new Range().setStartBefore(document); }),"
+                        " new StaticRange({startContainer: l, startOffset: 0, endContainer: l, endOffset: 1}).collapsed,"
+                        " r instanceof AbstractRange].join()"),
+              "IndexSizeError,InvalidNodeTypeError,false,true");
+}
+
+TEST(DomBindings, NodeIteratorGoesOnWhenItsNodeIsRemoved) {
+    Page page("<html><body><ul id='list'><li><b>a</b></li><li class='x'>b</li></ul></body></html>");
+    EXPECT_EQ(page.eval("var it = document.createNodeIterator(document.getElementById('list'), NodeFilter.SHOW_ELEMENT);"
+                        "var l = [it.pointerBeforeReferenceNode], n;"
+                        "while ((n = it.nextNode())) { l.push(n.localName); if (n.localName === 'b') n.remove(); }"
+                        "l.push(it.referenceNode.className, it.previousNode().localName, it instanceof NodeIterator); l.join()"),
+              "true,ul,li,b,li,x,li,true");
+}
+
+TEST(DomBindings, WindowMembersScriptsReadAndWrite) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("(function () { 'use strict'; status = 5; var r = [status, String(external), clientInformation === navigator,"
+                        " menubar.visible, locationbar instanceof BarProp]; toolbar = 1; r.push(toolbar); return r.join(); })()"),
+              "5,[object External],true,true,true,1");
+    // window.event: the event whose listener runs, the outer one again after a nested dispatch
+    EXPECT_EQ(page.eval("var l = [], b = document.body;"
+                        "b.addEventListener('in', function () { l.push(window.event.type); });"
+                        "b.addEventListener('out', function (e) { l.push(window.event === e); b.dispatchEvent(new Event('in')); l.push(window.event === e); });"
+                        "b.dispatchEvent(new Event('out')); l.push(typeof window.event); l.join()"),
+              "true,in,true,undefined");
+    EXPECT_EQ(page.eval("new ClipboardEvent('copy').clipboardData"), "null");
+}
+
+TEST(DomBindings, UserTimingKeepsMarksAndMeasures) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("performance.mark('a', {startTime: 5, detail: 1}); performance.mark('b', {startTime: 9});"
+                        "var m = performance.measure('m', 'a', 'b'), m3 = performance.measure('m3', {end: 'b', duration: 3});"
+                        "[m.startTime, m.duration, m3.startTime, m instanceof PerformanceMeasure, m instanceof PerformanceEntry,"
+                        " performance.getEntriesByType('mark').map(function (e) { return e.name; }).join('+'),"
+                        " performance.getEntriesByName('m').length].join()"),
+              "5,4,6,true,true,a+b,1");
+    EXPECT_EQ(page.eval("var e1; try { performance.measure('z', 'nope'); } catch (e) { e1 = e.name; }"
+                        "performance.clearMarks('a'); e1 + performance.getEntriesByType('mark').length"), "SyntaxError1");
+}
+
+// document.documentElement.innerHTML always leaves a head and a body
+TEST(DomBindings, TheContentOfHtmlHasAHeadAndABody) {
+    Page page(kPage);
+    page.eval("var x = document.implementation.createHTMLDocument(''); function put(h) { x.documentElement.innerHTML = h; return x.documentElement.outerHTML; }");
+    EXPECT_EQ(page.eval("put('')"), "<html><head></head><body></body></html>");
+    EXPECT_EQ(page.eval("put('<body class=a><p>1</p></body>')"), "<html><head></head><body class=\"a\"><p>1</p></body></html>");
+    EXPECT_EQ(page.eval("put('<i>1</i>')"), "<html><head></head><body><i>1</i></body></html>");
+    EXPECT_EQ(page.eval("put('<head><title>t</title></head>x')"), "<html><head><title>t</title></head><body>x</body></html>");
+}
+
+TEST(DomBindings, BlankFramesHaveADocument) {
+    Page page("<html><body><iframe id='a'></iframe><iframe id='b' srcdoc='<p>hi</p>'></iframe>"
+              "<iframe id='s' sandbox srcdoc='<p>hi</p>'></iframe><iframe id='t' sandbox='allow-same-origin' srcdoc='<p>hi</p>'></iframe></body></html>");
+    EXPECT_EQ(page.eval("var a = document.getElementById('a'), d = a.contentDocument;"
+                        "[a.contentWindow.document === d, a.contentWindow.parent === window, d.defaultView === a.contentWindow,"
+                        " d.body.innerHTML === '', document.createElement('iframe').contentWindow].join()"),
+              "true,true,true,true,");
+    EXPECT_EQ(page.eval("d.open(); d.write('<b id=q>x'); d.write('</b>y'); d.close(); d.getElementById('q').textContent + d.body.innerHTML"),
+              "x<b id=\"q\">x</b>y");
+    EXPECT_EQ(page.eval("document.getElementById('b').contentDocument.body.innerHTML"), "<p>hi</p>");
+    // javascript:false is a blank frame; a sandboxed one is of another origin
+    EXPECT_EQ(page.eval("var c = document.createElement('iframe'); c.src = 'javascript:false'; document.body.appendChild(c); c.contentDocument.body.innerHTML"), "");
+    EXPECT_EQ(page.eval("var b = document.getElementById('s'), none = b.contentDocument === null;"
+                        "try { b.contentWindow.document; } catch (e) { none + e.name }"), "trueSecurityError");
+    EXPECT_EQ(page.eval("document.getElementById('t').contentDocument.body.innerHTML"), "<p>hi</p>");
 }

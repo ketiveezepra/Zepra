@@ -8,40 +8,58 @@
 #include <string>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include "browser/dom.hpp"
 
 namespace ZepraBrowser::UI {
 
 using namespace Zepra::WebCore;
 
-// Extract viewBox dimensions from an <svg> element's attributes.
-// Falls back to width/height attrs, then default 24x24.
+// The natural size of an inline <svg>: its width and height attributes when
+// they are px lengths, a missing one taken from the other through the
+// viewBox's aspect ratio, the viewBox's own size when there is neither, and
+// 300x150 (the default object size, CSS Images 3 §4.3) with nothing to go by.
+// Sizes in other units (1em, 100%) are the box's CSS size (the presentation
+// hints carry them); here only the ratio matters for those.
 struct SvgDimensions {
-    float width = 24;
-    float height = 24;
+    float width = 300;
+    float height = 150;
+    bool ratioOnly = false;  // a viewBox without a width or height: only the ratio counts
 };
 
 inline SvgDimensions getSvgDimensions(const DOMElement* svgElement) {
     SvgDimensions dim;
-    
-    std::string w = svgElement->getAttribute("width");
-    std::string h = svgElement->getAttribute("height");
-    // The HTML tokenizer lowercases attribute names
-    std::string vb = svgElement->getAttribute("viewbox");
-    if (vb.empty()) vb = svgElement->getAttribute("viewBox");
-    
-    if (!w.empty()) { try { dim.width = std::stof(w); } catch (...) {} }
-    if (!h.empty()) { try { dim.height = std::stof(h); } catch (...) {} }
-    
-    // viewBox overrides when explicit size not set
-    if (!vb.empty() && (w.empty() || h.empty())) {
-        float vx, vy, vw, vh;
-        if (sscanf(vb.c_str(), "%f %f %f %f", &vx, &vy, &vw, &vh) >= 4) {
-            if (w.empty()) dim.width = vw;
-            if (h.empty()) dim.height = vh;
-        }
+
+    // A bare number or a px length; -1 otherwise
+    auto px = [](const std::string& text) -> float {
+        if (text.empty()) return -1;
+        char* end = nullptr;
+        float v = std::strtof(text.c_str(), &end);
+        if (end == text.c_str() || !(v >= 0)) return -1;
+        while (*end == ' ') end++;
+        if (*end && !((end[0] == 'p' || end[0] == 'P') && (end[1] == 'x' || end[1] == 'X') && !end[2])) return -1;
+        return v;
+    };
+    float w = px(svgElement->getAttribute("width"));
+    float h = px(svgElement->getAttribute("height"));
+    // (viewbox: an element made before the parser kept SVG's case)
+    std::string vb = svgElement->getAttribute("viewBox");
+    if (vb.empty()) vb = svgElement->getAttribute("viewbox");
+    for (char& c : vb) if (c == ',') c = ' ';
+    float vx = 0, vy = 0, vw = 0, vh = 0;
+    const bool ratio = !vb.empty() && sscanf(vb.c_str(), "%f %f %f %f", &vx, &vy, &vw, &vh) == 4 && vw > 0 && vh > 0;
+
+    if (w >= 0 && h >= 0) {
+        dim.width = w;
+        dim.height = h;
+    } else if (ratio) {
+        if (w >= 0) { dim.width = w; dim.height = w * vh / vw; }
+        else if (h >= 0) { dim.height = h; dim.width = h * vw / vh; }
+        else { dim.width = vw; dim.height = vh; dim.ratioOnly = true; }
+    } else {
+        if (w >= 0) dim.width = w;
+        if (h >= 0) dim.height = h;
     }
-    
     return dim;
 }
 

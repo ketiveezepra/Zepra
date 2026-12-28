@@ -119,9 +119,8 @@ figcaption {
 hr {
     display: block;
     overflow: hidden;
-    margin-top: 8px;
-    margin-bottom: 8px;
-    border-top: 1px solid #ccc;
+    margin: 0.5em auto;
+    border: 1px inset #eee;
 }
 
 pre {
@@ -382,7 +381,13 @@ textarea {
     background-color: #fff;
 }
 
-button {
+/* Their sizes are of the border box (Chrome's UA sheet) */
+button, select, input[type="submit"], input[type="button"], input[type="reset"],
+input[type="checkbox"], input[type="radio"], input[type="search"], input[type="color"] {
+    box-sizing: border-box;
+}
+
+button, input[type="submit"], input[type="button"], input[type="reset"] {
     text-align: center;
     padding: 4px 12px;
     border: 1px solid #ccc;

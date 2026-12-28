@@ -42,6 +42,9 @@ public:
 
     /** AggregateError(errors, message): `errors` is an array or array-like. */
     static Function* createAggregateErrorConstructor(Object* prototype, Function* parent);
+
+    /// SuppressedError(error, suppressed, message): an error thrown while another was handled
+    static Runtime::Function* createSuppressedErrorConstructor(Runtime::Object* prototype, Runtime::Function* parent);
 };
 
 } // namespace Zepra::Builtins

@@ -844,48 +844,57 @@ void installDateTimeFormat(Object* intl, Object* objectPrototype) {
     }, 0);
 }
 
+// InitializeCollator (ECMA-402 10.1.2): the options a collator compares by;
+// `locale` receives the resolved locale
+Core::CollatorOptions readCollator(const Value& locales, const Value& optionsValue, std::string& locale) {
+    const std::vector<std::string> requested = localeList(locales);
+    const Value options = optionsObject(optionsValue);
+    Core::CollatorOptions o;
+    o.usage = stringOption(options, "usage", "sort|search", "sort");
+    checkLocaleMatcher(options);
+    const Value collation = member(options, "collation");
+    if (!collation.isUndefined() && !isKeywordType(stringOf(collation))) {
+        throw JSError("RangeError", "Invalid collation: " + stringOf(collation));
+    }
+    const int numeric = booleanOption(options, "numeric");
+    const std::string caseFirst = stringOption(options, "caseFirst", "upper|lower|false", "");
+    const Core::ResolvedLocale resolved = Core::resolveLocale(Service::Collator, requested);
+    o.locale = resolved.dataLocale;
+    std::vector<std::pair<std::string, std::string>> keywords;
+    const std::string* kn = resolved.requested.keyword("kn");
+    const bool knValue = kn && (kn->empty() || *kn == "true");
+    const bool knKnown = kn && (knValue || *kn == "false");
+    if (numeric >= 0) {
+        o.numeric = numeric == 1;
+        if (knKnown && knValue == o.numeric) keywords.emplace_back("kn", knValue ? "" : "false");
+    } else if (knKnown) {
+        o.numeric = knValue;
+        keywords.emplace_back("kn", knValue ? "" : "false");
+    }
+    const std::string* kf = resolved.requested.keyword("kf");
+    const bool kfKnown = kf && isOneOf(*kf, "upper|lower|false");
+    if (!caseFirst.empty()) {
+        o.caseFirst = caseFirst;
+        if (kfKnown && *kf == caseFirst) keywords.emplace_back("kf", *kf);
+    } else if (kfKnown) {
+        o.caseFirst = *kf;
+        keywords.emplace_back("kf", *kf);
+    }
+    o.sensitivity = stringOption(options, "sensitivity", "base|accent|case|variant", "variant");
+    const int ignorePunctuation = booleanOption(options, "ignorePunctuation");
+    o.ignorePunctuation = ignorePunctuation == 1;
+    locale = withKeywords(resolved.dataLocale, keywords);
+    return o;
+}
+
 void installCollator(Object* intl, Object* objectPrototype) {
     Object* proto = defineService(intl, objectPrototype, "Collator", Service::Collator, 0,
-        [](const Value& locales, const Value& optionsValue) {
-            const std::vector<std::string> requested = localeList(locales);
-            const Value options = optionsObject(optionsValue);
-            Core::CollatorOptions o;
-            o.usage = stringOption(options, "usage", "sort|search", "sort");
-            checkLocaleMatcher(options);
-            const Value collation = member(options, "collation");
-            if (!collation.isUndefined() && !isKeywordType(stringOf(collation))) {
-                throw JSError("RangeError", "Invalid collation: " + stringOf(collation));
-            }
-            const int numeric = booleanOption(options, "numeric");
-            const std::string caseFirst = stringOption(options, "caseFirst", "upper|lower|false", "");
-            const Core::ResolvedLocale resolved = Core::resolveLocale(Service::Collator, requested);
-            o.locale = resolved.dataLocale;
-            std::vector<std::pair<std::string, std::string>> keywords;
-            const std::string* kn = resolved.requested.keyword("kn");
-            const bool knValue = kn && (kn->empty() || *kn == "true");
-            const bool knKnown = kn && (knValue || *kn == "false");
-            if (numeric >= 0) {
-                o.numeric = numeric == 1;
-                if (knKnown && knValue == o.numeric) keywords.emplace_back("kn", knValue ? "" : "false");
-            } else if (knKnown) {
-                o.numeric = knValue;
-                keywords.emplace_back("kn", knValue ? "" : "false");
-            }
-            const std::string* kf = resolved.requested.keyword("kf");
-            const bool kfKnown = kf && isOneOf(*kf, "upper|lower|false");
-            if (!caseFirst.empty()) {
-                o.caseFirst = caseFirst;
-                if (kfKnown && *kf == caseFirst) keywords.emplace_back("kf", *kf);
-            } else if (kfKnown) {
-                o.caseFirst = *kf;
-                keywords.emplace_back("kf", *kf);
-            }
-            o.sensitivity = stringOption(options, "sensitivity", "base|accent|case|variant", "variant");
-            const int ignorePunctuation = booleanOption(options, "ignorePunctuation");
-            o.ignorePunctuation = ignorePunctuation == 1;
+        [](const Value& locales, const Value& options) {
+            std::string locale;
+            const Core::CollatorOptions resolved = readCollator(locales, options, locale);
             auto* collator = new CollatorObject();
-            collator->options = o;
-            collator->locale = withKeywords(resolved.dataLocale, keywords);
+            collator->options = resolved;
+            collator->locale = locale;
             return Value::object(collator);
         });
     defineBoundGetter<CollatorObject>(proto, "compare", 2, [](CollatorObject* collator, const FunctionCallInfo& info) {
@@ -1305,6 +1314,28 @@ Object* createIntlObject(Object* objectPrototype) {
     installDisplayNames(intl, objectPrototype);
     installLocale(intl, objectPrototype);
     return intl;
+}
+
+std::string requestedLanguage(const Value& locales) {
+    const std::vector<std::string> requested = localeList(locales);
+    if (requested.empty()) return std::string();
+    return requested[0].substr(0, requested[0].find('-'));
+}
+
+int compareStringsInLocale(const std::string& a, const std::string& b, const Value& locales, const Value& options) {
+    std::string locale;
+    if (!options.isUndefined() || !(locales.isUndefined() || locales.isString())) {
+        return Core::collate(readCollator(locales, options, locale), a, b);
+    }
+    // A sort asks for the same collator again and again
+    static thread_local std::string cachedFor;
+    static thread_local std::optional<Core::CollatorOptions> cached;
+    const std::string requested = locales.isString() ? locales.asString()->value() : std::string();
+    if (!cached || cachedFor != requested || (requested.empty() && locales.isString())) {
+        cached = readCollator(locales, options, locale);
+        cachedFor = requested;
+    }
+    return Core::collate(*cached, a, b);
 }
 
 std::string numberToLocaleString(const Value& value, const Value& locales, const Value& options) {

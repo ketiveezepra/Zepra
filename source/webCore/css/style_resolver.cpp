@@ -13,9 +13,11 @@
 
 #include "css/custom_properties.hpp"
 #include "css/css_engine.hpp"
+#include "browser/css_filter.h"
 #include "browser/dom.hpp"
 #include "css/presentational_hints.hpp"
 #include "css/media_query.hpp"
+#include "css/css_value_text.hpp"
 #include <sstream>
 #include <algorithm>
 #include <iostream>
@@ -23,6 +25,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -116,6 +120,37 @@ static std::vector<std::string> splitCommaList(const std::string& value) {
 static std::string lowerAscii(std::string text) {
     for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
+}
+
+// A <number> or <integer> property value (CSS Values 4 §5): the number as
+// written, or a math function that comes to a number ("calc(10 * -1)",
+// "calc(var(--z) + 1)" once substituted). False for anything else.
+static bool readNumberValue(const std::string& value, const CSSLengthContext& ctx, float& out) {
+    if (isCSSMathFunction(value)) {
+        CSSMathValue math;
+        if (!evaluateCSSMath(value, ctx, math) || !math.isNumber || !std::isfinite(math.number)) return false;
+        out = math.number;
+        return true;
+    }
+    const char* begin = value.c_str();
+    char* end = nullptr;
+    const float number = std::strtof(begin, &end);
+    if (end == begin || *end != '\0' || !std::isfinite(number)) return false;
+    out = number;
+    return true;
+}
+
+// font-weight: bolder / lighter against the inherited weight (CSS Fonts 4
+// §2.2.1, the table of relative weights)
+static int relativeFontWeight(int inherited, bool bolder) {
+    if (bolder) {
+        if (inherited < 350) return 400;
+        if (inherited < 550) return 700;
+        return inherited < 900 ? 900 : inherited;
+    }
+    if (inherited < 100) return inherited;
+    if (inherited < 550) return 100;
+    return inherited < 750 ? 400 : 700;
 }
 
 // "1.5s", "200ms": a <time>
@@ -401,8 +436,9 @@ static JustifyAlign parseSelfAlign(const std::string& raw, JustifyAlign normal) 
 // Static list of inheritable properties (from MDN)
 static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     // Typography
-    "color", "font", "font-family", "font-size", "font-style", 
-    "font-weight", "font-variant", "font-variant-caps", "text-shadow", "text-underline-offset", "line-height", "letter-spacing",
+    "color", "color-scheme", "font", "font-family", "font-size", "font-style", 
+    "font-weight", "font-stretch", "font-width", "font-optical-sizing", "font-variation-settings",
+    "font-variant", "font-variant-caps", "text-shadow", "text-underline-offset", "line-height", "letter-spacing",
     "word-spacing", "overflow-wrap", "word-wrap", "word-break", "text-align", "text-indent", "text-transform",
     "white-space", "tab-size", "-moz-tab-size", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
     "-webkit-text-stroke-width", "-webkit-text-stroke-color",
@@ -411,7 +447,9 @@ static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     // Other
     "visibility", "cursor", "pointer-events", "border-spacing", "border-collapse", "quotes", "orphans", "widows",
     // SVG painting
-    "fill"
+    "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+    "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule",
+    "text-anchor", "dominant-baseline"
 };
 
 // The computed values behind each property, copied as one for inherit,
@@ -431,11 +469,287 @@ static void copyBorderColor(CSSComputedStyle& to, const CSSComputedStyle& from, 
     to.borderColorSet = static_cast<uint8_t>((to.borderColorSet & ~sides) | (from.borderColorSet & sides));
 }
 
+// The SVG painting properties kept in CSSComputedStyle::svgPaint, by name
+static std::string CSSComputedStyle::SvgPaint::* svgPaintField(const std::string& property) {
+    using P = CSSComputedStyle::SvgPaint;
+    static const std::unordered_map<std::string, std::string P::*> fields = {
+        {"stroke", &P::stroke}, {"stroke-width", &P::strokeWidth}, {"stroke-linecap", &P::strokeLinecap},
+        {"stroke-linejoin", &P::strokeLinejoin}, {"stroke-miterlimit", &P::strokeMiterlimit},
+        {"stroke-dasharray", &P::strokeDasharray}, {"stroke-dashoffset", &P::strokeDashoffset},
+        {"fill-opacity", &P::fillOpacity}, {"stroke-opacity", &P::strokeOpacity}, {"fill-rule", &P::fillRule},
+        {"text-anchor", &P::textAnchor}, {"dominant-baseline", &P::dominantBaseline},
+    };
+    auto found = fields.find(property);
+    return found != fields.end() ? found->second : nullptr;
+}
+
+// Sets one of them: the group is shared with the parent until then
+static void setSvgPaint(CSSComputedStyle& style, std::string CSSComputedStyle::SvgPaint::* field,
+                        const std::string& value) {
+    if ((style.svgPaint ? (*style.svgPaint).*field : std::string()) == value) return;
+    auto own = style.svgPaint ? std::make_shared<CSSComputedStyle::SvgPaint>(*style.svgPaint)
+                              : std::make_shared<CSSComputedStyle::SvgPaint>();
+    (*own).*field = value;
+    style.svgPaint = std::move(own);
+}
+
+template <auto Field>
+static void copySvgPaint(CSSComputedStyle& to, const CSSComputedStyle& from) {
+    setSvgPaint(to, Field, from.svgPaint ? (*from.svgPaint).*Field : std::string());
+}
+
+// The properties kept in CSSComputedStyle::effects, by name
+static std::string CSSComputedStyle::Effects::* effectField(const std::string& property) {
+    using E = CSSComputedStyle::Effects;
+    static const std::unordered_map<std::string, std::string E::*> fields = {
+        {"perspective-origin", &E::perspectiveOrigin}, {"transform-style", &E::transformStyle},
+        {"backface-visibility", &E::backfaceVisibility}, {"transform-box", &E::transformBox},
+        {"clip-path", &E::clipPath}, {"cx", &E::cx}, {"cy", &E::cy}, {"r", &E::r}, {"x", &E::x}, {"y", &E::y},
+        {"rx", &E::rx}, {"ry", &E::ry}, {"d", &E::d},
+        {"-webkit-perspective-origin", &E::perspectiveOrigin}, {"-webkit-transform-style", &E::transformStyle},
+        {"-webkit-backface-visibility", &E::backfaceVisibility}, {"-webkit-clip-path", &E::clipPath},
+    };
+    auto found = fields.find(property);
+    return found != fields.end() ? found->second : nullptr;
+}
+
+static void setEffect(CSSComputedStyle& style, std::string CSSComputedStyle::Effects::* field, const std::string& value) {
+    if ((style.effects ? (*style.effects).*field : std::string()) == value) return;
+    auto own = style.effects ? std::make_shared<CSSComputedStyle::Effects>(*style.effects)
+                             : std::make_shared<CSSComputedStyle::Effects>();
+    (*own).*field = value;
+    style.effects = std::move(own);
+}
+
+template <auto Field>
+static void copyEffect(CSSComputedStyle& to, const CSSComputedStyle& from) {
+    setEffect(to, Field, from.effects ? (*from.effects).*Field : std::string());
+}
+
+// The vertical radius of one corner, `px` below 0 for the horizontal one
+static void setVerticalRadius(CSSComputedStyle& style, int corner, float px, float percent) {
+    if (px < 0 && (!style.effects || style.effects->verticalRadius[corner] < 0)) return;
+    auto own = style.effects ? std::make_shared<CSSComputedStyle::Effects>(*style.effects)
+                             : std::make_shared<CSSComputedStyle::Effects>();
+    own->verticalRadius[corner] = px;
+    own->verticalRadiusPercent[corner] = px < 0 ? 0 : percent;
+    own->verticalRadii = false;
+    for (float r : own->verticalRadius) own->verticalRadii = own->verticalRadii || r >= 0;
+    style.effects = std::move(own);
+}
+
+template <int First, int Last>
+static void copyVerticalRadii(CSSComputedStyle& to, const CSSComputedStyle& from) {
+    for (int i = First; i <= Last; i++)
+        setVerticalRadius(to, i, from.effects ? from.effects->verticalRadius[i] : -1,
+                          from.effects ? from.effects->verticalRadiusPercent[i] : 0);
+}
+
+// font-stretch as a percentage (CSS Fonts 4 §2.3), below 0 when invalid
+static float fontStretchPercent(const std::string& keyword) {
+    static const std::unordered_map<std::string, float> kWidths = {
+        {"ultra-condensed", 50.0f}, {"extra-condensed", 62.5f}, {"condensed", 75.0f}, {"semi-condensed", 87.5f},
+        {"normal", 100.0f}, {"semi-expanded", 112.5f}, {"expanded", 125.0f}, {"extra-expanded", 150.0f},
+        {"ultra-expanded", 200.0f}};
+    if (auto found = kWidths.find(keyword); found != kWidths.end()) return found->second;
+    char* end = nullptr;
+    const float value = std::strtof(keyword.c_str(), &end);
+    return end != keyword.c_str() && end[0] == '%' && end[1] == 0 && std::isfinite(value) && value >= 0 ? value : -1.0f;
+}
+
+// font-variation-settings (CSS Fonts 4 §8): "normal" or a comma list of a
+// four-letter axis tag in quotes and a number, kept by tag, the last of one
+// tag winning. False when it is not valid.
+static bool fontVariationSettings(const std::string& value, std::vector<std::pair<std::string, float>>& out) {
+    out.clear();
+    if (lowerAscii(value) == "normal") return true;
+    std::map<std::string, float> axes;
+    const char* p = value.c_str();
+    auto space = [&] { while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f') p++; };
+    for (;;) {
+        space();
+        const char quote = *p;
+        if (quote != '"' && quote != '\'') return false;
+        std::string tag;
+        for (p++; *p && *p != quote; p++) tag += *p;
+        if (*p != quote || tag.size() != 4) return false;
+        p++;
+        for (unsigned char c : tag) if (c < 0x20 || c > 0x7E) return false;
+        space();
+        // (of what strtof reads, "0x10", "inf" and "nan" are not CSS numbers)
+        const std::string digits(p, std::strspn(p, "+-.0123456789eE"));
+        char* end = nullptr;
+        const float number = std::strtof(digits.c_str(), &end);
+        if (digits.empty() || *end != 0 || !std::isfinite(number)) return false;
+        axes[tag] = number;
+        p += digits.size();
+        space();
+        if (*p == 0) break;
+        if (*p++ != ',') return false;
+    }
+    out.assign(axes.begin(), axes.end());
+    return true;
+}
+
+// The declarations of these that are not valid are dropped when parsed
+bool isFontAxesValue(const std::string& property, const std::string& value) {
+    const std::string keyword = lowerAscii(value);
+    if (property == "font-optical-sizing") return keyword == "auto" || keyword == "none";
+    if (property == "font-stretch" || property == "font-width") return isCSSMathFunction(keyword) || fontStretchPercent(keyword) >= 0;
+    std::vector<std::pair<std::string, float>> settings;
+    return fontVariationSettings(value, settings);
+}
+
+template <typename Change>
+static void changeFontAxes(CSSComputedStyle& style, Change change) {
+    auto own = style.fontAxes ? std::make_shared<CSSComputedStyle::FontAxes>(*style.fontAxes)
+                              : std::make_shared<CSSComputedStyle::FontAxes>();
+    change(*own);
+    if (own->stretch == 100 && own->opticalSizing && own->settings.empty()) style.fontAxes.reset();
+    else own->updateKey(), style.fontAxes = std::move(own);
+}
+
+template <auto Field>
+static void copyFontAxis(CSSComputedStyle& to, const CSSComputedStyle& from) {
+    static const CSSComputedStyle::FontAxes kInitial;
+    if (to.fontAxes == from.fontAxes) return;
+    changeFontAxes(to, [&](CSSComputedStyle::FontAxes& axes) { axes.*Field = (from.fontAxes ? *from.fontAxes : kInitial).*Field; });
+}
+
+static bool isSvgLength(const std::string& token);
+
+// The checked value of one of them, empty when the declaration is invalid
+static std::string effectValue(const std::string& property, const std::string& raw) {
+    const size_t first = raw.find_first_not_of(" \t\r\n\f");
+    if (first == std::string::npos) return {};
+    const std::string value = raw.substr(first, raw.find_last_not_of(" \t\r\n\f") - first + 1);
+    std::string keyword = value;
+    for (char& ch : keyword) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    auto ends = [&](const char* name) {
+        const size_t n = std::strlen(name);
+        return property.size() >= n && property.compare(property.size() - n, n, name) == 0;
+    };
+    if (ends("transform-style")) return keyword == "flat" || keyword == "preserve-3d" ? keyword : "";
+    if (ends("backface-visibility")) return keyword == "visible" || keyword == "hidden" ? keyword : "";
+    if (property == "transform-box") {
+        return keyword == "view-box" || keyword == "fill-box" || keyword == "stroke-box" || keyword == "border-box" ||
+               keyword == "content-box" ? keyword : "";
+    }
+    if (ends("perspective-origin")) return keyword;
+    if (ends("clip-path")) return keyword == "none" || keyword.find('(') != std::string::npos ? value : "";
+    if (property == "d") {
+        if (keyword == "none") return keyword;
+        const size_t open = value.find_first_of("\"'"), close = value.find_last_of("\"'");
+        if (keyword.rfind("path(", 0) != 0 || open == std::string::npos || close <= open) return {};
+        return value.substr(open + 1, close - open - 1);
+    }
+    return keyword == "auto" || isSvgLength(keyword) ? keyword : "";   // cx, cy, r, x, y, rx, ry
+}
+
+// Whether a filter or backdrop-filter value is one: a list with an unknown
+// function or a bad argument is ignored as a whole. (References to SVG
+// filters are valid, though not drawn.)
+bool isFilterValue(const std::string& value) {
+    std::vector<ZepraBrowser::FilterOp> ops;
+    return value.find("url(") != std::string::npos || ZepraBrowser::parseFilterList(value, 16, 0, ops);
+}
+
+// A paint (SVG 2 §13.2) as its computed value: none, currentcolor, a url()
+// reference as written, or the colour as rgb()/rgba(). Empty: not a paint.
+static std::string svgPaintValue(const std::string& value) {
+    const size_t first = value.find_first_not_of(" \t\r\n\f");
+    if (first == std::string::npos) return {};
+    const std::string paint = value.substr(first, value.find_last_not_of(" \t\r\n\f") - first + 1);
+    std::string keyword = paint;
+    for (char& ch : keyword) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    if (keyword == "none" || keyword == "currentcolor") return keyword;
+    if (keyword.rfind("url(", 0) == 0) return paint;
+    CSSColor c;
+    if (!CSSColor::tryParse(paint, c)) return {};
+    char text[64];
+    if (c.a == 255) std::snprintf(text, sizeof text, "rgb(%d, %d, %d)", c.r, c.g, c.b);
+    else std::snprintf(text, sizeof text, "rgba(%d, %d, %d, %.3g)", c.r, c.g, c.b, c.a / 255.0);
+    return text;
+}
+
+// One <number>, <length> or <percentage> of an SVG property ("2", "1.5px",
+// ".125rem", "50%"): a number with an optional unit of letters or %
+static bool isSvgLength(const std::string& token) {
+    if (token.empty()) return false;
+    char* end = nullptr;
+    const float number = std::strtof(token.c_str(), &end);
+    if (end == token.c_str() || !std::isfinite(number)) return false;
+    const std::string unit(end);
+    if (unit == "%") return true;
+    if (unit.size() > 4) return false;
+    for (char ch : unit) if (ch < 'a' || ch > 'z') return false;
+    return true;
+}
+
+// The checked value of an SVG painting property other than a paint, empty
+// when the declaration is invalid (it is then passed over)
+static std::string svgPaintPropertyValue(const std::string& property, const std::string& raw) {
+    std::string value;
+    for (char ch : raw) value += (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    const size_t first = value.find_first_not_of(" \t\r\n\f");
+    if (first == std::string::npos) return {};
+    value = value.substr(first, value.find_last_not_of(" \t\r\n\f") - first + 1);
+    if (property == "stroke-linecap") return value == "butt" || value == "round" || value == "square" ? value : "";
+    if (property == "stroke-linejoin") {
+        if (value == "miter-clip" || value == "arcs") return "miter";   // drawn as miter
+        return value == "miter" || value == "round" || value == "bevel" ? value : "";
+    }
+    if (property == "fill-rule") return value == "nonzero" || value == "evenodd" ? value : "";
+    if (property == "text-anchor") return value == "start" || value == "middle" || value == "end" ? value : "";
+    if (property == "dominant-baseline") {
+        static const char* const kBaselines[] = {"auto", "middle", "central", "hanging", "alphabetic", "ideographic", "mathematical",
+                                                 "text-top", "text-bottom", "text-before-edge", "text-after-edge"};
+        for (const char* known : kBaselines) if (value == known) return value;
+        return {};
+    }
+    if (property == "fill-opacity" || property == "stroke-opacity") {
+        char* end = nullptr;
+        float alpha = std::strtof(value.c_str(), &end);
+        if (end == value.c_str() || !std::isfinite(alpha)) return {};
+        if (std::string(end) == "%") alpha /= 100.0f;
+        else if (*end) return {};
+        char text[32];
+        std::snprintf(text, sizeof text, "%.4g", std::clamp(alpha, 0.0f, 1.0f));
+        return text;
+    }
+    if (property == "stroke-miterlimit") {
+        char* end = nullptr;
+        const float limit = std::strtof(value.c_str(), &end);
+        return end != value.c_str() && !*end && limit >= 1 ? value : "";
+    }
+    if (property == "stroke-dasharray") {
+        if (value == "none") return value;
+        // Lengths and percentages, none negative, separated by commas or spaces
+        std::string list;
+        size_t at = 0;
+        while (at < value.size()) {
+            const size_t start = value.find_first_not_of(", \t\r\n\f", at);
+            if (start == std::string::npos) break;
+            size_t stop = value.find_first_of(", \t\r\n\f", start);
+            if (stop == std::string::npos) stop = value.size();
+            const std::string token = value.substr(start, stop - start);
+            if (!isSvgLength(token) || token[0] == '-') return {};
+            if (!list.empty()) list += ' ';
+            list += token;
+            at = stop;
+        }
+        return list;
+    }
+    // stroke-width (not negative), stroke-dashoffset
+    if (!isSvgLength(value) || (property == "stroke-width" && value[0] == '-')) return {};
+    return value;
+}
+
 static const std::unordered_map<std::string, CopyFields>& propertyFields() {
     using S = CSSComputedStyle;
     static const std::unordered_map<std::string, CopyFields> fields = {
 #define F(name, ...) {name, copyFields<__VA_ARGS__>}
-        F("color", &S::color), F("display", &S::display, &S::flowRoot), F("position", &S::position),
+        F("color", &S::color, &S::colorFromScheme), F("color-scheme", &S::colorScheme), F("display", &S::display, &S::flowRoot), F("position", &S::position),
         F("visibility", &S::visibility), F("box-sizing", &S::boxSizing), F("opacity", &S::opacity),
         F("float", &S::cssFloat), F("clear", &S::cssClear),
         F("clip", &S::hasClipRect, &S::clipTop, &S::clipRight, &S::clipBottom, &S::clipLeft),
@@ -458,12 +772,28 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         {"border-right-color", [](S& to, const S& from) { copyBorderColor(to, from, 2); }},
         {"border-bottom-color", [](S& to, const S& from) { copyBorderColor(to, from, 4); }},
         {"border-left-color", [](S& to, const S& from) { copyBorderColor(to, from, 8); }},
-        F("border-radius", &S::borderTopLeftRadius, &S::borderTopRightRadius, &S::borderBottomRightRadius,
-          &S::borderBottomLeftRadius, &S::borderTopLeftRadiusPercent),
-        F("border-top-left-radius", &S::borderTopLeftRadius, &S::borderTopLeftRadiusPercent),
-        F("border-top-right-radius", &S::borderTopRightRadius),
-        F("border-bottom-right-radius", &S::borderBottomRightRadius),
-        F("border-bottom-left-radius", &S::borderBottomLeftRadius),
+        {"border-radius", [](S& to, const S& from) {
+            copyFields<&S::borderTopLeftRadius, &S::borderTopRightRadius, &S::borderBottomRightRadius,
+                       &S::borderBottomLeftRadius, &S::borderTopLeftRadiusPercent, &S::borderTopRightRadiusPercent,
+                       &S::borderBottomRightRadiusPercent, &S::borderBottomLeftRadiusPercent>(to, from);
+            copyVerticalRadii<0, 3>(to, from);
+        }},
+        {"border-top-left-radius", [](S& to, const S& from) {
+            copyFields<&S::borderTopLeftRadius, &S::borderTopLeftRadiusPercent>(to, from);
+            copyVerticalRadii<0, 0>(to, from);
+        }},
+        {"border-top-right-radius", [](S& to, const S& from) {
+            copyFields<&S::borderTopRightRadius, &S::borderTopRightRadiusPercent>(to, from);
+            copyVerticalRadii<1, 1>(to, from);
+        }},
+        {"border-bottom-right-radius", [](S& to, const S& from) {
+            copyFields<&S::borderBottomRightRadius, &S::borderBottomRightRadiusPercent>(to, from);
+            copyVerticalRadii<2, 2>(to, from);
+        }},
+        {"border-bottom-left-radius", [](S& to, const S& from) {
+            copyFields<&S::borderBottomLeftRadius, &S::borderBottomLeftRadiusPercent>(to, from);
+            copyVerticalRadii<3, 3>(to, from);
+        }},
         F("overflow", &S::overflowX, &S::overflowY), F("overflow-x", &S::overflowX), F("overflow-y", &S::overflowY),
         F("top", &S::top), F("right", &S::right), F("bottom", &S::bottom), F("left", &S::left),
         F("inset", &S::top, &S::right, &S::bottom, &S::left), F("z-index", &S::zIndex, &S::zIndexAuto),
@@ -490,7 +820,10 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("gap", &S::gap, &S::rowGap, &S::columnGap), F("grid-gap", &S::gap, &S::rowGap, &S::columnGap),
         F("row-gap", &S::rowGap), F("column-gap", &S::columnGap),
         F("font", &S::fontFamily, &S::fontSize, &S::fontWeight, &S::fontStyle, &S::lineHeight, &S::lineHeightNormal,
-          &S::lineHeightPx, &S::fontCaps),
+          &S::lineHeightPx, &S::fontCaps, &S::fontAxes),
+        {"font-stretch", copyFontAxis<&S::FontAxes::stretch>}, {"font-width", copyFontAxis<&S::FontAxes::stretch>},
+        {"font-optical-sizing", copyFontAxis<&S::FontAxes::opticalSizing>},
+        {"font-variation-settings", copyFontAxis<&S::FontAxes::settings>},
         F("font-variant", &S::fontCaps), F("font-variant-caps", &S::fontCaps),
         F("font-family", &S::fontFamily), F("font-size", &S::fontSize), F("font-weight", &S::fontWeight),
         F("font-style", &S::fontStyle), F("line-height", &S::lineHeight, &S::lineHeightNormal, &S::lineHeightPx),
@@ -516,11 +849,12 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("vertical-align", &S::verticalAlign), F("border-spacing", &S::borderSpacingH, &S::borderSpacingV),
         F("border-collapse", &S::borderCollapse), F("table-layout", &S::tableLayoutFixed),
         F("background", &S::backgroundColor, &S::backgroundCurrentColor, &S::backgroundImage, &S::backgroundPosition, &S::backgroundSize,
-          &S::backgroundRepeat, &S::backgroundClipText),
+          &S::backgroundRepeat, &S::backgroundClipText, &S::backgroundClip, &S::backgroundOrigin),
         F("background-color", &S::backgroundColor, &S::backgroundCurrentColor), F("background-image", &S::backgroundImage),
         F("background-position", &S::backgroundPosition), F("background-size", &S::backgroundSize),
-        F("background-repeat", &S::backgroundRepeat), F("background-clip", &S::backgroundClipText),
-        F("-webkit-background-clip", &S::backgroundClipText),
+        F("background-repeat", &S::backgroundRepeat), F("background-clip", &S::backgroundClipText, &S::backgroundClip),
+        F("-webkit-background-clip", &S::backgroundClipText, &S::backgroundClip),
+        F("background-origin", &S::backgroundOrigin),
         F("mask", &S::maskImage, &S::maskPosition, &S::maskSize, &S::maskRepeat), F("mask-image", &S::maskImage),
         F("-webkit-mask", &S::maskImage, &S::maskPosition, &S::maskSize, &S::maskRepeat),
         F("-webkit-mask-image", &S::maskImage), F("mask-position", &S::maskPosition), F("mask-size", &S::maskSize),
@@ -540,6 +874,28 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("animation-direction", &S::animationDirection), F("animation-fill-mode", &S::animationFillMode),
         F("animation-timing-function", &S::animationTimingFunction), F("animation-play-state", &S::animationPlayState),
         F("cursor", &S::cursor), F("pointer-events", &S::pointerEvents), F("fill", &S::fill),
+        {"stroke", copySvgPaint<&S::SvgPaint::stroke>}, {"stroke-width", copySvgPaint<&S::SvgPaint::strokeWidth>},
+        {"stroke-linecap", copySvgPaint<&S::SvgPaint::strokeLinecap>},
+        {"stroke-linejoin", copySvgPaint<&S::SvgPaint::strokeLinejoin>},
+        {"stroke-miterlimit", copySvgPaint<&S::SvgPaint::strokeMiterlimit>},
+        {"stroke-dasharray", copySvgPaint<&S::SvgPaint::strokeDasharray>},
+        {"stroke-dashoffset", copySvgPaint<&S::SvgPaint::strokeDashoffset>},
+        {"fill-opacity", copySvgPaint<&S::SvgPaint::fillOpacity>},
+        {"stroke-opacity", copySvgPaint<&S::SvgPaint::strokeOpacity>},
+        {"fill-rule", copySvgPaint<&S::SvgPaint::fillRule>},
+        {"text-anchor", copySvgPaint<&S::SvgPaint::textAnchor>},
+        {"dominant-baseline", copySvgPaint<&S::SvgPaint::dominantBaseline>},
+        {"perspective-origin", copyEffect<&S::Effects::perspectiveOrigin>},
+        {"transform-style", copyEffect<&S::Effects::transformStyle>},
+        {"backface-visibility", copyEffect<&S::Effects::backfaceVisibility>},
+        {"transform-box", copyEffect<&S::Effects::transformBox>}, {"clip-path", copyEffect<&S::Effects::clipPath>},
+        {"cx", copyEffect<&S::Effects::cx>}, {"cy", copyEffect<&S::Effects::cy>}, {"r", copyEffect<&S::Effects::r>},
+        {"x", copyEffect<&S::Effects::x>}, {"y", copyEffect<&S::Effects::y>}, {"rx", copyEffect<&S::Effects::rx>},
+        {"ry", copyEffect<&S::Effects::ry>}, {"d", copyEffect<&S::Effects::d>},
+        F("-webkit-perspective", &S::perspective), {"-webkit-perspective-origin", copyEffect<&S::Effects::perspectiveOrigin>},
+        {"-webkit-transform-style", copyEffect<&S::Effects::transformStyle>},
+        {"-webkit-backface-visibility", copyEffect<&S::Effects::backfaceVisibility>},
+        {"-webkit-clip-path", copyEffect<&S::Effects::clipPath>},
         F("text-overflow", &S::textOverflow),
         F("object-fit", &S::objectFit), F("object-position", &S::objectPosition), F("aspect-ratio", &S::aspectRatio),
         F("isolation", &S::isolation), F("mix-blend-mode", &S::mixBlendMode), F("contain", &S::contain),
@@ -554,6 +910,150 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
 #undef F
     };
     return fields;
+}
+
+// The properties cascaded before the others (Pass::FontAndColor): what em
+// and currentcolor in every other property mean. `all` resets them too.
+static bool isFontOrColorProperty(const std::string& property) {
+    return property == "font-size" || property == "font" || property == "color" || property == "line-height" ||
+           property == "font-family" || property == "all";
+}
+
+// A colour as the text every colour parser here reads back
+static std::string colorText(const CSSColor& c) {
+    char buffer[64];
+    std::snprintf(buffer, sizeof buffer, "rgba(%d, %d, %d, %.4f)", c.r, c.g, c.b, c.a / 255.0);
+    return buffer;
+}
+
+// What a value means once the element's colour and colour scheme are known
+// (CSS Color 4 §4.4 and CSS Color 5 §7): currentcolor used as an argument of
+// a function ("color-mix(in oklab, currentcolor 50%, transparent)",
+// "rgb(from currentcolor r g b / 20%)") is the colour itself, light-dark(a,
+// b) is a in a light scheme and b in a dark one, and in a dark scheme the
+// system colours Canvas and CanvasText are the dark ones. A currentcolor
+// that stands alone is left to the property: it follows `color` later on.
+// False when the value has none of these.
+static bool resolveColorDependentValue(const std::string& value, const CSSColor& current, bool dark,
+                                       std::string& out) {
+    if (dark && value.size() <= 10) {
+        const std::string keyword = lowerAscii(value);
+        if (keyword == "canvas") { out = "rgb(18, 18, 18)"; return true; }
+        if (keyword == "canvastext") { out = "rgb(255, 255, 255)"; return true; }
+    }
+    if (value.find('(') == std::string::npos) return false;
+    auto identifier = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || static_cast<unsigned char>(c) >= 0x80;
+    };
+    auto wordAt = [&](const std::string& text, size_t at, const char* word, size_t length) {
+        if (at + length > text.size()) return false;
+        for (size_t k = 0; k < length; k++) {
+            if (std::tolower(static_cast<unsigned char>(text[at + k])) != word[k]) return false;
+        }
+        return at == 0 || !identifier(text[at - 1]);
+    };
+    bool changed = false;
+    std::string text = value;
+    // light-dark(): the innermost first, so nested ones resolve too
+    for (int guard = 0; guard < 32; guard++) {
+        size_t at = std::string::npos;
+        for (size_t i = 0; i + 11 <= text.size(); i++) {
+            if (wordAt(text, i, "light-dark(", 11)) at = i;  // the last one has no other inside
+        }
+        if (at == std::string::npos) break;
+        int depth = 0;
+        size_t comma = std::string::npos, close = std::string::npos;
+        for (size_t i = at + 11; i < text.size(); i++) {
+            const char c = text[i];
+            if (c == '(') depth++;
+            else if (c == ')') {
+                if (depth == 0) { close = i; break; }
+                depth--;
+            } else if (c == ',' && depth == 0 && comma == std::string::npos) {
+                comma = i;
+            }
+        }
+        if (comma == std::string::npos || close == std::string::npos) return false;  // not two colours: invalid
+        const std::string chosen = dark ? text.substr(comma + 1, close - comma - 1) : text.substr(at + 11, comma - at - 11);
+        text = text.substr(0, at) + chosen + text.substr(close + 1);
+        changed = true;
+    }
+    // currentcolor inside a function's brackets
+    std::string result;
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i < text.size(); i++) {
+        const char c = text[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < text.size()) result += text[i++];
+            else if (c == quote) quote = 0;
+            result += text[i];
+            continue;
+        }
+        if (c == '"' || c == '\'') quote = c;
+        else if (c == '(') depth++;
+        else if (c == ')') depth--;
+        else if (depth > 0 && (c == 'c' || c == 'C') && wordAt(text, i, "currentcolor", 12) &&
+                 (i + 12 >= text.size() || !identifier(text[i + 12]))) {
+            result += colorText(current);
+            i += 11;
+            changed = true;
+            continue;
+        }
+        result += c;
+    }
+    if (!changed) return false;
+    out = result;
+    return true;
+}
+
+// white-space is the shorthand of white-space-collapse and text-wrap-mode
+// (CSS Text 4 §3): the two halves of a white-space keyword, and back
+static void whiteSpaceParts(const std::string& whiteSpace, std::string& collapse, bool& wrap) {
+    const std::string v = lowerAscii(whiteSpace);
+    wrap = !(v == "nowrap" || v == "pre");
+    if (v == "pre" || v == "pre-wrap") collapse = "preserve";
+    else if (v == "pre-line") collapse = "preserve-breaks";
+    else if (v == "break-spaces") collapse = "break-spaces";
+    else collapse = "collapse";
+}
+static std::string whiteSpaceOf(const std::string& collapse, bool wrap) {
+    if (collapse == "preserve") return wrap ? "pre-wrap" : "pre";
+    if (collapse == "preserve-breaks" || collapse == "preserve-spaces") return wrap ? "pre-line" : "nowrap";
+    if (collapse == "break-spaces") return "break-spaces";
+    return wrap ? "normal" : "nowrap";
+}
+
+// display's two- and three-keyword forms (CSS Display 3 §2: "inline flex",
+// "block flow-root", "list-item block flow") as the one keyword that means
+// the same; empty for one keyword or a combination that has none
+static std::string singleDisplayKeyword(const std::string& value) {
+    if (value.find_first_of(" \t\n\r\f") == std::string::npos) return {};
+    std::istringstream in(lowerAscii(value));
+    std::string word, outside, inside;
+    bool listItem = false;
+    while (in >> word) {
+        if (word == "block" || word == "inline" || word == "run-in") {
+            if (!outside.empty()) return {};
+            outside = word;
+        } else if (word == "flow" || word == "flow-root" || word == "table" || word == "flex" || word == "grid" ||
+                   word == "ruby") {
+            if (!inside.empty()) return {};
+            inside = word;
+        } else if (word == "list-item") {
+            if (listItem) return {};
+            listItem = true;
+        } else {
+            return {};
+        }
+    }
+    if (listItem) return inside.empty() || inside == "flow" || inside == "flow-root" ? "list-item" : "";
+    const bool inlineOutside = outside == "inline" || outside == "run-in";
+    if (inside.empty() || inside == "flow") return inlineOutside ? "inline" : "block";
+    if (inside == "flow-root") return inlineOutside ? "inline-block" : "flow-root";
+    if (inside == "ruby") return "inline";
+    // table, flex and grid are block-level unless said to be inline
+    return inlineOutside ? "inline-" + inside : inside;
 }
 
 // Sets a property's computed values to another style's
@@ -594,7 +1094,8 @@ bool isAppliedProperty(const std::string& property) {
         "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count",
         "animation-name", "animation-play-state", "animation-timing-function", "appearance", "aspect-ratio",
         "backdrop-filter", "background", "background-clip", "background-color", "background-image",
-        "background-position", "background-repeat", "background-size", "border", "border-bottom",
+        "background-origin", "background-position", "background-repeat", "background-size", "border", "border-bottom",
+        "border-end-end-radius", "border-end-start-radius", "border-start-end-radius", "border-start-start-radius",
         "border-bottom-color", "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style",
         "border-bottom-width", "border-collapse", "border-color", "border-left", "border-left-color",
         "border-left-style", "border-left-width", "border-radius", "border-right", "border-right-color",
@@ -616,13 +1117,14 @@ bool isAppliedProperty(const std::string& property) {
         "outline-width", "overflow", "overflow-x", "overflow-y", "padding", "padding-bottom", "padding-left",
         "padding-right", "padding-top", "perspective", "place-content", "place-items", "place-self",
         "pointer-events", "position", "right", "rotate", "row-gap", "scale", "table-layout", "text-align",
-        "text-decoration", "text-decoration-line", "text-overflow", "text-transform", "top", "transform",
+        "text-decoration", "text-decoration-line", "text-overflow", "text-transform", "text-wrap", "text-wrap-mode",
+        "top", "transform",
         "transform-origin", "transition", "transition-delay", "transition-duration", "transition-property",
         "transition-timing-function", "translate", "user-select", "vertical-align", "visibility",
         "-webkit-appearance", "-webkit-backdrop-filter", "-webkit-background-clip", "-webkit-mask",
         "-webkit-mask-image", "-webkit-mask-position", "-webkit-mask-repeat", "-webkit-mask-size",
         "-webkit-text-fill-color", "-webkit-text-stroke", "-webkit-text-stroke-color",
-        "-webkit-text-stroke-width", "-webkit-user-select", "white-space", "width", "will-change",
+        "-webkit-text-stroke-width", "-webkit-user-select", "white-space", "white-space-collapse", "width", "will-change",
         "word-spacing", "z-index",
     };
     return applied.count(property) > 0 || propertyFields().count(property) > 0 ||
@@ -736,7 +1238,8 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
     // the elements under it.
     DOMDocument* document = element->ownerDocument();
     const bool isRoot = document && document->documentElement() == element;
-    if (isRoot) rootFontSize_ = 16.0f;
+    if (isRoot) rootFontSize_ = 16.0f, rootLineHeight_ = 0;
+    setContainerSizes(element);
     
     // Step 1: Start with inherited values from parent
     if (parentStyle) {
@@ -758,6 +1261,7 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
     std::string inlineStyle = element->getAttribute("style");
     if (!inlineStyle.empty()) {
         CSSParser parser;
+        parser.setQuirks(document && document->quirksMode());
         inlineDecl = parser.parseInlineStyle(inlineStyle);
     }
     // The animations origin (CSS Cascade 5 §6.2): above every normal
@@ -827,10 +1331,18 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
         runCascade();
         declaredCustom_ = nullptr;
         computed.customProperties = customPropertiesFor(computed.customProperties, std::move(declared));
+        // Then the font size and the colour: em and currentcolor in every
+        // other property are these, wherever they are declared
+        const EarlyValues savedEarly = early_;
+        early_ = EarlyValues();
+        pass_ = Pass::FontAndColor;
+        runCascade();
+        noteEarlyValues(computed);
         // Then every other property, with var() substituted from them
         pass_ = Pass::SkipCustom;
         runCascade();
         pass_ = Pass::All;
+        early_ = savedEarly;
     };
     runPasses();
     // The animation-* properties are known only now: an element with
@@ -854,6 +1366,18 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
     }
     blockifyDisplay(computed, parentStyle);
 
+    // overflow-x and overflow-y compute together (CSS Overflow 3 §3.1): when
+    // one of them scrolls or hides, visible in the other computes to auto
+    // and clip to hidden
+    {
+        auto scrolls = [](OverflowValue v) { return v != OverflowValue::Visible && v != OverflowValue::Clip; };
+        auto adjust = [](OverflowValue& v) {
+            v = v == OverflowValue::Visible ? OverflowValue::Auto : OverflowValue::Hidden;
+        };
+        if (scrolls(computed.overflowX) && !scrolls(computed.overflowY)) adjust(computed.overflowY);
+        else if (scrolls(computed.overflowY) && !scrolls(computed.overflowX)) adjust(computed.overflowX);
+    }
+
     // <center> and align="center" stop at tables: a table doesn't pass the
     // legacy -webkit-* alignment on to its cells (cells use their own align)
     if ((computed.display == DisplayValue::Table || computed.display == DisplayValue::InlineTable) &&
@@ -876,9 +1400,18 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
                            &computed.paddingBottom, &computed.paddingLeft}) {
         resolveFontRelative(*len);
     }
+    // ex and ch of the sizes too (layout knows em and rem)
+    for (CSSLength* len : {&computed.width, &computed.height, &computed.minWidth, &computed.minHeight,
+                           &computed.maxWidth, &computed.maxHeight, &computed.flexBasis, &computed.rowGap,
+                           &computed.columnGap, &computed.top, &computed.right, &computed.bottom, &computed.left}) {
+        if (len->unit == CSSLength::Unit::Ex || len->unit == CSSLength::Unit::Ch) resolveFontRelative(*len);
+    }
     zeroUnstyledBorders(computed);
     resolveCurrentColorBorders(computed);
-    if (isRoot) rootFontSize_ = computed.fontSize > 0 ? computed.fontSize : 16.0f;
+    if (isRoot) {
+        rootFontSize_ = computed.fontSize > 0 ? computed.fontSize : 16.0f;
+        rootLineHeight_ = computed.usedLineHeight();
+    }
     
     return computed;
 }
@@ -889,7 +1422,8 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
 
 bool StyleResolver::SharedStyleEntry::sameKey(const SharedStyleEntry& o) const {
     if (kind != o.kind || inherited != o.inherited || rootFontSize != o.rootFontSize ||
-        viewportWidth != o.viewportWidth || viewportHeight != o.viewportHeight || rules.size() != o.rules.size()) {
+        viewportWidth != o.viewportWidth || viewportHeight != o.viewportHeight ||
+        containerWidth != o.containerWidth || containerHeight != o.containerHeight || rules.size() != o.rules.size()) {
         return false;
     }
     for (size_t i = 0; i < rules.size(); i++) {
@@ -924,7 +1458,15 @@ StyleResolver::SharedStyleEntry StyleResolver::sharedStyleKey(unsigned kind, Sha
     key.rootFontSize = rootFontSize_;
     key.viewportWidth = static_cast<int>(mediaEnvironment().width);
     key.viewportHeight = static_cast<int>(mediaEnvironment().height);
+    if (containerUnitsUsed()) {
+        key.containerWidth = lengthContext_.containerWidth;
+        key.containerHeight = lengthContext_.containerHeight;
+    }
     return key;
+}
+
+void StyleResolver::setContainerSizes(const DOMElement* element) {
+    if (containerUnitsUsed()) containerSizeFor(element, lengthContext_.containerWidth, lengthContext_.containerHeight);
 }
 
 StyleResolver::SharedStyle StyleResolver::findSharedStyle(const SharedStyleEntry& key, size_t hash) const {
@@ -1030,6 +1572,7 @@ const StyleResolver::SharedStyle& StyleResolver::styleOf(DOMElement* element) {
             computeStyleWith(element, parentStyle.get(), std::move(matchedRules)));
         return styleCache_[element] = std::move(style);
     }
+    setContainerSizes(element);
     SharedStyleEntry key = sharedStyleKey(0, parentStyle, std::move(matchedRules));
     const size_t hash = key.hash();
     if (SharedStyle shared = findSharedStyle(key, hash)) {
@@ -1104,6 +1647,7 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
     }
     cascade_.sortByCascade(matched);
 
+    setContainerSizes(element);
     // Only the element's style and the matched rules go into a
     // pseudo-element's style, so elements with both the same share it
     SharedStyleEntry key = sharedStyleKey(2 + which, elementShared, matched);
@@ -1136,9 +1680,15 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
         runCascade();
         declaredCustom_ = savedDeclared;
         computed.customProperties = customPropertiesFor(computed.customProperties, std::move(declared));
+        const EarlyValues savedEarly = early_;
+        early_ = EarlyValues();
+        pass_ = Pass::FontAndColor;
+        runCascade();
+        noteEarlyValues(computed);
         pass_ = Pass::SkipCustom;
         runCascade();
         pass_ = savedPass;
+        early_ = savedEarly;
     }
 
     for (CSSLength* len : {&computed.marginTop, &computed.marginRight, &computed.marginBottom,
@@ -1187,7 +1737,40 @@ std::vector<MatchedRule> StyleResolver::collectRules(DOMElement* element, const 
                                      [](const MatchedRule& m) { return m.origin == StyleOrigin::Author; }),
                       matched.end());
     }
+    // ::slotted(x) of the slot's tree and ::part(x) of the host's: `subject`
+    // is the slot or the host, and `priority` puts the rules before or after
+    // the ones of the element's own tree (the outer context wins, §3.3)
+    auto collectPseudo = [&](CSSCascade& cascade, const std::vector<std::pair<CSSStyleSheet*, StyleOrigin>>& sheets,
+                             const DOMShadowRoot* scope, const char* kind, DOMElement* subject, int priority) {
+        cascade.setShadowScope(scope);
+        cascade.setMatchPseudoElement(pseudo.empty() ? std::string(kind) : std::string(kind) + "::" + pseudo);
+        cascade.setPseudoTarget(element);
+        auto rules = cascade.collectMatchingRulesWithOrigins(subject, sheets);
+        cascade.setPseudoTarget(nullptr);
+        cascade.setMatchPseudoElement("");
+        cascade.setShadowScope(nullptr);
+        for (auto& rule : rules) {
+            if (rule.origin != StyleOrigin::Author) continue;
+            rule.specificity.a += priority;
+            rule.layer = priority < 0 ? 0 : MatchedRule::kUnlayered;
+            matched.push_back(rule);
+        }
+    };
+    if (tree && tree->host() && element->hasAttribute("part")) {
+        DOMElement* host = tree->host();
+        if (DOMShadowRoot* outer = asShadowRoot(treeRoot(host))) {
+            if (auto found = shadowScopes_.find(outer); found != shadowScopes_.end())
+                collectPseudo(found->second->cascade, found->second->pairs, outer, "part", host, 1000);
+        } else {
+            collectPseudo(cascade_, sheetPairs, nullptr, "part", host, 1000);
+        }
+    }
     if (shadowScopes_.empty()) return matched;
+    for (DOMElement* slot = assignedSlot(element); slot; slot = assignedSlot(slot)) {
+        DOMShadowRoot* scope = asShadowRoot(treeRoot(slot));
+        if (auto found = shadowScopes_.find(scope); found != shadowScopes_.end())
+            collectPseudo(found->second->cascade, found->second->pairs, scope, "slotted", slot, -1000);
+    }
     auto collectScoped = [&](const DOMShadowRoot* scope, bool forHost) {
         auto found = shadowScopes_.find(scope);
         if (found == shadowScopes_.end()) return;
@@ -1264,11 +1847,29 @@ void StyleResolver::invalidateAll() {
 // Property Application
 // ============================================================================
 
+// After Pass::FontAndColor: the font size and colour the cascade gives the
+// element. A colour nothing declares, here or on an ancestor, is the initial
+// one, CanvasText: white in a dark colour scheme (CSS Color Adjust 1 §2.2).
+void StyleResolver::noteEarlyValues(CSSComputedStyle& style) {
+    if (style.colorFromScheme) {
+        style.color = style.usesDarkScheme(mediaEnvironment().prefersDark) ? CSSColor::white() : CSSColor::black();
+    }
+    early_.known = true;
+    early_.fontSize = style.fontSize;
+    early_.color = style.color;
+    early_.colorFromScheme = style.colorFromScheme;
+    early_.lineHeight = style.usedLineHeight();
+}
+
 void StyleResolver::applyDeclarations(CSSComputedStyle& style, 
                                        const CSSStyleDeclaration* decl,
                                        const CSSComputedStyle* parentStyle,
                                        Importance importance) {
     if (!decl) return;
+    struct UrlBase {
+        const std::string*& slot;
+        ~UrlBase() { slot = nullptr; }
+    } urlBase{urlBase_ = decl->urlBase()};
     
     // Apply each property in the declaration
     for (size_t i = 0; i < decl->length(); i++) {
@@ -1280,7 +1881,7 @@ void StyleResolver::applyDeclarations(CSSComputedStyle& style,
         if (value.empty()) continue;
 
         if (isCustomPropertyName(property)) {
-            if (pass_ == Pass::SkipCustom) continue;
+            if (pass_ == Pass::SkipCustom || pass_ == Pass::FontAndColor) continue;
             if (declaredCustom_) {
                 (*declaredCustom_)[property] = value;  // later declarations win
             } else {
@@ -1290,10 +1891,23 @@ void StyleResolver::applyDeclarations(CSSComputedStyle& style,
             continue;
         }
         // direction is known before the logical properties that map by it,
-        // wherever it is declared (CSS Logical 1 §4)
-        const bool early = property == "direction" && !containsVarFunction(value);
+        // wherever it is declared (CSS Logical 1 §4), and color-scheme before
+        // the colours that depend on it (light-dark(), the system colours)
+        const bool early = (property == "direction" || property == "color-scheme") && !containsVarFunction(value);
         if (pass_ == Pass::CustomOnly ? !early : (pass_ == Pass::SkipCustom && early)) continue;
-        applyProperty(style, property, value, parentStyle);
+        if (pass_ == Pass::FontAndColor && !isFontOrColorProperty(property)) continue;
+        if (urlBase_ && value.find("url(") != std::string::npos)
+            applyProperty(style, property, withAbsoluteUrls(value, *urlBase_), parentStyle);
+        else
+            applyProperty(style, property, value, parentStyle);
+        // The font size and colour stay the cascade's final ones while the
+        // other properties are applied: a declaration that loses the cascade
+        // (or `all`) must not change what em and currentcolor mean after it
+        if (pass_ == Pass::SkipCustom && early_.known && isFontOrColorProperty(property)) {
+            style.fontSize = early_.fontSize;
+            style.color = early_.color;
+            style.colorFromScheme = early_.colorFromScheme;
+        }
     }
 }
 
@@ -1474,6 +2088,12 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     lengthContext_.rootFontSize = rootFontSize_;
     lengthContext_.viewportWidth = static_cast<float>(mediaEnvironment().width);
     lengthContext_.viewportHeight = static_cast<float>(mediaEnvironment().height);
+    // (an lh in line-height itself is the parent's, which is what stands)
+    lengthContext_.lineHeight = early_.known && property != "line-height" ? early_.lineHeight : style.usedLineHeight();
+    lengthContext_.rootLineHeight = rootLineHeight_;
+    lengthContext_.fontFamily = &style.fontFamily;
+    lengthContext_.fontWeight = static_cast<int>(style.fontWeight);
+    lengthContext_.italic = style.fontStyle != FontStyle::Normal;
 
     // Logical properties: applied as their physical counterparts
     if (auto longhand = kLogicalLonghands.find(property); longhand != kLogicalLonghands.end()) {
@@ -1525,8 +2145,36 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             applyProperty(style, property, "unset", parentStyle);
             return;
         }
+        // (a URL that comes from a custom property is of the sheet using it)
+        if (urlBase_ && substituted.find("url(") != std::string::npos) substituted = withAbsoluteUrls(substituted, *urlBase_);
         applyProperty(style, property, substituted, parentStyle);
         return;
+    }
+    // env(): the user agent's environment variables, substituted the same
+    // way (CSS Environment Variables 1 §3); one that is not defined and has
+    // no fallback makes the value invalid at computed-value time
+    if (containsEnvFunction(rawValue)) {
+        std::string substituted;
+        if (!substituteEnvFunctions(rawValue, substituted) || substituted.empty() ||
+            containsEnvFunction(substituted)) {
+            applyProperty(style, property, "unset", parentStyle);
+            return;
+        }
+        applyProperty(style, property, substituted, parentStyle);
+        return;
+    }
+    // currentcolor inside a colour function, light-dark() and the system
+    // colours of a dark scheme: known from the element's colour and colour
+    // scheme. For `color` itself currentcolor is the inherited colour.
+    {
+        std::string resolved;
+        const CSSColor current = property != "color" ? style.color : parentStyle ? parentStyle->color : CSSColor::black();
+        if (resolveColorDependentValue(rawValue, current, style.usesDarkScheme(mediaEnvironment().prefersDark),
+                                       resolved)) {
+            if (resolved.empty() || resolved == rawValue) return;
+            applyProperty(style, property, resolved, parentStyle);
+            return;
+        }
     }
     // Use resolved value for all property checks below
     const std::string& value = rawValue;
@@ -1535,6 +2183,10 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // Display
     // =====================================================================
     if (property == "display") {
+        if (const std::string single = singleDisplayKeyword(value); !single.empty()) {
+            applyProperty(style, property, single, parentStyle);
+            return;
+        }
         const bool legacyBox = value == "-webkit-box" || value == "-webkit-inline-box";
         if (legacyBox) style.display = value == "-webkit-box" ? DisplayValue::Flex : DisplayValue::InlineFlex;
         style.flowRoot = value == "flow-root" || value == "block flow-root" || value == "flow-root block";
@@ -1618,11 +2270,21 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "inset-inline-end") { setLength(style.rtl ? style.left : style.right, value); }
     else if (property == "z-index") {
         if (value == "auto") { style.zIndexAuto = true; }
+        else if (float z = 0; isCSSMathFunction(value)) {
+            // A math function is rounded to the nearest integer (CSS Values 4 §10.12)
+            if (readNumberValue(value, lengthContext_, z)) {
+                style.zIndex = static_cast<int>(std::lround(std::clamp(z, -2147483000.0f, 2147483000.0f)));
+                style.zIndexAuto = false;
+            }
+        }
         else { try { style.zIndex = std::stoi(value); style.zIndexAuto = false; } catch (...) {} }
     }
     else if (property == "float") {
+        // inline-start and inline-end follow the direction (CSS Logical 1 §3.1)
         if (value == "left") style.cssFloat = 1;
         else if (value == "right") style.cssFloat = 2;
+        else if (value == "inline-start") style.cssFloat = style.rtl ? 2 : 1;
+        else if (value == "inline-end") style.cssFloat = style.rtl ? 1 : 2;
         else style.cssFloat = 0;
     }
     else if (property == "clear") {
@@ -1638,8 +2300,31 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     // =====================================================================
     else if (property == "color") {
         // currentcolor is the inherited colour here (CSS Color 4 §9.1)
-        if (isCurrentColorKeyword(value)) { if (parentStyle) style.color = parentStyle->color; }
-        else CSSColor::tryParse(value, style.color);
+        if (isCurrentColorKeyword(value)) {
+            if (parentStyle) {
+                style.color = parentStyle->color;
+                style.colorFromScheme = parentStyle->colorFromScheme;
+            }
+        } else if (CSSColor::tryParse(value, style.color)) {
+            style.colorFromScheme = false;
+        }
+    }
+    else if (property == "color-scheme") {
+        // normal | [ light | dark | only | <custom-ident> ]+ (CSS Color
+        // Adjust 1 §2): which schemes the element can be rendered in
+        std::istringstream words(lowerAscii(value));
+        std::string word;
+        uint8_t schemes = 0;
+        bool valid = true, normal = false;
+        int count = 0;
+        while (words >> word) {
+            count++;
+            if (word == "normal") normal = true;
+            else if (word == "light") schemes |= CSSComputedStyle::kSchemeLight;
+            else if (word == "dark") schemes |= CSSComputedStyle::kSchemeDark;
+            else if (word.find_first_of("(),/") != std::string::npos) valid = false;
+        }
+        if (valid && count > 0 && (!normal || count == 1)) style.colorScheme = schemes;
     }
     else if (property == "font-size") {
         // Keywords (CSS Fonts 4 §2.5: medium is 16px, the scale Chrome
@@ -1656,6 +2341,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
         if (v == "larger") { style.fontSize = parentFontSize * 1.2f; return; }
         if (v == "smaller") { style.fontSize = parentFontSize / 1.2f; return; }
+        // em here is the parent's font size, also inside a math function
+        lengthContext_.fontSize = parentFontSize;
         CSSLength len = parseLength(value);
         if (len.isAuto() || len.value < 0) return;
         style.fontSize = len.isPercent()
@@ -1678,6 +2365,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                 applyProperty(style, "font-size", "13px", parentStyle);
                 applyProperty(style, "line-height", "normal", parentStyle);
                 style.fontFamily = "system-ui";
+                style.fontAxes.reset();
                 style.fontCaps = FontCaps::Normal;
                 return;
             }
@@ -1711,6 +2399,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         size_t familyAt = std::string::npos;
         int prefix = 0;
         bool smallCaps = false;
+        float stretch = 100;
         for (size_t t = 0; t < tokens.size(); t++) {
             const std::string token = lowerAscii(tokens[t].first);
             if (size.empty()) {
@@ -1720,7 +2409,11 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                 if (token == "bold" || token == "bolder" || token == "lighter") { weight = token; prefix++; continue; }
                 if (token == "ultra-condensed" || token == "extra-condensed" || token == "condensed" ||
                     token == "semi-condensed" || token == "semi-expanded" || token == "expanded" ||
-                    token == "extra-expanded" || token == "ultra-expanded") { prefix++; continue; }
+                    token == "extra-expanded" || token == "ultra-expanded") {
+                    stretch = fontStretchPercent(token);
+                    prefix++;
+                    continue;
+                }
                 char* end = nullptr;
                 const double number = std::strtod(token.c_str(), &end);
                 if (end && *end == 0 && !token.empty() && number >= 1 && number <= 1000) {
@@ -1752,6 +2445,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         applyProperty(style, "font-size", size, parentStyle);
         applyProperty(style, "line-height", lineHeight, parentStyle);
         style.fontFamily = family;
+        style.fontAxes.reset();
+        if (stretch != 100) changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.stretch = stretch; });
         style.fontCaps = smallCaps ? FontCaps::SmallCaps : FontCaps::Normal;
     }
     else if (property == "font-variant" || property == "font-variant-caps") {
@@ -1781,15 +2476,38 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     }
     else if (property == "font-family") { style.fontFamily = value; }
     else if (property == "font-weight") {
-        if (value == "bold" || value == "700") style.fontWeight = FontWeight::Bold;
-        else if (value == "normal" || value == "400") style.fontWeight = FontWeight::Normal;
-        else if (value == "lighter" || value == "100") style.fontWeight = FontWeight::Lighter;
-        else if (value == "bolder" || value == "900") style.fontWeight = FontWeight::Bolder;
-        else if (value == "200") style.fontWeight = FontWeight::W200;
-        else if (value == "300") style.fontWeight = FontWeight::W300;
-        else if (value == "500") style.fontWeight = FontWeight::W500;
-        else if (value == "600") style.fontWeight = FontWeight::W600;
-        else if (value == "800") style.fontWeight = FontWeight::W800;
+        // normal | bold | bolder | lighter | <number [1,1000]> (CSS Fonts 4
+        // §2.2): the relative keywords step from the inherited weight, and
+        // any number in range is a weight (variable fonts: 450, 650), also
+        // as a math function
+        const std::string keyword = lowerAscii(value);
+        const int inherited = parentStyle ? static_cast<int>(parentStyle->fontWeight) : 400;
+        float number = 0;
+        if (keyword == "bold") style.fontWeight = FontWeight::Bold;
+        else if (keyword == "normal") style.fontWeight = FontWeight::Normal;
+        else if (keyword == "lighter") style.fontWeight = static_cast<FontWeight>(relativeFontWeight(inherited, false));
+        else if (keyword == "bolder") style.fontWeight = static_cast<FontWeight>(relativeFontWeight(inherited, true));
+        else if (readNumberValue(keyword, lengthContext_, number)) {
+            const bool math = isCSSMathFunction(keyword);
+            // Out of range: invalid as written, clamped from a math function
+            if (math) number = std::clamp(number, 1.0f, 1000.0f);
+            if (number >= 1.0f && number <= 1000.0f) style.fontWeight = static_cast<FontWeight>(std::lround(number));
+        }
+    }
+    else if (property == "font-stretch" || property == "font-width") {
+        const std::string keyword = lowerAscii(value);
+        const float stretch = isCSSMathFunction(keyword) ? parseLength(keyword).value : fontStretchPercent(keyword);
+        if (stretch >= 0) changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.stretch = stretch; });
+    }
+    else if (property == "font-optical-sizing") {
+        const std::string keyword = lowerAscii(value);
+        if (keyword == "auto" || keyword == "none")
+            changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.opticalSizing = keyword == "auto"; });
+    }
+    else if (property == "font-variation-settings") {
+        std::vector<std::pair<std::string, float>> settings;
+        if (fontVariationSettings(value, settings))
+            changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.settings = std::move(settings); });
     }
     else if (property == "font-style") {
         if (value == "italic") style.fontStyle = FontStyle::Italic;
@@ -1840,6 +2558,40 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "white-space") { style.whiteSpace = value; }
+    else if (property == "text-wrap" || property == "text-wrap-mode") {
+        // text-wrap: [ wrap | nowrap ] || [ auto | balance | stable | pretty ]
+        // (CSS Text 4 §6): the mode is one half of white-space; the style
+        // (balance, pretty) only chooses among line breaks
+        std::istringstream words(lowerAscii(value));
+        std::string word, collapse;
+        bool wrap = true, sawMode = false, valid = true;
+        while (words >> word) {
+            if (word == "wrap" || word == "nowrap") {
+                if (sawMode) valid = false;
+                sawMode = true;
+                wrap = word == "wrap";
+            } else if (property != "text-wrap" ||
+                       !(word == "auto" || word == "balance" || word == "stable" || word == "pretty")) {
+                valid = false;
+            }
+        }
+        if (!valid) return;
+        bool wasWrap = true;
+        whiteSpaceParts(style.whiteSpace, collapse, wasWrap);
+        // "text-wrap: balance" alone sets the mode to its initial value, wrap
+        if (property == "text-wrap" || sawMode) style.whiteSpace = whiteSpaceOf(collapse, wrap);
+    }
+    else if (property == "white-space-collapse") {
+        const std::string v = lowerAscii(value);
+        if (v != "collapse" && v != "preserve" && v != "preserve-breaks" && v != "preserve-spaces" &&
+            v != "break-spaces") {
+            return;
+        }
+        std::string collapse;
+        bool wrap = true;
+        whiteSpaceParts(style.whiteSpace, collapse, wrap);
+        style.whiteSpace = whiteSpaceOf(v, wrap);
+    }
     else if (property == "overflow-wrap" || property == "word-wrap") {
         if (value == "normal" || value == "break-word" || value == "anywhere") style.overflowWrap = value;
     }
@@ -2049,29 +2801,69 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         if (isCurrentColorKeyword(value)) style.borderColorSet &= ~(1u << side);
         else style.borderColorSet |= (1u << side);
     }
-    else if (property == "border-radius") {
-        // The first value (a percentage of the box is resolved when painting)
-        auto parts = splitValues(value);
-        CSSLength len = parseLength(parts.empty() ? value : parts[0]);
-        float px = len.unit == CSSLength::Unit::Percent ? 0 : len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
-        style.borderTopLeftRadius = px; style.borderTopRightRadius = px;
-        style.borderBottomRightRadius = px; style.borderBottomLeftRadius = px;
-        style.borderTopLeftRadiusPercent = len.unit == CSSLength::Unit::Percent ? len.value : 0;
-    }
-    else if (property == "border-top-left-radius") {
-        CSSLength len = parseLength(value);
-        bool percent = len.unit == CSSLength::Unit::Percent;
-        style.borderTopLeftRadius = percent ? 0 : len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
-        style.borderTopLeftRadiusPercent = percent ? len.value : 0;
-    }
-    else if (property == "border-top-right-radius") {
-        style.borderTopRightRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
-    }
-    else if (property == "border-bottom-right-radius") {
-        style.borderBottomRightRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
-    }
-    else if (property == "border-bottom-left-radius") {
-        style.borderBottomLeftRadius = parseLength(value).toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth, lengthContext_.viewportHeight, 0);
+    else if (property == "border-radius" || property == "border-top-left-radius" ||
+             property == "border-top-right-radius" || property == "border-bottom-right-radius" ||
+             property == "border-bottom-left-radius" || property == "border-start-start-radius" ||
+             property == "border-start-end-radius" || property == "border-end-start-radius" ||
+             property == "border-end-end-radius") {
+        // One to four radii, and after a slash the vertical ones when they
+        // differ (of one corner: a second value). A percentage is resolved
+        // against the box when it is painted.
+        float* px[4] = {&style.borderTopLeftRadius, &style.borderTopRightRadius, &style.borderBottomRightRadius,
+                        &style.borderBottomLeftRadius};
+        float* percent[4] = {&style.borderTopLeftRadiusPercent, &style.borderTopRightRadiusPercent,
+                             &style.borderBottomRightRadiusPercent, &style.borderBottomLeftRadiusPercent};
+        size_t slash = std::string::npos;
+        int depth = 0;
+        for (size_t i = 0; i < value.size() && slash == std::string::npos; i++) {
+            if (value[i] == '(') depth++;
+            else if (value[i] == ')') depth--;
+            else if (value[i] == '/' && depth == 0) slash = i;
+        }
+        const auto parts = splitValues(value.substr(0, slash));
+        const auto vertical = slash == std::string::npos ? std::vector<std::string>() : splitValues(value.substr(slash + 1));
+        if (parts.empty() || parts.size() > 4 || vertical.size() > 4 || (slash != std::string::npos && vertical.empty())) return;
+        auto read = [&](const std::string& text, float& length, float& share) {
+            const CSSLength len = parseLength(text);
+            const bool isPercent = len.unit == CSSLength::Unit::Percent;
+            length = isPercent ? 0 : std::max(0.0f, len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                                             lengthContext_.viewportHeight, 0));
+            share = isPercent ? std::max(0.0f, len.value) : 0;
+        };
+        auto setCorner = [&](int corner, const std::string& text, const std::string& down) {
+            read(text, *px[corner], *percent[corner]);
+            float y = -1, yPercent = 0;
+            if (!down.empty()) read(down, y, yPercent);
+            if (y == *px[corner] && yPercent == *percent[corner]) y = -1;
+            setVerticalRadius(style, corner, y, yPercent);
+        };
+        // The value of one to four that is a corner's
+        auto of = [](const std::vector<std::string>& list, int corner) -> std::string {
+            const size_t n = list.size();
+            if (n == 0) return "";
+            const size_t at = static_cast<size_t>(corner);
+            return at < n ? list[at] : at == 3 && n > 1 ? list[1] : list[0];
+        };
+        if (property == "border-radius") {
+            // One to four values: top-left, top-right, bottom-right,
+            // bottom-left; a missing one is its opposite corner's (CSS
+            // Backgrounds 3 §5.1)
+            for (int i = 0; i < 4; i++) setCorner(i, of(parts, i), of(vertical, i));
+        } else {
+            // A corner: physical, or flow-relative (CSS Logical 1 §4.5; the
+            // block axis is vertical here, so start-start is the top corner
+            // on the inline-start side)
+            int corner = 0;
+            if (property == "border-top-left-radius") corner = 0;
+            else if (property == "border-top-right-radius") corner = 1;
+            else if (property == "border-bottom-right-radius") corner = 2;
+            else if (property == "border-bottom-left-radius") corner = 3;
+            else if (property == "border-start-start-radius") corner = style.rtl ? 1 : 0;
+            else if (property == "border-start-end-radius") corner = style.rtl ? 0 : 1;
+            else if (property == "border-end-end-radius") corner = style.rtl ? 3 : 2;
+            else corner = style.rtl ? 2 : 3;
+            setCorner(corner, parts[0], parts.size() > 1 ? parts[1] : "");
+        }
     }
     else if (property == "border" || property == "border-top" || 
              property == "border-right" || property == "border-bottom" || 
@@ -2194,10 +2986,15 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         else if (value == "baseline") style.alignSelf = JustifyAlign::Baseline;
     }
     else if (property == "flex-grow") {
-        try { style.flexGrow = std::stof(value); } catch (...) {}
+        // <number [0,∞]>, also as a math function
+        if (float grow = 0; readNumberValue(value, lengthContext_, grow)) {
+            if (grow >= 0 || isCSSMathFunction(value)) style.flexGrow = std::max(grow, 0.0f);
+        }
     }
     else if (property == "flex-shrink") {
-        try { style.flexShrink = std::stof(value); } catch (...) {}
+        if (float shrink = 0; readNumberValue(value, lengthContext_, shrink)) {
+            if (shrink >= 0 || isCSSMathFunction(value)) style.flexShrink = std::max(shrink, 0.0f);
+        }
     }
     else if (property == "flex-basis") { setLength(style.flexBasis, value); }
     else if (property == "flex") {
@@ -2243,7 +3040,13 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "order") {
-        try { style.order = std::stoi(value); } catch (...) {}
+        // <integer>; a math function is rounded to the nearest one
+        if (float order = 0; isCSSMathFunction(value)) {
+            if (readNumberValue(value, lengthContext_, order))
+                style.order = static_cast<int>(std::lround(std::clamp(order, -2147483000.0f, 2147483000.0f)));
+        } else {
+            try { style.order = std::stoi(value); } catch (...) {}
+        }
     }
     else if (property == "gap" || property == "grid-gap") {
         // gap: <row-gap> [<column-gap>]
@@ -2409,8 +3212,9 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "background" && value != "inherit" && value != "initial" && value != "unset") {
-        // Shorthand (CSS Backgrounds 3 §3.10), one layer: image, repeat,
-        // position [/ size] and colour, in any order; unset parts reset
+        // Shorthand (CSS Backgrounds 3 §3.10): comma-separated layers, each
+        // image, repeat, position [/ size], origin and clip in any order;
+        // the colour belongs to the last layer; unset parts reset
         style.backgroundImage.clear();
         style.backgroundColor = CSSColor::transparent();
         style.backgroundCurrentColor = false;
@@ -2418,55 +3222,158 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         style.backgroundPosition.clear();
         style.backgroundSize.clear();
         style.backgroundClipText = false;
-        std::vector<std::string> tokens;
-        std::string token;
-        int depth = 0;
-        for (char c : value) {
-            if (c == '(') depth++;
-            if (c == ')') depth--;
-            if (depth == 0 && (std::isspace((unsigned char)c) || c == '/')) {
-                if (!token.empty()) tokens.push_back(token);
-                token.clear();
-                if (c == '/') tokens.push_back("/");
-                continue;
+        style.backgroundClip.clear();
+        style.backgroundOrigin.clear();
+        std::vector<std::string> layerTexts;
+        {
+            std::string layer;
+            int depth = 0;
+            for (char c : value) {
+                if (c == '(') depth++;
+                else if (c == ')') depth--;
+                if (c == ',' && depth == 0) {
+                    layerTexts.push_back(layer);
+                    layer.clear();
+                } else {
+                    layer += c;
+                }
             }
-            token += c;
+            layerTexts.push_back(layer);
         }
-        if (!token.empty()) tokens.push_back(token);
-        bool inSize = false;
-        std::string repeat;
-        for (const std::string& t : tokens) {
-            std::string lower = t;
-            std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-            bool isNumber = !t.empty() && (std::isdigit((unsigned char)t[0]) || t[0] == '-' || t[0] == '.');
-            if (t == "/") { inSize = true; continue; }
-            if (lower.compare(0, 4, "url(") == 0 || lower.find("gradient(") != std::string::npos) {
-                style.backgroundImage = t;
-            } else if (lower == "repeat" || lower == "no-repeat" || lower == "repeat-x" || lower == "repeat-y" ||
-                       lower == "space" || lower == "round") {
-                repeat += (repeat.empty() ? "" : " ") + lower;
-            } else if (inSize && (isNumber || lower == "auto" || lower == "cover" || lower == "contain")) {
-                style.backgroundSize += (style.backgroundSize.empty() ? "" : " ") + lower;
-            } else if (isNumber || lower == "left" || lower == "right" || lower == "top" || lower == "bottom" ||
-                       lower == "center") {
-                style.backgroundPosition += (style.backgroundPosition.empty() ? "" : " ") + lower;
-            } else if (lower == "none" || lower == "scroll" || lower == "fixed" || lower == "local" ||
-                       lower == "border-box" || lower == "padding-box" || lower == "content-box") {
-                // image none, attachment, origin/clip: not used
-            } else {
-                if (CSSColor::tryParse(t, style.backgroundColor)) style.backgroundCurrentColor = isCurrentColorKeyword(t);
+        struct Layer {
+            std::string image, repeat, position, size, origin, clip;
+        };
+        std::vector<Layer> layers;
+        bool anyImage = false, anyPosition = false, anySize = false, anyRepeat = false, anyBox = false;
+        for (size_t index = 0; index < layerTexts.size(); index++) {
+            const bool last = index + 1 == layerTexts.size();
+            std::vector<std::string> tokens;
+            std::string token;
+            int depth = 0;
+            for (char c : layerTexts[index]) {
+                if (c == '(') depth++;
+                if (c == ')') depth--;
+                if (depth == 0 && (std::isspace((unsigned char)c) || c == '/')) {
+                    if (!token.empty()) tokens.push_back(token);
+                    token.clear();
+                    if (c == '/') tokens.push_back("/");
+                    continue;
+                }
+                token += c;
             }
+            if (!token.empty()) tokens.push_back(token);
+            Layer layer;
+            bool inSize = false;
+            for (const std::string& t : tokens) {
+                std::string lower = t;
+                std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+                bool isNumber = !t.empty() && (std::isdigit((unsigned char)t[0]) || t[0] == '-' || t[0] == '.' ||
+                                               t[0] == '+' || isCSSMathFunction(t));
+                if (t == "/") { inSize = true; continue; }
+                if (lower.compare(0, 4, "url(") == 0 || lower.find("gradient(") != std::string::npos ||
+                    lower.compare(0, 10, "image-set(") == 0) {
+                    layer.image = t;
+                } else if (lower == "repeat" || lower == "no-repeat" || lower == "repeat-x" || lower == "repeat-y" ||
+                           lower == "space" || lower == "round") {
+                    layer.repeat += (layer.repeat.empty() ? "" : " ") + lower;
+                } else if (inSize && (isNumber || lower == "auto" || lower == "cover" || lower == "contain")) {
+                    layer.size += (layer.size.empty() ? "" : " ") + lower;
+                } else if (isNumber || lower == "left" || lower == "right" || lower == "top" || lower == "bottom" ||
+                           lower == "center") {
+                    inSize = false;
+                    layer.position += (layer.position.empty() ? "" : " ") + lower;
+                } else if (lower == "border-box" || lower == "padding-box" || lower == "content-box") {
+                    // One box is both origin and clip; of two the first is the origin
+                    if (layer.origin.empty()) layer.origin = layer.clip = lower;
+                    else layer.clip = lower;
+                } else if (lower == "text") {
+                    style.backgroundClipText = true;
+                } else if (lower == "none" || lower == "scroll" || lower == "fixed" || lower == "local") {
+                    // image none, attachment: not used
+                } else if (last) {
+                    if (CSSColor::tryParse(t, style.backgroundColor)) style.backgroundCurrentColor = isCurrentColorKeyword(t);
+                }
+            }
+            anyImage = anyImage || !layer.image.empty();
+            anyPosition = anyPosition || !layer.position.empty();
+            anySize = anySize || !layer.size.empty();
+            anyRepeat = anyRepeat || !layer.repeat.empty();
+            anyBox = anyBox || !layer.origin.empty();
+            layers.push_back(std::move(layer));
         }
-        if (!repeat.empty()) style.backgroundRepeat = repeat;
+        // The longhands as comma lists, one entry a layer (a part no layer
+        // sets stays at its initial value)
+        auto list = [&](std::string Layer::* field, const char* initial) {
+            std::string out;
+            for (size_t i = 0; i < layers.size(); i++) {
+                if (i) out += ", ";
+                out += (layers[i].*field).empty() ? std::string(initial) : layers[i].*field;
+            }
+            return out;
+        };
+        if (anyImage) style.backgroundImage = list(&Layer::image, "none");
+        if (anyPosition) style.backgroundPosition = list(&Layer::position, "0% 0%");
+        if (anySize) style.backgroundSize = list(&Layer::size, "auto");
+        if (anyRepeat) style.backgroundRepeat = list(&Layer::repeat, "repeat");
+        if (anyBox) {
+            style.backgroundOrigin = list(&Layer::origin, "padding-box");
+            style.backgroundClip = list(&Layer::clip, "border-box");
+        }
     }
     else if (property == "opacity") {
-        try { style.opacity = std::stof(value); } catch (...) {}
+        // <number> | <percentage> (CSS Color 4 §3.2: "50%" is 0.5), or a
+        // math function of either; clamped to [0, 1]
+        float alpha = 0;
+        bool ok = false;
+        if (isCSSMathFunction(value)) {
+            CSSMathValue math;
+            if (evaluateCSSMath(value, lengthContext_, math)) {
+                if (math.isNumber) { alpha = math.number; ok = true; }
+                else if (math.length.unit == CSSLength::Unit::Percent && math.length.pxOffset == 0 &&
+                         math.length.math == 0) { alpha = math.length.value / 100.0f; ok = true; }
+            }
+        } else {
+            const char* begin = value.c_str();
+            char* end = nullptr;
+            alpha = std::strtof(begin, &end);
+            if (end != begin) {
+                while (*end == ' ' || *end == '\t') end++;
+                if (*end == '%' && end[1] == '\0') { alpha /= 100.0f; ok = true; }
+                else ok = *end == '\0';
+            }
+        }
+        if (ok && std::isfinite(alpha)) style.opacity = std::clamp(alpha, 0.0f, 1.0f);
     }
     else if (property == "box-shadow") { style.boxShadow = value; }
-    else if (property == "background-clip" || property == "-webkit-background-clip") {
-        std::string v = value;
-        std::transform(v.begin(), v.end(), v.begin(), ::tolower);
-        style.backgroundClipText = v == "text";
+    else if (property == "background-clip" || property == "-webkit-background-clip" ||
+             property == "background-origin") {
+        // A comma list of boxes, one a layer; kept only when some layer
+        // differs from the initial value. background-clip: text (in any
+        // layer) paints the background through the glyphs.
+        const bool clip = property != "background-origin";
+        const char* initial = clip ? "border-box" : "padding-box";
+        std::string list;
+        bool text = false, other = false, valid = true;
+        std::string word;
+        auto flush = [&] {
+            if (word == "text" && clip) { text = true; word = initial; }
+            if (word != "border-box" && word != "padding-box" && word != "content-box") valid = false;
+            if (word != initial) other = true;
+            list += (list.empty() ? "" : ", ") + word;
+            word.clear();
+        };
+        for (char c : value) {
+            if (c == ',') flush();
+            else if (!std::isspace((unsigned char)c)) word += (char)std::tolower((unsigned char)c);
+        }
+        flush();
+        if (!valid) return;
+        if (clip) {
+            style.backgroundClipText = text;
+            style.backgroundClip = other ? list : std::string();
+        } else {
+            style.backgroundOrigin = other ? list : std::string();
+        }
     }
     else if (property == "-webkit-text-fill-color") {
         std::string v = value;
@@ -2510,29 +3417,29 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "transform") { style.transform = value; }
     else if (property == "transform-origin") { style.transformOrigin = value; }
     else if (property == "translate") { style.translate = value; }
-    else if (property == "rotate") { style.rotate = value; }
-    else if (property == "scale") { style.scale = value; }
+    else if (property == "rotate") { style.rotate = cssComputedMath(property, value); }
+    else if (property == "scale") { style.scale = cssComputedMath(property, value); }
     else if (property == "transition") {
         style.transition = value;
-        setTransitionShorthand(style, value);
+        setTransitionShorthand(style, cssComputedMath(property, value));
     }
     else if (property == "transition-property") { style.transitionProperty = value; }
-    else if (property == "transition-duration") { style.transitionDuration = value; }
-    else if (property == "transition-delay") { style.transitionDelay = value; }
+    else if (property == "transition-duration") { style.transitionDuration = cssComputedMath(property, value); }
+    else if (property == "transition-delay") { style.transitionDelay = cssComputedMath(property, value); }
     else if (property == "transition-timing-function") { style.transitionTimingFunction = value; }
     else if (property == "animation-timing-function") { style.animationTimingFunction = value; }
     else if (property == "animation-play-state") { style.animationPlayState = value; }
     else if (property == "animation") {
         style.animation = value;
-        setAnimationShorthand(style, value);
+        setAnimationShorthand(style, cssComputedMath(property, value));
     }
     else if (property == "animation-name") { style.animationName = value; }
-    else if (property == "animation-duration") { style.animationDuration = value; }
-    else if (property == "animation-delay") { style.animationDelay = value; }
+    else if (property == "animation-duration") { style.animationDuration = cssComputedMath(property, value); }
+    else if (property == "animation-delay") { style.animationDelay = cssComputedMath(property, value); }
     else if (property == "animation-iteration-count") { style.animationIterationCount = value; }
     else if (property == "animation-direction") { style.animationDirection = value; }
     else if (property == "animation-fill-mode") { style.animationFillMode = value; }
-    else if (property == "filter") { style.filter = value; }
+    else if (property == "filter") { if (isFilterValue(value)) style.filter = value; }
 
     // =====================================================================
     // Overflow & Box
@@ -2610,6 +3517,19 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             style.fill = text;
         }
     }
+    // The other SVG painting properties (SVG 2 §13): stroke and its
+    // geometry, the two opacities, fill-rule. An inline <svg>'s shapes are
+    // drawn with what they compute to (svg_inline.hpp); an invalid value
+    // leaves the property as it was.
+    else if (std::string CSSComputedStyle::SvgPaint::* svgField = svgPaintField(property)) {
+        const std::string checked = property == "stroke" ? svgPaintValue(value)
+                                                         : svgPaintPropertyValue(property, value);
+        if (!checked.empty()) setSvgPaint(style, svgField, checked);
+    }
+    else if (std::string CSSComputedStyle::Effects::* effect = effectField(property)) {
+        const std::string checked = effectValue(property, value);
+        if (!checked.empty()) setEffect(style, effect, checked);
+    }
 
     // =====================================================================
     // Tailwind / Modern CSS Properties
@@ -2619,7 +3539,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "object-position") { style.objectPosition = value; }
     else if (property == "aspect-ratio") { style.aspectRatio = value; }
     else if (property == "backdrop-filter" || property == "-webkit-backdrop-filter") {
-        style.backdropFilter = value;
+        if (isFilterValue(value)) style.backdropFilter = value;
     }
     else if (property == "place-items") {
         // <align-items> [<justify-items>]
@@ -2653,7 +3573,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "mix-blend-mode") { style.mixBlendMode = value; }
     else if (property == "will-change") { style.willChange = value; }
     else if (property == "contain") { style.contain = value; }
-    else if (property == "perspective") { style.perspective = value; }
+    else if (property == "perspective" || property == "-webkit-perspective") { style.perspective = value; }
     else if (property == "direction") {
         if (value == "rtl") style.rtl = true;
         else if (value == "ltr") style.rtl = false;
@@ -2666,7 +3586,36 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                  value == "plaintext" || value == "-webkit-isolate")
             style.bidiIsolate = true;
     }
-    else if (property == "content") { style.content = value; }
+    else if (property == "content") {
+        // <content-list> [ / <alt text> ]? (CSS Content 3 §2): the part after
+        // the slash is for assistive technology and generates nothing
+        size_t slash = std::string::npos;
+        int depth = 0;
+        char quote = 0;
+        for (size_t i = 0; i < value.size(); i++) {
+            const char c = value[i];
+            if (quote) {
+                if (c == '\\') i++;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+            } else if (c == '/' && depth == 0) {
+                slash = i;
+                break;
+            }
+        }
+        if (slash == std::string::npos) {
+            style.content = value;
+        } else {
+            std::string list = value.substr(0, slash);
+            while (!list.empty() && std::isspace(static_cast<unsigned char>(list.back()))) list.pop_back();
+            if (!list.empty()) style.content = list;
+        }
+    }
     else if (property == "user-select" || property == "-webkit-user-select") {
         style.userSelect = value;
     }

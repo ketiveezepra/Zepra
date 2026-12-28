@@ -106,6 +106,10 @@ void SyntaxChecker::visitStatement(const Statement* stmt) {
             break;
         }
 
+        case NodeType::WithStatement:
+            visitStatement(stmt->as<WithStmt>()->body());
+            break;
+
         case NodeType::DoWhileStatement: {
             bool prevLoop = inLoop_;
             inLoop_ = true;

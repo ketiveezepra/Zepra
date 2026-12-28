@@ -215,7 +215,18 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
             float ratioH = 0;
             if (child.isImage) {
                 imageSize(child, innerWidth, specified, ratioH);
-                if (!definite(child.cssWidth)) { cmin = cmax = specified; specified = -1; }
+                if (!definite(child.cssWidth)) {
+                    cmin = cmax = specified;
+                    if (child.naturalRatioOnly && !definite(child.cssHeight)) {
+                        // It may shrink to nothing; stretched to a definite
+                        // height, its width follows from that (§9.2 step 3B)
+                        cmin = 0;
+                        if (height >= 0 && child.naturalHeight > 0 && it.align == 0 && !it.autoCrossStart && !it.autoCrossEnd && !box.flexWrap)
+                            cmax = std::max(0.0f, height - child.marginTop - child.marginBottom - eV) * child.naturalWidth /
+                                       child.naturalHeight + eH;
+                    }
+                    specified = -1;
+                }
             } else if (usedWidth(child, child.cssWidth, innerWidth, specified)) {
                 // set or sizing keyword
             } else {
@@ -272,7 +283,7 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
                 it.maxMain = borderBox(child.cssMaxHeight, std::max(0.0f, height), false);
             if (definite(child.cssMinHeight) && (!child.cssMinHeight.isPercent() || height >= 0))
                 it.minMain = borderBox(child.cssMinHeight, std::max(0.0f, height), false);
-            else if (!clips)
+            else if (!clips && !(child.isImage && child.naturalRatioOnly && !definite(child.cssHeight)))
                 it.minMain = std::min(specified >= 0 ? std::min(specified, content) : content, it.maxMain);
             it.minMain = std::max(it.minMain, eV);
         }

@@ -373,6 +373,19 @@ private:
         size_t n = o->length();
         std::string items;
         size_t shown = 0, holes = 0;
+        // The elements of a sparse array (a[4e9] = 1) past its storage, in
+        // order: the empty slots between them are counted, not visited
+        const auto* array = dynamic_cast<const Zepra::Runtime::Array*>(o);
+        const size_t stored = array ? array->elements().size() : n;
+        std::vector<size_t> far;
+        if (n > stored) {
+            for (const std::string& key : o->getOwnPropertyNames()) {
+                if (key.size() > 10 || key.find_first_not_of("0123456789") != std::string::npos) break;   // indices come first
+                const size_t index = std::stoull(key);
+                if (index >= stored && index < n) far.push_back(index);
+            }
+        }
+        size_t nextFar = 0;
         auto flushHoles = [&]() {
             if (!holes) return;
             if (shown++) items += ", ";
@@ -381,6 +394,15 @@ private:
         };
         for (size_t i = 0; i < n; i++) {
             if (shown >= opt_.maxPreviewItems) { items += ", …"; holes = 0; break; }
+            if (i >= stored) {
+                const size_t next = nextFar < far.size() ? far[nextFar] : n;
+                if (next > i) {
+                    holes += next - i;
+                    i = next - 1;
+                    continue;
+                }
+                nextFar++;
+            }
             if (!o->has((uint32_t)i)) { holes++; continue; }
             flushHoles();
             if (shown++) items += ", ";

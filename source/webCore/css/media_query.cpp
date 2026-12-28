@@ -1041,6 +1041,22 @@ bool allContainersMatch(const std::vector<std::shared_ptr<const ContainerQuery>>
 
 bool containerQueriesUsed() { return s_containerQueriesUsed; }
 
+namespace { bool s_containerUnitsUsed = false; }
+void noteContainerUnitUse() { s_containerUnitsUsed = s_containerQueriesUsed = true; }
+bool containerUnitsUsed() { return s_containerUnitsUsed; }
+
+void containerSizeFor(const DOMElement* element, float& width, float& height) {
+    width = height = -1;
+    if (!element || s_containers.empty()) return;
+    for (DOMNode* node = element->parentNode(); node && (width < 0 || height < 0); node = node->parentNode()) {
+        if (node->nodeType() != NodeType::Element) continue;
+        auto it = s_containers.find(static_cast<const DOMElement*>(node));
+        if (it == s_containers.end()) continue;
+        if (width < 0 && it->second.inlineSize) width = static_cast<float>(it->second.width);
+        if (height < 0 && it->second.block) height = static_cast<float>(it->second.height);
+    }
+}
+
 void beginContainerReport() { s_reporting.clear(); }
 
 void reportContainer(const DOMElement* element, const std::string& containerType, const std::string& containerName,

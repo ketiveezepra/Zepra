@@ -193,3 +193,22 @@ TEST(ParseInt, LongInputsRoundCorrectly) {
     EXPECT_EQ(parseInt("123456789012345678901234567890", 10), 1.2345678901234568e29);
     EXPECT_TRUE(std::signbit(parseInt("-0", 10)));
 }
+
+// Ties go to the larger number (ECMA-262 21.1.3.3), not to even; what only
+// looks like a tie in decimal follows the exact binary value
+TEST(NumberFormatting, Ties) {
+    EXPECT_EQ(toFixed(0.5, 0), "1");
+    EXPECT_EQ(toFixed(2.5, 0), "3");
+    EXPECT_EQ(toFixed(-2.5, 0), "-3");
+    EXPECT_EQ(toFixed(0.125, 2), "0.13");
+    EXPECT_EQ(toFixed(1.005, 2), "1.00");
+    EXPECT_EQ(toFixed(1.45, 1), "1.4");
+    EXPECT_EQ(toFixed(0, 2), "0.00");
+    EXPECT_EQ(toFixed(1000000000000000128.0, 1), "1000000000000000128.0");
+    EXPECT_EQ(toPrecision(2.5, 1), "3");
+    EXPECT_EQ(toPrecision(25, 1), "3e+1");
+    EXPECT_EQ(toPrecision(0.15, 1), "0.1");
+    EXPECT_EQ(toPrecision(99.995, 4), "100.0");
+    EXPECT_EQ(toExponential(25, 0), "3e+1");
+    EXPECT_EQ(toExponential(9.5, 0), "1e+1");
+}

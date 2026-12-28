@@ -15,6 +15,7 @@
 #include "runtime/objects/value.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace Zepra::WebCore {
 
@@ -110,6 +111,7 @@ void MutationObservers::install(Object* global) {
     }, 2)));
     defineHidden(proto, "disconnect", Value::object(new Function("disconnect", [this](const FunctionCallInfo& info) -> Value {
         if (Observer* observer = observerOf(info.thisValue())) {
+            closeReplaceRecord(*observer);
             observer->registrations.clear();
             observer->records.clear();
         }
@@ -118,6 +120,7 @@ void MutationObservers::install(Object* global) {
     defineHidden(proto, "takeRecords", Value::object(new Function("takeRecords", [this](const FunctionCallInfo& info) -> Value {
         auto* list = Zepra::Runtime::collectable(new Array());
         if (Observer* observer = observerOf(info.thisValue())) {
+            closeReplaceRecord(*observer);
             for (const Value& record : observer->records) list->push(record);
             observer->records.clear();
         }
@@ -269,14 +272,32 @@ void MutationObservers::childList(DOMNode* parent, DOMNode* added, DOMNode* remo
                                   DOMNode* previousSibling, DOMNode* nextSibling) {
     if (observers_.empty()) return;
     forEachInterested(parent, [](const Options& o) { return o.childList; }, [&](Observer& observer, const Options&) {
+        if (parent == replacing_ && observer.replaceRecord && observer.replaceRecord <= observer.records.size()) {
+            Object* record = observer.records[observer.replaceRecord - 1].asObject();
+            auto listOf = [&](const char* name) { return static_cast<Array*>(record->get(name).asObject()); };
+            if (added) listOf("addedNodes")->push(bindings_.wrap(added));
+            if (removed) listOf("removedNodes")->push(bindings_.wrap(removed));
+            return;
+        }
         Object* record = newRecord("childList", parent);
         // Wrapping a removed node also keeps it alive for the record
         record->set("addedNodes", nodeArray(bindings_, added));
         record->set("removedNodes", nodeArray(bindings_, removed));
-        record->set("previousSibling", bindings_.wrap(previousSibling));
-        record->set("nextSibling", bindings_.wrap(nextSibling));
+        const bool replaces = parent == replacing_;   // everything went: no siblings
+        record->set("previousSibling", replaces ? Value::null() : bindings_.wrap(previousSibling));
+        record->set("nextSibling", replaces ? Value::null() : bindings_.wrap(nextSibling));
         enqueue(observer, record);
+        if (replaces) observer.replaceRecord = observer.records.size();
     });
+}
+
+// removeAllChildren() takes the last child first: the record gives them in
+// tree order (turned round once, as a long list may go)
+void MutationObservers::closeReplaceRecord(Observer& observer) {
+    const size_t at = std::exchange(observer.replaceRecord, 0);
+    if (!at || at > observer.records.size()) return;
+    const Value removed = observer.records[at - 1].asObject()->get("removedNodes");
+    if (auto* list = removed.isObject() ? dynamic_cast<Array*>(removed.asObject()) : nullptr) list->reverse();
 }
 
 void MutationObservers::attribute(DOMElement* element, const std::string& name, const std::string* oldValue) {

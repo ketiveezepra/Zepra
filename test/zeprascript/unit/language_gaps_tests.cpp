@@ -376,6 +376,8 @@ TEST_F(LanguageGaps, FunctionToStringIsTheSourceText) {
 TEST_F(LanguageGaps, BuiltinAndBoundFunctionsReadAsNativeCode) {
     EXPECT_EQ(run("r = Math.max.toString();"), "function max() { [native code] }");
     EXPECT_EQ(run("function f() { return 1; } r = f.bind(null).toString().indexOf('[native code]') > 0;"), "true");
+    // A name that is no property name is left out, as NativeFunction asks
+    EXPECT_EQ(run("r = Object.getOwnPropertyDescriptor(RegExp, '$&').get.toString();"), "function () { [native code] }");
 }
 
 TEST_F(LanguageGaps, StoredDeclaratorEvaluatesAgain) {
@@ -713,4 +715,247 @@ TEST_F(LanguageGaps, SlashAfterAContextualNameDivides) {
     EXPECT_EQ(run("var o={default:8,in:8,case:8,delete:8,return:8,typeof:8,of:8},k=2;"
                   "r=[o.default/k,o.in/k,o.case/k,o.delete/k,o.return/k,o.typeof/k,o.of/k,o?.new/k].join();"), "4,4,4,4,4,4,4,NaN");
     EXPECT_EQ(run("class A{ #n=8; half(k){ return [this.#n/k,this.#n/k].join() } } r=new A().half(2);"), "4,4");
+}
+
+// ECMA-262 6.2.5.6 PutValue: what sloppy code ignores is an error in strict code
+TEST_F(LanguageGaps, StrictCodeReportsRefusedWrites) {
+    EXPECT_EQ(run("r=(function(){'use strict'; try{ undeclaredName1=1; return 'no' }catch(e){ return e.name } })();"),
+              "ReferenceError");
+    EXPECT_EQ(run("var o=Object.freeze({a:1}); r=(function(){'use strict'; try{ o.a=2; return 'no' }catch(e){ return e.name } })();"),
+              "TypeError");
+    EXPECT_EQ(run("var g={get a(){return 1}}; r=(function(){'use strict'; try{ g.a=2; return 'no' }catch(e){ return e.name } })();"),
+              "TypeError");
+    EXPECT_EQ(run("var o=Object.freeze({a:1}); o.a=2; o.b=3; r=o.a+','+('b' in o);"),
+              "1,false");
+    EXPECT_EQ(run("r=(function(){'use strict'; try{ delete Object.freeze({a:1}).a; return 'no' }catch(e){ return e.name } })();"),
+              "TypeError");
+    EXPECT_EQ(run("r=(function(){'use strict'; try{ 'abc'.x=1; return 'no' }catch(e){ return e.name } })();"),
+              "TypeError");
+    EXPECT_EQ(run("r=(function(){'use strict'; var p=Object.create(Object.freeze({a:1})); try{ p.a=2; return 'no' }catch(e){ return e.name } })();"),
+              "TypeError");
+}
+
+// CopyDataProperties defines: setters on the prototype do not run
+TEST_F(LanguageGaps, SpreadAndRestDefineProperties) {
+    EXPECT_EQ(run("var hit=0; Object.defineProperty(Object.prototype,'spreadProbe',{set(){hit++},configurable:true}); var o={...{spreadProbe:1}}; delete Object.prototype.spreadProbe; r=hit+','+o.spreadProbe;"),
+              "0,1");
+    EXPECT_EQ(run("var {length, ...rest}='ab'; r=length+JSON.stringify(rest);"),
+              "2{\"0\":\"a\",\"1\":\"b\"}");
+}
+
+TEST_F(LanguageGaps, TheCallerOfAFunction) {
+    EXPECT_EQ(run("function inner(){ return arguments.callee.caller } function outer(){ return inner() }"
+                  " function strict(){ 'use strict'; return inner() }"
+                  " r=[outer()===outer, inner.caller, strict(), outer.arguments].join();"),
+              "true,,,");
+    EXPECT_EQ(run("try{ (function(){ 'use strict' }).caller; r='no' }catch(e){ r=e.name }"), "TypeError");
+}
+
+TEST_F(LanguageGaps, SubclassesOfErrorsAreErrors) {
+    EXPECT_EQ(run("r=[Error, TypeError, AggregateError, SuppressedError].map(function(P){"
+                  " var o=new (class extends P{})([]); return Error.isError(o) && o instanceof P }).join();"),
+              "true,true,true,true");
+}
+
+TEST_F(LanguageGaps, DeleteOfAName) {
+    EXPECT_EQ(run("let dn3=1; r=[delete dn3, dn3].join();"),
+              "false,1");
+    EXPECT_EQ(run("globalThis.dn1=1; r=[delete dn1, typeof dn1, delete neverMade1].join();"),
+              "true,undefined,true");
+    EXPECT_EQ(run("var dn2=1; r=[delete dn2, dn2, (function(a){ return delete a })(1)].join();"),
+              "false,1,false");
+}
+
+// eval(...) by that name runs in the scope of the call (19.2.1.1)
+TEST_F(LanguageGaps, DirectEvalSeesTheCallersVariables) {
+    EXPECT_EQ(run("r=(function(a){ let b=2; const c=3; return eval('a+b+c') })(1);"),
+              "6");
+    EXPECT_EQ(run("r=(function(a){ eval('a=5'); return a })(1);"),
+              "5");
+    EXPECT_EQ(run("r=(function(){ let n=0; eval('n++; n++'); return (function(){ return eval('n') })() })();"),
+              "2");
+    EXPECT_EQ(run("r=(function(){ return eval('this.k') }).call({k:7});"),
+              "7");
+    EXPECT_EQ(run("r=(function(){ return (()=>eval('arguments.length'))() })(1,2,3);"),
+              "3");
+    EXPECT_EQ(run("r=(function(){ try{ eval('late'); return 'no' }catch(e){ return e.name } let late=1 })();"),
+              "ReferenceError");
+    EXPECT_EQ(run("r=(function(){ const c=1; try{ eval('c=2'); return 'no' }catch(e){ return e.name+c } })();"),
+              "TypeError1");
+    EXPECT_EQ(run("r=(function(){ var fs=[]; for(let i=0;i<3;i++) fs.push(eval('()=>i')); return fs.map(f=>f()).join('') })();"),
+              "012");
+    EXPECT_EQ(run("r=(function(x){ return eval('eval(\"x+1\")') })(4);"),
+              "5");
+    EXPECT_EQ(run("r=(function(x){ with({y:2}) return eval('x+y') })(4);"),
+              "6");
+}
+
+// 19.2.1.3 EvalDeclarationInstantiation: a sloppy eval's vars are the function's
+TEST_F(LanguageGaps, DirectEvalDeclaresInTheCaller) {
+    EXPECT_EQ(run("r=(function(){ eval('var q1=1; function h1(){ return q1+1 }'); return q1+','+h1() })()+typeof q1;"),
+              "1,2undefined");
+    EXPECT_EQ(run("r=(function(){ eval('var q2=1'); var g=function(){ return q2 }; eval('q2=9'); return g()+','+delete q2+','+typeof q2 })();"),
+              "9,true,undefined");
+    EXPECT_EQ(run("r=(function(){ var v=1; eval('var v=2'); return v })();"),
+              "2");
+    EXPECT_EQ(run("r=(function(){ 'use strict'; eval('var q3=1'); return typeof q3 })();"),
+              "undefined");
+    EXPECT_EQ(run("{ r=(function(){ eval('let q4=1; const q5=2; class Q6{}'); return typeof q4+typeof q5+typeof Q6 })(); }"),
+              "undefinedundefinedundefined");
+    EXPECT_EQ(run("r=(function(){ let v=1; { try{ eval('var v=2'); return 'no' }catch(e){ return e.name } } })();"),
+              "SyntaxError");
+    EXPECT_EQ(run("r=(function(){ eval('function rv(){ return this===undefined||this===globalThis }'); return rv() })();"),
+              "true");
+    EXPECT_EQ(run("r=(function(f=eval('var z=3; ()=>z')){ return f() })();"),
+              "3");
+}
+
+// Any other way to call it is an indirect eval, and another function is itself
+TEST_F(LanguageGaps, IndirectEvalIsGlobal) {
+    EXPECT_EQ(run("var ie='global'; r=(function(){ var ie='local'; var e=eval; return [e('ie'),(0,eval)('ie'),eval?.('ie'),eval('ie')].join() })();"),
+              "global,global,global,local");
+    EXPECT_EQ(run("r=(function(eval){ return eval('1+1') })(s=>'own '+s);"),
+              "own 1+1");
+    EXPECT_EQ(run("r=(function(){ return eval(...['2+3'])+eval()+eval(6) })();"),
+              "NaN");
+}
+
+TEST_F(LanguageGaps, StrictEvalSeesASloppyFunctionsThis) {
+    EXPECT_EQ(run("r=(function(){ return eval('\"use strict\"; this')===globalThis })();"),
+              "true");
+    EXPECT_EQ(run("r=(function(){ return (()=>typeof eval('\"use strict\"; this'))() }).call(5);"),
+              "object");
+}
+
+TEST_F(LanguageGaps, DirectEvalInClasses) {
+    EXPECT_EQ(run("{ class B{ m(){ return 'b'+this.n } } class D extends B{ #p=4; n=1; m(){ return eval('super.m()+this.#p') } } r=new D().m(); }"),
+              "b14");
+    EXPECT_EQ(run("{ class B{ constructor(){ this.b=1 } } class D extends B{ constructor(){ eval('super()'); this.d=2 } } var o=new D; r=o.b+','+o.d; }"),
+              "1,2");
+    EXPECT_EQ(run("function F(){ return {t:eval('new.target===F')} } r=new F().t;"),
+              "true");
+    EXPECT_EQ(run("{ class C{ x=eval('typeof new.target') } r=new C().x; }"),
+              "undefined");
+}
+
+TEST_F(LanguageGaps, NewTargetInArrows) {
+    EXPECT_EQ(run("function F(){ this.t=(()=>(()=>new.target===F)())() } r=new F().t;"),
+              "true");
+    EXPECT_EQ(run("function G(){ var inner=function(){ return new.target }; this.t=(()=>new.target===G)()+','+inner() } r=new G().t;"),
+              "true,undefined");
+}
+
+TEST_F(LanguageGaps, SuperInStaticInitializers) {
+    EXPECT_EQ(run("{ class A{ static t=typeof super.call; static m(){ return typeof super.bind } } r=A.t+A.m(); }"),
+              "functionfunction");
+    EXPECT_EQ(run("{ class A{ static v=3; static f(){ return this.v } } class B extends A{ static v=5; static w=super.f(); static x=super.v; static { this.y=super.f()+1 } } r=[B.w,B.x,B.y].join(); }"),
+              "5,3,6");
+}
+
+// super[key] keeps `this` for getters, and its parts are evaluated once
+TEST_F(LanguageGaps, SuperPropertyReferences) {
+    EXPECT_EQ(run("{ class A{ get g(){ return this.k } } class B extends A{ k=8; t(n){ return super[n] } } r=new B().t('g'); }"),
+              "8");
+    EXPECT_EQ(run("{ class A{} A.prototype.c=1; class B extends A{ up(){ var o=super.c++; return o+','+this.c+','+(++super.c) } } r=new B().up(); }"),
+              "1,2,2");
+    EXPECT_EQ(run("{ class A{} A.prototype.c=0; class B extends A{ t(){ super.c||=4; super.d?\?=5; return this.c+','+this.d } } r=new B().t(); }"),
+              "4,5");
+    EXPECT_EQ(run("{ var n=0; class A{} A.prototype.k=1; class B extends A{ t(){ super[(n++,'k')]+=2; return this.k } } r=new B().t()+','+n; }"),
+              "3,1");
+    EXPECT_EQ(run("{ class A{} class B extends A{ t(){ try{ delete super.x; return 'no' }catch(e){ return e.name } } } r=new B().t(); }"),
+              "ReferenceError");
+    EXPECT_EQ(run("{ class A{} class B extends A{ t(){ [super.x, super.y]=[1,2]; ({a:super.z}={a:3}); return [this.x,this.y,this.z].join() } } r=new B().t(); }"),
+              "1,2,3");
+}
+
+// obj[key] op= value: one ToPropertyKey, after the check that obj has properties
+TEST_F(LanguageGaps, PropertyKeysAreMadeOnce) {
+    EXPECT_EQ(run("var n=0, k={toString(){ n++; return 'p' }}, o={p:1}; o[k]+=1; o[k]++; --o[k]; o[k]&&=7; r=o.p+','+n;"),
+              "7,4");
+    EXPECT_EQ(run("var n=0, k={toString(){ n++; return 'p' }}; try{ null[k]+=(n+=10); }catch(e){ r=e.name+n }"),
+              "TypeError0");
+    EXPECT_EQ(run("var s=''; var o={[{toString(){ s+='k'; return 'a' }}]:(s+='v',1)}; r=s+o.a;"),
+              "kv1");
+}
+
+// 15.7.14: a computed name is evaluated with the class, in the order written
+TEST_F(LanguageGaps, ComputedClassFieldNames) {
+    EXPECT_EQ(run("{ var n=0; class A{ [(n++,'x')]=1 } new A; new A; r=n+','+new A().x; }"),
+              "1,1");
+    EXPECT_EQ(run("{ var s=''; class A{ [(s+='a','a')]=1; [(s+='b','b')](){} static [(s+='c','c')]=2 } r=s+A.c; }"),
+              "abc2");
+    EXPECT_EQ(run("var n=0; var A=class{ [(n++,'x')]=n }; r=[new A().x,new A().x,n].join();"),
+              "1,1,1");
+    EXPECT_EQ(run("try{ class A{ static ['prototype'](){} } r='no' }catch(e){ r=e.name }"),
+              "TypeError");
+}
+
+// The class expression around a yield or await pauses with the function it is in
+TEST_F(LanguageGaps, ClassExpressionsWithYieldAndAwait) {
+    EXPECT_EQ(run("function* g(){ var C=class{ [yield 9]=1 }; return Object.keys(new C).join() } var i=g(); r=i.next().value; r+=i.next('k').value;"),
+              "9k");
+    EXPECT_EQ(run("function* g(){ var C=class X extends (yield 1){ [yield 2](){ return X===C } }; return C } var i=g(); r=''; r+=i.next().value; r+=i.next(Array).value; var K=i.next('m').value; r+=(new K) instanceof Array; r+=new K().m();"),
+              "12truetrue");
+    EXPECT_EQ(run("function* g(){ try{ var C=class X{ [yield 1](){} } }finally{ yield 'f' } } var i=g(); i.next(); r=i.return(5).value; var e=i.next(); r+=e.value+','+e.done;"),
+              "f5,true");
+    run("async function f(){ var C=class X extends (await new Promise(ok=>ok(Array))){}; return new C().length } var got='none'; f().then(v=>{ got=v });");
+    EXPECT_EQ(run("r=got;"), "0");
+}
+
+// 15.7.14: the name inside the class is a binding of its own
+TEST_F(LanguageGaps, AssigningTheClassNameLeavesTheClassItsOwn) {
+    EXPECT_EQ(run("{ class C{ m(){ return C } } let D=C; C=null; r=new D().m()===D; }"),
+              "true");
+    EXPECT_EQ(run("class GlobalC{ m(){ return GlobalC } } var D=GlobalC; GlobalC=null; r=(new D().m()===D)+','+GlobalC;"),
+              "true,null");
+    EXPECT_EQ(run("{ class C{ static x=C.name; static{ this.y=C===this } } r=C.x+C.y; }"),
+              "Ctrue");
+}
+
+TEST_F(LanguageGaps, ClassBindingInsideIsConstant) {
+    EXPECT_EQ(run("{ class A{ static set(){ A=1 } } try{ A.set(); r='no' }catch(e){ r=e.name } A=2; r+=A; }"),
+              "TypeError2");
+    EXPECT_EQ(run("{ class A{} var before=A.prototype; A.prototype={}; r=A.prototype===before; }"),
+              "true");
+}
+
+TEST_F(LanguageGaps, NamesFromComputedKeys) {
+    EXPECT_EQ(run("var q=Symbol('q'); var o={[q]:function(){},['z'+1]:()=>1}; r=o[q].name+o.z1.name;"),
+              "[q]z1");
+    EXPECT_EQ(run("{ var k='m'; class A{ static [k+1]=function(){}; static #p=()=>1; static n(){ return A.#p.name } } r=A.m1.name+A.n(); }"),
+              "m1#p");
+    EXPECT_EQ(run("{ class A{ static name(){} } var o={['x'+1]:class{ static name(){ return 1 } }}; r=typeof o.x1.name; }"),
+              "function");   // SetFunctionName comes before the class's own elements (15.7.14)
+}
+
+// Function.prototype.caller and .arguments: null for sloppy functions, as in browsers
+TEST_F(LanguageGaps, RestrictedFunctionProperties) {
+    EXPECT_EQ(run("function f(){} r=[f.caller,f.arguments,Object.hasOwn(f,'caller')].join();"),
+              ",,false");
+    EXPECT_EQ(run("function f(){ 'use strict' } r=''; for(var g of [f,()=>1,class{},f.bind()]) try{ g.caller; r+='no' }catch(e){ r+=e.name[0] }"),
+              "TTTT");
+}
+
+TEST_F(LanguageGaps, LooseEqualityAndArithmeticConversions) {
+    EXPECT_EQ(run("var h; var o={[Symbol.toPrimitive](x){ h=x; return 1 }}; r=(o==1)+h;"),
+              "truedefault");
+    EXPECT_EQ(run("r=[Object(0n)==0n, 0n==Object(0n), 1n==Object(0n)].join();"),
+              "true,true,false");
+    EXPECT_EQ(run("try{ r=''+Symbol() }catch(e){ r=e.name }"),
+              "TypeError");
+    EXPECT_EQ(run("var s=''; try{ ({valueOf(){ s+='l'; return Symbol() }})*({valueOf(){ s+='r'; return 1 }}) }catch(e){ s+=e.name } r=s;"),
+              "lTypeError");
+    EXPECT_EQ(run("r=['\\u{10000}'<'\\uFFFF','\\uE000'>'\\u{10FFFF}','\\u00e9'<'\\u0100'].join();"),
+              "true,true,true");
+}
+
+// Annex B: f() = x parses in sloppy code; the call runs, then a ReferenceError
+TEST_F(LanguageGaps, CallAsAnAssignmentTargetFailsWhenRun) {
+    EXPECT_EQ(run("var n=0; function f(){ n++; return {} } r=''; for(var s of ['f()=n=9','f()+=1','f()++','for(f() in {a:1});']) try{ (0,eval)(s) }catch(e){ r+=e.name[0] } r+=n;"),
+              "RRRR4");
+}
+
+TEST_F(LanguageGaps, ClassHeritageNeedsAPrototype) {
+    EXPECT_EQ(run("try{ class A extends (function(){}).bind(){}; r='no' }catch(e){ r=e.name }"),
+              "TypeError");
 }

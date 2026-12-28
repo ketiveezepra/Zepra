@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 
 namespace Zepra::WebCore {
 
@@ -89,6 +90,22 @@ std::string parseDimension(const std::string& value, bool nonZero) {
     if (nonZero && n == 0) return "";
     bool percent = i < value.size() && value[i] == '%';
     return formatNumber(n) + (percent ? "%" : "px");
+}
+
+// An SVG <length> or <percentage> attribute value as a CSS one: a bare
+// number is in px. Empty for anything else (auto, a negative size, calc()).
+std::string parseSvgLength(const std::string& value) {
+    const std::string text = trim(value);
+    if (text.empty()) return "";
+    char* end = nullptr;
+    const double n = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || !(n >= 0) || n > 100000) return "";
+    const std::string unit = toLower(std::string(end));
+    static const char* const kUnits[] = {"px", "em", "rem", "ex", "ch", "pt", "pc", "in", "cm", "mm",
+                                         "q", "vw", "vh", "vmin", "vmax", "%"};
+    if (unit.empty()) return formatNumber(n) + "px";
+    for (const char* known : kUnits) if (unit == known) return formatNumber(n) + unit;
+    return "";
 }
 
 const DOMElement* parentElement(const DOMElement* el) {
@@ -377,6 +394,37 @@ std::string presentationalHintStyle(const DOMElement* el) {
     if (readAttr(el, "fill", v) && tag != "set" && tag.rfind("animate", 0) != 0 && inSvg(el)) {
         const std::string paint = trim(v);
         if (paint.find_first_of(";{}!") == std::string::npos) w.add("fill", paint);
+    }
+    // width and height of the outermost <svg> are its box's size (SVG 2
+    // §8.2: presentation attributes there), in any CSS unit: width="1em"
+    // follows the font size, width="100%" the container. A style rule
+    // (width: 1.25rem on the same element) is above them.
+    if (tag == "svg" && !(parentElement(el) && inSvg(parentElement(el)))) {
+        if (readAttr(el, "width", v)) w.add("width", parseSvgLength(v));
+        if (readAttr(el, "height", v)) w.add("height", parseSvgLength(v));
+    }
+    // So are the rest of the painting attributes icons are written with
+    // (stroke="currentColor" stroke-width="2" stroke-linecap="round"), and
+    // color, which currentColor resolves to
+    static const char* const kSvgPainting[] = {
+        "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+        "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule", "color",
+        "text-anchor", "dominant-baseline", "font-family", "font-size", "font-style", "font-weight", "letter-spacing", "word-spacing"};
+    bool svgChecked = false, svg = false;
+    for (const char* name : kSvgPainting) {
+        if (!readAttr(el, name, v)) continue;
+        if (!svgChecked) {
+            svgChecked = true;
+            svg = tag != "set" && tag != "font" && tag != "hr" && tag != "basefont" &&
+                  tag.rfind("animate", 0) != 0 && inSvg(el);
+        }
+        if (!svg) break;
+        std::string value = trim(v);
+        // (a size without a unit is in user units there)
+        const std::string property = name;
+        if ((property == "font-size" || property == "letter-spacing" || property == "word-spacing") && !value.empty() &&
+            value.find_first_not_of("+-.0123456789") == std::string::npos) value += "px";
+        if (value.find_first_of(";{}!") == std::string::npos) w.add(name, value);
     }
     return w.str();
 }

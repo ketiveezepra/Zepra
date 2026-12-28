@@ -18,7 +18,7 @@ class SymbolRegistry {
 public:
     static SymbolRegistry& instance();
 
-    Value createSymbol(const std::string& description = "");
+    Value createSymbol(const std::optional<std::string>& description = std::nullopt);
 
     // Global registry (Symbol.for / Symbol.keyFor).
     Value symbolFor(const std::string& key);
@@ -42,7 +42,8 @@ public:
     Value getAsyncDispose() const { return asyncDispose_; }
     Value getMetadata() const { return metadata_; }
 
-    std::string getDescription(uint32_t id) const;
+    /// Nothing for a symbol made without a description
+    std::optional<std::string> getDescription(uint32_t id) const;
     bool isWellKnown(uint32_t id) const;
 
     // Reverse lookup table for Symbol.keyFor.

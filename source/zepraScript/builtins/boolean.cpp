@@ -33,7 +33,8 @@ bool thisBoolean(const FunctionCallInfo& info, const char* method) {
 } // namespace
 
 Object* BooleanBuiltin::createBooleanPrototype() {
-    auto* prototype = new Object();
+    // Boolean.prototype is itself a Boolean object whose value is false (ECMA-262 20.3.3)
+    Object* prototype = new BooleanObject(false);
     defineMethod(prototype, "toString", [](const FunctionCallInfo& info) -> Value {
         return makeString(thisBoolean(info, "toString") ? "true" : "false");
     }, 0);

@@ -9,21 +9,32 @@
  *
  * The layout loads and decodes the page's images itself (LazyImageLoader);
  * this is the part scripts see: complete, naturalWidth/Height and the
- * events, also for an image that never enters the document.
+ * events, also for an image that never enters the document, and its pixels
+ * when a script draws it to a canvas or makes a texture of it.
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/canvas_bindings.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "browser/data_url.hpp"
+#include "browser/svg_raster.h"
+#include "web/paint/image_loader.h"
 
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <regex>
 #include <string>
+
+// stb_image is compiled into the browser (lazy_image_loader.cpp uses it the same way)
+extern "C" {
+    unsigned char* stbi_load_from_memory(const unsigned char* buffer, int len, int* x, int* y, int* channels_in_file, int desired_channels);
+    void stbi_image_free(void* retval_from_stbi_load);
+}
 
 namespace Zepra::WebCore {
 
@@ -121,25 +132,76 @@ bool sniffImageSize(const std::string& data, int& width, int& height) {
     return width > 0 && height > 0;
 }
 
+std::shared_ptr<const ImagePixels> decodeImage(const std::string& file) {
+    // The header says how much memory it takes: 64 million pixels at most
+    constexpr int64_t kMaxPixels = int64_t(1) << 26;
+    int width = 0, height = 0;
+    if (!sniffImageSize(file, width, height) || int64_t(width) * height > kMaxPixels || file.size() > 0x7FFFFFFF) return nullptr;
+    auto out = std::make_shared<ImagePixels>();
+    const auto* bytes = reinterpret_cast<const unsigned char*>(file.data());
+    if (file.compare(0, 4, "RIFF") == 0) {
+        NXRender::DecodedImage image = NXRender::WebPDecoder().decode(bytes, file.size());
+        if (!image.valid()) return nullptr;
+        out->width = image.width;
+        out->height = image.height;
+        out->rgba = std::move(image.pixels);
+    } else {
+        int channels = 0;
+        if (unsigned char* pixels = stbi_load_from_memory(bytes, static_cast<int>(file.size()), &out->width, &out->height, &channels, 4)) {
+            const size_t size = static_cast<size_t>(out->width) * static_cast<size_t>(out->height) * 4;
+            out->rgba.assign(pixels, pixels + size);
+            stbi_image_free(pixels);
+        } else if (file.find("<svg") != std::string::npos) {
+            out->width = width;
+            out->height = height;
+            if (!ZepraBrowser::SvgRaster::rasterize(file, width, height, {}, out->rgba)) return nullptr;
+        }
+    }
+    if (out->width <= 0 || out->height <= 0 ||
+        out->rgba.size() != static_cast<size_t>(out->width) * static_cast<size_t>(out->height) * 4) {
+        return nullptr;
+    }
+    return out;
+}
+
 void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url) {
     if (!wrapper || !domBindings_) return;
     // The element stays alive while its image loads, in or out of the document
     const std::string key = "I" + std::to_string(nextPageFetch_);
     if (callbackStore_) callbackStore_->set(key, Zepra::Runtime::Value::object(wrapper));
 
-    auto finish = [this, wrapper, request, key](const FetchResponse& response) {
+    const int id = nextPageFetch_;
+    imageLoads_[wrapper] = id;
+    auto finish = [this, wrapper, request, key, id](const FetchResponse& response) {
         int width = 0, height = 0;
         const bool ok = response.error.empty() &&
                         (response.status == 0 || (response.status >= 200 && response.status < 300)) &&
                         sniffImageSize(response.body, width, height);
+        if (auto it = imageLoads_.find(wrapper); it != imageLoads_.end() && it->second == id) imageLoads_.erase(it);
         // The store keeps the wrapper until its load or error event has run
-        if (domBindings_) runTask([&] { domBindings_->imageLoaded(wrapper, request, ok, width, height); }, "image load");
+        const auto answer = [&] {
+            domBindings_->imageLoaded(wrapper, request, ok, width, height, response.opaque ? std::string() : response.body);
+        };
+        if (domBindings_ && answeringImage_) answer();
+        else if (domBindings_) runTask(answer, "image load");
         if (callbackStore_) callbackStore_->deleteProperty(key);
+        // The window's load event waited for the last of them
+        if (loadEventDelayed_ && !answeringImage_ && imageLoads_.empty() && pendingScriptCount() == 0) {
+            loadEventDelayed_ = false;
+            fireLoadEventNow();
+        }
     };
 
     FetchRequest fetch;
     fetch.url = url;
     fetch.initiator = pageUrl_;
+    // An image of another origin loads without its permission, unless the
+    // crossorigin attribute asks for it; a page then learns its size only
+    fetch.image = true;
+    const DOMNode* node = DOMBindings::nodeOf(wrapper);
+    const auto* element = node && node->nodeType() == NodeType::Element ? static_cast<const DOMElement*>(node) : nullptr;
+    if (!element || !element->hasAttribute("crossorigin")) fetch.mode = "no-cors";
+    else if (element->getAttribute("crossorigin") == "use-credentials") fetch.credentials = "include";
     // A data: URL is decoded here and no src fails; both are answered like
     // a load from the network: as a task, never before src= returns
     if (url.empty() || url.compare(0, 5, "data:") == 0) {
@@ -156,6 +218,26 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
         return;
     }
     fetchForPage(fetch, finish);
+}
+
+bool ScriptContext::awaitImage(Zepra::Runtime::Object* wrapper) {
+    auto load = imageLoads_.find(wrapper);
+    if (load == imageLoads_.end()) return true;
+    const int id = load->second;
+    FetchResponse response;
+    const auto asked = std::chrono::steady_clock::now();
+    const bool here = waitForFetch(id, true, response, imageWaitMs_);
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked).count();
+    imageWaitMs_ = std::max(0, imageWaitMs_ - static_cast<int>(waited));
+    if (!here) return false;
+    auto it = pageFetches_.find(id);
+    if (it == pageFetches_.end()) return true;
+    const auto done = std::move(it->second);
+    pageFetches_.erase(it);
+    answeringImage_ = true;
+    done(response);
+    answeringImage_ = false;
+    return true;
 }
 
 }  // namespace Zepra::WebCore

@@ -8,7 +8,10 @@
 #include "runtime/objects/number_conversion.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +20,14 @@
 namespace Zepra::Runtime::NumberConversion {
 
 namespace {
+
+// libc++ has no floating-point from_chars before LLVM 20 (Apple Clang), and
+// its to_chars needs macOS 13.3: the C library does the work there, slower
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+#define ZEPRA_FLOAT_CHARCONV 1
+#else
+#define ZEPRA_FLOAT_CHARCONV 0
+#endif
 
 // A positive finite number as decimal digits: value = digits * 10^(n - digits.size()),
 // the form the ECMAScript algorithms use. `digits` has no leading or trailing zeros.
@@ -42,10 +53,14 @@ Decimal parseScientific(const char* text) {
 // Fewest digits that read back as the same double
 Decimal shortestDecimal(double x) {
     char buf[48];
+#if ZEPRA_FLOAT_CHARCONV
+    *std::to_chars(buf, buf + sizeof(buf) - 1, x, std::chars_format::scientific).ptr = '\0';
+#else
     for (int precision = 1; precision <= 17; ++precision) {
         std::snprintf(buf, sizeof(buf), "%.*e", precision - 1, x);
         if (std::strtod(buf, nullptr) == x) break;
     }
+#endif
     return parseScientific(buf);
 }
 
@@ -54,6 +69,23 @@ Decimal exactDecimal(double x) {
     char buf[820];
     std::snprintf(buf, sizeof(buf), "%.770e", x);
     return parseScientific(buf);
+}
+
+// The value rounded to `count` significant digits, ties away from zero
+Decimal roundToSignificant(const Decimal& d, int count);
+Decimal significantDecimal(double x, int count) {
+#if ZEPRA_FLOAT_CHARCONV
+    // Rounded to one digit more, a value halfway between two results ends in
+    // 5. Any other the library rounds as the specification does.
+    char buf[160];
+    char* end = std::to_chars(buf, buf + sizeof(buf) - 1, x, std::chars_format::scientific, count).ptr;
+    const char* e = std::find(buf, end, 'e');
+    if (e[-1] != '5') {
+        *std::to_chars(buf, buf + sizeof(buf) - 1, x, std::chars_format::scientific, count - 1).ptr = '\0';
+        return roundToSignificant(parseScientific(buf), count);
+    }
+#endif
+    return roundToSignificant(exactDecimal(x), count);
 }
 
 // Add one to a string of decimal digits; returns true when it grew a digit
@@ -164,7 +196,13 @@ size_t decimalLiteralLength(const char* s) {
 
 double decimalLiteralValue(const std::string& literal) {
     if (literal == "Infinity") return std::numeric_limits<double>::infinity();
-    return std::strtod(literal.c_str(), nullptr);
+#if ZEPRA_FLOAT_CHARCONV
+    double value = 0;
+    const char* end = literal.data() + literal.size();
+    const auto [stop, error] = std::from_chars(literal.data(), end, value);
+    if (error == std::errc() && stop == end) return value;
+#endif
+    return std::strtod(literal.c_str(), nullptr);   // out of range: 0 or infinity
 }
 
 // 0x / 0o / 0b literal body ("1f" for "0x1f"), NaN when a digit is out of range
@@ -282,6 +320,21 @@ std::string toFixed(double value, int digits) {
     const bool negative = value < 0;
     const double magnitude = std::fabs(value);
 
+#if ZEPRA_FLOAT_CHARCONV
+    // The library rounds the exact value correctly, but a tie to even where
+    // the specification takes the larger number. The value lies between two
+    // results only when its last binary place is the one after `digits`.
+    int exponent = 0;
+    const auto mantissa = static_cast<uint64_t>(std::ldexp(std::frexp(magnitude, &exponent), 53));
+    const int binaryPlaces = mantissa ? 53 - exponent - std::countr_zero(mantissa) : 0;
+    if (binaryPlaces != digits + 1) {
+        char buf[160];   // 21 digits, the point, up to 100 digits
+        const auto end = std::to_chars(buf, buf + sizeof(buf), magnitude, std::chars_format::fixed, digits).ptr;
+        std::string text(buf, end);
+        return negative ? "-" + text : text;
+    }
+#endif
+
     // M = round-half-up(magnitude * 10^digits), built from the exact digits
     std::string scaled = "0";
     if (magnitude != 0) {
@@ -323,7 +376,7 @@ std::string toExponential(double value, int digits) {
     } else if (digits < 0) {
         d = shortestDecimal(magnitude);
     } else {
-        d = roundToSignificant(exactDecimal(magnitude), digits + 1);
+        d = significantDecimal(magnitude, digits + 1);
     }
 
     std::string out(1, d.digits[0]);
@@ -344,7 +397,7 @@ std::string toPrecision(double value, int precision) {
         d.digits = std::string(precision, '0');
         d.n = 1;
     } else {
-        d = roundToSignificant(exactDecimal(magnitude), precision);
+        d = significantDecimal(magnitude, precision);
     }
 
     const int e = d.n - 1;

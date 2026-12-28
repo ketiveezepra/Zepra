@@ -461,3 +461,119 @@ TEST(Canvas2D, FillTextDrawsGlyphs) {
     centred.fillText("Hello", 100, 45);
     EXPECT_NEAR(coveredArea(centred), area, area * 0.02);
 }
+
+TEST(Canvas2D, SnapshotIsKeptUntilSomethingIsDrawn) {
+    CanvasRenderingContext2D ctx(8, 8);
+    auto first = ctx.snapshot();
+    EXPECT_EQ(first, ctx.snapshot());
+    ctx.fillRect(0, 0, 2, 2);
+    EXPECT_NE(first, ctx.snapshot());
+}
+
+TEST(Canvas2D, OpaqueCanvasIsBlackAndStaysOpaque) {
+    CanvasRenderingContext2D ctx(4, 4);
+    ctx.setOpaque(true);
+    EXPECT_EQ(ctx.getImageData(0, 0, 1, 1).data[3], 255);
+    ctx.clearRect(0, 0, 4, 4);
+    EXPECT_EQ(ctx.getImageData(1, 1, 1, 1).data[3], 255);
+    EXPECT_EQ(ctx.getImageData(1, 1, 1, 1).data[0], 0);
+}
+
+TEST(Canvas2D, JpegFileHasItsMarkersAndSize) {
+    const std::vector<uint8_t> pixels(20 * 9 * 4, 200);
+    const std::vector<uint8_t> file = Canvas2D::encodeJpeg(pixels.data(), 20, 9, 0.9);
+    ASSERT_GT(file.size(), 100u);
+    EXPECT_EQ(file[0], 0xFF);
+    EXPECT_EQ(file[1], 0xD8);
+    EXPECT_EQ(file[file.size() - 2], 0xFF);
+    EXPECT_EQ(file[file.size() - 1], 0xD9);
+    bool sized = false;
+    for (size_t i = 0; i + 8 < file.size(); i++) {
+        if (file[i] == 0xFF && file[i + 1] == 0xC0) sized = file[i + 6] == 9 && file[i + 8] == 20;
+    }
+    EXPECT_TRUE(sized);
+}
+
+TEST(Canvas2D, TextOutlineIsAsWideAsTheText) {
+    CanvasRenderingContext2D ctx(8, 8);
+    ctx.setFont("40px sans-serif");
+    Canvas2D::TextOutline line;
+    EXPECT_FALSE(Canvas2D::outlineText("nonsense", "Hi", 0, 0, line));
+    ASSERT_TRUE(Canvas2D::outlineText("40px sans-serif", "Hi", 0, 0, line));
+    EXPECT_NEAR(line.width, ctx.measureText("Hi").width, 0.01);
+    if (line.path.empty()) GTEST_SKIP() << "no system font";
+    EXPECT_EQ(line.path.front(), 'M');
+    EXPECT_EQ(line.path.back(), 'Z');
+}
+
+TEST(Canvas2D, OpaqueCanvasKeepsNoAlphaUnderAnyOperator) {
+    for (CompositeOp op : {CompositeOp::DestinationOut, CompositeOp::Copy, CompositeOp::Xor, CompositeOp::SourceIn}) {
+        CanvasRenderingContext2D ctx(4, 4);
+        ctx.setOpaque(true);
+        ctx.setGlobalCompositeOperation(op);
+        ctx.setFillStyle(Color(255, 255, 255, 128));
+        ctx.fillRect(0, 0, 2, 4);
+        EXPECT_EQ(alphaAt(ctx, 1, 1), 255);
+        EXPECT_EQ(alphaAt(ctx, 3, 1), 255);
+    }
+}
+
+TEST(Canvas2D, CopyThroughAFilterReplacesTheCanvas) {
+    CanvasRenderingContext2D ctx(20, 20);
+    ctx.fillRect(0, 0, 20, 20);
+    ctx.setGlobalCompositeOperation(CompositeOp::Copy);
+    ASSERT_TRUE(ctx.setFilter("brightness(1)"));
+    ctx.fillRect(2, 2, 4, 4);
+    EXPECT_EQ(alphaAt(ctx, 3, 3), 255);
+    EXPECT_EQ(alphaAt(ctx, 15, 15), 0);
+}
+
+TEST(Canvas2D, CoordinatesFarOutsideAreSafe) {
+    CanvasRenderingContext2D ctx(10, 10);
+    ctx.fillRect(-5, -5, 1e12f, 1e12f);
+    EXPECT_NEAR(coveredArea(ctx), 100.0, 0.01);
+    ctx.clearRect(-1e12f, -1e12f, 2e12f, 2e12f);
+    EXPECT_EQ(coveredArea(ctx), 0.0);
+    // Squares of these are no longer finite
+    CanvasGradient distant = ctx.createLinearGradient(1e30f, 0, 2e30f, 0);
+    distant.addColorStop(0, Color(255, 0, 0));
+    distant.addColorStop(1, Color(0, 0, 255));
+    ctx.setFillStyle(distant);
+    ctx.fillRect(0, 0, 10, 10);
+    EXPECT_EQ(alphaAt(ctx, 5, 5), 255);
+    ctx.setShadowColor(Color(0, 0, 0));
+    ctx.setShadowOffsetX(3e38f);
+    ctx.fillRect(0, 0, 10, 10);
+    EXPECT_EQ(alphaAt(ctx, 5, 5), 255);
+}
+
+TEST(Canvas2D, DashesTooSmallToCountAreSolid) {
+    CanvasRenderingContext2D ctx(20, 10);
+    ctx.setLineWidth(4);
+    ctx.setLineDash({1e-12f, 1e-12f});
+    ctx.moveTo(0, 5);
+    ctx.lineTo(20, 5);
+    ctx.stroke();
+    EXPECT_NEAR(coveredArea(ctx), 80.0, 0.5);
+}
+
+TEST(Canvas2D, DashesWithoutLengthAreDots) {
+    CanvasRenderingContext2D dotted(40, 20);
+    dotted.setLineWidth(4);
+    dotted.setLineCap(LineCap::Square);
+    dotted.setLineDash({0, 10});
+    dotted.moveTo(5, 10);
+    dotted.lineTo(34, 10);
+    dotted.stroke();
+    EXPECT_NEAR(coveredArea(dotted), 3 * 16, 0.5);
+    EXPECT_EQ(alphaAt(dotted, 15, 10), 255);
+    EXPECT_EQ(alphaAt(dotted, 10, 10), 0);
+    // A pattern of zeros is a solid line
+    CanvasRenderingContext2D solid(20, 10);
+    solid.setLineWidth(4);
+    solid.setLineDash({0, 0});
+    solid.moveTo(0, 5);
+    solid.lineTo(20, 5);
+    solid.stroke();
+    EXPECT_NEAR(coveredArea(solid), 80.0, 0.5);
+}

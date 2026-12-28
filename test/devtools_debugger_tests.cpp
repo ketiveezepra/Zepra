@@ -16,6 +16,10 @@
 #include <algorithm>
 #include <memory>
 
+// Viewport size the layout engine reads (zepra_browser.cpp defines these)
+int g_width = 1280;
+int g_height = 800;
+
 using namespace ZepraBrowser::DevTools;
 using Zepra::Debug::Debugger;
 using Zepra::Debug::StepMode;

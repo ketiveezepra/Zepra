@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 #include <unordered_set>
 
 namespace Zepra::WebCore {
@@ -127,7 +128,7 @@ bool knownPseudoClass(const std::string& name) {
         "lang", "last-child", "last-of-type", "link", "local-link", "matches", "modal", "muted", "not", "nth-child",
         "nth-last-child", "nth-last-of-type", "nth-of-type", "only-child", "only-of-type", "open", "optional",
         "out-of-range", "past", "paused", "picture-in-picture", "placeholder-shown", "playing", "popover-open",
-        "read-only", "read-write", "required", "root", "scope", "seeking", "stalled", "target", "target-within",
+        "read-only", "read-write", "required", "root", "scope", "seeking", "stalled", "state", "target", "target-within",
         "user-invalid", "user-valid", "valid", "visited", "volume-locked", "where", "-webkit-any",
         "-webkit-any-link", "-webkit-autofill", "-webkit-full-screen",
     };
@@ -175,6 +176,9 @@ Selector::Specificity highest(const ComplexSelectorList& list) {
         if (best < s.specificity) best = s.specificity;
     return best;
 }
+
+// Set while @supports selector() asks (selectorSupported)
+thread_local bool t_noForgiving = false;
 
 // One complex selector: s[i] up to a top-level comma or the end
 class ComplexParser {
@@ -271,7 +275,7 @@ private:
             char ch = peek();
             if (ch == '#') {
                 i_++;
-                if (!isNameChar(peek()) && peek() != '\\') return false;
+                if (!atName()) return false;   // ("#1a" is a hash, not an id)
                 c.ids.push_back(name());
                 whole.specificity.a++;
             } else if (ch == '.') {
@@ -315,8 +319,8 @@ private:
         }
         t.name = lower(t.name);
         skipSpace();
-        if (peek() == ']') {
-            i_++;
+        if (i_ >= s_.size() || peek() == ']') {   // (the end of the text closes it)
+            if (i_ < s_.size()) i_++;
             c.attributes.push_back(std::move(t));
             return true;
         }
@@ -337,8 +341,7 @@ private:
                 else if (s_[i_] == '\\') readEscape(s_, i_, t.value);
                 else t.value += s_[i_++];
             }
-            if (i_ >= s_.size()) return false;
-            i_++;
+            if (i_ < s_.size()) i_++;
         } else {
             // An identifier; numbers unquoted ([data-x=1]) are invalid
             if (!atName()) return false;
@@ -349,8 +352,7 @@ private:
         if (peek() == 'i' || peek() == 'I') { t.ignoreCase = true; i_++; }
         else if (peek() == 's' || peek() == 'S') { t.ignoreCase = false; i_++; }
         skipSpace();
-        if (peek() != ']') return false;
-        i_++;
+        if (i_ < s_.size() && s_[i_++] != ']') return false;   // (the end of the text closes it)
         if (t.ignoreCase) t.value = lower(t.value);
         c.attributes.push_back(std::move(t));
         return true;
@@ -366,8 +368,10 @@ private:
         bool function = peek() == '(';
         if (function) {
             size_t end = skipBlock(s_, i_);
-            if (end <= i_ + 1 || s_[end - 1] != ')') return false;
-            argument = trimmed(s_.substr(i_ + 1, end - i_ - 2));
+            // A block the text ends in is closed there (CSS Syntax 3 §5.4.8):
+            // querySelector(':not(.a') is valid
+            const bool closed = end > i_ + 1 && s_[end - 1] == ')';
+            argument = trimmed(s_.substr(i_ + 1, end - i_ - (closed ? 2 : 1)));
             i_ = end;
         }
         if (element || isLegacyPseudoElement(pseudo)) {
@@ -377,6 +381,21 @@ private:
                 whole.pseudoElement += "::" + pseudo;
             } else {
                 whole.pseudoElement = pseudo;
+                if (pseudo == "slotted" || pseudo == "part") {
+                    // (without a readable argument the selector is invalid)
+                    auto named = std::make_shared<ComplexSelector::PseudoArgument>();
+                    if (pseudo == "slotted") {
+                        if (!function || !parseSelectorList(argument, named->slotted) || named->slotted.size() != 1 ||
+                            named->slotted[0].compounds.size() != 1)
+                            return false;
+                        add(whole.specificity, highest(named->slotted));
+                    } else {
+                        std::istringstream words(argument);
+                        for (std::string word; words >> word;) named->parts.push_back(word);
+                        if (named->parts.empty()) return false;
+                    }
+                    whole.pseudoArgument = std::move(named);
+                }
             }
             whole.specificity.c++;
             return true;
@@ -390,6 +409,14 @@ private:
         t.argument = argument;
         // A state of the pseudo-element (::-webkit-scrollbar-thumb:hover)
         if (!whole.pseudoElement.empty()) {
+            // A part is an element: its states are matched like any other's
+            if (whole.pseudoElement == "part" && !function) {
+                auto named = std::make_shared<ComplexSelector::PseudoArgument>(*whole.pseudoArgument);
+                named->states.push_back(std::move(t));
+                whole.pseudoArgument = std::move(named);
+                whole.specificity.b++;
+                return true;
+            }
             whole.pseudoElement += ":" + pseudo;
             whole.specificity.b++;
             return true;
@@ -397,7 +424,7 @@ private:
         if (t.name == "is" || t.name == "where" || t.name == "not" || t.name == "has") {
             if (!function) return false;
             auto list = std::make_shared<ComplexSelectorList>();
-            const bool forgiving = t.name == "is" || t.name == "where";
+            const bool forgiving = (t.name == "is" || t.name == "where") && (!t_noForgiving || argument.empty());
             // An empty :is() is valid and matches nothing; :not() is invalid
             if (!parseSelectorList(argument, *list, forgiving ? SelectorListKind::Forgiving : SelectorListKind::Strict,
                                    t.name == "has"))
@@ -433,7 +460,7 @@ private:
                 t.selectors = std::move(list);
             }
         } else {
-            if ((t.name == "lang" || t.name == "dir") != function) return false;
+            if ((t.name == "lang" || t.name == "dir" || t.name == "state") != function) return false;
             whole.specificity.b++;
         }
         c.pseudoClasses.push_back(std::move(t));
@@ -472,6 +499,14 @@ std::vector<std::string> splitSelectorText(const std::string& text) {
 
 bool parseSelectorList(const std::string& text, ComplexSelectorList& out, SelectorListKind kind, bool relative) {
     out.clear();
+    // :not(:not(...)) comes back here for each level: a page must not be able
+    // to use up the stack
+    thread_local int depth = 0;
+    struct Level {
+        Level() { depth++; }
+        ~Level() { depth--; }
+    } level;
+    if (depth > 32) return false;
     for (const std::string& part : splitSelectorText(text)) {
         ComplexSelector selector;
         if (ComplexParser(part, relative).parse(selector)) {
@@ -484,6 +519,14 @@ bool parseSelectorList(const std::string& text, ComplexSelectorList& out, Select
     // Sheets keep these for as long as they live: no spare room
     out.shrink_to_fit();
     return true;
+}
+
+bool selectorSupported(const std::string& text) {
+    ComplexSelectorList list;
+    t_noForgiving = true;
+    const bool valid = parseSelectorList(text, list);
+    t_noForgiving = false;
+    return valid;
 }
 
 namespace {

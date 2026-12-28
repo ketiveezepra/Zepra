@@ -29,6 +29,9 @@ namespace SvgRaster {
 struct Options {
     uint32_t currentColor = 0x000000;  // 0xRRGGBB, the value of currentColor at the root
     bool whiteIsCurrentColor = false;  // browser icons: white paint takes the tint
+    // The content box of an inline <svg> in CSS px (0: an image, which has
+    // only its own size). Without a viewBox its user units are these px.
+    float viewportWidth = 0, viewportHeight = 0;
 };
 
 // The document rewritten for nanosvg (exposed for tests)
@@ -46,6 +49,10 @@ std::string withRootFill(const std::string& svg, const std::string& fill);
 // 300x150, then 300x150.
 // Returns false when the text has no <svg> element.
 bool intrinsicSize(const std::string& svg, float& width, float& height);
+
+// Whether the document has a viewBox but neither a width nor a height (or
+// only percentages): it has a ratio, not a size.
+bool hasOnlyRatio(const std::string& svg);
 
 // Draws the document into a width x height RGBA buffer (straight alpha), scaled
 // uniformly and centred (preserveAspectRatio xMidYMid meet).

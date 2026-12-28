@@ -184,6 +184,13 @@ void GpuContext::multiplyTransform(float a, float b, float c, float d, float e, 
     glMultMatrixf(m);
 }
 
+void GpuContext::multiplyProjective(float a, float b, float c, float d, float e, float f, float g, float h, float i) {
+    // The plane keeps z = 0, so nothing is cut off by the near and far planes;
+    // what is behind the viewer (w < 0) is
+    const GLfloat m[16] = {a, b, 0, g, c, d, 0, h, 0, 0, 1, 0, e, f, 0, i};
+    glMultMatrixf(m);
+}
+
 void GpuContext::translate(float x, float y) {
     glTranslatef(x, y, 0);
 }
@@ -560,6 +567,44 @@ void GpuContext::drawTexture(TextureId texture, const Rect& dest) {
     glTexCoord2f(0, 1); glVertex2f(dest.x, dest.y + dest.height);
     glEnd();
     
+    glDisable(GL_TEXTURE_2D);
+}
+
+GpuContext::TextureId GpuContext::copyPixels(int x, int y, int width, int height) {
+    if (width <= 0 || height <= 0) return 0;
+    GLint largest = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &largest);
+    if (width > largest || height > largest) return 0;
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {}
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    if (!texture) return 0;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, x, y, width, height, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (glGetError() != GL_NO_ERROR) {
+        glDeleteTextures(1, &texture);
+        return 0;
+    }
+    return texture;
+}
+
+void GpuContext::drawCopy(TextureId texture, const Rect& dest, float alpha) {
+    if (!texture || !(alpha > 0)) return;
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glColor4f(1, 1, 1, std::min(alpha, 1.0f));
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 1); glVertex2f(dest.x, dest.y);
+    glTexCoord2f(1, 1); glVertex2f(dest.x + dest.width, dest.y);
+    glTexCoord2f(1, 0); glVertex2f(dest.x + dest.width, dest.y + dest.height);
+    glTexCoord2f(0, 0); glVertex2f(dest.x, dest.y + dest.height);
+    glEnd();
+    glColor4ub(255, 255, 255, 255);
     glDisable(GL_TEXTURE_2D);
 }
 

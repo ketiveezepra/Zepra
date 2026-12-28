@@ -9,12 +9,16 @@
 #include <gtest/gtest.h>
 
 #include "browser/dom.hpp"
+#include "browser/clip_path.h"
 #include "css/css_engine.hpp"
+#include "css/css_value_text.hpp"
 #include "css/css_supports.hpp"
 #include "css/selector_parser.hpp"
 #include "css/ua_stylesheet.h"
 #include "html/html_parser.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -79,6 +83,15 @@ TEST(SelectorParser, ValidityFollowsSelectors4) {
     EXPECT_FALSE(valid("[data-x=1]"));
     EXPECT_FALSE(valid(""));
     EXPECT_FALSE(valid("a,"));
+    // The end of the text closes what is open (CSS Syntax 3 §5.4.8)
+    EXPECT_TRUE(valid("p[x"));
+    EXPECT_TRUE(valid("a:not(.b"));
+    // Extensions of script libraries are none of CSS
+    EXPECT_FALSE(valid("p:eq(0)"));
+    EXPECT_FALSE(valid("p:first"));
+    // @supports selector() takes no unknown selector, in :is() either
+    EXPECT_FALSE(selectorSupported(":is(*, :nope)"));
+    EXPECT_TRUE(selectorSupported(":is(*, p)"));
 }
 
 TEST(SelectorParser, Specificity) {
@@ -465,4 +478,249 @@ TEST(Links, OnlyRealLinksAreUnderlined) {
     StyledDoc d("<a id=a href=x>x</a><a id=b>x</a>");
     EXPECT_NE(d.style("a")->textDecoration.find("underline"), std::string::npos);
     EXPECT_EQ(d.style("b")->textDecoration.find("underline"), std::string::npos);
+}
+
+// The values a script reads back from element.style, as Chrome gives them
+TEST(ValueText, ReadsBackCanonical) {
+    const char* const cases[][3] = {
+        {"color", "#ff0000", "rgb(255, 0, 0)"},
+        {"color", "RED", "red"},
+        {"color", "rgb(255 0 0 / 50%)", "rgba(255, 0, 0, 0.5)"},
+        {"color", "hsla(120,100%,50%,.3)", "rgba(0, 255, 0, 0.3)"},
+        {"color", "light-dark(red,#fff)", "light-dark(red, rgb(255, 255, 255))"},
+        {"width", "0", "0px"},
+        {"width", "10PX", "10px"},
+        {"width", ".5em", "0.5em"},
+        {"width", "33.333333%", "33.3333%"},
+        {"height", "1234567.5px", "1234567.5px"},
+        {"z-index", "2147483647", "2147483647"},
+        {"transform", "translateY(-1048576px)", "translateY(-1048576px)"},
+        {"width", "calc(1px + 2px)", "calc(3px)"},
+        {"width", "calc(100% - (2 * 10px))", "calc(100% - 20px)"},
+        {"width", "calc(var(--x)*2)", "calc(var(--x)*2)"},
+        {"width", "MAX-CONTENT", "max-content"},
+        {"transform", "translate(0,0)", "translate(0px, 0px)"},
+        {"transform", "translate3d(0,0,0)", "translate3d(0px, 0px, 0px)"},
+        {"transform", "rotate(0)", "rotate(0deg)"},
+        {"transform", "perspective(400px)rotateY(10deg)", "perspective(400px) rotateY(10deg)"},
+        {"transform", "matrix(1,0,0,1,10,20)", "matrix(1, 0, 0, 1, 10, 20)"},
+        {"opacity", "50%", "0.5"},
+        {"box-shadow", "0 0 4px #000", "rgb(0, 0, 0) 0px 0px 4px"},
+        {"filter", "blur(5px) brightness(.5)", "blur(5px) brightness(0.5)"},
+        {"will-change", "transform,opacity", "transform, opacity"},
+        {"transition-property", "--myTone,OPACITY", "--myTone, opacity"},
+        {"background-image", "url(a\\ b.png)", "url(a\\ b.png)"},
+        {"text-wrap", "balance", "balance"},
+        {"margin", "1px 2px 3px 2px", "1px 2px 3px"},
+        {"margin", "var(--m)", "var(--m)"},
+        {"padding", "1em 0", "1em 0px"},
+        {"inset", "0 auto auto 0", "0px auto auto 0px"},
+        {"border", "1px solid", "1px solid"},
+        {"border-radius", "10px / 5px", "10px / 5px"},
+        {"background", "linear-gradient(to right,#f00,blue 50%)", "linear-gradient(to right, rgb(255, 0, 0), blue 50%)"},
+        {"transition", "all 0.3s", "0.3s"},
+        {"transition", "opacity .3s,transform 1s linear", "opacity 0.3s, transform 1s linear"},
+        {"transition", "all, opacity 0.4s", "all, opacity 0.4s"},
+        {"font", "12px Arial", "12px Arial"},
+        {"flex", "1", "1 1 0%"},
+        {"flex", "auto", "1 1 auto"},
+        {"gap", "0", "0px"},
+        {"overflow", "hidden auto", "hidden auto"},
+        {"text-decoration", "underline solid red", "underline red"},
+    };
+    for (const auto& [property, input, expected] : cases) {
+        InlineStyleBlock block;
+        EXPECT_TRUE(block.set(property, input, false)) << property << ": " << input;
+        EXPECT_EQ(block.value(property), expected) << property << ": " << input;
+        EXPECT_EQ(block.text(), std::string(property) + ": " + expected + ";") << input;
+    }
+}
+
+TEST(ValueText, InvalidValuesChangeNothing) {
+    InlineStyleBlock block("width: 1px");
+    for (const char* bad : {"10", "-5px", "5foo", "red", "10px 20px"}) EXPECT_FALSE(block.set("width", bad, false)) << bad;
+    EXPECT_FALSE(block.set("opacity", "abc", false));
+    EXPECT_FALSE(block.set("z-index", "1.5", false));
+    EXPECT_FALSE(block.set("padding", "-1px", false));
+    EXPECT_EQ(block.text(), "width: 1px;");
+}
+
+TEST(ValueText, UnknownPropertiesAreNotDeclared) {
+    InlineStyleBlock block("foo: 1; width: 1px");
+    EXPECT_FALSE(block.set("foo", "1", false));
+    EXPECT_EQ(block.text(), "width: 1px;");
+}
+
+// "width: 100" is a length in a document in quirks mode only
+TEST(ValueText, NumbersAsLengthsInQuirksMode) {
+    InlineStyleBlock quirky("width: 100; margin: 10 5", true);
+    EXPECT_EQ(quirky.text(), "width: 100px; margin: 10px 5px;");
+    EXPECT_TRUE(quirky.set("height", "20", false));
+    EXPECT_EQ(quirky.value("height"), "20px");
+    EXPECT_FALSE(quirky.set("height", "red", false));
+    EXPECT_EQ(InlineStyleBlock("width: 100; color: red").text(), "color: red;");
+}
+
+// Brackets a page nests without end are invalid, not a stack overflow or
+// hours of work
+TEST(Values, DeepNestingIsInvalid) {
+    auto nested = [](const std::string& open, int times, const std::string& inside) {
+        std::string s;
+        for (int i = 0; i < times; i++) s += open;
+        return s + inside + std::string(static_cast<size_t>(times), ')');
+    };
+    CSSColor color;
+    EXPECT_FALSE(CSSColor::tryParse(nested("rgb(from ", 40, "nonsense"), color));
+    EXPECT_FALSE(CSSColor::tryParse(nested("light-dark(red, ", 20000, "red"), color));
+    EXPECT_TRUE(CSSColor::tryParse("rgb(from rgb(from red r g b) r g b)", color));
+    EXPECT_EQ(color.r, 255);
+    ComplexSelectorList list;
+    EXPECT_FALSE(parseSelectorList(nested(":not(", 20000, "a"), list));
+    EXPECT_TRUE(parseSelectorList(nested(":not(", 5, "a"), list));
+    EXPECT_FALSE(cssSupportsCondition(nested("(", 100000, "color: red")));
+    ZepraBrowser::ClipShape shape;
+    EXPECT_FALSE(ZepraBrowser::parseClipPath("inset(" + nested("(", 100000, "1px") + ")", 10, 10, 16, shape));
+}
+
+TEST(ValueText, ShorthandsAndTheirLonghands) {
+    InlineStyleBlock block("color: red; margin: 1px 2px");
+    EXPECT_EQ(block.length(), 5u);
+    EXPECT_EQ(block.value("margin-left"), "2px");
+    EXPECT_TRUE(block.set("margin-top", "3px", false));
+    EXPECT_EQ(block.value("margin"), "3px 2px 1px");
+    EXPECT_EQ(block.remove("margin-top"), "3px");
+    EXPECT_EQ(block.value("margin"), "");
+    EXPECT_EQ(block.text(), "color: red; margin-right: 2px; margin-bottom: 1px; margin-left: 2px;");
+    block.remove("margin");
+    EXPECT_EQ(block.text(), "color: red;");
+    EXPECT_TRUE(block.set("color", "blue", true));
+    EXPECT_EQ(block.priority("color"), "important");
+    EXPECT_EQ(block.text(), "color: blue !important;");
+    // Custom properties keep their text and their case
+    EXPECT_TRUE(block.set("--Tone", " #F00 ", false));
+    EXPECT_EQ(block.value("--Tone"), "#F00");
+    EXPECT_FALSE(isKnownCssProperty("foo"));
+    EXPECT_TRUE(isKnownCssProperty("scroll-behavior"));
+}
+
+TEST(ValueText, MathThatIsDone) {
+    EXPECT_EQ(cssComputedMath("transition-duration", "calc(150ms * 2)"), "0.3s");
+    EXPECT_EQ(cssComputedMath("rotate", "calc(45deg * 2)"), "90deg");
+    EXPECT_EQ(cssComputedMath("scale", "105%"), "1.05");
+    EXPECT_EQ(cssComputedMath("scale", "calc(100% * 1.05)"), "1.05");
+    EXPECT_EQ(cssComputedMath("transition-duration", "0.3s"), "0.3s");
+}
+
+TEST(Units, LineHeightAndPhysicalOnes) {
+    StyledDoc d("<!doctype html><div id=a></div><div id=b></div><div id=c></div><div id=d></div>",
+                "html { font-size: 10px; line-height: 2 }"
+                "#a { width: 40q; height: 1lh; line-height: 30px }"
+                "#b { width: 2rlh; height: clamp(none, 50px, 30px) }"
+                "#c { width: 5px; width: calc(1px +2px); height: clamp(10px, 5px, none) }"
+                "#d { width: 5px; width: 7furlong; height: 5px; height: 7 }");
+    EXPECT_NEAR(d.style("a")->width.value, 37.795f, 0.01f);
+    EXPECT_FLOAT_EQ(d.style("a")->height.value, 30);   // of the element's own line-height, declared after
+    EXPECT_FLOAT_EQ(d.style("b")->width.value, 40);
+    EXPECT_FLOAT_EQ(d.style("b")->height.value, 30);
+    EXPECT_FLOAT_EQ(d.style("c")->width.value, 5);
+    EXPECT_FLOAT_EQ(d.style("c")->height.value, 10);
+    EXPECT_FLOAT_EQ(d.style("d")->width.value, 5);
+}
+
+TEST(Values, KeywordsInAnyCase) {
+    StyledDoc d("<div id=a></div>", "#a { display: FLEX; position: Sticky; animation-name: FadeIn }");
+    EXPECT_EQ(d.style("a")->display, DisplayValue::Flex);
+    EXPECT_EQ(d.style("a")->position, PositionValue::Sticky);
+    EXPECT_EQ(d.style("a")->animationName, "FadeIn");
+}
+
+TEST(ClipPath, BasicShapes) {
+    using namespace ZepraBrowser;
+    ClipShape s;
+    ASSERT_TRUE(parseClipPath("inset(10px 20% 0 5px)", 100, 50, 16, s));
+    EXPECT_TRUE(s.rectangle);
+    EXPECT_FLOAT_EQ(s.x0, 5);
+    EXPECT_FLOAT_EQ(s.y0, 10);
+    EXPECT_FLOAT_EQ(s.x1, 80);
+    EXPECT_FLOAT_EQ(s.y1, 50);
+    ASSERT_TRUE(parseClipPath("inset(50%)", 100, 50, 16, s));
+    EXPECT_FLOAT_EQ(s.x1 - s.x0, 0);
+    EXPECT_FLOAT_EQ(s.y1 - s.y0, 0);
+    ASSERT_TRUE(parseClipPath("inset(0 round 8px)", 100, 50, 16, s));
+    EXPECT_FALSE(s.rectangle);
+    ASSERT_TRUE(parseClipPath("circle(20px at right 30px top 25px)", 100, 50, 16, s));
+    EXPECT_NEAR(s.x0, 50, 0.1f);
+    EXPECT_NEAR(s.x1, 90, 0.1f);
+    EXPECT_NEAR(s.y0, 5, 0.1f);
+    ASSERT_TRUE(parseClipPath("ellipse(closest-side farthest-side at center center)", 100, 50, 16, s));
+    EXPECT_NEAR(s.x1 - s.x0, 100, 0.2f);
+    // The lower left half of the box
+    ASSERT_TRUE(parseClipPath("polygon(0 0, 100% 100%, 0 100%)", 100, 100, 16, s));
+    const auto cover = clipShapeCoverage(s, 10, 10);
+    ASSERT_EQ(cover.size(), 100u);
+    EXPECT_EQ(cover[9 * 10 + 0], 255);
+    EXPECT_EQ(cover[0 * 10 + 9], 0);
+    EXPECT_NEAR(cover[5 * 10 + 5], 128, 4);
+    for (const char* bad : {"none", "url(#a)", "polygon()", "polygon(0 0, 1px)", "circle(-1px)", "inset()", "inset(0 round)"})
+        EXPECT_FALSE(parseClipPath(bad, 100, 100, 16, s)) << bad;
+}
+
+// Lengths as large as a float holds: the shape stays finite, so its scan
+// lines sort and its cells can be counted
+TEST(ClipPath, HugeLengthsStayFinite) {
+    using namespace ZepraBrowser;
+    ClipShape s;
+    ASSERT_TRUE(parseClipPath("polygon(-3e38px -3e38px, 3e38px -3e38px, 3e38px 3e38px, -3e38px 3e38px)", 100, 100, 16, s));
+    for (float v : {s.x0, s.y0, s.x1, s.y1}) EXPECT_LE(std::fabs(v), 1e7f);
+    for (uint8_t cell : clipShapeCoverage(s, 8, 8)) EXPECT_EQ(cell, 255);
+    ASSERT_TRUE(parseClipPath("circle(3e38px at 0 0)", 100, 100, 16, s));
+    EXPECT_TRUE(clipShapeContains(s, 50, 50));
+    EXPECT_FALSE(parseClipPath("circle(50%)", INFINITY, 100, 16, s));
+}
+
+TEST(ClipPath, WhatIsInside) {
+    using namespace ZepraBrowser;
+    ClipShape s;
+    ASSERT_TRUE(parseClipPath("circle(10px)", 100, 100, 16, s));
+    EXPECT_TRUE(clipShapeContains(s, 50, 50));
+    EXPECT_FALSE(clipShapeContains(s, 42, 42));   // in its bounds, outside the round edge
+    ASSERT_TRUE(parseClipPath("circle(0)", 100, 100, 16, s));
+    EXPECT_FALSE(clipShapeContains(s, 50, 50));
+    ASSERT_TRUE(parseClipPath("inset(0 50% 0 0)", 100, 100, 16, s));
+    EXPECT_TRUE(clipShapeContains(s, 49, 50));
+    EXPECT_FALSE(clipShapeContains(s, 51, 50));
+}
+
+TEST(ClipPath, PathsAndTheirFillRule) {
+    using namespace ZepraBrowser;
+    ClipShape s;
+    ASSERT_TRUE(parseClipPath("path('M50 0L100 100H0Z')", 100, 100, 16, s));
+    EXPECT_TRUE(clipShapeContains(s, 50, 60));
+    EXPECT_FALSE(clipShapeContains(s, 10, 10));
+    // A frame: two outlines the same way round
+    const std::string frame = "'M0 0H100V100H0Z M25 25H75V75H25Z')";
+    ASSERT_TRUE(parseClipPath("path(evenodd, " + frame, 100, 100, 16, s));
+    EXPECT_EQ(s.starts.size(), 1u);
+    EXPECT_TRUE(clipShapeContains(s, 10, 50));
+    EXPECT_FALSE(clipShapeContains(s, 50, 50));
+    const auto cover = clipShapeCoverage(s, 20, 20);
+    ASSERT_EQ(cover.size(), 400u);
+    EXPECT_EQ(cover[10 * 20 + 1], 255);
+    EXPECT_EQ(cover[10 * 20 + 10], 0);
+    ASSERT_TRUE(parseClipPath("path(" + frame, 100, 100, 16, s));
+    EXPECT_TRUE(clipShapeContains(s, 50, 50));
+}
+
+TEST(ClipPath, ArgumentsMatchForInterpolation) {
+    std::string a = "inset(0)", b = "inset(0 100% 0 0 round 8px)";
+    ASSERT_TRUE(ZepraBrowser::matchClipPaths(a, b));
+    EXPECT_EQ(std::count(a.begin(), a.end(), ' '), std::count(b.begin(), b.end(), ' ')) << a << " / " << b;
+    ZepraBrowser::ClipShape s;
+    ASSERT_TRUE(ZepraBrowser::parseClipPath(b, 100, 50, 16, s)) << b;
+    ASSERT_TRUE(ZepraBrowser::parseClipPath(a, 100, 50, 16, s)) << a;
+    EXPECT_FLOAT_EQ(s.x1 - s.x0, 100);
+    a = "circle(0%)";
+    b = "inset(0)";
+    EXPECT_FALSE(ZepraBrowser::matchClipPaths(a, b));
+    EXPECT_EQ(a, "circle(0%)");
 }

@@ -44,6 +44,7 @@ add_library(nxsoft STATIC
     ${NXRENDER_DIR}/nxgfx/soft/bitmap_font.cpp
     ${NXRENDER_DIR}/nxgfx/canvas2d/canvas_context.cpp
     ${NXRENDER_DIR}/nxgfx/canvas2d/canvas_raster.cpp
+    ${NXRENDER_DIR}/nxgfx/canvas2d/jpeg_encoder.cpp
     ${NXRENDER_DIR}/nxgfx/math/transform2d.cpp
     ${NXRENDER_DIR}/nxgfx/math/matrix.cpp
     ${NXRENDER_DIR}/platform/headless_soft.cpp

@@ -29,14 +29,28 @@ struct BoxShadow {
 
 /// The shadows of a box-shadow value, first (topmost) first. A shadow
 /// without a colour takes `currentColor` (0xRRGGBB). "none" and unreadable
-/// values give none.
-std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor);
+/// values give none. Lengths take any unit and the math functions (calc(),
+/// min(), max(), clamp()); em is `fontSize` px, vw/vh the layout viewport.
+std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor, float fontSize = 16.0f);
+
+/// The shadows as computed values give them: "rgb(0, 0, 0) 1px 2px 3px 0px",
+/// inset last, separated by commas; "none" without any
+std::string boxShadowText(const std::vector<BoxShadow>& shadows);
+
+/// The shadows between two lists at `t` (CSS Backgrounds 3 §7.1.1, Values 4
+/// "shadow lists"): the shorter one is padded with transparent shadows of no
+/// size. False when an inset shadow meets an outer one: they do not mix.
+bool mixBoxShadows(std::vector<BoxShadow> from, std::vector<BoxShadow> to, double t, std::vector<BoxShadow>& out);
 
 /// The box a shadow belongs to: its border box and border widths
 struct ShadowBox {
     float width = 0, height = 0;
     float borderTop = 0, borderRight = 0, borderBottom = 0, borderLeft = 0;
     float radius = 0;  ///< uniform border radius
+    /// The horizontal and vertical radii of the four corners (top-left,
+    /// top-right, bottom-right, bottom-left) when they are not all circles
+    /// alike: used instead of `radius` when radiusX[0] >= 0
+    float radiusX[4] = {-1, -1, -1, -1}, radiusY[4] = {0, 0, 0, 0};
 };
 
 /// Where the shadow's bitmap goes, relative to the border box's top-left

@@ -13,14 +13,29 @@
 
 #pragma once
 
+#include <cstddef>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace Zepra::WebCore {
 
 class DOMElement;
+class DOMNode;
 
 struct GeometryRect {
     double x = 0, y = 0, width = 0, height = 0;
+};
+
+/// The laid-out tracks of a grid container, px: implicit ones too, and 0 for
+/// the collapsed ones of an auto-fit repetition
+struct GridTracks {
+    struct Axis {
+        std::vector<float> sizes;
+        /// The names of each line (sizes.size() + 1 of them), empty without any
+        std::vector<std::vector<std::string>> names;
+    };
+    Axis columns, rows;
 };
 
 /// One element's layout, in viewport coordinates (CSS pixels)
@@ -36,9 +51,21 @@ struct ElementGeometry {
     /// The first box's border-box size before any transform (what the
     /// percentages of its `transform` are of)
     double boxWidth = 0, boxHeight = 0;
+    /// The border boxes where layout put them, before the transforms of the
+    /// element and its ancestors, when any of them has one (empty otherwise:
+    /// `rects` are those boxes). offset* are of these (CSSOM View §7).
+    std::vector<GeometryRect> layoutRects;
+    std::shared_ptr<const GridTracks> gridTracks;   ///< of a grid container
 
     /// The smallest rectangle holding every border box (getBoundingClientRect)
     GeometryRect bounds() const;
+};
+
+/// A place in the document: `offset` bytes into a text node's data, or
+/// children into an element
+struct TextPosition {
+    const DOMNode* node = nullptr;
+    size_t offset = 0;
 };
 
 class PageGeometry {
@@ -65,6 +92,24 @@ public:
     /// do not move. Lays the page out first if the DOM changed.
     virtual void scrollElementTo(const DOMElement* element, double x, double y) {
         (void)element; (void)x; (void)y;
+    }
+    /// The elements at a point of the viewport, the topmost first, as a press
+    /// there finds them (pointer-events, clips and transforms); <html> last,
+    /// and none outside the viewport. Lays the page out first if the DOM changed.
+    virtual std::vector<const DOMElement*> elementsAt(double x, double y) {
+        (void)x; (void)y;
+        return {};
+    }
+    /// Where the bytes [start, end) of a text node's data are, one rectangle a
+    /// line (none: the text is not rendered); as elementGeometry otherwise
+    virtual std::vector<GeometryRect> textRects(const DOMNode* text, size_t start, size_t end) {
+        (void)text; (void)start; (void)end;
+        return {};
+    }
+    /// The place between characters nearest to a point of the viewport
+    virtual TextPosition caretAt(double x, double y) {
+        (void)x; (void)y;
+        return {};
     }
 };
 

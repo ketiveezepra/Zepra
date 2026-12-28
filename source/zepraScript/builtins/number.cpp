@@ -75,7 +75,8 @@ std::string NumberBuiltin::toLocaleString(double value, const Value& options) {
 }
 
 Object* NumberBuiltin::createNumberPrototype() {
-    auto* prototype = new Object();
+    // Number.prototype is itself a Number object whose value is +0 (ECMA-262 21.1.3)
+    Object* prototype = new NumberObject(0.0);
 
     defineMethod(prototype, "toString", [](const FunctionCallInfo& info) -> Value {
         const double number = thisNumber(info, "toString");
@@ -128,6 +129,7 @@ Function* NumberBuiltin::createParseInt() {
     return new Function("parseInt", [](const FunctionCallInfo& info) -> Value {
         const std::string text = info.argument(0).toString();
         double radix = info.argument(1).isUndefined() ? 0 : std::fmod(integerOrInfinity(info.argument(1)), 4294967296.0);
+        if (std::isnan(radix)) radix = 0;   // ToInt32 of an infinity
         if (radix < -2147483648.0) radix += 4294967296.0;
         if (radix > 2147483647.0) radix -= 4294967296.0;
         return Value::number(NC::parseInt(text, static_cast<int>(radix)));

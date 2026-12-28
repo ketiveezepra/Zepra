@@ -70,6 +70,8 @@ WebFontFaceInfo infoFor(const FontFaceDescriptors& d) {
     info.family = d.family;
     info.weightMin = d.weightMin;
     info.weightMax = d.weightMax;
+    info.stretchMin = d.stretchMin;
+    info.stretchMax = d.stretchMax;
     info.italic = d.style != FontFaceStyle::Normal;
     return info;
 }

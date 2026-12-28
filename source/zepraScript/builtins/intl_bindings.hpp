@@ -21,6 +21,15 @@ Runtime::Object* createIntlObject(Runtime::Object* objectPrototype);
 std::string numberToLocaleString(const Runtime::Value& value, const Runtime::Value& locales,
                                  const Runtime::Value& options);
 
+/// String.prototype.localeCompare: negative, zero or positive, as
+/// Intl.Collator(locales, options).compare(a, b)
+int compareStringsInLocale(const std::string& a, const std::string& b, const Runtime::Value& locales,
+                           const Runtime::Value& options);
+
+/// The language ("tr") of the first of the locales asked for, "" for an empty
+/// list; a RangeError for an invalid tag
+std::string requestedLanguage(const Runtime::Value& locales);
+
 /// Which fields a Date method writes when the options name none
 enum class DateFields { All, Date, Time };
 

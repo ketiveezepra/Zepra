@@ -173,6 +173,115 @@ bool substituteVarFunctions(const std::string& value, const CustomPropertyMap& v
     return true;
 }
 
+namespace {
+
+/// True when "env(" starts at i, as a whole function name
+bool envAt(const std::string& s, size_t i) {
+    if (i + 4 > s.size()) return false;
+    if (std::tolower(static_cast<unsigned char>(s[i])) != 'e' ||
+        std::tolower(static_cast<unsigned char>(s[i + 1])) != 'n' ||
+        std::tolower(static_cast<unsigned char>(s[i + 2])) != 'v' || s[i + 3] != '(') {
+        return false;
+    }
+    return i == 0 || !isIdentChar(s[i - 1]);
+}
+
+/// The value of an environment variable this user agent defines, or null
+const char* environmentValue(const std::string& name) {
+    static const char* const kZeroInsets[] = {
+        "safe-area-inset-top",     "safe-area-inset-right",     "safe-area-inset-bottom",
+        "safe-area-inset-left",    "safe-area-max-inset-top",   "safe-area-max-inset-right",
+        "safe-area-max-inset-bottom", "safe-area-max-inset-left", "keyboard-inset-top",
+        "keyboard-inset-right",    "keyboard-inset-bottom",     "keyboard-inset-left",
+        "keyboard-inset-width",    "keyboard-inset-height",
+    };
+    for (const char* known : kZeroInsets) {
+        if (name == known) return "0px";
+    }
+    return nullptr;
+}
+
+bool substituteEnv(const std::string& value, std::string& out, int depth) {
+    if (depth > kMaxDepth) return false;
+    size_t i = 0;
+    while (i < value.size()) {
+        char c = value[i];
+        if (c == '"' || c == '\'') {
+            size_t end = skipString(value, i);
+            if (end == std::string::npos) return false;
+            out.append(value, i, end - i);
+            i = end;
+            continue;
+        }
+        if (!envAt(value, i)) {
+            out += c;
+            i++;
+            continue;
+        }
+        // env( name [<integer>]* [, fallback] )
+        size_t argsStart = i + 4;
+        size_t comma = std::string::npos;
+        size_t j = argsStart;
+        int parens = 1;
+        while (j < value.size()) {
+            char d = value[j];
+            if (d == '"' || d == '\'') {
+                j = skipString(value, j);
+                if (j == std::string::npos) return false;
+                continue;
+            }
+            if (d == '(' || d == '[' || d == '{') parens++;
+            else if (d == ')' || d == ']' || d == '}') {
+                if (--parens == 0) break;
+            } else if (d == ',' && parens == 1 && comma == std::string::npos) {
+                comma = j;
+            }
+            j++;
+        }
+        if (j >= value.size()) return false;  // unclosed env(
+        size_t nameEnd = comma == std::string::npos ? j : comma;
+        // The name is the first word; indices after it (viewport-segment-*)
+        // select within a variable this user agent does not define
+        std::string name = trim(value.substr(argsStart, nameEnd - argsStart));
+        if (name.empty()) return false;
+        const bool indexed = name.find_first_of(" \t\r\n\f") != std::string::npos;
+        size_t before = out.size();
+        const char* known = indexed ? nullptr : environmentValue(lower(name));
+        if (known) {
+            out += known;
+        } else if (comma != std::string::npos) {
+            std::string fallback;
+            if (!substituteEnv(value.substr(comma + 1, j - comma - 1), fallback, depth + 1)) return false;
+            out += trim(fallback);
+        } else {
+            return false;
+        }
+        if (out.size() > before) {
+            if (before > 0 && !standsApartBefore(out[before - 1])) out.insert(before, 1, ' ');
+            if (j + 1 < value.size() && !standsApartAfter(value[j + 1])) out += ' ';
+        }
+        if (out.size() > kMaxValueLength) return false;
+        i = j + 1;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool containsEnvFunction(const std::string& value) {
+    for (size_t i = value.find_first_of("eE"); i != std::string::npos; i = value.find_first_of("eE", i + 1)) {
+        if (envAt(value, i)) return true;
+    }
+    return false;
+}
+
+bool substituteEnvFunctions(const std::string& value, std::string& out) {
+    out.clear();
+    if (!substituteEnv(value, out, 0)) return false;
+    out = trim(out);
+    return true;
+}
+
 std::shared_ptr<const CustomPropertyMap> resolveCustomProperties(
     const std::shared_ptr<const CustomPropertyMap>& inherited,
     const CustomPropertyMap& declared,

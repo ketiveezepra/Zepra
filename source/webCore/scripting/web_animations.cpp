@@ -17,10 +17,23 @@
  * see them, and the page's own inline style is never touched. While any
  * animation runs, one requestAnimationFrame loop samples them all.
  *
- * Not done: composite modes other than replace (add/accumulate fall back to
- * replace), automatic removal of replaced animations, ScrollTimeline, and
- * interpolation of values whose shapes differ (they flip at half way, as
- * discrete values do).
+ * Values interpolate as numbers in the same places of the same text; a
+ * transform as its list of functions (CSS Transforms 1 §10: "none" and a
+ * shorter list are padded with identity functions) and, when the lists do
+ * not match, as the decomposed 2D matrices; anything else whose texts differ
+ * (a named colour against rgb(), em against px) is first resolved by the
+ * engine on the element. Composite "add" and "accumulate" add to the value
+ * the animations below produce. A finished animation every property of which
+ * a later one replaces is removed (Web Animations 1 §5.5).
+ *
+ * Not done: ScrollTimeline, per-keyframe composite, iterationComposite, and
+ * accumulate apart from add for transform lists.
+ *
+ * CSS animations and transitions run in the engine (css_animations.hpp).
+ * getAnimations() gives them as CSSAnimation and CSSTransition objects,
+ * whose members act on the engine's (__zepraCssAnimations); once one is
+ * gone there, its object is an Animation of this script, finished or idle.
+ * Changing the timing or keyframes of their effects does not reach the engine.
  */
 
 #include "scripting/web_animations.hpp"
@@ -78,6 +91,46 @@ const char* webAnimationsScript() {
       return step / jumps;
     };
   }
+  // linear(<stop>#) (CSS Easing 2 §2): each stop an output with up to two
+  // input percentages; stops without one are spread evenly between their
+  // neighbours, and inputs never go backwards
+  function linearEasing(body) {
+    var pts = [], parts = body.split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var tok = parts[i].trim().split(/\s+/);
+      if (!tok[0] || tok.length > 3 || !/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i.test(tok[0])) return null;
+      var out = +tok[0], ins = [];
+      for (var k = 1; k < tok.length; k++) {
+        if (!/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?%$/i.test(tok[k])) return null;
+        ins.push(parseFloat(tok[k]) / 100);
+      }
+      pts.push({ out: out, input: ins.length ? ins[0] : null });
+      if (ins.length === 2) pts.push({ out: out, input: ins[1] });
+    }
+    if (pts.length < 2) return null;
+    if (pts[0].input === null) pts[0].input = 0;
+    if (pts[pts.length - 1].input === null) pts[pts.length - 1].input = 1;
+    var largest = -Infinity;
+    for (var a = 0; a < pts.length; a++) {
+      if (pts[a].input === null) continue;
+      pts[a].input = largest = Math.max(pts[a].input, largest);
+    }
+    for (var b = 1; b < pts.length; ) {
+      if (pts[b].input !== null) { b++; continue; }
+      var e = b; while (pts[e].input === null) e++;
+      var from = pts[b - 1].input, to = pts[e].input;
+      for (var c = b; c < e; c++) pts[c].input = from + (to - from) * (c - b + 1) / (e - b + 1);
+      b = e;
+    }
+    return function (x) {
+      var at = 0;
+      for (var i = 0; i < pts.length; i++) if (pts[i].input <= x) at = i;
+      if (at === pts.length - 1) at--;
+      var A = pts[at], B = pts[at + 1];
+      if (A.input === B.input) return B.out;
+      return A.out + (x - A.input) / (B.input - A.input) * (B.out - A.out);
+    };
+  }
   var easingCache = {};
   function parseEasing(text) {
     var s = String(text === undefined ? 'linear' : text).trim().toLowerCase();
@@ -96,6 +149,8 @@ const char* webAnimationsScript() {
     } else if ((m = /^steps\(\s*(\d+)\s*(?:,\s*(jump-start|jump-end|jump-none|jump-both|start|end)\s*)?\)$/.exec(s))) {
       var n = parseInt(m[1], 10), p = m[2] || 'jump-end';
       if (n > 0 && !(p === 'jump-none' && n < 2)) fn = steps(n, p);
+    } else if ((m = /^linear\(([^()]*)\)$/.exec(s))) {
+      fn = linearEasing(m[1]);
     }
     if (!fn) throw new TypeError("'" + text + "' is not a valid value for easing");
     easingCache[s] = fn;
@@ -110,6 +165,10 @@ const char* webAnimationsScript() {
     if (/^(webkit|moz|ms)-/.test(name)) name = '-' + name;
     return name;
   }
+  function propName(css) {   // the name a keyframe object has it under
+    if (css === 'float') return 'cssFloat';
+    return css.indexOf('--') === 0 ? css : css.replace(/^-(?=(?:webkit|moz|ms)-)/, '').replace(/-([a-z])/g, function (m, c) { return c.toUpperCase(); });
+  }
   var NUM = /[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi;
   function hexToRgb(v) {
     return v.replace(/#([0-9a-f]{3,8})\b/gi, function (all, h) {
@@ -123,32 +182,215 @@ const char* webAnimationsScript() {
     }).replace(/\btransparent\b/gi, 'rgba(0, 0, 0, 0)');
   }
   function shape(v) { return { nums: (v.match(NUM) || []).map(Number), rest: v.split(NUM) }; }
-  // Interpolates two values: numbers in the same places of the same text
-  // (lengths, transforms with the same functions, rgba() colours), else
-  // the second value from half way on (discrete animation)
-  function interpolate(a, b, t) {
-    if (t === 0) return a;
-    if (t === 1) return b;
-    var sa = String(a).trim(), sb = String(b).trim();
-    if (/^-?0$/.test(sa) && /\d[a-z%]+$/i.test(sb)) sa = '0' + sb.replace(/^.*\d/, '');
-    if (/^-?0$/.test(sb) && /\d[a-z%]+$/i.test(sa)) sb = '0' + sa.replace(/^.*\d/, '');
-    var ca = hexToRgb(sa), cb = hexToRgb(sb);
-    var A = shape(ca), B = shape(cb);
-    var same = A.nums.length === B.nums.length && A.nums.length > 0 && A.rest.length === B.rest.length;
-    for (var i = 0; same && i < A.rest.length; i++) if (A.rest[i].trim() !== B.rest[i].trim()) same = false;
-    if (!same) return t < 0.5 ? a : b;
-    var out = A.rest[0];
-    for (var k = 0; k < A.nums.length; k++) {
-      out += (Math.round((A.nums[k] + (B.nums[k] - A.nums[k]) * t) * 10000) / 10000) + A.rest[k + 1];
-    }
-    // Colour channels are whole numbers in [0, 255], alpha is in [0, 1]
-    out = out.replace(/rgba\(([^)]*)\)/gi, function (all, inner) {
+  function sameShape(A, B) {
+    if (A.nums.length !== B.nums.length || !A.nums.length || A.rest.length !== B.rest.length) return false;
+    for (var i = 0; i < A.rest.length; i++) if (A.rest[i].trim() !== B.rest[i].trim()) return false;
+    return true;
+  }
+  // Colour channels are whole numbers in [0, 255], alpha is in [0, 1]
+  function clampColours(text) {
+    return text.replace(/rgba\(([^)]*)\)/gi, function (all, inner) {
       var c = inner.split(',').map(function (x) { return +x; });
       if (c.length !== 4 || !c.every(isFinite)) return all;
       return 'rgba(' + [0, 1, 2].map(function (i) { return Math.max(0, Math.min(255, Math.round(c[i]))); }).join(', ') +
              ', ' + Math.max(0, Math.min(1, c[3])) + ')';
     });
+  }
+  function round4(x) { return Math.round(x * 10000) / 10000; }
+  // Numbers in the same places of the same text, mixed by `mix`; null when
+  // the texts differ in anything but their numbers
+  function mixNumbers(sa, sb, mix) {
+    var A = shape(hexToRgb(sa)), B = shape(hexToRgb(sb));
+    if (!sameShape(A, B)) return null;
+    var out = A.rest[0];
+    for (var k = 0; k < A.nums.length; k++) out += round4(mix(A.nums[k], B.nums[k])) + A.rest[k + 1];
+    return clampColours(out);
+  }
+
+  // ------------------------------------------------------------ transforms
+  var FN = /([a-z][a-z0-9]*)\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi;
+  // A transform list as [{ name, args }]; [] for none; null when it is not
+  // a plain list of functions
+  function parseFns(v) {
+    v = String(v).trim();
+    if (v === 'none' || v === '') return [];
+    var out = [], m, last = 0;
+    FN.lastIndex = 0;
+    while ((m = FN.exec(v))) {
+      if (v.slice(last, m.index).trim()) return null;
+      out.push({ name: m[1], kind: m[1].toLowerCase(), args: m[2].split(',').map(function (x) { return x.trim(); }) });
+      last = FN.lastIndex;
+    }
+    if (v.slice(last).trim() || !out.length) return null;
     return out;
+  }
+  var DIM = /^([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)([a-z%]*)$/i;
+  var ANGLE = { deg: 1, grad: 0.9, rad: 180 / Math.PI, turn: 360 };
+  // The function that does nothing, of the same kind as `f`
+  function identityFn(f) {
+    var n = f.kind, args;
+    if (n === 'matrix') args = ['1', '0', '0', '1', '0', '0'];
+    else if (n === 'matrix3d') args = ['1', '0', '0', '0', '0', '1', '0', '0', '0', '0', '1', '0', '0', '0', '0', '1'];
+    else if (n === 'perspective') return null;
+    else if (n.indexOf('scale') === 0) args = f.args.map(function () { return '1'; });
+    else if (n === 'rotate3d') args = f.args.slice(0, 3).concat(['0deg']);
+    else {
+      args = [];
+      for (var i = 0; i < f.args.length; i++) {
+        var m = DIM.exec(f.args[i]);
+        if (!m) return null;
+        args.push('0' + m[2]);
+      }
+    }
+    return { name: f.name, kind: n, args: args };
+  }
+  function mixArg(a, b, t) {
+    var A = DIM.exec(a), B = DIM.exec(b);
+    if (!A || !B) return null;
+    var x = +A[1], y = +B[1], ua = A[2].toLowerCase(), ub = B[2].toLowerCase();
+    if (ua !== ub) {
+      if (x === 0 && !ua) ua = ub;
+      else if (y === 0 && !ub) ub = ua;
+    }
+    if (ua === ub) return round4(x + (y - x) * t) + ua;
+    if (ANGLE[ua] && ANGLE[ub]) return round4(x * ANGLE[ua] + (y * ANGLE[ub] - x * ANGLE[ua]) * t) + 'deg';
+    if (!ua || !ub || ANGLE[ua] || ANGLE[ub]) return null;
+    return 'calc(' + round4(x * (1 - t)) + ua + ' + ' + round4(y * t) + ub + ')';   // two kinds of length
+  }
+  function mixFn(a, b, t) {
+    if (a.kind !== b.kind) return null;
+    var x = a.args, y = b.args;
+    if (x.length !== y.length) {
+      // translate(x) is translate(x, 0); scale(s) is scale(s, s); skew(a) is skew(a, 0)
+      var fill = function (l) {
+        if (l.length !== 1) return l;
+        if (a.kind === 'translate') return [l[0], '0px'];
+        if (a.kind === 'scale') return [l[0], l[0]];
+        if (a.kind === 'skew') return [l[0], '0deg'];
+        return l;
+      };
+      x = fill(x); y = fill(y);
+      if (x.length !== y.length) return null;
+    }
+    var out = [];
+    for (var i = 0; i < x.length; i++) {
+      var v = mixArg(x[i], y[i], t);
+      if (v === null) return null;
+      out.push(v);
+    }
+    return a.name + '(' + out.join(', ') + ')';
+  }
+  function toMatrix(v) {
+    if (v === null || v === undefined) return null;
+    v = String(v).trim();
+    if (v === 'none' || v === '') return [1, 0, 0, 1, 0, 0];
+    var m = /^matrix\(([^)]*)\)$/i.exec(v);
+    if (!m) return null;
+    var n = m[1].split(',').map(Number);
+    return n.length === 6 && n.every(isFinite) ? n : null;
+  }
+  // CSS Transforms 1 §12.1: a 2D matrix as translation, scale, angle and
+  // what is left of the 2x2 part
+  function decompose(m) {
+    var a = m[0], b = m[1], c = m[2], d = m[3];
+    var sx = Math.sqrt(a * a + b * b), sy = Math.sqrt(c * c + d * d);
+    if (a * d - b * c < 0) { if (a < d) sx = -sx; else sy = -sy; }
+    if (sx) { a /= sx; b /= sx; }
+    if (sy) { c /= sy; d /= sy; }
+    var angle = Math.atan2(b, a);
+    if (angle) {
+      var sn = -b, cs = a, m11 = a, m12 = b, m21 = c, m22 = d;
+      a = cs * m11 + sn * m21; b = cs * m12 + sn * m22;
+      c = -sn * m11 + cs * m21; d = -sn * m12 + cs * m22;
+    }
+    return { tx: m[4], ty: m[5], sx: sx, sy: sy, angle: angle * 180 / Math.PI, m: [a, b, c, d] };
+  }
+  function mixMatrix(ma, mb, t) {
+    var A = decompose(ma), B = decompose(mb);
+    if ((A.sx < 0 && B.sy < 0) || (A.sy < 0 && B.sx < 0)) {
+      A.sx = -A.sx; A.sy = -A.sy;
+      A.angle += A.angle < 0 ? 180 : -180;
+    }
+    if (!A.angle) A.angle = 360;
+    if (!B.angle) B.angle = 360;
+    if (Math.abs(A.angle - B.angle) > 180) { if (A.angle > B.angle) A.angle -= 360; else B.angle -= 360; }
+    var l = function (x, y) { return x + (y - x) * t; };
+    var tx = l(A.tx, B.tx), ty = l(A.ty, B.ty), sx = l(A.sx, B.sx), sy = l(A.sy, B.sy);
+    var rad = l(A.angle, B.angle) * Math.PI / 180, cos = Math.cos(rad), sin = Math.sin(rad);
+    var m11 = l(A.m[0], B.m[0]), m12 = l(A.m[1], B.m[1]), m21 = l(A.m[2], B.m[2]), m22 = l(A.m[3], B.m[3]);
+    var e = tx * m11 + ty * m21, f = tx * m12 + ty * m22;
+    var r11 = m11 * cos + m21 * sin, r12 = m12 * cos + m22 * sin;
+    var r21 = -m11 * sin + m21 * cos, r22 = -m12 * sin + m22 * cos;
+    var r6 = function (x) { return Math.round(x * 1e6) / 1e6; };
+    return 'matrix(' + [r6(r11 * sx), r6(r12 * sx), r6(r21 * sy), r6(r22 * sy), r6(e), r6(f)].join(', ') + ')';
+  }
+  // CSS Transforms 1 §10: function by function when the lists match (none
+  // and a shorter list stand for identity functions), else by matrix
+  function mixTransform(a, b, t, resolve) {
+    var A = parseFns(a), B = parseFns(b);
+    if (A && B) {
+      var n = Math.max(A.length, B.length), parts = [], ok = true;
+      for (var i = 0; ok && i < n; i++) {
+        var fa = A[i] || identityFn(B[i]), fb = B[i] || identityFn(A[i]);
+        var part = fa && fb ? mixFn(fa, fb, t) : null;
+        if (part === null) ok = false; else parts.push(part);
+      }
+      if (ok) return parts.length ? parts.join(' ') : 'none';
+    }
+    var ma = toMatrix(resolve ? resolve(a) : a), mb = toMatrix(resolve ? resolve(b) : b);
+    return ma && mb ? mixMatrix(ma, mb, t) : null;
+  }
+  // translate, rotate and scale: none is the value that does nothing, with
+  // as many parts as the other value
+  function individualIdentity(prop, other) {
+    return other.split(/\s+/).map(function (tok) {
+      var m = DIM.exec(tok);
+      return prop === 'scale' ? '1' : m ? '0' + m[2] : tok;
+    }).join(' ');
+  }
+
+  // Interpolates two values of `prop` (a CSS name): numbers in the same
+  // places of the same text (lengths, rgba() colours), transforms by their
+  // functions or matrices, the values the engine resolves them to on the
+  // element (`resolve`, when there is one) when their texts differ, else
+  // the second value from half way on (discrete animation)
+  function interpolate(a, b, t, prop, resolve) {
+    if (t === 0) return a;
+    if (t === 1) return b;
+    var sa = String(a).trim(), sb = String(b).trim();
+    if (sa === sb) return a;
+    if (prop === 'visibility') return (sa === 'visible' || sb === 'visible') && t > 0 && t < 1 ? 'visible' : (t < 0.5 ? a : b);
+    if (prop === 'transform') {
+      var tr = mixTransform(sa, sb, t, resolve);
+      if (tr !== null) return tr;
+    }
+    if (prop === 'translate' || prop === 'rotate' || prop === 'scale') {
+      if (sa === 'none' && sb !== 'none') sa = individualIdentity(prop, sb);
+      else if (sb === 'none' && sa !== 'none') sb = individualIdentity(prop, sa);
+    }
+    if (/^-?0$/.test(sa) && /\d[a-z%]+$/i.test(sb)) sa = '0' + sb.replace(/^.*\d/, '');
+    if (/^-?0$/.test(sb) && /\d[a-z%]+$/i.test(sa)) sb = '0' + sa.replace(/^.*\d/, '');
+    var mix = function (x, y) { return x + (y - x) * t; };
+    var out = mixNumbers(sa, sb, mix);
+    if (out === null && resolve && prop !== 'transform') {
+      var ra = resolve(a), rb = resolve(b);
+      if (ra && rb) out = mixNumbers(String(ra).trim(), String(rb).trim(), mix);
+    }
+    return out === null ? (t < 0.5 ? a : b) : out;
+  }
+  // Composite "add"/"accumulate" (Web Animations 1 §5.4.3): the value on
+  // top of the one under it. Lists (transform, filter) are joined; numbers
+  // in the same places add up; anything else replaces.
+  function addValues(prop, under, v) {
+    under = String(under === undefined || under === null ? '' : under).trim();
+    v = String(v).trim();
+    if (!under) return v;
+    if (prop === 'transform' || prop === 'filter' || prop === 'backdrop-filter') {
+      if (under === 'none') return v;
+      return v === 'none' ? under : under + ' ' + v;
+    }
+    var sum = mixNumbers(under, v, function (x, y) { return x + y; });
+    return sum === null ? v : sum;
   }
 
   // ------------------------------------------------------------- keyframes
@@ -250,23 +492,33 @@ const char* webAnimationsScript() {
   function AnimationEffect() { throw new TypeError('Illegal constructor'); }
   function KeyframeEffect(target, keyframes, options) {
     if (target !== null && target !== undefined && !(target instanceof Element)) throw new TypeError("Failed to construct 'KeyframeEffect': parameter 1 is not of type 'Element'.");
+    this.pseudoElement = null;
+    this.composite = 'replace';
+    this.iterationComposite = 'replace';
     if (keyframes instanceof KeyframeEffect) {      // copy constructor
       var src = keyframes;
       this._target = src._target; this._frames = src._frames.slice(); this._timing = Object.assign({}, src._timing);
+      this.pseudoElement = src.pseudoElement; this.composite = src.composite;
     } else {
       this._target = target || null;
       this._frames = normalizeKeyframes(keyframes);
       this._timing = normalizeTiming(options);
+      if (options && typeof options === 'object') {
+        if (options.composite !== undefined) {
+          var comp = String(options.composite);
+          if (['replace', 'add', 'accumulate'].indexOf(comp) < 0) throw new TypeError("'" + comp + "' is not a valid value for composite");
+          this.composite = comp;
+        }
+        if (options.pseudoElement !== undefined && options.pseudoElement !== null) this.pseudoElement = String(options.pseudoElement);
+      }
     }
     this._animation = null;
-    this.pseudoElement = null;
-    this.composite = 'replace';
   }
   KeyframeEffect.prototype = Object.create(AnimationEffect.prototype);
   KeyframeEffect.prototype.constructor = KeyframeEffect;
   Object.defineProperty(KeyframeEffect.prototype, 'target', {
     get: function () { return this._target; },
-    set: function (v) { var old = this._target; this._target = v || null; touch(old); touch(this._target); },
+    set: function (v) { var old = this._target; this._target = v || null; this._underlying = null; this._resolvedValues = null; touch(old); touch(this._target); },
     configurable: true
   });
   KeyframeEffect.prototype.getKeyframes = function () {
@@ -277,7 +529,7 @@ const char* webAnimationsScript() {
       return o;
     });
   };
-  KeyframeEffect.prototype.setKeyframes = function (k) { this._frames = normalizeKeyframes(k); this._underlying = null; touch(this._target); };
+  KeyframeEffect.prototype.setKeyframes = function (k) { this._frames = normalizeKeyframes(k); this._underlying = null; this._resolvedValues = null; touch(this._target); };
   KeyframeEffect.prototype.getTiming = function () {
     var t = Object.assign({}, this._timing);
     return t;
@@ -361,9 +613,32 @@ const char* webAnimationsScript() {
       }
       var span = b.offset - a.offset;
       var local = span === 0 ? 0 : (progress - a.offset) / span;
-      out[p] = interpolate(a.value, b.value, parseEasing(a.easing)(local));
+      out[p] = interpolate(a.value, b.value, parseEasing(a.easing)(local), cssName(p),
+                           function (v) { return self._resolved(p, v); });
     });
     return out;
+  };
+  // What the engine resolves `value` of property `p` to on the target (a
+  // named colour as rgb(), em as px, a transform list as its matrix), read
+  // once per value; null when there is nothing to ask (no target, or one
+  // that is not rendered)
+  KeyframeEffect.prototype._resolved = function (p, value) {
+    if (!this._resolvedValues) this._resolvedValues = {};
+    var key = p + '\n' + value;
+    if (!(key in this._resolvedValues)) {
+      var v = null;
+      try {
+        var t = this._target;
+        if (t) {
+          var saved = t.__zepraAnimatedText || '';
+          setAnimated(t, cssName(p) + ': ' + value + ';');
+          v = getComputedStyle(t).getPropertyValue(cssName(p)) || null;
+          setAnimated(t, saved);
+        }
+      } catch (e) { v = null; }
+      this._resolvedValues[key] = v;
+    }
+    return this._resolvedValues[key];
   };
   // The value of a property under this effect: the element's computed
   // value without its script animations, read once and kept
@@ -409,6 +684,7 @@ const char* webAnimationsScript() {
     this._startTime = null;
     this._holdTime = null;
     this._rate = 1;
+    this._pendingRate = null;
     this._state = 'idle';
     this._listeners = {};
     this._finishedSettled = false;
@@ -431,7 +707,9 @@ const char* webAnimationsScript() {
   };
   Object.defineProperty(Animation.prototype, 'finished', { get: function () { return this._finished; }, configurable: true });
   Object.defineProperty(Animation.prototype, 'ready', { get: function () { return this._ready; }, configurable: true });
-  Object.defineProperty(Animation.prototype, 'timeline', { get: function () { return this._timeline; }, configurable: true });
+  Object.defineProperty(Animation.prototype, 'timeline', {
+    get: function () { return this._timeline; }, set: function (t) { this._timeline = t; }, configurable: true
+  });
   Object.defineProperty(Animation.prototype, 'effect', {
     get: function () { return this._effect; },
     set: function (e) {
@@ -443,8 +721,53 @@ const char* webAnimationsScript() {
   });
   Object.defineProperty(Animation.prototype, 'playbackRate', {
     get: function () { return this._rate; },
-    set: function (r) { var ct = this.currentTime; this._rate = +r; if (ct !== null) this.currentTime = ct; }, configurable: true
+    set: function (r) {
+      this._pendingRate = null;
+      var ct = this.currentTime; this._rate = +r; if (ct !== null) this.currentTime = ct;
+    }, configurable: true
   });
+  // The rate play() and the play state go by: the one asked for last (§4.4.15.1)
+  Animation.prototype._effectiveRate = function () { return this._pendingRate !== null ? this._pendingRate : this._rate; };
+  // play(), pause() and updatePlaybackRate() take effect with the next
+  // frame: until then the animation is pending (§4.4.8 to §4.4.10)
+  var waiting = [];
+  Animation.prototype._pend = function () {
+    if (!this.pending) {
+      this.pending = true;
+      var self = this;
+      this._ready = new Promise(function (res, rej) { self._resolveReady = res; self._rejectReady = rej; });
+      this._ready.catch(function () {});
+      waiting.push(this);
+    }
+    if (!frameRequested) { frameRequested = true; raf(frame); }
+  };
+  // The pending task's work: the start time, or the hold time of a pause
+  Animation.prototype._start = function () {
+    var tt = this._timelineTime();
+    if (tt === null) return;
+    if (this._state === 'running') {
+      if (this._holdTime === null && this._startTime !== null) {
+        if (this._pendingRate !== null) {
+          var ct = (tt - this._startTime) * this._rate;
+          if (this._pendingRate === 0) { this._holdTime = ct; this._startTime = tt; }
+          else this._startTime = tt - ct / this._pendingRate;
+        }
+      } else if (this._holdTime !== null) {
+        var rate = this._effectiveRate();
+        if (rate !== 0) { this._startTime = tt - this._holdTime / rate; this._holdTime = null; }
+        else this._startTime = tt;
+      }
+    }
+    this._settlePending();
+  };
+  Animation.prototype._settlePending = function () {
+    if (this._pendingRate !== null) { this._rate = this._pendingRate; this._pendingRate = null; }
+    if (!this.pending) return;
+    this.pending = false;
+    var i = waiting.indexOf(this);
+    if (i >= 0) waiting.splice(i, 1);
+    this._resolveReady(this);
+  };
   Animation.prototype._timelineTime = function () { return this._timeline ? this._timeline.currentTime : null; };
   Object.defineProperty(Animation.prototype, 'currentTime', {
     get: function () {
@@ -457,8 +780,8 @@ const char* webAnimationsScript() {
       if (v === null) { if (this._holdTime !== null || this._startTime !== null) throw new TypeError('currentTime cannot be set to null'); return; }
       v = +v;
       var tt = this._timelineTime();
-      if (this._holdTime !== null || this._startTime === null || tt === null || this._rate === 0) this._holdTime = v;
-      else this._startTime = tt - v / this._rate;
+      if (this._startTime === null || tt === null || this._rate === 0) this._holdTime = v;
+      else { this._startTime = tt - v / this._rate; this._holdTime = null; }
       if (this._state === 'idle') this._state = 'paused';
       if (this._state === 'finished') this._state = 'running';
       this._finishedSettled = false;
@@ -468,8 +791,10 @@ const char* webAnimationsScript() {
   Object.defineProperty(Animation.prototype, 'startTime', {
     get: function () { return this._startTime; },
     set: function (v) {
-      if (v === null) { var ct = this.currentTime; this._startTime = null; this._holdTime = ct; }
+      if (v === null) { var ct = this.currentTime; this._startTime = null; this._holdTime = ct; if (ct !== null) this._state = 'paused'; }
       else { this._startTime = +v; this._holdTime = null; if (this._state === 'idle' || this._state === 'paused') this._state = 'running'; }
+      this._settlePending();
+      this._register();
       this._update();
     }, configurable: true
   });
@@ -484,28 +809,27 @@ const char* webAnimationsScript() {
   Animation.prototype._isFinished = function () {
     var ct = this.currentTime;
     if (ct === null) return false;
-    return (this._rate > 0 && ct >= this._effectEnd()) || (this._rate < 0 && ct <= 0);
+    var rate = this._effectiveRate();
+    return (rate > 0 && ct >= this._effectEnd()) || (rate < 0 && ct <= 0);
   };
   Animation.prototype._register = function () {
     if (all.indexOf(this) < 0) { all.push(this); all.sort(function (a, b) { return a._seq - b._seq; }); }
   };
   Animation.prototype.play = function () {
-    var ct = this.currentTime, end = this._effectEnd();
-    if (this._rate > 0 && (ct === null || ct < 0 || ct >= end)) this._holdTime = 0;
-    else if (this._rate < 0 && (ct === null || ct <= 0 || ct > end)) {
-      if (end === Infinity) throw abortError('Cannot play reversed Animation with infinite target effect end.');
-      this._holdTime = end;
-    } else if (this._rate === 0 && ct === null) this._holdTime = 0;
-    else if (this._holdTime === null && ct !== null) this._holdTime = ct;
-    // Starts at once (no pending play task): the hold time becomes a start time
-    var tt = this._timelineTime();
-    if (tt !== null && this._holdTime !== null && this._rate !== 0) {
-      this._startTime = tt - this._holdTime / this._rate;
-      this._holdTime = null;
-    }
+    var ct = this.currentTime, end = this._effectEnd(), rate = this._effectiveRate();
+    var seek = rate > 0 && (ct === null || ct < 0 || ct >= end) ? 0
+             : rate < 0 && (ct === null || ct <= 0 || ct > end) ? end
+             : rate === 0 && ct === null ? 0 : null;
+    if (seek === Infinity) throw new (g.DOMException || Error)('Cannot play reversed Animation with infinite target effect end.', 'InvalidStateError');
+    // One that plays goes on as it does
+    if (seek === null && this._state === 'running' && this._holdTime === null && this._pendingRate === null) return;
+    if (seek !== null) ct = seek;
+    this._holdTime = ct;
+    this._startTime = null;
     this._newPromisesIfSettled();   // a settled finished promise is replaced
     this._state = 'running';
     this._register();
+    this._pend();
     this._update();
   };
   Animation.prototype._newPromisesIfSettled = function () { if (this._finishedSettled) this._newPromises(); };
@@ -518,20 +842,30 @@ const char* webAnimationsScript() {
     this._newPromisesIfSettled();
     this._state = 'paused';
     this._register();
+    this._pend();
     this._update();
   };
   Animation.prototype.finish = function () {
     var end = this._effectEnd();
+    if (this._pendingRate !== null) { this._rate = this._pendingRate; this._pendingRate = null; }
     if (this._rate === 0 || (this._rate > 0 && end === Infinity)) throw new (g.DOMException || Error)('Cannot finish Animation', 'InvalidStateError');
     var limit = this._rate > 0 ? end : 0;
     var tt = this._timelineTime();
     if (tt !== null) { this._startTime = tt - limit / this._rate; this._holdTime = null; }
     else this._holdTime = limit;
     if (this._state === 'idle' || this._state === 'paused') this._state = 'running';
+    this._settlePending();
     this._register();
     this._update(true);
   };
   Animation.prototype.cancel = function () {
+    if (this._pendingRate !== null) { this._rate = this._pendingRate; this._pendingRate = null; }
+    if (this.pending) {
+      this.pending = false;
+      var w = waiting.indexOf(this);
+      if (w >= 0) waiting.splice(w, 1);
+      this._rejectReady(abortError('The user aborted a request.'));
+    }
     if (this._state !== 'idle') {
       if (!this._finishedSettled) { this._finishedSettled = true; this._rejectFinished(abortError('The user aborted a request.')); }
       this._newPromises();
@@ -547,10 +881,23 @@ const char* webAnimationsScript() {
     flush();
   };
   Animation.prototype.reverse = function () {
-    this._rate = -this._rate;
-    try { this.play(); } catch (e) { this._rate = -this._rate; throw e; }
+    var before = this._pendingRate;
+    this._pendingRate = -this._effectiveRate();
+    try { this.play(); } catch (e) { this._pendingRate = before; throw e; }
   };
-  Animation.prototype.updatePlaybackRate = function (r) { this.playbackRate = r; };
+  Animation.prototype.updatePlaybackRate = function (r) {
+    r = +r;
+    var state = this.playState;
+    this._pendingRate = r;
+    if (this.pending) return;
+    if (state === 'running') { this._pend(); return; }
+    // Nothing moves: at once
+    var ct = this.currentTime;
+    this._rate = r;
+    this._pendingRate = null;
+    if (state === 'finished' && r !== 0) { this._startTime = this._timelineTime() - ct / r; this._holdTime = null; }
+    this._update();
+  };
   Animation.prototype.persist = function () { this.replaceState = 'persisted'; };
   Animation.prototype.commitStyles = function () {
     var e = this._effect, el = e && e._target;
@@ -585,12 +932,12 @@ const char* webAnimationsScript() {
     flush();
   };
   Animation.prototype._checkFinished = function (synchronous) {
-    if (this._state !== 'idle' && this._state !== 'paused' && this._isFinished()) {
+    if (!this.pending && this._state !== 'idle' && this._state !== 'paused' && this._isFinished()) {
       // A finished animation holds at its end
       var limit = this._rate > 0 ? this._effectEnd() : 0;
       var ct = this.currentTime;
       if ((this._rate > 0 && ct > limit) || (this._rate < 0 && ct < limit)) {
-        this._holdTime = limit; this._startTime = null;
+        this._holdTime = limit;
       }
       if (!this._finishedSettled) {
         this._finishedSettled = true;
@@ -612,8 +959,39 @@ const char* webAnimationsScript() {
     }
   };
 
+  // Web Animations 1 §5.5 "Replacing animations": a finished animation of
+  // the document timeline is removed once later animations of its target
+  // set every property it sets. Its replaceState becomes "removed", `remove`
+  // is fired at it, and it has no effect any more; persist() keeps it.
+  function removeReplaced() {
+    var covered = new Map(), removed = [];
+    for (var i = all.length - 1; i >= 0; i--) {
+      var a = all[i], e = a._effect, el = e && e._target;
+      if (!el || e.pseudoElement) continue;
+      var names = {};
+      e._frames.forEach(function (f) { for (var p in f.props) names[cssName(p)] = true; });
+      var set = covered.get(el);
+      if (!set) { set = {}; covered.set(el, set); }
+      var replaced = a.replaceState === 'active' && a._timeline === docTimeline && a.playState === 'finished';
+      if (replaced) {
+        var any = false;
+        for (var n in names) { any = true; if (!set[n]) { replaced = false; break; } }
+        if (!any) replaced = false;
+      }
+      if (replaced) { all.splice(i, 1); removed.push(a); continue; }
+      for (var k in names) set[k] = true;
+    }
+    removed.reverse().forEach(function (a) {
+      a.replaceState = 'removed';
+      if (a._effect) touch(a._effect._target);
+      var ev = { type: 'remove', currentTime: a.currentTime, timelineTime: a._timelineTime() };
+      setTimeout(function () { a._dispatch('remove', ev); }, 0);
+    });
+  }
+
   // Composes each touched element's animated style from its animations
   function flush() {
+    removeReplaced();
     var targets = touched; touched = [];
     var running = false;
     var perTarget = new Map();
@@ -628,10 +1006,16 @@ const char* webAnimationsScript() {
     targets.forEach(function (el) {
       var vals = {};
       (perTarget.get(el) || []).forEach(function (a) {
+        // (an effect on ::before or ::after does not style the element)
+        if (a._effect.pseudoElement) return;
         var c = a._effect._computed(a.currentTime, a._rate);
         if (c.progress === null) return;
-        var v = a._effect._values(c.progress);
-        for (var p in v) vals[cssName(p)] = v[p];   // later animations replace earlier ones
+        var v = a._effect._values(c.progress), add = a._effect.composite !== 'replace';
+        for (var p in v) {
+          var name = cssName(p);
+          // Later animations replace earlier ones, or add to what is under them
+          vals[name] = add ? addValues(name, name in vals ? vals[name] : a._effect._underlyingValue(p), v[p]) : v[p];
+        }
       });
       var text = Object.keys(vals).map(function (p) { return p + ': ' + vals[p]; }).join('; ');
       if (text) text += ';';
@@ -641,10 +1025,11 @@ const char* webAnimationsScript() {
         setAnimated(el, text);
       }
     });
-    if (running && !frameRequested) {
-      frameRequested = true;
-      raf(function () {
+    if (running && !frameRequested) { frameRequested = true; raf(frame); }
+  }
+  function frame() {
         frameRequested = false;
+        waiting.slice().forEach(function (a) { a._start(); });
         var list = all.slice();
         for (var i = 0; i < list.length; i++) {
           var a = list[i];
@@ -657,14 +1042,161 @@ const char* webAnimationsScript() {
           }
         }
         flush();
-      });
+  }
+
+  // ------------------------------------------- CSSAnimation, CSSTransition
+  var native = typeof __zepraCssAnimations === 'function' ? __zepraCssAnimations : null;
+  var known = new Map();      // the objects of the engine's animations, by id
+  var watched = [];           // those a script waits for the end of
+  var watching = false;
+  var baseOf = {};
+  ['currentTime', 'startTime', 'playbackRate', 'playState', 'finished'].forEach(function (k) { baseOf[k] = Object.getOwnPropertyDescriptor(Animation.prototype, k); });
+  function CSSAnimation() { throw new TypeError('Illegal constructor'); }
+  function CSSTransition() { throw new TypeError('Illegal constructor'); }
+  function fromNative(entry) {
+    var made = known.get(entry[0]);
+    if (made) return made;
+    var a = Object.create((entry[2] ? CSSTransition : CSSAnimation).prototype);
+    Animation.call(a, null, undefined);
+    var effect = new KeyframeEffect(entry[1], null, { duration: entry[4], delay: entry[5], iterations: entry[6], direction: entry[7], fill: entry[8] });
+    effect._frames = entry[10].map(function (k) {
+      var props = {};
+      for (var i = 2; i < k.length; i += 2) props[propName(k[i])] = k[i + 1];
+      return { offset: k[0], easing: k[1], props: props };
+    });
+    if (entry[2]) effect._timing.easing = entry[9];
+    a._effect = effect;
+    effect._animation = a;
+    a._native = entry[0];
+    a._state = 'running';
+    Object.defineProperty(a, entry[2] ? 'transitionProperty' : 'animationName', { value: entry[3], enumerable: true });
+    known.set(entry[0], a);
+    return a;
+  }
+  // The engine's state of `a` ([currentTime, rate, paused, ended]); null once
+  // it has none: `a` is a finished or cancelled animation of its own then
+  function sync(a) {
+    if (!a._native) return null;
+    var s = native('read', a._native);
+    if (typeof s === 'object') {
+      if (s[3] && !s[2]) {
+        if (!a._finishedSettled) finishedNow(a, s[0]);
+      } else if (a._finishedSettled) a._newPromises();   // it plays again
+      return s;
     }
+    known.delete(a._native);
+    a._native = 0;
+    if (s) {
+      a._holdTime = a._rate < 0 ? 0 : a._effectEnd();
+      if (!a._finishedSettled) finishedNow(a, a._holdTime);
+    } else {
+      Animation.prototype.cancel.call(a);
+    }
+    return null;
+  }
+  function finishedNow(a, at) {
+    a._finishedSettled = true;
+    a._resolveFinished(a);
+    setTimeout(function () { a._dispatch('finish', { type: 'finish', currentTime: at, timelineTime: a._timelineTime() }); }, 0);
+  }
+  function watch(a) {
+    if (!a._native || watched.indexOf(a) >= 0) return;
+    watched.push(a);
+    look();
+  }
+  function look() {
+    if (watching) return;
+    var moving = false;
+    watched = watched.filter(function (a) {
+      var s = sync(a);
+      if (s && !s[2] && !s[3]) moving = true;
+      return s && !a._finishedSettled;
+    });
+    if (!watched.length) return;
+    watching = true;
+    var again = function () { watching = false; look(); };
+    // (a paused one may go on by the page's style)
+    if (moving) raf(again); else setTimeout(again, 100);
+  }
+  var control = function (a, what, value) { native(what, a._native, value); sync(a); };
+  var overrides = {
+    currentTime: {
+      get: function () { var s = sync(this); return s ? s[0] : baseOf.currentTime.get.call(this); },
+      set: function (v) { if (sync(this) && v !== null) control(this, 'seek', +v); else baseOf.currentTime.set.call(this, v); }
+    },
+    startTime: {
+      get: function () {
+        var s = sync(this);
+        return !s ? baseOf.startTime.get.call(this) : s[2] || s[1] === 0 ? null : this._timelineTime() - s[0] / s[1];
+      },
+      set: function (v) {
+        var s = sync(this);
+        if (!s) baseOf.startTime.set.call(this, v);
+        else if (v === null) control(this, 'pause');
+        else { control(this, 'play'); control(this, 'seek', (this._timelineTime() - v) * s[1]); }
+      }
+    },
+    playbackRate: {
+      get: function () { var s = sync(this); return s ? s[1] : baseOf.playbackRate.get.call(this); },
+      set: function (r) { if (sync(this)) { this._rate = +r; control(this, 'rate', +r); } else baseOf.playbackRate.set.call(this, r); }
+    },
+    playState: {
+      get: function () { var s = sync(this); return !s ? baseOf.playState.get.call(this) : s[2] ? 'paused' : s[3] ? 'finished' : 'running'; }
+    },
+    finished: { get: function () { if (sync(this)) watch(this); return this._finished; } }
+  };
+  var methods = {
+    play: function () { if (sync(this)) control(this, 'play'); else Animation.prototype.play.call(this); },
+    pause: function () { if (sync(this)) control(this, 'pause'); else Animation.prototype.pause.call(this); },
+    cancel: function () {
+      if (!sync(this)) { Animation.prototype.cancel.call(this); return; }
+      control(this, 'cancel');
+    },
+    finish: function () {
+      var s = sync(this);
+      if (!s) { Animation.prototype.finish.call(this); return; }
+      if (s[1] === 0 || (s[1] > 0 && this._effectEnd() === Infinity)) throw new (g.DOMException || Error)('Cannot finish Animation with an infinite target effect end.', 'InvalidStateError');
+      control(this, 'finish');
+    },
+    reverse: function () {
+      var s = sync(this);
+      if (!s) { Animation.prototype.reverse.call(this); return; }
+      if (s[1] > 0 && s[0] <= 0 && this._effectEnd() === Infinity) throw new (g.DOMException || Error)('Cannot play reversed Animation with infinite target effect end.', 'InvalidStateError');
+      this._rate = -s[1];
+      native('rate', this._native, -s[1]);
+      control(this, 'play');
+    },
+    updatePlaybackRate: function (r) { if (sync(this)) this.playbackRate = r; else Animation.prototype.updatePlaybackRate.call(this, r); },
+    addEventListener: function (type, fn) { Animation.prototype.addEventListener.call(this, type, fn); watch(this); },
+    // (its styles are the engine's)
+    _update: function (synchronous) { if (!this._native) Animation.prototype._update.call(this, synchronous); }
+  };
+  [CSSAnimation, CSSTransition].forEach(function (C) {
+    Object.setPrototypeOf(C, Animation);
+    C.prototype = Object.create(Animation.prototype, { constructor: { value: C, writable: true, configurable: true } });
+    for (var k in overrides) Object.defineProperty(C.prototype, k, { get: overrides[k].get, set: overrides[k].set, configurable: true });
+    for (var m in methods) Object.defineProperty(C.prototype, m, { value: methods[m], writable: true, configurable: true });
+    ['onfinish', 'oncancel'].forEach(function (name) {
+      Object.defineProperty(C.prototype, name, {
+        get: function () { return this['_' + name] || null; },
+        set: function (fn) { this['_' + name] = fn; if (typeof fn === 'function') watch(this); }, configurable: true
+      });
+    });
+  });
+  // Those with an effect on `root`, in composite order; the ones scripts
+  // have hear first of what the style change this makes ends
+  function cssAnimations(root, subtree) {
+    if (!native) return [];
+    var list = native('list', root, subtree);
+    known.forEach(sync);
+    return list.map(fromNative);
   }
 
   // ---------------------------------------------------------------- install
   E.animate = function animate(keyframes, options) {
     var effect = new KeyframeEffect(this, keyframes, options);
-    var a = new Animation(effect, docTimeline);
+    var timeline = options && typeof options === 'object' && options.timeline !== undefined ? options.timeline : docTimeline;
+    var a = new Animation(effect, timeline);
     if (options && typeof options === 'object' && options.id !== undefined) a.id = String(options.id);
     a.play();
     return a;
@@ -677,22 +1209,24 @@ const char* webAnimationsScript() {
   }
   E.getAnimations = function getAnimations(options) {
     var el = this, sub = options && options.subtree;
-    return all.filter(function (a) {
+    return cssAnimations(el, !!sub).concat(all.filter(function (a) {
       var t = a._effect && a._effect._target;
       return relevant(a) && t && (t === el || (sub && el.contains && el.contains(t)));
-    });
+    }));
   };
   // On Document.prototype: the page's document object can be made after this
   // script runs (a navigation keeps the realm)
   var D = typeof Document !== 'undefined' && Document.prototype ? Document.prototype
         : (typeof document !== 'undefined' ? document : null);
   if (D) {
-    D.getAnimations = function getAnimations() { return all.filter(relevant); };
+    D.getAnimations = function getAnimations() { return cssAnimations(this, true).concat(all.filter(relevant)); };
     try { Object.defineProperty(D, 'timeline', { get: function () { return docTimeline; }, configurable: true }); }
     catch (x) { D.timeline = docTimeline; }
   }
   var def = typeof __zepraDefineGlobal === 'function' ? __zepraDefineGlobal : function (n, v) { g[n] = v; };
   def('Animation', Animation);
+  def('CSSAnimation', CSSAnimation);
+  def('CSSTransition', CSSTransition);
   def('AnimationEffect', AnimationEffect);
   def('KeyframeEffect', KeyframeEffect);
   def('AnimationTimeline', AnimationTimeline);

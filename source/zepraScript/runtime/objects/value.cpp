@@ -14,6 +14,7 @@
 #include "runtime/execution/vm.hpp"
 #include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/execution/js_error.hpp"
+#include <algorithm>
 #include <sstream>
 #include <cmath>
 #include <limits>
@@ -82,6 +83,8 @@ bool Value::toBoolean() const {
 }
 
 double Value::toNumber() const {
+    // ToNumber (ECMA-262 7.1.4): a Symbol has no numeric value
+    if (isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a number");
     switch (type()) {
         case ValueType::Undefined:
             return std::nan("");
@@ -384,7 +387,13 @@ Value Value::power(const Value& left, const Value& right) {
             throw JSError("RangeError", "Maximum BigInt size exceeded");
         return makeBigInt(base.pow(exponent));
     }
-    return Value::number(std::pow(left.toNumber(), right.toNumber()));
+    // Number::exponentiate (6.1.6.1.3) differs from C's pow: a NaN exponent
+    // gives NaN (also for base 1), and so does (+-1) ** (+-Infinity)
+    const double base = left.toNumber();
+    const double exponent = right.toNumber();
+    if (std::isnan(exponent)) return Value::number(std::nan(""));
+    if (std::isinf(exponent) && std::fabs(base) == 1.0) return Value::number(std::nan(""));
+    return Value::number(std::pow(base, exponent));
 }
 
 namespace {
@@ -458,13 +467,34 @@ Value Value::logicalNot(const Value& val) {
     return Value::boolean(!val.toBoolean());
 }
 
+// In UTF-16 code unit order (ECMA-262 7.2.12). The text is WTF-8, whose byte
+// order is code point order: they differ only where a character past U+FFFF
+// (lead byte F0, code units D800-DFFF) meets one from U+E000 to U+FFFF (EE, EF)
+// or a lone surrogate (ED)
+static int compareStrings(const String& left, const String& right) {
+    const std::string& a = left.value();
+    const std::string& b = right.value();
+    const int order = a.compare(b);
+    if (order == 0 || left.isAscii() || right.isAscii()) return order;
+    const size_t common = std::min(a.size(), b.size());
+    for (size_t i = 0; i < common; i++) {
+        const auto x = static_cast<unsigned char>(a[i]), y = static_cast<unsigned char>(b[i]);
+        if (x == y) continue;
+        if ((x >= 0xF0) == (y >= 0xF0)) return order;
+        const unsigned char other = std::min(x, y);
+        if (other >= 0xEE) return -order;
+        return other == 0xED ? left.utf16().compare(right.utf16()) : order;
+    }
+    return order;
+}
+
 Value Value::lessThan(const Value& left, const Value& right) {
     if (left.isBigInt() || right.isBigInt()) {
         int c = compareWithBigInt(left, right);
         return Value::boolean(c != 2 && c < 0);
     }
     if (left.isString() && right.isString()) {
-        return Value::boolean(left.asString()->value() < right.asString()->value());
+        return Value::boolean(compareStrings(*left.asString(), *right.asString()) < 0);
     }
     return Value::boolean(left.toNumber() < right.toNumber());
 }
@@ -475,7 +505,7 @@ Value Value::lessEqual(const Value& left, const Value& right) {
         return Value::boolean(c != 2 && c <= 0);
     }
     if (left.isString() && right.isString()) {
-        return Value::boolean(left.asString()->value() <= right.asString()->value());
+        return Value::boolean(compareStrings(*left.asString(), *right.asString()) <= 0);
     }
     return Value::boolean(left.toNumber() <= right.toNumber());
 }
@@ -486,7 +516,7 @@ Value Value::greaterThan(const Value& left, const Value& right) {
         return Value::boolean(c != 2 && c > 0);
     }
     if (left.isString() && right.isString()) {
-        return Value::boolean(left.asString()->value() > right.asString()->value());
+        return Value::boolean(compareStrings(*left.asString(), *right.asString()) > 0);
     }
     return Value::boolean(left.toNumber() > right.toNumber());
 }
@@ -497,7 +527,7 @@ Value Value::greaterEqual(const Value& left, const Value& right) {
         return Value::boolean(c != 2 && c >= 0);
     }
     if (left.isString() && right.isString()) {
-        return Value::boolean(left.asString()->value() >= right.asString()->value());
+        return Value::boolean(compareStrings(*left.asString(), *right.asString()) >= 0);
     }
     return Value::boolean(left.toNumber() >= right.toNumber());
 }

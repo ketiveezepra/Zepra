@@ -395,8 +395,13 @@ static std::string timeOfDay(std::time_t t) {
 
 static bool g_sessionHistoryNavigation = false;   // onNavigate is going back or forward
 
-static bool canGoBack() { Tab* t = activeTab(); return t && !t->backStack.empty(); }
-static bool canGoForward() { Tab* t = activeTab(); return t && !t->forwardStack.empty(); }
+/// A step to an entry the shown page made itself (history.pushState, a
+/// fragment): the document stays and the page is told with popstate, as a
+/// single-page app expects of Back and Forward
+static bool pageCanTraverse(int delta) { return g_scriptContext && g_scriptContext->canTraverseHistory(delta); }
+
+static bool canGoBack() { Tab* t = activeTab(); return t && (!t->backStack.empty() || pageCanTraverse(-1)); }
+static bool canGoForward() { Tab* t = activeTab(); return t && (!t->forwardStack.empty() || pageCanTraverse(1)); }
 
 /// The page a tab shows now, as a Back/Forward entry
 static ZepraBrowser::UserData::SessionPage currentHistoryPage(const Tab& tab) {
@@ -417,7 +422,13 @@ static void goToHistoryPage(Tab& t, const ZepraBrowser::UserData::SessionPage& p
 
 static void goBack() {
     Tab* t = activeTab();
-    if (!t || t->backStack.empty()) return;
+    if (!t) return;
+    if (pageCanTraverse(-1)) {
+        if (afterPausedScript(t->id, [] { goBack(); })) return;
+        g_scriptContext->traverseHistory(-1);
+        return;
+    }
+    if (t->backStack.empty()) return;
     if (afterPausedScript(t->id, [] { goBack(); })) return;
     if (!confirmLeavingPage() || !(t = activeTab()) || t->backStack.empty()) return;   // RELEASE-HOOK WP5
     ZepraBrowser::UserData::SessionPage page = std::move(t->backStack.back());
@@ -428,7 +439,13 @@ static void goBack() {
 
 static void goForward() {
     Tab* t = activeTab();
-    if (!t || t->forwardStack.empty()) return;
+    if (!t) return;
+    if (pageCanTraverse(1)) {
+        if (afterPausedScript(t->id, [] { goForward(); })) return;
+        g_scriptContext->traverseHistory(1);
+        return;
+    }
+    if (t->forwardStack.empty()) return;
     if (afterPausedScript(t->id, [] { goForward(); })) return;
     if (!confirmLeavingPage() || !(t = activeTab()) || t->forwardStack.empty()) return;   // RELEASE-HOOK WP5
     ZepraBrowser::UserData::SessionPage page = std::move(t->forwardStack.back());

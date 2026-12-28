@@ -437,6 +437,7 @@ bool ScriptContext::advanceParsing(std::chrono::steady_clock::time_point deadlin
         // script-inserted scripts that already arrived. The window's load
         // event waits for the rest (runReadyScripts runs them as they come).
         parsePhase_ = ParsePhase::Done;
+        if (domBindings_) domBindings_->pageParsed();
         fireDOMContentLoaded();
         runReadyScripts();
         fireLoadEvent();
@@ -600,7 +601,7 @@ void ScriptContext::runReadyScripts() {
         runTask([&] { executeScriptElement(*next); }, "script");
     }
     runningReadyScripts_ = false;
-    if (loadEventDelayed_ && asyncScripts_.empty() && orderedScripts_.empty() && deferredScripts_.empty()) {
+    if (loadEventDelayed_ && imageLoads_.empty() && asyncScripts_.empty() && orderedScripts_.empty() && deferredScripts_.empty()) {
         loadEventDelayed_ = false;
         fireLoadEventNow();
     }
@@ -626,7 +627,15 @@ void ScriptContext::fireAnimationEvent(DOMElement* element, const std::string& t
 
 void ScriptContext::fireViewportScroll() {
     if (!vm_ || !domBindings_ || !document_) return;
+    viewportScrollEndPending_ = true;
     runTask([&] { domBindings_->fireEvent(document_, "scroll", true, false); }, "scroll listener");
+}
+
+void ScriptContext::viewportScrollSettled() {
+    if (!viewportScrollEndPending_ || scriptsHeld()) return;
+    viewportScrollEndPending_ = false;
+    if (!vm_ || !domBindings_ || !document_) return;
+    runTask([&] { domBindings_->fireEvent(document_, "scrollend", true, false); }, "scrollend listener");
 }
 
 size_t ScriptContext::pendingScriptCount() const {

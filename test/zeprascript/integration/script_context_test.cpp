@@ -293,6 +293,42 @@ TEST_F(ScriptContextTest, MicrotaskErrorReportedAndDrainContinues) {
     EXPECT_NE(errors[0].find("first"), std::string::npos);
 }
 
+TEST_F(ScriptContextTest, TimersRunInTheOrderTheyExpire) {
+    // HTML 8.6: of the timers that are due, the one that expires first runs
+    // first, whatever the order they were set in; equal ones in set order.
+    // The loop waits until all of them are due, so one processTimers() call
+    // sees them together.
+    ctx_->evaluate(
+        "setTimeout(function () { console.log('late'); }, 12);"
+        "setTimeout(function () { console.log('zero-a'); }, 0);"
+        "setTimeout(function () { console.log('early'); }, 6);"
+        "setTimeout(function () { console.log('zero-b'); }, 0);"
+        "setTimeout(function () { console.log('negative'); }, -50);"
+        "var t0 = Date.now(); while (Date.now() - t0 < 30) {}",
+        "<test>");
+    ctx_->processTimers();
+    EXPECT_EQ(messages(consoleLogs_, "log"),
+              (std::vector<std::string>{"zero-a", "zero-b", "negative", "early", "late"}));
+}
+
+TEST_F(ScriptContextTest, AScriptStoppedByItsTimeLimitLeavesThePageAlive) {
+    // The endless loop is stopped after the page's 3 s limit. That ends this
+    // one script: the promise jobs it had queued run, and so do the timers
+    // and scripts after it.
+    auto result = ctx_->evaluate(
+        "Promise.resolve().then(function () { console.log('job of the stopped script'); });"
+        "setTimeout(function () { console.log('timer'); Promise.resolve().then(function () { console.log('its job'); }); }, 0);"
+        "for (;;) {}", "<test>");
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(messages(consoleLogs_, "log"), (std::vector<std::string>{"job of the stopped script"}));
+    ctx_->processTimers();
+    EXPECT_EQ(messages(consoleLogs_, "log"),
+              (std::vector<std::string>{"job of the stopped script", "timer", "its job"}));
+    auto after = ctx_->evaluate("Promise.resolve().then(function () { console.log('next script'); }); 1 + 1", "<test>");
+    EXPECT_TRUE(after.success) << after.error;
+    EXPECT_EQ(messages(consoleLogs_, "log").back(), "next script");
+}
+
 TEST_F(ScriptContextTest, RunawayMicrotaskLoopStopped) {
     // An endless chain of short microtasks (each far below the run loop's
     // own check interval) is stopped by the 10 s limit, and its queued work

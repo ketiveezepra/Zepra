@@ -48,6 +48,21 @@ bool containsVarFunction(const std::string& value);
  */
 bool substituteVarFunctions(const std::string& value, const CustomPropertyMap& vars, std::string& out);
 
+/// True when the value has an env() reference (case-insensitive)
+bool containsEnvFunction(const std::string& value);
+
+/**
+ * Replaces every env() in `value` (CSS Environment Variables 1 §3) with the
+ * environment variable's value or, when the user agent does not define it,
+ * with its fallback (itself substituted). The safe area insets and the
+ * virtual keyboard insets are defined and are 0px: a window on a desktop has
+ * no notch and no on-screen keyboard. Every other name (titlebar-area-*,
+ * viewport-segment-*, unknown ones) is undefined. Returns false when an
+ * undefined variable has no fallback or the value is malformed: the
+ * declaration is then invalid at computed-value time.
+ */
+bool substituteEnvFunctions(const std::string& value, std::string& out);
+
 /**
  * Builds an element's custom properties: starts from the inherited map and
  * applies the element's winning declarations (raw text, in any order) which

@@ -211,8 +211,69 @@ enum class Opcode : uint8 {
     OP_GET_UPVALUE_CHECKED,   // u16 slot
     OP_SET_UPVALUE_CHECKED,   // u16 slot
 
+    // GlobalDeclarationInstantiation / EvalDeclarationInstantiation of a
+    // script or of eval code (ECMA-262 16.1.7, 19.2.1.3). The checks of every
+    // name come first, so a script that may not run declares nothing
+    OP_CHECK_GLOBAL_VAR,            // u16 name: SyntaxError over a let/const/class, TypeError when it cannot be made
+    OP_CHECK_GLOBAL_FUNCTION,       // u16 name: the same for a top-level function declaration
+    OP_CHECK_GLOBAL_LEXICAL,        // u16 name: SyntaxError when a script's let/const/class name is taken (a
+                                    // let/const/class, a var, or a property that cannot be removed)
+    OP_DECLARE_GLOBAL_FUNCTION,     // u16 name: [fn] -> []; CreateGlobalFunctionBinding
+    // Annex B.3.3: a function declared in a block of sloppy code is also a var
+    OP_DECLARE_GLOBAL_BLOCK_FUNCTION,  // u16 name: the var, undefined, unless a let/const/class has the name
+    OP_SET_GLOBAL_BLOCK_FUNCTION,      // u16 name: [fn] -> []; the var takes the block's function, if it was made
+
+    OP_REQUIRE_OBJECT,        // [x] -> [x]: a TypeError when x is undefined or null (RequireObjectCoercible)
+    // with (object) body: the object is kept in a hidden local, and each name
+    // used in the body asks it first
+    OP_TO_OBJECT,             // [x] -> [ToObject(x)]: a TypeError when x is undefined or null
+    OP_WITH_HAS,              // u16 name: [object] -> [object, bool]: the object has the name as a
+                              // property and its @@unscopables does not hide it (ECMA-262 9.1.1.2.1)
+    OP_THROW_UNINITIALIZED,   // u16 name: ReferenceError, a parameter read by the default of an earlier one
+    // A derived class's constructor: `this` is bound when super() returns
+    // (ECMA-262 9.1.1.3.1 BindThisValue, 9.1.1.3.4 GetThisBinding). A hidden
+    // local of the constructor says whether it has.
+    OP_CHECK_THIS,            // u8 mode: [called] -> []; mode 0: a ReferenceError unless super() returned,
+                              // mode 1: a ReferenceError when it returned before (a second super())
+    OP_DERIVED_RETURN,        // [value, called] -> [value]: an object passes; undefined needs super() to
+                              // have returned (ReferenceError); anything else is a TypeError (10.2.2 [[Construct]])
+
+    // Sloppy code's `this` (OrdinaryCallBindThis, ECMA-262 10.2.1.2): undefined
+    // and null are the global object, another primitive is its wrapper object
+    OP_SLOPPY_THIS,           // [x] -> [x']; the compiler stores x' back, so the wrapper is made once
+    // A parameter of a sloppy function with a simple parameter list: its
+    // mapped arguments object (10.4.4) follows the assignment
+    OP_SET_PARAMETER,         // u16 slot: as OP_SET_LOCAL, and arguments[slot - 1] takes the value
+    // eval(...) written as a call of the name `eval` (13.3.6.1): a direct eval
+    // when the callee is %eval%, else an ordinary call
+    OP_DIRECT_EVAL,           // u16 scope, u8 argc: [callee, args...] -> [result]; `scope` is the constant
+                              // describing the variables in scope at the call; argc 255: one array of arguments
+    OP_NEW_SCOPE_OBJECT,      // [] -> [object without prototype]: holds the vars a direct eval adds to a function
+
+    OP_TO_STRING,             // [x] -> [ToString(x)]: a template literal's substitution (toString
+                              // before valueOf; a TypeError for a Symbol)
+    OP_THROW_CONST_ASSIGN,    // u16 name: throws the TypeError of an assignment to a const
+
+    OP_WITH_RECEIVER,         // [object] -> [this]: of a function found by OP_WITH_HAS; undefined for a
+                              // scope object of OP_NEW_SCOPE_OBJECT, else the with object
+    OP_PROPERTY_KEY,          // [x] -> [ToPropertyKey(x)]: a string, number or symbol
+    OP_DUP2_REFERENCE,        // [base, x] -> [base, key, base, key]: obj[x] that is read, then written: x becomes
+                              // a key once; a TypeError first when base is undefined or null
+    OP_SUPER_ELEMENT,         // u8 keep: [this, base, key] -> [value], or [this, base, key, value] when kept
+    OP_SUPER_UPDATE,          // u8 SuperUpdateFlags: [this, base, key] -> [result]: super[key]++ and the like
+    OP_SET_FUNCTION_NAME,     // [key, fn] -> [key, fn]: an anonymous function takes its computed key as its name
+    OP_SET_STATIC_HOME,       // [class, fn] -> [class, fn]: super in fn means the class's parent
+    OP_THROW_REFERENCE,       // u16 message: throws a ReferenceError
+    OP_DELETE_GLOBAL,         // u16 name: [] -> [bool]: delete of a name that no function around declares
+
     // End marker
     OP_END
+};
+
+/// OP_SUPER_UPDATE flags
+enum SuperUpdateFlags : uint8_t {
+    SUPER_DECREMENT = 1,   // --, else ++
+    SUPER_PREFIX = 2,      // the result is the new value, else the old one
 };
 
 /// OP_DEFINE_MEMBER flags

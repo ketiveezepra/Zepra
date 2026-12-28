@@ -11,10 +11,15 @@
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 
+namespace Zepra::Bytecode {
+struct Upvalue;
+}
+
 namespace Zepra::Runtime {
 
 // Forward declarations
 class Context;
+class Function;
 class VM;
 
 /**
@@ -72,7 +77,14 @@ public:
     Value infinity() const { return Value::number(std::numeric_limits<double>::infinity()); }
     
     // Compiles and runs source text in the global scope (Function, eval)
-    static Value evaluateSourceText(const std::string& source, const char* what, const std::string& name);
+    /// `evalCode`: the source is eval code (its let/const/class names are its
+    /// own, what it declares globally can be deleted), not a script
+    static Value evaluateSourceText(const std::string& source, const char* what, const std::string& name,
+                                    bool evalCode = false);
+    /// The code of a direct eval, as a function over the variables around the
+    /// call that `captures` lists; throws its SyntaxErrors
+    static Function* compileDirectEval(const std::string& source, const std::string& scope,
+                                       std::vector<Zepra::Bytecode::Upvalue>& captures);
 
 private:
     /// Makes every member of the standard library non-enumerable

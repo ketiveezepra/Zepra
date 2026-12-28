@@ -388,7 +388,9 @@ const char* webApiScripts() {
         var isSpecial = special.hasOwnProperty(u.protocol);
         if (isSpecial) rest = rest.replace(/\\/g, '/');
         if (rest.slice(0, 2) === '//' || (isSpecial && u.protocol !== 'file:')) {
-          rest = rest.replace(/^\/*/, '');
+          // Only a web scheme takes more slashes than two (URL Standard 4.4):
+          // file:///tmp has an empty host
+          rest = isSpecial && u.protocol !== 'file:' ? rest.replace(/^\/*/, '') : rest.slice(2);
           var end = rest.search(/[\/?#]/);
           var authority = end < 0 ? rest : rest.slice(0, end);
           rest = end < 0 ? '' : rest.slice(end);
@@ -405,6 +407,7 @@ const char* webApiScripts() {
             authority = authority.slice(0, authority.length - portAt[0].length);
           }
           u.hostname = isSpecial ? authority.toLowerCase() : authority;
+          if (u.protocol === 'file:' && u.hostname === 'localhost') u.hostname = '';
           if (isSpecial && !u.hostname && u.protocol !== 'file:') return null;
           if (u.port !== '' && special[u.protocol] === Number(u.port)) u.port = '';
           if (u.port !== '') u.port = String(Number(u.port));
