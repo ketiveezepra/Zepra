@@ -54,6 +54,8 @@ public:
     /// The page that is painted, when it changed since beginFrame (a load that
     /// finished in this frame): forgets the players of the one before
     void setPage(Zepra::WebCore::MediaRegistry* registry);
+    /// The pages in frames of that page: their players work like its own
+    void setFramePages(std::vector<Zepra::WebCore::MediaRegistry*> registries);
     /// A page is about to be freed: nothing of it is touched again, its
     /// picture-in-picture included
     void forgetPage(const Zepra::WebCore::MediaRegistry* registry);
@@ -69,6 +71,10 @@ public:
     /// Keys for the player under the mouse or in the overlay; true when used.
     /// `key` is a DOM key name ("ArrowLeft", " ", "f", "Escape", ...)
     bool key(const std::string& key, bool ctrlOrMeta);
+
+    /// The page of the player a press at a point, or a key, is for; null: none
+    Zepra::WebCore::MediaRegistry* pageAt(float x, float y) const;
+    Zepra::WebCore::MediaRegistry* pageOfKeys() const;
 
     /// The seek or volume bar is held: it keeps the pointer wherever it goes
     bool dragging() const { return drag_ != Part::None; }
@@ -177,7 +183,11 @@ private:
     void closePipAt(size_t i, PipClose how);
     bool controlsVisible(Zepra::WebCore::DOMElement* el, nxmedia::MediaElement& m) const;
 
+    /// Which of the pages in front has the element; null: none
+    Zepra::WebCore::MediaRegistry* pageOf(const Zepra::WebCore::DOMElement* el) const;
+
     Zepra::WebCore::MediaRegistry* registry_ = nullptr;
+    std::vector<Zepra::WebCore::MediaRegistry*> framePages_;
     double now_ = 0;
     std::vector<Hit> hits_, building_;
     std::vector<UiState> ui_;

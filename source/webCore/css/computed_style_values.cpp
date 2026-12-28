@@ -499,7 +499,7 @@ void addRest(const CSSComputedStyle& s, Add& add) {
         {"scroll-margin-left", "0px"}, {"scroll-padding-top", "auto"}, {"scroll-padding-right", "auto"},
         {"scroll-padding-bottom", "auto"}, {"scroll-padding-left", "auto"}, {"scroll-snap-align", "none"},
         {"scroll-snap-stop", "normal"}, {"scroll-snap-type", "none"}, {"scrollbar-gutter", "auto"},
-        {"scrollbar-width", "auto"}, {"text-align-last", "auto"}, {"text-rendering", "auto"},
+        {"text-align-last", "auto"}, {"text-rendering", "auto"},
         {"text-wrap-style", "auto"}, {"touch-action", "auto"},
         {"transition-behavior", "normal"}, {"unicode-bidi", "normal"}, {"writing-mode", "horizontal-tb"},
         {"zoom", "1"},
@@ -712,6 +712,7 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     if (everything || !s.content.empty()) add("content", s.content.empty() ? "normal" : contentStr(s.content));
     add("cursor", s.cursor);
     add("pointer-events", s.pointerEvents);
+    if (everything || s.scrollbarWidth != "auto") add("scrollbar-width", s.scrollbarWidth);
     // fill: black unless declared; currentcolor is the element's color
     if (s.fill.empty()) {
         add("fill", "rgb(0, 0, 0)");

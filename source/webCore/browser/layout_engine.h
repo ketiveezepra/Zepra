@@ -22,7 +22,7 @@
 #include <memory>
 #include <cstdint>
 
-namespace Zepra::WebCore { class DOMElement; class DOMNode; struct GridTracks; }
+namespace Zepra::WebCore { class DOMDocument; class DOMElement; class DOMNode; struct GridTracks; }
 namespace Zepra::Fonts { struct FontAxes; }
 
 namespace ZepraBrowser {
@@ -520,6 +520,9 @@ struct LayoutBox {
     // An SVG with a viewBox but no size of its own: the natural size is only
     // a ratio, and an auto width fills the containing block (CSS 2.1 §10.3.2)
     bool naturalRatioOnly = false;
+    /// <iframe>: a natural width and height (300 by 150), but no ratio: one
+    /// that CSS sets does not change the other
+    bool noNaturalRatio = false;
     // <canvas>: sized like an image (natural size = its width/height
     // attributes); the bitmap is painted by the gfx_canvas callback
     bool isCanvas = false;
@@ -599,7 +602,9 @@ public:
     /// Forgets elements that are no longer scroll containers in `root`'s
     /// tree (removed, or restyled), so a freed element's address is not
     /// reused with an old position
-    void prune(const LayoutBox& root);
+    /// (`document` is whose tree that is: other documents' elements keep
+    /// their positions; null: every element not in the tree is forgotten)
+    void prune(const LayoutBox& root, const Zepra::WebCore::DOMDocument* document = nullptr);
     /// The elements whose scroll position changed since the last call, each
     /// once, in order (they get a `scroll` event, CSSOM View §13.1)
     std::vector<const Zepra::WebCore::DOMElement*> takeScrolled();
@@ -944,6 +949,57 @@ float inlineSpacing(const LayoutBox& before, const LayoutBox& after);
  */
 void paintBox(const LayoutBox& box, float offsetX, float offsetY, 
               float viewportHeight, float scrollY);
+
+/**
+ * @brief What of the layout and paint state belongs to a page: its viewport,
+ * the base of its root's percentages, and the text field with focus with how
+ * far that is scrolled. The page of a frame has one of its own; swap()
+ * exchanges it with the current page's.
+ */
+class PageLayoutState {
+public:
+    PageLayoutState();
+    ~PageLayoutState();
+    PageLayoutState(const PageLayoutState&) = delete;
+    PageLayoutState& operator=(const PageLayoutState&) = delete;
+    void swap();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+/**
+ * @brief While one lives, layout, painting and hit tests start afresh, for
+ * another page than the one they may be in the middle of (the page of a
+ * frame inside its parent's paint, or a page a script of another one asked
+ * about). The state of what goes on around it comes back when it ends.
+ */
+class NestedLayout {
+public:
+    NestedLayout();
+    ~NestedLayout();
+    NestedLayout(const NestedLayout&) = delete;
+    NestedLayout& operator=(const NestedLayout&) = delete;
+
+    /// Paints the page `root` into the rectangle (x, y, w, h) of the page
+    /// that was being painted: through that one's transforms, inside its
+    /// clip, with the opacity around the box. The page is scrolled by
+    /// (scrollX, scrollY); its viewport is the rectangle.
+    void paintPage(const LayoutBox& root, float x, float y, float w, float h, float scrollX, float scrollY);
+    /// `draw` with the same clip and transforms, for what lies under or over
+    /// that page (its canvas, its scroll bars)
+    void paintInside(float x, float y, float w, float h, const std::function<void()>& draw);
+    /// The transforms in force around, as an Affine: from the coordinates
+    /// the page is painted at to the screen
+    void transformAround(float matrix[9]) const;
+    /// The opacity of the boxes around, which paintPage() applies itself
+    float opacityAround() const;
+
+private:
+    struct Around;
+    std::unique_ptr<Around> around_;
+};
 
 /// A transformed box paints between push (the matrix its content is drawn
 /// through, as CSS matrix(a, b, c, d, e, f), on top of the ones already

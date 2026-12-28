@@ -90,6 +90,7 @@ struct RegisteredFont {
     int           weightMin = 0;  ///< @font-face weight range (web fonts only)
     int           weightMax = 0;
     float         stretchMin = 100, stretchMax = 100;  ///< its width range, percent
+    uint64_t      page = 0;       ///< whose @font-face rule it came from (setWebFontPage)
     bool isWebFont() const { return weightMin > 0; }
 };
 
@@ -218,8 +219,18 @@ public:
      */
     bool registerWebFont(const WebFontFaceInfo& info, std::vector<uint8_t> data, const std::string& path = "");
 
-    /// Forget every web font (on navigation). Bumps webFontGeneration().
-    void clearWebFonts();
+    /// Forget the current page's web fonts (on navigation). Bumps webFontGeneration().
+    void clearWebFonts() { clearWebFonts(webFontPage_.load()); }
+    void clearWebFonts(uint64_t page);
+
+    /// The page whose web fonts are registered, cleared and matched from now
+    /// on: 0 for the page of the tab, a frame's id for the page in a frame.
+    /// Returns the one before. A page never sees another one's web fonts.
+    uint64_t setWebFontPage(uint64_t page) { return webFontPage_.exchange(page); }
+    /// The current page, or 0 when no page has web fonts and for a tab's
+    /// page: what else than its family list, weight, style and size tells
+    /// one matched font from another
+    uint64_t webFontSet() const;
 
     /// Changes whenever the set of web fonts does; renderers that cache
     /// fonts by family drop their caches when it moves
@@ -337,9 +348,10 @@ private:
     // All registered fonts
     std::deque<RegisteredFont> registry_;  // a deque: match() hands out stable pointers
 
-    // @font-face fonts of the current page, in registration order
+    // @font-face fonts of the open pages, in registration order
     std::deque<RegisteredFont> webFonts_;
     std::atomic<uint64_t> webFontGeneration_{0};
+    std::atomic<uint64_t> webFontPage_{0};
 
     // Generic family map (e.g., "sans-serif" -> "DejaVu Sans")
     std::unordered_map<std::string, std::string> genericFamilies_;

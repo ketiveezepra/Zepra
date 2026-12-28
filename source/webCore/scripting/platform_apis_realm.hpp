@@ -29,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace Zepra::WebCore {
 
@@ -78,8 +79,12 @@ const char* platformApisScript();
 
 /// StructuredSerialize in `vm`'s realm (worker_bindings.cpp). Throws a
 /// "DataCloneError" DOMException there, its message starting with `what`.
-ClonedMessage serializeForRealms(Zepra::Runtime::VM* vm, const Zepra::Runtime::Value& value, const std::string& what);
+/// The objects of `transferred` are not copied: `received` has what takes
+/// their places in the other realm, in the same order.
+ClonedMessage serializeForRealms(Zepra::Runtime::VM* vm, const Zepra::Runtime::Value& value, const std::string& what,
+                                 const std::vector<Zepra::Runtime::Object*>& transferred = {});
 /// StructuredDeserialize into `vm`'s realm; throws when a value cannot be made there
-Zepra::Runtime::Value deserializeInRealm(Zepra::Runtime::VM* vm, const ClonedMessage& message);
+Zepra::Runtime::Value deserializeInRealm(Zepra::Runtime::VM* vm, const ClonedMessage& message,
+                                         const std::vector<Zepra::Runtime::Value>& received = {});
 
 } // namespace Zepra::WebCore

@@ -229,6 +229,7 @@ bool isFocusable(const DOMElement* element) {
         return !isDisabledControl(element) && !(tag == "input" && inputType(element) == "hidden");
     }
     if ((tag == "a" || tag == "area") && element->hasAttribute("href")) return true;
+    if (tag == "iframe" || tag == "frame") return true;   // (the page in it takes the focus)
     if (element->hasAttribute("tabindex")) return true;
     if (element->hasAttribute("contenteditable")) return lower(element->getAttribute("contenteditable")) != "false";
     return false;

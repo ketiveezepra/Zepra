@@ -26,9 +26,10 @@ namespace ZepraBrowser {
 struct LayoutBox;
 
 /// Updates the media environment; when a query of the page now matches
-/// differently the DOM version is bumped and the next frame restyles
+/// differently the DOM version is bumped and the next frame restyles.
+/// `scripting`: the page's scripts run (not in a frame sandboxed without allow-scripts)
 void updatePageMediaEnvironment(double viewportWidth, double viewportHeight, double devicePixelRatio,
-                                double screenWidth, double screenHeight);
+                                double screenWidth, double screenHeight, bool scripting = true);
 
 /// After a layout: reports the page's size containers (container-type size
 /// or inline-size) and their content boxes to container queries. When their

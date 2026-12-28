@@ -339,7 +339,7 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
                     float w, h;
                     imageSize(child, innerWidth, w, h);
                     // A flexed image keeps its ratio when its height is auto
-                    if (!definite(child.cssHeight) && child.naturalWidth > 0 && child.naturalHeight > 0 &&
+                    if (!definite(child.cssHeight) && !child.noNaturalRatio && child.naturalWidth > 0 && child.naturalHeight > 0 &&
                         std::fabs(w - it.main) > 0.5f)
                         h = (it.main - edgesH(child)) * child.naturalHeight / child.naturalWidth + edgesV(child);
                     child.width = it.main;

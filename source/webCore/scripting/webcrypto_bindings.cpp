@@ -756,7 +756,7 @@ void installWebCrypto(ScriptContext& page) {
     VM* vm = page.vm();
     if (!vm) return;
     ScriptContext* owner = &page;
-    installNatives(vm, [owner] { return isSecureContextUrl(owner->pageUrl()); });
+    installNatives(vm, [owner] { return isSecureContextUrl(owner->originUrl()); });
     ScriptResult result = page.evaluate(webCryptoScript(), "<zepra-webcrypto>");
     if (!result.success) std::cerr << "[WebCrypto] page bindings failed to install: " << result.error << std::endl;
     // The script holds the natives now; page script has no name for them
@@ -765,7 +765,7 @@ void installWebCrypto(ScriptContext& page) {
 
 void installWorkerWebCrypto(Zepra::Runtime::VM* vm, const ScriptContext& page) {
     if (!vm) return;
-    const bool secure = isSecureContextUrl(page.pageUrl());
+    const bool secure = isSecureContextUrl(page.originUrl());
     installNatives(vm, [secure] { return secure; });
 }
 

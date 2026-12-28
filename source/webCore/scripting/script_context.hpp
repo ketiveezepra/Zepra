@@ -9,6 +9,7 @@
 #include "browser/event.hpp"
 #include "scripting/console_format.hpp"
 #include "scripting/dialog_history.hpp"
+#include "scripting/frame_host.hpp"
 #include "heap/heap.hpp"
 #include <string>
 #include <functional>
@@ -36,6 +37,11 @@ namespace Zepra::Debug { class Debugger; }
 namespace Zepra::WebCore {
 
 class HTMLDocumentParser;
+class FrameRealm;
+struct MessagingRealm;
+struct PortMessage;
+struct PortRef;
+struct WindowMessage;
 
 using ConsoleHandler = std::function<void(const std::string& level, const std::string& message)>;
 /// Receives every console entry with its structured values (see ConsoleMessage).
@@ -45,6 +51,9 @@ using ConsoleMessageHandler = std::function<void(const ConsoleMessage& message)>
 struct ScriptResult {
     bool success = false;
     std::string value;
+    /// The completion value is a string: what a javascript: URL gives then
+    /// is the HTML of the document that replaces the page (HTML 7.4.2.3.2)
+    bool returnedString = false;
     std::string error;
     int line = 0;
     int column = 0;
@@ -81,6 +90,8 @@ struct KeyResult {
 struct MouseUpResult {
     bool clicked = false;      ///< a click fired (press and release on the same element or inside one)
     bool canceled = false;     ///< a click listener called preventDefault(): links stay put
+    bool onLink = false;       ///< the click was in a link (which may have no text or box to hit)
+    std::string linkHref, linkTarget;
 };
 /// Receives a form submission no listener canceled (the browser navigates)
 using SubmitHandler = std::function<void(const FormSubmission& submission)>;
@@ -109,7 +120,9 @@ struct FetchRequest {
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
     bool xhr = false;                ///< XMLHttpRequest rather than fetch()
-    std::string initiator;           ///< the page's URL: whose request this is
+    /// Whose request this is: the page's URL, or one without an origin when
+    /// the page's is opaque. Origin, Referer and SameSite go by it.
+    std::string initiator;
     bool synchronous = false;        ///< a synchronous XHR: the main thread waits for it
     std::string mode = "cors";       ///< fetch() RequestMode: cors, no-cors, same-origin, navigate
     std::string credentials = "same-origin";   ///< omit, same-origin, include (XHR: withCredentials)
@@ -124,6 +137,13 @@ struct FetchRequest {
     std::shared_ptr<std::atomic<bool>> aborted;
     /// navigator.sendBeacon: the request is still sent when its page is gone
     bool keepalive = false;
+    /// The page's URL also when its origin is opaque: what the page may load
+    /// (mixed content, blocked schemes) goes by it. Empty: `initiator`.
+    std::string pageUrl;
+    /// EventSource: whose request it is for SameSite cookies, where the pages
+    /// around a frame make that another one (FrameHost::cookieInitiatorOf).
+    /// Empty: `initiator`.
+    std::string cookieInitiator;
 };
 
 /**
@@ -401,7 +421,57 @@ public:
     /// Keeps the page from running scripts, from inside a paused one too: it
     /// is ending with Debugger::terminate(), so nothing of it runs on after
     /// that, and what the console says about its end is dropped
-    void holdScripts(bool hold) { held_ = hold; }
+    void holdScripts(bool hold);
+
+    // ====== Frames (frame_bindings.hpp) ======
+
+    /// The page is `frame` of the browser's frame tree. Right after
+    /// construction, before page scripts run; every page of the browser gets
+    /// one, top frames too. Without it window.parent and top are the window,
+    /// and an <iframe>'s window is an emulation.
+    void setFrame(FrameHost* host, FrameId frame, const FrameSandbox& sandbox);
+    FrameId frameId() const;   ///< 0 without setFrame()
+    /// The window's load event waits while `loading` returns true
+    void setChildFramesLoading(std::function<bool()> loading);
+    /// Fires `load` at an <iframe> or <frame> of this page's document, whose
+    /// frame finished loading, then the window's load event if it waited for that
+    void fireFrameElementLoad(DOMElement* frameElement);
+    /// The frame is gone or shows another document now: timers, workers,
+    /// connections, observers and posted messages stop and no script of the
+    /// page runs any more. Objects of it that other frames hold stay valid.
+    /// Every handler set here is dropped, the browser's objects may go.
+    void frameDiscarded();
+    bool discarded() const { return discarded_; }
+    /// Another frame may hold objects of this page, or this page some of
+    /// another's: the context must live as long as the whole tab's page
+    bool sharedWithOtherFrames() const { return shared_; }
+    /// The sandbox forbids the page's scripts (no allow-scripts)
+    bool scriptingDisabled() const;
+    /// The URL the page has its origin from: its own, or for about:blank and
+    /// about:srcdoc in a frame that of the page that made the document.
+    /// Storage, cookies and what the page may load go by it.
+    const std::string& originUrl() const;
+    /// What addresses in the page resolve against: its URL, or for
+    /// about:blank and about:srcdoc in a frame the base URL of that page
+    const std::string& baseUrl() const;
+    /// The page's origin is like no other (sandboxed, data:): it has no
+    /// storage and no cookies
+    bool opaqueOrigin() const { return opaqueOrigin_; }
+    /// The frame that `target` (of a link, form or <base>) names for this
+    /// page: _self, _parent, _top or a name; 0: none, a new tab
+    FrameId frameNamed(const std::string& target) const;
+    /// The page's origin as messages give it; "null" for an opaque one
+    std::string originText() const;
+    /// The URL a request names as whose it is (FetchRequest::initiator): one
+    /// without an origin for a page whose origin is opaque
+    std::string initiatorUrl() const;
+    /// The URL its requests are judged by for SameSite cookies
+    std::string cookieInitiator() const;
+    /// document.referrer: the Referer the document's request was sent with,
+    /// empty for none. For about:srcdoc and about:blank in a frame, the URL of
+    /// the page that made it, as its referrer policy leaves it. Any time
+    /// before page scripts run.
+    void setReferrer(const std::string& referrer);
 
     /// The page's <canvas> bitmaps (for painting them)
     CanvasRegistry* canvases() { return canvasRegistry_.get(); }
@@ -522,6 +592,9 @@ public:
     /// Where submissions go once no listener canceled them (form.submit(),
     /// requestSubmit(), Enter, submit buttons)
     void setSubmitHandler(SubmitHandler handler);
+    /// A script clicked a link and no listener canceled that: the browser follows it
+    using LinkHandler = std::function<void(const std::string& href, const std::string& target, bool download)>;
+    void setLinkHandler(LinkHandler handler);
     /// Navigations scripts ask for through `location` and `history` (location_bindings.cpp)
     void setNavigationHandler(NavigationHandler handler) { navigationHandler_ = std::move(handler); }
     /// The URL `location` reports: the last setPageUrl, or a later fragment or
@@ -602,6 +675,68 @@ public:
     bool beforeUnloadWantsConfirm();
     
 private:
+    friend class FrameRealm;
+
+    // Frames and messages between windows (frame_bindings.cpp)
+    std::unique_ptr<FrameRealm> frames_;
+    std::function<bool()> childFramesLoading_;
+    std::string fallbackBase_;    // baseUrl() when it is not the page's URL
+    std::string originUrl_;       // originUrl() when it is not the page's URL
+    bool opaqueOrigin_ = false;
+    std::string referrer_;
+    bool discarded_ = false;
+    bool shared_ = false;
+    bool settingUp_ = false;      // the browser's own scripts run, sandboxed or not
+    int entries_ = 0;             // Entry objects on the stack
+    void noteShared() { shared_ = true; }
+    /// window.window, self and globalThis: the window as scripts get it
+    void setWindowReference(const char* name);
+    void updateOrigin();
+    bool loadEventBlocked() const;
+    void fireDelayedLoadEvent();
+    /// A document that is gone lets go of its connections, workers and media
+    void releaseServices();
+
+    /// The host works for this page: what is made meanwhile belongs to its
+    /// realm. With `here`, the browser has the page in place already.
+    class Entry {
+    public:
+        explicit Entry(ScriptContext& page, bool here = false);
+        ~Entry();
+        Entry(const Entry&) = delete;
+        Entry& operator=(const Entry&) = delete;
+    private:
+        struct Realm;
+        ScriptContext& page_;
+        ScriptContext* const previous_;
+        std::unique_ptr<Realm> realm_;
+    };
+    /// The page whose layout and styles the browser has in place, for the
+    /// script or task that runs; null outside
+    static thread_local ScriptContext* placed_;
+    bool isInPlace() const { return !frames_ || discarded_ || placed_ == this; }
+    /// Runs `work` with this page in place (FrameHost::runIn)
+    void inPlace(const std::function<void()>& work);
+
+    /// `location` was used by a script of another frame, whose navigation
+    /// goes to the browser; true when that settled it
+    bool navigateForCaller(const std::string& url, NavigationKind kind);
+    void navigateToFragment(const std::string& url, bool replace);
+
+    std::shared_ptr<MessagingRealm> messaging_;
+    void installMessaging(Zepra::Runtime::Object* windowObj);
+    void traceMessaging(Zepra::Runtime::Tracer& tracer) const;
+    void leavePipes();
+    /// Queues `task` with the page's posted messages
+    void postNativeTask(std::function<void()> task);
+    static void deliverToEnd(const PortRef& end, PortMessage message);
+    std::vector<Zepra::Runtime::Value> receive(const PortMessage& message);
+    PortMessage sendable(const Zepra::Runtime::Value& data, const Zepra::Runtime::Value& transfer, const std::string& what);
+    void detachBuffers(const std::vector<Zepra::Runtime::Object*>& buffers);
+    /// postMessage() of a window, called by a script of this page
+    void postMessageTo(const std::function<ScriptContext*()>& target, const std::vector<Zepra::Runtime::Value>& args);
+    void acceptWindowMessage(WindowMessage message);
+
     /// The viewport size the last `resize` event step saw (-1: none yet)
     double resizeWidth_ = -1, resizeHeight_ = -1;
     void setupGlobals();
@@ -733,6 +868,7 @@ private:
     std::function<const CSSComputedStyle*(DOMElement*)> computedStyleSource_;
     std::function<const CSSComputedStyle*(DOMElement*, const std::string&)> pseudoStyleSource_;
     SubmitHandler submitHandler_;
+    LinkHandler linkHandler_;
 
     // window.location and window.history (location_bindings.cpp)
     NavigationHandler navigationHandler_;
@@ -847,6 +983,7 @@ private:
     std::string storageOrigin_;
     std::unique_ptr<StorageArea> opaqueStorage_;
     std::shared_ptr<StorageArea> sessionStorage_;   // this page's sessionStorage
+    bool sessionShared_ = false;                    // ... is that of a frame around
     std::unique_ptr<CanvasRegistry> canvasRegistry_;
     std::unique_ptr<MediaRegistry> mediaRegistry_;
     /// A media resource through fetchHandler_ (defined in media_bindings.cpp)

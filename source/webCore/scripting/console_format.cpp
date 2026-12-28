@@ -18,6 +18,7 @@
 #include "runtime/objects/map.hpp"
 #include "runtime/objects/number_conversion.hpp"
 #include "runtime/objects/object.hpp"
+#include "runtime/objects/proxy.hpp"
 #include "runtime/objects/set.hpp"
 #include "runtime/objects/symbol.hpp"
 #include "runtime/objects/value.hpp"
@@ -159,7 +160,7 @@ private:
     /// The short form of a value inside another's preview: {…}, (2) […], "x"
     std::string nested(const Value& v) {
         if (!v.isObject()) return primitiveText(v, true);
-        const Object* o = v.asObject();
+        const Object* o = Proxy::behind(v.asObject());   // (a frame's window)
         if (DOMNode* node = DOMBindings::nodeOf(o)) return nestedNodeText(node);
         switch (o->objectType()) {
             case ObjectType::Array: {
@@ -294,7 +295,7 @@ private:
             p.text = primitiveText(v, quoteStrings);
             return;
         }
-        const Object* o = v.asObject();
+        const Object* o = Proxy::behind(v.asObject());   // (a frame's window)
         p.kind = kindOf(o);
         p.expandable = true;
         if (onPath(o)) {

@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace Zepra::WebCore {
 
@@ -42,7 +43,7 @@ void noteViewportUnitUse() { s_viewportUnits.store(true, std::memory_order_relax
 bool setMediaEnvironment(const MediaEnvironment& env) {
     if (env == s_env) return false;
     const bool resized = env.width != s_env.width || env.height != s_env.height;
-    s_env = env;
+    const MediaEnvironment before = std::exchange(s_env, env);
     bool changed = false;
     std::vector<std::shared_ptr<MediaQueryList>> live;
     {
@@ -55,12 +56,12 @@ bool setMediaEnvironment(const MediaEnvironment& env) {
             if (auto list = w.lock()) live.push_back(std::move(list));
         }
     }
+    // (asked for the environment before too: the page of a frame has another
+    // one, and a list does not know whose page it is from)
     for (auto& list : live) {
-        int now = list->matches(env) ? 1 : 0;
-        if (list->lastResult_ != now) {
-            if (list->lastResult_ != -1) changed = true;
-            list->lastResult_ = now;
-        }
+        if (list->matches(env) == list->matches(before)) continue;
+        changed = true;
+        break;
     }
     if (changed) {
         ++s_matchVersion;
@@ -1102,6 +1103,22 @@ void clearContainers() {
     s_containerChanges = 0;
 }
 
+struct PageMediaState::State {
+    MediaEnvironment env;
+    std::unordered_map<const DOMElement*, ContainerInfo> containers, reporting;
+    int containerChanges = 0;
+};
+
+PageMediaState::PageMediaState() : state_(std::make_unique<State>()) { state_->env = s_env; }
+PageMediaState::~PageMediaState() = default;
+
+void PageMediaState::swap() {
+    std::swap(state_->env, s_env);
+    state_->containers.swap(s_containers);
+    state_->reporting.swap(s_reporting);
+    std::swap(state_->containerChanges, s_containerChanges);
+}
+
 MediaQueryList::~MediaQueryList() = default;
 
 static void eraseExpired(std::vector<std::weak_ptr<MediaQueryList>>& lists) {
@@ -1118,7 +1135,6 @@ std::shared_ptr<MediaQueryList> MediaQueryList::parse(const std::string& text) {
         list->text_ += (list->text_.empty() ? "" : ", ") + (query.empty() ? std::string("not all") : query);
         list->queries_.push_back(query.empty() ? nullptr : QueryParser(query).parseQuery());
     }
-    list->lastResult_ = list->matches(s_env) ? 1 : 0;
     std::lock_guard<std::mutex> lock(s_registryMutex);
     auto& lists = registry();
     if (lists.size() > 256 && lists.size() % 256 == 0) eraseExpired(lists);

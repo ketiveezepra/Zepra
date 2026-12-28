@@ -1033,6 +1033,19 @@ struct LocationPage : Page {
     }
 };
 
+TEST(PageUrl, HostsAreChecked) {
+    for (const char* bad : {"https://[", "http://[zz]/", "http://[1:2]/", "http://[1::2::3]/", "http://a%20b/", "http://a%zz/", "http://a b/",
+                            "http://a:b:80/", "http://a|b/", "http://a^b/", "http://[::1.2.3]/"}) {
+        EXPECT_FALSE(PageUrl::parse(bad).valid) << bad;
+    }
+    for (const char* good : {"http://[::1]:8080/x", "http://[2001:db8::ff00:42:8329]/", "http://[::ffff:1.2.3.4]/", "http://[1:2:3:4:5:6:7:8]/",
+                             "http://a_b.test/", "http://127.0.0.1:3000/", "http://user:p%20w@a.test/", "file:///etc/x"}) {
+        EXPECT_TRUE(PageUrl::parse(good).valid) << good;
+    }
+    EXPECT_EQ(PageUrl::parse("http://%61.test/").hostname, "a.test");
+    EXPECT_EQ(PageUrl::parse("file://C|/foo/bar").href(), "file:///C:/foo/bar");
+}
+
 TEST(Location, ReadsThePageUrl) {
     LocationPage page("https://shop.example.com:8443/items/list.html?page=2#reviews");
     EXPECT_EQ(page.eval("[location.href, location.protocol, location.host, location.hostname, location.port,"
@@ -3387,4 +3400,94 @@ TEST(DomBindings, BlankFramesHaveADocument) {
     EXPECT_EQ(page.eval("var b = document.getElementById('s'), none = b.contentDocument === null;"
                         "try { b.contentWindow.document; } catch (e) { none + e.name }"), "trueSecurityError");
     EXPECT_EQ(page.eval("document.getElementById('t').contentDocument.body.innerHTML"), "<p>hi</p>");
+}
+
+// Script catches what the page's own DOMException class is, with its code
+TEST(DomBindings, DomErrorsAreDomExceptions) {
+    Page page("<body><p id=p></p></body>");
+    const std::string caught = "var how = function (f) { try { f(); return 'nothing'; } catch (e) {"
+                               " return [e instanceof DOMException, e.name, e.code].join(); } }; ";
+    EXPECT_EQ(page.eval(caught + "how(function () { p.appendChild(document.documentElement); })"), "true,HierarchyRequestError,3");
+    EXPECT_EQ(page.eval(caught + "how(function () { document.querySelector('p['); })"), "true,SyntaxError,12");
+    EXPECT_EQ(page.eval(caught + "how(function () { atob('%'); })"), "true,InvalidCharacterError,5");
+    EXPECT_EQ(page.eval(caught + "how(function () { location.assign('https://['); })"), "true,SyntaxError,12");
+    // The language's own errors stay what they are
+    EXPECT_EQ(page.eval("try { JSON.parse('{'); } catch (e) { [e instanceof SyntaxError, e instanceof DOMException].join() }"), "true,false");
+}
+
+TEST(DomBindings, AClickOfAScriptFollowsALink) {
+    Page page("<body><a id=a href='/next?q' target=side><b id=b>x</b></a><a id=none>y</a>"
+              "<a id=file href=/f download>z</a><a id=around href=/no><input id=box type=checkbox></a></body>");
+    std::vector<std::string> followed;
+    page.script->setLinkHandler([&](const std::string& href, const std::string& target, bool download) {
+        followed.push_back(href + "|" + target + (download ? "|download" : ""));
+    });
+    page.eval("a.click(); b.click(); none.click(); file.click(); box.click();");
+    EXPECT_EQ(followed, (std::vector<std::string>{"/next?q|side", "/next?q|side", "/f||download"}));
+    followed.clear();
+    page.eval("b.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); b.dispatchEvent(new Event('click'));");
+    EXPECT_EQ(followed, (std::vector<std::string>{"/next?q|side"}));
+    followed.clear();
+    page.eval("a.addEventListener('click', function (e) { e.preventDefault(); }); b.click();");
+    EXPECT_TRUE(followed.empty());
+    followed.clear();
+    // Nothing goes out at a disabled control; a click that does not bubble stays where it is
+    page.eval("var d = document.createElement('div'); document.body.appendChild(d);"
+              "d.innerHTML = '<a href=/off><button type=button id=off disabled>x</button></a><a href=/stay><i id=i>x</i></a>"
+              "<a href=/lone><button id=lone>x</button></a><div id=card><a id=inner href=/card>x</a></div>';"
+              "off.click(); i.dispatchEvent(new MouseEvent('click'));");
+    EXPECT_TRUE(followed.empty());
+    // A button without a form does nothing itself; a card that clicks its own link asks once
+    page.eval("lone.click(); card.onclick = function () { inner.click(); }; inner.click();");
+    EXPECT_EQ(followed, (std::vector<std::string>{"/lone|", "/card|"}));
+    followed.clear();
+    // Outside of the document an <a> works, and hears its click; one of a document that is not shown does not
+    page.eval("var out = document.createElement('a'), heard = 0; out.href = '/out'; out.onclick = function (e) { heard++; }; out.click();"
+              "var no = document.createElement('a'); no.href = '/no'; no.addEventListener('click', function (e) { e.preventDefault(); }); no.click();"
+              "var other = document.implementation.createHTMLDocument(''); other.body.innerHTML = '<a href=/other>x</a>'; other.querySelector('a').click();"
+              "var t = document.createElement('template'); t.innerHTML = '<a href=/inert>x</a>'; t.content.firstChild.click();");
+    EXPECT_EQ(followed, (std::vector<std::string>{"/out|"}));
+    EXPECT_EQ(page.eval("heard"), "1");
+    followed.clear();
+    // Through shadow trees and slots
+    page.eval("var h = document.createElement('div'); a2 = document.createElement('a'); a2.href = '/host'; a2.appendChild(h); document.body.appendChild(a2);"
+              "h.attachShadow({mode: 'open'}).innerHTML = '<b>x</b>'; h.shadowRoot.firstChild.click();"
+              "var s = document.createElement('div'); s.innerHTML = '<i>x</i>'; document.body.appendChild(s);"
+              "s.attachShadow({mode: 'open'}).innerHTML = '<a href=/slot><slot></slot></a>'; s.firstChild.click();");
+    EXPECT_EQ(followed, (std::vector<std::string>{"/host|", "/slot|"}));
+}
+
+TEST(DomBindings, DomExceptionsAreTheRealmsOwn) {
+    Page page("<body></body>");
+    EXPECT_EQ(page.eval("try { document.body.classList.add(''); } catch (e) { [e instanceof DOMException, e.code].join() }"), "true,12");
+    EXPECT_EQ(page.eval("try { document.body.removeChild(document.head); } catch (e) { var c = structuredClone(e);"
+                        " [c instanceof DOMException, c instanceof Error, c.name, c.code].join() }"), "true,true,NotFoundError,8");
+    EXPECT_EQ(page.eval("try { getComputedStyle(document.body).cssText = 'color:red'; } catch (e) { e.code }"), "7");
+    EXPECT_EQ(page.eval("[DOMException.INUSE_ATTRIBUTE_ERR, DOMException.URL_MISMATCH_ERR, DOMException.NOT_FOUND_ERR].join()"), "10,21,8");
+    EXPECT_EQ(page.eval("window.DOMException = function () {}; try { document.body.removeChild(document.head); } catch (e) { e.name }"),
+              "NotFoundError");
+}
+
+TEST(DomBindings, UiEventsHaveAView) {
+    Page page("<body><input id=f></body>");
+    EXPECT_EQ(page.eval("[new UIEvent('x').view, new KeyboardEvent('x').view, new FocusEvent('x').view].every(function (v) { return v === null; })"),
+              "true");
+    EXPECT_EQ(page.eval("var v; f.onfocus = function (e) { v = e.view; }; f.focus(); v === window"), "true");
+}
+
+TEST(DomBindings, DocumentsThatAreNotShownHaveScriptingOff) {
+    Page page("<body></body>");
+    EXPECT_EQ(page.eval("var d = document.implementation.createHTMLDocument(''); d.body.innerHTML = '<noscript><p id=x>hi</p></noscript>';"
+                        " d.getElementById('x').textContent"), "hi");
+}
+
+TEST(DomBindings, PortsOfOnePageCloneWhatTheySend) {
+    Page page("<body></body>");
+    page.eval("var a = new MessageChannel(), b = new MessageChannel(), got = [], buf = new ArrayBuffer(8);"
+              "a.port2.onmessage = function (e) { got.push(e.data.n, e.data.p === e.ports[0], e.data.buf ? e.data.buf.byteLength : 0); };"
+              "var m = {p: b.port2, n: 1}; a.port1.postMessage(m, [b.port2]); m.n = 2;"
+              "var c = new MessageChannel(); a.port1.postMessage({p: c.port2, n: 3, buf: buf}, [c.port2, buf]);"
+              "var refused; try { a.port1.postMessage({p: new MessageChannel().port1}); } catch (e) { refused = e.name; }");
+    for (int i = 0; i < 5; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("got.join() + refused + buf.byteLength"), "1,true,0,3,true,8DataCloneError0");
 }

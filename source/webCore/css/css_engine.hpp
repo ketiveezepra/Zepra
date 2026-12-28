@@ -618,6 +618,11 @@ public:
         return resolver_.getPseudoElementStyle(element, pseudo);
     }
 
+    /// `count` changes nobody described (a bare noteDomMutation()) belong to
+    /// another page than this engine's: the next pass does not restyle
+    /// everything because of them
+    void ignoreUndescribedChanges(uint64_t count) { styledVersion_ += count; }
+
     /// Invalidate styles
     void invalidate(DOMElement* element = nullptr);
 

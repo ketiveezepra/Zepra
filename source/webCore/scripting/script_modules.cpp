@@ -159,9 +159,9 @@ void ScriptContext::registerImportMap(const std::string& json) {
         for (const std::string& key : object->getOwnPropertyNames()) {
             Value address = object->get(key);
             if (!address.isString() || key.empty()) continue;
-            std::string normalizedKey = urlLikeSpecifier(key, pageUrl_);
+            std::string normalizedKey = urlLikeSpecifier(key, baseUrl());
             if (normalizedKey.empty()) normalizedKey = key;
-            std::string url = urlLikeSpecifier(address.toString(), pageUrl_);
+            std::string url = urlLikeSpecifier(address.toString(), baseUrl());
             if (url.empty()) continue;
             if (normalizedKey.back() == '/' && url.back() != '/') continue;   // a prefix needs a prefix
             bool known = false;
@@ -175,7 +175,7 @@ void ScriptContext::registerImportMap(const std::string& json) {
     Value scopes = root->get("scopes");
     if (scopes.isObject()) {
         for (const std::string& prefix : scopes.asObject()->getOwnPropertyNames()) {
-            PageUrl scopeUrl = PageUrl::resolve(pageUrl_, prefix);
+            PageUrl scopeUrl = PageUrl::resolve(baseUrl(), prefix);
             if (!scopeUrl.valid) continue;
             std::string scope = scopeUrl.href();
             auto it = std::find_if(importMapScopes_.begin(), importMapScopes_.end(),
@@ -413,7 +413,7 @@ void ScriptContext::installModuleLoader() {
     // background: the promise settles once it arrives (processTimers), so
     // a page's chunks load side by side instead of each one blocking.
     auto* dynamicImport = createNativeFunction("import", [this](Context*, const std::vector<Value>& args) -> Value {
-        std::string referrer = pageUrl_;
+        std::string referrer = baseUrl();
         if (args.size() > 1 && args[1].isObject()) {
             Value url = args[1].asObject()->get("url");
             if (url.isString()) referrer = url.toString();

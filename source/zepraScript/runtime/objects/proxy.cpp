@@ -28,6 +28,7 @@ Proxy::Proxy(Object* target, Object* handler)
     , handler_(handler) {}
 
 Function* Proxy::trap(const std::string& name) const {
+    if (redirects_) return nullptr;
     if (revoked_ || !handler_) {
         throw std::runtime_error(std::string("Cannot perform '") + name + "' on a proxy that has been revoked");
     }
@@ -75,11 +76,23 @@ private:
     static inline thread_local uint32_t depth_ = 0;
 };
 
+// "0", "17": a key the destination of a redirecting proxy may answer by index alone
+static bool isIndexKey(const std::string& key, uint32_t& index) {
+    if (key.empty() || key.size() > 9 || key[0] < '0' || key[0] > '9' || (key[0] == '0' && key.size() > 1)) return false;
+    index = 0;
+    for (char c : key) {
+        if (c < '0' || c > '9') return false;
+        index = index * 10 + static_cast<uint32_t>(c - '0');
+    }
+    return true;
+}
+
 // The target, read before a trap runs: a trap may revoke its own proxy.
 // Every operation starts here, and one without a trap goes on to a target
 // that may be, or inherit from, another proxy (or this one)
 Object* Proxy::liveTarget(const char* operation) const {
     if (Utils::nativeStackLow()) throwTooDeep();
+    if (redirects_) return destination();
     if (revoked_ || !target_) {
         throw JSError("TypeError", std::string("Cannot perform '") + operation + "' on a proxy that has been revoked");
     }
@@ -111,6 +124,8 @@ Value Proxy::getFor(const std::string& key, const Value& receiver) const {
     Object* target = liveTarget("get");
     Function* fn = trap("get");
     if (!fn) {
+        uint32_t index;
+        if (redirects_ && !target->isAnyProxy() && isIndexKey(key, index) && target->has(index)) return target->get(index);
         VM* vm = VM::current();
         if (!vm) return target->get(key);
         // A getter found on the target runs on the receiver
@@ -156,7 +171,11 @@ bool Proxy::has(const std::string& key) const {
     const NestedOperation nested;
     Object* target = liveTarget("has");
     Function* fn = trap("has");
-    if (!fn) return Ops::hasProperty(target, key);
+    if (!fn) {
+        uint32_t index;
+        if (redirects_ && !target->isAnyProxy() && isIndexKey(key, index) && target->has(index)) return true;
+        return Ops::hasProperty(target, key);
+    }
     if (callTrap(fn, {Value::object(target), Ops::keyToValue(key)}).toBoolean()) return true;
     if (const auto own = Ops::getOwnProperty(target, key)) {
         if (!own->isConfigurable()) throwInvariant("has", key, "is false, but the target has it as non-configurable");
@@ -320,6 +339,7 @@ bool Proxy::setPrototypeThrough(Object* prototype) {
     static constexpr const char* kTrap = "setPrototypeOf";
     Object* target = liveTarget(kTrap);
     Function* fn = trap(kTrap);
+    if (redirects_) return Ops::getPrototypeOf(target) == prototype;   // SetImmutablePrototype (10.4.7.2)
     if (!fn) return Ops::setPrototypeOf(target, prototype);
     const Value value = prototype ? Value::object(prototype) : Value::null();
     if (!callTrap(fn, {Value::object(target), value}).toBoolean()) return false;
@@ -330,6 +350,7 @@ bool Proxy::setPrototypeThrough(Object* prototype) {
 }
 
 bool Proxy::isExtensibleThrough() const {
+    if (redirects_) return true;
     static constexpr const char* kTrap = "isExtensible";
     Object* target = liveTarget(kTrap);
     Function* fn = trap(kTrap);
@@ -340,6 +361,7 @@ bool Proxy::isExtensibleThrough() const {
 }
 
 bool Proxy::preventExtensionsThrough() {
+    if (redirects_) return false;
     static constexpr const char* kTrap = "preventExtensions";
     Object* target = liveTarget(kTrap);
     Function* fn = trap(kTrap);

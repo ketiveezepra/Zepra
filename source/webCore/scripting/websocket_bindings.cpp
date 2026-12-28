@@ -63,14 +63,7 @@ std::string lower(std::string s) {
 
 /// Throws a DOMException (the realm's own, else an Error with that name)
 [[noreturn]] void throwDomException(VM* vm, const std::string& name, const std::string& message) {
-    Value ctor = vm->getGlobal("DOMException");
-    if (isFunction(ctor)) {
-        Value error = vm->construct(static_cast<Function*>(ctor.asObject()), {str(message), str(name)});
-        throw ThrownException(error);
-    }
-    Value error = vm->newError("Error", message);
-    if (error.isObject()) error.asObject()->set("name", str(name));
-    throw ThrownException(error);
+    throw ThrownException(vm->newDomException(name, message));
 }
 
 /// `text` as well-formed UTF-8: what is not (a lone surrogate of a script
@@ -527,8 +520,8 @@ Value WebSocketRealm::open(const std::vector<Value>& args) {
     if (args.size() < 4 || !args[0].isObject() || !args[1].isObject()) return Value::undefined();
     const std::string failure = "Failed to construct 'WebSocket': ";
     const std::string given = args[2].toString();
-    const std::string pageUrl = page_.pageUrl();
-    PageUrl url = PageUrl::resolve(baseUrl_ ? baseUrl_() : pageUrl, given);
+    const std::string pageUrl = page_.initiatorUrl();
+    PageUrl url = PageUrl::resolve(baseUrl_ ? baseUrl_() : page_.baseUrl(), given);
     if (!url.valid) throwDomException(vm_, "SyntaxError", failure + "The URL '" + given + "' is invalid.");
     if (url.protocol == "http:") url.protocol = "ws:";
     else if (url.protocol == "https:") url.protocol = "wss:";
@@ -572,7 +565,9 @@ Value WebSocketRealm::open(const std::vector<Value>& args) {
     if (store.isObject()) store.asObject()->set("s" + std::to_string(id), args[0]);
 
     const WebSocketPolicy rules = policy();
-    const bool allowed = rules.mayConnect ? rules.mayConnect(pageUrl, socket.url) : mixedContentAllows(pageUrl, socket.url);
+    // (what the page may connect to does not change with an opaque origin)
+    const std::string& rulesUrl = page_.originUrl();
+    const bool allowed = rules.mayConnect ? rules.mayConnect(rulesUrl, socket.url) : mixedContentAllows(rulesUrl, socket.url);
     if (!allowed) {
         // Refused connections fail like those the network refused, after the constructor returned
         Pending refused;
@@ -733,7 +728,7 @@ void WebSocketRealm::handle(Pending& item, const TaskRunner& run) {
     switch (event.kind) {
         case WebSocketEvent::Kind::Open: {
             if (!event.setCookies.empty()) {
-                const std::string pageUrl = page_.pageUrl();
+                const std::string pageUrl = page_.initiatorUrl();
                 const WebSocketPolicy rules = policy();
                 if (rules.storeCookies) {
                     rules.storeCookies(socket->url, pageUrl, event.setCookies);

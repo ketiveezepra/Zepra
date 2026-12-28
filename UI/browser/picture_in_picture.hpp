@@ -16,6 +16,7 @@ static void keepPictureInPicture() {
     if (g_scriptContext && g_scriptContext->media()) open.push_back(g_scriptContext->media());
     for (const Tab& tab : g_tabs) {
         if (tab.scriptContext && tab.scriptContext->media()) open.push_back(tab.scriptContext->media());
+        for (Zepra::WebCore::MediaRegistry* media : frameMedia(tab.id)) open.push_back(media);
     }
     g_mediaControls.keepPip(open);
 }
@@ -69,7 +70,7 @@ static void runInBackgroundPage(size_t index, const std::function<void()>& work)
     g_layoutDomVersion = frontClean ? Zepra::WebCore::domMutationVersion() : frontLaidOut;
 }
 
-static bool tabInFront(int tabId) { return tabId == g_activeTabId && tabId != g_backgroundTurnTabId; }
+static bool tabInFront(int tabId) { return tabId == frontTabId() && tabId != g_backgroundTurnTabId; }
 
 // How often a background page runs: one in a picture-in-picture window often
 // enough to keep a streamed video fed (Media Source), one playing sound often
@@ -84,11 +85,15 @@ static std::unordered_map<int, BackgroundPageClock> g_backgroundPages;
 /// Whether a background tab's page runs now and then (it plays, or is in a window)
 static bool backgroundPageRuns(const Tab& tab, bool* inPip = nullptr) {
     if (tab.id == g_activeTabId || !tab.scriptContext || !tab.document || scriptPausedIn(tab.id)) return false;
-    Zepra::WebCore::MediaRegistry* media = tab.scriptContext->media();
-    if (!media) return false;
-    const bool pip = g_mediaControls.pipIn(media);
+    std::vector<Zepra::WebCore::MediaRegistry*> pages = frameMedia(tab.id);
+    if (tab.scriptContext->media()) pages.push_back(tab.scriptContext->media());
+    bool pip = false, playing = false;
+    for (Zepra::WebCore::MediaRegistry* media : pages) {
+        pip = pip || g_mediaControls.pipIn(media);
+        playing = playing || media->playing();
+    }
     if (inPip) *inPip = pip;
-    return pip || media->playing();
+    return pip || playing;
 }
 
 static void stepBackgroundPages() {
@@ -109,7 +114,10 @@ static void stepBackgroundPages() {
         clock.stepAt = now + (pip ? kPipPageStepMs : kPlayingPageStepMs);
         const bool timers = pip || now >= clock.timersAt;
         if (timers) clock.timersAt = now + kBackgroundTimersMs;
-        runInBackgroundPage(i, [timers] { g_scriptContext->backgroundTick(timers); });
+        runInBackgroundPage(i, [timers] {
+            g_scriptContext->backgroundTick(timers);
+            tickBackgroundFrames(timers);
+        });
     }
 }
 
@@ -143,6 +151,7 @@ static bool pictureInPictureInput(int window, const NXRender::FloatingEvent& eve
             ScriptContext* scripts = tab.id == g_activeTabId ? g_scriptContext.get() : tab.scriptContext.get();
             if (scripts && scripts->media() == page) ZepraBrowser::UA::notifyActivation(tab.id);
         }
+        if (const int frame = frameOfMedia(page)) notifyPageActivation(frame);
     }
     switch (event.type) {
     case Type::Move: g_mediaControls.pipMouse(i, MouseAction::Move, event.x, event.y); break;
@@ -166,7 +175,8 @@ static void paintPictureInPicture() {
     static std::vector<int> open;   // the platform windows open now
     // Back to the video's tab: never while a dialog holds a script (it stays asked for)
     if (auto* page = jsDialogModalRunning() ? nullptr : g_mediaControls.takePipReturn()) {
-        for (const Tab& tab : g_tabs) {   // back to the video's tab
+        if (const int frame = frameOfMedia(page)) onSelectTab(tabOfPage(frame));
+        else for (const Tab& tab : g_tabs) {   // back to the video's tab
             if (tab.scriptContext && tab.scriptContext->media() == page) {
                 onSelectTab(tab.id);
                 break;

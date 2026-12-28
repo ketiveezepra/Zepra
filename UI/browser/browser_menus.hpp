@@ -62,12 +62,16 @@ static bool isEditableElement(DOMElement* e) {
     return strcasecmp(v.c_str(), "false") != 0;
 }
 
-/// Everything the page menu needs about the point (window pixels)
+/// Everything the page menu needs about the point (window pixels) on the
+/// page in place, a frame's or the tab's
 static CM::ContextInfo contextInfoAt(float x, float y) {
     CM::ContextInfo info;
+    {
+    PageScope top(0);   // Back, Forward and Reload are the tab's
     info.canBack = canGoBack();
     info.canFwd = canGoForward();
     info.canReload = !g_currentUrl.empty();
+    }
     info.clipboardHasText = clipboardHasText();
     if (hasPageSelection()) {
         info.selection = pageSelectionText();
@@ -126,10 +130,21 @@ static CM::ContextInfo contextInfoAt(float x, float y) {
     return info;
 }
 
+/// For the page in place; they run later, with the tab's page in place
 static CM::PageActions pageActions(float x, float y) {
     CM::PageActions a;
-    a.openInThisTab = [](const std::string& url) { navigateFromPage(url, pageInitiator()); };
-    a.openInBackgroundTab = [](const std::string& url) { openBackgroundTab(url, pageInitiator(), g_activeTabId); };
+    a.openInThisTab = [initiator = pageInitiator(), page = g_frame ? g_activeTabId : 0,
+                       document = g_frame ? g_frame->documentId : 0](const std::string& url) {
+        if (!page) {
+            navigateFromPage(url, initiator);
+            return;
+        }
+        const FramePage* frame = framePage(page);
+        if (frame && frame->documentId == document) requestNavigation(page, page, url, nullptr);
+    };
+    a.openInBackgroundTab = [initiator = pageInitiator()](const std::string& url) {
+        openBackgroundTab(url, initiator, g_activeTabId);
+    };
     a.download = [](const std::string& url) { startDownload(url); };
     a.copyText = [](const std::string& s) { copyToClipboard(s); };
     a.bookmark = [](const std::string& url, const std::string& title) {
@@ -337,16 +352,22 @@ static void openContextMenuAt(float x, float y, bool shift) {
 
 #ifdef USE_WEBCORE
     // The page first: mousedown (button 2) and a contextmenu it may cancel
+    const PagePoint at = pagePointAt(g_pageView.toPageX(x), g_pageView.toPageY(y));
+    moveFocusToPage(at.pageId);
+    PageScope page(at.pageId);
+    if (!page) return;
     if (g_scriptContext && g_layoutRoot && g_layoutPainted) {
-        const float px = g_pageView.toPageX(x), py = g_pageView.toPageY(y);
-        DOMElement* target = findElementAt(g_layoutRoot.get(), px, py);
-        bool showBrowserMenu = g_scriptContext->secondaryPress(target, px - g_pageView.x, py - g_pageView.y);
+        DOMElement* target = findElementAt(g_layoutRoot.get(), at.x, at.y);
+        bool showBrowserMenu = g_scriptContext->secondaryPress(target, at.x - pageOriginX(), at.y - pageOriginY());
         placeUnpaintedBoxes();
         syncPageFocus();
         if (!showBrowserMenu && !shift) return;   // the page shows its own
     }
-#endif
+    const NXRender::Point in = windowPoint(at, x, y);
+    openPageMenu(x, y, contextInfoAt(in.x, in.y));
+#else
     openPageMenu(x, y, contextInfoAt(x, y));
+#endif
 }
 
 /// The Menu key or Shift+F10: the menu for what has focus, at the focus
@@ -356,9 +377,12 @@ static bool openContextMenuAtFocus() {
         return true;
     }
     float x = getSidebarOffset() + 24, y = chromeBottom() + 24;
+    PageScope page(focusedPageId());
+    if (!page) return false;
     if (g_focusedBox) {
-        x = g_pageView.toWindowX(g_focusedBox->screenX) + 8;
-        y = g_pageView.toWindowY(g_focusedBox->screenY + g_focusedBox->height);
+        const NXRender::Rect box = boxInWindow(*g_focusedBox);
+        x = box.x + 8;
+        y = box.y + box.height;
     }
     CM::ContextInfo info = contextInfoAt(-1, -1);   // nothing under a point: the focus and the selection
     if (DOMElement* field = pageFocusedElement(); field && isEditableElement(field)) {
@@ -427,6 +451,7 @@ struct MiddlePress {
     int tabId = 0;
     std::string chip;   // a bookmark
     std::string link;   // a page link
+    std::string initiator;   // the page it is on
 };
 static MiddlePress g_middlePress;
 
@@ -442,7 +467,7 @@ static void middleButtonDown(float x, float y) {
     if (g_middlePress.tabId || tabOverviewOpen()) return;
 #ifdef USE_WEBCORE
     if (!g_devTools.contains(x, y)) {
-        std::string link = linkUrlAt(x, y);
+        std::string link = linkUnderPointer(x, y, &g_middlePress.initiator);
         Tab* tab = activeTab();
         if (ZepraBrowser::Security::schemeOf(link) != "javascript" && !(tab && tab->showingErrorPage)) {
             g_middlePress.link = link;
@@ -466,14 +491,17 @@ static void middleButtonUp(float x, float y) {
     }
 #ifdef USE_WEBCORE
     if (y < chromeBottom() || g_devTools.contains(x, y) || tabOverviewOpen()) return;
-    if (g_scriptContext && g_layoutRoot && g_layoutPainted) {
-        const float px = g_pageView.toPageX(x), py = g_pageView.toPageY(y);
-        g_scriptContext->auxRelease(findElementAt(g_layoutRoot.get(), px, py), px - g_pageView.x,
-                                    py - g_pageView.y, 1);
-        placeUnpaintedBoxes();
+    {
+        const PagePoint at = pagePointAt(g_pageView.toPageX(x), g_pageView.toPageY(y));
+        PageScope page(at.pageId);
+        if (page && g_scriptContext && g_layoutRoot && g_layoutPainted) {
+            g_scriptContext->auxRelease(findElementAt(g_layoutRoot.get(), at.x, at.y), at.x - pageOriginX(),
+                                        at.y - pageOriginY(), 1);
+            placeUnpaintedBoxes();
+        }
     }
-    if (!press.link.empty() && linkUrlAt(x, y) == press.link) {
-        openBackgroundTab(press.link, pageInitiator(), g_activeTabId);
+    if (!press.link.empty() && linkUnderPointer(x, y) == press.link) {
+        openBackgroundTab(press.link, press.initiator, g_activeTabId);
     }
 #endif
 }

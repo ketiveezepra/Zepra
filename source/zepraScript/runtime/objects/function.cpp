@@ -18,6 +18,8 @@
 
 namespace Zepra::Runtime {
 
+uint32_t Function::realmOfNewFunctions() { return VM::realmOfNewFunctions(); }
+
 // =============================================================================
 // Constructors
 // =============================================================================
@@ -224,6 +226,10 @@ Value Function::call(Context* ctx, Value thisValue, const std::vector<Value>& ar
         return boundTarget()->call(ctx, boundThis(), combinedArgs);
     }
     
+    // A function of another realm runs in its own
+    VM* vm = VM::current();
+    if (vm && realm_ && realm_ != vm->realm()) return vm->executeCallback(this, thisValue, args);
+
     // Handle builtin functions (with FunctionCallInfo)
     if (code_->builtin) {
         FunctionCallInfo info(ctx, thisValue, args);
@@ -238,7 +244,7 @@ Value Function::call(Context* ctx, Value thisValue, const std::vector<Value>& ar
     // Bytecode functions run on the VM executing the caller, with the same
     // globals and frame layout as a call from script
     if (isCompiled()) {
-        VM* vm = VM::current();
+        if (!vm) vm = VM::ofRealm(realm_);
         if (!vm) {
             throw std::runtime_error("Cannot call '" + name() + "' outside a running script");
         }

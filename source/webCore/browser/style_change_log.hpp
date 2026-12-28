@@ -60,6 +60,8 @@ void trackStyleChanges(const DOMDocument* document, bool on);
 /// The changes recorded for `document` since the last call (a document
 /// nobody follows has none: `full` is set)
 StyleChangeLog takeStyleChanges(const DOMDocument* document);
+/// Whether takeStyleChanges() would give something for a followed `document`
+bool styleChangesPending(const DOMDocument* document);
 /// Records a change in the log of `context`'s document (bumping
 /// domMutationVersion(), so the browser lays the page out again)
 void noteStyleChange(const DOMNode* context, StyleChange change);

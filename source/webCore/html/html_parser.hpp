@@ -89,10 +89,12 @@ public:
      * (innerHTML): the top-level nodes, without a parent. `svgContext`: the
      * element is an SVG element whose content is SVG (not foreignObject,
      * desc or title), so the markup is parsed as foreign content.
+     * `scripting`: that of the element's document (!scriptingDisabled()).
      */
     std::vector<std::unique_ptr<DOMNode>> parseFragmentNodes(const std::string& html,
                                                              const std::string& contextTag,
-                                                             bool svgContext = false);
+                                                             bool svgContext = false,
+                                                             bool scripting = true);
     /// What parseFragmentNodes takes as `svgContext` for a context element
     static bool isSvgFragmentContext(const DOMElement* context);
     
@@ -144,8 +146,10 @@ class HTML5TreeConstructor;
  */
 class HTMLDocumentParser {
 public:
-    /// The network parser for a whole page (the input is closed)
-    explicit HTMLDocumentParser(std::string html);
+    /// The network parser for a whole page (the input is closed).
+    /// `scripting` false: the page's scripts are disabled (a sandboxed
+    /// frame), so the content of <noscript> is parsed and shown
+    explicit HTMLDocumentParser(std::string html, bool scripting = true);
     /// A script-created parser building `document` (which must be empty)
     explicit HTMLDocumentParser(DOMDocument* document);
     ~HTMLDocumentParser();

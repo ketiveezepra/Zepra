@@ -424,6 +424,11 @@ video, audio {
     display: inline-block;
 }
 
+iframe {
+    display: inline;
+    border: 2px inset #eeeeee;
+}
+
 /* ==========================================================================
    Semantic/Interactive
    ========================================================================== */

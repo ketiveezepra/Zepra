@@ -590,6 +590,7 @@ public:
     std::string filter;
     std::string cursor = "auto";
     std::string pointerEvents = "auto";
+    std::string scrollbarWidth = "auto";   // auto, thin, none
     /// SVG `fill` as declared (SVG 2 §13.4: a colour, currentcolor, none or
     /// url(#id)); inherited. Empty: nothing declares it (the initial value,
     /// black). An inline <svg>'s shapes are painted with it (svg_inline.hpp).

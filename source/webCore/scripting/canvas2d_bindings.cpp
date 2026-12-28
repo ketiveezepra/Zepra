@@ -488,7 +488,7 @@ void CanvasRegistry::install2D(Object* window) {
         }
         NX::Color color;
         if (!parseColor(info.argument(1).toString(), color)) {
-            throw JSError("SyntaxError", "The value provided ('" + info.argument(1).toString() + "') could not be parsed as a color.");
+            Zepra::Runtime::VM::throwDomException("SyntaxError", "The value provided ('" + info.argument(1).toString() + "') could not be parsed as a color.");
         }
         self.gradient.addColorStop(static_cast<float>(offset), color);
         return Value::undefined();
@@ -849,7 +849,7 @@ void CanvasRegistry::installContext2D(Object* proto) {
         else if (rep == "repeat-x") mode = NX::RepeatMode::RepeatX;
         else if (rep == "repeat-y") mode = NX::RepeatMode::RepeatY;
         else if (rep == "no-repeat") mode = NX::RepeatMode::NoRepeat;
-        else throw JSError("SyntaxError", "The provided type ('" + rep + "') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.");
+        else Zepra::Runtime::VM::throwDomException("SyntaxError", "The provided type ('" + rep + "') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.");
         if (image->width == 0 || image->height == 0) return Value::null();  // not loaded yet
         auto* pattern = new CanvasPatternObject(self.ctx->createPattern(image, mode));
         pattern->setPrototype(patternPrototype_);

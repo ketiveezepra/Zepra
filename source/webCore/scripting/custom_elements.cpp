@@ -532,8 +532,7 @@ void CustomElements::install(Object* window, Object* htmlElementProto) {
         const std::string name = info.argument(0).toString();
         if (!isValidCustomElementName(name)) {
             auto* rejected = new Promise();
-            Value error = vm_->newError("Error", "Failed to execute 'whenDefined' on 'CustomElementRegistry': \"" + name + "\" is not a valid custom element name");
-            if (error.isObject()) error.asObject()->set("name", str("SyntaxError"));
+            Value error = vm_->newDomException("SyntaxError", "Failed to execute 'whenDefined' on 'CustomElementRegistry': \"" + name + "\" is not a valid custom element name");
             rejected->reject(error);
             return Value::object(rejected);
         }

@@ -204,8 +204,12 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
     };
 
     const std::string pageUrl = request.initiator;
+    const std::string cookieInitiator = request.cookieInitiator.empty() ? pageUrl : request.cookieInitiator;
     const PageUrl page = PageUrl::parse(pageUrl);
     const std::string pageOrigin = page.valid ? page.origin() : std::string("null");
+    // What the page may load does not change with an opaque origin
+    const std::string rulesUrl = request.pageUrl.empty() ? pageUrl : request.pageUrl;
+    const PageUrl rulesPage = PageUrl::parse(rulesUrl);
 
     std::string url = request.url;
     // Fetch's tainted origin flag: a redirect left an origin that was not
@@ -230,8 +234,8 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
         const int port = portOf(target);
         if (port <= 0) return fail("Invalid port in " + url);
         if (!isHeaderSafeHost(target.hostname)) return fail("Invalid host in " + url);
-        const bool allowed = policy.mayLoad ? policy.mayLoad(pageUrl, url)
-                                            : !(page.valid && page.protocol == "https:" && target.protocol == "http:");
+        const bool allowed = policy.mayLoad ? policy.mayLoad(rulesUrl, url)
+                                            : !(rulesPage.valid && rulesPage.protocol == "https:" && target.protocol == "http:");
         if (!allowed) return fail("Not allowed to load " + url);
 
         const bool crossOrigin = target.origin() != pageOrigin || pageOrigin == "null";
@@ -295,7 +299,7 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
         if (cors) head += "Origin: " + requestOrigin + "\r\n";
         if (withCredentials) {
             Zepra::Networking::CookieContext context;
-            context.initiator = pageUrl;
+            context.initiator = cookieInitiator;
             const std::string cookies = Zepra::Networking::getCookieManager().getCookiesForUrl(url, context);
             if (!cookies.empty()) head += "Cookie: " + cookies + "\r\n";
         }
@@ -327,7 +331,7 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
         }
         if (withCredentials) {
             Zepra::Networking::CookieContext context;
-            context.initiator = pageUrl;
+            context.initiator = cookieInitiator;
             for (const std::string& value : decoder.headerValues("set-cookie")) {
                 Zepra::Networking::getCookieManager().setCookie(value, url, context);
             }

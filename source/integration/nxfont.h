@@ -1159,6 +1159,8 @@ public:
         }
         std::string key = families + '\x1f' + std::to_string(weight) + (italic ? "i" : "n") + std::to_string(size);
         if (axes) key += '\x1f' + axes->key;
+        // The page of a frame has web fonts of its own
+        if (const uint64_t set = Zepra::Fonts::FontManager::instance().webFontSet()) key += '\x1e' + std::to_string(set);
         if (auto* cached = styled_.find(key)) return *cached ? cached->get() : getSystemFont(size);
 
         bool bold = weight >= 600;

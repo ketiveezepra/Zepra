@@ -897,7 +897,7 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         {"-webkit-backface-visibility", copyEffect<&S::Effects::backfaceVisibility>},
         {"-webkit-clip-path", copyEffect<&S::Effects::clipPath>},
         F("text-overflow", &S::textOverflow),
-        F("object-fit", &S::objectFit), F("object-position", &S::objectPosition), F("aspect-ratio", &S::aspectRatio),
+        F("object-fit", &S::objectFit), F("object-position", &S::objectPosition), F("scrollbar-width", &S::scrollbarWidth), F("aspect-ratio", &S::aspectRatio),
         F("isolation", &S::isolation), F("mix-blend-mode", &S::mixBlendMode), F("contain", &S::contain),
         F("container", &S::containerType, &S::containerName), F("container-type", &S::containerType),
         F("container-name", &S::containerName),
@@ -1116,7 +1116,7 @@ bool isAppliedProperty(const std::string& property) {
         "object-position", "opacity", "order", "outline", "outline-color", "outline-offset", "outline-style",
         "outline-width", "overflow", "overflow-x", "overflow-y", "padding", "padding-bottom", "padding-left",
         "padding-right", "padding-top", "perspective", "place-content", "place-items", "place-self",
-        "pointer-events", "position", "right", "rotate", "row-gap", "scale", "table-layout", "text-align",
+        "pointer-events", "position", "right", "rotate", "row-gap", "scale", "scrollbar-width", "table-layout", "text-align",
         "text-decoration", "text-decoration-line", "text-overflow", "text-transform", "text-wrap", "text-wrap-mode",
         "top", "transform",
         "transform-origin", "transition", "transition-delay", "transition-duration", "transition-property",
@@ -3537,6 +3537,9 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "text-overflow") { style.textOverflow = value; }
     else if (property == "object-fit") { style.objectFit = value; }
     else if (property == "object-position") { style.objectPosition = value; }
+    else if (property == "scrollbar-width") {
+        if (value == "auto" || value == "thin" || value == "none") style.scrollbarWidth = value;
+    }
     else if (property == "aspect-ratio") { style.aspectRatio = value; }
     else if (property == "backdrop-filter" || property == "-webkit-backdrop-filter") {
         if (isFilterValue(value)) style.backdropFilter = value;

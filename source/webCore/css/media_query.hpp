@@ -113,8 +113,6 @@ private:
     MediaQueryList() = default;
     std::string text_;
     std::vector<std::shared_ptr<const Node>> queries_;  // null = "not all"
-    mutable int lastResult_ = -1;                        // for change detection
-    friend bool setMediaEnvironment(const MediaEnvironment&);
 };
 
 /**
@@ -181,6 +179,26 @@ void reportContainer(const DOMElement* element, const std::string& containerType
 bool endContainerReport();
 /// Forgets every container (a new page)
 void clearContainers();
+
+/**
+ * @brief The media environment and the size containers of a page that is not
+ *        the current one: the page of a frame while its parent's is handled,
+ *        or the other way round. swap() exchanges them with the current ones;
+ *        it changes no style and reports nothing.
+ */
+class PageMediaState {
+public:
+    /// Starts with the current environment and no containers
+    PageMediaState();
+    ~PageMediaState();
+    PageMediaState(const PageMediaState&) = delete;
+    PageMediaState& operator=(const PageMediaState&) = delete;
+    void swap();
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 /// True when every list matches (an empty vector matches)
 bool allMediaMatch(const std::vector<std::shared_ptr<const MediaQueryList>>& lists);

@@ -18,6 +18,7 @@
 #include "scripting/media_bindings.hpp"
 #include "nxmedia/media_element.h"
 #include "scripting/dom_bindings.hpp"
+#include "scripting/frame_bindings.hpp"
 #include "scripting/geometry_interfaces.hpp"
 #include "scripting/web_animations.hpp"
 #include "scripting/web_api_scripts.hpp"
@@ -51,6 +52,7 @@
 #include "runtime/execution/global_object.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
+#include "runtime/objects/proxy.hpp"
 #include "runtime/objects/value.hpp"
 #include "frontend/source_code.hpp"
 #include "frontend/parser.hpp"
@@ -133,54 +135,63 @@ struct EngineWorkTimer {
     ~EngineWorkTimer() { ScriptRunGuard::excludeEngineWork(std::chrono::steady_clock::now() - started); }
 };
 
+/// Runs its argument with the page in place (ScriptContext::inPlace): a
+/// script of another frame may be asking
+using InPlace = std::function<void(const std::function<void()>&)>;
+
 /// The page's layout as the browser gave it, with the time of the queries
 /// that can lay the page out again kept off the running script's time limit
 class TimedPageGeometry : public PageGeometry {
 public:
-    explicit TimedPageGeometry(PageGeometry* page) : page_(page) {}
+    TimedPageGeometry(PageGeometry* page, InPlace inPlace) : page_(page), inPlace_(std::move(inPlace)) {}
     ElementGeometry elementGeometry(const DOMElement* element, bool withScrollSize) override {
-        EngineWorkTimer timer;
-        return page_->elementGeometry(element, withScrollSize);
+        return ask<ElementGeometry>([&] { return page_->elementGeometry(element, withScrollSize); });
     }
-    double viewportWidth() override { return page_->viewportWidth(); }
-    double viewportHeight() override { return page_->viewportHeight(); }
-    double screenWidth() override { return page_->screenWidth(); }
-    double screenHeight() override { return page_->screenHeight(); }
-    double scrollX() override { return page_->scrollX(); }
-    double scrollY() override { return page_->scrollY(); }
+    double viewportWidth() override { return ask<double>([&] { return page_->viewportWidth(); }); }
+    double scrollbarWidth() override { return ask<double>([&] { return page_->scrollbarWidth(); }); }
+    double viewportHeight() override { return ask<double>([&] { return page_->viewportHeight(); }); }
+    double screenWidth() override { return ask<double>([&] { return page_->screenWidth(); }); }
+    double screenHeight() override { return ask<double>([&] { return page_->screenHeight(); }); }
+    double scrollX() override { return ask<double>([&] { return page_->scrollX(); }); }
+    double scrollY() override { return ask<double>([&] { return page_->scrollY(); }); }
     void scrollTo(double x, double y) override {
-        EngineWorkTimer timer;
-        page_->scrollTo(x, y);
+        ask<bool>([&] { page_->scrollTo(x, y); return true; });
     }
     void scrollElementTo(const DOMElement* element, double x, double y) override {
-        EngineWorkTimer timer;
-        page_->scrollElementTo(element, x, y);
+        ask<bool>([&] { page_->scrollElementTo(element, x, y); return true; });
     }
     std::vector<const DOMElement*> elementsAt(double x, double y) override {
-        EngineWorkTimer timer;
-        return page_->elementsAt(x, y);
+        return ask<std::vector<const DOMElement*>>([&] { return page_->elementsAt(x, y); });
     }
     std::vector<GeometryRect> textRects(const DOMNode* text, size_t start, size_t end) override {
-        EngineWorkTimer timer;
-        return page_->textRects(text, start, end);
+        return ask<std::vector<GeometryRect>>([&] { return page_->textRects(text, start, end); });
     }
     TextPosition caretAt(double x, double y) override {
-        EngineWorkTimer timer;
-        return page_->caretAt(x, y);
+        return ask<TextPosition>([&] { return page_->caretAt(x, y); });
     }
 
 private:
+    template <typename Result, typename Query>
+    Result ask(const Query& query) {
+        EngineWorkTimer timer;
+        Result result{};
+        inPlace_([&] { result = query(); });
+        return result;
+    }
     PageGeometry* page_;
+    InPlace inPlace_;
 };
 
 /// A computed-style source whose restyling is kept off the running script's
 /// time limit; no source stays no source
 template <typename Result, typename... Args>
-std::function<Result(Args...)> asEngineWork(std::function<Result(Args...)> source) {
+std::function<Result(Args...)> asEngineWork(std::function<Result(Args...)> source, InPlace inPlace) {
     if (!source) return source;
-    return [source = std::move(source)](Args... args) -> Result {
+    return [source = std::move(source), inPlace = std::move(inPlace)](Args... args) -> Result {
         EngineWorkTimer timer;
-        return source(args...);
+        Result result{};
+        inPlace([&] { result = source(args...); });
+        return result;
     };
 }
 
@@ -217,13 +228,8 @@ Zepra::Runtime::Object* makeWebStorage(Zepra::Runtime::VM* vm, std::function<Sto
         needs(args, 2, "setItem");
         const std::string key = text(args, 0);
         if (!area()->setItem(key, text(args, 1))) {
-            Value error = vm->newError("Error", "Failed to execute 'setItem' on 'Storage': Setting the value of '" +
-                                                    key + "' exceeded the quota.");
-            if (error.isObject()) {
-                error.asObject()->set("name", Value::string(new String("QuotaExceededError")));
-                error.asObject()->set("code", Value::number(22));
-            }
-            throw ThrownException(error);
+            throw ThrownException(vm->newDomException("QuotaExceededError", "Failed to execute 'setItem' on 'Storage': Setting the value of '" +
+                                                                                key + "' exceeded the quota."));
         }
         return Value::undefined();
     });
@@ -262,6 +268,8 @@ ScriptContext::ScriptContext() : vm_(nullptr), vmReady_(false) {
         std::chrono::steady_clock::now().time_since_epoch()).count();
     try {
         ownedVm_ = std::make_unique<Zepra::Runtime::VM>(nullptr);
+        ownedVm_->setEmbedder(this);
+        Zepra::Runtime::VM::HostScope realm(*ownedVm_);
         ownedContext_ = std::make_unique<Zepra::Runtime::Context>(ownedVm_.get());
         
         // The engine's own built-ins (Object, Array, Map, JSON, Error,
@@ -296,17 +304,27 @@ void ScriptContext::traceRoots(Zepra::Runtime::Tracer& tracer) const {
         tracer.cell(o);
     }
     for (const auto& pending : pendingDynamicImports_) tracer.cell(pending.promise);
+    traceMessaging(tracer);
 }
 
 ScriptContext::~ScriptContext() {
     // Per-instance VM destroyed automatically by unique_ptr (after the canvases,
     // which go before the DOM bindings: those must not look for them any more)
     if (domBindings_) domBindings_->setCanvases(nullptr);
+    leavePipes();
+    if (frames_) frames_->release();
 }
 
 void ScriptContext::initialize(DOMDocument* document) {
+    Entry entry(*this, true);
     document_ = document;
+    // (the parser that made it may not have known)
+    if (document) document->setScriptingDisabled(scriptingDisabled());
+    settingUp_ = true;
     setupGlobals();
+    settingUp_ = false;
+    if (domBindings_) domBindings_->setReferrer(referrer_);
+    updateOrigin();
 }
 
 Zepra::Debug::Debugger& ScriptContext::attachDebugger() {
@@ -327,20 +345,34 @@ static ScriptResult heldResult() {
     return result;
 }
 
+static ScriptResult sandboxedResult() {
+    ScriptResult result;
+    result.error = "Blocked script execution: the frame is sandboxed without 'allow-scripts'";
+    return result;
+}
+
 ScriptResult ScriptContext::evaluate(const std::string& code, const std::string& filename, uint32_t firstLine) {
     if (scriptsHeld()) return heldResult();
+    if (scriptingDisabled() && !settingUp_) return sandboxedResult();
     return run(code, filename, nullptr, nullptr, firstLine);
 }
 
 ScriptResult ScriptContext::evaluateModuleScript(const std::string& code, const std::string& url, uint32_t firstLine) {
     if (scriptsHeld()) return heldResult();
+    if (scriptingDisabled()) return sandboxedResult();
+    Entry entry(*this);
+    if (!isInPlace()) {
+        ScriptResult placed = heldResult();
+        inPlace([&] { placed = evaluateModuleScript(code, url, firstLine); });
+        return placed;
+    }
     ScriptResult result;
     if (!vm_ || !vmReady_) {
         result.error = "script engine not ready";
         return result;
     }
     std::string key = url.empty() ? pageUrl_ + "#inline-module-" + std::to_string(nextInlineModule_++) : url;
-    std::string base = url.empty() ? pageUrl_ : url;
+    std::string base = url.empty() ? baseUrl() : url;
     auto t0 = std::chrono::steady_clock::now();
     Zepra::Runtime::Value thrown;
     bool ok;
@@ -503,6 +535,12 @@ std::vector<std::string> ScriptContext::sourceNames() const {
 
 ScriptResult ScriptContext::run(const std::string& code, const std::string& filename, Zepra::Runtime::Value* value,
                                 Zepra::Runtime::Value* thrown, uint32_t firstLine) {
+    Entry entry(*this);
+    if (!isInPlace()) {
+        ScriptResult placed = heldResult();
+        inPlace([&] { placed = run(code, filename, value, thrown, firstLine); });
+        return placed;
+    }
     const std::string name = filename.empty() ? "<script>" : filename;
     if (firstLine == 0) firstLine = 1;
     ScriptResult result;
@@ -626,6 +664,7 @@ ScriptResult ScriptContext::run(const std::string& code, const std::string& file
         if (execResult.status == Zepra::Runtime::ExecutionResult::Status::Success) {
             result.success = true;
             result.value = execResult.value.toString();
+            result.returnedString = execResult.value.isString();
             if (value) *value = execResult.value;
         } else {
             result.success = false;
@@ -677,6 +716,9 @@ void ScriptContext::emitConsole(ConsoleMessage message) {
 int ScriptContext::scheduleTimer(int id, std::function<void()> callback, int delay, bool repeating) {
     double now = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (discarded_) return id;
+    // (a script of another frame may set it while this page is idle)
+    if (frames_ && entries_ == 0) frames_->host().wake(frames_->frame());
     // (a negative delay is 0: it does not run before a timer set earlier)
     timers_.push_back({id, std::move(callback), delay, repeating, now + std::max(delay, 0)});
     return id;
@@ -705,6 +747,7 @@ void ScriptContext::clearInterval(int id) {
 
 void ScriptContext::processTimers() {
     if (scriptsHeld()) return;
+    Entry entry(*this);
     processNetworkResponses();
     pumpEventSources(eventSourceHost_.get());
     pumpWebSockets(webSocketRealm_.get());
@@ -740,8 +783,9 @@ void ScriptContext::processTimers() {
         }
         if (callback) callback();
     }
+    if (discarded_) return;
     runMessageTasks();
-    if (mediaRegistry_) mediaRegistry_->pump();
+    if (mediaRegistry_ && !discarded_) mediaRegistry_->pump();
 }
 
 void ScriptContext::backgroundTick(bool runTimers) {
@@ -750,14 +794,16 @@ void ScriptContext::backgroundTick(bool runTimers) {
         processTimers();
         return;
     }
+    Entry entry(*this);
     processNetworkResponses();
     pumpEventSources(eventSourceHost_.get());
     pumpWebSockets(webSocketRealm_.get());
     pumpPlatformApis(platformRealm_.get());
     pumpIndexedDb(indexedDbHost_.get());
     settleDynamicImports();
+    if (discarded_) return;
     runMessageTasks();
-    if (mediaRegistry_) mediaRegistry_->pump();
+    if (mediaRegistry_ && !discarded_) mediaRegistry_->pump();
 }
 
 bool ScriptContext::visible() const { return !domBindings_ || !domBindings_->pageHidden(); }
@@ -777,6 +823,7 @@ double ScriptContext::nextTimerDeadlineMs() const {
 
 void ScriptContext::runAnimationFrames() {
     if (scriptsHeld()) return;
+    Entry entry(*this);
     // Intersection/resize observations are taken once per frame
     deliverObservations();
     if (animationFrameQueue_.empty()) return;
@@ -794,6 +841,7 @@ void ScriptContext::runAnimationFrames() {
 
 void ScriptContext::evaluateMediaQueries() {
     if (!vm_ || !domBindings_ || scriptsHeld()) return;
+    Entry entry(*this);
     // HTML "update the rendering": the resize steps (a `resize` event at the
     // window when the viewport's size changed), then the media queries
     const MediaEnvironment& env = mediaEnvironment();
@@ -826,6 +874,11 @@ void ScriptContext::callStoredCallback(const std::string& key, bool passTimestam
 
 void ScriptContext::runTask(const std::function<void()>& task, const char* what) {
     if (scriptsHeld()) return;
+    Entry entry(*this);
+    if (!isInPlace()) {
+        inPlace([&] { runTask(task, what); });
+        return;
+    }
     // The task's microtasks run right after it, in a checkpoint with a limit
     // of its own, even when it threw. A task stopped by its time limit ends
     // alone: the microtasks it had queued still run and the page's later
@@ -867,9 +920,9 @@ StorageArea* ScriptContext::localStorageArea() {
 }
 
 void ScriptContext::setPageUrl(const std::string& url) {
-    storageOrigin_ = storageOriginOf(url);
     pageUrl_ = url.empty() ? "about:blank" : url;
     setGlobal("__pageUrl__", url);
+    updateOrigin();
     // navigator.locks, .storage and .clipboard are for secure contexts only
     platformPageUrlChanged(platformRealm_.get());
 }
@@ -881,12 +934,17 @@ void ScriptContext::setGlobal(const std::string& name, const std::string& value)
     }
 }
 
+void ScriptContext::setWindowReference(const char* name) {
+    domBindings_->window()->set(name, Zepra::Runtime::Value::object(domBindings_->windowProxy()));
+}
+
 void ScriptContext::fireDOMContentLoaded() {
     if (vm_ && domBindings_) {
         setDocumentReadiness("interactive");
         runTask([this] { domBindings_->fireEvent(document_, "DOMContentLoaded", true, false); }, "DOMContentLoaded listener");
     }
-    for (auto& listener : domContentLoadedListeners_) {
+    // (one of them may end the page's frame)
+    for (const auto& listener : std::vector<std::function<void()>>(domContentLoadedListeners_)) {
         if (listener) listener();
     }
 }
@@ -894,8 +952,8 @@ void ScriptContext::fireDOMContentLoaded() {
 void ScriptContext::fireLoadEvent() {
     // The load event waits for the scripts still loading (async ones and
     // those other scripts inserted): runReadyScripts() fires it after the last
-    // and for the images scripts wait for
-    if (pendingScriptCount() > 0 || !imageLoads_.empty()) {
+    // and for the images scripts wait for; and for the page's frames
+    if (loadEventBlocked()) {
         loadEventDelayed_ = true;
         return;
     }
@@ -907,7 +965,7 @@ void ScriptContext::fireLoadEventNow() {
         setDocumentReadiness("complete");
         runTask([this] { domBindings_->fireEvent(nullptr, "load", false, false); }, "load listener");
     }
-    for (auto& listener : loadListeners_) {
+    for (const auto& listener : std::vector<std::function<void()>>(loadListeners_)) {
         if (listener) listener();
     }
 }
@@ -928,7 +986,8 @@ void ScriptContext::releaseDetachedNodes() {
 void ScriptContext::setPageGeometry(PageGeometry* geometry) {
     if (!domBindings_) return;
     // Scripts read it through a wrapper that times the layout queries
-    timedGeometry_ = geometry ? std::make_shared<TimedPageGeometry>(geometry) : nullptr;
+    timedGeometry_ = geometry ? std::make_shared<TimedPageGeometry>(geometry,
+        [this](const std::function<void()>& work) { inPlace(work); }) : nullptr;
     domBindings_->setPageGeometry(timedGeometry_.get());
 }
 
@@ -959,7 +1018,9 @@ auto ScriptContext::waitingForUser(Fn&& fn) -> decltype(fn()) {
     return fn();
 }
 
+// (a frame sandboxed without allow-modals shows no dialog)
 void ScriptContext::alert(const std::string& message) {
+    if (frames_ && frames_->sandbox().modals) return;
     if (alertHandler_) waitingForUser([&] { alertHandler_(message); });
     else std::cout << "[alert] " << message << std::endl;
 }
@@ -967,24 +1028,24 @@ void ScriptContext::alert(const std::string& message) {
 // Without a browser to ask, the page gets the answers of a dialog nobody
 // accepted (HTML: when dialogs cannot be shown, confirm() is false and prompt() null)
 bool ScriptContext::confirm(const std::string& message) {
-    if (!confirmHandler_) return false;
+    if (!confirmHandler_ || (frames_ && frames_->sandbox().modals)) return false;
     return waitingForUser([&] { return confirmHandler_(message); });
 }
 
 std::optional<std::string> ScriptContext::prompt(const std::string& message, const std::string& defaultValue) {
-    if (!promptHandler_) return std::nullopt;
+    if (!promptHandler_ || (frames_ && frames_->sandbox().modals)) return std::nullopt;
     return waitingForUser([&] { return promptHandler_(message, defaultValue); });
 }
 
 void ScriptContext::setComputedStyleSource(std::function<const CSSComputedStyle*(DOMElement*)> source) {
     computedStyleSource_ = std::move(source);
-    if (domBindings_) domBindings_->setComputedStyleSource(asEngineWork(computedStyleSource_));
+    if (domBindings_) domBindings_->setComputedStyleSource(asEngineWork(computedStyleSource_, [this](const std::function<void()>& work) { inPlace(work); }));
 }
 
 void ScriptContext::setPseudoElementStyleSource(
     std::function<const CSSComputedStyle*(DOMElement*, const std::string&)> source) {
     pseudoStyleSource_ = std::move(source);
-    if (domBindings_) domBindings_->setPseudoElementStyleSource(asEngineWork(pseudoStyleSource_));
+    if (domBindings_) domBindings_->setPseudoElementStyleSource(asEngineWork(pseudoStyleSource_, [this](const std::function<void()>& work) { inPlace(work); }));
 }
 
 void ScriptContext::setupGlobals() {
@@ -1002,10 +1063,13 @@ void ScriptContext::setupGlobals() {
             return !held_ && domBindings_ &&
                    domBindings_->fireUnhandledRejection(Zepra::Runtime::Value::object(promise), promise->result());
         });
-        domBindings_->setComputedStyleSource(asEngineWork(computedStyleSource_));
-        domBindings_->setPseudoElementStyleSource(asEngineWork(pseudoStyleSource_));
+        domBindings_->setComputedStyleSource(asEngineWork(computedStyleSource_, [this](const std::function<void()>& work) { inPlace(work); }));
+        domBindings_->setPseudoElementStyleSource(asEngineWork(pseudoStyleSource_, [this](const std::function<void()>& work) { inPlace(work); }));
         domBindings_->setSubmitHandler([this](const FormSubmission& submission) {
             if (submitHandler_) submitHandler_(submission);
+        });
+        domBindings_->setLinkHandler([this](const std::string& href, const std::string& target, bool download) {
+            if (linkHandler_) linkHandler_(href, target, download);
         });
         domBindings_->setImageLoader([this](Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url) {
             startImageLoad(wrapper, request, url);
@@ -1015,12 +1079,15 @@ void ScriptContext::setupGlobals() {
         // and window.x = 1 makes a bare x readable (UMD bundles, jQuery's $,
         // dataLayer, ...)
         vm_->setGlobalObject(domBindings_->window());
+        if (frames_) frames_->showWindow();
     }
     setupWindowGlobals();
     setupDocumentGlobals();
     installModuleLoader();
+    if (frames_) frames_->install();
     // Needs both window and document (kPlatformShims)
     ScriptResult shims = evaluate(kPlatformShims, "<zepra-platform-shims>");
+    if (const auto made = vm_->getGlobal("DOMException"); made.isObject()) vm_->setDomException(made.asObject());
     if (!shims.success) {
         std::cerr << "[ScriptContext] platform shims failed to install: " << shims.error << std::endl;
     }
@@ -1038,7 +1105,12 @@ void ScriptContext::setupGlobals() {
     platformRealm_ = installPlatformApis(*this, {[this](const std::function<void()>& task, const char* what) { runTask(task, what); },
                                                  [this] { return activationQuery_ && activationQuery_(false); }});
     // indexedDB and the IDB* interfaces (indexeddb_bindings.cpp)
-    indexedDbHost_ = installIndexedDb(*this, {[this] { return storageOrigin_; },
+    indexedDbHost_ = installIndexedDb(*this, {[this] {
+                                                  if (opaqueOrigin_) {
+                                                      domBindings_->raise("SecurityError", "Access to indexedDB is denied for this document.");
+                                                  }
+                                                  return storageOrigin_;
+                                              },
                                               [this](const std::function<void()>& task, const char* what) { runTask(task, what); }});
     // crypto.subtle, SubtleCrypto and CryptoKey (webcrypto_bindings.cpp)
     installWebCrypto(*this);
@@ -1193,8 +1265,10 @@ void ScriptContext::setupWindowGlobals() {
                 return Value::number(0);
             }
             int id = nextTimerId_++;
+            if (discarded_) return Value::number(id);
             callbackStore_->set("r" + std::to_string(id), args[0]);
             animationFrameQueue_.push_back(id);
+            if (frames_ && entries_ == 0) frames_->host().wake(frames_->frame());
             return Value::number(id);
         }, 1);
     windowObj->set("requestAnimationFrame", Value::object(rafFn));
@@ -1313,16 +1387,11 @@ void ScriptContext::setupWindowGlobals() {
     vm_->setGlobal("cancelAnimationFrame", Value::object(cafFn));
     
     // self-reference
-    windowObj->set("window", Value::object(windowObj));
-    windowObj->set("self", Value::object(windowObj));
-    windowObj->set("globalThis", Value::object(windowObj));
+    for (const char* name : {"window", "self", "globalThis"}) setWindowReference(name);
     
     // No self.__next_f here: Next.js's inline scripts create it themselves
     // ("(self.__next_f=self.__next_f||[]).push(...)"), and its Flight client
     // needs a real Array (it calls forEach and replaces push)
-    
-    vm_->setGlobal("window", Value::object(windowObj));
-    vm_->setGlobal("self", Value::object(windowObj));
     
     // localStorage: the origin's area, kept on disk by the browser
     // (setPageUrl picks the origin); sessionStorage: this page's own, in memory
@@ -1331,9 +1400,9 @@ void ScriptContext::setupWindowGlobals() {
         StorageArea* area = localStorageFor(storageOrigin_);
         return area ? area : opaqueStorage_.get();
     }));
-    auto sessionArea = std::make_shared<StorageArea>();
-    sessionStorage_ = sessionArea;
-    auto* sessionStorageObj = keep(makeWebStorage(vm_, [sessionArea]() { return sessionArea.get(); }));
+    // (updateOrigin() shares the one of a frame around with the same origin)
+    if (!sessionStorage_) sessionStorage_ = std::make_shared<StorageArea>();
+    auto* sessionStorageObj = keep(makeWebStorage(vm_, [this]() { return sessionStorage_.get(); }));
     vm_->setGlobal("localStorage", Value::object(localStorageObj));
     vm_->setGlobal("sessionStorage", Value::object(sessionStorageObj));
     windowObj->set("localStorage", Value::object(localStorageObj));
@@ -1427,9 +1496,10 @@ void ScriptContext::setupWindowGlobals() {
                                          [this]() -> FetchHandler {
                                              // A worker's requests are its page's
                                              if (!fetchHandler_) return {};
-                                             return [handler = fetchHandler_, page = pageUrl_](const FetchRequest& request, FetchDone done) {
+                                             return [handler = fetchHandler_, page = initiatorUrl(), url = originUrl()](const FetchRequest& request, FetchDone done) {
                                                  FetchRequest own = request;
                                                  own.initiator = page;
+                                                 own.pageUrl = url;
                                                  handler(own, std::move(done));
                                              };
                                          },
@@ -1463,30 +1533,91 @@ const char* const kWebTaskApis = R"JS(
 var MessagePort, MessageChannel, IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObserverEntry;
 (function () {
   var post = __zepraPostTask;
-  var clone = function (d) { try { return structuredClone(d); } catch (e) { return d; } };
+  // Ends of the pipes that ports use once one has moved to another realm
+  var ends = window.__zepraPorts;
+  delete window.__zepraPorts;
+  var isBuffer = function (v) { return Object.prototype.toString.call(v) === '[object ArrayBuffer]'; };
+  var isPort = function (v) { return v !== null && typeof v === 'object' && typeof v.__deliver === 'function' && '__end' in v; };
+  var notCloned = function (what, why) { return new DOMException(what + why, 'DataCloneError'); };
+  // The transfer list of postMessage(message, transfer) or (message, { transfer })
+  var transferList = function (given, what) {
+    if (given === undefined || given === null) return [];
+    if (typeof given === 'object' && typeof given[Symbol.iterator] !== 'function') given = given.transfer;
+    if (given === undefined) return [];
+    if (given === null || typeof given !== 'object' || typeof given[Symbol.iterator] !== 'function') {
+      throw new TypeError(what + "The provided value cannot be converted to a sequence.");
+    }
+    var list = Array.from(given);
+    list.forEach(function (item, i) {
+      if (!isPort(item) && !isBuffer(item)) throw notCloned(what, 'Value at index ' + i + ' does not have a transferable type.');
+      if (list.indexOf(item) !== i) throw notCloned(what, 'Value at index ' + i + ' is a duplicate of an earlier one.');
+      if (isPort(item) ? item.__moved || item.__closed : item.detached) throw notCloned(what, 'Value at index ' + i + ' is already detached.');
+    });
+    return list;
+  };
 
   MessagePort = function MessagePort() {
     this.__other = null; this.__listeners = []; this.__started = false;
     this.__queue = []; this.__onmessage = null; this.__closed = false;
+    this.__end = null; this.__moved = null;
+    this.__coming = [];   // sent, with a task each that delivers the first
+  };
+  // Takes a port out of this realm: its pipe end, with what it had not read
+  var detachPort = function (port) {
+    if (!port.__end) {
+      var pair = ends.pipe(), other = port.__other;
+      port.__end = pair[0];
+      if (other && !other.__closed && !other.__moved) {
+        other.__other = null; other.__end = pair[1];
+        ends.attach(pair[1], other);
+      } else {
+        ends.close(pair[1]);
+      }
+    }
+    var end = port.__end, unread = port.__queue.concat(port.__coming);
+    ends.detach(end);
+    port.__other = null; port.__end = null; port.__moved = end; port.__queue = []; port.__coming = [];
+    unread.forEach(function (m) { ends.put(end, m[0], m[1]); });
+    return end;
+  };
+  var receivePort = function (end) {
+    var port = new MessagePort();
+    port.__end = end;
+    ends.attach(end, port);
+    return port;
   };
   Object.defineProperty(MessagePort.prototype, 'onmessage', {
     get: function () { return this.__onmessage; },
     set: function (f) { this.__onmessage = f; this.start(); },
     configurable: true
   });
-  MessagePort.prototype.postMessage = function (data) {
-    var target = this.__other;
-    if (!target || this.__closed) return;
-    var payload = clone(data);
-    post(function () { target.__deliver(payload); });
+  var arrive = function (port) {
+    post(function () {
+      var m = port.__coming.shift();
+      if (m) port.__deliver(m[0], m[1]);
+    });
   };
-  MessagePort.prototype.__deliver = function (data) {
+  MessagePort.prototype.postMessage = function (data, options) {
+    var what = "Failed to execute 'postMessage' on 'MessagePort': ";
+    var list = transferList(options, what);
+    if (list.indexOf(this) >= 0) throw notCloned(what, 'Port at index ' + list.indexOf(this) + ' contains the source port.');
     if (this.__closed) return;
-    if (!this.__started) { this.__queue.push(data); return; }
+    if (this.__end) { ends.send(this.__end, data, list); return; }
+    var target = this.__other;
+    if (!target) return;
+    target.__coming.push([ends.clone(data, list, what), list.filter(isPort)]);
+    arrive(target);
+  };
+  MessagePort.prototype.__deliver = function (data, ports) {
+    if (this.__closed) return;
+    ports = ports || [];
+    if (this.__moved) { ends.put(this.__moved, data, ports); return; }
+    if (!this.__started) { this.__queue.push([data, ports]); return; }
     var ev;
     try { ev = new MessageEvent('message'); } catch (e) { ev = { type: 'message' }; }
     try { Object.defineProperty(ev, 'data', { value: data, configurable: true }); } catch (e) { ev.data = data; }
-    ev.ports = []; ev.origin = ''; ev.lastEventId = ''; ev.source = null;
+    ev.ports = ports; ev.origin = ''; ev.lastEventId = ''; ev.source = null;
+    ends.trust(ev);
     if (typeof this.__onmessage === 'function') this.__onmessage.call(this, ev);
     var listeners = this.__listeners.slice();
     for (var i = 0; i < listeners.length; i++) {
@@ -1498,11 +1629,15 @@ var MessagePort, MessageChannel, IntersectionObserver, IntersectionObserverEntry
   MessagePort.prototype.start = function () {
     if (this.__started) return;
     this.__started = true;
-    var queued = this.__queue, self = this;
+    var queued = this.__queue;
     this.__queue = [];
-    queued.forEach(function (d) { post(function () { self.__deliver(d); }); });
+    this.__coming = queued.concat(this.__coming);
+    for (var i = 0; i < queued.length; i++) arrive(this);
   };
-  MessagePort.prototype.close = function () { this.__closed = true; };
+  MessagePort.prototype.close = function () {
+    this.__closed = true;
+    if (this.__end) ends.close(this.__end);
+  };
   MessagePort.prototype.addEventListener = function (type, l) {
     if (type === 'message' && l && this.__listeners.indexOf(l) < 0) this.__listeners.push(l);
   };
@@ -1518,19 +1653,7 @@ var MessagePort, MessageChannel, IntersectionObserver, IntersectionObserverEntry
     this.port1 = a; this.port2 = b;
   };
 
-  if (typeof window.postMessage !== 'function') {
-    window.postMessage = function (message) {
-      var data = clone(message);
-      post(function () {
-        var ev;
-        try { ev = new MessageEvent('message'); } catch (e) { return; }
-        try { Object.defineProperty(ev, 'data', { value: data, configurable: true }); } catch (e) { ev.data = data; }
-        ev.origin = (typeof location !== 'undefined' && location.origin) || '';
-        ev.source = window;
-        window.dispatchEvent(ev);
-      });
-    };
-  }
+  ends.hooks(transferList, detachPort, receivePort);
 
   // ---- observers ----
   var observers = [];
@@ -1720,7 +1843,8 @@ const char* const kPlatformShims = R"JS(
   // ---- DOMException ----
   if (!has('DOMException')) {
     var codes = { IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
-                  NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12,
+                  NoModificationAllowedError: 7, NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10,
+                  TypeMismatchError: 17, URLMismatchError: 21, InvalidNodeTypeError: 24, InvalidStateError: 11, SyntaxError: 12,
                   InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15, SecurityError: 18,
                   NetworkError: 19, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23, DataCloneError: 25 };
     var DOMException = function DOMException(message, name) {
@@ -1731,7 +1855,8 @@ const char* const kPlatformShims = R"JS(
     };
     DOMException.prototype = Object.create(Error.prototype);
     DOMException.prototype.constructor = DOMException;
-    for (var c in codes) DOMException[c.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase().replace(/_ERROR$/, '_ERR')] = codes[c];
+    for (var c in codes) DOMException[c.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase().replace(/_ERROR$/, '_ERR').replace('IN_USE_', 'INUSE_')] = codes[c];
+    DOMException.URL_MISMATCH_ERR = 21;
     def('DOMException', DOMException);
   }
 
@@ -2370,7 +2495,7 @@ const char* const kPlatformShims = R"JS(
     });
   }
   var selfProps = ['top', 'parent', 'frames', 'self'];
-  for (var i = 0; i < selfProps.length; i++) if (typeof window[selfProps[i]] === 'undefined') window[selfProps[i]] = window;
+  for (var i = 0; i < selfProps.length; i++) if (!(selfProps[i] in window)) window[selfProps[i]] = window;
   if (typeof window.opener === 'undefined') window.opener = null;
   if (typeof window.closed === 'undefined') window.closed = false;
   if (typeof window.name === 'undefined') window.name = '';
@@ -2385,9 +2510,8 @@ const char* const kPlatformShims = R"JS(
   // ---- document extras ----
   var d = document;
   var docProps = {
-    referrer: function () { return ''; },
     domain: function () { return typeof location !== 'undefined' ? location.hostname : ''; },
-    baseURI: function () { var b = d.querySelector('base[href]'); return b ? b.href : (typeof location !== 'undefined' ? location.href : ''); },
+    baseURI: function () { var b = d.querySelector('base[href]'); return b ? b.href : (typeof __baseUrl__ === 'string' && __baseUrl__) || (typeof location !== 'undefined' ? location.href : ''); },
     forms: function () {
       // Also by name and id: document.forms.login
       var list = d.getElementsByTagName('form');
@@ -3725,10 +3849,11 @@ void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {
     using namespace Zepra::Runtime;
     auto* postTask = createNativeFunction("__zepraPostTask",
         [this](Context*, const std::vector<Value>& args) -> Value {
-            if (args.empty() || !args[0].isObject() || !args[0].asObject()->isFunction()) return Value::undefined();
+            if (discarded_ || args.empty() || !args[0].isObject() || !args[0].asObject()->isFunction()) return Value::undefined();
             const int id = nextMessageTaskId_++;
             callbackStore_->set("m" + std::to_string(id), args[0]);
             messageTasks_.push_back(id);
+            if (frames_ && entries_ == 0) frames_->host().wake(frames_->frame());
             return Value::undefined();
         }, 1);
     vm_->setGlobal("__zepraPostTask", Value::object(postTask));
@@ -3750,6 +3875,8 @@ void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {
             return Value::undefined();
         }, 2);
     vm_->setGlobal("__zepraDefineGlobal", Value::object(defineGlobal));
+    // window.postMessage and __zepraPorts (frame_bindings.cpp)
+    installMessaging(windowObj);
     ScriptResult result = evaluate(kWebTaskApis, "<zepra-web-apis>");
     if (!result.success) {
         std::cerr << "[ScriptContext] web task APIs failed to install: " << result.error << std::endl;
@@ -3820,7 +3947,7 @@ void ScriptContext::setupDocumentGlobals() {
     });
     // on<event>="..." attributes compile to functions on first dispatch
     domBindings_->setFunctionCompiler([this](const std::string& source, Value& out) {
-        return run(source, "<event handler>", &out).success;
+        return !scriptingDisabled() && run(source, "<event handler>", &out).success;
     });
     domBindings_->installDocument(document_);
     if (document_) vm_->setGlobal("__document_ref__", vm_->getGlobal("document"));
@@ -4007,11 +4134,15 @@ std::vector<std::string> ScriptContext::completionNames(const std::vector<std::s
     std::vector<std::string> names;
     if (!vm_ || !vmReady_) return names;
     installConsoleHelpers();
-    Value window = vm_->getGlobal("window");
+    // (not what `window` gives: that may be a stand-in for it)
+    Value window = Value::object(vm_->globalObject());
 
     // The object whose properties are listed, or a primitive's prototype
     auto holder = [this](const Value& v) -> Object* {
-        if (v.isObject()) return v.asObject()->objectType() == ObjectType::Proxy ? nullptr : v.asObject();
+        if (v.isObject()) {
+            Object* o = Proxy::behind(v.asObject());   // (a frame's window)
+            return o->objectType() == ObjectType::Proxy ? nullptr : o;
+        }
         if (v.isString()) return vm_->intrinsic(VM::Intrinsic::String);
         if (v.isNumber()) return vm_->intrinsic(VM::Intrinsic::Number);
         if (v.isBoolean()) return vm_->intrinsic(VM::Intrinsic::Boolean);

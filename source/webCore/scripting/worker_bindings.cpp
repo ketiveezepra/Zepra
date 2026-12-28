@@ -101,14 +101,7 @@ Object* realmPrototype(VM* vm, const char* name) {
 
 /// Throws a DOMException (the realm's own, else an Error with that name)
 [[noreturn]] void throwDomException(VM* vm, const std::string& name, const std::string& message) {
-    Value ctor = vm->getGlobal("DOMException");
-    if (isFunction(ctor)) {
-        Value error = vm->construct(static_cast<Function*>(ctor.asObject()), {str(message), str(name)});
-        throw ThrownException(error);
-    }
-    Value error = vm->newError("Error", message);
-    if (error.isObject()) error.asObject()->set("name", str(name));
-    throw ThrownException(error);
+    throw ThrownException(vm->newDomException(name, message));
 }
 
 // Each worker task runs under the same limits as a page task
@@ -143,7 +136,8 @@ private:
 struct SNode {
     enum class Kind : uint8_t {
         Undefined, Null, Boolean, Number, String, BigInt, Object, Array, Date, RegExp, Map, Set,
-        ArrayBuffer, TypedArray, DataView, Error, Blob, NumberBox, BooleanBox, StringBox
+        ArrayBuffer, TypedArray, DataView, Error, Blob, NumberBox, BooleanBox, StringBox,
+        Transferred   // the transfer list's object number `length`
     };
     Kind kind = Kind::Undefined;
     double number = 0;
@@ -174,6 +168,10 @@ struct DataCloneFailure {
 class Serializer {
 public:
     explicit Serializer(VM* vm) : vm_(vm) {}
+    /// Objects moved, not copied: the receiver puts its own in their place
+    Serializer(VM* vm, const std::vector<Object*>& transferred) : vm_(vm) {
+        for (size_t i = 0; i < transferred.size(); ++i) transferred_.emplace(transferred[i], i);
+    }
 
     Serialized run(const Value& value) {
         write(value, 0);
@@ -222,6 +220,18 @@ private:
         return name.isString() ? name.toString() : "";
     }
 
+    /// Whether it is a page's MessagePort, of any realm: a class written in
+    /// script, whose constructor gives each one these
+    static bool isPort(Object* object) { return object->hasOwnProperty("__end") && object->hasOwnProperty("__coming"); }
+
+    /// Whether it is this realm's DOMException (which is written in script too)
+    bool isDomException(Object* object) const {
+        if (!vm_->domException()) return false;
+        const Value proto = vm_->domException()->get("prototype");
+        for (Object* p = object->prototype(); p && proto.isObject(); p = p->prototype()) if (p == proto.asObject()) return true;
+        return false;
+    }
+
     uint32_t write(const Value& value, int depth) {
         if (depth > 512) throw JSError("RangeError", "Maximum call stack size exceeded");
         SNode node;
@@ -238,12 +248,18 @@ private:
         auto seen = memory_.find(source);
         if (seen != memory_.end()) return seen->second;
 
+        if (auto moved = transferred_.find(source); moved != transferred_.end()) {
+            const uint32_t i = reserve(SNode::Kind::Transferred, source);
+            out_.nodes[i].length = moved->second;
+            return i;
+        }
         if (source->isFunction()) {
             throw DataCloneFailure{static_cast<Function*>(source)->name().empty()
                                        ? std::string("function () { [native code] } could not be cloned.")
                                        : "function " + static_cast<Function*>(source)->name() + "() could not be cloned."};
         }
         if (source->objectType() == ObjectType::Proxy) throw DataCloneFailure{"#<Object> could not be cloned."};
+        if (isPort(source)) throw DataCloneFailure{"A MessagePort could not be cloned."};
 
         if (auto* box = dynamic_cast<B::NumberObject*>(source)) {
             uint32_t i = reserve(SNode::Kind::NumberBox, source);
@@ -295,8 +311,9 @@ private:
             n.length = view->byteLength();
             return i;
         }
-        if (source->objectType() == ObjectType::Error) {
+        if (const bool dom = isDomException(source); dom || source->objectType() == ObjectType::Error) {
             uint32_t i = reserve(SNode::Kind::Error, source);
+            out_.nodes[i].subtype = dom ? 1 : 0;
             Value name = read(source, "name"), message = read(source, "message"), stack = read(source, "stack");
             SNode& n = out_.nodes[i];
             n.text = name.isUndefined() ? "Error" : name.toString();
@@ -378,12 +395,13 @@ private:
     VM* vm_;
     Serialized out_;
     std::unordered_map<Object*, uint32_t> memory_;
+    std::unordered_map<Object*, size_t> transferred_;
 };
 
 class Deserializer {
 public:
-    Deserializer(VM* vm, const Serialized& data)
-        : vm_(vm), data_(data), built_(data.nodes.size()), done_(data.nodes.size(), 0) {}
+    Deserializer(VM* vm, const Serialized& data, std::vector<Value> received = {})
+        : vm_(vm), data_(data), received_(std::move(received)), built_(data.nodes.size()), done_(data.nodes.size(), 0) {}
 
     Value run() { return data_.nodes.empty() ? Value::undefined() : read(0); }
 
@@ -400,6 +418,7 @@ private:
         using K = SNode::Kind;
         switch (n.kind) {
         case K::Undefined: return Value::undefined();
+        case K::Transferred: return n.length < received_.size() ? received_[n.length] : Value::undefined();
         case K::Null: return Value::null();
         case K::Boolean: return Value::boolean(n.boolean);
         case K::Number: return Value::number(n.number);
@@ -460,6 +479,13 @@ private:
             return remember(index, view);
         }
         case K::Error: {
+            if (n.subtype && vm_->domException()) {
+                const Value made = vm_->newDomException(n.text, n.text2);
+                if (made.isObject()) {
+                    if (!n.text3.empty()) made.asObject()->set("stack", str(n.text3));
+                    return remember(index, made.asObject());
+                }
+            }
             static const char* standard[] = {"Error", "EvalError", "RangeError", "ReferenceError",
                                              "SyntaxError", "TypeError", "URIError"};
             bool known = false;
@@ -529,6 +555,7 @@ private:
 
     VM* vm_;
     const Serialized& data_;
+    const std::vector<Value> received_;
     std::vector<Value> built_;
     std::vector<char> done_;
 };
@@ -1311,7 +1338,7 @@ private:
     Value loadModule(WorkerInstance& w, const std::string& url, const std::string& source);
     Value importModule(WorkerInstance& w, const std::string& specifier, const std::string& referrer);
     std::string resolve(WorkerInstance& w, const std::string& reference) {
-        return resolveAgainst(w.url, page_.pageUrl(), reference);
+        return resolveAgainst(w.url, page_.baseUrl(), reference);
     }
 
     ScriptContext& page_;
@@ -1383,15 +1410,17 @@ Value WorkerHost::create(const std::vector<Value>& args) {
     if (startsWith(specifier, "blob:") || startsWith(specifier, "data:")) {
         url = specifier;
     } else {
-        PageUrl resolved = PageUrl::resolve(page_.pageUrl(), specifier);
+        PageUrl resolved = PageUrl::resolve(page_.baseUrl(), specifier);
         if (!resolved.valid) {
             throwDomException(pageVm_, "SyntaxError", "Failed to construct 'Worker': The URL '" + specifier + "' is invalid.");
         }
         url = resolved.href();
         // Worker scripts are same-origin (HTML "fetch a classic worker script")
-        PageUrl pageUrl = PageUrl::parse(page_.pageUrl());
+        PageUrl pageUrl = PageUrl::parse(page_.originUrl());
         std::string pageOrigin = pageUrl.valid ? pageUrl.origin() : "null";
-        if (pageOrigin != "null" && resolved.protocol != "file:" && resolved.origin() != pageOrigin) {
+        const bool sandboxed = page_.opaqueOrigin();   // no origin is its own
+        if (sandboxed) pageOrigin = "null";
+        if ((sandboxed || pageOrigin != "null") && resolved.protocol != "file:" && resolved.origin() != pageOrigin) {
             throwDomException(pageVm_, "SecurityError", "Failed to construct 'Worker': Script at '" + url +
                                                         "' cannot be accessed from origin '" + pageOrigin + "'.");
         }
@@ -1583,6 +1612,7 @@ void WorkerHost::start(WorkerInstance& w, const std::string& source) {
 void WorkerHost::setupRealm(WorkerInstance& w) {
     try {
         w.vm = std::make_unique<VM>(nullptr);
+        VM::HostScope realm(*w.vm);
         w.context = std::make_unique<Context>(w.vm.get());
         auto* globals = new GlobalObject(w.context.get());
         globals->initialize();
@@ -1595,6 +1625,7 @@ void WorkerHost::setupRealm(WorkerInstance& w) {
         return;
     }
     VM* vm = w.vm.get();
+    VM::HostScope realm(*vm);
     w.timeOrigin = nowMs();
     w.scope = new Object();
     w.scope->setPrototype(vm->intrinsic(VM::Intrinsic::Object));
@@ -1614,6 +1645,7 @@ void WorkerHost::setupRealm(WorkerInstance& w) {
     installNatives(w);
     const std::string& shims = workerPlatformShims();
     if (!shims.empty()) evaluateInternal(w, shims, "<zepra-worker-platform-shims>");
+    if (const Value made = vm->getGlobal("DOMException"); made.isObject()) vm->setDomException(made.asObject());
     evaluateInternal(w, kWorkerScopeScript, "<zepra-worker-scope>");
     evaluateInternal(w, webApiScripts(), "<zepra-worker-web-api-scripts>");
     // Its tasks are dropped once the worker is ending
@@ -1648,7 +1680,7 @@ Object* WorkerHost::workerInfo(WorkerInstance& w) {
     // location: the worker's URL (a blob:/data: URL keeps its own text)
     Object* location = plain();
     PageUrl url = PageUrl::parse(w.url);
-    PageUrl page = PageUrl::parse(page_.pageUrl());
+    PageUrl page = PageUrl::parse(page_.initiatorUrl());
     const bool opaque = startsWith(w.url, "blob:") || startsWith(w.url, "data:") || !url.valid;
     location->set("href", str(w.url));
     location->set("origin", str(startsWith(w.url, "blob:") && page.valid ? page.origin()
@@ -2002,6 +2034,7 @@ void WorkerHost::runTask(WorkerInstance& w, const std::function<void()>& task) {
     if (!w.vm) return;
     VM* vm = w.vm.get();
     {
+        VM::HostScope realm(*vm);
         WorkerRunGuard guard(vm);
         try {
             task();
@@ -2305,7 +2338,7 @@ Value WorkerHost::importModule(WorkerInstance& w, const std::string& specifier, 
         throw JSError("TypeError", "Failed to resolve module specifier \"" + specifier +
                                    "\". Relative references must start with either \"/\", \"./\", or \"../\".");
     }
-    std::string url = stripFragment(resolveAgainst(referrer, page_.pageUrl(), specifier));
+    std::string url = stripFragment(resolveAgainst(referrer, page_.baseUrl(), specifier));
     if (url.empty()) throw JSError("TypeError", "Failed to resolve module specifier \"" + specifier + "\"");
     auto loaded = w.modules.find(url);
     if (loaded != w.modules.end()) {
@@ -2380,7 +2413,7 @@ Value WorkerHost::loadModule(WorkerInstance& w, const std::string& url, const st
     meta->set("url", str(url));
     meta->set("resolve", Value::object(createNativeFunction("resolve",
         [this, worker, url](Context*, const std::vector<Value>& args) -> Value {
-            return str(resolveAgainst(url, page_.pageUrl(), args.empty() ? std::string() : args[0].toString()));
+            return str(resolveAgainst(url, page_.baseUrl(), args.empty() ? std::string() : args[0].toString()));
         }, 1)));
     Value thrown;
     bool ok = catchAsValue(vm, [&] {
@@ -2392,17 +2425,18 @@ Value WorkerHost::loadModule(WorkerInstance& w, const std::string& url, const st
 }
 
 // Structured clone for the other bindings (platform_apis_realm.hpp)
-ClonedMessage serializeForRealms(VM* vm, const Value& value, const std::string& what) {
+ClonedMessage serializeForRealms(VM* vm, const Value& value, const std::string& what,
+                                 const std::vector<Object*>& transferred) {
     try {
-        return std::make_shared<const Serialized>(Serializer(vm).run(value));
+        return std::make_shared<const Serialized>(Serializer(vm, transferred).run(value));
     } catch (const DataCloneFailure& failure) {
         throwDomException(vm, "DataCloneError", what + failure.what);
     }
 }
 
-Value deserializeInRealm(VM* vm, const ClonedMessage& message) {
+Value deserializeInRealm(VM* vm, const ClonedMessage& message, const std::vector<Value>& received) {
     if (!message) return Value::undefined();
-    return Deserializer(vm, *std::static_pointer_cast<const Serialized>(message)).run();
+    return Deserializer(vm, *std::static_pointer_cast<const Serialized>(message), received).run();
 }
 
 std::shared_ptr<WorkerHost> installWorkers(ScriptContext& page, WorkerHostHooks hooks) {

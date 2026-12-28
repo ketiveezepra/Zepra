@@ -228,7 +228,18 @@ public:
     /// Queues a microtask. `retained` lists the cells the job's captures
     /// need: the collector keeps them alive until the job has run.
     void enqueueJob(std::function<void()> job, std::vector<const GCCell*> retained = {}) {
-        jobs_.push_back({std::move(job), std::move(retained)});
+        if (jobsClosed_) return;
+        jobs_.push_back({std::move(job), std::move(retained), nextJobSequence()});
+        if (!listedWork_) listWork();
+    }
+    /// The realm's jobs wait while its page may run no script; the other
+    /// realms' go on
+    void holdJobs(bool hold) { jobsHeld_ = hold; }
+    /// The realm's document is gone: its jobs are dropped, and those queued
+    /// from now on too
+    void closeJobs() {
+        jobsClosed_ = true;
+        discardJobs();
     }
     /// AddToKeptObjects (ECMA-262 9.10): what a WeakRef was made with or gave
     /// out stays alive until the running job ends
@@ -262,6 +273,10 @@ public:
      * new limit; a second such stop in one checkpoint, or an endless chain
      * of short jobs, ends the checkpoint and discards the queue
      * (SecurityError).
+     *
+     * The realms of a thread have one queue between them (HTML 8.1.7.3, the
+     * agent's microtask queue): the checkpoint of any of them runs the jobs
+     * of all, in the order they were queued, each in its own realm.
      */
     void runMicrotasks();
 
@@ -365,6 +380,15 @@ public:
      */
     void setGlobalObject(Object* object);
     Object* globalObject() const { return globalObject_; }
+    /**
+     * @brief What scripts get as `this` for the global object
+     *
+     * The global object itself, unless the embedder hands out a stand-in for
+     * it (HTML's WindowProxy; ECMA-262 9.3.3, [[GlobalThisValue]]). Bare
+     * names are looked up on the global object either way.
+     */
+    void setGlobalThis(Object* object) { globalThis_ = object; }
+    Object* globalThis() const { return globalThis_ ? globalThis_ : globalObject_; }
 
     /**
      * @brief Names the global object answers for that are no properties of it
@@ -405,6 +429,62 @@ public:
      * @brief Get current executing VM (for callbacks from builtins)
      */
     static VM* current() { return currentVM_; }
+
+    /**
+     * @brief The realm this VM is (ECMA-262 9.3), a number no other VM of the
+     * process has or gets
+     *
+     * Functions and promises keep the number, not the VM: once the VM is
+     * gone nothing answers to it, and calling such a function throws. Several
+     * realms of one thread (the documents of a page's frames) share a heap
+     * and may call each other's functions.
+     */
+    uint32_t realm() const { return realm_; }
+    /// The living VM of this thread with that number, or null (0: none)
+    static VM* ofRealm(uint32_t realm) {
+        if (currentVM_ && currentVM_->realm_ == realm) return currentVM_;
+        return realm ? findRealm(realm) : nullptr;
+    }
+    /// The realm a function made now belongs to: the running VM's, else that
+    /// of the innermost HostScope, else none
+    static uint32_t realmOfNewFunctions() { return currentVM_ ? currentVM_->realm_ : hostRealm_; }
+
+    /**
+     * @brief The host works for `vm` (sets up its globals, starts one of its
+     * scripts or tasks), perhaps called by a script of another realm: the
+     * functions made meanwhile are this realm's, and its jobs wait for the
+     * end of the script outside
+     */
+    class HostScope {
+    public:
+        explicit HostScope(VM& vm);
+        ~HostScope();
+        HostScope(const HostScope&) = delete;
+        HostScope& operator=(const HostScope&) = delete;
+    private:
+        VM* const previous_;
+        const uint32_t previousRealm_;
+        const bool switched_;
+        bool inScript_ = false;
+    };
+    /// The realm whose script called the native function that runs now: this
+    /// one, or the one that called into it (HTML 8.1.3.5.2, "incumbent")
+    VM* incumbent() { return calledFrom_ && callDepth() == calledAtDepth_ ? calledFrom_ : this; }
+    /// What the embedder runs this VM for (a page's ScriptContext)
+    void setEmbedder(void* embedder) { embedder_ = embedder; }
+    void* embedder() const { return embedder_; }
+
+    /// Functions made meanwhile belong to no realm: what a thread's realms share
+    class NoRealm {
+    public:
+        NoRealm() : previous_(currentVM_), previousRealm_(hostRealm_) { currentVM_ = nullptr; hostRealm_ = 0; }
+        ~NoRealm() { currentVM_ = previous_; hostRealm_ = previousRealm_; }
+        NoRealm(const NoRealm&) = delete;
+        NoRealm& operator=(const NoRealm&) = delete;
+    private:
+        VM* const previous_;
+        const uint32_t previousRealm_;
+    };
 
     /**
      * @brief The prototypes the interpreter itself relies on
@@ -475,6 +555,15 @@ public:
 
     /** A new error object of the given type ("TypeError", ...) with its prototype and stack. */
     Value newError(const std::string& type, const std::string& message) { return makeError(type, message); }
+
+    /// The realm's own DOMException class, whatever a page puts in the global
+    /// of that name. The host sets it; null in a VM without the web's APIs.
+    void setDomException(Object* constructor) { domException_ = constructor; }
+    Object* domException() const { return domException_; }
+    /// A DOMException named `name` (without the class: an Error of that name)
+    Value newDomException(const std::string& name, const std::string& message);
+    /// Throws one of the running realm
+    [[noreturn]] static void throwDomException(const std::string& name, const std::string& message);
 
     /** Where a frame of the call stack is: its function and the script line it is on. */
     struct SourcePosition {
@@ -559,8 +648,29 @@ private:
     // Thread-local current VM for callback execution
     static thread_local VM* currentVM_;
 
+    // Realms
+    const uint32_t realm_;
+    static thread_local uint32_t hostRealm_;       // of the innermost HostScope
+    static thread_local size_t hostedInScript_;    // HostScopes inside another realm's script
+    static VM* findRealm(uint32_t realm);
+    bool isForeign(const Function* fn) const;
+    Object* functionPrototypeOf(const Function* fn);
+    class RealmEntry;
+    /// Runs body(home) in the realm of `fn`, which is not this one: with its
+    /// VM as the current one, under this run's limits. What it throws
+    /// arrives here as the same value
+    Value inRealmOf(Function* fn, const std::function<Value(VM&)>& body);
+    /// The same for a continuation the host or a job runs; nothing happens
+    /// once the realm is gone
+    static void inRealm(uint32_t realm, const std::function<void(VM&)>& body);
+    bool busy() const { return callDepth() > 0 || drainedBy_; }
+    VM* calledFrom_ = nullptr;      // see incumbent(): the realm that called into this one,
+    size_t calledAtDepth_ = 0;      // and how deep the call stack was then
+    void* embedder_ = nullptr;
+
     // Intrinsic prototypes, created by intrinsic() on first use
     Object* intrinsics_[static_cast<size_t>(Intrinsic::Count)] = {};
+    Object* domException_ = nullptr;
     Object* createFunctionPrototype();
     /// Function.prototype[Symbol.hasInstance], which instanceof need not call
     Function* ordinaryHasInstance_ = nullptr;
@@ -586,6 +696,7 @@ private:
     void constructValue(const Value& callee, std::vector<Value> args);
     void superConstruct(const Value& superclass, const Value& thisValue, std::vector<Value> args);
     void rebindConstructedThis(Object* from, Object* to);
+    Value superConstructNative(Function* parent, const Value& thisValue, const std::vector<Value>& args);
     Object* newTargetOf(const Value& thisValue, Function* fallback);
     void enterFrame(Function* fn, Value thisValue, const std::vector<Value>& args,
                     Object* newTarget, size_t returnAddress);
@@ -633,7 +744,11 @@ private:
     bool superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
     [[noreturn]] void throwRefusedWrite(const Value& target, const std::string& name);
     [[noreturn]] void throwRefusedDelete(const std::string& name);
-    bool setProperty(const Value& target, const std::string& name, const Value& value);
+    bool setProperty(const Value& target, const std::string& name, const Value& value) {
+        return setProperty(target, name, value, target);
+    }
+    // (a setter runs with `receiver` as this)
+    bool setProperty(const Value& target, const std::string& name, const Value& value, const Value& receiver);
     void setPrivateMember(Object* object, const Value& receiver, const std::string& name, const Value& value);
     bool setElement(const Value& target, const Value& key, const Value& value);
     bool deleteProperty(const Value& target, const Value& key);
@@ -709,7 +824,9 @@ private:
     size_t nativeDepth_ = 0;
     size_t nestedRuns_ = 0;                  // runCompiled re-entries on the C++ stack
     static constexpr size_t kMaxNestedRuns = 1000;
-    uintptr_t nativeStackBase_ = 0;          // the outermost runCompiled's frame
+    // The outermost runCompiled of the thread: the realms share its stack
+    static thread_local uintptr_t nativeStackBase_;
+    static thread_local size_t threadRuns_;
     static constexpr uintptr_t kMaxNestedNativeStack = 4u << 20;  // of an 8 MB main-thread stack
     
     // Heap stack (SLOW PATH - for deep recursion)
@@ -743,6 +860,7 @@ private:
     std::unordered_map<std::string, Value> globals_;
     // The global object (a page's window), when the embedder attached one
     Object* globalObject_ = nullptr;
+    Object* globalThis_ = nullptr;   // null: globalObject_
     NamedGlobals namedGlobals_;
 
     // Global variable access for the interpreter (runs accessors)
@@ -823,14 +941,23 @@ private:
     struct Job {
         std::function<void()> run;
         std::vector<const GCCell*> retained;
+        uint64_t sequence = 0;   // its place among the jobs of the thread's realms
     };
     std::deque<Job> jobs_;
     std::unordered_set<const GCCell*> keptDuringJob_;  // see keepDuringJob()
-    bool drainingJobs_ = false;
+    // The jobs of all realms of a thread run in the order they were queued,
+    // in one checkpoint: the VM whose checkpoint runs this one's, or null
+    VM* drainedBy_ = nullptr;
+    bool jobsHeld_ = false, jobsClosed_ = false;
+    bool listedWork_ = false;   // on the thread's list of VMs with jobs or rejections
+    void listWork();
+    static uint64_t nextJobSequence();
+    struct Checkpoint;
+    struct ThreadRealms;
+    static ThreadRealms& threadRealms();
     std::vector<Promise*> pendingRejections_;     // Rejected with no handler yet
     std::function<void(const std::string&, const Value&)> errorReporter_;
     std::function<bool(Promise*)> rejectionHandler_;
-    bool rejectionRound_ = false;  // draining the jobs a rejection handler queued
     
     // Sandbox/Security support
     ResourceMonitor* resourceMonitor_ = nullptr;  // Resource limit tracking

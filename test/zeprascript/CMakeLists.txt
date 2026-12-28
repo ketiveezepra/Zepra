@@ -68,6 +68,7 @@ set(ZEPRASCRIPT_UNIT_TEST_SOURCES
     unit/vm_stack_tests.cpp
     unit/iterator_helpers_tests.cpp
     unit/intl_tests.cpp
+    unit/realm_tests.cpp
 )
 
 add_executable(zeprascript-unit-tests ${ZEPRASCRIPT_UNIT_TEST_SOURCES})

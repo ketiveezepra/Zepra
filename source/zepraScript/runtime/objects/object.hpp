@@ -134,6 +134,10 @@ enum class ObjectType : uint8 {
     WasmMemory,
     WasmTable,
     WasmGlobal,
+
+    // An object of the embedder with a life of its own (a window, a node):
+    // no plain object, so structured cloning refuses it
+    Host,
 };
 
 /**

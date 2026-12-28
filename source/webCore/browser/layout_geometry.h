@@ -37,6 +37,7 @@ struct PageLayout {
     float originX = 0, originY = 0;  ///< where paintBox puts the root box, viewport coordinates, unscrolled
     float scrollX = 0, scrollY = 0;
     float viewportWidth = 0, viewportHeight = 0;
+    float scrollbarWidth = 0;        ///< what the page's vertical scrollbar takes of viewportWidth
     float viewX = 0, viewY = 0;  ///< the viewport's corner in the space of screenX/screenY
 };
 

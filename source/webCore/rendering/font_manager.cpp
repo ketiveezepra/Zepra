@@ -426,6 +426,7 @@ bool FontManager::registerWebFont(const WebFontFaceInfo& info, std::vector<uint8
     reg.stretchMin  = std::min(info.stretchMin, info.stretchMax);
     reg.stretchMax  = std::max(info.stretchMin, info.stretchMax);
     reg.weight      = static_cast<FontWeight>(reg.weightMin);
+    reg.page        = webFontPage_.load();
     reg.italic      = info.italic;
     reg.isSystem    = false;
     reg.data        = data.empty() ? nullptr : std::make_shared<const std::vector<uint8_t>>(std::move(data));
@@ -437,13 +438,19 @@ bool FontManager::registerWebFont(const WebFontFaceInfo& info, std::vector<uint8
     return true;
 }
 
-void FontManager::clearWebFonts() {
+void FontManager::clearWebFonts(uint64_t page) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (webFonts_.empty()) return;
-        webFonts_.clear();
+        if (std::erase_if(webFonts_, [page](const RegisteredFont& f) { return f.page == page; }) == 0) return;
     }
     webFontGeneration_++;
+}
+
+uint64_t FontManager::webFontSet() const {
+    const uint64_t page = webFontPage_.load();
+    if (page == 0) return 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return webFonts_.empty() ? 0 : page;
 }
 
 const RegisteredFont* FontManager::findInstalled(const std::string& name, int weight, bool italic) {
@@ -510,8 +517,9 @@ const RegisteredFont* FontManager::match(const std::string& families, int weight
             std::lock_guard<std::mutex> lock(mutex_);
             const RegisteredFont* bestWeb = nullptr;
             int bestDistance = 0;
+            const uint64_t page = webFontPage_.load();
             for (const auto& f : webFonts_) {
-                if (f.family != family) continue;
+                if (f.page != page || f.family != family) continue;
                 int d = webFaceDistance(f, weight, italic, stretch);
                 if (!bestWeb || d <= bestDistance) {  // "<=": the later rule wins a tie
                     bestWeb = &f;

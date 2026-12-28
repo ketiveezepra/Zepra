@@ -834,7 +834,7 @@ void fitItemHeight(LayoutBox& c, float areaHeight, int align) {
     float height = c.height, limit;
     if (c.cssHeight.isPercent()) {
         usedHeight(c, c.cssHeight, areaHeight, height);
-        if (c.isImage && !definite(c.cssWidth) && c.naturalWidth > 0 && c.naturalHeight > 0)
+        if (c.isImage && !definite(c.cssWidth) && !c.noNaturalRatio && c.naturalWidth > 0 && c.naturalHeight > 0)
             c.width = (height - edgesV(c)) * c.naturalWidth / c.naturalHeight + edgesH(c);
     } else if (align == 0 && !definite(c.cssHeight) && !c.marginTopAuto && !c.marginBottomAuto && !c.isImage &&
                c.aspectRatio <= 0) {

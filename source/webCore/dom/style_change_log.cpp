@@ -63,6 +63,11 @@ StyleChangeLog takeStyleChanges(const DOMDocument* document) {
     return out;
 }
 
+bool styleChangesPending(const DOMDocument* document) {
+    auto it = logs().find(document);
+    return it != logs().end() && (it->second.full || !it->second.changes.empty());
+}
+
 void noteStyleChange(const DOMNode* context, StyleChange change) {
     noteDomMutation();
     s_describedChanges++;
