@@ -8,12 +8,14 @@
 #include "css/computed_style_values.hpp"
 #include "browser/box_shadow.h"
 #include "browser/box_transform.h"
+#include "browser/css_filter.h"
 #include "css/css_value_text.hpp"
 #include "css/media_query.hpp"
 
 #include <cctype>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -140,27 +142,156 @@ std::string absLengthStr(const CSSLength& l, float fontSize) {
     return computedNumberText(px) + "px";
 }
 
-// A <position> with its keywords as percentages: "center" is "50% 50%",
-// "right top" "100% 0%". Other forms (three or four parts, lists) stay.
-std::string positionText(const std::string& value) {
-    std::string first, second, rest;
-    std::istringstream in(value);
-    in >> first >> second >> rest;
-    if (value.find_first_of(",(") != std::string::npos || !rest.empty() || first.empty()) return value;
-    auto lowered = [](std::string t) {
-        for (char& c : t) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return t;
-    };
-    first = lowered(first);
-    second = second.empty() ? "center" : lowered(second);
-    if (first == "top" || first == "bottom" || second == "left" || second == "right") std::swap(first, second);
-    for (std::string* part : {&first, &second}) {
-        if (*part == "center") *part = "50%";
-        else if (*part == "left" || *part == "top") *part = "0%";
-        else if (*part == "right" || *part == "bottom") *part = "100%";
-        else if (*part == "0") *part = "0px";
+// One part of a list: tokens split at white space outside brackets
+std::vector<std::string> valueTokens(const std::string& value) {
+    std::vector<std::string> out;
+    std::string token;
+    int depth = 0;
+    for (char c : value) {
+        if (c == '(') depth++;
+        else if (c == ')') depth--;
+        if (depth == 0 && std::isspace(static_cast<unsigned char>(c))) {
+            if (!token.empty()) out.push_back(token);
+            token.clear();
+        } else {
+            token += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
     }
-    return first + " " + second;
+    if (!token.empty()) out.push_back(token);
+    return out;
+}
+
+// One <position> with its keywords as percentages and its lengths in px:
+// "center" is "50% 50%", "right 10px top 1em" is "calc(100% - 10px) 16px"
+std::string onePositionText(const std::string& value, float em) {
+    const std::vector<std::string> parts = valueTokens(value);
+    if (parts.empty() || parts.size() > 4) return value;
+    auto horizontal = [](const std::string& t) { return t == "left" || t == "right"; };
+    auto vertical = [](const std::string& t) { return t == "top" || t == "bottom"; };
+    auto length = [&](const std::string& t) { return isCSSMathFunction(t) ? t : absLengthStr(CSSLength::parse(t), em); };
+    auto offset = [&](const std::string& t) -> std::string {
+        if (t == "center") return "50%";
+        if (t == "left" || t == "top") return "0%";
+        if (t == "right" || t == "bottom") return "100%";
+        return length(t);
+    };
+    if (parts.size() <= 2) {
+        std::string x = parts[0], y = parts.size() > 1 ? parts[1] : "center";
+        if (vertical(x) || horizontal(y)) std::swap(x, y);
+        return offset(x) + " " + offset(y);
+    }
+    // Edges, each with an offset from it (or without one)
+    std::string x = "50%", y = "50%";
+    for (size_t i = 0; i < parts.size(); i++) {
+        const std::string& edge = parts[i];
+        if (edge == "center") continue;
+        if (!horizontal(edge) && !vertical(edge)) return value;
+        std::string at = offset(edge);
+        if (i + 1 < parts.size() && !horizontal(parts[i + 1]) && !vertical(parts[i + 1]) && parts[i + 1] != "center") {
+            const std::string by = length(parts[++i]);
+            const bool opposite = edge == "right" || edge == "bottom";
+            if (!opposite) at = by;
+            else if (by.back() == '%') at = computedNumberText(100 - std::strtof(by.c_str(), nullptr)) + "%";
+            else if (isCSSMathFunction(by)) at = "calc(100% - " + by + ")";
+            else if (by[0] == '-') at = "calc(100% + " + by.substr(1) + ")";
+            else at = "calc(100% - " + by + ")";
+        }
+        (horizontal(edge) ? x : y) = at;
+    }
+    return x + " " + y;
+}
+
+// The same for each layer of a list
+std::string positionText(const std::string& value, float em) {
+    std::string out, layer;
+    int depth = 0;
+    for (size_t i = 0; i <= value.size(); i++) {
+        const char c = i < value.size() ? value[i] : ',';
+        if (c == '(') depth++;
+        else if (c == ')') depth--;
+        if (c == ',' && (depth == 0 || i == value.size())) {
+            out += (out.empty() ? "" : ", ") + onePositionText(layer, em);
+            layer.clear();
+        } else {
+            layer += c;
+        }
+    }
+    return out;
+}
+
+// An image: a gradient's colours are resolved, url() is quoted (a data: URL
+// is not gone through)
+std::string imageStr(const std::string& property, const std::string& value, const CSSColor& color) {
+    if (value.empty()) return "none";
+    if (value.size() >= 4096) return value;
+    const std::string text = serializeCssValue(property, value);
+    // The two colour keywords a declared value keeps, outside of strings
+    std::string out;
+    char quote = 0;
+    for (size_t i = 0; i < text.size();) {
+        const char c = text[i];
+        const bool starts = !quote && (i == 0 || text[i - 1] == ' ' || text[i - 1] == '(' || text[i - 1] == ',');
+        auto word = [&](const char* name) {
+            const size_t n = std::strlen(name);
+            if (!starts || text.compare(i, n, name) != 0) return false;
+            const char after = i + n < text.size() ? text[i + n] : ' ';
+            return after == ' ' || after == ',' || after == ')';
+        };
+        if (word("transparent")) {
+            out += "rgba(0, 0, 0, 0)";
+            i += std::strlen("transparent");
+            continue;
+        }
+        if (word("currentcolor")) {
+            out += colorStr(color);
+            i += std::strlen("currentcolor");
+            continue;
+        }
+        if (quote && c == '\\' && i + 1 < text.size()) {
+            out += c;
+            out += text[i + 1];
+            i += 2;
+            continue;
+        }
+        if (quote ? c == quote : c == '"' || c == '\'') quote = quote ? 0 : c;
+        out += c;
+        i++;
+    }
+    return out;
+}
+
+// The filter functions with their numbers and px (Filter Effects 1 §5)
+std::string filterText(const std::string& value, const CSSColor& color, float em) {
+    std::vector<ZepraBrowser::FilterOp> ops;
+    const uint32_t current = ((uint32_t)color.r << 16) | ((uint32_t)color.g << 8) | color.b;
+    if (value.find("url(") != std::string::npos || !ZepraBrowser::parseFilterList(value, em, current, ops)) return "";
+    std::string out;
+    for (const auto& op : ops) {
+        using Kind = ZepraBrowser::FilterOp::Kind;
+        const std::string amount = computedNumberText(op.amount);
+        std::string one;
+        switch (op.kind) {
+            case Kind::Blur: one = "blur(" + amount + "px)"; break;
+            case Kind::Brightness: one = "brightness(" + amount + ")"; break;
+            case Kind::Contrast: one = "contrast(" + amount + ")"; break;
+            case Kind::Grayscale: one = "grayscale(" + amount + ")"; break;
+            case Kind::HueRotate: one = "hue-rotate(" + amount + "deg)"; break;
+            case Kind::Invert: one = "invert(" + amount + ")"; break;
+            case Kind::Opacity: one = "opacity(" + amount + ")"; break;
+            case Kind::Saturate: one = "saturate(" + amount + ")"; break;
+            case Kind::Sepia: one = "sepia(" + amount + ")"; break;
+            case Kind::DropShadow: {
+                CSSColor c;
+                c.r = op.r; c.g = op.g; c.b = op.b; c.a = op.a;
+                one = "drop-shadow(" + colorStr(c) + " " + computedNumberText(op.offsetX) + "px " +
+                      computedNumberText(op.offsetY) + "px " + amount + "px)";
+                break;
+            }
+            default: return "";
+        }
+        out += (out.empty() ? "" : " ") + one;
+    }
+    return out.empty() ? "none" : out;
 }
 
 // max-width / max-height: their initial value is none
@@ -318,7 +449,7 @@ void addRest(const CSSComputedStyle& s, Add& add) {
     if (ratio.find('/') == std::string::npos && ratio.find_first_of("0123456789") != std::string::npos) ratio += " / 1";
     add("aspect-ratio", ratio);
     add("object-fit", given(s.objectFit, "fill"));
-    add("object-position", s.objectPosition.empty() ? "50% 50%" : positionText(s.objectPosition));
+    add("object-position", s.objectPosition.empty() ? "50% 50%" : positionText(s.objectPosition, em));
     add("text-overflow", given(s.textOverflow, "clip"));
     add("isolation", given(s.isolation, "auto"));
     add("contain", given(s.contain, "none"));
@@ -344,14 +475,24 @@ void addRest(const CSSComputedStyle& s, Add& add) {
                         absLengthStr(s.clipBottom, em) + ", " + absLengthStr(s.clipLeft, em) + ")");
     }
     add("text-wrap-mode", s.whiteSpace == "nowrap" || s.whiteSpace == "pre" ? "nowrap" : "wrap");
+    {
+        static const CSSComputedStyle::FontAxes kNormal;
+        const CSSComputedStyle::FontAxes& axes = s.fontAxes ? *s.fontAxes : kNormal;
+        std::string settings;
+        for (const auto& [tag, value] : axes.settings)
+            settings += (settings.empty() ? "\"" : ", \"") + tag + "\" " + computedNumberText(value);
+        add("font-stretch", computedNumberText(axes.stretch) + "%");
+        add("font-optical-sizing", axes.opticalSizing ? "auto" : "none");
+        add("font-variation-settings", settings.empty() ? "normal" : settings);
+    }
     static const std::pair<const char*, const char*> kInitial[] = {
         {"accent-color", "auto"}, {"animation-composition", "replace"}, {"background-blend-mode", "normal"},
         {"border-image-source", "none"}, {"break-after", "auto"}, {"break-before", "auto"}, {"break-inside", "auto"},
         {"caption-side", "top"}, {"column-count", "auto"}, {"column-width", "auto"}, {"column-span", "none"},
         {"content-visibility", "visible"}, {"counter-increment", "none"}, {"counter-reset", "none"},
         {"empty-cells", "show"}, {"font-feature-settings", "normal"}, {"font-kerning", "auto"},
-        {"font-stretch", "100%"}, {"font-variant-ligatures", "normal"}, {"font-variant-numeric", "normal"},
-        {"font-variation-settings", "normal"}, {"hyphens", "manual"}, {"image-rendering", "auto"},
+        {"font-variant-ligatures", "normal"}, {"font-variant-numeric", "normal"},
+        {"hyphens", "manual"}, {"image-rendering", "auto"},
         {"overflow-anchor", "auto"}, {"overscroll-behavior-x", "auto"}, {"overscroll-behavior-y", "auto"},
         {"paint-order", "normal"}, {"quotes", "auto"}, {"resize", "none"}, {"scroll-behavior", "auto"},
         {"scroll-margin-top", "0px"}, {"scroll-margin-right", "0px"}, {"scroll-margin-bottom", "0px"},
@@ -416,16 +557,31 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     add("border-bottom-color", colorStr(s.borderBottomColor));
     add("border-left-color", colorStr(s.borderLeftColor));
     {
-        // Each corner, and the shorthand: one value when they are alike,
-        // else all four (top-left, top-right, bottom-right, bottom-left)
-        auto corner = [](float px, float percent) {
+        // Each corner, and the shorthand: as few values as say the four
+        // (top-left, top-right, bottom-right, bottom-left), the vertical
+        // ones after a slash when they differ
+        auto radius = [](float px, float percent) {
             return percent > 0 ? computedNumberText(percent) + "%" : computedNumberText(px) + "px";
         };
-        const std::string tl = corner(s.borderTopLeftRadius, s.borderTopLeftRadiusPercent);
-        const std::string tr = corner(s.borderTopRightRadius, s.borderTopRightRadiusPercent);
-        const std::string br = corner(s.borderBottomRightRadius, s.borderBottomRightRadiusPercent);
-        const std::string bl = corner(s.borderBottomLeftRadius, s.borderBottomLeftRadiusPercent);
-        add("border-radius", tl == tr && tr == br && br == bl ? tl : tl + " " + tr + " " + br + " " + bl);
+        const float px[4] = {s.borderTopLeftRadius, s.borderTopRightRadius, s.borderBottomRightRadius, s.borderBottomLeftRadius};
+        const float percent[4] = {s.borderTopLeftRadiusPercent, s.borderTopRightRadiusPercent,
+                                  s.borderBottomRightRadiusPercent, s.borderBottomLeftRadiusPercent};
+        std::string across[4], down[4], corner[4];
+        bool alike = true;
+        for (int i = 0; i < 4; i++) {
+            across[i] = radius(px[i], percent[i]);
+            const bool own = s.effects && s.effects->verticalRadius[i] >= 0;
+            down[i] = own ? radius(s.effects->verticalRadius[i], s.effects->verticalRadiusPercent[i]) : across[i];
+            corner[i] = across[i] == down[i] ? across[i] : across[i] + " " + down[i];
+            alike = alike && across[i] == down[i];
+        }
+        auto four = [](const std::string (&v)[4]) {
+            if (v[3] != v[1]) return v[0] + " " + v[1] + " " + v[2] + " " + v[3];
+            if (v[2] != v[0]) return v[0] + " " + v[1] + " " + v[2];
+            return v[1] != v[0] ? v[0] + " " + v[1] : v[0];
+        };
+        const std::string &tl = corner[0], &tr = corner[1], &br = corner[2], &bl = corner[3];
+        add("border-radius", alike ? four(across) : four(across) + " / " + four(down));
         add("border-top-left-radius", tl);
         add("border-top-right-radius", tr);
         add("border-bottom-right-radius", br);
@@ -472,17 +628,32 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     add("color", colorStr(s.color));
     add("background-color", colorStr(s.backgroundColor));
     if (everything || !s.backgroundImage.empty()) {
-        // (a gradient's colours are resolved; a data: URL is not gone through)
-        add("background-image", s.backgroundImage.empty() ? "none"
-                                : s.backgroundImage.find("gradient(") != std::string::npos && s.backgroundImage.size() < 4096
-                                    ? serializeCssValue("background-image", s.backgroundImage)
-                                    : s.backgroundImage);
+        add("background-image", imageStr("background-image", s.backgroundImage, s.color));
     }
-    add("mask-image", s.maskImage.empty() ? "none" : s.maskImage);
-    if (everything || !s.maskImage.empty()) {
-        add("mask-size", s.maskSize.empty() ? "auto" : s.maskSize);
-        add("mask-position", s.maskPosition.empty() ? "0% 0%" : s.maskPosition);
-        add("mask-repeat", s.maskRepeat);
+    {
+        const std::string image = imageStr("mask-image", s.maskImage, s.color);
+        add("mask-image", image);
+        add("-webkit-mask-image", image);
+        if (everything || !s.maskImage.empty()) {
+            const std::string size = s.maskSize.empty() ? "auto" : s.maskSize;
+            const std::string position = s.maskPosition.empty() ? "0% 0%" : positionText(s.maskPosition, em);
+            add("mask-size", size);
+            add("mask-position", position);
+            add("mask-repeat", s.maskRepeat);
+            add("-webkit-mask-size", size);
+            add("-webkit-mask-position", position);
+            add("-webkit-mask-repeat", s.maskRepeat);
+            // The shorthand: what is initial is left out
+            std::string all = image == "none" ? "" : image;
+            if (size != "auto" || position != "0% 0%") {
+                all += (all.empty() ? "" : " ") + position;
+                if (size != "auto") all += " / " + size;
+            }
+            if (s.maskRepeat != "repeat") all += (all.empty() ? "" : " ") + s.maskRepeat;
+            if (all.empty()) all = "none";
+            add("mask", all);
+            add("-webkit-mask", all);
+        }
     }
     add("font-family", s.fontFamily.find('\'') == std::string::npos ? s.fontFamily
                                                                     : serializeCssValue("font-family", s.fontFamily));
@@ -604,13 +775,17 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
             }
             return out.empty() ? std::string("none") : out;
         };
-        add("filter", functionList(s.filter));
-        add("backdrop-filter", functionList(s.backdropFilter));
+        auto filterStr = [&](const std::string& value) {
+            const std::string text = value.empty() ? std::string("none") : filterText(value, s.color, em);
+            return text.empty() ? functionList(value) : text;
+        };
+        add("filter", filterStr(s.filter));
+        add("backdrop-filter", filterStr(s.backdropFilter));
         add("mix-blend-mode", s.mixBlendMode.empty() ? "normal" : s.mixBlendMode);
     }
     // background-size, -position and -repeat of the layers, as declared
     add("background-size", s.backgroundSize.empty() ? "auto" : s.backgroundSize);
-    add("background-position", s.backgroundPosition.empty() ? "0% 0%" : positionText(s.backgroundPosition));
+    add("background-position", s.backgroundPosition.empty() ? "0% 0%" : positionText(s.backgroundPosition, em));
     add("background-repeat", s.backgroundRepeat.empty() ? "repeat" : s.backgroundRepeat);
     add("background-clip", s.backgroundClipText ? "text" : s.backgroundClip.empty() ? "border-box" : s.backgroundClip);
     // The outline: its colour is the element's own unless one is declared
@@ -623,7 +798,7 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
         add("outline-width", width);
         add("outline-color", color);
         add("outline-offset", computedNumberText(s.outlineOffset) + "px");
-        add("outline", color + " " + style + " " + width);
+        add("outline", width + " " + style + " " + color);
     }
     // transform: its resolved value is the matrix (CSS Transforms 1 §11),
     // percentages taken against an empty box here (DOMBindings resolves

@@ -39,6 +39,7 @@ class CanvasRegistry;
 class CustomElements;
 class MutationObservers;
 class CSSComputedStyle;
+class CSSAnimationController;
 struct ImagePixels;
 class NodeWrapper;
 class WrapperTable;
@@ -75,6 +76,19 @@ public:
     /// through imageLoaded(), on the main thread, as a task
     using ImageLoader = std::function<void(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url)>;
     void setImageLoader(ImageLoader loader) { imageLoader_ = std::move(loader); }
+    /// The page's CSS animations and transitions, for getAnimations(), and
+    /// the clock (ms) they are updated with. `animations` must outlive this
+    void setCssAnimations(CSSAnimationController* animations, std::function<double()> clock) {
+        cssAnimations_ = animations;
+        cssAnimationsClock_ = std::move(clock);
+    }
+    /// Waits (not for long) until a load just started has been answered;
+    /// false when it was not
+    using ImageWaiter = std::function<bool(Zepra::Runtime::Object* wrapper)>;
+    void setImageWaiter(ImageWaiter waiter) { imageWaiter_ = std::move(waiter); }
+    /// The page's HTML is all there: its images are the ones window's load
+    /// event stands for
+    void pageParsed();
     /// Remembers the prototypes of DOMMatrix and DOMPoint (geometry_interfaces.cpp
     /// has just made them): a page may replace the globals
     void keepGeometryInterfaces();
@@ -155,6 +169,8 @@ public:
     /// Replaces width and height in computedValues() with the element's
     /// used size when it has a rendered box (getComputedStyle's resolved values)
     void resolveUsedSizes(DOMElement* element, std::vector<std::pair<std::string, std::string>>& values) const;
+    /// Makes the url()s of computed values absolute, against the document's URL
+    void resolveUrls(std::vector<std::pair<std::string, std::string>>& values) const;
 
     /// Called for each <script> element that may need preparing (HTML
     /// "prepare the script element"): one a script connected to the
@@ -445,7 +461,17 @@ private:
     void scriptChildrenChanged(DOMNode* node);
     void scriptAttributeChanged(DOMElement* element, const std::string& name);
     void imageSourceChanged(DOMElement* element);
+    /// Loads an <img>'s source for scripts; `quiet`: without its events
+    void loadImage(DOMElement* element, bool quiet);
+    NodeWrapper* withImage(DOMElement* element);
+    void installHitTesting(Zepra::Runtime::Object* proto);
+    /// The selector a query was given; a SyntaxError is thrown when it is none
+    std::string readSelector(const Zepra::Runtime::FunctionCallInfo& info, const char* method, const DOMNode& on);
+    EventObject* currentEvent_ = nullptr;   // window.event; rooted by dispatch()
     ImageLoader imageLoader_;
+    CSSAnimationController* cssAnimations_ = nullptr;
+    std::function<double()> cssAnimationsClock_;
+    ImageWaiter imageWaiter_;
     std::string documentUrl() const;
     std::vector<std::unique_ptr<DOMNode>> parseFragment(const std::string& html, DOMNode* context);
     void setText(DOMNode* node, const std::string& text);

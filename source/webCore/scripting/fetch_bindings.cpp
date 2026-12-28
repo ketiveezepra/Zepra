@@ -700,7 +700,7 @@ void ScriptContext::setupFetchGlobals(Object* windowObj) {
                     // Synchronous XHR: wait for the handler here, then settle in
                     // place. The UI thread waits with it, so not for long.
                     FetchResponse response;
-                    if (!waitForFetch(id, response, 5000)) {
+                    if (!waitForFetch(id, false, response, 5000)) {
                         response = FetchResponse{};
                         response.error = "Synchronous request timed out";
                     }
@@ -847,12 +847,12 @@ void ScriptContext::fetchForPage(const FetchRequest& request, std::function<void
     fetchHandler_(request, std::move(done));
 }
 
-bool ScriptContext::waitForFetch(int id, FetchResponse& response, int timeoutMs) {
+bool ScriptContext::waitForFetch(int id, bool page, FetchResponse& response, int timeoutMs) {
     std::unique_lock<std::mutex> lock(fetchInbox_->mutex);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     for (;;) {
         auto it = std::find_if(fetchInbox_->done.begin(), fetchInbox_->done.end(),
-                               [id](const FetchInbox::Done& d) { return d.id == id; });
+                               [id, page](const FetchInbox::Done& d) { return d.id == id && d.page == page; });
         if (it != fetchInbox_->done.end()) {
             response = std::move(it->response);
             fetchInbox_->done.erase(it);
@@ -873,13 +873,20 @@ int ScriptContext::pendingFetchCount() const {
 void ScriptContext::processNetworkResponses() {
     if (scriptsHeld()) return;
     if (!fetchInbox_ || !vm_) return;
-    std::vector<FetchInbox::Done> ready;
+    // One at a time: the script one runs may wait for another (waitForFetch)
+    size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(fetchInbox_->mutex);
-        if (fetchInbox_->done.empty()) return;
-        ready.swap(fetchInbox_->done);
+        count = fetchInbox_->done.size();
     }
-    for (auto& d : ready) {
+    for (; count > 0; count--) {
+        FetchInbox::Done d;
+        {
+            std::lock_guard<std::mutex> lock(fetchInbox_->mutex);
+            if (fetchInbox_->done.empty()) return;
+            d = std::move(fetchInbox_->done.front());
+            fetchInbox_->done.erase(fetchInbox_->done.begin());
+        }
         if (d.page) {
             auto it = pageFetches_.find(d.id);
             if (it == pageFetches_.end()) continue;

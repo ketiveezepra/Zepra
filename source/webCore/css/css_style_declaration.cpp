@@ -131,6 +131,7 @@ void CSSStyleDeclaration::setProperty(const std::string& property, const std::st
                                        const std::string& priority) {
     std::string normalized = normalizeProperty(property);
     const bool important = priority == "important";
+    hasUrls_ = hasUrls_ || value.find("url(") != std::string::npos || value.find("var(") != std::string::npos;
     // A property set again keeps its place in the order
     if (Declaration* d = const_cast<Declaration*>(find(normalized))) {
         d->value = value;

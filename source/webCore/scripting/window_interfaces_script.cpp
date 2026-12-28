@@ -97,6 +97,241 @@ const char* windowInterfacesScript() {
   eventInterface('PageTransitionEvent', { persisted: false });
   eventInterface('ToggleEvent', { oldState: '', newState: '' });
   eventInterface('BeforeUnloadEvent', {});
+  eventInterface('ClipboardEvent', { clipboardData: null });
+  eventInterface('WebGLContextEvent', { statusMessage: '' });
+  eventInterface('FormDataEvent', { formData: null });
+
+  // ---- window: its bars, status, external, clientInformation ----
+  // Scripts may give each another value (WebIDL [Replaceable]); status
+  // holds what was written and shows nowhere (HTML §7.2.3)
+  var replaceable = function (name, get) {
+    if (name in window) return;
+    getter(window, name, get, function (v) { Object.defineProperty(window, name, { value: v, writable: true, enumerable: true, configurable: true }); });
+  };
+  var single = function (name, members) {
+    var C = { [name]: function () { throw new TypeError('Illegal constructor'); } }[name];
+    for (var k in members) Object.defineProperty(C.prototype, k, Object.assign({ enumerable: true, configurable: true }, members[k]));
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    if (!has(name)) def(name, C);
+    return C;
+  };
+  var BarProp = single('BarProp', { visible: { get: function () { return true; } } });
+  ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar'].forEach(function (name) {
+    var bar = Object.create(BarProp.prototype);
+    replaceable(name, function () { return bar; });
+  });
+  var External = single('External', { AddSearchProvider: { value: function AddSearchProvider() {}, writable: true },
+                                      IsSearchProviderInstalled: { value: function IsSearchProviderInstalled() {}, writable: true } });
+  var external = Object.create(External.prototype);
+  replaceable('external', function () { return external; });
+  replaceable('clientInformation', function () { return window.navigator; });
+  var status = '';
+  if (!('status' in window)) getter(window, 'status', function () { return status; }, function (v) { status = String(v); });
+
+  // ---- User Timing and the Performance Timeline ----
+  // Marks and measures are kept, and PerformanceObserver hears of them; the
+  // browser records no entries of its own yet (resource, paint, longtask)
+  var perf = window.performance;
+  if (perf && !has('PerformanceEntry')) {
+    var entries = [], observers = [], delivering = false;
+    var entryClass = function (name, parent) {
+      var C = { [name]: function () { throw new TypeError('Illegal constructor'); } }[name];
+      if (parent) { Object.setPrototypeOf(C, parent); Object.setPrototypeOf(C.prototype, parent.prototype); }
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      return C;
+    };
+    var fill = function (entry, name, type, start, duration, detail) {
+      var values = { name: name, entryType: type, startTime: start, duration: duration, detail: detail };
+      for (var k in values) Object.defineProperty(entry, '__' + k, { value: values[k] });
+      return entry;
+    };
+    var field = function (C, name) { getter(C.prototype, name, function () { return this['__' + name]; }); };
+    var PerformanceEntry = entryClass('PerformanceEntry');
+    ['name', 'entryType', 'startTime', 'duration'].forEach(function (k) { field(PerformanceEntry, k); });
+    var asJson = function () {
+      var o = {};
+      for (var k in this) if (typeof this[k] !== 'function') o[k] = this[k];
+      return o;
+    };
+    Object.defineProperty(PerformanceEntry.prototype, 'toJSON', { value: asJson, writable: true, enumerable: true, configurable: true });
+    var copy = function (detail) { return detail === undefined || detail === null ? null : structuredClone(detail); };
+    var PerformanceMark = { PerformanceMark: function (name, options) {
+      if (!new.target) throw new TypeError("Failed to construct 'PerformanceMark': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      if (!arguments.length) throw new TypeError("Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.");
+      name = String(name);
+      if (perf.timing && name in perf.timing) throw new DOMException("Failed to construct 'PerformanceMark': '" + name + "' is part of the PerformanceTiming interface, and cannot be used as a mark name.", 'SyntaxError');
+      var start = options && options.startTime !== undefined ? +options.startTime : perf.now();
+      if (start < 0) throw new TypeError("Failed to construct 'PerformanceMark': '" + name + "' cannot have a negative start time.");
+      fill(this, name, 'mark', start, 0, copy(options && options.detail));
+    } }.PerformanceMark;
+    Object.setPrototypeOf(PerformanceMark, PerformanceEntry);
+    Object.setPrototypeOf(PerformanceMark.prototype, PerformanceEntry.prototype);
+    Object.defineProperty(PerformanceMark.prototype, Symbol.toStringTag, { value: 'PerformanceMark', configurable: true });
+    var PerformanceMeasure = entryClass('PerformanceMeasure', PerformanceEntry);
+    field(PerformanceMark, 'detail');
+    field(PerformanceMeasure, 'detail');
+    var byStart = function (list) { return list.slice().sort(function (a, b) { return a.startTime - b.startTime; }); };
+    var named = function (list, name, type) {
+      return byStart(list).filter(function (e) { return e.name === String(name) && (type === undefined || type === null || e.entryType === type); });
+    };
+    var typed = function (list, type) { return byStart(list).filter(function (e) { return e.entryType === String(type); }); };
+    var record = function (entry) {
+      entries.push(entry);
+      observers.forEach(function (o) { if (o.types.indexOf(entry.entryType) >= 0) o.records.push(entry); });
+      deliver();
+      return entry;
+    };
+    // Observers are called in a task of their own (Performance Timeline §4.2)
+    var deliver = function () {
+      if (delivering || !observers.some(function (o) { return o.records.length; })) return;
+      delivering = true;
+      setTimeout(function () {
+        delivering = false;
+        observers.slice().forEach(function (o) {
+          var records = o.records;
+          if (!records.length) return;
+          o.records = [];
+          var list = Object.create(PerformanceObserverEntryList.prototype);
+          Object.defineProperty(list, '__records', { value: records });
+          try { o.callback.call(o.observer, list, o.observer, { droppedEntriesCount: 0 }); } catch (e) { reportError(e); }
+        });
+      }, 0);
+    };
+    // A mark's name, one of performance.timing, or a time
+    var timeOf = function (value) {
+      if (typeof value === 'number') return value;
+      var marks = named(entries, value, 'mark');
+      if (marks.length) return marks[marks.length - 1].startTime;
+      if (perf.timing && value in perf.timing) return perf.timing[value] - perf.timing.navigationStart;
+      throw new DOMException("Failed to execute 'measure' on 'Performance': The mark '" + value + "' does not exist.", 'SyntaxError');
+    };
+    var members = {
+      mark: function mark(name, options) {
+        if (!arguments.length) throw new TypeError("Failed to execute 'mark' on 'Performance': 1 argument required, but only 0 present.");
+        return record(new PerformanceMark(name, options));
+      },
+      measure: function measure(name, start, end) {
+        if (!arguments.length) throw new TypeError("Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.");
+        var o = start !== null && typeof start === 'object' ? start : null, from, to;
+        if (o && end !== undefined) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.");
+        if (o && o.start === undefined && o.end === undefined && Object.keys(o).length) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, at least one of its 'start' or 'end' properties must be present.");
+        if (o && o.start !== undefined && o.end !== undefined && o.duration !== undefined) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, it must not have all of its 'start', 'duration', and 'end' properties defined");
+        if (o) {
+          to = o.end !== undefined ? timeOf(o.end) : o.start !== undefined && o.duration !== undefined ? timeOf(o.start) + +o.duration : perf.now();
+          from = o.start !== undefined ? timeOf(o.start) : o.end !== undefined && o.duration !== undefined ? to - +o.duration : 0;
+        } else {
+          to = end !== undefined ? timeOf(end) : perf.now();
+          from = start !== undefined && start !== null ? timeOf(start) : 0;
+        }
+        return record(fill(Object.create(PerformanceMeasure.prototype), String(name), 'measure', from, to - from, copy(o && o.detail)));
+      },
+      clearMarks: function clearMarks(name) { entries = entries.filter(function (e) { return e.entryType !== 'mark' || (name !== undefined && e.name !== String(name)); }); },
+      clearMeasures: function clearMeasures(name) { entries = entries.filter(function (e) { return e.entryType !== 'measure' || (name !== undefined && e.name !== String(name)); }); },
+      getEntries: function getEntries() { return byStart(entries); },
+      getEntriesByType: function getEntriesByType(type) { return typed(entries, type); },
+      getEntriesByName: function getEntriesByName(name, type) { return named(entries, name, type); }
+    };
+    var above = Object.getPrototypeOf(perf) === Object.prototype ? perf : Object.getPrototypeOf(perf);
+    for (var m in members) {
+      delete perf[m];
+      Object.defineProperty(above, m, { value: members[m], writable: true, enumerable: true, configurable: true });
+    }
+    var PerformanceObserverEntryList = entryClass('PerformanceObserverEntryList');
+    method(PerformanceObserverEntryList.prototype, 'getEntries', function getEntries() { return byStart(this.__records); });
+    method(PerformanceObserverEntryList.prototype, 'getEntriesByType', function getEntriesByType(type) { return typed(this.__records, type); });
+    method(PerformanceObserverEntryList.prototype, 'getEntriesByName', function getEntriesByName(name, type) { return named(this.__records, name, type); });
+    var observed = new WeakMap(), kinds = Object.freeze(['mark', 'measure']);
+    var PerformanceObserver = class PerformanceObserver {
+      constructor(callback) {
+        if (typeof callback !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'.");
+        observed.set(this, { observer: this, callback: callback, types: [], records: [] });
+      }
+      static get supportedEntryTypes() { return kinds; }
+      observe(options) {
+        var o = observed.get(this);
+        if (!options || (options.entryTypes === undefined && options.type === undefined)) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must include either entryTypes or type arguments.");
+        if (options.entryTypes !== undefined) o.types = Array.from(options.entryTypes, String).filter(function (t) { return kinds.indexOf(t) >= 0; });
+        else if (kinds.indexOf(String(options.type)) >= 0 && o.types.indexOf(String(options.type)) < 0) {
+          o.types.push(String(options.type));
+          if (options.buffered) o.records = o.records.concat(typed(entries, options.type));
+        }
+        if (!o.types.length) return;
+        if (observers.indexOf(o) < 0) observers.push(o);
+        deliver();
+      }
+      disconnect() { var o = observed.get(this), i = observers.indexOf(o); if (i >= 0) observers.splice(i, 1); o.types = []; o.records = []; }
+      takeRecords() { var o = observed.get(this), records = o.records; o.records = []; return records; }
+    };
+    Object.defineProperty(PerformanceObserver.prototype, Symbol.toStringTag, { value: 'PerformanceObserver', configurable: true });
+    [PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceObserverEntryList].forEach(function (C) { def(C.name, C); });
+    if (!has('PerformanceObserver')) def('PerformanceObserver', PerformanceObserver);
+  }
+
+  // ---- iframes ----
+  // The browser does not load or paint frames. A frame without an address
+  // (or about:blank), or with srcdoc, has the document that says, for the
+  // scripts that write one or measure in it; its own scripts do not run. A
+  // frame with an address has a window that takes messages and gives no
+  // document, as one of another origin.
+  var frameProto = has('HTMLIFrameElement') ? HTMLIFrameElement.prototype : null;
+  if (frameProto && !('contentWindow' in frameProto) && has('DOMParser')) {
+    var frames = new WeakMap();
+    var frameOf = function (frame) {
+      if (!frame.isConnected) return null;
+      var src = frame.getAttribute('src'), srcdoc = frame.getAttribute('srcdoc');
+      // (a javascript: address is not run: its frame stays blank)
+      var blank = srcdoc !== null || !src || /^(about:(blank|srcdoc)([?#]|$)|javascript:)/i.test(src.trim());
+      var key = blank ? 'd' + (srcdoc || '') : 'u' + src, made = frames.get(frame);
+      if (made && made.key === key) return made;
+      // A sandbox, as it is when the document is made, gives that an origin
+      // of its own (HTML §7.6)
+      var sandbox = frame.getAttribute('sandbox');
+      if (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox)) blank = false;
+      var target = new EventTarget(), w = Object.create(window), doc = null;
+      var member = function (name, value) { Object.defineProperty(w, name, { value: value, writable: true, enumerable: true, configurable: true }); };
+      ['addEventListener', 'removeEventListener', 'dispatchEvent'].forEach(function (name) { member(name, target[name].bind(target)); });
+      ['window', 'self', 'frames', 'globalThis'].forEach(function (name) { member(name, w); });
+      member('parent', window); member('top', window.top); member('opener', null); member('length', 0); member('closed', false);
+      member('name', frame.getAttribute('name') || '');
+      member('postMessage', function postMessage(data) {
+        if (!doc) return;
+        var copyOf = structuredClone(data);
+        setTimeout(function () { target.dispatchEvent(new MessageEvent('message', { data: copyOf, origin: window.origin, source: window })); }, 0);
+      });
+      if (blank) {
+        doc = new DOMParser().parseFromString(srcdoc || '<html><head></head><body></body></html>', 'text/html');
+        var text = null;
+        var docMember = function (name, value) { Object.defineProperty(doc, name, { value: value, writable: true, enumerable: true, configurable: true }); };
+        var show = function () {
+          var parsed = new DOMParser().parseFromString(text, 'text/html'), from = parsed.documentElement, to = doc.documentElement;
+          if (!from) return;
+          if (!to) { doc.appendChild(doc.importNode(from, true)); return; }
+          while (to.attributes.length) to.removeAttribute(to.attributes[0].name);
+          for (var i = 0; i < from.attributes.length; i++) to.setAttribute(from.attributes[i].name, from.attributes[i].value);
+          to.innerHTML = from.innerHTML;
+        };
+        docMember('defaultView', w);
+        docMember('open', function open() { text = ''; show(); return doc; });
+        docMember('write', function write() { if (text === null) text = ''; text += Array.prototype.join.call(arguments, ''); show(); });
+        docMember('writeln', function writeln() { doc.write.apply(doc, arguments); doc.write('\n'); });
+        docMember('close', function close() { text = null; });
+        member('document', doc);
+        var place = { href: srcdoc !== null ? 'about:srcdoc' : 'about:blank', protocol: 'about:', host: '', hostname: '', port: '', pathname: srcdoc !== null ? 'srcdoc' : 'blank', search: '', hash: '', origin: 'null',
+                      assign: function () {}, replace: function () {}, reload: function () {}, toString: function () { return this.href; } };
+        member('location', place);
+      } else {
+        ['document', 'location'].forEach(function (name) {
+          getter(w, name, function () { throw new DOMException("Failed to read a named property '" + name + "' from 'Window': Blocked a frame from accessing a cross-origin frame.", 'SecurityError'); }, function () {});
+        });
+      }
+      made = { key: key, window: w, document: doc };
+      frames.set(frame, made);
+      return made;
+    };
+    getter(frameProto, 'contentWindow', function () { var f = frameOf(this); return f && f.window; });
+    getter(frameProto, 'contentDocument', function () { var f = frameOf(this); return f && f.document; });
+    method(frameProto, 'getSVGDocument', function getSVGDocument() { return null; });
+  }
 
   // ---- CSSOM interfaces ----
   var plain = function (name, parent) {

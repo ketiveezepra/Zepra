@@ -134,7 +134,7 @@ std::string fontOf(const CSSComputedStyle* style) {
     std::snprintf(size, sizeof size, "%.4gpx ", style->fontSize);
     std::string font;
     if (style->fontStyle != FontStyle::Normal) font += "italic ";
-    if (static_cast<int>(style->fontWeight) >= 600) font += "bold ";
+    if (style->fontWeight != FontWeight::Normal) font += std::to_string(static_cast<int>(style->fontWeight)) + " ";
     return font + size + (style->fontFamily.empty() ? "sans-serif" : style->fontFamily);
 }
 
@@ -313,6 +313,8 @@ std::string withTextAsPaths(const std::string& svg) {
     if (texts.size() != spans.size()) return svg;   // not read the same way: leave it
     CSSEngine engine;
     engine.initialize(document.get());
+    // A picture has no page around it: its text starts from the default font
+    engine.addStyleSheet("html { font-family: serif }", StyleOrigin::UserAgent);
     for (DOMElement* sheet : document->getElementsByTagName("style")) engine.addStyleSheet(sheet->textContent());
 
     std::string out;

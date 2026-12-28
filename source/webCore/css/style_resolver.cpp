@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -436,7 +437,8 @@ static JustifyAlign parseSelfAlign(const std::string& raw, JustifyAlign normal) 
 static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     // Typography
     "color", "color-scheme", "font", "font-family", "font-size", "font-style", 
-    "font-weight", "font-variant", "font-variant-caps", "text-shadow", "text-underline-offset", "line-height", "letter-spacing",
+    "font-weight", "font-stretch", "font-width", "font-optical-sizing", "font-variation-settings",
+    "font-variant", "font-variant-caps", "text-shadow", "text-underline-offset", "line-height", "letter-spacing",
     "word-spacing", "overflow-wrap", "word-wrap", "word-break", "text-align", "text-indent", "text-transform",
     "white-space", "tab-size", "-moz-tab-size", "direction", "-webkit-text-fill-color", "-webkit-text-stroke",
     "-webkit-text-stroke-width", "-webkit-text-stroke-color",
@@ -522,6 +524,96 @@ static void setEffect(CSSComputedStyle& style, std::string CSSComputedStyle::Eff
 template <auto Field>
 static void copyEffect(CSSComputedStyle& to, const CSSComputedStyle& from) {
     setEffect(to, Field, from.effects ? (*from.effects).*Field : std::string());
+}
+
+// The vertical radius of one corner, `px` below 0 for the horizontal one
+static void setVerticalRadius(CSSComputedStyle& style, int corner, float px, float percent) {
+    if (px < 0 && (!style.effects || style.effects->verticalRadius[corner] < 0)) return;
+    auto own = style.effects ? std::make_shared<CSSComputedStyle::Effects>(*style.effects)
+                             : std::make_shared<CSSComputedStyle::Effects>();
+    own->verticalRadius[corner] = px;
+    own->verticalRadiusPercent[corner] = px < 0 ? 0 : percent;
+    own->verticalRadii = false;
+    for (float r : own->verticalRadius) own->verticalRadii = own->verticalRadii || r >= 0;
+    style.effects = std::move(own);
+}
+
+template <int First, int Last>
+static void copyVerticalRadii(CSSComputedStyle& to, const CSSComputedStyle& from) {
+    for (int i = First; i <= Last; i++)
+        setVerticalRadius(to, i, from.effects ? from.effects->verticalRadius[i] : -1,
+                          from.effects ? from.effects->verticalRadiusPercent[i] : 0);
+}
+
+// font-stretch as a percentage (CSS Fonts 4 §2.3), below 0 when invalid
+static float fontStretchPercent(const std::string& keyword) {
+    static const std::unordered_map<std::string, float> kWidths = {
+        {"ultra-condensed", 50.0f}, {"extra-condensed", 62.5f}, {"condensed", 75.0f}, {"semi-condensed", 87.5f},
+        {"normal", 100.0f}, {"semi-expanded", 112.5f}, {"expanded", 125.0f}, {"extra-expanded", 150.0f},
+        {"ultra-expanded", 200.0f}};
+    if (auto found = kWidths.find(keyword); found != kWidths.end()) return found->second;
+    char* end = nullptr;
+    const float value = std::strtof(keyword.c_str(), &end);
+    return end != keyword.c_str() && end[0] == '%' && end[1] == 0 && std::isfinite(value) && value >= 0 ? value : -1.0f;
+}
+
+// font-variation-settings (CSS Fonts 4 §8): "normal" or a comma list of a
+// four-letter axis tag in quotes and a number, kept by tag, the last of one
+// tag winning. False when it is not valid.
+static bool fontVariationSettings(const std::string& value, std::vector<std::pair<std::string, float>>& out) {
+    out.clear();
+    if (lowerAscii(value) == "normal") return true;
+    std::map<std::string, float> axes;
+    const char* p = value.c_str();
+    auto space = [&] { while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f') p++; };
+    for (;;) {
+        space();
+        const char quote = *p;
+        if (quote != '"' && quote != '\'') return false;
+        std::string tag;
+        for (p++; *p && *p != quote; p++) tag += *p;
+        if (*p != quote || tag.size() != 4) return false;
+        p++;
+        for (unsigned char c : tag) if (c < 0x20 || c > 0x7E) return false;
+        space();
+        // (of what strtof reads, "0x10", "inf" and "nan" are not CSS numbers)
+        const std::string digits(p, std::strspn(p, "+-.0123456789eE"));
+        char* end = nullptr;
+        const float number = std::strtof(digits.c_str(), &end);
+        if (digits.empty() || *end != 0 || !std::isfinite(number)) return false;
+        axes[tag] = number;
+        p += digits.size();
+        space();
+        if (*p == 0) break;
+        if (*p++ != ',') return false;
+    }
+    out.assign(axes.begin(), axes.end());
+    return true;
+}
+
+// The declarations of these that are not valid are dropped when parsed
+bool isFontAxesValue(const std::string& property, const std::string& value) {
+    const std::string keyword = lowerAscii(value);
+    if (property == "font-optical-sizing") return keyword == "auto" || keyword == "none";
+    if (property == "font-stretch" || property == "font-width") return isCSSMathFunction(keyword) || fontStretchPercent(keyword) >= 0;
+    std::vector<std::pair<std::string, float>> settings;
+    return fontVariationSettings(value, settings);
+}
+
+template <typename Change>
+static void changeFontAxes(CSSComputedStyle& style, Change change) {
+    auto own = style.fontAxes ? std::make_shared<CSSComputedStyle::FontAxes>(*style.fontAxes)
+                              : std::make_shared<CSSComputedStyle::FontAxes>();
+    change(*own);
+    if (own->stretch == 100 && own->opticalSizing && own->settings.empty()) style.fontAxes.reset();
+    else own->updateKey(), style.fontAxes = std::move(own);
+}
+
+template <auto Field>
+static void copyFontAxis(CSSComputedStyle& to, const CSSComputedStyle& from) {
+    static const CSSComputedStyle::FontAxes kInitial;
+    if (to.fontAxes == from.fontAxes) return;
+    changeFontAxes(to, [&](CSSComputedStyle::FontAxes& axes) { axes.*Field = (from.fontAxes ? *from.fontAxes : kInitial).*Field; });
 }
 
 static bool isSvgLength(const std::string& token);
@@ -680,13 +772,28 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         {"border-right-color", [](S& to, const S& from) { copyBorderColor(to, from, 2); }},
         {"border-bottom-color", [](S& to, const S& from) { copyBorderColor(to, from, 4); }},
         {"border-left-color", [](S& to, const S& from) { copyBorderColor(to, from, 8); }},
-        F("border-radius", &S::borderTopLeftRadius, &S::borderTopRightRadius, &S::borderBottomRightRadius,
-          &S::borderBottomLeftRadius, &S::borderTopLeftRadiusPercent, &S::borderTopRightRadiusPercent,
-          &S::borderBottomRightRadiusPercent, &S::borderBottomLeftRadiusPercent),
-        F("border-top-left-radius", &S::borderTopLeftRadius, &S::borderTopLeftRadiusPercent),
-        F("border-top-right-radius", &S::borderTopRightRadius, &S::borderTopRightRadiusPercent),
-        F("border-bottom-right-radius", &S::borderBottomRightRadius, &S::borderBottomRightRadiusPercent),
-        F("border-bottom-left-radius", &S::borderBottomLeftRadius, &S::borderBottomLeftRadiusPercent),
+        {"border-radius", [](S& to, const S& from) {
+            copyFields<&S::borderTopLeftRadius, &S::borderTopRightRadius, &S::borderBottomRightRadius,
+                       &S::borderBottomLeftRadius, &S::borderTopLeftRadiusPercent, &S::borderTopRightRadiusPercent,
+                       &S::borderBottomRightRadiusPercent, &S::borderBottomLeftRadiusPercent>(to, from);
+            copyVerticalRadii<0, 3>(to, from);
+        }},
+        {"border-top-left-radius", [](S& to, const S& from) {
+            copyFields<&S::borderTopLeftRadius, &S::borderTopLeftRadiusPercent>(to, from);
+            copyVerticalRadii<0, 0>(to, from);
+        }},
+        {"border-top-right-radius", [](S& to, const S& from) {
+            copyFields<&S::borderTopRightRadius, &S::borderTopRightRadiusPercent>(to, from);
+            copyVerticalRadii<1, 1>(to, from);
+        }},
+        {"border-bottom-right-radius", [](S& to, const S& from) {
+            copyFields<&S::borderBottomRightRadius, &S::borderBottomRightRadiusPercent>(to, from);
+            copyVerticalRadii<2, 2>(to, from);
+        }},
+        {"border-bottom-left-radius", [](S& to, const S& from) {
+            copyFields<&S::borderBottomLeftRadius, &S::borderBottomLeftRadiusPercent>(to, from);
+            copyVerticalRadii<3, 3>(to, from);
+        }},
         F("overflow", &S::overflowX, &S::overflowY), F("overflow-x", &S::overflowX), F("overflow-y", &S::overflowY),
         F("top", &S::top), F("right", &S::right), F("bottom", &S::bottom), F("left", &S::left),
         F("inset", &S::top, &S::right, &S::bottom, &S::left), F("z-index", &S::zIndex, &S::zIndexAuto),
@@ -713,7 +820,10 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("gap", &S::gap, &S::rowGap, &S::columnGap), F("grid-gap", &S::gap, &S::rowGap, &S::columnGap),
         F("row-gap", &S::rowGap), F("column-gap", &S::columnGap),
         F("font", &S::fontFamily, &S::fontSize, &S::fontWeight, &S::fontStyle, &S::lineHeight, &S::lineHeightNormal,
-          &S::lineHeightPx, &S::fontCaps),
+          &S::lineHeightPx, &S::fontCaps, &S::fontAxes),
+        {"font-stretch", copyFontAxis<&S::FontAxes::stretch>}, {"font-width", copyFontAxis<&S::FontAxes::stretch>},
+        {"font-optical-sizing", copyFontAxis<&S::FontAxes::opticalSizing>},
+        {"font-variation-settings", copyFontAxis<&S::FontAxes::settings>},
         F("font-variant", &S::fontCaps), F("font-variant-caps", &S::fontCaps),
         F("font-family", &S::fontFamily), F("font-size", &S::fontSize), F("font-weight", &S::fontWeight),
         F("font-style", &S::fontStyle), F("line-height", &S::lineHeight, &S::lineHeightNormal, &S::lineHeightPx),
@@ -1756,6 +1866,10 @@ void StyleResolver::applyDeclarations(CSSComputedStyle& style,
                                        const CSSComputedStyle* parentStyle,
                                        Importance importance) {
     if (!decl) return;
+    struct UrlBase {
+        const std::string*& slot;
+        ~UrlBase() { slot = nullptr; }
+    } urlBase{urlBase_ = decl->urlBase()};
     
     // Apply each property in the declaration
     for (size_t i = 0; i < decl->length(); i++) {
@@ -1782,7 +1896,10 @@ void StyleResolver::applyDeclarations(CSSComputedStyle& style,
         const bool early = (property == "direction" || property == "color-scheme") && !containsVarFunction(value);
         if (pass_ == Pass::CustomOnly ? !early : (pass_ == Pass::SkipCustom && early)) continue;
         if (pass_ == Pass::FontAndColor && !isFontOrColorProperty(property)) continue;
-        applyProperty(style, property, value, parentStyle);
+        if (urlBase_ && value.find("url(") != std::string::npos)
+            applyProperty(style, property, withAbsoluteUrls(value, *urlBase_), parentStyle);
+        else
+            applyProperty(style, property, value, parentStyle);
         // The font size and colour stay the cascade's final ones while the
         // other properties are applied: a declaration that loses the cascade
         // (or `all`) must not change what em and currentcolor mean after it
@@ -2028,6 +2145,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             applyProperty(style, property, "unset", parentStyle);
             return;
         }
+        // (a URL that comes from a custom property is of the sheet using it)
+        if (urlBase_ && substituted.find("url(") != std::string::npos) substituted = withAbsoluteUrls(substituted, *urlBase_);
         applyProperty(style, property, substituted, parentStyle);
         return;
     }
@@ -2246,6 +2365,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                 applyProperty(style, "font-size", "13px", parentStyle);
                 applyProperty(style, "line-height", "normal", parentStyle);
                 style.fontFamily = "system-ui";
+                style.fontAxes.reset();
                 style.fontCaps = FontCaps::Normal;
                 return;
             }
@@ -2279,6 +2399,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         size_t familyAt = std::string::npos;
         int prefix = 0;
         bool smallCaps = false;
+        float stretch = 100;
         for (size_t t = 0; t < tokens.size(); t++) {
             const std::string token = lowerAscii(tokens[t].first);
             if (size.empty()) {
@@ -2288,7 +2409,11 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                 if (token == "bold" || token == "bolder" || token == "lighter") { weight = token; prefix++; continue; }
                 if (token == "ultra-condensed" || token == "extra-condensed" || token == "condensed" ||
                     token == "semi-condensed" || token == "semi-expanded" || token == "expanded" ||
-                    token == "extra-expanded" || token == "ultra-expanded") { prefix++; continue; }
+                    token == "extra-expanded" || token == "ultra-expanded") {
+                    stretch = fontStretchPercent(token);
+                    prefix++;
+                    continue;
+                }
                 char* end = nullptr;
                 const double number = std::strtod(token.c_str(), &end);
                 if (end && *end == 0 && !token.empty() && number >= 1 && number <= 1000) {
@@ -2320,6 +2445,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         applyProperty(style, "font-size", size, parentStyle);
         applyProperty(style, "line-height", lineHeight, parentStyle);
         style.fontFamily = family;
+        style.fontAxes.reset();
+        if (stretch != 100) changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.stretch = stretch; });
         style.fontCaps = smallCaps ? FontCaps::SmallCaps : FontCaps::Normal;
     }
     else if (property == "font-variant" || property == "font-variant-caps") {
@@ -2366,6 +2493,21 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             if (math) number = std::clamp(number, 1.0f, 1000.0f);
             if (number >= 1.0f && number <= 1000.0f) style.fontWeight = static_cast<FontWeight>(std::lround(number));
         }
+    }
+    else if (property == "font-stretch" || property == "font-width") {
+        const std::string keyword = lowerAscii(value);
+        const float stretch = isCSSMathFunction(keyword) ? parseLength(keyword).value : fontStretchPercent(keyword);
+        if (stretch >= 0) changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.stretch = stretch; });
+    }
+    else if (property == "font-optical-sizing") {
+        const std::string keyword = lowerAscii(value);
+        if (keyword == "auto" || keyword == "none")
+            changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.opticalSizing = keyword == "auto"; });
+    }
+    else if (property == "font-variation-settings") {
+        std::vector<std::pair<std::string, float>> settings;
+        if (fontVariationSettings(value, settings))
+            changeFontAxes(style, [&](CSSComputedStyle::FontAxes& axes) { axes.settings = std::move(settings); });
     }
     else if (property == "font-style") {
         if (value == "italic") style.fontStyle = FontStyle::Italic;
@@ -2664,9 +2806,9 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
              property == "border-bottom-left-radius" || property == "border-start-start-radius" ||
              property == "border-start-end-radius" || property == "border-end-start-radius" ||
              property == "border-end-end-radius") {
-        // Corners are circular here: of "<horizontal> / <vertical>" radii
-        // the horizontal ones are used. A percentage is resolved against
-        // the box when it is painted.
+        // One to four radii, and after a slash the vertical ones when they
+        // differ (of one corner: a second value). A percentage is resolved
+        // against the box when it is painted.
         float* px[4] = {&style.borderTopLeftRadius, &style.borderTopRightRadius, &style.borderBottomRightRadius,
                         &style.borderBottomLeftRadius};
         float* percent[4] = {&style.borderTopLeftRadiusPercent, &style.borderTopRightRadiusPercent,
@@ -2679,23 +2821,34 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             else if (value[i] == '/' && depth == 0) slash = i;
         }
         const auto parts = splitValues(value.substr(0, slash));
-        if (parts.empty() || parts.size() > 4) return;
-        auto setCorner = [&](int corner, const std::string& text) {
+        const auto vertical = slash == std::string::npos ? std::vector<std::string>() : splitValues(value.substr(slash + 1));
+        if (parts.empty() || parts.size() > 4 || vertical.size() > 4 || (slash != std::string::npos && vertical.empty())) return;
+        auto read = [&](const std::string& text, float& length, float& share) {
             const CSSLength len = parseLength(text);
             const bool isPercent = len.unit == CSSLength::Unit::Percent;
-            *px[corner] = isPercent ? 0 : std::max(0.0f, len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
-                                                                  lengthContext_.viewportHeight, 0));
-            *percent[corner] = isPercent ? std::max(0.0f, len.value) : 0;
+            length = isPercent ? 0 : std::max(0.0f, len.toPx(style.fontSize, rootFontSize_, lengthContext_.viewportWidth,
+                                                             lengthContext_.viewportHeight, 0));
+            share = isPercent ? std::max(0.0f, len.value) : 0;
+        };
+        auto setCorner = [&](int corner, const std::string& text, const std::string& down) {
+            read(text, *px[corner], *percent[corner]);
+            float y = -1, yPercent = 0;
+            if (!down.empty()) read(down, y, yPercent);
+            if (y == *px[corner] && yPercent == *percent[corner]) y = -1;
+            setVerticalRadius(style, corner, y, yPercent);
+        };
+        // The value of one to four that is a corner's
+        auto of = [](const std::vector<std::string>& list, int corner) -> std::string {
+            const size_t n = list.size();
+            if (n == 0) return "";
+            const size_t at = static_cast<size_t>(corner);
+            return at < n ? list[at] : at == 3 && n > 1 ? list[1] : list[0];
         };
         if (property == "border-radius") {
             // One to four values: top-left, top-right, bottom-right,
             // bottom-left; a missing one is its opposite corner's (CSS
             // Backgrounds 3 §5.1)
-            const size_t n = parts.size();
-            setCorner(0, parts[0]);
-            setCorner(1, n > 1 ? parts[1] : parts[0]);
-            setCorner(2, n > 2 ? parts[2] : parts[0]);
-            setCorner(3, n > 3 ? parts[3] : (n > 1 ? parts[1] : parts[0]));
+            for (int i = 0; i < 4; i++) setCorner(i, of(parts, i), of(vertical, i));
         } else {
             // A corner: physical, or flow-relative (CSS Logical 1 §4.5; the
             // block axis is vertical here, so start-start is the top corner
@@ -2709,7 +2862,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             else if (property == "border-start-end-radius") corner = style.rtl ? 0 : 1;
             else if (property == "border-end-end-radius") corner = style.rtl ? 3 : 2;
             else corner = style.rtl ? 2 : 3;
-            setCorner(corner, parts[0]);
+            setCorner(corner, parts[0], parts.size() > 1 ? parts[1] : "");
         }
     }
     else if (property == "border" || property == "border-top" || 

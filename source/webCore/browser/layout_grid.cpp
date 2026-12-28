@@ -16,6 +16,7 @@
  */
 
 #include "browser/layout_engine.h"
+#include "scripting/page_geometry.hpp"
 #include "browser/layout_grid_tracks.h"
 #include "css/css_computed_style.hpp"
 
@@ -968,6 +969,20 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
         alignHeight = std::max(minHeight, packed.back());
     }
     const std::vector<float> rowLines = trackOffsets(rowSizes, g.rowTracks, box.rowGap, alignHeight, rowAlign);
+
+    // The used track sizes, for getComputedStyle (CSS Grid 1 §7.2.5)
+    {
+        auto tracks = std::make_shared<Zepra::WebCore::GridTracks>();
+        auto axis = [](Zepra::WebCore::GridTracks::Axis& to, const std::vector<float>& sizes, const TrackList& list, int before) {
+            to.sizes = sizes;
+            if (std::all_of(list.names.begin(), list.names.end(), [](const auto& names) { return names.empty(); })) return;
+            to.names.resize(sizes.size() + 1);
+            for (size_t i = 0; i < list.names.size() && i + before < to.names.size(); i++) to.names[i + before] = list.names[i];
+        };
+        axis(tracks->columns, colSizes, g.cols, g.colsBefore);
+        axis(tracks->rows, rowSizes, g.rows, g.rowsBefore);
+        box.gridTracks = std::move(tracks);
+    }
 
     // Place and align each item in its area. Columns run from the right
     // edge when the container is right to left: the inline-start margin and

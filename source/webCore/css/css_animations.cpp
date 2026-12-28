@@ -606,14 +606,18 @@ bool transitionable(const std::string& name, const std::string& a, const std::st
 void CSSAnimationController::clear() {
     states_.clear();
     events_.clear();
+    given_.clear();
+    finished_.clear();
     document_ = nullptr;
 }
 
 bool CSSAnimationController::active() const {
     for (const auto& [element, state] : states_) {
-        if (!state.transitions.empty()) return true;
+        for (const Transition& t : state.transitions) {
+            if (!t.paused && t.rate != 0) return true;
+        }
         for (const Animation& a : state.animations) {
-            if (!a.paused && a.phase != 2) return true;
+            if (!a.paused && a.phase != 2 && a.rate != 0) return true;
         }
     }
     return false;
@@ -737,7 +741,10 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             auto old = std::find_if(state.animations.begin(), state.animations.end(),
                                     [&](const Animation& x) { return x.name == name; });
             if (old != state.animations.end()) a = *old;
-            else a.startMs = nowMs;
+            else {
+                a.startMs = nowMs;
+                a.id = ++lastId_;
+            }
             a.name = name;
             a.durationMs = std::max(0.0, cssTimeMs(at(durations, i, "0s")));
             a.delayMs = cssTimeMs(at(delays, i, "0s"));
@@ -747,9 +754,12 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             a.fill = lower(at(fills, i, "none"));
             a.easing = at(easings, i, "ease");
             bool paused = lower(at(states, i, "running")) == "paused";
-            if (paused && !a.paused) a.pausedAtMs = nowMs;
-            if (!paused && a.paused) a.startMs += nowMs - a.pausedAtMs;  // resumes where it stopped
-            a.paused = paused;
+            // (what a script paused or played stays so until the property changes)
+            if (paused != a.stylePaused) {
+                if (paused && !a.paused) a.pausedAtMs = nowMs;
+                if (!paused && a.paused) a.startMs += nowMs - a.pausedAtMs;  // resumes where it stopped
+                a.paused = a.stylePaused = paused;
+            }
             a.keyframes = keyframesFor(name, base, baseStyle.customProperties.get(), resolver);
             next.push_back(std::move(a));
         }
@@ -759,7 +769,7 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             if (old.phase == 2 || old.phase < 0) continue;
             bool kept = std::any_of(next.begin(), next.end(), [&](const Animation& x) { return x.name == old.name; });
             if (kept) continue;
-            double local = (old.paused ? old.pausedAtMs : nowMs) - old.startMs - old.delayMs;
+            double local = old.currentMs(nowMs) - old.delayMs;
             double active = old.durationMs <= 0 || old.iterations == 0 ? 0 : old.durationMs * old.iterations;
             events_.push_back({element, "animationcancel", old.name, std::max(0.0, std::min(local, active)) / 1000.0});
         }
@@ -795,7 +805,7 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
     // transitioncancel, with the time since the delay ended (§6.1)
     auto cancelled = [&](const Transition& t) {
         events_.push_back({element, "transitioncancel", t.property,
-                           std::max(0.0, std::min(nowMs - t.startMs - t.delayMs, t.durationMs)) / 1000.0});
+                           std::max(0.0, std::min(t.currentMs(nowMs) - t.delayMs, t.durationMs)) / 1000.0});
     };
     for (const Transition& t : state.transitions) {
         if (!watched.count(t.property)) cancelled(t);
@@ -827,6 +837,7 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
         }
         if (duration + delay <= 0 || !transitionable(name, from, now->second)) continue;
         Transition t;
+        t.id = ++lastId_;
         t.property = name;
         t.from = from;
         t.to = now->second;
@@ -905,11 +916,13 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
     std::map<std::string, std::string> values;
     // Animations, later names over earlier ones (§4.2)
     for (Animation& a : state.animations) {
-        double now = a.paused ? a.pausedAtMs : nowMs;
-        double local = now - a.startMs - a.delayMs;
+        if (a.cancelled) continue;
+        double local = a.currentMs(nowMs) - a.delayMs;
         double active = a.durationMs * a.iterations;
         if (a.durationMs <= 0 || a.iterations == 0) active = 0;
         int phase = local < 0 ? 0 : (std::isfinite(active) && local >= active) ? 2 : 1;
+        // Played backwards it ends at its beginning
+        const bool backAtStart = a.rate < 0 && local + a.delayMs <= 0;
         // Iteration progress (Web Animations 1 §4.8)
         double overall = 0;
         if (phase == 0) overall = 0;
@@ -929,7 +942,11 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
         // Events (§4.6): start on leaving the before phase, iteration on a
         // new iteration while active, end on reaching the after phase
         double elapsed = std::max(0.0, std::min(local, std::isfinite(active) ? active : local)) / 1000.0;
-        if (phase != a.phase) {
+        if (backAtStart) {
+            if (a.phase != 2) events_.push_back({element, "animationend", a.name, 0});
+            a.phase = 2;
+            phase = 0;
+        } else if (phase != a.phase) {
             if ((a.phase <= 0) && phase >= 1) events_.push_back({element, "animationstart", a.name, 0});
             if (phase == 2) events_.push_back({element, "animationend", a.name, elapsed});
             a.phase = phase;
@@ -970,12 +987,13 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
     // Transitions over animations (CSS Cascade 5 §6.2)
     for (auto it = state.transitions.begin(); it != state.transitions.end();) {
         Transition& t = *it;
-        double local = nowMs - t.startMs - t.delayMs;
+        double local = t.currentMs(nowMs) - t.delayMs;
         if (local >= 0 && !t.started) {
             t.started = true;
             events_.push_back({element, "transitionstart", t.property, 0});
         }
-        if (local >= t.durationMs) {
+        if (t.rate < 0 ? local + t.delayMs <= 0 : local >= t.durationMs) {
+            if (given_.erase(t.id)) finished_.insert(t.id);
             events_.push_back({element, "transitionend", t.property, t.durationMs / 1000.0});
             it = state.transitions.erase(it);
             continue;
@@ -1003,6 +1021,175 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
     }
     if (!css.empty()) css.pop_back();
     element->setCssAnimationStyle(css, paintOnly);
+}
+
+CSSAnimationInfo CSSAnimationController::infoOf(DOMElement* element, const Animation& a, double nowMs, bool keyframes) {
+    CSSAnimationInfo info;
+    info.id = a.id;
+    info.element = element;
+    info.name = a.name;
+    info.rate = a.rate;
+    info.paused = a.paused;
+    info.durationMs = a.durationMs;
+    info.delayMs = a.delayMs;
+    info.iterations = a.iterations;
+    info.direction = a.direction;
+    info.fill = a.fill;
+    info.easing = a.easing;
+    const double end = std::max(0.0, a.delayMs + (a.durationMs <= 0 || a.iterations == 0 ? 0 : a.durationMs * a.iterations));
+    info.currentMs = a.currentMs(nowMs);
+    info.ended = a.rate < 0 ? info.currentMs <= 0 : info.currentMs >= end;
+    if (info.ended && !a.paused) info.currentMs = a.rate < 0 ? 0 : end;
+    if (keyframes) {
+        for (const Keyframe& k : a.keyframes) info.keyframes.push_back({k.offset, k.easing.empty() ? a.easing : k.easing, k.values});
+    }
+    return info;
+}
+
+CSSAnimationInfo CSSAnimationController::infoOf(DOMElement* element, const Transition& t, double nowMs, bool keyframes) {
+    CSSAnimationInfo info;
+    info.id = t.id;
+    info.element = element;
+    info.transition = true;
+    info.name = t.property;
+    info.rate = t.rate;
+    info.paused = t.paused;
+    info.durationMs = t.durationMs;
+    info.delayMs = t.delayMs;
+    info.fill = "backwards";
+    info.easing = t.easing;
+    const double end = std::max(0.0, t.delayMs + t.durationMs);
+    info.currentMs = t.currentMs(nowMs);
+    info.ended = t.rate < 0 ? info.currentMs <= 0 : info.currentMs >= end;
+    if (info.ended && !t.paused) info.currentMs = t.rate < 0 ? 0 : end;
+    if (keyframes) info.keyframes = {{0.0, "linear", {{t.property, t.from}}}, {1.0, "linear", {{t.property, t.to}}}};
+    return info;
+}
+
+std::vector<CSSAnimationInfo> CSSAnimationController::animations(const DOMNode* root, bool subtree, double nowMs) {
+    std::vector<CSSAnimationInfo> transitions, animations;
+    if (!root || states_.empty()) return transitions;
+    const auto add = [&](DOMElement* element) {
+        auto found = states_.find(element);
+        if (found == states_.end()) return;
+        const ElementState& state = found->second;
+        // Transitions: by when they started, then by property (CSS Transitions 2 §2.1)
+        std::vector<const Transition*> order;
+        for (const Transition& t : state.transitions) order.push_back(&t);
+        std::sort(order.begin(), order.end(), [](const Transition* a, const Transition* b) {
+            return a->startMs != b->startMs ? a->startMs < b->startMs : a->property < b->property;
+        });
+        for (const Transition* t : order) {
+            given_.insert(t->id);
+            transitions.push_back(infoOf(element, *t, nowMs, true));
+        }
+        for (const Animation& a : state.animations) {
+            if (a.cancelled) continue;
+            CSSAnimationInfo info = infoOf(element, a, nowMs, true);
+            // One at its end counts while it fills
+            const char* fills = a.rate < 0 ? "backwards" : "forwards";
+            if (info.ended && a.fill != fills && a.fill != "both") continue;
+            animations.push_back(std::move(info));
+        }
+    };
+    std::vector<const DOMNode*> stack{root};
+    while (!stack.empty()) {
+        const DOMNode* node = stack.back();
+        stack.pop_back();
+        if (node->nodeType() == NodeType::Element) {
+            auto* element = static_cast<DOMElement*>(const_cast<DOMNode*>(node));
+            add(element);
+            if (subtree && element->shadowRoot()) stack.push_back(element->shadowRoot());
+        }
+        if (!subtree) break;
+        const auto& children = node->childNodes();
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            if ((*it)->nodeType() == NodeType::Element) stack.push_back(it->get());
+        }
+    }
+    transitions.insert(transitions.end(), std::make_move_iterator(animations.begin()), std::make_move_iterator(animations.end()));
+    return transitions;
+}
+
+bool CSSAnimationController::read(uint64_t id, double nowMs, CSSAnimationInfo& out) const {
+    for (const auto& [element, state] : states_) {
+        for (const Transition& t : state.transitions) {
+            if (t.id != id) continue;
+            out = infoOf(element, t, nowMs, false);
+            return true;
+        }
+        for (const Animation& a : state.animations) {
+            if (a.id != id || a.cancelled) continue;
+            out = infoOf(element, a, nowMs, false);
+            return true;
+        }
+    }
+    return false;
+}
+
+void CSSAnimationController::control(uint64_t id, Control what, double value, double nowMs) {
+    const auto apply = [&](Clock& clock, double endMs) {
+        const double at = clock.currentMs(nowMs);
+        switch (what) {
+        case Control::Pause:
+            if (!clock.paused) clock.pausedAtMs = nowMs;
+            clock.paused = true;
+            break;
+        case Control::Play:
+            if (clock.paused) clock.startMs += nowMs - clock.pausedAtMs;
+            clock.paused = false;
+            // From the other end when it is at (or past) its end
+            if (clock.rate > 0 && (at < 0 || at >= endMs)) clock.seek(0, nowMs);
+            else if (clock.rate < 0 && (at <= 0 || at > endMs) && std::isfinite(endMs)) clock.seek(endMs, nowMs);
+            break;
+        case Control::Finish:
+            if (clock.paused) clock.startMs += nowMs - clock.pausedAtMs;
+            clock.paused = false;
+            if (clock.rate >= 0 && !std::isfinite(endMs)) break;
+            clock.seek(clock.rate < 0 ? 0 : endMs, nowMs);
+            break;
+        case Control::Seek:
+            clock.seek(value, nowMs);
+            break;
+        case Control::Rate:
+            clock.rate = value;
+            clock.seek(at, nowMs);
+            break;
+        case Control::Cancel:
+            break;
+        }
+    };
+    for (auto& [element, state] : states_) {
+        for (auto it = state.transitions.begin(); it != state.transitions.end(); ++it) {
+            if (it->id != id) continue;
+            if (what == Control::Cancel) {
+                const double active = std::max(0.0, std::min(it->currentMs(nowMs) - it->delayMs, it->durationMs));
+                events_.push_back({element, "transitioncancel", it->property, active / 1000.0});
+                state.transitions.erase(it);
+            } else {
+                apply(*it, std::max(0.0, it->delayMs + it->durationMs));
+            }
+            sample(element, state, nowMs);
+            return;
+        }
+        for (Animation& a : state.animations) {
+            if (a.id != id || a.cancelled) continue;
+            const double active = a.durationMs <= 0 || a.iterations == 0 ? 0 : a.durationMs * a.iterations;
+            if (what == Control::Cancel) {
+                if (a.phase == 0 || a.phase == 1) {
+                    const double local = std::max(0.0, std::min(a.currentMs(nowMs) - a.delayMs, active));
+                    events_.push_back({element, "animationcancel", a.name, local / 1000.0});
+                }
+                a.cancelled = true;
+                a.phase = 2;
+            } else {
+                apply(a, std::max(0.0, a.delayMs + active));
+                if (what != Control::Pause && a.phase == 2) a.phase = 0;   // it may run again
+            }
+            sample(element, state, nowMs);
+            return;
+        }
+    }
 }
 
 void CSSAnimationController::tick(double nowMs) {

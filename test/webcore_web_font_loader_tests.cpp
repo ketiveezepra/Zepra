@@ -172,7 +172,7 @@ TEST_F(WebFonts, RegisteredFacesWinByFamilyWeightAndStyle) {
 
     auto pick = [&](int weight, bool italic) -> std::vector<uint8_t> {
         const RegisteredFont* f = fm.match("Brand, sans-serif", weight, italic);
-        return f && !f->isSystem ? f->data : std::vector<uint8_t>{};
+        return f && !f->isSystem && f->data ? *f->data : std::vector<uint8_t>{};
     };
     EXPECT_EQ(pick(300, false), readFile(kSans));   // inside 100-400
     EXPECT_EQ(pick(800, false), readFile(kSerif));  // nearest to 700
@@ -266,7 +266,8 @@ TEST_F(WebFonts, LoaderFollowsSrcFallbacksAndRanges) {
     const RegisteredFont* f = fm.match("Fallback", 400, false);
     ASSERT_NE(f, nullptr);
     EXPECT_FALSE(f->isSystem);
-    EXPECT_EQ(f->data, readFile(kSans));  // the WOFF, unpacked
+    ASSERT_TRUE(f->data);
+    EXPECT_EQ(*f->data, readFile(kSans));  // the WOFF, unpacked
 
     const RegisteredFont* local = fm.match("Local", 400, false);
     ASSERT_NE(local, nullptr);
@@ -275,7 +276,8 @@ TEST_F(WebFonts, LoaderFollowsSrcFallbacksAndRanges) {
 
     const RegisteredFont* inl = fm.match("Inline", 700, false);
     ASSERT_NE(inl, nullptr);
-    EXPECT_EQ(inl->data, readFile(kMono));
+    ASSERT_TRUE(inl->data);
+    EXPECT_EQ(*inl->data, readFile(kMono));
     EXPECT_EQ(static_cast<int>(inl->weight), 700);
 
     EXPECT_EQ(fm.match("Missing", 400, false), nullptr);
@@ -285,8 +287,8 @@ TEST_F(WebFonts, LoaderFollowsSrcFallbacksAndRanges) {
     const RegisteredFont* packed = fm.match("Packed", 400, false);  // WOFF2, unpacked
     ASSERT_NE(packed, nullptr);
     EXPECT_FALSE(packed->isSystem);
-    ASSERT_GE(packed->data.size(), 4u);
-    EXPECT_EQ(std::vector<uint8_t>(packed->data.begin(), packed->data.begin() + 4),
+    ASSERT_TRUE(packed->data && packed->data->size() >= 4u);
+    EXPECT_EQ(std::vector<uint8_t>(packed->data->begin(), packed->data->begin() + 4),
               (std::vector<uint8_t>{0, 1, 0, 0}));
 }
 
@@ -303,4 +305,62 @@ TEST_F(WebFonts, NoTextLoadsEveryFace) {
     auto result = Zepra::Fonts::loadWebFonts(faces, nullptr, resolve, fetch);
     EXPECT_EQ(result.loaded, 1u);
     EXPECT_NE(FontManager::instance().match("Cyr", 400, false), nullptr);
+}
+
+// The order weights are tried in (CSS Fonts 4 §5.2)
+TEST_F(WebFonts, NearestWeightAndWidth) {
+    auto& fm = FontManager::instance();
+    ASSERT_TRUE(fm.registerWebFont({"W", 300, 300, false}, readFile(kSans)));
+    ASSERT_TRUE(fm.registerWebFont({"W", 500, 500, false}, readFile(kSans)));
+    ASSERT_TRUE(fm.registerWebFont({"W", 900, 900, false}, readFile(kSans)));
+    auto weight = [&](int wanted) { return fm.match("W", wanted, false)->weightMin; };
+    EXPECT_EQ(weight(400), 500);   // 400 to 500: up to 500 first
+    EXPECT_EQ(weight(200), 300);
+    EXPECT_EQ(weight(350), 300);   // below 400: lighter first
+    EXPECT_EQ(weight(600), 900);   // above 500: heavier first
+    ASSERT_TRUE(fm.registerWebFont({"N", 400, 400, false}, readFile(kSans)));
+    ASSERT_TRUE(fm.registerWebFont({"N", 400, 400, false, 75, 75}, readFile(kSans)));
+    EXPECT_FLOAT_EQ(fm.match("N", 400, false, 75)->stretchMin, 75);
+    EXPECT_FLOAT_EQ(fm.match("N", 400, false)->stretchMin, 100);
+    EXPECT_FLOAT_EQ(fm.match("N", 400, false, 1e30f)->stretchMin, 100);   // the nearest, however far
+}
+
+// What a variable font is set to: within the ranges its rule states, with
+// font-variation-settings last
+TEST(FontVariations, FollowTheRuleAndTheStyle) {
+    using namespace Zepra::Fonts;
+    RegisteredFont font;
+    font.weightMin = 100;
+    font.weightMax = 700;
+    font.stretchMin = 75;
+    font.stretchMax = 100;
+    auto value = [](const NXRender::FontVariations& all, const char* tag) {
+        float found = -1000;
+        for (const auto& v : all) if (v.tag == NXRender::fontAxisTag(tag)) found = v.value;
+        return found;
+    };
+    auto plain = fontVariationsFor(font, 450, false, nullptr, 18);
+    EXPECT_FLOAT_EQ(value(plain, "wght"), 450);
+    EXPECT_FLOAT_EQ(value(plain, "wdth"), 100);
+    EXPECT_FLOAT_EQ(value(plain, "opsz"), 18);
+    EXPECT_FLOAT_EQ(value(plain, "slnt"), -1000);
+    FontAxes axes;
+    axes.stretch = 50;
+    axes.opticalSizing = false;
+    axes.settings = {{"GRAD", 88}, {"wght", 333}};
+    auto styled = fontVariationsFor(font, 900, false, &axes, 18);
+    EXPECT_FLOAT_EQ(value(styled, "wght"), 333);
+    EXPECT_FLOAT_EQ(value(styled, "wdth"), 75);
+    EXPECT_FLOAT_EQ(value(styled, "GRAD"), 88);
+    EXPECT_FLOAT_EQ(value(styled, "opsz"), -1000);
+    EXPECT_FLOAT_EQ(value(fontVariationsFor(font, 900, false, nullptr, 18), "wght"), 700);
+    // Bold is synthetic only when the rule's range has none
+    EXPECT_FALSE(needsSyntheticBold(font, 700, {}));
+    font.weightMax = 400;
+    EXPECT_TRUE(needsSyntheticBold(font, 700, {}));
+    EXPECT_FALSE(needsSyntheticBold(font, 500, {}));
+    // An installed font's own weight axis is enough
+    RegisteredFont installed;
+    EXPECT_TRUE(needsSyntheticBold(installed, 700, {}));
+    EXPECT_FALSE(needsSyntheticBold(installed, 700, {true, true, 800}));
 }

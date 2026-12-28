@@ -8,6 +8,8 @@
 #include "box_shadow.h"
 
 #include "../css/css_computed_style.hpp"
+#include "border_raster.h"
+#include "gradient_raster.h"
 #include "layout_engine.h"
 
 #include <algorithm>
@@ -98,6 +100,21 @@ float coverage(float x, float y, float rx, float ry, float rw, float rh, float r
     float cx = std::clamp(x, rx + r, rx + rw - r), cy = std::clamp(y, ry + r, ry + rh - r);
     float d = std::hypot(x - cx, y - cy);
     return std::clamp(r - d + 0.5f, 0.0f, 1.0f);
+}
+
+// The same for corners of their own, elliptical ones too; `grow`: how far
+// the rectangle's edges are outside the ones the radii are of
+float cornersCoverage(float x, float y, float rx, float ry, float rw, float rh, const float radiusX[4],
+                      const float radiusY[4], const float grow[4], float scale) {
+    if (rw <= 0 || rh <= 0) return 0;
+    float across[4], down[4];
+    for (int i = 0; i < 4; i++) {
+        const bool square = radiusX[i] <= 0 || radiusY[i] <= 0;
+        across[i] = square ? 0 : std::max(0.0f, radiusX[i] + grow[i == 0 || i == 3 ? 3 : 1]) * scale;
+        down[i] = square ? 0 : std::max(0.0f, radiusY[i] + grow[i < 2 ? 0 : 2]) * scale;
+    }
+    fitCornerRadii(rw, rh, across, down);
+    return roundedRectCoverage(x - rx, y - ry, rw, rh, across, down);
 }
 
 // One box-blur pass of width 2*radius+1 along rows (or columns), the edges
@@ -259,7 +276,11 @@ std::string shadowKey(const ShadowBox& box, const BoxShadow& s, int pixelWidth, 
                   pixelWidth, pixelHeight, box.width, box.height, box.borderTop, box.borderRight, box.borderBottom,
                   box.borderLeft, box.radius, s.inset ? 1 : 0, s.offsetX, s.offsetY, s.blur, s.spread, s.r, s.g,
                   s.b, s.a);
-    return key;
+    if (box.radiusX[0] < 0) return key;
+    char corners[160];
+    std::snprintf(corners, sizeof corners, "|%.2f,%.2f,%.2f,%.2f/%.2f,%.2f,%.2f,%.2f", box.radiusX[0], box.radiusX[1],
+                  box.radiusX[2], box.radiusX[3], box.radiusY[0], box.radiusY[1], box.radiusY[2], box.radiusY[3]);
+    return std::string(key) + corners;
 }
 
 bool rasterizeShadow(const ShadowBox& box, const BoxShadow& s, int pixelWidth, int pixelHeight,
@@ -290,10 +311,19 @@ bool rasterizeShadow(const ShadowBox& box, const BoxShadow& s, int pixelWidth, i
         sh = box.height + 2 * s.spread;
         sr = box.radius > 0 ? std::max(0.0f, box.radius + s.spread) : 0;
     }
+    const bool corners = box.radiusX[0] >= 0;
+    // The edges' distance outside the border box's: of the shadow's shape,
+    // of the padding box, and of the border box itself
+    const float shapeGrow[4] = {s.inset ? -box.borderTop - s.spread : s.spread, s.inset ? -box.borderRight - s.spread : s.spread,
+                                s.inset ? -box.borderBottom - s.spread : s.spread, s.inset ? -box.borderLeft - s.spread : s.spread};
+    const float paddingGrow[4] = {-box.borderTop, -box.borderRight, -box.borderBottom, -box.borderLeft};
+    const float noGrow[4] = {0, 0, 0, 0};
     for (int j = 0; j < h; j++) {
         for (int i = 0; i < w; i++) {
             float x = (i - margin + 0.5f) / scale, y = (j - margin + 0.5f) / scale;
-            float c = coverage(x * scale, y * scale, sx * scale, sy * scale, sw * scale, sh * scale, sr * scale);
+            float c = corners ? cornersCoverage(x * scale, y * scale, sx * scale, sy * scale, sw * scale, sh * scale,
+                                                box.radiusX, box.radiusY, shapeGrow, scale)
+                              : coverage(x * scale, y * scale, sx * scale, sy * scale, sw * scale, sh * scale, sr * scale);
             mask[(size_t)j * w + i] = s.inset ? 1 - c : c;
         }
     }
@@ -305,7 +335,16 @@ bool rasterizeShadow(const ShadowBox& box, const BoxShadow& s, int pixelWidth, i
         for (int i = 0; i < pixelWidth; i++) {
             float x = rect.x + (i + 0.5f) / scale, y = rect.y + (j + 0.5f) / scale;
             float a = mask[(size_t)(j + margin) * w + (i + margin)];
-            if (s.inset) {
+            if (corners) {
+                const float inner = s.inset
+                    ? cornersCoverage(x * scale, y * scale, box.borderLeft * scale, box.borderTop * scale,
+                                      (box.width - box.borderLeft - box.borderRight) * scale,
+                                      (box.height - box.borderTop - box.borderBottom) * scale, box.radiusX, box.radiusY,
+                                      paddingGrow, scale)
+                    : cornersCoverage(x * scale, y * scale, 0, 0, box.width * scale, box.height * scale, box.radiusX,
+                                      box.radiusY, noGrow, scale);
+                a *= s.inset ? inner : 1 - inner;
+            } else if (s.inset) {
                 // Only inside the padding box
                 a *= coverage(x * scale, y * scale, box.borderLeft * scale, box.borderTop * scale,
                               (box.width - box.borderLeft - box.borderRight) * scale,

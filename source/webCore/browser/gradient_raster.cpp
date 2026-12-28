@@ -890,36 +890,52 @@ void backgroundTile(const std::string& size, const std::string& position, float 
 }
 
 void fitCornerRadii(float width, float height, float radii[4]) {
+    float vertical[4] = {radii[0], radii[1], radii[2], radii[3]};
+    fitCornerRadii(width, height, radii, vertical);
+}
+
+void fitCornerRadii(float width, float height, float radiusX[4], float radiusY[4]) {
     for (int i = 0; i < 4; i++) {
-        if (!(radii[i] > 0) || !std::isfinite(radii[i])) radii[i] = radii[i] > 0 ? 1e9f : 0.0f;
+        for (float* r : {&radiusX[i], &radiusY[i]}) {
+            if (!(*r > 0) || !std::isfinite(*r)) *r = *r > 0 ? 1e9f : 0.0f;
+        }
+        // A corner without one of its radii is square
+        if (width <= 0 || height <= 0 || radiusX[i] <= 0 || radiusY[i] <= 0) radiusX[i] = radiusY[i] = 0;
     }
-    if (width <= 0 || height <= 0) {
-        for (int i = 0; i < 4; i++) radii[i] = 0;
-        return;
-    }
+    if (width <= 0 || height <= 0) return;
     // Along each side the two radii must fit
     double f = 1.0;
-    const double sums[4] = {(double)radii[0] + radii[1], (double)radii[1] + radii[2], (double)radii[2] + radii[3],
-                            (double)radii[3] + radii[0]};
+    const double sums[4] = {(double)radiusX[0] + radiusX[1], (double)radiusY[1] + radiusY[2],
+                            (double)radiusX[2] + radiusX[3], (double)radiusY[3] + radiusY[0]};
     const double sides[4] = {width, height, width, height};
     for (int i = 0; i < 4; i++) {
         if (sums[i] > sides[i]) f = std::min(f, sides[i] / sums[i]);
     }
     if (f < 1.0) {
-        for (int i = 0; i < 4; i++) radii[i] = (float)(radii[i] * f);
+        for (int i = 0; i < 4; i++) {
+            radiusX[i] = (float)(radiusX[i] * f);
+            radiusY[i] = (float)(radiusY[i] * f);
+        }
     }
 }
 
 float cornerCoverage(float x, float y, float w, float h, const float radii[4]) {
-    // The corner whose square the point is in, if any
-    float r, cx, cy;
-    if (x < radii[0] && y < radii[0]) { r = radii[0]; cx = r; cy = r; }
-    else if (x > w - radii[1] && y < radii[1]) { r = radii[1]; cx = w - r; cy = r; }
-    else if (x > w - radii[2] && y > h - radii[2]) { r = radii[2]; cx = w - r; cy = h - r; }
-    else if (x < radii[3] && y > h - radii[3]) { r = radii[3]; cx = r; cy = h - r; }
+    return cornerCoverage(x, y, w, h, radii, radii);
+}
+
+float cornerCoverage(float x, float y, float w, float h, const float rx[4], const float ry[4]) {
+    // The corner whose rectangle the point is in, if any, and the point from
+    // the middle of its ellipse
+    float a, b, dx, dy;
+    if (x < rx[0] && y < ry[0]) { a = rx[0]; b = ry[0]; dx = a - x; dy = b - y; }
+    else if (x > w - rx[1] && y < ry[1]) { a = rx[1]; b = ry[1]; dx = x - w + a; dy = b - y; }
+    else if (x > w - rx[2] && y > h - ry[2]) { a = rx[2]; b = ry[2]; dx = x - w + a; dy = y - h + b; }
+    else if (x < rx[3] && y > h - ry[3]) { a = rx[3]; b = ry[3]; dx = a - x; dy = y - h + b; }
     else return (x < 0 || y < 0 || x > w || y > h) ? 0.0f : 1.0f;
-    const float d = std::hypot(x - cx, y - cy);
-    return std::clamp(r - d + 0.5f, 0.0f, 1.0f);
+    if (a == b) return std::clamp(a - std::hypot(dx, dy) + 0.5f, 0.0f, 1.0f);
+    // The distance to the ellipse, to first order
+    const float k = std::hypot(dx / a, dy / b), slope = std::hypot(dx / (a * a), dy / (b * b));
+    return slope > 0 ? std::clamp((1 - k) * k / slope + 0.5f, 0.0f, 1.0f) : 1.0f;
 }
 
 void gradientPixelSize(float width, float height, int& pixelWidth, int& pixelHeight) {
@@ -935,13 +951,16 @@ bool isGradientBackground(const std::string& image) {
 }
 
 std::string gradientBackgroundKey(const GradientBackground& bg, int pixelWidth, int pixelHeight) {
-    char dims[416];
+    char dims[480];
     std::snprintf(dims, sizeof dims,
                   "|%dx%d|%.2f,%.2f|%.2f,%.2f,%.2f,%.2f|%.2f|%.2f,%.2f,%.2f,%.2f|%.2f|%02x%02x%02x%02x|%.2f,%.2f,%.2f,%.2f|%.4f",
                   pixelWidth, pixelHeight, bg.width, bg.height, bg.borderTop, bg.borderRight, bg.borderBottom,
                   bg.borderLeft, bg.radius, bg.radii[0], bg.radii[1], bg.radii[2], bg.radii[3], bg.fontSize, bg.colorR,
                   bg.colorG, bg.colorB, bg.colorA, bg.paddingTop, bg.paddingRight, bg.paddingBottom, bg.paddingLeft,
                   bg.opacity);
+    if (bg.radiiY[0] >= 0)
+        std::snprintf(dims + std::strlen(dims), sizeof dims - std::strlen(dims), "|y%.2f,%.2f,%.2f,%.2f", bg.radiiY[0],
+                      bg.radiiY[1], bg.radiiY[2], bg.radiiY[3]);
     if (bg.radiusPercent > 0) std::snprintf(dims + std::strlen(dims), sizeof dims - std::strlen(dims), "|%.2f%%", bg.radiusPercent);
     return bg.image + "|" + bg.size + "|" + bg.position + "|" + bg.repeat + "|" + bg.clip + "|" + bg.origin + dims;
 }
@@ -957,17 +976,27 @@ bool rasterizeGradientBackground(const GradientBackground& bg, int pixelWidth, i
         {bg.borderLeft, bg.borderTop, bg.width - bg.borderRight, bg.height - bg.borderBottom},
         {bg.borderLeft + bg.paddingLeft, bg.borderTop + bg.paddingTop, bg.width - bg.borderRight - bg.paddingRight,
          bg.height - bg.borderBottom - bg.paddingBottom}};
-    // The corners of the border box, and of the boxes inside it (each
-    // radius less the widths between: the larger of the two sides')
-    float radii[3][4];
-    for (int i = 0; i < 4; i++) radii[0][i] = bg.radii[0] >= 0 ? bg.radii[i] : bg.radius;
-    fitCornerRadii(bg.width, bg.height, radii[0]);
+    // The corners of the border box, and of the boxes inside it: each
+    // radius less the width between on its side (§5.2)
+    float radiiX[3][4], radiiY[3][4];
+    for (int i = 0; i < 4; i++) {
+        radiiX[0][i] = bg.radii[0] >= 0 ? bg.radii[i] : bg.radius;
+        radiiY[0][i] = bg.radiiY[0] >= 0 ? bg.radiiY[i] : radiiX[0][i];
+        if (bg.radiusPercent > 0) {
+            radiiX[0][i] = bg.width * bg.radiusPercent / 100.0f;
+            radiiY[0][i] = bg.height * bg.radiusPercent / 100.0f;
+        }
+    }
+    fitCornerRadii(bg.width, bg.height, radiiX[0], radiiY[0]);
     for (int box = 1; box < 3; box++) {
         const float left = edges[box][0], top = edges[box][1], right = bg.width - edges[box][2],
                     bottom = bg.height - edges[box][3];
-        const float inset[4] = {std::max(left, top), std::max(right, top), std::max(right, bottom),
-                                std::max(left, bottom)};
-        for (int i = 0; i < 4; i++) radii[box][i] = std::max(0.0f, radii[0][i] - inset[i]);
+        const float across[4] = {left, right, right, left}, down[4] = {top, top, bottom, bottom};
+        for (int i = 0; i < 4; i++) {
+            radiiX[box][i] = std::max(0.0f, radiiX[0][i] - across[i]);
+            radiiY[box][i] = std::max(0.0f, radiiY[0][i] - down[i]);
+            if (radiiX[box][i] <= 0 || radiiY[box][i] <= 0) radiiX[box][i] = radiiY[box][i] = 0;
+        }
     }
     auto coverage = [&](int box, float x, float y) {
         const float* e = edges[box];
@@ -975,13 +1004,7 @@ bool rasterizeGradientBackground(const GradientBackground& bg, int pixelWidth, i
         if (w <= 0 || h <= 0) return 0.0f;
         // Straight edges of an inner box cut at the pixel
         if (box != 0 && (x < e[0] || y < e[1] || x > e[2] || y > e[3])) return 0.0f;
-        if (box == 0 && bg.radiusPercent > 0) {
-            // Elliptical corners are circular ones of a square, stretched
-            const float r = w * std::min(bg.radiusPercent, 50.0f) / 100.0f;
-            const float corners[4] = {r, r, r, r};
-            return cornerCoverage(x, y * w / h, w, w, corners);
-        }
-        return cornerCoverage(x - e[0], y - e[1], w, h, radii[box]);
+        return cornerCoverage(x - e[0], y - e[1], w, h, radiiX[box], radiiY[box]);
     };
 
     std::vector<std::string> images = splitTop(bg.image, ',');

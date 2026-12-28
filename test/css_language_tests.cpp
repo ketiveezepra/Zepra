@@ -83,6 +83,15 @@ TEST(SelectorParser, ValidityFollowsSelectors4) {
     EXPECT_FALSE(valid("[data-x=1]"));
     EXPECT_FALSE(valid(""));
     EXPECT_FALSE(valid("a,"));
+    // The end of the text closes what is open (CSS Syntax 3 §5.4.8)
+    EXPECT_TRUE(valid("p[x"));
+    EXPECT_TRUE(valid("a:not(.b"));
+    // Extensions of script libraries are none of CSS
+    EXPECT_FALSE(valid("p:eq(0)"));
+    EXPECT_FALSE(valid("p:first"));
+    // @supports selector() takes no unknown selector, in :is() either
+    EXPECT_FALSE(selectorSupported(":is(*, :nope)"));
+    EXPECT_TRUE(selectorSupported(":is(*, p)"));
 }
 
 TEST(SelectorParser, Specificity) {

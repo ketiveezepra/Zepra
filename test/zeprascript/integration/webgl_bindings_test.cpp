@@ -452,3 +452,24 @@ TEST(CanvasImageData, DataIsAUint8ClampedArray) {
     EXPECT_TRUE(r.success) << r.error;
     EXPECT_EQ(r.value, "true,16,255,255");
 }
+
+// WEBGL_lose_context: the values are Chrome's
+TEST_F(WebGLBindingsTest, ContextsAreLostAndRestored) {
+    EXPECT_EQ(eval("var c = document.getElementById('c'), gl = c.getContext('webgl'), L = [];"
+                   "var b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);"
+                   "var x = gl.getExtension('WEBGL_lose_context');"
+                   "c.addEventListener('webglcontextlost', function (e) { L.push(e.type, e instanceof WebGLContextEvent, e.cancelable, gl.isContextLost()); e.preventDefault(); });"
+                   "c.addEventListener('webglcontextrestored', function (e) { L.push(e.type, gl.isContextLost(), gl.isBuffer(b),"
+                   "  gl.getParameter(gl.ARRAY_BUFFER_BINDING), gl.getError()); gl.bindBuffer(gl.ARRAY_BUFFER, b); L.push(gl.getError()); });"
+                   "x.restoreContext(); L.push(gl.getError()); x.loseContext();"
+                   "L.push(gl.isContextLost(), gl.getError(), gl.getError(), gl.createTexture() === null, gl.getParameter(gl.VERSION),"
+                   "  gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_UNSUPPORTED); L.join()"),
+              "1282,true,37442,0,false,,true");
+    eval("L = []");
+    ctx_->processTimers();
+    EXPECT_EQ(eval("L.join()"), "webglcontextlost,true,true,true");
+    eval("L = []; x.restoreContext(); L.push(gl.getError(), gl.isContextLost());");
+    ctx_->processTimers();
+    EXPECT_EQ(eval("L.join()"), "0,true,webglcontextrestored,false,false,,0,1282");
+    EXPECT_EQ(eval("gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.getError()"), "0");
+}

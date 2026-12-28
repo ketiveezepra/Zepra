@@ -774,6 +774,35 @@ TEST(FetchBindings, ScriptImageDataUrlsAndReplacedSources) {
     EXPECT_EQ(page.console[2], "log: empty error");
 }
 
+// An image of another origin that gives no permission: its size and its load
+// event are the page's to know, its pixels are not
+TEST(FetchBindings, OpaqueImagesHaveASizeAndNoPixels) {
+    Page page("<html><body><canvas id=c></canvas></body></html>");
+    page.script->setFetchHandler([](const FetchRequest&, FetchDone done) {
+        FetchResponse response;
+        response.status = 200;
+        response.opaque = true;
+        const unsigned char file[] = {'G', 'I', 'F', '8', '9', 'a', 1, 0, 1, 0, 0x80, 0, 0, 0xFF, 0, 0, 0xFF, 0xFF, 0xFF, 0x2C,
+                                      0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B};
+        response.body.assign(reinterpret_cast<const char*>(file), sizeof file);
+        done(std::move(response));
+    });
+    page.eval("var i = new Image(), seen = ''; i.onload = function () { seen = 'load ' + i.naturalWidth; }; i.src = 'https://other.test/x.gif';");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen"), "load 1");
+    EXPECT_EQ(page.eval("var x = document.getElementById('c').getContext('2d'); x.drawImage(i, 0, 0);"
+                        "x.getImageData(0, 0, 1, 1).data.join()"), "0,0,0,0");
+}
+
+TEST(FetchBindings, ImageElementAttributes) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var i = new Image(); JSON.stringify([i.crossOrigin, i.loading, i.srcset, i.currentSrc])"),
+              "[null,\"auto\",\"\",\"\"]");
+    EXPECT_EQ(page.eval("i.crossOrigin = 'x'; i.loading = 'LAZY'; i.sizes = '1px'; i.srcset = '/a.png 1x';"
+                        "i.crossOrigin + i.loading + i.outerHTML"),
+              "anonymouslazy<img crossorigin=\"x\" loading=\"LAZY\" sizes=\"1px\" srcset=\"/a.png 1x\">");
+}
+
 TEST(FetchBindings, WithoutAHandlerFetchRejects) {
     Page page(kPage);
     page.eval("fetch('/x').catch(function(e) { console.log('no net: ' + e.message); });");
@@ -1634,6 +1663,48 @@ struct StreamPage {
 };
 
 }  // namespace
+
+// An <img> of the page's HTML: its first use by a script loads it for them,
+// and window's load event waits for that
+TEST(FetchBindings, ImagesOfThePagesHtmlAreLoadedForScripts) {
+    const std::string gif = "data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///ywAAAAAAQABAAACAkQBADs=";
+    StreamPage page("<html><body><img id=a src='/a.png'><img id=late src='" + gif + "'><canvas id=c></canvas><script>"
+                    "var log = [], a = document.getElementById('a');"
+                    "a.onload = function () { log.push('a ' + a.naturalWidth + 'x' + a.naturalHeight); };"
+                    "log.push(a.complete); window.addEventListener('load', function () { log.push('window'); });"
+                    "</script></body></html>");
+    FakeNetwork net;
+    net.install(*page.script);
+    ASSERT_TRUE(page.advance());
+    ASSERT_EQ(net.requests.size(), 1u);
+    EXPECT_EQ(net.requests[0].url, "https://example.test/a.png");
+    EXPECT_TRUE(net.requests[0].image);
+    EXPECT_EQ(net.requests[0].mode, "no-cors");
+    EXPECT_EQ(page.eval("log.join()"), "false") << "the load event waits";
+    net.answer(0, 200, std::string("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x04\0\0\0\x03", 24), "image/png");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join()"), "false,a 4x3,window");
+    // After the load event the page's images are there at once
+    EXPECT_EQ(page.eval("var x = document.getElementById('c').getContext('2d'), l = document.getElementById('late');"
+                        "x.drawImage(l, 0, 0); [l.complete, l.naturalWidth, x.getImageData(0, 0, 1, 1).data.join()].join('|')"),
+              "true|1|255,0,0,255");
+}
+
+// An image that is waited for takes its own answer, not that of a fetch() with
+// the same number
+TEST(FetchBindings, WaitingForAnImageLeavesFetchesAlone) {
+    const std::string gif = "data:image/gif;base64,R0lGODlhAQABAIAAAP8AAP///ywAAAAAAQABAAACAkQBADs=";
+    StreamPage page("<html><body><img id=late src='" + gif + "'></body></html>");
+    FakeNetwork net;
+    net.install(*page.script);
+    ASSERT_TRUE(page.advance());
+    page.eval("var got = ''; fetch('/d').then(function (r) { return r.text(); }).then(function (t) { got = t; });");
+    ASSERT_EQ(net.requests.size(), 1u);
+    net.answer(0, 200, "text", "text/plain");
+    EXPECT_EQ(page.eval("document.getElementById('late').naturalWidth"), "1");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("got"), "text");
+}
 
 TEST(IncrementalParser, ScriptsSeeOnlyTheNodesBeforeThem) {
     StreamPage page(R"HTML(<!DOCTYPE html><html><head>
@@ -3208,4 +3279,112 @@ TEST(Modules, ImportsFromBlobAndDataUrls) {
               "import('data:text/javascript,export default 6').then(function (m) { got.push(m.default); }, function (e) { got.push(e.name); });");
     for (int i = 0; i < 3; ++i) page.script->processTimers();
     EXPECT_EQ(page.eval("got.sort().join()"), "5,6");
+}
+
+// ---------------------------------------------------------------------------
+// Selectors that are none, ranges, node iterators, window members
+// (expected values from Chrome)
+// ---------------------------------------------------------------------------
+
+TEST(DomBindings, InvalidSelectorsThrowSyntaxError) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("function err(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }"
+                        "[function () { document.querySelector('p:first'); }, function () { document.querySelectorAll('p:eq(0)'); },"
+                        " function () { document.body.matches(':jq'); }, function () { document.body.closest('p['); },"
+                        " function () { document.body.closest('p[x'); },"
+                        " function () { document.createDocumentFragment().querySelector(''); },"
+                        " function () { document.querySelector('#1a'); }, function () { document.querySelector('#\\\\31 a'); }].map(err).join()"),
+              "SyntaxError,SyntaxError,SyntaxError,SyntaxError,ok,SyntaxError,SyntaxError,ok");
+    EXPECT_EQ(page.eval("[CSS.supports('selector(:is(*,:nope))'), CSS.supports('selector(:is(*,p))'),"
+                        " document.querySelectorAll(':is(p,:nope)').length].join()"), "false,true,2");
+}
+
+TEST(DomBindings, RangesReadAndChangeTheTree) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var f = document.getElementById('first').firstChild, s = document.getElementById('second').firstChild;"
+                        "var r = document.createRange(); r.setStart(f, 1); r.setEnd(s, 2);"
+                        "[r.toString(), r.commonAncestorContainer.id, r.comparePoint(f, 0), r.isPointInRange(s, 1),"
+                        " r.intersectsNode(document.getElementById('list'))].join('|')"),
+              "netw|root|-1|true|false");
+    EXPECT_EQ(page.eval("var d = document.createElement('div'); d.appendChild(r.cloneContents()); d.innerHTML"),
+              "<p id=\"first\">ne</p><p id=\"second\" class=\"note\">tw</p>");
+    EXPECT_EQ(page.eval("r.deleteContents(); [document.getElementById('root').innerHTML, r.startContainer.id, r.startOffset, r.collapsed].join('|')"),
+              "<p id=\"first\">o</p><p id=\"second\" class=\"note\">o</p>|root|1|true");
+    EXPECT_EQ(page.eval("var list = document.getElementById('list'), l = list.firstChild.firstChild; r = new Range();"
+                        "r.selectNode(l); r.surroundContents(document.createElement('b')); list.innerHTML"),
+              "<li><b>a</b></li><li class=\"x\">b</li>");
+    EXPECT_EQ(page.eval("var sel = getSelection(); sel.setBaseAndExtent(list, 2, list, 0);"
+                        "[sel.anchorOffset, sel.focusOffset, sel.type].join()"), "2,0,Range");
+    EXPECT_EQ(page.eval("try { sel.getRangeAt(-1); } catch (e) { e.name }"), "IndexSizeError");
+    // An end that left the tree does not make the range throw
+    EXPECT_EQ(page.eval("var n = document.createElement('p'); n.textContent = 'gone'; list.appendChild(n); var g = new Range();"
+                        "g.setStart(list, 0); g.setEnd(n.firstChild, 2); n.remove(); g.cloneContents(); [typeof g.toString(), g.intersectsNode(document.body)].join()"),
+              "string,true");
+    EXPECT_EQ(page.eval("function err(f) { try { f(); return 'ok'; } catch (e) { return e.name; } }"
+                        "[err(function () { r.setStart(l, 9); }), err(function () { new Range().setStartBefore(document); }),"
+                        " new StaticRange({startContainer: l, startOffset: 0, endContainer: l, endOffset: 1}).collapsed,"
+                        " r instanceof AbstractRange].join()"),
+              "IndexSizeError,InvalidNodeTypeError,false,true");
+}
+
+TEST(DomBindings, NodeIteratorGoesOnWhenItsNodeIsRemoved) {
+    Page page("<html><body><ul id='list'><li><b>a</b></li><li class='x'>b</li></ul></body></html>");
+    EXPECT_EQ(page.eval("var it = document.createNodeIterator(document.getElementById('list'), NodeFilter.SHOW_ELEMENT);"
+                        "var l = [it.pointerBeforeReferenceNode], n;"
+                        "while ((n = it.nextNode())) { l.push(n.localName); if (n.localName === 'b') n.remove(); }"
+                        "l.push(it.referenceNode.className, it.previousNode().localName, it instanceof NodeIterator); l.join()"),
+              "true,ul,li,b,li,x,li,true");
+}
+
+TEST(DomBindings, WindowMembersScriptsReadAndWrite) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("(function () { 'use strict'; status = 5; var r = [status, String(external), clientInformation === navigator,"
+                        " menubar.visible, locationbar instanceof BarProp]; toolbar = 1; r.push(toolbar); return r.join(); })()"),
+              "5,[object External],true,true,true,1");
+    // window.event: the event whose listener runs, the outer one again after a nested dispatch
+    EXPECT_EQ(page.eval("var l = [], b = document.body;"
+                        "b.addEventListener('in', function () { l.push(window.event.type); });"
+                        "b.addEventListener('out', function (e) { l.push(window.event === e); b.dispatchEvent(new Event('in')); l.push(window.event === e); });"
+                        "b.dispatchEvent(new Event('out')); l.push(typeof window.event); l.join()"),
+              "true,in,true,undefined");
+    EXPECT_EQ(page.eval("new ClipboardEvent('copy').clipboardData"), "null");
+}
+
+TEST(DomBindings, UserTimingKeepsMarksAndMeasures) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("performance.mark('a', {startTime: 5, detail: 1}); performance.mark('b', {startTime: 9});"
+                        "var m = performance.measure('m', 'a', 'b'), m3 = performance.measure('m3', {end: 'b', duration: 3});"
+                        "[m.startTime, m.duration, m3.startTime, m instanceof PerformanceMeasure, m instanceof PerformanceEntry,"
+                        " performance.getEntriesByType('mark').map(function (e) { return e.name; }).join('+'),"
+                        " performance.getEntriesByName('m').length].join()"),
+              "5,4,6,true,true,a+b,1");
+    EXPECT_EQ(page.eval("var e1; try { performance.measure('z', 'nope'); } catch (e) { e1 = e.name; }"
+                        "performance.clearMarks('a'); e1 + performance.getEntriesByType('mark').length"), "SyntaxError1");
+}
+
+// document.documentElement.innerHTML always leaves a head and a body
+TEST(DomBindings, TheContentOfHtmlHasAHeadAndABody) {
+    Page page(kPage);
+    page.eval("var x = document.implementation.createHTMLDocument(''); function put(h) { x.documentElement.innerHTML = h; return x.documentElement.outerHTML; }");
+    EXPECT_EQ(page.eval("put('')"), "<html><head></head><body></body></html>");
+    EXPECT_EQ(page.eval("put('<body class=a><p>1</p></body>')"), "<html><head></head><body class=\"a\"><p>1</p></body></html>");
+    EXPECT_EQ(page.eval("put('<i>1</i>')"), "<html><head></head><body><i>1</i></body></html>");
+    EXPECT_EQ(page.eval("put('<head><title>t</title></head>x')"), "<html><head><title>t</title></head><body>x</body></html>");
+}
+
+TEST(DomBindings, BlankFramesHaveADocument) {
+    Page page("<html><body><iframe id='a'></iframe><iframe id='b' srcdoc='<p>hi</p>'></iframe>"
+              "<iframe id='s' sandbox srcdoc='<p>hi</p>'></iframe><iframe id='t' sandbox='allow-same-origin' srcdoc='<p>hi</p>'></iframe></body></html>");
+    EXPECT_EQ(page.eval("var a = document.getElementById('a'), d = a.contentDocument;"
+                        "[a.contentWindow.document === d, a.contentWindow.parent === window, d.defaultView === a.contentWindow,"
+                        " d.body.innerHTML === '', document.createElement('iframe').contentWindow].join()"),
+              "true,true,true,true,");
+    EXPECT_EQ(page.eval("d.open(); d.write('<b id=q>x'); d.write('</b>y'); d.close(); d.getElementById('q').textContent + d.body.innerHTML"),
+              "x<b id=\"q\">x</b>y");
+    EXPECT_EQ(page.eval("document.getElementById('b').contentDocument.body.innerHTML"), "<p>hi</p>");
+    // javascript:false is a blank frame; a sandboxed one is of another origin
+    EXPECT_EQ(page.eval("var c = document.createElement('iframe'); c.src = 'javascript:false'; document.body.appendChild(c); c.contentDocument.body.innerHTML"), "");
+    EXPECT_EQ(page.eval("var b = document.getElementById('s'), none = b.contentDocument === null;"
+                        "try { b.contentWindow.document; } catch (e) { none + e.name }"), "trueSecurityError");
+    EXPECT_EQ(page.eval("document.getElementById('t').contentDocument.body.innerHTML"), "<p>hi</p>");
 }

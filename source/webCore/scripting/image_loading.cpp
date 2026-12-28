@@ -170,19 +170,38 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
     const std::string key = "I" + std::to_string(nextPageFetch_);
     if (callbackStore_) callbackStore_->set(key, Zepra::Runtime::Value::object(wrapper));
 
-    auto finish = [this, wrapper, request, key](const FetchResponse& response) {
+    const int id = nextPageFetch_;
+    imageLoads_[wrapper] = id;
+    auto finish = [this, wrapper, request, key, id](const FetchResponse& response) {
         int width = 0, height = 0;
         const bool ok = response.error.empty() &&
                         (response.status == 0 || (response.status >= 200 && response.status < 300)) &&
                         sniffImageSize(response.body, width, height);
+        if (auto it = imageLoads_.find(wrapper); it != imageLoads_.end() && it->second == id) imageLoads_.erase(it);
         // The store keeps the wrapper until its load or error event has run
-        if (domBindings_) runTask([&] { domBindings_->imageLoaded(wrapper, request, ok, width, height, response.body); }, "image load");
+        const auto answer = [&] {
+            domBindings_->imageLoaded(wrapper, request, ok, width, height, response.opaque ? std::string() : response.body);
+        };
+        if (domBindings_ && answeringImage_) answer();
+        else if (domBindings_) runTask(answer, "image load");
         if (callbackStore_) callbackStore_->deleteProperty(key);
+        // The window's load event waited for the last of them
+        if (loadEventDelayed_ && !answeringImage_ && imageLoads_.empty() && pendingScriptCount() == 0) {
+            loadEventDelayed_ = false;
+            fireLoadEventNow();
+        }
     };
 
     FetchRequest fetch;
     fetch.url = url;
     fetch.initiator = pageUrl_;
+    // An image of another origin loads without its permission, unless the
+    // crossorigin attribute asks for it; a page then learns its size only
+    fetch.image = true;
+    const DOMNode* node = DOMBindings::nodeOf(wrapper);
+    const auto* element = node && node->nodeType() == NodeType::Element ? static_cast<const DOMElement*>(node) : nullptr;
+    if (!element || !element->hasAttribute("crossorigin")) fetch.mode = "no-cors";
+    else if (element->getAttribute("crossorigin") == "use-credentials") fetch.credentials = "include";
     // A data: URL is decoded here and no src fails; both are answered like
     // a load from the network: as a task, never before src= returns
     if (url.empty() || url.compare(0, 5, "data:") == 0) {
@@ -199,6 +218,26 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
         return;
     }
     fetchForPage(fetch, finish);
+}
+
+bool ScriptContext::awaitImage(Zepra::Runtime::Object* wrapper) {
+    auto load = imageLoads_.find(wrapper);
+    if (load == imageLoads_.end()) return true;
+    const int id = load->second;
+    FetchResponse response;
+    const auto asked = std::chrono::steady_clock::now();
+    const bool here = waitForFetch(id, true, response, imageWaitMs_);
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked).count();
+    imageWaitMs_ = std::max(0, imageWaitMs_ - static_cast<int>(waited));
+    if (!here) return false;
+    auto it = pageFetches_.find(id);
+    if (it == pageFetches_.end()) return true;
+    const auto done = std::move(it->second);
+    pageFetches_.erase(it);
+    answeringImage_ = true;
+    done(response);
+    answeringImage_ = false;
+    return true;
 }
 
 }  // namespace Zepra::WebCore

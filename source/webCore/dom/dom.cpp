@@ -22,15 +22,24 @@ namespace Zepra::WebCore {
 // Selector queries
 // ============================================================================
 
+/// Matches selectors as the style cascade does, for scripts' queries; it
+/// keeps the parsed selectors between calls
+static CSSCascade& queryCascade() {
+    static CSSCascade cascade;
+    return cascade;
+}
+
 bool selectorMatches(DOMElement* element, const std::string& selector) {
-    static CSSCascade cascade;  // keeps the parsed selectors between calls
+    CSSCascade& cascade = queryCascade();
     cascade.setScopeRoot(element);
     return cascade.selectorMatches(element, selector);
 }
 
+bool selectorValid(const std::string& selector) { return queryCascade().selectorValid(selector); }
+
 std::vector<DOMElement*> selectDescendants(const DOMNode* root, const std::string& selector, bool firstOnly) {
     std::vector<DOMElement*> found;
-    static CSSCascade cascade;  // matches selectors as the style cascade does
+    CSSCascade& cascade = queryCascade();
     cascade.setScopeRoot(root && root->nodeType() == NodeType::Element
                              ? const_cast<DOMElement*>(static_cast<const DOMElement*>(root)) : nullptr);
     std::function<bool(const DOMNode*)> visit = [&](const DOMNode* node) {

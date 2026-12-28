@@ -119,9 +119,8 @@ figcaption {
 hr {
     display: block;
     overflow: hidden;
-    margin-top: 8px;
-    margin-bottom: 8px;
-    border-top: 1px solid #ccc;
+    margin: 0.5em auto;
+    border: 1px inset #eee;
 }
 
 pre {

@@ -156,6 +156,18 @@ public:
         EngineWorkTimer timer;
         page_->scrollElementTo(element, x, y);
     }
+    std::vector<const DOMElement*> elementsAt(double x, double y) override {
+        EngineWorkTimer timer;
+        return page_->elementsAt(x, y);
+    }
+    std::vector<GeometryRect> textRects(const DOMNode* text, size_t start, size_t end) override {
+        EngineWorkTimer timer;
+        return page_->textRects(text, start, end);
+    }
+    TextPosition caretAt(double x, double y) override {
+        EngineWorkTimer timer;
+        return page_->caretAt(x, y);
+    }
 
 private:
     PageGeometry* page_;
@@ -882,7 +894,8 @@ void ScriptContext::fireDOMContentLoaded() {
 void ScriptContext::fireLoadEvent() {
     // The load event waits for the scripts still loading (async ones and
     // those other scripts inserted): runReadyScripts() fires it after the last
-    if (pendingScriptCount() > 0) {
+    // and for the images scripts wait for
+    if (pendingScriptCount() > 0 || !imageLoads_.empty()) {
         loadEventDelayed_ = true;
         return;
     }
@@ -917,6 +930,10 @@ void ScriptContext::setPageGeometry(PageGeometry* geometry) {
     // Scripts read it through a wrapper that times the layout queries
     timedGeometry_ = geometry ? std::make_shared<TimedPageGeometry>(geometry) : nullptr;
     domBindings_->setPageGeometry(timedGeometry_.get());
+}
+
+void ScriptContext::setCssAnimations(CSSAnimationController* animations, std::function<double()> clock) {
+    if (domBindings_) domBindings_->setCssAnimations(animations, std::move(clock));
 }
 
 void ScriptContext::addEventListener(const std::string& eventType, std::function<void()> callback) {
@@ -993,6 +1010,7 @@ void ScriptContext::setupGlobals() {
         domBindings_->setImageLoader([this](Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url) {
             startImageLoad(wrapper, request, url);
         });
+        domBindings_->setImageWaiter([this](Zepra::Runtime::Object* wrapper) { return awaitImage(wrapper); });
         // window is the global object: `var x` at script level is window.x,
         // and window.x = 1 makes a bare x readable (UMD bundles, jQuery's $,
         // dataLayer, ...)
@@ -2015,80 +2033,299 @@ const char* const kPlatformShims = R"JS(
 
   // ---- Range / Selection ----
   if (!has('Range')) {
+    var DP = Document.prototype;
+    var nativeTextRects = DP.__zepraTextRects, nativeCaretAt = DP.__zepraCaretAt;
+    delete DP.__zepraTextRects;
+    delete DP.__zepraCaretAt;
+    // Boundary points are { node, offset } pairs in __start and __end (DOM §5)
+    var isText = function (n) { return n.nodeType === 3 || n.nodeType === 4 || n.nodeType === 8 || n.nodeType === 7; };
+    var lengthOf = function (n) { return n.nodeType === 10 ? 0 : isText(n) ? n.data.length : n.childNodes.length; };
+    var indexOf = function (n) { return Array.prototype.indexOf.call(n.parentNode.childNodes, n); };
+    var rootOf = function (n) { while (n.parentNode) n = n.parentNode; return n; };
+    // The child of `above` that is or holds `n`
+    var childHolding = function (above, n) { while (n && n.parentNode !== above) n = n.parentNode; return n; };
+    // -1, 0 or 1: the first point before, at or after the second
+    var comparePoints = function (a, ao, b, bo) {
+      if (a === b) return ao < bo ? -1 : ao > bo ? 1 : 0;
+      var where = a.compareDocumentPosition(b);
+      if (where & 1) return -1;   // (in two trees)
+      if (where & 2) return -comparePoints(b, bo, a, ao);
+      if (where & 16) return indexOf(childHolding(a, b)) < ao ? 1 : -1;
+      return -1;
+    };
+    var checkPoint = function (n, o, what) {
+      if (!n || typeof n !== 'object' || !n.nodeType) throw new TypeError("Failed to execute '" + what + "' on 'Range': parameter 1 is not of type 'Node'.");
+      if (n.nodeType === 10) throw new DOMException("Failed to execute '" + what + "' on 'Range': The node provided is of type '" + n.nodeName + "'.", 'InvalidNodeTypeError');
+      o = o >>> 0;
+      if (o > lengthOf(n)) throw new DOMException("Failed to execute '" + what + "' on 'Range': The offset " + o + ' is larger than the node\'s length (' + lengthOf(n) + ').', 'IndexSizeError');
+      return o;
+    };
+    var parentFor = function (n, what) {
+      if (!n || !n.parentNode) throw new DOMException("Failed to execute '" + what + "' on 'Range': the given Node has no parent.", 'InvalidNodeTypeError');
+      return n.parentNode;
+    };
+    var hidden = function (o, name, value) { Object.defineProperty(o, name, { value: value, writable: true, configurable: true }); };
+    var AbstractRange = function AbstractRange() { throw new TypeError('Illegal constructor'); };
+    [['startContainer', function () { return this.__start.node; }], ['startOffset', function () { return this.__start.offset; }],
+     ['endContainer', function () { return this.__end.node; }], ['endOffset', function () { return this.__end.offset; }],
+     ['collapsed', function () { return this.__start.node === this.__end.node && this.__start.offset === this.__end.offset; }]
+    ].forEach(function (m) { Object.defineProperty(AbstractRange.prototype, m[0], { get: m[1], enumerable: true, configurable: true }); });
     var Range = function Range() {
-      this.startContainer = document; this.startOffset = 0;
-      this.endContainer = document; this.endOffset = 0;
-      this.collapsed = true; this.commonAncestorContainer = document;
+      hidden(this, '__start', { node: document, offset: 0 });
+      hidden(this, '__end', { node: document, offset: 0 });
     };
-    var update = function (r) {
-      r.collapsed = r.startContainer === r.endContainer && r.startOffset === r.endOffset;
-      var a = r.startContainer;
-      while (a && a.contains && !a.contains(r.endContainer)) a = a.parentNode;
-      r.commonAncestorContainer = a || document;
+    var StaticRange = function StaticRange(init) {
+      if (!init || !init.startContainer || !init.endContainer) throw new TypeError("Failed to construct 'StaticRange': required member endContainer is undefined.");
+      [init.startContainer, init.endContainer].forEach(function (n) {
+        if (n.nodeType === 10 || n.nodeType === 2) throw new DOMException("Failed to construct 'StaticRange': Neither startContainer nor endContainer can be a DocumentType or Attribute node.", 'InvalidNodeTypeError');
+      });
+      hidden(this, '__start', { node: init.startContainer, offset: init.startOffset >>> 0 });
+      hidden(this, '__end', { node: init.endContainer, offset: init.endOffset >>> 0 });
     };
-    var indexOf = function (node) { var p = node.parentNode; return p ? Array.prototype.indexOf.call(p.childNodes, node) : 0; };
-    proto(Range, {
-      setStart: function (n, o) { this.startContainer = n; this.startOffset = o; update(this); },
-      setEnd: function (n, o) { this.endContainer = n; this.endOffset = o; update(this); },
-      setStartBefore: function (n) { this.setStart(n.parentNode, indexOf(n)); },
-      setStartAfter: function (n) { this.setStart(n.parentNode, indexOf(n) + 1); },
-      setEndBefore: function (n) { this.setEnd(n.parentNode, indexOf(n)); },
-      setEndAfter: function (n) { this.setEnd(n.parentNode, indexOf(n) + 1); },
-      selectNode: function (n) { this.setStartBefore(n); this.setEndAfter(n); },
-      selectNodeContents: function (n) { this.setStart(n, 0); this.setEnd(n, n.nodeType === 3 ? (n.data || '').length : n.childNodes.length); },
-      collapse: function (toStart) { if (toStart) this.setEnd(this.startContainer, this.startOffset); else this.setStart(this.endContainer, this.endOffset); },
-      cloneRange: function () { var r = new Range(); r.setStart(this.startContainer, this.startOffset); r.setEnd(this.endContainer, this.endOffset); return r; },
-      detach: function () {},
-      toString: function () { var n = this.commonAncestorContainer; return n && n.textContent !== undefined && !this.collapsed ? String(n.textContent) : ''; },
-      createContextualFragment: function (html) { var t = document.createElement('template'); t.innerHTML = html; return t.content; },
-      getBoundingClientRect: function () {
-        var n = this.startContainer && this.startContainer.nodeType === 1 ? this.startContainer : this.startContainer && this.startContainer.parentNode;
-        return n && n.getBoundingClientRect ? n.getBoundingClientRect() : new DOMRect(0, 0, 0, 0);
-      },
-      getClientRects: function () { return [this.getBoundingClientRect()]; },
-      deleteContents: function () {
-        if (this.startContainer === this.endContainer && this.startContainer.nodeType === 1) {
-          var kids = Array.prototype.slice.call(this.startContainer.childNodes, this.startOffset, this.endOffset);
-          kids.forEach(function (k) { k.parentNode.removeChild(k); });
-          this.collapse(true);
-        }
-      },
-      insertNode: function (node) {
-        var c = this.startContainer;
-        if (c.nodeType === 1 || c.nodeType === 9 || c.nodeType === 11) c.insertBefore(node, c.childNodes[this.startOffset] || null);
-        else if (c.parentNode) c.parentNode.insertBefore(node, c.nextSibling);
-      },
-      compareBoundaryPoints: function () { return 0; },
-      comparePoint: function () { return 0; },
-      isPointInRange: function () { return false; },
-      intersectsNode: function (n) { var a = this.commonAncestorContainer; return !!(a && a.contains && a.contains(n)); }
+    [Range, StaticRange].forEach(function (C) {
+      Object.setPrototypeOf(C, AbstractRange);
+      Object.setPrototypeOf(C.prototype, AbstractRange.prototype);
     });
-    Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
-    def('Range', Range);
+    Object.defineProperty(Range.prototype, 'commonAncestorContainer', { get: function () {
+      var a = this.__start.node, end = this.__end.node;
+      while (a && a !== end && !a.contains(end)) a = a.parentNode;
+      return a || document;
+    }, enumerable: true, configurable: true });
+    // Sets one end; the other follows when it is in another tree or on the wrong side
+    var setPoint = function (r, start, n, o) {
+      var other = start ? r.__end : r.__start;
+      var apart = rootOf(n) !== rootOf(other.node) || comparePoints(n, o, other.node, other.offset) * (start ? 1 : -1) > 0;
+      if (start || apart) r.__start = { node: n, offset: o };
+      if (!start || apart) r.__end = { node: n, offset: o };
+    };
+    var rangeOf = function (sn, so, en, eo) { var r = new Range(); r.__start = { node: sn, offset: so }; r.__end = { node: en, offset: eo }; return r; };
+    // cloneContents, extractContents and deleteContents (DOM §5.5): `take`
+    // moves what is in the range out of the tree, `keep` copies it
+    var contents = function (r, keep, drop) {
+      var out = drop ? null : document.createDocumentFragment();
+      var sn = r.__start.node, so = r.__start.offset, en = r.__end.node, eo = r.__end.offset;
+      if (r.collapsed || rootOf(sn) !== rootOf(en)) return out;
+      var piece = function (n, from, to, into) {
+        if (into) { var c = n.cloneNode(false); c.data = n.data.slice(from, to); into.appendChild(c); }
+        if (!keep) n.replaceData(from, to - from, '');
+      };
+      if (sn === en && isText(sn)) {
+        piece(sn, so, eo, out);
+        if (!keep) r.__end = { node: sn, offset: so };
+        return out;
+      }
+      var common = r.commonAncestorContainer;
+      var first = sn === common ? null : childHolding(common, sn), last = en === common ? null : childHolding(common, en);
+      var inside = Array.prototype.slice.call(common.childNodes, first ? indexOf(first) + 1 : so, last ? indexOf(last) : eo);
+      var after = first ? { node: common, offset: indexOf(first) + 1 } : { node: sn, offset: so };
+      var part = function (n, sub, from, to) {
+        if (isText(n)) { piece(n, from, to, out); return; }
+        var c = out ? out.appendChild(n.cloneNode(false)) : null, within = contents(sub, keep, drop);
+        if (c) c.appendChild(within);
+      };
+      if (first) part(first, rangeOf(sn, so, first, lengthOf(first)), so, lengthOf(first));
+      inside.forEach(function (n) { if (keep) out.appendChild(n.cloneNode(true)); else if (drop) common.removeChild(n); else out.appendChild(n); });
+      if (last) part(last, rangeOf(last, 0, en, eo), 0, eo);
+      if (!keep) { r.__start = after; r.__end = { node: after.node, offset: after.offset }; }
+      return out;
+    };
+    // Every node from `top` (which holds both ends) down that the range
+    // reaches into, in tree order; `visit` gets whether all of it is in the
+    // range. Nothing when a change of the tree has parted the ends.
+    var eachIn = function (r, top, visit) {
+      var s = r.__start, e = r.__end;
+      if (rootOf(s.node) !== rootOf(e.node)) return;
+      var walk = function (n, hasStart, hasEnd, parentInside) {
+        var whole = !hasStart && !hasEnd;
+        visit(n, whole, parentInside);
+        if (isText(n)) return;
+        var first = hasStart && n !== s.node ? childHolding(n, s.node) : null, last = hasEnd && n !== e.node ? childHolding(n, e.node) : null;
+        var c = first || (hasStart ? n.childNodes[s.offset] : n.firstChild) || null;
+        var stop = last ? last.nextSibling : hasEnd ? n.childNodes[e.offset] || null : null;
+        for (; c && c !== stop; c = c.nextSibling) walk(c, c === first, c === last, whole);
+      };
+      walk(top, true, true, false);
+    };
+    var rectsOf = function (r) {
+      var rects = [], add = function (list) { for (var i = 0; i < list.length; i++) rects.push(list[i]); };
+      eachIn(r, r.commonAncestorContainer, function (n, whole, parentInside) {
+        if (n.nodeType === 1) { if (whole && !parentInside) add(n.getClientRects()); }
+        else if (n.nodeType === 3) {
+          add(nativeTextRects.call(document, n, n === r.__start.node ? r.__start.offset : 0, n === r.__end.node ? r.__end.offset : lengthOf(n)));
+        }
+      });
+      return rects;
+    };
+    proto(Range, {
+      setStart: function (n, o) { setPoint(this, true, n, checkPoint(n, o, 'setStart')); },
+      setEnd: function (n, o) { setPoint(this, false, n, checkPoint(n, o, 'setEnd')); },
+      setStartBefore: function (n) { this.setStart(parentFor(n, 'setStartBefore'), indexOf(n)); },
+      setStartAfter: function (n) { this.setStart(parentFor(n, 'setStartAfter'), indexOf(n) + 1); },
+      setEndBefore: function (n) { this.setEnd(parentFor(n, 'setEndBefore'), indexOf(n)); },
+      setEndAfter: function (n) { this.setEnd(parentFor(n, 'setEndAfter'), indexOf(n) + 1); },
+      selectNode: function (n) {
+        var p = parentFor(n, 'selectNode'), at = indexOf(n);
+        this.__start = { node: p, offset: at };
+        this.__end = { node: p, offset: at + 1 };
+      },
+      selectNodeContents: function (n) {
+        checkPoint(n, 0, 'selectNodeContents');
+        this.__start = { node: n, offset: 0 };
+        this.__end = { node: n, offset: lengthOf(n) };
+      },
+      collapse: function (toStart) {
+        var at = toStart ? this.__start : this.__end;
+        this.__start = { node: at.node, offset: at.offset };
+        this.__end = { node: at.node, offset: at.offset };
+      },
+      cloneRange: function () { return rangeOf(this.__start.node, this.__start.offset, this.__end.node, this.__end.offset); },
+      detach: function () {},
+      toString: function () {
+        var r = this, out = '';
+        eachIn(r, r.commonAncestorContainer, function (n) {
+          if (n.nodeType === 3) out += n.data.slice(n === r.__start.node ? r.__start.offset : 0, n === r.__end.node ? r.__end.offset : undefined);
+        });
+        return out;
+      },
+      createContextualFragment: function (html) { var t = document.createElement('template'); t.innerHTML = html; return t.content; },
+      getClientRects: function () { return rectsOf(this); },
+      getBoundingClientRect: function () {
+        // Around the rectangles that have an area; the first when none has
+        var rects = rectsOf(this), sized = rects.filter(function (q) { return q.width > 0 && q.height > 0; });
+        if (!sized.length) return rects.length ? rects[0] : new DOMRect(0, 0, 0, 0);
+        var x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
+        sized.forEach(function (q) { x = Math.min(x, q.x); y = Math.min(y, q.y); right = Math.max(right, q.x + q.width); bottom = Math.max(bottom, q.y + q.height); });
+        return new DOMRect(x, y, right - x, bottom - y);
+      },
+      cloneContents: function () { return contents(this, true, false); },
+      extractContents: function () { return contents(this, false, false); },
+      deleteContents: function () { contents(this, false, true); },
+      insertNode: function (node) {
+        var s = this.__start, e = this.__end, parent = s.node, next;
+        if (parent.nodeType === 8 || (isText(parent) && !parent.parentNode) || parent === node) throw new DOMException("Failed to execute 'insertNode' on 'Range': This node type does not support this method.", 'HierarchyRequestError');
+        var collapsed = this.collapsed;
+        if (isText(parent)) {
+          next = parent.splitText(s.offset);
+          if (e.node === parent && e.offset > s.offset) this.__end = { node: next, offset: e.offset - s.offset };
+          else if (e.node === parent.parentNode && e.offset > indexOf(parent)) e.offset++;
+          parent = parent.parentNode;
+        } else {
+          next = parent.childNodes[s.offset] || null;
+        }
+        if (next === node) next = node.nextSibling;
+        if (node.parentNode) node.parentNode.removeChild(node);
+        var count = node.nodeType === 11 ? node.childNodes.length : 1;
+        var at = next ? indexOf(next) : parent.childNodes.length;
+        parent.insertBefore(node, next);
+        if (collapsed) this.__end = { node: parent, offset: at + count };
+        else if (this.__end.node === parent && this.__end.offset > at) this.__end.offset += count;
+      },
+      surroundContents: function (around) {
+        var common = this.commonAncestorContainer;
+        [this.__start.node, this.__end.node].forEach(function (n) {
+          if (n !== common && !(n.nodeType === 3 && n.parentNode === common)) throw new DOMException("Failed to execute 'surroundContents' on 'Range': The Range has partially selected a non-Text node.", 'InvalidStateError');
+        });
+        var inside = this.extractContents();
+        while (around.firstChild) around.removeChild(around.firstChild);
+        this.insertNode(around);
+        around.appendChild(inside);
+        this.selectNode(around);
+      },
+      compareBoundaryPoints: function (how, other) {
+        if (!(how >= 0 && how <= 3)) throw new DOMException("Failed to execute 'compareBoundaryPoints' on 'Range': The comparison method provided must be one of 'START_TO_START', 'START_TO_END', 'END_TO_END', or 'END_TO_START'.", 'NotSupportedError');
+        var a = how === 0 || how === 3 ? this.__start : this.__end, b = how === 0 || how === 1 ? other.__start : other.__end;
+        if (rootOf(a.node) !== rootOf(b.node)) throw new DOMException("Failed to execute 'compareBoundaryPoints' on 'Range': The source range is in a different document than this range.", 'WrongDocumentError');
+        return comparePoints(a.node, a.offset, b.node, b.offset);
+      },
+      comparePoint: function (n, o) {
+        if (rootOf(n) !== rootOf(this.__start.node)) throw new DOMException("Failed to execute 'comparePoint' on 'Range': The node provided and the Range are not in the same tree.", 'WrongDocumentError');
+        o = checkPoint(n, o, 'comparePoint');
+        return comparePoints(n, o, this.__start.node, this.__start.offset) < 0 ? -1 : comparePoints(n, o, this.__end.node, this.__end.offset) > 0 ? 1 : 0;
+      },
+      isPointInRange: function (n, o) { return rootOf(n) === rootOf(this.__start.node) && this.comparePoint(n, o) === 0; },
+      intersectsNode: function (n) {
+        if (rootOf(n) !== rootOf(this.__start.node)) return false;
+        if (!n.parentNode) return true;
+        var at = indexOf(n);
+        return comparePoints(n.parentNode, at, this.__end.node, this.__end.offset) < 0 && comparePoints(n.parentNode, at + 1, this.__start.node, this.__start.offset) > 0;
+      }
+    });
+    ['START_TO_START', 'START_TO_END', 'END_TO_END', 'END_TO_START'].forEach(function (name, i) {
+      Range[name] = i;
+      Object.defineProperty(Range.prototype, name, { value: i, enumerable: true });
+    });
+    [['AbstractRange', AbstractRange], ['Range', Range], ['StaticRange', StaticRange]].forEach(function (c) {
+      Object.defineProperty(c[1].prototype, Symbol.toStringTag, { value: c[0], configurable: true });
+      def(c[0], c[1]);
+    });
     if (!document.createRange) document.createRange = function () { return new Range(); };
+    // The place between characters nearest to a point (CSSOM View §5)
+    if (nativeCaretAt && !DP.caretRangeFromPoint) {
+      var CaretPosition = function CaretPosition() { throw new TypeError('Illegal constructor'); };
+      CaretPosition.prototype.getClientRect = function () { return rangeOf(this.offsetNode, this.offset, this.offsetNode, this.offset).getBoundingClientRect(); };
+      def('CaretPosition', CaretPosition);
+      DP.caretRangeFromPoint = function caretRangeFromPoint(x, y) {
+        var at = nativeCaretAt.call(this, +x, +y);
+        return at ? rangeOf(at[0], at[1], at[0], at[1]) : null;
+      };
+      DP.caretPositionFromPoint = function caretPositionFromPoint(x, y) {
+        var at = nativeCaretAt.call(this, +x, +y);
+        return at ? Object.create(CaretPosition.prototype, { offsetNode: { value: at[0], enumerable: true }, offset: { value: at[1], enumerable: true } }) : null;
+      };
+    }
   }
   if (!has('Selection')) {
     var Selection = function Selection() { throw new TypeError('Illegal constructor'); };
+    // One range at most; __back: made from its end to its start
     var selection = Object.create(Selection.prototype);
-    selection.__ranges = [];
+    selection.__range = null;
+    selection.__back = false;
+    var select = function (range, back) { selection.__range = range; selection.__back = !!back; };
+    var pointOf = function (n, o) { var r = new Range(); r.setStart(n, o || 0); r.collapse(true); return r; };
+    var noSelection = function (what) { return new DOMException("Failed to execute '" + what + "' on 'Selection': there is no selection.", 'InvalidStateError'); };
     proto(Selection, {
-      getRangeAt: function (i) { if (i >= this.__ranges.length) throw new DOMException('The index is not in the allowed range.', 'IndexSizeError'); return this.__ranges[i]; },
-      addRange: function (r) { this.__ranges = [r]; },
-      removeAllRanges: function () { this.__ranges = []; },
-      removeRange: function () { this.__ranges = []; },
-      empty: function () { this.__ranges = []; },
-      collapse: function (n, o) { var r = new Range(); if (n) { r.setStart(n, o || 0); r.collapse(true); } this.__ranges = n ? [r] : []; },
-      collapseToStart: function () {}, collapseToEnd: function () {},
-      selectAllChildren: function (n) { var r = new Range(); r.selectNodeContents(n); this.__ranges = [r]; },
-      extend: function () {}, setBaseAndExtent: function (a, ao, b, bo) { var r = new Range(); r.setStart(a, ao); r.setEnd(b, bo); this.__ranges = [r]; },
-      containsNode: function () { return false; }, deleteFromDocument: function () {}, modify: function () {},
-      toString: function () { return this.__ranges.length ? this.__ranges[0].toString() : ''; }
+      getRangeAt: function (i) {
+        i = i >>> 0;
+        if (i || !this.__range) throw new DOMException("Failed to execute 'getRangeAt' on 'Selection': " + i + ' is not a valid index.', 'IndexSizeError');
+        return this.__range;
+      },
+      addRange: function (r) { if (!this.__range) select(r); },
+      removeAllRanges: function () { select(null); },
+      removeRange: function (r) { if (this.__range === r) select(null); },
+      empty: function () { select(null); },
+      collapse: function (n, o) { select(n ? pointOf(n, o) : null); },
+      collapseToStart: function () { if (!this.__range) throw noSelection('collapseToStart'); var r = this.__range.cloneRange(); r.collapse(true); select(r); },
+      collapseToEnd: function () { if (!this.__range) throw noSelection('collapseToEnd'); var r = this.__range.cloneRange(); r.collapse(false); select(r); },
+      selectAllChildren: function (n) { var r = new Range(); r.selectNodeContents(n); select(r); },
+      extend: function (n, o) { if (!this.__range) throw noSelection('extend'); this.setBaseAndExtent(this.anchorNode, this.anchorOffset, n, o || 0); },
+      setBaseAndExtent: function (a, ao, b, bo) {
+        if (!a || !b) { select(null); return; }
+        var r = pointOf(a, ao), back = r.comparePoint(b, bo) < 0;
+        if (back) r.setStart(b, bo); else r.setEnd(b, bo);
+        select(r, back);
+      },
+      containsNode: function (n, partly) {
+        var r = this.__range;
+        if (!r || !n.parentNode) return false;
+        if (partly) return r.intersectsNode(n);
+        var whole = new Range(); whole.selectNode(n);
+        return r.compareBoundaryPoints(Range.START_TO_START, whole) <= 0 && r.compareBoundaryPoints(Range.END_TO_END, whole) >= 0;
+      },
+      deleteFromDocument: function () { if (this.__range) this.__range.deleteContents(); },
+      modify: function () {},
+      toString: function () { return this.__range ? this.__range.toString() : ''; }
     });
-    Object.defineProperty(Selection.prototype, 'rangeCount', { get: function () { return this.__ranges.length; }, configurable: true });
-    Object.defineProperty(Selection.prototype, 'isCollapsed', { get: function () { return !this.__ranges.length || this.__ranges[0].collapsed; }, configurable: true });
-    ['anchorNode', 'focusNode'].forEach(function (k) { Object.defineProperty(Selection.prototype, k, { get: function () { return this.__ranges.length ? this.__ranges[0].startContainer : null; }, configurable: true }); });
-    ['anchorOffset', 'focusOffset'].forEach(function (k) { Object.defineProperty(Selection.prototype, k, { get: function () { return this.__ranges.length ? this.__ranges[0].startOffset : 0; }, configurable: true }); });
-    Object.defineProperty(Selection.prototype, 'type', { get: function () { return !this.__ranges.length ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; }, configurable: true });
+    var selectionMember = function (name, get) { Object.defineProperty(Selection.prototype, name, { get: get, configurable: true }); };
+    selectionMember('rangeCount', function () { return this.__range ? 1 : 0; });
+    selectionMember('isCollapsed', function () { return !this.__range || this.__range.collapsed; });
+    selectionMember('type', function () { return !this.__range ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; });
+    selectionMember('direction', function () { return this.isCollapsed ? 'none' : this.__back ? 'backward' : 'forward'; });
+    // The anchor is where the selection was begun, the focus where it goes to
+    [['anchor', false], ['base', false], ['focus', true], ['extent', true]].forEach(function (m) {
+      var point = function (s) { return m[1] !== s.__back ? s.__range.__end : s.__range.__start; };
+      selectionMember(m[0] + 'Node', function () { return this.__range ? point(this).node : null; });
+      selectionMember(m[0] + 'Offset', function () { return this.__range ? point(this).offset : 0; });
+    });
     def('Selection', Selection);
     var getSelection = function () { return selection; };
     def('getSelection', getSelection);
@@ -2115,12 +2352,6 @@ const char* const kPlatformShims = R"JS(
       if (!arguments.length) throw new TypeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.");
       reportThrown(e);
     });
-  }
-  if (!has('PerformanceObserver')) {
-    var PerformanceObserver = function PerformanceObserver(cb) { this.__cb = cb; };
-    proto(PerformanceObserver, { observe: function () {}, disconnect: function () {}, takeRecords: function () { return []; } });
-    PerformanceObserver.supportedEntryTypes = [];
-    def('PerformanceObserver', PerformanceObserver);
   }
   if (typeof escape === 'undefined') {
     def('escape', function (s) {
@@ -2180,13 +2411,75 @@ const char* const kPlatformShims = R"JS(
   if (!d.exitFullscreen) d.exitFullscreen = function () { return Promise.resolve(); };
   if (!d.execCommand) d.execCommand = function () { return false; };
   if (!d.queryCommandSupported) d.queryCommandSupported = function () { return false; };
-  if (!d.elementFromPoint) d.elementFromPoint = function () { return null; };
-  if (!d.elementsFromPoint) d.elementsFromPoint = function () { return []; };
-  if (!d.createNodeIterator && d.createTreeWalker) {
-    d.createNodeIterator = function (root, what, filter) {
-      var w = d.createTreeWalker(root, what, filter), first = true;
-      return { root: root, referenceNode: root, nextNode: function () { if (first) { first = false; if (!what || what & 1) return root; } return w.nextNode(); }, previousNode: function () { return w.previousNode(); }, detach: function () {} };
+  // NodeIterator (DOM §6.1). `trail` has the nodes it went over: when the one
+  // it stands at has left the tree, it goes on from the one before (what the
+  // removing steps of the standard come to); `after`, the one to go to instead
+  // when it stands before its node
+  if (!has('NodeIterator')) {
+    var NodeIterator = function NodeIterator() { throw new TypeError('Illegal constructor'); };
+    var iterators = new WeakMap();
+    var following = function (n, root, past) {   // `past`: not what is inside n
+      if (n.firstChild && !past) return n.firstChild;
+      for (; n && n !== root; n = n.parentNode) if (n.nextSibling) return n.nextSibling;
+      return null;
     };
+    var preceding = function (n, root) {
+      if (n === root) return null;
+      var p = n.previousSibling;
+      if (!p) return n.parentNode;
+      while (p.lastChild) p = p.lastChild;
+      return p;
+    };
+    var standing = function (it) {
+      if (it.before && it.after && it.at !== it.root && !it.root.contains(it.at) && it.root.contains(it.after)) {
+        it.at = it.after;
+        it.after = following(it.at, it.root, true);
+        return it.at;
+      }
+      while (it.trail.length && it.at !== it.root && !it.root.contains(it.at)) { it.at = it.trail.pop(); it.before = false; }
+      if (it.at !== it.root && !it.root.contains(it.at)) { it.at = it.root; it.before = false; }
+      return it.at;
+    };
+    var accepts = function (it, n) {
+      if (!(it.what & (1 << (n.nodeType - 1)))) return false;
+      if (!it.filter) return true;
+      if (it.active) throw new DOMException("Failed to execute 'nextNode' on 'NodeIterator': Filter function can't be recursive", 'InvalidStateError');
+      it.active = true;
+      try { return (typeof it.filter === 'function' ? it.filter(n) : it.filter.acceptNode(n)) === 1; } finally { it.active = false; }
+    };
+    var step = function (it, forward) {
+      var n = standing(it), before = it.before;
+      for (;;) {
+        if (before === forward) before = !forward;
+        else {
+          var next = (forward ? following : preceding)(n, it.root);
+          if (!next) return null;
+          if (forward) it.trail.push(n);
+          else if (it.trail[it.trail.length - 1] === next) it.trail.pop();
+          n = next;
+        }
+        if (accepts(it, n)) { it.at = n; it.before = before; it.after = before ? following(n, it.root, true) : null; return n; }
+      }
+    };
+    proto(NodeIterator, {
+      nextNode: function nextNode() { return step(iterators.get(this), true); },
+      previousNode: function previousNode() { return step(iterators.get(this), false); },
+      detach: function detach() {}
+    });
+    [['root', function (it) { return it.root; }], ['whatToShow', function (it) { return it.what; }], ['filter', function (it) { return it.filter; }],
+     ['referenceNode', standing], ['pointerBeforeReferenceNode', function (it) { standing(it); return it.before; }]].forEach(function (m) {
+      accessor(NodeIterator.prototype, m[0], function () { return m[1](iterators.get(this)); });
+    });
+    Object.defineProperty(NodeIterator.prototype, Symbol.toStringTag, { value: 'NodeIterator', configurable: true });
+    def('NodeIterator', NodeIterator);
+    proto(Document, {
+      createNodeIterator: function createNodeIterator(root, whatToShow, filter) {
+        if (!root || !root.nodeType) throw new TypeError("Failed to execute 'createNodeIterator' on 'Document': parameter 1 is not of type 'Node'.");
+        var it = Object.create(NodeIterator.prototype);
+        iterators.set(it, { root: root, what: whatToShow === undefined ? 0xFFFFFFFF : whatToShow >>> 0, filter: filter || null, at: root, before: true, after: null, trail: [], active: false });
+        return it;
+      }
+    });
   }
 
   // ---- Element extras ----
@@ -2200,6 +2493,36 @@ const char* const kPlatformShims = R"JS(
     if (!E.checkVisibility) E.checkVisibility = function () { var r = this.getBoundingClientRect(); return !!(r.width || r.height); };
     if (!E.computedStyleMap) E.computedStyleMap = function () { var cs = getComputedStyle(this); return { get: function (p) { return { toString: function () { return cs.getPropertyValue(p); } }; } }; };
   }
+  // Attributes limited to known values: what else is written reads as
+  // `invalid`, no attribute as `missing`
+  var enumerated = function (name, prop, attr, values, missing, invalid) {
+    if (!has(name)) return;
+    accessor(window[name].prototype, prop, function () {
+      var v = this.getAttribute(attr);
+      if (v === null) return missing;
+      return values.indexOf(v.toLowerCase()) >= 0 ? v.toLowerCase() : invalid;
+    }, function (v) { if (v === null && missing === null) this.removeAttribute(attr); else this.setAttribute(attr, v); });
+  };
+  ['HTMLImageElement', 'HTMLScriptElement', 'HTMLLinkElement'].forEach(function (name) {
+    enumerated(name, 'crossOrigin', 'crossorigin', ['anonymous', 'use-credentials'], null, 'anonymous');
+    enumerated(name, 'fetchPriority', 'fetchpriority', ['high', 'low'], 'auto', 'auto');
+  });
+  enumerated('HTMLImageElement', 'loading', 'loading', ['lazy', 'eager'], 'auto', 'auto');
+  enumerated('HTMLImageElement', 'decoding', 'decoding', ['sync', 'async'], 'auto', 'auto');
+  if (has('HTMLImageElement') && !HTMLImageElement.prototype.decode) proto(HTMLImageElement, {
+    // Once the image is there: at once when it is
+    decode: function decode() {
+      var img = this;
+      return new Promise(function (resolve, reject) {
+        var broken = function () { reject(new DOMException('The source image cannot be decoded.', 'EncodingError')); };
+        var settle = function () { if (img.naturalWidth > 0) resolve(); else broken(); };
+        if (!img.currentSrc) { broken(); return; }
+        if (img.complete) { settle(); return; }
+        img.addEventListener('load', settle, { once: true });
+        img.addEventListener('error', broken, { once: true });
+      });
+    }
+  });
   var N = typeof Node !== 'undefined' ? Node.prototype : null;
   if (N) {
     if (!N.compareDocumentPosition) {

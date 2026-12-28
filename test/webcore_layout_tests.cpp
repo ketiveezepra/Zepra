@@ -15,6 +15,7 @@
 
 #include <array>
 
+#include "browser/border_raster.h"
 #include "browser/css_utils.h"
 #include "browser/blend_modes.h"
 #include "browser/dom.hpp"
@@ -1063,9 +1064,9 @@ TEST(ImageLayout, CssSizeAndMarginsInAFlexRow) {
 TEST(ImageLayout, PlaceholderUntilLoaded) {
     LayoutBox block;
     LayoutBox& img = addImage(block, 0, 0);
-    img.text = "[IMG]";  // 40px
+    img.text = "[IMG]";
     ZepraBrowser::layoutBlock(block, 500, 0);
-    EXPECT_FLOAT_EQ(img.width, 40);
+    EXPECT_FLOAT_EQ(img.width, 0);   // no room is taken before the picture is there (as in Chrome)
     img.cssWidth = img.cssHeight = LayoutLength::px(30);
     ZepraBrowser::layoutBlock(block, 500, 0);
     EXPECT_FLOAT_EQ(img.width, 30);
@@ -4956,7 +4957,9 @@ TEST(PaintLayers, TheMaskOfAHugeShapeIsOfTheBox) {
         return (*ops[0].mask)[(size_t)j * ops[0].maskPixelWidth + i];
     };
     EXPECT_EQ(at(50, 70), 255);
-    EXPECT_NEAR(ops[0].maskHeight, 81, 0.5f);   // down to the edge of the circle, 80px into the box
+    // From what the text may paint above the box, a quarter of its font size
+    // and one pixel, down to the edge of the circle, 80px into the box
+    EXPECT_NEAR(ops[0].maskHeight, 80 + 4 + 1, 0.5f);
 }
 
 TEST(PaintLayers, ABlendedBoxWithContentIsALayer) {
@@ -5094,4 +5097,314 @@ TEST(SvgInline, TextInAnImageFileBecomesPaths) {
     EXPECT_NE(out.find("</g><path id='last' d='M0 0h1'/></svg>"), std::string::npos) << out;
     // Nothing to do, or not well formed: as it was
     for (const char* same : {"<svg viewBox='0 0 1 1'/>", "<svg><text x='1'>open</svg>"}) EXPECT_EQ(SvgInline::withTextAsPaths(same), same);
+}
+
+// ---------------------------------------------------------------------------
+// Borders as bitmaps, elliptical corners, group opacity, images
+// ---------------------------------------------------------------------------
+
+namespace {
+
+uint32_t borderPixel(const ZepraBrowser::BorderSpec& spec, int x, int y, int* alpha = nullptr) {
+    std::vector<uint8_t> rgba;
+    if (!ZepraBrowser::rasterizeBorder(spec, x, y, 1, 1, 1, rgba) || rgba.size() < 4) {
+        if (alpha) *alpha = 0;
+        return 0;
+    }
+    if (alpha) *alpha = rgba[3];
+    return rgba[0] << 16 | rgba[1] << 8 | rgba[2];
+}
+
+ZepraBrowser::BorderSpec borderOf(float width, float height, float thickness, uint32_t color, int style) {
+    ZepraBrowser::BorderSpec spec;
+    spec.width = width;
+    spec.height = height;
+    for (int i = 0; i < 4; i++) {
+        spec.widths[i] = thickness;
+        spec.colors[i] = color;
+        spec.styles[i] = style;
+    }
+    return spec;
+}
+
+}  // namespace
+
+// The two shades of a 3D border, as Chrome draws them
+TEST(BorderRaster, ShadesOfInsetAndOutset) {
+    using ZepraBrowser::BorderSpec;
+    EXPECT_EQ(ZepraBrowser::borderShade(0x808080, true), 0x2C2C2Cu);
+    EXPECT_EQ(ZepraBrowser::borderShade(0x808080, false), 0xD4D4D4u);
+    EXPECT_EQ(ZepraBrowser::borderShade(0xC02040, true), 0x6C1224u);
+    EXPECT_EQ(ZepraBrowser::borderShade(0xC02040, false), 0xFF2A55u);
+    const BorderSpec inset = borderOf(60, 40, 8, 0x808080, BorderSpec::Inset);
+    EXPECT_EQ(borderPixel(inset, 30, 3), 0x2C2C2Cu);    // top
+    EXPECT_EQ(borderPixel(inset, 3, 20), 0x2C2C2Cu);    // left
+    EXPECT_EQ(borderPixel(inset, 30, 37), 0xD4D4D4u);   // bottom
+    EXPECT_EQ(borderPixel(inset, 57, 20), 0xD4D4D4u);   // right
+    const BorderSpec groove = borderOf(60, 40, 8, 0x808080, BorderSpec::Groove);
+    EXPECT_EQ(borderPixel(groove, 30, 1), 0x2C2C2Cu);
+    EXPECT_EQ(borderPixel(groove, 30, 6), 0xD4D4D4u);
+}
+
+// A box without content and three transparent sides is a triangle
+TEST(BorderRaster, SidesMeetOnTheDiagonal) {
+    using ZepraBrowser::BorderSpec;
+    BorderSpec spec = borderOf(40, 40, 20, 0xFF0000, BorderSpec::Solid);
+    spec.alphas[0] = spec.alphas[1] = spec.alphas[3] = 0;
+    int alpha = 0;
+    EXPECT_EQ(borderPixel(spec, 20, 35, &alpha), 0xFF0000u);
+    EXPECT_EQ(alpha, 255);
+    borderPixel(spec, 20, 5, &alpha);
+    EXPECT_EQ(alpha, 0);
+    borderPixel(spec, 2, 30, &alpha);    // left of the diagonal
+    EXPECT_EQ(alpha, 0);
+    borderPixel(spec, 12, 37, &alpha);   // right of it
+    EXPECT_EQ(alpha, 255);
+}
+
+TEST(BorderRaster, EllipticalCorners) {
+    ZepraBrowser::BorderSpec spec = borderOf(100, 50, 5, 0, ZepraBrowser::BorderSpec::Solid);
+    for (int i = 0; i < 4; i++) { spec.radiusX[i] = 50; spec.radiusY[i] = 25; }
+    int alpha = 0;
+    borderPixel(spec, 3, 3, &alpha);     // outside the ellipse
+    EXPECT_EQ(alpha, 0);
+    borderPixel(spec, 50, 2, &alpha);
+    EXPECT_EQ(alpha, 255);
+    borderPixel(spec, 2, 25, &alpha);
+    EXPECT_EQ(alpha, 255);
+    borderPixel(spec, 50, 25, &alpha);   // inside
+    EXPECT_EQ(alpha, 0);
+}
+
+TEST(Backgrounds, TwoRadiiPerCorner) {
+    StyledDoc d("<!doctype html><div id=a></div><div id=b><p id=c></p></div>",
+                "#a { border-radius: 10px 20px / 5px } #b { border-radius: 8px / 50% } #c { border-radius: inherit;"
+                " border-top-left-radius: 3px }");
+    const CSSComputedStyle* a = d.style("a");
+    ASSERT_TRUE(a->effects && a->effects->verticalRadii);
+    EXPECT_FLOAT_EQ(a->borderTopRightRadius, 20);
+    EXPECT_FLOAT_EQ(a->effects->verticalRadius[1], 5);
+    const CSSComputedStyle* c = d.style("c");
+    ASSERT_TRUE(c->effects && c->effects->verticalRadii);
+    EXPECT_FLOAT_EQ(c->effects->verticalRadiusPercent[2], 50);
+    EXPECT_LT(c->effects->verticalRadius[0], 0);   // the longhand has one radius
+}
+
+// opacity on a box whose parts overlap applies to the group: it is painted
+// once and part of what was there is put back
+TEST(PaintLayers, OpacityOfAGroup) {
+    struct Region { bool masked; float opacity; };
+    static std::vector<Region> regions;
+    regions.clear();
+    installRecorder();
+    ZepraBrowser::setRegionCallbacks(
+        [](float, float, float, float, bool masked) { regions.push_back({masked, -1}); return 0; },
+        [](int, float opacity, const std::vector<uint8_t>*, int, int) { regions.back().opacity = opacity; });
+    auto paint = [](bool overlapping) {
+        LayoutBox root;
+        root.width = 800;
+        root.height = 600;
+        LayoutBox& group = addBox(root, LayoutType::Block);
+        group.x = group.y = 50;
+        group.width = group.height = 100;
+        group.hasBgColor = overlapping;
+        group.opacity = 0.5f;
+        LayoutBox& child = addBox(group, LayoutType::Block);
+        child.width = child.height = 50;
+        child.hasBgColor = true;
+        ZepraBrowser::setLayoutViewport(1000, 600);
+        ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+        ZepraBrowser::setLayoutViewport(0, 0);
+    };
+    paint(true);
+    ASSERT_EQ(regions.size(), 1u);
+    EXPECT_FALSE(regions[0].masked);
+    EXPECT_FLOAT_EQ(regions[0].opacity, 0.5f);
+    paint(false);   // one thing painted: its own alpha does it
+    EXPECT_EQ(regions.size(), 1u);
+    ZepraBrowser::setRegionCallbacks(nullptr, nullptr);
+    removeRecorder();
+}
+
+// A tile leaves out nothing of what its pixels have one by one (the middle
+// of a row is passed over)
+TEST(BorderRaster, TileIsItsPixels) {
+    ZepraBrowser::BorderSpec spec = borderOf(60, 34, 3, 0x336699, ZepraBrowser::BorderSpec::Solid);
+    const float rx[4] = {30, 12, 0, 20}, ry[4] = {17, 8, 0, 10};
+    for (int i = 0; i < 4; i++) { spec.radiusX[i] = rx[i]; spec.radiusY[i] = ry[i]; }
+    std::vector<uint8_t> tile;
+    ASSERT_TRUE(ZepraBrowser::rasterizeBorder(spec, 0, 0, 60, 34, 1, tile));
+    // Inside or outside the band of the border, by the two ellipses
+    auto inside = [&](float x, float y, float inset) {
+        const float left = inset, top = inset, right = 60 - inset, bottom = 34 - inset;
+        if (x < left || y < top || x >= right || y >= bottom) return false;
+        const float dx[4] = {x - left, right - x, right - x, x - left}, dy[4] = {y - top, y - top, bottom - y, bottom - y};
+        for (int i = 0; i < 4; i++) {
+            const float a = rx[i] - inset, b = ry[i] - inset;
+            if (a <= 0 || b <= 0 || dx[i] >= a || dy[i] >= b) continue;
+            if ((a - dx[i]) * (a - dx[i]) / (a * a) + (b - dy[i]) * (b - dy[i]) / (b * b) > 1) return false;
+        }
+        return true;
+    };
+    for (int y = 0; y < 34; y++) {
+        for (int x = 0; x < 60; x++) {
+            int covered = 0;
+            for (int s = 0; s < 16; s++) {
+                const float px = x + (s % 4 + 0.5f) / 4, py = y + (s / 4 + 0.5f) / 4;
+                covered += inside(px, py, 0) && !inside(px, py, 3);
+            }
+            ASSERT_NEAR(tile[(y * 60 + x) * 4 + 3], covered * 255 / 16.0, 16.5) << x << "," << y;
+        }
+    }
+}
+
+// A side of hardly any width does not make dashes without end
+TEST(BorderRaster, DashesOfAThinSideEnd) {
+    static int pieces;
+    pieces = 0;
+    installRecorder();
+    ZepraBrowser::setLayoutCallbacks([](float, float, float, float, uint32_t) { pieces++; },
+                                     [](float, float, float, float, uint32_t, float) {}, nullptr, nullptr, nullptr, nullptr);
+    LayoutBox root;
+    root.width = 800;
+    root.height = 600;
+    LayoutBox& box = addBox(root, LayoutType::Block);
+    box.width = 500;
+    box.height = 20;
+    box.borderTop = 1e-6f;
+    box.borderStyle = ZepraBrowser::BorderSpec::Dashed;
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    EXPECT_GT(pieces, 1);
+    EXPECT_LE(pieces, 200);
+    removeRecorder();
+}
+
+// The corners of a translucent dashed or dotted border are painted once
+TEST(BorderRaster, TranslucentDashedCornersArePaintedOnce) {
+    using ZepraBrowser::BorderSpec;
+    static int atCorner[4];
+    auto count = [](float x, float y, float w, float h, float, uint32_t, uint8_t) {
+        const float cx[4] = {4, 76, 76, 4}, cy[4] = {4, 4, 56, 56};
+        for (int i = 0; i < 4; i++) atCorner[i] += x < cx[i] && cx[i] < x + w && y < cy[i] && cy[i] < y + h;
+    };
+    for (const int style : {(int)BorderSpec::Dashed, (int)BorderSpec::Dotted}) {
+        std::fill(atCorner, atCorner + 4, 0);
+        installRecorder();
+        ZepraBrowser::setLayoutCallbacks2(count, nullptr, nullptr, nullptr);
+        ZepraBrowser::setRasterCallback([](const std::string&, float, float, int, int, const std::function<bool(std::vector<uint8_t>&)>&) {});
+        LayoutBox root;
+        root.width = 800;
+        root.height = 600;
+        LayoutBox& box = addBox(root, LayoutType::Block);
+        box.width = 80;
+        box.height = 60;
+        box.borderTop = box.borderRight = box.borderBottom = box.borderLeft = 8;
+        box.borderStyle = style;
+        box.borderAlpha = 128;
+        ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+        for (int i = 0; i < 4; i++) EXPECT_EQ(atCorner[i], 1) << "style " << style << " corner " << i;
+        ZepraBrowser::setRasterCallback(nullptr);
+        ZepraBrowser::setLayoutCallbacks2(nullptr, nullptr, nullptr, nullptr);
+        removeRecorder();
+    }
+}
+
+// A rounded clip under a transform that only resizes keeps its four corners,
+// as they are seen, and not all of the box
+TEST(PaintLayers, RoundedClipOfAScaledBox) {
+    static std::vector<std::array<float, 6>> saved;
+    static int restored, regions;
+    saved.clear();
+    restored = regions = 0;
+    installRecorder();
+    ZepraBrowser::setRoundedClipCallbacks([](float, float, float, float, float) { return -1; }, [](int) { restored++; });
+    ZepraBrowser::setUnevenRoundedClipCallback([](float x, float y, float w, float h, const float* radii) {
+        saved.push_back({x, y, w, h, radii[0], radii[4]});
+        return 0;
+    });
+    ZepraBrowser::setRegionCallbacks([](float, float, float, float, bool) { regions++; return -1; },
+                                     [](int, float, const std::vector<uint8_t>*, int, int) {});
+    LayoutBox root;
+    root.width = 800;
+    root.height = 600;
+    LayoutBox& card = addBox(root, LayoutType::Block);
+    card.x = card.y = 100;
+    card.width = card.height = 100;
+    card.borderRadius = 10;
+    card.overflowHidden = true;
+    Zepra::WebCore::DOMElement element("div");
+    card.domElement = &element;
+    card.overflowX = card.overflowY = ZepraBrowser::kOverflowHidden;
+    card.transform = "scale(2, 1.5)";   // about its middle
+    textBox(card, "in", 0, 0, 100, 20);
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    ASSERT_EQ(saved.size(), 1u);
+    const float expected[6] = {50, 75, 200, 150, 20, 15};
+    for (int i = 0; i < 6; i++) EXPECT_NEAR(saved[0][i], expected[i], 0.01) << i;
+    EXPECT_EQ(restored, 1);
+    EXPECT_EQ(regions, 0);
+    ZepraBrowser::setRegionCallbacks(nullptr, nullptr);
+    ZepraBrowser::setUnevenRoundedClipCallback(nullptr);
+    ZepraBrowser::setRoundedClipCallbacks(nullptr, nullptr);
+    removeRecorder();
+}
+
+// The declared radius outlives a paint of the box while it was small (an
+// image without its picture has no height)
+TEST(PaintLayers, RadiusComesBackWhenTheBoxGrows) {
+    installRecorder();
+    LayoutBox root;
+    root.width = 800;
+    root.height = 600;
+    LayoutBox& box = addBox(root, LayoutType::Block);
+    box.width = 100;
+    box.height = 0;
+    box.borderRadius = 12;
+    for (float& r : box.cornerRadius) r = 12;
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    box.height = 50;
+    ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
+    EXPECT_FLOAT_EQ(box.borderRadius, 12);
+    removeRecorder();
+}
+
+// The text that stands for an image has a size once the image has failed,
+// not while it may still come (as Chrome lays it out)
+TEST(ReplacedLayout, AltTextTakesRoomAfterTheFailure) {
+    LayoutBox image;
+    image.isImage = true;
+    image.placeholder = "hello there";
+    float width = -1, height = -1;
+    image.text = "[IMG: Loading...]";
+    ZepraBrowser::imageSize(image, 800, width, height);
+    EXPECT_FLOAT_EQ(width, 0);
+    EXPECT_FLOAT_EQ(height, 0);
+    image.text = "[IMG: Load Failed]";
+    ZepraBrowser::imageSize(image, 800, width, height);
+    EXPECT_GT(width, 0);
+    EXPECT_GT(height, 0);
+}
+
+// aspect-ratio on an image (sizes as Chrome lays them out)
+TEST(ReplacedLayout, AspectRatioOfAnImage) {
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    LayoutBox& wide = addImage(block, 20, 20);
+    wide.cssWidth = LayoutLength::px(100);
+    wide.aspectRatio = 2;
+    LayoutBox& tall = addImage(block, 20, 20);
+    tall.cssHeight = LayoutLength::px(30);
+    tall.aspectRatio = 3;
+    LayoutBox& waiting = addImage(block, 0, 0);   // no picture yet: its attributes' ratio
+    waiting.text = "[IMG: Loading...]";
+    waiting.cssWidth = LayoutLength::px(80);
+    waiting.expectedRatio = 4;
+    LayoutBox& unknown = addImage(block, 0, 0);
+    unknown.text = "[IMG: Loading...]";
+    unknown.cssWidth = LayoutLength::px(50);
+    ZepraBrowser::layoutBlock(block, 800, 0);
+    EXPECT_FLOAT_EQ(wide.height, 50);
+    EXPECT_FLOAT_EQ(tall.width, 90);
+    EXPECT_FLOAT_EQ(waiting.height, 20);
+    EXPECT_FLOAT_EQ(unknown.height, 0);
 }

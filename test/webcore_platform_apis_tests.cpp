@@ -889,9 +889,9 @@ TEST_F(PlatformApis, StorageEstimateAndPersistence) {
 TEST_F(PlatformApis, PermissionsQueryAnswersWhatTheBrowserWouldDo) {
     Page page;
     page.eval(R"JS(
-        var states = {}, status;
+        var states = {}, last;
         ['geolocation', 'notifications', 'camera', 'clipboard-read', 'clipboard-write', 'persistent-storage'].forEach(function (name) {
-            navigator.permissions.query({ name: name }).then(function (s) { states[name] = s.state; status = s; });
+            navigator.permissions.query({ name: name }).then(function (s) { states[name] = s.state; last = s; });
         });)JS");
     page.eval(settle("unknown", "navigator.permissions.query({ name: 'teleportation' })"));
     page.eval(settle("noName", "navigator.permissions.query({})"));
@@ -900,7 +900,7 @@ TEST_F(PlatformApis, PermissionsQueryAnswersWhatTheBrowserWouldDo) {
     EXPECT_EQ(page.eval("['geolocation', 'notifications', 'camera', 'clipboard-read', 'clipboard-write', 'persistent-storage']"
                         ".map(function (n) { return states[n]; }).join()"),
               "denied,denied,denied,denied,granted,denied");
-    EXPECT_EQ(page.eval("[status instanceof PermissionStatus, status instanceof EventTarget, status.name, status.onchange, "
+    EXPECT_EQ(page.eval("[last instanceof PermissionStatus, last instanceof EventTarget, last.name, last.onchange, "
                         "navigator.permissions instanceof Permissions].join()"),
               "true,true,persistent-storage,,true");
     EXPECT_EQ(page.eval("unknown + ',' + noName + ',' + noArg"), "TypeError,TypeError,TypeError");

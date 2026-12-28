@@ -37,6 +37,7 @@ struct PageLayout {
     float originX = 0, originY = 0;  ///< where paintBox puts the root box, viewport coordinates, unscrolled
     float scrollX = 0, scrollY = 0;
     float viewportWidth = 0, viewportHeight = 0;
+    float viewX = 0, viewY = 0;  ///< the viewport's corner in the space of screenX/screenY
 };
 
 /// Size of the scrollable page: at least the viewport (what <html> reports
@@ -53,7 +54,7 @@ float documentHeight(const PageLayout& page);
 class LayoutGeometryIndex {
 public:
     void build(const PageLayout& page);
-    void clear() { boxes_.clear(); containers_.clear(); stickies_.clear(); }
+    void clear() { boxes_.clear(); containers_.clear(); stickies_.clear(); texts_.clear(); }
 
     /// The element's boxes in viewport coordinates at the page's scroll
     /// position; `withScrollSize` also measures its content (a walk of its subtree)
@@ -66,6 +67,24 @@ public:
     /// How far the boxes of the element are moved by the scroll containers
     /// around them (the sum of their scroll positions)
     ScrollOffset ancestorScroll(const Zepra::WebCore::DOMElement* element) const;
+
+    /// Sets screenX/screenY of every box to where paintBox draws it at the
+    /// scroll positions of now: fixed and sticky boxes too, and those out of
+    /// view, which are not painted
+    void place(const PageLayout& page) const;
+
+    /// The elements at a point of the viewport, the topmost first (CSSOM View
+    /// §5): place() is called for it. <html> is last, when the point is in
+    /// the viewport at all.
+    std::vector<const Zepra::WebCore::DOMElement*> elementsAt(const PageLayout& page, float x, float y) const;
+
+    /// The rectangles in the viewport of the bytes [start, end) of a text
+    /// node, one on each line they are on; no wider than a caret for start == end
+    std::vector<Zepra::WebCore::GeometryRect> textRects(const PageLayout& page, const Zepra::WebCore::DOMNode* text,
+                                                        size_t start, size_t end) const;
+    /// The place between two characters nearest to a point of the viewport;
+    /// a null node where the point is on no element
+    Zepra::WebCore::TextPosition caretAt(const PageLayout& page, float x, float y) const;
 
 private:
     struct Placed {
@@ -100,6 +119,10 @@ private:
     std::unordered_map<const Zepra::WebCore::DOMElement*, std::vector<Placed>> boxes_;
     std::vector<Container> containers_;
     std::vector<Sticky> stickies_;
+    std::vector<Placed> texts_;  ///< the runs of text nodes (LayoutBox::textNode), in tree order
+
+    /// A rectangle of a box's content where it appears in the viewport
+    Zepra::WebCore::GeometryRect inViewport(const PageLayout& page, const Placed& p, float x, float y, float w, float h) const;
 
     ScrollOffset scrollAround(int container) const;
     /// How far the sticky box `sticky`, with the sticky boxes around it, is

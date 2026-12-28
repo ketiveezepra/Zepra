@@ -82,6 +82,11 @@ class RenderNode;
 
 /// Whether an element matches a CSS selector list, as the style cascade matches it
 bool selectorMatches(DOMElement* element, const std::string& selector);
+
+/// Whether querySelector() and matches() take the text: they throw a
+/// SyntaxError for any other (DOM §1.3), which libraries with selectors of
+/// their own (":visible") wait for
+bool selectorValid(const std::string& selector);
 /// Elements below `root` in document order that match a CSS selector list;
 /// only the first one when `firstOnly`
 std::vector<DOMElement*> selectDescendants(const DOMNode* root, const std::string& selector,
@@ -411,6 +416,9 @@ public:
     // is async unless the script says otherwise ("force async")
     bool scriptAlreadyStarted() const { return scriptAlreadyStarted_; }
     void setScriptAlreadyStarted(bool v) { scriptAlreadyStarted_ = v; }
+    /// An <img> that came with the page's HTML (DOMBindings::pageParsed)
+    bool pageImage() const { return pageImage_; }
+    void setPageImage(bool v) { pageImage_ = v; }
     bool scriptForceAsync() const { return scriptForceAsync_; }
     void setScriptForceAsync(bool v) { scriptForceAsync_ = v; }
     /// The user (not a script) changed the control: typing, a click, a choice
@@ -442,6 +450,7 @@ private:
     bool selectionBackward_ = false;
     bool selectionSet_ = false;
     bool scriptAlreadyStarted_ = false;
+    bool pageImage_ = false;
     bool scriptForceAsync_ = false;
 
     // Pseudo-class state

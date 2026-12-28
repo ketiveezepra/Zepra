@@ -188,6 +188,9 @@ public:
     uint32_t unpackColorspace = 0x9244;                               // BROWSER_DEFAULT_WEBGL
     std::vector<uint32_t> drawBuffers{0x0405};                        // BACK, of the drawing buffer
     uint32_t error = 0;
+    // WEBGL_lose_context (WebGL 1 §5.15): while lost, calls do nothing
+    bool lost = false, restorable = false;   // restorable: the page canceled webglcontextlost
+    uint32_t firstHandle = 0;                // objects made before the last loss have lower handles
 
     void setError(uint32_t e) { if (!error) error = e; }
     VertexArrayInfo& vao() { return vertexArrays[vertexArray]; }
@@ -311,7 +314,7 @@ WebGLHandleObject* objectOf(WebGLContextObject* ctx, const Value& v, HandleKind 
     if (v.isNull() || v.isUndefined()) return nullptr;
     auto* h = objectAs<WebGLHandleObject>(v);
     if (!h || h->kind != kind) typeError(method, std::string("parameter is not of type '") + interfaceOf(kind) + "'.");
-    if (h->owner != ctx || h->deleted) {
+    if (h->owner != ctx || h->deleted || h->handle < ctx->firstHandle) {
         ctx->setError(kInvalidOperation);
         if (bad) *bad = true;
         return nullptr;
@@ -331,7 +334,7 @@ uint32_t takeHandle(WebGLContextObject* ctx, const Value& v, HandleKind kind, co
     auto* h = objectAs<WebGLHandleObject>(v);
     if (!h || h->kind != kind) typeError(method, std::string("parameter 1 is not of type '") + interfaceOf(kind) + "'.");
     if (h->owner != ctx) ctx->setError(kInvalidOperation);
-    if (h->owner != ctx || h->deleted) return 0;
+    if (h->owner != ctx || h->deleted || h->handle < ctx->firstHandle) return 0;
     h->deleted = true;
     ctx->wrappers.erase(h->handle);
     return h->handle;
@@ -668,6 +671,7 @@ std::vector<const char*> supportedExtensions(int version) {
         add(caps.colorBufferFloat, "WEBGL_color_buffer_float");
         add(caps.s3tc, "WEBGL_compressed_texture_s3tc");
         add(true, "WEBGL_debug_renderer_info");
+        add(true, "WEBGL_lose_context");
         add(caps.depthTexture, "WEBGL_depth_texture");
         add(caps.drawBuffers, "WEBGL_draw_buffers");
     } else {
@@ -678,6 +682,7 @@ std::vector<const char*> supportedExtensions(int version) {
         add(true, "OES_texture_float_linear");
         add(caps.s3tc, "WEBGL_compressed_texture_s3tc");
         add(true, "WEBGL_debug_renderer_info");
+        add(true, "WEBGL_lose_context");
     }
     return out;
 }
@@ -685,6 +690,23 @@ std::vector<const char*> supportedExtensions(int version) {
 std::string lowerAscii(std::string s) {
     for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
     return s;
+}
+
+// What a method returns while the context is lost (WebGL 1 §5.14, "if the
+// webgl context lost flag is set"); false for the few that go on working
+bool answerWhenLost(const std::string& name, Value& out) {
+    if (name == "getError" || name == "isContextLost" || name == "loseContext" || name == "restoreContext") return false;
+    if (name.rfind("create", 0) == 0) return false;   // an object, void once the context is back
+    const auto starts = [&name](const char* prefix) { return name.rfind(prefix, 0) == 0; };
+    out = Value::undefined();
+    if (name == "getAttribLocation" || name == "getFragDataLocation") out = Value::number(-1);
+    else if (name == "getUniformBlockIndex") out = Value::number(4294967295.0);
+    else if (name == "getVertexAttribOffset") out = Value::number(0);
+    else if (name == "checkFramebufferStatus") out = Value::number(0x8CDD);   // FRAMEBUFFER_UNSUPPORTED
+    else if (name == "clientWaitSync") out = Value::number(0x911D);           // WAIT_FAILED
+    else if (starts("is")) out = Value::boolean(false);
+    else if (starts("get") || name == "fenceSync") out = Value::null();
+    return true;
 }
 
 // Defines methods on a prototype: the call is checked for its context and number of
@@ -703,6 +725,7 @@ public:
                 typeError(name, std::to_string(arity) + " arguments required, but only " +
                                     std::to_string(info.argumentCount()) + " present.");
             }
+            if (Value answer; ctx->lost && answerWhenLost(name, answer)) return answer;
             if constexpr (std::is_void_v<decltype(fn(ctx, info))>) {
                 fn(ctx, info);
                 return Value::undefined();
@@ -732,6 +755,8 @@ struct Page {
     std::function<TypedArrayObject*(TypedArrayType, size_t)> newArray;
     std::function<Object*(const char*)> prototype;  // by interface name
     std::function<bool(const Value&, ImagePixels&)> image;
+    std::function<void(WebGLContextObject*)> renew;   // a new drawing buffer without any objects
+    std::function<void(WebGLContextObject*, bool restored)> announce;   // webglcontextlost or webglcontextrestored, as a task
 
     template <typename T>
     Value array(const std::vector<T>& values) const {
@@ -779,7 +804,7 @@ void installVertexArrays(const MethodTable& def, const PagePtr& page, const char
     });
     def(names[2], 1, [](WebGLContextObject* ctx, const Info& info) {
         auto* h = objectAs<WebGLHandleObject>(info.argument(0));
-        return Value::boolean(h && h->kind == HandleKind::VertexArray && h->owner == ctx && !h->deleted && h->used);
+        return Value::boolean(h && h->kind == HandleKind::VertexArray && h->owner == ctx && !h->deleted && h->handle >= ctx->firstHandle && h->used);
     });
     def(names[3], 1, [](WebGLContextObject* ctx, const Info& info) {
         bool bad = false;
@@ -906,6 +931,20 @@ Value extensionObject(WebGLContextObject* ctx, const PagePtr& page, const std::s
                    {"COMPRESSED_RGBA_S3TC_DXT3_EXT", 0x83F2}, {"COMPRESSED_RGBA_S3TC_DXT5_EXT", 0x83F3}});
     } else if (name == "WEBGL_debug_renderer_info") {
         constants({{"UNMASKED_VENDOR_WEBGL", 0x9245}, {"UNMASKED_RENDERER_WEBGL", 0x9246}});
+    } else if (name == "WEBGL_lose_context") {
+        def("loseContext", 0, [page](WebGLContextObject* ctx, const Info&) {
+            if (ctx->lost) { ctx->setError(kInvalidOperation); return; }
+            ctx->lost = true;
+            ctx->restorable = false;
+            ctx->error = 0x9242;   // CONTEXT_LOST_WEBGL, once
+            page->renew(ctx);
+            page->announce(ctx, false);
+        });
+        def("restoreContext", 0, [page](WebGLContextObject* ctx, const Info&) {
+            if (!ctx->lost || !ctx->restorable) { ctx->setError(kInvalidOperation); return; }
+            ctx->restorable = false;
+            page->announce(ctx, true);
+        });
     }
     return Value::object(obj);
 }
@@ -1060,7 +1099,7 @@ void installState(const MethodTable& def, const PagePtr& page, int version) {
         out->set("xrCompatible", Value::boolean(false));
         return Value::object(out);
     });
-    def("isContextLost", 0, [](WebGLContextObject*, const Info&) { return Value::boolean(false); });
+    def("isContextLost", 0, [](WebGLContextObject* ctx, const Info&) { return Value::boolean(ctx->lost); });
     def("getSupportedExtensions", 0, [](WebGLContextObject* ctx, const Info&) {
         auto* out = new Array();
         for (const char* name : supportedExtensions(ctx->version)) out->push(str(name));
@@ -1320,7 +1359,7 @@ void installIs(const MethodTable& def, const char* name, IsKind kind) {
         auto* h = objectAs<WebGLHandleObject>(info.argument(0));
         const bool made = h && (h->used || h->kind == HandleKind::Shader || h->kind == HandleKind::Program ||
                                 h->kind == HandleKind::Sampler || h->kind == HandleKind::Sync);
-        return Value::boolean(h && h->kind == kind && h->owner == ctx && !h->deleted && made);
+        return Value::boolean(h && h->kind == kind && h->owner == ctx && !h->deleted && h->handle >= ctx->firstHandle && made);
     });
 }
 
@@ -2874,6 +2913,63 @@ void installWebGL2(const MethodTable& def, const PagePtr& page) {
 // The interface objects of a page
 // ==================================================================
 
+namespace {
+
+// The state a new context has (WebGL 1 §5.14.3)
+void setInitialState(WebGLContextObject* obj) {
+    for (auto& value : obj->attribValues) {
+        value[0] = value[1] = value[2] = 0;
+        value[3] = 1;
+    }
+    const double w = obj->gl->drawingBufferWidth(), h = obj->gl->drawingBufferHeight();
+    const double all = 4294967295.0;
+    obj->state = {
+        {0x0BA2, {0, 0, w, h}}, {0x0C10, {0, 0, w, h}},                              // VIEWPORT, SCISSOR_BOX
+        {0x0C22, {0, 0, 0, 0}}, {0x0B73, {1}}, {0x0B91, {0}},                        // clear values
+        {0x80C9, {1}}, {0x80C8, {0}}, {0x80CB, {1}}, {0x80CA, {0}},                  // blend functions
+        {0x8009, {0x8006}}, {0x883D, {0x8006}}, {0x8005, {0, 0, 0, 0}},              // blend equations and colour
+        {0x0B74, {0x0201}}, {0x0B72, {1}}, {0x0B70, {0, 1}}, {0x0C23, {1, 1, 1, 1}}, // depth, colour mask
+        {0x0B92, {0x0207}}, {0x0B97, {0}}, {0x0B93, {all}}, {0x0B98, {all}},         // stencil, front
+        {0x0B94, {0x1E00}}, {0x0B95, {0x1E00}}, {0x0B96, {0x1E00}},
+        {0x8800, {0x0207}}, {0x8CA3, {0}}, {0x8CA4, {all}}, {0x8CA5, {all}},         // stencil, back
+        {0x8801, {0x1E00}}, {0x8802, {0x1E00}}, {0x8803, {0x1E00}},
+        {0x0B45, {0x0405}}, {0x0B46, {0x0901}}, {0x0B21, {1}},                       // culling, line width
+        {0x8038, {0}}, {0x2A00, {0}}, {0x80AA, {1}}, {0x80AB, {0}},                  // polygon offset, sample coverage
+        {0x8192, {0x1100}}, {0x8B8B, {0x1100}},                                      // hints
+    };
+}
+
+// Everything a script made or set is gone, but the extension that restores the context
+void forgetObjects(WebGLContextObject* ctx) {
+    ctx->shaders.clear();
+    ctx->programs.clear();
+    ctx->bufferInfo.clear();
+    ctx->textureInfo.clear();
+    ctx->renderbufferInfo.clear();
+    ctx->attachments.clear();
+    ctx->vertexArrays.clear();
+    ctx->vertexArrays[0];
+    ctx->samplerParameters.clear();
+    ctx->queryTargets.clear();
+    ctx->wrappers.clear();
+    std::erase_if(ctx->extensions, [](const auto& e) { return e.first != "WEBGL_lose_context"; });
+    ctx->currentProgramDeleted = false;
+    ctx->currentProgram = ctx->vertexArray = ctx->activeTexture = ctx->renderbuffer = 0;
+    ctx->drawFramebuffer = ctx->readFramebuffer = 0;
+    ctx->buffers.clear();
+    ctx->textures.clear();
+    ctx->samplers.clear();
+    ctx->uniformBuffers.clear();
+    ctx->activeQueries.clear();
+    ctx->enabled = {GL::DITHER};
+    ctx->unpack = ctx->pack = {};
+    ctx->unpackFlipY = ctx->unpackPremultiply = false;
+    ctx->unpackColorspace = 0x9244;
+    ctx->drawBuffers = {0x0405};
+}
+
+}  // namespace
+
 void CanvasRegistry::installWebGL(Object* window) {
     // Interfaces a script can't construct; there for feature tests, instanceof and patching
     auto interfaceObject = [this, window](const std::string& name) {
@@ -2903,6 +2999,48 @@ void CanvasRegistry::installWebGL(Object* window) {
         return proto.isObject() ? proto.asObject() : nullptr;
     };
     page->image = [this](const Value& v, ImagePixels& out) { return pixelsOf(v, out); };
+    page->renew = [this](WebGLContextObject* ctx) {
+        CanvasSurface* surface = nullptr;
+        int width = 0, height = 0;
+        if (!ctx->canvas || !isCanvas(ctx->canvas, surface, width, height) || !surface || !surface->webgl) return;
+        const NX::WebGLContextAttributes attributes = surface->webgl->attributes();
+        const uint32_t next = surface->webgl->newHandle();
+        width = surface->webgl->drawingBufferWidth();
+        height = surface->webgl->drawingBufferHeight();
+        surface->webgl = std::make_unique<NX::WebGLRenderingContext>(width, height, attributes, ctx->version);
+        ctx->gl = surface->webgl.get();
+        while (ctx->gl->newHandle() + 1 < next) {}   // no handle is given twice
+        ctx->firstHandle = next;
+        forgetObjects(ctx);
+        setInitialState(ctx);
+    };
+    page->announce = [this, weak = std::weak_ptr<Page>(page)](WebGLContextObject* ctx, bool restored) {
+        const Value later = vm_ ? vm_->getGlobal("setTimeout") : Value::undefined();
+        if (!later.isObject() || !later.asObject()->isFunction()) return;
+        auto* call = retaining(createNativeFunction("", [this, page = weak, ctx, restored](Context*, const std::vector<Value>&) -> Value {
+            if (restored) {
+                if (auto alive = page.lock()) alive->renew(ctx);
+                ctx->error = 0;
+                ctx->lost = false;
+            }
+            const Value made = vm_->getGlobal("WebGLContextEvent");
+            const Value canvas = ctx->canvas ? Value::object(ctx->canvas) : Value::undefined();
+            const Value dispatch = vm_->getMember(canvas, "dispatchEvent");
+            if (!made.isObject() || !made.asObject()->isFunction() || !dispatch.isObject() || !dispatch.asObject()->isFunction()) {
+                return Value::undefined();
+            }
+            auto* options = new Object();
+            const Value init = Value::object(options);
+            options->set("cancelable", Value::boolean(true));
+            const Value event = vm_->construct(static_cast<Function*>(made.asObject()),
+                                               {str(restored ? "webglcontextrestored" : "webglcontextlost"), init});
+            const Value kept = vm_->executeCallback(static_cast<Function*>(dispatch.asObject()), canvas, {event});
+            // A page that wants the context back cancels the event
+            if (!restored) ctx->restorable = kept.isBoolean() && !kept.toBoolean();
+            return Value::undefined();
+        }), Value::object(ctx));
+        vm_->executeCallback(static_cast<Function*>(later.asObject()), Value::undefined(), {Value::object(call), Value::number(0)});
+    };
 
     for (int version : {1, 2}) {
         const auto [proto, ctor] = interfaceObject(version == 1 ? "WebGLRenderingContext" : "WebGL2RenderingContext");
@@ -2974,26 +3112,7 @@ Object* CanvasRegistry::createWebGLContext(CanvasSurface& surface, Object* canva
     obj->gl = surface.webgl.get();
     obj->version = version;
     obj->setPrototype(webglPrototypes_[version - 1]);
-    for (auto& value : obj->attribValues) {
-        value[0] = value[1] = value[2] = 0;
-        value[3] = 1;
-    }
-    const double w = obj->gl->drawingBufferWidth(), h = obj->gl->drawingBufferHeight();
-    const double all = 4294967295.0;
-    obj->state = {
-        {0x0BA2, {0, 0, w, h}}, {0x0C10, {0, 0, w, h}},                              // VIEWPORT, SCISSOR_BOX
-        {0x0C22, {0, 0, 0, 0}}, {0x0B73, {1}}, {0x0B91, {0}},                        // clear values
-        {0x80C9, {1}}, {0x80C8, {0}}, {0x80CB, {1}}, {0x80CA, {0}},                  // blend functions
-        {0x8009, {0x8006}}, {0x883D, {0x8006}}, {0x8005, {0, 0, 0, 0}},              // blend equations and colour
-        {0x0B74, {0x0201}}, {0x0B72, {1}}, {0x0B70, {0, 1}}, {0x0C23, {1, 1, 1, 1}}, // depth, colour mask
-        {0x0B92, {0x0207}}, {0x0B97, {0}}, {0x0B93, {all}}, {0x0B98, {all}},         // stencil, front
-        {0x0B94, {0x1E00}}, {0x0B95, {0x1E00}}, {0x0B96, {0x1E00}},
-        {0x8800, {0x0207}}, {0x8CA3, {0}}, {0x8CA4, {all}}, {0x8CA5, {all}},         // stencil, back
-        {0x8801, {0x1E00}}, {0x8802, {0x1E00}}, {0x8803, {0x1E00}},
-        {0x0B45, {0x0405}}, {0x0B46, {0x0901}}, {0x0B21, {1}},                       // culling, line width
-        {0x8038, {0}}, {0x2A00, {0}}, {0x80AA, {1}}, {0x80AB, {0}},                  // polygon offset, sample coverage
-        {0x8192, {0x1100}}, {0x8B8B, {0x1100}},                                      // hints
-    };
+    setInitialState(obj);
     obj->canvas = canvasWrapper;
     return obj;
 }

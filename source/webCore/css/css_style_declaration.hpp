@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -67,6 +68,11 @@ public:
 
     /// Whether any property is set with !important
     bool hasImportant() const;
+
+    /// The URL of the stylesheet its relative url()s are of, null for the
+    /// document's; asked for only when a value has a url() or var()
+    const std::string* urlBase() const { return hasUrls_ ? urlBase_.get() : nullptr; }
+    void setUrlBase(std::shared_ptr<const std::string> base) { urlBase_ = std::move(base); }
 
     /// CSS text representation
     std::string cssText() const;
@@ -312,6 +318,8 @@ private:
 
     CSSRule* parentRule_ = nullptr;
     std::vector<Declaration> declarations_;  // in declaration order
+    std::shared_ptr<const std::string> urlBase_;
+    bool hasUrls_ = false;  // a value has (had) a url() or a var()
 
     /// The declaration of a (normalized) property, or null
     const Declaration* find(const std::string& normalized) const;

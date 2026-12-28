@@ -11,6 +11,7 @@
 
 #include "browser/dom.hpp"
 #include "css/css_engine.hpp"
+#include "css/css_value_text.hpp"
 #include "css/media_query.hpp"
 #include "css/ua_stylesheet.h"
 #include "html/html_parser.hpp"
@@ -255,4 +256,24 @@ TEST_F(CSSImportTest, MissingSheetsAndNoFetcher) {
     css->addStyleSheet("@import 'x.css'; p { color: green; }", StyleOrigin::Author);
     css->computeStyles();
     EXPECT_EQ(color("p"), kGreen);
+}
+
+// A relative url() is of the stylesheet it is in, not of the page (CSS
+// Values 4 §4.5.2); one from a custom property is of the sheet that uses it
+TEST_F(CSSImportTest, RelativeUrlsAreOfTheSheet) {
+    HTMLParser parser;
+    auto document = parser.parse("<!doctype html><div id=a></div><div id=b></div><div id=c></div><div id=d></div>");
+    CSSEngine engine;
+    engine.initialize(document.get());
+    engine.addStyleSheet("#a { background: url(../x.png) no-repeat } #b { background-image: var(--x) }"
+                         "#c { background-image: url(data:image/png;base64,AA==), url('y z.png') }",
+                         StyleOrigin::Author, "https://site.test/css/deep/a.css");
+    engine.addStyleSheet("#a::before { content: 'url(x.png)' }", StyleOrigin::Author, "https://site.test/a.css");
+    engine.addStyleSheet(":root { --x: url(../x.png) } #d { background-image: url(../x.png) }", StyleOrigin::Author);
+    auto image = [&](const char* id) { return engine.getComputedStyle(document->getElementById(id))->backgroundImage; };
+    EXPECT_EQ(image("a"), "url(\"https://site.test/css/x.png\")");
+    EXPECT_EQ(image("b"), "url(\"https://site.test/css/x.png\")");
+    EXPECT_EQ(image("c"), "url(data:image/png;base64,AA==), url(\"https://site.test/css/deep/y%20z.png\")");
+    EXPECT_EQ(withAbsoluteUrls("'url(x.png)' url(y.png)", "https://site.test/a.css"), "'url(x.png)' url(\"https://site.test/y.png\")");
+    EXPECT_EQ(image("d"), "url(../x.png)");   // the document's: resolved when it is loaded
 }

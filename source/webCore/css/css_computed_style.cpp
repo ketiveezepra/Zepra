@@ -179,6 +179,7 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.fontFamily = parent.fontFamily;
     style.fontSize = parent.fontSize;
     style.fontWeight = parent.fontWeight;
+    style.fontAxes = parent.fontAxes;
     style.fontStyle = parent.fontStyle;
     style.lineHeight = parent.lineHeight;
     style.lineHeightNormal = parent.lineHeightNormal;

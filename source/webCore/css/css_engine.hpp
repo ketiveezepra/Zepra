@@ -143,6 +143,8 @@ public:
     
     /// Check if selector matches element
     bool selectorMatches(DOMElement* element, const std::string& selector);
+    /// Whether the text is a selector list this engine can read
+    bool selectorValid(const std::string& selector) { return !parsedSelectorList(selector)->empty(); }
     
     /// Matching rules of a shadow tree's style sheets: :host matches its
     /// host, combinators climb from the tree's top to the host. Null (the
@@ -374,6 +376,7 @@ private:
     /// the other properties are the cascade's final ones)
     enum class Pass { All, CustomOnly, FontAndColor, SkipCustom };
     Pass pass_ = Pass::All;
+    const std::string* urlBase_ = nullptr;   // of the declarations being applied (CSSStyleDeclaration::urlBase)
     /// What Pass::FontAndColor gave the style being computed
     struct EarlyValues {
         bool known = false;

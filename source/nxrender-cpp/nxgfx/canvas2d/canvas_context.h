@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "nxgfx/font_variations.h"
 #include "nxgfx/color.h"
 #include "nxgfx/math/transform2d.h"
 #include <vector>
@@ -184,12 +185,13 @@ std::vector<uint8_t> encodeJpeg(const uint8_t* rgba, int width, int height, doub
 struct FontFile {
     std::string path;
     std::shared_ptr<const std::vector<uint8_t>> data;
+    FontVariations variations;   ///< the axis values to set when it is variable
 };
 /// Finds the font of a family that is not one of the few canvas text knows by
 /// itself: the page's web fonts and the other installed ones. `generation`
 /// changes whenever its answers may; both are called on the thread that draws.
 struct FontResolver {
-    std::function<FontFile(const std::string& family, bool bold, bool italic)> find;
+    std::function<FontFile(const std::string& family, int weight, bool italic, float size)> find;
     std::function<uint64_t()> generation;
 };
 void setFontResolver(FontResolver resolver);

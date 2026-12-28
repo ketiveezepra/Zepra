@@ -81,6 +81,11 @@ enum class SelectorListKind {
 bool parseSelectorList(const std::string& text, ComplexSelectorList& out,
                        SelectorListKind kind = SelectorListKind::Strict, bool relative = false);
 
+/// Whether the engine supports the selector, for @supports selector() and
+/// CSS.supports(): unlike in a rule, :is() and :where() forgive nothing
+/// (CSS Conditional 4 §2)
+bool selectorSupported(const std::string& text);
+
 /// A style rule's selector: its text, and what it parses to. Rules with the
 /// same text (in any sheet, shadow tree or tab) hold one of these, and it is
 /// parsed once, when the first cascade needs it.

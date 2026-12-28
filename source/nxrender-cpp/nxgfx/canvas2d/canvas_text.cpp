@@ -6,6 +6,7 @@
 
 #include "canvas_context.h"
 #include "canvas_raster.h"
+#include "nxgfx/font_variations_freetype.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
@@ -24,9 +25,10 @@ namespace {
 
 struct FontSpec {
     float size = 10;
-    bool bold = false;
+    int weight = 400;
     bool italic = false;
     std::vector<std::string> families;
+    bool bold() const { return weight >= 600; }
 };
 
 std::string lower(std::string s) {
@@ -59,7 +61,7 @@ bool parseFont(const std::string& value, FontSpec& out) {
             std::string unit = unitStart ? unitStart : "";
             if (unit.empty()) {
                 // A bare number before the size is a font-weight
-                if (number >= 600) spec.bold = true;
+                if (number >= 1 && number <= 1000) spec.weight = static_cast<int>(std::lround(number));
                 pos = end;
                 continue;
             }
@@ -77,7 +79,7 @@ bool parseFont(const std::string& value, FontSpec& out) {
             break;
         }
         if (token == "italic" || token == "oblique") spec.italic = true;
-        else if (token == "bold" || token == "bolder") spec.bold = true;
+        else if (token == "bold" || token == "bolder") spec.weight = 700;
         else if (token == "normal" || token == "small-caps" || token == "lighter" ||
                  token.find("condensed") != std::string::npos || token.find("expanded") != std::string::npos) {
         } else {
@@ -221,23 +223,31 @@ public:
 
     FT_Face face(const FontSpec& spec) {
         checkGeneration();
-        std::string key = (spec.bold ? "b" : "") + std::string(spec.italic ? "i" : "") + ":";
+        // (text whose size or weight is animated makes a face of a variable
+        // font for each: they are not kept without end)
+        if (memoryFaces_.size() + variedFaces_.size() > 128) dropFaces();
+        std::string key = std::to_string(spec.weight) + std::string(spec.italic ? "i" : "") + ":";
         for (const auto& f : spec.families) key += f + ",";
         auto found = bySpec_.find(key);
         if (found != bySpec_.end()) return found->second;
+        // (a font with an optical size axis is one face for each size)
+        const std::string sized = key + std::to_string(spec.size);
+        if (found = bySpec_.find(sized); found != bySpec_.end()) return found->second;
+        bySize_ = false;
         FT_Face result = nullptr;
         std::vector<std::string> families = spec.families;
         families.push_back("sans-serif");
         for (const auto& family : families) {
             // The page's own font of that name stands above an installed one
-            if ((result = resolved(family, spec.bold, spec.italic, true))) break;
-            for (const auto& path : fontCandidates(family, spec.bold, spec.italic)) {
+            if ((result = resolved(family, spec.weight, spec.italic, spec.size, true))) break;
+            for (const auto& path : fontCandidates(family, spec.bold(), spec.italic)) {
                 if ((result = load(path))) break;
             }
-            if (!result) result = resolved(family, spec.bold, spec.italic);
+            if (!result) result = resolved(family, spec.weight, spec.italic, spec.size);
             if (result) break;
         }
-        bySpec_[key] = result;
+        if (bySpec_.size() > 512) bySpec_.clear();
+        bySpec_[bySize_ ? sized : key] = result;
         return result;
     }
 
@@ -254,7 +264,7 @@ public:
             for (const auto& path : fontCandidates(family, false, false)) {
                 if ((result = load(path))) break;
             }
-            if (!result) result = resolved(family, false, false);
+            if (!result) result = resolved(family, 400, false, 16);
             if (result && FT_Get_Char_Index(result, cp)) break;
             result = nullptr;
         }
@@ -269,6 +279,7 @@ private:
     struct MemoryFace {
         std::shared_ptr<const std::vector<uint8_t>> data;  // FreeType reads it as long as the face lives
         FT_Face face;
+        FontVariations variations;
     };
     std::vector<MemoryFace> memoryFaces_;
 
@@ -276,17 +287,41 @@ private:
         const uint64_t now = fontResolver().generation ? fontResolver().generation() : 0;
         if (now == generation_) return;
         generation_ = now;
+        dropFaces();
+    }
+
+    // Closes the faces of web fonts and those made for axis values
+    void dropFaces() {
         bySpec_.clear();
         byCharacter_.clear();
         for (MemoryFace& m : memoryFaces_) FT_Done_Face(m.face);
         memoryFaces_.clear();
+        for (auto& entry : variedFaces_) FT_Done_Face(entry.second);
+        variedFaces_.clear();
     }
 
-    FT_Face resolved(const std::string& family, bool bold, bool italic, bool webFontsOnly = false) {
+    bool bySize_ = false;   // the last face resolved() gave depends on the size
+
+    // Sets what the face has of the wanted axis values, and returns it
+    FontVariations vary(FT_Face face, const FontVariations& wanted) {
+        const FontVariations own = fontVariationsOf(library_, face, wanted);
+        if (!own.empty()) setFontVariations(library_, face, own);
+        noteSize(own);
+        return own;
+    }
+    void noteSize(const FontVariations& own) {
+        for (const FontVariation& v : own) bySize_ = bySize_ || v.tag == fontAxisTag("opsz");
+    }
+
+    FT_Face resolved(const std::string& family, int weight, bool italic, float size, bool webFontsOnly = false) {
         if (!fontResolver().find) return nullptr;
-        const Canvas2D::FontFile file = fontResolver().find(family, bold, italic);
-        if (!file.data) return webFontsOnly || file.path.empty() ? nullptr : load(file.path);
-        for (const MemoryFace& m : memoryFaces_) if (m.data == file.data) return m.face;
+        const Canvas2D::FontFile file = fontResolver().find(family, weight, italic, size);
+        if (!file.data) return webFontsOnly || file.path.empty() ? nullptr : load(file.path, file.variations);
+        for (const MemoryFace& m : memoryFaces_) {
+            if (m.data != file.data || !(m.variations == fontVariationsOf(library_, m.face, file.variations))) continue;
+            noteSize(m.variations);
+            return m.face;
+        }
         FT_Face face = nullptr;
         if (!library() || FT_New_Memory_Face(library_, file.data->data(), static_cast<FT_Long>(file.data->size()), 0, &face) != 0)
             return nullptr;
@@ -294,7 +329,7 @@ private:
             FT_Done_Face(face);
             return nullptr;
         }
-        memoryFaces_.push_back({file.data, face});
+        memoryFaces_.push_back({file.data, face, vary(face, file.variations)});
         return face;
     }
 
@@ -305,7 +340,24 @@ private:
 
     FT_Library library_ = nullptr;
     std::unordered_map<std::string, FT_Face> byPath_;
+    std::unordered_map<std::string, FT_Face> variedFaces_;   // by path and axis values
     std::unordered_map<std::string, FT_Face> bySpec_;
+
+    // A variable font file with these axis values: a face of its own
+    FT_Face load(const std::string& path, const FontVariations& wanted) {
+        FT_Face plain = load(path);
+        const FontVariations own = fontVariationsOf(library_, plain, wanted);
+        if (own.empty()) return plain;
+        noteSize(own);
+        std::string key = path;
+        for (const FontVariation& v : own) key += '\x1f' + std::to_string(v.tag) + ' ' + std::to_string(v.value);
+        auto it = variedFaces_.find(key);
+        if (it != variedFaces_.end()) return it->second;
+        FT_Face face = nullptr;
+        if (FT_New_Face(library_, path.c_str(), 0, &face) != 0) return plain;
+        setFontVariations(library_, face, own);
+        return variedFaces_[key] = face;
+    }
 
     FT_Face load(const std::string& path) {
         auto it = byPath_.find(path);

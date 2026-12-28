@@ -47,6 +47,10 @@ struct ShadowBox {
     float width = 0, height = 0;
     float borderTop = 0, borderRight = 0, borderBottom = 0, borderLeft = 0;
     float radius = 0;  ///< uniform border radius
+    /// The horizontal and vertical radii of the four corners (top-left,
+    /// top-right, bottom-right, bottom-left) when they are not all circles
+    /// alike: used instead of `radius` when radiusX[0] >= 0
+    float radiusX[4] = {-1, -1, -1, -1}, radiusY[4] = {0, 0, 0, 0};
 };
 
 /// Where the shadow's bitmap goes, relative to the border box's top-left

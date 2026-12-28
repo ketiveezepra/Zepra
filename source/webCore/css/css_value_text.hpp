@@ -31,6 +31,11 @@ std::string serializeCssColor(const CSSColor& color);
 /// env() stays as written.
 std::string serializeCssValue(const std::string& property, const std::string& value);
 
+/// `value` with the relative URLs of its url() functions resolved against
+/// `base` (a stylesheet's URL, or the document's): url("https://...").
+/// Fragments ("#id"), data: URLs and what does not resolve stay as written.
+std::string withAbsoluteUrls(const std::string& value, const std::string& base);
+
 /// A value whose math functions have no more to resolve ("calc(150ms * 2)",
 /// "calc(45deg / 2)", "105%" of scale) as the plain times, angles and numbers
 /// it computes to ("0.3s", "22.5deg", "1.05"). Others come back as they are.

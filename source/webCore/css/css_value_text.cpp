@@ -6,6 +6,7 @@
  */
 
 #include "css/css_value_text.hpp"
+#include "scripting/page_url.hpp"
 
 #include "css/css_engine.hpp"
 #include "css/css_supports.hpp"
@@ -1444,6 +1445,60 @@ void InlineStyleBlock::put(const std::string& name, const std::string& value, bo
         break;
     }
     entries_.push_back({name, value, important});
+}
+
+std::string withAbsoluteUrls(const std::string& value, const std::string& base) {
+    size_t at = value.find("url(");
+    if (at == std::string::npos || base.empty()) return value;
+    std::string out;
+    size_t done = 0, seen = 0;
+    char string = 0;   // the quote of the string `seen` is in
+    for (; at != std::string::npos; at = value.find("url(", at)) {
+        // (what a string says is not a function: content: "url(x)")
+        for (; seen < at; seen++) {
+            if (value[seen] == '\\') seen++;
+            else if (string) string = value[seen] == string ? 0 : string;
+            else if (value[seen] == '"' || value[seen] == '\'') string = value[seen];
+        }
+        if (string) {
+            at += 4;
+            continue;
+        }
+        size_t start = at + 4;
+        while (start < value.size() && std::isspace(static_cast<unsigned char>(value[start]))) start++;
+        const char quote = start < value.size() && (value[start] == '"' || value[start] == '\'') ? value[start] : 0;
+        if (quote) start++;
+        size_t end = start;
+        std::string url;
+        if (value.compare(start, 5, "data:") == 0) {
+            end = value.find(quote ? quote : ')', start);
+            if (end == std::string::npos) break;
+        } else {
+            for (; end < value.size() && value[end] != (quote ? quote : ')'); end++) {
+                if (value[end] == '\\' && end + 1 < value.size()) end++;
+                url += value[end];
+            }
+            while (!quote && !url.empty() && std::isspace(static_cast<unsigned char>(url.back()))) url.pop_back();
+        }
+        const size_t close = value.find(')', end);
+        if (close == std::string::npos) break;
+        if (!url.empty() && url[0] != '#') {
+            const PageUrl resolved = PageUrl::resolve(base, url);
+            if (resolved.valid) {
+                out.append(value, done, at - done);
+                out += "url(\"";
+                for (char c : resolved.href()) {
+                    if (c == ' ') { out += "%20"; continue; }
+                    if (c == '"' || c == '\\') out += '\\';
+                    out += c;
+                }
+                out += "\")";
+                done = close + 1;
+            }
+        }
+        at = seen = close;
+    }
+    return done ? out.append(value, done, std::string::npos) : value;
 }
 
 bool InlineStyleBlock::set(const std::string& property, const std::string& value, bool important) {

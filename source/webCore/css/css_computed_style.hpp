@@ -8,11 +8,14 @@
 #pragma once
 
 #include <string>
+#include <utility>
+#include <vector>
 #include <unordered_map>
 #include <optional>
 #include <cstdint>
 #include <memory>
 #include "css/custom_properties.hpp"
+#include "rendering/font_axes.hpp"
 
 namespace Zepra::WebCore {
 
@@ -453,6 +456,8 @@ public:
     std::string fontFamily = "sans-serif";
     float fontSize = 16.0f;
     FontWeight fontWeight = FontWeight::Normal;
+    using FontAxes = Fonts::FontAxes;
+    std::shared_ptr<const FontAxes> fontAxes;   ///< font-stretch and the like (inherited); null: all initial
     FontStyle fontStyle = FontStyle::Normal;
     float lineHeight = 1.2f;         // as a multiple of font-size
     bool lineHeightNormal = true;    // line-height: normal (the font's own spacing)
@@ -620,6 +625,13 @@ public:
         std::string clipPath;            ///< none, or a basic shape or url()
         std::string cx, cy, r, x, y, rx, ry;  ///< a number, a length or a percentage
         std::string d;                   ///< the path data inside path("...")
+        /// The vertical radii of the corners (top-left, top-right,
+        /// bottom-right, bottom-left) when some differ from the horizontal
+        /// ones: px, or a percentage where that is > 0; a corner below 0 has
+        /// the same radii both ways
+        bool verticalRadii = false;
+        float verticalRadius[4] = {-1, -1, -1, -1};
+        float verticalRadiusPercent[4] = {0, 0, 0, 0};
     };
     std::shared_ptr<const Effects> effects;   ///< null: none of them is declared
     

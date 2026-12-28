@@ -184,6 +184,20 @@ std::vector<std::unique_ptr<DOMNode>> HTMLParser::parseFragmentNodes(const std::
         return text;
     }
 
+    // The content of <html> is parsed from "before head" on (step 14, reset the
+    // insertion mode): it always gets a head and a body
+    if (tag == "html" && !svgContext) {
+        std::vector<std::unique_ptr<DOMNode>> parts;
+        HTML5TreeConstructor whole;
+        whole.setScriptingEnabled(true);
+        auto page = whole.construct("<!DOCTYPE html><html>" + html);
+        DOMElement* root = page ? page->documentElement() : nullptr;
+        if (!root) return parts;
+        while (DOMNode* last = root->lastChild()) parts.push_back(root->removeChild(last));
+        std::reverse(parts.begin(), parts.end());
+        return parts;
+    }
+
     std::string open = "<div data-zepra-fragment>", close = "</div>", inner;
     if (svgContext) {
         // svg.innerHTML = '<path d="..."/><circle/>': SVG elements, "/>" closes them

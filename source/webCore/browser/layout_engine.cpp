@@ -16,6 +16,7 @@
 #include "../css/css_computed_style.hpp"
 #include "../dom/form_controls.hpp"
 #include "gradient_raster.h"
+#include "border_raster.h"
 #include "box_shadow.h"
 #include "box_transform.h"
 #include "css_filter.h"
@@ -126,6 +127,23 @@ void setBackdropFilterCallback(void (*backdrop_filter)(float, float, float, floa
     s_backdrop_filter = backdrop_filter;
 }
 
+static void (*s_backdrop_mask)(float, float, float, float, const std::vector<FilterOp>&, const std::vector<uint8_t>&, int,
+                               int) = nullptr;
+
+void setBackdropMaskCallback(void (*backdrop_mask)(float, float, float, float, const std::vector<FilterOp>&,
+                                                   const std::vector<uint8_t>&, int, int)) {
+    s_backdrop_mask = backdrop_mask;
+}
+
+static int (*s_region_save)(float, float, float, float, bool) = nullptr;
+static void (*s_region_restore)(int, float, const std::vector<uint8_t>*, int, int) = nullptr;
+
+void setRegionCallbacks(int (*save)(float, float, float, float, bool),
+                        void (*restore)(int, float, const std::vector<uint8_t>*, int, int)) {
+    s_region_save = save && restore ? save : nullptr;
+    s_region_restore = save && restore ? restore : nullptr;
+}
+
 static bool (*s_filter_layer)(int, float, float, float, float, const std::vector<FilterOp>*) = nullptr;
 
 void setFilterLayerCallback(bool (*filter_layer)(int, float, float, float, float, const std::vector<FilterOp>*)) {
@@ -173,7 +191,8 @@ void setRoundedClipCallbacks(int (*save_corners)(float, float, float, float, flo
     s_restore_corners = restore_corners ? restoreScreenCorners : nullptr;
 }
 
-// Corners that differ (top-left, top-right, bottom-right, bottom-left)
+// Corners that differ (top-left, top-right, bottom-right, bottom-left): the
+// four horizontal radii, then the four vertical ones
 static int (*s_raw_save_corners4)(float, float, float, float, const float*) = nullptr;
 
 void setUnevenRoundedClipCallback(int (*save_corners)(float, float, float, float, const float radii[4])) {
@@ -189,6 +208,11 @@ static int saveUnevenCorners(float x, float y, float w, float h, const float rad
 }
 
 static void (*s_gfx_polygon)(const float* xy, int count, uint32_t color, uint8_t alpha) = nullptr;
+
+// Screen pixels to a CSS px (page zoom times the display's scale)
+static float s_paintScale = 1;
+
+void setPaintScale(float scale) { s_paintScale = scale > 0 ? scale : 1; }
 
 void setPolygonCallback(void (*gfx_polygon)(const float* xy, int count, uint32_t color, uint8_t alpha)) {
     s_gfx_polygon = gfx_polygon;
@@ -394,49 +418,89 @@ struct ClipRect {
     float x0, y0, x1, y1;
     float radius = 0;  // the clipping box's inner corner radius (rounded clip)
     // Corners that differ: the four inner radii (top-left, top-right,
-    // bottom-right, bottom-left); `radius` is then 0
+    // bottom-right, bottom-left), horizontal and then vertical; `radius` is
+    // then 0
     bool uneven = false;
-    float radii[4] = {0, 0, 0, 0};
+    float radii[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    // The box the corners are of (the clip may be cut to an outer one)
+    float left = 0, top = 0, right = 0, bottom = 0;
 };
 
-// The inner border radius a clipping box clips its content to (0 for a box
-// whose corners differ: innerClipRadii)
-float innerClipRadius(const LayoutBox& box) {
-    if (box.unevenRadii) return 0;
-    return std::max(0.0f, box.borderRadius - std::max({box.borderTop, box.borderRight, box.borderBottom, box.borderLeft}));
-}
-
-// The used radii of a box whose corners differ (CSS Backgrounds 3 §5.5):
-// a percentage is of the smaller side (corners are circular here), and
-// radii that would overlap along a side are all scaled down together.
-// borderRadius becomes the largest of them.
+// The used radii of a box's corners (CSS Backgrounds 3 §5.5): percentages
+// are of its width and height, and radii that would overlap along a side
+// are all scaled down together. borderRadius becomes the largest radius of a
+// circle inside them, which is what draws a box whose corners are alike.
 void resolveCornerRadii(const LayoutBox& box) {
-    if (!box.unevenRadii) return;
+    box.ellipticRadii = false;
+    // (the declared radius where there is one: borderRadius is what the last
+    // paint fitted to the box, which may have been smaller, or an image
+    // still without a height)
+    const bool declared = !box.unevenRadii && box.cornerRadius[0] > 0;
+    if (!box.unevenRadii && !declared && box.borderRadius <= 0 && box.borderRadiusPercent <= 0) {
+        for (int i = 0; i < 4; i++) box.usedCornerRadius[i] = box.usedCornerRadiusY[i] = 0;
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        const float percent = box.unevenRadii ? box.cornerRadiusPercent[i] : box.borderRadiusPercent;
+        const float px = box.unevenRadii || declared ? box.cornerRadius[i] : box.borderRadius;
+        const bool own = box.cornerRadiusY[i] >= 0;
+        const float percentY = own ? box.cornerRadiusPercentY[i] : percent;
+        box.usedCornerRadius[i] = percent > 0 ? box.width * percent / 100.0f : px;
+        box.usedCornerRadiusY[i] = percentY > 0 ? box.height * percentY / 100.0f : own ? box.cornerRadiusY[i] : px;
+    }
+    fitCornerRadii(box.width, box.height, box.usedCornerRadius, box.usedCornerRadiusY);
     float largest = 0;
     for (int i = 0; i < 4; i++) {
-        box.usedCornerRadius[i] = box.cornerRadiusPercent[i] > 0
-            ? std::min(box.width, box.height) * std::min(box.cornerRadiusPercent[i], 100.0f) / 100.0f
-            : box.cornerRadius[i];
+        largest = std::max(largest, std::min(box.usedCornerRadius[i], box.usedCornerRadiusY[i]));
+        if (std::fabs(box.usedCornerRadius[i] - box.usedCornerRadiusY[i]) > 0.5f) box.ellipticRadii = true;
     }
-    fitCornerRadii(box.width, box.height, box.usedCornerRadius);
-    for (int i = 0; i < 4; i++) largest = std::max(largest, box.usedCornerRadius[i]);
     box.borderRadius = largest;
 }
 
-// The four inner radii of a clipping box whose corners differ: each used
-// radius less the wider of the two borders that meet there. False when the
-// corners are alike or none is rounded.
-bool innerClipRadii(const LayoutBox& box, float radii[4]) {
-    if (!box.unevenRadii) return false;
+// The inner radii of a clipping box's corners, horizontal then vertical:
+// each used radius less the border on its side. False when none is rounded.
+bool innerClipRadii(const LayoutBox& box, float radii[8]) {
     resolveCornerRadii(box);
-    const float border[4] = {std::max(box.borderTop, box.borderLeft), std::max(box.borderTop, box.borderRight),
-                             std::max(box.borderBottom, box.borderRight), std::max(box.borderBottom, box.borderLeft)};
+    const float across[4] = {box.borderLeft, box.borderRight, box.borderRight, box.borderLeft};
+    const float down[4] = {box.borderTop, box.borderTop, box.borderBottom, box.borderBottom};
     bool any = false;
     for (int i = 0; i < 4; i++) {
-        radii[i] = std::max(0.0f, box.usedCornerRadius[i] - border[i]);
-        any = any || radii[i] > 0.5f;
+        radii[i] = std::max(0.0f, box.usedCornerRadius[i] - across[i]);
+        radii[i + 4] = std::max(0.0f, box.usedCornerRadiusY[i] - down[i]);
+        if (radii[i] <= 0.5f || radii[i + 4] <= 0.5f) radii[i] = radii[i + 4] = 0;
+        any = any || radii[i] > 0;
     }
     return any;
+}
+
+// The rounding a clipping box gives `clip`, whose padding box is the
+// rectangle given. One without any keeps that of the clip around it.
+void roundClip(const LayoutBox& box, float left, float top, float right, float bottom, const ClipRect* outer, ClipRect& clip) {
+    float radii[8];
+    if (!innerClipRadii(box, radii)) {
+        if (outer && (outer->uneven || outer->radius > 0)) {
+            clip.radius = outer->radius;
+            clip.uneven = outer->uneven;
+            std::copy(outer->radii, outer->radii + 8, clip.radii);
+            clip.left = outer->left;
+            clip.top = outer->top;
+            clip.right = outer->right;
+            clip.bottom = outer->bottom;
+        }
+        return;
+    }
+    clip.left = left;
+    clip.top = top;
+    clip.right = right;
+    clip.bottom = bottom;
+    bool alike = true;
+    for (int i = 1; i < 8; i++) alike = alike && std::fabs(radii[i] - radii[0]) < 0.01f;
+    if (alike) {
+        clip.radius = radii[0];
+    } else {
+        clip.uneven = true;
+        std::copy(radii, radii + 8, clip.radii);
+    }
 }
 thread_local std::vector<ClipRect> t_clipStack;
 
@@ -706,6 +770,12 @@ static void paintShadows(const LayoutBox& box, float x, float y, bool inset) {
     sb.borderBottom = box.borderBottom;
     sb.borderLeft = box.borderLeft;
     sb.radius = box.borderRadius;
+    if (box.unevenRadii || box.ellipticRadii) {
+        for (int i = 0; i < 4; i++) {
+            sb.radiusX[i] = box.usedCornerRadius[i];
+            sb.radiusY[i] = box.usedCornerRadiusY[i];
+        }
+    }
     for (size_t i = shadows.size(); i-- > 0;) {
         if (shadows[i].inset == inset) s_gfx_shadow(x, y, sb, shadows[i]);
     }
@@ -1005,6 +1075,11 @@ float textRunWidth(const LayoutBox& run, size_t start, size_t end, float x) {
 
 void layoutBoxAtWidth(LayoutBox& box, float width) { layoutAtWidth(box, width); }
 
+// Whether the picture of an <img> is not there: the image loader leaves its
+// state in the box's text, "[IMG: Loading...]" or the reason it failed
+static bool imageMarker(const LayoutBox& img) { return img.text.compare(0, 5, "[IMG:") == 0; }
+static bool imageLoading(const LayoutBox& img) { return img.text == "[IMG: Loading...]"; }
+
 void imageSize(const LayoutBox& img, float containingWidth, float& width, float& height) {
     float vpW = layoutViewportWidth(), vpH = layoutViewportHeight();
     float edgesW = img.paddingLeft + img.paddingRight + img.borderLeft + img.borderRight;
@@ -1023,42 +1098,52 @@ void imageSize(const LayoutBox& img, float containingWidth, float& width, float&
     float w = 0, h = 0;
     bool hasW = resolve(img.cssWidth, true, w);
     bool hasH = resolve(img.cssHeight, false, h);
+    const bool pending = imageMarker(img);   // not loaded, or failed
     float ratio = (img.naturalWidth > 0 && img.naturalHeight > 0) ? img.naturalWidth / img.naturalHeight : 0;
+    if (pending && ratio <= 0) ratio = img.expectedRatio;
+    // aspect-ratio stands above the picture's own (CSS Sizing 4 §5.1); it is
+    // of the box that box-sizing names
+    const bool ownRatio = img.aspectRatio > 0;
+    if (ownRatio) ratio = img.aspectRatio;
+    const float outerW = ownRatio && img.boxSizing == 1 ? edgesW : 0, outerH = ownRatio && img.boxSizing == 1 ? edgesH : 0;
+    auto heightFor = [&](float width) { return std::max(0.0f, (width + outerW) / ratio - outerH); };
+    auto widthFor = [&](float height) { return std::max(0.0f, (height + outerH) * ratio - outerW); };
     if (!hasW && !hasH) {
         if (ratio > 0 && img.naturalRatioOnly) {
             // (nothing to fill while intrinsic widths are measured: 0)
             w = std::max(0.0f, containingWidth - img.marginLeft - img.marginRight - edgesW);
-            h = w / ratio;
-        } else if (ratio > 0) {
+            h = heightFor(w);
+        } else if (img.naturalWidth > 0 && img.naturalHeight > 0) {
             w = img.naturalWidth;
-            h = img.naturalHeight;
-        } else if (!img.text.empty()) {
-            // Not loaded (or failed): as big as its placeholder text
-            w = measureTextWidth(img.text, img.fontSize, &img);
+            h = ownRatio ? heightFor(w) : img.naturalHeight;
+        } else if (pending && !img.placeholder.empty() && !imageLoading(img)) {
+            // Not there: as big as the text that stands for it (nothing
+            // while it may still come)
+            w = measureTextWidth(img.placeholder, img.fontSize, &img);
             h = img.fontSize + 4;
         }
     } else if (!hasW) {
-        w = ratio > 0 ? h * ratio : h;
+        w = ratio > 0 ? widthFor(h) : pending ? 0 : h;
     } else if (!hasH) {
-        h = ratio > 0 ? w / ratio : w;
+        h = ratio > 0 ? heightFor(w) : pending ? 0 : w;
     }
 
     // min/max constraints keep the aspect ratio of a dimension that was not given
     float limit;
     if (resolve(img.cssMaxWidth, true, limit) && w > limit) {
-        if (!hasH && ratio > 0) h = limit / ratio;
+        if (!hasH && ratio > 0) h = heightFor(limit);
         w = limit;
     }
     if (resolve(img.cssMinWidth, true, limit) && w < limit) {
-        if (!hasH && ratio > 0) h = limit / ratio;
+        if (!hasH && ratio > 0) h = heightFor(limit);
         w = limit;
     }
     if (resolve(img.cssMaxHeight, false, limit) && h > limit) {
-        if (!hasW && ratio > 0) w = limit * ratio;
+        if (!hasW && ratio > 0) w = widthFor(limit);
         h = limit;
     }
     if (resolve(img.cssMinHeight, false, limit) && h < limit) {
-        if (!hasW && ratio > 0) w = limit * ratio;
+        if (!hasW && ratio > 0) w = widthFor(limit);
         h = limit;
     }
     width = w + edgesW;
@@ -1834,48 +1919,174 @@ void strokeRange(const std::vector<LinePoint>& line, float from, float to, float
     }
 }
 
-void dot(float cx, float cy, float d, uint32_t color) {
-    if (d <= 2.0f || !s_gfx_rrect) {
+void dot(float cx, float cy, float d, uint32_t color, uint8_t alpha = 255) {
+    if (d <= 2.0f && alpha < 255 && s_gfx_rrect) {
+        s_gfx_rrect(cx - d / 2, cy - d / 2, d, d, 0, color, alpha);
+    } else if (d <= 2.0f || !s_gfx_rrect) {
         if (s_gfx_rect) s_gfx_rect(cx - d / 2, cy - d / 2, d, d, color);
     } else {
-        s_gfx_rrect(cx - d / 2, cy - d / 2, d, d, d / 2, color, 255);
+        s_gfx_rrect(cx - d / 2, cy - d / 2, d, d, d / 2, color, alpha);
     }
 }
 
-// Dashes: about three times as long as the border is wide, with gaps as
-// long, fitted so the pattern divides the length evenly
-float dashLength(float t) { return std::max(3.0f * t, 3.0f); }
+// Fills a rectangle; a translucent colour goes through the fill that takes
+// an alpha
+void fillAlpha(float x, float y, float w, float h, uint32_t color, uint8_t alpha) {
+    if (alpha < 255 && s_gfx_rrect) s_gfx_rrect(x, y, w, h, 0, color, alpha);
+    else if (alpha > 0 && s_gfx_rect) s_gfx_rect(x, y, w, h, color);
+}
 
 // One side of a square-cornered box, from corner to corner along its centre
-// line: dashes start and end at the corners, dots sit at both ends
-void styledSide(float x0, float y0, float x1, float y1, float t, int style, uint32_t color) {
-    if (!s_gfx_rect) return;
+// line: dashes start and end at the corners, dots sit at both ends. Only what
+// lies `from` to `to` along it is drawn (a translucent corner is one side's).
+void styledSide(float x0, float y0, float x1, float y1, float t, int style, uint32_t color, uint8_t alpha = 255,
+                float from = 0, float to = FLT_MAX) {
+    if (!s_gfx_rect || alpha == 0) return;
     bool horizontal = y0 == y1;
     float length = horizontal ? x1 - x0 : y1 - y0;
     if (length <= 0) return;
     auto piece = [&](float a, float b) {
-        if (horizontal) s_gfx_rect(x0 + a, y0 - t / 2, b - a, t, color);
-        else s_gfx_rect(x0 - t / 2, y0 + a, t, b - a, color);
+        a = std::max(a, from);
+        b = std::min(b, to);
+        if (b <= a) return;
+        if (horizontal) fillAlpha(x0 + a, y0 - t / 2, b - a, t, color, alpha);
+        else fillAlpha(x0 - t / 2, y0 + a, t, b - a, color, alpha);
     };
     if (style == kBorderDotted) {
-        int n = std::max(1, (int)std::lround(length / (2 * t)));
+        int n = std::max(1, (int)std::lround(std::min(1.0e5f, length / (2 * std::max(t, 0.5f)))));
         float span = length - t;
         for (int i = 0; i <= n; i++) {
             float c = t / 2 + (n > 0 ? span * (float)i / (float)n : 0);
-            if (horizontal) dot(x0 + c, y0, t, color);
-            else dot(x0, y0 + c, t, color);
+            if (c < from || c > to) continue;
+            if (horizontal) dot(x0 + c, y0, t, color, alpha);
+            else dot(x0, y0 + c, t, color, alpha);
         }
         return;
     }
-    float dash = dashLength(t);
-    int n = std::max(1, (int)std::lround((length + dash) / (2 * dash)));
-    if (n == 1) { piece(0, length); return; }
-    float gap = (length - n * dash) / (float)(n - 1);
-    if (gap < 0) { dash = length / (2 * n - 1); gap = dash; }
-    for (int i = 0; i < n; i++) {
-        float a = i * (dash + gap);
+    float dash, gap;
+    dashLengths(std::max(t, 1.0f), dash, gap);
+    fitDashes(length, false, dash, gap);
+    // (counted, so that it ends however long the side is; the last dash ends
+    // with the side, whatever rounding does)
+    const double period = std::max(1.0, static_cast<double>(dash) + gap);
+    const int count = static_cast<int>(std::min(1.0e5, std::ceil((length - 0.01) / period)));
+    for (int i = 0; i < count; i++) {
+        const float a = static_cast<float>(i * period);
         piece(a, std::min(length, a + dash));
     }
+}
+
+// A box's border as border_raster.h draws it, with the used radii
+BorderSpec borderSpecOf(const LayoutBox& box) {
+    BorderSpec spec;
+    spec.width = box.width;
+    spec.height = box.height;
+    const float widths[4] = {box.borderTop, box.borderRight, box.borderBottom, box.borderLeft};
+    for (int i = 0; i < 4; i++) {
+        spec.widths[i] = std::max(0.0f, std::min(widths[i], i % 2 ? box.width : box.height));
+        spec.styles[i] = box.sidesDiffer ? box.sideStyle[i] : box.borderStyle;
+        spec.colors[i] = box.sidesDiffer ? box.sideColor[i] : box.borderColor;
+        spec.alphas[i] = box.sidesDiffer ? box.sideAlpha[i] : box.borderVisible ? box.borderAlpha : 0;
+        spec.radiusX[i] = box.usedCornerRadius[i];
+        spec.radiusY[i] = box.usedCornerRadiusY[i];
+    }
+    return spec;
+}
+
+// The sides of a border at (x, y), on whole pixels: straight ones as
+// rectangles, and the corners (or all of a small box) as bitmaps drawn once.
+// False when it is left to the painters below: no bitmaps can be drawn, or
+// all sides are alike, solid and square.
+bool paintBorderPieces(const LayoutBox& box, float x, float y) {
+    if (!s_gfx_raster || !s_gfx_rect) return false;
+    BorderSpec spec = borderSpecOf(box);
+    const bool rounded = spec.rounded();
+    bool plain = true, dashed = false, thin = true;
+    for (int i = 0; i < 4; i++) {
+        if (spec.widths[i] <= 0) continue;
+        plain = plain && spec.styles[i] <= BorderSpec::Solid;
+        dashed = dashed || spec.styles[i] == BorderSpec::Dashed || spec.styles[i] == BorderSpec::Dotted;
+        thin = thin && spec.widths[i] <= 1;
+    }
+    if (plain && !rounded && !box.sidesDiffer) return false;
+    // (a bitmap has a pixel to a CSS px: enlarged it would be blurred, and
+    // the painters below draw the usual circular corners at any scale)
+    if (plain && !box.sidesDiffer && !box.ellipticRadii && s_paintScale > 1.01f && s_gfx_polygon) return false;
+    const float opacity = std::round(std::clamp(box.paintOpacity, 0.0f, 1.0f) * 64.0f) / 64.0f;
+    auto shown = [opacity](uint8_t alpha) { return (uint8_t)std::lround(alpha * opacity); };
+    auto fill = [&](const BorderBand& b) { fillAlpha(x + b.x, y + b.y, b.width, b.height, b.color, shown(b.alpha)); };
+
+    if (dashed && !rounded) {
+        // Dashes and dots run from corner to corner along each side
+        std::vector<BorderBand> bands;
+        for (int i = 0; i < 4; i++) {
+            const float t = spec.widths[i];
+            if (t <= 0) continue;
+            if (spec.styles[i] != BorderSpec::Dashed && spec.styles[i] != BorderSpec::Dotted) {
+                borderBands(spec, i, 0, i % 2 ? spec.height : spec.width, bands);
+                continue;
+            }
+            const float middle = i == 0 || i == 3 ? t / 2 : (i == 1 ? spec.width : spec.height) - t / 2;
+            // (the corners are painted with the top and bottom sides: twice, they would show darker when translucent)
+            auto taken = [&](int side) { return shown(spec.alphas[i]) < 255 && spec.alphas[side] > 0 ? spec.widths[side] : 0.0f; };
+            if (i % 2) styledSide(x + middle, y, x + middle, y + spec.height, t, spec.styles[i], spec.colors[i], shown(spec.alphas[i]),
+                                  taken(0), spec.height - taken(2));
+            else styledSide(x, y + middle, x + spec.width, y + middle, t, spec.styles[i], spec.colors[i], shown(spec.alphas[i]));
+        }
+        for (const BorderBand& b : bands) fill(b);
+        return true;
+    }
+    if (thin && !rounded) {
+        // Hairlines have no mitre to see
+        std::vector<BorderBand> bands;
+        borderBands(spec, 0, 0, spec.width, bands);
+        borderBands(spec, 2, 0, spec.width, bands);
+        borderBands(spec, 1, spec.widths[0], spec.height - spec.widths[2], bands);
+        borderBands(spec, 3, spec.widths[0], spec.height - spec.widths[2], bands);
+        for (const BorderBand& b : bands) fill(b);
+        return true;
+    }
+
+    // On whole pixels (a bitmap between two would be blurred)
+    const float right = std::round(x + box.width), bottom = std::round(y + box.height);
+    x = std::round(x);
+    y = std::round(y);
+    spec.width = right - x;
+    spec.height = bottom - y;
+    if (spec.width <= 0 || spec.height <= 0) return true;
+    fitCornerRadii(spec.width, spec.height, spec.radiusX, spec.radiusY);
+    const int w = (int)spec.width, h = (int)spec.height;
+    auto tile = [&](int tx, int ty, int tw, int th) {
+        if (tw <= 0 || th <= 0) return;
+        s_gfx_raster(borderKey(spec, tx, ty, tw, th, opacity), x + tx, y + ty, tw, th, [&](std::vector<uint8_t>& rgba) {
+            return rasterizeBorder(spec, tx, ty, tw, th, opacity, rgba);
+        });
+    };
+    // The corners: as large as the curve and the sides that meet there
+    int across[4], down[4];
+    for (int i = 0; i < 4; i++) {
+        across[i] = (int)std::ceil(std::max(spec.radiusX[i], spec.widths[i == 0 || i == 3 ? 3 : 1]));
+        down[i] = (int)std::ceil(std::max(spec.radiusY[i], spec.widths[i < 2 ? 0 : 2]));
+    }
+    const bool meet = across[0] + across[1] > w || across[3] + across[2] > w || down[0] + down[3] > h || down[1] + down[2] > h;
+    // (turned by a transform, the seams between the pieces would show)
+    const bool turned = t_transform.active && !t_transform.matrix.isTranslation();
+    if (dashed || meet || (double)w * h <= 64 * 64 || (turned && (double)w * h <= 1024 * 1024)) {
+        if ((double)w * h > 4.0e6) return false;
+        tile(0, 0, w, h);
+        return true;
+    }
+    tile(0, 0, across[0], down[0]);
+    tile(w - across[1], 0, across[1], down[1]);
+    tile(w - across[2], h - down[2], across[2], down[2]);
+    tile(0, h - down[3], across[3], down[3]);
+    std::vector<BorderBand> bands;
+    borderBands(spec, 0, (float)across[0], (float)(w - across[1]), bands);
+    borderBands(spec, 1, (float)down[1], (float)(h - down[2]), bands);
+    borderBands(spec, 2, (float)across[3], (float)(w - across[2]), bands);
+    borderBands(spec, 3, (float)down[0], (float)(h - down[3]), bands);
+    for (const BorderBand& b : bands) fill(b);
+    return true;
 }
 
 } // namespace
@@ -1945,6 +2156,7 @@ static void strokeRoundedSide(int side, float x, float y, float w, float h, cons
 }
 
 static bool paintStyledBorder(const LayoutBox& box, float x, float y) {
+    if (paintBorderPieces(box, x, y)) return true;
     float t = std::max({box.borderTop, box.borderRight, box.borderBottom, box.borderLeft});
     t = std::min({t, box.width / 2.0f, box.height / 2.0f});
     if (t <= 0) return true;
@@ -1971,10 +2183,11 @@ static bool paintStyledBorder(const LayoutBox& box, float x, float y) {
             return true;
         }
         float h2 = t / 2;
-        if (box.borderTop > 0) styledSide(x, y + h2, x + w, y + h2, t, style, color);
-        if (box.borderBottom > 0) styledSide(x, y + h - h2, x + w, y + h - h2, t, style, color);
-        if (box.borderLeft > 0) styledSide(x + h2, y, x + h2, y + h, t, style, color);
-        if (box.borderRight > 0) styledSide(x + w - h2, y, x + w - h2, y + h, t, style, color);
+        const uint8_t alpha = (uint8_t)std::lround(box.borderAlpha * std::clamp(box.paintOpacity, 0.0f, 1.0f));
+        if (box.borderTop > 0) styledSide(x, y + h2, x + w, y + h2, t, style, color, alpha);
+        if (box.borderBottom > 0) styledSide(x, y + h - h2, x + w, y + h - h2, t, style, color, alpha);
+        if (box.borderLeft > 0) styledSide(x + h2, y, x + h2, y + h, t, style, color, alpha);
+        if (box.borderRight > 0) styledSide(x + w - h2, y, x + w - h2, y + h, t, style, color, alpha);
         return true;
     }
 
@@ -1984,7 +2197,7 @@ static bool paintStyledBorder(const LayoutBox& box, float x, float y) {
         // corners (which may differ)
         float radii[4] = {radius, radius, radius, radius};
         if (box.unevenRadii) {
-            for (int i = 0; i < 4; i++) radii[i] = box.usedCornerRadius[i];
+            for (int i = 0; i < 4; i++) radii[i] = std::min(box.usedCornerRadius[i], box.usedCornerRadiusY[i]);
         }
         const float widths[4] = {std::min(box.borderTop, h / 2), std::min(box.borderRight, w / 2),
                                  std::min(box.borderBottom, h / 2), std::min(box.borderLeft, w / 2)};
@@ -2012,7 +2225,7 @@ static bool paintStyledBorder(const LayoutBox& box, float x, float y) {
             dot(p.x, p.y, t, color);
         }
     } else {
-        float dash = dashLength(t);
+        float dash = std::max(3.0f * t, 3.0f);
         int n = std::max(2, (int)std::lround(total / (2 * dash)));
         float period = total / (float)n, len = period / 2;
         for (int i = 0; i < n; i++) strokeRange(line, i * period - len / 2, i * period + len / 2, t, color);
@@ -2032,19 +2245,23 @@ static void paintOutline(const LayoutBox& box, float x, float y) {
     ring.borderTop = ring.borderRight = ring.borderBottom = ring.borderLeft = ow;
     ring.borderStyle = box.outlineStyle;
     ring.borderColor = box.outlineColor;
+    ring.borderAlpha = box.outlineAlpha;
+    ring.paintOpacity = box.paintOpacity;
     ring.borderRadius = box.borderRadius > 0 ? std::max(0.0f, box.borderRadius + gap + ow) : 0;
-    if (box.unevenRadii) {
+    ring.unevenRadii = box.unevenRadii || box.ellipticRadii;
+    for (int i = 0; i < 4; i++) {
         // Each corner follows its own curve; a square one stays square
-        ring.unevenRadii = true;
-        for (int i = 0; i < 4; i++)
-            ring.usedCornerRadius[i] = box.usedCornerRadius[i] > 0 ? std::max(0.0f, box.usedCornerRadius[i] + gap + ow) : 0;
+        const bool square = box.usedCornerRadius[i] <= 0 || box.usedCornerRadiusY[i] <= 0;
+        ring.usedCornerRadius[i] = square ? 0 : std::max(0.0f, box.usedCornerRadius[i] + gap + ow);
+        ring.usedCornerRadiusY[i] = square ? 0 : std::max(0.0f, box.usedCornerRadiusY[i] + gap + ow);
     }
     float rx = x - gap - ow, ry = y - gap - ow;
     if (paintStyledBorder(ring, rx, ry) || !s_gfx_rect) return;
-    s_gfx_rect(rx, ry, ring.width, ow, ring.borderColor);
-    s_gfx_rect(rx, ry + ring.height - ow, ring.width, ow, ring.borderColor);
-    s_gfx_rect(rx, ry + ow, ow, ring.height - 2 * ow, ring.borderColor);
-    s_gfx_rect(rx + ring.width - ow, ry + ow, ow, ring.height - 2 * ow, ring.borderColor);
+    const uint8_t alpha = (uint8_t)std::lround(ring.borderAlpha * std::clamp(ring.paintOpacity, 0.0f, 1.0f));
+    fillAlpha(rx, ry, ring.width, ow, ring.borderColor, alpha);
+    fillAlpha(rx, ry + ring.height - ow, ring.width, ow, ring.borderColor, alpha);
+    fillAlpha(rx, ry + ow, ow, ring.height - 2 * ow, ring.borderColor, alpha);
+    fillAlpha(rx + ring.width - ow, ry + ow, ow, ring.height - 2 * ow, ring.borderColor, alpha);
 }
 
 static void paintChildren(const LayoutBox& box, float screenX, float screenY, float viewportHeight);
@@ -2081,6 +2298,130 @@ struct PaintFrame {
     float opacity = 1.0f;
 };
 thread_local PaintFrame t_frame;
+
+// How much of each cell of the screen rectangle (a cell to a px) the rounded
+// rectangle covers, as it is seen through `matrix`
+std::vector<uint8_t> roundedMask(const Affine& matrix, float left, float top, float width, float height,
+                                 const float radiusX[4], const float radiusY[4], float x, float y, int columns, int rows) {
+    std::vector<uint8_t> mask(static_cast<size_t>(columns) * rows, 0);
+    Affine back;
+    if (!matrix.invert(back)) return mask;
+    const float scale = std::max(0.001f, matrix.scaleAt(left + width / 2, top + height / 2));
+    for (int j = 0; j < rows; j++) {
+        for (int i = 0; i < columns; i++) {
+            float px = x + i + 0.5f, py = y + j + 0.5f;
+            if (matrix.isProjective() && !back.shows(px, py)) continue;
+            back.map(px, py);
+            mask[static_cast<size_t>(j) * columns + i] = static_cast<uint8_t>(
+                std::lround(roundedRectCoverage(px - left, py - top, width, height, radiusX, radiusY, scale) * 255));
+        }
+    }
+    return mask;
+}
+
+// The screen rectangle in whole px that holds a rectangle seen through
+// `matrix`, cut to the viewport and to the clip in force. False when none of
+// it shows.
+bool screenRect(const Affine& matrix, float left, float top, float width, float height, float& x, float& y, int& columns,
+                int& rows) {
+    x = left;
+    y = top;
+    matrix.mapRect(x, y, width, height);
+    float right = x + width, bottom = y + height;
+    auto within = [&](float x0, float y0, float x1, float y1) {
+        x = std::max(x, x0);
+        y = std::max(y, y0);
+        right = std::min(right, x1);
+        bottom = std::min(bottom, y1);
+    };
+    if (t_frame.viewW > 0 && t_frame.viewBottom > t_frame.viewY)
+        within(t_frame.viewX, t_frame.viewY, t_frame.viewX + t_frame.viewW, t_frame.viewBottom);
+    if (!t_clipStack.empty()) {
+        const ClipRect& clip = t_clipStack.back();
+        float cx = clip.x0, cy = clip.y0, cw = clip.x1 - clip.x0, ch = clip.y1 - clip.y0;
+        if (t_transform.active) t_transform.matrix.mapRect(cx, cy, cw, ch);
+        within(cx, cy, cx + cw, cy + ch);
+    }
+    x = std::floor(x);
+    y = std::floor(y);
+    if (!(right - x >= 0.5f) || !(bottom - y >= 0.5f) || right - x > 16384 || bottom - y > 16384) return false;
+    columns = static_cast<int>(std::ceil(right - x));
+    rows = static_cast<int>(std::ceil(bottom - y));
+    return true;
+}
+
+// A clip that is not a rectangle of the screen: rounded corners, or a box
+// turned by a transform. Content paints inside its bounds, and what is
+// outside the shape is then put back.
+struct ShapeClip {
+    int corners = -1;  // the token of a corner callback
+    bool scaled = false;  // of the corners as a transform that only scales shows them
+    int region = -1;   // or of a kept region
+    ClipRect clip;
+    float x = 0, y = 0;
+    int columns = 0, rows = 0;
+};
+
+// Runs `draw` with the renderer at screen coordinates under any transform
+template <typename Draw>
+bool onScreen(Draw draw) {
+    if (!t_transform.active) {
+        draw();
+        return true;
+    }
+    Affine inverse;
+    if (!t_transform.matrix.invert(inverse)) return false;
+    pushMatrix(inverse);
+    draw();
+    s_pop_transform();
+    return true;
+}
+
+ShapeClip beginShapeClip(const ClipRect& clip) {
+    ShapeClip shape;
+    const bool round = clip.uneven || clip.radius > 0.5f;
+    const float width = clip.right - clip.left, height = clip.bottom - clip.top;
+    if (!t_transform.active || t_transform.matrix.isTranslation()) {
+        if (clip.uneven) shape.corners = saveUnevenCorners(clip.left, clip.top, width, height, clip.radii);
+        else if (round && s_save_corners && s_restore_corners)
+            shape.corners = s_save_corners(clip.left, clip.top, width, height, clip.radius);
+        return shape;
+    }
+    const Affine& m = t_transform.matrix;
+    const bool upright = !m.isProjective() && ((m.b == 0 && m.c == 0) || (m.a == 0 && m.d == 0));
+    if (upright && round && m.a > 0 && m.d > 0 && s_raw_save_corners4 && s_raw_restore_corners) {
+        // Only resized (a card that grows under the pointer): the corners
+        // are enough, and much less to read than all of the box
+        float radii[8];
+        for (int i = 0; i < 8; i++) radii[i] = (clip.uneven ? clip.radii[i] : clip.radius) * (i < 4 ? m.a : m.d);
+        shape.scaled = onScreen([&] {
+            shape.corners = s_raw_save_corners4(m.a * clip.left + m.e, m.d * clip.top + m.f, width * m.a, height * m.d, radii);
+        });
+        return shape;
+    }
+    if (!s_region_save || (upright && !round) || width <= 0 || height <= 0) return shape;
+    if (!screenRect(m, clip.left, clip.top, width, height, shape.x, shape.y, shape.columns, shape.rows)) return shape;
+    shape.clip = clip;
+    if (!clip.uneven) {
+        for (float& r : shape.clip.radii) r = clip.radius;
+    }
+    onScreen([&] {
+        shape.region = s_region_save(shape.x, shape.y, (float)shape.columns, (float)shape.rows, true);
+    });
+    return shape;
+}
+
+void endShapeClip(const ShapeClip& shape) {
+    if (shape.corners >= 0) {
+        if (shape.scaled) onScreen([&] { s_raw_restore_corners(shape.corners); });
+        else s_restore_corners(shape.corners);
+    }
+    if (shape.region < 0) return;
+    const ClipRect& c = shape.clip;
+    const std::vector<uint8_t> mask = roundedMask(t_transform.matrix, c.left, c.top, c.right - c.left, c.bottom - c.top,
+                                                  c.radii, c.radii + 4, shape.x, shape.y, shape.columns, shape.rows);
+    onScreen([&] { s_region_restore(shape.region, 1, &mask, shape.columns, shape.rows); });
+}
 
 // The box being painted or hit whose matrix is not only its own transform's:
 // its parent has a perspective, or it is in a 3D rendering context
@@ -2242,8 +2583,9 @@ struct LayerWalk {
             const ClipRect& o = clips.back();
             clip = {std::max(clip.x0, o.x0), std::max(clip.y0, o.y0), std::min(clip.x1, o.x1), std::min(clip.y1, o.y1)};
         }
-        clip.radius = innerClipRadius(box);
-        clip.uneven = innerClipRadii(box, clip.radii);
+        roundClip(box, padX, padY, padX + std::max(0.0f, box.width - box.borderLeft - box.borderRight),
+                  padY + std::max(0.0f, box.height - box.borderTop - box.borderBottom), clips.empty() ? nullptr : &clips.back(),
+                  clip);
         clips.push_back(clip);
         ScrollOffset offset = scrollOffsetOf(box);
         children(box, x - offset.x, y - offset.y);
@@ -2361,19 +2703,13 @@ void paintPlacedLayer(const PaintLayer& layer) {
                                      std::max(0.0f, layer.clip.y1 - layer.clip.y0));
     }
     // A positioned box inside a rounded clipping box is clipped to its curve too
-    int corners = -1;
-    if (layer.clipped && layer.clip.uneven) {
-        corners = saveUnevenCorners(layer.clip.x0, layer.clip.y0, layer.clip.x1 - layer.clip.x0,
-                                    layer.clip.y1 - layer.clip.y0, layer.clip.radii);
-    } else if (layer.clipped && layer.clip.radius > 0.5f && s_save_corners && s_restore_corners) {
-        corners = s_save_corners(layer.clip.x0, layer.clip.y0, layer.clip.x1 - layer.clip.x0,
-                                 layer.clip.y1 - layer.clip.y0, layer.clip.radius);
-    }
+    ShapeClip shape;
+    if (layer.clipped) shape = beginShapeClip(layer.clip);
     const LayoutBox* outer = t_frame.contextLayer;
     t_frame.contextLayer = layer.context ? layer.box : nullptr;
     paintBox(*layer.box, layer.x, layer.y, t_frame.viewBottom, 0);
     t_frame.contextLayer = outer;
-    if (corners >= 0) s_restore_corners(corners);
+    endShapeClip(shape);
     if (layer.clipped && s_pop_clip) s_pop_clip();
     clips.swap(t_clipStack);
     ports.swap(t_frame.scrollports);
@@ -2502,6 +2838,9 @@ struct Space3dScope {
 
 const LayoutBox* hitBox(const LayoutBox& box, float x, float y, bool context, bool root);
 
+// While boxesAtPoint asks: what is hit is noted here, and looked behind
+thread_local std::vector<const LayoutBox*>* t_allHits = nullptr;
+
 // paintLayer backwards
 const LayoutBox* hitLayer(const HitLayer& layer, float x, float y) {
     const LayoutBox& box = *layer.box;
@@ -2567,13 +2906,24 @@ const LayoutBox* hitBox(const LayoutBox& box, float x, float y, bool context, bo
     for (; layer != layers.rend(); ++layer) {
         if (const LayoutBox* hit = hitLayer(*layer, x, y)) return hit;
     }
-    return takesPointerAt(box, x, y) ? &box : nullptr;
+    if (!takesPointerAt(box, x, y)) return nullptr;
+    if (!t_allHits) return &box;
+    t_allHits->push_back(&box);
+    return nullptr;
 }
 
 } // namespace
 
 const LayoutBox* boxAtPoint(const LayoutBox& root, float x, float y) {
     return hitBox(root, x, y, true, true);
+}
+
+std::vector<const LayoutBox*> boxesAtPoint(const LayoutBox& root, float x, float y) {
+    std::vector<const LayoutBox*> hits;
+    t_allHits = &hits;
+    hitBox(root, x, y, true, true);
+    t_allHits = nullptr;
+    return hits;
 }
 
 static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY, float viewportHeight, float scrollY);
@@ -2606,11 +2956,21 @@ struct TransformScope {
             ClipRect clip = outerClips.back();
             float cx = clip.x0, cy = clip.y0, cw = clip.x1 - clip.x0, ch = clip.y1 - clip.y0;
             inverse.mapRect(cx, cy, cw, ch);
-            t_clipStack.push_back({cx, cy, cx + cw, cy + ch, m.isTranslation() ? clip.radius : 0.0f});
-            if (clip.uneven && m.isTranslation()) {
-                t_clipStack.back().uneven = true;
-                for (int i = 0; i < 4; i++) t_clipStack.back().radii[i] = clip.radii[i];
+            ClipRect inside = clip;
+            inside.x0 = cx;
+            inside.y0 = cy;
+            inside.x1 = cx + cw;
+            inside.y1 = cy + ch;
+            if (m.isTranslation()) {
+                inside.left -= m.e;
+                inside.right -= m.e;
+                inside.top -= m.f;
+                inside.bottom -= m.f;
+            } else {
+                inside.radius = 0;
+                inside.uneven = false;
             }
+            t_clipStack.push_back(inside);
         }
     }
     ~TransformScope() {
@@ -2963,6 +3323,48 @@ static thread_local const LayoutBox* t_filterPass = nullptr;
 // The same box when its layer's mask does its clip-path
 static thread_local const LayoutBox* t_clipInMask = nullptr;
 
+// backdrop-filter: the page under the box, filtered, behind its background
+static void paintBackdrop(const LayoutBox& box, float screenX, float screenY) {
+    if (box.backdropFilter.empty() && box.backdropBlur <= 0) return;
+    std::vector<FilterOp> ops;
+    if (!box.backdropFilter.empty() &&
+        (!parseFilterList(box.backdropFilter, box.fontSize, box.color, ops) || ops.empty()))
+        return;
+    if (box.backdropFilter.empty()) {
+        FilterOp blur;
+        blur.kind = FilterOp::Kind::Blur;
+        blur.amount = box.backdropBlur;
+        ops.push_back(blur);
+    }
+    const bool upright = !t_transform.active || t_transform.matrix.isTranslation();
+    if (upright && ((!box.unevenRadii && !box.ellipticRadii) || !s_backdrop_mask)) {
+        atScreenCoordinates([&](float dx, float dy) {
+            if (box.backdropFilter.empty() && s_backdrop_blur)
+                s_backdrop_blur(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, box.backdropBlur);
+            else if (s_backdrop_filter)
+                s_backdrop_filter(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, ops);
+        });
+        return;
+    }
+    if (!s_backdrop_mask || box.width <= 0 || box.height <= 0) return;
+    // Any other shape is a mask over the screen rectangle that holds it
+    const Affine matrix = t_transform.active ? t_transform.matrix : Affine();
+    float x = 0, y = 0;
+    int columns = 0, rows = 0;
+    if (!screenRect(matrix, screenX, screenY, box.width, box.height, x, y, columns, rows)) return;
+    const std::vector<uint8_t> mask = roundedMask(matrix, screenX, screenY, box.width, box.height, box.usedCornerRadius,
+                                                  box.usedCornerRadiusY, x, y, columns, rows);
+    const float scale = matrix.scaleAt(screenX + box.width / 2, screenY + box.height / 2);
+    if (!(scale > 0) || !std::isfinite(scale)) return;
+    for (FilterOp& op : ops) {
+        if (op.kind != FilterOp::Kind::Blur && op.kind != FilterOp::Kind::DropShadow) continue;
+        op.amount *= scale;
+        op.offsetX *= scale;
+        op.offsetY *= scale;
+    }
+    onScreen([&] { s_backdrop_mask(x, y, (float)columns, (float)rows, ops, mask, columns, rows); });
+}
+
 // A box's shadows and background at its border box's screen position
 static void paintBackground(const LayoutBox& box, float screenX, float screenY) {
     // The background colour's own alpha (rgba(), #rrggbbaa) times opacity
@@ -2971,21 +3373,7 @@ static void paintBackground(const LayoutBox& box, float screenX, float screenY) 
     // Outer shadows under everything the box paints (CSS Backgrounds 3 §7.1)
     paintShadows(box, screenX, screenY, false);
 
-    // backdrop-filter: the page under the box, blurred, behind its
-    // background (it reads the screen: a box turned or resized by a
-    // transform goes without)
-    if (!box.backdropFilter.empty() && s_backdrop_filter) {
-        std::vector<FilterOp> ops;
-        if (parseFilterList(box.backdropFilter, box.fontSize, box.color, ops) && !ops.empty()) {
-            atScreenCoordinates([&](float dx, float dy) {
-                s_backdrop_filter(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, ops);
-            });
-        }
-    } else if (box.backdropBlur > 0 && s_backdrop_blur) {
-        atScreenCoordinates([&](float dx, float dy) {
-            s_backdrop_blur(screenX + dx, screenY + dy, box.width, box.height, box.borderRadius, box.backdropBlur);
-        });
-    }
+    paintBackdrop(box, screenX, screenY);
 
     // Row and row-group backgrounds show through their cells only, not the
     // border-spacing between them (CSS 2.1 §17.5.1)
@@ -3034,14 +3422,11 @@ static void paintBackground(const LayoutBox& box, float screenX, float screenY) 
             for (size_t i = from; i < to && i < count; i++) if (isGradient[i]) return true;
             return false;
         };
-        // A percentage radius of a box that is not square makes ellipses. (A
-        // border is drawn with circular corners, and the box then keeps to them.)
-        const bool ellipse = box.borderRadiusPercent > 0 && !box.unevenRadii && std::fabs(box.width - box.height) > 1 &&
-                             box.borderTop + box.borderRight + box.borderBottom + box.borderLeft <= 0;
-        // Corners that differ, and a background-clip other than the border
-        // box, are drawn by the gradient painter, the colour with them
+        // Corners that differ or are ellipses, and a background-clip other
+        // than the border box, are drawn by the gradient painter, the
+        // colour with them
         const bool rasterColor = box.hasBgColor && s_gfx_gradient_bg && box.blendMode == 0 && alpha > 0 &&
-                                 ((box.unevenRadii && box.borderRadius > 0) || !box.bgClip.empty() || ellipse);
+                                 (((box.unevenRadii || box.ellipticRadii) && box.borderRadius > 0) || !box.bgClip.empty());
         // The gradient layers from..to (and the colour under them)
         auto paintLayers = [&](size_t from, size_t to, bool withColor) {
             GradientBackground bg;
@@ -3070,9 +3455,11 @@ static void paintBackground(const LayoutBox& box, float screenX, float screenY) 
             bg.paddingLeft = box.paddingLeft;
             bg.fontSize = box.fontSize;
             bg.radius = box.borderRadius;
-            if (ellipse) bg.radiusPercent = box.borderRadiusPercent;
-            if (box.unevenRadii) {
-                for (int i = 0; i < 4; i++) bg.radii[i] = box.usedCornerRadius[i];
+            if (box.unevenRadii || box.ellipticRadii) {
+                for (int i = 0; i < 4; i++) {
+                    bg.radii[i] = box.usedCornerRadius[i];
+                    bg.radiiY[i] = box.usedCornerRadiusY[i];
+                }
             }
             // opacity, in 64 steps (a fade does not draw a bitmap a frame)
             bg.opacity = std::round(std::clamp(box.paintOpacity, 0.0f, 1.0f) * 64.0f) / 64.0f;
@@ -3130,7 +3517,7 @@ static void paintBorder(const LayoutBox& box, float screenX, float screenY) {
     // their path, so a stroke is only used for rounded boxes, inset by half
     // its width so it stays inside the box too.
     if ((box.borderTop > 0 || box.borderRight > 0 || box.borderBottom > 0 || box.borderLeft > 0) &&
-        box.borderVisible && (s_gfx_rect || s_gfx_border)) {
+        (box.borderVisible || box.sidesDiffer) && (s_gfx_rect || s_gfx_border)) {
         if (paintStyledBorder(box, screenX, screenY)) {
             // dashed, dotted, double, or around rounded corners
         } else if ((box.borderRadius > 0 || !s_gfx_rect) && s_gfx_border) {
@@ -3151,15 +3538,16 @@ static void paintBorder(const LayoutBox& box, float screenX, float screenY) {
             float right = std::min(box.borderRight, std::max(0.0f, box.width - left));
             // A translucent border colour (rgba(), #rrggbbaa) goes through the
             // fill that takes an alpha, as the background does
-            uint8_t borderAlpha = (uint8_t)std::lround(box.borderAlpha * std::clamp(box.opacity, 0.0f, 1.0f));
-            auto side = [&](float sx, float sy, float sw, float sh) {
-                if (borderAlpha < 255 && s_gfx_rrect) s_gfx_rrect(sx, sy, sw, sh, 0, box.borderColor, borderAlpha);
-                else s_gfx_rect(sx, sy, sw, sh, box.borderColor);
+            const float opacity = std::clamp(box.paintOpacity, 0.0f, 1.0f);
+            auto side = [&](int which, float sx, float sy, float sw, float sh) {
+                const uint8_t alpha = box.sidesDiffer ? box.sideAlpha[which] : box.borderAlpha;
+                fillAlpha(sx, sy, sw, sh, box.sidesDiffer ? box.sideColor[which] : box.borderColor,
+                          (uint8_t)std::lround(alpha * opacity));
             };
-            if (top > 0) side(screenX, screenY, box.width, top);
-            if (bottom > 0) side(screenX, screenY + box.height - bottom, box.width, bottom);
-            if (middle > 0 && left > 0) side(screenX, screenY + top, left, middle);
-            if (middle > 0 && right > 0) side(screenX + box.width - right, screenY + top, right, middle);
+            if (top > 0) side(0, screenX, screenY, box.width, top);
+            if (bottom > 0) side(2, screenX, screenY + box.height - bottom, box.width, bottom);
+            if (middle > 0 && left > 0) side(3, screenX, screenY + top, left, middle);
+            if (middle > 0 && right > 0) side(1, screenX + box.width - right, screenY + top, right, middle);
         }
     }
 }
@@ -3189,6 +3577,8 @@ void growPaintBounds(const LayoutBox& box, float x, float y, float& x0, float& y
         }
     }
     float extra = box.outlineWidth > 0 ? box.outlineWidth + std::max(0.0f, box.outlineOffset) : 0.0f;
+    // Glyphs reach out of a line box set tight, and of their advance
+    if (box.type == LayoutType::Text) extra = std::max(extra, box.fontSize * 0.25f);
     if (!box.boxShadow.empty() && box.boxShadow != "none") {
         for (const BoxShadow& shadow : parseBoxShadow(box.boxShadow, box.color, box.fontSize)) {
             if (shadow.inset) continue;
@@ -3343,10 +3733,99 @@ static bool blendsAsLayer(const LayoutBox& box) {
     return !plain;
 }
 
-// Paints a box with a filter, a gradient mask or a clip-path. False when it has none
-// that can be drawn (the caller then paints it as it is).
+namespace {
+
+// What a box paints itself, over each other: background, border, text,
+// pictures. Pictures count as two: they are drawn opaque.
+int paintedParts(const LayoutBox& box) {
+    if (box.visibilityHidden) return 0;
+    const bool border = (box.borderTop > 0 || box.borderRight > 0 || box.borderBottom > 0 || box.borderLeft > 0) &&
+                        (box.sidesDiffer || (box.borderVisible && box.borderAlpha > 0));
+    int parts = (box.hasBgColor && box.bgAlpha > 0) + (box.backgroundImage.empty() ? 0 : 1) + border +
+                (box.text.empty() || box.text == "\n" ? 0 : 1);
+    if (box.isImage || box.isCanvas || box.isInput || box.isSelect) parts += 2;
+    if (!box.boxShadow.empty() && box.boxShadow != "none") parts++;
+    return parts;
+}
+
+// Whether anything the box and what is in it paint lies over something else
+// of it. Such a box is made translucent as a group (CSS Color 4 §3.2): were
+// each part drawn translucent, one would show through the other.
+bool overlapsItself(const LayoutBox& box, float x, float y, std::vector<ClipRect>& seen, int depth = 0) {
+    if (box.type == LayoutType::None) return false;
+    if (depth > 48) return true;   // (not looked into further)
+    const int parts = paintedParts(box);
+    if (parts > 1 || seen.size() > 128) return true;
+    if (parts == 1) {
+        for (const ClipRect& other : seen) {
+            if (x + 0.5f < other.x1 && other.x0 + 0.5f < x + box.width && y + 0.5f < other.y1 && other.y0 + 0.5f < y + box.height)
+                return true;
+        }
+        seen.push_back({x, y, x + box.width, y + box.height});
+    }
+    for (const LayoutBox& child : box.children) {
+        if (child.positionType == 3) continue;
+        // (moved by a transform: where it ends up is not worked out here)
+        if (!child.transform.empty() && !seen.empty()) return true;
+        if (overlapsItself(child, x + child.x, y + child.y, seen, depth + 1)) return true;
+    }
+    return false;
+}
+
+// How much of each cell of a columns x rows layer its masks leave, times
+// `opacity`. The masks' offsets are in the layer.
+std::vector<uint8_t> maskCells(const std::vector<FilterOp>& ops, int columns, int rows, float opacity) {
+    std::vector<uint8_t> out(static_cast<size_t>(columns) * rows, static_cast<uint8_t>(std::lround(opacity * 255)));
+    for (const FilterOp& op : ops) {
+        if (op.kind != FilterOp::Kind::Mask || !op.mask || op.maskPixelWidth < 1 || op.maskPixelHeight < 1) continue;
+        const int pw = op.maskPixelWidth, ph = op.maskPixelHeight;
+        const std::vector<uint8_t>& from = *op.mask;
+        const float toX = pw / op.maskWidth, toY = ph / op.maskHeight;
+        // The cells of the mask under each column, and how far between them
+        // (its edge cells reach half a cell further; nothing is outside)
+        struct Step { int first, second; float between, weight; };
+        auto steps = [](int count, float offset, float to, int size) {
+            std::vector<Step> list(static_cast<size_t>(count));
+            for (int i = 0; i < count; i++) {
+                const float u = (i + 0.5f - offset) * to;
+                Step& s = list[static_cast<size_t>(i)];
+                s.weight = std::clamp(std::min(u, size - u) / to + 0.5f, 0.0f, 1.0f);
+                const float at = std::clamp(u - 0.5f, 0.0f, static_cast<float>(size - 1));
+                s.first = static_cast<int>(at);
+                s.second = std::min(size - 1, s.first + 1);
+                s.between = at - s.first;
+            }
+            return list;
+        };
+        const std::vector<Step> across = steps(columns, op.offsetX, toX, pw), down = steps(rows, op.offsetY, toY, ph);
+        for (int j = 0; j < rows; j++) {
+            const Step& v = down[static_cast<size_t>(j)];
+            const uint8_t* upper = &from[static_cast<size_t>(v.first) * pw];
+            const uint8_t* lower = &from[static_cast<size_t>(v.second) * pw];
+            uint8_t* row = &out[static_cast<size_t>(j) * columns];
+            for (int i = 0; i < columns; i++) {
+                if (!row[i]) continue;
+                const Step& u = across[static_cast<size_t>(i)];
+                const float top = upper[u.first] + (upper[u.second] - upper[u.first]) * u.between;
+                const float low = lower[u.first] + (lower[u.second] - lower[u.first]) * u.between;
+                const float value = (top + (low - top) * v.between) * u.weight * v.weight / 255.0f;
+                row[i] = static_cast<uint8_t>(std::lround(row[i] * value));
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+// The box whose opacity is applied to its layer, not to each thing it paints
+static thread_local const LayoutBox* t_opacityInLayer = nullptr;
+
+// Paints a box with a filter, a gradient mask, a clip-path or a group's
+// opacity. False when it has none that can be drawn (the caller then paints
+// it as it is).
 static bool paintFiltered(const LayoutBox& box, float offsetX, float offsetY, float viewportHeight, float scrollY) {
-    if (!s_filter_layer || !s_raw_push_clip || !s_pop_clip) return false;
+    if ((!s_filter_layer && !s_region_save) || !s_raw_push_clip || !s_pop_clip) return false;
     std::vector<FilterOp> ops;
     if (!box.filter.empty() && !parseFilterList(box.filter, box.fontSize, box.color, ops)) ops.clear();
     FilterOp maskOp;
@@ -3358,6 +3837,9 @@ static bool paintFiltered(const LayoutBox& box, float offsetX, float offsetY, fl
     auto hides = [&shape] { return !(shape.x1 - shape.x0 >= 0.5f) || !(shape.y1 - shape.y0 >= 0.5f); };
     if (clipped && hides()) return false;
     const bool blended = blendsAsLayer(box);
+    const float opacity = std::clamp(box.opacity, 0.0f, 1.0f);
+    std::vector<ClipRect> painted;
+    const bool grouped = opacity < 0.999f && s_region_save && overlapsItself(box, 0, 0, painted);
 
     const float screenX = offsetX + box.x, screenY = offsetY + box.y - scrollY;
     // Where it appears: through the box's own transform and the ones it is
@@ -3381,7 +3863,12 @@ static bool paintFiltered(const LayoutBox& box, float offsetX, float offsetY, fl
             shape.points = {{shape.x0, shape.y0}, {shape.x1, shape.y0}, {shape.x1, shape.y1}, {shape.x0, shape.y1}};
         }
     }
-    if (ops.empty() && !masked && !clipped && !blended) return false;
+    if (ops.empty() && !masked && !clipped && !blended && !grouped) return false;
+    // A clip-path, a mask and opacity leave the box's paint as it is: it is
+    // painted once, over the page, and what they take away is put back.
+    // Filters and blending need the layer by itself.
+    const bool once = ops.empty() && !blended && s_region_save;
+    if (!once && !s_filter_layer) return false;
 
     float x0 = screenX, y0 = screenY, x1 = screenX + box.width, y1 = screenY + box.height;
     growPaintBounds(box, screenX, screenY, x0, y0, x1, y1, 0);
@@ -3454,6 +3941,12 @@ static bool paintFiltered(const LayoutBox& box, float offsetX, float offsetY, fl
             maskOp.offsetY = atY;
             ops.push_back(maskOp);
         }
+        if (grouped && !once) {
+            FilterOp group;
+            group.kind = FilterOp::Kind::Opacity;
+            group.amount = opacity;
+            ops.push_back(group);
+        }
         if (blended) {
             FilterOp blend;
             blend.kind = FilterOp::Kind::Blend;
@@ -3485,6 +3978,35 @@ static bool paintFiltered(const LayoutBox& box, float offsetX, float offsetY, fl
     // The renderer reads and draws at screen coordinates
     Affine toScreen;
     if (t_transform.active && !t_transform.matrix.invert(toScreen)) return false;
+    if (once) {
+        const bool shaped = clipped || masked;
+        int token = -1;
+        auto screen = [&](auto draw) {
+            if (t_transform.active) pushMatrix(toScreen);
+            draw();
+            if (t_transform.active) s_pop_transform();
+        };
+        screen([&] { token = s_region_save(rx, ry, rw, rh, shaped); });
+        if (token < 0) return false;
+        const LayoutBox* outer[3] = {t_filterPass, t_clipInMask, t_opacityInLayer};
+        s_raw_push_clip(rx, ry, rw, rh);
+        t_filterPass = &box;
+        t_clipInMask = clipped ? &box : nullptr;
+        t_opacityInLayer = grouped ? &box : nullptr;
+        paintBoxImpl(box, offsetX, offsetY, viewportHeight, scrollY);
+        t_filterPass = outer[0];
+        t_clipInMask = outer[1];
+        t_opacityInLayer = outer[2];
+        s_pop_clip();
+        const float left = grouped ? opacity : 1.0f;
+        if (shaped) {
+            const std::vector<uint8_t> mask = maskCells(ops, (int)rw, (int)rh, left);
+            screen([&] { s_region_restore(token, 1, &mask, (int)rw, (int)rh); });
+        } else {
+            screen([&] { s_region_restore(token, left, nullptr, 0, 0); });
+        }
+        return true;
+    }
     auto step = [&](int which, const std::vector<FilterOp>* list) {
         if (t_transform.active) pushMatrix(toScreen);
         const bool ok = s_filter_layer(which, rx, ry, rw, rh, list);
@@ -3495,17 +4017,21 @@ static bool paintFiltered(const LayoutBox& box, float offsetX, float offsetY, fl
     s_raw_push_clip(rx, ry, rw, rh);
     const LayoutBox* outerPass = t_filterPass;
     const LayoutBox* outerClip = t_clipInMask;
+    const LayoutBox* outerOpacity = t_opacityInLayer;
     const int count = t_frame.count;
+    t_opacityInLayer = grouped ? &box : nullptr;
     t_filterPass = &box;
     t_clipInMask = clipped ? &box : nullptr;
     paintBoxImpl(box, offsetX, offsetY, viewportHeight, scrollY);  // over black
     t_frame.count = count;  // the box budget counts one of the two passes
     step(1, nullptr);
+    t_opacityInLayer = grouped ? &box : nullptr;
     t_filterPass = &box;
     t_clipInMask = clipped ? &box : nullptr;
     paintBoxImpl(box, offsetX, offsetY, viewportHeight, scrollY);  // over white
     t_filterPass = outerPass;
     t_clipInMask = outerClip;
+    t_opacityInLayer = outerOpacity;
     s_pop_clip();
     step(2, &ops);
     return true;
@@ -3520,13 +4046,15 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
     
     if (box.type == LayoutType::None) return;
     if (box.opacity <= 0.001f) return;
-    if ((!box.filter.empty() || !box.maskGradient.empty() || !box.clipPath.empty() || box.blendMode != 0) &&
+    if ((!box.filter.empty() || !box.maskGradient.empty() || !box.clipPath.empty() || box.blendMode != 0 ||
+         box.opacity < 0.999f) &&
         t_filterPass != &box &&
         paintFiltered(box, offsetX, offsetY, viewportHeight, scrollY))
         return;
     // Opacity applies to the box and everything inside it (CSS Color 4 §3.2):
     // its own paint and its descendants' are scaled by the running product
-    box.paintOpacity = t_frame.opacity * std::clamp(box.opacity, 0.0f, 1.0f);
+    // (or, when its parts overlap, as a whole once painted: paintFiltered)
+    box.paintOpacity = t_frame.opacity * (t_opacityInLayer == &box ? 1.0f : std::clamp(box.opacity, 0.0f, 1.0f));
     if (box.paintOpacity <= 0.001f) return;
     struct OpacityGuard {
         float saved;
@@ -3596,24 +4124,10 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         return;
     }
 
-    // border-radius: 50% and the like: a percentage of the box (of its
-    // smaller side, as corners here are circular)
-    if (box.unevenRadii)
-        resolveCornerRadii(box);
-    else if (box.borderRadiusPercent > 0)
-        box.borderRadius = std::min(box.width, box.height) * std::min(box.borderRadiusPercent, 50.0f) / 100.0f;
-    // Radii that would overlap are scaled down to fit the box (CSS
-    // Backgrounds 3 §5.5); with one uniform radius that is half the shorter
-    // side. Tailwind's rounded-full is 3.4e38px, which the GPU's fan of
-    // corner vertices otherwise turns into a screen-filling shape.
-    if (box.borderRadius > 0)
-        box.borderRadius = std::min({box.borderRadius, box.width / 2.0f, box.height / 2.0f});
-// A radius past half the box (Tailwind's rounded-full is 3.40282e38px)
-    // is a pill: the rasterizer places corner centres at +-radius and drew
-    // nothing sensible from such a value
-    if (box.borderRadius > 0 && box.width > 0 && box.height > 0)
-        box.borderRadius = std::min({box.borderRadius, box.width / 2.0f, box.height / 2.0f});
-    
+    // Percentages, and radii that would overlap (Tailwind's rounded-full is
+    // 3.4e38px): the used ones
+    resolveCornerRadii(box);
+
     // Skip if off-screen (culling), where the box appears. Not the root: its
     // content is the page the viewport scrolls over, and it runs past the
     // root's own height when html, body { height: 100% } (each child culls itself)
@@ -3639,7 +4153,22 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         b.width = width; b.height = height;
         b.borderLeft = left; b.borderRight = right;
     } else {
-        paintBackground(box, screenX, screenY);
+        // The bitmaps of a border are drawn on whole pixels: the background
+        // under them is then laid on the same ones, else it would show
+        // outside the border by a part of a pixel
+        const float left = std::round(screenX), top = std::round(screenY);
+        if (s_gfx_raster && s_paintScale <= 1.01f && (left != screenX || top != screenY || std::round(box.width) != box.width || std::round(box.height) != box.height) &&
+            box.borderRadius > 0 && box.borderTop + box.borderRight + box.borderBottom + box.borderLeft > 0) {
+            LayoutBox& b = const_cast<LayoutBox&>(box);  // restored below
+            const float width = b.width, height = b.height;
+            b.width = std::round(screenX + width) - left;
+            b.height = std::round(screenY + height) - top;
+            if (b.width > 0 && b.height > 0) paintBackground(box, left, top);
+            b.width = width;
+            b.height = height;
+        } else {
+            paintBackground(box, screenX, screenY);
+        }
     }
     // Text inside a background-clip: text box shows its background
     ClipTextScope clipText(box, screenX, screenY);
@@ -3664,16 +4193,25 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
             s_gfx_svg(ix, iy, iw, ih, box.svgData, box.svgKey, box.color);
         } else if (box.textureId > 0 && s_gfx_texture) {
             s_gfx_texture(ix, iy, iw, ih, box.textureId);
-        } else if (s_gfx_rect && s_gfx_border) {
-            s_gfx_rect(ix, iy, iw, ih, box.bgColor);
-            // A 1px frame just inside the box (the stroke is centered on its path)
-            s_gfx_border(ix + 0.5f, iy + 0.5f, iw - 1.0f, ih - 1.0f, 0x000000, 1.0f);
+        } else if (imageMarker(box) && !imageLoading(box)) {
+            // There is no picture: a thin frame in a box of a given size, and
+            // the text that stands for it (HTML Rendering 15.4.3)
+            const bool sized = (box.cssWidth.isSet() && !box.cssWidth.isAuto()) || (box.cssHeight.isSet() && !box.cssHeight.isAuto());
+            const float inset = sized ? 2.0f : 0.0f;
+            if (sized && iw > 2 && ih > 2 && s_gfx_border) s_gfx_border(ix + 0.5f, iy + 0.5f, iw - 1.0f, ih - 1.0f, 0xC0C0C0, 1.0f);
+            if (!box.placeholder.empty() && s_text_render && iw > 0 && ih > 0) {
+                if (s_push_clip) s_push_clip(ix, iy, iw, ih);
+                s_text_render(box.placeholder, ix + inset, iy + inset + box.fontSize, box.color, box.fontSize, &box);
+                if (s_pop_clip) s_pop_clip();
+            }
         }
     }
 
     // Draw text content (a text field paints its own)
     if (paintTextField(box)) {
         // nothing more: its value, selection and caret are drawn
+    } else if (box.isImage) {
+        // (its text is the state of the picture)
     } else if (box.isSelect) {
         float x0 = screenX + box.borderLeft + box.paddingLeft;
         float x1 = screenX + box.width - box.borderRight - box.paddingRight;
@@ -3767,22 +4305,23 @@ static void paintChildren(const LayoutBox& box, float screenX, float screenY, fl
         clip = {std::max(clip.x0, outer.x0), std::max(clip.y0, outer.y0),
                 std::min(clip.x1, outer.x1), std::min(clip.y1, outer.y1)};
     }
-    t_clipStack.push_back(clip);
-    if (s_push_clip) s_push_clip(padX, padY, padW, padH);
     // A rounded box clips to its inner border edge's curve (CSS Backgrounds
     // 3 §5.3): the corners outside it are put back after the content
-    float innerRadius = innerClipRadius(box);
-    float innerRadii[4];
-    int corners = -1;
-    if (innerClipRadii(box, innerRadii)) corners = saveUnevenCorners(padX, padY, padW, padH, innerRadii);
-    else if (innerRadius > 0.5f && s_save_corners && s_restore_corners)
-        corners = s_save_corners(padX, padY, padW, padH, innerRadius);
+    ClipRect own{padX, padY, padX + padW, padY + padH};
+    own.left = own.x0;
+    own.top = own.y0;
+    own.right = own.x1;
+    own.bottom = own.y1;
+    roundClip(box, padX, padY, padX + padW, padY + padH, nullptr, own);
+    t_clipStack.push_back(clip);
+    if (s_push_clip) s_push_clip(padX, padY, padW, padH);
+    const ShapeClip shape = beginShapeClip(own);
     ScrollOffset offset = scrollOffsetOf(box);
     bool scrollport = isScrollContainer(box);
     if (scrollport) t_frame.scrollports.push_back({padX, padY, padX + padW, padY + padH});
     paintChildBoxes(box, screenX - offset.x, screenY - offset.y, viewportHeight, context);
     if (scrollport) t_frame.scrollports.pop_back();
-    if (corners >= 0) s_restore_corners(corners);
+    endShapeClip(shape);
     if (s_pop_clip) s_pop_clip();
     t_clipStack.pop_back();
 

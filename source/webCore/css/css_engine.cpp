@@ -910,6 +910,12 @@ void CSSEngine::addSheetWithImports(const std::string& css, StyleOrigin origin, 
     std::shared_ptr<CSSStyleSheet> sheet = parser_.parse(css);
     if (!sheet) return;
     sheet->setHref(href);
+    if (CSSRuleList* rules = sheet->cssRules(); rules && !href.empty()) {
+        // Relative URLs are of the sheet, not of the page (CSS Values 4 §4.5.2)
+        const auto base = std::make_shared<const std::string>(href);
+        for (size_t i = 0; i < rules->length(); i++)
+            if (auto* rule = dynamic_cast<CSSStyleRule*>(rules->item(i)); rule && rule->style()) rule->style()->setUrlBase(base);
+    }
 
     // The imported sheets come first in the cascade, in order, as if their
     // rules were written where the @import is

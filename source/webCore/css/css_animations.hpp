@@ -26,6 +26,7 @@
 #include <deque>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -34,6 +35,7 @@ namespace Zepra::WebCore {
 
 class DOMDocument;
 class DOMElement;
+class DOMNode;
 class StyleResolver;
 struct CSSComputedStyle;
 
@@ -55,8 +57,44 @@ struct CSSAnimationEvent {
     double elapsedSeconds = 0;
 };
 
+/// One CSS animation or transition as scripts see it (CSS Animations 2 §2,
+/// CSS Transitions 2 §2: CSSAnimation and CSSTransition objects)
+struct CSSAnimationInfo {
+    uint64_t id = 0;                 // the same as long as it lives
+    DOMElement* element = nullptr;
+    bool transition = false;
+    std::string name;                // the @keyframes name, or the property
+    double currentMs = 0, rate = 1;  // its current time, delay included
+    bool paused = false;
+    bool ended = false;              // at its end (an animation that is still there then may fill)
+    double durationMs = 0, delayMs = 0, iterations = 1;
+    std::string direction = "normal", fill = "none", easing = "ease";
+    struct Keyframe {
+        double offset;
+        std::string easing;
+        std::map<std::string, std::string> values;
+    };
+    std::vector<Keyframe> keyframes;
+};
+
 class CSSAnimationController {
 public:
+    /// The document followed (null before the first update)
+    const DOMDocument* document() const { return document_; }
+    /// The animations and transitions with an effect on `root` (with
+    /// `subtree`: and on its descendants) at `nowMs`, in composite order:
+    /// transitions, then animations, each by element in tree order
+    std::vector<CSSAnimationInfo> animations(const DOMNode* root, bool subtree, double nowMs);
+    /// Reads one again, without its keyframes; false when it is gone
+    bool read(uint64_t id, double nowMs, CSSAnimationInfo& out) const;
+    /// Whether one that is gone ran to its end (it was cancelled otherwise)
+    bool finished(uint64_t id) const { return finished_.count(id) > 0; }
+    /// What an Animation object's methods do to it. Pause and Play hold
+    /// until the page's animation-play-state changes; Seek takes the current
+    /// time, Rate the playback rate. Nothing happens to one that is gone.
+    enum class Control { Play, Pause, Cancel, Finish, Seek, Rate };
+    void control(uint64_t id, Control what, double value, double nowMs);
+
     /// Follows the document's new styles at time `nowMs`: every element of
     /// `document` (light and shadow trees, not under display: none). Its
     /// cached computed styles are read from `resolver`. Records of elements
@@ -81,6 +119,7 @@ public:
     void clear();
     /// Forgets one element (it is being destroyed)
     void forget(const DOMElement* element) {
+        if (states_.empty()) return;
         states_.erase(const_cast<DOMElement*>(element));
         std::erase_if(events_, [element](const CSSAnimationEvent& e) { return e.target == element; });
     }
@@ -91,19 +130,36 @@ private:
         std::map<std::string, std::string> values;
         std::string easing;  // animation-timing-function inside the keyframe ("" = the animation's)
     };
-    struct Animation {
-        std::string name;
-        double startMs = 0, durationMs = 0, delayMs = 0, iterations = 1;
-        std::string direction = "normal", fill = "none", easing = "ease";
+    /// The time of an animation or transition: `startMs` is when its current
+    /// time was 0, at the rate it has now
+    struct Clock {
+        uint64_t id = 0;
+        double rate = 1;
         bool paused = false;
         double pausedAtMs = 0;
+        double startMs = 0;
+        double stillMs = 0;          // its current time at rate 0
+        double currentMs(double nowMs) const {
+            return rate == 0 ? stillMs : ((paused ? pausedAtMs : nowMs) - startMs) * rate;
+        }
+        void seek(double toMs, double nowMs) {
+            stillMs = toMs;
+            if (rate != 0) startMs = (paused ? pausedAtMs : nowMs) - toMs / rate;
+        }
+    };
+    struct Animation : Clock {
+        std::string name;
+        double durationMs = 0, delayMs = 0, iterations = 1;
+        std::string direction = "normal", fill = "none", easing = "ease";
+        bool stylePaused = false;    // animation-play-state, last seen
+        bool cancelled = false;      // by a script: stays without effect until it is no longer named
         int phase = -1;          // last reported: -1 none, 0 before, 1 active, 2 after
         long iteration = 0;      // last reported current iteration
         std::vector<Keyframe> keyframes;  // with the implicit 0% and 100% filled in
     };
-    struct Transition {
+    struct Transition : Clock {
         std::string property, from, to, easing;
-        double startMs = 0, durationMs = 0, delayMs = 0;
+        double durationMs = 0, delayMs = 0;
         bool started = false;    // transitionstart sent
     };
     struct ElementState {
@@ -122,9 +178,13 @@ private:
                                        const std::map<std::string, std::string>* variables,
                                        StyleResolver& resolver) const;
     void sample(DOMElement* element, ElementState& state, double nowMs);
+    static CSSAnimationInfo infoOf(DOMElement* element, const Animation& a, double nowMs, bool keyframes);
+    static CSSAnimationInfo infoOf(DOMElement* element, const Transition& t, double nowMs, bool keyframes);
 
     std::unordered_map<DOMElement*, ElementState> states_;
     std::deque<CSSAnimationEvent> events_;
+    uint64_t lastId_ = 0;
+    std::set<uint64_t> given_, finished_;   // transitions scripts know of; those that ran to their end
     const DOMDocument* document_ = nullptr;
 };
 

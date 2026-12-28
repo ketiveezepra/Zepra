@@ -35,6 +35,9 @@ struct GradientBackground {
     /// bottom-left) when they differ: used instead of `radius` when
     /// radii[0] >= 0
     float radii[4] = {-1, -1, -1, -1};
+    /// The vertical radii of the same corners when they are ellipses:
+    /// radii[] are then the horizontal ones. Used when radiiY[0] >= 0
+    float radiiY[4] = {-1, -1, -1, -1};
     /// A uniform border-radius in percent (0: none), used instead of both: the
     /// corners are ellipses, so many percent of the width and of the height
     float radiusPercent = 0;
@@ -77,9 +80,13 @@ void backgroundTile(const std::string& size, const std::string& position, float 
 /// two of them would overlap along a side (CSS Backgrounds 3 §5.5)
 void fitCornerRadii(float width, float height, float radii[4]);
 
+/// The same for elliptical corners (horizontal and vertical radii)
+void fitCornerRadii(float width, float height, float radiusX[4], float radiusY[4]);
+
 /// How much of the pixel centred at (x, y) lies in the width x height box
 /// with those corner radii (0..1, a one pixel soft edge)
 float cornerCoverage(float x, float y, float width, float height, const float radii[4]);
+float cornerCoverage(float x, float y, float width, float height, const float radiusX[4], const float radiusY[4]);
 
 /// True when every layer of `image` is a gradient this rasterizer draws
 /// (no url() layers)

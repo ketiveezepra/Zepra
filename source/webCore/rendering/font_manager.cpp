@@ -246,7 +246,7 @@ bool FontManager::registerFontMemory(std::vector<uint8_t> data, const std::strin
     reg.weight      = probe.isBold() ? FontWeight::Bold : FontWeight::Normal;
     reg.italic      = probe.isItalic();
     reg.isSystem    = false;
-    reg.data        = std::move(data);
+    reg.data        = data.empty() ? nullptr : std::make_shared<const std::vector<uint8_t>>(std::move(data));
 
     std::lock_guard<std::mutex> lock(mutex_);
     registry_.push_back(std::move(reg));
@@ -423,13 +423,12 @@ bool FontManager::registerWebFont(const WebFontFaceInfo& info, std::vector<uint8
     reg.family      = normalizeFamily(info.family);
     reg.weightMin   = std::min(info.weightMin, info.weightMax);
     reg.weightMax   = std::max(info.weightMin, info.weightMax);
-    // The face's own weight is taken as the bottom of its range: a variable
-    // font's default instance is usually its lightest common weight, so text
-    // asking for bold above it is emboldened rather than left regular
+    reg.stretchMin  = std::min(info.stretchMin, info.stretchMax);
+    reg.stretchMax  = std::max(info.stretchMin, info.stretchMax);
     reg.weight      = static_cast<FontWeight>(reg.weightMin);
     reg.italic      = info.italic;
     reg.isSystem    = false;
-    reg.data        = std::move(data);
+    reg.data        = data.empty() ? nullptr : std::make_shared<const std::vector<uint8_t>>(std::move(data));
     {
         std::lock_guard<std::mutex> lock(mutex_);
         webFonts_.push_back(std::move(reg));
@@ -456,19 +455,52 @@ const RegisteredFont* FontManager::findInstalled(const std::string& name, int we
 
 namespace {
 
-// How far a web face is from the wanted weight and style (CSS Fonts 4,
-// font matching, simplified): style mismatches outweigh any weight gap
-int webFaceDistance(const RegisteredFont& f, int weight, bool italic) {
+// How far a web face is from the wanted width, style and weight, in that
+// order of importance (CSS Fonts 4 §5.2). Each has a side that is searched
+// first: narrower widths up to normal, lighter weights below 400, and from
+// 400 to 500 the weights up to 500, then the lighter ones.
+int webFaceDistance(const RegisteredFont& f, int weight, bool italic, float stretch) {
     int d = 0;
-    if (weight < f.weightMin) d = f.weightMin - weight;
-    else if (weight > f.weightMax) d = weight - f.weightMax;
+    // (a page may ask for any percentage; the sums below are to fit an int)
+    stretch = std::clamp(stretch, 0.0f, 1000.0f);
+    const float narrowest = std::clamp(f.stretchMin, 0.0f, 1000.0f), widest = std::clamp(f.stretchMax, 0.0f, 1000.0f);
+    if (weight < f.weightMin) d = f.weightMin - weight + (weight < 400 || (weight <= 500 && f.weightMin > 500) ? 2000 : 0);
+    else if (weight > f.weightMax) d = weight - f.weightMax + (weight > 500 ? 2000 : weight >= 400 ? 1000 : 0);
     if (f.italic != italic) d += 10000;
+    if (stretch < narrowest) d += 20000 + static_cast<int>(narrowest - stretch) * 20000 + (stretch <= 100 ? 40000000 : 0);
+    else if (stretch > widest) d += 20000 + static_cast<int>(stretch - widest) * 20000 + (stretch > 100 ? 40000000 : 0);
     return d;
 }
 
 } // namespace
 
-const RegisteredFont* FontManager::match(const std::string& families, int weight, bool italic) {
+NXRender::FontVariations fontVariationsFor(const RegisteredFont& font, int weight, bool italic, const FontAxes* axes, float size) {
+    using NXRender::fontAxisTag;
+    NXRender::FontVariations out;
+    const bool web = font.isWebFont();
+    const float stretch = axes ? axes->stretch : 100;
+    out.push_back({fontAxisTag("wght"), static_cast<float>(web ? std::clamp(weight, font.weightMin, font.weightMax) : weight)});
+    if (web) out.push_back({fontAxisTag("wdth"), std::clamp(stretch, font.stretchMin, font.stretchMax)});
+    else if (stretch != 100) out.push_back({fontAxisTag("wdth"), stretch});
+    if (!axes || axes->opticalSizing) out.push_back({fontAxisTag("opsz"), size});
+    if (italic && font.italic) {
+        // (oblique without an angle is 14 degrees; the axis counts the other way)
+        out.push_back({fontAxisTag("ital"), 1});
+        out.push_back({fontAxisTag("slnt"), -14});
+    }
+    if (axes)
+        for (const auto& [tag, value] : axes->settings)
+            if (tag.size() == 4) out.push_back({fontAxisTag(tag.c_str()), value});
+    return out;
+}
+
+bool needsSyntheticBold(const RegisteredFont& font, int weight, const NXRender::FontAxisInfo& face) {
+    if (weight < 600) return false;
+    if (font.isWebFont()) return font.weightMax < 600;
+    return font.weight < FontWeight::SemiBold && !(face.weight && face.weightMax >= 600);
+}
+
+const RegisteredFont* FontManager::match(const std::string& families, int weight, bool italic, float stretch) {
     if (!initialized_) initialize();
     FontWeight wanted = weight >= 600 ? FontWeight::Bold : FontWeight::Normal;
     for (const auto& rawFamily : parseFamilyList(families)) {
@@ -480,7 +512,7 @@ const RegisteredFont* FontManager::match(const std::string& families, int weight
             int bestDistance = 0;
             for (const auto& f : webFonts_) {
                 if (f.family != family) continue;
-                int d = webFaceDistance(f, weight, italic);
+                int d = webFaceDistance(f, weight, italic, stretch);
                 if (!bestWeb || d <= bestDistance) {  // "<=": the later rule wins a tie
                     bestWeb = &f;
                     bestDistance = d;
@@ -577,8 +609,8 @@ std::shared_ptr<FontFace> FontManager::tryLoadFace(const FontDescriptor& desc) {
     auto face = std::make_shared<FontFace>();
     bool ok = false;
 
-    if (!reg->data.empty()) {
-        ok = face->loadFromMemory(reg->data);
+    if (reg->data) {
+        ok = face->loadFromMemory(*reg->data);
     } else if (!reg->path.empty()) {
         ok = face->load(reg->path);
     }

@@ -64,6 +64,7 @@ struct TimerCallback {
 class CanvasRegistry;
 class MediaRegistry;
 class CSSComputedStyle;
+class CSSAnimationController;
 class DOMBindings;
 class PageGeometry;
 class StorageArea;
@@ -115,6 +116,9 @@ struct FetchRequest {
     /// An <audio>/<video> resource: the player gets the bytes, the page's
     /// script never sees them, so no CORS check applies (as for an image)
     bool media = false;
+    /// An <img>'s file. In mode "no-cors" one of another origin that does not
+    /// allow the page to read it comes back `opaque`
+    bool image = false;
     /// Set when the page gives the request up (XMLHttpRequest.abort): a
     /// request that has not started yet is not sent
     std::shared_ptr<std::atomic<bool>> aborted;
@@ -133,6 +137,8 @@ struct FetchResponse {
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
     std::string error;
+    /// The page may show it and learn its size, not read its content
+    bool opaque = false;
 };
 
 using FetchDone = std::function<void(FetchResponse response)>;
@@ -551,6 +557,9 @@ public:
     /// The page's layout, for element geometry, the viewport size and
     /// scrolling (see page_geometry.hpp); null: no boxes, no scrolling
     void setPageGeometry(PageGeometry* geometry);
+    /// The CSS animations and transitions getAnimations() lists, and the
+    /// clock (ms) the browser updates them with (DOMBindings::setCssAnimations)
+    void setCssAnimations(CSSAnimationController* animations, std::function<double()> clock);
     
     // ====== NEW: Dialog Handlers ======
     
@@ -711,7 +720,8 @@ private:
     int nextFetchId_ = 1;
     void setupFetchGlobals(Zepra::Runtime::Object* windowObj);
     void startFetch(int id, bool xhr, const FetchRequest& request);
-    bool waitForFetch(int id, FetchResponse& response, int timeoutMs);
+    /// `page`: a fetch of the page's own (fetchForPage), whose ids are counted apart from the scripts'
+    bool waitForFetch(int id, bool page, FetchResponse& response, int timeoutMs);
     void settleFetch(int id, const FetchResponse& response);
     void settleXhr(int id, const FetchResponse& response);
     void settleXhrNow(Zepra::Runtime::Object* xhr, const std::shared_ptr<XhrState>& state,
@@ -850,6 +860,12 @@ private:
     int nextPageFetch_ = 1;
     /// Loads an <img> a script set src on, for DOMBindings::imageLoaded
     void startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url);
+    /// DOMBindings::ImageWaiter: `wrapper`'s load, answered now when it comes soon
+    bool awaitImage(Zepra::Runtime::Object* wrapper);
+    /// The latest load of each <img>, by fetch
+    std::unordered_map<Zepra::Runtime::Object*, int> imageLoads_;
+    bool answeringImage_ = false;   // awaitImage() runs a load's end inside the script that asked
+    int imageWaitMs_ = 2000;        // what awaitImage() may still wait on this page
 
     // Drag and drop (drag_drop.cpp): the press that may start a drag, then the drag
     std::shared_ptr<DragState> drag_;

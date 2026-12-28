@@ -5,6 +5,7 @@
  * @brief CSS.supports() and CSS.escape() (see css_supports.hpp)
  */
 
+#include "browser/box_transform.h"
 #include "css/css_supports.hpp"
 #include "css/css_computed_style.hpp"
 #include "css/css_engine.hpp"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -22,6 +24,7 @@
 namespace Zepra::WebCore {
 
 bool isFilterValue(const std::string& value);   // style_resolver.cpp
+bool isFontAxesValue(const std::string& property, const std::string& value);
 
 namespace {
 
@@ -144,8 +147,7 @@ private:
             pos_ += 9;
             std::string text;
             if (!block(text)) return false;
-            ComplexSelectorList selectors;
-            result = parseSelectorList(text, selectors);
+            result = selectorSupported(text);
             return true;
         }
         // Some other function: general-enclosed
@@ -210,6 +212,55 @@ bool isLengthText(const std::string& v, bool negative, bool quirks) {
     }
     const CSSLength length = CSSLength::parse(v);
     return !length.isAuto() || length.isSizingKeyword();
+}
+
+} // namespace
+
+namespace {
+
+// The parts of a value, split at `separator` (white space: ' ') outside brackets
+std::vector<std::string> topLevelParts(const std::string& v, char separator) {
+    std::vector<std::string> out;
+    std::string part;
+    int depth = 0;
+    for (char c : v) {
+        if (c == '(') depth++;
+        else if (c == ')') depth--;
+        if (depth == 0 && (c == separator || (separator == ' ' && std::isspace(static_cast<unsigned char>(c))))) {
+            if (separator != ' ' || !part.empty()) out.push_back(trim(part));
+            part.clear();
+        } else {
+            part += c;
+        }
+    }
+    if (separator != ' ' || !part.empty()) out.push_back(trim(part));
+    return out;
+}
+
+// A number with one of the units, or a math function (0 needs its unit too)
+bool isDimension(const std::string& v, std::initializer_list<const char*> units, double* number = nullptr) {
+    if (isCSSMathFunction(v)) return true;
+    char* end = nullptr;
+    const double value = std::strtod(v.c_str(), &end);
+    if (end == v.c_str() || !std::isfinite(value)) return false;
+    if (number) *number = value;
+    for (const char* unit : units) if (std::string(end) == unit) return true;
+    return false;
+}
+
+// rotate (CSS Transforms 2 §5): an angle, with an axis before or after it
+bool isRotateValue(const std::string& v) {
+    if (v == "none") return true;
+    std::vector<std::string> parts = topLevelParts(v, ' ');
+    if (parts.size() != 1 && parts.size() != 2 && parts.size() != 4) return false;
+    auto angle = [](const std::string& p) { return isDimension(p, {"deg", "rad", "grad", "turn"}); };
+    if (angle(parts.back())) parts.pop_back();
+    else if (angle(parts.front())) parts.erase(parts.begin());
+    else return false;
+    if (parts.empty()) return true;
+    if (parts.size() == 1) return parts[0] == "x" || parts[0] == "y" || parts[0] == "z";
+    for (const std::string& p : parts) if (!isDimension(p, {""})) return false;
+    return true;
 }
 
 } // namespace
@@ -292,6 +343,8 @@ bool cssValueValid(const std::string& property, const std::string& rawValue, boo
     if (sizes.count(name)) {
         if (!oneToken()) return false;
         if (v == "auto" || v == "none" || v == "normal" || v == "content") return true;
+        // (fit-content() is a track size, not a box's)
+        if (v.compare(0, 12, "fit-content(") == 0) return false;
         const bool negative = name == "top" || name == "right" || name == "bottom" || name == "left" ||
                               name.compare(0, 7, "margin-") == 0 || name == "letter-spacing" || name == "word-spacing";
         return isLengthText(v, negative, quirks);
@@ -332,6 +385,29 @@ bool cssValueValid(const std::string& property, const std::string& rawValue, boo
         return isNumberText(v, number) && number >= 1 && number <= 1000;
     }
     if (name == "filter" || name == "backdrop-filter") return isFilterValue(rawValue);
+    if (name == "transform" || name == "-webkit-transform") {
+        // The list is valid as a whole or not at all (CSS Transforms 1 §6)
+        ZepraBrowser::Matrix4 matrix;
+        if (ZepraBrowser::parseTransformList(trim(rawValue), 0, 0, 16, matrix)) return true;
+        // (math functions are worked out when the value is computed)
+        for (const char* math : {"calc(", "min(", "max(", "clamp(", "round(", "mod(", "rem(", "sin(", "cos(", "tan(",
+                                 "pow(", "sqrt(", "hypot(", "log(", "exp(", "abs(", "sign("})
+            if (v.find(math) != std::string::npos) return true;
+        return false;
+    }
+    if (name == "rotate") return isRotateValue(v);
+    if (name == "transition-delay" || name == "transition-duration" || name == "animation-delay" ||
+        name == "animation-duration") {
+        for (const std::string& part : topLevelParts(v, ',')) {
+            double seconds = 0;
+            if (part == "auto" && name == "animation-duration") continue;
+            if (!isDimension(part, {"s", "ms"}, &seconds)) return false;
+            if (seconds < 0 && name.find("duration") != std::string::npos) return false;
+        }
+        return true;
+    }
+    if (name == "font-stretch" || name == "font-width" || name == "font-optical-sizing" || name == "font-variation-settings")
+        return isFontAxesValue(name, trim(rawValue));
     if (name == "visibility") return v == "visible" || v == "hidden" || v == "collapse";
     if (name == "float") return v == "left" || v == "right" || v == "none" || v == "inline-start" || v == "inline-end";
     if (name == "box-sizing") return v == "border-box" || v == "content-box";

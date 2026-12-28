@@ -634,6 +634,62 @@ TEST(CssAnimations, TransitionsStartFromTheOldValue) {
     setCssAnimationsDriven(false);
 }
 
+// What getAnimations() gives for the engine's own animations, and what its
+// objects do to them
+TEST(CssAnimations, ScriptsReadAndControlThem) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kTransformPage);
+        CSSAnimationController controller;
+        double now = 0;
+        page.script->setCssAnimations(&controller, [&now] { return now; });
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        page.eval("document.getElementById('tr').className = 'on'");
+        page.css->computeStyles();
+        controller.update(page.doc.get(), page.css->resolver(), now = 1000);
+        controller.tick(now = 1250);
+        // Transitions first, by property; then animations in tree order
+        EXPECT_EQ(page.eval("var all = document.getAnimations(), tr = document.getElementById('tr'), t = tr.getAnimations();"
+                            "all.map(function (a) { return a.transitionProperty || a.animationName; }).join()"),
+                  "background-color,opacity,slide,fade");
+        EXPECT_EQ(page.eval("[t.length, t[1] === all[1], t[1] instanceof CSSTransition, all[2] instanceof CSSAnimation, t[1] instanceof Animation,"
+                            " t[1].playState, t[1].currentTime, t[1].effect.target === tr, all[2].effect.getTiming().iterations].join()"),
+                  "2,true,true,true,true,running,250,true,2");
+        // Twice as fast from here: 250 + 2 * 125 ms of a second
+        page.eval("t[1].playbackRate = 2");
+        controller.tick(now = 1375);
+        EXPECT_EQ(page.eval("t[1].currentTime + '|' + getComputedStyle(tr).opacity"), "500|0.5");
+        // A script's pause outlives the next style pass
+        page.eval("all[3].pause()");
+        controller.update(page.doc.get(), page.css->resolver(), now = 1400);
+        controller.tick(now = 1900);
+        EXPECT_EQ(page.eval("all[3].playState + all[3].currentTime"), "paused1375");
+        // Its end is known after it left the engine
+        EXPECT_EQ(page.eval("t[1].playState + t[1].currentTime + tr.getAnimations().length"), "finished10001");
+        // finish() and cancel()
+        page.eval("all[2].finish(); all[3].cancel()");
+        EXPECT_EQ(page.eval("all[2].playState + all[2].currentTime + all[3].playState + all[3].currentTime"), "finished2000idlenull");
+        controller.update(page.doc.get(), page.css->resolver(), now = 1950);
+        EXPECT_EQ(page.eval("document.getElementById('f').getAnimations().length"), "0") << "a cancelled one does not come back";
+        page.script->setCssAnimations(nullptr, nullptr);
+    }
+    setCssAnimationsDriven(false);
+}
+
+// play(), reverse() and updatePlaybackRate() take effect with the next frame
+// (Web Animations 1 §4.4; the values are Chrome's)
+TEST(Animations, PlayIsPendingUntilTheNextFrame) {
+    Page page(kAnimationPage);
+    EXPECT_EQ(page.eval("var a = document.getElementById('w').animate([{opacity: 0}, {opacity: 1}], 400);"
+                        "function st() { return [a.playState, a.pending, a.currentTime, a.startTime === null, a.playbackRate].join(); } st()"),
+              "running,true,0,true,1");
+    EXPECT_EQ(page.eval("a.updatePlaybackRate(2); a.playbackRate = 2; a.reverse(); st()"), "running,true,400,true,2");
+    page.script->runAnimationFrames();
+    EXPECT_EQ(page.eval("[a.playState, a.pending, a.startTime === null, a.playbackRate].join()"), "running,false,false,-2");
+    EXPECT_EQ(page.eval("a.pause(); a.currentTime = 100; a.updatePlaybackRate(1); a.finish(); st()"), "finished,false,400,false,1");
+    page.eval("a.cancel()");
+}
+
 // linear() with stop positions (CSS Easing 2 §2): what spring easings of
 // animation libraries are written as
 TEST(CssAnimations, LinearEasingHonoursStopPositions) {
@@ -1084,7 +1140,7 @@ TEST(ComputedStyle, MaskProperties) {
                         "[a.getPropertyValue('mask-image').slice(0, 9), a.getPropertyValue('mask-repeat'), a.getPropertyValue('mask-position'),"
                         " a.getPropertyValue('mask-size'), b.getPropertyValue('mask-image'), b.getPropertyValue('mask-size'),"
                         " getComputedStyle(document.getElementById('n')).getPropertyValue('mask-image')].join('|')"),
-              "url(\"data|no-repeat|center|100% 100%|url(a.svg)|contain|none");
+              "url(\"data|no-repeat|50% 50%|100% 100%|url(\"a.svg\")|contain|none");
 }
 
 // What motion libraries read back: 3D matrices, resolved shadows, the
@@ -1249,4 +1305,93 @@ TEST(ComputedStyle, StyleSheetRules) {
     EXPECT_EQ(page.eval("var c = new CSSStyleSheet(); document.adoptedStyleSheets.push(c); document.adoptedStyleSheets.length"), "1");
     EXPECT_EQ(page.eval("sheet.disabled = true; var m = document.getElementById('st').getAttribute('media'); sheet.disabled = false;"
                         "m + sheet.disabled + document.getElementById('st').hasAttribute('media')"), "not allfalsefalse");
+}
+
+// How computed values are written (the expected strings are Chrome's)
+TEST(ComputedStyle, ValuesAsBrowsersWriteThem) {
+    Page page("<!DOCTYPE html><html><head></head><body><div id=d></div></body></html>");
+    page.script->setPageUrl("https://site.test/dir/page.html");
+    auto read = [&](const std::string& css, const std::string& property) {
+        return page.eval("d.style.cssText = '" + css + "'; getComputedStyle(d).getPropertyValue('" + property + "')");
+    };
+    page.eval("var d = document.getElementById('d')");
+    const std::vector<std::vector<std::string>> cases = {
+        {"filter: blur(4rem) brightness(110%)", "filter", "blur(64px) brightness(1.1)"},
+        {"filter: hue-rotate(.5turn) drop-shadow(1px 2px red) opacity(.5) grayscale(100%)", "filter",
+         "hue-rotate(180deg) drop-shadow(rgb(255, 0, 0) 1px 2px 0px) opacity(0.5) grayscale(1)"},
+        {"color: rgb(1, 2, 3); filter: drop-shadow(1em 2px 3px)", "filter", "drop-shadow(rgb(1, 2, 3) 16px 2px 3px)"},
+        {"background-position: right 10px top 20px", "background-position", "calc(100% - 10px) 20px"},
+        {"background-position: center, left 1rem bottom", "background-position", "50% 50%, 16px 100%"},
+        {"background-position: right 1em bottom 25%", "background-position", "calc(100% - 16px) 75%"},
+        {"background-position: bottom", "background-position", "50% 100%"},
+        {"background-position: 10px", "background-position", "10px 50%"},
+        {"mask-image: linear-gradient(to bottom, #000, transparent)", "-webkit-mask-image",
+         "linear-gradient(rgb(0, 0, 0), rgba(0, 0, 0, 0))"},
+        {"mask-image: linear-gradient(to bottom, #000, transparent)", "mask", "linear-gradient(rgb(0, 0, 0), rgba(0, 0, 0, 0))"},
+        {"color: rgb(1, 2, 3); background-image: linear-gradient(currentcolor, transparent)", "background-image",
+         "linear-gradient(rgb(1, 2, 3), rgba(0, 0, 0, 0))"},
+        {"background-image: url(transparent.png)", "background-image", "url(\"https://site.test/dir/transparent.png\")"},
+        {"outline: 2px dashed red", "outline", "2px dashed rgb(255, 0, 0)"},
+        {"border-radius: 50%/20%", "border-radius", "50% / 20%"},
+        {"border-radius: 50%/20%", "border-top-left-radius", "50% 20%"},
+        {"border-radius: 10px 20px/5px", "border-radius", "10px 20px / 5px"},
+        {"border-radius: 10px 20px/5px", "border-top-right-radius", "20px 5px"},
+        {"border-top-left-radius: 4px 8px", "border-radius", "4px 0px 0px / 8px 0px 0px"},
+        {"border-top-left-radius: 4px 4px", "border-top-left-radius", "4px"},
+        {"background-image: url(../a.png)", "background-image", "url(\"https://site.test/a.png\")"},
+        {"background-image: url(#x)", "background-image", "url(\"#x\")"},
+        {"font-stretch: condensed", "font-stretch", "75%"},
+        {"font-variation-settings: \"wght\" 450, \"opsz\" 12", "font-variation-settings", "\"opsz\" 12, \"wght\" 450"},
+        {"font-variation-settings: \"wght\" 1, \"abcd\" 2, \"wght\" 3", "font-variation-settings", "\"abcd\" 2, \"wght\" 3"},
+        {"font-optical-sizing: none", "font-optical-sizing", "none"},
+    };
+    for (const auto& c : cases) EXPECT_EQ(read(c[0], c[1]), c[2]) << c[0] << " -> " << c[1];
+}
+
+// Values that are not valid are refused as a whole (as Chrome answers)
+TEST(ComputedStyle, InvalidValuesAreRefused) {
+    Page page("<!DOCTYPE html><html><head><style>#d { transform: scale(2); transform: rotate(1deg) bogus(1);"
+              "width: 30px; width: fit-content(200px) }</style></head><body><div id=d></div></body></html>");
+    EXPECT_EQ(page.eval("var cs = getComputedStyle(document.getElementById('d')); cs.transform + '|' + cs.width"),
+              "matrix(2, 0, 0, 2, 0, 0)|30px");
+    const std::vector<std::vector<std::string>> cases = {
+        {"transform", "bogus(1)", "false"},
+        {"transform", "none rotate(1deg)", "false"},
+        {"transform", "translate(10px 20px)", "false"},
+        {"transform", "rotate(0)", "true"},
+        {"transform", "rotate(45)", "false"},
+        {"transform", "rotate(calc(45deg * 2))", "true"},
+        {"transform", "translateX(5)", "false"},
+        {"transform", "translate(1px,2px)rotate(3deg)", "true"},
+        {"transform", "translateX(calc(1px + 5%))", "true"},
+        {"transform", "scale(1, 2, 3)", "false"},
+        {"transform", "perspective(none)", "true"},
+        {"transform", "scale(1,)", "false"},
+        {"transform", "translate(1px,,2px)", "false"},
+        {"transform", "translate3d(1px,2px)", "false"},
+        {"transform", "matrix(1,0,0,1,0px,0)", "false"},
+        {"transform", "scale(50%)", "true"},
+        {"transform", "translateX(2ch)", "true"},
+        {"transform", "translateX(2cqw)", "true"},
+        {"transform", "translateX(2dvh)", "true"},
+        {"transform", "translateX(1cm)", "true"},
+        {"transform", "translateX(1lh)", "true"},
+        {"transform", "translateX(1foo)", "false"},
+        {"rotate", "0", "false"},
+        {"rotate", "x 45deg", "true"},
+        {"rotate", "1 0 0 45deg", "true"},
+        {"rotate", "45deg y", "true"},
+        {"rotate", "1 0 45deg", "false"},
+        {"transition-delay", "0", "false"},
+        {"transition-delay", "0s, 5ms", "true"},
+        {"transition-delay", "-1s", "true"},
+        {"transition-duration", "-1s", "false"},
+        {"animation-duration", "auto", "true"},
+        {"font-stretch", "-5%", "false"},
+        {"font-variation-settings", "\"wgh\" 4", "false"},
+        {"font-variation-settings", "\"wght\" 0x10", "false"},
+        {"font-variation-settings", "normal", "true"},
+    };
+    for (const auto& c : cases)
+        EXPECT_EQ(page.eval("CSS.supports('" + c[0] + "', '" + c[1] + "')"), c[2]) << c[0] << ": " << c[1];
 }

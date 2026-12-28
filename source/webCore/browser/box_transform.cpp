@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <unordered_map>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -130,7 +131,28 @@ struct CalcParser {
             else if (unit == "vmin") v.px = n * std::min(viewW, viewH) / 100.0f;
             else if (unit == "vmax") v.px = n * std::max(viewW, viewH) / 100.0f;
             else if (unit == "pt") v.px = n * 96.0f / 72.0f;
-            else ok = false;
+            else if (unit == "ch" || unit == "ex") v.px = n * fontSize * 0.5f;
+            else if (unit == "cap") v.px = n * fontSize * 0.7f;
+            else if (unit == "ic") v.px = n * fontSize;
+            else if (unit == "lh") v.px = n * fontSize * 1.2f;
+            else if (unit == "rlh") v.px = n * 19.2f;
+            else if (unit == "in") v.px = n * 96.0f;
+            else if (unit == "pc") v.px = n * 16.0f;
+            else if (unit == "cm") v.px = n * 96.0f / 2.54f;
+            else if (unit == "mm") v.px = n * 96.0f / 25.4f;
+            else if (unit == "q") v.px = n * 96.0f / 101.6f;
+            else {
+                // The small, large and dynamic viewports are one here, and
+                // container units are of the viewport (no container is known)
+                std::string of = unit;
+                if (of.size() > 2 && (of.compare(0, 2, "cq") == 0)) of = "v" + of.substr(2);
+                else if (of.size() > 2 && of[1] == 'v' && (of[0] == 's' || of[0] == 'l' || of[0] == 'd')) of = of.substr(1);
+                if (of == "vw" || of == "vi") v.px = n * viewW / 100.0f;
+                else if (of == "vh" || of == "vb") v.px = n * viewH / 100.0f;
+                else if (of == "vmin") v.px = n * std::min(viewW, viewH) / 100.0f;
+                else if (of == "vmax") v.px = n * std::max(viewW, viewH) / 100.0f;
+                else ok = false;
+            }
         }
         return v;
     }
@@ -480,6 +502,22 @@ bool parseTransformList(const std::string& css, float width, float height, float
         if (depth != 0) return false;
         std::vector<std::string> args = splitTop(text.substr(open + 1, close - open - 2), false);
         pos = close;
+        // No function takes more arguments than these
+        static const std::unordered_map<std::string, size_t> kMost = {
+            {"translate", 2}, {"scale", 2}, {"skew", 2}, {"translate3d", 3}, {"scale3d", 3}, {"rotate3d", 4},
+            {"matrix", 6}, {"matrix3d", 16}};
+        const auto most = kMost.find(name);
+        if (args.size() > (most == kMost.end() ? 1 : most->second)) return false;
+        if (name == "translate3d" && args.size() != 3) return false;
+        if (name == "scale3d" && args.size() != 3) return false;
+        // (splitTop leaves empty arguments out: "scale(1,)" is not valid)
+        size_t commas = 0;
+        for (size_t i = open + 1, inside = 0; i + 1 < close; i++) {
+            if (text[i] == '(') inside++;
+            else if (text[i] == ')') inside--;
+            else if (text[i] == ',' && inside == 0) commas++;
+        }
+        if (commas + 1 != std::max<size_t>(1, args.size())) return false;
 
         auto length = [&](size_t i, float reference, float& px) {
             TransformLength len;
