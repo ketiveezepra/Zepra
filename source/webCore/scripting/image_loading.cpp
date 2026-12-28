@@ -9,21 +9,32 @@
  *
  * The layout loads and decodes the page's images itself (LazyImageLoader);
  * this is the part scripts see: complete, naturalWidth/Height and the
- * events, also for an image that never enters the document.
+ * events, also for an image that never enters the document, and its pixels
+ * when a script draws it to a canvas or makes a texture of it.
  */
 
 #include "scripting/script_context.hpp"
+#include "scripting/canvas_bindings.hpp"
 #include "scripting/dom_bindings.hpp"
 #include "browser/data_url.hpp"
+#include "browser/svg_raster.h"
+#include "web/paint/image_loader.h"
 
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <regex>
 #include <string>
+
+// stb_image is compiled into the browser (lazy_image_loader.cpp uses it the same way)
+extern "C" {
+    unsigned char* stbi_load_from_memory(const unsigned char* buffer, int len, int* x, int* y, int* channels_in_file, int desired_channels);
+    void stbi_image_free(void* retval_from_stbi_load);
+}
 
 namespace Zepra::WebCore {
 
@@ -121,6 +132,38 @@ bool sniffImageSize(const std::string& data, int& width, int& height) {
     return width > 0 && height > 0;
 }
 
+std::shared_ptr<const ImagePixels> decodeImage(const std::string& file) {
+    // The header says how much memory it takes: 64 million pixels at most
+    constexpr int64_t kMaxPixels = int64_t(1) << 26;
+    int width = 0, height = 0;
+    if (!sniffImageSize(file, width, height) || int64_t(width) * height > kMaxPixels || file.size() > 0x7FFFFFFF) return nullptr;
+    auto out = std::make_shared<ImagePixels>();
+    const auto* bytes = reinterpret_cast<const unsigned char*>(file.data());
+    if (file.compare(0, 4, "RIFF") == 0) {
+        NXRender::DecodedImage image = NXRender::WebPDecoder().decode(bytes, file.size());
+        if (!image.valid()) return nullptr;
+        out->width = image.width;
+        out->height = image.height;
+        out->rgba = std::move(image.pixels);
+    } else {
+        int channels = 0;
+        if (unsigned char* pixels = stbi_load_from_memory(bytes, static_cast<int>(file.size()), &out->width, &out->height, &channels, 4)) {
+            const size_t size = static_cast<size_t>(out->width) * static_cast<size_t>(out->height) * 4;
+            out->rgba.assign(pixels, pixels + size);
+            stbi_image_free(pixels);
+        } else if (file.find("<svg") != std::string::npos) {
+            out->width = width;
+            out->height = height;
+            if (!ZepraBrowser::SvgRaster::rasterize(file, width, height, {}, out->rgba)) return nullptr;
+        }
+    }
+    if (out->width <= 0 || out->height <= 0 ||
+        out->rgba.size() != static_cast<size_t>(out->width) * static_cast<size_t>(out->height) * 4) {
+        return nullptr;
+    }
+    return out;
+}
+
 void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url) {
     if (!wrapper || !domBindings_) return;
     // The element stays alive while its image loads, in or out of the document
@@ -133,7 +176,7 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
                         (response.status == 0 || (response.status >= 200 && response.status < 300)) &&
                         sniffImageSize(response.body, width, height);
         // The store keeps the wrapper until its load or error event has run
-        if (domBindings_) runTask([&] { domBindings_->imageLoaded(wrapper, request, ok, width, height); }, "image load");
+        if (domBindings_) runTask([&] { domBindings_->imageLoaded(wrapper, request, ok, width, height, response.body); }, "image load");
         if (callbackStore_) callbackStore_->deleteProperty(key);
     };
 

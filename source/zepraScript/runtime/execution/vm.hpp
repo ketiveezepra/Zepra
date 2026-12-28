@@ -366,6 +366,17 @@ public:
     void setGlobalObject(Object* object);
     Object* globalObject() const { return globalObject_; }
 
+    /**
+     * @brief Names the global object answers for that are no properties of it
+     *
+     * A page's elements by id and name (HTML 7.2.2.3, named access on the
+     * Window object). Asked last, for a bare name and for window.name and
+     * `name in window`: any variable or property of that name hides them,
+     * and they do not count as declared.
+     */
+    using NamedGlobals = std::function<bool(const std::string& name, Value& out)>;
+    void setNamedGlobals(NamedGlobals lookup) { namedGlobals_ = std::move(lookup); }
+
     /** The names of every global variable (unordered) */
     std::vector<std::string> globalNames() const {
         std::vector<std::string> names;
@@ -432,6 +443,8 @@ public:
      * user-defined properties (an Error subclass's `name`, a custom `length`).
      */
     Value getMember(const Value& target, const std::string& name) { return getProperty(target, name); }
+    /// target[index]
+    Value getIndexed(const Value& target, uint32_t index) { return getElement(target, Value::number(index)); }
     /// With an explicit receiver for getters (Reflect.get(target, key, receiver))
     Value getMember(const Value& target, const std::string& name, const Value& receiver) {
         return getProperty(target, name, receiver);
@@ -714,6 +727,7 @@ private:
     std::unordered_map<std::string, Value> globals_;
     // The global object (a page's window), when the embedder attached one
     Object* globalObject_ = nullptr;
+    NamedGlobals namedGlobals_;
 
     // Global variable access for the interpreter (runs accessors)
     bool lookupGlobal(const std::string& name, Value& out);

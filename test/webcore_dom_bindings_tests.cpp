@@ -1911,12 +1911,21 @@ TEST(ConstructableStyleSheets, ReplaceInsertAndAdopt) {
         out.push(mirror.textContent, document.adoptedStyleSheets.length);
         var root = document.getElementById('host').attachShadow({ mode: 'open' });
         root.adoptedStyleSheets = [s];
-        out.push(root.lastChild.textContent);
+        out.push(root.childNodes.length + ',' + root.adoptedStyleSheets.length);   // its nodes stay the page's
         document.adoptedStyleSheets = [];
         out.push(document.querySelectorAll('style[data-zepra-adopted]').length);
         out.push('replace' in CSSStyleSheet.prototype, s instanceof CSSStyleSheet);
         out.join('|'))JS"),
-              "2|a|4|i { color: green }|2|STYLE|true|p { margin: 0 }|1|p { margin: 0 }|0|true|true");
+              "2|a|4|i { color: green }|2|STYLE|true|p { margin: 0 }|1|0,1|0|true|true");
+    // The style engine reads the root's own copy, which follows the sheet
+    const DOMShadowRoot* root = page.byId("host")->shadowRoot();
+    ASSERT_NE(root, nullptr);
+    EXPECT_EQ(root->adoptedStyles(), std::vector<std::string>{"p { margin: 0 }"});
+    page.eval("root.innerHTML = '<p>x</p>'; s.insertRule('b { color: red }', 1)");
+    ASSERT_EQ(root->adoptedStyles().size(), 1u);
+    EXPECT_NE(root->adoptedStyles()[0].find("b { color: red }"), std::string::npos);
+    page.eval("root.adoptedStyleSheets = []");
+    EXPECT_TRUE(root->adoptedStyles().empty());
     EXPECT_EQ(page.eval(R"JS(
         var errs = [];
         try { new CSSStyleSheet().deleteRule(0); } catch (e) { errs.push(e.name); }
@@ -2067,7 +2076,7 @@ TEST(Canvas, InterfacePrototypes) {
         CanvasRenderingContext2D.prototype.extra2 = function () { return 8; };
         [typeof Path2D.prototype.roundRect, new Path2D() instanceof Path2D, new Path2D().extra(),
          ctx instanceof CanvasRenderingContext2D, ctx.extra2(), typeof ctx.fillRect].join())JS"),
-              "undefined,true,7,true,8,function");
+              "function,true,7,true,8,function");
 }
 
 // BBC's consent stub arrives as markup: a "<" inside script text (r<t) is
@@ -2877,4 +2886,293 @@ TEST(DomBindings, DomParserMakesAnSvgDocument) {
     EXPECT_EQ(page.eval("[new DOMParser().parseFromString('<p>x</p>', 'text/html').documentElement.tagName,"
                         " new DOMParser().parseFromString('', 'image/svg+xml').documentElement.tagName.toLowerCase()].join('|')"),
               "HTML|parsererror");
+}
+
+// classList is an indexed list: iterating it gives its tokens (smooth
+// scrolling libraries walk Array.from(root.classList))
+TEST(DomBindings, ClassListIterates) {
+    Page page("<html><body><div id=box class='a b  c'></div></body></html>");
+    EXPECT_EQ(page.eval("var l = document.getElementById('box').classList;"
+                        "[Array.from(l).join('+'), [...l].length, l[1], 1 in l, 3 in l, typeof l[3]].join('|')"),
+              "a+b+c|3|b|true|false|undefined");
+    EXPECT_EQ(page.eval("Array.prototype.map.call(l, function (t) { return t + t; }).join()"), "aa,bb,cc");
+}
+
+// Named access on the Window object (HTML §7.2.2.3)
+TEST(DomBindings, ElementsAreNamedOnTheWindow) {
+    Page page("<html><body><div id=boxOne></div><form name=formOne></form><p name=notNamed></p>"
+              "<div id=shadowed></div></body></html>");
+    EXPECT_EQ(page.eval("[boxOne.tagName, window.boxOne === boxOne, 'boxOne' in window, formOne.tagName,"
+                        " typeof notNamed, typeof window.missingName].join('|')"),
+              "DIV|true|true|FORM|undefined|undefined");
+    // A page's own variable is above the element of that name
+    EXPECT_EQ(page.eval("var shadowed = 5; [shadowed, window.shadowed].join('|')"), "5|5");
+    EXPECT_EQ(page.eval("boxOne.remove(); typeof window.boxOne"), "undefined");
+}
+
+TEST(Geometry, DOMRectAndDOMQuad) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var r = new DOMRect(10, 20, -4, 6);"
+                        "[r.left, r.right, r.top, r.bottom, r instanceof DOMRectReadOnly, DOMRect.fromRect({x: 3}).x,"
+                        " document.body.getBoundingClientRect() instanceof DOMRect].join('|')"),
+              "6|10|20|26|true|3|true");
+    EXPECT_EQ(page.eval("r.width = 5; r.right + '|' + JSON.stringify(r.toJSON())"),
+              "15|{\"x\":10,\"y\":20,\"width\":5,\"height\":6,\"top\":20,\"right\":15,\"bottom\":26,\"left\":10}");
+    EXPECT_EQ(page.eval("var b = DOMQuad.fromRect({x: 1, y: 2, width: 3, height: 4}).getBounds(); [b.x, b.y, b.right, b.bottom].join()"),
+              "1,2,4,6");
+    EXPECT_EQ(page.eval("new DOMMatrix('rotate(90deg)').toString()"), "matrix(0, 1, -1, 0, 0, 0)");
+}
+
+// The SVG DOM motion libraries measure and move shapes with
+TEST(Svg, BoxesLengthsAndMatrices) {
+    Page page("<html><body><svg id=s width=200 height=100 viewBox='0 0 100 50'><g id=g transform='translate(5 5)'>"
+              "<circle id=c cx=20 cy=20 r=10 /></g><path id=p d='M0 0 L30 40 h10'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var I = function (i) { return document.getElementById(i) };"
+                        "var B = function (i) { var b = I(i).getBBox(); return [b.x, b.y, b.width, b.height].join() };"
+                        "[B('c'), B('g'), B('p')].join('|')"),
+              "10,10,20,20|10,10,20,20|0,0,40,40");
+    EXPECT_EQ(page.eval("var q = I('p').getPointAtLength(25);"
+                        "[I('p').getTotalLength(), Math.round(q.x), Math.round(q.y), I('p').getPointAtLength(999).x].join('|')"),
+              "60|15|20|40");
+    EXPECT_EQ(page.eval("var m = I('c').getCTM(); [m.a, m.d, m.e, m.f, m instanceof DOMMatrix, m.inverse().a,"
+                        " I('c').ownerSVGElement === I('s'), I('s').ownerSVGElement].join('|')"),
+              "2|2|10|10|true|0.5|true|");
+}
+
+TEST(Svg, AnimatedValuesReadAndWriteTheAttributes) {
+    Page page("<html><body><svg id=s width=200 viewBox='0 0 100 50'><g id=g transform='translate(5,6)'></g>"
+              "<circle id=c cx=20 r=2em /><polygon id=pg points='1,2 3,4'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var I = function (i) { return document.getElementById(i) }, t = I('g').transform.baseVal, i = t.getItem(0);"
+                        "var before = [t.numberOfItems, i.type, i.matrix.e, i.matrix.f].join();"
+                        "i.setTranslate(7, 8); before + '|' + I('g').getAttribute('transform')"),
+              "1,2,5,6|translate(7 8)");
+    EXPECT_EQ(page.eval("t.appendItem(I('s').createSVGTransformFromMatrix(I('s').createSVGMatrix().scale(2)));"
+                        "var m = t.consolidate().matrix; [m.a, m.d, m.e, m.f, t.numberOfItems].join()"),
+              "2,2,7,8,1");
+    EXPECT_EQ(page.eval("I('g').setAttribute('transform', 'rotate(30 1 2)'); [t.getItem(0).type, t.getItem(0).angle].join()"), "4,30");
+    EXPECT_EQ(page.eval("t.clear(); var e; try { t.getItem(0) } catch (x) { e = x.name } [t.length, t.consolidate(), e].join('|')"),
+              "0||IndexSizeError");
+    EXPECT_EQ(page.eval("I('c').cx.baseVal.value = 33; [I('c').getAttribute('cx'), I('c').r.baseVal.unitType,"
+                        " I('c').r.baseVal.valueInSpecifiedUnits, I('s').viewBox.baseVal.width, I('s').width.baseVal.value,"
+                        " I('pg').points.numberOfItems, I('pg').points.getItem(1).y].join('|')"),
+              "33|3|2|100|200|2|4");
+}
+
+// The lists are indexed, and a point of a list writes its attribute
+TEST(Svg, ListsAreIndexed) {
+    Page page("<html><body><svg><g id=g transform='translate(5,6) rotate(30)'></g><polygon id=pg points='1,2 3,4'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var t = document.getElementById('g').transform.baseVal, p = document.getElementById('pg').points;"
+                        "[t[0].type, t[1].angle, typeof t[2], p[0].x, p[1].y].join('|')"),
+              "2|30|undefined|1|4");
+    EXPECT_EQ(page.eval("p[1].x = 50; document.getElementById('pg').getAttribute('points')"), "1,2 50,4");
+}
+
+// Matrices from the engine are the platform's, whatever the page puts in
+// the global's place; radii past the range of numbers make no endless arc
+TEST(Svg, MeasurementsDoNotDependOnPageGlobals) {
+    Page page("<html><body><svg><path id=p d='M0 0 A1e200 1e200 0 0 1 3 4'/></svg></body></html>");
+    EXPECT_EQ(page.eval("var P = document.getElementById('p'); window.DOMMatrix = undefined; window.DOMPoint = 7;"
+                        "[P.getCTM().a, P.getCTM().inverse().d, P.getPointAtLength(0).x, P.getTotalLength()].join('|')"),
+              "1|1|0|5");
+}
+
+// ============================================================================
+// What app frameworks lean on: events across shadow trees, one record per
+// replaced content, forms by name, node constructors, XPath, scheduling
+// ============================================================================
+
+TEST(Events, ComposedPathIsWholeAndTheHostIsATarget) {
+    Page page("<html><body><section><div id=host></div></section></body></html>");
+    page.eval("var log = [], names; var host = document.getElementById('host');"
+              "var root = host.attachShadow({ mode: 'open' }); root.innerHTML = '<p><b></b></p>';"
+              "host.addEventListener('ping', function (e) {"
+              "  log.push(e.eventPhase + ':' + (e.target === host));"
+              "  names = e.composedPath().map(function (n) { return n === window ? 'window' : n.nodeName; }).join(); });"
+              "document.addEventListener('ping', function (e) { log.push('doc' + e.eventPhase); });"
+              "var b = root.querySelector('b');"
+              "b.dispatchEvent(new CustomEvent('ping', { bubbles: true, composed: true }));");
+    EXPECT_EQ(page.eval("log.join()"), "2:true,doc3");
+    EXPECT_EQ(page.eval("names"), "B,P,#document-fragment,DIV,SECTION,BODY,HTML,#document,window");
+    // Without bubbles the host still hears it, what is above does not
+    page.eval("log = []; b.dispatchEvent(new CustomEvent('ping', { composed: true }));");
+    EXPECT_EQ(page.eval("log.join()"), "2:true");
+}
+
+// What is in a closed shadow tree is in the path of its own listeners only
+TEST(Events, ComposedPathHidesClosedShadowTrees) {
+    Page page("<html><body><div id=host></div></body></html>");
+    page.eval("var out, inner, host = document.getElementById('host'), root = host.attachShadow({ mode: 'closed' });"
+              "var names = function (e) { return e.composedPath().map(function (n) { return n === window ? 'window' : n.nodeName; }).join(); };"
+              "root.innerHTML = '<p><b></b></p>';"
+              "root.firstChild.addEventListener('ping', function (e) { inner = names(e); });"
+              "host.addEventListener('ping', function (e) { out = names(e); });"
+              "var ev = new Event('ping', { bubbles: true, composed: true }); root.querySelector('b').dispatchEvent(ev);");
+    EXPECT_EQ(page.eval("inner"), "B,P,#document-fragment,DIV,BODY,HTML,#document,window");
+    EXPECT_EQ(page.eval("out"), "DIV,BODY,HTML,#document,window");
+    EXPECT_EQ(page.eval("ev.composedPath().length"), "0");
+}
+
+TEST(MutationObserver, ReplacedContentIsOneRecord) {
+    Page page("<html><body><div id=a><i>1</i><b>2</b><u>3</u></div></body></html>");
+    page.eval("var seen = [], a = document.getElementById('a');"
+              "var tags = function (l) { return Array.prototype.map.call(l, function (n) { return n.nodeName; }).join('+'); };"
+              "new MutationObserver(function (rs) { rs.forEach(function (r) {"
+              "  seen.push(tags(r.addedNodes) + '/' + tags(r.removedNodes) + '/' + r.previousSibling + '/' + r.nextSibling); }); })"
+              ".observe(a, { childList: true });"
+              "a.innerHTML = '<p></p><s></s>';");
+    EXPECT_EQ(page.eval("seen.join(' ')"), "P+S/I+B+U/null/null");
+    page.eval("seen = []; a.replaceChildren('x', document.createElement('em'));");
+    EXPECT_EQ(page.eval("seen.join(' ')"), "#text+EM/P+S/null/null");
+    page.eval("seen = []; a.textContent = 'y'; a.appendChild(document.createElement('q'));");
+    EXPECT_EQ(page.eval("seen.join(' ')"), "#text/#text+EM/null/null Q//[object Text]/null");
+}
+
+TEST(Forms, ControlsByIndexAndName) {
+    Page page("<html><body><form id=f name=login><input name=email value=e><input type=radio name=r value=1>"
+              "<input type=radio name=r value=2 checked><select id=s><option>x<option>y</select></form></body></html>");
+    EXPECT_EQ(page.eval("var f = document.getElementById('f');"
+                        "[f.email.value, f[0] === f.email, f.r.length, f.r.value, f.s[1].text, typeof f.nothing, typeof f[9],"
+                        " f.elements.email === f.email, f.elements['s'].id, f.elements.r.value, f.name,"
+                        " document.forms.login === f, Object.keys(f.elements).length].join('|')"),
+              "e|true|2|2|y|undefined|undefined|true|s|2|login|true|4");
+}
+
+// A control's name hides nothing every object has
+TEST(Forms, ElementsKeepTheirObjectMembers) {
+    Page page("<html><body><form id=f><input name=constructor><input name=length><input name=filter id=filter></form></body></html>");
+    EXPECT_EQ(page.eval("var e = document.getElementById('f').elements;"
+                        "[typeof e.constructor, e.length, e.filter.tagName].join('|')"),
+              "function|3|INPUT");
+}
+
+TEST(Forms, LabelsNumbersAndUrls) {
+    Page page("<html><body><form id=f><label for=n id=l>N</label><input id=n type=number min=1 max=10 step=3 value=1>"
+              "<label id=w>W<input id=d type=date value=2024-02-29 maxlength=4></label></form></body></html>");
+    page.script->setPageUrl("https://a.test/dir/page.html");
+    EXPECT_EQ(page.eval("var I = function (i) { return document.getElementById(i); };"
+                        "I('f').setAttribute('action', 'go?x=1');"
+                        "[I('l').control.id, I('w').control.id, I('n').labels[0].id, I('d').labels.length, I('f').action].join('|')"),
+              "n|d|l|1|https://a.test/dir/go?x=1");
+    EXPECT_EQ(page.eval("var n = I('n'), r = []; n.stepUp(); r.push(n.value); n.stepUp(5); r.push(n.value); n.valueAsNumber = 5;"
+                        "n.stepDown(); r.push(n.value); r.push(I('d').valueAsNumber, I('d').maxLength, n.maxLength);"
+                        "I('d').stepUp(); r.push(I('d').value); r.join('|')"),
+              "4|10|4|1709164800000|4|-1|2024-03-01");
+}
+
+TEST(DomBindings, NodeConstructorsAndDoctype) {
+    Page page("<!doctype html><html><body></body></html>");
+    EXPECT_EQ(page.eval("var t = new Text('a'), c = new Comment('b'), f = new DocumentFragment();"
+                        "f.append(t, c); document.body.appendChild(f);"
+                        "[document.body.innerHTML, t instanceof Text, c.constructor === Comment, new Text().data === '',"
+                        " document.doctype.name, document.doctype.nodeType].join('|')"),
+              "a<!--b-->|true|true|true|html|10");
+    // Attribute values are serialized with < and > escaped too
+    EXPECT_EQ(page.eval("var d = document.createElement('p'); d.title = 'a>b<\"&'; d.outerHTML"),
+              "<p title=\"a&gt;b&lt;&quot;&amp;\"></p>");
+}
+
+// Offsets and counts are Web IDL unsigned longs
+TEST(DomBindings, CharacterDataOffsetsAreUnsignedLongs) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("var t = document.createTextNode('abcd'), r = [t.substringData(NaN, 2), t.substringData(1, -1), t.substringData(1, NaN)];"
+                        "[1e300, -1, 5].forEach(function (at) { try { r.push(t.substringData(at, 1)); } catch (e) { r.push(e.name); } });"
+                        "t.insertData(undefined, 'x'); r.push(t.data); r.join('|')"),
+              "ab|bcd||a|IndexSizeError|IndexSizeError|xabcd");
+}
+
+TEST(XPath, SelectsNodesAndComputesValues) {
+    Page page("<html><body><ul id=u><li class=a>one</li><li>two <b hx-on:click=x>B</b></li><li>three</li></ul></body></html>");
+    page.eval("var ids = function (e, from) { var r = document.evaluate(e, from || document, null, 7, null), o = [];"
+              "  for (var i = 0; i < r.snapshotLength; i++) o.push(r.snapshotItem(i).nodeName); return o.join(); };"
+              "var val = function (e) { var r = document.evaluate(e, document, null, 0, null);"
+              "  return r.resultType === 1 ? r.numberValue : r.resultType === 2 ? r.stringValue : r.booleanValue; };");
+    EXPECT_EQ(page.eval("[ids('//li'), ids('/html/body/ul/li[last()]/text()'), ids('//b/ancestor::*'), ids('//li[1]/following-sibling::li[2]'),"
+                        " ids('.//b/..', document.getElementById('u')), ids('//b | //ul/@id')].join('|')"),
+              "LI,LI,LI|#text|HTML,BODY,UL,LI|LI|LI|id,B");
+    EXPECT_EQ(page.eval("[val('count(//li)'), val('1 + 2 * 3 - 4 div 2'), val('string(//li[@class=\"a\"])'), val('//li = \"three\"'),"
+                        " val('substring(\"12345\", 2, 3)'), val('not(//zz)'), val('concat(\"a\", 7 mod 4)')].join('|')"),
+              "3|5|one|true|234|true|a3");
+    EXPECT_EQ(page.eval("var r = new XPathEvaluator().createExpression('.//*[@*[ starts-with(name(), \"hx-on:\") ]]').evaluate(document);"
+                        "[r.iterateNext().nodeName, r.iterateNext()].join('|') + (function () {"
+                        "  try { document.evaluate('//li[', document); } catch (e) { return '|' + e.name; } })()"),
+              "B||SyntaxError");
+}
+
+// More nodes than are sorted one against another
+TEST(XPath, LongResultsAreInDocumentOrder) {
+    Page page("<html><body><div id=r></div></body></html>");
+    page.eval("var h = ''; for (var i = 0; i < 100; i++) h += '<p id=p' + i + '><i></i><b></b></p>';"
+              "document.getElementById('r').innerHTML = h;"
+              "var get = function (e) { var r = document.evaluate(e, document, null, 7, null), o = [];"
+              "  for (var i = 0; i < r.snapshotLength; i++) o.push(r.snapshotItem(i)); return o; };");
+    EXPECT_EQ(page.eval("var both = get('//b | //i'), ids = get('//p/@id');"
+                        "[both.length, both.every(function (n, i) { return n.nodeName === (i % 2 ? 'B' : 'I') && n.parentNode.id === 'p' + (i >> 1); }),"
+                        " ids.length, ids.every(function (a, i) { return a.value === 'p' + i; })].join('|')"),
+              "200|true|100|true");
+}
+
+TEST(WindowInterfaces, ObjectsHaveTheirInterfacesAndHandlersExist) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("[history instanceof History, location instanceof Location, navigator instanceof Navigator,"
+                        " performance instanceof Performance, 'onpopstate' in window, window.onerror === null, typeof window.focus,"
+                        " navigator.languages[0], new StorageEvent('storage', { key: 'k' }).key, CSSRule.MEDIA_RULE, visualViewport.scale].join('|')"),
+              "true|true|true|true|true|true|function|en-US|k|4|1");
+    // Routers and analytics wrap pushState, on the object or the interface
+    EXPECT_EQ(page.eval("var n = 0, push = History.prototype.pushState;"
+                        "History.prototype.pushState = function () { n++; return push.apply(this, arguments); };"
+                        "history.pushState(1, ''); var own = history.pushState;"
+                        "history.pushState = function () { n += 10; return own.apply(this, arguments); };"
+                        "history.pushState(2, ''); n + ' ' + history.state"),
+              "12 2");
+}
+
+TEST(WindowInterfaces, SchedulerRunsByPriority) {
+    Page page("<html><body></body></html>");
+    page.eval("var order = [];"
+              "scheduler.postTask(function () { order.push('background'); }, { priority: 'background' });"
+              "scheduler.postTask(function () { order.push('visible'); return 7; }).then(function (v) { order.push(v); });"
+              "scheduler.postTask(function () { order.push('blocking'); }, { priority: 'user-blocking' });"
+              "var ac = new AbortController();"
+              "scheduler.postTask(function () { order.push('never'); }, { signal: ac.signal }).catch(function (e) { order.push(e.name); });"
+              "ac.abort();");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("order.join()"), "AbortError,blocking,visible,7,background");
+}
+
+TEST(WindowInterfaces, ReportErrorIsSynchronous) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("var seen = []; window.onerror = function (m, f, l, c, e) { seen.push(e.message); return true; };"
+                        "reportError(new Error('told')); seen.push('after'); seen.join()"),
+              "told,after");
+}
+
+TEST(History, StateIsACloneAndScrollRestorationIsKept) {
+    LocationPage page("https://app.test/a?x=1#one");
+    EXPECT_EQ(page.eval("var s = { n: 1 }; history.pushState(s, ''); s.n = 2; var first = history.scrollRestoration;"
+                        "history.scrollRestoration = 'manual'; history.scrollRestoration = 'bogus'; var threw = '';"
+                        "try { history.pushState(function () {}, ''); } catch (e) { threw = e.name; }"
+                        "[history.state.n, first, history.scrollRestoration, threw, history.length].join('|')"),
+              "1|auto|manual|DataCloneError|2");
+    // hashchange only when nothing but the fragment differs
+    page.eval("var hashes = 0; window.addEventListener('hashchange', function () { hashes++; });"
+              "history.pushState(null, '', '/a?x=2#two'); history.back();");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("location.href + ' ' + hashes"), "https://app.test/a?x=1#one 0");
+}
+
+TEST(Url, FileUrlsKeepTheirPath) {
+    Page page("<html><body></body></html>");
+    EXPECT_EQ(page.eval("[new URL('file:///tmp/a/b.html').href, new URL('file:///tmp/a').host, new URL('../c', 'file:///tmp/a/b').href,"
+                        " new URL('file://localhost/x').href, new URL('https:////h.test/p').href].join('|')"),
+              "file:///tmp/a/b.html||file:///tmp/c|file:///x|https://h.test/p");
+}
+
+TEST(Modules, ImportsFromBlobAndDataUrls) {
+    Page page("<html><body></body></html>");
+    page.eval("var got = [];"
+              "var u = URL.createObjectURL(new Blob(['export const v = 5'], { type: 'text/javascript' }));"
+              "import(u).then(function (m) { got.push(m.v); }, function (e) { got.push(e.name); });"
+              "import('data:text/javascript,export default 6').then(function (m) { got.push(m.default); }, function (e) { got.push(e.name); });");
+    for (int i = 0; i < 3; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("got.sort().join()"), "5,6");
 }

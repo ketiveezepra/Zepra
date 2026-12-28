@@ -897,3 +897,47 @@ TEST(ComputedStyleUsedSize, WidthAndHeightComeFromTheBox) {
     EXPECT_EQ(size("word"), "auto auto");
     EXPECT_EQ(size("hidden"), "50% auto");
 }
+
+// getComputedStyle gives percentages and auto margins in px (CSSOM §9), and
+// a shape inside an <svg> has the rectangle it is drawn in
+TEST(GeometryBindings, UsedMarginsAndShapes) {
+    std::string html = kPage;
+    html.insert(html.find("</body>"), "<svg id=\"s\" viewBox=\"0 0 100 50\"><g transform=\"translate(10 5)\">"
+                                      "<rect id=\"r\" width=\"20\" height=\"10\"/></g><defs><rect id=\"d\" width=\"9\" height=\"9\"/></defs></svg>");
+    Page page(html);
+    LayoutBox& svg = addBox(page.root, page.byId("s"), 100, 500, 200, 100);
+    svg.type = LayoutType::Block;
+    page.geometry.reindex();
+    CSSEngine css;
+    css.initialize(page.doc.get());
+    page.script->setComputedStyleSource([&](DOMElement* element) {
+        css.computeStyles();
+        return css.getComputedStyle(element);
+    });
+    page.eval("var b = document.getElementById('box'), cs = getComputedStyle(b);"
+              "document.documentElement.style.display = document.body.style.display = b.style.display = 'block';"
+              "document.body.style.padding = '8px'; b.style.margin = '10% auto 0'");
+    EXPECT_EQ(page.eval("[cs.marginTop, cs.marginLeft, cs.marginRight].join('|')"), "118.4px|442px|442px");
+    EXPECT_EQ(page.eval("b.style.marginRight = '84px'; cs.marginLeft"), "800px");
+    EXPECT_EQ(page.eval("b.style.cssFloat = 'left'; cs.marginLeft === '800px'"), "false");
+    // The 200 x 100 box at (20 + 100, 20 + 500), two px to a unit
+    EXPECT_EQ(page.eval("var r = document.getElementById('r').getBoundingClientRect(); [r.x, r.y, r.width, r.height].join()"),
+              "140,530,40,20");
+    EXPECT_EQ(page.eval("document.getElementById('d').getBoundingClientRect().width"), "0");
+}
+
+// offsetX and offsetY are from the padding edge of the target (CSSOM View §8),
+// also in an event a script makes
+TEST(MouseEvents, OffsetsAreFromTheTargetsPaddingEdge) {
+    Page page;
+    EXPECT_EQ(page.eval("var f = document.getElementById('frame'), r = f.getBoundingClientRect(), got = '';"
+                        "f.addEventListener('mousedown', function (e) { got = [e.offsetX, e.offsetY, e.clientX - r.left].join(); });"
+                        "f.dispatchEvent(new MouseEvent('mousedown', { clientX: r.left + 30, clientY: r.top + 25, offsetX: 3 })); got"),
+              "25,20,30");
+    // Without a target it is the position in the page
+    EXPECT_EQ(page.eval("typeof new MouseEvent('click', { clientX: 7 }).offsetX"), "number");
+    page.eval("var moves = []; document.addEventListener('mousemove', function (e) { moves.push(e.movementX + ':' + e.movementY); });");
+    page.script->domBindings()->fireMouseEvent(page.byId("box"), "mousemove", 40, 50);
+    page.script->domBindings()->fireMouseEvent(page.byId("box"), "mousemove", 45, 48);
+    EXPECT_EQ(page.eval("moves.join()"), "0:0,5:-2");
+}

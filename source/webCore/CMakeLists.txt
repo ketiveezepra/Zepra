@@ -71,7 +71,9 @@ else()
     
     # Core sources
     # Find all source files in feature directories
-    file(GLOB_RECURSE WEBCORE_SOURCES
+    # (checked again on every build: a new file is compiled without a manual
+    # configure)
+    file(GLOB_RECURSE WEBCORE_SOURCES CONFIGURE_DEPENDS
         "css/*.cpp"
         "html/*.cpp"
         "browser/*.cpp"

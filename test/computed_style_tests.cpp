@@ -1081,3 +1081,115 @@ TEST(ComputedStyle, MaskProperties) {
                         " getComputedStyle(document.getElementById('n')).getPropertyValue('mask-image')].join('|')"),
               "url(\"data|no-repeat|center|100% 100%|url(a.svg)|contain|none");
 }
+
+// What motion libraries read back: 3D matrices, resolved shadows, the
+// properties of 3D space, and the -webkit- names as aliases
+TEST(Transforms, ComputedValuesOfEffects) {
+    Page page("<html><head><style>#s { box-shadow: 1px 2px red, inset 0 0 .5em rgba(0, 0, 0, .5); color: red; font-size: 10px }"
+              "#p { perspective: 800px; transform-style: preserve-3d; -webkit-backface-visibility: hidden }"
+              "</style></head><body><div id=s></div><div id=p></div><div id=n></div></body></html>");
+    auto cs = [&](const char* id, const char* prop) {
+        return page.eval(std::string("getComputedStyle(document.getElementById('") + id + "'))." + prop);
+    };
+    EXPECT_EQ(cs("s", "boxShadow"), "rgb(255, 0, 0) 1px 2px 0px 0px, rgba(0, 0, 0, 0.5) 0px 0px 5px 0px inset");
+    EXPECT_EQ(cs("n", "boxShadow"), "none");
+    EXPECT_EQ(cs("p", "perspective"), "800px");
+    EXPECT_EQ(cs("p", "transformStyle"), "preserve-3d");
+    EXPECT_EQ(cs("p", "backfaceVisibility"), "hidden");
+    EXPECT_EQ(cs("n", "backfaceVisibility"), "visible");
+    EXPECT_EQ(cs("n", "clipPath"), "none");
+    page.eval("var n = document.getElementById('n'); n.style.translate = '0px 0px'; n.style.webkitTransform = 'rotateY(60deg)'");
+    EXPECT_EQ(cs("n", "translate"), "0px");
+    EXPECT_EQ(cs("n", "transform"), "matrix3d(0.5, 0, -0.866025, 0, 0, 1, 0, 0, 0.866025, 0, 0.5, 0, 0, 0, 0, 1)");
+    EXPECT_EQ(page.eval("n.style.transform + '|' + n.style.getPropertyValue('-webkit-transform')"), "rotateY(60deg)|rotateY(60deg)");
+    page.eval("n.style.transform = 'perspective(500px) translate3d(10px, 0, 5px)'");
+    EXPECT_EQ(cs("n", "transform"), "matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.002, 10, 0, 5, 0.99)");
+    page.eval("n.style.transform = 'translate3d(1px, 2px, 0)'");
+    EXPECT_EQ(cs("n", "transform"), "matrix(1, 0, 0, 1, 1, 2)");
+}
+
+TEST(CssAnimations, ShadowsInterpolatePartByPart) {
+    EXPECT_EQ(interpolateCssValue("box-shadow", "none", "rgb(255, 0, 0) 10px 20px 4px 0px", 0.5),
+              "rgba(255, 0, 0, 0.5) 5px 10px 2px 0px");
+    EXPECT_EQ(interpolateCssValue("box-shadow", "0 0 2px rgba(0, 0, 0, 0)", "inset 0 0 2px red", 0.25), "0 0 2px rgba(0, 0, 0, 0)");
+}
+
+// A property left out of a keyframe goes on between the keyframes that have
+// it, and var() in a keyframe is of the element (CSS Animations 1 §3)
+TEST(CssAnimations, KeyframesPerPropertyAndVariables) {
+    setCssAnimationsDriven(true);
+    {
+        Page page("<html><head><style>@keyframes k { 0% { left: 0px; opacity: 0 } 50% { opacity: 1 } 100% { left: var(--to); opacity: 0 } }"
+                  "#a { --to: 100px; animation: k 1s linear both }</style></head><body><div id=a></div></body></html>");
+        DOMElement* a = page.doc->getElementById("a");
+        CSSAnimationController controller;
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        controller.tick(500);
+        EXPECT_EQ(a->cssAnimationStyle(), "left: 50px; opacity: 1;");
+        controller.tick(750);
+        EXPECT_EQ(a->cssAnimationStyle(), "left: 75px; opacity: 0.5;");
+        controller.clear();
+    }
+    setCssAnimationsDriven(false);
+}
+
+// A keyframe's shadow without a colour takes the element's, and em its font size
+TEST(CssAnimations, KeyframeShadowsAreResolvedOnTheElement) {
+    setCssAnimationsDriven(true);
+    {
+        Page page("<html><head><style>@keyframes k { from { box-shadow: 0 0 0 0 currentColor } to { box-shadow: 0 0 1em 0 } }"
+                  "#a { color: rgb(255, 0, 0); font-size: 20px; animation: k 1s linear both }</style></head><body><div id=a></div></body></html>");
+        DOMElement* a = page.doc->getElementById("a");
+        CSSAnimationController controller;
+        controller.update(page.doc.get(), page.css->resolver(), 0);
+        controller.tick(500);
+        EXPECT_EQ(a->cssAnimationStyle(), "box-shadow: rgb(255, 0, 0) 0px 0px 10px 0px;");
+        controller.clear();
+    }
+    setCssAnimationsDriven(false);
+}
+
+// <use> elements that double the content at every level, and a ring of them
+// measured through transform-box, are cut off instead of never ending
+TEST(Svg, MeasuringNestedReferencesEnds) {
+    std::string groups;
+    for (int i = 0; i < 40; i++) {
+        const std::string next = "<use href='#g" + std::to_string(i + 1) + "'/>";
+        groups += "<g id=g" + std::to_string(i) + ">" + next + next + "</g>";
+    }
+    Page page("<html><head><style>.ring { transform-box: fill-box; transform: rotate(10deg) }</style></head><body><svg>" + groups +
+              "<g id=g40><rect width=10 height=10 /></g>"
+              "<g id=a class=ring><rect width=5 height=5 /><use href='#b'/></g><g id=b class=ring><use href='#a'/></g></svg></body></html>");
+    EXPECT_EQ(page.eval("document.getElementById('g0').getBBox().width"), "10");
+    EXPECT_EQ(page.eval("isFinite(document.getElementById('a').getBBox().width)"), "true");
+}
+
+// Scripts read how long to wait for a transition or animation from these
+TEST(ComputedStyle, TransitionAndAnimationLonghands) {
+    Page page("<html><head><style>#a { transition: opacity 300ms ease-in 0.05s, transform 1s; animation: spin 1500ms linear infinite; user-select: none }"
+              "</style></head><body><div id=a></div><div id=b></div></body></html>");
+    EXPECT_EQ(page.eval("var A = getComputedStyle(document.getElementById('a')), B = getComputedStyle(document.getElementById('b'));"
+                        "[A.transitionProperty, A.transitionDuration, A.transitionDelay, A.transitionTimingFunction].join('|')"),
+              "opacity, transform|0.3s, 1s|0.05s, 0s|ease-in, ease");
+    EXPECT_EQ(page.eval("[A.animationName, A.animationDuration, A.animationDelay, A.animationIterationCount, A.userSelect].join('|')"),
+              "spin|1.5s|0s|infinite|none");
+    EXPECT_EQ(page.eval("[B.transitionProperty, B.transitionDuration, B.transitionDelay, B.animationName, B.animationDuration,"
+                        " B.animationPlayState, B.userSelect, B.willChange].join('|')"),
+              "all|0s|0s|none|0s|running|auto|auto");
+}
+
+// Adopted sheets style a shadow tree, after its <style> elements, and stay
+// when its content is replaced
+TEST(ComputedStyle, AdoptedSheetsOfAShadowRoot) {
+    Page page("<html><body><div id=host></div></body></html>");
+    page.eval("var root = document.getElementById('host').attachShadow({ mode: 'open' });"
+              "var sheet = new CSSStyleSheet(); sheet.replaceSync('p { color: rgb(1, 2, 3) }');"
+              "root.adoptedStyleSheets = [sheet]; root.innerHTML = '<style>p { color: red; opacity: 0.5 }</style><p>x</p>';");
+    page.css->syncShadowStyles(page.doc.get());
+    EXPECT_EQ(page.eval("var cs = getComputedStyle(root.querySelector('p')); cs.color + ' ' + cs.opacity"), "rgb(1, 2, 3) 0.5");
+    const uint64_t before = domMutationVersion();
+    page.eval("sheet.replaceSync('p { color: rgb(4, 5, 6) }');");
+    EXPECT_NE(domMutationVersion(), before);
+    page.css->syncShadowStyles(page.doc.get());
+    EXPECT_EQ(page.eval("getComputedStyle(root.querySelector('p')).color"), "rgb(4, 5, 6)");
+}

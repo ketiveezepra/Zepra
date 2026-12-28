@@ -177,6 +177,68 @@ std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t current
     return out;
 }
 
+std::string boxShadowText(const std::vector<BoxShadow>& shadows) {
+    if (shadows.empty()) return "none";
+    std::string out;
+    for (const BoxShadow& s : shadows) {
+        char text[160];
+        if (s.a == 255) {
+            std::snprintf(text, sizeof text, "rgb(%d, %d, %d)", s.r, s.g, s.b);
+        } else {
+            // The fewest digits that name the stored alpha
+            char alpha[16];
+            for (int digits = 1; digits <= 3; digits++) {
+                std::snprintf(alpha, sizeof alpha, "%.*g", digits, s.a / 255.0);
+                if (std::fabs(std::atof(alpha) * 255.0 - s.a) < 1.0) break;
+            }
+            std::snprintf(text, sizeof text, "rgba(%d, %d, %d, %s)", s.r, s.g, s.b, alpha);
+        }
+        if (!out.empty()) out += ", ";
+        out += text;
+        std::snprintf(text, sizeof text, " %gpx %gpx %gpx %gpx", s.offsetX, s.offsetY, s.blur, s.spread);
+        out += text;
+        if (s.inset) out += " inset";
+    }
+    return out;
+}
+
+bool mixBoxShadows(std::vector<BoxShadow> from, std::vector<BoxShadow> to, double t, std::vector<BoxShadow>& out) {
+    auto pad = [](std::vector<BoxShadow>& list, const std::vector<BoxShadow>& other) {
+        for (size_t i = list.size(); i < other.size(); i++) {
+            BoxShadow none;
+            none.inset = other[i].inset;
+            none.a = 0;
+            list.push_back(none);
+        }
+    };
+    pad(from, to);
+    pad(to, from);
+    out.clear();
+    for (size_t i = 0; i < from.size(); i++) {
+        const BoxShadow &a = from[i], &b = to[i];
+        if (a.inset != b.inset) return false;
+        auto mix = [t](double x, double y) { return x + (y - x) * t; };
+        BoxShadow s;
+        s.inset = a.inset;
+        s.offsetX = (float)mix(a.offsetX, b.offsetX);
+        s.offsetY = (float)mix(a.offsetY, b.offsetY);
+        s.blur = (float)std::max(0.0, mix(a.blur, b.blur));
+        s.spread = (float)mix(a.spread, b.spread);
+        // Premultiplied, like any colour
+        const double alpha = std::clamp(mix(a.a, b.a), 0.0, 255.0);
+        auto channel = [&](uint8_t x, uint8_t y) {
+            if (alpha <= 0) return (uint8_t)0;
+            return (uint8_t)std::lround(std::clamp(mix(x * (double)a.a, y * (double)b.a) / alpha, 0.0, 255.0));
+        };
+        s.r = channel(a.r, b.r);
+        s.g = channel(a.g, b.g);
+        s.b = channel(a.b, b.b);
+        s.a = (uint8_t)std::lround(alpha);
+        out.push_back(s);
+    }
+    return true;
+}
+
 ShadowRect shadowRect(const ShadowBox& box, const BoxShadow& s) {
     if (s.inset) return {0, 0, box.width, box.height};
     float extent = std::ceil(s.blur * 1.5f) + 1;

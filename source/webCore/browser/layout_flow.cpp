@@ -97,7 +97,7 @@ void FloatContext::place(int side, float width, float height, float minY, float 
 
 bool startsFormattingContext(const LayoutBox& box) {
     return box.type != LayoutType::Block || box.inlineLevel || box.flowRoot || box.floatType != 0 || outOfFlow(box) ||
-           clipsContent(box) || box.isImage;
+           clipsContent(box) || box.isImage || box.alignContent;
 }
 
 bool collapsesThroughTop(const LayoutBox& box) {

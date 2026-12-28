@@ -25,11 +25,16 @@
  * referenced elements, <symbol> and <defs> content) inherits from the <use>,
  * not from where it is written, so it keeps currentColor as a keyword and
  * carries only what differs from its own surroundings.
+ *
+ * <text> is written as a <g> of paths, the outlines of its glyphs
+ * (svg_text.hpp): the rasterizer draws no text.
  */
 
 #pragma once
 
 #include "browser/dom.hpp"
+#include "browser/svg_geometry.hpp"
+#include "browser/svg_text.hpp"
 #include "css/css_computed_style.hpp"
 #include "css/css_engine.hpp"
 
@@ -236,6 +241,65 @@ inline std::string fragmentId(const std::string& value) {
     return value.substr(at + 1, end - at - 1);
 }
 
+/// `css` without its declarations of transform and of the properties about
+/// it: the rasterizer reads transform from a style too, and the computed one
+/// is written as the attribute
+inline std::string withoutTransforms(const std::string& css) {
+    static const char* const kNames[] = {"transform", "transform-origin", "transform-box", "-webkit-transform",
+                                         "-webkit-transform-origin", "translate", "rotate", "scale"};
+    std::string out;
+    size_t at = 0;
+    while (at < css.size()) {
+        // To the next ';' that is not inside parentheses or quotes
+        size_t end = at;
+        int depth = 0;
+        char quote = 0;
+        for (; end < css.size(); end++) {
+            const char ch = css[end];
+            if (quote) { if (ch == quote) quote = 0; }
+            else if (ch == '"' || ch == '\'') quote = ch;
+            else if (ch == '(') depth++;
+            else if (ch == ')') depth--;
+            else if (ch == ';' && depth <= 0) break;
+        }
+        const std::string one = css.substr(at, end - at);
+        at = end + 1;
+        const size_t first = one.find_first_not_of(" \t\r\n"), colon = one.find(':');
+        if (first == std::string::npos) continue;
+        std::string name = colon == std::string::npos || colon < first ? one.substr(first) : one.substr(first, colon - first);
+        while (!name.empty() && name.back() == ' ') name.pop_back();
+        name = lowered(name);
+        bool drop = false;
+        for (const char* known : kNames) drop = drop || name == known;
+        if (drop) continue;
+        if (!out.empty()) out += ';';
+        out += one;
+    }
+    return out;
+}
+
+/// pathLength (SVG 2 §9.6.1): the dashes are measured in a path length the
+/// author gives; the rasterizer measures them in user units
+inline void scaleDashes(Paint& paint, double factor) {
+    if (!(factor > 0) || !std::isfinite(factor)) return;
+    auto scaled = [factor](const std::string& list) {
+        std::string out;
+        const char* at = list.c_str();
+        while (*at) {
+            char* end = nullptr;
+            const float v = std::strtof(at, &end);
+            if (end == at) return list;
+            if (*end == '%') return list;
+            if (!out.empty()) out += ' ';
+            out += number(static_cast<float>(v * factor));
+            for (at = end; *at == ' ' || *at == ','; at++) {}
+        }
+        return out;
+    };
+    if (!paint.dasharray.empty() && paint.dasharray != "none") paint.dasharray = scaled(paint.dasharray);
+    if (!paint.dashoffset.empty()) paint.dashoffset = scaled(paint.dashoffset);
+}
+
 struct Writer {
     CSSEngine* engine = nullptr;
     const DOMElement* root = nullptr;
@@ -249,6 +313,97 @@ struct Writer {
         if (references.size() < 256) references.push_back(id);
     }
 
+    SvgGeometry::StyleLookup styles() const {
+        CSSEngine* from = engine;
+        return [from](const DOMElement* e) -> const CSSComputedStyle* {
+            return from ? from->getComputedStyle(const_cast<DOMElement*>(e)) : nullptr;
+        };
+    }
+
+    /// What percentages in the element are of (without a viewBox: the size
+    /// attributes of the <svg>, its box is not laid out yet)
+    SvgGeometry::Box viewportAround(const DOMElement* element) const {
+        auto size = [this](const char* name, double fallback) {
+            const double v = root ? std::strtod(root->getAttribute(name).c_str(), nullptr) : 0;
+            return v > 0 ? v : fallback;
+        };
+        return SvgGeometry::viewportOf(SvgGeometry::viewportElement(element), {0, 0, size("width", 300), size("height", 150)});
+    }
+
+    /// The attributes CSS stands above: its transform, the geometry
+    /// properties (cx, r, d, ...) and the size of a rect
+    std::vector<std::pair<std::string, std::string>> overriding(const DOMElement* element, const std::string& tag,
+                                                                const CSSComputedStyle& style) const {
+        std::vector<std::pair<std::string, std::string>> out;
+        if (SvgGeometry::hasCssTransform(&style)) {
+            const ZepraBrowser::Affine m = SvgGeometry::ownTransform(element, styles(), viewportAround(element));
+            std::string text = "matrix(";
+            for (float v : {m.a, m.b, m.c, m.d, m.e, m.f}) text += (text.back() == '(' ? "" : " ") + number(v);
+            out.emplace_back("transform", text + ")");
+        } else if (style.transform == "none") {
+            out.emplace_back("transform", "");
+        }
+        if (style.effects) {
+            const CSSComputedStyle::Effects& e = *style.effects;
+            const std::pair<const char*, const std::string&> fields[] = {
+                {"cx", e.cx}, {"cy", e.cy}, {"r", e.r}, {"x", e.x}, {"y", e.y}, {"rx", e.rx}, {"ry", e.ry}};
+            for (const auto& [name, value] : fields) {
+                const std::string text = length(value, style.fontSize);
+                if (!text.empty()) out.emplace_back(name, text);
+            }
+            if (!e.d.empty()) out.emplace_back("d", e.d == "none" ? std::string() : e.d);
+        }
+        if (tag == "rect") {
+            if (style.width.unit == CSSLength::Unit::Px) out.emplace_back("width", number(style.width.value));
+            if (style.height.unit == CSSLength::Unit::Px) out.emplace_back("height", number(style.height.value));
+            if (style.width.unit == CSSLength::Unit::Percent) out.emplace_back("width", number(style.width.value) + "%");
+            if (style.height.unit == CSSLength::Unit::Percent) out.emplace_back("height", number(style.height.value) + "%");
+        }
+        return out;
+    }
+
+    /// A <text>: a group with its attributes and a path for each run of glyphs
+    void writeText(const DOMElement* text, const CSSComputedStyle& style, const Paint* inherited, bool reusable) {
+        if (isHidden(style, false)) return;
+        Paint own = paintOf(style, reusable);
+        refer(own.fill);
+        refer(own.stroke);
+        own.fillRule = "nonzero";
+        std::string css = difference(own, inherited);
+        if (style.opacity < 0.9995f) declare(css, "opacity", number(style.opacity < 0 ? 0 : style.opacity));
+        out += "<g";
+        auto attribute = [this](const char* name, const std::string& value) {
+            if (value.empty()) return;
+            out += ' ';
+            out += name;
+            out += "=\"";
+            escape(value, true, out);
+            out += '"';
+        };
+        attribute("id", text->getAttribute("id"));
+        std::string transform = text->getAttribute("transform");
+        for (const auto& [name, value] : overriding(text, "text", style)) if (name == "transform") transform = value;
+        attribute("transform", transform);
+        attribute("style", css);
+        out += '>';
+        for (const SvgGeometry::TextRun& run : SvgGeometry::layoutText(text, styles(), viewportAround(text))) {
+            if (run.path.empty()) continue;
+            const CSSComputedStyle* runStyle = run.element == text ? &style : engine->getComputedStyle(const_cast<DOMElement*>(run.element));
+            if (!runStyle || isHidden(*runStyle, true)) continue;
+            Paint paint = paintOf(*runStyle, reusable);
+            paint.fillRule = "nonzero";
+            if (run.element != text) {
+                refer(paint.fill);
+                refer(paint.stroke);
+            }
+            out += "<path";
+            attribute("transform", "translate(" + number(static_cast<float>(run.x)) + " " + number(static_cast<float>(run.y)) + ")");
+            attribute("style", difference(paint, &own));
+            out += " d=\"" + run.path + "\"/>";
+        }
+        out += "</g>";
+    }
+
     /// `reusable`: the content is instantiated by <use> (see the file comment)
     void write(const DOMElement* element, const Paint* inherited, bool isRoot, bool reusable, int depth) {
         const std::string& name = element->tagName();
@@ -256,13 +411,28 @@ struct Writer {
         // Nothing of these is painted (their content can hold markup that is not SVG)
         if (tag == "script" || tag == "title" || tag == "desc" || tag == "metadata" || tag == "foreignobject") return;
         if (tag == "symbol" || tag == "defs") reusable = true;
+        if (tag == "text" && engine) {
+            if (const CSSComputedStyle* style = engine->getComputedStyle(const_cast<DOMElement*>(element)))
+                writeText(element, *style, inherited, reusable);
+            return;
+        }
 
         const CSSComputedStyle* style =
             engine && carriesPaint(tag, isRoot) ? engine->getComputedStyle(const_cast<DOMElement*>(element)) : nullptr;
         Paint own;
         std::string css;
+        std::vector<std::pair<std::string, std::string>> replaced;   // attributes CSS stands above
         if (style) {
             own = paintOf(*style, reusable);
+            if (!isRoot) replaced = overriding(element, tag, *style);
+            const std::string pathLength = element->hasAttribute("pathLength") ? element->getAttribute("pathLength")
+                                                                              : element->getAttribute("pathlength");
+            if (isShape(tag) && !pathLength.empty() && !own.dasharray.empty() && own.dasharray != "none") {
+                std::vector<SvgGeometry::Segment> outline;
+                const double given = std::strtod(pathLength.c_str(), nullptr);
+                if (given > 0 && SvgGeometry::outlineOf(element, style, viewportAround(element), outline))
+                    scaleDashes(own, SvgGeometry::totalLength(outline) / given);
+            }
             Paint base;
             if (isRoot) {
                 // (the root's color is what the rasterizer starts with)
@@ -290,6 +460,9 @@ struct Writer {
                 continue;
             }
             if (style && isPaintingAttribute(attr.first)) continue;
+            bool above = false;
+            for (const auto& r : replaced) above = above || r.first == attr.first;
+            if (above) continue;
             if (attr.first == "href" || attr.first == "xlink:href") refer(attr.second);
             else if (!style && (attr.first == "fill" || attr.first == "stroke")) refer(attr.second);
             out += ' ';
@@ -298,6 +471,15 @@ struct Writer {
             escape(attr.second, true, out);
             out += '"';
         }
+        for (const auto& r : replaced) {
+            if (r.second.empty()) continue;
+            out += ' ';
+            out += r.first;
+            out += "=\"";
+            escape(r.second, true, out);
+            out += '"';
+        }
+        if (style && !inlineStyle.empty()) inlineStyle = withoutTransforms(inlineStyle);
         if (!inlineStyle.empty() || !css.empty()) {
             // The computed values go last: they are the cascade's answer,
             // also for what the style attribute itself declares

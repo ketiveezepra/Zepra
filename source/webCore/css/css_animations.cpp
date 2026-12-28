@@ -7,11 +7,14 @@
 
 #include "css/css_animations.hpp"
 
+#include "browser/box_shadow.h"
 #include "browser/box_transform.h"
 #include "browser/dom.hpp"
 #include "css/computed_style_values.hpp"
 #include "css/css_engine.hpp"
 #include "css/css_rule.hpp"
+#include "css/css_style_declaration.hpp"
+#include "css/custom_properties.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -414,6 +417,12 @@ std::string interpolateCssValue(const std::string& property, const std::string& 
                       (int)channel(ca.b, cb.b), number(alpha).c_str());
         return buf;
     }
+    if (property == "box-shadow") {
+        std::vector<ZepraBrowser::BoxShadow> mixed;
+        if (ZepraBrowser::mixBoxShadows(ZepraBrowser::parseBoxShadow(a, 0), ZepraBrowser::parseBoxShadow(b, 0), t, mixed))
+            return ZepraBrowser::boxShadowText(mixed);
+        return t < 0.5 ? from : to;
+    }
     // visibility: visible for the whole of the way when either end is
     // (CSS Transitions 1 §7.1 "visibility")
     if (property == "visibility" && (lower(a) == "visible" || lower(b) == "visible")) {
@@ -544,7 +553,7 @@ bool transitionable(const std::string& name, const std::string& a, const std::st
         name == "float" || name == "overflow-x" || name == "overflow-y" || name == "box-sizing" ||
         name.rfind("--", 0) == 0 || name.find("style") != std::string::npos)
         return false;
-    if (isColorProperty(name) || name == "transform") return true;
+    if (isColorProperty(name) || name == "transform" || name == "box-shadow") return true;
     return !shapeOf(a).numbers.empty() && !shapeOf(b).numbers.empty();
 }
 
@@ -579,8 +588,21 @@ bool CSSAnimationController::nextEvent(CSSAnimationEvent& event) {
     return true;
 }
 
+// A box-shadow with its colours and lengths resolved on the element whose
+// computed values are `base`; empty when it is not a list of shadows
+static std::string computedShadow(const std::string& value, const std::map<std::string, std::string>& base) {
+    auto color = base.find("color"), size = base.find("font-size");
+    CSSColor own;
+    if (color != base.end()) CSSColor::tryParse(color->second, own);
+    const float fontSize = size != base.end() ? std::strtof(size->second.c_str(), nullptr) : 16.0f;
+    const uint32_t current = ((uint32_t)own.r << 16) | ((uint32_t)own.g << 8) | own.b;
+    const auto shadows = ZepraBrowser::parseBoxShadow(value, current, fontSize);
+    return shadows.empty() ? std::string() : ZepraBrowser::boxShadowText(shadows);
+}
+
 std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesFor(
-    const std::string& name, const std::map<std::string, std::string>& base, StyleResolver& resolver) const {
+    const std::string& name, const std::map<std::string, std::string>& base, const CustomPropertyMap* variables,
+    StyleResolver& resolver) const {
     std::vector<Keyframe> frames;
     const CSSKeyframesRule* rule = resolver.keyframesRule(name);
     CSSRuleList* list = rule ? rule->cssRules() : nullptr;
@@ -602,7 +624,22 @@ std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesF
                     it->easing = decl.getPropertyValue(prop);
                     continue;
                 }
-                it->values[prop] = decl.getPropertyValue(prop);
+                std::string value = decl.getPropertyValue(prop);
+                // var() is of the element's custom properties; a value it
+                // leaves invalid is no value (CSS Variables 1 §3)
+                if (containsVarFunction(value)) {
+                    static const CustomPropertyMap kNone;
+                    std::string substituted;
+                    if (!substituteVarFunctions(value, variables ? *variables : kNone, substituted)) continue;
+                    value = std::move(substituted);
+                }
+                // Shadows interpolate as computed: colours (currentcolor is
+                // the element's) and lengths (em) resolved
+                if (prop == "box-shadow") {
+                    const std::string resolved = computedShadow(value, base);
+                    if (!resolved.empty()) value = resolved;
+                }
+                it->values[prop] = value;
                 properties.insert(prop);
             }
         }
@@ -669,7 +706,7 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
             if (paused && !a.paused) a.pausedAtMs = nowMs;
             if (!paused && a.paused) a.startMs += nowMs - a.pausedAtMs;  // resumes where it stopped
             a.paused = paused;
-            a.keyframes = keyframesFor(name, base, resolver);
+            a.keyframes = keyframesFor(name, base, baseStyle.customProperties.get(), resolver);
             next.push_back(std::move(a));
         }
         // An animation that is no longer named, before its end: animationcancel
@@ -694,7 +731,7 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
     auto tDurations = commaList(style.transitionDuration), tDelays = commaList(style.transitionDelay);
     auto tEasings = commaList(style.transitionTimingFunction);
     for (size_t i = 0; i < properties.size(); i++) {
-        std::string p = lower(properties[i]);
+        std::string p = standardPropertyName(lower(properties[i]));
         if (p == "all") {
             for (const auto& [name, value] : base) {
                 watched.insert(name);
@@ -861,19 +898,29 @@ void CSSAnimationController::sample(DOMElement* element, ElementState& state, do
         bool applies = phase == 1 || (phase == 0 && (a.fill == "backwards" || a.fill == "both")) ||
                        (phase == 2 && (a.fill == "forwards" || a.fill == "both"));
         if (!applies || a.keyframes.empty()) continue;
-        // The keyframes around the progress, eased between them by the
-        // first one's timing function (§3.9.1)
-        size_t k = 0;
-        while (k + 2 < a.keyframes.size() && a.keyframes[k + 1].offset <= directed) k++;
-        const Keyframe& from = a.keyframes[k];
-        const Keyframe& to = a.keyframes[std::min(k + 1, a.keyframes.size() - 1)];
-        double span = to.offset - from.offset;
-        double local01 = span > 0 ? (directed - from.offset) / span : 1.0;
-        double eased = cssEasing(from.easing.empty() ? a.easing : from.easing, local01, !forward);
-        for (const auto& [prop, fromValue] : from.values) {
-            auto toValue = to.values.find(prop);
-            values[prop] = toValue == to.values.end() ? fromValue
-                                                      : interpolateCssValue(prop, fromValue, toValue->second, eased);
+        // Each property goes between the keyframes around the progress that
+        // name it, eased by the first one's timing function (§3.9.1); the
+        // first and the last keyframe have a value for every property
+        for (const auto& first : a.keyframes.front().values) {
+            const std::string& prop = first.first;
+            const Keyframe* from = &a.keyframes.front();
+            const Keyframe* to = nullptr;
+            for (size_t k = 1; k < a.keyframes.size(); k++) {
+                const Keyframe& frame = a.keyframes[k];
+                if (!frame.values.count(prop)) continue;
+                to = &frame;
+                if (frame.offset > directed || k + 1 == a.keyframes.size()) break;
+                from = &frame;
+            }
+            const std::string& fromValue = from->values.at(prop);
+            if (!to || to == from) {
+                values[prop] = fromValue;
+                continue;
+            }
+            const double span = to->offset - from->offset;
+            const double local01 = span > 0 ? (directed - from->offset) / span : 1.0;
+            const double eased = cssEasing(from->easing.empty() ? a.easing : from->easing, local01, !forward);
+            values[prop] = interpolateCssValue(prop, fromValue, to->values.at(prop), eased);
         }
     }
     // Transitions over animations (CSS Cascade 5 §6.2)

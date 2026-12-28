@@ -24,6 +24,10 @@
 #include <mutex>
 #include <thread>
 
+// Viewport size the layout engine reads (zepra_browser.cpp defines these)
+int g_width = 1280;
+int g_height = 800;
+
 using namespace Zepra::WebCore;
 using ZepraBrowser::FetchPool;
 using ZepraBrowser::PageStyleSheets;

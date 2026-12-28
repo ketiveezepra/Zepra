@@ -17,7 +17,7 @@
  * changes the URL and history.state and fires popstate (HTML 7.4.6.4, "update
  * document for history step application"), then hashchange when the fragment
  * changed. A step that leaves the document is the browser's and is not made
- * here. States are kept as the values given, not as structured clones.
+ * here. States are structured clones of the values given.
  */
 
 #include "scripting/script_context.hpp"
@@ -25,6 +25,7 @@
 #include "scripting/page_url.hpp"
 
 #include "runtime/execution/js_error.hpp"
+#include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
@@ -49,10 +50,13 @@ void defineAccessor(Object* target, const std::string& name, NativeFn getter, Na
     target->defineProperty(name, desc);
 }
 
-void defineMethod(Object* target, const std::string& name, size_t arity, NativeFn fn) {
+// location's members are unforgeable; history's may be replaced (routers and
+// analytics wrap pushState)
+void defineMethod(Object* target, const std::string& name, size_t arity, NativeFn fn, bool replaceable = false) {
     PropertyDescriptor desc;
     desc.value = Value::object(createNativeFunction(name, std::move(fn), arity));
     desc.attributes = PropertyAttribute::Enumerable;
+    if (replaceable) desc.attributes = desc.attributes | PropertyAttribute::Writable | PropertyAttribute::Configurable;
     target->defineProperty(name, desc);
 }
 
@@ -155,7 +159,8 @@ bool ScriptContext::traverseHistory(int delta) {
         runTask([this, state] { domBindings_->fireEvent(nullptr, "popstate", false, false, {{"state", state}}); },
                 "popstate listener");
         if (!domBindings_) return;
-        if (PageUrl::parse(oldUrl).hash() != PageUrl::parse(newUrl).hash()) {
+        const PageUrl before = PageUrl::parse(oldUrl), after = PageUrl::parse(newUrl);
+        if (before.hash() != after.hash() && before.withoutFragment() == after.withoutFragment()) {
             runTask([this, oldUrl, newUrl] {
                 domBindings_->fireEvent(nullptr, "hashchange", false, false,
                                         {{"oldURL", str(oldUrl)}, {"newURL", str(newUrl)}});
@@ -269,10 +274,28 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
     defineAccessor(history, "length", [this](Context*, const std::vector<Value>&) -> Value {
         return Value::number(historyLength_);
     }, nullptr);
-    defineAccessor(history, "scrollRestoration", [](Context*, const std::vector<Value>&) -> Value {
-        return str("auto");
-    }, [](Context*, const std::vector<Value>&) -> Value { return Value::undefined(); });
-    auto changeState = [this, history](const std::vector<Value>& args, bool push) {
+    // Kept for the page to read back (routers save, set and restore it): a
+    // step within the document never scrolls here, as with "manual"
+    auto scrollRestoration = std::make_shared<std::string>("auto");
+    defineAccessor(history, "scrollRestoration", [scrollRestoration](Context*, const std::vector<Value>&) -> Value {
+        return str(*scrollRestoration);
+    }, [scrollRestoration](Context*, const std::vector<Value>& args) -> Value {
+        const std::string value = argText(args, 0);
+        if (value == "auto" || value == "manual") *scrollRestoration = value;
+        return Value::undefined();
+    });
+    auto changeState = [this](const std::vector<Value>& args, bool push) {
+        // The state is a structured clone (HTML 7.4.4 step 5): changing the
+        // object later changes no entry, and a function in it throws
+        Value state = args.empty() ? Value::null() : args[0];
+        if (state.isObject()) {
+            Value clone = vm_->getGlobal("structuredClone");
+            if (clone.isObject() && clone.asObject()->isFunction()) {
+                state = vm_->call(static_cast<Function*>(clone.asObject()), Value::undefined(), {state});
+            }
+        }
+        // Held while the URL's resolution runs the page's toString()
+        GCRoot<Object> rootedState(state.isObject() ? state.asObject() : nullptr);
         if (args.size() >= 3 && !args[2].isUndefined() && !args[2].isNull()) {
             const std::string text = args[2].toString();
             PageUrl current = PageUrl::parse(pageUrl_);
@@ -291,27 +314,26 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
                 if (navigationHandler_) navigationHandler_({target.href(), NavigationKind::SameDocument});
             }
         }
-        (void)history;
-        commitHistoryEntry(pageUrl_, args.empty() ? Value::null() : args[0], push);
+        commitHistoryEntry(pageUrl_, state, push);
     };
     defineMethod(history, "pushState", 2, [changeState](Context*, const std::vector<Value>& args) -> Value {
         changeState(args, true);
         return Value::undefined();
-    });
+    }, true);
     defineMethod(history, "replaceState", 2, [changeState](Context*, const std::vector<Value>& args) -> Value {
         changeState(args, false);
         return Value::undefined();
-    });
+    }, true);
     // Moving through the entries of this document (pushState, fragments).
     // A step that leaves the document is the browser's (not wired yet).
     defineMethod(history, "back", 0, [this](Context*, const std::vector<Value>&) -> Value {
         traverseHistory(-1);
         return Value::undefined();
-    });
+    }, true);
     defineMethod(history, "forward", 0, [this](Context*, const std::vector<Value>&) -> Value {
         traverseHistory(1);
         return Value::undefined();
-    });
+    }, true);
     defineMethod(history, "go", 1, [this](Context*, const std::vector<Value>& args) -> Value {
         const double steps = args.empty() || args[0].isUndefined() ? 0 : args[0].toNumber();
         if (steps != steps || steps == 0) {
@@ -320,7 +342,7 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
             traverseHistory((int)steps);
         }
         return Value::undefined();
-    });
+    }, true);
     windowObj->set("history", Value::object(history));
 }
 

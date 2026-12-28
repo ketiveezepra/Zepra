@@ -11,6 +11,7 @@
 #include "css/css_engine.hpp"
 #include "html/html_parser.hpp"
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <functional>
 #include <unordered_map>
@@ -139,6 +140,13 @@ DOMNode* DOMNode::nextSibling() const {
 static uint64_t s_domMutationVersion = 0;
 uint64_t domMutationVersion() { return s_domMutationVersion; }
 void noteDomMutation() { ++s_domMutationVersion; }
+
+// The ids and names given so far, by hash: it only ever fills up
+static std::bitset<1 << 16> s_elementNames;
+static size_t elementNameSlot(const std::string& text) {
+    return std::hash<std::string>{}(text) % s_elementNames.size();
+}
+bool mayNameAnElement(const std::string& text) { return s_elementNames.test(elementNameSlot(text)); }
 
 namespace {
 struct PaintOnlyChanges {
@@ -417,6 +425,7 @@ std::string DOMElement::getAttribute(const std::string& name) const {
 }
 
 void DOMElement::setAttribute(const std::string& name, const std::string& value) {
+    if (name == "id" || name == "name") s_elementNames.set(elementNameSlot(value));
     DOMMutationSink* sink = sinkOf(this);
     if (!sink && name != "class" && name != "id") {
         attributes_[name] = value;
@@ -467,8 +476,9 @@ std::string escapeHtml(const std::string& text, bool attribute) {
         switch (c) {
             case '&': out += "&amp;"; break;
             case '"': out += attribute ? "&quot;" : "\""; break;
-            case '<': out += attribute ? "<" : "&lt;"; break;
-            case '>': out += attribute ? ">" : "&gt;"; break;
+            // In attributes too (HTML §13.3, since 2025)
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
             default: out += c;
         }
     }

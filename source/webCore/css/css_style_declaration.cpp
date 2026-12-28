@@ -9,6 +9,7 @@
 #include <sstream>
 #include <algorithm>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace Zepra::WebCore {
@@ -32,6 +33,28 @@ bool isCustomName(const std::string& name) {
 }
 
 }  // namespace
+
+const std::string& standardPropertyName(const std::string& name) {
+    if (name.compare(0, 8, "-webkit-") != 0) return name;
+    static const auto* aliases = [] {
+        auto* map = new std::unordered_map<std::string, std::string>();
+        for (const char* standard :
+             {"align-content", "align-items", "align-self", "animation", "animation-delay", "animation-direction",
+              "animation-duration", "animation-fill-mode", "animation-iteration-count", "animation-name",
+              "animation-play-state", "animation-timing-function", "backface-visibility", "background-origin",
+              "background-size", "border-bottom-left-radius", "border-bottom-right-radius", "border-radius",
+              "border-top-left-radius", "border-top-right-radius", "box-shadow", "box-sizing", "clip-path", "filter",
+              "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap",
+              "justify-content", "order", "perspective", "perspective-origin", "transform", "transform-origin",
+              "transform-style", "transition", "transition-delay", "transition-duration", "transition-property",
+              "transition-timing-function"}) {
+            map->emplace(std::string("-webkit-") + standard, standard);
+        }
+        return map;
+    }();
+    auto it = aliases->find(name);
+    return it == aliases->end() ? name : it->second;
+}
 
 CSSStyleDeclaration::Declaration::Declaration(const std::string& normalizedName, std::string v, bool imp)
     : value(std::move(v)), important(imp) {
@@ -150,7 +173,7 @@ std::string CSSStyleDeclaration::normalizeProperty(const std::string& property) 
             result += c;
         }
     }
-    return result;
+    return standardPropertyName(result);
 }
 
 } // namespace Zepra::WebCore

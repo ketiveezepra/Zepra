@@ -20,6 +20,7 @@
 #pragma once
 
 #include "browser/dom.hpp"
+#include "browser/svg_geometry.hpp"
 #include "scripting/page_geometry.hpp"
 #include "dom/form_controls.hpp"
 #include "heap/heap.hpp"
@@ -38,6 +39,7 @@ class CanvasRegistry;
 class CustomElements;
 class MutationObservers;
 class CSSComputedStyle;
+struct ImagePixels;
 class NodeWrapper;
 class WrapperTable;
 class EventObject;
@@ -73,9 +75,17 @@ public:
     /// through imageLoaded(), on the main thread, as a task
     using ImageLoader = std::function<void(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url)>;
     void setImageLoader(ImageLoader loader) { imageLoader_ = std::move(loader); }
+    /// Remembers the prototypes of DOMMatrix and DOMPoint (geometry_interfaces.cpp
+    /// has just made them): a page may replace the globals
+    void keepGeometryInterfaces();
     /// The image of load `request` arrived (ok, with its natural size) or
     /// failed; an older load of the same element is ignored
-    void imageLoaded(Zepra::Runtime::Object* wrapper, uint64_t request, bool ok, int width, int height);
+    /// `file` is the image file, kept for imagePixels()
+    void imageLoaded(Zepra::Runtime::Object* wrapper, uint64_t request, bool ok, int width, int height,
+                     const std::string& file = {});
+    /// The image a script loaded into an <img>, decoded when it is first asked for: null when
+    /// there is none (yet). False when `wrapper` is no <img>
+    bool imagePixels(Zepra::Runtime::Object* wrapper, std::shared_ptr<const ImagePixels>& out);
     using ErrorReporter = std::function<void(const std::string& message)>;
     /// Compiles `source` (a function expression) to a function value
     using FunctionCompiler = std::function<bool(const std::string& source, Zepra::Runtime::Value& out)>;
@@ -98,7 +108,9 @@ public:
 
     /// Puts `document` on the global object and window
     void installDocument(DOMDocument* document);
-    void setCanvases(CanvasRegistry* canvases) { canvases_ = canvases; }
+    void setCanvases(CanvasRegistry* canvases);
+    /// Keeps a cell alive as long as the wrapper of a node lives (a canvas's context)
+    static void keepWithNode(Zepra::Runtime::Object* wrapper, const Zepra::Runtime::GCCell* cell);
     void setFunctionCompiler(FunctionCompiler compiler) { compileFunction_ = std::move(compiler); }
     /// Where getBoundingClientRect, offset*, client*, scroll* and the
     /// window's size and scroll position come from (the browser's layout).
@@ -282,6 +294,13 @@ private:
     DOMElement* pointer_ = nullptr;
     FunctionCompiler compileFunction_;
     DOMDocument* document_ = nullptr;
+    /// Named access on the Window object (HTML 7.2.2.3): the page's elements
+    /// by id, and embed, form, img and object elements by name too
+    bool namedGlobal(const std::string& name, Zepra::Runtime::Value& out);
+    /// The index behind it, as of a DOM version (never dereferenced later)
+    std::unordered_map<std::string, std::vector<DOMElement*>> namedElements_;
+    const DOMDocument* namedElementsOf_ = nullptr;
+    uint64_t namedElementsVersion_ = 0;
     /// Popovers with a queued toggle event, and the oldState it reports
     /// (HTML "popover toggle task tracker": later changes coalesce into it)
     std::unordered_map<DOMElement*, std::string> pendingPopoverToggles_;
@@ -321,11 +340,16 @@ private:
     Zepra::Runtime::Object* dragEventProto_ = nullptr;
     Zepra::Runtime::Object* pointerEventProto_ = nullptr;
     Zepra::Runtime::Object* wheelEventProto_ = nullptr;
+    Zepra::Runtime::Object* touchEventProto_ = nullptr;
+    bool mouseMoved_ = false;                    // for movementX/movementY
+    double lastMouseX_ = 0, lastMouseY_ = 0;     // where the last mousemove was
     /// A canceled pointerdown keeps the mouse events of that press from
     /// being fired, until the button comes up (Pointer Events 3 §11.3)
     bool compatMouseSuppressed_ = false;
     Zepra::Runtime::Object* styleDeclarationProto_ = nullptr;   // CSSStyleDeclaration
     Zepra::Runtime::Object* domRectProto_ = nullptr;
+    Zepra::Runtime::Object* matrixProto_ = nullptr;   // keepGeometryInterfaces()
+    Zepra::Runtime::Object* pointProto_ = nullptr;
     Zepra::Runtime::Object* keyboardEventProto_ = nullptr;
     Zepra::Runtime::Object* inputEventProto_ = nullptr;
     Zepra::Runtime::Object* focusEventProto_ = nullptr;
@@ -384,6 +408,15 @@ private:
     // Layout geometry
     static constexpr double kDefaultViewportWidth = 1280, kDefaultViewportHeight = 720;
     ElementGeometry geometryOf(const DOMElement* element, bool withScrollSize = false);
+    /// The content box of an outermost <svg> in its own px (what its viewBox
+    /// maps to) and, in `toClient`, from there to the window
+    SvgGeometry::Box svgContentBox(const DOMElement* svg, ZepraBrowser::Affine* toClient) const;
+    SvgGeometry::StyleLookup svgStyles() const;
+    /// A shape's outline in its user units; empty for other elements
+    std::vector<SvgGeometry::Segment> svgOutline(const DOMElement& element) const;
+    /// A DOMMatrix, a DOMPoint (geometry_interfaces.cpp makes the classes)
+    Zepra::Runtime::Value matrixObject(const ZepraBrowser::Affine& matrix);
+    Zepra::Runtime::Value pointObject(double x, double y);
     bool isScrollingElement(const DOMElement* element) const;
     Zepra::Runtime::Value rectObject(const GeometryRect& rect);
     DOMElement* offsetParentOf(DOMElement* element);
@@ -413,6 +446,14 @@ private:
     void setText(DOMNode* node, const std::string& text);
     Zepra::Runtime::Value nodeList(const std::vector<DOMNode*>& nodes);
     Zepra::Runtime::Value elementList(const std::vector<DOMElement*>& elements);
+    /// The controls of `form` with this id or name: one of them, a list of
+    /// several (radio buttons), false for none
+    bool namedControl(DOMElement* form, const std::string& name, Zepra::Runtime::Value& out);
+    /// What a name shared by `found` (not empty) stands for: the control
+    /// itself, or the list of several with the checked button's `value`
+    Zepra::Runtime::Value controlsValue(const std::vector<DOMElement*>& found);
+    /// elementList() whose elements are also there by id and by name
+    Zepra::Runtime::Value namedElementList(const std::vector<DOMElement*>& elements);
     [[noreturn]] void throwDOMException(const std::string& name, const std::string& message);
 
     // Events

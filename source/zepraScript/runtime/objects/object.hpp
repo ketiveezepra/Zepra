@@ -246,6 +246,12 @@ public:
         (void)out; (void)enumerableOnly;
         return false;
     }
+    /// The host's named properties (form.email): asked when neither the
+    /// object nor its prototype chain has `name`
+    virtual bool namedProperty(const std::string& name, Value& out) const {
+        (void)name; (void)out;
+        return false;
+    }
     /// The own string keys an ordinary object has (what keys() and
     /// getOwnPropertyNames() return without exoticOwnKeys)
     std::vector<std::string> ordinaryOwnKeys(bool enumerableOnly) const;

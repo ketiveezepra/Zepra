@@ -7,9 +7,11 @@
  *
  * A transform does not change layout. paintBox draws the box and everything
  * inside it through the matrix; hit testing and script geometry map points
- * and rectangles through it. 3D functions are flattened to the plane (no
- * perspective): z translations are dropped and rotations about the x and y
- * axes become the scale their projection has.
+ * and rectangles through it. 3D functions are multiplied as 4x4 matrices and
+ * the product is flattened to the plane: a rotation about the x or y axis
+ * becomes the scale its projection has, and under a perspective() function
+ * the box takes the size and slant the projection has at its centre (the
+ * painter draws parallelograms, not the trapezoids of a true perspective).
  */
 
 #pragma once
@@ -40,6 +42,21 @@ struct Affine {
     void mapRect(float& x, float& y, float& w, float& h) const;
 };
 
+/// The 4x4 matrix of a transform, column by column as matrix3d() lists it
+struct Matrix4 {
+    double m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+
+    /// this applied after `inner`
+    Matrix4 operator*(const Matrix4& inner) const;
+    /// Nothing leaves the plane: matrix(a, b, c, d, e, f) says it all
+    bool is2D() const;
+    /// Its projection on the plane, exact at the point (x, y)
+    Affine flatten(float x = 0, float y = 0) const;
+    /// The viewer sees the back of a box drawn through it
+    /// (backface-visibility, CSS Transforms 2 §6)
+    bool showsBack() const;
+};
+
 /// The viewport vw, vh, vmin and vmax in transforms are of (the layout
 /// viewport: setLayoutViewport passes it on)
 void setTransformViewport(float width, float height);
@@ -59,6 +76,8 @@ bool parseTransformLength(const std::string& token, float fontSize, TransformLen
 /// border box (width, height). False when the list is not valid: an invalid
 /// transform is no transform.
 bool parseTransformList(const std::string& css, float width, float height, float fontSize, Affine& out);
+/// The same in 3D
+bool parseTransformList(const std::string& css, float width, float height, float fontSize, Matrix4& out);
 
 /// The transform functions the translate, rotate and scale properties stand
 /// for, in the order they apply ("translate(..) rotate(..) scale(..)"), to
@@ -68,7 +87,7 @@ std::string individualTransformFunctions(const std::string& translate, const std
 
 /// The resolved value of `transform` (getComputedStyle): "none", or
 /// matrix(a, b, c, d, e, f) of the list with percentages of a width x height
-/// box. An invalid list resolves to "none".
+/// box, or matrix3d() when it leaves the plane. An invalid list resolves to "none".
 std::string resolvedTransformValue(const std::string& css, float width, float height, float fontSize);
 
 /// The transform-origin point inside a width x height box ("" is 50% 50%)

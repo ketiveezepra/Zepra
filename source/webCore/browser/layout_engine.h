@@ -254,6 +254,11 @@ struct LayoutBox {
     // geometry apply them (box_transform.h); layout does not.
     std::string transform;
     std::string transformOrigin;
+    // transform-style: preserve-3d and backface-visibility: hidden (CSS
+    // Transforms 2 §5, §6): a box turned away from the viewer, with the
+    // preserve-3d boxes around it, is neither painted nor hit
+    bool preserve3d = false;
+    bool backfaceHidden = false;
     // backdrop-filter: blur(N) (Filter Effects 2 §3): what is painted under
     // the box shows through its background blurred by N px (0: none)
     float backdropBlur = 0;
@@ -351,6 +356,7 @@ struct LayoutBox {
     int justifyContent = 0; // 0=start, 1=end, 2=center, 3=space-between, 4=space-around, 5=space-evenly
     int alignItems = 0;     // 0=stretch, 1=start, 2=end, 3=center, 4=baseline
     int alignContent = 0;   // 0=stretch, 1=start, 2=end, 3=center, 4=space-between, 5=space-around
+                            // (a block container: 2 and 3 only; a button's content is 3)
     bool flexWrap = false;
     bool wrapReverse = false;
     float gap = 0;

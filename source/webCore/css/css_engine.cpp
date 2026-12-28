@@ -931,6 +931,15 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
     if (!document || (!shadowRootsExist() && !resolver_.hasShadowStyleSheets())) return;
     std::vector<std::pair<const DOMShadowRoot*, std::vector<std::shared_ptr<CSSStyleSheet>>>> scopes;
     std::unordered_set<std::string> used;
+    auto addSheet = [&](const std::string& css, std::vector<std::shared_ptr<CSSStyleSheet>>& sheets) {
+        auto& sheet = shadowSheetCache_[css];
+        if (!sheet) {
+            noteStyleAttributeSelectors(css);
+            sheet = parser_.parse(css);
+        }
+        if (sheet) sheets.push_back(sheet);
+        used.insert(css);
+    };
     // The <style> elements of one shadow tree, in tree order (not those of
     // shadow trees nested in it, nor of template contents)
     std::function<void(const DOMNode*, std::vector<std::shared_ptr<CSSStyleSheet>>&)> collectStyles =
@@ -939,14 +948,7 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
                 if (child->nodeType() != NodeType::Element) continue;
                 auto* el = static_cast<const DOMElement*>(child.get());
                 if (el->tagName() == "style") {
-                    std::string css = el->textContent();
-                    auto& sheet = shadowSheetCache_[css];
-                    if (!sheet) {
-                        noteStyleAttributeSelectors(css);
-                        sheet = parser_.parse(css);
-                    }
-                    if (sheet) sheets.push_back(sheet);
-                    used.insert(css);
+                    addSheet(el->textContent(), sheets);
                     continue;
                 }
                 collectStyles(el, sheets);
@@ -959,6 +961,7 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
             if (const DOMShadowRoot* shadow = el->shadowRoot()) {
                 std::vector<std::shared_ptr<CSSStyleSheet>> sheets;
                 collectStyles(shadow, sheets);
+                for (const std::string& css : shadow->adoptedStyles()) addSheet(css, sheets);
                 if (!sheets.empty()) scopes.push_back({shadow, std::move(sheets)});
                 findTrees(shadow);
             }

@@ -408,7 +408,8 @@ std::string presentationalHintStyle(const DOMElement* el) {
     // color, which currentColor resolves to
     static const char* const kSvgPainting[] = {
         "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
-        "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule", "color"};
+        "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule", "color",
+        "text-anchor", "dominant-baseline", "font-family", "font-size", "font-style", "font-weight", "letter-spacing", "word-spacing"};
     bool svgChecked = false, svg = false;
     for (const char* name : kSvgPainting) {
         if (!readAttr(el, name, v)) continue;
@@ -418,7 +419,11 @@ std::string presentationalHintStyle(const DOMElement* el) {
                   tag.rfind("animate", 0) != 0 && inSvg(el);
         }
         if (!svg) break;
-        const std::string value = trim(v);
+        std::string value = trim(v);
+        // (a size without a unit is in user units there)
+        const std::string property = name;
+        if ((property == "font-size" || property == "letter-spacing" || property == "word-spacing") && !value.empty() &&
+            value.find_first_not_of("+-.0123456789") == std::string::npos) value += "px";
         if (value.find_first_of(";{}!") == std::string::npos) w.add(name, value);
     }
     return w.str();

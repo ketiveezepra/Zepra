@@ -1994,6 +1994,13 @@ static void applyPaintOnlyChanges() {
     if (Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) return;
     std::unordered_map<const DOMElement*, const CSSComputedStyle*> styles;
     for (DOMElement* element : changed) styles.emplace(element, nullptr);
+    // What is inside an <svg> is in the picture its box paints: drawn again
+    std::unordered_set<const DOMElement*> newPictures;
+    for (DOMElement* element : changed) {
+        const DOMElement* svg = Zepra::WebCore::SvgGeometry::viewportElement(element);
+        while (const DOMElement* outer = svg ? Zepra::WebCore::SvgGeometry::viewportElement(svg) : nullptr) svg = outer;
+        if (svg) newPictures.insert(svg);
+    }
     // Elements whose background-color changed
     std::unordered_set<const DOMElement*> newBackground;
     bool restyle = false;
@@ -2017,6 +2024,10 @@ static void applyPaintOnlyChanges() {
         stack.pop_back();
         for (auto& child : box->children) stack.push_back(&child);
         if (!box->domElement || box->anonymous || box->type == LayoutType::Text) continue;
+        if (!box->svgData.empty() && newPictures.count(box->domElement)) {
+            box->svgData = Zepra::WebCore::SvgInline::serialize(box->domElement, g_cssEngine.get());
+            box->svgKey.clear();
+        }
         auto it = styles.find(box->domElement);
         if (it == styles.end()) continue;
         if (!it->second) it->second = g_cssEngine->getComputedStyle(box->domElement);
@@ -2578,7 +2589,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         [pageCss, styledVersion = g_layoutDomVersion](DOMElement* element) mutable -> const CSSComputedStyle* {
             uint64_t version = Zepra::WebCore::domMutationVersion();
             if (version != g_layoutDomVersion && version != styledVersion) {
-                if (pageCss == g_cssEngine.get()) syncPageStyleSheets();
+                if (pageCss == g_cssEngine.get()) {
+                    syncPageStyleSheets();
+                    pageCss->syncShadowStyles(g_document.get());
+                }
                 pageCss->computeStyles();
                 styledVersion = version;
             }
@@ -2589,7 +2603,10 @@ static void commitPageLoad(int tabId, PageLoad& load) {
             -> const CSSComputedStyle* {
             uint64_t version = Zepra::WebCore::domMutationVersion();
             if (version != g_layoutDomVersion && version != styledVersion) {
-                if (pageCss == g_cssEngine.get()) syncPageStyleSheets();
+                if (pageCss == g_cssEngine.get()) {
+                    syncPageStyleSheets();
+                    pageCss->syncShadowStyles(g_document.get());
+                }
                 pageCss->computeStyles();
                 styledVersion = version;
             }
@@ -2951,6 +2968,9 @@ static int usedBorderStyle(const CSSComputedStyle& style) {
 // The box's transform (CSS Transforms 1/2): translate, rotate and scale
 // first, then the transform list; paint and hit testing apply it
 static void setTransform(LayoutBox* box, const CSSComputedStyle& style) {
+    // (each is as declared: the keywords are checked by the resolver)
+    box->preserve3d = style.effects && style.effects->transformStyle == "preserve-3d";
+    box->backfaceHidden = style.effects && style.effects->backfaceVisibility == "hidden";
     std::string functions = ZepraBrowser::individualTransformFunctions(style.translate, style.rotate, style.scale);
     std::string list = style.transform;
     std::string lowered = list;
@@ -3526,6 +3546,16 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     } else if (style.display == DisplayValue::InlineBlock) {
         box->type = LayoutType::InlineBlock;
     }
+    if (box->type != LayoutType::Flex && box->type != LayoutType::Grid) {
+        // A block container aligns its content too (CSS Align 3 §5.1.1)
+        using namespace Zepra::WebCore;
+        switch (style.alignContent) {
+            case JustifyAlign::FlexEnd: case JustifyAlign::End: box->alignContent = 2; break;
+            case JustifyAlign::Center: case JustifyAlign::SpaceAround: case JustifyAlign::SpaceEvenly:
+                box->alignContent = 3; break;
+            default: break;
+        }
+    }
     box->alignChildren = style.legacyAlign;
 
     // Flex item properties — applied to ALL children of flex containers.
@@ -3571,7 +3601,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     };
     box->absoluteContainer = (!style.filter.empty() && style.filter != "none") ||
                              (!style.backdropFilter.empty() && style.backdropFilter != "none") ||
-                             (!style.perspective.empty() && style.perspective != "none") ||
+                             (!style.perspective.empty() && style.perspective != "none") || box->preserve3d ||
                              named(style.contain, {"layout", "paint", "strict", "content"}) ||
                              named(style.willChange, {"transform", "filter", "perspective"});
 }
@@ -3596,6 +3626,7 @@ static void makeInlineBox(LayoutBox* box) {
     box->marginTopAuto = box->marginBottomAuto = box->marginLeftAuto = box->marginRightAuto = false;
     box->textAlign = box->alignChildren = 0;
     box->transform.clear();
+    box->preserve3d = box->backfaceHidden = false;
     box->overflowHidden = false;
     box->overflowX = box->overflowY = ZepraBrowser::kOverflowVisible;
 }
@@ -3700,6 +3731,42 @@ static std::optional<std::string> generatedContentText(const std::string& value,
     return out;
 }
 
+// Text in an anonymous inline run of the block or inline-block that holds it
+static void addTextRun(LayoutBox* box, DOMElement* element, const std::string& text) {
+    LayoutBox* run = addChild(box);
+    *run = LayoutBox();
+    run->domElement = element;
+    run->pointerEventsNone = box->pointerEventsNone;
+    run->type = LayoutType::Inline;
+    run->text = text;
+    run->fontSize = box->fontSize;
+    run->lineHeight = box->lineHeight;
+    run->color = box->color;
+    run->colorAlpha = box->colorAlpha;
+    run->fontWeight = box->fontWeight;
+    run->fontFamily = box->fontFamily;
+    run->bold = box->bold;
+    run->italic = box->italic;
+    run->decorations = g_textDecorations;
+    run->textShadow = box->textShadow;
+    run->smallCapsLower = box->smallCapsLower;
+    run->smallCapsUpper = box->smallCapsUpper;
+    run->letterSpacing = box->letterSpacing;
+    run->noWrap = true;
+    run->preserveSpaces = box->preserveSpaces;
+    run->tabSize = box->tabSize;
+    run->textAlign = box->textAlign;
+}
+
+// What makes a box a button's (HTML 15.5.2): its content is centred in its
+// height, and an auto width fits the content even where a block would fill
+// its container
+static void applyButtonLayout(LayoutBox* box, const CSSComputedStyle& style, const LayoutBox& parent) {
+    if (box->type != LayoutType::Flex && box->type != LayoutType::Grid && !box->alignContent) box->alignContent = 3;
+    const bool fills = !box->inlineLevel && isBlockLevel(box->type) && !isBlockified(style, parent);
+    if (fills && style.width.isAuto()) box->cssWidth = {0, ZepraBrowser::LayoutLength::Unit::FitContent};
+}
+
 // A ::before or ::after box (CSS 2.1 §12.1): the element's first or last
 // child, with the pseudo-element's style. Covers what pages lean on: the
 // clearfix's empty `display: table; clear: both` box, icon-font glyphs and
@@ -3749,30 +3816,7 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
         box->decorations = g_textDecorations;
         return;
     }
-    // A block or inline-block holds its text in an anonymous inline run
-    LayoutBox* run = addChild(box);
-    *run = LayoutBox();
-    run->domElement = element;
-    run->pointerEventsNone = box->pointerEventsNone;
-    run->type = LayoutType::Inline;
-    run->text = *text;
-    run->fontSize = box->fontSize;
-    run->lineHeight = box->lineHeight;
-    run->color = box->color;
-    run->colorAlpha = box->colorAlpha;
-    run->fontWeight = box->fontWeight;
-    run->fontFamily = box->fontFamily;
-    run->bold = box->bold;
-    run->italic = box->italic;
-    run->decorations = g_textDecorations;
-    run->textShadow = box->textShadow;
-    run->smallCapsLower = box->smallCapsLower;
-    run->smallCapsUpper = box->smallCapsUpper;
-    run->letterSpacing = box->letterSpacing;
-    run->noWrap = true;
-    run->preserveSpaces = box->preserveSpaces;
-    run->tabSize = box->tabSize;
-    run->textAlign = box->textAlign;
+    addTextRun(box, element, *text);
 }
 
 // ---------------------------------------------------------------------------
@@ -4362,63 +4406,27 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             // Button-like inputs: a label from their value. (A <button> is an
             // ordinary container: its content, icons included, is laid out
             // below like any element's, with the UA sheet's look.)
-            if (childTag == "input" && (childElement->getAttribute("type") == "submit" || 
-                                        childElement->getAttribute("type") == "button" ||
-                                        childElement->getAttribute("type") == "reset")) {
-                LayoutBox* btnBox = addChild(parentBox);
-                btnBox->type = LayoutType::InlineBlock;
-                btnBox->text = childElement->getAttribute("value");
-                
-                // Default text by type
-                if (btnBox->text.empty()) {
-                    std::string btype = childElement->getAttribute("type");
-                    if (btype == "reset") btnBox->text = "Reset";
-                    else btnBox->text = "Submit";
-                }
-                
+            std::string buttonType = childTag == "input" ? childElement->getAttribute("type") : std::string();
+            std::transform(buttonType.begin(), buttonType.end(), buttonType.begin(), ::tolower);
+            if (buttonType == "submit" || buttonType == "button" || buttonType == "reset") {
                 const CSSComputedStyle* style = g_cssEngine->getComputedStyle(childElement);
+                LayoutBox* btnBox = addChild(parentBox);
+                btnBox->type = LayoutType::Block;
                 if (style) {
-                    btnBox->fontSize = style->fontSize > 0 ? style->fontSize : 14;
-                    btnBox->color = cssColorToRGB(style->color);
-                    // The page's (or the UA sheet's) background; a
-                    // transparent one paints nothing
-                    if (!style->backgroundColor.isTransparent()) {
-                        btnBox->bgColor = cssColorToRGB(style->backgroundColor);
-                        btnBox->bgAlpha = style->backgroundColor.a;
-                        btnBox->hasBgColor = true;
-                    }
-                    btnBox->fontWeight = static_cast<int>(style->fontWeight);
-                    btnBox->fontFamily = style->fontFamily;
-                    btnBox->bold = (btnBox->fontWeight >= 600);
-                    btnBox->paddingTop = style->paddingTop.value > 0 ? style->paddingTop.value : 8;
-                    btnBox->paddingBottom = style->paddingBottom.value > 0 ? style->paddingBottom.value : 8;
-                    btnBox->paddingLeft = style->paddingLeft.value > 0 ? style->paddingLeft.value : 16;
-                    btnBox->paddingRight = style->paddingRight.value > 0 ? style->paddingRight.value : 16;
-                    btnBox->borderRadius = style->borderTopLeftRadius > 0 ? style->borderTopLeftRadius : 4;
-                    if (style->borderTopWidth > 0) {
-                        btnBox->borderTop = style->borderTopWidth;
-                        btnBox->borderRight = style->borderRightWidth;
-                        btnBox->borderBottom = style->borderBottomWidth;
-                        btnBox->borderLeft = style->borderLeftWidth;
-                        btnBox->borderColor = cssColorToRGB(style->borderTopColor);
-                        btnBox->borderVisible = style->borderTopColor.a > 0;
-                    }
-                } else {
-                    btnBox->fontSize = 14;
-                    btnBox->color = 0xFFFFFF;
-                    btnBox->bgColor = 0x2563EB;
-                    btnBox->hasBgColor = true;
-                    btnBox->bold = true;
-                    btnBox->paddingTop = 8; btnBox->paddingBottom = 8;
-                    btnBox->paddingLeft = 16; btnBox->paddingRight = 16;
-                    btnBox->borderRadius = 4;
+                    applyBoxStyle(btnBox, *style);
+                    btnBox->bgFromStyle = true;   // see applyPaintOnlyChanges
+                    if (style->display == DisplayValue::Inline) btnBox->type = LayoutType::InlineBlock;
+                    placeInFlow(btnBox, *style, *parentBox);
+                    applyButtonLayout(btnBox, *style, *parentBox);
                 }
-                
-                // Compute dimensions from text + padding
-                float textW = btnBox->text.size() * btnBox->fontSize * 0.55f;
-                btnBox->width = textW + btnBox->paddingLeft + btnBox->paddingRight;
-                btnBox->height = btnBox->fontSize + btnBox->paddingTop + btnBox->paddingBottom;
-                
+                // Its value, or the default label of its type (a value="" is
+                // an empty button)
+                std::string label = childElement->getAttribute("value");
+                if (!childElement->hasAttribute("value") && buttonType != "button")
+                    label = buttonType == "reset" ? "Reset" : "Submit";
+                if (style && !style->textTransform.empty())
+                    label = ZepraBrowser::applyTextTransform(label, style->textTransform);
+                if (!label.empty()) addTextRun(btnBox, childElement, label);
                 continue;
             }
 
@@ -4678,6 +4686,11 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 }
             }
             
+            // A button's box holds its content even where the page sets it
+            // `display: inline` (it is then an inline-block)
+            const bool inlineButton = childTag == "button" && !isBlockElement;
+            if (inlineButton) isBlockElement = true;
+
             // 2. HTML5 block elements fallback (when CSS doesn't specify)
             if (!isBlockElement) {
                 if (childTag == "div" || childTag == "p" || childTag == "article" ||
@@ -4711,7 +4724,9 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             applyTableDisplay(blockBox, childElement, childTag, childStyle);
                             break;
                     }
+                    if (inlineButton) blockBox->type = LayoutType::InlineBlock;
                     placeInFlow(blockBox, *childStyle, *parentBox);
+                    if (childTag == "button") applyButtonLayout(blockBox, *childStyle, *parentBox);
                     if (childStyle->display == DisplayValue::ListItem) addListMarker(childElement, blockBox, *childStyle);
                 } else {
                     // Fallback margins for common block tags (no CSS engine available)
@@ -5554,6 +5569,7 @@ static void layout_gfx_canvas(float x, float y, float w, float h, DOMElement* ca
     Zepra::WebCore::CanvasSurface* surface = canvases ? canvases->find(canvas) : nullptr;
     NXRender::GpuContext* gpu = NXRender::gpu();
     if (!surface || !gpu) return;
+    canvases->releaseTextures();
     if (surface->webgl) {
         // WebGL: replay what the page recorded since the last paint into the
         // drawing buffer (an FBO), then composite that texture

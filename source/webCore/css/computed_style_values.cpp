@@ -6,6 +6,7 @@
  */
 
 #include "css/computed_style_values.hpp"
+#include "browser/box_shadow.h"
 #include "browser/box_transform.h"
 #include "css/media_query.hpp"
 
@@ -34,6 +35,32 @@ const char* sizingKeyword(const CSSLength& l) {
         case CSSLength::Unit::FitContent: return "fit-content";
         default: return "stretch";
     }
+}
+
+// A list of <time>s in seconds ("300ms, 1S" -> "0.3s, 1s"); empty: 0s
+std::string timeListStr(const std::string& list) {
+    std::string out;
+    for (size_t at = 0; at <= list.size();) {
+        const size_t comma = std::min(list.find(',', at), list.size());
+        std::string item = list.substr(at, comma - at);
+        at = comma + 1;
+        const size_t first = item.find_first_not_of(" \t\r\n\f");
+        item = first == std::string::npos ? std::string() : item.substr(first, item.find_last_not_of(" \t\r\n\f") - first + 1);
+        char* end = nullptr;
+        double seconds = std::strtod(item.c_str(), &end);
+        std::string unit = end ? end : "";
+        for (char& c : unit) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (!out.empty()) out += ", ";
+        if (end != item.c_str() && (unit == "s" || unit == "ms")) {
+            if (unit == "ms") seconds /= 1000;
+            char buf[48];
+            std::snprintf(buf, sizeof buf, "%.6gs", seconds);
+            out += buf;
+        } else {
+            out += item.empty() ? "0s" : item;
+        }
+    }
+    return out;
 }
 
 std::string lengthStr(const CSSLength& l) {
@@ -434,8 +461,14 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
         add("fill-opacity", p.fillOpacity.empty() ? "1" : p.fillOpacity);
         add("stroke-opacity", p.strokeOpacity.empty() ? "1" : p.strokeOpacity);
         add("fill-rule", p.fillRule.empty() ? "nonzero" : p.fillRule);
+        add("text-anchor", p.textAnchor.empty() ? "start" : p.textAnchor);
+        add("dominant-baseline", p.dominantBaseline.empty() ? "auto" : p.dominantBaseline);
     }
-    if (everything || !s.boxShadow.empty()) add("box-shadow", s.boxShadow);
+    {
+        const uint32_t current = ((uint32_t)s.color.r << 16) | ((uint32_t)s.color.g << 8) | s.color.b;
+        add("box-shadow", s.boxShadow.empty() ? std::string("none")
+                                              : ZepraBrowser::boxShadowText(ZepraBrowser::parseBoxShadow(s.boxShadow, current, s.fontSize)));
+    }
     // The effects (Filter Effects 1, Compositing 1): the function list as
     // declared with its white space collapsed (a var() with an empty
     // fallback leaves only spaces), "none" without one
@@ -481,10 +514,67 @@ std::vector<std::pair<std::string, std::string>> resolve(const CSSComputedStyle&
     // them against the element's box); the individual properties as given
     add("transform", ZepraBrowser::resolvedTransformValue(s.transform, 0, 0, s.fontSize));
     add("transform-origin", s.transformOrigin.empty() ? "50% 50%" : s.transformOrigin);
-    add("translate", s.translate.empty() ? "none" : s.translate);
+    {
+        // The y of 0px is left out (CSS Transforms 2 §5.1)
+        std::string translate = s.translate.empty() ? "none" : s.translate;
+        for (const char* zero : {" 0px", " 0"}) {
+            const size_t n = std::char_traits<char>::length(zero);
+            if (translate.size() > n && translate.find(' ') == translate.size() - n &&
+                translate.compare(translate.size() - n, n, zero) == 0) {
+                translate.resize(translate.size() - n);
+                break;
+            }
+        }
+        add("translate", translate);
+    }
     add("rotate", s.rotate.empty() ? "none" : s.rotate);
     add("scale", s.scale.empty() ? "none" : s.scale);
     if (everything || !s.transition.empty()) add("transition", s.transition);
+    // The longhands of transition and animation, always there: scripts wait
+    // for the time they read (CSSOM 1 §9)
+    {
+        auto given = [](const std::string& value, const char* initial) { return value.empty() ? std::string(initial) : value; };
+        add("transition-property", given(s.transitionProperty, "all"));
+        add("transition-duration", timeListStr(s.transitionDuration));
+        add("transition-delay", timeListStr(s.transitionDelay));
+        add("transition-timing-function", given(s.transitionTimingFunction, "ease"));
+        add("animation-name", given(s.animationName, "none"));
+        add("animation-duration", timeListStr(s.animationDuration));
+        add("animation-delay", timeListStr(s.animationDelay));
+        add("animation-timing-function", given(s.animationTimingFunction, "ease"));
+        add("animation-iteration-count", given(s.animationIterationCount, "1"));
+        add("animation-direction", given(s.animationDirection, "normal"));
+        add("animation-fill-mode", given(s.animationFillMode, "none"));
+        add("animation-play-state", given(s.animationPlayState, "running"));
+        add("user-select", given(s.userSelect, "auto"));
+        add("will-change", given(s.willChange, "auto"));
+    }
+    // 3D space, clipping, and the SVG geometry properties where declared
+    {
+        static const CSSComputedStyle::Effects kUndeclared;
+        const CSSComputedStyle::Effects& e = s.effects ? *s.effects : kUndeclared;
+        auto either = [](const std::string& value, const char* initial) { return value.empty() ? std::string(initial) : value; };
+        // "800px" and "none" stay; em and rem are in px
+        std::string perspective = either(s.perspective, "none");
+        ZepraBrowser::TransformLength distance;
+        if (perspective != "none" && ZepraBrowser::parseTransformLength(perspective, s.fontSize, distance))
+            perspective = formatComputedNumber(distance.px) + "px";
+        add("perspective", perspective);
+        add("perspective-origin", either(e.perspectiveOrigin, "50% 50%"));
+        add("transform-style", either(e.transformStyle, "flat"));
+        add("backface-visibility", either(e.backfaceVisibility, "visible"));
+        add("transform-box", either(e.transformBox, "view-box"));
+        add("clip-path", either(e.clipPath, "none"));
+        const std::pair<const char*, const std::string&> geometry[] = {
+            {"cx", e.cx}, {"cy", e.cy}, {"r", e.r}, {"x", e.x}, {"y", e.y}, {"rx", e.rx}, {"ry", e.ry}};
+        for (const auto& [name, value] : geometry) {
+            if (!everything && value.empty()) continue;
+            char* end = nullptr;
+            std::strtod(value.c_str(), &end);
+            add(name, !value.empty() && !*end ? value + "px" : value);
+        }
+        if (everything || !e.d.empty()) add("d", e.d.empty() || e.d == "none" ? std::string("none") : "path(\"" + e.d + "\")");
+    }
     return out;
 }
 

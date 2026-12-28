@@ -106,16 +106,21 @@ void compositePixel(uint8_t* dst, const float src[4], float coverage, CompositeO
 /// True for ops that also change pixels outside the shape (source-in, copy, ...)
 bool compositeIsUnbounded(CompositeOp op);
 
+/// A device coordinate as a pixel index, also one no int can hold (NaN is far left)
+inline int pixelIndex(float v) {
+    return v > -1e9f ? (v < 1e9f ? static_cast<int>(v) : 1000000000) : -1000000000;
+}
+
 /// Coverage spans of an axis-aligned rectangle in device pixels (exact
 /// area coverage), in the same form rasterize() produces
 template <typename SpanFn>
 void rectSpans(float x0, float y0, float x1, float y1, int width, int height, SpanFn&& span) {
     if (x0 > x1) std::swap(x0, x1);
     if (y0 > y1) std::swap(y0, y1);
-    int ix0 = std::max(0, static_cast<int>(std::floor(x0)));
-    int ix1 = std::min(width, static_cast<int>(std::ceil(x1)));
-    int iy0 = std::max(0, static_cast<int>(std::floor(y0)));
-    int iy1 = std::min(height, static_cast<int>(std::ceil(y1)));
+    int ix0 = std::max(0, pixelIndex(std::floor(x0)));
+    int ix1 = std::min(width, pixelIndex(std::ceil(x1)));
+    int iy0 = std::max(0, pixelIndex(std::floor(y0)));
+    int iy1 = std::min(height, pixelIndex(std::ceil(y1)));
     if (ix0 >= ix1 || iy0 >= iy1) return;
     std::vector<float> columns(ix1 - ix0), row(ix1 - ix0);
     for (int x = ix0; x < ix1; x++) {
@@ -153,10 +158,10 @@ void rasterize(const FlatPath& path, FillRule rule, int width, int height, SpanF
     float minY, maxY, minX, maxX;
     buildEdges(path, edges, minY, maxY, minX, maxX);
     if (edges.empty()) return;
-    int y0 = std::max(0, static_cast<int>(std::floor(minY)));
-    int y1 = std::min(height, static_cast<int>(std::ceil(maxY)));
-    int x0 = std::max(0, static_cast<int>(std::floor(minX)));
-    int x1 = std::min(width, static_cast<int>(std::ceil(maxX)) + 1);
+    int y0 = std::max(0, pixelIndex(std::floor(minY)));
+    int y1 = std::min(height, pixelIndex(std::ceil(maxY)));
+    int x0 = std::max(0, pixelIndex(std::floor(minX)));
+    int x1 = std::min(width, pixelIndex(std::ceil(maxX)) + 1);
     if (y0 >= y1 || x0 >= x1) return;
     const int spanW = x1 - x0;
 

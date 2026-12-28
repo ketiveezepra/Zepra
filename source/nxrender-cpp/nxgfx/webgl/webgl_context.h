@@ -13,7 +13,10 @@
  * paints the canvas. flush() saves the browser's GL state, applies the
  * WebGL state left by the previous flush, replays, and restores the
  * browser's state. Shaders are translated from GLSL ES 1.00 to GLSL 1.20
- * and from GLSL ES 3.00 to GLSL 3.30 (translateShader). What the host's
+ * and from GLSL ES 3.00 to GLSL 3.30 (translateShader). Every draw call is
+ * checked against the sizes of the buffers it reads (canDraw), and new
+ * textures and renderbuffers start out zeroed, so a page can never read
+ * memory that is not its own. What the host's
  * GL can do (limits, extensions, whether WebGL 2 is possible) is read once
  * into HostCaps.
  */
@@ -21,6 +24,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -104,6 +108,7 @@ struct HostCaps {
     bool srgb = true;                // EXT_sRGB
     bool blitFramebuffer = true;
     bool s3tc = false;               // WEBGL_compressed_texture_s3tc
+    bool samplers = true;            // WebGL 2 sampler objects
     float maxAnisotropy = 1;
     int maxTextureSize = 4096, maxCubeMapSize = 4096, maxRenderbufferSize = 4096;
     int max3DTextureSize = 256, maxArrayLayers = 256;
@@ -139,7 +144,8 @@ enum class WebGLOp : uint8_t {
     CreateTexture,       // u0 handle
     BindTexture,         // u0 target, u1 texture
     ActiveTexture,       // u0 unit enum (TEXTURE0 + i)
-    TexImage2D,          // u0 target, u1 level, u2 internalformat, u3 width, u4 height, u5 format, u6 type; data
+    // Pixel data is always tightly packed: the bindings apply the page's unpack parameters
+    TexImage2D,          // u0 target, u1 level, u2 internalformat, u3 width, u4 height, u5 format, u6 type; data (empty = zeroed)
     TexSubImage2D,       // u0 target, u1 level, u2 x, u3 y, u4 width, u5 height, u6 format, u7 type; data
     TexParameteri,       // u0 target, u1 pname, u2 param
     GenerateMipmap,      // u0 target
@@ -171,7 +177,6 @@ enum class WebGLOp : uint8_t {
     FrontFace,           // u0
     LineWidth,           // f0
     PolygonOffset,       // f0, f1
-    PixelStorei,         // u0 pname, u1 param
     DrawArrays,          // u0 mode, u1 first, u2 count
     DrawElements,        // u0 mode, u1 count, u2 type, u3 offset
     // ---- framebuffers, extensions and WebGL 2 ----
@@ -189,6 +194,7 @@ enum class WebGLOp : uint8_t {
     CopyTexImage2D,      // u0 target, u1 level, u2 internalformat, u3 x, u4 y, u5 width, u6 height
     CopyTexSubImage2D,   // u0 target, u1 level, u2 xoffset, u3 yoffset, u4 x, u5 y, u6 width, u7 height
     CompressedTexImage2D, // u0 target, u1 level, u2 internalformat, u3 width, u4 height; data
+    CompressedTexSubImage2D, // u0 target, u1 level, u2 x, u3 y, u4 width, u5 height, u6 format; data
     SampleCoverage,      // f0 value, u0 invert
     CreateVertexArray,   // u0 handle
     BindVertexArray,     // u0 vertex array (0 = the default one)
@@ -209,6 +215,15 @@ enum class WebGLOp : uint8_t {
     UniformBlockBinding, // u0 program, u1 binding; text block name
     ClearBuffer,         // u0 kind (0 fv, 1 iv, 2 uiv, 3 fi), u1 buffer, u2 drawbuffer, u3 stencil; f0..f3 or data (ints)
     CopyBufferSubData,   // u0 read target, u1 write target, u2 read offset, u3 write offset, u4 size
+    CreateSampler,       // u0 handle
+    BindSampler,         // u0 unit index, u1 sampler
+    SamplerParameteri,   // u0 sampler, u1 pname, u2 param
+    SamplerParameterf,   // u0 sampler, u1 pname, f0
+    DeleteSampler,       // u0 sampler
+    CreateQuery,         // u0 handle
+    BeginQuery,          // u0 target, u1 query
+    EndQuery,            // u0 target
+    DeleteQuery,         // u0 query
 };
 
 /// The value layout of a WebGLOp::Uniform
@@ -258,8 +273,9 @@ public:
     bool flush();
     /// flush(), then reads RGBA bytes of a rectangle of the drawing buffer (bottom row first, as GL)
     bool readPixels(int x, int y, int width, int height, uint8_t* rgba);
-    /// flush(), then glReadPixels from the framebuffer the page bound for reading,
-    /// with the page's pack alignment. False without GL.
+    /// flush(), then glReadPixels from the framebuffer the page bound for reading, tightly
+    /// packed: `out` holds width * height * bytesPerPixel(format, type) bytes. Pixels outside
+    /// the framebuffer keep their value in `out`. False without GL or on a GL error.
     bool readPixels(int x, int y, int width, int height, uint32_t format, uint32_t type, void* out);
     /// flush(), then glCheckFramebufferStatus of the bound framebuffer; FRAMEBUFFER_COMPLETE
     /// for the drawing buffer and without GL
@@ -271,6 +287,10 @@ public:
     int queryUniformLocation(uint32_t program, const std::string& name);
     /// The value of a uniform as floats or ints (`count` components). False without GL.
     bool getUniform(uint32_t program, const std::string& name, bool asInt, int count, void* out);
+    /// flush(), then the first GL error since the last call (0 = none)
+    uint32_t takeError();
+    /// flush(), then whether a query's result is there, and the result. False without GL.
+    bool queryResult(uint32_t query, bool& available, uint32_t& value);
     /// The drawing buffer's colour texture (bottom row first), 0 before the first flush
     uint32_t texture() const { return colorTexture_; }
     /// The browser composited the drawing buffer: without preserveDrawingBuffer the
@@ -316,6 +336,9 @@ public:
     /// ES 3.00 ("#version 300 es") becomes GLSL 3.30. GL_ES and
     /// GL_FRAGMENT_PRECISION_HIGH read as defined in both.
     static std::string translateShader(const std::string& source);
+    /// The highest vertex an index list names, -1 when it names none. `restart`: the
+    /// type's largest value restarts the primitive instead of naming a vertex.
+    static int64_t maxIndex(const uint8_t* indices, uint32_t type, size_t count, bool restart);
     /// Whether the source starts with "#version 300 es"
     static bool isES3Shader(const std::string& source);
     /// Names declared with `qualifier` ("attribute", "uniform", "in") at global scope, in order
@@ -376,7 +399,7 @@ private:
         std::map<uint32_t, IndexedBuffer> uniformBuffers;  // binding point -> buffer range
         std::vector<uint32_t> defaultDrawBuffers{0x0405};  // BACK
         uint32_t defaultReadBuffer = 0x0405;
-        std::map<uint32_t, int> pixelStore;  // pack/unpack parameters other than UNPACK_ALIGNMENT
+        std::map<uint32_t, uint32_t> samplers;  // unit -> handle
         float sampleCoverage = 1;
         bool sampleCoverageInvert = false;
         VertexArrayState& vao() {
@@ -415,8 +438,6 @@ private:
         uint32_t frontFace = 0x0901;  // CCW
         float lineWidth = 1;
         float polygonOffset[2] = {0, 0};
-        int unpackAlignment = 4;
-        bool unpackFlipY = false;
     };
 
     void ensureDrawingBuffer();
@@ -424,13 +445,21 @@ private:
     void applyState();
     void execute(const WebGLCommand& command);
     void clearDrawingBuffer();
+    void restoreClearState();
+    void clearRenderbuffer(uint32_t name, uint32_t internalformat);
+    void noteError(uint32_t error) { if (!error_) error_ = error; }
+    void copyTexImage(const WebGLCommand& command);
+    uint32_t boundBuffer(uint32_t target);
+    int64_t maxBoundIndex(uint32_t buffer, uint32_t type, uint32_t offset, uint32_t count);
     void beforeDraw();
     void bindFramebuffers();
     void resolveDrawingBuffer();
     void bindReadSource();
     uint32_t framebufferName(uint32_t handle, bool forRead) const;
     void applyVertexArray(const VertexArrayState& vao);
-    void reflectProgram(uint32_t program, uint32_t id);
+    /// False for a program a page may not draw with (see the definition)
+    bool reflectProgram(uint32_t program, uint32_t id);
+    void forgetProgram(uint32_t program);
     bool canDraw(int64_t vertices, int64_t instances);
     void texStorage(uint32_t target, int levels, uint32_t internalformat, int width, int height, int depth);
     uint32_t glName(const std::unordered_map<uint32_t, uint32_t>& names, uint32_t handle) const;
@@ -452,7 +481,17 @@ private:
     uint32_t msFbo_ = 0, msColor_ = 0;  // multisampled drawing buffer (antialias)
     int bufferWidth_ = 0, bufferHeight_ = 0;
     std::unordered_map<uint32_t, uint32_t> shaders_, programs_, buffers_, textures_;
-    std::unordered_map<uint32_t, uint32_t> framebuffers_, renderbuffers_, vertexArrays_;
+    std::unordered_map<uint32_t, uint32_t> framebuffers_, renderbuffers_, vertexArrays_, samplers_, queries_;
+    uint32_t scratchFbo_ = 0;  // clears new renderbuffers
+    uint32_t error_ = 0;
+    // A copy of what an element array buffer holds, and the highest index of the
+    // ranges drawn from it, so that a draw call is checked without the GPU
+    struct IndexData {
+        std::vector<uint8_t> bytes;
+        std::map<std::tuple<uint32_t, uint32_t, uint32_t>, int64_t> highest;  // type, offset, count
+    };
+    std::unordered_map<uint32_t, IndexData> indexData_;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> blockBindings_;  // program -> binding point of each block
     std::unordered_map<uint32_t, ProgramReflection> reflections_;
     std::unordered_map<uint32_t, size_t> bufferSizes_;      // handle -> bytes of its data store
     std::unordered_map<uint32_t, uint32_t> attribMasks_;    // program -> the attribute slots it reads

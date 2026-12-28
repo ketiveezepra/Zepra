@@ -176,6 +176,32 @@ struct ClipMask;
 
 /// A PNG file (8-bit RGBA, not interlaced) of unpremultiplied pixels
 std::vector<uint8_t> encodePng(const uint8_t* rgba, int width, int height);
+/// A baseline JPEG file (4:4:4) of unpremultiplied pixels over black, at a
+/// quality of 0 to 1
+std::vector<uint8_t> encodeJpeg(const uint8_t* rgba, int width, int height, double quality);
+
+/// A font file: its path, or its bytes. Empty: none.
+struct FontFile {
+    std::string path;
+    std::shared_ptr<const std::vector<uint8_t>> data;
+};
+/// Finds the font of a family that is not one of the few canvas text knows by
+/// itself: the page's web fonts and the other installed ones. `generation`
+/// changes whenever its answers may; both are called on the thread that draws.
+struct FontResolver {
+    std::function<FontFile(const std::string& family, bool bold, bool italic)> find;
+    std::function<uint64_t()> generation;
+};
+void setFontResolver(FontResolver resolver);
+
+/// A line of text as an outline, its pen origin at (0, 0) and its baseline at y = 0
+struct TextOutline {
+    std::string path;               ///< SVG path data ("" when nothing is drawn)
+    float width = 0;                ///< its advance
+    float ascent = 0, descent = 0;  ///< of the font; both positive
+};
+/// `font` is a CSS font shorthand; false when it is not valid
+bool outlineText(const std::string& font, const std::string& text, float letterSpacing, float wordSpacing, TextOutline& out);
 
 /// One function of a CSS <filter-value-list>, as canvas's filter takes it
 struct FilterOp {
@@ -210,6 +236,10 @@ public:
     const uint8_t* pixels() const { return pixels_.data(); }
     /// Writes the bitmap unpremultiplied (for a GL_RGBA texture) to out
     void copyUnpremultiplied(uint8_t* out) const;
+    /// getContext's {alpha: false}: the bitmap starts, and is cleared to, black
+    void setOpaque(bool opaque);
+    /// Blanks the bitmap; the state stays (OffscreenCanvas.transferToImageBitmap)
+    void clearBitmap();
     /// Increases whenever the bitmap changes
     uint64_t version() const { return version_; }
 
@@ -334,7 +364,8 @@ public:
     void drawImage(const CanvasImage& image, float dx, float dy, float dw, float dh);
     void drawImage(const CanvasImage& image, float sx, float sy, float sw, float sh,
                    float dx, float dy, float dw, float dh);
-    /// The current bitmap as a drawImage/pattern source
+    /// The current bitmap as a drawImage/pattern source (the same copy until
+    /// the bitmap changes)
     std::shared_ptr<CanvasImage> snapshot() const;
 
     // Pixel manipulation
@@ -365,6 +396,9 @@ private:
     int width_, height_;
     std::vector<uint8_t> pixels_;
     uint64_t version_ = 1;
+    bool opaque_ = false;
+    mutable std::shared_ptr<CanvasImage> snapshot_;
+    mutable uint64_t snapshotVersion_ = 0;
 
     // State stack
     struct State {
@@ -385,7 +419,7 @@ private:
         std::string font = "10px sans-serif";
         TextAlign2D textAlign = TextAlign2D::Start;
         TextBaseline textBaseline = TextBaseline::Alphabetic;
-        std::string direction = "ltr";
+        std::string direction = "inherit";
         std::string filter = "none";
         std::vector<Canvas2D::FilterOp> filterOps;
         bool imageSmoothing = true;
@@ -412,6 +446,8 @@ private:
     bool deviceRect(float x, float y, float w, float h, float out[4]) const;
     void strokePath(const Canvas2D::FlatPath& path);
     void drawText(const std::string& text, float x, float y, float maxWidth, bool stroke);
+    /// After drawing: a canvas without alpha keeps none, whatever the operator took away
+    void stayOpaque();
     void changed() { ++version_; }
 };
 

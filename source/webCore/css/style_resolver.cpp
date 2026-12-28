@@ -23,6 +23,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -443,7 +444,8 @@ static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     "visibility", "cursor", "pointer-events", "border-spacing", "border-collapse", "quotes", "orphans", "widows",
     // SVG painting
     "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
-    "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule"
+    "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule",
+    "text-anchor", "dominant-baseline"
 };
 
 // The computed values behind each property, copied as one for inherit,
@@ -471,6 +473,7 @@ static std::string CSSComputedStyle::SvgPaint::* svgPaintField(const std::string
         {"stroke-linejoin", &P::strokeLinejoin}, {"stroke-miterlimit", &P::strokeMiterlimit},
         {"stroke-dasharray", &P::strokeDasharray}, {"stroke-dashoffset", &P::strokeDashoffset},
         {"fill-opacity", &P::fillOpacity}, {"stroke-opacity", &P::strokeOpacity}, {"fill-rule", &P::fillRule},
+        {"text-anchor", &P::textAnchor}, {"dominant-baseline", &P::dominantBaseline},
     };
     auto found = fields.find(property);
     return found != fields.end() ? found->second : nullptr;
@@ -489,6 +492,64 @@ static void setSvgPaint(CSSComputedStyle& style, std::string CSSComputedStyle::S
 template <auto Field>
 static void copySvgPaint(CSSComputedStyle& to, const CSSComputedStyle& from) {
     setSvgPaint(to, Field, from.svgPaint ? (*from.svgPaint).*Field : std::string());
+}
+
+// The properties kept in CSSComputedStyle::effects, by name
+static std::string CSSComputedStyle::Effects::* effectField(const std::string& property) {
+    using E = CSSComputedStyle::Effects;
+    static const std::unordered_map<std::string, std::string E::*> fields = {
+        {"perspective-origin", &E::perspectiveOrigin}, {"transform-style", &E::transformStyle},
+        {"backface-visibility", &E::backfaceVisibility}, {"transform-box", &E::transformBox},
+        {"clip-path", &E::clipPath}, {"cx", &E::cx}, {"cy", &E::cy}, {"r", &E::r}, {"x", &E::x}, {"y", &E::y},
+        {"rx", &E::rx}, {"ry", &E::ry}, {"d", &E::d},
+        {"-webkit-perspective-origin", &E::perspectiveOrigin}, {"-webkit-transform-style", &E::transformStyle},
+        {"-webkit-backface-visibility", &E::backfaceVisibility}, {"-webkit-clip-path", &E::clipPath},
+    };
+    auto found = fields.find(property);
+    return found != fields.end() ? found->second : nullptr;
+}
+
+static void setEffect(CSSComputedStyle& style, std::string CSSComputedStyle::Effects::* field, const std::string& value) {
+    if ((style.effects ? (*style.effects).*field : std::string()) == value) return;
+    auto own = style.effects ? std::make_shared<CSSComputedStyle::Effects>(*style.effects)
+                             : std::make_shared<CSSComputedStyle::Effects>();
+    (*own).*field = value;
+    style.effects = std::move(own);
+}
+
+template <auto Field>
+static void copyEffect(CSSComputedStyle& to, const CSSComputedStyle& from) {
+    setEffect(to, Field, from.effects ? (*from.effects).*Field : std::string());
+}
+
+static bool isSvgLength(const std::string& token);
+
+// The checked value of one of them, empty when the declaration is invalid
+static std::string effectValue(const std::string& property, const std::string& raw) {
+    const size_t first = raw.find_first_not_of(" \t\r\n\f");
+    if (first == std::string::npos) return {};
+    const std::string value = raw.substr(first, raw.find_last_not_of(" \t\r\n\f") - first + 1);
+    std::string keyword = value;
+    for (char& ch : keyword) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    auto ends = [&](const char* name) {
+        const size_t n = std::strlen(name);
+        return property.size() >= n && property.compare(property.size() - n, n, name) == 0;
+    };
+    if (ends("transform-style")) return keyword == "flat" || keyword == "preserve-3d" ? keyword : "";
+    if (ends("backface-visibility")) return keyword == "visible" || keyword == "hidden" ? keyword : "";
+    if (property == "transform-box") {
+        return keyword == "view-box" || keyword == "fill-box" || keyword == "stroke-box" || keyword == "border-box" ||
+               keyword == "content-box" ? keyword : "";
+    }
+    if (ends("perspective-origin")) return keyword;
+    if (ends("clip-path")) return keyword == "none" || keyword.find('(') != std::string::npos ? value : "";
+    if (property == "d") {
+        if (keyword == "none") return keyword;
+        const size_t open = value.find_first_of("\"'"), close = value.find_last_of("\"'");
+        if (keyword.rfind("path(", 0) != 0 || open == std::string::npos || close <= open) return {};
+        return value.substr(open + 1, close - open - 1);
+    }
+    return keyword == "auto" || isSvgLength(keyword) ? keyword : "";   // cx, cy, r, x, y, rx, ry
 }
 
 // A paint (SVG 2 §13.2) as its computed value: none, currentcolor, a url()
@@ -537,6 +598,13 @@ static std::string svgPaintPropertyValue(const std::string& property, const std:
         return value == "miter" || value == "round" || value == "bevel" ? value : "";
     }
     if (property == "fill-rule") return value == "nonzero" || value == "evenodd" ? value : "";
+    if (property == "text-anchor") return value == "start" || value == "middle" || value == "end" ? value : "";
+    if (property == "dominant-baseline") {
+        static const char* const kBaselines[] = {"auto", "middle", "central", "hanging", "alphabetic", "ideographic", "mathematical",
+                                                 "text-top", "text-bottom", "text-before-edge", "text-after-edge"};
+        for (const char* known : kBaselines) if (value == known) return value;
+        return {};
+    }
     if (property == "fill-opacity" || property == "stroke-opacity") {
         char* end = nullptr;
         float alpha = std::strtof(value.c_str(), &end);
@@ -695,6 +763,19 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         {"fill-opacity", copySvgPaint<&S::SvgPaint::fillOpacity>},
         {"stroke-opacity", copySvgPaint<&S::SvgPaint::strokeOpacity>},
         {"fill-rule", copySvgPaint<&S::SvgPaint::fillRule>},
+        {"text-anchor", copySvgPaint<&S::SvgPaint::textAnchor>},
+        {"dominant-baseline", copySvgPaint<&S::SvgPaint::dominantBaseline>},
+        {"perspective-origin", copyEffect<&S::Effects::perspectiveOrigin>},
+        {"transform-style", copyEffect<&S::Effects::transformStyle>},
+        {"backface-visibility", copyEffect<&S::Effects::backfaceVisibility>},
+        {"transform-box", copyEffect<&S::Effects::transformBox>}, {"clip-path", copyEffect<&S::Effects::clipPath>},
+        {"cx", copyEffect<&S::Effects::cx>}, {"cy", copyEffect<&S::Effects::cy>}, {"r", copyEffect<&S::Effects::r>},
+        {"x", copyEffect<&S::Effects::x>}, {"y", copyEffect<&S::Effects::y>}, {"rx", copyEffect<&S::Effects::rx>},
+        {"ry", copyEffect<&S::Effects::ry>}, {"d", copyEffect<&S::Effects::d>},
+        F("-webkit-perspective", &S::perspective), {"-webkit-perspective-origin", copyEffect<&S::Effects::perspectiveOrigin>},
+        {"-webkit-transform-style", copyEffect<&S::Effects::transformStyle>},
+        {"-webkit-backface-visibility", copyEffect<&S::Effects::backfaceVisibility>},
+        {"-webkit-clip-path", copyEffect<&S::Effects::clipPath>},
         F("text-overflow", &S::textOverflow),
         F("object-fit", &S::objectFit), F("object-position", &S::objectPosition), F("aspect-ratio", &S::aspectRatio),
         F("isolation", &S::isolation), F("mix-blend-mode", &S::mixBlendMode), F("contain", &S::contain),
@@ -3218,6 +3299,10 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                                                          : svgPaintPropertyValue(property, value);
         if (!checked.empty()) setSvgPaint(style, svgField, checked);
     }
+    else if (std::string CSSComputedStyle::Effects::* effect = effectField(property)) {
+        const std::string checked = effectValue(property, value);
+        if (!checked.empty()) setEffect(style, effect, checked);
+    }
 
     // =====================================================================
     // Tailwind / Modern CSS Properties
@@ -3261,7 +3346,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "mix-blend-mode") { style.mixBlendMode = value; }
     else if (property == "will-change") { style.willChange = value; }
     else if (property == "contain") { style.contain = value; }
-    else if (property == "perspective") { style.perspective = value; }
+    else if (property == "perspective" || property == "-webkit-perspective") { style.perspective = value; }
     else if (property == "direction") {
         if (value == "rtl") style.rtl = true;
         else if (value == "ltr") style.rtl = false;

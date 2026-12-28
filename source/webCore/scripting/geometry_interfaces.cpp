@@ -17,7 +17,8 @@
  * is2D is worked out from the numbers (the spec keeps a flag that 3D
  * operations clear even when they change nothing).
  *
- * Not done: DOMQuad, and DOMRect.fromRect (DOMRect itself is native).
+ * DOMRect's prototypes and the rectangles of elements are native
+ * (dom_bindings.cpp); this gives them their constructors.
  */
 
 #include "scripting/geometry_interfaces.hpp"
@@ -79,11 +80,21 @@ const char* geometryInterfacesScript() {
   var translation = function (x, y, z) { var m = identity(); m[12] = x; m[13] = y; m[14] = z; return m; };
   var scaling = function (x, y, z) { var m = identity(); m[0] = x; m[5] = y; m[10] = z; return m; };
   var RAD = Math.PI / 180;
-  // Geometry Interfaces §6.3 rotateAxisAngle: about the axis (x, y, z)
+  // Geometry Interfaces §6.3 rotateAxisAngle: about the axis (x, y, z).
+  // Quarter turns are exact, so rotate(90deg) is matrix(0, 1, -1, 0, 0, 0).
   var axisRotation = function (x, y, z, degrees) {
     var len = Math.sqrt(x * x + y * y + z * z);
     if (!len) return identity();
     x /= len; y /= len; z /= len;
+    if (Math.abs(x) + Math.abs(y) + Math.abs(z) === 1) {
+      var turns = degrees / 90, q = ((turns % 4) + 4) % 4, whole = turns % 1 === 0;
+      var c = whole ? [1, 0, -1, 0][q] : Math.cos(degrees * RAD), s = whole ? [0, 1, 0, -1][q] : Math.sin(degrees * RAD);
+      if (x + y + z < 0) s = -s;
+      var n = s ? -s : 0;
+      if (x) return [1, 0, 0, 0, 0, c, s, 0, 0, n, c, 0, 0, 0, 0, 1];
+      if (y) return [c, 0, n, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1];
+      return [c, s, 0, 0, n, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    }
     var half = degrees * RAD / 2, sc = Math.sin(half) * Math.cos(half), sq = Math.sin(half) * Math.sin(half);
     return [1 - 2 * (y * y + z * z) * sq, 2 * (x * y * sq + z * sc), 2 * (x * z * sq - y * sc), 0,
             2 * (x * y * sq - z * sc), 1 - 2 * (x * x + z * z) * sq, 2 * (y * z * sq + x * sc), 0,
@@ -310,6 +321,52 @@ const char* geometryInterfacesScript() {
     return 'matrix3d(' + m.join(', ') + ')';
   });
 
+  // ------------------------------------------------------------- DOMRect
+  // x, y, width and height are the object's; the edges follow from them
+  var rectClass = function (name, proto) {
+    var C = { DOMRect: function DOMRect(x, y, width, height) { return build(this, DOMRect, [x, y, width, height]); },
+              DOMRectReadOnly: function DOMRectReadOnly(x, y, width, height) { return build(this, DOMRectReadOnly, [x, y, width, height]); } }[name];
+    var build = function (self, C, v) {
+      if (!(self instanceof C)) throw new TypeError("Failed to construct '" + name + "': Please use the 'new' operator.");
+      self.x = num(v[0], 0); self.y = num(v[1], 0); self.width = num(v[2], 0); self.height = num(v[3], 0);
+      return self;
+    };
+    C.prototype = proto;
+    Object.defineProperty(proto, 'constructor', { value: C, writable: true, configurable: true });
+    hidden(C, 'fromRect', function fromRect(o) { o = o || {}; return new C(o.x, o.y, o.width, o.height); });
+    def(name, C);
+    return C;
+  };
+  var Rect = g.DOMRect;
+  if (typeof g.DOMRect === 'function' && typeof g.DOMRectReadOnly === 'function') {
+    var rectProto = g.DOMRect.prototype, readOnlyProto = g.DOMRectReadOnly.prototype;
+    var ReadOnly = rectClass('DOMRectReadOnly', readOnlyProto);
+    Rect = rectClass('DOMRect', rectProto);
+    Object.setPrototypeOf(Rect, ReadOnly);
+  }
+
+  // ------------------------------------------------------------- DOMQuad
+  function DOMQuad(p1, p2, p3, p4) {
+    if (!(this instanceof DOMQuad)) throw new TypeError("Failed to construct 'DOMQuad': Please use the 'new' operator.");
+    var self = this;
+    [p1, p2, p3, p4].forEach(function (p, i) {
+      Object.defineProperty(self, 'p' + (i + 1), { value: DOMPoint.fromPoint(p), enumerable: true, configurable: true });
+    });
+  }
+  DOMQuad.fromRect = function (o) {
+    o = o || {};
+    var x = num(o.x, 0), y = num(o.y, 0), w = num(o.width, 0), h = num(o.height, 0);
+    return new DOMQuad({ x: x, y: y }, { x: x + w, y: y }, { x: x + w, y: y + h }, { x: x, y: y + h });
+  };
+  DOMQuad.fromQuad = function (o) { o = o || {}; return new DOMQuad(o.p1, o.p2, o.p3, o.p4); };
+  method(DOMQuad, 'getBounds', function () {
+    var xs = [this.p1.x, this.p2.x, this.p3.x, this.p4.x], ys = [this.p1.y, this.p2.y, this.p3.y, this.p4.y];
+    var x = Math.min.apply(null, xs), y = Math.min.apply(null, ys);
+    return new Rect(x, y, Math.max.apply(null, xs) - x, Math.max.apply(null, ys) - y);
+  });
+  method(DOMQuad, 'toJSON', function () { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; });
+
+  def('DOMQuad', DOMQuad);
   def('DOMPointReadOnly', DOMPointReadOnly);
   def('DOMPoint', DOMPoint);
   def('DOMMatrixReadOnly', DOMMatrixReadOnly);
@@ -317,6 +374,267 @@ const char* geometryInterfacesScript() {
   // The legacy names of DOMMatrix (Geometry Interfaces §6, [LegacyWindowAlias])
   if (typeof g.WebKitCSSMatrix === 'undefined') def('WebKitCSSMatrix', DOMMatrix);
   if (typeof g.SVGMatrix === 'undefined') def('SVGMatrix', DOMMatrix);
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+)JS";
+}
+
+const char* svgInterfacesScript() {
+    return R"JS(
+(function (g) {
+  if (typeof g.SVGElement !== 'function' || typeof g.DOMMatrix !== 'function' || typeof g.SVGTransform === 'function') return;
+  // (kept: a page may replace the globals)
+  var DOMMatrix = g.DOMMatrix, DOMPoint = g.DOMPoint, DOMPointReadOnly = g.DOMPointReadOnly, DOMRect = g.DOMRect;
+  var def = typeof __zepraDefineGlobal === 'function' ? __zepraDefineGlobal : function (n, v) { g[n] = v; };
+  var hidden = function (o, k, v) { Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: false }); };
+  var method = function (C, name, fn) { Object.defineProperty(C.prototype, name, { value: fn, writable: true, configurable: true }); };
+  var getter = function (C, name, get, set) { Object.defineProperty(C.prototype, name, { get: get, set: set, configurable: true, enumerable: true }); };
+  var NUMBER = /[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi;
+  var numbers = function (s) { return (String(s).match(NUMBER) || []).map(Number); };
+  var indexError = function () {
+    var m = 'The index provided is greater than the maximum bound.';
+    return typeof g.DOMException === 'function' ? new g.DOMException(m, 'IndexSizeError') : new Error(m);
+  };
+  // An interface pages can name but not construct
+  var secret = {};
+  var illegal = function (key) { if (key !== secret) throw new TypeError('Illegal constructor'); };
+
+  // -------------------------------------------------------- SVGTransform
+  var TYPES = { matrix: 1, translate: 2, scale: 3, rotate: 4, skewx: 5, skewy: 6 };
+  var WRITTEN = ['', 'matrix', 'translate', 'scale', 'rotate', 'skewX', 'skewY'];
+  function SVGTransform(key, type, values) { illegal(key); hidden(this, '_t', type); hidden(this, '_v', values); hidden(this, '_l', null); }
+  var changed = function (t, type, values) { t._t = type; t._v = values; if (t._l) t._l._write(); };
+  getter(SVGTransform, 'type', function () { return this._t; });
+  getter(SVGTransform, 'angle', function () { return this._t >= 4 ? this._v[0] : 0; });
+  getter(SVGTransform, 'matrix', function () {
+    var v = this._v, m = new DOMMatrix();
+    switch (this._t) {
+      case 1: return new DOMMatrix(v);
+      case 2: return m.translateSelf(v[0], v.length > 1 ? v[1] : 0);
+      case 3: return m.scaleSelf(v[0], v.length > 1 ? v[1] : v[0]);
+      case 4: return v.length > 2 ? m.translateSelf(v[1], v[2]).rotateSelf(v[0]).translateSelf(-v[1], -v[2]) : m.rotateSelf(v[0]);
+      case 5: return m.skewXSelf(v[0]);
+      default: return m.skewYSelf(v[0]);
+    }
+  });
+  var six = function (m) { m = m || {}; return m.a === undefined ? [1, 0, 0, 1, 0, 0] : [+m.a, +m.b, +m.c, +m.d, +m.e, +m.f]; };
+  method(SVGTransform, 'setMatrix', function (m) { changed(this, 1, six(m)); });
+  method(SVGTransform, 'setTranslate', function (x, y) { changed(this, 2, [+x, +y]); });
+  method(SVGTransform, 'setScale', function (x, y) { changed(this, 3, [+x, +y]); });
+  method(SVGTransform, 'setRotate', function (a, x, y) { changed(this, 4, +x || +y ? [+a, +x, +y] : [+a]); });
+  method(SVGTransform, 'setSkewX', function (a) { changed(this, 5, [+a]); });
+  method(SVGTransform, 'setSkewY', function (a) { changed(this, 6, [+a]); });
+  WRITTEN.forEach(function (n, i) {
+    var name = 'SVG_TRANSFORM_' + (i ? n.toUpperCase() : 'UNKNOWN');
+    Object.defineProperty(SVGTransform, name, { value: i, enumerable: true });
+    Object.defineProperty(SVGTransform.prototype, name, { value: i, enumerable: true });
+  });
+
+  // ---------------------------------------------- lists over an attribute
+  // The items are read again when the attribute has changed since; a change
+  // to the list (or to an item in it) writes the attribute
+  var listClass = function (name, parse, write, adopt) {
+    var C = { SVGTransformList: function SVGTransformList(k, e, a) { init(this, k, e, a); },
+              SVGPointList: function SVGPointList(k, e, a) { init(this, k, e, a); } }[name];
+    var init = function (self, key, element, attribute) {
+      illegal(key);
+      hidden(self, '_e', element); hidden(self, '_a', attribute); hidden(self, '_s', null); hidden(self, '_i', []);
+    };
+    // list[0]: accessors on the prototype, as many as the longest list so far
+    // needed (up to a bound; getItem reads the rest)
+    var indexes = 0;
+    var index = function (n) {
+      for (n = Math.min(n, 1024); indexes < n; indexes++) (function (i) {
+        Object.defineProperty(C.prototype, i, { get: function () { return sync(this)[i]; }, set: function (v) { this.replaceItem(v, i); }, configurable: true });
+      })(indexes);
+    };
+    var sync = function (list) {
+      var text = list._e.getAttribute(list._a) || '';
+      if (text === list._s) return list._i;
+      list._i.forEach(function (item) { if (item._l === list) item._l = null; });
+      list._s = text;
+      list._i = parse(text);
+      index(list._i.length);
+      list._i.forEach(function (item) { if ('_l' in item) item._l = list; });
+      return list._i;
+    };
+    hidden(C.prototype, '_write', function () { index(this._i.length); this._s = write(this._i); this._e.setAttribute(this._a, this._s); });
+    var at = function (list, i) { var items = sync(list); if (!(i >= 0 && i < items.length)) throw indexError(); return items; };
+    var take = function (list, item) { item = adopt(item); if ('_l' in item) item._l = list; return item; };
+    getter(C, 'numberOfItems', function () { return sync(this).length; });
+    getter(C, 'length', function () { return sync(this).length; });
+    method(C, 'getItem', function (i) { return at(this, i)[i]; });
+    method(C, 'clear', function () { sync(this); this._i = []; this._write(); });
+    method(C, 'initialize', function (item) { sync(this); this._i = [take(this, item)]; this._write(); return this._i[0]; });
+    method(C, 'appendItem', function (item) { sync(this); item = take(this, item); this._i.push(item); this._write(); return item; });
+    method(C, 'insertItemBefore', function (item, i) { sync(this); item = take(this, item); this._i.splice(i, 0, item); this._write(); return item; });
+    method(C, 'replaceItem', function (item, i) { at(this, i); item = take(this, item); this._i[i] = item; this._write(); return item; });
+    method(C, 'removeItem', function (i) { var out = at(this, i).splice(i, 1)[0]; if ('_l' in out) out._l = null; this._write(); return out; });
+    Object.defineProperty(C.prototype, Symbol.iterator, { value: function () { return sync(this).slice()[Symbol.iterator](); }, writable: true, configurable: true });
+    def(name, C);
+    return C;
+  };
+  var parseTransforms = function (text) {
+    var out = [], re = /([a-z]+)\s*\(([^)]*)\)/gi, m;
+    while ((m = re.exec(text))) {
+      var type = TYPES[m[1].toLowerCase()], v = numbers(m[2]);
+      if (!type || !v.length || (type === 1 && v.length !== 6)) return [];
+      out.push(new SVGTransform(secret, type, v));
+    }
+    return out;
+  };
+  var writeTransforms = function (items) {
+    return items.map(function (t) { return WRITTEN[t._t] + '(' + t._v.join(' ') + ')'; }).join(' ');
+  };
+  var SVGTransformList = listClass('SVGTransformList', parseTransforms, writeTransforms, function (t) {
+    if (!(t instanceof SVGTransform)) throw new TypeError("parameter 1 is not of type 'SVGTransform'.");
+    return t;
+  });
+  method(SVGTransformList, 'createSVGTransformFromMatrix', function (m) { return new SVGTransform(secret, 1, six(m)); });
+  method(SVGTransformList, 'consolidate', function () {
+    var n = this.numberOfItems;
+    if (!n) return null;
+    if (n > 1) {
+      var m = this.getItem(0).matrix;
+      for (var i = 1; i < n; i++) m = m.multiply(this.getItem(i).matrix);
+      this.initialize(new SVGTransform(secret, 1, six(m)));
+    }
+    return this.getItem(0);
+  });
+  // A point of a list: setting its x or y writes the attribute
+  var listPoint = function (x, y) {
+    var p = new DOMPoint(x, y);
+    hidden(p, '_l', null);
+    ['x', 'y'].forEach(function (key) {
+      var own = Object.getOwnPropertyDescriptor(DOMPoint.prototype, key) || Object.getOwnPropertyDescriptor(DOMPointReadOnly.prototype, key);
+      if (!own || !own.set) return;
+      Object.defineProperty(p, key, { configurable: true, enumerable: true, get: function () { return own.get.call(p); },
+        set: function (v) { own.set.call(p, v); if (p._l) p._l._write(); } });
+    });
+    return p;
+  };
+  var SVGPointList = listClass('SVGPointList', function (text) {
+    var v = numbers(text), out = [];
+    for (var i = 0; i + 1 < v.length; i += 2) out.push(listPoint(v[i], v[i + 1]));
+    return out;
+  }, function (items) { return items.map(function (p) { return p.x + ',' + p.y; }).join(' '); }, function (p) { return listPoint(p.x, p.y); });
+
+  // ----------------------------------------------------------- SVGLength
+  var UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'];
+  var PX = { '': 1, px: 1, cm: 96 / 2.54, mm: 96 / 25.4, 'in': 96, pt: 96 / 72, pc: 16 };
+  function SVGLength(key, element, attribute, axis, initial) {
+    illegal(key);
+    hidden(this, '_e', element); hidden(this, '_a', attribute); hidden(this, '_x', axis); hidden(this, '_d', initial);
+  }
+  var read = function (l) {
+    var text = l._e ? l._e.getAttribute(l._a) : l._d, m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*([a-z%]*)\s*$/i.exec(text || '');
+    if (!m) m = /^([-+\d.]+)(.*)$/.exec(l._d) || ['', 0, ''];
+    return [+m[1], m[2].toLowerCase()];
+  };
+  var reference = function (l) {
+    var root = l._e && (l._e.ownerSVGElement || l._e), box = root && root.viewBox && root.viewBox.baseVal;
+    var w = box && box.width, h = box && box.height;
+    if (!w || !h || root === l._e) { w = root ? root.clientWidth : 0; h = root ? root.clientHeight : 0; }
+    return l._x === 'x' ? w : l._x === 'y' ? h : Math.sqrt((w * w + h * h) / 2);
+  };
+  var unitSize = function (l, unit) {
+    if (unit === '%') return reference(l) / 100;
+    if (unit === 'em' || unit === 'ex') return (l._e && parseFloat(getComputedStyle(l._e).fontSize) || 16) * (unit === 'em' ? 1 : 0.5);
+    return PX[unit] || 1;
+  };
+  var store = function (l, text) { if (l._e) l._e.setAttribute(l._a, text); else l._d = text; };
+  getter(SVGLength, 'unitType', function () { var i = UNITS.lastIndexOf(read(this)[1]); return i < 0 ? 0 : i; });
+  getter(SVGLength, 'value', function () { var v = read(this); return v[0] * unitSize(this, v[1]); },
+         function (v) { var unit = read(this)[1]; store(this, +v / (unitSize(this, unit) || 1) + unit); });
+  getter(SVGLength, 'valueInSpecifiedUnits', function () { return read(this)[0]; }, function (v) { store(this, +v + read(this)[1]); });
+  getter(SVGLength, 'valueAsString', function () { return read(this).join(''); }, function (v) { store(this, String(v)); });
+  method(SVGLength, 'newValueSpecifiedUnits', function (type, v) { store(this, +v + (UNITS[type] || '')); });
+  method(SVGLength, 'convertToSpecifiedUnits', function (type) {
+    var v = this.value, unit = UNITS[type] || '';
+    store(this, v / (unitSize(this, unit) || 1) + unit);
+  });
+  ['UNKNOWN', 'NUMBER', 'PERCENTAGE', 'EMS', 'EXS', 'PX', 'CM', 'MM', 'IN', 'PT', 'PC'].forEach(function (n, i) {
+    Object.defineProperty(SVGLength, 'SVG_LENGTHTYPE_' + n, { value: i, enumerable: true });
+    Object.defineProperty(SVGLength.prototype, 'SVG_LENGTHTYPE_' + n, { value: i, enumerable: true });
+  });
+
+  // ---------------------------------------------------- the animated pair
+  // (there is no SMIL here: animVal is what baseVal is)
+  var animated = function (name) {
+    var C = { SVGAnimatedTransformList: function SVGAnimatedTransformList(k, v) { illegal(k); hidden(this, '_b', v); },
+              SVGAnimatedLength: function SVGAnimatedLength(k, v) { illegal(k); hidden(this, '_b', v); },
+              SVGAnimatedRect: function SVGAnimatedRect(k, v) { illegal(k); hidden(this, '_b', v); } }[name];
+    // (a list looks at its attribute first, for its indexes)
+    getter(C, 'baseVal', function () { return this._b.length, this._b; });
+    getter(C, 'animVal', function () { return this._b.length, this._b; });
+    def(name, C);
+    return C;
+  };
+  var AnimatedList = animated('SVGAnimatedTransformList'), AnimatedLength = animated('SVGAnimatedLength'), AnimatedRect = animated('SVGAnimatedRect');
+  // The same object each time it is read, as long as its element lives
+  var kept = new WeakMap();
+  var once = function (element, name, make) {
+    var all = kept.get(element);
+    if (!all) kept.set(element, all = {});
+    return all[name] || (all[name] = make());
+  };
+  getter(g.SVGGraphicsElement, 'transform', function () {
+    var e = this;
+    return once(e, 'transform', function () { return new AnimatedList(secret, new SVGTransformList(secret, e, 'transform')); });
+  });
+  var LENGTHS = {
+    SVGCircleElement: { cx: 'x', cy: 'y', r: 'd' }, SVGEllipseElement: { cx: 'x', cy: 'y', rx: 'x', ry: 'y' },
+    SVGRectElement: { x: 'x', y: 'y', width: 'x', height: 'y', rx: 'x', ry: 'y' }, SVGLineElement: { x1: 'x', y1: 'y', x2: 'x', y2: 'y' },
+    SVGSVGElement: { x: 'x', y: 'y', width: 'x', height: 'y' }, SVGUseElement: { x: 'x', y: 'y', width: 'x', height: 'y' },
+    SVGImageElement: { x: 'x', y: 'y', width: 'x', height: 'y' }, SVGForeignObjectElement: { x: 'x', y: 'y', width: 'x', height: 'y' }
+  };
+  Object.keys(LENGTHS).forEach(function (name) {
+    var C = g[name];
+    if (typeof C !== 'function') return;
+    Object.keys(LENGTHS[name]).forEach(function (key) {
+      var initial = name === 'SVGSVGElement' && (key === 'width' || key === 'height') ? '100%' : '0';
+      getter(C, key, function () {
+        var e = this;
+        return once(e, key, function () { return new AnimatedLength(secret, new SVGLength(secret, e, key, LENGTHS[name][key], initial)); });
+      });
+    });
+  });
+  // viewBox: a rectangle whose numbers are the attribute's
+  var viewBox = function () {
+    var e = this;
+    return once(e, 'viewBox', function () {
+      var rect = Object.create(DOMRect.prototype);
+      ['x', 'y', 'width', 'height'].forEach(function (key, i) {
+        Object.defineProperty(rect, key, { enumerable: true, configurable: true,
+          get: function () { return numbers(e.getAttribute('viewBox') || '')[i] || 0; },
+          set: function (v) { var n = numbers(e.getAttribute('viewBox') || ''); while (n.length < 4) n.push(0); n[i] = +v; e.setAttribute('viewBox', n.join(' ')); } });
+      });
+      return new AnimatedRect(secret, rect);
+    });
+  };
+  ['SVGSVGElement', 'SVGSymbolElement', 'SVGPatternElement', 'SVGMarkerElement'].forEach(function (n) { if (typeof g[n] === 'function') getter(g[n], 'viewBox', viewBox); });
+  ['SVGPolylineElement', 'SVGPolygonElement'].forEach(function (n) {
+    getter(g[n], 'points', function () { var e = this; var l = once(e, 'points', function () { return new SVGPointList(secret, e, 'points'); }); l.length; return l; });
+    getter(g[n], 'animatedPoints', function () { return this.points; });
+  });
+
+  // ------------------------------------------------------- <svg> factories
+  var S = g.SVGSVGElement;
+  method(S, 'createSVGPoint', function () { return new DOMPoint(); });
+  method(S, 'createSVGMatrix', function () { return new DOMMatrix(); });
+  method(S, 'createSVGRect', function () { return new DOMRect(); });
+  method(S, 'createSVGLength', function () { return new SVGLength(secret, null, '', 'x', '0'); });
+  method(S, 'createSVGNumber', function () { return { value: 0 }; });
+  method(S, 'createSVGTransform', function () { return new SVGTransform(secret, 1, [1, 0, 0, 1, 0, 0]); });
+  method(S, 'createSVGTransformFromMatrix', function (m) { return new SVGTransform(secret, 1, six(m)); });
+  method(S, 'getElementById', function (id) {
+    var all = this.querySelectorAll('[id]');
+    for (var i = 0; i < all.length; i++) if (all[i].id === String(id)) return all[i];
+    return null;
+  });
+  def('SVGTransform', SVGTransform);
+  def('SVGLength', SVGLength);
+  if (typeof g.SVGPoint === 'undefined') def('SVGPoint', g.DOMPoint);
+  if (typeof g.SVGRect === 'undefined') def('SVGRect', g.DOMRect);
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 )JS";
 }

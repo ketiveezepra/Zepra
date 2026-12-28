@@ -193,6 +193,8 @@ public:
                 break;
         }
         poll();
+        // As value[i] reads it: a host list (classList) answers by number
+        if (i < kMaxArrayLength) return vm_.getIndexed(value, static_cast<uint32_t>(i));
         return vm_.getMember(value, std::to_string(i));
     }
 
@@ -213,7 +215,7 @@ public:
             if (o->objectType() == ObjectType::String && i < static_cast<Runtime::String*>(o)->length()) return true;
             if (o->describeOwnProperty(key)) return true;
         }
-        return false;
+        return !array_ && i < kMaxArrayLength && object_->has(static_cast<uint32_t>(i));
     }
 
     /// Set(O, i, v, true)

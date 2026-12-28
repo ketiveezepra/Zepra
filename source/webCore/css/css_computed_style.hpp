@@ -593,8 +593,23 @@ public:
         std::string fillOpacity;       ///< a number from 0 to 1
         std::string strokeOpacity;     ///< a number from 0 to 1
         std::string fillRule;          ///< nonzero, evenodd
+        std::string textAnchor;        ///< start, middle, end
+        std::string dominantBaseline;  ///< auto, middle, central, hanging, ...
     };
     std::shared_ptr<const SvgPaint> svgPaint;   ///< null: none of them is declared
+    /// Properties few elements declare, none of them inherited: 3D space and
+    /// clipping, and the SVG geometry properties (SVG 2 §7). As declared once
+    /// checked, empty when nothing declares it.
+    struct Effects {
+        std::string perspectiveOrigin;   ///< "" = 50% 50%
+        std::string transformStyle;      ///< flat, preserve-3d
+        std::string backfaceVisibility;  ///< visible, hidden
+        std::string transformBox;        ///< view-box, fill-box, ...
+        std::string clipPath;            ///< none, or a basic shape or url()
+        std::string cx, cy, r, x, y, rx, ry;  ///< a number, a length or a percentage
+        std::string d;                   ///< the path data inside path("...")
+    };
+    std::shared_ptr<const Effects> effects;   ///< null: none of them is declared
     
     // Tailwind/modern CSS properties
     std::string textOverflow;       // ellipsis, clip

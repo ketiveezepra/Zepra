@@ -117,7 +117,9 @@ private:
 
     void updateElement(DOMElement* element, const CSSComputedStyle& style, const CSSComputedStyle* parentStyle,
                        StyleResolver& resolver, double nowMs);
+    /// `variables`: the element's custom properties, for var() in the keyframes
     std::vector<Keyframe> keyframesFor(const std::string& name, const std::map<std::string, std::string>& base,
+                                       const std::map<std::string, std::string>* variables,
                                        StyleResolver& resolver) const;
     void sample(DOMElement* element, ElementState& state, double nowMs);
 

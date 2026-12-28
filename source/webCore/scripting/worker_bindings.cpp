@@ -2407,4 +2407,9 @@ std::shared_ptr<WorkerHost> installWorkers(ScriptContext& page, WorkerHostHooks 
     return host;
 }
 
+bool readInMemoryUrl(VM* vm, const std::string& url, std::string& body, std::string& mediaType) {
+    if (startsWith(url, "blob:")) return readBlobUrl(vm, url, body, mediaType);
+    return decodeDataUrl(url, body, mediaType);
+}
+
 } // namespace Zepra::WebCore

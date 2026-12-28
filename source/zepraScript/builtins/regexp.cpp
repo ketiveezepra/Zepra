@@ -281,9 +281,28 @@ public:
         tracer.cell(exec_);
         tracer.cell(constructor_);
         tracer.cell(iteratorPrototype_);
+        tracer.value(lastInput_);
+        tracer.value(inputProperty_);
     }
 
+    // The last successful match, for RegExp.$1, RegExp.lastMatch, ...
+    // (Annex B's legacy static properties; path parsers are written with them)
+    void recordMatch(const Value& input, const std::vector<int32_t>& slots) {
+        lastInput_ = input;
+        inputProperty_ = input;
+        lastSlots_ = slots;
+        gcWrite(input);
+    }
+    const Value& lastInput() const { return lastInput_; }
+    const std::vector<int32_t>& lastSlots() const { return lastSlots_; }
+    /// RegExp.input, which a script can also set
+    const Value& inputProperty() const { return inputProperty_; }
+    void setInputProperty(const Value& input) { inputProperty_ = input; gcWrite(input); }
+
 private:
+    Value lastInput_ = Value::undefined();       // a string once something matched
+    Value inputProperty_ = Value::undefined();
+    std::vector<int32_t> lastSlots_;
     Runtime::Function* exec_ = nullptr;          // the built-in RegExp.prototype.exec
     Runtime::Function* constructor_ = nullptr;   // %RegExp%
     Object* iteratorPrototype_ = nullptr;        // %RegExpStringIteratorPrototype%, made on first use
@@ -437,6 +456,7 @@ bool builtinMatch(VM& vm, RegExpObject* regexp, const Value& input, std::vector<
         return false;
     }
     if (global || sticky) setLastIndex(vm, self, slots[1]);
+    if (auto* realm = dynamic_cast<RegExpPrototype*>(regexp->prototype())) realm->recordMatch(input, slots);
     return true;
 }
 
@@ -770,6 +790,7 @@ Value symbolSplit(RegExpPrototype* realm, const FunctionCallInfo& info) {
             const size_t start = static_cast<size_t>(slots[0]);
             const size_t end = std::min(static_cast<size_t>(slots[1]), size);
             if (start >= size) break;
+            realm->recordMatch(input, slots);
             if (end == p) {
                 q = static_cast<size_t>(advanceStringIndex(text, static_cast<double>(start), unicode));
                 continue;
@@ -917,6 +938,54 @@ void defineGetter(Object* target, const std::string& key, Runtime::Function* get
     target->defineProperty(key, desc);
 }
 
+// RegExp.$1 ... $9, lastMatch ($&), lastParen ($+), leftContext ($`),
+// rightContext ($'), input ($_): the legacy static properties every browser
+// has. They read the realm's last match; only input can be set.
+void defineLegacyStatics(Object* constructor, RegExpPrototype* realm) {
+    const auto define = [constructor, realm](std::initializer_list<const char*> names, std::function<Value()> read, bool settable) {
+        for (const char* name : names) {
+            PropertyDescriptor desc;
+            desc.accessor = true;
+            desc.getter = Value::object(Runtime::retaining(
+                standardFunction(std::string("get ") + name, [read](const FunctionCallInfo&) -> Value { return read(); }, 0), realm));
+            desc.setter = Value::object(Runtime::retaining(
+                standardFunction(std::string("set ") + name, [realm, settable](const FunctionCallInfo& info) -> Value {
+                    if (settable) realm->setInputProperty(toStringValue(runningVM(), info.argument(0)));
+                    return Value::undefined();
+                }, 1), realm));
+            desc.attributes = PropertyAttribute::Configurable;
+            constructor->defineProperty(name, desc);
+        }
+    };
+    // The text of a group of the last match, "" for one that took no part
+    const auto group = [realm](size_t index) -> Value {
+        const std::vector<int32_t>& slots = realm->lastSlots();
+        if (index * 2 + 1 >= slots.size() || slots[index * 2] < 0 || slots[index * 2 + 1] < 0) return makeString("");
+        return makeString(unitsOf(realm->lastInput().asString(), static_cast<size_t>(slots[index * 2]),
+                                  static_cast<size_t>(slots[index * 2 + 1])));
+    };
+    static constexpr const char* kGroups[] = {"$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"};
+    for (size_t i = 0; i < 9; ++i) define({kGroups[i]}, [group, i] { return group(i + 1); }, false);
+    define({"lastMatch", "$&"}, [group] { return group(0); }, false);
+    define({"lastParen", "$+"}, [realm, group]() -> Value {
+        const size_t groups = realm->lastSlots().size() / 2;
+        return groups > 1 ? group(groups - 1) : makeString("");
+    }, false);
+    define({"leftContext", "$`"}, [realm]() -> Value {
+        const std::vector<int32_t>& slots = realm->lastSlots();
+        return makeString(slots.empty() ? std::string() : unitsOf(realm->lastInput().asString(), 0, static_cast<size_t>(slots[0])));
+    }, false);
+    define({"rightContext", "$'"}, [realm]() -> Value {
+        const std::vector<int32_t>& slots = realm->lastSlots();
+        if (slots.empty()) return makeString("");
+        const String* text = realm->lastInput().asString();
+        return makeString(unitsOf(text, static_cast<size_t>(slots[1]), text->length()));
+    }, false);
+    define({"input", "$_"}, [realm]() -> Value {
+        return realm->inputProperty().isUndefined() ? makeString("") : realm->inputProperty();
+    }, true);
+}
+
 } // namespace
 
 // =============================================================================
@@ -972,6 +1041,7 @@ Runtime::Function* RegExpBuiltin::createConstructor(Object* prototype) {
         if (!text.isString()) throwType("RegExp.escape requires a string");
         return makeString(escapeForRegExp(textOf(text)));
     }, 1);
+    defineLegacyStatics(constructor, realm);
     return constructor;
 }
 

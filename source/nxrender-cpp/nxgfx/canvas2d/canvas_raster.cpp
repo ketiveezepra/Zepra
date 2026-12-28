@@ -19,6 +19,10 @@ constexpr float kTolerance = 0.025f;  // flattening error in device pixels
 
 bool finite(float v) { return std::isfinite(v); }
 bool samePoint(Pt a, Pt b) { return std::fabs(a.x - b.x) < 1e-6f && std::fabs(a.y - b.y) < 1e-6f; }
+/// How many pieces a curve is cut into: `n` rounded up, within lo and hi (NaN: lo)
+int pieces(float n, int lo, int hi) {
+    return n > static_cast<float>(lo) ? (n < static_cast<float>(hi) ? static_cast<int>(std::ceil(n)) : hi) : lo;
+}
 Pt map(const CanvasMatrix& m, float x, float y) {
     Pt p;
     m.map(x, y, p.x, p.y);
@@ -92,7 +96,7 @@ void PathBuilder::quadTo(const CanvasMatrix& m, float cpx, float cpy, float x, f
     ensureStart(m, cpx, cpy);
     Pt p0 = out_.currentPoint(), p1 = map(m, cpx, cpy), p2 = map(m, x, y);
     float dd = std::hypot(p0.x - 2 * p1.x + p2.x, p0.y - 2 * p1.y + p2.y);
-    int n = std::clamp(static_cast<int>(std::ceil(std::sqrt(dd / (4 * kTolerance)))), 1, 256);
+    int n = pieces(std::sqrt(dd / (4 * kTolerance)), 1, 256);
     for (int i = 1; i <= n; i++) {
         float t = static_cast<float>(i) / n, u = 1 - t;
         out_.lineTo({u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
@@ -107,7 +111,7 @@ void PathBuilder::cubicTo(const CanvasMatrix& m, float c1x, float c1y, float c2x
     Pt p0 = out_.currentPoint(), p1 = map(m, c1x, c1y), p2 = map(m, c2x, c2y), p3 = map(m, x, y);
     float dd = std::max(std::hypot(p0.x - 2 * p1.x + p2.x, p0.y - 2 * p1.y + p2.y),
                         std::hypot(p1.x - 2 * p2.x + p3.x, p1.y - 2 * p2.y + p3.y));
-    int n = std::clamp(static_cast<int>(std::ceil(std::sqrt(dd * 0.75f / kTolerance))), 1, 256);
+    int n = pieces(std::sqrt(dd * 0.75f / kTolerance), 1, 256);
     for (int i = 1; i <= n; i++) {
         float t = static_cast<float>(i) / n, u = 1 - t;
         float a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
@@ -142,7 +146,7 @@ void PathBuilder::ellipse(const CanvasMatrix& m, float cx, float cy, float rx, f
     out_.lineTo(point(start));
     float r = std::max(rx, ry) * m.scaleFactor();
     float step = r > kTolerance ? 2.0f * std::acos(std::max(-1.0f, 1.0f - kTolerance / r)) : kPi / 2;
-    int n = std::clamp(static_cast<int>(std::ceil(std::fabs(sweep) / step)), 1, 2048);
+    int n = pieces(std::fabs(sweep) / step, 1, 2048);
     for (int i = 1; i <= n; i++) out_.lineTo(point(start + sweep * i / n));
 }
 
@@ -260,6 +264,7 @@ void buildEdges(const FlatPath& path, std::vector<Edge>& edges, float& minY, flo
             if (a.y > b.y) std::swap(a, b);
             e.x0 = a.x; e.y0 = a.y; e.x1 = b.x; e.y1 = b.y;
             e.dxdy = (b.x - a.x) / (b.y - a.y);
+            if (!finite(e.dxdy)) continue;  // its crossings would be NaN, which cannot be sorted
             edges.push_back(e);
             minY = std::min(minY, a.y); maxY = std::max(maxY, b.y);
             minX = std::min({minX, a.x, b.x}); maxX = std::max({maxX, a.x, b.x});
@@ -291,7 +296,7 @@ void addPolygon(FlatPath& out, std::vector<Pt> pts) {
 void addCircle(FlatPath& out, Pt c, float r, float tolerance) {
     if (r <= 0) return;
     float step = r > tolerance ? 2.0f * std::acos(std::max(-1.0f, 1.0f - tolerance / r)) : kPi / 2;
-    int n = std::clamp(static_cast<int>(std::ceil(kTwoPi / step)), 8, 1024);
+    int n = pieces(kTwoPi / step, 8, 1024);
     std::vector<Pt> pts;
     pts.reserve(n);
     for (int i = 0; i < n; i++) {
@@ -301,13 +306,24 @@ void addCircle(FlatPath& out, Pt c, float r, float tolerance) {
     addPolygon(out, std::move(pts));
 }
 
+// `direction` is the way a dash without length faces: only its caps are drawn
 void strokePolyline(FlatPath& out, const std::vector<Pt>& input, bool closed, float hw,
-                    LineCap cap, LineJoin join, float miterLimit, float tolerance) {
+                    LineCap cap, LineJoin join, float miterLimit, float tolerance, Pt direction = {1, 0}) {
     std::vector<Pt> pts;
     for (const Pt& p : input) {
         if (pts.empty() || !samePoint(pts.back(), p)) pts.push_back(p);
     }
     size_t n = pts.size();
+    if (n == 1 && input.size() > 1) {
+        const Pt p = pts.front();
+        if (cap == LineCap::Round) {
+            addCircle(out, p, hw, tolerance);
+        } else if (cap == LineCap::Square) {
+            const Pt d{direction.x * hw, direction.y * hw};
+            addPolygon(out, {{p.x - d.x - d.y, p.y - d.y + d.x}, {p.x + d.x - d.y, p.y + d.y + d.x},
+                             {p.x + d.x + d.y, p.y + d.y - d.x}, {p.x - d.x + d.y, p.y - d.y - d.x}});
+        }
+    }
     if (n < 2) return;
     size_t segs = closed ? n : n - 1;
     std::vector<Pt> dirs(segs), normals(segs);
@@ -361,16 +377,36 @@ void strokePolyline(FlatPath& out, const std::vector<Pt>& input, bool closed, fl
     }
 }
 
+struct DashLine {
+    std::vector<Pt> pts;
+    Pt direction;  // of the segment it ends on, for a dash without length
+};
+
+/// More dashes than this in one line are not told apart: it is drawn solid
+constexpr float kMaxDashes = 200000;
+
 // Splits a polyline into the "on" parts of a dash pattern
 void dashPolyline(const std::vector<Pt>& pts, bool closed, const std::vector<float>& dash,
-                  float offset, std::vector<std::vector<Pt>>& outLines) {
+                  float offset, std::vector<DashLine>& outLines) {
     float total = 0;
     for (float d : dash) total += d;
-    if (total <= 0) return;
+    float length = 0;
+    for (size_t i = 0; i + (closed ? 0 : 1) < pts.size(); i++) {
+        const Pt a = pts[i], b = pts[(i + 1) % pts.size()];
+        length += std::hypot(b.x - a.x, b.y - a.y);
+    }
+    // (a pattern of zeros is a solid line too; so is one too long to add up)
+    if (!(total > 0) || !finite(total) || !(length / total * static_cast<float>(dash.size()) <= kMaxDashes)) {
+        std::vector<Pt> whole = pts;
+        if (closed) whole.push_back(pts.front());
+        outLines.push_back({std::move(whole), {1, 0}});
+        return;
+    }
     size_t idx = 0;
     float pos = std::fmod(offset, total);
     if (pos < 0) pos += total;
-    while (pos >= dash[idx]) {
+    // (a dash without length that starts right here is not skipped: it is a dot)
+    while (pos > dash[idx] || (pos == dash[idx] && pos > 0)) {
         pos -= dash[idx];
         idx = (idx + 1) % dash.size();
     }
@@ -383,12 +419,13 @@ void dashPolyline(const std::vector<Pt>& pts, bool closed, const std::vector<flo
     for (size_t i = 0; i < segs; i++) {
         Pt a = pts[i], b = pts[(i + 1) % n];
         float len = std::hypot(b.x - a.x, b.y - a.y), t = 0;
+        const Pt direction{(b.x - a.x) / len, (b.y - a.y) / len};
         while (len - t > remaining) {
             t += remaining;
             Pt p{a.x + (b.x - a.x) * t / len, a.y + (b.y - a.y) * t / len};
             if (on) {
                 current.push_back(p);
-                outLines.push_back(std::move(current));
+                outLines.push_back({std::move(current), direction});
                 current.clear();
             } else {
                 current.push_back(p);
@@ -400,7 +437,7 @@ void dashPolyline(const std::vector<Pt>& pts, bool closed, const std::vector<flo
         remaining -= len - t;
         if (on) current.push_back(b);
     }
-    if (on && current.size() > 1) outLines.push_back(std::move(current));
+    if (on && current.size() > 1) outLines.push_back({std::move(current), {1, 0}});
 }
 
 } // namespace
@@ -421,10 +458,10 @@ FlatPath strokeOutline(const FlatPath& path, float width, LineCap cap, LineJoin 
         if (pts.size() < 2) continue;
         if (closed && pts.size() < 3) closed = false;  // a closed line runs there and back
         if (!dash.empty()) {
-            std::vector<std::vector<Pt>> lines;
+            std::vector<DashLine> lines;
             dashPolyline(pts, closed, dash, dashOffset, lines);
             for (const auto& line : lines) {
-                strokePolyline(out, line, false, hw, cap, join, miterLimit, tolerance);
+                strokePolyline(out, line.pts, false, hw, cap, join, miterLimit, tolerance, line.direction);
             }
         } else {
             strokePolyline(out, pts, closed, hw, cap, join, miterLimit, tolerance);
@@ -508,7 +545,7 @@ Paint::Paint(const CanvasFillStyle& style, const CanvasMatrix& toUser, float glo
 }
 
 void Paint::gradientColor(float t, float out[4]) const {
-    t = std::clamp(t, 0.0f, 1.0f);
+    t = t > 0 ? std::min(t, 1.0f) : 0.0f;  // (NaN, from coordinates too large to square, is 0)
     const float* c = &lut_[static_cast<int>(t * (kLutSize - 1) + 0.5f) * 4];
     out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = c[3];
 }

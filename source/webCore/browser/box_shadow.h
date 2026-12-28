@@ -33,6 +33,15 @@ struct BoxShadow {
 /// min(), max(), clamp()); em is `fontSize` px, vw/vh the layout viewport.
 std::vector<BoxShadow> parseBoxShadow(const std::string& value, uint32_t currentColor, float fontSize = 16.0f);
 
+/// The shadows as computed values give them: "rgb(0, 0, 0) 1px 2px 3px 0px",
+/// inset last, separated by commas; "none" without any
+std::string boxShadowText(const std::vector<BoxShadow>& shadows);
+
+/// The shadows between two lists at `t` (CSS Backgrounds 3 §7.1.1, Values 4
+/// "shadow lists"): the shorter one is padded with transparent shadows of no
+/// size. False when an inset shadow meets an outer one: they do not mix.
+bool mixBoxShadows(std::vector<BoxShadow> from, std::vector<BoxShadow> to, double t, std::vector<BoxShadow>& out);
+
 /// The box a shadow belongs to: its border box and border widths
 struct ShadowBox {
     float width = 0, height = 0;

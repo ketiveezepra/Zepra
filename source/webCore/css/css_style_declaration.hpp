@@ -25,6 +25,10 @@ struct CSSPropertyValue {
     bool important = false;
 };
 
+/// The standard name of a legacy -webkit- alias (Compatibility Standard §3.1:
+/// -webkit-transform is another name of transform); any other name as it is
+const std::string& standardPropertyName(const std::string& name);
+
 /**
  * @brief CSSStyleDeclaration - represents element.style or rule.style
  */

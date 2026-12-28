@@ -21,6 +21,7 @@
 #include "scripting/geometry_interfaces.hpp"
 #include "scripting/web_animations.hpp"
 #include "scripting/web_api_scripts.hpp"
+#include "scripting/window_interfaces_script.hpp"
 #include "scripting/web_storage.hpp"
 #include "scripting/worker_bindings.hpp"
 #include "scripting/eventsource_bindings.hpp"
@@ -286,7 +287,9 @@ void ScriptContext::traceRoots(Zepra::Runtime::Tracer& tracer) const {
 }
 
 ScriptContext::~ScriptContext() {
-    // Per-instance VM destroyed automatically by unique_ptr (after the canvases)
+    // Per-instance VM destroyed automatically by unique_ptr (after the canvases,
+    // which go before the DOM bindings: those must not look for them any more)
+    if (domBindings_) domBindings_->setCanvases(nullptr);
 }
 
 void ScriptContext::initialize(DOMDocument* document) {
@@ -1003,6 +1006,15 @@ void ScriptContext::setupGlobals() {
     if (!shims.success) {
         std::cerr << "[ScriptContext] platform shims failed to install: " << shims.error << std::endl;
     }
+    // Window, document and form members, and XPath: they need the
+    // document and look at what the shims above defined (window_interfaces_script.cpp)
+    for (const auto& [source, name] : {std::pair<const char*, const char*>{windowInterfacesScript(), "<zepra-window>"},
+                                       {xpathScript(), "<zepra-xpath>"}}) {
+        ScriptResult interfaces = evaluate(source, name);
+        if (!interfaces.success) {
+            std::cerr << "[ScriptContext] " << name << " failed to install: " << interfaces.error << std::endl;
+        }
+    }
     // BroadcastChannel, navigator.locks, CompressionStream, navigator.clipboard,
     // navigator.storage and navigator.permissions (platform_apis_realm.cpp)
     platformRealm_ = installPlatformApis(*this, {[this](const std::function<void()>& task, const char* what) { runTask(task, what); },
@@ -1383,6 +1395,9 @@ void ScriptContext::setupWindowGlobals() {
 
     // <canvas> contexts and Path2D
     canvasRegistry_ = std::make_unique<CanvasRegistry>(vm_, windowObj);
+    canvasRegistry_->setImageReader([this](Zepra::Runtime::Object* wrapper, std::shared_ptr<const ImagePixels>& out) {
+        return domBindings_ && domBindings_->imagePixels(wrapper, out);
+    });
 
     // DataTransfer (drag and drop events carry one)
     setupDragAndDrop(windowObj);
@@ -2095,7 +2110,11 @@ const char* const kPlatformShims = R"JS(
     def('cancelIdleCallback', function (id) { if (idle[id]) { clearTimeout(idle[id]); delete idle[id]; } });
   }
   if (!has('reportError')) {
-    def('reportError', function (e) { setTimeout(function () { throw e; }, 0); });
+    var reportThrown = __zepraReportThrown;
+    def('reportError', function reportError(e) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.");
+      reportThrown(e);
+    });
   }
   if (!has('PerformanceObserver')) {
     var PerformanceObserver = function PerformanceObserver(cb) { this.__cb = cb; };
@@ -2138,7 +2157,16 @@ const char* const kPlatformShims = R"JS(
     referrer: function () { return ''; },
     domain: function () { return typeof location !== 'undefined' ? location.hostname : ''; },
     baseURI: function () { var b = d.querySelector('base[href]'); return b ? b.href : (typeof location !== 'undefined' ? location.href : ''); },
-    forms: function () { return d.getElementsByTagName('form'); },
+    forms: function () {
+      // Also by name and id: document.forms.login
+      var list = d.getElementsByTagName('form');
+      Array.prototype.forEach.call(list, function (form) {
+        [form.getAttribute('id'), form.getAttribute('name')].forEach(function (key) {
+          if (key && !(key in list)) Object.defineProperty(list, key, { value: form, configurable: true });
+        });
+      });
+      return list;
+    },
     images: function () { return d.getElementsByTagName('img'); },
     links: function () { return d.querySelectorAll('a[href],area[href]'); },
     fullscreenElement: function () { return null; },
@@ -2432,9 +2460,9 @@ const char* const kPlatformShims = R"JS(
 
   // ---- Constructable style sheets: CSSStyleSheet and adoptedStyleSheets ----
   // A sheet keeps its rules as text; a document or shadow root that adopts
-  // it gets a <style> element mirroring it (in the head, or at the end of
-  // the shadow root), which the style engine applies like any other, and
-  // which follows the sheet's later replace()/insertRule() calls. Lit, FAST
+  // it follows the sheet's later replace()/insertRule() calls: a document
+  // through a <style> element in the head mirroring it, a shadow root
+  // through the text it hands the style engine. Lit, FAST
   // and Shoelace read CSSStyleSheet.prototype when they start.
   if (!has('CSSStyleSheet')) {
     // The top-level rules of a style sheet's text
@@ -2585,6 +2613,16 @@ const char* const kPlatformShims = R"JS(
           if (pair.el.parentNode) pair.el.parentNode.removeChild(pair.el);
         });
         var mirrors = [];
+        if (typeof root.__zepraSetAdoptedStyles === 'function') {
+          // A shadow root keeps the text itself: its child nodes stay the page's
+          var refresh = function () { root.__zepraSetAdoptedStyles(list.map(function (sheet) { return sheet._text(); })); };
+          list.forEach(function (sheet) {
+            var follower = { set textContent(css) { refresh(); } };
+            sheet._mirrors.push(follower);
+            mirrors.push({ sheet: sheet, el: follower });
+          });
+          refresh();
+        } else {
         var parent = container(root);
         list.forEach(function (sheet) {
           var el = document.createElement('style');
@@ -2594,6 +2632,7 @@ const char* const kPlatformShims = R"JS(
           if (parent) parent.appendChild(el);
           mirrors.push({ sheet: sheet, el: el });
         });
+        }
         Object.defineProperty(root, '__zepraAdopted', { value: list, writable: true, configurable: true });
         Object.defineProperty(root, '__zepraAdoptedMirrors', { value: mirrors, writable: true, configurable: true });
       };
@@ -3071,6 +3110,13 @@ void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {
             return Value::undefined();
         }, 1);
     vm_->setGlobal("__zepraPostTask", Value::object(postTask));
+    // reportError(): as if the value had been thrown and nobody caught it
+    vm_->setGlobal("__zepraReportThrown", Value::object(createNativeFunction("__zepraReportThrown",
+        [this](Context*, const std::vector<Value>& args) -> Value {
+            const Value thrown = args.empty() ? Value::undefined() : args[0];
+            reportThrown(std::string("Uncaught ") + ThrownException(thrown).what(), thrown);
+            return Value::undefined();
+        }, 1)));
     vm_->setGlobal("__zepraDeliverObservations", Value::undefined());
     // __zepraDefineGlobal(name, value): a global binding and window property
     auto* defineGlobal = createNativeFunction("__zepraDefineGlobal",
@@ -3100,6 +3146,12 @@ void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {
     ScriptResult geometry = evaluate(geometryInterfacesScript(), "<zepra-geometry>");
     if (!geometry.success) {
         std::cerr << "[ScriptContext] geometry interfaces failed to install: " << geometry.error << std::endl;
+    }
+    if (domBindings_) domBindings_->keepGeometryInterfaces();
+    // The SVG DOM's animated values, over the attributes they reflect
+    ScriptResult svg = evaluate(svgInterfacesScript(), "<zepra-svg>");
+    if (!svg.success) {
+        std::cerr << "[ScriptContext] SVG interfaces failed to install: " << svg.error << std::endl;
     }
 }
 

@@ -687,7 +687,7 @@ bool VM::lookupGlobal(const std::string& name, Value& out) {
         out = getProperty(Value::object(globalObject_), name);
         return true;
     }
-    return false;
+    return globalObject_ && namedGlobals_ && namedGlobals_(name, out);
 }
 
 void VM::assignGlobal(const std::string& name, const Value& value) {
@@ -2429,7 +2429,10 @@ void VM::dispatch(Opcode op) {
                 found = target->has(index);
                 if (!found && inheritsIndices(target)) found = prototypeOf(target)->has(std::to_string(index));
             } else {
-                found = Ops::hasProperty(target, propertyKeyName(key));
+                const std::string name = propertyKeyName(key);
+                Value named;
+                found = Ops::hasProperty(target, name) ||
+                        (target == globalObject_ && namedGlobals_ && namedGlobals_(name, named));
             }
             push(Value::boolean(found));
             break;
@@ -3524,6 +3527,8 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
         Object* builtin = unstoredPrototype(obj);
         if (builtin && readProperty(builtin, receiver, name, value)) return value;
         if (isPrivateKey(name)) throwPrivateBrandError(name);
+        if (obj == globalObject_ && namedGlobals_ && namedGlobals_(name, value)) return value;
+        if (obj->namedProperty(name, value)) return value;
         return Value::undefined();
     }
 

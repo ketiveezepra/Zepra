@@ -310,6 +310,54 @@ TEST(SvgInline, ShapesAreDrawnWithWhatTheyComputeTo) {
     expectSvgColor(img.at(25, 5), 0, 255, 0, img.text);    // the group's fill; the hidden rect is not drawn
 }
 
+// CSS moves and sizes shapes: transform (once, not again from the style
+// attribute), geometry properties, and dashes measured in pathLength
+TEST(SvgInline, CssTransformsAndGeometryPropertiesAreDrawn) {
+    StyledDoc d("<!doctype html><svg id=s width=40 height=20 viewBox='0 0 40 20'>"
+                "<rect id=r width=10 height=10 fill=red style='transform: translate(20px, 5px)' transform='translate(0 10)'/>"
+                "<circle class=dot cx=2 cy=2 r=1 fill=blue />"
+                "<path id=p d='M0 19H40' stroke=lime stroke-width=2 pathLength=1 stroke-dasharray='0.5 1'/></svg>",
+                ".dot { cx: 5px; cy: 5px; r: 4px }");
+    InlineSvgImage image(d, "s", 40, 20);
+    expectSvgColor(image.at(25, 10), 255, 0, 0, image.text);
+    EXPECT_EQ(image.at(35, 10).a, 0) << image.text;
+    EXPECT_EQ(image.at(15, 12).a, 0) << image.text;
+    expectSvgColor(image.at(7, 5), 0, 0, 255, image.text);
+    expectSvgColor(image.at(10, 18), 0, 255, 0, image.text);
+    EXPECT_EQ(image.at(30, 18).a, 0) << image.text;
+}
+
+// <text> is drawn: placed by x, y, dy and text-anchor, in the font size and
+// the fill of its presentation attributes and rules
+TEST(SvgInline, TextIsDrawnAsOutlines) {
+    StyledDoc d("<!doctype html><svg id=s width=120 height=60 viewBox='0 0 120 60'>"
+                "<g fill=none font-size=20 font-family=sans-serif text-anchor=middle>"
+                "<text id=t fill=red x=60 y=20 dy='0.5em'>HHH<tspan id=u x=20 class=b>\n HH </tspan></text></g></svg>",
+                ".b { fill: #00f }");
+    const std::vector<SvgGeometry::TextRun> runs = SvgGeometry::layoutText(
+        d.doc->getElementById("t"), [&d](const DOMElement* e) { return d.css->getComputedStyle(const_cast<DOMElement*>(e)); },
+        {0, 0, 120, 60});
+    ASSERT_EQ(runs.size(), 2u);
+    EXPECT_NEAR(runs[0].x + runs[0].width / 2, 60, 0.01);
+    EXPECT_NEAR(runs[0].y, 30, 0.01);
+    EXPECT_NEAR(runs[1].x + runs[1].width / 2, 20, 6);   // (its leading space is part of the chunk)
+    if (runs[0].path.empty()) GTEST_SKIP() << "no system font";
+    InlineSvgImage image(d, "s", 120, 60);
+    int red = 0, blue = 0, outside = 0;
+    for (int y = 0; y < 60; y++) {
+        for (int x = 0; x < 120; x++) {
+            const SvgPixel p = image.at(x, y);
+            if (p.a < 200) continue;
+            if (y < 14 || y > 31) outside++;
+            else if (p.r > 200 && x > 35 && x < 85) red++;
+            else if (p.b > 200 && x < 40) blue++;
+        }
+    }
+    EXPECT_GT(red, 60) << image.text;
+    EXPECT_GT(blue, 40) << image.text;
+    EXPECT_EQ(outside, 0) << image.text;
+}
+
 // An icon from a sprite: <use> names a <symbol> in another <svg> of the
 // page, the <svg> is sized by CSS alone and has no viewBox. The symbol fills
 // the box and takes the colour around the <use>.
@@ -773,6 +821,31 @@ LayoutBox& addImage(LayoutBox& parent, float naturalW, float naturalH) {
     img.naturalWidth = naturalW;
     img.naturalHeight = naturalH;
     return img;
+}
+
+// height: 100% on an image or canvas that stands in a line (CSS 2.1 §10.5)
+TEST(ReplacedLayout, PercentageHeightOfAnInlineImage) {
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    block.cssWidth = LayoutLength::px(200);
+    block.cssHeight = LayoutLength::px(300);
+    LayoutBox& image = addImage(block, 300, 150);
+    image.cssWidth = LayoutLength::pct(100);
+    image.cssHeight = LayoutLength::pct(100);
+    ZepraBrowser::layoutBlock(block, 800, 0);
+    EXPECT_FLOAT_EQ(image.width, 200);
+    EXPECT_FLOAT_EQ(image.height, 300);
+    EXPECT_TRUE(image.cssHeight.isPercent());
+
+    // Without a height to take it of, it is auto
+    LayoutBox open;
+    open.type = LayoutType::Block;
+    open.cssWidth = LayoutLength::px(200);
+    LayoutBox& other = addImage(open, 300, 150);
+    other.cssWidth = LayoutLength::pct(100);
+    other.cssHeight = LayoutLength::pct(100);
+    ZepraBrowser::layoutBlock(open, 800, 0);
+    EXPECT_FLOAT_EQ(other.height, 100);
 }
 
 TEST(AbsoluteLayout, InsetsStretchAnAutoSizedBox) {
@@ -3455,6 +3528,41 @@ TEST(PaintTransform, HitTestingMapsThePointIntoTheBox) {
     EXPECT_FALSE(ZepraBrowser::toBoxSpace(box, x, y));
 }
 
+// 3D functions multiply before they are flattened, and perspective() sizes
+TEST(PaintTransform, ThreeDimensionalListsFlattenAsAWhole) {
+    ZepraBrowser::Affine m;
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("rotateX(60deg) rotateX(-60deg)", 0, 0, 16, m));
+    EXPECT_TRUE(near(m.a, 1) && near(m.d, 1));
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("rotateY(60deg)", 0, 0, 16, m));
+    EXPECT_TRUE(near(m.a, 0.5f) && near(m.d, 1));
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("perspective(100px) translateZ(50px)", 0, 0, 16, m));
+    EXPECT_TRUE(near(m.a, 2) && near(m.d, 2) && near(m.e, 0));
+    EXPECT_FALSE(ZepraBrowser::parseTransformList("perspective(-1px)", 0, 0, 16, m));
+    ZepraBrowser::Matrix4 turned, mirrored;
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("rotateY(180deg)", 0, 0, 16, turned));
+    ASSERT_TRUE(ZepraBrowser::parseTransformList("scaleX(-1)", 0, 0, 16, mirrored));
+    EXPECT_TRUE(turned.showsBack());
+    EXPECT_FALSE((turned * turned).showsBack());
+    EXPECT_FALSE(mirrored.showsBack());
+}
+
+// A flip card: the face turned away is not there for the pointer
+TEST(HitTesting, AHiddenBackFaceIsNotHit) {
+    LayoutBox root, card, front, back;
+    for (LayoutBox* b : {&root, &card, &front, &back}) { b->type = LayoutType::Block; b->width = 100; b->height = 100; }
+    card.preserve3d = true;
+    front.backfaceHidden = back.backfaceHidden = true;
+    back.transform = "rotateY(180deg)";
+    card.children.push_back(front);
+    card.children.push_back(back);
+    root.children.push_back(card);
+    const LayoutBox* hit = ZepraBrowser::boxAtPoint(root, 50, 50);
+    EXPECT_EQ(hit, &root.children.front().children.front());
+    root.children.front().transform = "rotateY(180deg)";
+    hit = ZepraBrowser::boxAtPoint(root, 50, 50);
+    EXPECT_EQ(hit, &root.children.front().children.back());
+}
+
 TEST(HitTesting, PointerEventsNoneLetsPressesThrough) {
     LayoutBox box;
     box.width = 100; box.height = 50;
@@ -4564,4 +4672,30 @@ TEST(GridLayout, AbsolutelyPositionedChildOfARightToLeftGridUsesMirroredColumns)
     EXPECT_FLOAT_EQ(fill.width, 100);
     EXPECT_FLOAT_EQ(fill.y, 0);
     EXPECT_FLOAT_EQ(fill.height, 50);
+}
+
+// align-content on a block container (CSS Align 3 §5.1.1), which is also how
+// a button centres its content
+TEST(BlockLayout, AlignContentPlacesTheContentOfATallBox) {
+    auto childAt = [](int alignContent, float contentHeight) {
+        LayoutBox box;
+        box.type = LayoutType::Block;
+        box.cssHeight = LayoutLength::px(40);
+        box.alignContent = alignContent;
+        LayoutBox& child = addBox(box, LayoutType::Block);
+        child.cssHeight = LayoutLength::px(contentHeight);
+        ZepraBrowser::layoutBlock(box, 100, 0);
+        EXPECT_FLOAT_EQ(box.height, 40);
+        return box.children.front().y;
+    };
+    EXPECT_FLOAT_EQ(childAt(0, 24), 0);
+    EXPECT_FLOAT_EQ(childAt(3, 24), 8);
+    EXPECT_FLOAT_EQ(childAt(2, 24), 16);
+    EXPECT_FLOAT_EQ(childAt(3, 60), 0);   // no free space: at the start
+}
+
+TEST(UAStylesheet, ButtonsAreBorderBoxes) {
+    StyledDoc d("<!doctype html><button id=b>x</button><input id=s type=SUBMIT><input id=t type=text>");
+    EXPECT_EQ(d.style("b")->boxSizing, d.style("s")->boxSizing);
+    EXPECT_NE(d.style("b")->boxSizing, d.style("t")->boxSizing);
 }

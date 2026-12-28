@@ -43,6 +43,9 @@ void setElementDestroyedListener(std::function<void(DOMElement*)> listener);
 /// true): when they do not, adding a style attribute that only holds
 /// paint-only declarations is a paint-only change too
 void setStyleAttributeSelectorsInUse(bool used);
+/// False when no element was ever given `text` as its id or name (true may be
+/// a coincidence): scripts ask the window for names no element has all the time
+bool mayNameAnElement(const std::string& text);
 bool styleAttributeSelectorsInUse();
 /// opacity, transform, transform-origin, translate, rotate, scale
 bool isPaintOnlyProperty(const std::string& property);
@@ -466,9 +469,15 @@ public:
     /// Shadow roots are not cloned (a plain fragment of their children)
     std::unique_ptr<DOMNode> cloneNode(bool deep) const override { return DOMDocumentFragment::cloneNode(deep); }
 
+    /// The text of each sheet in root.adoptedStyleSheets: they apply after
+    /// the tree's own <style> elements (CSSOM 1 §6.2)
+    const std::vector<std::string>& adoptedStyles() const { return adoptedStyles_; }
+    void setAdoptedStyles(std::vector<std::string> styles) { adoptedStyles_ = std::move(styles); }
+
 private:
     DOMElement* host_;
     bool open_;
+    std::vector<std::string> adoptedStyles_;
 };
 
 // ----------------------------------------------------------------------------

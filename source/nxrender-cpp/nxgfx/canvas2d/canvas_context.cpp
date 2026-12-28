@@ -467,9 +467,25 @@ void CanvasRenderingContext2D::resize(int w, int h) {
     height_ = h;
     pixels_.assign(static_cast<size_t>(w) * h * 4, 0);
     pixels_.shrink_to_fit();
+    snapshot_.reset();
+    if (opaque_) clearBitmap();
     state_ = State();
     stateStack_.clear();
     *currentPath_ = FlatPath();
+    changed();
+}
+
+void CanvasRenderingContext2D::setOpaque(bool opaque) {
+    if (opaque == opaque_) return;
+    opaque_ = opaque;
+    clearBitmap();
+}
+
+void CanvasRenderingContext2D::clearBitmap() {
+    std::fill(pixels_.begin(), pixels_.end(), uint8_t(0));
+    if (opaque_) {
+        for (size_t i = 3; i < pixels_.size(); i += 4) pixels_[i] = 255;
+    }
     changed();
 }
 
@@ -709,6 +725,20 @@ void CanvasRenderingContext2D::roundRect(float x, float y, float w, float h,
 
 namespace {
 
+/// Composites, then keeps what a clip that covers the pixel in part leaves of it
+void compositeClipped(uint8_t* px, const float src[4], float coverage, float clip, CompositeOp op) {
+    const uint8_t before[4] = {px[0], px[1], px[2], px[3]};
+    Canvas2D::compositePixel(px, src, coverage, op);
+    if (clip >= 1.0f) return;
+    for (int k = 0; k < 4; k++) px[k] = static_cast<uint8_t>(before[k] + (px[k] - before[k]) * clip + 0.5f);
+}
+
+/// How far a blur reaches, in whole pixels (at most 256)
+int blurReach(float sigma) { return static_cast<int>(std::ceil(std::clamp(sigma * 3, 0.0f, 256.0f))); }
+
+/// A shadow's offset in whole pixels, also one far outside any canvas
+int shadowOffset(float v) { return static_cast<int>(std::lround(std::clamp(v, -1e6f, 1e6f))); }
+
 // Premultiplied RGBA floats over a rectangle of device pixels
 struct Layer {
     int x0 = 0, y0 = 0, w = 0, h = 0;
@@ -720,7 +750,7 @@ struct Layer {
 // outside the buffer counts as transparent
 void gaussianBlur(std::vector<float>& px, int w, int h, int channels, float sigma) {
     if (!(sigma > 0) || w <= 0 || h <= 0) return;
-    const int radius = std::clamp(static_cast<int>(std::ceil(sigma * 3)), 1, 256);
+    const int radius = std::max(blurReach(sigma), 1);
     std::vector<float> kernel(2 * radius + 1);
     float sum = 0;
     for (int i = -radius; i <= radius; i++) {
@@ -828,7 +858,7 @@ void applyFilters(Layer& layer, const std::vector<Canvas2D::FilterOp>& ops) {
                 std::vector<float> alpha(static_cast<size_t>(layer.w) * layer.h);
                 for (size_t i = 0; i < alpha.size(); i++) alpha[i] = layer.px[i * 4 + 3];
                 gaussianBlur(alpha, layer.w, layer.h, 1, v / 2);
-                const int dx = static_cast<int>(std::lround(op.dx)), dy = static_cast<int>(std::lround(op.dy));
+                const int dx = shadowOffset(op.dx), dy = shadowOffset(op.dy);
                 const float ca = op.color.a / 255.0f;
                 const float color[4] = {op.color.r / 255.0f * ca, op.color.g / 255.0f * ca, op.color.b / 255.0f * ca, ca};
                 for (int y = 0; y < layer.h; y++) {
@@ -915,7 +945,7 @@ void CanvasRenderingContext2D::paintLayered(Spans&& spans, const CanvasFillStyle
                         (state_.shadowBlur > 0 || state_.shadowOffsetX != 0 || state_.shadowOffsetY != 0);
     if (shadow) {
         const float sigma = state_.shadowBlur / 2;
-        const int spread = std::clamp(static_cast<int>(std::ceil(sigma * 3)), 0, 256);
+        const int spread = blurReach(sigma);
         const int sw = layer.w + 2 * spread, sh = layer.h + 2 * spread;
         std::vector<float> alpha(static_cast<size_t>(sw) * sh, 0.0f);
         for (int y = 0; y < layer.h; y++) {
@@ -924,8 +954,8 @@ void CanvasRenderingContext2D::paintLayered(Spans&& spans, const CanvasFillStyle
             }
         }
         gaussianBlur(alpha, sw, sh, 1, sigma);
-        const int ox = static_cast<int>(std::lround(state_.shadowOffsetX)) + layer.x0 - spread;
-        const int oy = static_cast<int>(std::lround(state_.shadowOffsetY)) + layer.y0 - spread;
+        const int ox = shadowOffset(state_.shadowOffsetX) + layer.x0 - spread;
+        const int oy = shadowOffset(state_.shadowOffsetY) + layer.y0 - spread;
         const float ca = state_.shadowColor.a / 255.0f;
         const float color[4] = {state_.shadowColor.r / 255.0f * ca, state_.shadowColor.g / 255.0f * ca,
                                 state_.shadowColor.b / 255.0f * ca, ca};
@@ -938,11 +968,26 @@ void CanvasRenderingContext2D::paintLayered(Spans&& spans, const CanvasFillStyle
             }
         }
     }
-    for (int y = 0; y < layer.h; y++) {
-        for (int x = 0; x < layer.w; x++) {
-            put(x + layer.x0, y + layer.y0, &layer.px[(static_cast<size_t>(y) * layer.w + x) * 4]);
+    if (Canvas2D::compositeIsUnbounded(op)) {
+        // What the shape does not cover is composited with transparent black
+        const float none[4] = {0, 0, 0, 0};
+        for (int y = 0; y < height_; y++) {
+            for (int x = 0; x < width_; x++) {
+                const size_t i = static_cast<size_t>(y) * width_ + x;
+                const float c = clip ? clip->coverage[i] / 255.0f : 1.0f;
+                if (c <= 0) continue;
+                const bool inside = x >= layer.x0 && y >= layer.y0 && x < layer.x0 + layer.w && y < layer.y0 + layer.h;
+                compositeClipped(pixels_.data() + i * 4, inside ? layer.at(x, y) : none, 1, c, op);
+            }
+        }
+    } else {
+        for (int y = 0; y < layer.h; y++) {
+            for (int x = 0; x < layer.w; x++) {
+                put(x + layer.x0, y + layer.y0, &layer.px[(static_cast<size_t>(y) * layer.w + x) * 4]);
+            }
         }
     }
+    stayOpaque();
     changed();
 }
 
@@ -983,24 +1028,29 @@ void CanvasRenderingContext2D::paintCoverage(Spans&& spans, const CanvasFillStyl
                 size_t i = static_cast<size_t>(y) * width_ + x;
                 float clipCov = clip ? clip->coverage[i] / 255.0f : 1.0f;
                 if (clipCov <= 0) continue;
-                uint8_t* px = pixels_.data() + i * 4;
-                uint8_t before[4] = {px[0], px[1], px[2], px[3]};
                 float c = coverage[i];
                 if (c > 0 && !paint.paintsNothing()) {
                     paint.shade(x, y, src);
                 } else {
                     src[0] = src[1] = src[2] = src[3] = 0;
                 }
-                Canvas2D::compositePixel(px, src, c, op);
-                if (clipCov < 1.0f) {
-                    for (int k = 0; k < 4; k++) {
-                        px[k] = static_cast<uint8_t>(before[k] + (px[k] - before[k]) * clipCov + 0.5f);
-                    }
-                }
+                compositeClipped(pixels_.data() + i * 4, src, c, clipCov, op);
             }
         }
     }
+    stayOpaque();
     changed();
+}
+
+void CanvasRenderingContext2D::stayOpaque() {
+    if (!opaque_) return;
+    switch (state_.compositeOp) {
+        case CompositeOp::SourceIn: case CompositeOp::SourceOut: case CompositeOp::DestinationIn: case CompositeOp::DestinationOut:
+        case CompositeOp::DestinationAtop: case CompositeOp::Copy: case CompositeOp::Xor:
+            for (size_t i = 3; i < pixels_.size(); i += 4) pixels_[i] = 255;
+            break;
+        default: break;  // the others never lower the alpha
+    }
 }
 
 void CanvasRenderingContext2D::paintPath(const FlatPath& path, FillRule rule,
@@ -1143,6 +1193,7 @@ void CanvasRenderingContext2D::clearRect(float x, float y, float w, float h) {
             } else {
                 for (int k = 0; k < 4; k++) p[k] = static_cast<uint8_t>(p[k] * (1 - c) + 0.5f);
             }
+            if (opaque_) p[3] = 255;
         }
     };
     float r[4];
@@ -1231,10 +1282,13 @@ void CanvasRenderingContext2D::drawImage(const CanvasImage& image,
 }
 
 std::shared_ptr<CanvasImage> CanvasRenderingContext2D::snapshot() const {
+    if (snapshot_ && snapshotVersion_ == version_) return snapshot_;
     auto image = std::make_shared<CanvasImage>();
     image->width = width_;
     image->height = height_;
     image->pixels = pixels_;
+    snapshot_ = image;
+    snapshotVersion_ = version_;
     return image;
 }
 
@@ -1288,7 +1342,7 @@ void CanvasRenderingContext2D::putImageData(const ImageData& data, int dx, int d
             uint8_t* p = pixels_.data() + (static_cast<size_t>(cy) * width_ + cx) * 4;
             uint8_t a = s[3];
             for (int k = 0; k < 3; k++) p[k] = static_cast<uint8_t>((s[k] * a + 127) / 255);
-            p[3] = a;
+            p[3] = opaque_ ? 255 : a;
         }
     }
     changed();

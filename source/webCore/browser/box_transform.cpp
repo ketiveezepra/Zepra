@@ -280,8 +280,107 @@ bool parseTransformLength(const std::string& token, float fontSize, TransformLen
     return true;
 }
 
+Matrix4 Matrix4::operator*(const Matrix4& inner) const {
+    Matrix4 out;
+    for (int column = 0; column < 4; column++) {
+        for (int row = 0; row < 4; row++) {
+            double sum = 0;
+            for (int k = 0; k < 4; k++) sum += m[k * 4 + row] * inner.m[column * 4 + k];
+            out.m[column * 4 + row] = sum;
+        }
+    }
+    return out;
+}
+
+bool Matrix4::is2D() const {
+    auto zero = [](double v) { return std::fabs(v) < 1e-9; };
+    return zero(m[2]) && zero(m[3]) && zero(m[6]) && zero(m[7]) && zero(m[8]) && zero(m[9]) && zero(m[10] - 1) &&
+           zero(m[11]) && zero(m[14]) && zero(m[15] - 1);
+}
+
+Affine Matrix4::flatten(float px, float py) const {
+    if (m[3] == 0 && m[7] == 0 && m[15] == 1)   // no perspective: the same everywhere
+        return {(float)m[0], (float)m[1], (float)m[4], (float)m[5], (float)m[12], (float)m[13]};
+    const double x = px, y = py;
+    const double w = m[3] * x + m[7] * y + m[15];
+    // At or behind the viewer: nothing of it shows
+    if (!(w > 1e-6)) return {0, 0, 0, 0, 0, 0};
+    const double X = (m[0] * x + m[4] * y + m[12]) / w, Y = (m[1] * x + m[5] * y + m[13]) / w;
+    const double a = (m[0] - X * m[3]) / w, b = (m[1] - Y * m[3]) / w;
+    const double c = (m[4] - X * m[7]) / w, d = (m[5] - Y * m[7]) / w;
+    return {(float)a, (float)b, (float)c, (float)d, (float)(X - a * x - c * y), (float)(Y - b * x - d * y)};
+}
+
+bool Matrix4::showsBack() const {
+    // The sign of the z of the plane's normal: (inverse of M)[2][2] < 0
+    const double plane = m[0] * m[5] - m[1] * m[4];
+    const double det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) +
+                       m[8] * (m[1] * m[6] - m[2] * m[5]);
+    return plane * det < -1e-12;
+}
+
+namespace {
+
+Matrix4 planar(const Affine& a) {
+    Matrix4 out;
+    out.m[0] = a.a;
+    out.m[1] = a.b;
+    out.m[4] = a.c;
+    out.m[5] = a.d;
+    out.m[12] = a.e;
+    out.m[13] = a.f;
+    return out;
+}
+
+Matrix4 translation3d(double x, double y, double z) {
+    Matrix4 out;
+    out.m[12] = x;
+    out.m[13] = y;
+    out.m[14] = z;
+    return out;
+}
+
+Matrix4 scaling3d(double x, double y, double z) {
+    Matrix4 out;
+    out.m[0] = x;
+    out.m[5] = y;
+    out.m[10] = z;
+    return out;
+}
+
+// CSS Transforms 2 §12 rotate3d(); an axis of no length turns nothing
+Matrix4 rotation3d(double x, double y, double z, double angle) {
+    Matrix4 out;
+    const double length = std::sqrt(x * x + y * y + z * z);
+    if (length <= 0) return out;
+    x /= length;
+    y /= length;
+    z /= length;
+    double cs = std::cos(angle), sn = std::sin(angle);
+    // Quarter turns are exact (cos(90deg) is 0)
+    if (std::fabs(cs) < 1e-7) cs = 0;
+    if (std::fabs(sn) < 1e-7) sn = 0;
+    const double t = 1 - cs;
+    const double r[9] = {t * x * x + cs, t * x * y + sn * z, t * x * z - sn * y,
+                         t * x * y - sn * z, t * y * y + cs, t * y * z + sn * x,
+                         t * x * z + sn * y, t * y * z - sn * x, t * z * z + cs};
+    for (int column = 0; column < 3; column++)
+        for (int row = 0; row < 3; row++) out.m[column * 4 + row] = r[column * 3 + row];
+    return out;
+}
+
+}  // namespace
+
 bool parseTransformList(const std::string& css, float width, float height, float fontSize, Affine& out) {
     out = Affine();
+    Matrix4 matrix;
+    if (!parseTransformList(css, width, height, fontSize, matrix)) return false;
+    out = matrix.flatten();
+    return true;
+}
+
+bool parseTransformList(const std::string& css, float width, float height, float fontSize, Matrix4& out) {
+    out = Matrix4();
     std::string text = trimmed(css);
     if (text.empty() || lowered(text) == "none") return true;
     size_t pos = 0;
@@ -307,51 +406,60 @@ bool parseTransformList(const std::string& css, float width, float height, float
             px = len.resolve(reference);
             return true;
         };
-        Affine m;
+        Matrix4 m;
         if (name == "translate" || name == "translate3d") {
-            float x = 0, y = 0;
+            float x = 0, y = 0, z = 0;
             if (!length(0, width, x)) return false;
             if (args.size() > 1 && !length(1, height, y)) return false;
-            m = Affine::translation(x, y);
+            if (args.size() > 2 && !length(2, 0, z)) return false;
+            m = translation3d(x, y, z);
         } else if (name == "translatex") {
             float x = 0;
             if (!length(0, width, x)) return false;
-            m = Affine::translation(x, 0);
+            m = translation3d(x, 0, 0);
         } else if (name == "translatey") {
             float y = 0;
             if (!length(0, height, y)) return false;
-            m = Affine::translation(0, y);
-        } else if (name == "translatez" || name == "perspective") {
-            // Out of the plane: nothing to draw differently without perspective
+            m = translation3d(0, y, 0);
+        } else if (name == "translatez") {
+            float z = 0;
+            if (!length(0, 0, z)) return false;
+            m = translation3d(0, 0, z);
+        } else if (name == "perspective") {
+            // (none is allowed, and does nothing; less than 1px counts as 1px)
+            float distance = 0;
+            if (args.size() == 1 && lowered(trimmed(args[0])) == "none") continue;
+            if (!length(0, 0, distance) || distance < 0) return false;
+            m.m[11] = -1.0 / std::max(1.0f, distance);
         } else if (name == "scale" || name == "scale3d") {
-            float sx = 1, sy = 1;
+            float sx = 1, sy = 1, sz = 1;
             if (args.empty() || !parseFactor(args[0], sx)) return false;
             sy = sx;
             if (args.size() > 1 && !parseFactor(args[1], sy)) return false;
-            m = Affine::scaling(sx, sy);
+            if (args.size() > 2 && !parseFactor(args[2], sz)) return false;
+            m = scaling3d(sx, sy, sz);
         } else if (name == "scalex" || name == "scaley") {
             float s = 1;
             if (args.empty() || !parseFactor(args[0], s)) return false;
-            m = name == "scalex" ? Affine::scaling(s, 1) : Affine::scaling(1, s);
+            m = name == "scalex" ? scaling3d(s, 1, 1) : scaling3d(1, s, 1);
         } else if (name == "scalez") {
-            // nothing in the plane
+            float s = 1;
+            if (args.empty() || !parseFactor(args[0], s)) return false;
+            m = scaling3d(1, 1, s);
         } else if (name == "rotate" || name == "rotatez") {
             float angle = 0;
             if (args.empty() || !parseAngle(args[0], angle)) return false;
-            m = Affine::rotation(angle);
+            m = rotation3d(0, 0, 1, angle);
         } else if (name == "rotatex" || name == "rotatey") {
-            // Flattened: the projection of a turn about an in-plane axis
             float angle = 0;
             if (args.empty() || !parseAngle(args[0], angle)) return false;
-            m = name == "rotatex" ? Affine::scaling(1, std::cos(angle)) : Affine::scaling(std::cos(angle), 1);
+            m = name == "rotatex" ? rotation3d(1, 0, 0, angle) : rotation3d(0, 1, 0, angle);
         } else if (name == "rotate3d") {
             std::vector<float> axis;
             float angle = 0;
             if (args.size() != 4 || !parseNumbers({args[0], args[1], args[2]}, axis) || !parseAngle(args[3], angle))
                 return false;
-            if (axis[0] == 0 && axis[1] == 0 && axis[2] != 0) m = Affine::rotation(axis[2] > 0 ? angle : -angle);
-            else if (axis[1] == 0 && axis[2] == 0 && axis[0] != 0) m = Affine::scaling(1, std::cos(angle));
-            else if (axis[0] == 0 && axis[2] == 0 && axis[1] != 0) m = Affine::scaling(std::cos(angle), 1);
+            m = rotation3d(axis[0], axis[1], axis[2], angle);
         } else if (name == "skew" || name == "skewx" || name == "skewy") {
             float ax = 0, ay = 0;
             if (args.empty()) return false;
@@ -361,17 +469,15 @@ bool parseTransformList(const std::string& css, float width, float height, float
                 if (!parseAngle(args[0], ax)) return false;
                 if (name == "skew" && args.size() > 1 && !parseAngle(args[1], ay)) return false;
             }
-            m = {1, std::tan(ay), std::tan(ax), 1, 0, 0};
+            m = planar({1, std::tan(ay), std::tan(ax), 1, 0, 0});
         } else if (name == "matrix") {
             std::vector<float> v;
             if (args.size() != 6 || !parseNumbers(args, v)) return false;
-            m = {v[0], v[1], v[2], v[3], v[4], v[5]};
+            m = planar({v[0], v[1], v[2], v[3], v[4], v[5]});
         } else if (name == "matrix3d") {
-            // Column-major 4x4: the plane's part is the x and y columns' x
-            // and y, and the translation column's
             std::vector<float> v;
             if (args.size() != 16 || !parseNumbers(args, v)) return false;
-            m = {v[0], v[1], v[4], v[5], v[12], v[13]};
+            for (size_t i = 0; i < 16; i++) m.m[i] = v[i];
         } else {
             return false;
         }
@@ -413,14 +519,20 @@ std::string individualTransformFunctions(const std::string& translate, const std
 
 std::string resolvedTransformValue(const std::string& css, float width, float height, float fontSize) {
     std::string t = lowered(trimmed(css));
-    Affine m;
-    if (t.empty() || t == "none" || !parseTransformList(css, width, height, fontSize, m)) return "none";
-    auto num = [](float v) {
-        if (std::fabs(v) < 5e-7f) v = 0;
+    Matrix4 matrix;
+    if (t.empty() || t == "none" || !parseTransformList(css, width, height, fontSize, matrix)) return "none";
+    auto num = [](double v) {
+        if (std::fabs(v) < 5e-7) v = 0;
         char buf[32];
         std::snprintf(buf, sizeof buf, "%.6g", v);
         return std::string(buf);
     };
+    if (!matrix.is2D()) {
+        std::string out = "matrix3d(";
+        for (int i = 0; i < 16; i++) out += (i ? ", " : "") + num(matrix.m[i]);
+        return out + ")";
+    }
+    const Affine m = matrix.flatten();
     return "matrix(" + num(m.a) + ", " + num(m.b) + ", " + num(m.c) + ", " + num(m.d) + ", " + num(m.e) + ", " +
            num(m.f) + ")";
 }
@@ -454,10 +566,18 @@ void parseTransformOrigin(const std::string& css, float width, float height, flo
 
 bool boxTransform(const LayoutBox& box, float x, float y, Affine& out) {
     if (box.transform.empty()) return false;
-    Affine m;
-    if (!parseTransformList(box.transform, box.width, box.height, box.fontSize, m) || m.isIdentity()) return false;
+    Matrix4 matrix;
+    if (!parseTransformList(box.transform, box.width, box.height, box.fontSize, matrix)) return false;
     float ox = 0, oy = 0;
     parseTransformOrigin(box.transformOrigin, box.width, box.height, box.fontSize, ox, oy);
+    // A part of the origin past the box is its depth
+    const std::vector<std::string> origin = splitTop(lowered(box.transformOrigin), true);
+    TransformLength depth;
+    if (origin.size() == 3 && parseTransformLength(origin[2], box.fontSize, depth) && depth.px != 0)
+        matrix = translation3d(0, 0, depth.px) * matrix * translation3d(0, 0, -depth.px);
+    // Under perspective(), as it looks at the box's centre
+    const Affine m = matrix.flatten(box.width / 2 - ox, box.height / 2 - oy);
+    if (m.isIdentity()) return false;
     out = Affine::translation(x + ox, y + oy) * m * Affine::translation(-(x + ox), -(y + oy));
     return true;
 }

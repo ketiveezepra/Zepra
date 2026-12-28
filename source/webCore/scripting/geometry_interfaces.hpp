@@ -15,4 +15,9 @@ namespace Zepra::WebCore {
 /// after the platform shims (it uses DOMException and __zepraDefineGlobal)
 const char* geometryInterfacesScript();
 
+/// The script that adds the SVG DOM's animated values (transform.baseVal,
+/// viewBox.baseVal, x.baseVal, points) and the <svg> factories
+/// (createSVGPoint, ...); evaluated after geometryInterfacesScript()
+const char* svgInterfacesScript();
+
 } // namespace Zepra::WebCore

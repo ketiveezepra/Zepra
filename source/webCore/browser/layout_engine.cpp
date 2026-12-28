@@ -864,7 +864,7 @@ float boxContentHeight(LayoutBox& box, float width) {
 
 bool usesDefiniteHeight(const LayoutBox& box) {
     if (box.specType == LayoutType::Flex || box.specType == LayoutType::Grid || box.type == LayoutType::Flex ||
-        box.type == LayoutType::Grid)
+        box.type == LayoutType::Grid || box.alignContent)
         return true;
     for (const LayoutBox& child : box.children) {
         if (child.type == LayoutType::None || child.positionType == 2 || child.positionType == 3) continue;
@@ -904,7 +904,31 @@ bool usedHeight(const LayoutBox& box, const LayoutLength& length, float containi
     return true;
 }
 
+namespace {
+// Percentage heights (min and max too) as lengths of a containing block
+// `base` high while a box is sized; without a definite one they stay
+struct PercentHeightsScope {
+    LayoutBox& box;
+    const LayoutLength height, minHeight, maxHeight;
+    PercentHeightsScope(LayoutBox& b, float base) : box(b), height(b.cssHeight), minHeight(b.cssMinHeight), maxHeight(b.cssMaxHeight) {
+        if (base < 0) return;
+        for (LayoutLength* length : {&box.cssHeight, &box.cssMinHeight, &box.cssMaxHeight}) {
+            if (length->isSet() && length->isPercent())
+                *length = LayoutLength::px(std::max(0.0f, length->resolve(base, box.fontSize, 0, 0)));
+        }
+    }
+    ~PercentHeightsScope() {
+        box.cssHeight = height;
+        box.cssMinHeight = minHeight;
+        box.cssMaxHeight = maxHeight;
+    }
+    PercentHeightsScope(const PercentHeightsScope&) = delete;
+    PercentHeightsScope& operator=(const PercentHeightsScope&) = delete;
+};
+}  // namespace
+
 void layoutAtomicInline(LayoutBox& box, float containingWidth) {
+    const PercentHeightsScope heights(box, s_percentHeightBase);
     if (box.isImage) {
         imageSize(box, containingWidth, box.width, box.height);
         return;
@@ -1222,7 +1246,9 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     }
     // An inline box is no containing block: a block inside it (a <div> in a
     // <label> or <a>) takes its percentages from the block around both
-    if (box.type == LayoutType::Inline && !box.isImage && !box.isInput && !box.isSelect) {
+    // (nor is an anonymous block: CSS 2.1 §9.2.1.1)
+    if ((box.type == LayoutType::Inline && !box.isImage && !box.isInput && !box.isSelect) ||
+        (box.anonymous && box.type == LayoutType::Block && childBase < 0)) {
         childBase = s_percentHeightBase;
     }
     PercentHeightBaseScope percentBase(childBase);
@@ -1237,7 +1263,10 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     }
 
     if (box.isImage) {
-        imageSize(box, containingWidth, box.width, box.height);
+        {
+            const PercentHeightsScope heights(box, percentBase.saved);
+            imageSize(box, containingWidth, box.width, box.height);
+        }
         const float free = std::max(0.0f, containingWidth - box.width - box.marginLeft - box.marginRight);
         if (box.marginLeftAuto && box.marginRightAuto) box.marginLeft = box.marginRight = free / 2;
         else if (box.marginLeftAuto) box.marginLeft = free;
@@ -1369,6 +1398,22 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
         if (box.height > maxH) box.height = maxH;
     }
     
+    // align-content in a block container (CSS Align 3 §5.1.1), and a button's
+    // content, which is centred: the content moves as one when the box is
+    // taller than it. Overflowing content stays at the start.
+    if (box.alignContent && box.type != LayoutType::Flex && box.type != LayoutType::Grid) {
+        const float free = box.height - computedHeight;
+        const float shift = free <= 0.01f ? 0 : box.alignContent == 2 ? free : box.alignContent == 3 ? free / 2 : 0;
+        if (shift > 0) {
+            for (auto& child : box.children) {
+                child.y += shift;
+                child.staticY += shift;
+            }
+            if (box.firstBaseline >= 0) box.firstBaseline += shift;
+            if (box.lastBaseline >= 0) box.lastBaseline += shift;
+        }
+    }
+
     // If block has no children but has text (leaf block), ensure minimum height
     if (box.type == LayoutType::Block && box.children.empty() && (!box.text.empty() || box.isInput)) {
         box.height = std::max(box.height, (box.isInput ? box.fontSize + 4 : box.lineBoxHeight()) +
@@ -2029,7 +2074,7 @@ void collectFixed(const LayoutBox& box, std::vector<const LayoutBox*>& out) {
 // flex items with a z-index (CSS Flexbox §4.3)
 bool isLayered(const LayoutBox& child, const LayoutBox& parent) {
     bool item = parent.type == LayoutType::Flex || parent.type == LayoutType::Grid;
-    return child.positionType != 0 || (item && !child.zIndexAuto) || !child.transform.empty();
+    return child.positionType != 0 || (item && !child.zIndexAuto) || !child.transform.empty() || child.preserve3d;
 }
 
 // Starts a stacking context: its layered descendants paint inside it
@@ -2038,7 +2083,7 @@ bool isLayered(const LayoutBox& child, const LayoutBox& parent) {
 bool startsContext(const LayoutBox& box, bool flexItem) {
     if (box.positionType == 3 || box.positionType == 4) return true;
     if (!box.zIndexAuto && (box.positionType != 0 || flexItem)) return true;
-    if (!box.transform.empty()) return true;  // CSS Transforms 1 §3
+    if (!box.transform.empty() || box.preserve3d) return true;  // CSS Transforms 1 §3, 2 §5
     if (!box.filter.empty()) return true;     // Filter Effects 1 §5
     if (!box.maskGradient.empty()) return true;  // CSS Masking 1 §6.1
     return box.opacity < 0.999f;
@@ -2237,11 +2282,46 @@ void collectFixedLayers(const LayoutBox& box, std::vector<HitLayer>& out) {
     }
 }
 
+// The 3D space of the preserve-3d boxes around the one being painted or hit
+// (preserve-3d makes a stacking context: what is in it is visited inside it)
+thread_local bool t_in3d = false;
+thread_local Matrix4 t_space3d;
+
+struct Space3dScope {
+    bool away = false;  // backface-visibility: hidden, seen from behind
+    bool changed = false;
+    bool wasIn3d = false;
+    Matrix4 outer;
+
+    explicit Space3dScope(const LayoutBox& box) {
+        if (!t_in3d && !box.preserve3d && !box.backfaceHidden) return;
+        Matrix4 own;
+        if (!box.transform.empty() && !parseTransformList(box.transform, box.width, box.height, box.fontSize, own))
+            own = Matrix4();
+        if (t_in3d) own = t_space3d * own;
+        away = box.backfaceHidden && own.showsBack();
+        changed = true;
+        wasIn3d = t_in3d;
+        outer = t_space3d;
+        t_in3d = box.preserve3d;
+        t_space3d = own;
+    }
+    ~Space3dScope() {
+        if (!changed) return;
+        t_in3d = wasIn3d;
+        t_space3d = outer;
+    }
+    Space3dScope(const Space3dScope&) = delete;
+    Space3dScope& operator=(const Space3dScope&) = delete;
+};
+
 // paintChildBoxes backwards: what paints last is on top, and hit first
 const LayoutBox* hitBox(const LayoutBox& box, float x, float y, bool context, bool root) {
     // A transformed box is hit where it appears: the point is taken back to
     // where the box and its content were laid out
     if (!toBoxSpace(box, x, y)) return nullptr;
+    Space3dScope space(box);
+    if (space.away) return nullptr;
     std::vector<HitLayer> layers;
     if (context) {
         collectHitLayers(box, x, y, layers);
@@ -3062,6 +3142,8 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
     // A transformed box, and everything in it, is drawn through its matrix
     TransformScope transformed(box, screenX, screenY);
     if (transformed.flat) return;
+    Space3dScope space(box);
+    if (space.away) return;
 
     // clip: rect(): the box and everything in it are drawn only inside the
     // rectangle; an empty one hides them (a skip link until it has focus)
