@@ -719,7 +719,10 @@ onload = function () { setTimeout(function () {
 
         def one(request):
             visits["/one"] += 1
-            return (204, [], "") if visits["/one"] == 2 else (200, *bare("<p>one</p>", [("Cache-Control", "no-store")]))
+            if visits["/one"] == 2:
+                return 204, [], ""
+            headers, text = bare("<p>one</p>", [("Cache-Control", "no-store")])
+            return 200, headers, text
 
         def first(request):
             visits["/"] += 1
@@ -1249,7 +1252,12 @@ onload = function () { save('data:text/plain,early', 'early.txt'); setTimeout(fu
             for combo in ("Tab", "Return", "Tab") + ("Return",) * 4:   # the link, then the button
                 keys.combo(combo)
                 time.sleep(0.3)
-        state["files"] = {name: open(os.path.join(folder, name)).read() for name in os.listdir(folder) if not name.endswith(".part")}
+        files = {}
+        for name in os.listdir(folder):
+            if not name.endswith(".part"):
+                with open(os.path.join(folder, name)) as file:
+                    files[name] = file.read()
+        state["files"] = files
 
     try:
         got, server, log = run(display, browser, routes, step=step)
