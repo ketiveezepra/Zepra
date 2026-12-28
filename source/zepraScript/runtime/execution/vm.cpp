@@ -3670,9 +3670,9 @@ Object* VM::prototypeOf(Object* object) {
     }
     if (object->prototype()) return object->prototype();
     if (object->hasNullPrototype()) return nullptr;
-    // Arrays and functions inherit from their built-in prototype without storing a link
+    // Arrays and functions inherit from their realm's built-in prototype without storing a link
     // (an arguments object is kept as an array and inherits from Object.prototype)
-    if (object->isArray()) return intrinsic(object->isArguments() ? Intrinsic::Object : Intrinsic::Array);
+    if (object->isArray()) return homeOf(object).intrinsic(object->isArguments() ? Intrinsic::Object : Intrinsic::Array);
     if (object->isFunction()) return functionPrototypeOf(static_cast<const Function*>(object));
     return nullptr;
 }
@@ -3954,7 +3954,7 @@ Object* VM::unstoredPrototype(Object* object) {
         end = next;
     }
     if (end->hasNullPrototype()) return nullptr;
-    if (end->isArray()) return intrinsic(end->isArguments() ? Intrinsic::Object : Intrinsic::Array);
+    if (end->isArray()) return homeOf(end).intrinsic(end->isArguments() ? Intrinsic::Object : Intrinsic::Array);
     return end->isFunction() ? functionPrototypeOf(static_cast<const Function*>(end)) : nullptr;
 }
 
@@ -4390,13 +4390,13 @@ Value VM::makeIterator(const Value& iterable) {
     Object* obj = iterable.asObject();
     if (obj->isArray()) {
         // GetIterator (ECMA-262 7.4.3) reads the array's @@iterator. The array
-        // is read by index only while that is the original
+        // is read by index only while that is its realm's original
         // Array.prototype.values; a script's own method runs below, and with
         // none the array is not iterable.
         static const std::string iteratorKey = symbolPropertyKey(WellKnownSymbols::Iterator);
         static const std::string originalSlot = "values";
         const Value method = getProperty(iterable, iteratorKey);
-        const Value original = intrinsic(Intrinsic::Array)->internalSlot(originalSlot);
+        const Value original = homeOf(obj).intrinsic(Intrinsic::Array)->internalSlot(originalSlot);
         if (!original.isObject() || (method.isObject() && method.asObject() == original.asObject())) {
             return Value::object(collectable(new IteratorState(Kind::Indexed, iterable)));
         }

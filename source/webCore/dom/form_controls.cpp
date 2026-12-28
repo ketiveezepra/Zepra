@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 
 namespace Zepra::WebCore {
@@ -222,6 +223,28 @@ bool isDisabledControl(const DOMElement* element) {
     return false;
 }
 
+bool parseTabIndex(const DOMElement* element, long& index) {
+    if (!element || !element->hasAttribute("tabindex")) return false;
+    // HTML "rules for parsing integers": white space, a sign, digits; the rest is ignored
+    const std::string value = element->getAttribute("tabindex");
+    size_t at = value.find_first_not_of(" \t\n\r\f");
+    if (at == std::string::npos) return false;
+    size_t digit = value[at] == '-' || value[at] == '+' ? at + 1 : at;
+    if (digit >= value.size() || value[digit] < '0' || value[digit] > '9') return false;
+    index = std::strtol(value.c_str() + at, nullptr, 10);
+    return true;
+}
+
+bool isDetailsSummary(const DOMElement* element) {
+    if (tagOf(element) != "summary") return false;
+    const DOMElement* details = asElement(element->parentNode());
+    if (tagOf(details) != "details") return false;
+    for (const auto& child : details->childNodes()) {
+        if (tagOf(asElement(child.get())) == "summary") return child.get() == element;
+    }
+    return false;
+}
+
 bool isFocusable(const DOMElement* element) {
     if (!element) return false;
     std::string tag = tagOf(element);
@@ -230,16 +253,14 @@ bool isFocusable(const DOMElement* element) {
     }
     if ((tag == "a" || tag == "area") && element->hasAttribute("href")) return true;
     if (tag == "iframe" || tag == "frame") return true;   // (the page in it takes the focus)
-    if (element->hasAttribute("tabindex")) return true;
+    long tabIndex = 0;
+    if (parseTabIndex(element, tabIndex) || isDetailsSummary(element)) return true;
     if (element->hasAttribute("contenteditable")) return lower(element->getAttribute("contenteditable")) != "false";
     return false;
 }
 
 DOMElement* focusableSelfOrAncestor(DOMElement* element) {
-    for (DOMNode* n = element; n; n = n->parentNode()) {
-        DOMElement* e = asElement(n);
-        if (e && isFocusable(e)) return e;
-    }
+    for (DOMElement* e = element; e; e = flatTreeParentElement(e)) if (isFocusable(e)) return e;
     return nullptr;
 }
 

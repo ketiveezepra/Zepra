@@ -470,8 +470,19 @@ private:
     Function* species_;
 };
 
-bool isDefaultConstructor(const Value& constructor) {
-    return constructor.isObject() && dynamic_cast<ArrayConstructor*>(constructor.asObject()) != nullptr;
+ArrayConstructor* asArrayConstructor(const Value& value) {
+    return value.isObject() ? dynamic_cast<ArrayConstructor*>(value.asObject()) : nullptr;
+}
+
+/// %Array% of another realm than the running one
+bool isForeign(const VM& vm, const ArrayConstructor* constructor) {
+    return constructor->realm() != vm.realm() && constructor->realm() != 0;
+}
+
+/// The running realm's %Array%: what it would make is an ordinary array
+bool isDefaultConstructor(const VM& vm, const Value& constructor) {
+    const ArrayConstructor* builtin = asArrayConstructor(constructor);
+    return builtin && !isForeign(vm, builtin);
 }
 
 /**
@@ -488,7 +499,7 @@ public:
 
     /// Construct(constructor, args), or an ordinary array without a constructor
     static NewArray construct(VM& vm, const Value& constructor, bool withLength, uint64_t length) {
-        Function* function = isDefaultConstructor(constructor) ? nullptr : asConstructor(constructor);
+        Function* function = isDefaultConstructor(vm, constructor) ? nullptr : asConstructor(constructor);
         if (!function) return plain(vm, length);
         std::vector<Value> args;
         if (withLength) args.push_back(number(length));
@@ -500,8 +511,9 @@ public:
         if (!original.array() && !ArrayBuiltin::isArrayObject(original.object())) return plain(vm, length);
         Value constructor = vm.getMember(original.value, "constructor");
         if (constructor.isObject()) {
-            auto* builtin = dynamic_cast<ArrayConstructor*>(constructor.asObject());
-            if (builtin && builtin->hasDefaultSpecies()) return plain(vm, length);
+            // Another realm's %Array% counts as none, whatever its species is (23.1.3.1.1 step 5)
+            const ArrayConstructor* builtin = asArrayConstructor(constructor);
+            if (builtin && (isForeign(vm, builtin) || builtin->hasDefaultSpecies())) return plain(vm, length);
             if (isObjectValue(constructor)) {
                 constructor = vm.getMember(constructor, symbolKey(Runtime::WellKnownSymbols::Species));
                 if (constructor.isNull()) constructor = Value::undefined();
@@ -840,7 +852,7 @@ bool isBuiltinIteration(VM& vm, const Value& items, Function* method) {
     if (items.isString()) return true;
     Object* object = items.asObject();
     if (object->isArray()) {
-        const Value values = vm.intrinsic(VM::Intrinsic::Array)->internalSlot("values");
+        const Value values = vm.homeOf(object).intrinsic(VM::Intrinsic::Array)->internalSlot("values");
         return values.isObject() && values.asObject() == method;
     }
     if (dynamic_cast<MapObject*>(object)) return method->name() == "entries";

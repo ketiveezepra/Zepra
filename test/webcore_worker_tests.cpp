@@ -3,7 +3,8 @@
 /**
  * webcore_worker_tests.cpp - Dedicated workers (scripting/worker_bindings.cpp):
  * message round trips, structured clone, errors, terminate() and close(),
- * blob: and data: workers, importScripts, module workers, the worker scope.
+ * blob: and data: workers, importScripts, module workers, the worker scope;
+ * MessagePorts in pages and workers (scripting/message_ports.cpp).
  */
 
 #include <gtest/gtest.h>
@@ -547,6 +548,321 @@ TEST(ClosedPage, FreesEverythingWithTimersFetchesWorkersAndObserversPending) {
     // The network answers after the page has gone
     for (auto& done : fetches) done({});
     for (auto& done : scripts) done({});
+    freeClosedRealms();
+    EXPECT_EQ(CellHeap::current().cellCount(), none);
+}
+
+// =============================================================================
+// MessagePorts (scripting/message_ports.cpp)
+// =============================================================================
+
+namespace {
+
+// Answers every number that comes through the port it is given with its double
+const char* kDoubler =
+    "onmessage = function (e) { var p = e.ports[0]; p.onmessage = function (m) { p.postMessage(m.data * 2); }; };";
+
+// The errors of a transfer list, the same in a page and in a worker: `send` posts to somebody
+const char* kPortErrors = R"JS(
+  function portErrors(send) {
+    var name = function (f) { try { f(); return 'none'; } catch (e) { return e instanceof DOMException ? e.name : e.constructor.name; } };
+    var a = new MessageChannel(), b = new MessageChannel(), c = new MessageChannel(), d = new MessageChannel(), gone = new MessageChannel();
+    gone.port1.postMessage(0, [c.port1]);
+    d.port1.close();
+    var bc = new BroadcastChannel('ports'), buffer = new ArrayBuffer(4), out = [
+      name(function () { send({ p: a.port1 }); }),
+      name(function () { send(0, [a.port1, a.port1]); }),
+      name(function () { send(0, [c.port1]); }),
+      name(function () { send(0, [d.port1]); }),
+      name(function () { send(0, [{}]); }),
+      name(function () { send(0, 5); }),
+      name(function () { a.port1.postMessage(0, [a.port1]); }),
+      name(function () { a.port1.postMessage({ p: b.port1 }, [b.port2]); }),
+      name(function () { bc.postMessage(a.port1); }),
+      name(function () { structuredClone(a.port1); }),
+      name(function () { structuredClone(0, { transfer: [a.port1, a.port1] }); }),
+      name(function () { send(function () {}, [a.port1, buffer]); }),
+      name(function () { send({ get x() { b.port2.postMessage(0, [a.port2]); } }, [a.port2]); }),
+      name(function () { new MessagePort(); }),
+      buffer.byteLength,
+      // What failed took nothing along
+      name(function () { send(0, [a.port1]); }), name(function () { send(0, { transfer: [b.port2] }); }), name(function () { send(0, {}); })
+    ];
+    bc.close();
+    return out.join();
+  }
+)JS";
+const char* kPortErrorNames =
+    "DataCloneError,DataCloneError,DataCloneError,DataCloneError,DataCloneError,TypeError,DataCloneError,DataCloneError,"
+    "DataCloneError,DataCloneError,DataCloneError,DataCloneError,DataCloneError,TypeError,4,none,none,none";
+
+}  // namespace
+
+TEST(WorkerPorts, APortAndABufferMoveToAWorker) {
+    Page page;
+    page.files["/app/port.js"] = R"JS(
+        onmessage = function (e) {
+          var p = e.ports[0];
+          postMessage([e.data.p === p, p instanceof MessagePort, p instanceof EventTarget, Object.isFrozen(e.ports), e.ports.length,
+                       e.data.buf.byteLength].join());
+          p.onmessage = function (m) { p.postMessage([m.data * 2, m.target === p, m.isTrusted, m.ports.length].join(':')); };
+        };)JS";
+    page.eval(R"JS(
+        var c = new MessageChannel(), back = [], info, buf = new ArrayBuffer(8);
+        c.port1.onmessage = function (e) { back.push(e.data); };
+        var w = new Worker('port.js'); w.onmessage = function (e) { info = e.data; };
+        c.port1.postMessage(1);
+        w.postMessage({ p: c.port2, buf: buf }, [c.port2, buf]);
+        c.port1.postMessage(2); 0)JS");
+    EXPECT_EQ(page.eval("buf.byteLength"), "0");
+    ASSERT_TRUE(page.pumpUntil("back.length === 2"));
+    EXPECT_EQ(page.eval("info"), "true,true,true,true,1,8");
+    EXPECT_EQ(page.eval("back.join()"), "2:true:true:0,4:true:true:0");
+}
+
+TEST(WorkerPorts, AWorkerSendsPortsOfItsOwn) {
+    Page page;
+    page.files["/app/own.js"] =
+        "var c = new MessageChannel(), buf = new ArrayBuffer(3);"
+        "c.port1.onmessage = function (e) { c.port1.postMessage('heard ' + e.data); };"
+        "postMessage({ p: c.port2, buf: buf }, { transfer: [c.port2, buf] }); postMessage(buf.byteLength);";
+    page.eval(R"JS(
+        var log = [], w = new Worker('own.js');
+        w.onmessage = function (e) {
+          if (typeof e.data === 'number') { log.push(e.data, e.ports.length); return; }
+          var p = e.ports[0];
+          log.push(e.data.p === p, p instanceof MessagePort, Object.isFrozen(e.ports), e.data.buf.byteLength);
+          p.onmessage = function (m) { log.push(m.data); };
+          p.postMessage('you');
+        }; 0)JS");
+    ASSERT_TRUE(page.pumpUntil("log.length === 7"));
+    EXPECT_EQ(page.eval("log.join()"), "true,true,true,3,0,0,heard you");
+}
+
+TEST(WorkerPorts, TwoWorkersTalkThroughAChannelOfThePage) {
+    Page page;
+    // The first sends a port of its own through the one that came
+    page.files["/app/first.js"] =
+        "onmessage = function (e) { var c = new MessageChannel(); c.port1.onmessage = function (m) { postMessage(m.data); };"
+        " e.ports[0].postMessage('take this', [c.port2]); };";
+    page.files["/app/second.js"] =
+        "onmessage = function (e) { e.ports[0].onmessage = function (m) { m.ports[0].postMessage(m.data + ', straight back'); }; };";
+    page.eval("var c = new MessageChannel(), got, a = new Worker('first.js'), b = new Worker('second.js');"
+              "a.onmessage = function (e) { got = e.data; };"
+              "a.postMessage(0, [c.port1]); b.postMessage(0, [c.port2]);");
+    ASSERT_TRUE(page.pumpUntil("got !== undefined"));
+    EXPECT_EQ(page.eval("got"), "take this, straight back");
+}
+
+TEST(WorkerPorts, AListenerAloneDoesNotStartAPort) {
+    Page page;
+    page.files["/app/lazy.js"] =
+        "var p, got = []; onmessage = function (e) {"
+        "  if (e.ports.length) { p = e.ports[0]; p.addEventListener('message', function (m) { got.push(m.data); }); return; }"
+        "  if (e.data === 'start') p.start(); postMessage(got.join()); };";
+    page.eval("var c = new MessageChannel(), log = [], here = [], w = new Worker('lazy.js');"
+              "w.onmessage = function (e) { log.push(e.data); };"
+              "w.postMessage(0, [c.port2]); c.port1.postMessage('a'); c.port1.postMessage('b'); w.postMessage('look');"
+              "c.port1.addEventListener('message', function (e) { here.push(e.data); });");
+    ASSERT_TRUE(page.pumpUntil("log.length === 1"));
+    page.pumpFor(10);
+    page.eval("w.postMessage('start');");
+    ASSERT_TRUE(page.pumpUntil("log.length === 2"));
+    page.pumpFor(10);
+    page.eval("w.postMessage('look');");
+    ASSERT_TRUE(page.pumpUntil("log.length === 3"));
+    EXPECT_EQ(page.eval("log.join('|')"), "||a,b") << "start() delivers in tasks of their own";
+    // The page's own ports are the same
+    page.eval("var d = new MessageChannel(); d.port1.addEventListener('message', function (e) { here.push(e.data); }, { once: true });"
+              "d.port2.postMessage(1); d.port2.postMessage(2);");
+    page.pumpFor(10);
+    EXPECT_EQ(page.eval("here.length"), "0");
+    page.eval("d.port1.start();");
+    page.pumpFor(10);
+    EXPECT_EQ(page.eval("here.join()"), "1");
+}
+
+TEST(WorkerPorts, MessagesKeepTheirOrderWhileThePortMoves) {
+    Page page;
+    // It gives the port back, once it has read a message
+    page.files["/app/relay.js"] =
+        "onmessage = function (e) { var p = e.ports[0]; p.onmessage = function (m) { p.onmessage = null; postMessage(m.data, [p]); }; };";
+    page.eval(R"JS(
+        var c = new MessageChannel(), got = [], n = 0, w = new Worker('relay.js'), rounds = 0;
+        c.port2.start();
+        var send = function (count) { while (count--) c.port1.postMessage(++n); };
+        send(3);
+        w.postMessage(0, [c.port2]);
+        send(3);
+        w.onmessage = function (e) {
+          got.push(e.data);
+          send(2);
+          if (++rounds < 3) { w.postMessage(0, [e.ports[0]]); send(2); return; }
+          e.ports[0].onmessage = function (m) { got.push(m.data); };
+        }; 0)JS");
+    ASSERT_TRUE(page.pumpUntil("n === 16 && got.length === 16"));
+    EXPECT_EQ(page.eval("got.join()"), "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16");
+}
+
+TEST(WorkerPorts, RefusedTransfersInAPageAndInAWorker) {
+    Page page;
+    page.files["/app/errors.js"] = std::string(kPortErrors) +
+        "postMessage('result ' + portErrors(function (d, t) { postMessage(d, t); }));";
+    page.files["/app/quiet.js"] = "onmessage = function () {};";
+    page.eval(std::string(kPortErrors) + "var w = new Worker('quiet.js'), here = portErrors(function (d, t) { w.postMessage(d, t); });");
+    EXPECT_EQ(page.eval("here"), kPortErrorNames);
+    page.eval("var there, v = new Worker('errors.js'); v.onmessage = function (e) { if (/^result/.test(e.data)) there = e.data.slice(7); };");
+    ASSERT_TRUE(page.pumpUntil("there !== undefined"));
+    EXPECT_EQ(page.eval("there"), kPortErrorNames);
+}
+
+TEST(WorkerPorts, StructuredCloneMovesAPort) {
+    const std::string code = R"JS(
+        var c = new MessageChannel(), got = [];
+        c.port1.postMessage('before');
+        var made = structuredClone({ p: c.port2, again: c.port2 }, { transfer: [c.port2] });
+        got.push(made.p !== c.port2, made.p === made.again, made.p instanceof MessagePort);
+        made.p.onmessage = function (e) { got.push(e.data); if (e.data === 'after') report(got.join()); };
+        c.port2.postMessage('nobody hears a port that moved');
+        c.port1.onmessage = function (e) { got.push('wrong ' + e.data); };
+        c.port1.postMessage('after');)JS";
+    Page page;
+    page.eval("var here; var report = function (text) { here = text; };" + code);
+    ASSERT_TRUE(page.pumpUntil("here !== undefined"));
+    EXPECT_EQ(page.eval("here"), "true,true,true,before,after");
+    page.files["/app/clone.js"] = "var report = postMessage;" + code;
+    page.eval("var there, w = new Worker('clone.js'); w.onmessage = function (e) { there = e.data; };");
+    ASSERT_TRUE(page.pumpUntil("there !== undefined"));
+    EXPECT_EQ(page.eval("there"), "true,true,true,before,after");
+}
+
+TEST(WorkerPorts, ThePortsOfAnEndedWorkerAreDead) {
+    Page page;
+    page.files["/app/doubler.js"] = kDoubler;
+    page.files["/app/closes.js"] =
+        "onmessage = function (e) { e.ports[0].postMessage('last words'); close(); e.ports[0].postMessage('and more'); };";
+    page.eval("var c = new MessageChannel(), got = []; c.port1.onmessage = function (e) { got.push(e.data); };"
+              "var w = new Worker('doubler.js'); w.postMessage(0, [c.port2]); c.port1.postMessage(1);");
+    ASSERT_TRUE(page.pumpUntil("got.length === 1"));
+    // Terminated with messages on their way both to it and in it
+    page.eval("var d = new MessageChannel(); d.port1.onmessage = function (e) { got.push(e.data); };"
+              "c.port1.postMessage(5); w.postMessage(0, [d.port2]); d.port1.postMessage(6); w.terminate();"
+              "c.port1.postMessage(7); d.port1.postMessage(8); c.port1.postMessage(9, [new MessageChannel().port1]);");
+    page.pumpFor(20);
+    page.eval("c.port1.postMessage(10); d.port1.close();");
+    EXPECT_EQ(page.eval("got.join()"), "2");
+    // What a worker sent before close() took effect still arrives
+    page.eval("var f = new MessageChannel(); f.port1.onmessage = function (e) { got.push(e.data); };"
+              "var v = new Worker('closes.js'); v.postMessage(0, [f.port2]);");
+    ASSERT_TRUE(page.pumpUntil("got.length === 3"));
+    page.eval("f.port1.postMessage('hello?');");
+    page.pumpFor(10);
+    EXPECT_EQ(page.eval("got.join()"), "2,last words,and more");
+}
+
+TEST(WorkerPorts, ClosedPortsAndPortsSentToThemselves) {
+    Page page;
+    page.eval(R"JS(
+        var got = [], c = new MessageChannel();
+        c.port2.onmessage = function (e) { got.push(e.data); };
+        c.port1.postMessage('sent before close');
+        c.port1.close(); c.port1.close();
+        c.port1.postMessage('sent after');
+        c.port2.postMessage('to nobody');
+        // The port the message is for goes in it: both are lost, without an error
+        var d = new MessageChannel();
+        d.port1.postMessage(0, [d.port2]);
+        d.port1.postMessage(1);
+        // A closed port gets nothing more
+        var f = new MessageChannel();
+        f.port2.onmessage = function (e) { got.push('wrong ' + e.data); };
+        f.port1.postMessage(1); f.port2.close(); f.port1.postMessage(2); 0)JS");
+    page.pumpFor(20);
+    EXPECT_EQ(page.eval("got.join()"), "sent before close");
+}
+
+TEST(WorkerPorts, AListenerThatThrowsDoesNotStopTheOthers) {
+    Page page;
+    page.eval("var got = [], errors = []; window.onerror = function (m) { errors.push(m); return true; }; var c = new MessageChannel();"
+              "c.port1.onmessage = function (e) { got.push('handler'); throw new Error('one'); };"
+              "c.port1.addEventListener('message', function () { got.push('listener'); });"
+              "c.port1.addEventListener('message', { handleEvent: function (e) { got.push('object'); e.stopImmediatePropagation(); } });"
+              "c.port1.addEventListener('message', function () { got.push('never'); });"
+              "c.port2.postMessage(0);");
+    ASSERT_TRUE(page.pumpUntil("got.length === 3 && errors.length === 1"));
+    page.pumpFor(10);
+    EXPECT_EQ(page.eval("got.join()"), "handler,listener,object");
+}
+
+TEST(WorkerPorts, PortsLiveThroughCollections) {
+    if (!canFree()) GTEST_SKIP();
+    Page page;
+    page.files["/app/doubler.js"] = kDoubler;   // (nothing but the pipe keeps its port)
+    page.eval("var got = [], sent = 0; var w = new Worker('doubler.js');"
+              "var ask = (function () { var c = new MessageChannel(); w.postMessage(0, [c.port2]);"
+              "  c.port1.onmessage = function (e) { got.push(e.data); }; return function (n) { c.port1.postMessage(n); }; })();"
+              // Here nothing but the message that waits does
+              "(function () { var d = new MessageChannel(); d.port1.onmessage = function (e) { got.push(e.data); }; d.port2.postMessage('kept'); })();");
+    CellHeap::current().collect(CellHeap::Kind::Major);
+    for (int i = 1; i <= 6; ++i) {
+        page.eval("ask(" + std::to_string(i) + ");");
+        CellHeap::current().collect(i % 2 ? CellHeap::Kind::Minor : CellHeap::Kind::Major);
+        ASSERT_TRUE(page.pumpUntil("got.indexOf(" + std::to_string(2 * i) + ") >= 0")) << i;
+        CellHeap::current().collect(i % 2 ? CellHeap::Kind::Major : CellHeap::Kind::Minor);
+    }
+    EXPECT_EQ(page.eval("got.join()"), "kept,2,4,6,8,10,12");
+}
+
+TEST(WorkerPorts, ChannelsNobodyReachesAreFreed) {
+    if (!canFree()) GTEST_SKIP();
+    Page page;
+    const std::string make =
+        "(function () { for (var i = 0; i < 500; i++) { var c = new MessageChannel(); c.port1.onmessage = function () {};"
+        " c.port2.postMessage(0, [new MessageChannel().port1]); } })();";
+    size_t cells[3] = {};
+    for (size_t& count : cells) {
+        page.eval(make);
+        page.pumpFor(100);
+        while (page.script->wantsFrame()) page.pumpFor(5);
+        CellHeap::current().collect(CellHeap::Kind::Major);
+        CellHeap::current().collect(CellHeap::Kind::Major);
+        count = CellHeap::current().cellCount();
+    }
+    EXPECT_LT(cells[2], cells[1] + 500) << "500 channels have thousands of cells";
+}
+
+// A channel for each question: the worker answers and drops its port, which
+// it never started
+TEST(WorkerPorts, AnsweredChannelsToAWorkerAreFreed) {
+    if (!canFree()) GTEST_SKIP();
+    Page page;
+    page.files["/app/answers.js"] = "onmessage = function (e) { e.ports[0].postMessage(e.data); };";
+    page.eval("var answers = 0, w = new Worker('answers.js');");
+    size_t cells[3] = {};
+    for (int round = 0; round < 3; ++round) {
+        page.eval("(function () { for (var i = 0; i < 200; i++) { var c = new MessageChannel();"
+                  " c.port1.onmessage = function () { answers++; }; w.postMessage(i, [c.port2]); } })();");
+        ASSERT_TRUE(page.pumpUntil("answers === " + std::to_string(200 * (round + 1)), 20000)) << round;
+        while (page.script->wantsFrame()) page.pumpFor(5);
+        // One frees the worker's ends, the next the page's
+        for (int i = 0; i < 4; ++i) CellHeap::current().collect(CellHeap::Kind::Major);
+        cells[round] = CellHeap::current().cellCount();
+    }
+    EXPECT_LT(cells[2], cells[1] + 200) << "200 channels have many hundreds of cells";
+}
+
+TEST(ClosedPage, FreesPortsSharedWithAWorkerAndMessagesOnTheirWay) {
+    if (!canFree()) GTEST_SKIP();
+    const size_t none = cellsWithNoPage();
+    {
+        Page page;
+        page.files["/app/doubler.js"] = kDoubler;
+        page.eval("var got, c = new MessageChannel(), w = new Worker('doubler.js'); c.port1.onmessage = function (e) { got = e.data; };"
+                  "w.postMessage(0, [c.port2]); c.port1.postMessage(4);");
+        ASSERT_TRUE(page.pumpUntil("got === 8"));
+        page.eval("var d = new MessageChannel(), f = new MessageChannel(); d.port1.postMessage(0, [f.port1]);"
+                  "w.postMessage(0, [d.port2]); c.port1.postMessage(5); f.port2.postMessage(6);");
+    }
     freeClosedRealms();
     EXPECT_EQ(CellHeap::current().cellCount(), none);
 }

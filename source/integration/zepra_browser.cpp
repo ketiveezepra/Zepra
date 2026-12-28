@@ -131,6 +131,7 @@
 #include "http_cache_glue.hpp"
 #include "security_policy.hpp"
 #include "frame_policy.hpp"
+#include "joint_history.hpp"
 #include "scripting/frame_host.hpp"
 #include "hsts_store.hpp"
 #include "idn.hpp"
@@ -363,6 +364,24 @@ static void dropTabMonitor(int tabId) {
 
 struct PageLoadResult;
 
+struct FrameDocumentSource;   // page_frames.hpp
+/// An entry of a page's session history (UI/browser/page_history.hpp)
+struct PageEntry {
+    Zepra::WebCore::HistoryRecord record;
+    std::string title;   ///< of a tab's page, as it was when the entry was left
+    float scrollY = 0;
+    /// The document it is of: equal for those one document made. Null for a
+    /// tab's page, whose entries go with it.
+    std::shared_ptr<FrameDocumentSource> document;
+    uint64_t id = 0;
+};
+struct PageEntries {
+    std::vector<PageEntry> entries = std::vector<PageEntry>(1);
+    size_t index = 0;
+    PageEntry& current() { return entries[index]; }
+    const PageEntry& current() const { return entries[index]; }
+};
+
 struct Tab {
     int id = 0;
     std::string title;
@@ -397,10 +416,16 @@ struct Tab {
     // (url, title and scroll position of each page; the nearest at the back)
     std::vector<ZepraBrowser::UserData::SessionPage> backStack;
     std::vector<ZepraBrowser::UserData::SessionPage> forwardStack;
-    // The page shown before the navigation under way (restored when it turns out to be a download)
+    // Between those two: the steps the page shown and its frames made
+    // (pushState, fragments, documents in frames), and the page's own entries
+    ZepraBrowser::JointHistory joint;
+    PageEntries history;
+    // The page shown while a navigation is under way (`url` is where that goes),
+    // and what it does to the stacks once its page is there. One that is stopped,
+    // or turns out to be a download, leaves them as they are.
     std::string previousUrl;
     std::string previousTitle;
-    bool pushedBack = false;        // the navigation under way pushed previousUrl on backStack
+    ZepraBrowser::PageMove pendingMove;
     
     // Per-tab console log: entries with their formatted values (DevTools expands them)
     // (behind a pointer: the panel holds it while a script it ran is paused, and tabs move)
@@ -429,7 +454,10 @@ struct Tab {
         std::string sessionStorage;   // StorageArea::serialize()
     };
     std::optional<Unloaded> unloaded;
+    /// The tab's sessionStorage by origin, for all pages it shows
+    std::unordered_map<std::string, std::shared_ptr<Zepra::WebCore::StorageArea>> sessionAreas;
     float scrollTo = 0;          // scroll here once the page is tall enough...
+    float scrollFrom = 0;        // ...unless it has moved from here
     double scrollToUntilMs = 0;  // ...or as far as it goes by then
     
     // Default constructor
@@ -501,6 +529,8 @@ static std::string sessionPath() { return ZepraBrowser::UserData::profileDir() +
 static std::string sessionRestorePath() { return ZepraBrowser::UserData::profileDir() + "/session-restore.tsv"; }
 
 static double steadyMs();
+/// The pages before and after the one a tab shows, or goes to (page_history.hpp)
+static ZepraBrowser::PagesAround pagesAroundTab(const Tab& tab);
 
 static ZepraBrowser::UserData::SessionTab sessionTabOf(const Tab& tab) {
     ZepraBrowser::UserData::SessionTab saved;
@@ -509,8 +539,9 @@ static ZepraBrowser::UserData::SessionTab sessionTabOf(const Tab& tab) {
     saved.pinned = tab.pinned;
     // A tab that waits to load (restored, or unloaded) still goes back to its place
     saved.scrollY = tab.unloaded && tab.unloaded->url == saved.url ? tab.unloaded->scrollY : tab.scrollY;
-    saved.back = ZepraBrowser::SessionStore::trimStack(tab.backStack);
-    saved.forward = ZepraBrowser::SessionStore::trimStack(tab.forwardStack);
+    const ZepraBrowser::PagesAround around = pagesAroundTab(tab);
+    saved.back = ZepraBrowser::SessionStore::trimStack(around.back);
+    saved.forward = ZepraBrowser::SessionStore::trimStack(around.forward);
     return saved;
 }
 
@@ -585,6 +616,7 @@ static struct PendingSubmission {
     bool isPost = false;
     NavigationPost post;
     std::string initiator;   // the page the form is on
+    bool replace = false;    // no new history entry
 } g_pendingSubmission;
 // The new tabs asked for in that task: each opens, whatever the page itself does
 static std::vector<PendingSubmission> g_pendingNewTabs;
@@ -597,6 +629,7 @@ static struct PendingScriptNavigation {
     std::string url;
     int tabId = -1;
     std::string initiator;   // the page the script is on
+    bool replace = false;    // no new history entry
 } g_pendingScriptNavigation;
 // A mailto:/tel: link waiting for the user to allow opening another app
 static std::string g_externalLinkPrompt;
@@ -613,7 +646,9 @@ static int g_backgroundTurnTabId = 0;
 static bool tabInFront(int tabId);
 static bool mayOpenPopup(int tabId, const std::string& pageUrl, int pageId = 0);
 static void notePopupBlocked(int tabId, const std::string& url);
-static void followScriptedLink(int pageId, int tabId, const std::string& href, const std::string& target, bool download);   // page_frames.hpp
+static void followScriptedLink(int pageId, int tabId, const std::string& href, const std::string& target,
+                               const std::optional<std::string>& download);   // page_frames.hpp
+static void startWindowFocus(int pageId);   // keyboard_focus.hpp
 static bool confirmLeavingPage();
 static void syncPageFocus();
 // A script DevTools' debugger paused (UI/browser/script_debugger.hpp)
@@ -648,6 +683,9 @@ void reload(bool bypassCache);
 /// The active load's progress in the tab, 0..1, or -1 when it is not loading
 double loadProgress(int tabId);
 static Tab* activeTab();
+/// The next page of the tab came and waits for its style sheets: the one still
+/// painted is over (see parseWithWebCore)
+static bool nextPageWaits(int tabId);
 
 // Caret blink clock, in 1/60 s ticks: the chrome's carets are lit while
 // (g_cursorBlink / 30) is even. Set from the time at the start of each frame.
@@ -2258,6 +2296,8 @@ static LayoutBox* findBoxForElement(LayoutBox* box, DOMElement* element) {
 // it removed; they are freed at the end of the frame's script work.
 static void relayoutDocument(bool releaseNodes = true) {
     if (!g_document || !g_cssEngine) return;
+    // The page that is over stays as it was painted: g_currentUrl is the next one's
+    if (nextPageWaits(g_activeTabId)) return;
     DOMElement* focusedElement = g_focusedBox ? g_focusedBox->domElement : nullptr;
     rebuildLayoutTree();
     g_focusedBox = findBoxForElement(g_layoutRoot.get(), focusedElement);
@@ -2354,6 +2394,11 @@ struct PageLoad {
     bool scriptsStarted = false;             // advanceParsing ran once
 };
 static std::unordered_map<int, PageLoad> g_pageLoads;
+static bool nextPageWaits(int tabId) {
+    if (g_frame && g_activeTabId == tabId) return false;   // (a frame's old page is gone at once)
+    auto load = g_pageLoads.find(tabId);
+    return load != g_pageLoads.end() && load->second.phase == PageLoad::Phase::Styles;
+}
 static uint64_t g_nextPageId = 1;
 
 /// Style sheets and fonts that arrived, for the UI thread
@@ -2573,6 +2618,7 @@ static void fireLinkEvents() {
 }
 
 static void commitPageLoad(int tabId, PageLoad& load);
+static void holdPagesOfTab(int tabId);   // page_frames.hpp
 
 // Moves the active tab's load on: commits it once its sheets are in, then
 // runs its parser scripts a slice at a time
@@ -2738,6 +2784,10 @@ void parseWithWebCore(const std::string& html) {
     g_pageLoads[tabId] = std::move(load);
     if (!g_frame) takeArrivedResources();   // (a frame may be made while a script runs: no page is laid out now)
     pumpPageLoad();
+    // Until its style sheets are in, the page before is still painted. It is
+    // over all the same: nothing of it runs on, in a tab that has the address
+    // of the next one.
+    if (!g_frame && nextPageWaits(tabId)) holdPagesOfTab(tabId);
 }
 
 // Of page_frames.hpp: what a commit in a frame, or in a tab with frames, does besides
@@ -2750,15 +2800,24 @@ static bool frameForbidsForms();
 static std::string frameDocumentUrl();
 static Zepra::WebCore::PageGeometry* geometryOfPage();
 static bool frameTargeted(int pageId, const std::string& target);
-static void submitToFrame(int pageId, const std::string& url, const std::string& target, const NavigationPost* post);
+static void submitToFrame(int pageId, const std::string& url, const std::string& target, const NavigationPost* post,
+                          bool form);
+static bool documentLoaded(int pageId);
+static void connectPageHistory();   // page_history.hpp
 static bool frameShowsDocument(int pageId, uint64_t documentId);
 static bool noteFrameNavigation(int pageId, uint64_t documentId, const Zepra::WebCore::NavigationRequest& request);
+static void noteShownUrl(Tab& tab, const std::string& url);   // browser_panels.hpp
 static void frameDocumentCommitted(uint64_t documentId);
 static void startPageScripts(int tabId, PageLoad& load);
 
 // The load's document becomes the page: styles, boxes, script context
 static void commitPageLoad(int tabId, PageLoad& load) {
     PageResources& res = g_pageResources[tabId];
+    if (!g_frame && g_currentUrl != load.url) {   // (its tab was left and is on its way to yet another page)
+        g_currentUrl = load.url;
+        g_displayUrl = getDisplayUrl(load.url);
+        if (!g_addressFocused) g_addressInput = g_displayUrl;
+    }
     // The pages in the old page's frames, and what they share with it, go as one
     if (!g_frame) dropPagesOfTab(tabId, g_document, g_cssEngine, g_layoutRoot, g_scriptContext);
     updateMediaViewport();
@@ -3134,9 +3193,9 @@ static void startPageScripts(int pageId, PageLoad& load) {
         // In a frame, or into one
         if (frameTargeted(pageId, form.target)) {
             const NavigationPost post{form.body, form.contentType};
-            if (form.method == "post") submitToFrame(pageId, action, form.target, &post);
+            if (form.method == "post") submitToFrame(pageId, action, form.target, &post, true);
             else if (form.method == "get")
-                submitToFrame(pageId, Zepra::WebCore::formSubmissionUrl(action, form.body), form.target, nullptr);
+                submitToFrame(pageId, Zepra::WebCore::formSubmissionUrl(action, form.body), form.target, nullptr, true);
             return;
         }
         // A new tab needs a click or key press, as window.open does (RELEASE-HOOK WP5)
@@ -3145,21 +3204,28 @@ static void startPageScripts(int pageId, PageLoad& load) {
             else notePopupBlocked(pageTabId, {});
             return;
         }
+        // A page that submits its form while it still loads leaves no history
+        // entry (HTML "submit", as for location below)
+        const bool replace = form.target != "_blank" && !documentLoaded(pageId) &&
+                             !ZepraBrowser::UA::hasTransientActivation(pageId);
         if (form.method == "post") {
             // The action URL as it is (its query stays), the data in the body
-            submitLater({action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}, pageInitiator()});
+            submitLater({action, form.target == "_blank", pageTabId, true, {form.body, form.contentType}, pageInitiator(), replace});
             return;
         }
         if (form.method != "get") {
             std::cout << "[Form] " << form.method << " submissions are not supported yet: " << action << std::endl;
             return;
         }
-        submitLater({Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId, false, {}, pageInitiator()});
+        submitLater({Zepra::WebCore::formSubmissionUrl(action, form.body), form.target == "_blank", pageTabId, false, {},
+                     pageInitiator(), replace});
     });
+
+    startWindowFocus(pageId);
 
     // Links a script clicked, by the same rules
     g_scriptContext->setLinkHandler([pageId, documentId, framed, pageTabId](const std::string& href, const std::string& target,
-                                                                            bool download) {
+                                                                            const std::optional<std::string>& download) {
         if (framed && !frameShowsDocument(pageId, documentId)) return;
         PageScope page(framed ? pageId : 0);
         if (!page) return;
@@ -3176,11 +3242,12 @@ static void startPageScripts(int pageId, PageLoad& load) {
             PageScope page(0);   // (a script of a frame may be the one that asks)
             // pushState stays within the page's origin (the bindings check it too)
             if (!ZepraBrowser::Security::sameOrigin(pageUrl, request.url)) return;
+            if (nextPageWaits(pageTabId)) return;   // the address is the next page's already
             g_currentUrl = request.url;
             g_displayUrl = getDisplayUrl(request.url);
             if (!g_addressFocused) g_addressInput = g_displayUrl;
             for (Tab& tab : g_tabs) {
-                if (tab.id == pageTabId) tab.url = request.url;
+                if (tab.id == pageTabId) noteShownUrl(tab, request.url);
             }
             return;
         }
@@ -3193,8 +3260,11 @@ static void startPageScripts(int pageId, PageLoad& load) {
             }
             return;
         }
-        // replace() has no history entry to replace yet: it loads like assign()
-        g_pendingScriptNavigation = {request.url, pageTabId, pageInitiator()};
+        // A page that goes on while it still loads, with no click or key press
+        // of the user's, leaves no history entry (HTML 7.2.4)
+        const bool replace = request.kind != Zepra::WebCore::NavigationKind::Assign ||
+                             (!documentLoaded(pageId) && !ZepraBrowser::UA::hasTransientActivation(pageId));
+        g_pendingScriptNavigation = {request.url, pageTabId, pageInitiator(), replace};
     });
 
     // alert/confirm/prompt, window.open, navigator.userActivation (RELEASE-HOOK WP5)
@@ -3205,12 +3275,13 @@ static void startPageScripts(int pageId, PageLoad& load) {
     
     // Set location globals from current URL
     g_scriptContext->setPageUrl(framed ? frameDocumentUrl() : g_currentUrl);
+    connectPageHistory();
 
     // An unloaded tab that comes back: its session storage and scroll position
     for (Tab& tab : g_tabs) {
         if (tab.id != pageId) continue;
         tab.pageTookTyping = false;
-        tab.scrollTo = 0;
+        tab.scrollTo = tab.scrollFrom = 0;
         if (tab.unloaded && tab.unloaded->url == load.url) {
             if (auto* area = g_scriptContext->sessionStorageArea();
                 area && tab.unloaded->storageOrigin == g_scriptContext->storageOrigin()) {
@@ -3222,7 +3293,7 @@ static void startPageScripts(int pageId, PageLoad& load) {
             tab.scrollTo = tab.unloaded->scrollY;
             tab.scrollToUntilMs = steadyMs() + 10000;
         }
-        tab.unloaded.reset();
+        if (!tab.isLoading) tab.unloaded.reset();   // (else it is for the page on its way)
     }
     
     // External scripts (the parser's and those scripts insert) load on the
@@ -3384,7 +3455,8 @@ static void setOutline(LayoutBox* box, const CSSComputedStyle& style) {
     // none and hidden (X11 defines None as a macro here)
     if (b == Zepra::WebCore::BorderStyle{} || b == Zepra::WebCore::BorderStyle::Hidden) return;
     if (style.outlineWidth <= 0 || style.outlineColor.a == 0) return;
-    box->outlineWidth = style.outlineWidth;
+    // (`auto` is the browser's own ring, which may not be too thin to see)
+    box->outlineWidth = style.outlineStyle == "auto" ? std::max(2.0f, (float)style.outlineWidth) : style.outlineWidth;
     box->outlineOffset = style.outlineOffset;
     box->outlineColor = cssColorToRGB(style.outlineColor);
     box->outlineAlpha = style.outlineColor.a;
@@ -3422,6 +3494,7 @@ static void applyControlStyle(LayoutBox* box, DOMElement* element) {
     box->zIndex = style->zIndex;
     box->zIndexAuto = style->zIndexAuto;
     applyClipRect(box, *style);
+    setOutline(box, *style);
     applyPlacement(box, *style);
     deferBoxModelLengths(box, *style);
     // Absolutely positioned boxes are blockified (CSS 2.1 sec. 9.7)
@@ -6014,10 +6087,12 @@ static ZepraBrowser::Media::Painter mediaPainter() {
 
 static void keepPictureInPicture();   // picture_in_picture.hpp
 static void syncPageVisibility();     // tab_media.hpp
+static void syncWindowFocus();        // keyboard_focus.hpp
 static std::vector<Zepra::WebCore::MediaRegistry*> frameMedia(int tabId);   // page_frames.hpp
 static void mediaFrameStart() {
     keepPictureInPicture();
     syncPageVisibility();
+    syncWindowFocus();
     auto* media = g_scriptContext ? g_scriptContext->media() : nullptr;
     std::vector<Zepra::WebCore::MediaRegistry*> framed = frameMedia(g_activeTabId);
     for (auto* page : framed) page->setTextureReleaser([](uint32_t t) { if (NXRender::gpu()) NXRender::gpu()->destroyTexture(t); });
@@ -6736,6 +6811,8 @@ static float g_findWidth = 0;   // the page width find in page last looked at
 #include "../UI/browser/packs_ui.hpp"
 #include "../UI/browser/page_text_selection.hpp"
 #include "../UI/browser/page_frames.hpp"
+#include "../UI/browser/page_history.hpp"
+#include "../UI/browser/keyboard_focus.hpp"
 #include "../UI/browser/site_panel.hpp"
 #include "../UI/browser/page_zoom.hpp"
 #include "../UI/browser/picture_in_picture.hpp"
@@ -6982,6 +7059,7 @@ static void unloadTab(Tab& tab) {
     ZepraBrowser::g_lazyImageLoader.cancelTab(tab.id);   // its boxes go below
     ZepraBrowser::g_lazyImageLoader.releaseTab(tab.id);
     tab.unloaded = pageToReload(tab, tab.scriptContext.get());
+    keepOwnEntries(tab);
     tab.pendingLoad = true;
     tab.pendingUrl = tab.url;
     tab.pendingInitiator.clear();
@@ -7048,11 +7126,17 @@ static void clampPageScroll() {
     }
 }
 
-// The page a tab came back to: scrolls to where it was once it is tall enough
-static void restoreTabScroll() {
+// The page a tab came back to: scrolls to where it was once it is tall enough.
+// Without a time to wait (a step within the page) it does so once, when a
+// frame's scripts have run and the page is laid out.
+static void restoreTabScroll(bool afterFrame) {
     Tab* tab = activeTab();
     if (!tab || tab->scrollTo <= 0 || !g_layoutRoot) return;
-    if (tab->scrollY != 0) { tab->scrollTo = 0; return; }   // the user, or the page, scrolled already
+    if (tab->scrollToUntilMs <= 0) {
+        if (!afterFrame) return;
+        layoutPageIfNeeded();   // the page's height is that of its last layout
+    }
+    if (tab->scrollY != tab->scrollFrom) { tab->scrollTo = 0; return; }   // the user, or the page, scrolled already
     float reach = std::max(0.0f, pageHeight() - pageViewportHeight());
     if (reach < tab->scrollTo && steadyMs() < tab->scrollToUntilMs) return;
     tab->scrollY = std::min(reach, tab->scrollTo);
@@ -7130,6 +7214,7 @@ void render() {
                 handleAccountCallback(result.url);
                 loadTab->url = "zepra://start";
                 loadTab->title = "New Tab";
+                navigationAccepted(*loadTab);
                 if (loadTab->id == g_activeTabId) {
                     g_asyncLoadPending = false;
                     onNavigate("zepra://start");
@@ -7165,10 +7250,9 @@ void render() {
                     showNotice("Download blocked: " + siteOfUrl(result.url) + " may not download files");
                 }
                 loadTab->navigationGestureless = false;
-                if (loadTab->pushedBack && !loadTab->backStack.empty()) loadTab->backStack.pop_back();
-                loadTab->pushedBack = false;
                 loadTab->url = loadTab->previousUrl;
                 loadTab->title = loadTab->previousTitle;
+                navigationDropped(*loadTab);
                 // A link opened in a background tab that turned out to be a
                 // file: the tab has nothing to show, so it goes
                 if (loadTab->id != g_activeTabId && loadTab->url.empty() && !loadTab->document) {
@@ -7184,6 +7268,7 @@ void render() {
                 }
                 continue;
             }
+            navigationAccepted(*loadTab);
             if (result.error.empty() && !result.replayed) recordHistoryVisit(result.url, fullPageTitle(result.title));
             // The page's origin for its subresources, and the lock icon
             loadTab->showingErrorPage = !result.error.empty();
@@ -7327,7 +7412,7 @@ void render() {
     // === PAGE LOADING: arrived sheets and fonts, the next load step ===
     takeArrivedResources();
     if (!pageScriptPaused()) pumpPageLoad();
-    restoreTabScroll();
+    restoreTabScroll(false);
 
     // Background tabs that play media or show it in picture-in-picture run at their own pace
     stepBackgroundPages();
@@ -7405,6 +7490,7 @@ void render() {
     if (g_layoutRoot && Zepra::WebCore::domMutationVersion() != g_layoutDomVersion) {
         relayoutDocument();
     }
+    restoreTabScroll(true);
     // Opacity and transform changes only repaint
     applyPaintOnlyChanges();
     pumpPageFonts();
@@ -7422,14 +7508,24 @@ void render() {
         PendingSubmission submission = std::move(g_pendingSubmission);
         g_pendingSubmission = {};
         const NavigationPost* post = submission.isPost ? &submission.post : nullptr;
-        if (submission.tabId == g_activeTabId) navigateFromPage(submission.url, submission.initiator, post);
+        if (submission.tabId == g_activeTabId) {
+            g_navigationReplaces = submission.replace;
+            navigateFromPage(submission.url, submission.initiator, post);
+            g_navigationReplaces = false;
+        }
     }
     // A navigation a script asked for during the last script task
     if (!g_pendingScriptNavigation.url.empty()) {
         PendingScriptNavigation navigation = std::move(g_pendingScriptNavigation);
         g_pendingScriptNavigation = {};
-        if (navigation.tabId == g_activeTabId) navigateFromPage(navigation.url, navigation.initiator);
+        if (navigation.tabId == g_activeTabId) {
+            g_navigationReplaces = navigation.replace;
+            navigateFromPage(navigation.url, navigation.initiator);
+            g_navigationReplaces = false;
+        }
     }
+    // The steps scripts asked for with history.back(), forward() and go()
+    runHistoryTraversals();
     // New tabs come after what the page itself does: they become the tab in front
     if (!g_pendingNewTabs.empty()) {
         for (const PendingSubmission& submission : std::exchange(g_pendingNewTabs, {}))
@@ -7741,6 +7837,7 @@ static void scheduleNextFrame() {
                        Zepra::Runtime::CellHeap::current().pendingFinalization() != 0 ||
                        Zepra::Runtime::CellHeap::current().majorInProgress() ||   // and its marking
                        !g_pendingSubmission.url.empty() || !g_pendingNewTabs.empty() || !g_pendingScriptNavigation.url.empty() ||
+                       (!paused && historyTraversalWaits()) ||
                        (!paused && hasQueuedWindowWork()) ||   // RELEASE-HOOK WP5
                        ZepraBrowser::g_lazyImageLoader.takeAnimationPainted() ||
                        TabStrip::wantsAnimation() ||   // RELEASE-HOOK WP1: a tab's spinner
@@ -7838,6 +7935,7 @@ static void saveActiveTabState() {
     // The page goes to the background: visibilitychange while it is still in
     // front (never paused there: this is halfway through a tab switch)
     NoScriptPause noPause;
+    blurPagesOfTab(g_activeTabId);
     if (g_scriptContext) g_scriptContext->setVisible(false);
     hideFramesOfTab(g_activeTabId);
     // Changes the page has not been laid out for since
@@ -7914,8 +8012,9 @@ static void rememberClosedTab(const Tab& tab, size_t index) {
     Tab::Unloaded page = tab.unloaded ? *tab.unloaded : pageToReload(tab, scripts);
     ZepraBrowser::SessionStore::ClosedTab closed;
     closed.page = {url, tab.title, page.url == url ? page.scrollY : 0.0f};
-    closed.back = tab.backStack;
-    closed.forward = tab.forwardStack;
+    ZepraBrowser::PagesAround around = pagesAroundTab(tab);
+    closed.back = std::move(around.back);
+    closed.forward = std::move(around.forward);
     closed.index = index;
     closed.storageOrigin = std::move(page.storageOrigin);
     closed.sessionStorage = std::move(page.sessionStorage);
@@ -8102,11 +8201,11 @@ void onSelectTab(int tabId) {
     // Restore URL, title, and DOM/CSS/Layout from the target tab
     for (Tab& tab : g_tabs) {
         if (tab.id == tabId) {
-            g_currentUrl = tab.url;
+            g_currentUrl = shownUrl(tab);
             g_pageTitle = tab.title;
             g_isLoading = tab.isLoading;
             // The address bar too: what was typed there belongs to the other tab
-            g_displayUrl = getDisplayUrl(tab.url);
+            g_displayUrl = getDisplayUrl(g_currentUrl);
             g_addressInput = g_displayUrl;
             g_addressFocused = false;
             
@@ -8342,7 +8441,11 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     if (scriptPausedIn(g_activeTabId)) {
         std::optional<NavigationPost> posted;
         if (post) posted = *post;
-        afterPausedScript(g_activeTabId, [url, posted, asker] { navigateTab(url, posted ? &*posted : nullptr, asker); });
+        afterPausedScript(g_activeTabId, [url, posted, asker, replaces = g_navigationReplaces] {
+            g_navigationReplaces = replaces;
+            navigateTab(url, posted ? &*posted : nullptr, asker);
+            g_navigationReplaces = false;
+        });
         return;
     }
     // The browser's own pages act for the user (see pageInitiator)
@@ -8445,6 +8548,7 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
                 tab.url = url;
                 tab.isStart = !extensionsPage;
                 tab.title = title;
+                navigationAccepted(tab);
             }
         }
         
@@ -8673,25 +8777,22 @@ void navigateFromPage(const std::string& absUrl, const std::string& initiator, c
     // tab (no document yet) still loads its page.
     bool pageShown = false;
 #ifdef USE_WEBCORE
-    pageShown = g_document != nullptr;
+    pageShown = g_document != nullptr && !nextPageWaits(g_activeTabId);
 #endif
     if (!post && pageShown && Sec::withoutFragment(absUrl) == Sec::withoutFragment(g_currentUrl) &&
         absUrl.find('#') != std::string::npos) {
-        scrollToFragment(Sec::fragmentOf(absUrl));
         if (absUrl != g_currentUrl) {
-            if (Tab* tab = activeTab()) {
-                if (tab->backStack.empty() || tab->backStack.back().url != tab->url)
-                    tab->backStack.push_back({tab->url, tab->title, tab->scrollY});
-                tab->forwardStack.clear();
-                tab->url = absUrl;
-            }
+            // An entry of the page's own. It comes before the scrolling: the
+            // one that is left keeps how far the page was scrolled.
+#ifdef USE_WEBCORE
+            if (g_scriptContext) g_scriptContext->navigateToFragment(absUrl, g_navigationReplaces);
+#endif
+            if (Tab* tab = activeTab()) noteShownUrl(*tab, absUrl);
             g_currentUrl = absUrl;
             g_displayUrl = getDisplayUrl(absUrl);
             if (!g_addressFocused) g_addressInput = g_displayUrl;
-#ifdef USE_WEBCORE
-            if (g_scriptContext) g_scriptContext->setPageUrl(absUrl);
-#endif
         }
+        scrollToFragment(Sec::fragmentOf(absUrl));
         return;
     }
     navigateTab(absUrl, post, initiator);
@@ -8776,12 +8877,11 @@ void stopLoading() {
         if (tab->loadCancel) tab->loadCancel->store(true);
         tab->navigationId++;   // a result that still arrives matches no navigation
         tab->isLoading = false;
-        if (tab->pushedBack && !tab->backStack.empty()) tab->backStack.pop_back();
-        tab->pushedBack = false;
         if (!tab->previousUrl.empty()) {
             tab->url = tab->previousUrl;
             tab->title = tab->previousTitle;
         }
+        navigationDropped(*tab);
     } else {
         auto load = g_pageLoads.find(tab->id);
         if (load != g_pageLoads.end() && load->second.phase == PageLoad::Phase::Styles && !pageScriptPaused()) {
@@ -8837,6 +8937,7 @@ static void dropPagePress() { g_pagePress = {}; }
 #ifdef USE_WEBCORE
 // Follows a link of the page in place (its href and target attributes)
 static void followLinkTo(const std::string& href, const std::string& target, const NXRender::Modifiers& mods = {}) {
+    if (nextPageWaits(frontTabId())) return;   // a link of the page that is over
     // The error page's own buttons (only on a page the browser generated)
     Tab* tab = activeTab();
     if (tab && tab->showingErrorPage) {
@@ -8876,6 +8977,17 @@ static void followLinkTo(const std::string& href, const std::string& target, con
     }
 }
 
+/// A link the user clicked: its file is saved when it has a download
+/// attribute that counts, else it is followed
+static void followClickedLink(const std::string& href, const std::string& target, const std::optional<std::string>& download,
+                              const NXRender::Modifiers& mods) {
+    if (download && !nextPageWaits(frontTabId())) {
+        const std::string url = resolveUrl(documentBaseUrl(), href);
+        if (!url.empty() && saveLinkedFile(g_activeTabId, frontTabId(), url, *download, false)) return;
+    }
+    followLinkTo(href, target, mods);
+}
+
 // Follows the link under (mx, my) when the press at (pressX, pressY) was on
 // that same link; true when one was followed. With Ctrl (Cmd on macOS) held
 // the link opens in a background tab, with Shift too in a foreground tab.
@@ -8897,6 +9009,7 @@ bool followLinkAt(float mx, float my, float pressX, float pressY, const NXRender
 
 /// The link of the page in place painted on top at (mx, my), resolved; empty when none
 static std::string linkUrlAt(float mx, float my) {
+    if (nextPageWaits(frontTabId())) return {};
     for (auto it = g_linkHitBoxes.rbegin(); it != g_linkHitBoxes.rend(); ++it) {
         if (mx >= it->x && mx <= it->x + it->w && my >= it->y && my <= it->y + it->h) {
             return resolveUrl(documentBaseUrl(), it->href);
@@ -9050,6 +9163,35 @@ static bool browserTypedFieldKey(NXRender::KeyCode key, const std::string& text,
     return true;
 }
 
+/// A key for the page: true when a listener canceled it, or its focused element used it
+static bool pageKey(NXRender::KeyCode key, const std::string& text, const NXRender::Modifiers& mods, bool typing, bool repeat) {
+    // (the page, or the frame in it, that has the focus)
+    PageScope page(focusedPageId());
+    Zepra::WebCore::KeyResult result;
+    if (!page || !g_scriptContext || !g_layoutRoot) {
+        // a frame that shows nothing yet
+    } else if (key == NXRender::KeyCode::Unknown) {
+        // Text without a key (IME, characters outside ASCII)
+        result.consumed = g_scriptContext->insertText(text);
+    } else {
+        // A key the user pressed activates the page, except Escape and bare modifiers (RELEASE-HOOK WP5)
+        const bool modifierOnly = key == NXRender::KeyCode::Shift || key == NXRender::KeyCode::Ctrl ||
+                                  key == NXRender::KeyCode::Alt || key == NXRender::KeyCode::Meta;
+        if (!repeat && !modifierOnly && key != NXRender::KeyCode::Escape)
+            notifyPageActivation(g_activeTabId);
+        result = g_scriptContext->keyDown(ZepraBrowser::domKeyFor(key, text, mods, repeat), typing ? text : "");
+    }
+    if (result.canceled && typing && !text.empty()) {
+        if (Tab* tab = tabById(frontTabId())) tab->pageTookTyping = true;
+    }
+    syncPageFocus();
+    if (result.openPicker && g_scriptContext) openSelectPopup(g_scriptContext->focusedElement());
+#ifdef USE_WEBCORE
+    if (result.onLink) followClickedLink(result.linkHref, result.linkTarget, result.linkDownload, mods);
+#endif
+    return result.canceled || result.consumed;
+}
+
 // The keyboard, in this order: the open drop-down and prompts, the context
 // menu, the find bar, the shortcuts pages cannot cancel, DevTools and panel
 // fields, the page, the address bar (or a field the browser types into),
@@ -9102,29 +9244,12 @@ void handleKeyPress(NXRender::KeyCode key, const std::string& text, bool ctrl, b
     // canceled or its field used goes no further.
     if (!g_addressFocused && !g_searchFocused && !g_findFocused && g_panelField == PanelField::NoField &&
         !g_devTools.textInputFocused() && g_scriptContext && g_layoutRoot) {
-        // (the page, or the frame in it, that has the focus)
-        PageScope page(focusedPageId());
-        Zepra::WebCore::KeyResult result;
-        if (!page || !g_scriptContext || !g_layoutRoot) {
-            // a frame that shows nothing yet
-        } else
-        if (key == NXRender::KeyCode::Unknown) {
-            // Text without a key (IME, characters outside ASCII)
-            result.consumed = g_scriptContext->insertText(text);
-        } else {
-            // A key the user pressed activates the page, except Escape and bare modifiers (RELEASE-HOOK WP5)
-            const bool modifierOnly = key == NXRender::KeyCode::Shift || key == NXRender::KeyCode::Ctrl ||
-                                      key == NXRender::KeyCode::Alt || key == NXRender::KeyCode::Meta;
-            if (!repeat && !modifierOnly && key != NXRender::KeyCode::Escape)
-                notifyPageActivation(g_activeTabId);
-            result = g_scriptContext->keyDown(ZepraBrowser::domKeyFor(key, text, mods, repeat), typing ? text : "");
+        if (pageKey(key, text, mods, typing, repeat)) return;
+        // Tab goes to the next element that takes focus, here or in another frame
+        if (key == NXRender::KeyCode::Tab && !ctrl && !alt && !meta && !pageScriptPaused()) {
+            moveFocusByTab(shift);
+            return;
         }
-        if (result.canceled && typing && !text.empty()) {
-            if (Tab* tab = tabById(frontTabId())) tab->pageTookTyping = true;
-        }
-        syncPageFocus();
-        if (result.openPicker && g_scriptContext) openSelectPopup(g_scriptContext->focusedElement());
-        if (result.canceled || result.consumed) return;
     }
 
     // The address bar, or a field the browser types into itself
@@ -9181,10 +9306,14 @@ static void setInteractionState(DOMElement* hovered, DOMElement* active, DOMElem
     auto& state = Zepra::WebCore::interactionState();
     // Page scripts move focus themselves, so compare with the focus the
     // styles were last computed with
+    // (the ring of :focus-visible is in the browser's own style sheet)
+    const bool visible = focused && state.focusVisible;
+    const bool ring = (visible || state.focusStyledVisible) &&
+                      (g_styledFocus != focused || visible != state.focusStyledVisible);
     bool restyle = g_cssEngine && g_document && g_layoutRoot &&
         ((state.hovered != hovered && g_cssEngine->usesHoverSelectors()) ||
          (state.active != active && g_cssEngine->usesActiveSelectors()) ||
-         (g_styledFocus != focused && g_cssEngine->usesFocusSelectors()));
+         (g_styledFocus != focused && g_cssEngine->usesFocusSelectors()) || ring);
     // The style pass restyles only the elements whose state flipped (and
     // what their selectors reach)
     if (restyle) {
@@ -9192,11 +9321,13 @@ static void setInteractionState(DOMElement* hovered, DOMElement* active, DOMElem
         if (state.hovered != hovered) Zepra::WebCore::noteInteractionChange(doc, state.hovered, hovered, "hover");
         if (state.active != active) Zepra::WebCore::noteInteractionChange(doc, state.active, active, "active");
         if (g_styledFocus != focused) Zepra::WebCore::noteInteractionChange(doc, g_styledFocus, focused, "focus");
+        else if (ring) Zepra::WebCore::noteInteractionChange(doc, focused, nullptr, "focus");
     }
     state.hovered = hovered;
     state.active = active;
     state.focused = focused;
     g_styledFocus = focused;
+    state.focusStyledVisible = visible;
     if (!restyle) return;
     relayoutDocument();
 }
@@ -9321,6 +9452,11 @@ void handleNXEvent(const NXRender::Event& event) {
 }
 
 static void handleNXEventUnguarded(const NXRender::Event& event) {
+    if (event.type == NXRender::EventType::Focus || event.type == NXRender::EventType::Blur) {
+        g_windowFocused = event.type == NXRender::EventType::Focus;
+        NXRender::requestFrame();   // its start tells the page (syncWindowFocus)
+        return;
+    }
     g_lastInputMs = steadyMs();
     noteAccountUse();
     // A page's dialog takes the input while it is open; what it left for
@@ -9555,7 +9691,7 @@ static void handleNXEventUnguarded(const NXRender::Event& event) {
                          // nor a link without text
                          const NXRender::Point in = windowPoint(at, x, y);
                          if (!g_scriptContext) followLinkAt(in.x, in.y, press.x, press.y, event.mouse.modifiers);
-                         else if (up.onLink) followLinkTo(up.linkHref, up.linkTarget, event.mouse.modifiers);
+                         else if (up.onLink) followClickedLink(up.linkHref, up.linkTarget, up.linkDownload, event.mouse.modifiers);
                      }
 #endif
                  }

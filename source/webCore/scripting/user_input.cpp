@@ -9,6 +9,7 @@
 
 #include "scripting/script_context.hpp"
 #include "scripting/dom_bindings.hpp"
+#include "css/css_engine.hpp"
 #include "dom/form_controls.hpp"
 
 #include "runtime/execution/vm.hpp"
@@ -61,8 +62,23 @@ bool controlKeepsKey(const KeyEventInit& key) {
 bool isButtonLike(const DOMElement* e) {
     if (!e) return false;
     std::string tag = lower(e->tagName());
-    return tag == "button" || isCheckable(e) || (tag == "input" && (isSubmitButton(e) || isResetButton(e) ||
+    return tag == "button" || isDetailsSummary(e) || isCheckable(e) || (tag == "input" && (isSubmitButton(e) || isResetButton(e) ||
                                                                     inputType(e) == "button"));
+}
+
+/// Arrow keys move through a radio group: the next radio that can have focus,
+/// around its ends. Null for another key, or a radio by itself.
+DOMElement* radioForKey(DOMElement* radio, const KeyEventInit& key) {
+    const bool next = key.key == "ArrowDown" || key.key == "ArrowRight";
+    if (!next && key.key != "ArrowUp" && key.key != "ArrowLeft") return nullptr;
+    const std::vector<DOMElement*> group = radioGroup(radio);
+    const size_t count = group.size();
+    const size_t at = static_cast<size_t>(std::find(group.begin(), group.end(), radio) - group.begin());
+    for (size_t step = 1; step < count; step++) {
+        DOMElement* other = group[(at + (next ? step : count - step)) % count];
+        if (isFocusable(other)) return other;
+    }
+    return nullptr;
 }
 
 /// Types `text` into the focused text control in place of its selection:
@@ -233,6 +249,11 @@ void ScriptContext::focusElement(DOMElement* element) {
     runTask([&] { domBindings_->setFocus(element); }, "focus listener");
 }
 
+void ScriptContext::focusFromKeyboard(DOMElement* element) {
+    if (domBindings_ && !scriptsHeld()) domBindings_->setFocusByMouse(false);
+    focusElement(element);
+}
+
 void ScriptContext::setSubmitHandler(SubmitHandler handler) { submitHandler_ = std::move(handler); }
 
 void ScriptContext::setLinkHandler(LinkHandler handler) { linkHandler_ = std::move(handler); }
@@ -248,6 +269,7 @@ bool ScriptContext::mouseDown(DOMElement* target, double clientX, double clientY
     if (scriptsHeld()) return false;
     if (!vm_ || !domBindings_) return true;
     domBindings_->setPressedElement(nullptr);
+    domBindings_->setFocusByMouse(true);
     endDrag();
     if (!target) return true;
     bool notCanceled = true;
@@ -258,7 +280,10 @@ bool ScriptContext::mouseDown(DOMElement* target, double clientX, double clientY
         notCanceled = domBindings_->fireMouseEvent(target, "mousedown", clientX, clientY, init);
         // Focus moves on the press, before the click; a canceled mousedown
         // leaves it where it was
-        if (notCanceled) domBindings_->setFocus(focusableSelfOrAncestor(target));
+        if (!notCanceled) return;
+        domBindings_->setFocus(focusableSelfOrAncestor(target));
+        // Tab goes on from here
+        if (domBindings_->isConnected(target)) interactionState().focusStart = target;
     }, "event listener");
     // The mousedown gave the element a wrapper, which keeps it alive if a
     // listener removes it before the release
@@ -299,6 +324,7 @@ MouseUpResult ScriptContext::mouseUp(DOMElement* target, double clientX, double 
             result.onLink = link.found;
             result.linkHref = std::move(link.href);
             result.linkTarget = std::move(link.target);
+            result.linkDownload = std::move(link.download);
         }
     }, "event listener");
     return result;
@@ -394,6 +420,7 @@ KeyResult ScriptContext::keyDown(const KeyEventInit& key, const std::string& tex
     if (scriptsHeld()) return {};
     KeyResult result;
     if (!vm_ || !domBindings_ || !document_) return result;
+    if (key.key != "Shift" && key.key != "Control" && key.key != "Alt" && key.key != "Meta") domBindings_->setFocusByMouse(false);
     runTask([&] {
         DOMElement* focused = domBindings_->focusedElement();
         DOMElement* target = focused ? focused : document_->body();
@@ -469,6 +496,28 @@ KeyResult ScriptContext::keyDown(const KeyEventInit& key, const std::string& tex
                 if (next >= 0) domBindings_->pickOption(focused, next);
             }
             return;
+        }
+        // Enter follows a focused link
+        const std::string tag = lower(focused->tagName());
+        if ((tag == "a" || tag == "area") && focused->hasAttribute("href")) {
+            if (key.key != "Enter" || key.altKey) return;
+            result.consumed = true;
+            DOMBindings::ClickRun run;
+            if (!domBindings_->click(focused, 0, 0, &run) || !run.fired) return;
+            DOMBindings::ClickedLink link = domBindings_->linkOf(focused);
+            result.onLink = link.found;
+            result.linkHref = std::move(link.href);
+            result.linkTarget = std::move(link.target);
+            result.linkDownload = std::move(link.download);
+            return;
+        }
+        if (isCheckable(focused) && inputType(focused) == "radio" && !key.ctrlKey && !key.metaKey && !key.altKey) {
+            if (DOMElement* radio = radioForKey(focused, key)) {
+                result.consumed = true;
+                domBindings_->setFocus(radio);
+                if (domBindings_->focusedElement() == radio) domBindings_->click(radio, 0, 0);
+                return;
+            }
         }
         // Enter clicks a focused button; Space clicks buttons, checkboxes and radios
         if (isButtonLike(focused) && !key.ctrlKey && !key.metaKey && !key.altKey &&

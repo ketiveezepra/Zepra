@@ -33,6 +33,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 // Viewport size the layout engine reads (zepra_browser.cpp defines these)
@@ -908,6 +909,40 @@ TEST(WebStorage, Origins) {
     EXPECT_EQ(storageOriginOf(""), "");
 }
 
+TEST(WebStorage, EntriesAreProperties) {
+    resetLocalStorageForTesting();
+    Page a("<body></body>"), b("<body></body>");
+    a.script->setPageUrl("https://a.test/");
+    b.script->setPageUrl("https://a.test/x");
+    a.eval("localStorage.first = 1; window.localStorage['a b'] = 'x'; sessionStorage.s = true;");
+    EXPECT_EQ(b.eval("[localStorage.first, typeof localStorage.first, localStorage.getItem('a b'), localStorage.length, sessionStorage.s].join()"),
+              "1,string,x,2,");
+    EXPECT_EQ(b.eval("[Object.keys(localStorage).join('+'), JSON.stringify(localStorage), 'first' in localStorage, 'no' in localStorage,"
+                     " localStorage.hasOwnProperty('first'), localStorage.hasOwnProperty('no'), String(localStorage.no)].join()"),
+              "first+a b,{\"first\":\"1\",\"a b\":\"x\"},true,false,true,false,undefined");
+    EXPECT_EQ(b.eval("delete localStorage.first; localStorage.length + String(localStorage.getItem('first'))"), "1null");
+    // A key named like a method is an entry that getItem finds; the method stays
+    EXPECT_EQ(a.eval("localStorage.setItem('getItem', 'v'); localStorage.key = 'k';"
+                     "[typeof localStorage.getItem, localStorage.getItem('getItem'), localStorage.getItem('key'), typeof localStorage.key].join()"),
+              "function,v,k,function");
+    EXPECT_EQ(a.eval("[localStorage instanceof Storage, String(localStorage)].join()"), "true,[object Storage]");
+}
+
+TEST(WebStorage, TheMethodsAreThePrototypes) {
+    resetLocalStorageForTesting();
+    Page a("<body></body>");
+    a.script->setPageUrl("https://a.test/");
+    // A page's wrapper around a method is the one that is called
+    EXPECT_EQ(a.eval("var calls = [], set = Storage.prototype.setItem;"
+                     "Storage.prototype.setItem = function (k, v) { calls.push((this === sessionStorage) + k); return set.call(this, k, v); };"
+                     "localStorage.setItem('l', 1); sessionStorage.setItem('s', 2); localStorage.direct = 3;"
+                     "[calls.join('+'), localStorage.getItem('l'), localStorage.s, sessionStorage.getItem('s'), sessionStorage.l,"
+                     " localStorage.length, localStorage.getItem === Storage.prototype.getItem].join()"),
+              "falsel+trues,1,,2,,2,true");
+    // On something else it is an error, not localStorage's
+    EXPECT_EQ(a.eval("var failed; try { set.call({}, 'x', 1); } catch (e) { failed = e.name; } failed + localStorage.getItem('x')"), "TypeErrornull");
+}
+
 TEST(WebStorage, LocalStorageIsPerOriginAndSessionStorageIsPerPage) {
     resetLocalStorageForTesting();
     Page a(kPage), b(kPage), other(kPage);
@@ -1189,6 +1224,113 @@ TEST(History, FragmentEntriesFirePopstateAndHashchange) {
     page.script->processTimers();
     EXPECT_EQ(page.eval("seen.join('; ') + ' | ' + history.state + ' ' + location.href"),
               "pop first ; hash #a> | first https://app.test/doc");
+}
+
+/// The browser's side: the entries of one document, and what was asked
+struct HostedPage : LocationPage {
+    std::vector<HistoryRecord> entries;
+    std::vector<int> asked;
+    std::vector<std::string> log;
+
+    explicit HostedPage(const std::string& url) : LocationPage(url) {
+        entries.push_back({url, nullptr, false});
+        HistoryHost host;
+        host.commit = [this](const HistoryRecord& record, bool push) {
+            log.push_back((push ? "push " : "replace ") + record.url + (record.state ? " state" : "") +
+                          (record.manualScroll ? " manual" : ""));
+            if (push) entries.push_back(record);
+            else entries.back() = record;
+        };
+        host.length = [] { return 7; };
+        host.traverse = [this](int delta) { asked.push_back(delta); };
+        host.scrollRestoration = [this](bool manual) { log.push_back(manual ? "scroll manual" : "scroll auto"); };
+        script->setHistoryHost(std::move(host));
+    }
+    std::string told() {
+        std::string all;
+        for (const std::string& line : std::exchange(log, {})) all += (all.empty() ? "" : "; ") + line;
+        return all;
+    }
+};
+
+TEST(HistoryHosted, TheBrowserIsToldOfEntriesAndGivesTheLength) {
+    HostedPage page("https://app.test/");
+    page.eval("history.pushState({ n: 1 }, '', '/one'); history.pushState(null, '', '/two');"
+              "history.replaceState('text', ''); history.scrollRestoration = 'manual'; history.scrollRestoration = 'other';"
+              "history.pushState(null, '');");
+    EXPECT_EQ(page.told(), "push https://app.test/one state; push https://app.test/two; replace https://app.test/two state; "
+                           "scroll manual; push https://app.test/two manual");
+    EXPECT_EQ(page.eval("[history.length, history.state, history.scrollRestoration].join()"), "7,,manual");
+    // What cannot be cloned makes no entry
+    EXPECT_EQ(page.eval("(function () { try { history.pushState(function () {}, '', '/bad'); } catch (e) { return e.name; } })()"
+                        " + ' ' + location.pathname"), "DataCloneError /two");
+    EXPECT_EQ(page.told(), "");
+}
+
+TEST(HistoryHosted, StepsAreTheBrowsersToMake) {
+    HostedPage page("https://app.test/");
+    page.eval("var pops = 0; window.onpopstate = function () { pops++; }; history.pushState(1, '', '/one');"
+              "history.back(); history.back(); history.forward(); history.go(-3);");
+    page.script->processTimers();
+    EXPECT_EQ(page.asked, (std::vector<int>{-1, -1, 1, -3}));
+    EXPECT_EQ(page.eval("[location.pathname, history.state, pops].join()"), "/one,1,0");
+    // go(0) reloads, as without a host
+    page.eval("history.go(0)");
+    EXPECT_EQ(page.last(), "reload https://app.test/one");
+    EXPECT_EQ(page.asked.size(), 4u);
+}
+
+TEST(HistoryHosted, ShowingAnEntryChangesUrlAndStateAndFiresTheEvents) {
+    HostedPage page("https://app.test/");
+    page.eval("var seen = [], kept = { deep: { n: 1 } };"
+              "window.onpopstate = function (e) { seen.push('pop ' + JSON.stringify(e.state) + ' ' + location.pathname + location.hash + ' ' +"
+              "  (e.state === history.state)); };"
+              "window.onhashchange = function (e) { seen.push('hash ' + e.oldURL.split('/one')[1] + '>' + location.hash); };"
+              "history.pushState(kept, '', '/one'); history.pushState(null, '', '/one#there');"
+              "history.scrollRestoration = 'manual'; kept.deep.n = 2;");
+    HistoryRecord one = page.entries.at(1);
+    page.script->showHistoryRecord(one);
+    EXPECT_EQ(page.eval("seen.join('; ')"), "pop {\"deep\":{\"n\":1}} /one true; hash #there>");
+    EXPECT_EQ(page.eval("history.scrollRestoration"), "auto");
+    EXPECT_EQ(page.last(), "same-document https://app.test/one");
+    page.eval("seen = []");
+    page.script->showHistoryRecord(HistoryRecord(page.entries.at(0)));
+    EXPECT_EQ(page.eval("seen.join('; ')"), "pop null / true");
+}
+
+TEST(HistoryHosted, AStateOutlivesItsDocument) {
+    HistoryRecord record;
+    {
+        HostedPage before("https://app.test/");
+        before.eval("history.pushState({ list: [1, 2], when: new Date(5) }, '', '/one'); history.scrollRestoration = 'manual';");
+        record = before.entries.at(1);
+        record.manualScroll = true;
+    }
+    HostedPage after("https://app.test/one");
+    after.eval("var pops = 0; window.onpopstate = function () { pops++; };");
+    after.script->startFromHistoryRecord(record);
+    EXPECT_EQ(after.eval("[history.state.list.length, history.state.when.getTime(), history.state.list instanceof Array,"
+                         " history.scrollRestoration, pops].join()"), "2,5,true,manual,0");
+}
+
+TEST(HistoryHosted, FragmentsPushOnlyOnceThePageIsLoaded) {
+    HostedPage page("https://app.test/doc");
+    page.eval("location.hash = 'early'");
+    EXPECT_EQ(page.told(), "replace https://app.test/doc#early");
+    // The user's click makes the difference, and links are not Location
+    bool active = true;
+    page.script->setActivationQuery([&active](bool) { return active; });
+    page.eval("location.hash = 'clicked'");
+    active = false;
+    page.script->navigateToFragment("https://app.test/doc#link", false);
+    EXPECT_EQ(page.told(), "push https://app.test/doc#clicked; push https://app.test/doc#link");
+    EXPECT_FALSE(page.script->completelyLoaded());
+    page.eval("window.onload = function () { location.hash = 'loading'; }");
+    page.script->fireLoadEvent();
+    EXPECT_TRUE(page.script->completelyLoaded());
+    page.eval("location.hash = 'late'; location.replace('#instead'); location.hash = 'instead'");
+    EXPECT_EQ(page.told(), "replace https://app.test/doc#loading; push https://app.test/doc#late; "
+                           "replace https://app.test/doc#instead");
 }
 
 // ============================================================================
@@ -3419,11 +3561,11 @@ TEST(DomBindings, AClickOfAScriptFollowsALink) {
     Page page("<body><a id=a href='/next?q' target=side><b id=b>x</b></a><a id=none>y</a>"
               "<a id=file href=/f download>z</a><a id=around href=/no><input id=box type=checkbox></a></body>");
     std::vector<std::string> followed;
-    page.script->setLinkHandler([&](const std::string& href, const std::string& target, bool download) {
-        followed.push_back(href + "|" + target + (download ? "|download" : ""));
+    page.script->setLinkHandler([&](const std::string& href, const std::string& target, const std::optional<std::string>& download) {
+        followed.push_back(href + "|" + target + (download ? "|download" + *download : ""));
     });
-    page.eval("a.click(); b.click(); none.click(); file.click(); box.click();");
-    EXPECT_EQ(followed, (std::vector<std::string>{"/next?q|side", "/next?q|side", "/f||download"}));
+    page.eval("a.click(); b.click(); none.click(); file.click(); file.download = 'my file.txt'; file.click(); box.click();");
+    EXPECT_EQ(followed, (std::vector<std::string>{"/next?q|side", "/next?q|side", "/f||download", "/f||downloadmy file.txt"}));
     followed.clear();
     page.eval("b.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); b.dispatchEvent(new Event('click'));");
     EXPECT_EQ(followed, (std::vector<std::string>{"/next?q|side"}));
@@ -3490,4 +3632,10 @@ TEST(DomBindings, PortsOfOnePageCloneWhatTheySend) {
               "var refused; try { a.port1.postMessage({p: new MessageChannel().port1}); } catch (e) { refused = e.name; }");
     for (int i = 0; i < 5; ++i) page.script->processTimers();
     EXPECT_EQ(page.eval("got.join() + refused + buf.byteLength"), "1,true,0,3,true,8DataCloneError0");
+    // A port that was sent is gone for the sender, and works for the receiver
+    page.eval("var d = new MessageChannel(), had, answer; a.port2.onmessage = function (e) { had = e.ports[0]; had.postMessage('yes'); };"
+              "d.port1.onmessage = function (e) { answer = e.data; }; a.port1.postMessage(0, [d.port2]);"
+              "var twice; try { a.port1.postMessage(0, [d.port2]); } catch (e) { twice = e.name; } d.port2.postMessage('no');");
+    for (int i = 0; i < 5; ++i) page.script->processTimers();
+    EXPECT_EQ(page.eval("[had !== d.port2, answer, twice, String(had)].join()"), "true,yes,DataCloneError,[object MessagePort]");
 }

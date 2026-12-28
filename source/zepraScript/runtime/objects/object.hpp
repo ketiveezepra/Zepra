@@ -498,6 +498,10 @@ public:
         }
     }
     
+    /// The realm (VM::realm()) it was made in, 0 for none: it inherits from that
+    /// realm's Array.prototype wherever it goes (VM::homeOf)
+    uint32_t realm() const { return realm_; }
+
     size_t length() const override { return std::max(elements_.size(), sparseLength_); }
     void setLength(size_t len) override;
     
@@ -581,6 +585,7 @@ private:
         std::vector<uint64_t> words_;
     };
 
+    uint32_t realm_;   // first: it fits in the padding at the end of Object
     std::unique_ptr<HoleMarks> holes_;  // few arrays have any
     /// The length of an array whose last elements, or its empty end, are too
     /// far out for the element storage (a[5e6] = 1, a.length = 4e9), else 0.

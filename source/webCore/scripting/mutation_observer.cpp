@@ -271,6 +271,7 @@ void MutationObservers::deliver() {
 void MutationObservers::childList(DOMNode* parent, DOMNode* added, DOMNode* removed,
                                   DOMNode* previousSibling, DOMNode* nextSibling) {
     if (observers_.empty()) return;
+    VM::HostScope realm(*vm_);   // the arrays are the observer's, whichever page made the change
     forEachInterested(parent, [](const Options& o) { return o.childList; }, [&](Observer& observer, const Options&) {
         if (parent == replacing_ && observer.replaceRecord && observer.replaceRecord <= observer.records.size()) {
             Object* record = observer.records[observer.replaceRecord - 1].asObject();
@@ -302,6 +303,7 @@ void MutationObservers::closeReplaceRecord(Observer& observer) {
 
 void MutationObservers::attribute(DOMElement* element, const std::string& name, const std::string* oldValue) {
     if (observers_.empty()) return;
+    VM::HostScope realm(*vm_);
     forEachInterested(element, [&](const Options& o) {
         return o.attributes && (!o.hasFilter || std::find(o.attributeFilter.begin(), o.attributeFilter.end(), name) !=
                                                     o.attributeFilter.end());
@@ -315,6 +317,7 @@ void MutationObservers::attribute(DOMElement* element, const std::string& name, 
 
 void MutationObservers::characterData(DOMNode* node, const std::string& oldValue) {
     if (observers_.empty()) return;
+    VM::HostScope realm(*vm_);
     forEachInterested(node, [](const Options& o) { return o.characterData; }, [&](Observer& observer, const Options& o) {
         Object* record = newRecord("characterData", node);
         if (o.characterDataOldValue) record->set("oldValue", str(oldValue));

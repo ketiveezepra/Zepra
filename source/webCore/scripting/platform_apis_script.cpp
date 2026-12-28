@@ -61,8 +61,8 @@ const char* platformApisScript() {
   var isObject = function (v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); };
 
   // ---- structuredClone(value, { transfer }) ----
-  // The clone holds a copy of each transferred ArrayBuffer's bytes and the
-  // original is detached, which is what a transfer leaves behind.
+  // What is transferred (ArrayBuffers, MessagePorts) moves into the clone and
+  // leaves the original detached.
   var structuredCloneImpl = function structuredClone(value, options) {
     if (arguments.length < 1) throw new TypeError(failed(scopeName, 'structuredClone', '1 argument required, but only 0 present.'));
     if (options !== undefined && options !== null && !isObject(options)) {
@@ -73,22 +73,7 @@ const char* platformApisScript() {
     if (!isObject(transfer) || typeof transfer[Symbol.iterator] !== 'function') {
       throw new TypeError(failed(scopeName, 'structuredClone', "Failed to read the 'transfer' property from 'StructuredSerializeOptions': The provided value cannot be converted to a sequence."));
     }
-    var list = Array.from(transfer);
-    for (var i = 0; i < list.length; i++) {
-      var item = list[i];
-      if (!(item instanceof ArrayBuffer)) {
-        throw domError('DataCloneError', failed(scopeName, 'structuredClone', 'Value at index ' + i + ' does not have a transferable type.'));
-      }
-      if (item.detached) {
-        throw domError('DataCloneError', failed(scopeName, 'structuredClone', 'ArrayBuffer at index ' + i + ' is already detached.'));
-      }
-      if (list.indexOf(item) !== i) {
-        throw domError('DataCloneError', failed(scopeName, 'structuredClone', 'ArrayBuffer at index ' + i + ' is a duplicate of an earlier ArrayBuffer.'));
-      }
-    }
-    var result = P.clone(value);
-    for (var j = 0; j < list.length; j++) list[j].transfer();
-    return result;
+    return P.clone(value, Array.from(transfer));
   };
 
   // ---- BroadcastChannel ----

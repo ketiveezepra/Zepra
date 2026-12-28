@@ -320,7 +320,10 @@ static void runQueuedWindowWork() {
         if (open.url.empty()) openNewTab(ZepraBrowser::UI::kStartPageUrl);
         else openNewTab(open.url, nullptr, open.initiator);
         // openNewTab makes the new tab active (unless the page may not open that URL)
-        if (g_activeTabId != open.openerTabId) g_openedWindows.bind(open.handle, g_activeTabId);
+        if (g_activeTabId != open.openerTabId) {
+            if (!open.noOpener) copySessionStorage(open.openerTabId, g_activeTabId);
+            g_openedWindows.bind(open.handle, g_activeTabId);
+        }
         else g_openedWindows.bind(open.handle, -1);
     }
     std::vector<WindowAction> actions;
@@ -338,10 +341,14 @@ static void runQueuedWindowWork() {
                 } else {
                     // Loads when it is selected (nothing of the old page is shown again)
                     tab->parked.reset();
+                    if (tab->loadCancel) tab->loadCancel->store(true);
+                    ++tab->navigationId;
+                    noteNavigation(*tab, action.url);
                     tab->pendingLoad = true;
                     tab->pendingUrl = action.url;
                     tab->pendingInitiator = action.initiator;
                     tab->url = action.url;
+                    navigationAccepted(*tab);
                 }
                 break;
         }
@@ -385,7 +392,7 @@ static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId
             return 0;
         }
         const int handle = g_openedWindows.reserve(tabId);
-        g_openedWindows.queue({handle, tabId, request.url, framePage(pageId) ? initiatorOf(pageId) : pageUrl});
+        g_openedWindows.queue({handle, tabId, request.url, framePage(pageId) ? initiatorOf(pageId) : pageUrl, request.noOpener});
         return handle;
     });
     scripts.setWindowControlHandler([tabId, pageUrl, pageId](int handle, WindowControl control, const std::string& url) -> bool {
@@ -430,6 +437,7 @@ struct DownloadRequest {
     std::string url;
     std::string pageUrl;
     std::string filename;
+    std::string linkName;   // what the link's download attribute says
     // A navigation's response that turned out to be a file (else the URL is fetched on Allow)
     bool haveBody = false;
     std::string mimeType;
@@ -446,7 +454,8 @@ static bool downloadNeedsConsent(const std::string& initiator) {
 
 static void askToDownload(DownloadRequest request) {
     if (request.filename.empty()) {
-        request.filename = ZepraBrowser::Downloads::suggestedFilename(request.url, request.contentDisposition, request.mimeType);
+        request.filename = ZepraBrowser::Downloads::suggestedFilename(request.url, request.contentDisposition, request.mimeType,
+                                                                      request.linkName);
     }
     g_downloadRequests.erase(std::remove_if(g_downloadRequests.begin(), g_downloadRequests.end(),
                                             [&](const DownloadRequest& r) { return r.tabId == request.tabId; }),
@@ -479,6 +488,54 @@ static void saveFrameDownload(int tabId, const std::string& url, const std::stri
     askToDownload(std::move(request));
 }
 
+/// A link with a download attribute was clicked, by the user or `byScript`:
+/// false when it is one to follow. A click of the user lets scripts save one
+/// file; for more the user is asked.
+static bool saveLinkedFile(int pageId, int tabId, const std::string& url, const std::string& name, bool byScript) {
+    namespace Sec = ZepraBrowser::Security;
+    const std::string scheme = Sec::schemeOf(url);
+    const bool inMemory = scheme == "blob" || scheme == "data";
+    const AskingPage asking = askingPage(pageId);
+    // A file of another origin is gone to like any link: that site decides
+    // with its Content-Disposition
+    if (!inMemory && !((scheme == "http" || scheme == "https") && Sec::sameOrigin(asking.initiator, url))) return false;
+    if (!asking.mayDownload) {
+        logToTab(tabId, "error", "A sandboxed frame may not download " + url.substr(0, 200));
+        return true;
+    }
+    const std::string pageUrl = urlOfPage(tabId);
+    if (!siteAllowsDownloads(pageUrl)) {
+        showNotice("Download blocked: " + siteOfUrl(pageUrl) + " may not download files");
+        return true;
+    }
+    DownloadRequest request;
+    request.tabId = tabId;
+    request.url = url;
+    request.pageUrl = pageUrl;
+    request.linkName = name;
+    if (inMemory) {
+        // Read now: the page may revoke the URL right after the click
+        const std::shared_ptr<const FrameBlob> file = blobFor(pageId, url);
+        if (!file) {
+            logToTab(tabId, "error", "There is no file to download at " + url.substr(0, 200));
+            return true;
+        }
+        request.haveBody = true;
+        request.mimeType = file->type;
+        request.body = std::make_shared<std::string>(file->data);
+        if (scheme == "data") request.url = url.substr(0, 200);   // (what the list shows)
+    }
+    if (byScript ? !consumePageActivation(pageId) : !asking.gesture) {
+        askToDownload(std::move(request));
+        return true;
+    }
+    std::cout << "[Downloads] " << request.url << std::endl;
+    if (inMemory) g_downloads.saveResponse(request.url, request.mimeType, "", std::move(*request.body), name);
+    else g_downloads.start(url, "", name);
+    openPanel(SidebarPanel::Downloads);
+    return true;
+}
+
 static void answerDownloadRequest(int tabId, bool allow) {
     auto it = std::find_if(g_downloadRequests.begin(), g_downloadRequests.end(),
                            [&](const DownloadRequest& r) { return r.tabId == tabId; });
@@ -491,9 +548,9 @@ static void answerDownloadRequest(int tabId, bool allow) {
         return;
     }
     if (request.haveBody && request.body) {
-        g_downloads.saveResponse(request.url, request.mimeType, request.contentDisposition, std::move(*request.body));
+        g_downloads.saveResponse(request.url, request.mimeType, request.contentDisposition, std::move(*request.body), request.linkName);
     } else {
-        g_downloads.start(request.url);
+        g_downloads.start(request.url, "", request.linkName);
     }
     openPanel(SidebarPanel::Downloads);
 }

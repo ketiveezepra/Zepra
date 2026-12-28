@@ -67,6 +67,14 @@ struct InteractionState {
     DOMElement* hovered = nullptr;   // deepest element under the pointer
     DOMElement* active = nullptr;    // element under a pressed primary button
     DOMElement* focused = nullptr;   // element with keyboard focus
+    /// `focused` matches :focus-visible: it got focus from the keyboard or a
+    /// script, or takes text (Selectors 4 sec. 9.4)
+    bool focusVisible = false;
+    /// Whether it did when the styles were last computed
+    bool focusStyledVisible = false;
+    /// Where Tab starts from while nothing has focus: the element that had
+    /// it last or was pressed (HTML "sequential focus navigation starting point")
+    DOMElement* focusStart = nullptr;
 
     /// States DevTools forces on an element, matched in addition to the real
     /// ones above. `element` is only compared by address until the matcher

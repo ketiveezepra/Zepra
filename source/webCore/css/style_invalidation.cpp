@@ -514,7 +514,7 @@ void SubjectKeys::merge(const SubjectKeys& other) {
     attributes_.insert(other.attributes_.begin(), other.attributes_.end());
 }
 
-void SelectorFeatures::merge(const SelectorFeatures& other) {
+void SelectorFeatures::merge(const SelectorFeatures& other, bool places) {
     hasSubjects_.merge(other.hasSubjects_);
     hasTags_.insert(other.hasTags_.begin(), other.hasTags_.end());
     hasSubjectUniversal_ = hasSubjectUniversal_ || other.hasSubjectUniversal_;
@@ -523,8 +523,10 @@ void SelectorFeatures::merge(const SelectorFeatures& other) {
     for (const auto& [k, v] : other.ids_) ids_[k] |= v;
     for (const auto& [k, v] : other.attributes_) attributes_[k] |= v;
     for (const auto& [k, v] : other.pseudoClasses_) pseudoClasses_[k] |= v;
-    structural_ = structural_ || other.structural_;
-    siblingCombinators_ = siblingCombinators_ || other.siblingCombinators_;
+    if (places) {
+        structural_ = structural_ || other.structural_;
+        siblingCombinators_ = siblingCombinators_ || other.siblingCombinators_;
+    }
     has_ = has_ || other.has_;
     opaque_ = opaque_ || other.opaque_;
 }
@@ -598,7 +600,7 @@ const SelectorFeatures& StyleResolver::selectorFeatures() {
     // Each sheet's features are worked out once (sheets are shared between
     // style passes, and pages add sheets one at a time)
     std::unordered_map<const CSSStyleSheet*, SheetFeatures> kept;
-    auto add = [&](const std::shared_ptr<CSSStyleSheet>& sheet) {
+    auto add = [&](const std::shared_ptr<CSSStyleSheet>& sheet, bool places) {
         if (!sheet) return;
         auto it = sheetFeatures_.find(sheet.get());
         SheetFeatures entry;
@@ -610,13 +612,15 @@ const SelectorFeatures& StyleResolver::selectorFeatures() {
             entry.sheet = sheet;
             entry.features = std::make_shared<SelectorFeatures>(std::move(info.features));
         }
-        features_.merge(*entry.features);
+        features_.merge(*entry.features, places);
         kept[sheet.get()] = std::move(entry);
     };
-    for (const auto& e : stylesheets_) add(e.sheet);
+    // (of the browser's own sheet only the children of a <details> depend on
+    // their place, which the pass looks at by itself: every page has that sheet)
+    for (const auto& e : stylesheets_) add(e.sheet, e.origin != StyleOrigin::UserAgent);
     for (const auto& [root, scope] : shadowScopes_) {
         if (!scope) continue;
-        for (const auto& sheet : scope->sheets) add(sheet);
+        for (const auto& sheet : scope->sheets) add(sheet, true);
     }
     sheetFeatures_ = std::move(kept);
     featuresValid_ = true;
@@ -901,6 +905,11 @@ void CSSEngine::applyStyleInvalidations() {
         return p;
     };
     const bool structure = features.structural() || features.siblingCombinators();
+    // The first <summary> of a <details> is another one, perhaps (see the UA sheet)
+    auto ordersChildren = [&](DOMNode* parent) {
+        const DOMElement* e = asElement(parent);
+        return e && lowerAscii(e->tagName()) == "details";
+    };
 
     for (const StyleChange& c : log.changes) {
         if (full) break;
@@ -913,7 +922,7 @@ void CSSEngine::applyStyleInvalidations() {
                 roots.insert(static_cast<DOMElement*>(c.node));
                 if (hasMatters && subtreeMayAffectHas(c.node)) restyleHasSubjects(c.parent);
             }
-            if (element ? structure : features.structural()) restyle(c.parent);
+            if (element ? structure || ordersChildren(c.parent) : features.structural()) restyle(c.parent);
             break;
         }
         case StyleChange::Kind::ChildRemoved:
@@ -922,7 +931,7 @@ void CSSEngine::applyStyleInvalidations() {
             if (hasMatters && (!c.node || !live.count(c.node) || c.node->nodeType() == NodeType::Element)) {
                 restyleHasSubjects(c.parent);
             }
-            if (structure) restyle(c.parent);
+            if (structure || ordersChildren(c.parent)) restyle(c.parent);
             break;
         case StyleChange::Kind::Attribute: {
             DOMElement* e = live.count(c.node) ? asElement(c.node) : nullptr;
@@ -956,14 +965,21 @@ void CSSEngine::applyStyleInvalidations() {
             break;
         }
         case StyleChange::Kind::Interaction: {
-            // The elements whose state flipped: those on one chain only
+            // :focus and :focus-visible are about the two elements alone
+            uint8_t positions = pseudoPositions(c.name);
+            if (c.name == "focus") {
+                positions = features.pseudoClassPositions("focus-within");
+                const uint8_t own = features.pseudoClassPositions("focus") | features.pseudoClassPositions("focus-visible");
+                for (DOMNode* node : {c.node, c.parent})
+                    if (DOMElement* e = own && live.count(node) ? asElement(node) : nullptr) byPosition(e, own);
+            }
+            if (features.opaque()) positions |= SelectorFeatures::Sibling;
+            if (!positions) break;
+            // The others whose state flipped: those on one chain only
             std::vector<DOMElement*> before, after;
             for (DOMElement* e = live.count(c.node) ? asElement(c.node) : nullptr; e; e = styleParent(e)) before.push_back(e);
             for (DOMElement* e = live.count(c.parent) ? asElement(c.parent) : nullptr; e; e = styleParent(e)) after.push_back(e);
             std::unordered_set<DOMElement*> inBefore(before.begin(), before.end()), inAfter(after.begin(), after.end());
-            uint8_t positions = pseudoPositions(c.name);
-            if (features.opaque()) positions |= SelectorFeatures::Sibling;
-            if (!positions) break;
             for (DOMElement* e : before) if (!inAfter.count(e)) byPosition(e, positions);
             for (DOMElement* e : after) if (!inBefore.count(e)) byPosition(e, positions);
             break;

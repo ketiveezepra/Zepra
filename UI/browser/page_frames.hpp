@@ -44,6 +44,10 @@ using Zepra::WebCore::FrameSandbox;
 using Zepra::WebCore::NavigationAnswer;
 
 static bool jsDialogModalRunning();                                                        // page_dialogs.hpp
+/// Saves what a link with a download attribute names; false when the link is
+/// to be followed instead. `name`: what the attribute says
+static bool saveLinkedFile(int pageId, int tabId, const std::string& url, const std::string& name, bool byScript);
+static void syncWindowFocus();                                                             // keyboard_focus.hpp
 static void logToTab(int tabId, const std::string& level, const std::string& message);
 static void saveFrameDownload(int tabId, const std::string& url, const std::string& pageUrl, HttpResponse& response,
                               const std::string& disposition, bool gesture);
@@ -53,6 +57,13 @@ static bool scrollToFragment(const std::string& fragment);
 static std::string documentBaseUrl();
 static std::optional<std::string> runJavascriptUrl(const std::string& url, const std::string& initiator);
 static void setInteractionState(DOMElement* hovered, DOMElement* active, DOMElement* focused);
+// The session history of the frames (page_history.hpp)
+struct FramePage;
+static void startFrameHistory(FramePage& frame);
+static bool enterFrameDocument(FramePage& frame, const std::string& url, const std::string& origin);
+static void leaveForErrorPage(FramePage& frame);
+static void settleFrameHistory(FramePage& frame);
+static void commitHistoryRecord(int pageId, uint64_t documentId, const Zepra::WebCore::HistoryRecord& record, bool push);
 
 // ============================================================================
 // A page that is not in the page globals
@@ -185,18 +196,32 @@ struct FrameBlob {
     std::string data, type;
 };
 
+/// What a navigation does to the session history once its document is shown
+enum class HistoryHandling {
+    Push,       ///< a new entry
+    Replace,    ///< another one in place of the current entry
+    Reload,     ///< the current entry stays, with its state
+    Traverse    ///< the document is that of the current entry: back() or forward() went there
+};
+
 /// Where a frame is to go
 struct FrameNavigation {
     std::string url;                       ///< absolute
     std::optional<std::string> srcdoc;     ///< the document itself (about:srcdoc)
     std::optional<NavigationPost> post;
-    std::optional<FrameBlob> blob;
+    std::shared_ptr<const FrameBlob> blob;
     AskingPage asking;
     uint64_t targetDocument = 0;           ///< the frame's document then (0: none yet), which a javascript: URL is for
     std::string base;                      ///< the base URL of a blank page; empty: `asking.url`
     std::string referrerPolicy;
-    bool reload = false;
+    HistoryHandling history = HistoryHandling::Push;
     bool initial = false;                  ///< the first one, that the element's attributes ask for
+};
+
+/// A document in a frame's session history: how it is loaded again
+struct FrameDocumentSource {
+    FrameNavigation source;
+    std::string origin;                    ///< whose the states of its entries are
 };
 
 struct FramePage {
@@ -230,9 +255,24 @@ struct FramePage {
     uint32_t sourceSets = 0;               ///< DOMElement::sourceSets()
     std::string src, srcdoc, nameAttribute;
     /// The Blob its src named when it was set, and that URL
-    std::optional<std::pair<std::string, FrameBlob>> sourceBlob;
+    std::optional<std::pair<std::string, std::shared_ptr<const FrameBlob>>> sourceBlob;
+    bool sourceReplaces = false;           ///< src was set while its document was still loading: no history entry
+
+    // Session history (page_history.hpp)
+    PageEntries history;
+    std::shared_ptr<FrameDocumentSource> shown;   ///< the document in it; null: an error page, which has no entry
+    /// The entry the document in it had, while the one of the current entry is on its way
+    std::optional<PageEntry> left;
+    size_t leftIndex = 0;                  ///< where that is in `history`, unless entries went since
+    size_t leftBehind = 0;                 ///< ... and Tab::joint: JointHistory::behind() then
+    bool initialDocument = true;           ///< the about:blank it was made with: what comes next takes its entry
+    bool reloadSource = false;             ///< location.reload() of a srcdoc page: the attributes are read again
+    float scrollBack = 0;                  ///< scroll here once the page is tall enough...
+    float scrollFrom = 0;                  ///< ...unless it has moved from here
+    double scrollBackUntilMs = 0;          ///< ...or not at all after this
 
     std::optional<FrameNavigation> next;   ///< starts at the frame's next turn
+    std::shared_ptr<const FrameNavigation> coming;   ///< what the document on its way is loaded for
     uint64_t navigationId = 0;
     std::shared_ptr<std::atomic<bool>> loadCancel;   ///< of the document on its way; null: none is
     bool loading = false;                  ///< `load` at the element is still to come
@@ -398,7 +438,7 @@ static std::string urlOfPage(int pageId) {
     if (g_frame && pageId == tabSlot().pageId) return tabSlot().currentUrl;
     if (const FramePage* frame = framePage(pageId)) return frame->slot.currentUrl;
     const Tab* tab = tabById(pageId);
-    return tab ? tab->url : std::string();
+    return tab ? shownUrl(*tab) : std::string();
 }
 
 /// An address's origin as pages are compared by: opaque ones equal no other
@@ -555,6 +595,7 @@ static void markFrameDead(FramePage& frame, bool withTab) {
     frame.next.reset();
     frameStoppedLoading(frame);
     if (wasDead) return;
+    if (Tab* tab = tabById(frame.tab)) tab->joint.forget(frame.id);
     for (auto& [id, child] : g_frames) if (child->parent == frame.id) markFrameDead(*child, withTab);
 }
 
@@ -613,6 +654,10 @@ static void retireFrameDocument() {
 
 static void dropPagesOfTab(int tabId, std::unique_ptr<DOMDocument>& document, std::unique_ptr<CSSEngine>& css,
                            std::unique_ptr<LayoutBox>& boxes, std::unique_ptr<ScriptContext>& scripts) {
+    if (Tab* tab = tabById(tabId)) {   // the steps back and forward within the page
+        tab->joint.clear();
+        tab->history = {};
+    }
     bool any = scripts && scripts->sharedWithOtherFrames();
     for (auto& [id, frame] : g_frames) {
         if (frame->tab != tabId) continue;
@@ -626,6 +671,14 @@ static void dropPagesOfTab(int tabId, std::unique_ptr<DOMDocument>& document, st
     }
     if (!any) return;   // the usual page: its caller replaces it
     if (RetiredPage* old = retirePage(tabId, document, css, boxes, scripts)) old->keep = false;
+}
+
+/// The page of the tab in front is over, though still painted: neither it nor
+/// its frames run a script any more
+static void holdPagesOfTab(int tabId) {
+    if (g_scriptContext) g_scriptContext->holdScripts(true);
+    for (auto& [id, frame] : g_frames)
+        if (frame->tab == tabId && frame->slot.scriptContext) frame->slot.scriptContext->holdScripts(true);
 }
 
 /// Frees dead frames and retired pages. Only from the main loop.
@@ -735,6 +788,7 @@ static FramePage* makeFrame(int parentId, DOMElement* element) {
         g_pagesAround[frame.id] = std::move(around);
     }
     g_pageFrames[frame.id].policies = policiesOfPage(parentId);
+    startFrameHistory(frame);
     g_frames.emplace(frame.id, std::move(made));
     g_frameWork = kFrameWork;
     NXRender::requestFrame();
@@ -853,6 +907,15 @@ static Zepra::WebCore::PageGeometry* geometryOfPage() {
 
 static FrameHost& frameHost();
 
+/// A duplicate of a tab, and one a page opens (HTML 7.3.1.7), starts with a copy of its sessionStorage
+static void copySessionStorage(int fromTab, int toTab) {
+    Tab* from = tabById(fromTab);
+    Tab* to = tabById(toTab);
+    if (!from || !to || from == to) return;
+    for (const auto& [origin, area] : from->sessionAreas)
+        if (area->length() > 0) to->sessionAreas[origin] = std::make_shared<Zepra::WebCore::StorageArea>(*area);
+}
+
 static void connectFrameScripts() {
     const int id = g_activeTabId;
     std::string referrer = g_frame ? g_frame->referrer : std::string();
@@ -864,6 +927,15 @@ static void connectFrameScripts() {
         page.policies = std::move(policies);
         page.originKey = originKeyFor(g_currentUrl);
     }
+    g_scriptContext->setSessionStorageSource([tabId = tabOfPage(id)](const std::string& origin) {
+        std::shared_ptr<Zepra::WebCore::StorageArea> area;
+        if (Tab* tab = tabById(tabId)) {
+            auto& kept = tab->sessionAreas[origin];
+            if (!kept) kept = std::make_shared<Zepra::WebCore::StorageArea>();
+            area = kept;
+        }
+        return area;
+    });
     g_scriptContext->setFrame(&frameHost(), (FrameId)id, g_frame ? g_frame->sandbox : FrameSandbox{});
     g_scriptContext->setReferrer(referrer);
     g_scriptContext->setChildFramesLoading([id] { return childFramesLoading(id); });
@@ -905,22 +977,31 @@ static int resolveTarget(int source, const std::string& target) {
 
 /// The Blob a blob: URL names, for the page `source`: it is in the registry of
 /// the page that made it, one of the same origin
-static std::optional<FrameBlob> blobFor(int source, const std::string& url) {
+static std::shared_ptr<const FrameBlob> blobFor(int source, const std::string& url) {
     const int tabId = tabOfPage(source);
     std::vector<int> pages{source, tabId};
     for (const auto& [id, frame] : g_frames) if (frame->tab == tabId && !frame->dead) pages.push_back(id);
     for (int id : pages) {
         ScriptContext* scripts = pagesSameOrigin(source, id) ? partsOf(id).scripts : nullptr;
         FrameBlob blob;
-        if (scripts && Zepra::WebCore::readInMemoryUrl(scripts->vm(), url, blob.data, blob.type)) return blob;
+        if (scripts && Zepra::WebCore::readInMemoryUrl(scripts->vm(), url, blob.data, blob.type))
+            return std::make_shared<const FrameBlob>(std::move(blob));
     }
-    return std::nullopt;
+    return nullptr;
+}
+
+/// The `load` listeners of a page's window ran (HTML "completely loaded")
+static bool documentLoaded(int pageId) {
+    if (const ScriptContext* scripts = partsOf(pageId).scripts) return scripts->completelyLoaded();
+    return g_pageLoads.count(pageId) == 0;   // (a blank page without a window)
 }
 
 /// Loads `url` into the page `target`, when `source` may do that (HTML
 /// "allowed by sandboxing to navigate"). It starts after the script task.
+/// `unlessLoading`: it adds no history entry while the target still loads,
+/// but with a click or key press of the user's (location, a page's own form)
 static NavigationAnswer requestNavigation(int source, int target, const std::string& url, const NavigationPost* post,
-                                          bool reload = false) {
+                                          HistoryHandling history = HistoryHandling::Push, bool unlessLoading = false) {
     const int tabId = tabOfPage(target);
     auto refuse = [&](const char* why, NavigationAnswer answer = NavigationAnswer::Refused) {
         logToTab(tabId, "error", "A frame may not navigate " + std::string(target == tabId ? "the page around it" : "another frame") +
@@ -934,6 +1015,8 @@ static NavigationAnswer requestNavigation(int source, int target, const std::str
     AskingPage asking = askingPage(source);
     if (asking.url.empty()) return NavigationAnswer::Refused;
     const std::string scheme = ZepraBrowser::Security::schemeOf(url);
+    if (history == HistoryHandling::Push && unlessLoading && !asking.gesture && !documentLoaded(target))
+        history = HistoryHandling::Replace;
     if (!frame) {
         if (from) {
             const bool gesture = asking.gesture;
@@ -943,8 +1026,8 @@ static NavigationAnswer requestNavigation(int source, int target, const std::str
             if (scheme == "javascript") return refuse("script of another page");
         }
         if (!ZepraBrowser::UA::allowScriptNavigation(target)) return NavigationAnswer::Refused;
-        if (post) g_pendingSubmission = {url, false, target, true, *post, asking.initiator};
-        else g_pendingScriptNavigation = {url, target, asking.initiator};
+        if (post) g_pendingSubmission = {url, false, target, true, *post, asking.initiator, history != HistoryHandling::Push};
+        else g_pendingScriptNavigation = {url, target, asking.initiator, history != HistoryHandling::Push};
         NXRender::requestFrame();
         return NavigationAnswer::Started;
     }
@@ -961,13 +1044,16 @@ static NavigationAnswer requestNavigation(int source, int target, const std::str
         if (scheme == "javascript" && !pagesSameOrigin(source, target)) return refuse("script of another origin");
     }
     if (!ZepraBrowser::UA::allowScriptNavigation(tabId)) return NavigationAnswer::Refused;
+    // To the address it shows (HTML 7.4.2.2 "navigate", step 12)
+    if (history == HistoryHandling::Push && frame->shown && url == frame->documentUrl && pagesSameOrigin(source, target))
+        history = HistoryHandling::Replace;
     FrameNavigation next;
     next.url = url;
     if (post) next.post = *post;
     if (scheme == "blob") next.blob = blobFor(source, url);
     next.asking = std::move(asking);
     next.targetDocument = frame->documentId;
-    next.reload = reload;
+    next.history = history;
     frame->next = std::move(next);
     frame->lazyWaiting = false;
     g_frameWork = kFrameWork;
@@ -984,9 +1070,10 @@ static bool frameTargeted(int pageId, const std::string& target) {
     return page != 0 && page != pageId;
 }
 
-static void submitToFrame(int pageId, const std::string& url, const std::string& target, const NavigationPost* post) {
+static void submitToFrame(int pageId, const std::string& url, const std::string& target, const NavigationPost* post,
+                          bool form) {
     if (const int page = resolveTarget(pageId, target)) {
-        requestNavigation(pageId, page, url, post);
+        requestNavigation(pageId, page, url, post, HistoryHandling::Push, form && page == pageId);
         return;
     }
     const FramePage* frame = framePage(pageId);
@@ -1004,18 +1091,16 @@ static void submitToFrame(int pageId, const std::string& url, const std::string&
 }
 
 /// A script of the page in place clicked a link: goes there once its task is over
-static void followScriptedLink(int pageId, int tabId, const std::string& href, const std::string& target, bool download) {
+static void followScriptedLink(int pageId, int tabId, const std::string& href, const std::string& target,
+                               const std::optional<std::string>& download) {
     namespace Sec = ZepraBrowser::Security;
     std::string url = resolveUrl(documentBaseUrl(), href);
     if (url.empty()) return;
-    if (download) {
-        logToTab(tabId, "warning", "Saving a file from a script's click on a link is not supported yet: " + url.substr(0, 200));
-        return;
-    }
+    if (download && saveLinkedFile(pageId, tabId, url, *download, true)) return;
     // (a fragment is one of the document itself, also of one without an address)
     if (g_frame && !href.empty() && href[0] == '#') url = Sec::withoutFragment(g_frame->documentUrl) + href;
     if (frameTargeted(pageId, target)) {
-        submitToFrame(pageId, url, target, nullptr);
+        submitToFrame(pageId, url, target, nullptr, false);
         return;
     }
     const bool newTab = strcasecmp(target.c_str(), "_blank") == 0;
@@ -1046,8 +1131,16 @@ static bool isBlankAddress(const std::string& url) {
 /// A move to a #fragment of the document the frame shows: nothing loads
 static bool staysInDocument(const FramePage& frame, const FrameNavigation& to) {
     namespace Sec = ZepraBrowser::Security;
-    return !to.srcdoc && !to.post && !to.reload && to.url.find('#') != std::string::npos && partsOf(frame.id).document &&
+    if (to.history == HistoryHandling::Reload || to.history == HistoryHandling::Traverse) return false;
+    return !to.srcdoc && !to.post && frame.shown && to.url.find('#') != std::string::npos && partsOf(frame.id).document &&
            Sec::withoutFragment(to.url) == Sec::withoutFragment(frame.documentUrl);
+}
+
+/// An address the document in a frame may take while it stays: none of another
+/// origin (its scripts cannot ask for one, a history entry must not have one)
+static bool mayShowAddress(const FramePage& frame, const std::string& url) {
+    namespace Sec = ZepraBrowser::Security;
+    return !Sec::isHttpScheme(url) || Sec::sameOrigin(urlOfPage(frame.id), url);
 }
 
 static bool noteFrameNavigation(int pageId, uint64_t documentId, const Zepra::WebCore::NavigationRequest& request) {
@@ -1056,6 +1149,7 @@ static bool noteFrameNavigation(int pageId, uint64_t documentId, const Zepra::We
     FramePage* frame = framePage(pageId);
     if (!frame || frame->documentId != documentId) return true;
     if (request.kind == NavigationKind::SameDocument) {
+        if (!mayShowAddress(*frame, request.url)) return true;
         PageScope page(pageId);
         if (page && addressHasOrigin(frame->documentUrl)) g_currentUrl = request.url;
         frame->documentUrl = request.url;
@@ -1063,10 +1157,15 @@ static bool noteFrameNavigation(int pageId, uint64_t documentId, const Zepra::We
     }
     if (request.kind == NavigationKind::Reload && frame->hasSrcdoc && frame->documentUrl == "about:srcdoc") {
         frame->attributesRead = false;   // the attribute is its source
+        frame->reloadSource = true;
         g_frameWork = kFrameWork;
         return true;
     }
-    requestNavigation(pageId, pageId, request.url, nullptr, request.kind == NavigationKind::Reload);
+    requestNavigation(pageId, pageId, request.url, nullptr,
+                      request.kind == NavigationKind::Reload    ? HistoryHandling::Reload
+                      : request.kind == NavigationKind::Replace ? HistoryHandling::Replace
+                                                                : HistoryHandling::Push,
+                      true);
     return true;
 }
 
@@ -1152,12 +1251,26 @@ struct FrameDocument {
     FrameSandbox sandbox;
     FramePolicy::SandboxLimits limits;
     FramePolicy::ContentPolicies policies;
+    bool error = false;      ///< the browser's own page: no entry in the session history
 };
+
+/// The origin that the states of a document's history entries belong to: equal
+/// again when the document is loaded again, an opaque one's too
+static std::string historyOriginOf(const FrameDocument& document) {
+    namespace Sec = ZepraBrowser::Security;
+    const std::string origin = Sec::isHttpScheme(document.base) ? Sec::originOf(document.base).serialize()
+                                                                : Sec::withoutFragment(document.base);
+    return document.sandbox.opaqueOrigin ? "sandboxed " + origin : origin;
+}
 
 /// Shows a document in the frame. Its old page is gone from here on.
 static void showDocument(FramePage& frame, FrameDocument shown) {
     PageScope page(frame.id);
     if (!page) return;
+    // (while the old page is there: the entry it had keeps how far it was scrolled)
+    bool scrollsBack = false;
+    if (shown.error) leaveForErrorPage(frame);
+    else scrollsBack = enterFrameDocument(frame, shown.url, historyOriginOf(shown));
     retireFrameDocument();
     g_pageFrames[frame.id].policies = std::move(shown.policies);
     frame.sandbox = shown.sandbox;
@@ -1167,7 +1280,7 @@ static void showDocument(FramePage& frame, FrameDocument shown) {
     frame.documentUrl = std::move(shown.url);
     frame.fallbackBase = std::move(shown.fallbackBase);
     frame.referrer = std::move(shown.referrer);
-    frame.scrollTarget = ZepraBrowser::Security::fragmentOf(frame.documentUrl);
+    frame.scrollTarget = scrollsBack ? std::string() : ZepraBrowser::Security::fragmentOf(frame.documentUrl);
     g_currentUrl = shown.base;
     ZepraBrowser::Security::setTabPage(frame.id, shown.base);
     parseWithWebCore(shown.html);
@@ -1186,6 +1299,7 @@ static void showFrameError(FramePage& frame, const std::string& url, const std::
     error.originKey = originKeyFor({});
     error.sandbox = sandboxFor(frame);
     error.limits = limitsFor(frame);
+    error.error = true;
     showDocument(frame, std::move(error));
 }
 
@@ -1353,10 +1467,13 @@ static void startFrameLoad(FramePage& frame) {
     if (staysInDocument(frame, to)) {
         PageScope page(frame.id);
         if (!page) return;
+        // The entry comes first: the one that is left keeps how far the page was scrolled
+        const bool replace = to.history == HistoryHandling::Replace;
+        if (g_scriptContext) g_scriptContext->navigateToFragment(to.url, replace);
+        else if (to.url != frame.documentUrl) commitHistoryRecord(frame.id, frame.documentId, {to.url, nullptr, false}, !replace);
         frame.documentUrl = to.url;
         if (addressHasOrigin(to.url)) g_currentUrl = to.url;
         scrollToFragment(Sec::fragmentOf(to.url));
-        if (g_scriptContext) g_scriptContext->setPageUrl(to.url);
         return;
     }
     if (scheme == "mailto" || scheme == "tel") {
@@ -1394,6 +1511,10 @@ static void startFrameLoad(FramePage& frame) {
         ++frame.navigationId;
         frame.loading = true;
         frame.loadEventDue = false;
+        // It takes the entry; loaded again, that is the document it was made in
+        FrameNavigation made = frame.shown ? frame.shown->source : FrameNavigation{};
+        made.history = HistoryHandling::Replace;
+        frame.coming = std::make_shared<const FrameNavigation>(std::move(made));
         showDocument(frame, std::move(shown));
         return;
     }
@@ -1403,10 +1524,11 @@ static void startFrameLoad(FramePage& frame) {
     ++frame.navigationId;
     frame.loading = true;
     frame.loadEventDue = false;
+    frame.coming = std::make_shared<const FrameNavigation>(to);
     if (to.srcdoc || isBlankAddress(to.url)) {
         FrameDocument shown;
         shown.html = to.srcdoc ? *to.srcdoc : std::string(kBlankPage);
-        shown.url = to.srcdoc ? std::string("about:srcdoc") : to.url;
+        shown.url = to.url;
         shown.base = to.asking.url;
         shown.referrer = makerReferrer(to.asking.initiator, to.referrerPolicy);
         shown.fallbackBase = to.base;
@@ -1449,11 +1571,11 @@ static void startFrameLoad(FramePage& frame) {
         result.asking = std::move(to.asking);
         result.sandbox = sandboxFor(frame);
         result.limits = limitsFor(frame);
-        result.response.success = to.blob.has_value();
+        result.response.success = to.blob != nullptr;
         result.response.statusCode = to.blob ? 200 : 0;
         if (to.blob) {
-            result.response.data = std::move(to.blob->data);
-            result.response.contentType = std::move(to.blob->type);
+            result.response.data = to.blob->data;
+            result.response.contentType = to.blob->type;
         }
         showFrameResponse(frame, result);
         return;
@@ -1466,6 +1588,7 @@ static void startFrameLoad(FramePage& frame) {
 static void keepBlankPage(FramePage& frame, const std::string& url) {
     if (url == frame.documentUrl) return;
     frame.documentUrl = url;
+    frame.history.current().record.url = url;
     PageScope page(frame.id);
     if (page && g_scriptContext) g_scriptContext->setPageUrl(url);
 }
@@ -1488,6 +1611,8 @@ static void readFrameAttributes(FramePage& frame) {
     frame.hasSrcdoc = hasSrcdoc;
     frame.srcdoc = hasSrcdoc ? srcdoc : std::string();
     frame.src = src;
+    const bool reload = std::exchange(frame.reloadSource, false);
+    const bool early = std::exchange(frame.sourceReplaces, false);
     if (first && frame.next) return;   // a script was faster
 
     FrameNavigation to;
@@ -1521,6 +1646,11 @@ static void readFrameAttributes(FramePage& frame) {
         if (sourceBlob && sourceBlob->first == to.url) to.blob = std::move(sourceBlob->second);
         else to.blob = blobFor(frame.parent, to.url);
     }
+    // (HTML "navigate an iframe or frame": a click makes no difference here)
+    if (reload) to.history = HistoryHandling::Reload;
+    else if (early || !documentLoaded(frame.id) ||
+             (frame.shown && to.url == frame.documentUrl && pagesSameOrigin(frame.parent, frame.id)))
+        to.history = HistoryHandling::Replace;
     frame.lazyWaiting = strcasecmp(element.getAttribute("loading").c_str(), "lazy") == 0;
     frame.next = std::move(to);
     g_frameWork = kFrameWork;
@@ -1563,18 +1693,23 @@ static bool frameLoadsUnderWay(int tabId) {
     });
 }
 
-/// The Stop command: the documents on their way to frames of the tab are
-/// dropped, and the frames keep what they show
+/// The document on its way to a frame, or asked for, is dropped: the frame
+/// keeps what it shows
+static void dropFrameLoad(FramePage& frame) {
+    const bool waits = frame.next && !frame.lazyWaiting;
+    if (!waits && !frame.loadCancel) return;
+    if (waits) frame.next.reset();
+    if (frame.loadCancel) frame.loadCancel->store(true);
+    frame.loadCancel.reset();
+    frame.coming.reset();
+    ++frame.navigationId;   // (an answer that still comes is for no navigation)
+    frameStoppedLoading(frame);
+}
+
+/// The Stop command: for all frames of the tab
 static void stopFrameLoads(int tabId) {
     for (auto& [id, frame] : g_frames) {
-        if (frame->tab != tabId || frame->dead) continue;
-        const bool waits = frame->next && !frame->lazyWaiting;
-        if (!waits && !frame->loadCancel) continue;
-        if (waits) frame->next.reset();
-        if (frame->loadCancel) frame->loadCancel->store(true);
-        frame->loadCancel.reset();
-        ++frame->navigationId;   // (an answer that still comes is for no navigation)
-        frameStoppedLoading(*frame);
+        if (frame->tab == tabId && !frame->dead) dropFrameLoad(*frame);
     }
 }
 
@@ -1681,16 +1816,19 @@ public:
         FramePage* frame = framePage((int)id);
         if (!frame || !frame->element) return;
         frame->sourceBlob.reset();
+        // (it may have finished by the time the attribute is read)
+        frame->sourceReplaces = frame->sourceReplaces || !documentLoaded((int)id);
         if (frame->element->hasAttribute("srcdoc") && frame->element->tagName().size() == 6) return;   // it decides
         const std::string src = frame->element->getAttribute("src");
         if (strncasecmp(src.c_str(), "blob:", 5) != 0) return;
         PageScope around(frame->parent);
         if (!around) return;
         const std::string url = resolveUrl(documentBaseUrl(), src);
-        if (auto blob = blobFor(frame->parent, url)) frame->sourceBlob.emplace(url, std::move(*blob));
+        if (auto blob = blobFor(frame->parent, url)) frame->sourceBlob.emplace(url, std::move(blob));
     }
-    NavigationAnswer navigate(FrameId source, FrameId target, const std::string& url, bool) override {
-        return requestNavigation((int)source, (int)target, url, nullptr);
+    NavigationAnswer navigate(FrameId source, FrameId target, const std::string& url, bool replace) override {
+        return requestNavigation((int)source, (int)target, url, nullptr,
+                                 replace ? HistoryHandling::Replace : HistoryHandling::Push, true);
     }
     void focus(FrameId frame) override { takeFocus((int)frame); }
     void runIn(FrameId frame, const std::function<void()>& work) override {
@@ -1748,6 +1886,7 @@ public:
         focusPage(pageId);
         for (int page = pageId; page; page = pageAround(page)) left.push_back(page);
         for (int id : left) if (FramePage* frame = framePage(id)) frame->woken = true;
+        syncWindowFocus();
         g_frameWork = kFrameWork;
         NXRender::requestFrame();
     }
@@ -1857,6 +1996,19 @@ static void settleFrame() {
 
 static void stepChildFrames(double now);
 
+/// The page a frame came back to: scrolls to where it was once it is tall enough
+static void restoreFrameScroll(FramePage& frame) {
+    if (frame.scrollBack <= 0 || !g_layoutRoot) return;
+    if (frame.scrollY != frame.scrollFrom) {   // the user, or the page, scrolled already
+        frame.scrollBack = 0;
+        return;
+    }
+    const float reach = std::max(0.0f, pageHeight() - pageViewportHeight());
+    if (reach < frame.scrollBack && steadyMs() < frame.scrollBackUntilMs) return;
+    frame.scrollY = std::min(reach, frame.scrollBack);
+    frame.scrollBack = 0;
+}
+
 // Set when a thread left something for a page (a script, a message of a
 // socket or worker, an image): the frames that are not painted look for it too
 static std::atomic<bool> g_resultsCame{false};
@@ -1873,6 +2025,8 @@ static void wakeForResults() {
 static double unpaintedTurnAt(const FramePage& frame) {
     const ScriptContext* scripts = frame.slot.scriptContext.get();
     if (!scripts) return std::numeric_limits<double>::infinity();
+    // Queued after its last turn (a load event or a focus listener posted it): now, then as recheckAt says
+    if (scripts->wantsFrame() && std::isinf(frame.recheckAt)) return 0;
     return std::min(std::max(frame.timersAt, scripts->nextTimerDeadlineMs()), frame.recheckAt);
 }
 
@@ -1940,6 +2094,7 @@ static void stepFrame(FramePage& frame, double now) {
         frame.recheckAt = std::numeric_limits<double>::infinity();
     }
     if (!frame.scrollTarget.empty() && g_layoutRoot && !g_pageLoads.count(frame.id)) scrollToFragment(std::exchange(frame.scrollTarget, {}));
+    restoreFrameScroll(frame);
     stepChildFrames(now);
 }
 
@@ -1961,6 +2116,7 @@ static void stepChildFrames(double now) {
         if (!frame || !frame->element) continue;
         readFrameAttributes(*frame);   // (a frame before it may have changed them)
         if (frame->next && !frame->lazyWaiting) startFrameLoad(*frame);
+        settleFrameHistory(*frame);
         stepFrame(*frame, now);
         if (frame->dead || !frame->loadEventDue || frame->next) continue;
         frame->loadEventDue = false;
@@ -1995,6 +2151,10 @@ static void layoutChildFrames() {
 static void stepFrames(bool imagesCame) {
     if (g_frame || pageScriptPaused()) return;
     if (g_frameWork > 0) --g_frameWork;
+    if (nextPageWaits(g_activeTabId)) {   // nothing goes on in the page that is over
+        g_followedLinks.clear();
+        return;
+    }
     g_lookForResults = g_resultsCame.exchange(false);
     runFollowedLinks();
     takeFrameLoads();
@@ -2105,6 +2265,7 @@ static void forgetElementOfFrames(DOMElement* element) {
         if (slot.interaction.hovered == element) slot.interaction.hovered = nullptr;
         if (slot.interaction.active == element) slot.interaction.active = nullptr;
         if (slot.interaction.focused == element) slot.interaction.focused = nullptr;
+        if (slot.interaction.focusStart == element) slot.interaction.focusStart = nullptr;
         slot.paintOnlyBgBefore.erase(element);
         if (slot.animations && slot.animations != g_animations) slot.animations->forget(element);
     };
@@ -2224,6 +2385,7 @@ static void moveFocusToPage(int pageId) {
         PageScope scope(page);
         if (scope) syncPageFocus();
     }
+    syncWindowFocus();
 }
 
 static void notifyPageActivation(int pageId) {

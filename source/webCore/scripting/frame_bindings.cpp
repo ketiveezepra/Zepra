@@ -29,6 +29,7 @@
 #include <cctype>
 #include <exception>
 #include <functional>
+#include <iostream>
 #include <iterator>
 #include <optional>
 #include <unordered_map>
@@ -83,32 +84,6 @@ ScriptContext* callingPage(ScriptContext& home) {
     VM* vm = home.vm() ? home.vm()->incumbent() : nullptr;
     auto* page = vm ? static_cast<ScriptContext*>(vm->embedder()) : nullptr;
     return page ? page : &home;
-}
-
-/// A pipe end in script's hands: MessagePort keeps it, and can do nothing with it
-class PortEndObject final : public Object {
-public:
-    explicit PortEndObject(PortRef r) : ref(std::move(r)) {}
-    const PortRef ref;
-};
-
-PortEndObject* portEnd(const Args& args, size_t index) {
-    return index < args.size() && args[index].isObject() ? dynamic_cast<PortEndObject*>(args[index].asObject()) : nullptr;
-}
-
-/// "a", "b" ... to a list of an array's elements
-std::vector<Object*> objectsOf(const Value& list) {
-    std::vector<Object*> out;
-    if (!list.isObject()) return out;
-    for (const Value& item : Ops::listFromArrayLike(list)) {
-        if (item.isObject()) out.push_back(item.asObject());
-    }
-    return out;
-}
-
-bool isPortObject(Object* object) {
-    // (what the shim's transfer list let through is a port or an ArrayBuffer)
-    return object->objectType() != ObjectType::ArrayBuffer;
 }
 
 const char* const kWindowKeys[] = {"window", "self", "location", "close", "closed", "focus", "blur", "frames",
@@ -436,7 +411,7 @@ void FrameRealm::navigate(FrameId target, const std::string& text, bool replace)
         const bool sandboxed = sandbox_.active && !within && (target != host_->topOf(frame_) || sandbox_.topNavigation);
         ScriptContext* shown = within || (reaches(target) && !sandboxed) ? host_->contextOf(target) : nullptr;
         if (shown && PageUrl::parse(shown->pageUrl()).withoutFragment() == url.withoutFragment()) {
-            shown->navigateToFragment(url.href(), replace);
+            shown->navigateToFragment(url.href(), replace || shown->navigationReplaces());
             return;
         }
     }
@@ -798,6 +773,13 @@ void ScriptContext::updateOrigin() {
     }
     // (document.baseURI reads it)
     if (vm_ && (hadFallback || !fallbackBase_.empty())) setGlobal("__baseUrl__", fallbackBase_);
+    if (sessionSource_ && !storageOrigin_.empty()) {
+        if (std::shared_ptr<StorageArea> area = sessionSource_(storageOrigin_)) {
+            sessionStorage_ = std::move(area);
+            sessionShared_ = true;
+            return;
+        }
+    }
     // The frames of one origin in a tab share its sessionStorage
     if (!frames_ || storageOrigin_.empty() || !frames_->nested()) return;
     FrameHost& host = frames_->host();
@@ -935,6 +917,7 @@ void ScriptContext::frameDiscarded() {
     scriptFetcher_ = nullptr;
     fetchHandler_ = nullptr;
     navigationHandler_ = nullptr;
+    historyHost_ = {};
     submitHandler_ = nullptr;
     linkHandler_ = nullptr;
     alertHandler_ = nullptr;
@@ -965,11 +948,8 @@ bool ScriptContext::navigateForCaller(const std::string& url, NavigationKind kin
     ScriptContext* caller = callingPage(*this);
     if (caller == this) return false;
     if (!caller->frames_ || !caller->frames_->active()) return true;
-    if (kind == NavigationKind::Reload) {
-        // (HTML has no sandbox check for reload(): the caller is not told)
-        frames_->host().navigate(caller->frameId(), frameId(), pageUrl_, true);
-        return true;
-    }
+    // (HTML has no sandbox check for reload(): it is the document's own doing)
+    if (kind == NavigationKind::Reload) return false;
     caller->frames_->navigate(frames_->frame(), url, kind != NavigationKind::Assign);
     return true;
 }
@@ -977,13 +957,14 @@ bool ScriptContext::navigateForCaller(const std::string& url, NavigationKind kin
 void ScriptContext::navigateToFragment(const std::string& url, bool replace) {
     inPlace([&] {
         Entry entry(*this);
-        navigateFromScript(url, replace ? NavigationKind::Replace : NavigationKind::Assign);
+        const PageUrl from = PageUrl::parse(pageUrl_), to = PageUrl::parse(url);
+        moveToFragment(from.valid ? from.href() : std::string(pageUrl_), to.valid ? to.href() : url, replace);
     });
     if (frames_) frames_->host().wake(frames_->frame());   // hashchange waits
 }
 
 // ============================================================================
-// window.postMessage and MessagePorts between realms
+// window.postMessage, and the page's part in message_ports.hpp
 // ============================================================================
 
 void ScriptContext::postNativeTask(std::function<void()> task) {
@@ -996,100 +977,19 @@ void ScriptContext::postNativeTask(std::function<void()> task) {
             return Value::undefined();
         }, 0)));
     messageTasks_.push_back(id);
-    if (frames_) frames_->host().wake(frames_->frame());
+    // (what a script of the page posts to it is seen when that script ends)
+    if (frames_ && (entries_ == 0 || callingPage(*this) != this)) frames_->host().wake(frames_->frame());
 }
 
 void ScriptContext::leavePipes() {
-    if (!messaging_) return;
-    for (const auto& pipe : messaging_->pipes) {
-        for (MessagePipe::Side& side : pipe->sides) {
-            if (side.page != this) continue;
-            side.page = nullptr;
-            side.port = nullptr;
-            side.closed = true;
-            side.waiting.clear();
-        }
-    }
-    messaging_->pipes.clear();
-}
-
-void ScriptContext::traceMessaging(Tracer& tracer) const {
-    if (!messaging_) return;
-    for (const Object* o : {messaging_->transferList, messaging_->detachPort, messaging_->receivePort, messaging_->fireMessage}) {
-        tracer.cell(o);
-    }
-    for (const auto& pipe : messaging_->pipes) {
-        for (const MessagePipe::Side& side : pipe->sides) if (side.page == this) tracer.cell(side.port);
-    }
-}
-
-// A message for the port at one end of a pipe; it waits while the port is on
-// its way to a realm
-void ScriptContext::deliverToEnd(const PortRef& end, PortMessage message) {
-    MessagePipe::Side& side = end.pipe->sides[end.side];
-    if (side.closed) return;
-    if (!side.page) {
-        side.waiting.push_back(std::move(message));
-        return;
-    }
-    side.page->postNativeTask([end, page = side.page, message = std::move(message)] {
-        MessagePipe::Side& now = end.pipe->sides[end.side];
-        if (now.page != page || !now.port) {   // moved on, or closed, meanwhile
-            deliverToEnd(end, message);
-            return;
-        }
-        Args args;
-        Value deliver;
-        const Value port = Value::object(now.port);
-        {
-            CellHeap::Hold hold;
-            args = page->receive(message);
-            deliver = page->vm_->getMember(port, "__deliver");
-        }
-        if (Ops::isCallable(deliver)) page->vm_->callTask(static_cast<Function*>(deliver.asObject()), port, args);
-    });
-}
-
-// The message made in this realm: [data, ports]
-std::vector<Value> ScriptContext::receive(const PortMessage& message) {
-    std::vector<Value> ports;
-    auto* list = collectable(new Array());
-    for (const PortRef& end : message.ports) {
-        const Value made = vm_->call(static_cast<Function*>(messaging_->receivePort), Value::undefined(),
-                                     {Value::object(new PortEndObject(end))});
-        ports.push_back(made);
-        list->push(made);
-    }
-    return {deserializeInRealm(vm_, message.data, ports), Value::object(list)};
-}
-
-// StructuredSerializeWithTransfer: the message, and out of this realm the
-// ports and buffers of the transfer list
-PortMessage ScriptContext::sendable(const Value& data, const Value& transfer, const std::string& what) {
-    std::vector<Object*> ports, buffers;
-    for (Object* item : objectsOf(transfer)) (isPortObject(item) ? ports : buffers).push_back(item);
-    PortMessage message;
-    message.data = serializeForRealms(vm_, data, what, ports);
-    for (Object* port : ports) {
-        const Value end = vm_->call(static_cast<Function*>(messaging_->detachPort), Value::undefined(), {Value::object(port)});
-        if (auto* made = end.isObject() ? dynamic_cast<PortEndObject*>(end.asObject()) : nullptr) message.ports.push_back(made->ref);
-    }
-    detachBuffers(buffers);
-    return message;
-}
-
-void ScriptContext::detachBuffers(const std::vector<Object*>& buffers) {
-    for (Object* buffer : buffers) {
-        const Value detach = vm_->getMember(Value::object(buffer), "transfer");
-        if (Ops::isCallable(detach)) vm_->call(static_cast<Function*>(detach.asObject()), Value::object(buffer), {});
-    }
+    if (messaging_) messaging_->leave();
 }
 
 void ScriptContext::postMessageTo(const std::function<ScriptContext*()>& target, const Args& args) {
     static const std::string kWhat = "Failed to execute 'postMessage' on 'Window': ";
     if (args.empty()) throw JSError("TypeError", kWhat + "1 argument required, but only 0 present.");
     if (discarded_ || (frames_ && !frames_->active())) return;   // nobody is there to have sent it
-    if (!messaging_ || !messaging_->transferList || !domBindings_) return;
+    if (!messaging_ || !domBindings_) return;
     VM::HostScope realm(*vm_);
     CellHeap::Hold hold;
     // postMessage(message, targetOrigin, transfer) or (message, options)
@@ -1120,9 +1020,7 @@ void ScriptContext::postMessageTo(const std::function<ScriptContext*()>& target,
             message.senderOrigin = true;
         }
     }
-    const Value list = vm_->call(static_cast<Function*>(messaging_->transferList), Value::undefined(),
-                                 {transfer, str(kWhat)});
-    message.message = sendable(args[0], list, kWhat);
+    message.message = messaging_->send(args[0], transfer, kWhat);
     message.source = frameId();
     message.sourceOrigin = originText();
     ScriptContext* receiver = target();
@@ -1139,115 +1037,35 @@ void ScriptContext::acceptWindowMessage(WindowMessage message) {
         const bool meant = message.anyOrigin ||
                            (message.senderOrigin ? message.fromItself || (origin != "null" && origin == message.sourceOrigin)
                                                  : origin != "null" && origin == message.targetOrigin);
-        if (!meant || !messaging_ || !messaging_->fireMessage) return;
+        if (!meant || !messaging_) return;
         Args args;
+        Function* fire = nullptr;
         {
             CellHeap::Hold hold;
             const Value source = message.fromItself ? Value::object(domBindings_->windowProxy())
                                : frames_            ? frames_->windowFor(message.source)
                                                     : Value::null();
-            const std::vector<Value> made = receive(message.message);
-            Ops::setIntegrityLevel(made[1].asObject(), true);   // FrozenArray
-            args = {made[0], str(message.sourceOrigin), source, made[1]};
+            const MessagingRealm::Received made = messaging_->receive(message.message);
+            args = {made.data, str(message.sourceOrigin), source, made.ports};
+            fire = createNativeFunction("", [this](Context*, const Args& given) -> Value {
+                if (given.size() > 3) domBindings_->fireMessageEvent(given[0], given[1], given[2], given[3]);
+                return Value::undefined();
+            }, 4);
         }
-        vm_->callTask(static_cast<Function*>(messaging_->fireMessage), Value::undefined(), args);
+        vm_->callTask(fire, Value::undefined(), args);
     });
 }
 
 void ScriptContext::installMessaging(Object* windowObj) {
-    messaging_ = std::make_shared<MessagingRealm>();
-    auto* ports = new Object();
-    messaging_->fireMessage = createNativeFunction("", [this](Context*, const Args& args) -> Value {
-        if (args.size() > 3) domBindings_->fireMessageEvent(args[0], args[1], args[2], args[3]);
-        return Value::undefined();
-    }, 4);
-    // trust(event): a port's message event is the browser's
-    defineMethod(ports, "trust", 1, [](Context*, const Args& args) -> Value {
-        if (!args.empty() && args[0].isObject()) DOMBindings::markTrusted(args[0].asObject());
-        return Value::undefined();
-    });
-    // hooks(transferList, detachPort, receivePort)
-    defineMethod(ports, "hooks", 3, [this](Context*, const Args& args) -> Value {
-        Object** const slots[] = {&messaging_->transferList, &messaging_->detachPort, &messaging_->receivePort};
-        for (size_t i = 0; i < 3; ++i) {
-            if (i < args.size() && Ops::isCallable(args[i])) *slots[i] = args[i].asObject();
-        }
-        return Value::undefined();
-    });
-    // pipe(): the two ends of a new one
-    defineMethod(ports, "pipe", 0, [](Context*, const Args&) -> Value {
-        auto pipe = std::make_shared<MessagePipe>();
-        auto* ends = collectable(new Array());
-        for (int side : {0, 1}) ends->push(Value::object(new PortEndObject({pipe, side})));
-        return Value::object(ends);
-    });
-    // clone(data, transfer, what): a message for a port of this page. Its
-    // ports go along as they are, its buffers move
-    defineMethod(ports, "clone", 3, [this](Context*, const Args& args) -> Value {
-        CellHeap::Hold hold;
-        std::vector<Object*> listed, buffers;
-        for (Object* item : objectsOf(args.size() > 1 ? args[1] : Value::undefined())) (isPortObject(item) ? listed : buffers).push_back(item);
-        std::vector<Value> received;
-        for (Object* port : listed) received.push_back(Value::object(port));
-        const Value made = deserializeInRealm(vm_, serializeForRealms(vm_, args.empty() ? Value::undefined() : args[0],
-                                                                      args.size() > 2 ? args[2].toString() : std::string(), listed),
-                                              received);
-        detachBuffers(buffers);
-        return made;
-    });
-    // attach(end, port): the port is this realm's and takes what waited
-    defineMethod(ports, "attach", 2, [this](Context*, const Args& args) -> Value {
-        PortEndObject* end = portEnd(args, 0);
-        if (!end || args.size() < 2 || !args[1].isObject() || discarded_) return Value::undefined();
-        MessagePipe::Side& side = end->ref.pipe->sides[end->ref.side];
-        side.page = this;
-        side.port = args[1].asObject();
-        auto& pipes = messaging_->pipes;
-        if (std::find(pipes.begin(), pipes.end(), end->ref.pipe) == pipes.end()) pipes.push_back(end->ref.pipe);
-        std::deque<PortMessage> waiting;
-        waiting.swap(side.waiting);
-        for (PortMessage& message : waiting) deliverToEnd(end->ref, std::move(message));
-        return Value::undefined();
-    });
-    const auto leave = [this](const PortRef& ref, bool close) {
-        MessagePipe::Side& side = ref.pipe->sides[ref.side];
-        side.page = nullptr;
-        side.port = nullptr;
-        side.closed = side.closed || close;
-        const MessagePipe::Side& other = ref.pipe->sides[1 - ref.side];
-        if (other.page == this) return;
-        auto& pipes = messaging_->pipes;
-        pipes.erase(std::remove(pipes.begin(), pipes.end(), ref.pipe), pipes.end());
-    };
-    // detach(end): its port is on its way; close(end): the port is closed
-    for (bool close : {false, true}) {
-        defineMethod(ports, close ? "close" : "detach", 1, [leave, close](Context*, const Args& args) -> Value {
-            if (PortEndObject* end = portEnd(args, 0)) leave(end->ref, close);
-            return Value::undefined();
-        });
+    messaging_ = std::make_shared<MessagingRealm>(vm_, MessagingRealm::Host{
+        [this](std::function<void()> task) { postNativeTask(std::move(task)); }, DOMBindings::markTrusted});
+    CellHeap::Hold hold;
+    Value classes;
+    ScriptResult result = run(messagePortScript(), "<zepra-message-ports>", &classes);
+    if (!result.success) {
+        std::cerr << "[ScriptContext] MessagePort failed to install: " << result.error << std::endl;
     }
-    // send(end, data, transfer): to the port at the other end;
-    // put(end, data): to this end, from the port that was there
-    defineMethod(ports, "send", 3, [this](Context*, const Args& args) -> Value {
-        PortEndObject* end = portEnd(args, 0);
-        if (!end) return Value::undefined();
-        CellHeap::Hold hold;
-        PortMessage message = sendable(args.size() > 1 ? args[1] : Value::undefined(),
-                                       args.size() > 2 ? args[2] : Value::undefined(),
-                                       "Failed to execute 'postMessage' on 'MessagePort': ");
-        deliverToEnd({end->ref.pipe, 1 - end->ref.side}, std::move(message));
-        return Value::undefined();
-    });
-    defineMethod(ports, "put", 3, [this](Context*, const Args& args) -> Value {
-        if (PortEndObject* end = portEnd(args, 0)) {
-            CellHeap::Hold hold;
-            deliverToEnd(end->ref, sendable(args.size() > 1 ? args[1] : Value::undefined(),
-                                            args.size() > 2 ? args[2] : Value::undefined(),
-                                            "Failed to move a 'MessagePort': "));
-        }
-        return Value::undefined();
-    });
-    vm_->setGlobal("__zepraPorts", Value::object(ports));
+    messaging_->install(classes);
 
     // Called by a script of any frame that has this window: the caller sends
     defineMethod(windowObj, "postMessage", 1, [this](Context*, const Args& args) -> Value {

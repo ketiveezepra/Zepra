@@ -101,7 +101,7 @@ DOMNode::~DOMNode() {
     // would read freed memory.
     InteractionState& state = interactionState();
     if (nodeType_ == NodeType::Element) {
-        for (DOMElement** p : {&state.hovered, &state.active, &state.focused}) {
+        for (DOMElement** p : {&state.hovered, &state.active, &state.focused, &state.focusStart}) {
             if (*p && static_cast<const DOMNode*>(*p) == this) *p = nullptr;
         }
         auto& forced = state.forced;

@@ -892,7 +892,9 @@ void CSSEngine::addStyleSheet(const std::string& css, StyleOrigin origin, const 
                               const std::string& media) {
     usesHover_  = usesHover_  || css.find(":hover") != std::string::npos;
     usesActive_ = usesActive_ || css.find(":active") != std::string::npos;
-    usesFocus_  = usesFocus_  || css.find(":focus") != std::string::npos;
+    // (the browser's own sheet has only the ring of :focus-visible, which the
+    // browser restyles for when one comes or goes)
+    usesFocus_  = usesFocus_  || (origin != StyleOrigin::UserAgent && css.find(":focus") != std::string::npos);
     std::vector<std::string> chain;
     if (!href.empty()) chain.push_back(href);
     std::vector<std::shared_ptr<const MediaQueryList>> lists;

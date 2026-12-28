@@ -26,6 +26,7 @@
 #include "heap/heap.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -141,6 +142,14 @@ public:
     /// document.hidden / visibilityState (ScriptContext::setVisible)
     void setPageHidden(bool hidden) { pageHidden_ = hidden; }
     bool pageHidden() const { return pageHidden_; }
+    /// document.hasFocus(), and whether the focus is in this window itself
+    /// rather than in one of a frame in it (ScriptContext::setWindowFocus)
+    void setWindowFocused(bool inDocument, bool ownWindow) { documentFocused_ = inDocument; windowFocused_ = ownWindow; }
+    bool documentFocused() const { return documentFocused_; }
+    bool windowFocused() const { return windowFocused_; }
+    /// focus or blur at the window; `withElement`: and at the element with
+    /// focus, which keeps it (the browser's window went to the back or came forward)
+    void fireWindowFocus(bool gained, bool withElement);
     /// document.write()/writeln() (the text, writeln's newline included),
     /// document.open() and document.close(): the page's parser
     /// (ScriptContext). Without hooks they do nothing.
@@ -297,7 +306,7 @@ public:
     struct ClickedLink {
         bool found = false;
         std::string href, target;
-        bool download = false;
+        std::optional<std::string> download;   ///< the file name its download attribute gives, when it has one
     };
     /// The <a> or <area> a click on `target` activates; null: none, or something in it takes the click
     DOMElement* linkElementOf(DOMElement* target, bool bubbles = true) const;
@@ -307,7 +316,9 @@ public:
     void followLink(DOMElement* link);
     /// element.click()
     void scriptClick(DOMElement* element);
-    void setLinkHandler(std::function<void(const std::string& href, const std::string& target, bool download)> handler) {
+    using LinkHandler = std::function<void(const std::string& href, const std::string& target,
+                                           const std::optional<std::string>& download)>;
+    void setLinkHandler(LinkHandler handler) {
         linkHandler_ = std::move(handler);
     }
     /// Fires keydown, keypress or keyup at a connected element; false when canceled
@@ -327,6 +338,9 @@ public:
     /// focusout; the new one gets focus and focusin. An element that cannot
     /// take focus, or is not in the page, is ignored.
     void setFocus(DOMElement* element);
+    /// Whether the user last used the mouse or the keyboard on the page:
+    /// what gets focus from the mouse does not match :focus-visible
+    void setFocusByMouse(bool mouse) { focusByMouse_ = mouse; }
     /// The focused control's value counts as committed (Enter in a text
     /// field fires change without a blur)
     void commitFocusedValue();
@@ -404,8 +418,10 @@ private:
     PageGeometry* geometry_ = nullptr;
     std::string readyState_ = "loading";
     bool pageHidden_ = false;
+    bool documentFocused_ = true, windowFocused_ = true;
+    bool focusByMouse_ = false;
     SubmitHandler submitHandler_;
-    std::function<void(const std::string&, const std::string&, bool)> linkHandler_;
+    LinkHandler linkHandler_;
     ScriptElementHook scriptHook_;
     DocumentStreamHooks streamHooks_;
     DOMElement* currentScript_ = nullptr;
@@ -587,6 +603,8 @@ private:
     /// element.focus()
     void focusByScript(DOMElement* element);
     void moveFocus(DOMElement* element);
+    /// A click on a <summary>: its <details> opens or closes
+    void toggleDetails(DOMElement* summary);
     std::vector<std::unique_ptr<DOMNode>> parseFragment(const std::string& html, DOMNode* context);
     void setText(DOMNode* node, const std::string& text);
     Zepra::Runtime::Value nodeList(const std::vector<DOMNode*>& nodes);

@@ -1,6 +1,7 @@
 // Copyright (c) 2025 KetiveeAI. All rights reserved.
 // Licensed under KPL-2.0. See LICENSE file for details.
 #include "downloads.hpp"
+#include "security_policy.hpp"
 #include "user_data.hpp"
 
 #include <algorithm>
@@ -175,9 +176,14 @@ std::string extensionForMimeType(const std::string& mimeType) {
 }
 
 std::string suggestedFilename(const std::string& url, const std::string& contentDisposition,
-                              const std::string& mimeType) {
+                              const std::string& mimeType, const std::string& linkName) {
     std::string name = filenameFromContentDisposition(contentDisposition);
-    if (name.empty()) name = filenameFromUrl(url);
+    if (name.empty() && !linkName.empty()) {
+        // (a path in it is no folder: "a/b" becomes "a_b")
+        name = sanitizeFilename(linkName);
+    } else if (name.empty() && url.compare(0, 5, "data:") != 0) {
+        name = filenameFromUrl(url);
+    }
     // Only the last segment of a name that carries a path
     if (size_t slash = name.find_last_of("/\\"); slash != std::string::npos) name = name.substr(slash + 1);
     name = sanitizeFilename(name);
@@ -456,7 +462,7 @@ static std::string fetchPiecesInParallel(const std::string& url, const std::stri
 }
 
 static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string url, std::string fixedName,
-                        std::shared_ptr<std::atomic<bool>> cancelled, RangeFetcher fetch, int connections) {
+                        std::string linkName, std::shared_ptr<std::atomic<bool>> cancelled, RangeFetcher fetch, int connections) {
     using Clock = std::chrono::steady_clock;
     std::string dir;
     {
@@ -497,8 +503,11 @@ static void runDownload(std::shared_ptr<Manager::Impl> impl, int id, std::string
     }
     if (!ranged) total = (int64_t)first.body.size();   // the whole file came at once
 
+    // The page's link names files of its own origin only: one
+    // it was redirected to elsewhere is called what that server says
+    if (!first.finalUrl.empty() && !Security::sameOrigin(url, first.finalUrl)) linkName.clear();
     std::string name = fixedName.empty()
-        ? suggestedFilename(first.finalUrl.empty() ? url : first.finalUrl, first.contentDisposition, first.contentType)
+        ? suggestedFilename(first.finalUrl.empty() ? url : first.finalUrl, first.contentDisposition, first.contentType, linkName)
         : sanitizeFilename(fixedName);
     {
         std::lock_guard<std::mutex> lock(impl->mutex);
@@ -640,7 +649,7 @@ std::string Manager::downloadDir() const {
     return impl_->dir;
 }
 
-int Manager::start(const std::string& url, const std::string& filename) {
+int Manager::start(const std::string& url, const std::string& filename, const std::string& linkName) {
     auto flag = std::make_shared<std::atomic<bool>>(false);
     int id;
     RangeFetcher fetch;
@@ -653,19 +662,19 @@ int Manager::start(const std::string& url, const std::string& filename) {
         Info info;
         info.id = id;
         info.url = url;
-        info.filename = filename.empty() ? suggestedFilename(url, "", "") : sanitizeFilename(filename);
+        info.filename = filename.empty() ? suggestedFilename(url, "", "", linkName) : sanitizeFilename(filename);
         info.started = std::time(nullptr);
         impl_->items.push_back(std::move(info));
         impl_->cancelFlags[id] = flag;
         impl_->running++;
         impl_->bump();
     }
-    std::thread(runDownload, impl_, id, url, filename, flag, std::move(fetch), connections).detach();
+    std::thread(runDownload, impl_, id, url, filename, linkName, flag, std::move(fetch), connections).detach();
     return id;
 }
 
 int Manager::saveResponse(const std::string& url, const std::string& mimeType,
-                          const std::string& contentDisposition, std::string body) {
+                          const std::string& contentDisposition, std::string body, const std::string& linkName) {
     // The body is all here: a fetcher that hands it over once
     auto data = std::make_shared<std::string>(std::move(body));
     RangeFetcher once = [url, mimeType, contentDisposition, data](const std::string&, int64_t, int64_t) {
@@ -685,7 +694,7 @@ int Manager::saveResponse(const std::string& url, const std::string& mimeType,
         Info info;
         info.id = id;
         info.url = url;
-        info.filename = suggestedFilename(url, contentDisposition, mimeType);
+        info.filename = suggestedFilename(url, contentDisposition, mimeType, linkName);
         info.started = std::time(nullptr);
         impl_->items.push_back(std::move(info));
         impl_->cancelFlags[id] = flag;
@@ -693,7 +702,7 @@ int Manager::saveResponse(const std::string& url, const std::string& mimeType,
         impl_->bump();
     }
     // Same path as a network download, with this response as its only answer
-    std::thread(runDownload, impl_, id, url, std::string(), flag, std::move(once), 1).detach();
+    std::thread(runDownload, impl_, id, url, std::string(), linkName, flag, std::move(once), 1).detach();
     return id;
 }
 

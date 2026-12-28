@@ -205,6 +205,7 @@ public:
         int openerTabId = 0;
         std::string url;
         std::string initiator;
+        bool noOpener = false;
     };
     void queue(Pending pending) { pending_.push_back(std::move(pending)); }
     /// A window still waiting for its tab loads `url` instead; false when it is not waiting

@@ -642,7 +642,8 @@ void scrollableSize(const LayoutBox& box, float& width, float& height) {
 float pageContentHeight(const LayoutBox& root) {
     float right = 0, bottom = 0;
     contentExtent(root, 0, 0, right, bottom);
-    return std::max(root.height, bottom);
+    // The root box is body's: the page starts above its margin and ends below it
+    return root.y + std::max(root.height + std::max(0.0f, root.marginBottom), bottom);
 }
 
 ScrollOffset maxScrollOffset(const LayoutBox& box) {

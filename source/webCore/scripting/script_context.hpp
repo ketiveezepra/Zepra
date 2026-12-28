@@ -38,9 +38,7 @@ namespace Zepra::WebCore {
 
 class HTMLDocumentParser;
 class FrameRealm;
-struct MessagingRealm;
-struct PortMessage;
-struct PortRef;
+class MessagingRealm;
 struct WindowMessage;
 
 using ConsoleHandler = std::function<void(const std::string& level, const std::string& message)>;
@@ -85,6 +83,9 @@ struct KeyResult {
     bool canceled = false;   ///< a listener called preventDefault(): no default action
     bool consumed = false;   ///< the focused control used the key (typing, Backspace, Enter, arrows)
     bool openPicker = false; ///< the key opens the focused <select>'s drop-down (Space, Alt+Down, F4)
+    bool onLink = false;     ///< Enter on a focused link no listener canceled: follow it
+    std::string linkHref, linkTarget;
+    std::optional<std::string> linkDownload;   ///< save it, under this name (empty: any)
 };
 /// What releasing the primary button did on the page (ScriptContext::mouseUp)
 struct MouseUpResult {
@@ -92,6 +93,7 @@ struct MouseUpResult {
     bool canceled = false;     ///< a click listener called preventDefault(): links stay put
     bool onLink = false;       ///< the click was in a link (which may have no text or box to hit)
     std::string linkHref, linkTarget;
+    std::optional<std::string> linkDownload;   ///< save it, under this name (empty: any)
 };
 /// Receives a form submission no listener canceled (the browser navigates)
 using SubmitHandler = std::function<void(const FormSubmission& submission)>;
@@ -110,6 +112,32 @@ struct NavigationRequest {
 /// Receives what a script asked for; the browser loads the URL once the script
 /// task is over (a script keeps running after it sets location.href)
 using NavigationHandler = std::function<void(const NavigationRequest& request)>;
+
+/// An entry of the session history, as the browser keeps it
+struct HistoryRecord {
+    std::string url;
+    /// history.state, serialized: it may be read again in another realm, once
+    /// this one is gone (ClonedMessage). Null: the state is null.
+    std::shared_ptr<const void> state;
+    bool manualScroll = false;   ///< history.scrollRestoration is "manual"
+};
+/**
+ * @brief The browser's session history, which has the entries of a tab's page
+ * and of its frames in one list (HTML 7.4). Set all of it or nothing.
+ */
+struct HistoryHost {
+    /// The document got a new entry (history.pushState, a fragment), or
+    /// (`push` false) another one in place of its current entry
+    std::function<void(const HistoryRecord& record, bool push)> commit;
+    /// history.length
+    std::function<int()> length;
+    /// history.back(), forward() and go(): the steps are made after the script task
+    std::function<void(int delta)> traverse;
+    /// history.scrollRestoration of the current entry was set
+    std::function<void(bool manual)> scrollRestoration;
+
+    explicit operator bool() const { return commit != nullptr; }
+};
 
 /**
  * @brief A request made by fetch() or XMLHttpRequest
@@ -199,6 +227,7 @@ struct WindowOpenRequest {
     std::string url;
     std::string target;     ///< "_blank" when the script gave none
     std::string features;
+    bool noOpener = false;  ///< noopener / noreferrer: nothing is shared with the new one
 };
 /// Opens (or queues) the window and returns its handle (> 0), or 0 when the
 /// browser refused (no user gesture: the pop-up blocker); the script gets null then
@@ -365,6 +394,18 @@ public:
     /// visibilityState follow, and `visibilitychange` fires when it changed
     void setVisible(bool visible);
     bool visible() const;
+    /// What setWindowFocus() tells the page of a change
+    enum class WindowFocusEvents {
+        Silent,             ///< nothing: how it is when the page starts
+        Window,             ///< focus or blur at the window: the focus went to or came from another frame
+        WindowAndElement,   ///< and at the element with focus: the browser's window or the tab did
+    };
+    /// document.hasFocus() (`inDocument`: the focus is in the page or a frame
+    /// in it), and whether it is in this page itself: focus and blur fire at
+    /// the window when that changes
+    void setWindowFocus(bool inDocument, bool ownWindow, WindowFocusEvents events);
+    bool documentFocused() const;
+    bool windowFocused() const;
     /// The steady-clock time (ms, as std::chrono::steady_clock counts it) at
     /// which the earliest timer comes due; +infinity when there is none
     double nextTimerDeadlineMs() const;
@@ -482,6 +523,11 @@ public:
     const std::string& storageOrigin() const { return storageOrigin_; }
     StorageArea* localStorageArea();
     StorageArea* sessionStorageArea() { return sessionStorage_.get(); }
+    /// Who has the tab's sessionStorage of an origin: it outlives the page
+    /// (HTML 12.2.2). Without one the page has its own. Set before setFrame().
+    void setSessionStorageSource(std::function<std::shared_ptr<StorageArea>(const std::string& origin)> source) {
+        sessionSource_ = std::move(source);
+    }
     
     // ====== NEW: Lifecycle Events ======
     
@@ -567,7 +613,9 @@ public:
      * keypress for keys that make a character, then, unless canceled, the
      * key's action in the focused control: `text` is typed (beforeinput,
      * input), Backspace deletes, Enter submits a single-line field's form or
-     * starts a line in a textarea, Enter or Space click a focused button
+     * starts a line in a textarea, Enter or Space click a focused button or
+     * summary, Enter a link, and arrows move through a radio group. Tab is
+     * the browser's (see nextFocusStop)
      */
     KeyResult keyDown(const KeyEventInit& key, const std::string& text);
     /// A key going up: keyup at the focused element (else the body)
@@ -589,19 +637,38 @@ public:
     /// Moves focus as focus() does (blur/focusout, focus/focusin; change when
     /// the user changed the value); null gives it to the page
     void focusElement(DOMElement* element);
+    /// The same from the keyboard: the element matches :focus-visible
+    void focusFromKeyboard(DOMElement* element);
     /// Where submissions go once no listener canceled them (form.submit(),
     /// requestSubmit(), Enter, submit buttons)
     void setSubmitHandler(SubmitHandler handler);
     /// A script clicked a link and no listener canceled that: the browser follows it
-    using LinkHandler = std::function<void(const std::string& href, const std::string& target, bool download)>;
+    /// (`download`: the file is to be saved, under the name it gives)
+    using LinkHandler = std::function<void(const std::string& href, const std::string& target,
+                                           const std::optional<std::string>& download)>;
     void setLinkHandler(LinkHandler handler);
     /// Navigations scripts ask for through `location` and `history` (location_bindings.cpp)
     void setNavigationHandler(NavigationHandler handler) { navigationHandler_ = std::move(handler); }
+    /// Who keeps the session history. Without one this context keeps the
+    /// entries of its own document (canTraverseHistory).
+    void setHistoryHost(HistoryHost host) { historyHost_ = std::move(host); }
+    /// The document was loaded for this entry, which may have a state: call
+    /// before its scripts run
+    void startFromHistoryRecord(const HistoryRecord& record);
+    /// The browser went to another entry of this document: the URL and
+    /// history.state change, and popstate fires (hashchange too, when the
+    /// fragment changed)
+    void showHistoryRecord(const HistoryRecord& record);
+    /// The window's `load` listeners ran (HTML "completely loaded")
+    bool completelyLoaded() const { return completelyLoaded_; }
+    /// Goes to a #fragment of this document: a link does. Nothing loads.
+    void navigateToFragment(const std::string& url, bool replace);
     /// The URL `location` reports: the last setPageUrl, or a later fragment or
     /// pushState change ("about:blank" before any)
     const std::string& pageUrl() const { return pageUrl_; }
     /// Whether `delta` steps through the session history stay inside this
-    /// document (an entry made by history.pushState or a fragment change)
+    /// document (an entry made by history.pushState or a fragment change).
+    /// Always false with a HistoryHost, who knows.
     bool canTraverseHistory(int delta) const;
     /// history.go(delta) within this document, for the browser's Back and
     /// Forward too: queues the task that changes the URL and history.state
@@ -721,18 +788,12 @@ private:
     /// `location` was used by a script of another frame, whose navigation
     /// goes to the browser; true when that settled it
     bool navigateForCaller(const std::string& url, NavigationKind kind);
-    void navigateToFragment(const std::string& url, bool replace);
 
     std::shared_ptr<MessagingRealm> messaging_;
     void installMessaging(Zepra::Runtime::Object* windowObj);
-    void traceMessaging(Zepra::Runtime::Tracer& tracer) const;
     void leavePipes();
     /// Queues `task` with the page's posted messages
     void postNativeTask(std::function<void()> task);
-    static void deliverToEnd(const PortRef& end, PortMessage message);
-    std::vector<Zepra::Runtime::Value> receive(const PortMessage& message);
-    PortMessage sendable(const Zepra::Runtime::Value& data, const Zepra::Runtime::Value& transfer, const std::string& what);
-    void detachBuffers(const std::vector<Zepra::Runtime::Object*>& buffers);
     /// postMessage() of a window, called by a script of this page
     void postMessageTo(const std::function<ScriptContext*()>& target, const std::vector<Zepra::Runtime::Value>& args);
     void acceptWindowMessage(WindowMessage message);
@@ -891,7 +952,18 @@ private:
     void ensureHistoryEntry();
     /// A new entry after the current one (those ahead of it go), or the
     /// current one replaced
-    void commitHistoryEntry(const std::string& url, const Zepra::Runtime::Value& state, bool push);
+    void commitHistoryEntry(const std::string& url, const Zepra::Runtime::Value& state,
+                            const std::shared_ptr<const void>& serialized, bool push);
+    HistoryHost historyHost_;
+    bool manualScroll_ = false;       ///< history.scrollRestoration
+    bool completelyLoaded_ = false;
+    /// Another entry of this document is the current one
+    void showHistoryEntry(const std::string& newUrl, const Zepra::Runtime::Value& state);
+    Zepra::Runtime::Value stateOf(const HistoryRecord& record);
+    void moveToFragment(const std::string& oldUrl, const std::string& newUrl, bool replace);
+    /// A script that navigates while the page still loads, with no click or
+    /// key press of the user's, adds no entry (HTML 7.2.4, "Location-object navigate")
+    bool navigationReplaces() const;
     void setupLocationAndHistory(Zepra::Runtime::Object* windowObj);
     /// Hands `url` (absolute) to the navigation handler; a URL that differs
     /// from the page's only in its fragment changes the URL in place and
@@ -983,7 +1055,8 @@ private:
     std::string storageOrigin_;
     std::unique_ptr<StorageArea> opaqueStorage_;
     std::shared_ptr<StorageArea> sessionStorage_;   // this page's sessionStorage
-    bool sessionShared_ = false;                    // ... is that of a frame around
+    bool sessionShared_ = false;                    // ... is that of the tab, or of a frame around
+    std::function<std::shared_ptr<StorageArea>(const std::string&)> sessionSource_;
     std::unique_ptr<CanvasRegistry> canvasRegistry_;
     std::unique_ptr<MediaRegistry> mediaRegistry_;
     /// A media resource through fetchHandler_ (defined in media_bindings.cpp)

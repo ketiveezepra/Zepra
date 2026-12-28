@@ -20,20 +20,19 @@
  * A top page cannot navigate while its frames live, so its scripts and those
  * of its origin get the real window; others get a WindowProxy of it.
  *
- * Messages between windows and between MessagePorts of different realms are
- * serialized in the sender's realm and made again in the receiver's.
+ * Messages between windows are serialized in the sender's realm and made
+ * again in the receiver's, with the ports they carry (message_ports.hpp).
  */
 
 #pragma once
 
 #include "scripting/frame_host.hpp"
-#include "scripting/platform_apis_hub.hpp"
+#include "scripting/message_ports.hpp"
 #include "heap/heap.hpp"
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -44,41 +43,6 @@ namespace Zepra::WebCore {
 class DOMBindings;
 class WindowProxy;
 struct FrameWindows;
-struct MessagePipe;
-
-/// One end of a pipe between two MessagePorts
-struct PortRef {
-    std::shared_ptr<MessagePipe> pipe;
-    int side = 0;
-};
-
-/// A message on its way: the serialized data and the ports sent along
-struct PortMessage {
-    ClonedMessage data;
-    std::vector<PortRef> ports;
-};
-
-/// Two entangled ports of which one at least has moved to another realm
-/// (HTML 9.4.3). A side without a page is on its way, and collects messages.
-struct MessagePipe {
-    struct Side {
-        ScriptContext* page = nullptr;
-        Zepra::Runtime::Object* port = nullptr;   // rooted by the page
-        std::deque<PortMessage> waiting;
-        bool closed = false;
-    };
-    Side sides[2];
-};
-
-/// A page's messaging: the script functions behind MessagePort (they make and
-/// take apart this realm's ports) and the pipe ends its ports have
-struct MessagingRealm {
-    Zepra::Runtime::Object* transferList = nullptr;   // (options) -> the checked list
-    Zepra::Runtime::Object* detachPort = nullptr;     // (port) -> its pipe end
-    Zepra::Runtime::Object* receivePort = nullptr;    // (end) -> a new port
-    Zepra::Runtime::Object* fireMessage = nullptr;    // (data, origin, source, ports), native
-    std::vector<std::shared_ptr<MessagePipe>> pipes;
-};
 
 /// A message to a window (window.postMessage)
 struct WindowMessage {

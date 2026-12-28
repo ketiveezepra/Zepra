@@ -695,6 +695,7 @@ add_executable(browser_user_data_tests browser_user_data_tests.cpp browser_accou
                ${PROJECT_SOURCE_DIR}/source/integration/user_data.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/crash_log.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/downloads.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/updater.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/account.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/page_selection.cpp
@@ -702,7 +703,7 @@ add_executable(browser_user_data_tests browser_user_data_tests.cpp browser_accou
                ${PROJECT_SOURCE_DIR}/source/integration/site_info.cpp)
 target_include_directories(browser_user_data_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration
                            ${PROJECT_SOURCE_DIR}/source/webCore)
-target_link_libraries(browser_user_data_tests GTest::gtest GTest::gtest_main nxjson nxcrypto)
+target_link_libraries(browser_user_data_tests networking GTest::gtest GTest::gtest_main nxjson nxcrypto)
 # site_info.cpp uses OpenSSL directly. Homebrew's OpenSSL is not on the default
 # include path on macOS, so take the headers from the imported targets when they exist
 if(TARGET OpenSSL::SSL)
@@ -927,6 +928,16 @@ if(NOT WIN32)
     target_link_libraries(frame_policy_test pthread)
 endif()
 add_test(NAME FramePolicyTests COMMAND frame_policy_test)
+
+# The steps back() and forward() take through a tab's page and its frames
+add_executable(joint_history_test joint_history_test.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/joint_history.cpp)
+target_include_directories(joint_history_test PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+target_link_libraries(joint_history_test GTest::gtest GTest::gtest_main)
+if(NOT WIN32)
+    target_link_libraries(joint_history_test pthread)
+endif()
+add_test(NAME JointHistoryTests COMMAND joint_history_test)
 
 # The persistent cookie file (attributes kept, 0600, atomic) and the HSTS store
 add_executable(cookie_store_hsts_test cookie_store_hsts_test.cpp)

@@ -13,6 +13,7 @@
 
 #include "browser/dom.hpp"
 #include "css/css_engine.hpp"
+#include "dom/focus_navigation.hpp"
 #include "dom/form_controls.hpp"
 #include "html/html_parser.hpp"
 #include "scripting/dom_bindings.hpp"
@@ -1179,4 +1180,189 @@ TEST(UnsavedInput, OnlyWhatTheUserChanged) {
 
     ASSERT_TRUE(page.script->chooseOption(page.byId("s"), 1));
     EXPECT_TRUE(hasUnsavedInput(page.doc.get()));
+}
+
+// The Tab key (HTML 6.6.4)
+
+namespace {
+
+/// The ids Tab stops at from `from` on, to the end
+std::string stops(Page& page, bool backward = false, const DOMNode* from = nullptr) {
+    auto rendered = [](const DOMElement* e) { return !e->hasAttribute("hidden"); };
+    std::string out;
+    for (int i = 0; i < 50; i++) {
+        const DOMElement* next = nextFocusStop(*page.doc, from, backward, rendered);
+        if (!next) return out;
+        out += (out.empty() ? "" : " ") + next->getAttribute("id");
+        from = next;
+    }
+    return out + " ...";
+}
+
+}  // namespace
+
+TEST(FocusOrder, TabindexThenTheTree) {
+    Page page(R"(<body><input id=a><a id=none>x</a><a id=b href=/x>x</a><div id=two tabindex=2>x</div>
+<div id=zero tabindex=0>x</div><div id=bad tabindex=x>x</div><button id=skip tabindex=-1>x</button><button id=off disabled>x</button>
+<input id=hid type=hidden><input id=gone hidden><div inert><input id=inert></div><textarea id=t></textarea><div id=one tabindex=1>x</div>
+<div id=twice tabindex=2>x</div><div id=edit contenteditable>x</div><details><summary id=sum>x</summary><summary id=second>x</summary></details>
+<iframe id=f></iframe></body>)");
+    EXPECT_EQ(stops(page), "one two twice a b zero t edit sum f");
+    EXPECT_EQ(stops(page, true), "f sum edit t zero b a twice two one");
+}
+
+TEST(FocusOrder, StartsFromWhatIsNoStop) {
+    Page page("<body><input id=a><p id=p>text <a id=l href=/x>x</a></p><button id=skip tabindex=-1>x</button><input id=b></body>");
+    EXPECT_EQ(stops(page, false, page.byId("p")), "l b");
+    EXPECT_EQ(stops(page, true, page.byId("p")), "a");
+    EXPECT_EQ(stops(page, false, page.byId("skip")), "b");
+    EXPECT_EQ(stops(page, true, page.byId("skip")), "l a");
+    EXPECT_EQ(stops(page, false, page.byId("p")->firstChild()), "l b");
+}
+
+TEST(FocusOrder, OneStopForARadioGroup) {
+    Page page(R"(<body><input id=a><input id=r1 type=radio name=g><input id=r2 type=radio name=g><input id=r3 type=radio name=g>
+<input id=x type=radio name=h><input id=y type=radio name=h checked><input id=lone type=radio><input id=b></body>)");
+    EXPECT_EQ(stops(page), "a r1 y lone b");
+    EXPECT_EQ(stops(page, true), "b lone y r3 a");
+    // From inside of a group Tab leaves it
+    EXPECT_EQ(stops(page, false, page.byId("r2")), "y lone b");
+    EXPECT_EQ(stops(page, true, page.byId("x")), "r3 a");
+}
+
+TEST(FocusOrder, ARadioGroupIsOfOneFormAndOneTree) {
+    Page page(R"(<body><form id=f><input id=p type=radio name=g><input id=q type=radio name=g></form>
+<form><input id=r type=radio name=g checked></form><input id=s type=radio name=g><input id=far type=radio name=g form=f checked>
+<div id=host></div><input id=u type=radio name=g></body>)");
+    page.eval("document.getElementById('host').attachShadow({mode: 'open'}).innerHTML = '<input id=in type=radio name=g>'");
+    EXPECT_EQ(stops(page), "r s far in");
+    EXPECT_EQ(stops(page, true), "u in far r");
+}
+
+TEST(FocusOrder, ShadowTreesAndSlotsAreScopes) {
+    Page page("<body><input id=a><div id=host><input id=light tabindex=3><b>x</b><input id=lost slot=nowhere></div>"
+              "<div id=shut tabindex=-1></div><input id=z tabindex=0></body>");
+    page.eval("document.getElementById('host').attachShadow({mode: 'open'}).innerHTML ="
+              " '<input id=s1><slot></slot><input id=s2 tabindex=1>';"
+              "document.getElementById('shut').attachShadow({mode: 'open'}).innerHTML = '<input id=in1><input id=in2>';");
+    EXPECT_EQ(stops(page), "a s2 s1 light z");
+    EXPECT_EQ(stops(page, true), "z light s1 s2 a");
+    const DOMNode* inside = page.byId("shut")->shadowRoot()->firstChild();
+    EXPECT_EQ(stops(page, false, inside), "in2 z");
+    // What no slot shows is where its host is
+    EXPECT_EQ(stops(page, true, page.byId("lost")), "a");
+}
+
+TEST(UserInput, EnterFollowsAFocusedLink) {
+    Page page("<body><a id=a href=/next target=side>x</a><a id=file href=/f download='n.txt'>x</a></body>");
+    page.script->focusElement(page.byId("a"));
+    KeyResult r = page.script->keyDown(key("Enter", "Enter", 13), "");
+    EXPECT_TRUE(r.onLink);
+    EXPECT_TRUE(r.consumed);
+    EXPECT_EQ(r.linkHref + "|" + r.linkTarget, "/next|side");
+    EXPECT_FALSE(r.linkDownload.has_value());
+    EXPECT_FALSE(page.script->keyDown(key(" ", "Space", 32), " ").consumed);   // scrolls
+    page.eval("document.getElementById('a').onclick = function (e) { e.preventDefault(); }");
+    EXPECT_FALSE(page.script->keyDown(key("Enter", "Enter", 13), "").onLink);
+    page.script->focusElement(page.byId("file"));
+    EXPECT_EQ(page.script->keyDown(key("Enter", "Enter", 13), "").linkDownload.value_or("none"), "n.txt");
+    page.script->mouseDown(page.byId("file"), 1, 1);
+    EXPECT_EQ(page.script->mouseUp(page.byId("file"), 1, 1).linkDownload.value_or("none"), "n.txt");
+}
+
+TEST(UserInput, ArrowsMoveThroughARadioGroup) {
+    Page page("<body><input id=r1 type=radio name=g checked><input id=r2 type=radio name=g disabled><input id=r3 type=radio name=g></body>");
+    page.eval("var log = []; document.addEventListener('change', function (e) { log.push(e.target.id); });");
+    page.script->focusElement(page.byId("r1"));
+    EXPECT_TRUE(page.script->keyDown(key("ArrowDown", "ArrowDown", 40), "").consumed);
+    EXPECT_EQ(page.script->focusedElement(), page.byId("r3"));
+    EXPECT_TRUE(formControlChecked(page.byId("r3")));
+    page.script->keyDown(key("ArrowRight", "ArrowRight", 39), "");   // around
+    page.script->keyDown(key("ArrowUp", "ArrowUp", 38), "");
+    EXPECT_EQ(page.eval("log.join()"), "r3,r1,r3");
+}
+
+TEST(UserInput, ASummaryOpensItsDetails) {
+    Page page("<body><details id=d><summary id=s>x <a id=l href=/x>y</a></summary><p>z</p></details></body>");
+    page.eval("var d = document.getElementById('d'), log = [];"
+              "d.addEventListener('toggle', function (e) { log.push(e.oldState + e.newState + d.open); });");
+    page.script->focusElement(page.byId("s"));
+    EXPECT_TRUE(page.script->keyDown(key("Enter", "Enter", 13), "").consumed);
+    EXPECT_EQ(page.eval("d.open"), "true");
+    page.script->pressElement(page.byId("s"), 1, 1);
+    EXPECT_EQ(page.eval("log.join()"), "closedopentrue,openclosedfalse");
+    page.script->pressElement(page.byId("l"), 1, 1);   // the link takes the click
+    EXPECT_EQ(page.eval("d.open"), "false");
+}
+
+// The click goes from what a slot shows, and out of shadow trees, to the summary
+TEST(UserInput, ALabelNeverClicksItselfOrWhatIsAroundIt) {
+    Page page("<body><label id=same for=same>x</label><div id=panel><label id=in for=panel>x</label></div>"
+              "<button id=b><label id=inb for=b>x</label></button><label id=l for=c>x</label><input id=c type=checkbox></body>");
+    page.eval("var n = {}; ['same', 'panel', 'b', 'c'].forEach(function (id) {"
+              " document.getElementById(id).addEventListener('click', function () { n[id] = (n[id] || 0) + 1; }); });"
+              "['same', 'in', 'inb', 'l'].forEach(function (id) { document.getElementById(id).click(); });");
+    EXPECT_EQ(page.eval("[n.same, n.panel, n.b, n.c, document.getElementById('c').checked].join()"), "1,1,1,1,true");
+}
+
+TEST(UserInput, ASummaryAroundASlotOrAShadowTreeTakesTheClick) {
+    Page page("<body><div id=host><span id=light slot=summary>More</span></div>"
+              "<details id=d><summary id=s><span id=icon></span></summary></details>"
+              "<label><button id=b type=button><span id=inner></span></button></label></body>");
+    page.eval("var root = document.getElementById('host').attachShadow({mode: 'open'}), clicks = 0;"
+              "root.innerHTML = '<details><summary id=sum><slot name=summary></slot></summary><p>x</p></details>';"
+              "['icon', 'inner'].forEach(function (id) { document.getElementById(id).attachShadow({mode: 'open'}).innerHTML = '<b>x</b>'; });"
+              "document.getElementById('b').onclick = function () { clicks++; };");
+    page.script->pressElement(page.byId("light"), 1, 1);
+    EXPECT_EQ(page.eval("root.firstChild.open"), "true");
+    ASSERT_NE(page.script->focusedElement(), nullptr);
+    EXPECT_EQ(page.script->focusedElement()->getAttribute("id"), "sum");
+    auto shadowOf = [&](const char* id) { return static_cast<DOMElement*>(page.byId(id)->shadowRoot()->firstChild()); };
+    page.script->pressElement(shadowOf("icon"), 1, 1);
+    EXPECT_EQ(page.eval("document.getElementById('d').open"), "true");
+    EXPECT_EQ(page.script->focusedElement(), page.byId("s"));
+    // A click in the control of a label is not one more click of it
+    page.script->pressElement(shadowOf("inner"), 1, 1);
+    EXPECT_EQ(page.eval("clicks"), "1");
+}
+
+TEST(UserInput, AFrameWithTheFocusHasNoRing) {
+    Page page("<body><iframe id=f></iframe></body>");
+    for (int i = 0; i < 2; i++) {
+        if (i) page.script->focusFromKeyboard(page.byId("f"));
+        else page.script->focusElement(page.byId("f"));   // (its page was clicked)
+        ASSERT_EQ(page.script->focusedElement(), page.byId("f"));
+        EXPECT_FALSE(interactionState().focusVisible);
+        page.script->focusElement(nullptr);
+    }
+}
+
+TEST(UserInput, FocusVisibleIsForTheKeyboardAndTextFields) {
+    Page page("<body><button id=b>x</button><input id=i><button id=c>x</button></body>");
+    const std::string visible = "var v = document.querySelector(':focus-visible'); v ? v.id : 'none'";
+    page.script->pressElement(page.byId("b"), 1, 1);
+    EXPECT_EQ(page.eval(visible), "none");
+    EXPECT_EQ(page.eval("document.querySelector(':focus').id"), "b");
+    page.script->pressElement(page.byId("i"), 1, 1);
+    EXPECT_EQ(page.eval(visible), "i");
+    page.script->focusFromKeyboard(page.byId("c"));
+    EXPECT_EQ(page.eval(visible), "c");
+}
+
+TEST(UserInput, TheWindowHearsThatTheFocusCameAndWent) {
+    using Events = ScriptContext::WindowFocusEvents;
+    Page page("<body><input id=i></body>");
+    page.eval("var i = document.getElementById('i'), log = []; i.focus();"
+              "['focus', 'blur'].forEach(function (t) {"
+              "  window.addEventListener(t, function (e) { log.push('w' + t + (e.target === window) + document.hasFocus()); });"
+              "  i.addEventListener(t, function () { log.push('i' + t); }); });");
+    page.script->setWindowFocus(false, false, Events::WindowAndElement);
+    EXPECT_EQ(page.eval("log.join()"), "iblur,wblurtruefalse");
+    EXPECT_EQ(page.eval("document.activeElement === i"), "true");
+    page.script->setWindowFocus(false, false, Events::WindowAndElement);   // nothing new
+    page.script->setWindowFocus(true, true, Events::WindowAndElement);
+    EXPECT_EQ(page.eval("log.slice(2).join()"), "wfocustruetrue,ifocus");
+    // Into a frame of it: the document still has the focus
+    page.script->setWindowFocus(true, false, Events::Window);
+    EXPECT_EQ(page.eval("log.slice(4).join() + document.hasFocus()"), "wblurtruetruetrue");
 }

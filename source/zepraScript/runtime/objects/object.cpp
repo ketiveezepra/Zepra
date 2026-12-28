@@ -472,7 +472,7 @@ std::optional<PropertyDescriptor> Object::describeOwnProperty(const std::string&
         static const std::string iteratorKey = symbolPropertyKey(WellKnownSymbols::Iterator);
         VM* vm = !nameAndLengthStored_ && key == iteratorKey ? VM::current() : nullptr;
         if (!vm) return std::nullopt;
-        desc.value = vm->intrinsic(VM::Intrinsic::Array)->internalSlot("values");
+        desc.value = vm->homeOf(this).intrinsic(VM::Intrinsic::Array)->internalSlot("values");
         desc.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
         return desc;
     }
@@ -1003,23 +1003,26 @@ bool String::endsWith(const std::string& suffix) const {
 // Array
 // =============================================================================
 
-// An array stores no prototype link: the VM resolves it to the running VM's
-// Array.prototype (VM::prototypeOf), so each VM has its own and
-// Array.prototype.x = ... reaches every array of that VM.
+// An array stores no prototype link but the number of the realm it was made
+// in: the VM resolves it to that realm's Array.prototype (VM::prototypeOf), so
+// Array.prototype.x = ... reaches every array of the realm.
 
 Array::Array()
     : Object(ObjectType::Array)
+    , realm_(VM::realmOfNewFunctions())
 {
 }
 
 Array::Array(size_t length)
     : Object(ObjectType::Array)
+    , realm_(VM::realmOfNewFunctions())
 {
     elements_.resize(length, Value::undefined());
 }
 
 Array::Array(std::vector<Value> elements)
     : Object(ObjectType::Array)
+    , realm_(VM::realmOfNewFunctions())
 {
     // Assign to the base class elements_
     Object::elements_ = std::move(elements);

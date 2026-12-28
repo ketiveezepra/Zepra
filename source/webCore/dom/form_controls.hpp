@@ -36,8 +36,13 @@ bool isSubmitButton(const DOMElement* element);
 bool isResetButton(const DOMElement* element);
 /// The control or one of its <fieldset> ancestors is disabled
 bool isDisabledControl(const DOMElement* element);
+/// The number a valid tabindex attribute has; false without one
+bool parseTabIndex(const DOMElement* element, long& index);
+/// The <summary> that opens and closes a <details>: its first one
+bool isDetailsSummary(const DOMElement* element);
 /// Takes focus when clicked or through focus(): enabled form controls,
-/// links with an href, and elements with a tabindex or contenteditable
+/// links with an href, the summary of a details, and elements with a
+/// tabindex or contenteditable
 bool isFocusable(const DOMElement* element);
 /// The element itself when focusable, else its nearest focusable ancestor
 DOMElement* focusableSelfOrAncestor(DOMElement* element);

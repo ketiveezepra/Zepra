@@ -84,8 +84,9 @@ bool arrayIteratorIsBuiltin(VM& vm) {
 std::vector<Value> listOf(VM& vm, const Value& source, Function* method) {
     Object* object = source.asObject();
     if (object->isArray() && !object->isArguments() && !object->hasKeyedIndices() && method->isBuiltin()) {
-        const Value original = vm.intrinsic(VM::Intrinsic::Array)->internalSlot("values");
-        if (original.isObject() && original.asObject() == method && arrayIteratorIsBuiltin(vm)) {
+        VM& home = vm.homeOf(object);
+        const Value original = home.intrinsic(VM::Intrinsic::Array)->internalSlot("values");
+        if (original.isObject() && original.asObject() == method && arrayIteratorIsBuiltin(home)) {
             std::vector<Value> values;
             const size_t count = object->length();
             values.reserve(count);

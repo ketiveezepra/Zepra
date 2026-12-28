@@ -271,6 +271,7 @@ if(USE_NXRENDER)
         source/integration/load_trace.cpp
         source/integration/fetch_pool.cpp
         source/integration/frame_policy.cpp
+        source/integration/joint_history.cpp
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp
         source/integration/user_data.cpp
@@ -398,6 +399,7 @@ else()
         source/integration/load_trace.cpp
         source/integration/fetch_pool.cpp
         source/integration/frame_policy.cpp
+        source/integration/joint_history.cpp
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp
         source/integration/user_data.cpp

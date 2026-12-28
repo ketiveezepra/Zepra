@@ -916,9 +916,9 @@ struct RestylePage {
     std::unique_ptr<DOMDocument> doc;
     std::unique_ptr<CSSEngine> css;
 
-    RestylePage() {
+    explicit RestylePage(const char* html = kRestylePage) {
         HTMLParser parser;
-        doc = parser.parse(kRestylePage);
+        doc = parser.parse(html);
         css = std::make_unique<CSSEngine>();
         css->initialize(doc.get());
         css->addStyleSheet(ZepraUAStylesheet::getStylesheet(), StyleOrigin::UserAgent);
@@ -1032,6 +1032,84 @@ TEST(Restyle, StructureStateAndSheetChanges) {
     noteDomMutation();
     page.pass();
     EXPECT_TRUE(page.css->lastPassFull());
+}
+
+// The browser's own sheet, which every page has, makes no change dearer
+TEST(Restyle, ChildrenOfAPageWithoutPositionSelectors) {
+    RestylePage page("<body><style>p { color: rgb(1, 0, 0) }</style><div id=a><p id=b>x</p></div>"
+                     "<details id=d><summary id=s1>1</summary><summary id=s2>2</summary><p id=t>x</p></details></body>");
+    DOMElement* body = page.doc->body();
+    auto made = page.doc->createElement("p");
+    made->setAttribute("id", "new");
+    body->appendChild(std::move(made));
+    page.pass();
+    EXPECT_FALSE(page.css->lastPassFull());
+    EXPECT_EQ(page.css->lastPassDropped(), 0u);   // (the new one had no style yet)
+    EXPECT_EQ(page.red("new"), 1);
+    body->removeChild(page.doc->getElementById("new"));
+    page.pass();
+    EXPECT_FALSE(page.css->lastPassFull());
+    EXPECT_EQ(page.css->lastPassDropped(), 0u);
+
+    // Which <summary> is the first one does count
+    auto shown = [&](const char* id) {
+        return page.css->getComputedStyle(page.doc->getElementById(id))->display != DisplayValue::None;
+    };
+    EXPECT_TRUE(shown("s1"));
+    EXPECT_FALSE(shown("s2"));
+    EXPECT_FALSE(shown("t"));
+    DOMElement* details = page.doc->getElementById("d");
+    details->removeChild(page.doc->getElementById("s1"));
+    page.pass();
+    EXPECT_TRUE(shown("s2"));
+    auto first = page.doc->createElement("summary");
+    first->setAttribute("id", "s0");
+    details->insertBefore(std::move(first), page.doc->getElementById("s2"));
+    page.pass();
+    EXPECT_TRUE(shown("s0"));
+    EXPECT_FALSE(shown("s2"));
+    details->setAttribute("open", "");
+    page.pass();
+    EXPECT_TRUE(shown("s2"));
+    EXPECT_TRUE(shown("t"));
+    EXPECT_FALSE(page.css->lastPassFull());
+}
+
+TEST(Restyle, FocusReachesOnlyTheTwoElements) {
+    struct Reset {
+        Reset() { interactionState() = {}; }
+        ~Reset() { interactionState() = {}; }
+    } reset;
+    auto focus = [](RestylePage& page, const char* id) {
+        DOMElement* from = interactionState().focused;
+        DOMElement* to = id ? page.doc->getElementById(id) : nullptr;
+        noteInteractionChange(page.doc.get(), from, to, "focus");
+        interactionState().focused = to;
+        interactionState().focusVisible = to != nullptr;
+        page.pass();
+    };
+    {
+        RestylePage page("<body><div id=a><input id=i><p id=b>x</p></div></body>");
+        for (const char* id : {"i", static_cast<const char*>(nullptr)}) {
+            focus(page, id);
+            EXPECT_FALSE(page.css->lastPassFull());
+            EXPECT_EQ(page.css->lastPassDropped(), 1u);
+        }
+        interactionState() = {};
+    }
+    // From an element to one around it, which had :focus-within all the time
+    RestylePage page("<body><style>:focus { color: rgb(3, 0, 0) } div:focus-within { background-color: rgb(4, 4, 4) }</style>"
+                     "<div id=a tabindex=0><p id=b tabindex=0>x</p></div></body>");
+    focus(page, "b");
+    EXPECT_EQ(page.red("b"), 3);
+    EXPECT_NE(page.red("a"), 3);
+    EXPECT_EQ(page.css->getComputedStyle(page.doc->getElementById("a"))->backgroundColor.r, 4);
+    focus(page, "a");
+    EXPECT_EQ(page.red("a"), 3);
+    EXPECT_EQ(page.snapshot(), page.reference());
+    focus(page, nullptr);
+    EXPECT_NE(page.red("a"), 3);
+    EXPECT_EQ(page.snapshot(), page.reference());
 }
 
 // Random DOM changes: after each style pass the styles are the ones a

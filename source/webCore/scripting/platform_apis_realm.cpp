@@ -10,6 +10,7 @@
 
 #include "scripting/platform_apis_realm.hpp"
 #include "scripting/main_thread_wake.hpp"
+#include "scripting/message_ports.hpp"
 #include "scripting/page_url.hpp"
 #include "scripting/platform_apis_compression.hpp"
 #include "scripting/web_storage.hpp"
@@ -301,9 +302,13 @@ void PlatformRealm::install() {
     });
 
     // ---- structuredClone ----
-    method("clone", 1, [](PlatformRealm& r, const std::vector<Value>& args) {
+    // clone(value, transfer), where transfer is an array or undefined
+    method("clone", 2, [](PlatformRealm& r, const std::vector<Value>& args) {
         const char* what = r.worker_ ? "Failed to execute 'structuredClone' on 'WorkerGlobalScope': "
                                      : "Failed to execute 'structuredClone' on 'Window': ";
+        if (MessagingRealm* messaging = MessagingRealm::of(r.vm_); messaging && args.size() > 1 && args[1].isObject()) {
+            return messaging->clone(args[0], args[1], what);
+        }
         ClonedMessage record = serializeForRealms(r.vm_, args.empty() ? Value::undefined() : args[0], what);
         return deserializeInRealm(r.vm_, record);
     });
