@@ -51,6 +51,7 @@ bool SetObject::deleteValue(const Value& value) {
     entry.value = Value::undefined();
     index_.erase(found);
     --live_;
+    while (firstLive_ < entries_.size() && !entries_[firstLive_].live) ++firstLive_;
     compact();
     return true;
 }
@@ -63,6 +64,7 @@ void SetObject::clear() {
         }
     } else {
         entries_.clear();
+        firstLive_ = 0;
         // An open iterator has nothing left; values added later are ahead of it
         cursors_.forEach([](size_t& index) { index = 0; });
     }
@@ -89,10 +91,12 @@ void SetObject::compact() {
     }
     moved[oldSize] = kept.size();
     entries_ = std::move(kept);
+    firstLive_ = 0;
     cursors_.forEach([&](size_t& index) { index = moved[std::min(index, oldSize)]; });
 }
 
 bool SetObject::step(CollectionCursor& cursor, Value& out) const {
+    cursor.index = std::max(cursor.index, firstLive_);
     while (cursor.index < entries_.size()) {
         const Entry& entry = entries_[cursor.index++];
         if (entry.live) {

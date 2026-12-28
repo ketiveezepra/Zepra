@@ -70,8 +70,6 @@ bool defineArrayLength(Object* array, const DescriptorFields& fields) {
     if (!isCompatible(true, fields, array->describeOwnProperty("length"))) return false;
     bool complete = true;
     if (fields.hasValue) {
-        // The storage is dense: a length far beyond the elements would allocate them
-        if (length > array->length() + (size_t(1) << 20)) throw JSError("RangeError", "Array length too large");
         array->setLength(length);
         complete = array->length() == length;
     }

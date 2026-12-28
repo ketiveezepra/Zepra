@@ -95,6 +95,10 @@ public:
     bool isEvalCode() const { return evalCode_; }
     void setEvalCode(bool on) { evalCode_ = on; }
 
+    /// Strict mode code: a refused write or delete is a TypeError
+    bool isStrict() const { return strict_; }
+    void setStrict(bool on) { strict_ = on; }
+
     // Debug
     void disassemble(const std::string& name) const;
     size_t disassembleInstruction(size_t offset) const;
@@ -115,6 +119,7 @@ private:
     DebugTable debug_;
     mutable uint32_t debugId_ = 0;
     bool evalCode_ = false;
+    bool strict_ = false;
 
     // Constant de-duplication
     std::unordered_map<std::string, size_t> stringConstants_;
@@ -143,6 +148,8 @@ struct Local {
     bool isFunctionName = false;  // With isConst: a named function expression's own name. An
                                   // assignment to it does nothing in sloppy code and is a
                                   // TypeError in strict code (ECMA-262 9.1.1.1.5)
+    bool lexical = false;     // let, const, class or a block's function: a direct eval may not `var` it
+    bool simpleCatch = false; // The e of `catch (e)`, which `var e` may repeat (Annex B.3.4)
 };
 
 /// What an assignment to a captured variable does (CompilerState::immutableUpvalue)
@@ -192,6 +199,7 @@ struct LazyFunction {
     bool strict = false;                         // the code around it is strict
     bool isAsync = false;
     bool usesSuper = false;                      // a method's or an arrow's
+    bool arrowNewTarget = false;                 // Frontend::SourceText::arrowNewTarget
     // The functions directly inside it that were deferred too (the larger
     // ones): its compile jumps over their source and makes their closures
     // from these, so nested code is not parsed and compiled once per level
@@ -258,6 +266,7 @@ struct JumpContext {
 struct CompilerState {
     CompilerState* enclosing = nullptr;
     bool usesAwait = false;   // an await in this function's own body
+    bool usesYield = false;   // the same for yield
     bool isAsyncGenerator = false;
     BytecodeChunk chunk;
     // Locals in slot order. Push and pop them only through pushLocal() and
@@ -355,6 +364,7 @@ struct CompilerState {
     struct WithScope {
         int slot = 0;
         std::string name;
+        bool holdsEvalVars = false;   // the function's scope object, not a with statement's
     };
     std::vector<WithScope> withs;
 
@@ -362,9 +372,9 @@ struct CompilerState {
     // name keeps a scope object in a hidden local, registered in `withs`
     // like a with object: the vars eval code adds to the function are its
     // properties, and names the function does not declare ask it first.
-    bool usesDirectEval = false;     // eval(...) is written in this function's own code
     int evalScopeSlot = -1;          // The scope object's slot, when the function has one
-    bool inParameters = false;       // Compiling the parameter list: eval there may not redeclare a parameter
+    // While the parameter list compiles: eval there may not redeclare a parameter
+    const std::vector<Frontend::FunctionParam>* parametersCompiling = nullptr;
     // The code of a direct eval, compiled as a function of its own whose
     // enclosing state stands for the code around the call
     bool isEvalCode = false;
@@ -380,6 +390,25 @@ struct CompilerState {
         std::unordered_set<std::string> lexical;      // names a var of the eval code may not redeclare
     };
     const EvalScope* evalScope = nullptr;
+};
+
+/// What the code of a direct eval sees around the call: the constant
+/// OP_DIRECT_EVAL names, read back (emitDirectEval writes it)
+struct DirectEvalScope {
+    explicit DirectEvalScope(const std::string& text);
+    Frontend::DirectEvalSite site;
+    bool strict = false;
+    bool derivedConstructor = false;   // `this` is that of a derived class's constructor
+    char varMode = 'N';                // CompilerState::evalVarMode
+    std::string varScope;
+    CompilerState::EvalScope names;
+    // The variables: their names, what an assignment to each does, and where
+    // the calling function has them
+    std::vector<std::string> variables;
+    std::vector<Upvalue> places;
+    std::vector<uint16_t> checked, constants, functionNames;
+    struct Import { std::string name, imported, nsLocal; };
+    std::vector<Import> imports;       // of the module around the call
 };
 
 /**
@@ -399,6 +428,12 @@ public:
     /// (export("*", namespace) re-exports a namespace's names); meta is
     /// import.meta. The function's body is the module's code, strict.
     std::unique_ptr<BytecodeChunk> compileModule(const Frontend::Program* program);
+
+    /// The code of a direct eval, as a function the caller makes a closure
+    /// of and calls. `captures` gets what the closure captures, as OP_CLOSURE
+    /// would read it in the calling function. Null with errors().
+    Runtime::Function* compileDirectEval(const Frontend::Program* program, const DirectEvalScope& scope,
+                                         std::vector<Upvalue>& captures);
     
     /**
      * @brief Get compilation errors
@@ -412,13 +447,6 @@ public:
      *        line in its document): lines are recorded as firstLine + n - 1
      */
     void setSource(const std::string& name, uint32_t firstLine = 1);
-
-    /// The code of a direct eval, as a function the caller makes a closure
-    /// of and calls. `scope` is the description OP_DIRECT_EVAL carries of the
-    /// variables at the call; `captures` gets what the closure captures, as
-    /// OP_CLOSURE would read it in the calling function. Null with errors().
-    Runtime::Function* compileDirectEval(const Frontend::Program* program, const std::string& scope,
-                                         std::vector<Upvalue>& captures);
 
     /// The next compile() is of eval code, not of a script: its let, const
     /// and class names are its own, strict code keeps its vars and functions
@@ -464,6 +492,8 @@ private:
     /// Ends a scope whose end is never reached: no code for its locals
     void dropScope();
     void compileAsyncDelegate();
+    /// [value] -> [what next() sends]: yield, or yield* of an iterable
+    void emitYield(bool delegate);
     void compileForInStatement(const Frontend::ForInStmt* stmt);
     void compileTemplateLiteral(const Frontend::TemplateLiteralExpr* expr);
     void compileSwitchStatement(const Frontend::SwitchStmt* stmt);
@@ -484,6 +514,12 @@ private:
     /// [] -> [base]: the innermost with object that has `name`, undefined when
     /// none does. False, and nothing emitted, where no with object can.
     bool emitWithBase(const std::string& name);
+    struct WithReference {
+        const CompilerState::WithScope* with;
+        bool own;   // a local of the function being compiled
+    };
+    /// The with and scope objects to ask for `name` here, innermost first
+    std::vector<WithReference> withScopesOf(const std::string& name) const;
     /// [base] -> [base, value]: the property of the base, or the variable
     void emitWithValue(const std::string& name);
     /// [base, value] -> [value]: stored to the base's property, or to the variable
@@ -577,6 +613,8 @@ private:
         bool skipped = false;   // a placeholder: compiled from its record (lazyChildren_)
         // The constructor a derived class declares (CompilerState::derivedConstructor)
         bool derivedConstructor = false;
+        // Its own text, where `text` is that of its class
+        const Frontend::SourceText* ownText = nullptr;
     };
     static FunctionSource sourceOf(const Frontend::ASTNode* node, LazyFunction::Kind kind, const std::string& name);
     bool canCompileAgain(const FunctionSource& source) const;
@@ -606,16 +644,31 @@ private:
     void emitHiddenLoad(const std::string& name);
     int classDepth_ = 0;  // > 0 while compiling a class: its code is strict
     bool evalCode_ = false;  // setEvalCode()
-    bool forceEvalScope_ = false;   // The next compileFunction gives the function a scope object for eval's vars
+    // compileDirectEval: the state standing for the code around the call, and
+    // what the eval code captured of it
+    CompilerState* evalCaller_ = nullptr;
+    const DirectEvalScope* directEval_ = nullptr;
+    std::vector<Upvalue> evalUpvalues_;
     /// [callee, args...] -> [result]: OP_DIRECT_EVAL with the description of
-    /// the variables in scope here
-    void emitDirectEval(size_t argCount);
-    /// Eval code only. [value] -> []: stored in the var `name` of the scope
-    /// the eval code's vars belong to
-    void emitEvalVarStore(const std::string& name, bool blockFunction);
+    /// the variables in scope here. kEvalArray: the arguments are one array
+    static constexpr size_t kEvalArray = 255;
+    void emitDirectEval(const Frontend::DirectEvalSite& site, size_t argCount);
+    /// Direct eval's code only. [value] -> []: stored in the var `name` of
+    /// the function around the call
+    void emitEvalVarStore(const std::string& name);
+    void declareEvalVar(const std::string& name);
     // Leaves the constructor. `slot` is the local the class's name is bound
     // to afterwards, if any
     void compileClass(const Frontend::ClassDecl* decl, int slot = -1);
+    // Computed field names are evaluated once, with the class (ECMA-262
+    // 15.7.14): hidden locals around the class hold them for its initializers
+    std::unordered_map<const Frontend::ClassDecl::FieldDef*, std::string> fieldKeys_;
+    size_t fieldKeyCount_ = 0;
+    static bool hasComputedFields(const Frontend::ClassDecl* decl);
+    void reserveFieldKeys(const Frontend::ClassDecl* decl);
+    void emitCallTargetError(const Frontend::Expression* call);
+    // The value of a property or field: an anonymous function takes its name
+    void compileKeyedValue(const Frontend::Expression* key, bool computed, const Frontend::Expression* value);
     void compileClassExpression(const Frontend::ClassExpr* expr);
     void emitStaticFields(const Frontend::ClassDecl* decl);
     void compileMethod(const Frontend::FunctionExpr* fnExpr, const std::string& name);
@@ -625,8 +678,8 @@ private:
     // super: the running method, found through " method"
     void emitActiveMethod(const Frontend::Expression* at);
     void emitSuperCall(const Frontend::CallExpr* expr);
-    void compileSuperPropertyRead(const Frontend::MemberExpr* expr);
-    void emitSuperProperty(const Frontend::MemberExpr* expr);  // [this, base, key?]
+    void emitSuperReference(const Frontend::MemberExpr* expr);  // [this, base, key]
+    void emitSuperProperty(const Frontend::MemberExpr* expr);   // [value]
     void emitFieldInitialization(bool inConstructorPrologue);
     void emitParameterPrologue(const std::vector<Frontend::FunctionParam>& params);
 

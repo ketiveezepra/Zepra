@@ -506,9 +506,9 @@ TEST(IntlDate, DateAndTimeStyles) {
     EXPECT_EQ(formatDate(o, kJan5), "1/5/20");
     o.dateStyle = "medium";
     o.timeStyle = "short";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("Jan 5, 2020, 3:07") + kNarrowNbsp + "PM");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "Jan 5, 2020, 3:07 PM");
     o.dateStyle = "long";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("January 5, 2020 at 3:07") + kNarrowNbsp + "PM");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "January 5, 2020 at 3:07 PM");
 
     DateTimeOptions french = dateOptions("fr-FR");
     french.dateStyle = "full";
@@ -531,10 +531,10 @@ TEST(IntlDate, ClocksAndHourCycles) {
     DateTimeOptions o = dateOptions("en-US");
     o.hour = "numeric";
     o.minute = "2-digit";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("3:07") + kNarrowNbsp + "PM");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "3:07 PM");
     EXPECT_EQ(makeDateTimeFormatter(o).resolved.hourCycle, "h12");
     o.second = "2-digit";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("3:07:09") + kNarrowNbsp + "PM");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "3:07:09 PM");
     o.hourCycle = "h23";
     EXPECT_EQ(formatDate(o, kJan5Afternoon), "15:07:09");
     EXPECT_EQ(makeDateTimeFormatter(o).resolved.hourCycle, "h23");
@@ -544,9 +544,9 @@ TEST(IntlDate, ClocksAndHourCycles) {
     o.hour12 = -1;
     o.hourCycle = "h12";
     o.second = "";
-    EXPECT_EQ(formatDate(o, kJan5), std::string("12:00") + kNarrowNbsp + "AM");
+    EXPECT_EQ(formatDate(o, kJan5), "12:00 AM");
     o.hourCycle = "h11";
-    EXPECT_EQ(formatDate(o, kJan5), std::string("0:00") + kNarrowNbsp + "AM");
+    EXPECT_EQ(formatDate(o, kJan5), "0:00 AM");
 
     DateTimeOptions german = dateOptions("de-DE");
     german.hour = german.minute = "numeric";
@@ -595,14 +595,14 @@ TEST(IntlDate, FixedOffsetsAndUtc) {
     o.hour = o.minute = "numeric";
     o.timeZoneName = "short";
     // 15:07 UTC is 20:37 at +05:30
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("1/5/2020, 8:37") + kNarrowNbsp + "PM GMT+5:30");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "1/5/2020, 8:37 PM GMT+5:30");
     o.timeZoneName = "longOffset";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("1/5/2020, 8:37") + kNarrowNbsp + "PM GMT+05:30");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "1/5/2020, 8:37 PM GMT+05:30");
     o.timeZone = "UTC";
     o.timeZoneName = "short";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("1/5/2020, 3:07") + kNarrowNbsp + "PM UTC");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "1/5/2020, 3:07 PM UTC");
     o.timeZoneName = "long";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("1/5/2020, 3:07") + kNarrowNbsp + "PM Coordinated Universal Time");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "1/5/2020, 3:07 PM Coordinated Universal Time");
     // A date before 1970
     EXPECT_EQ(formatDate(numericDate("en-US"), -86400000.0), "12/31/1969");
 }
@@ -641,11 +641,11 @@ TEST(IntlDate, ReadsTheTimeZoneDatabase) {
     o.hour = "numeric";
     o.minute = "2-digit";
     o.timeZoneName = "short";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("8:37") + kNarrowNbsp + "pm IST");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "8:37 pm IST");
     o.locale = "en-US";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("8:37") + kNarrowNbsp + "PM GMT+5:30");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "8:37 PM GMT+5:30");
     o.timeZoneName = "long";
-    EXPECT_EQ(formatDate(o, kJan5Afternoon), std::string("8:37") + kNarrowNbsp + "PM India Standard Time");
+    EXPECT_EQ(formatDate(o, kJan5Afternoon), "8:37 PM India Standard Time");
     // The day changes with the zone: 20:00 UTC on the 5th is the 6th in India
     DateTimeOptions day = numericDate("en-IN");
     day.timeZone = kolkata;
@@ -991,7 +991,7 @@ TEST_F(IntlScript, ToLocaleStringOfDate) {
     EXPECT_EQ(run("r = day.toLocaleDateString('en-US', { timeZone: 'UTC' });"), "1/5/2020");
     EXPECT_EQ(run("r = day.toLocaleTimeString('de-DE', { timeZone: 'UTC' });"), "15:07:09");
     EXPECT_EQ(run("r = day.toLocaleString('de-DE', { timeZone: 'UTC' });"), "5.1.2020, 15:07:09");
-    EXPECT_EQ(run("r = day.toLocaleString('en-US', { timeZone: 'UTC' });"), "1/5/2020, 3:07:09\xE2\x80\xAFPM");
+    EXPECT_EQ(run("r = day.toLocaleString('en-US', { timeZone: 'UTC' });"), "1/5/2020, 3:07:09 PM");
     EXPECT_EQ(run("r = day.toLocaleDateString('hi-IN', { timeZone: 'UTC', dateStyle: 'full' });"), "रविवार, 5 जनवरी 2020");
     // Asking for one field gives just that field
     EXPECT_EQ(run("r = day.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'long' });"), "January");

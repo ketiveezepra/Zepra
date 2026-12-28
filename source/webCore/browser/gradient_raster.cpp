@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace ZepraBrowser {
 
@@ -941,6 +942,7 @@ std::string gradientBackgroundKey(const GradientBackground& bg, int pixelWidth, 
                   bg.borderLeft, bg.radius, bg.radii[0], bg.radii[1], bg.radii[2], bg.radii[3], bg.fontSize, bg.colorR,
                   bg.colorG, bg.colorB, bg.colorA, bg.paddingTop, bg.paddingRight, bg.paddingBottom, bg.paddingLeft,
                   bg.opacity);
+    if (bg.radiusPercent > 0) std::snprintf(dims + std::strlen(dims), sizeof dims - std::strlen(dims), "|%.2f%%", bg.radiusPercent);
     return bg.image + "|" + bg.size + "|" + bg.position + "|" + bg.repeat + "|" + bg.clip + "|" + bg.origin + dims;
 }
 
@@ -973,6 +975,12 @@ bool rasterizeGradientBackground(const GradientBackground& bg, int pixelWidth, i
         if (w <= 0 || h <= 0) return 0.0f;
         // Straight edges of an inner box cut at the pixel
         if (box != 0 && (x < e[0] || y < e[1] || x > e[2] || y > e[3])) return 0.0f;
+        if (box == 0 && bg.radiusPercent > 0) {
+            // Elliptical corners are circular ones of a square, stretched
+            const float r = w * std::min(bg.radiusPercent, 50.0f) / 100.0f;
+            const float corners[4] = {r, r, r, r};
+            return cornerCoverage(x, y * w / h, w, w, corners);
+        }
         return cornerCoverage(x - e[0], y - e[1], w, h, radii[box]);
     };
 

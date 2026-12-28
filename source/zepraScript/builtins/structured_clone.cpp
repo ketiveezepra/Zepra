@@ -114,8 +114,19 @@ private:
     Value cloneArray(Array* source, int depth) {
         auto* copy = new Array();
         memory_[source] = copy;
-        for (size_t i = 0; i < source->length(); ++i) {
-            copy->push(clone(source->get(static_cast<uint32_t>(i)), depth + 1));
+        if (source->length() > source->elements().size()) {
+            // Sparse: its elements, not each of up to 2^32 - 1 empty slots
+            const size_t length = source->length();
+            copy->setLength(length);
+            for (const std::string& key : source->keys()) {
+                if (!isIndex(key) || std::stoull(key) >= length) continue;
+                const Value element = clone(read(Value::object(source), key), depth + 1);
+                static_cast<Object*>(copy)->set(static_cast<uint32_t>(std::stoull(key)), element);
+            }
+        } else {
+            for (size_t i = 0; i < source->length(); ++i) {
+                copy->push(clone(source->get(static_cast<uint32_t>(i)), depth + 1));
+            }
         }
         // Named properties on the array travel too
         for (const std::string& key : source->keys()) {

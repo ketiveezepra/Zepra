@@ -130,7 +130,7 @@ TEST(ComputedStyle, CamelCaseAndCssNames) {
 TEST(ComputedStyle, LengthAndItemListTheResolvedProperties) {
     Page page(kPage);
     DOMElement* box = page.doc->getElementById("box");
-    auto expected = computedStyleProperties(*page.css->getComputedStyle(box));
+    auto expected = computedStyleProperties(*page.css->getComputedStyle(box), true);
     ASSERT_FALSE(expected.empty());
     page.eval("var cs = getComputedStyle(document.getElementById('box'))");
     EXPECT_EQ(page.eval("cs.length"), std::to_string(expected.size()));
@@ -245,7 +245,7 @@ TEST(ComputedStyle, PseudoElementsTakeTheirOwnRules) {
     EXPECT_EQ(page.eval("getComputedStyle(box, '::first-line').fontWeight"), "700");
     // The element's own style is untouched by the pseudo-element rules
     EXPECT_EQ(page.eval("var cs = getComputedStyle(box); [cs.color, cs.display, cs.content].join('|')"),
-              "rgb(1, 1, 1)|block|");
+              "rgb(1, 1, 1)|block|normal");
 }
 
 TEST(ComputedStyle, PseudoElementCascade) {
@@ -523,6 +523,11 @@ TEST(CssAnimations, EasingAndInterpolation) {
     EXPECT_DOUBLE_EQ(cssTimeMs("150ms"), 150);
     EXPECT_EQ(interpolateCssValue("width", "10px", "30px", 0.5), "20px");
     EXPECT_EQ(interpolateCssValue("transform", "translateX(0)", "translateX(200px)", 0.25), "translateX(50px)");
+    // A perspective comes from infinitely far away, not from 0px
+    EXPECT_EQ(interpolateCssValue("transform", "none", "perspective(500px) rotateY(20deg)", 0.5),
+              "perspective(1000px) rotatey(10deg)");
+    EXPECT_EQ(interpolateCssValue("transform", "perspective(500px) rotateX(0deg)", "perspective(500px) rotateX(40deg)", 0.5),
+              "perspective(500px) rotateX(20deg)");
     EXPECT_EQ(interpolateCssValue("transform", "none", "translate(10px, 20%) scale(3)", 0.5),
               "translate(5px, 10%) scale(2)");
     EXPECT_EQ(interpolateCssValue("color", "rgb(0, 0, 0)", "rgb(200, 100, 0)", 0.5), "rgba(100, 50, 0, 1)");
@@ -1192,4 +1197,56 @@ TEST(ComputedStyle, AdoptedSheetsOfAShadowRoot) {
     EXPECT_NE(domMutationVersion(), before);
     page.css->syncShadowStyles(page.doc.get());
     EXPECT_EQ(page.eval("getComputedStyle(root.querySelector('p')).color"), "rgb(4, 5, 6)");
+}
+
+// Shorthands are put together from the longhands, and every longhand answers
+TEST(ComputedStyle, ShorthandsAndInitialValues) {
+    Page page("<!doctype html><html><head><style>#a { margin: 1px 2px; padding: 3px; border: 2px solid red; gap: 4px 5px;"
+              " transition: opacity calc(150ms * 2); aspect-ratio: 16/9; width: 42.16px; float: left; margin-inline-end: 7px }"
+              "</style></head><body style='color: black'><div id=a></div><div id=b></div></body></html>");
+    page.eval("var A = getComputedStyle(document.getElementById('a')), B = getComputedStyle(document.getElementById('b'))");
+    EXPECT_EQ(page.eval("[A.margin, A.padding, A.border, A.borderWidth, A.gap, A.rowGap].join('|')"),
+              "1px 7px 1px 2px|3px|2px solid rgb(255, 0, 0)|2px|4px 5px|4px");
+    EXPECT_EQ(page.eval("[A.transition, A.transitionDuration, A.aspectRatio, A.width, A.marginInlineEnd].join('|')"),
+              "opacity 0.3s|0.3s|16 / 9|42.16px|7px");
+    EXPECT_EQ(page.eval("[B.transition, B.backgroundImage, B.gridTemplateColumns, B.objectFit, B.order, B.letterSpacing,"
+                        " B.scrollBehavior, B.borderTop, B.overflow].join('|')"),
+              "all|none|none|fill|0|normal|auto|0px none rgb(0, 0, 0)|visible");
+}
+
+// element.style as CSSOM has it: canonical text, invalid values ignored,
+// names that are no CSS property left to the page
+TEST(ComputedStyle, InlineStyleReadsBack) {
+    Page page("<!doctype html><body><div id=a></div></body>");
+    page.eval("var a = document.getElementById('a'), s = a.style");
+    EXPECT_EQ(page.eval("s.color = '#ff0000'; s.transform = 'translate(0,0)'; s.color = 'nope'; s.width = 5; s.width = undefined;"
+                        "s.color + '|' + s.transform + '|' + s.width + '|' + a.getAttribute('style')"),
+              "rgb(255, 0, 0)|translate(0px, 0px)||color: rgb(255, 0, 0); transform: translate(0px, 0px);");
+    EXPECT_EQ(page.eval("s.cssText = 'margin:0;foo:bar;transition:all .3s'; [s[0], s.margin, s.transition, s.cssText].join('|')"),
+              "margin-top|0px|0.3s|margin: 0px; transition: 0.3s;");
+    EXPECT_EQ(page.eval("['foo' in s, 'transform' in s, 'webkitTransform' in s, 'MozTransform' in s, typeof s.foo].join()"),
+              "false,true,true,false,undefined");
+    EXPECT_EQ(page.eval("s.foo = 1; s.margin = ''; s.transition = null; s.foo + '|' + s.length + '|' + s.cssText"), "1|0|");
+    // The attribute stays as written until a script changes the style
+    EXPECT_EQ(page.eval("a.setAttribute('style', 'COLOR:#F00'); s.cssText + a.getAttribute('style')"), "color: rgb(255, 0, 0);COLOR:#F00");
+}
+
+// The rules of a sheet as objects; changes reach the page's styles
+TEST(ComputedStyle, StyleSheetRules) {
+    Page page("<!doctype html><head><style id=st>a, b { color: red } @media (min-width:1px) { .m { color: red } }"
+              "@keyframes k { from { opacity: 0 } to { opacity: 1 } }</style></head><body><b id=b>x</b></body>");
+    page.eval("var sheet = document.getElementById('st').sheet, R = sheet.cssRules");
+    EXPECT_EQ(page.eval("[R.length, R[0] instanceof CSSStyleRule, R[1] instanceof CSSMediaRule, R[2].type, R[2].name,"
+                        " R[1].conditionText, R[1].cssRules[0].selectorText, R[2].cssRules[1].keyText, R === sheet.cssRules].join('|')"),
+              "3|true|true|7|k|(min-width: 1px)|.m|100%|true");
+    EXPECT_EQ(page.eval("R[0].style.color = '#010203'; R[0].cssText + '|' + document.getElementById('st').textContent.slice(0, 32)"),
+              "a, b { color: rgb(1, 2, 3); }|a, b { color: rgb(1, 2, 3); }\n@m");
+    EXPECT_EQ(page.eval("R[0].selectorText = 'i'; R[0].selectorText = 'i >'; R[1].insertRule('u { top: 0 }', 1);"
+                        "R[0].selectorText + R[1].cssRules.length"), "i2");
+    EXPECT_EQ(page.eval("var out = []; ['a:::b { }', 'foo', 'a {} b {}'].forEach(function (rule) {"
+                        "  try { sheet.insertRule(rule); } catch (e) { out.push(e.name); } }); out.join()"),
+              "SyntaxError,SyntaxError,SyntaxError");
+    EXPECT_EQ(page.eval("var c = new CSSStyleSheet(); document.adoptedStyleSheets.push(c); document.adoptedStyleSheets.length"), "1");
+    EXPECT_EQ(page.eval("sheet.disabled = true; var m = document.getElementById('st').getAttribute('media'); sheet.disabled = false;"
+                        "m + sheet.disabled + document.getElementById('st').hasAttribute('media')"), "not allfalsefalse");
 }

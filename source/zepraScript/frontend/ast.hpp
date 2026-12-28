@@ -7,6 +7,7 @@
 
 #include "../config.hpp"
 #include <algorithm>
+#include <unordered_map>
 #include "token.hpp"
 #include <memory>
 #include <vector>
@@ -392,6 +393,17 @@ private:
     bool optional_;
 };
 
+/// What a direct eval (`eval(...)` by that name) needs of the code around it
+/// that only the parser knows
+struct DirectEvalSite {
+    bool newTarget = false;      // new.target may be read here
+    bool superProperty = false;  // super.x is allowed here
+    bool superCall = false;      // super() is allowed here
+    bool noArguments = false;    // a class field initializer: `arguments` is an error
+    // The private names in scope (#x) and their property keys
+    std::unordered_map<std::string, std::string> privateNames;
+};
+
 /**
  * @brief Function call (f(a, b))
  */
@@ -407,10 +419,18 @@ public:
     Expression* callee() const { return callee_.get(); }
     const std::vector<ExprPtr>& arguments() const { return arguments_; }
     bool isOptional() const { return optional_; }
+    /// Set when the call is a direct eval
+    DirectEvalSite* directEval() const { return directEval_.get(); }
+    void setDirectEval(std::unique_ptr<DirectEvalSite> site) { directEval_ = std::move(site); }
+    /// tag`text`, which unlike f() is never an assignment target
+    bool isTaggedTemplate() const {
+        return !arguments_.empty() && arguments_[0] && arguments_[0]->type() == NodeType::TaggedTemplateExpression;
+    }
     
 private:
     ExprPtr callee_;
     std::vector<ExprPtr> arguments_;
+    std::unique_ptr<DirectEvalSite> directEval_;
     bool optional_;
 };
 
@@ -1012,6 +1032,9 @@ struct SourceText {
     SourceLocation reparseAt;
     SourceLocation endAt;      // where its last token ends
     bool reparsable = false;
+    bool callsEval = false;    // eval(...) is called by name in the function's own code
+    bool holdsEval = false;    // or in that of a function inside it
+    bool arrowNewTarget = false;   // an arrow or eval code in it (or this arrow) may read its new.target
     bool valid() const { return script && end > start && end <= script->size(); }
 };
 
@@ -1111,6 +1134,7 @@ public:
         bool isStatic = false;
         bool isGetter = false;
         bool isSetter = false;
+        uint32_t order = 0;    // among the methods and fields, as written
     };
 
     /// Field: `name = value;` (value may be null), evaluated per instance or,
@@ -1123,6 +1147,7 @@ public:
         // `static { ... }`: value is a call of an arrow holding the block, run
         // in order with the static fields; nothing is defined
         bool isStaticBlock = false;
+        uint32_t order = 0;    // MethodDef::order
     };
 
     ClassDecl(std::string name, ExprPtr superClass,

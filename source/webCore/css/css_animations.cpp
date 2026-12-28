@@ -9,6 +9,7 @@
 
 #include "browser/box_shadow.h"
 #include "browser/box_transform.h"
+#include "browser/clip_path.h"
 #include "browser/dom.hpp"
 #include "css/computed_style_values.hpp"
 #include "css/css_engine.hpp"
@@ -161,6 +162,7 @@ std::string identityOf(const std::string& list) {
         std::string identity;
         if (name == "matrix") identity = "1, 0, 0, 1, 0, 0";
         else if (name == "matrix3d") identity = "1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1";
+        else if (name == "perspective") identity = "none";   // (a distance of 0 is the strongest one)
         else if (name == "rotate3d" && args.size() == 4) identity = args[0] + ", " + args[1] + ", " + args[2] + ", 0deg";
         else {
             for (size_t i = 0; i < args.size(); i++) {
@@ -399,6 +401,43 @@ double cssEasing(const std::string& function, double t, bool before) {
     return t;
 }
 
+namespace {
+
+// Two transform lists with the same functions, perspective() among them. That
+// one goes by its matrix, whose only entry is -1/distance (CSS Transforms 2
+// §10): from none it starts infinitely far away. False when they differ.
+bool mixPerspectiveLists(const std::string& a, const std::string& b, double t, std::string& out) {
+    const std::vector<std::string> fa = transformFunctions(a), fb = transformFunctions(b);
+    if (fa.empty() || fa.size() != fb.size()) return false;
+    auto nameOf = [](const std::string& f) { return lower(trim(f.substr(0, f.find('(')))); };
+    auto nearness = [](const std::string& f, double& v) {
+        const size_t open = f.find('(');
+        const std::string distance = lower(trim(f.substr(open + 1, f.size() - open - 2)));
+        ZepraBrowser::TransformLength px;
+        v = 0;
+        if (distance == "none") return true;
+        if (!ZepraBrowser::parseTransformLength(distance, 16, px) || px.px < 0) return false;
+        v = 1.0 / std::max(1.0f, px.px);
+        return true;
+    };
+    for (size_t i = 0; i < fa.size(); i++) if (nameOf(fa[i]) != nameOf(fb[i])) return false;
+    out.clear();
+    for (size_t i = 0; i < fa.size(); i++) {
+        if (i) out += ' ';
+        if (nameOf(fa[i]) != "perspective") {
+            out += interpolateCssValue("transform", fa[i], fb[i], t);
+            continue;
+        }
+        double from = 0, to = 0;
+        if (!nearness(fa[i], from) || !nearness(fb[i], to)) return false;
+        const double mixed = from + (to - from) * t;
+        out += mixed > 1e-9 ? "perspective(" + number(1.0 / mixed) + "px)" : "perspective(none)";
+    }
+    return true;
+}
+
+}  // namespace
+
 std::string interpolateCssValue(const std::string& property, const std::string& from, const std::string& to, double t) {
     std::string a = trim(from), b = trim(to);
     if (a == b) return a;
@@ -423,6 +462,7 @@ std::string interpolateCssValue(const std::string& property, const std::string& 
             return ZepraBrowser::boxShadowText(mixed);
         return t < 0.5 ? from : to;
     }
+    if (property == "clip-path" || property == "-webkit-clip-path") ZepraBrowser::matchClipPaths(a, b);
     // visibility: visible for the whole of the way when either end is
     // (CSS Transitions 1 §7.1 "visibility")
     if (property == "visibility" && (lower(a) == "visible" || lower(b) == "visible")) {
@@ -445,6 +485,10 @@ std::string interpolateCssValue(const std::string& property, const std::string& 
                 for (size_t i = shorter.size(); i < longer.size(); i++) rest += (rest.empty() ? "" : " ") + longer[i];
                 (fa.size() < fb.size() ? a : b) += " " + identityOf(rest);
             }
+        }
+        if (a.find("erspective(") != std::string::npos) {
+            std::string mixed;
+            if (mixPerspectiveLists(a, b, t, mixed)) return mixed;
         }
     } else if (property == "translate" || property == "rotate" || property == "scale") {
         if (lower(a) == "none" && lower(b) != "none") a = individualIdentityOf(property, b);

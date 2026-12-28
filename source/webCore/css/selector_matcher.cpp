@@ -255,7 +255,19 @@ bool CSSCascade::listMatches(DOMElement* element, const ComplexSelectorList& lis
 
 bool CSSCascade::groupMatches(DOMElement* element, const ComplexSelector& selector) {
     // A selector ending in a pseudo-element styles that, not the element
-    return element && selector.pseudoElement == pseudoElement_ && complexMatches(element, selector);
+    if (!element || selector.pseudoElement != pseudoElement_ || !complexMatches(element, selector)) return false;
+    if (!pseudoTarget_) return true;
+    // ::slotted() and ::part(): `element` is the slot or the host, and the
+    // argument is about the element that gets the style
+    if (!selector.pseudoArgument) return false;
+    const auto& named = *selector.pseudoArgument;
+    if (!named.slotted.empty()) return listMatches(pseudoTarget_, named.slotted);
+    const std::string& parts = pseudoTarget_->attributeRef("part");
+    for (const std::string& name : named.parts)
+        if (!hasWord(parts, name)) return false;
+    for (const PseudoClassTest& state : named.states)
+        if (!pseudoClassMatches(pseudoTarget_, state)) return false;
+    return true;
 }
 
 Selector::Specificity CSSCascade::calculateSpecificity(const std::string& selector) {

@@ -9,6 +9,7 @@
 #include "builtins/builtin_helpers.hpp"
 #include "runtime/async/promise.hpp"
 #include "runtime/execution/vm.hpp"
+#include "runtime/objects/object_operations.hpp"
 #include "runtime/objects/well_known_symbols.hpp"
 
 #include <memory>
@@ -150,9 +151,19 @@ Value aggregateError(VM& vm, Function* constructor, const Value& errors) {
 
 enum class Combinator { All, AllSettled, Any, Race };
 
+// The result of allKeyed and allSettledKeyed: an object without a prototype
+Value keyedResult(const std::vector<std::string>& keys, const std::vector<Value>& values) {
+    auto* result = Runtime::collectable(new Object());
+    result->setNullPrototype();
+    for (size_t i = 0; i < keys.size(); i++) result->set(keys[i], values[i]);
+    return Value::object(result);
+}
+
 // Promise.all / allSettled / any / race: each item goes through C.resolve,
-// then gets element functions that fill one slot of the result
-Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate) {
+// then gets element functions that fill one slot of the result. `keyed`: the
+// items are the values of an object's own enumerable properties, and the
+// result has the same keys (allKeyed, allSettledKeyed).
+Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate, bool keyed = false) {
     VM& vm = runningVM();
     const Value constructor = info.thisValue();
     PromiseCapability capability = newCapability(vm, constructor);
@@ -162,6 +173,9 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
     if (!catchAsValue(&vm, [&] {
             resolveMethod = vm.getMember(constructor, "resolve");
             if (!isCallable(resolveMethod)) throw JSError("TypeError", "Promise resolve is not a function");
+            if (keyed && !Runtime::Ops::isObject(info.argument(0))) {
+                throw JSError("TypeError", describe(info.argument(0)) + " is not an object");
+            }
         }, thrown)) {
         capability.doReject(thrown);
         return capability.promise;
@@ -172,11 +186,16 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
     // inside a builtin call)
     struct State : Runtime::GCCell {
         std::vector<Value> values;
+        std::vector<std::string> keys;   // of a keyed result, one for each value
         size_t remaining = 1;
         void trace(Runtime::Tracer& tracer) const override { tracer.values(values); }
     };
     auto* state = Runtime::collectable(new State());
-    auto finish = [state, kind, aggregate, capability](VM& vm) {
+    auto finish = [state, kind, aggregate, capability, keyed](VM& vm) {
+        if (keyed) {
+            capability.doResolve(keyedResult(state->keys, state->values));
+            return;
+        }
         Value list = Value::object(Runtime::collectable(new Array(state->values)));
         if (kind == Combinator::Any) capability.doReject(aggregateError(vm, aggregate, list));
         else capability.doResolve(list);
@@ -206,7 +225,7 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
     const Value rejectFn = capabilityFunction(capability, false);
     size_t index = 0;
     if (!catchAsValue(&vm, [&] {
-            vm.forOf(info.argument(0), [&](const Value& item) {
+            const auto addItem = [&](const Value& item) {
                 const size_t slot = index++;
                 if (kind != Combinator::Race) state->values.push_back(Value::undefined());
                 Value next = callValue(&vm, resolveMethod, constructor, {item});
@@ -234,7 +253,19 @@ Value combine(const FunctionCallInfo& info, Combinator kind, Function* aggregate
                 if (kind != Combinator::Race) state->remaining++;
                 invoke(vm, next, "then", {onFulfilled, onRejected});
                 return true;
-            });
+            };
+            if (!keyed) {
+                vm.forOf(info.argument(0), addItem);
+                return;
+            }
+            Object* source = info.argument(0).asObject();
+            for (const std::string& key : Runtime::Ops::ownPropertyKeys(source)) {
+                const auto own = Runtime::Ops::getOwnProperty(source, key);
+                if (!own || !own->isEnumerable()) continue;
+                const Value item = vm.getMember(info.argument(0), key);
+                state->keys.push_back(key);
+                addItem(item);
+            }
         }, thrown)) {
         capability.doReject(thrown);
         return capability.promise;
@@ -372,6 +403,12 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
         return combine(info, Combinator::Race, aggregate);
     }, 1), aggregate);
 
+    // allKeyed(object), allSettledKeyed(object)
+    for (const Combinator kind : {Combinator::All, Combinator::AllSettled}) {
+        defineMethod(constructor, kind == Combinator::All ? "allKeyed" : "allSettledKeyed",
+                     [kind](const FunctionCallInfo& info) -> Value { return combine(info, kind, nullptr, true); }, 1);
+    }
+
     // withResolvers(): { promise, resolve, reject }
     defineMethod(constructor, "withResolvers", [](const FunctionCallInfo& info) -> Value {
         VM& vm = runningVM();
@@ -384,19 +421,19 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
         return Value::object(result);
     }, 0);
 
-    // try(fn, ...args): fn's result or throw as a promise
+    // try(fn, ...args): fn's result or throw as a promise (27.2.4.8)
     defineMethod(constructor, "try", [](const FunctionCallInfo& info) -> Value {
         VM& vm = runningVM();
-        PromiseCapability capability = newCapability(vm, info.thisValue());
+        if (!info.thisValue().isObject()) throw JSError("TypeError", "Promise.try called on non-object");
         std::vector<Value> args;
         for (size_t i = 1; i < info.argumentCount(); i++) args.push_back(info.argument(i));
         Value result;
         Value thrown;
         if (catchAsValue(&vm, [&] { result = callValue(&vm, info.argument(0), Value::undefined(), args); }, thrown)) {
-            capability.doResolve(result);
-        } else {
-            capability.doReject(thrown);
+            return promiseResolve(vm, info.thisValue(), result);
         }
+        PromiseCapability capability = newCapability(vm, info.thisValue());
+        capability.doReject(thrown);
         return capability.promise;
     }, 1);
 

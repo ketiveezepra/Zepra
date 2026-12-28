@@ -420,6 +420,8 @@ std::vector<T> numbersOf(const Value& v, const char* method) {
     }
     if (v.isObject() && v.asObject()->isArray()) {
         Object* a = v.asObject();
+        // A sparse array may say 2^32 - 1; no buffer or uniform takes that many
+        if (a->hasKeyedIndices() && a->length() > (size_t(1) << 26)) typeError(method, "The sequence is too long.");
         for (size_t i = 0; i < a->length(); ++i) out.push_back(convert(a->get(static_cast<uint32_t>(i))));
         return out;
     }

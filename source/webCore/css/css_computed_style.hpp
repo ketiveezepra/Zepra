@@ -23,7 +23,19 @@ struct CSSLengthContext {
     float rootFontSize = 16.0f;    ///< rem
     float viewportWidth = 1920.0f; ///< vw, vmin, vmax
     float viewportHeight = 1080.0f;
+    float lineHeight = 0;          ///< lh in px (0: not known, 1.2 font sizes)
+    float rootLineHeight = 0;      ///< rlh
+    float containerWidth = -1;     ///< cqw, cqi: the size of the nearest container that has it (-1: none, the viewport's)
+    float containerHeight = -1;    ///< cqh, cqb
+    const std::string* fontFamily = nullptr;  ///< with the weight and style, for ch
+    int fontWeight = 400;
+    bool italic = false;
 };
+
+/// The advance of "0" in a font, in px: what ch is (CSS Values 4 §6.1.2).
+/// Set by the browser, which has the fonts; half the font size without it.
+using ZeroAdvanceSource = float (*)(const std::string& family, float fontSize, int weight, bool italic);
+void setZeroAdvanceSource(ZeroAdvanceSource source);
 
 /**
  * @brief CSS length value with unit

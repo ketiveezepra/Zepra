@@ -543,7 +543,6 @@ void setTextual(DateLocale& l, const std::string& yMd, const std::string& yM, co
 
 std::map<std::string, DateLocale> buildDateLocales() {
     std::map<std::string, DateLocale> t;
-    const std::string nnbsp = "\xE2\x80\xAF";   // U+202F, between the time and AM/PM in English
 
     DateLocale en;
     en.months = "January|February|March|April|May|June|July|August|September|October|November|December";
@@ -554,8 +553,10 @@ std::map<std::string, DateLocale> buildDateLocales() {
     en.yMd = "M/d/y"; en.yM = "M/y"; en.Md = "M/d";
     setTextual(en, "MMM d, y", "MMM y", "MMM d");
     en.dateStyle[0] = "EEEE, MMMM d, y"; en.dateStyle[1] = "MMMM d, y"; en.dateStyle[2] = "MMM d, y"; en.dateStyle[3] = "M/d/yy";
-    en.time12 = "h:mm:ss" + nnbsp + "a";
-    en.hour12Only = "h" + nnbsp + "a";
+    // A plain space before AM/PM. CLDR 42 has U+202F there, which every browser
+    // turned back into a space: scripts split and parse this text
+    en.time12 = "h:mm:ss a";
+    en.hour12Only = "h a";
     en.twelveHour = true;
     en.joinLong = "{D} 'at' {T}";
     t["en"] = en;

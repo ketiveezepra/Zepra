@@ -184,6 +184,13 @@ void GpuContext::multiplyTransform(float a, float b, float c, float d, float e, 
     glMultMatrixf(m);
 }
 
+void GpuContext::multiplyProjective(float a, float b, float c, float d, float e, float f, float g, float h, float i) {
+    // The plane keeps z = 0, so nothing is cut off by the near and far planes;
+    // what is behind the viewer (w < 0) is
+    const GLfloat m[16] = {a, b, 0, g, c, d, 0, h, 0, 0, 1, 0, e, f, 0, i};
+    glMultMatrixf(m);
+}
+
 void GpuContext::translate(float x, float y) {
     glTranslatef(x, y, 0);
 }

@@ -69,7 +69,11 @@ const char* windowInterfacesScript() {
   // Handlers the event dispatch reads from the window; null until set
   ('abort afterprint beforeprint beforeunload blur change click error focus hashchange input keydown keyup load message ' +
    'messageerror mousedown mousemove mouseup offline online pagehide pageshow popstate rejectionhandled resize scroll ' +
-   'storage submit unhandledrejection unload wheel').split(' ').forEach(function (type) {
+   'storage submit unhandledrejection unload wheel ' +
+   'animationcancel animationend animationiteration animationstart beforeinput cancel close contextmenu dblclick drag ' +
+   'dragend dragenter dragleave dragover dragstart drop invalid keypress mouseenter mouseleave mouseout mouseover ' +
+   'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup reset scrollend ' +
+   'select toggle transitioncancel transitionend transitionrun transitionstart').split(' ').forEach(function (type) {
     if (!(('on' + type) in window)) def('on' + type, null);
   });
 

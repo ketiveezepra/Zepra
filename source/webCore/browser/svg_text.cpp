@@ -4,7 +4,10 @@
 #include "browser/svg_text.hpp"
 
 #include "browser/dom.hpp"
+#include "browser/svg_inline.hpp"
 #include "css/css_computed_style.hpp"
+#include "css/css_engine.hpp"
+#include "html/html_parser.hpp"
 #include "rendering/canvas_fonts.hpp"
 
 #include "nxgfx/canvas2d/canvas_context.h"
@@ -251,3 +254,76 @@ bool textExtent(const DOMElement* element, const StyleLookup& styles, const Box&
 }
 
 }  // namespace Zepra::WebCore::SvgGeometry
+
+namespace Zepra::WebCore::SvgInline {
+namespace {
+
+bool startsTag(const std::string& s, size_t at, const char* tag) {
+    const size_t n = std::char_traits<char>::length(tag);
+    if (s.compare(at, n, tag) != 0 || at + n >= s.size()) return false;
+    const char next = s[at + n];
+    return next == '>' || next == '/' || std::isspace(static_cast<unsigned char>(next));
+}
+
+/// Past the '>' of the tag at `at` (a quoted value may hold one)
+size_t pastTag(const std::string& s, size_t at) {
+    char quote = 0;
+    for (; at < s.size(); at++) {
+        if (quote) { if (s[at] == quote) quote = 0; }
+        else if (s[at] == '"' || s[at] == '\'') quote = s[at];
+        else if (s[at] == '>') return at + 1;
+    }
+    return std::string::npos;
+}
+
+}  // namespace
+
+std::string withTextAsPaths(const std::string& svg) {
+    if (svg.find("<text") == std::string::npos || svg.size() > (4u << 20)) return svg;
+    // Where each <text>...</text> of the source is (not in comments and CDATA)
+    std::vector<std::pair<size_t, size_t>> spans;
+    for (size_t at = svg.find('<'); at != std::string::npos; at = svg.find('<', at)) {
+        size_t end;
+        if (svg.compare(at, 4, "<!--") == 0) {
+            end = svg.find("-->", at + 4);
+        } else if (svg.compare(at, 9, "<![CDATA[") == 0) {
+            end = svg.find("]]>", at + 9);
+        } else if (startsTag(svg, at, "<text")) {
+            end = pastTag(svg, at);
+            if (end == std::string::npos) return svg;
+            if (svg[end - 2] != '/') {
+                size_t close = svg.find("</text", end);
+                while (close != std::string::npos && !startsTag(svg, close, "</text")) close = svg.find("</text", close + 1);
+                end = close == std::string::npos ? close : pastTag(svg, close);
+            }
+            if (end == std::string::npos) return svg;
+            spans.emplace_back(at, end);
+        } else {
+            end = at + 1;
+        }
+        if (end == std::string::npos) break;
+        at = end;
+    }
+    if (spans.empty()) return svg;
+
+    HTMLParser parser;
+    std::unique_ptr<DOMDocument> document = parser.parse("<!doctype html><body>" + svg);
+    if (!document) return svg;
+    const std::vector<DOMElement*> texts = document->getElementsByTagName("text");
+    if (texts.size() != spans.size()) return svg;   // not read the same way: leave it
+    CSSEngine engine;
+    engine.initialize(document.get());
+    for (DOMElement* sheet : document->getElementsByTagName("style")) engine.addStyleSheet(sheet->textContent());
+
+    std::string out;
+    size_t from = 0;
+    for (size_t i = 0; i < spans.size(); i++) {
+        out.append(svg, from, spans[i].first - from);
+        out += textAsPaths(texts[i], &engine);
+        from = spans[i].second;
+    }
+    out.append(svg, from, std::string::npos);
+    return out;
+}
+
+}  // namespace Zepra::WebCore::SvgInline

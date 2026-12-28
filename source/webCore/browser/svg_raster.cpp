@@ -664,6 +664,38 @@ bool intrinsicSize(const std::string& svg, float& width, float& height) {
     return true;
 }
 
+bool hasOnlyRatio(const std::string& svg) {
+    // The root's start tag is enough (this runs for every image shown)
+    size_t at = 0;
+    for (;; at++) {
+        at = svg.find('<', at);
+        if (at == std::string::npos) return false;
+        if (svg.compare(at, 4, "<!--") == 0) {
+            at = svg.find("-->", at);
+            if (at == std::string::npos) return false;
+        } else if (svg.compare(at, 4, "<svg") == 0 && at + 4 < svg.size() &&
+                   (std::isspace((unsigned char)svg[at + 4]) || svg[at + 4] == '>' || svg[at + 4] == '/')) {
+            break;
+        }
+    }
+    bool viewBox = false;
+    for (at += 4; at < svg.size() && svg[at] != '>';) {
+        if (std::isspace((unsigned char)svg[at]) || svg[at] == '/') { at++; continue; }
+        const size_t equals = svg.find_first_of("=>", at);
+        if (equals == std::string::npos || svg[equals] == '>') break;
+        const std::string name = trim(svg.substr(at, equals - at));
+        const size_t open = svg.find_first_of("\"'", equals);
+        const size_t close = open == std::string::npos ? open : svg.find(svg[open], open + 1);
+        if (close == std::string::npos) break;
+        const std::string value = svg.substr(open + 1, close - open - 1);
+        float box[4];
+        if (name == "viewBox") viewBox = parseViewBox(&value, box);
+        else if ((name == "width" || name == "height") && value.find('%') == std::string::npos && lengthPx(&value, -1) > 0) return false;
+        at = close + 1;
+    }
+    return viewBox;
+}
+
 bool rasterize(const std::string& svg, int width, int height, const Options& options,
                std::vector<uint8_t>& rgba) {
     if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return false;

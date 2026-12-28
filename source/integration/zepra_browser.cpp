@@ -1504,6 +1504,11 @@ std::string extractTitle(const std::string& html) {
 void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink = false, 
                         const std::string& linkHref = "", const std::string& linkTarget = "");
 
+// The page's viewport in CSS px, what vw, vh, vmin and vmax are shares of:
+// not the window, which has the browser's own bars too
+static float cssViewportWidth() { return static_cast<float>(Zepra::WebCore::mediaEnvironment().width); }
+static float cssViewportHeight() { return static_cast<float>(Zepra::WebCore::mediaEnvironment().height); }
+
 // Convert CSS engine CSSLength → layout engine LayoutLength
 static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& css) {
     using CU = Zepra::WebCore::CSSLength::Unit;
@@ -1521,7 +1526,7 @@ static ZepraBrowser::LayoutLength cssToLayout(const Zepra::WebCore::CSSLength& c
         case CU::Vw:      return {css.value, LL::Unit::Vw};
         case CU::Vh:      return {css.value, LL::Unit::Vh};
         // Absolute units and the others (ch, ex, vmin, vmax) resolve here
-        default:          return LL::px(css.toPx(16.0f, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0));
+        default:          return LL::px(css.toPx(16.0f, 16.0f, cssViewportWidth(), cssViewportHeight(), 0));
     }
 }
 
@@ -1532,7 +1537,7 @@ static void applyClipRect(ZepraBrowser::LayoutBox* box, const Zepra::WebCore::CS
     if (!box->hasClipRect) return;
     auto px = [&](const Zepra::WebCore::CSSLength& l) {
         if (l.isAuto()) return std::numeric_limits<float>::quiet_NaN();
-        return l.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        return l.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
     };
     box->clipTop = px(style.clipTop);
     box->clipRight = px(style.clipRight);
@@ -2138,6 +2143,9 @@ struct PageResources {
     bool committed = false;   // its document is the tab's document
     std::unique_ptr<ZepraBrowser::PageStyleSheets> styles;
     std::unordered_map<std::string, HttpResponse> fonts;   // downloaded, by URL
+    /// SVG files its <use href="sprite.svg#icon"> name, by URL: null while on
+    /// their way and when they could not be loaded
+    std::unordered_map<std::string, std::unique_ptr<DOMDocument>> sprites;
     std::unordered_set<std::string> fontsRequested;
     std::string fontsApplied;   // the font URLs the web fonts were last loaded from
     bool fontsDirty = false;    // sheets or downloads changed: check the fonts
@@ -2170,6 +2178,7 @@ struct ArrivedResource {
     bool font = false;
     std::string url;
     HttpResponse response;
+    bool sprite = false;
 };
 static std::mutex g_arrivedMutex;
 static std::vector<ArrivedResource> g_arrivedResources;
@@ -2207,6 +2216,29 @@ static void fetchPageResource(int tabId, uint64_t pageId, bool font, const std::
                });
 }
 
+// The element "sprite.svg#icon" names, for a <use> of the active page. The
+// first time a file is named it is requested (same origin only, as in other
+// browsers); the page is laid out again when it is there.
+static const DOMElement* spriteElement(const std::string& href) {
+    PageResources* res = activePageResources();
+    const size_t hash = href.rfind('#');
+    if (!res || hash == std::string::npos || hash == 0 || hash + 1 >= href.size()) return nullptr;
+    const std::string url = resolveUrl(g_currentUrl, href.substr(0, hash));
+    auto found = res->sprites.find(url);
+    if (found == res->sprites.end()) {
+        const bool local = url.compare(0, 5, "file:") == 0;
+        res->sprites.emplace(url, nullptr);
+        if (local ? g_currentUrl.compare(0, 5, "file:") != 0 : !ZepraBrowser::Security::sameOrigin(g_currentUrl, url)) return nullptr;
+        fetchAsync(url, Zepra::WebCore::ResourceKind::Image, g_activeTabId, ZepraBrowser::FetchPool::Priority::Normal,
+                   [tabId = g_activeTabId, pageId = res->pageId, url](HttpResponse response) {
+                       std::lock_guard<std::mutex> lock(g_arrivedMutex);
+                       g_arrivedResources.push_back({tabId, pageId, false, url, std::move(response), true});
+                   });
+        return nullptr;
+    }
+    return found->second ? found->second->getElementById(href.substr(hash + 1)) : nullptr;
+}
+
 // Hands the sheets and fonts that arrived to their pages; the active page
 // is laid out again when one of its sheets came
 static void takeArrivedResources() {
@@ -2224,6 +2256,16 @@ static void takeArrivedResources() {
         if (a.font) {
             res.fonts[a.url] = std::move(a.response);
             res.fontsDirty = true;
+            continue;
+        }
+        if (a.sprite) {
+            if (!responseOk(a.response)) continue;
+            // (a redirect may have left the origin)
+            if (!a.response.finalUrl.empty() && a.url.compare(0, 5, "file:") != 0 &&
+                !ZepraBrowser::Security::sameOrigin(a.url, a.response.finalUrl)) continue;
+            Zepra::WebCore::HTMLParser parser;
+            res.sprites[a.url] = parser.parse("<!doctype html><body>" + a.response.data);
+            if (a.tabId == g_activeTabId && res.committed) restyle = true;
             continue;
         }
         if (!responseOk(a.response)) {
@@ -2971,6 +3013,13 @@ static void setTransform(LayoutBox* box, const CSSComputedStyle& style) {
     // (each is as declared: the keywords are checked by the resolver)
     box->preserve3d = style.effects && style.effects->transformStyle == "preserve-3d";
     box->backfaceHidden = style.effects && style.effects->backfaceVisibility == "hidden";
+    box->perspective = 0;
+    if (!style.perspective.empty() && style.perspective != "none") {
+        ZepraBrowser::TransformLength distance;
+        if (ZepraBrowser::parseTransformLength(style.perspective, style.fontSize, distance) && distance.px >= 0)
+            box->perspective = std::max(1.0f, distance.px);
+        box->perspectiveOrigin = style.effects ? style.effects->perspectiveOrigin : std::string();
+    }
     std::string functions = ZepraBrowser::individualTransformFunctions(style.translate, style.rotate, style.scale);
     std::string list = style.transform;
     std::string lowered = list;
@@ -2986,7 +3035,7 @@ static void setTransform(LayoutBox* box, const CSSComputedStyle& style) {
 }
 
 // The blur(N) of a backdrop-filter list ("blur(12px) saturate(1.5)"), in
-// px; 0 when it has none. The other filter functions are not applied.
+// px; 0 when it has none.
 static float backdropBlurOf(const std::string& filter) {
     size_t at = filter.find("blur(");
     if (at == std::string::npos) return 0;
@@ -3342,6 +3391,16 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
         setBackgroundImage(box, style);
     }
     setMaskImage(box, style);
+    box->clipPath = style.effects && style.effects->clipPath != "none" ? style.effects->clipPath : std::string();
+    // clip-path: url(#id) of a <clipPath> in the page
+    if (box->clipPath.compare(0, 4, "url(") == 0) {
+        const std::string url = ZepraBrowser::cssUrl(box->clipPath);
+        const DOMElement* named = url.size() > 1 && url[0] == '#' && g_document ? g_document->getElementById(url.substr(1)) : nullptr;
+        // (one that names nothing does not clip)
+        box->clipPath = named ? Zepra::WebCore::SvgGeometry::clipPathOutline(named, [](const DOMElement* e) -> const CSSComputedStyle* {
+            return g_cssEngine ? g_cssEngine->getComputedStyle(const_cast<DOMElement*>(e)) : nullptr;
+        }) : std::string();
+    }
     
     // Margins — transfer values and detect auto for centering
     box->marginTop = style.marginTop.isAuto() ? 0 : style.marginTop.value;
@@ -3422,6 +3481,10 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->pointerEventsNone = style.pointerEvents == "none";
     setTransform(box, style);
     box->backdropBlur = backdropBlurOf(style.backdropFilter);
+    // (blur() alone, the usual list, has a quicker way)
+    const bool blurOnly = box->backdropBlur > 0 &&
+        style.backdropFilter.find('(', style.backdropFilter.find("blur(") + 5) == std::string::npos;
+    box->backdropFilter = !blurOnly && style.backdropFilter.find('(') != std::string::npos ? style.backdropFilter : std::string();
     box->overflowHidden = (style.overflowX == OverflowValue::Hidden || 
                                 style.overflowY == OverflowValue::Hidden);
     // Clipping and scrolling (overflow other than visible): the
@@ -3473,8 +3536,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
         box->flexWrap = style.flexWrap;
         box->wrapReverse = style.wrapReverse;
 
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
 
         // justify-content
         switch (style.justifyContent) {
@@ -3506,8 +3569,8 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
                style.display == DisplayValue::InlineGrid) {
         box->type = LayoutType::Grid;
         using namespace Zepra::WebCore;
-        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
-        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+        box->rowGap = style.rowGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
+        box->columnGap = style.columnGap.toPx(style.fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
         box->gridTemplateColumns = style.gridTemplateColumns;
         box->gridTemplateRows = style.gridTemplateRows;
         box->gridTemplateAreas = style.gridTemplateAreas;
@@ -3627,6 +3690,7 @@ static void makeInlineBox(LayoutBox* box) {
     box->textAlign = box->alignChildren = 0;
     box->transform.clear();
     box->preserve3d = box->backfaceHidden = false;
+    box->perspective = 0;
     box->overflowHidden = false;
     box->overflowX = box->overflowY = ZepraBrowser::kOverflowVisible;
 }
@@ -4340,7 +4404,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->width.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->width = style->width.value;
                             else
-                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+                                inputBox->width = style->width.toPx(style->fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
                         } else {
                             std::string sizeAttr = childElement->getAttribute("size");
                             if (!sizeAttr.empty()) {
@@ -4359,7 +4423,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         // Max-width constraint (e.g. max-width: 90vw)
                         if (!style->maxWidth.isAuto() && style->maxWidth.value > 0) {
                             inputBox->cssMaxWidth = cssToLayout(style->maxWidth);
-                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+                            float maxW = style->maxWidth.toPx(style->fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
                             if (maxW > 0 && inputBox->width > maxW)
                                 inputBox->width = maxW;
                         }
@@ -4370,7 +4434,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                             if (style->height.unit == Zepra::WebCore::CSSLength::Unit::Px)
                                 inputBox->height = style->height.value;
                             else
-                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, g_width / g_pageView.zoom, g_height / g_pageView.zoom, 0);
+                                inputBox->height = style->height.toPx(style->fontSize, 16.0f, cssViewportWidth(), cssViewportHeight(), 0);
                         } else {
                             inputBox->height = inputBox->fontSize + inputBox->paddingTop + inputBox->paddingBottom +
                                                inputBox->borderTop + inputBox->borderBottom;
@@ -4613,6 +4677,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                     svgBox->svgData = svgStr;
                     svgBox->naturalWidth = dim.width;
                     svgBox->naturalHeight = dim.height;
+                    svgBox->naturalRatioOnly = dim.ratioOnly;
                     if (const CSSComputedStyle* svgStyle = g_cssEngine ? g_cssEngine->getComputedStyle(childElement) : nullptr) {
                         applyBoxStyle(svgBox, *svgStyle);  // its color is currentColor
                         svgBox->type = isBlockOutside(*svgStyle) ? LayoutType::Block : LayoutType::InlineBlock;
@@ -5162,6 +5227,53 @@ void backdropBlur(float x, float y, float w, float h, float radius, float blur) 
     g_nxGpu.destroyTexture(tex);
 }
 
+// backdrop-filter with other functions (setBackdropFilterCallback): the same
+// with the whole list applied (css_filter.cpp). `zoom`: window pixels in a CSS px.
+void backdropFilter(float x, float y, float w, float h, float radius, const std::vector<ZepraBrowser::FilterOp>& ops,
+                    float zoom) {
+    const float scale = g_width > 0 ? (float)g_nxGpu.width() / (float)g_width : 1.0f;
+    const int px = (int)std::floor(x * scale), py = (int)std::floor(y * scale);
+    const int pw = (int)std::ceil((x + w) * scale) - px, ph = (int)std::ceil((y + h) * scale) - py;
+    const int fbw = g_nxGpu.width(), fbh = g_nxGpu.height();
+    const int x0 = std::max(0, px), y0 = std::max(0, py), x1 = std::min(fbw, px + pw), y1 = std::min(fbh, py + ph);
+    if (x1 <= x0 || y1 <= y0) return;
+    const int rw = x1 - x0, rh = y1 - y0;
+    if ((size_t)rw * rh > (size_t)4000 * 1200) return;
+    std::vector<uint8_t> under;
+    if (!g_nxGpu.readPixels(x0, fbh - y1, rw, rh, under) || under.size() < (size_t)rw * rh * 3) return;
+    std::vector<float> layer((size_t)rw * rh * 4);
+    for (int j = 0; j < rh; j++) {
+        const uint8_t* src = &under[(size_t)(rh - 1 - j) * rw * 3];  // GL rows run bottom-up
+        float* row = &layer[(size_t)j * rw * 4];
+        for (int i = 0; i < rw; i++) {
+            for (int c = 0; c < 3; c++) row[i * 4 + c] = src[i * 3 + c] / 255.0f;
+            row[i * 4 + 3] = 1;
+        }
+    }
+    ZepraBrowser::applyFilters(layer, rw, rh, ops, scale * zoom);
+    const float r = std::min({radius, w / 2, h / 2}) * scale;
+    std::vector<uint8_t> rgba((size_t)rw * rh * 4);
+    for (int j = 0; j < rh; j++) {
+        for (int i = 0; i < rw; i++) {
+            const size_t at = ((size_t)j * rw + i) * 4;
+            const float alpha = std::clamp(layer[at + 3], 0.0f, 1.0f);
+            float inside = 1;
+            if (r > 0) {
+                const float cx = x0 + i + 0.5f - px, cy = y0 + j + 0.5f - py;
+                const float qx = std::clamp(cx, r, pw - r), qy = std::clamp(cy, r, ph - r);
+                inside = std::clamp(r - std::hypot(cx - qx, cy - qy) + 0.5f, 0.0f, 1.0f);
+            }
+            for (int c = 0; c < 3 && alpha > 0; c++)
+                rgba[at + c] = (uint8_t)std::lround(std::clamp(layer[at + c] / alpha, 0.0f, 1.0f) * 255);
+            rgba[at + 3] = (uint8_t)std::lround(inside * alpha * 255);
+        }
+    }
+    const uint32_t tex = g_nxGpu.createTexture(rw, rh, rgba.data());
+    if (!tex) return;
+    g_nxGpu.drawTexture(tex, NXRender::Rect(x0 / scale, y0 / scale, rw / scale, rh / scale));
+    g_nxGpu.destroyTexture(tex);
+}
+
 // filter (setFilterLayerCallback): the pixels inside the rectangle are kept
 // and cleared to black (step 0), the box's paint over black is read and the
 // rectangle cleared to white (step 1), then its paint over white is read,
@@ -5231,7 +5343,8 @@ bool filterLayer(int step, float x, float y, float w, float h, const std::vector
         if (ops) ZepraBrowser::applyFilters(layer, c.rw, c.rh, *ops, c.scale * zoom);
     }
     // Without a layer (a failed read) what was there is put back
-    ZepraBrowser::compositeLayerOver(layer, c.under.data(), pixels, rgba);
+    const bool blend = ops && !ops->empty() && ops->back().kind == ZepraBrowser::FilterOp::Kind::Blend;
+    ZepraBrowser::compositeLayerOver(layer, c.under.data(), pixels, rgba, blend ? ops->back().blendMode : 0);
     drawOpaqueRows(c, rgba);
     return !layer.empty();
 }
@@ -5679,6 +5792,11 @@ static void initLayoutEngine() {
         NXRender::Rect at = zoomed(x, y, w, h);
         return gfx::filterLayer(step, at.x, at.y, at.width, at.height, ops, g_pageView.zoom);
     });
+    ZepraBrowser::setBackdropFilterCallback([](float x, float y, float w, float h, float radius,
+                                               const std::vector<ZepraBrowser::FilterOp>& ops) {
+        NXRender::Rect at = zoomed(x, y, w, h);
+        gfx::backdropFilter(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, ops, g_pageView.zoom);
+    });
     ZepraBrowser::setBackdropBlurCallback([](float x, float y, float w, float h, float radius, float blur) {
         NXRender::Rect at = zoomed(x, y, w, h);
         gfx::backdropBlur(at.x, at.y, at.width, at.height, radius * g_pageView.zoom, blur * g_pageView.zoom);
@@ -5689,6 +5807,13 @@ static void initLayoutEngine() {
     // element's cached style at once, so getComputedStyle() reads it anew
     // CSS animations and transitions run over time (CSSAnimationController)
     Zepra::WebCore::setCssAnimationsDriven(true);
+    Zepra::WebCore::setZeroAdvanceSource([](const std::string& family, float size, int weight, bool italic) {
+        // The same choice as fontFor() makes for a box
+        auto& fonts = nxfont::FontManager::instance();
+        auto* font = family.empty() && weight < 600 && !italic ? fonts.getSystemFont((int)size)
+                                                               : fonts.getFontFor(family, weight, italic, (int)size);
+        return font ? font->measureText("0", 0, 0) : 0.0f;
+    });
     Zepra::WebCore::setElementDestroyedListener([](DOMElement* element) {
         g_cssAnimations.forget(element);
         ZepraBrowser::elementScrollOffsets().forget(element);
@@ -5700,13 +5825,20 @@ static void initLayoutEngine() {
         g_cssEngine->invalidate(element);
     });
     ZepraBrowser::setTransformCallbacks(
-        [](const float m[6]) {
+        [](const float m[9]) {
             g_nxGpu.pushTransform();
             // The matrix is for page coordinates, and what it carries comes in
-            // window ones: only the translation changes
+            // window ones (z * page + t): without a perspective only the
+            // translation changes
             const float z = g_pageView.zoom, tx = g_pageView.x * (1 - z), ty = g_pageView.y * (1 - z);
-            g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], z * m[4] + tx - m[0] * tx - m[2] * ty,
-                                      z * m[5] + ty - m[1] * tx - m[3] * ty);
+            const float e = z * m[4] - m[0] * tx - m[2] * ty, f = z * m[5] - m[1] * tx - m[3] * ty;
+            if (m[6] == 0 && m[7] == 0 && m[8] == 1) {
+                g_nxGpu.multiplyTransform(m[0], m[1], m[2], m[3], e + tx, f + ty);
+                return;
+            }
+            const float g = m[6] / z, h = m[7] / z, i = m[8] - g * tx - h * ty;
+            g_nxGpu.multiplyProjective(m[0] + tx * g, m[1] + ty * g, m[2] + tx * h, m[3] + ty * h, e + tx * i,
+                                       f + ty * i, g, h, i);
         },
         [] { g_nxGpu.popTransform(); });
     
@@ -9155,6 +9287,8 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         }
         return 0;
     });
+    ZepraBrowser::g_lazyImageLoader.setSvgRewriter(&Zepra::WebCore::SvgInline::withTextAsPaths);
+    Zepra::WebCore::SvgInline::externalLookup() = &spriteElement;
     ZepraBrowser::g_lazyImageLoader.setTextureUpdater([](uint32_t texture, int w, int h, const uint8_t* pixels) {
         if (NXRender::gpu()) NXRender::gpu()->updateTexture(texture, w, h, pixels);
     });
@@ -9232,6 +9366,7 @@ int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
         tab.document.reset();
     }
     g_tabs.clear();
+    g_pageResources.clear();   // (sprite files are documents too)
     NXRender::shutdown();
     // The temporary profile goes with the run (RELEASE-HOOK recovery)
     ZepraBrowser::Recovery::leave();

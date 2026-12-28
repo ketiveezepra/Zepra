@@ -146,7 +146,12 @@ public:
     /// `pseudo` is a pseudo-element name without colons ("before"), empty
     /// for the element itself.
     std::vector<std::pair<std::string, std::string>> computedValues(DOMElement* element,
-                                                                    const std::string& pseudo = "") const;
+                                                                    const std::string& pseudo = "",
+                                                                    bool everything = false) const;
+    /// The used value of top, right, bottom or left (`values`: the other
+    /// computed values); false where the computed one stands
+    bool usedInset(DOMElement* element, const std::string& side,
+                   const std::vector<std::pair<std::string, std::string>>& values, std::string& out) const;
     /// Replaces width and height in computedValues() with the element's
     /// used size when it has a rendered box (getComputedStyle's resolved values)
     void resolveUsedSizes(DOMElement* element, std::vector<std::pair<std::string, std::string>>& values) const;

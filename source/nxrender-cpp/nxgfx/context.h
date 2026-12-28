@@ -67,6 +67,9 @@ public:
     /// y' = b*x + d*y + f) into the current transform: what is drawn next
     /// goes through it, then through the ones before it
     void multiplyTransform(float a, float b, float c, float d, float e, float f);
+    /// The same with a perspective: x' and y' are divided by g*x + h*y + i,
+    /// and points where that is negative (behind the viewer) are not drawn
+    void multiplyProjective(float a, float b, float c, float d, float e, float f, float g, float h, float i);
     void scale(float sx, float sy);
     void rotate(float radians);
     

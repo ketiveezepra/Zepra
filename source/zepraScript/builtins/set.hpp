@@ -65,6 +65,10 @@ private:
     std::unordered_map<CollectionKey, size_t, CollectionKeyHash> index_;
     size_t live_ = 0;
     int walking_ = 0;
+    /// No entry before this one is live. A queue or an LRU cache deletes its
+    /// first key again and again; without this each keys().next() would pass
+    /// over all the dead ones.
+    size_t firstLive_ = 0;
     CursorList cursors_;   // the open iterators' places in entries_
 
 public:

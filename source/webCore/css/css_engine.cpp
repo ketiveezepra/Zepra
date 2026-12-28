@@ -194,6 +194,10 @@ void CSSParser::parseDeclaration(CSSStyleDeclaration* decl) {
     while (!property.empty() && std::isspace(static_cast<unsigned char>(property.back()))) property.pop_back();
     while (!property.empty() && std::isspace(static_cast<unsigned char>(property.front()))) property.erase(property.begin());
 
+    // Property names are ASCII case-insensitive, a custom one's are not
+    if (property.compare(0, 2, "--") != 0)
+        for (char& c : property) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+
     if (property.empty() || !match(':')) {
         // Not a declaration: skip to the next one
         parsePropertyValue();
@@ -203,6 +207,7 @@ void CSSParser::parseDeclaration(CSSStyleDeclaration* decl) {
     std::string value = parsePropertyValue();
     bool important = false;
     const bool custom = property.compare(0, 2, "--") == 0;
+    bool stray = false;   // a '!' that is not !important's: invalid
     if (size_t bang = value.rfind('!'); bang != std::string::npos) {
         std::string word;
         for (size_t i = bang + 1; i < value.size(); i++) {
@@ -214,11 +219,42 @@ void CSSParser::parseDeclaration(CSSStyleDeclaration* decl) {
             value.resize(bang);
             while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
         }
+        char quote = 0;
+        int depth = 0;
+        for (size_t i = 0; i < value.size() && !stray; i++) {
+            const char c = value[i];
+            if (quote) {
+                if (c == '\\') i++;
+                else if (c == quote) quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+            } else {
+                stray = c == '!' && depth == 0;
+            }
+        }
     }
     // "--x:;" is a custom property with an empty value (CSS Variables 1 §2)
     if (value.empty() && custom) value = " ";
+    // Keywords are ASCII case-insensitive ("display: FLEX"); the properties
+    // whose single word may be the author's own name keep it as written
+    // (as does a dashed one: "--myName")
+    if (!custom && value.compare(0, 2, "--") != 0 && std::any_of(value.begin(), value.end(), [](char c) { return c >= 'A' && c <= 'Z'; }) &&
+        std::all_of(value.begin(), value.end(), [](char c) { return std::isalpha(static_cast<unsigned char>(c)) || c == '-'; })) {
+        static const std::unordered_set<std::string> named = {
+            "animation", "animation-name", "container", "container-name", "content", "counter-increment", "counter-reset",
+            "counter-set", "font", "font-family", "grid-area", "grid-column", "grid-column-end", "grid-column-start",
+            "grid-row", "grid-row-end", "grid-row-start", "list-style", "list-style-type", "page", "transition",
+            "transition-property", "view-transition-name", "will-change",
+        };
+        if (!named.count(property))
+            for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
     // An invalid declaration is dropped at parse time (CSS Syntax 3 §5.4.6)
-    if (!value.empty() && (custom || cssValueValid(property, value))) {
+    if (!value.empty() && !stray && (custom || descriptors_ || cssValueValid(property, value, quirks_))) {
         // The last one of a property counts, in its place, unless an earlier
         // one in the block is !important and it is not
         const bool declared = !decl->getPropertyValue(property).empty();
@@ -337,7 +373,9 @@ std::unique_ptr<CSSFontFaceRule> CSSParser::parseFontFaceRule() {
         return nullptr;
     }
     if (!match('{')) return nullptr;
+    descriptors_ = true;
     parseDeclarations(rule->style());
+    descriptors_ = false;
     if (peek() == '}') consume();
     rule->updateDescriptors();
     return rule;
@@ -868,6 +906,7 @@ void CSSEngine::addSheetWithImports(const std::string& css, StyleOrigin origin, 
     // Deep enough for real sites (WordPress themes import two or three levels)
     constexpr size_t kMaxImportDepth = 16;
     noteStyleAttributeSelectors(css);
+    parser_.setQuirks(!document_ || document_->quirksMode());
     std::shared_ptr<CSSStyleSheet> sheet = parser_.parse(css);
     if (!sheet) return;
     sheet->setHref(href);
@@ -935,6 +974,7 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
         auto& sheet = shadowSheetCache_[css];
         if (!sheet) {
             noteStyleAttributeSelectors(css);
+            parser_.setQuirks(document->quirksMode());
             sheet = parser_.parse(css);
         }
         if (sheet) sheets.push_back(sheet);

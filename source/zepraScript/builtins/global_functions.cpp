@@ -194,12 +194,22 @@ Function* GlobalFunctions::createDecodeURIComponent() {
     }, 1);
 }
 
+// ToString (7.1.17): a Symbol is a TypeError, not its description
+static std::string textArgument(const Value& value) {
+    Value primitive = value;
+    if (value.isObject() && !value.isBigInt()) {
+        if (Runtime::VM* vm = Runtime::VM::current()) primitive = vm->toPrimitiveValue(value, true);
+    }
+    if (primitive.isSymbol()) throw JSError("TypeError", "Cannot convert a Symbol value to a string");
+    return primitive.toString();
+}
+
 // escape(string), ECMA-262 B.2.1.1: works on UTF-16 code units. Letters,
 // digits and @*_+-./ stay; a unit below 256 is %XX, any other %uXXXX.
 Function* GlobalFunctions::createEscape() {
     return new Function("escape", [](const FunctionCallInfo& info) -> Value {
         static const char hex[] = "0123456789ABCDEF";
-        const std::u16string units = Runtime::Utf16::toUtf16(info.argument(0).toString());
+        const std::u16string units = Runtime::Utf16::toUtf16(textArgument(info.argument(0)));
         std::string out;
         out.reserve(units.size());
         for (const char16_t unit : units) {
@@ -226,7 +236,7 @@ Function* GlobalFunctions::createEscape() {
 // anything else, an incomplete escape included, stays as it is.
 Function* GlobalFunctions::createUnescape() {
     return new Function("unescape", [](const FunctionCallInfo& info) -> Value {
-        const std::u16string units = Runtime::Utf16::toUtf16(info.argument(0).toString());
+        const std::u16string units = Runtime::Utf16::toUtf16(textArgument(info.argument(0)));
         const size_t size = units.size();
         // The value of the `count` hex digits from `at`, or -1
         const auto hexAt = [&](size_t at, size_t count) -> int {

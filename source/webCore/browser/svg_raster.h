@@ -50,6 +50,10 @@ std::string withRootFill(const std::string& svg, const std::string& fill);
 // Returns false when the text has no <svg> element.
 bool intrinsicSize(const std::string& svg, float& width, float& height);
 
+// Whether the document has a viewBox but neither a width nor a height (or
+// only percentages): it has a ratio, not a size.
+bool hasOnlyRatio(const std::string& svg);
+
 // Draws the document into a width x height RGBA buffer (straight alpha), scaled
 // uniformly and centred (preserveAspectRatio xMidYMid meet).
 bool rasterize(const std::string& svg, int width, int height, const Options& options,

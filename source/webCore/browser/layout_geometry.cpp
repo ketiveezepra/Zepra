@@ -45,18 +45,36 @@ void LayoutGeometryIndex::build(const PageLayout& page) {
         float parentX, parentY;
         bool fixed;  // inside a position: fixed box
         int sticky;  // innermost position: sticky box around it
+        // The box of its parent element and where that is, for its perspective
+        const LayoutBox* holder;
+        float holderX, holderY;
+        int space;  // the 3D space it is in (spaces), -1: none
     };
     std::vector<Item> stack;
+    // The boxes that share their 3D space with their children (sharesSpace):
+    // the product of the matrices of the 3D rendering context, and the
+    // transforms around that
+    struct Space {
+        Matrix4 matrix;
+        Affine around;
+    };
+    std::vector<Space> spaces;
     const DOMElement* rootOwner = page.body ? page.body : page.root->domElement;
     // Children pushed in reverse so the walk keeps tree order
     auto pushChildren = [&](const LayoutBox& box, float x, float y, const DOMElement* owner, int container,
-                            bool transformed, const Affine& matrix, bool fixed, int sticky) {
+                            bool transformed, const Affine& matrix, bool fixed, int sticky,
+                            const LayoutBox* holder, float holderX, float holderY, int space) {
+        if (!box.anonymous) {
+            holder = &box;
+            holderX = x;
+            holderY = y;
+        }
         for (auto it = box.children.rbegin(); it != box.children.rend(); ++it) {
             stack.push_back({&*it, x + it->x, y + it->y, owner, container, transformed, matrix, &box, x, y, fixed,
-                             sticky});
+                             sticky, holder, holderX, holderY, space});
         }
     };
-    pushChildren(*page.root, rootX, rootY, rootOwner, -1, false, Affine(), false, -1);
+    pushChildren(*page.root, rootX, rootY, rootOwner, -1, false, Affine(), false, -1, nullptr, 0, 0, -1);
     while (!stack.empty()) {
         Item item = stack.back();
         stack.pop_back();
@@ -75,6 +93,8 @@ void LayoutGeometryIndex::build(const PageLayout& page) {
             item.matrix = Affine();
             item.fixed = true;
             item.sticky = -1;
+            item.holder = nullptr;
+            item.space = -1;
         } else if (box.positionType == 4 && item.parent) {
             stickies_.push_back({item.box, item.parent, item.parentX, item.parentY, item.container, item.sticky,
                                  item.fixed});
@@ -83,7 +103,26 @@ void LayoutGeometryIndex::build(const PageLayout& page) {
         // A transform moves where the box and its content appear (CSS
         // Transforms 1 §6: getBoundingClientRect is of the transformed box)
         Affine own;
-        if (boxTransform(box, item.x, item.y, own)) {
+        int space = box.anonymous ? item.space : -1;
+        const bool shares = sharesSpace(box);
+        if (item.space >= 0 || shares ||
+            (item.holder && item.holder->perspective > 0 && !box.transform.empty())) {
+            Matrix4 matrix;
+            const bool moved = boxMatrix(box, item.x, item.y, item.holder, item.holderX, item.holderY, matrix);
+            Affine around = item.matrix;
+            if (item.space >= 0) {
+                around = spaces[(size_t)item.space].around;
+                matrix = spaces[(size_t)item.space].matrix * matrix;
+            }
+            if (moved) {
+                item.matrix = around * matrix.flatten();
+                item.transformed = item.transformed || !item.matrix.isIdentity();
+            }
+            if (shares) {
+                spaces.push_back({matrix, around});
+                space = (int)spaces.size() - 1;
+            }
+        } else if (boxTransform(box, item.x, item.y, own)) {
             item.matrix = item.transformed ? item.matrix * own : own;
             item.transformed = true;
         }
@@ -101,7 +140,8 @@ void LayoutGeometryIndex::build(const PageLayout& page) {
             containers_.push_back({item.box, item.container, item.x, item.y, item.fixed, item.sticky});
             inner = (int)containers_.size() - 1;
         }
-        pushChildren(box, item.x, item.y, owner, inner, item.transformed, item.matrix, item.fixed, item.sticky);
+        pushChildren(box, item.x, item.y, owner, inner, item.transformed, item.matrix, item.fixed, item.sticky,
+                     item.holder, item.holderX, item.holderY, space);
     }
 }
 

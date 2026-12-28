@@ -824,7 +824,10 @@ bool parseAny(const std::string& rawText, Linear& out, int depth) {
         if (name == "color-mix") return parseMix(inner, out, depth);
         if (functionNamed(name) || name == "color") {
             if (parseFunction(name, inner, out, depth)) return true;
-            // What only the 8-bit parser accepts (the legacy syntax's corners)
+            // What only the 8-bit parser accepts (the legacy syntax's corners).
+            // It sends the forms with a colour or math inside back here, one
+            // more time at every level: those have their answer already.
+            if (inner.find('(') != std::string::npos || trim(inner).rfind("from", 0) == 0) return false;
         }
     }
     CSSColor color;

@@ -69,9 +69,9 @@ TEST(SyntaxErrors, GoalsDecideImportExportAndTopLevelAwait) {
     for (const char* script : modules) {
         EXPECT_EQ(firstError(script, Goal::Module), "") << script;
     }
-    // Eval code may stand in a function, so it is given the benefit of the doubt
-    allow({"new.target"}, Goal::Eval);
-    refuse({"await 1", "import.meta"}, Goal::Eval);
+    // Eval code knows the function it stands in; here there is none
+    refuse({"new.target", "await 1", "import.meta"}, Goal::Eval);
+    refuse({"f()`` = 1", "a.b`` = 1", "(f()``) = 1"});
     refuse({"import a from 'm'", "export var a", "import.meta", "await 1", "{ import a from 'm' }"});
     refuse({"{ import a from 'm' }", "var await", "var public", "import {a} from 'm'; let a",
             "function a() {} function a() {}", "() => await 1", "<!-- b", "x\n--> b"}, Goal::Module);

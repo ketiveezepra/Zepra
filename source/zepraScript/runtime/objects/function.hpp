@@ -203,6 +203,7 @@ public:
     /// A module with top-level await is compiled as an async function
     void setAsync(bool async) { own().isAsync = async; }
     bool isGenerator() const { return code_->isGenerator; }
+    void setGenerator(bool generator) { own().isGenerator = generator; }
     /// A method, getter or setter of a class or object literal, or a
     /// built-in function that is not a constructor
     void setMethod() { own().isMethod = true; }
@@ -210,6 +211,9 @@ public:
     /// super() and Reflect.construct run it (ECMA-262 10.2.1 step 2)
     void setClassConstructor() { own().isClassConstructor = true; }
     bool isClassConstructor() const { return code_->isClassConstructor; }
+    /// %eval%: a call of it by the name `eval` is a direct eval
+    void setIntrinsicEval() { own().isIntrinsicEval = true; }
+    bool isIntrinsicEval() const { return code_->isIntrinsicEval; }
     /// Has [[Construct]]: not arrows, methods, async functions or generators;
     /// a bound function when its target has
     bool isConstructor() const {
@@ -358,6 +362,7 @@ private:
         bool isGenerator = false;
         bool isMethod = false;
         bool isClassConstructor = false;
+        bool isIntrinsicEval = false;
         bool hasLayout = false;
         FrameLayout layout;
         std::shared_ptr<const Bytecode::BytecodeChunk> chunk;   // compiled functions

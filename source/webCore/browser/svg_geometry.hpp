@@ -57,6 +57,12 @@ std::vector<Segment> parsePath(const std::string& d);
 bool outlineOf(const DOMElement* element, const CSSComputedStyle* style, const Box& viewport,
                std::vector<Segment>& out);
 
+/// What a <clipPath> element lets through as a clip-path value that
+/// ZepraBrowser::parseClipPath reads: path("...") in px of the clipped box, or
+/// box-path("...") in fractions of it (clipPathUnits="objectBoundingBox").
+/// Shapes, <use> of a shape and their transforms; text in it is not read.
+std::string clipPathOutline(const DOMElement* clipPath, const StyleLookup& styles);
+
 double totalLength(const std::vector<Segment>& outline);
 /// The point `distance` along the outline (clamped to its ends)
 Point pointAtLength(const std::vector<Segment>& outline, double distance);

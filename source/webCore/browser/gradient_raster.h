@@ -35,6 +35,9 @@ struct GradientBackground {
     /// bottom-left) when they differ: used instead of `radius` when
     /// radii[0] >= 0
     float radii[4] = {-1, -1, -1, -1};
+    /// A uniform border-radius in percent (0: none), used instead of both: the
+    /// corners are ellipses, so many percent of the width and of the height
+    float radiusPercent = 0;
     float fontSize = 16;   ///< what em lengths of size and position are taken against
     float opacity = 1;     ///< multiplies the alpha of everything drawn (the box's opacity)
     /// background-color, painted under the layers inside the last layer's

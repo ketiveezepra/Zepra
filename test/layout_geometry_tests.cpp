@@ -156,6 +156,27 @@ struct Page {
 
 }  // namespace
 
+// getBoundingClientRect under a parent's perspective is the bounds of what is
+// seen: a 100px square 50px nearer in a perspective of 100px is twice as large
+TEST(LayoutGeometryIndex, PerspectiveSizesTheRect) {
+    Page page;
+    LayoutBox& frame = *std::find_if(page.root.children.begin(), page.root.children.end(),
+                                     [&](const LayoutBox& b) { return b.domElement == page.byId("frame"); });
+    LayoutBox& inner = frame.children.front();
+    ElementGeometry flat = page.geometry.elementGeometry(page.byId("inner"));
+    ASSERT_EQ(flat.rects.size(), 1u);
+    frame.perspective = 100;
+    inner.transform = "translateZ(50px)";
+    page.geometry.reindex();
+    ElementGeometry g = page.geometry.elementGeometry(page.byId("inner"));
+    ASSERT_EQ(g.rects.size(), 1u);
+    EXPECT_NEAR(g.rects[0].width, 2 * flat.rects[0].width, 0.01);
+    EXPECT_NEAR(g.rects[0].height, 2 * flat.rects[0].height, 0.01);
+    // Away from the middle of the frame: 28 + 200, 140 + 100
+    EXPECT_NEAR(g.rects[0].x, 228 + 2 * (flat.rects[0].x - 228), 0.01);
+    EXPECT_NEAR(g.rects[0].y, 240 + 2 * (flat.rects[0].y - 240), 0.01);
+}
+
 // ---------------------------------------------------------------------------
 // Which boxes belong to an element, and where they are
 // ---------------------------------------------------------------------------

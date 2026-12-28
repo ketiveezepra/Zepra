@@ -259,11 +259,17 @@ struct LayoutBox {
     // preserve-3d boxes around it, is neither painted nor hit
     bool preserve3d = false;
     bool backfaceHidden = false;
+    // perspective (px, 0 for none) and perspective-origin ("" is 50% 50%):
+    // how its children's transforms are seen (CSS Transforms 2 §4)
+    float perspective = 0;
+    std::string perspectiveOrigin;
     // backdrop-filter: blur(N) (Filter Effects 2 §3): what is painted under
     // the box shows through its background blurred by N px (0: none)
     float backdropBlur = 0;
+    // The whole list when it has functions other than blur() ("" otherwise)
+    std::string backdropFilter;
 
-    // mix-blend-mode of the box's background colour (blend_modes.h; 0 normal)
+    // mix-blend-mode (blend_modes.h; 0 normal)
     uint8_t blendMode = 0;
     // background-clip: text: the background shows through the text of the
     // box and its descendants only
@@ -287,6 +293,9 @@ struct LayoutBox {
     // shows through the gradients' alpha, laid out by maskSize,
     // maskPosition and maskRepeat in the border box
     std::string maskGradient;
+    // clip-path (CSS text, "" for none; clip_path.h): the box and everything
+    // in it show only inside the shape
+    std::string clipPath;
 
     // Background image / gradient (CSS string)
     std::string backgroundImage;
@@ -485,6 +494,9 @@ struct LayoutBox {
     // box from CSS width/height and this (CSS 2.1 §10.3.2, §10.6.2)
     float naturalWidth = 0;
     float naturalHeight = 0;
+    // An SVG with a viewBox but no size of its own: the natural size is only
+    // a ratio, and an auto width fills the containing block (CSS 2.1 §10.3.2)
+    bool naturalRatioOnly = false;
     // <canvas>: sized like an image (natural size = its width/height
     // attributes); the bitmap is painted by the gfx_canvas callback
     bool isCanvas = false;
@@ -526,6 +538,10 @@ enum : int { kOverflowVisible = 0, kOverflowHidden = 1, kOverflowScroll = 2, kOv
 /// Whether the box clips its content to its padding box: an element's block
 /// box whose overflow is not visible (text runs and inline boxes never clip)
 bool clipsContent(const LayoutBox& box);
+/// Whether the box's children share its 3D space: transform-style:
+/// preserve-3d, unless something flattens the box's content into one layer
+/// (clipping, opacity, a filter, a mask: CSS Transforms 2 §5.1)
+bool sharesSpace(const LayoutBox& box);
 
 /// Whether a press at the point (in the box's own space, toBoxSpace) lands on
 /// the box itself: not with pointer-events: none or visibility: hidden. Its
@@ -909,13 +925,17 @@ void paintBox(const LayoutBox& box, float offsetX, float offsetY,
 /// A transformed box paints between push (the matrix its content is drawn
 /// through, as CSS matrix(a, b, c, d, e, f), on top of the ones already
 /// pushed) and pop. Without them transforms are not painted.
-void setTransformCallbacks(void (*push_transform)(const float matrix[6]), void (*pop_transform)());
+/// `matrix` goes on with the perspective row g, h, i (Affine): 9 numbers.
+void setTransformCallbacks(void (*push_transform)(const float matrix[9]), void (*pop_transform)());
 
 /// Blurs what is already painted inside the rectangle (screen coordinates,
 /// rounded corners of `radius`) by a Gaussian of `blur` px (backdrop-filter)
 void setBackdropBlurCallback(void (*backdrop_blur)(float x, float y, float w, float h, float radius, float blur));
-
 struct FilterOp;
+/// The same for a list with other functions too
+void setBackdropFilterCallback(void (*backdrop_filter)(float x, float y, float w, float h, float radius,
+                                                       const std::vector<FilterOp>& ops));
+
 /// `filter`: a filtered box is painted twice inside the rectangle (screen
 /// coordinates) that holds it and what its filter adds around it. Step 0
 /// keeps what is painted there and clears it to black; step 1 reads the

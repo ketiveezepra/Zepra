@@ -44,6 +44,12 @@ public:
     explicit Parser(const SourceCode* source, Goal goal = Goal::Script);
     
     /**
+     * @brief Before parseProgram() of a direct eval's code: what the code
+     * around the call allows, and whether that is strict
+     */
+    void enterDirectEval(const DirectEvalSite& site, bool strict);
+
+    /**
      * @brief Parse a complete program
      */
     std::unique_ptr<Program> parseProgram();
@@ -69,6 +75,7 @@ public:
         uint32_t arity = 0;      // its length, for the placeholder parameters
         bool isAsync = false;    // an arrow's (the others read their own)
         bool usesSuper = false;  // an arrow's or a method's
+        bool arrowNewTarget = false;  // an arrow's (SourceText::arrowNewTarget)
     };
     using SkippableFunctions = std::unordered_map<uint32_t, SkippableFunction>;
     ASTNodePtr parseFunctionAt(FunctionKind kind, const SourceLocation& at, bool strict,
@@ -210,6 +217,8 @@ private:
                                  bool isSetter, const SourceLocation& where);
     void checkLegacyOctal(const Token& token);
     void checkIdentifierReference(const Token& token);  // a name being read
+    // `f() = x`: in sloppy code an error only when it runs (Annex B, web compatibility)
+    bool isCallTarget(const Expression* target) const;
     void checkAssignmentTarget(const Expression* target, const char* operation, bool allowPattern = false);
     void checkPatternElement(const Expression* element, const char* operation);
     void collectBoundNames(const Expression* pattern,
@@ -319,6 +328,7 @@ private:
         bool staticBlock = false;    // `await` is no name in one, nor an operator
         bool noArguments = false;    // in field initializers and static blocks
         bool newTarget = false;
+        bool arrow = false;          // in an arrow function, whose new.target is that of the code around it
         bool superCall = false;      // the constructor of a class with a heritage
         bool returns = false;
         static CodeContext function(bool async, bool generator) {
@@ -334,9 +344,23 @@ private:
         Parser& parser;
         CodeContext context;
         bool* superFlag;
-        explicit ContextGuard(Parser& p) : parser(p), context(p.context_), superFlag(p.superFlag_) {}
-        ~ContextGuard() { parser.context_ = context; parser.superFlag_ = superFlag; }
+        bool callsEval, holdsEval, arrowNewTarget;
+        explicit ContextGuard(Parser& p) : parser(p), context(p.context_), superFlag(p.superFlag_),
+                                           callsEval(p.callsEval_), holdsEval(p.holdsEval_), arrowNewTarget(p.arrowNewTarget_) {
+            parser.callsEval_ = parser.holdsEval_ = parser.arrowNewTarget_ = false;
+        }
+        ~ContextGuard() {
+            parser.arrowNewTarget_ = arrowNewTarget || (parser.context_.arrow && parser.arrowNewTarget_);
+            parser.context_ = context;
+            parser.superFlag_ = superFlag;
+            parser.callsEval_ = callsEval;
+            parser.holdsEval_ = parser.holdsEval_ || holdsEval;
+        }
     };
+    // SourceText::callsEval and holdsEval of the function being read
+    bool callsEval_ = false;
+    bool holdsEval_ = false;
+    bool arrowNewTarget_ = false;
     // An error in what was read as an object literal that goes away when it
     // turns out to be a pattern: `{a = 1}`, two `__proto__`
     struct CoverError {
@@ -356,6 +380,7 @@ private:
     // Set inside a method, constructor or field initializer (arrows keep the
     // enclosing one): parsing `super` marks it. Null where super is a syntax error.
     bool* superFlag_ = nullptr;
+    bool evalSuperSeen_ = false;   // what it points to at the top of a direct eval's code
     // Token offsets where an arrow function was tried and ruled out
     std::unordered_set<uint32_t> notArrowAt_;
 
@@ -371,7 +396,11 @@ private:
         std::unordered_map<std::string, Kind> declared;
         std::vector<std::pair<std::string, IdentifierExpr*>> identRefs;
         std::vector<std::pair<std::string, LiteralExpr*>> literalRefs;
+        std::vector<DirectEvalSite*> evalSites;   // direct evals in the class body, which see its names
     };
+    // The names a direct eval's code sees from the classes around the call
+    std::unordered_map<std::string, std::string> outerPrivateNames_;
+    void rejectPrivateName(const std::string& name);
     std::vector<PrivateScope> privateScopes_;
     static std::string privateKey(uint32_t scopeId, const std::string& name);
     ExprPtr privateNameDeclaration(const Token& token, PrivateScope::Kind kind);
@@ -389,6 +418,9 @@ private:
             text.reparseAt = *reparseAt;
             text.endAt = previousToken_.end;
             text.reparsable = true;
+            text.callsEval = callsEval_;
+            text.holdsEval = holdsEval_;
+            text.arrowNewTarget = arrowNewTarget_;
         }
         return text;
     }

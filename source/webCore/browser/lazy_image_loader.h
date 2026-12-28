@@ -162,6 +162,10 @@ public:
     using TextureDestroyer = std::function<void(uint32_t textureId)>;
     void setTextureDestroyer(TextureDestroyer destroyer) { textureDestroyer_ = std::move(destroyer); }
 
+    /// Rewrites an SVG image once, on the main thread, before it is kept and
+    /// drawn (its text as paths: SvgInline::withTextAsPaths)
+    void setSvgRewriter(std::string (*rewrite)(const std::string& svg)) { svgRewriter_ = rewrite; }
+
     /// The texture to draw now for an image texture (main thread). For an
     /// animated GIF, textureId is its first frame and the result follows the
     /// frame delays, looping; any other texture comes back unchanged.
@@ -185,6 +189,7 @@ public:
     size_t textureBytes() const;
 
 private:
+    std::string (*svgRewriter_)(const std::string& svg) = nullptr;
     // A box waiting for a URL
     struct Waiter {
         LayoutBox* box = nullptr;

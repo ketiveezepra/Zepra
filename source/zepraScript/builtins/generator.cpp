@@ -11,6 +11,7 @@
  */
 
 #include "builtins/generator.hpp"
+#include "builtins/disposable_stack.hpp"
 #include "builtins/builtin_helpers.hpp"
 #include "builtins/list_iterator.hpp"
 #include "runtime/objects/function.hpp"
@@ -153,6 +154,7 @@ Runtime::Object* GeneratorBuiltin::createAsyncIteratorPrototype() {
         [](const Runtime::FunctionCallInfo& info) -> Runtime::Value { return info.thisValue(); }, 0);
     self->setMethod();
     defineHidden(proto, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::AsyncIterator), Runtime::Value::object(self));
+    defineAsyncIteratorDispose(proto);
     return proto;
 }
 

@@ -7,6 +7,8 @@
 
 #include "css_filter.h"
 
+#include "blend_modes.h"
+
 #include "../css/css_computed_style.hpp"
 #include "layout_engine.h"
 
@@ -153,9 +155,16 @@ void boxBlurChannel(std::vector<float>& px, int w, int h, int channel, int radiu
     }
 }
 
+// The radius of the box blurs that make a Gaussian of `sigma` on a w x h
+// layer. One wider than the layer leaves nothing to tell apart.
+int boxRadius(float sigma, int w, int h) {
+    const float most = (float)std::max(w, h);
+    return (int)std::lround((std::sqrt(4.0f * std::min(sigma, most) * std::min(sigma, most) + 1.0f) - 1.0f) / 2.0f);
+}
+
 // A Gaussian as three box blurs each way (their variances add up to sigma^2)
 void gaussianRgba(std::vector<float>& px, int w, int h, float sigma) {
-    int radius = (int)std::lround((std::sqrt(4.0f * sigma * sigma + 1.0f) - 1.0f) / 2.0f);
+    int radius = boxRadius(sigma, w, h);
     if (radius < 1) return;
     std::vector<float> line((size_t)std::max(w, h)), out(line.size());
     for (int channel = 0; channel < 4; channel++) {
@@ -183,7 +192,8 @@ void colorMatrix(std::vector<float>& px, const float m[9], const float add[3]) {
 
 void dropShadow(std::vector<float>& px, int w, int h, const FilterOp& op, float scale) {
     // The layer's alpha, moved by the offset and blurred, in the shadow's colour
-    const int dx = (int)std::lround(op.offsetX * scale), dy = (int)std::lround(op.offsetY * scale);
+    auto moved = [scale](float v) { return (int)std::lround(std::clamp(v * scale, -1e6f, 1e6f)); };
+    const int dx = moved(op.offsetX), dy = moved(op.offsetY);
     std::vector<float> shadow((size_t)w * h * 4, 0.0f);
     for (int y = 0; y < h; y++) {
         const int sy = y - dy;
@@ -196,7 +206,7 @@ void dropShadow(std::vector<float>& px, int w, int h, const FilterOp& op, float 
     }
     const float sigma = op.amount * scale;
     if (sigma >= 0.3f) {
-        int radius = (int)std::lround((std::sqrt(4.0f * sigma * sigma + 1.0f) - 1.0f) / 2.0f);
+        int radius = boxRadius(sigma, w, h);
         if (radius >= 1) {
             std::vector<float> line((size_t)std::max(w, h)), out(line.size());
             for (int pass = 0; pass < 3; pass++) {
@@ -266,7 +276,7 @@ bool parseFilterList(const std::string& value, float fontSize, uint32_t currentC
             op.offsetY = lengths[1];
             if (lengths.size() == 3) {
                 if (lengths[2] < 0) return false;
-                op.amount = lengths[2] / 2.0f;  // the blur radius is twice the deviation
+                op.amount = lengths[2];  // the deviation itself, not a blur radius
             }
         } else {
             if (name == "brightness") op.kind = FilterOp::Kind::Brightness;
@@ -323,7 +333,7 @@ void blurLayer(std::vector<float>& px, int w, int h, float sigma) {
     if (w <= 0 || h <= 0 || sigma < 0.3f || px.size() < (size_t)w * h * 4) return;
     // A wide blur has no detail finer than its deviation: it is done on a
     // smaller copy (each pixel the mean of a factor x factor block)
-    const int factor = sigma >= 8.0f ? std::min(16, (int)(sigma / 4.0f)) : 1;
+    const int factor = sigma >= 8.0f ? (int)std::min(16.0f, sigma / 4.0f) : 1;
     if (factor <= 1) {
         gaussianRgba(px, w, h, sigma);
         return;
@@ -461,12 +471,14 @@ void applyFilters(std::vector<float>& px, int w, int h, const std::vector<Filter
                 }
                 break;
             }
+            case FilterOp::Kind::Blend:
+                break;   // compositeLayerOver
         }
     }
 }
 
 void compositeLayerOver(const std::vector<float>& px, const uint8_t* backdropRgb, size_t pixels,
-                        std::vector<uint8_t>& rgba) {
+                        std::vector<uint8_t>& rgba, uint8_t blendMode) {
     rgba.resize(pixels * 4);
     const size_t have = std::min(pixels, px.size() / 4);
     for (size_t i = 0; i < pixels; i++) {
@@ -478,6 +490,16 @@ void compositeLayerOver(const std::vector<float>& px, const uint8_t* backdropRgb
         }
         const float* p = &px[i * 4];
         const float keep = 1.0f - std::clamp(p[3], 0.0f, 1.0f);
+        if (blendMode != 0 && p[3] > 0.002f) {
+            uint32_t source = 0;
+            for (int c = 0; c < 3; c++)
+                source = source << 8 | (uint32_t)std::lround(std::clamp(p[c] / p[3], 0.0f, 1.0f) * 255.0f);
+            const uint32_t mixed = blendPixel(static_cast<BlendMode>(blendMode),
+                                              (uint32_t)under[0] << 16 | (uint32_t)under[1] << 8 | under[2], source,
+                                              (uint8_t)std::lround(std::clamp(p[3], 0.0f, 1.0f) * 255.0f));
+            o[0] = (mixed >> 16) & 0xFF; o[1] = (mixed >> 8) & 0xFF; o[2] = mixed & 0xFF; o[3] = 255;
+            continue;
+        }
         for (int c = 0; c < 3; c++) {
             const float v = p[c] * 255.0f + (float)under[c] * keep;
             o[c] = (uint8_t)std::lround(std::clamp(v, 0.0f, 255.0f));

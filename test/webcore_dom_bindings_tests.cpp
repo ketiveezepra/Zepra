@@ -394,7 +394,19 @@ TEST(DomBindings, InlineStyle) {
     EXPECT_EQ(page.eval("[s.backgroundColor, s.getPropertyValue('margin-top'), s.color === '', 'opacity' in s].join()"),
               "red,4px,true,true");
     page.eval("s.cssText = 'color: blue'");
-    EXPECT_EQ(page.byId("root")->getAttribute("style"), "color: blue");
+    EXPECT_EQ(page.byId("root")->getAttribute("style"), "color: blue;");
+}
+
+// A refused write is a TypeError in strict code, so what has a setter in
+// browsers needs one here
+TEST(DomBindings, StrictCodeMaySetWhatHasASetter) {
+    Page page("<body></body>");
+    EXPECT_EQ(page.eval("(function(){ 'use strict'; var a = document.createElement('a'); a.href = 'http://a.test/x';"
+                        " a.protocol = 'https'; a.hostname = 'b.test'; window.onpointerdown = null;"
+                        " document.body = document.body; return a.href; })()"),
+              "https://b.test/x");
+    // document.location = url goes to window.location
+    EXPECT_EQ(page.eval("(function(){ 'use strict'; document.location = '#next'; return location.hash; })()"), "#next");
 }
 
 TEST(DomBindings, Selectors) {
@@ -1916,7 +1928,7 @@ TEST(ConstructableStyleSheets, ReplaceInsertAndAdopt) {
         out.push(document.querySelectorAll('style[data-zepra-adopted]').length);
         out.push('replace' in CSSStyleSheet.prototype, s instanceof CSSStyleSheet);
         out.join('|'))JS"),
-              "2|a|4|i { color: green }|2|STYLE|true|p { margin: 0 }|1|0,1|0|true|true");
+              "2|a|4|i { color: green; }|2|STYLE|true|p { margin: 0 }|1|0,1|0|true|true");
     // The style engine reads the root's own copy, which follows the sheet
     const DOMShadowRoot* root = page.byId("host")->shadowRoot();
     ASSERT_NE(root, nullptr);
@@ -2402,6 +2414,27 @@ TEST(Cssom, StyleSheetsAndInsertRule) {
         r.push(root.styleSheets.length, root.styleSheets[0].cssRules[0].selectorText, typeof sheets.item);
         r.join('|'))JS"),
               "2|style|2|.a|4|x.css|0|true|3|true|4|1|.z|function");
+}
+
+// The elements that carry registerProperty() are not the page's sheets
+TEST(Cssom, RegisteredPropertiesAreNoSheet) {
+    Page page("<html><head><style>.a { color: red }</style></head><body></body></html>");
+    EXPECT_EQ(page.eval(R"JS(
+        CSS.registerProperty({ name: '--tone', syntax: '<color>', inherits: false, initialValue: 'red' });
+        document.styleSheets.length)JS"),
+              "1");
+}
+
+// A document without a doctype is in quirks mode: a number alone is in px
+TEST(Cssom, StyleWritesInQuirksMode) {
+    const char* const script = R"JS(
+        var s = document.getElementById('a').style;
+        s.height = '20'; s.setProperty('foo', '1');
+        s.cssText)JS";
+    Page quirks("<html><body><div id=a style='width:100'></div></body></html>");
+    EXPECT_EQ(quirks.eval(script), "width: 100px; height: 20px;");
+    Page standard("<!doctype html><html><body><div id=a style='width:100'></div></body></html>");
+    EXPECT_EQ(standard.eval(script), "");
 }
 
 // =============================================================================

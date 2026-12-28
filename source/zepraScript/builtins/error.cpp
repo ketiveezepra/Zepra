@@ -166,4 +166,23 @@ Function* ErrorBuiltin::createAggregateErrorConstructor(Object* prototype, Funct
     return constructor;
 }
 
+Function* ErrorBuiltin::createSuppressedErrorConstructor(Object* prototype, Function* parent) {
+    // SuppressedError(error, suppressed, message)
+    auto* constructor = Zepra::Runtime::retaining(new Function("SuppressedError", [prototype](const FunctionCallInfo& info) -> Value {
+        Object* target = errorTarget(info.thisValue(), prototype, "SuppressedError");
+        initialiseError(target, info.argument(2), Value::undefined());
+        defineHidden(target, "error", info.argument(0));
+        defineHidden(target, "suppressed", info.argument(1));
+        return Value::object(target);
+    }, 3), prototype);
+
+    defineConstant(constructor, "prototype", Value::object(prototype));
+    defineHidden(prototype, "constructor", Value::object(constructor));
+    prototype->setPrototype(parent->get("prototype").asObject());
+    constructor->setPrototype(parent);
+    defineHidden(prototype, "name", makeString("SuppressedError"));
+    defineHidden(prototype, "message", makeString(""));
+    return constructor;
+}
+
 } // namespace Zepra::Builtins

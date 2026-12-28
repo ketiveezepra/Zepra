@@ -24,6 +24,7 @@ using namespace Zepra::WebCore;
 struct SvgDimensions {
     float width = 300;
     float height = 150;
+    bool ratioOnly = false;  // a viewBox without a width or height: only the ratio counts
 };
 
 inline SvgDimensions getSvgDimensions(const DOMElement* svgElement) {
@@ -54,7 +55,7 @@ inline SvgDimensions getSvgDimensions(const DOMElement* svgElement) {
     } else if (ratio) {
         if (w >= 0) { dim.width = w; dim.height = w * vh / vw; }
         else if (h >= 0) { dim.height = h; dim.width = h * vw / vh; }
-        else { dim.width = vw; dim.height = vh; }
+        else { dim.width = vw; dim.height = vh; dim.ratioOnly = true; }
     } else {
         if (w >= 0) dim.width = w;
         if (h >= 0) dim.height = h;

@@ -246,16 +246,34 @@ enum class Opcode : uint8 {
     OP_SET_PARAMETER,         // u16 slot: as OP_SET_LOCAL, and arguments[slot - 1] takes the value
     // eval(...) written as a call of the name `eval` (13.3.6.1): a direct eval
     // when the callee is %eval%, else an ordinary call
-    OP_DIRECT_EVAL,           // u8 argc, u16 scope: [callee, args...] -> [result]; `scope` is the
-                              // constant describing the variables in scope at the call
+    OP_DIRECT_EVAL,           // u16 scope, u8 argc: [callee, args...] -> [result]; `scope` is the constant
+                              // describing the variables in scope at the call; argc 255: one array of arguments
     OP_NEW_SCOPE_OBJECT,      // [] -> [object without prototype]: holds the vars a direct eval adds to a function
 
     OP_TO_STRING,             // [x] -> [ToString(x)]: a template literal's substitution (toString
                               // before valueOf; a TypeError for a Symbol)
     OP_THROW_CONST_ASSIGN,    // u16 name: throws the TypeError of an assignment to a const
 
+    OP_WITH_RECEIVER,         // [object] -> [this]: of a function found by OP_WITH_HAS; undefined for a
+                              // scope object of OP_NEW_SCOPE_OBJECT, else the with object
+    OP_PROPERTY_KEY,          // [x] -> [ToPropertyKey(x)]: a string, number or symbol
+    OP_DUP2_REFERENCE,        // [base, x] -> [base, key, base, key]: obj[x] that is read, then written: x becomes
+                              // a key once; a TypeError first when base is undefined or null
+    OP_SUPER_ELEMENT,         // u8 keep: [this, base, key] -> [value], or [this, base, key, value] when kept
+    OP_SUPER_UPDATE,          // u8 SuperUpdateFlags: [this, base, key] -> [result]: super[key]++ and the like
+    OP_SET_FUNCTION_NAME,     // [key, fn] -> [key, fn]: an anonymous function takes its computed key as its name
+    OP_SET_STATIC_HOME,       // [class, fn] -> [class, fn]: super in fn means the class's parent
+    OP_THROW_REFERENCE,       // u16 message: throws a ReferenceError
+    OP_DELETE_GLOBAL,         // u16 name: [] -> [bool]: delete of a name that no function around declares
+
     // End marker
     OP_END
+};
+
+/// OP_SUPER_UPDATE flags
+enum SuperUpdateFlags : uint8_t {
+    SUPER_DECREMENT = 1,   // --, else ++
+    SUPER_PREFIX = 2,      // the result is the new value, else the old one
 };
 
 /// OP_DEFINE_MEMBER flags

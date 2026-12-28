@@ -90,7 +90,8 @@ void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, flo
     float width = 0, height = -1;
     const bool control = box.isInput || box.isSelect;
     if (box.isImage) {
-        imageSize(box, cb.width, width, height);
+        // (one with only a ratio fills what the insets leave)
+        imageSize(box, box.naturalRatioOnly && !given(box.cssWidth) ? cb.width - left - right : cb.width, width, height);
         if (given(box.cssHeight) && box.cssHeight.isPercent()) {
             // A percentage height is of the containing block here (§10.5)
             float h = std::max(0.0f, box.cssHeight.resolve(cb.height, box.fontSize, vpW, vpH));
@@ -167,7 +168,7 @@ void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, flo
 }  // namespace
 
 bool isAbsoluteContainer(const LayoutBox& box) {
-    return box.positionType != 0 || !box.transform.empty() || box.absoluteContainer || box.backdropBlur > 0;
+    return box.positionType != 0 || !box.transform.empty() || box.absoluteContainer || box.backdropBlur > 0 || !box.backdropFilter.empty();
 }
 
 void layoutPositioned(LayoutBox& root, float viewportX, float viewportY, float viewportW, float viewportH) {
@@ -191,7 +192,7 @@ void layoutPositioned(LayoutBox& root, float viewportX, float viewportY, float v
             blocks.push_back({e.x + box.borderLeft, e.y + box.borderTop, w, h});
             e.absolute = blocks.size() - 1;
             // Transformed boxes also hold their fixed descendants
-            if (!box.transform.empty() || box.backdropBlur > 0 || box.absoluteContainer) e.fixed = e.absolute;
+            if (!box.transform.empty() || box.backdropBlur > 0 || !box.backdropFilter.empty() || box.absoluteContainer) e.fixed = e.absolute;
         }
         for (LayoutBox& child : box.children) {
             if (child.type == LayoutType::None) continue;

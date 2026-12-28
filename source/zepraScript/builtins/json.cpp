@@ -28,6 +28,7 @@
 #include <cctype>
 #include <stack>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace Zepra::Builtins {
 
@@ -57,6 +58,16 @@ struct JsonToken {
     double numValue = 0.0;
 };
 
+// A JSON Parse Record (ECMA-262 25.5.1): a parsed value with its source text,
+// or with the records of its members. JSON.parse keeps them for a reviver,
+// whose third argument holds the source of an unchanged primitive.
+struct JsonRecord {
+    Runtime::Value value;
+    std::string source;
+    std::vector<JsonRecord> children;                 // the elements or members, as written
+    std::unordered_map<std::string, size_t> members;  // of an object: the place of each name in children
+};
+
 // The JSON grammar of ECMA-404, which JSON.parse must hold to exactly
 // (ECMA-262 25.5.1): anything else is a SyntaxError.
 class JsonLexer {
@@ -66,6 +77,7 @@ public:
     JsonToken nextToken() {
         skipWhitespace();
 
+        tokenStart_ = pos_;
         if (pos_ >= input_.size()) {
             return {JsonTokenType::EndOfInput, ""};
         }
@@ -90,6 +102,9 @@ public:
                 return error("Unexpected token in JSON at position " + std::to_string(pos_));
         }
     }
+
+    // The last token as it is written
+    std::string tokenSource() const { return input_.substr(tokenStart_, pos_ - tokenStart_); }
 
 private:
     static bool isDigit(char c) { return c >= '0' && c <= '9'; }
@@ -230,6 +245,7 @@ private:
 
     std::string input_;
     size_t pos_;
+    size_t tokenStart_ = 0;
 };
 
 class JsonParser {
@@ -238,8 +254,9 @@ public:
         advance();
     }
     
-    Runtime::Value parse() {
-        Runtime::Value result = parseValue();
+    // `record`, when given, receives the parse records
+    Runtime::Value parse(JsonRecord* record = nullptr) {
+        Runtime::Value result = parseValue(record);
         if (current_.type != JsonTokenType::EndOfInput) {
             throw std::runtime_error("Unexpected token after JSON value");
         }
@@ -254,13 +271,22 @@ private:
         }
     }
     
-    Runtime::Value parseValue() {
+    Runtime::Value parseValue(JsonRecord* record) {
         if (Utils::nativeStackLow()) throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
+        if (!record) return parseAnyValue(nullptr);
+        if (current_.type != JsonTokenType::LeftBrace && current_.type != JsonTokenType::LeftBracket) {
+            record->source = lexer_.tokenSource();
+        }
+        record->value = parseAnyValue(record);
+        return record->value;
+    }
+
+    Runtime::Value parseAnyValue(JsonRecord* record) {
         switch (current_.type) {
             case JsonTokenType::LeftBrace:
-                return parseObject();
+                return parseObject(record);
             case JsonTokenType::LeftBracket:
-                return parseArray();
+                return parseArray(record);
             case JsonTokenType::String:
                 return parseString();
             case JsonTokenType::Number:
@@ -279,7 +305,7 @@ private:
         }
     }
     
-    Runtime::Value parseObject() {
+    Runtime::Value parseObject(JsonRecord* record) {
         advance(); // Skip {
         
         // An ordinary object (ES2024 §25.5.1: OrdinaryObjectCreate(%Object.prototype%))
@@ -303,7 +329,12 @@ private:
             }
             advance();
             
-            Runtime::Value value = parseValue();
+            JsonRecord* member = nullptr;
+            if (record) {
+                record->members[key] = record->children.size();   // the last of the same name counts
+                member = &record->children.emplace_back();
+            }
+            Runtime::Value value = parseValue(member);
             obj->set(key, value);
             
             if (current_.type == JsonTokenType::RightBrace) {
@@ -320,7 +351,7 @@ private:
         return Runtime::Value::object(obj);
     }
     
-    Runtime::Value parseArray() {
+    Runtime::Value parseArray(JsonRecord* record) {
         advance(); // Skip [
         
         std::vector<Runtime::Value> elements;
@@ -331,7 +362,7 @@ private:
         }
         
         while (true) {
-            elements.push_back(parseValue());
+            elements.push_back(parseValue(record ? &record->children.emplace_back() : nullptr));
             
             if (current_.type == JsonTokenType::RightBracket) {
                 advance();
@@ -367,11 +398,25 @@ private:
 // JSON.stringify implementation
 // ============================================================================
 
+// The object JSON.rawJSON makes: no prototype, frozen, its text in `rawJSON`
+class RawJsonObject final : public Runtime::Object {
+public:
+    explicit RawJsonObject(const std::string& text) {
+        setNullPrototype();
+        set("rawJSON", makeString(text));
+        lockOwnProperties(true);
+    }
+};
+
 // JSON.stringify per ECMA-262 SerializeJSONProperty: toJSON, the replacer
 // (function or property list), the gap, getters (read through the VM),
 // boxed primitives, shortest round-trip numbers, cycle detection, and
 // lone surrogates written as \uXXXX escapes.
 class JsonStringifier {
+    // The longest string a script can have (as in string.cpp)
+    static constexpr size_t kMaxTextLength = size_t(1) << 29;
+    [[noreturn]] static void throwTooLong() { throw Runtime::JSError("RangeError", "Invalid string length"); }
+
 public:
     JsonStringifier(std::string gap, Runtime::Value replacerFn, std::vector<std::string> propertyList, bool hasList)
         : gap_(std::move(gap)), replacer_(replacerFn), propertyList_(std::move(propertyList)), hasList_(hasList) {}
@@ -433,6 +478,10 @@ private:
             else if (auto* big = dynamic_cast<BigIntWrapper*>(obj)) value = big->primitive();
             else if (auto* b = dynamic_cast<BooleanObject*>(obj)) value = Runtime::Value::boolean(b->valueOf());
             else if (dynamic_cast<Runtime::String*>(obj)) value = makeString(textOf(value));
+            else if (dynamic_cast<RawJsonObject*>(obj)) {
+                out += obj->get("rawJSON").toString();
+                return true;
+            }
         }
         if (value.isBigInt()) throw Runtime::JSError("TypeError", "Do not know how to serialize a BigInt");
         if (value.isNull()) { out += "null"; return true; }
@@ -488,9 +537,13 @@ private:
 
     void serializeArray(const Runtime::Value& value, std::string& out) {
         const size_t length = lengthOf(get(value, "length"));
+        // An element is at least a character and a comma: a sparse array such
+        // as a[4e9] = 1 fails at once and not when the memory is full
+        if (length > kMaxTextLength / 2) throwTooLong();
         Runtime::Object* array = value.asObject();
         out += '[';
         for (size_t i = 0; i < length; ++i) {
+            if (out.size() > kMaxTextLength) throwTooLong();
             if (i) out += ',';
             newline(out);
             const std::string key = std::to_string(i);
@@ -559,58 +612,78 @@ namespace {
 // JSON.parse's reviver walk (InternalizeJSONProperty, 25.5.1.1), children
 // first. The reviver may have replaced any part of the tree with anything, so
 // every step goes through the object's own internal methods.
+// `record` is what the parser read there, null for a value the reviver put in.
+// (The records hold values no root reaches: no collection runs inside a
+// builtin call.)
 Runtime::Value internalize(Runtime::VM* vm, Runtime::Function* reviver, const Runtime::Value& holder,
-                           const std::string& key, int depth) {
+                           const std::string& key, int depth, const JsonRecord* record) {
     if (Utils::nativeStackLow() || depth > 5000) {
         throw Runtime::JSError("RangeError", "Maximum call stack size exceeded");
     }
     Runtime::Value value = vm->getMember(holder, key);
+    if (record && !Runtime::Ops::sameValue(record->value, value)) record = nullptr;   // changed by the reviver
+    const bool isArray = Runtime::Ops::isObject(value) && Runtime::Ops::isArray(value);
+    Runtime::Object* context = Runtime::Ops::newObject();
     if (Runtime::Ops::isObject(value)) {
         Runtime::Object* obj = value.asObject();
-        std::vector<std::string> keys;
-        if (Runtime::Ops::isArray(value)) {
-            const size_t length = JsonStringifier::lengthOf(vm->getMember(value, "length"));
-            for (size_t i = 0; i < length; ++i) keys.push_back(std::to_string(i));
-        } else {
-            // EnumerableOwnProperties(val, key): string keys only
-            for (const std::string& k : Runtime::Ops::ownPropertyKeys(obj)) {
-                if (Runtime::Ops::isSymbolKey(k)) continue;
-                const auto own = Runtime::Ops::getOwnProperty(obj, k);
-                if (own && own->isEnumerable()) keys.push_back(k);
-            }
-        }
-        for (const auto& k : keys) {
-            Runtime::Value element = internalize(vm, reviver, value, k, depth + 1);
+        const auto visit = [&](const std::string& k, const JsonRecord* child) {
+            Runtime::Value element = internalize(vm, reviver, value, k, depth + 1, child);
             // [[Delete]] or CreateDataProperty; a failure of either is not an error
             if (element.isUndefined()) {
                 obj->deleteProperty(k);
             } else {
                 Runtime::Ops::createDataProperty(obj, k, element);
             }
+        };
+        if (isArray) {
+            const size_t length = JsonStringifier::lengthOf(vm->getMember(value, "length"));
+            for (size_t i = 0; i < length; ++i) {
+                visit(std::to_string(i), record && i < record->children.size() ? &record->children[i] : nullptr);
+            }
+        } else {
+            // EnumerableOwnProperties(val, key): string keys only
+            std::vector<std::string> keys;
+            for (const std::string& k : Runtime::Ops::ownPropertyKeys(obj)) {
+                if (Runtime::Ops::isSymbolKey(k)) continue;
+                const auto own = Runtime::Ops::getOwnProperty(obj, k);
+                if (own && own->isEnumerable()) keys.push_back(k);
+            }
+            for (const std::string& k : keys) {
+                const JsonRecord* child = nullptr;
+                if (record) {
+                    const auto member = record->members.find(k);
+                    if (member != record->members.end()) child = &record->children[member->second];
+                }
+                visit(k, child);
+            }
         }
+    } else if (record) {
+        context->set("source", makeString(record->source));
     }
-    return vm->executeCallback(reviver, holder, {makeString(key), value});
+    return vm->executeCallback(reviver, holder, {makeString(key), value, Runtime::Value::object(context)});
 }
 } // namespace
 
 Runtime::Value JSONBuiltin::parse(const Runtime::FunctionCallInfo& info) {
     // 25.5.1 step 1: ToString(text), which throws for a Symbol
     std::string jsonStr = JsonStringifier::textOf(info.argument(0));
+    const Runtime::Value reviver = info.argument(1);
+    const bool revives = reviver.isObject() && reviver.asObject()->isFunction();
+    JsonRecord record;
     Runtime::Value result;
     try {
         JsonParser parser(jsonStr);
-        result = parser.parse();
+        result = parser.parse(revives ? &record : nullptr);
     } catch (const Runtime::JSError&) {
         throw;
     } catch (const std::exception& e) {
         throw Runtime::JSError("SyntaxError", std::string(e.what()));
     }
-    const Runtime::Value reviver = info.argument(1);
     Runtime::VM* vm = Runtime::VM::current();
-    if (vm && reviver.isObject() && reviver.asObject()->isFunction()) {
+    if (vm && revives) {
         Runtime::Object* root = Runtime::Ops::newObject();
         root->set("", result);
-        return internalize(vm, static_cast<Runtime::Function*>(reviver.asObject()), Runtime::Value::object(root), "", 0);
+        return internalize(vm, static_cast<Runtime::Function*>(reviver.asObject()), Runtime::Value::object(root), "", 0, &record);
     }
     return result;
 }
@@ -672,13 +745,39 @@ Runtime::Value JSONBuiltin::stringify(const Runtime::FunctionCallInfo& info) {
     return Runtime::Value::string(Runtime::collectable(new Runtime::String(result)));
 }
 
+namespace {
+
+// JSON.rawJSON(text): a primitive's JSON text, which JSON.stringify writes as it is
+Runtime::Value rawJSON(const Runtime::FunctionCallInfo& info) {
+    const std::string text = JsonStringifier::textOf(info.argument(0));
+    const auto isSpace = [](char c) { return c == '\t' || c == '\n' || c == '\r' || c == ' '; };
+    if (text.empty() || isSpace(text.front()) || isSpace(text.back()) || text.front() == '{' || text.front() == '[') {
+        throw Runtime::JSError("SyntaxError", "Invalid value for JSON.rawJSON");
+    }
+    try {
+        JsonParser(text).parse();
+    } catch (const Runtime::JSError&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw Runtime::JSError("SyntaxError", std::string(e.what()));
+    }
+    return Runtime::Value::object(Runtime::collectable(new RawJsonObject(text)));
+}
+
+Runtime::Value isRawJSON(const Runtime::FunctionCallInfo& info) {
+    const Runtime::Value value = info.argument(0);
+    return Runtime::Value::boolean(value.isObject() && dynamic_cast<RawJsonObject*>(value.asObject()));
+}
+
+} // namespace
+
 Runtime::Object* JSONBuiltin::createJSONObject(Runtime::Context*) {
     Runtime::Object* json = new Runtime::Object();
     
-    json->set("parse", Runtime::Value::object(
-        new Runtime::Function("parse", parse, 2)));
-    json->set("stringify", Runtime::Value::object(
-        new Runtime::Function("stringify", stringify, 3)));
+    defineMethod(json, "parse", parse, 2);
+    defineMethod(json, "stringify", stringify, 3);
+    defineMethod(json, "rawJSON", rawJSON, 1);
+    defineMethod(json, "isRawJSON", isRawJSON, 1);
     defineHiddenReadOnly(json, Runtime::symbolPropertyKey(Runtime::WellKnownSymbols::ToStringTag), makeString("JSON"));
     
     return json;

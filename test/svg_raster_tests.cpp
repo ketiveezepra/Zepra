@@ -315,6 +315,16 @@ TEST(SvgIcons, WhitePaintTakesTheTint) {
     expectColor(img.at(7, 5), 0x27, 0x1C, 0x1C);
 }
 
+// Only a ratio: such an image fills its container
+TEST(SvgSize, OnlyARatio) {
+    EXPECT_TRUE(SvgRaster::hasOnlyRatio("<?xml version='1.0'?><!-- <svg width='1'> --><svg viewBox='0 0 24 24'/>"));
+    EXPECT_TRUE(SvgRaster::hasOnlyRatio("<svg width='100%' viewBox='0 0 24 24'></svg>"));
+    EXPECT_FALSE(SvgRaster::hasOnlyRatio("<svg width='24' viewBox='0 0 24 24'></svg>"));
+    EXPECT_FALSE(SvgRaster::hasOnlyRatio("<svg data-a='>' height='24' viewBox='0 0 24 24'></svg>"));
+    EXPECT_FALSE(SvgRaster::hasOnlyRatio("<svg></svg>"));
+    EXPECT_FALSE(SvgRaster::hasOnlyRatio("not an image"));
+}
+
 TEST(SvgSize, IntrinsicSize) {
     float w = 0, h = 0;
     ASSERT_TRUE(SvgRaster::intrinsicSize("<svg width='120' height='60' viewBox='0 0 20 10'/>", w, h));

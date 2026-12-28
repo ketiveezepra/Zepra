@@ -178,6 +178,9 @@ public:
     /// never match.
     void setMatchPseudoElement(std::string name) { pseudoElement_ = std::move(name); }
     const std::string& matchPseudoElement() const { return pseudoElement_; }
+    /// With "slotted" or "part" as the pseudo-element, the element styled:
+    /// the matching is then given its slot, or its shadow tree's host
+    void setPseudoTarget(DOMElement* element) { pseudoTarget_ = element; }
 
     /// The element :scope matches (querySelector's, matches()'s); null: the root
     void setScopeRoot(DOMElement* root) { scopeRoot_ = root; }
@@ -254,6 +257,7 @@ private:
     bool inHostArgument_ = false;
     bool insideHas_ = false;
     std::string pseudoElement_;
+    DOMElement* pseudoTarget_ = nullptr;
     SelectorIndex index_;                                          // groups that style elements
     std::unordered_map<std::string, SelectorIndex> pseudoIndex_;   // groups ending in each pseudo-element
     std::vector<IndexedRule> indexedRules_;
@@ -376,6 +380,7 @@ private:
         float fontSize = 16.0f;
         CSSColor color;
         bool colorFromScheme = true;
+        float lineHeight = 0;
     };
     EarlyValues early_;
     void noteEarlyValues(CSSComputedStyle& style);
@@ -405,6 +410,7 @@ private:
         std::vector<MatchedRule> rules;     // in cascade order
         float rootFontSize = 0;
         int viewportWidth = 0, viewportHeight = 0;
+        float containerWidth = -1, containerHeight = -1;  // when container units are used
         std::weak_ptr<const CSSComputedStyle> style;
         bool sameKey(const SharedStyleEntry& other) const;
         size_t hash() const;
@@ -416,6 +422,8 @@ private:
     void addSharedStyle(SharedStyleEntry key, size_t hash, const SharedStyle& style);
     /// Fills in what every key has besides its kind, rules and inherited style
     SharedStyleEntry sharedStyleKey(unsigned kind, SharedStyle inherited, std::vector<MatchedRule> rules) const;
+    /// What cqw and cqh mean in the element's style
+    void setContainerSizes(const DOMElement* element);
     /// Custom-property maps by what they were resolved from: a component's
     /// elements declare the same values over the same inherited map, though
     /// their styles differ, and design systems' maps have hundreds of entries
@@ -454,6 +462,7 @@ private:
     /// What rem resolves against: the root element's font size, known once
     /// the root is styled (its own rem lengths use the initial 16px)
     float rootFontSize_ = 16.0f;
+    float rootLineHeight_ = 0;
 
     /// The keyframes each of the element's finished, filling CSS animations
     /// leaves it at (CSS Animations 1 §4.10: animation-fill-mode forwards
@@ -493,7 +502,13 @@ public:
     /// Parse media query
     std::unique_ptr<MediaList> parseMediaQuery(const std::string& query);
 
+    /// Whether a length may be written without its unit ("width: 100"), as a
+    /// document in quirks mode takes it (Quirks Mode Standard §3.2)
+    void setQuirks(bool quirks) { quirks_ = quirks; }
+
 private:
+    bool quirks_ = true;
+    bool descriptors_ = false;   // in @font-face, whose names mean something else ("font-weight: 300 700")
     size_t pos_ = 0;
     std::string input_;
     /// Query lists of the `@media` blocks being parsed, outermost first

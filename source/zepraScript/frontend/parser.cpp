@@ -24,6 +24,15 @@ Parser::Parser(const SourceCode* source, Goal goal)
     currentToken_ = lexer_.nextToken();
 }
 
+void Parser::enterDirectEval(const DirectEvalSite& site, bool strict) {
+    strict_ = strict;
+    context_.newTarget = site.newTarget;
+    context_.superCall = site.superCall;
+    context_.noArguments = site.noArguments;
+    superFlag_ = site.superProperty ? &evalSuperSeen_ : nullptr;
+    outerPrivateNames_ = site.privateNames;
+}
+
 const Parser::SkippableFunction* Parser::skippableAt(uint32_t offset) const {
     if (!skippable_) return nullptr;
     auto it = skippable_->find(offset);
@@ -477,6 +486,11 @@ static bool isOptionalChain(const Expression* expr) {
 static bool isObjectOrArrayLiteral(const Expression* expr) {
     return !expr->parenthesized &&
            (expr->type() == NodeType::ObjectExpression || expr->type() == NodeType::ArrayExpression);
+}
+
+bool Parser::isCallTarget(const Expression* target) const {
+    return !strict_ && target && target->type() == NodeType::CallExpression && !isOptionalChain(target) &&
+           !static_cast<const CallExpr*>(target)->isTaggedTemplate();
 }
 
 // Whether `target` may be assigned to, incremented or bound by a for-in/of
@@ -982,6 +996,9 @@ ExprPtr Parser::privateNameDeclaration(const Token& token, PrivateScope::Kind ki
 
 ExprPtr Parser::privateNameReference(const Token& token) {
     if (privateScopes_.empty()) {
+        if (const auto outer = outerPrivateNames_.find(token.value); outer != outerPrivateNames_.end()) {
+            return std::make_unique<IdentifierExpr>(outer->second, token.start);
+        }
         error(token, "Private field '" + token.value + "' must be declared in an enclosing class");
         throw ParseError("Unexpected private name");
     }
@@ -991,6 +1008,11 @@ ExprPtr Parser::privateNameReference(const Token& token) {
 }
 
 ExprPtr Parser::privateNameInOperand(const Token& token) {
+    if (privateScopes_.empty() && check(TokenType::In)) {
+        if (const auto outer = outerPrivateNames_.find(token.value); outer != outerPrivateNames_.end()) {
+            return std::make_unique<LiteralExpr>(outer->second, token.start);
+        }
+    }
     if (privateScopes_.empty() || !check(TokenType::In)) {
         error(token, "Unexpected private name " + token.value);
         throw ParseError("Unexpected private name");
@@ -998,6 +1020,11 @@ ExprPtr Parser::privateNameInOperand(const Token& token) {
     auto literal = std::make_unique<LiteralExpr>(token.value, token.start);
     privateScopes_.back().literalRefs.emplace_back(token.value, literal.get());
     return literal;
+}
+
+void Parser::rejectPrivateName(const std::string& name) {
+    error("Private field '" + name + "' must be declared in an enclosing class");
+    throw ParseError("Undeclared private name");
 }
 
 // At the end of a class body: binds references to names it declares and
@@ -1009,18 +1036,19 @@ void Parser::resolvePrivateScope() {
     for (auto& [name, ident] : scope.identRefs) {
         if (scope.declared.count(name)) ident->setName(privateKey(scope.id, name));
         else if (outer) outer->identRefs.emplace_back(name, ident);
-        else {
-            error("Private field '" + name + "' must be declared in an enclosing class");
-            throw ParseError("Undeclared private name");
-        }
+        else if (const auto known = outerPrivateNames_.find(name); known != outerPrivateNames_.end()) ident->setName(known->second);
+        else rejectPrivateName(name);
     }
     for (auto& [name, literal] : scope.literalRefs) {
         if (scope.declared.count(name)) literal->setValue(privateKey(scope.id, name));
         else if (outer) outer->literalRefs.emplace_back(name, literal);
-        else {
-            error("Private field '" + name + "' must be declared in an enclosing class");
-            throw ParseError("Undeclared private name");
-        }
+        else if (const auto known = outerPrivateNames_.find(name); known != outerPrivateNames_.end()) literal->setValue(known->second);
+        else rejectPrivateName(name);
+    }
+    for (DirectEvalSite* site : scope.evalSites) {
+        for (const auto& [name, kind] : scope.declared) site->privateNames.emplace(name, privateKey(scope.id, name));
+        if (outer) outer->evalSites.push_back(site);
+        else for (const auto& [name, key] : outerPrivateNames_) site->privateNames.emplace(name, key);
     }
 }
 
@@ -1090,7 +1118,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
     AllowIn allowIn(noIn_);
 
     static std::atomic<uint32_t> nextPrivateScopeId{1};
-    privateScopes_.push_back(PrivateScope{nextPrivateScopeId++, {}, {}, {}});
+    privateScopes_.push_back(PrivateScope{nextPrivateScopeId++, {}, {}, {}, {}});
     struct PrivateScopeExit {  // pops the scope when the class body throws
         std::vector<PrivateScope>& scopes;
         size_t depth;
@@ -1118,16 +1146,14 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
             context_.staticBlock = context_.noArguments = context_.newTarget = true;
             superFlag_ = &usesSuper;
             auto body = parseFunctionBody();
-            if (usesSuper) {
-                error(previousToken_, "'super' in a static block is not supported");
-                throw ParseError("'super' in a static block is not supported");
-            }
+            if (usesSuper) fieldsUseSuper = true;
             auto arrow = std::make_unique<ArrowFunctionExpr>(std::vector<FunctionParam>(),
                                                              std::move(body), false, loc);
             ClassDecl::FieldDef block;
             block.isStatic = true;
             block.isStaticBlock = true;
             block.value = std::make_unique<CallExpr>(std::move(arrow), std::vector<ExprPtr>());
+            block.order = static_cast<uint32_t>(methods.size() + fields.size());
             fields.push_back(std::move(block));
             continue;
         }
@@ -1179,6 +1205,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
             field.key = std::move(key);
             field.computed = computed;
             field.isStatic = isStatic;
+            field.order = static_cast<uint32_t>(methods.size() + fields.size());
             if (match(TokenType::Assign)) {
                 bool usesSuper = false;
                 {
@@ -1187,10 +1214,6 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
                     context_.noArguments = context_.newTarget = true;
                     superFlag_ = &usesSuper;
                     field.value = parseAssignmentExpression();
-                }
-                if (usesSuper && isStatic) {
-                    error(previousToken_, "'super' in a static field initializer is not supported");
-                    throw ParseError("'super' in a static field initializer is not supported");
                 }
                 if (usesSuper) fieldsUseSuper = true;
             }
@@ -1214,6 +1237,7 @@ std::unique_ptr<ClassDecl> Parser::parseClass(bool requireName) {
             constructor = std::move(methodFunc);
         } else {
             ClassDecl::MethodDef method;
+            method.order = static_cast<uint32_t>(methods.size() + fields.size());
             method.name = name;
             method.key = std::move(key);
             method.computed = computed;
@@ -1729,8 +1753,8 @@ StmtPtr Parser::parseForStatement() {
                                                                          : "A for-of head may not be 'async'");
             }
             // The head is assigned to on every iteration, so it has to be
-            // something that can be: `for (f() in o)` is an error
-            checkAssignmentTarget(expr.get(), isIn ? "for-in" : "for-of", true);
+            // something that can be: `for (f() in o)` is an error in strict code
+            if (!isCallTarget(expr.get())) checkAssignmentTarget(expr.get(), isIn ? "for-in" : "for-of", true);
             
             // for-in: `for (k in a = b, obj)` takes an Expression (comma
             // operator allowed; minifiers emit this). for-of: AssignmentExpression.
@@ -2036,6 +2060,7 @@ ExprPtr Parser::tryParseArrowFunction() {
     // References to nodes the attempt made, which die with it
     const size_t savedIdentRefs = privateScopes_.empty() ? 0 : privateScopes_.back().identRefs.size();
     const size_t savedLiteralRefs = privateScopes_.empty() ? 0 : privateScopes_.back().literalRefs.size();
+    const size_t savedEvalSites = privateScopes_.empty() ? 0 : privateScopes_.back().evalSites.size();
 #ifndef NDEBUG
     const size_t savedLastOffset = lastTokenOffset_;
     const int savedNoProgress = noProgressCount_;
@@ -2050,6 +2075,7 @@ ExprPtr Parser::tryParseArrowFunction() {
             auto& scope = privateScopes_.back();
             scope.identRefs.erase(scope.identRefs.begin() + static_cast<std::ptrdiff_t>(savedIdentRefs), scope.identRefs.end());
             scope.literalRefs.erase(scope.literalRefs.begin() + static_cast<std::ptrdiff_t>(savedLiteralRefs), scope.literalRefs.end());
+            scope.evalSites.resize(savedEvalSites);
         }
 #ifndef NDEBUG
         lastTokenOffset_ = savedLastOffset;
@@ -2066,6 +2092,7 @@ ExprPtr Parser::tryParseArrowFunction() {
                                                          std::make_unique<BlockStmt>(std::vector<StmtPtr>()),
                                                          skip->isAsync, loc);
         if (skip->usesSuper && superFlag_) *superFlag_ = true;
+        if (skip->arrowNewTarget) arrowNewTarget_ = true;
         arrow->setUsesSuper(skip->usesSuper);
         arrow->setSourceText(textFrom(startOffset, &loc));
         arrow->setSkipped();
@@ -2082,6 +2109,7 @@ ExprPtr Parser::tryParseArrowFunction() {
     // `await` as a name either
     ContextGuard contextGuard(*this);
     context_.parameters = true;
+    context_.arrow = true;
     if (isAsync) context_.async = true;
 
     std::vector<FunctionParam> params;
@@ -2166,7 +2194,10 @@ ExprPtr Parser::parseAssignmentElement() {
                TokenType::AndAssign, TokenType::OrAssign,
                TokenType::QuestionQuestionAssign})) {
         TokenType op = previousToken_.type;
-        checkAssignmentTarget(left.get(), "assignment", op == TokenType::Assign);
+        if (!isCallTarget(left.get()) || op == TokenType::AndAssign || op == TokenType::OrAssign ||
+            op == TokenType::QuestionQuestionAssign) {
+            checkAssignmentTarget(left.get(), "assignment", op == TokenType::Assign);
+        }
         if (coverError_.message && !(op == TokenType::Assign && left && isObjectOrArrayLiteral(left.get()))) {
             earlyError(coverError_.where, coverError_.message);
         }
@@ -2459,7 +2490,7 @@ ExprPtr Parser::parseUpdateExpression() {
     if (match({TokenType::PlusPlus, TokenType::MinusMinus})) {
         TokenType op = previousToken_.type;
         ExprPtr argument = parseLeftHandSideExpression();
-        checkAssignmentTarget(argument.get(), op == TokenType::PlusPlus ? "increment" : "decrement");
+        if (!isCallTarget(argument.get())) checkAssignmentTarget(argument.get(), op == TokenType::PlusPlus ? "increment" : "decrement");
         return std::make_unique<UpdateExpr>(op, std::move(argument), true);
     }
     
@@ -2469,7 +2500,7 @@ ExprPtr Parser::parseUpdateExpression() {
     if ((check(TokenType::PlusPlus) || check(TokenType::MinusMinus)) && !newlineBeforeCurrent()) {
         advance();
         TokenType op = previousToken_.type;
-        checkAssignmentTarget(expr.get(), op == TokenType::PlusPlus ? "increment" : "decrement");
+        if (!isCallTarget(expr.get())) checkAssignmentTarget(expr.get(), op == TokenType::PlusPlus ? "increment" : "decrement");
         return std::make_unique<UpdateExpr>(op, std::move(expr), false);
     }
     
@@ -2577,9 +2608,27 @@ void Parser::markRunsSoon(Expression* expr) {
 
 ExprPtr Parser::parseCallExpression(ExprPtr callee) {
     markRunsSoon(callee.get());
+    // eval(...) by that name: a direct eval, if it turns out to be the original
+    // when it runs (ECMA-262 13.3.6.1 step 6)
+    const bool directEval = callee && callee->type() == NodeType::Identifier && !callee->parenthesized &&
+                            static_cast<const IdentifierExpr*>(callee.get())->name() == "eval";
     std::vector<ExprPtr> args = parseArguments();
     consume(TokenType::RightParen, "Expected ')' after arguments");
-    return std::make_unique<CallExpr>(std::move(callee), std::move(args));
+    auto call = std::make_unique<CallExpr>(std::move(callee), std::move(args));
+    if (directEval) {
+        auto site = std::make_unique<DirectEvalSite>();
+        site->newTarget = context_.newTarget;
+        site->superProperty = superFlag_ != nullptr;
+        site->superCall = superFlag_ && context_.superCall;
+        site->noArguments = context_.noArguments;
+        if (!privateScopes_.empty()) privateScopes_.back().evalSites.push_back(site.get());
+        else site->privateNames = outerPrivateNames_;
+        if (superFlag_) *superFlag_ = true;   // the code may use it
+        if (context_.newTarget) arrowNewTarget_ = true;   // eval code reads it as an arrow does
+        callsEval_ = holdsEval_ = true;
+        call->setDirectEval(std::move(site));
+    }
+    return call;
 }
 
 std::vector<ExprPtr> Parser::parseArguments() {
@@ -2651,7 +2700,8 @@ ExprPtr Parser::parseNewExpression() {
             error(name, "Unexpected token after new.");
             throw ParseError("Expected new.target");
         }
-        if (!context_.newTarget && goal_ != Goal::Eval) earlyError(loc, "'new.target' is only valid in functions and class initializers");
+        if (!context_.newTarget) earlyError(loc, "'new.target' is only valid in functions and class initializers");
+        if (context_.arrow) arrowNewTarget_ = true;
         return std::make_unique<IdentifierExpr>("new.target", loc);
     }
     if (check(TokenType::Import) && peek().type != TokenType::Dot) {
@@ -3012,7 +3062,8 @@ void Parser::parseTemplateParts(std::vector<std::string>& cooked, std::vector<Ex
         exprParser.strict_ = strict_;
         // `${this.#x}` inside a class: the sub-parser collects its private
         // name references, which the enclosing class body resolves
-        if (!privateScopes_.empty()) exprParser.privateScopes_.push_back(PrivateScope{privateScopes_.back().id, {}, {}, {}});
+        if (!privateScopes_.empty()) exprParser.privateScopes_.push_back(PrivateScope{privateScopes_.back().id, {}, {}, {}, {}});
+        else exprParser.outerPrivateNames_ = outerPrivateNames_;
         ExprPtr expr;
         try {
             expr = exprParser.parseExpression();
@@ -3030,7 +3081,11 @@ void Parser::parseTemplateParts(std::vector<std::string>& cooked, std::vector<Ex
             PrivateScope& collected = exprParser.privateScopes_.front();
             for (auto& ref : collected.identRefs) privateScopes_.back().identRefs.push_back(ref);
             for (auto& ref : collected.literalRefs) privateScopes_.back().literalRefs.push_back(ref);
+            for (auto* site : collected.evalSites) privateScopes_.back().evalSites.push_back(site);
         }
+        callsEval_ = callsEval_ || exprParser.callsEval_;
+        holdsEval_ = holdsEval_ || exprParser.holdsEval_;
+        arrowNewTarget_ = arrowNewTarget_ || exprParser.arrowNewTarget_;
         expressions.push_back(std::move(expr));
     }
 }

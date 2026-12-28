@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace Zepra::WebCore {
@@ -535,6 +536,68 @@ bool outlineOf(const DOMElement* element, const CSSComputedStyle* style, const B
         return true;
     }
     return false;
+}
+
+std::string clipPathOutline(const DOMElement* clipPath, const StyleLookup& styles) {
+    if (!clipPath) return std::string();
+    const bool fractions = lowered(attributeOf(clipPath, "clipPathUnits")) == "objectboundingbox";
+    const Box viewport = fractions ? Box{0, 0, 1, 1} : Box{0, 0, 300, 150};
+    std::vector<Segment> all;
+    bool evenOdd = false;
+    size_t shapes = 0;
+    auto map = [](const Affine& m, Point p) { return Point{m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f}; };
+    const Affine outer = ownTransform(clipPath, styles, viewport);
+    constexpr size_t kMaxSegments = 20000;
+    for (const auto& node : clipPath->childNodes()) {
+        const DOMElement* child = elementOf(node.get());
+        if (!child || all.size() > kMaxSegments) continue;
+        Affine matrix = outer * ownTransform(child, styles, viewport);
+        const DOMElement* shape = child;
+        if (lowered(child->tagName()) == "use") {
+            shape = referencedBy(child);
+            if (!shape) continue;
+            const Reader read{child, styles ? styles(child) : nullptr, viewport};
+            matrix = matrix * Affine::translation(static_cast<float>(read.length("x", 'x', 0)), static_cast<float>(read.length("y", 'y', 0))) *
+                     ownTransform(shape, styles, viewport);
+        }
+        std::vector<Segment> outline;
+        if (!outlineOf(shape, styles ? styles(shape) : nullptr, viewport, outline) || outline.empty()) continue;
+        // Shapes are united: all go round the same way, or two that overlap
+        // would cancel out
+        double area = 0;
+        for (Segment& s : outline) {
+            for (Point* p : {&s.from, &s.control1, &s.control2, &s.to}) *p = map(matrix, *p);
+            area += s.from.x * s.to.y - s.to.x * s.from.y;
+        }
+        if (area < 0) {
+            std::reverse(outline.begin(), outline.end());
+            for (Segment& s : outline) {
+                std::swap(s.from, s.to);
+                std::swap(s.control1, s.control2);
+            }
+        }
+        evenOdd = lowered(attributeOf(shape, "clip-rule")) == "evenodd" || lowered(attributeOf(child, "clip-rule")) == "evenodd";
+        shapes++;
+        all.insert(all.end(), outline.begin(), outline.end());
+    }
+    std::string d;
+    char text[160];
+    Point last;
+    for (size_t i = 0; i < all.size(); i++) {
+        const Segment& s = all[i];
+        if (i == 0 || s.from.x != last.x || s.from.y != last.y) {
+            std::snprintf(text, sizeof text, "M%.6g %.6g", s.from.x, s.from.y);
+            d += text;
+        }
+        if (s.line) std::snprintf(text, sizeof text, "L%.6g %.6g", s.to.x, s.to.y);
+        else std::snprintf(text, sizeof text, "C%.6g %.6g %.6g %.6g %.6g %.6g", s.control1.x, s.control1.y, s.control2.x,
+                           s.control2.y, s.to.x, s.to.y);
+        d += text;
+        last = s.to;
+    }
+    // (nothing in it: nothing of the box shows)
+    if (d.empty()) d = "M0 0L0 0";
+    return std::string(fractions ? "box-path(" : "path(") + (evenOdd && shapes == 1 ? "evenodd, \"" : "\"") + d + "\")";
 }
 
 double totalLength(const std::vector<Segment>& outline) {

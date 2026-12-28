@@ -168,6 +168,15 @@ const char* opcodeName(Opcode op) {
         case Opcode::OP_NEW_SCOPE_OBJECT: return "NEW_SCOPE_OBJECT";
         case Opcode::OP_TO_STRING: return "TO_STRING";
         case Opcode::OP_THROW_CONST_ASSIGN: return "THROW_CONST_ASSIGN";
+        case Opcode::OP_WITH_RECEIVER: return "WITH_RECEIVER";
+        case Opcode::OP_PROPERTY_KEY: return "PROPERTY_KEY";
+        case Opcode::OP_DUP2_REFERENCE: return "DUP2_REFERENCE";
+        case Opcode::OP_SUPER_ELEMENT: return "SUPER_ELEMENT";
+        case Opcode::OP_SUPER_UPDATE: return "SUPER_UPDATE";
+        case Opcode::OP_SET_FUNCTION_NAME: return "SET_FUNCTION_NAME";
+        case Opcode::OP_SET_STATIC_HOME: return "SET_STATIC_HOME";
+        case Opcode::OP_THROW_REFERENCE: return "THROW_REFERENCE";
+        case Opcode::OP_DELETE_GLOBAL: return "DELETE_GLOBAL";
         case Opcode::OP_END: return "END";
         default: return "UNKNOWN";
     }
@@ -187,6 +196,8 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_DEFINE_MEMBER:
         case Opcode::OP_GET_SUPER_BASE:
         case Opcode::OP_CHECK_THIS:
+        case Opcode::OP_SUPER_ELEMENT:
+        case Opcode::OP_SUPER_UPDATE:
             return 1;
         // 2-byte operand: constant-pool index, local/upvalue slot or count
         case Opcode::OP_CONSTANT_LONG:
@@ -231,6 +242,8 @@ int opcodeOperandCount(Opcode op) {
         case Opcode::OP_THROW_UNINITIALIZED:
         case Opcode::OP_SET_PARAMETER:
         case Opcode::OP_THROW_CONST_ASSIGN:
+        case Opcode::OP_THROW_REFERENCE:
+        case Opcode::OP_DELETE_GLOBAL:
             return 2;
         // 4-byte jump offset
         case Opcode::OP_JUMP:
@@ -248,7 +261,7 @@ int opcodeOperandCount(Opcode op) {
             return 4;
         // Method name index (2 bytes) + argument count (1 byte)
         case Opcode::OP_CALL_METHOD:
-        // Argument count (1 byte) + scope constant index (2 bytes)
+        // Scope constant index (2 bytes) + argument count (1 byte)
         case Opcode::OP_DIRECT_EVAL:
             return 3;
         // Function index (2 bytes) + upvalue count (2 bytes), then three bytes
@@ -265,6 +278,7 @@ int opcodeStackEffect(Opcode op) {
     // depend on their operands and report 0 here.
     switch (op) {
         case Opcode::OP_DUP2:
+        case Opcode::OP_DUP2_REFERENCE:
             return 2;
         case Opcode::OP_CONSTANT:
         case Opcode::OP_CONSTANT_LONG:
@@ -295,6 +309,7 @@ int opcodeStackEffect(Opcode op) {
         case Opcode::OP_ASYNC_DELEGATE_RESULT:
         case Opcode::OP_INITIAL_YIELD:
         case Opcode::OP_WITH_HAS:
+        case Opcode::OP_DELETE_GLOBAL:
             return 1;
         case Opcode::OP_POP:
         case Opcode::OP_DEFINE_GLOBAL:

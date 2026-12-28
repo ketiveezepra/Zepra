@@ -182,10 +182,11 @@ public:
      * property) or `accessor` (a getter/setter pair; `value` untouched).
      */
     /// A proxy on the chain answers for everything above it: the walk stops
-    /// there, returns false and reports it in `proxy`.
+    /// there, returns false and reports it in `proxy`. `readOnly` is set for a
+    /// data property that is not writable.
     bool lookupProperty(const std::string& key, Value& value,
                         const PropertyDescriptor*& accessor,
-                        Object** proxy = nullptr) const;
+                        Object** proxy = nullptr, bool* readOnly = nullptr) const;
 
     bool isAnyProxy() const { return objectType_ == ObjectType::Proxy || callableProxy_; }
     /// True once any object got a proxy as its prototype (index writes, which
@@ -226,7 +227,8 @@ public:
     /// anything else. (vm.cpp)
     void storeLazyPrototype() const;
     /// Likewise a function's own `length` and `name`: they are answered from
-    /// its code until something describes, changes or deletes them. (vm.cpp)
+    /// its code until something describes, changes or deletes them. For an
+    /// arguments object, its own Symbol.iterator (describeOwnProperty). (vm.cpp)
     void storeLazyNameAndLength() const;
     /// An `arguments` object, which is an array but does not say so
     void markArguments() { arguments_ = true; }
@@ -274,6 +276,10 @@ public:
         nullPrototype_ = true;
     }
     bool hasNullPrototype() const { return nullPrototype_; }
+    /// Holds the vars a direct eval added to a function: no object a script
+    /// can reach, so a function called from it by name has no receiver
+    void markVarScope() { varScope_ = true; }
+    bool isVarScope() const { return varScope_; }
 
     // Type checking
     bool isArray() const { return objectType_ == ObjectType::Array; }
@@ -332,6 +338,7 @@ protected:
     bool lengthReadOnly_ : 1 = false;   // An array's length
     bool arguments_ : 1 = false;        // See markArguments()
     bool nullPrototype_ : 1 = false;    // See setNullPrototype()
+    bool varScope_ : 1 = false;         // See markVarScope()
     mutable bool nameAndLengthStored_ : 1 = false;  // See storeLazyNameAndLength()
 };
 
@@ -487,7 +494,7 @@ public:
         }
     }
     
-    size_t length() const override { return elements_.size(); }
+    size_t length() const override { return std::max(elements_.size(), sparseLength_); }
     void setLength(size_t len) override;
     
     // Direct element access
@@ -571,6 +578,13 @@ private:
     };
 
     std::unique_ptr<HoleMarks> holes_;  // few arrays have any
+    /// The length of an array whose last elements, or its empty end, are too
+    /// far out for the element storage (a[5e6] = 1, a.length = 4e9), else 0.
+    /// It goes back to 0 once the storage reaches it, before that can shrink.
+    /// Its elements past the storage are kept by name, so while it is set,
+    /// hasKeyedIndices() is true and elements() is not the whole array.
+    size_t sparseLength_ = 0;
+    friend class Object;
 
 public:
     // A mapped arguments object (ECMA-262 10.4.4): while the call that made it

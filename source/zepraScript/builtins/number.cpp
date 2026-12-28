@@ -129,6 +129,7 @@ Function* NumberBuiltin::createParseInt() {
     return new Function("parseInt", [](const FunctionCallInfo& info) -> Value {
         const std::string text = info.argument(0).toString();
         double radix = info.argument(1).isUndefined() ? 0 : std::fmod(integerOrInfinity(info.argument(1)), 4294967296.0);
+        if (std::isnan(radix)) radix = 0;   // ToInt32 of an infinity
         if (radix < -2147483648.0) radix += 4294967296.0;
         if (radix > 2147483647.0) radix -= 4294967296.0;
         return Value::number(NC::parseInt(text, static_cast<int>(radix)));

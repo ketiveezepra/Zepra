@@ -87,6 +87,7 @@ struct CalcParser {
     float fontSize;
     size_t pos = 0;
     bool ok = true;
+    int depth = 0;
 
     void skip() {
         while (pos < s.size() && std::isspace((unsigned char)s[pos])) pos++;
@@ -97,15 +98,18 @@ struct CalcParser {
         CalcValue v;
         if (pos >= s.size()) { ok = false; return v; }
         if (s[pos] == '(') {
+            // (a page may nest them until the stack runs out)
+            if (++depth > 32) { ok = false; return v; }
             pos++;
             v = sum();
+            depth--;
             skip();
             if (pos < s.size() && s[pos] == ')') pos++;
             else ok = false;
             return v;
         }
         if (s.compare(pos, 5, "calc(") == 0) {
-            pos += 4;
+            pos += 4;   // (at the bracket)
             return primary();
         }
         float n = 0;
@@ -222,17 +226,53 @@ Affine Affine::rotation(float radians) {
 }
 
 bool Affine::isIdentity() const {
-    return a == 1 && b == 0 && c == 0 && d == 1 && e == 0 && f == 0;
+    return a == 1 && b == 0 && c == 0 && d == 1 && e == 0 && f == 0 && !isProjective();
 }
 
-bool Affine::isTranslation() const { return a == 1 && b == 0 && c == 0 && d == 1; }
+bool Affine::isTranslation() const { return a == 1 && b == 0 && c == 0 && d == 1 && !isProjective(); }
 
 Affine Affine::operator*(const Affine& m) const {
-    return {a * m.a + c * m.b, b * m.a + d * m.b, a * m.c + c * m.d, b * m.c + d * m.d,
-            a * m.e + c * m.f + e, b * m.e + d * m.f + f};
+    if (!isProjective() && !m.isProjective())
+        return {a * m.a + c * m.b, b * m.a + d * m.b, a * m.c + c * m.d, b * m.c + d * m.d,
+                a * m.e + c * m.f + e, b * m.e + d * m.f + f};
+    auto cell = [](double p, double q, double r, float x, float y, float w) {
+        return static_cast<float>(p * x + q * y + r * w);
+    };
+    return {cell(a, c, e, m.a, m.b, m.g), cell(b, d, f, m.a, m.b, m.g),
+            cell(a, c, e, m.c, m.d, m.h), cell(b, d, f, m.c, m.d, m.h),
+            cell(a, c, e, m.e, m.f, m.i), cell(b, d, f, m.e, m.f, m.i),
+            cell(g, h, i, m.a, m.b, m.g), cell(g, h, i, m.c, m.d, m.h), cell(g, h, i, m.e, m.f, m.i)};
+}
+
+float Affine::scaleAt(float x, float y) const {
+    if (!isProjective()) return std::sqrt(std::fabs(a * d - b * c));
+    const double w = std::max(1e-5, (double)g * x + (double)h * y + i);
+    const double det = (double)a * ((double)d * i - (double)f * h) - (double)c * ((double)b * i - (double)f * g) +
+                       (double)e * ((double)b * h - (double)d * g);
+    return static_cast<float>(std::sqrt(std::fabs(det) / (w * w * w)));
 }
 
 bool Affine::invert(Affine& out) const {
+    if (isProjective()) {
+        const double A = (double)d * i - (double)f * h, B = (double)f * g - (double)b * i,
+                     C = (double)b * h - (double)d * g;
+        const double det = a * A + c * B + e * C;
+        if (!(std::fabs(det) > 1e-9)) return false;
+        auto cell = [det](double v) { return static_cast<float>(v / det); };
+        const Affine m = *this;
+        out.a = cell(A);
+        out.b = cell(B);
+        out.g = cell(C);
+        out.c = cell((double)m.e * m.h - (double)m.c * m.i);
+        out.d = cell((double)m.a * m.i - (double)m.e * m.g);
+        out.h = cell((double)m.c * m.g - (double)m.a * m.h);
+        out.e = cell((double)m.c * m.f - (double)m.e * m.d);
+        out.f = cell((double)m.e * m.b - (double)m.a * m.f);
+        out.i = cell((double)m.a * m.d - (double)m.b * m.c);
+        return true;
+    }
+    out.g = out.h = 0;
+    out.i = 1;
     float det = a * d - b * c;
     if (std::fabs(det) < 1e-9f) return false;
     out.a = d / det;
@@ -246,11 +286,51 @@ bool Affine::invert(Affine& out) const {
 
 void Affine::map(float& x, float& y) const {
     float nx = a * x + c * y + e, ny = b * x + d * y + f;
+    if (isProjective()) {
+        const float w = std::max(1e-5f, g * x + h * y + i);
+        nx /= w;
+        ny /= w;
+    }
     x = nx;
     y = ny;
 }
 
 void Affine::mapRect(float& x, float& y, float& w, float& h) const {
+    if (isProjective()) {
+        // The part in front of the viewer: the corners there, and where the
+        // sides pass the plane w = kNear
+        constexpr double kNear = 1e-3;
+        const double px[4] = {x, x + w, x + w, x}, py[4] = {y, y, y + h, y + h};
+        double X[4], Y[4], W[4];
+        for (int k = 0; k < 4; k++) {
+            X[k] = a * px[k] + c * py[k] + e;
+            Y[k] = b * px[k] + d * py[k] + f;
+            W[k] = g * px[k] + this->h * py[k] + i;
+        }
+        double x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        bool any = false;
+        auto add = [&](double hx, double hy, double hw) {
+            const double sx = std::clamp(hx / hw, -1e6, 1e6), sy = std::clamp(hy / hw, -1e6, 1e6);
+            x0 = any ? std::min(x0, sx) : sx;
+            y0 = any ? std::min(y0, sy) : sy;
+            x1 = any ? std::max(x1, sx) : sx;
+            y1 = any ? std::max(y1, sy) : sy;
+            any = true;
+        };
+        for (int k = 0; k < 4; k++) {
+            const int n = (k + 1) % 4;
+            if (W[k] >= kNear) add(X[k], Y[k], W[k]);
+            if ((W[k] >= kNear) != (W[n] >= kNear)) {
+                const double t = (kNear - W[k]) / (W[n] - W[k]);
+                add(X[k] + t * (X[n] - X[k]), Y[k] + t * (Y[n] - Y[k]), kNear);
+            }
+        }
+        x = static_cast<float>(x0);
+        y = static_cast<float>(y0);
+        w = static_cast<float>(x1 - x0);
+        h = static_cast<float>(y1 - y0);
+        return;
+    }
     float xs[4] = {x, x + w, x, x + w}, ys[4] = {y, y, y + h, y + h};
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     for (int i = 0; i < 4; i++) {
@@ -298,24 +378,25 @@ bool Matrix4::is2D() const {
            zero(m[11]) && zero(m[14]) && zero(m[15] - 1);
 }
 
-Affine Matrix4::flatten(float px, float py) const {
-    if (m[3] == 0 && m[7] == 0 && m[15] == 1)   // no perspective: the same everywhere
-        return {(float)m[0], (float)m[1], (float)m[4], (float)m[5], (float)m[12], (float)m[13]};
-    const double x = px, y = py;
-    const double w = m[3] * x + m[7] * y + m[15];
-    // At or behind the viewer: nothing of it shows
-    if (!(w > 1e-6)) return {0, 0, 0, 0, 0, 0};
-    const double X = (m[0] * x + m[4] * y + m[12]) / w, Y = (m[1] * x + m[5] * y + m[13]) / w;
-    const double a = (m[0] - X * m[3]) / w, b = (m[1] - Y * m[3]) / w;
-    const double c = (m[4] - X * m[7]) / w, d = (m[5] - Y * m[7]) / w;
-    return {(float)a, (float)b, (float)c, (float)d, (float)(X - a * x - c * y), (float)(Y - b * x - d * y)};
+Affine Matrix4::flatten() const {
+    // (scaled so that w is 1 at the origin, where that is in front of the viewer)
+    const double s = m[15] > 1e-6 ? 1 / m[15] : 1;
+    return {(float)(m[0] * s), (float)(m[1] * s), (float)(m[4] * s), (float)(m[5] * s), (float)(m[12] * s),
+            (float)(m[13] * s), (float)(m[3] * s), (float)(m[7] * s), (float)(m[15] * s)};
 }
 
 bool Matrix4::showsBack() const {
-    // The sign of the z of the plane's normal: (inverse of M)[2][2] < 0
-    const double plane = m[0] * m[5] - m[1] * m[4];
-    const double det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) +
-                       m[8] * (m[1] * m[6] - m[2] * m[5]);
+    // The sign of the z of the plane's normal: (inverse of M)[2][2] < 0.
+    // det3 is of the rows r0, r1, r2 of three columns.
+    auto det3 = [this](int c0, int c1, int c2, int r0, int r1, int r2) {
+        auto at = [this](int column, int row) { return m[column * 4 + row]; };
+        return at(c0, r0) * (at(c1, r1) * at(c2, r2) - at(c1, r2) * at(c2, r1)) -
+               at(c1, r0) * (at(c0, r1) * at(c2, r2) - at(c0, r2) * at(c2, r1)) +
+               at(c2, r0) * (at(c0, r1) * at(c1, r2) - at(c0, r2) * at(c1, r1));
+    };
+    const double plane = det3(0, 1, 3, 0, 1, 3);
+    const double det = m[3] * -det3(1, 2, 3, 0, 1, 2) + m[7] * det3(0, 2, 3, 0, 1, 2) -
+                       m[11] * det3(0, 1, 3, 0, 1, 2) + m[15] * det3(0, 1, 2, 0, 1, 2);
     return plane * det < -1e-12;
 }
 
@@ -503,7 +584,11 @@ std::string individualTransformFunctions(const std::string& translate, const std
         }
         out += ')';
     };
-    if (!none(translate)) add("translate", splitTop(translate, true), 2);
+    // (a third part is the depth)
+    auto addTriple = [&](const char* flat, const char* deep, const std::vector<std::string>& parts) {
+        add(parts.size() == 3 ? deep : flat, parts, 3);
+    };
+    if (!none(translate)) addTriple("translate", "translate3d", splitTop(translate, true));
     if (!none(rotate)) {
         // "45deg", "z 45deg" or "0 0 1 45deg": the angle is the last part
         std::vector<std::string> parts = splitTop(rotate, true);
@@ -513,7 +598,7 @@ std::string individualTransformFunctions(const std::string& translate, const std
         else if (axis == "y") add("rotateY", {parts.back()}, 1);
         else add("rotate", {parts.back()}, 1);
     }
-    if (!none(scale)) add("scale", splitTop(scale, true), 2);
+    if (!none(scale)) addTriple("scale", "scale3d", splitTop(scale, true));
     return out;
 }
 
@@ -564,30 +649,175 @@ void parseTransformOrigin(const std::string& css, float width, float height, flo
     }
 }
 
-bool boxTransform(const LayoutBox& box, float x, float y, Affine& out) {
+namespace {
+
+// The box's own transform about its origin, both in the coordinates (x, y)
+// is given in; false when it has none
+bool ownMatrix(const LayoutBox& box, float x, float y, Matrix4& matrix) {
     if (box.transform.empty()) return false;
-    Matrix4 matrix;
     if (!parseTransformList(box.transform, box.width, box.height, box.fontSize, matrix)) return false;
     float ox = 0, oy = 0;
     parseTransformOrigin(box.transformOrigin, box.width, box.height, box.fontSize, ox, oy);
     // A part of the origin past the box is its depth
-    const std::vector<std::string> origin = splitTop(lowered(box.transformOrigin), true);
-    TransformLength depth;
-    if (origin.size() == 3 && parseTransformLength(origin[2], box.fontSize, depth) && depth.px != 0)
-        matrix = translation3d(0, 0, depth.px) * matrix * translation3d(0, 0, -depth.px);
-    // Under perspective(), as it looks at the box's centre
-    const Affine m = matrix.flatten(box.width / 2 - ox, box.height / 2 - oy);
-    if (m.isIdentity()) return false;
-    out = Affine::translation(x + ox, y + oy) * m * Affine::translation(-(x + ox), -(y + oy));
+    float oz = 0;
+    if (!box.transformOrigin.empty()) {
+        const std::vector<std::string> origin = splitTop(lowered(box.transformOrigin), true);
+        TransformLength depth;
+        if (origin.size() == 3 && parseTransformLength(origin[2], box.fontSize, depth)) oz = depth.px;
+    }
+    // (an identity stays one: no rounding of the origin)
+    static const Matrix4 kIdentity;
+    if (std::equal(matrix.m, matrix.m + 16, kIdentity.m)) return true;
+    matrix = translation3d((double)x + ox, (double)y + oy, oz) * matrix *
+             translation3d(-((double)x + ox), -((double)y + oy), -oz);
     return true;
+}
+
+}  // namespace
+
+bool boxTransform(const LayoutBox& box, float x, float y, Affine& out) {
+    Matrix4 matrix;
+    if (!ownMatrix(box, x, y, matrix)) return false;
+    const Affine m = matrix.flatten();
+    if (m.isIdentity()) return false;
+    out = m;
+    return true;
+}
+
+bool boxMatrix(const LayoutBox& box, float x, float y, const LayoutBox* parent, float parentX, float parentY,
+               Matrix4& out) {
+    out = Matrix4();
+    const bool own = ownMatrix(box, x, y, out);
+    if (!own) out = Matrix4();
+    if (!parent || !(parent->perspective > 0)) return own;
+    // Seen from `perspective` px in front of the parent's perspective-origin
+    // (CSS Transforms 2 §4.2)
+    float ox = 0, oy = 0;
+    parseTransformOrigin(parent->perspectiveOrigin, parent->width, parent->height, parent->fontSize, ox, oy);
+    Matrix4 view;
+    view.m[11] = -1.0 / std::max(1.0f, parent->perspective);
+    out = translation3d((double)parentX + ox, (double)parentY + oy, 0) * view *
+          translation3d(-((double)parentX + ox), -((double)parentY + oy), 0) * out;
+    return true;
+}
+
+ProjectedBox projectBox(const Matrix4& matrix, float x, float y, float width, float height) {
+    ProjectedBox out;
+    const double* m = matrix.m;
+    const double px[4] = {x, (double)x + width, (double)x + width, x}, py[4] = {y, y, (double)y + height, (double)y + height};
+    for (int k = 0; k < 4; k++) {
+        double w = m[3] * px[k] + m[7] * py[k] + m[15];
+        if (w < 1e-3) {
+            w = 1e-3;
+            out.whole = false;
+        }
+        out.x[k] = (m[0] * px[k] + m[4] * py[k] + m[12]) / w;
+        out.y[k] = (m[1] * px[k] + m[5] * py[k] + m[13]) / w;
+        out.z[k] = (m[2] * px[k] + m[6] * py[k] + m[14]) / w;
+        if (!std::isfinite(out.x[k]) || !std::isfinite(out.y[k]) || !std::isfinite(out.z[k])) {
+            out.x[k] = out.y[k] = out.z[k] = 0;   // (so that depths sort)
+            out.whole = false;
+        }
+    }
+    return out;
+}
+
+namespace {
+
+// Which side of the plane of `a` the box `b` is on: 1 nearer the viewer, -1
+// further away, 0 in the plane, 2 both, or 3 when `a` is seen edge-on
+int sideOfPlane(const ProjectedBox& a, const ProjectedBox& b) {
+    // The normal from the diagonals: one side may have no length
+    const double ux = a.x[2] - a.x[0], uy = a.y[2] - a.y[0], uz = a.z[2] - a.z[0];
+    const double vx = a.x[3] - a.x[1], vy = a.y[3] - a.y[1], vz = a.z[3] - a.z[1];
+    double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const double length = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (!(length > 1e-9) || std::fabs(nz) < length * 1e-6) return 3;
+    const double scale = (nz < 0 ? -1 : 1) / length;
+    nx *= scale;
+    ny *= scale;
+    nz *= scale;
+    constexpr double kNear = 0.02;  // px
+    bool front = false, back = false;
+    for (int k = 0; k < 4; k++) {
+        const double d = (b.x[k] - a.x[0]) * nx + (b.y[k] - a.y[0]) * ny + (b.z[k] - a.z[0]) * nz;
+        if (d > kNear) front = true;
+        else if (d < -kNear) back = true;
+    }
+    return front && back ? 2 : front ? 1 : back ? -1 : 0;
+}
+
+double centreDepth(const ProjectedBox& b) { return (b.z[0] + b.z[1] + b.z[2] + b.z[3]) / 4; }
+
+// 1: `b` paints after `a`, which comes first in the document, -1: before it,
+// 0: either way
+int paintsAfter(const ProjectedBox& a, const ProjectedBox& b) {
+    if (a.whole && b.whole) {
+        auto apart = [](const double* p, const double* q) {
+            return std::max({p[0], p[1], p[2], p[3]}) <= std::min({q[0], q[1], q[2], q[3]}) ||
+                   std::max({q[0], q[1], q[2], q[3]}) <= std::min({p[0], p[1], p[2], p[3]});
+        };
+        if (apart(a.x, b.x) || apart(a.y, b.y)) return 0;
+        const int side = sideOfPlane(a, b);
+        if (side >= -1 && side <= 1) return side < 0 ? -1 : 1;  // (in one plane: document order)
+        const int other = sideOfPlane(b, a);
+        if (other >= -1 && other <= 1) return other > 0 ? -1 : 1;
+    }
+    return centreDepth(b) < centreDepth(a) - 0.02 ? -1 : 1;
+}
+
+}  // namespace
+
+std::vector<int> depthOrder(const std::vector<ProjectedBox>& boxes) {
+    const size_t n = boxes.size();
+    std::vector<int> order;
+    order.reserve(n);
+    auto nearer = [&](int a, int b) { return centreDepth(boxes[(size_t)a]) < centreDepth(boxes[(size_t)b]) - 0.02; };
+    // Comparing every pair is for scenes of a page's size; past that only the
+    // centres count
+    constexpr size_t kPairs = 256;
+    if (n > kPairs) {
+        for (size_t i = 0; i < n; i++) order.push_back((int)i);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return centreDepth(boxes[(size_t)a]) < centreDepth(boxes[(size_t)b]);
+        });
+        return order;
+    }
+    std::vector<std::vector<int>> over(n);  // the boxes that paint after each one
+    std::vector<int> waiting(n, 0);         // how many must paint before it
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = i + 1; j < n; j++) {
+            const int after = paintsAfter(boxes[i], boxes[j]);
+            if (after > 0) {
+                over[i].push_back((int)j);
+                waiting[j]++;
+            } else if (after < 0) {
+                over[j].push_back((int)i);
+                waiting[i]++;
+            }
+        }
+    }
+    std::vector<bool> done(n, false);
+    while (order.size() < n) {
+        int next = -1;
+        for (size_t i = 0; i < n && next < 0; i++)
+            if (!done[i] && waiting[i] <= 0) next = (int)i;
+        if (next < 0) {
+            // They cover each other in a ring: the furthest one goes first
+            for (size_t i = 0; i < n; i++)
+                if (!done[i] && (next < 0 || nearer((int)i, next))) next = (int)i;
+        }
+        done[(size_t)next] = true;
+        order.push_back(next);
+        for (int later : over[(size_t)next]) waiting[(size_t)later]--;
+    }
+    return order;
 }
 
 bool toBoxSpace(const LayoutBox& box, float& x, float& y) {
     Affine m, inverse;
     if (!boxTransform(box, box.screenX, box.screenY, m)) return true;
-    if (!m.invert(inverse)) return false;
-    inverse.map(x, y);
-    return true;
+    return m.invert(inverse) && inverse.shows(x, y) && (inverse.map(x, y), true);
 }
 
 }  // namespace ZepraBrowser

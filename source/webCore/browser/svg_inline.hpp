@@ -26,6 +26,10 @@
  * not from where it is written, so it keeps currentColor as a keyword and
  * carries only what differs from its own surroundings.
  *
+ * <use href="sprite.svg#id"> names an element of another file: externalLookup
+ * finds it in the file once that has loaded. It is written with its own
+ * attributes: the page's rules do not reach into it (SVG 2 §5.6.2).
+ *
  * <text> is written as a <g> of paths, the outlines of its glyphs
  * (svg_text.hpp): the rasterizer draws no text.
  */
@@ -38,6 +42,7 @@
 #include "css/css_computed_style.hpp"
 #include "css/css_engine.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -63,6 +68,14 @@ inline Paint paintOf(const CSSComputedStyle& style, bool keepCurrentColor = fals
 
 /// Finds the element a fragment reference (#id) names, in the page
 using IdLookup = std::function<const DOMElement*(const std::string& id)>;
+
+/// Finds what "file.svg#id" names, in a file the browser loaded (it starts
+/// loading one it does not have, and answers null until that is there)
+using ExternalLookup = std::function<const DOMElement*(const std::string& href)>;
+inline ExternalLookup& externalLookup() {
+    static ExternalLookup lookup;
+    return lookup;
+}
 
 namespace detail {
 
@@ -304,6 +317,8 @@ struct Writer {
     CSSEngine* engine = nullptr;
     const DOMElement* root = nullptr;
     std::vector<std::string> references;   // ids named by href and url(#id), in order
+    std::vector<const DOMElement*> externals;   // elements of other files named by <use>
+    bool inOtherFile = false;   // the element is such a one: a <use> in it that names a file (its own, say) is dropped
     std::string out;
 
     void refer(const std::string& value) {
@@ -463,6 +478,18 @@ struct Writer {
             bool above = false;
             for (const auto& r : replaced) above = above || r.first == attr.first;
             if (above) continue;
+            if (tag == "use" && (attr.first == "href" || attr.first == "xlink:href") && !attr.second.empty() &&
+                attr.second[0] != '#') {
+                const DOMElement* target = !inOtherFile && externalLookup() ? externalLookup()(attr.second) : nullptr;
+                if (!target) continue;
+                if (std::find(externals.begin(), externals.end(), target) == externals.end()) externals.push_back(target);
+                out += ' ';
+                out += attr.first;
+                out += "=\"#";
+                escape(target->getAttribute("id"), true, out);
+                out += '"';
+                continue;
+            }
             if (attr.first == "href" || attr.first == "xlink:href") refer(attr.second);
             else if (!style && (attr.first == "fill" || attr.first == "stroke")) refer(attr.second);
             out += ' ';
@@ -526,8 +553,24 @@ struct Writer {
     /// The referenced elements that are not in the <svg>, in a <defs>; they
     /// may refer to more (a symbol's gradient, a gradient's template)
     bool writeReferenced(bool rootOpen) {
-        if (!lookup) return false;
         bool open = false;
+        for (const DOMElement* target : externals) {
+            Writer other;
+            other.root = target;
+            other.inOtherFile = true;
+            if (DOMDocument* file = target->ownerDocument())
+                other.lookup = [file](const std::string& id) -> const DOMElement* { return file->getElementById(id); };
+            other.write(target, nullptr, false, true, 1);
+            other.writeReferenced(true);
+            if (!rootOpen && !open) out += '>';
+            out += open ? "" : "<defs>";
+            open = true;
+            out += other.out;
+        }
+        if (!lookup) {
+            if (open) out += "</defs>";
+            return open;
+        }
         std::vector<const DOMElement*> written;
         for (size_t i = 0; i < references.size() && out.size() < (4u << 20); i++) {
             const DOMElement* target = lookup(references[i]);
@@ -597,6 +640,21 @@ inline std::string serialize(const DOMElement* svg, CSSEngine* engine, IdLookup 
             writer.lookup = [document](const std::string& id) -> const DOMElement* { return document->getElementById(id); };
     }
     writer.write(svg, nullptr, true, false, 0);
+    return std::move(writer.out);
+}
+
+/// An SVG file used as an image, with its text written as paths (the
+/// rasterizer draws none). The text is returned as it is when it has none.
+std::string withTextAsPaths(const std::string& svg);
+
+/// One <text> as a group of paths, painted as `engine` computes it
+inline std::string textAsPaths(const DOMElement* text, CSSEngine* engine) {
+    const CSSComputedStyle* style = engine ? engine->getComputedStyle(const_cast<DOMElement*>(text)) : nullptr;
+    if (!style) return std::string();
+    detail::Writer writer;
+    writer.engine = engine;
+    writer.root = SvgGeometry::viewportElement(text);
+    writer.writeText(text, *style, nullptr, false);
     return std::move(writer.out);
 }
 

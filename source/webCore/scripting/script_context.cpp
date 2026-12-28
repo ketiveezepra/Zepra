@@ -2173,7 +2173,9 @@ const char* const kPlatformShims = R"JS(
     pointerLockElement: function () { return null; },
     prerendering: function () { return false; }
   };
-  for (var k in docProps) if (!(k in d)) accessor(d, k, docProps[k]);
+  // domain and fullscreenElement take a value that changes nothing: without a
+  // setter the assignment would throw in strict code
+  for (var k in docProps) if (!(k in d)) accessor(d, k, docProps[k], k === 'domain' || k === 'fullscreenElement' ? function () {} : undefined);
   if (!('fullscreenEnabled' in d)) d.fullscreenEnabled = false;
   if (!d.exitFullscreen) d.exitFullscreen = function () { return Promise.resolve(); };
   if (!d.execCommand) d.execCommand = function () { return false; };
@@ -2234,7 +2236,8 @@ const char* const kPlatformShims = R"JS(
     accessor(H, 'contentEditable', function () { var v = this.getAttribute('contenteditable'); return v === null ? 'inherit' : v === '' ? 'true' : v; },
       function (v) { if (v === 'inherit') this.removeAttribute('contenteditable'); else this.setAttribute('contenteditable', String(v)); });
     accessor(H, 'isContentEditable', function () { for (var n = this; n && n.getAttribute; n = n.parentNode) { var v = n.getAttribute('contenteditable'); if (v !== null) return v !== 'false'; } return false; });
-    accessor(H, 'outerText', function () { return this.innerText; });
+    accessor(H, 'outerText', function () { return this.innerText; },
+      function (v) { if (this.parentNode) this.parentNode.replaceChild(d.createTextNode(String(v)), this); });
     accessor(H, 'role', function () { return this.getAttribute('role'); }, function (v) { this.setAttribute('role', String(v)); });
     accessor(H, 'ariaLabel', function () { return this.getAttribute('aria-label'); }, function (v) { this.setAttribute('aria-label', String(v)); });
   }
@@ -2458,6 +2461,29 @@ const char* const kPlatformShims = R"JS(
     if (!(name in Symbol)) Object.defineProperty(Symbol, name, { value: Symbol('Symbol.' + name) });
   });
 
+  // ---- CSS.registerProperty (CSS Properties and Values 1 §4) ----
+  // The same as an @property rule, which cannot be undone
+  if (has('CSS') && !CSS.registerProperty) {
+    var registered = {};
+    Object.defineProperty(CSS, 'registerProperty', { writable: true, configurable: true, enumerable: true, value: function registerProperty(definition) {
+      var fail = "Failed to execute 'registerProperty' on 'CSS': ";
+      if (!definition || typeof definition !== 'object') throw new TypeError(fail + '1 argument required, but only 0 present.');
+      if (definition.name === undefined) throw new TypeError(fail + "Failed to read the 'name' property from 'PropertyDefinition': Required member is undefined.");
+      if (definition.inherits === undefined) throw new TypeError(fail + "Failed to read the 'inherits' property from 'PropertyDefinition': Required member is undefined.");
+      var name = String(definition.name), syntax = definition.syntax === undefined ? '*' : String(definition.syntax);
+      if (!/^--[^\s{}();,]+$/.test(name)) throw new DOMException(fail + 'Custom property names must start with \'--\'.', 'SyntaxError');
+      if (Object.prototype.hasOwnProperty.call(registered, name)) throw new DOMException(fail + 'The name provided has already been registered.', 'InvalidModificationError');
+      if (definition.initialValue === undefined && syntax.trim() !== '*') throw new DOMException(fail + 'An initial value must be provided if the syntax is not \'*\'', 'SyntaxError');
+      var rule = '@property ' + name + ' { syntax: "' + syntax.replace(/["\\]/g, '\\$&') + '"; inherits: ' + !!definition.inherits + ';' +
+                 (definition.initialValue === undefined ? '' : ' initial-value: ' + definition.initialValue + ';') + ' }';
+      var el = document.createElement('style');
+      el.setAttribute('data-zepra-registered', '');
+      el.textContent = rule;
+      (document.head || document.documentElement).appendChild(el);
+      registered[name] = true;
+    } });
+  }
+
   // ---- Constructable style sheets: CSSStyleSheet and adoptedStyleSheets ----
   // A sheet keeps its rules as text; a document or shadow root that adopts
   // it follows the sheet's later replace()/insertRule() calls: a document
@@ -2467,15 +2493,17 @@ const char* const kPlatformShims = R"JS(
   if (!has('CSSStyleSheet')) {
     // The top-level rules of a style sheet's text
     var splitRules = function (text) {
-      var rules = [], depth = 0, start = 0, quote = null;
+      var rules = [], depth = 0, parens = 0, start = 0, quote = null;
       for (var i = 0; i < text.length; i++) {
         var c = text[i];
         if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
         if (c === '"' || c === "'") { quote = c; continue; }
         if (c === '/' && text[i + 1] === '*') { var end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 1; continue; }
-        if (c === '{') depth++;
-        else if (c === '}') { if (--depth === 0) { rules.push(text.slice(start, i + 1).trim()); start = i + 1; } }
-        else if (c === ';' && depth === 0) { var r = text.slice(start, i + 1).trim(); if (r) rules.push(r); start = i + 1; }
+        if (c === '(') parens++;
+        else if (c === ')') { if (parens > 0) parens--; }
+        else if (c === '{') { depth++; parens = 0; }
+        else if (c === '}') { parens = 0; if (--depth === 0) { rules.push(text.slice(start, i + 1).trim()); start = i + 1; } }
+        else if (c === ';' && depth === 0 && parens === 0) { var r = text.slice(start, i + 1).trim(); if (r) rules.push(r); start = i + 1; }
       }
       var rest = text.slice(start).trim();
       if (rest) rules.push(rest);
@@ -2483,16 +2511,243 @@ const char* const kPlatformShims = R"JS(
       return rules.map(function (r) { return r.replace(/^(\s*\/\*[\s\S]*?\*\/)+\s*/, ''); })
                   .filter(function (r) { return r && r !== ';'; });
     };
+    // The rules of a sheet as objects (CSSOM 1 §6.4). A rule's own text is
+    // what counts: a change writes it into its parent's, up to the sheet's.
+    var ruleClass = function (name, parent) {
+      if (has(name)) return window[name];
+      var C = { [name]: function () { throw new TypeError('Illegal constructor'); } }[name];
+      if (parent) { Object.setPrototypeOf(C.prototype, parent.prototype); Object.setPrototypeOf(C, parent); }
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      def(name, C);
+      return C;
+    };
+    var Rule = ruleClass('CSSRule');
+    var GroupingRule = ruleClass('CSSGroupingRule', Rule);
+    var ConditionRule = ruleClass('CSSConditionRule', GroupingRule);
+    var StyleRule = ruleClass('CSSStyleRule', Rule);
+    var KeyframesRule = ruleClass('CSSKeyframesRule', Rule);
+    var KeyframeRule = ruleClass('CSSKeyframeRule', Rule);
+    var atRules = {
+      media: [ruleClass('CSSMediaRule', ConditionRule), 4], supports: [ruleClass('CSSSupportsRule', ConditionRule), 12],
+      container: [ruleClass('CSSContainerRule', ConditionRule), 0], layer: [ruleClass('CSSLayerBlockRule', GroupingRule), 0],
+      scope: [ruleClass('CSSScopeRule', GroupingRule), 0], 'starting-style': [ruleClass('CSSStartingStyleRule', GroupingRule), 0],
+      'import': [ruleClass('CSSImportRule', Rule), 3], namespace: [ruleClass('CSSNamespaceRule', Rule), 10],
+      page: [ruleClass('CSSPageRule', Rule), 6], 'font-face': [ruleClass('CSSFontFaceRule', Rule), 5],
+      property: [ruleClass('CSSPropertyRule', Rule), 0], 'counter-style': [ruleClass('CSSCounterStyleRule', Rule), 11],
+      keyframes: [KeyframesRule, 7], '-webkit-keyframes': [KeyframesRule, 7]
+    };
+    var LayerStatementRule = ruleClass('CSSLayerStatementRule', Rule);
+    var RuleList = ruleClass('CSSRuleList');
+    if (!('item' in RuleList.prototype)) proto(RuleList, { item: function (i) { return this[i >>> 0] || null; } });
+    var asRuleList = function (rules) {
+      Object.defineProperty(rules, 'item', { value: function (i) { return rules[i >>> 0] || null; }, configurable: true });
+      return rules;
+    };
+    var hidden = function (target, name, value) {
+      Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
+    };
+    var squeeze = function (text) { return text.replace(/\s+/g, ' ').trim(); };
+    var makeRule = function (text, sheet, parent) {
+      var at = /^@([-\w]+)/.exec(text), C = StyleRule, type = 1;
+      if (parent && parent instanceof KeyframesRule) { C = KeyframeRule; type = 8; }
+      else if (at) {
+        var known = atRules[at[1].toLowerCase()];
+        C = known ? known[0] : Rule;
+        type = known ? known[1] : 0;
+        if (C === atRules.layer[0] && text.indexOf('{') < 0) C = LayerStatementRule;
+      }
+      var rule = Object.create(C.prototype);
+      hidden(rule, '_text', text);
+      hidden(rule, '_type', type);
+      hidden(rule, '_sheet', sheet);
+      hidden(rule, '_parent', parent);
+      return rule;
+    };
+    // Whether the rule objects made before still stand for `rules`
+    var listFits = function (sheet, rules) { return sheet._listed === rules && sheet._list.length === rules.length; };
+    var preludeOf = function (rule) {
+      var brace = rule._text.indexOf('{');
+      return squeeze(brace < 0 ? rule._text.replace(/;$/, '') : rule._text.slice(0, brace));
+    };
+    var bodyOf = function (rule) {
+      var text = rule._text, brace = text.indexOf('{');
+      return brace < 0 ? '' : text.slice(brace + 1, text.lastIndexOf('}') > brace ? text.lastIndexOf('}') : text.length);
+    };
+    // The declarations of a block, and the rules nested in it
+    var partsOf = function (rule) {
+      var parts = { style: [], rules: [] };
+      splitRules(bodyOf(rule)).forEach(function (item) {
+        var nested = item.slice(-1) === '}' && !/^--[-\w]+\s*:/.test(item);
+        (nested || /^@/.test(item) ? parts.rules : parts.style).push(item);
+      });
+      return parts;
+    };
+    var rewrite = function (rule, text) {
+      rule._text = text;
+      var parent = rule._parent, at;
+      if (parent) {
+        if (!parent._rules || parent._rules.indexOf(rule) < 0) return;   // it was deleted
+        writeChildren(parent);
+      } else if (rule._sheet && rule._sheet._list && (at = rule._sheet._list.indexOf(rule)) >= 0) {
+        rule._sheet._rules[at] = text;
+        rule._sheet._update();
+      }
+    };
+    var writeChildren = function (rule) {
+      var own = rule instanceof StyleRule ? partsOf(rule).style.join(' ') : '';
+      rewrite(rule, preludeOf(rule) + ' { ' + (own ? own + ' ' : '') +
+              rule._rules.map(function (child) { return child._text; }).join(' ') + ' }');
+    };
+    var childRules = function () {
+      var rule = this;
+      if (!rule._rules) {
+        hidden(rule, '_rules', asRuleList(partsOf(rule).rules.map(function (text) { return makeRule(text, rule._sheet, rule); })));
+      }
+      return rule._rules;
+    };
+    var validRule = function (text) {
+      var brace = text.indexOf('{');
+      if (text[0] === '@') return brace >= 0 || /^@(import|namespace|layer|charset)\b/i.test(text);
+      if (brace <= 0) return false;
+      var selector = text.slice(0, brace);
+      // (a nested rule's "&" stands for the parent's selector)
+      return selector.indexOf('&') >= 0 || !window.CSS || CSS.supports('selector(' + selector.replace(/\/\*[\s\S]*?\*\//g, '') + ')');
+    };
+    var insertChild = function (where) {
+      return function (text, index) {
+        index = index === undefined ? 0 : Number(index) >>> 0;
+        var rules = childRules.call(this), parsed = splitRules(String(text));
+        if (index > rules.length) throw new DOMException("Failed to execute 'insertRule' on '" + where + "': the index " + index + " must be less than or equal to the length of the rule list.", 'IndexSizeError');
+        if (parsed.length !== 1 || !validRule(parsed[0])) throw new DOMException("Failed to execute 'insertRule' on '" + where + "': the rule '" + text + "' is invalid and cannot be parsed.", 'SyntaxError');
+        rules.splice(index, 0, makeRule(parsed[0], this._sheet, this));
+        writeChildren(this);
+        return index;
+      };
+    };
+    var deleteChild = function (where) {
+      return function (index) {
+        var rules = childRules.call(this);
+        index = Number(index) >>> 0;
+        if (index >= rules.length) throw new DOMException("Failed to execute 'deleteRule' on '" + where + "': the index " + index + " is greated than the length of the rule list.", 'IndexSizeError');
+        rules.splice(index, 1);
+        writeChildren(this);
+      };
+    };
+    // rule.style: the declarations through an element's style object, which
+    // reads and writes them as element.style does
+    var ruleStyle = function () {
+      var rule = this;
+      if (rule._style) return rule._style;
+      var holder = document.createElement('div'), seen = null, held = '';
+      var style = holder.style;
+      var pull = function () {
+        if (seen === rule._text) return;
+        seen = rule._text;
+        style.cssText = partsOf(rule).style.join(' ');
+        held = style.cssText;
+      };
+      var push = function () {
+        var css = style.cssText;
+        if (css === held) return;
+        held = css;
+        var nested = partsOf(rule).rules.join(' ');
+        rewrite(rule, preludeOf(rule) + ' { ' + css + (nested ? (css ? ' ' : '') + nested : '') + ' }');
+        seen = rule._text;
+      };
+      hidden(rule, '_style', new Proxy(Object.create(CSSStyleDeclaration.prototype), {
+        get: function (target, key) {
+          pull();
+          if (key === 'parentRule') return rule;
+          var value = style[key];
+          if (typeof value !== 'function') return value;
+          return function () { var out = value.apply(style, arguments); push(); return out; };
+        },
+        set: function (target, key, value) { pull(); style[key] = value; push(); return true; },
+        has: function (target, key) { pull(); return key in style; }
+      }));
+      return rule._style;
+    };
+    var setRuleStyle = function (text) { ruleStyle.call(this).cssText = text; };
+    accessor(Rule.prototype, 'type', function () { return this._type; });
+    accessor(Rule.prototype, 'parentRule', function () { return this._parent || null; });
+    accessor(Rule.prototype, 'parentStyleSheet', function () { return this._sheet || null; });
+    accessor(Rule.prototype, 'cssText', function () {
+      if (this._text.indexOf('{') < 0) return this._text;
+      var parts = partsOf(this), prelude = this instanceof KeyframeRule ? this.keyText : preludeOf(this);
+      if (this instanceof ConditionRule) prelude = prelude.replace(/\s.*$/, ' ') + conditionOf(this);
+      var own = parts.style.map(function (d) { return squeeze(d).replace(/;?$/, ';').replace(/^([-\w]+)\s*:\s*/, '$1: '); }).join(' ');
+      if (!parts.rules.length) return prelude + (own ? ' { ' + own + ' }' : ' { }');
+      return prelude + ' {\n' + (own ? '  ' + own + '\n' : '') + Array.prototype.map.call(childRules.call(this), function (child) {
+        return '  ' + child.cssText + '\n';
+      }).join('') + '}';
+    }, function () {});
+    accessor(StyleRule.prototype, 'selectorText', function () { return preludeOf(this); }, function (text) {
+      text = String(text);
+      if (/[{}]/.test(text) || !validRule(text + '{}')) return;   // an invalid selector changes nothing
+      rewrite(this, text + this._text.slice(this._text.indexOf('{')));
+    });
+    [StyleRule, KeyframeRule, atRules['font-face'][0], atRules.page[0]].forEach(function (C) {
+      accessor(C.prototype, 'style', ruleStyle, setRuleStyle);
+    });
+    [[StyleRule, 'CSSStyleRule'], [GroupingRule, 'CSSGroupingRule']].forEach(function (pair) {
+      accessor(pair[0].prototype, 'cssRules', childRules);
+      proto(pair[0], { insertRule: insertChild(pair[1]), deleteRule: deleteChild(pair[1]) });
+    });
+    var conditionOf = function (rule) { return preludeOf(rule).replace(/^@[-\w]+\s*/, '').replace(/([-\w])\s*:\s*(?=[^:\s])/g, '$1: '); };
+    accessor(ConditionRule.prototype, 'conditionText', function () { return conditionOf(this); });
+    accessor(atRules.media[0].prototype, 'media', function () {
+      var rule = this, media = { toString: function () { return conditionOf(rule); } };
+      Object.defineProperty(media, 'mediaText', { enumerable: true, get: function () { return conditionOf(rule); }, set: function (text) {
+        rewrite(rule, '@media ' + text + ' ' + rule._text.slice(rule._text.indexOf('{')));
+      } });
+      Object.defineProperty(media, 'length', { get: function () { var c = conditionOf(rule); return c ? c.split(',').length : 0; } });
+      return media;
+    });
+    accessor(KeyframesRule.prototype, 'name', function () { return conditionOf(this).replace(/^["']|["']$/g, ''); });
+    accessor(KeyframesRule.prototype, 'cssRules', childRules);
+    accessor(KeyframesRule.prototype, 'length', function () { return childRules.call(this).length; });
+    var keyOf = function (text) { return squeeze(text).toLowerCase().replace(/\bfrom\b/g, '0%').replace(/\bto\b/g, '100%'); };
+    var findKey = function (rule, key) {
+      var rules = childRules.call(rule);
+      for (var i = rules.length - 1; i >= 0; i--) if (rules[i].keyText === keyOf(String(key))) return i;
+      return -1;
+    };
+    proto(KeyframesRule, {
+      appendRule: function (text) {
+        var parsed = splitRules(String(text));
+        if (parsed.length !== 1 || parsed[0].indexOf('{') < 0) return;
+        childRules.call(this).push(makeRule(parsed[0], this._sheet, this));
+        writeChildren(this);
+      },
+      deleteRule: function (key) {
+        var at = findKey(this, key);
+        if (at < 0) return;
+        childRules.call(this).splice(at, 1);
+        writeChildren(this);
+      },
+      findRule: function (key) { var at = findKey(this, key); return at < 0 ? null : childRules.call(this)[at]; }
+    });
+    accessor(KeyframeRule.prototype, 'keyText', function () { return keyOf(preludeOf(this)); }, function (text) {
+      rewrite(this, String(text) + ' ' + this._text.slice(this._text.indexOf('{')));
+    });
+    accessor(atRules.layer[0].prototype, 'name', function () { return conditionOf(this); });
+    accessor(LayerStatementRule.prototype, 'nameList', function () { return conditionOf(this).split(/\s*,\s*/); });
+    accessor(atRules.property[0].prototype, 'name', function () { return conditionOf(this); });
+    accessor(atRules['import'][0].prototype, 'href', function () {
+      var m = /^(?:url\(\s*)?["']?([^"')]*)/i.exec(conditionOf(this));
+      return m ? m[1].trim() : '';
+    });
+
     var CSSStyleSheet = function CSSStyleSheet(options) {
       if (!(this instanceof CSSStyleSheet)) throw new TypeError("Failed to construct 'CSSStyleSheet': Please use the 'new' operator");
       Object.defineProperty(this, '_rules', { value: [], writable: true });
       Object.defineProperty(this, '_mirrors', { value: [], writable: true });
-      this.disabled = !!(options && options.disabled);
+      Object.defineProperty(this, '_disabled', { value: !!(options && options.disabled), writable: true, configurable: true });
       this.media = { mediaText: options && options.media ? String(options.media) : '' };
     };
     proto(CSSStyleSheet, {
       _text: function () {
-        if (this.disabled) return '';
+        if (this._disabled) return '';
         var css = this._rules.join('\n');
         return this.media.mediaText ? '@media ' + this.media.mediaText + ' {\n' + css + '\n}' : css;
       },
@@ -2509,15 +2764,19 @@ const char* const kPlatformShims = R"JS(
         index = index === undefined ? 0 : Number(index) >>> 0;
         if (index > this._rules.length) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + this._rules.length + ").", 'IndexSizeError');
         var parsed = splitRules(String(rule));
-        if (parsed.length !== 1) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + rule + "'.", 'SyntaxError');
-        this._rules.splice(index, 0, parsed[0]);
+        if (parsed.length !== 1 || !validRule(parsed[0])) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + rule + "'.", 'SyntaxError');
+        var rules = this._rules;
+        if (listFits(this, rules)) this._list.splice(index, 0, makeRule(parsed[0], this, null));
+        rules.splice(index, 0, parsed[0]);
         this._update();
         return index;
       },
       deleteRule: function (index) {
         index = Number(index) >>> 0;
         if (index >= this._rules.length) throw new DOMException("Failed to execute 'deleteRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + (this._rules.length - 1) + ").", 'IndexSizeError');
-        this._rules.splice(index, 1);
+        var rules = this._rules;
+        if (listFits(this, rules)) this._list.splice(index, 1);
+        rules.splice(index, 1);
         this._update();
       },
       addRule: function (selector, style, index) {
@@ -2526,14 +2785,20 @@ const char* const kPlatformShims = R"JS(
       removeRule: function (index) { this.deleteRule(index === undefined ? 0 : index); }
     });
     var ruleList = function () {
-      var sheet = this;
-      var list = this._rules.map(function (text) {
-        return { cssText: text, type: /^@media/i.test(text) ? 4 : /^@/.test(text) ? 0 : 1, parentStyleSheet: sheet,
-                 selectorText: /^[^@]/.test(text) ? text.slice(0, text.indexOf('{')).trim() : undefined };
-      });
-      list.item = function (i) { return list[i] || null; };
-      return list;
+      var rules = this._rules, sheet = this;
+      if (!listFits(this, rules)) {
+        var list = asRuleList(rules.map(function (text) { return makeRule(text, sheet, null); }));
+        Object.defineProperty(this, '_list', { value: list, writable: true, configurable: true });
+        Object.defineProperty(this, '_listed', { value: rules, writable: true, configurable: true });
+      }
+      return this._list;
     };
+    accessor(CSSStyleSheet.prototype, 'disabled', function () { return !!this._disabled; }, function (value) {
+      value = !!value;
+      if (value === !!this._disabled) return;
+      Object.defineProperty(this, '_disabled', { value: value, writable: true, configurable: true });
+      if (this.ownerNode) this._enable(!value); else this._update();
+    });
     accessor(CSSStyleSheet.prototype, 'cssRules', ruleList);
     accessor(CSSStyleSheet.prototype, 'rules', ruleList);
     def('CSSStyleSheet', CSSStyleSheet);
@@ -2570,7 +2835,13 @@ const char* const kPlatformShims = R"JS(
         el.textContent = css;
         parsedText = css;
       } });
-      sheet.disabled = false;
+      // A disabled sheet applies nowhere: its element says so to the engine
+      var enabledMedia = null;
+      Object.defineProperty(sheet, '_enable', { value: function (on) {
+        if (!on) { enabledMedia = el.getAttribute('media'); el.setAttribute('media', 'not all'); }
+        else if (enabledMedia === null) el.removeAttribute('media');
+        else el.setAttribute('media', enabledMedia);
+      } });
       sheet.media = { mediaText: el.getAttribute('media') || '' };
       Object.defineProperty(sheet, 'ownerNode', { value: el });
       Object.defineProperty(sheet, 'href', { get: function () { return isStyle ? null : el.href || null; } });
@@ -2582,6 +2853,8 @@ const char* const kPlatformShims = R"JS(
       return sheet;
     };
     var isSheetElement = function (el) {
+      // (not the elements that carry registerProperty() and adoptedStyleSheets)
+      if (el.hasAttribute('data-zepra-registered') || el.hasAttribute('data-zepra-adopted')) return false;
       if (el.localName === 'style') return true;
       return el.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(el.getAttribute('rel') || '') && !!el.getAttribute('href');
     };
@@ -2599,9 +2872,34 @@ const char* const kPlatformShims = R"JS(
     if (typeof Document !== 'undefined') accessor(Document.prototype, 'styleSheets', function () { return sheetList(this); });
     if (typeof ShadowRoot !== 'undefined') accessor(ShadowRoot.prototype, 'styleSheets', function () { return sheetList(this); });
 
-    var adoptedGetter = function () { return (this.__zepraAdopted || []).slice(); };
+    // An observable array (CSSOM 1 §6.8): push() and an indexed write adopt too
+    var adoptedGetter = function () {
+      var root = this;
+      if (!root.__zepraSetAdopted) root.adoptedStyleSheets = [];
+      if (!root.__zepraAdoptedArray) {
+        var array = (root.__zepraAdopted || []).slice();
+        var apply = function () { root.__zepraSetAdopted(array.filter(function (sheet) { return sheet; })); };
+        Object.defineProperty(root, '__zepraAdoptedArray', { configurable: true, writable: true, value: new Proxy(array, {
+          set: function (target, key, value) {
+            if (typeof key === 'string' && /^\d+$/.test(key) && !(value instanceof CSSStyleSheet))
+              throw new TypeError("Failed to convert value to 'CSSStyleSheet'.");
+            target[key] = value;
+            // (push, pop, splice and the others end by writing the length)
+            apply();
+            return true;
+          },
+          deleteProperty: function (target, key) { return delete target[key]; }
+        }) });
+      }
+      return root.__zepraAdoptedArray;
+    };
     var adoptedSetter = function (container) {
       return function (sheets) {
+        adopt.call(this, sheets);
+        // (the array handed out before is not this one any more)
+        if (this.__zepraAdoptedArray) this.__zepraAdoptedArray = null;
+      };
+      function adopt(sheets) {
         var list = Array.prototype.slice.call(sheets || []);
         list.forEach(function (sheet) {
           if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("Failed to set the 'adoptedStyleSheets' property: Failed to convert value to 'CSSStyleSheet'.");
@@ -2612,6 +2910,7 @@ const char* const kPlatformShims = R"JS(
           if (at >= 0) pair.sheet._mirrors.splice(at, 1);
           if (pair.el.parentNode) pair.el.parentNode.removeChild(pair.el);
         });
+        if (!root.__zepraSetAdopted) Object.defineProperty(root, '__zepraSetAdopted', { value: adopt });
         var mirrors = [];
         if (typeof root.__zepraSetAdoptedStyles === 'function') {
           // A shadow root keeps the text itself: its child nodes stay the page's
@@ -2635,7 +2934,7 @@ const char* const kPlatformShims = R"JS(
         }
         Object.defineProperty(root, '__zepraAdopted', { value: list, writable: true, configurable: true });
         Object.defineProperty(root, '__zepraAdoptedMirrors', { value: mirrors, writable: true, configurable: true });
-      };
+      }
     };
     if (typeof Document !== 'undefined') {
       accessor(Document.prototype, 'adoptedStyleSheets', adoptedGetter,

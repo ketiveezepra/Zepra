@@ -13,9 +13,11 @@
 
 #include "css/custom_properties.hpp"
 #include "css/css_engine.hpp"
+#include "browser/css_filter.h"
 #include "browser/dom.hpp"
 #include "css/presentational_hints.hpp"
 #include "css/media_query.hpp"
+#include "css/css_value_text.hpp"
 #include <sstream>
 #include <algorithm>
 #include <iostream>
@@ -552,6 +554,14 @@ static std::string effectValue(const std::string& property, const std::string& r
     return keyword == "auto" || isSvgLength(keyword) ? keyword : "";   // cx, cy, r, x, y, rx, ry
 }
 
+// Whether a filter or backdrop-filter value is one: a list with an unknown
+// function or a bad argument is ignored as a whole. (References to SVG
+// filters are valid, though not drawn.)
+bool isFilterValue(const std::string& value) {
+    std::vector<ZepraBrowser::FilterOp> ops;
+    return value.find("url(") != std::string::npos || ZepraBrowser::parseFilterList(value, 16, 0, ops);
+}
+
 // A paint (SVG 2 §13.2) as its computed value: none, currentcolor, a url()
 // reference as written, or the colour as rgb()/rgba(). Empty: not a paint.
 static std::string svgPaintValue(const std::string& value) {
@@ -795,7 +805,8 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
 // The properties cascaded before the others (Pass::FontAndColor): what em
 // and currentcolor in every other property mean. `all` resets them too.
 static bool isFontOrColorProperty(const std::string& property) {
-    return property == "font-size" || property == "font" || property == "color" || property == "all";
+    return property == "font-size" || property == "font" || property == "color" || property == "line-height" ||
+           property == "font-family" || property == "all";
 }
 
 // A colour as the text every colour parser here reads back
@@ -996,13 +1007,14 @@ bool isAppliedProperty(const std::string& property) {
         "outline-width", "overflow", "overflow-x", "overflow-y", "padding", "padding-bottom", "padding-left",
         "padding-right", "padding-top", "perspective", "place-content", "place-items", "place-self",
         "pointer-events", "position", "right", "rotate", "row-gap", "scale", "table-layout", "text-align",
-        "text-decoration", "text-decoration-line", "text-overflow", "text-transform", "top", "transform",
+        "text-decoration", "text-decoration-line", "text-overflow", "text-transform", "text-wrap", "text-wrap-mode",
+        "top", "transform",
         "transform-origin", "transition", "transition-delay", "transition-duration", "transition-property",
         "transition-timing-function", "translate", "user-select", "vertical-align", "visibility",
         "-webkit-appearance", "-webkit-backdrop-filter", "-webkit-background-clip", "-webkit-mask",
         "-webkit-mask-image", "-webkit-mask-position", "-webkit-mask-repeat", "-webkit-mask-size",
         "-webkit-text-fill-color", "-webkit-text-stroke", "-webkit-text-stroke-color",
-        "-webkit-text-stroke-width", "-webkit-user-select", "white-space", "width", "will-change",
+        "-webkit-text-stroke-width", "-webkit-user-select", "white-space", "white-space-collapse", "width", "will-change",
         "word-spacing", "z-index",
     };
     return applied.count(property) > 0 || propertyFields().count(property) > 0 ||
@@ -1116,7 +1128,8 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
     // the elements under it.
     DOMDocument* document = element->ownerDocument();
     const bool isRoot = document && document->documentElement() == element;
-    if (isRoot) rootFontSize_ = 16.0f;
+    if (isRoot) rootFontSize_ = 16.0f, rootLineHeight_ = 0;
+    setContainerSizes(element);
     
     // Step 1: Start with inherited values from parent
     if (parentStyle) {
@@ -1138,6 +1151,7 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
     std::string inlineStyle = element->getAttribute("style");
     if (!inlineStyle.empty()) {
         CSSParser parser;
+        parser.setQuirks(document && document->quirksMode());
         inlineDecl = parser.parseInlineStyle(inlineStyle);
     }
     // The animations origin (CSS Cascade 5 §6.2): above every normal
@@ -1276,9 +1290,18 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
                            &computed.paddingBottom, &computed.paddingLeft}) {
         resolveFontRelative(*len);
     }
+    // ex and ch of the sizes too (layout knows em and rem)
+    for (CSSLength* len : {&computed.width, &computed.height, &computed.minWidth, &computed.minHeight,
+                           &computed.maxWidth, &computed.maxHeight, &computed.flexBasis, &computed.rowGap,
+                           &computed.columnGap, &computed.top, &computed.right, &computed.bottom, &computed.left}) {
+        if (len->unit == CSSLength::Unit::Ex || len->unit == CSSLength::Unit::Ch) resolveFontRelative(*len);
+    }
     zeroUnstyledBorders(computed);
     resolveCurrentColorBorders(computed);
-    if (isRoot) rootFontSize_ = computed.fontSize > 0 ? computed.fontSize : 16.0f;
+    if (isRoot) {
+        rootFontSize_ = computed.fontSize > 0 ? computed.fontSize : 16.0f;
+        rootLineHeight_ = computed.usedLineHeight();
+    }
     
     return computed;
 }
@@ -1289,7 +1312,8 @@ CSSComputedStyle StyleResolver::computeStyleWith(DOMElement* element, const CSSC
 
 bool StyleResolver::SharedStyleEntry::sameKey(const SharedStyleEntry& o) const {
     if (kind != o.kind || inherited != o.inherited || rootFontSize != o.rootFontSize ||
-        viewportWidth != o.viewportWidth || viewportHeight != o.viewportHeight || rules.size() != o.rules.size()) {
+        viewportWidth != o.viewportWidth || viewportHeight != o.viewportHeight ||
+        containerWidth != o.containerWidth || containerHeight != o.containerHeight || rules.size() != o.rules.size()) {
         return false;
     }
     for (size_t i = 0; i < rules.size(); i++) {
@@ -1324,7 +1348,15 @@ StyleResolver::SharedStyleEntry StyleResolver::sharedStyleKey(unsigned kind, Sha
     key.rootFontSize = rootFontSize_;
     key.viewportWidth = static_cast<int>(mediaEnvironment().width);
     key.viewportHeight = static_cast<int>(mediaEnvironment().height);
+    if (containerUnitsUsed()) {
+        key.containerWidth = lengthContext_.containerWidth;
+        key.containerHeight = lengthContext_.containerHeight;
+    }
     return key;
+}
+
+void StyleResolver::setContainerSizes(const DOMElement* element) {
+    if (containerUnitsUsed()) containerSizeFor(element, lengthContext_.containerWidth, lengthContext_.containerHeight);
 }
 
 StyleResolver::SharedStyle StyleResolver::findSharedStyle(const SharedStyleEntry& key, size_t hash) const {
@@ -1430,6 +1462,7 @@ const StyleResolver::SharedStyle& StyleResolver::styleOf(DOMElement* element) {
             computeStyleWith(element, parentStyle.get(), std::move(matchedRules)));
         return styleCache_[element] = std::move(style);
     }
+    setContainerSizes(element);
     SharedStyleEntry key = sharedStyleKey(0, parentStyle, std::move(matchedRules));
     const size_t hash = key.hash();
     if (SharedStyle shared = findSharedStyle(key, hash)) {
@@ -1504,6 +1537,7 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
     }
     cascade_.sortByCascade(matched);
 
+    setContainerSizes(element);
     // Only the element's style and the matched rules go into a
     // pseudo-element's style, so elements with both the same share it
     SharedStyleEntry key = sharedStyleKey(2 + which, elementShared, matched);
@@ -1593,7 +1627,40 @@ std::vector<MatchedRule> StyleResolver::collectRules(DOMElement* element, const 
                                      [](const MatchedRule& m) { return m.origin == StyleOrigin::Author; }),
                       matched.end());
     }
+    // ::slotted(x) of the slot's tree and ::part(x) of the host's: `subject`
+    // is the slot or the host, and `priority` puts the rules before or after
+    // the ones of the element's own tree (the outer context wins, §3.3)
+    auto collectPseudo = [&](CSSCascade& cascade, const std::vector<std::pair<CSSStyleSheet*, StyleOrigin>>& sheets,
+                             const DOMShadowRoot* scope, const char* kind, DOMElement* subject, int priority) {
+        cascade.setShadowScope(scope);
+        cascade.setMatchPseudoElement(pseudo.empty() ? std::string(kind) : std::string(kind) + "::" + pseudo);
+        cascade.setPseudoTarget(element);
+        auto rules = cascade.collectMatchingRulesWithOrigins(subject, sheets);
+        cascade.setPseudoTarget(nullptr);
+        cascade.setMatchPseudoElement("");
+        cascade.setShadowScope(nullptr);
+        for (auto& rule : rules) {
+            if (rule.origin != StyleOrigin::Author) continue;
+            rule.specificity.a += priority;
+            rule.layer = priority < 0 ? 0 : MatchedRule::kUnlayered;
+            matched.push_back(rule);
+        }
+    };
+    if (tree && tree->host() && element->hasAttribute("part")) {
+        DOMElement* host = tree->host();
+        if (DOMShadowRoot* outer = asShadowRoot(treeRoot(host))) {
+            if (auto found = shadowScopes_.find(outer); found != shadowScopes_.end())
+                collectPseudo(found->second->cascade, found->second->pairs, outer, "part", host, 1000);
+        } else {
+            collectPseudo(cascade_, sheetPairs, nullptr, "part", host, 1000);
+        }
+    }
     if (shadowScopes_.empty()) return matched;
+    for (DOMElement* slot = assignedSlot(element); slot; slot = assignedSlot(slot)) {
+        DOMShadowRoot* scope = asShadowRoot(treeRoot(slot));
+        if (auto found = shadowScopes_.find(scope); found != shadowScopes_.end())
+            collectPseudo(found->second->cascade, found->second->pairs, scope, "slotted", slot, -1000);
+    }
     auto collectScoped = [&](const DOMShadowRoot* scope, bool forHost) {
         auto found = shadowScopes_.find(scope);
         if (found == shadowScopes_.end()) return;
@@ -1681,6 +1748,7 @@ void StyleResolver::noteEarlyValues(CSSComputedStyle& style) {
     early_.fontSize = style.fontSize;
     early_.color = style.color;
     early_.colorFromScheme = style.colorFromScheme;
+    early_.lineHeight = style.usedLineHeight();
 }
 
 void StyleResolver::applyDeclarations(CSSComputedStyle& style, 
@@ -1903,6 +1971,12 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     lengthContext_.rootFontSize = rootFontSize_;
     lengthContext_.viewportWidth = static_cast<float>(mediaEnvironment().width);
     lengthContext_.viewportHeight = static_cast<float>(mediaEnvironment().height);
+    // (an lh in line-height itself is the parent's, which is what stands)
+    lengthContext_.lineHeight = early_.known && property != "line-height" ? early_.lineHeight : style.usedLineHeight();
+    lengthContext_.rootLineHeight = rootLineHeight_;
+    lengthContext_.fontFamily = &style.fontFamily;
+    lengthContext_.fontWeight = static_cast<int>(style.fontWeight);
+    lengthContext_.italic = style.fontStyle != FontStyle::Normal;
 
     // Logical properties: applied as their physical counterparts
     if (auto longhand = kLogicalLonghands.find(property); longhand != kLogicalLonghands.end()) {
@@ -3190,29 +3264,29 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "transform") { style.transform = value; }
     else if (property == "transform-origin") { style.transformOrigin = value; }
     else if (property == "translate") { style.translate = value; }
-    else if (property == "rotate") { style.rotate = value; }
-    else if (property == "scale") { style.scale = value; }
+    else if (property == "rotate") { style.rotate = cssComputedMath(property, value); }
+    else if (property == "scale") { style.scale = cssComputedMath(property, value); }
     else if (property == "transition") {
         style.transition = value;
-        setTransitionShorthand(style, value);
+        setTransitionShorthand(style, cssComputedMath(property, value));
     }
     else if (property == "transition-property") { style.transitionProperty = value; }
-    else if (property == "transition-duration") { style.transitionDuration = value; }
-    else if (property == "transition-delay") { style.transitionDelay = value; }
+    else if (property == "transition-duration") { style.transitionDuration = cssComputedMath(property, value); }
+    else if (property == "transition-delay") { style.transitionDelay = cssComputedMath(property, value); }
     else if (property == "transition-timing-function") { style.transitionTimingFunction = value; }
     else if (property == "animation-timing-function") { style.animationTimingFunction = value; }
     else if (property == "animation-play-state") { style.animationPlayState = value; }
     else if (property == "animation") {
         style.animation = value;
-        setAnimationShorthand(style, value);
+        setAnimationShorthand(style, cssComputedMath(property, value));
     }
     else if (property == "animation-name") { style.animationName = value; }
-    else if (property == "animation-duration") { style.animationDuration = value; }
-    else if (property == "animation-delay") { style.animationDelay = value; }
+    else if (property == "animation-duration") { style.animationDuration = cssComputedMath(property, value); }
+    else if (property == "animation-delay") { style.animationDelay = cssComputedMath(property, value); }
     else if (property == "animation-iteration-count") { style.animationIterationCount = value; }
     else if (property == "animation-direction") { style.animationDirection = value; }
     else if (property == "animation-fill-mode") { style.animationFillMode = value; }
-    else if (property == "filter") { style.filter = value; }
+    else if (property == "filter") { if (isFilterValue(value)) style.filter = value; }
 
     // =====================================================================
     // Overflow & Box
@@ -3312,7 +3386,7 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
     else if (property == "object-position") { style.objectPosition = value; }
     else if (property == "aspect-ratio") { style.aspectRatio = value; }
     else if (property == "backdrop-filter" || property == "-webkit-backdrop-filter") {
-        style.backdropFilter = value;
+        if (isFilterValue(value)) style.backdropFilter = value;
     }
     else if (property == "place-items") {
         // <align-items> [<justify-items>]

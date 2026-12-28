@@ -226,7 +226,8 @@ Value ObjectBuiltin::create(const FunctionCallInfo& info) {
         throw JSError("TypeError", "Object prototype may only be an Object or null");
     }
     auto* object = new Object();
-    object->setPrototype(proto.isNull() ? nullptr : proto.asObject());
+    if (proto.isNull()) object->setNullPrototype();
+    else object->setPrototype(proto.asObject());
     // Obfuscated code builds objects with the second argument (an accessor
     // named `prototype`, a `value` data property) and fails in a loop without it
     if (!info.argument(1).isUndefined()) definePropertiesOn(object, info.argument(1));

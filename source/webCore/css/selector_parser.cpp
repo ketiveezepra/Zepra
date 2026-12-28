@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 #include <unordered_set>
 
 namespace Zepra::WebCore {
@@ -377,6 +378,21 @@ private:
                 whole.pseudoElement += "::" + pseudo;
             } else {
                 whole.pseudoElement = pseudo;
+                if (pseudo == "slotted" || pseudo == "part") {
+                    // (without a readable argument the selector is invalid)
+                    auto named = std::make_shared<ComplexSelector::PseudoArgument>();
+                    if (pseudo == "slotted") {
+                        if (!function || !parseSelectorList(argument, named->slotted) || named->slotted.size() != 1 ||
+                            named->slotted[0].compounds.size() != 1)
+                            return false;
+                        add(whole.specificity, highest(named->slotted));
+                    } else {
+                        std::istringstream words(argument);
+                        for (std::string word; words >> word;) named->parts.push_back(word);
+                        if (named->parts.empty()) return false;
+                    }
+                    whole.pseudoArgument = std::move(named);
+                }
             }
             whole.specificity.c++;
             return true;
@@ -390,6 +406,14 @@ private:
         t.argument = argument;
         // A state of the pseudo-element (::-webkit-scrollbar-thumb:hover)
         if (!whole.pseudoElement.empty()) {
+            // A part is an element: its states are matched like any other's
+            if (whole.pseudoElement == "part" && !function) {
+                auto named = std::make_shared<ComplexSelector::PseudoArgument>(*whole.pseudoArgument);
+                named->states.push_back(std::move(t));
+                whole.pseudoArgument = std::move(named);
+                whole.specificity.b++;
+                return true;
+            }
             whole.pseudoElement += ":" + pseudo;
             whole.specificity.b++;
             return true;
@@ -472,6 +496,14 @@ std::vector<std::string> splitSelectorText(const std::string& text) {
 
 bool parseSelectorList(const std::string& text, ComplexSelectorList& out, SelectorListKind kind, bool relative) {
     out.clear();
+    // :not(:not(...)) comes back here for each level: a page must not be able
+    // to use up the stack
+    thread_local int depth = 0;
+    struct Level {
+        Level() { depth++; }
+        ~Level() { depth--; }
+    } level;
+    if (depth > 32) return false;
     for (const std::string& part : splitSelectorText(text)) {
         ComplexSelector selector;
         if (ComplexParser(part, relative).parse(selector)) {

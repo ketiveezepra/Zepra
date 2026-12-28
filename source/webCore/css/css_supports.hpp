@@ -18,8 +18,13 @@ namespace Zepra::WebCore {
 /// Whether a declaration's value can be what the property takes, for the
 /// properties whose values are checked here (colours, display, position,
 /// sizes); any other property's value passes. The parser drops a declaration
-/// that fails, so the one before it applies.
-bool cssValueValid(const std::string& property, const std::string& value);
+/// that fails, so the one before it applies. `quirks`: a number without a
+/// unit is a length, as a document in quirks mode takes it.
+bool cssValueValid(const std::string& property, const std::string& value, bool quirks = false);
+
+/// The same for a value from a script: one with a top-level ';' or '!', or
+/// brackets that do not match, is invalid too
+bool cssDeclarationValid(const std::string& property, const std::string& value, bool quirks = false);
 
 /// CSS.supports(property, value)
 bool cssSupportsDeclaration(const std::string& property, const std::string& value);

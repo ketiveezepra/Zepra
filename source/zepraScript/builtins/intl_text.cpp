@@ -12,6 +12,7 @@
  */
 
 #include "builtins/intl_text.hpp"
+#include "builtins/unicode_normalization.hpp"
 #include "builtins/intl_number.hpp"
 #include "builtins/intl_unicode_data.hpp"
 
@@ -496,6 +497,11 @@ std::vector<Element> collationElements(const CollatorOptions& options, const std
             out.push_back({at ? kVariableBase + static_cast<uint32_t>(at - kAsciiVariableOrder) : 0x1000 + cp, 0, 0});
             continue;
         }
+        // Arrows, signs and emoji: after the punctuation, before the digits
+        if ((cp >= 0x2190 && cp <= 0x2BFF) || (cp >= 0x1F000 && cp <= 0x1FAFF)) {
+            out.push_back({cp < 0x3000 ? 0x6000 + cp - 0x2190 : 0x7000 + cp - 0x1F000, 0, 0});
+            continue;
+        }
         const int digit = digitValue(cp);
         if (digit >= 0) {
             if (!options.numeric) {
@@ -564,8 +570,10 @@ int compareLevel(const std::vector<Element>& a, const std::vector<Element>& b, L
 } // namespace
 
 int collate(const CollatorOptions& options, const std::string& a, const std::string& b) {
-    const std::vector<Element> x = collationElements(options, a);
-    const std::vector<Element> y = collationElements(options, b);
+    if (a == b) return 0;
+    // Canonically equivalent strings are equal: o + U+0308 and U+00F6
+    const std::vector<Element> x = collationElements(options, Builtins::normalizeText(a, Builtins::NormalizationForm::NFC));
+    const std::vector<Element> y = collationElements(options, Builtins::normalizeText(b, Builtins::NormalizationForm::NFC));
     int result = compareLevel(x, y, [](const Element& e) { return e.primary; });
     if (result != 0) return result;
     const bool accents = options.sensitivity == "accent" || options.sensitivity == "variant";

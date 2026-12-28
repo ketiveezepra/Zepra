@@ -56,9 +56,18 @@ struct ComplexSelector {
     std::vector<char> combinators;       // ' ', '>', '+', '~'
     char leading = 0;                    // a relative selector's (":has(> a)") combinator
     std::string pseudoElement;           // the one it ends in, lower case
+    /// What ::slotted() or ::part() names, and the states after ::part()
+    struct PseudoArgument;
+    std::shared_ptr<const PseudoArgument> pseudoArgument;
     Selector::Specificity specificity;
     /// Hashes of the tags, ids and classes the element's ancestors must have
     std::vector<uint64_t> ancestorHashes;
+};
+
+struct ComplexSelector::PseudoArgument {
+    ComplexSelectorList slotted;           // ::slotted(<compound>)
+    std::vector<std::string> parts;        // ::part(<names>), all of them
+    std::vector<PseudoClassTest> states;   // ::part(x):hover
 };
 
 /// How unreadable selectors in a list are handled

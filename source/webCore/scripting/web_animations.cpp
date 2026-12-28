@@ -696,7 +696,9 @@ const char* webAnimationsScript() {
   };
   Object.defineProperty(Animation.prototype, 'finished', { get: function () { return this._finished; }, configurable: true });
   Object.defineProperty(Animation.prototype, 'ready', { get: function () { return this._ready; }, configurable: true });
-  Object.defineProperty(Animation.prototype, 'timeline', { get: function () { return this._timeline; }, configurable: true });
+  Object.defineProperty(Animation.prototype, 'timeline', {
+    get: function () { return this._timeline; }, set: function (t) { this._timeline = t; }, configurable: true
+  });
   Object.defineProperty(Animation.prototype, 'effect', {
     get: function () { return this._effect; },
     set: function (e) {

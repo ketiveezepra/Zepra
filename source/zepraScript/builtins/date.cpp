@@ -701,6 +701,22 @@ Object* DateBuiltin::createDatePrototype() {
         setter(local ? "setMilliseconds" : "setUTCMilliseconds", Ms, 1, local);
     }
 
+    // setYear(year) (B.2.3.2): 0 to 99 are years of the 1900s
+    defineMethod(proto, "setYear", [](const Runtime::FunctionCallInfo& info) -> Value {
+        DateObject* d = thisDate(info, "setYear");
+        const double t = d->getTime();
+        double year = info.argument(0).toNumber();
+        if (std::isnan(year)) {
+            d->setTime(nan());
+            return Value::number(nan());
+        }
+        year = std::trunc(year);
+        if (year >= 0 && year <= 99) year += 1900;
+        const Fields f = fieldsOf(std::isnan(t) ? 0 : localTime(t));
+        d->setTime(utcFromLocal(makeDate(makeDay(year, f.month, f.day), makeTime(f.hours, f.minutes, f.seconds, f.ms))));
+        return Value::number(d->getTime());
+    }, 1);
+
     auto text = [proto](const char* name, std::string (DateObject::*format)() const) {
         defineMethod(proto, name, [name, format](const Runtime::FunctionCallInfo& info) -> Value {
             return makeString((thisDate(info, name)->*format)());
@@ -710,7 +726,7 @@ Object* DateBuiltin::createDatePrototype() {
     text("toDateString", &DateObject::toDateString);
     text("toTimeString", &DateObject::toTimeString);
     text("toUTCString", &DateObject::toUTCString);
-    text("toGMTString", &DateObject::toUTCString);
+    defineHidden(proto, "toGMTString", proto->get("toUTCString"));   // the same function (B.2.3.3)
     // toLocaleString(locales, options) and its date-only and time-only forms
     auto localeText = [proto](const char* name, DateFields fields) {
         defineMethod(proto, name, [name, fields](const Runtime::FunctionCallInfo& info) -> Value {

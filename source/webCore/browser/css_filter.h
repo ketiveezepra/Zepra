@@ -26,11 +26,15 @@ struct FilterOp {
         Blur, Brightness, Contrast, Grayscale, HueRotate, Invert, Opacity, Saturate, Sepia, DropShadow,
         /// Not a filter function: the layer shows through a mask's alpha
         /// (mask-image with gradients, CSS Masking 1 §6)
-        Mask
+        Mask,
+        /// Not a filter function: mix-blend-mode, last in the list. The layer
+        /// is mixed with what it is drawn over by blendMode.
+        Blend
     };
     Kind kind = Kind::Blur;
     /// blur: the Gaussian's standard deviation, CSS px; hue-rotate: degrees;
-    /// drop-shadow: its standard deviation (half the blur radius), CSS px;
+    /// drop-shadow: its standard deviation too (its third length, unlike
+    /// box-shadow's, is that: Filter Effects 1 §5.1);
     /// the others: the amount as a number (1 is 100%)
     float amount = 0;
     float offsetX = 0, offsetY = 0;         ///< drop-shadow, CSS px
@@ -42,6 +46,7 @@ struct FilterOp {
     std::shared_ptr<const std::vector<uint8_t>> mask;
     int maskPixelWidth = 0, maskPixelHeight = 0;
     float maskWidth = 0, maskHeight = 0;
+    uint8_t blendMode = 0;   ///< Blend: a BlendMode (blend_modes.h)
 };
 
 /**
@@ -82,8 +87,9 @@ void applyFilters(std::vector<float>& premultiplied, int width, int height, cons
                   float scale);
 
 /// The layer over an opaque backdrop (`pixels` RGB triples): `rgba` gets
-/// `pixels` opaque RGBA quadruples
+/// `pixels` opaque RGBA quadruples. `blendMode` (blend_modes.h) mixes the
+/// layer's colours with the backdrop's first; 0 is normal.
 void compositeLayerOver(const std::vector<float>& premultiplied, const uint8_t* backdropRgb, size_t pixels,
-                        std::vector<uint8_t>& rgba);
+                        std::vector<uint8_t>& rgba, uint8_t blendMode = 0);
 
 } // namespace ZepraBrowser

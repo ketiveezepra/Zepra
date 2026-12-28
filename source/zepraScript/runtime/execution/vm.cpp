@@ -47,6 +47,7 @@
 #include "builtins/date.hpp"
 #include "builtins/promise_builtin.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -237,6 +238,13 @@ void describeBoundFunction(Function* bound, Function* target, size_t boundCount)
 
 // Adds call, apply, bind and toString to a Function.prototype, which every
 // function inherits when it does not define the property itself
+/// A function written with `function` in sloppy code, not async or a
+/// generator: the only kind that has a `caller` and `arguments`
+static bool isPlainSloppyFunction(const Function* fn) {
+    const Function::FrameLayout* layout = fn->isConstructor() && !fn->isBound() ? fn->frameLayout() : nullptr;
+    return layout && layout->sloppyArguments;
+}
+
 void populateFunctionPrototype(Object* p) {
     auto method = [p](const char* name, size_t arity, BuiltinFn fn) {
         PropertyDescriptor desc;
@@ -271,8 +279,38 @@ void populateFunctionPrototype(Object* p) {
         // read as native code.
         std::string text = fn->isBound() ? std::string() : fn->sourceText();
         if (!text.empty()) return Value::string(collectable(new String(text)));
-        return Value::string(collectable(new String("function " + functionName(fn) + "() { [native code] }")));
+        // NativeFunction (20.2.3.5) allows a property name, after get or set.
+        // A name that is not one ("get $&" of RegExp, "bound f") is left out.
+        std::string name = functionName(fn);
+        const size_t start = name.compare(0, 4, "get ") == 0 || name.compare(0, 4, "set ") == 0 ? 4 : 0;
+        bool printable = start < name.size() && !std::isdigit(static_cast<unsigned char>(name[start]));
+        if (printable && name[start] != '[') {
+            printable = std::all_of(name.begin() + static_cast<std::ptrdiff_t>(start), name.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '_' || c == '$' || c >= 0x80;
+            });
+        }
+        if (!printable) name.clear();
+        return Value::string(collectable(new String("function " + name + "() { [native code] }")));
     });
+    // fn.caller and fn.arguments (10.2.4 AddRestrictedFunctionProperties): a
+    // TypeError, but for a sloppy function its caller, and null, as browsers
+    for (const char* name : {"caller", "arguments"}) {
+        const bool caller = name[0] == 'c';
+        auto* restricted = new Function("", [caller](const FunctionCallInfo& info) -> Value {
+            const Value self = info.thisValue();
+            if (self.isObject() && self.asObject()->isFunction()) {
+                const auto* fn = static_cast<Function*>(self.asObject());
+                if (isPlainSloppyFunction(fn)) return caller ? runningVM().callerOf(fn) : Value::null();
+            }
+            throw JSError("TypeError", "'caller', 'callee', and 'arguments' properties may not be accessed on "
+                                       "strict mode functions or the arguments objects for calls to them");
+        }, 0);
+        restricted->setMethod();
+        PropertyDescriptor desc;
+        desc.getter = desc.setter = Value::object(restricted);
+        desc.attributes = PropertyAttribute::Configurable;
+        p->defineProperty(name, desc);
+    }
 }
 
 // State of a for-of loop, spread or array destructuring. Arrays and other
@@ -631,7 +669,7 @@ Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
     // prototype) keeps a default form.
     if (!hasEither) {
         Object* bare = value.asObject();
-        hasEither = Ops::hasProperty(bare, "toString") || Ops::hasProperty(bare, "valueOf");
+        hasEither = bare->hasNullPrototype() || Ops::hasProperty(bare, "toString") || Ops::hasProperty(bare, "valueOf");
     }
     if (hasEither) throw std::runtime_error("Cannot convert object to primitive value");
     if (auto* array = dynamic_cast<Array*>(value.asObject())) {
@@ -653,6 +691,28 @@ Value VM::toPrimitiveWithHint(const Value& value, const char* hint) {
 void VM::toPrimitiveOperands(Value& a, Value& b) {
     if (a.isObject() && !a.isBigInt()) a = toPrimitive(a, false);
     if (b.isObject() && !b.isBigInt()) b = toPrimitive(b, false);
+}
+
+// ToNumeric of an arithmetic operator's operands: the left one is a number
+// before the right one's valueOf runs (ECMA-262 13.15.3)
+void VM::toNumericOperands(Value& a, Value& b) {
+    if (a.isNumber() && b.isNumber()) return;
+    if (a.isObject() && !a.isBigInt()) a = toPrimitive(a, false);
+    if (a.isSymbol()) throwSymbolOperand(false);
+    if (b.isObject() && !b.isBigInt()) b = toPrimitive(b, false);
+}
+
+// a == b with an object among them: compared with a primitive (other than
+// null and undefined) it is compared as its primitive value (7.2.13)
+[[gnu::noinline]] void VM::toComparable(Value& a, Value& b) {
+    const bool first = a.isObject() && !a.isBigInt(), second = b.isObject() && !b.isBigInt();
+    if (first == second || isNullish(a) || isNullish(b)) return;
+    if (first) a = toPrimitiveWithHint(a, "default");
+    else b = toPrimitiveWithHint(b, "default");
+}
+
+[[gnu::noinline]] void VM::throwSymbolOperand(bool string) {
+    throw JSError("TypeError", string ? "Cannot convert a Symbol value to a string" : "Cannot convert a Symbol value to a number");
 }
 
 void VM::setGlobalObject(Object* object) {
@@ -690,7 +750,7 @@ bool VM::lookupGlobal(const std::string& name, Value& out) {
     return globalObject_ && namedGlobals_ && namedGlobals_(name, out);
 }
 
-void VM::assignGlobal(const std::string& name, const Value& value) {
+bool VM::assignGlobal(const std::string& name, const Value& value, bool strict) {
     auto lexical = lexicalGlobals_.find(name);
     if (lexical != lexicalGlobals_.end()) {
         if (!lexical->second.initialized) {
@@ -701,18 +761,23 @@ void VM::assignGlobal(const std::string& name, const Value& value) {
             throw ThrownException(makeError("TypeError", "Assignment to constant variable."));
         }
         lexical->second.value = value;
-        return;
+        return true;
     }
     auto it = globals_.find(name);
     if (it != globals_.end()) {
         it->second = value;
-        return;
+        return true;
     }
     if (globalObject_) {
-        setProperty(Value::object(globalObject_), name, value);
-        return;
+        Value named;
+        if (strict && !globalObject_->has(name) && !(namedGlobals_ && namedGlobals_(name, named))) {
+            throw JSError("ReferenceError", name + " is not defined");
+        }
+        return setProperty(Value::object(globalObject_), name, value);
     }
+    if (strict) throw JSError("ReferenceError", name + " is not defined");
     globals_[name] = value;
+    return true;
 }
 
 void VM::declareLexicalGlobal(const std::string& name) {
@@ -757,7 +822,9 @@ bool VM::canDeclareGlobalFunction(const std::string& name) const {
 // writable property, which only eval code may delete again
 void VM::createGlobalVarBinding(const std::string& name, bool deletable) {
     if (!globalObject_) {
-        if (!lexicalGlobals_.count(name)) globals_.emplace(name, Value::undefined());
+        if (lexicalGlobals_.count(name)) return;
+        globals_.emplace(name, Value::undefined());
+        if (!deletable) globalVarNames_.insert(name);
         return;
     }
     if (globalObject_->has(name) || !globalObject_->isExtensible()) {
@@ -949,9 +1016,68 @@ void VM::dispatch(Opcode op) {
             // only the names declared there are found in it
             Object* scope = collectable(new Object());
             scope->setPrototype(nullptr);
+            scope->markVarScope();
             push(Value::object(scope));
             break;
         }
+
+        case Opcode::OP_DIRECT_EVAL: {
+            const uint32_t scope = readShort();
+            directEval(scope, readByte());
+            break;
+        }
+
+        case Opcode::OP_WITH_RECEIVER:
+            if (peek().isObject() && peek().asObject()->isVarScope()) {
+                pop();
+                push(Value::undefined());
+            }
+            break;
+
+        case Opcode::OP_PROPERTY_KEY: {
+            if (peek().isString() || peek().isSymbol() || peek().isNumber()) break;
+            const Value key = toPropertyKey(peek());
+            pop();
+            push(key);
+            break;
+        }
+
+        case Opcode::OP_DUP2_REFERENCE:
+            readReference();
+            break;
+
+        case Opcode::OP_SUPER_ELEMENT:
+            superElement(readByte() != 0);
+            break;
+
+        case Opcode::OP_SUPER_UPDATE:
+            superUpdate(readByte());
+            break;
+
+        case Opcode::OP_SET_FUNCTION_NAME: {
+            const Value fn = peek(0);
+            if (fn.isObject() && fn.asObject()->isFunction() && static_cast<Function*>(fn.asObject())->name().empty()) {
+                nameMember(static_cast<Function*>(fn.asObject()), peek(1), propertyKeyName(peek(1)), 0);
+            }
+            break;
+        }
+
+        case Opcode::OP_SET_STATIC_HOME:
+            static_cast<Function*>(peek(0).asObject())->setHomeObject(peek(1).asObject());
+            break;
+
+        case Opcode::OP_DELETE_GLOBAL: {
+            // let, const and class are no properties: they stay
+            const std::string& name = constantString(readShort());
+            bool deleted = !lexicalGlobals_.count(name);
+            if (deleted && globalObject_) deleted = globalObject_->deleteProperty(name);
+            else if (deleted && (deleted = !globalVarNames_.count(name))) globals_.erase(name);
+            push(Value::boolean(deleted));
+            break;
+        }
+
+        case Opcode::OP_THROW_REFERENCE:
+            throw JSError("ReferenceError", constantString(readShort()));
 
         case Opcode::OP_GET_GLOBAL: {
             const std::string& name = constantString(readShort());
@@ -971,14 +1097,16 @@ void VM::dispatch(Opcode op) {
         }
 
         case Opcode::OP_SET_GLOBAL: {
-            assignGlobal(constantString(readShort()), peek());
+            const std::string& name = constantString(readShort());
+            const bool strict = chunk_->isStrict();
+            if (!assignGlobal(name, peek(), strict) && strict) throwRefusedWrite(Value::object(globalObject_), name);
             break;
         }
 
         case Opcode::OP_DEFINE_GLOBAL: {
             const std::string& name = constantString(readShort());
             Value value = pop();
-            assignGlobal(name, value);
+            assignGlobal(name, value, false);
             break;
         }
 
@@ -1042,7 +1170,7 @@ void VM::dispatch(Opcode op) {
             const std::string& name = constantString(readShort());
             if (!lexicalGlobals_.count(name) &&
                 (globals_.count(name) || (globalObject_ && globalObject_->has(name)))) {
-                assignGlobal(name, peek());
+                assignGlobal(name, peek(), false);
             }
             pop();
             break;
@@ -1097,7 +1225,7 @@ void VM::dispatch(Opcode op) {
             const std::string& name = constantString(readShort());
             Value value = pop();
             Value target = pop();
-            setProperty(target, name, value);
+            if (!setProperty(target, name, value) && chunk_->isStrict()) throwRefusedWrite(target, name);
             push(value);
             break;
         }
@@ -1113,7 +1241,7 @@ void VM::dispatch(Opcode op) {
             Value value = pop();
             Value key = pop();
             Value target = pop();
-            setElement(target, key, value);
+            if (!setElement(target, key, value) && chunk_->isStrict()) throwRefusedWrite(target, propertyKeyName(key));
             push(value);
             break;
         }
@@ -1124,6 +1252,7 @@ void VM::dispatch(Opcode op) {
             Value a = pop();
             if (a.isObject()) a = toPrimitiveWithHint(a, "default");
             if (b.isObject()) b = toPrimitiveWithHint(b, "default");
+            if (a.isSymbol() || b.isSymbol()) throwSymbolOperand(a.isString() || b.isString());
             Value sum = Value::add(a, b);
             // A string made by the concatenation (not one of the operands)
             if (sum.isString() && !(a.isString() && a.asString() == sum.asString()) &&
@@ -1137,7 +1266,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_SUBTRACT: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::subtract(a, b));
             break;
         }
@@ -1145,7 +1274,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_MULTIPLY: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::multiply(a, b));
             break;
         }
@@ -1153,7 +1282,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_DIVIDE: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::divide(a, b));
             break;
         }
@@ -1161,7 +1290,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_MODULO: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::modulo(a, b));
             break;
         }
@@ -1169,7 +1298,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_POWER: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::power(a, b));
             break;
         }
@@ -1183,11 +1312,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_EQUAL: {
             Value b = pop();
             Value a = pop();
-            // An object compared loosely with a primitive (other than null
-            // and undefined) is compared as its primitive value
-            if (a.isObject() != b.isObject() && !isNullish(a) && !isNullish(b)) {
-                toPrimitiveOperands(a, b);
-            }
+            if (a.isObject() || b.isObject()) toComparable(a, b);
             push(Value::boolean(a.equals(b)));
             break;
         }
@@ -1202,11 +1327,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_NOT_EQUAL: {
             Value b = pop();
             Value a = pop();
-            // An object compared loosely with a primitive (other than null
-            // and undefined) is compared as its primitive value
-            if (a.isObject() != b.isObject() && !isNullish(a) && !isNullish(b)) {
-                toPrimitiveOperands(a, b);
-            }
+            if (a.isObject() || b.isObject()) toComparable(a, b);
             push(Value::boolean(!a.equals(b)));
             break;
         }
@@ -1261,7 +1382,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_BITWISE_AND: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::bitwiseAnd(a, b));
             break;
         }
@@ -1269,7 +1390,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_BITWISE_OR: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::bitwiseOr(a, b));
             break;
         }
@@ -1277,7 +1398,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_BITWISE_XOR: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::bitwiseXor(a, b));
             break;
         }
@@ -1290,7 +1411,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_LEFT_SHIFT: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::leftShift(a, b));
             break;
         }
@@ -1298,7 +1419,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_RIGHT_SHIFT: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::rightShift(a, b));
             break;
         }
@@ -1306,7 +1427,7 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_UNSIGNED_RIGHT_SHIFT: {
             Value b = pop();
             Value a = pop();
-            toPrimitiveOperands(a, b);
+            toNumericOperands(a, b);
             push(Value::unsignedRightShift(a, b));
             break;
         }
@@ -1986,7 +2107,7 @@ void VM::dispatch(Opcode op) {
                 if (subProto) subProto->setNullPrototype();
             } else if (Ops::isObject(protoParent)) {
                 if (subProto) subProto->setPrototype(protoParent.asObject());
-            } else if (super->isCompiled() || !protoParent.isUndefined()) {
+            } else if (super->isCompiled() || super->isBound() || !protoParent.isUndefined()) {
                 // (a host constructor that keeps no prototype object is let through)
                 throw JSError("TypeError", "Class extends value does not have valid prototype property " +
                                            describeForError(protoParent));
@@ -2150,7 +2271,9 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_DELETE_ELEMENT: {
             Value key = pop();
             Value target = pop();
-            push(Value::boolean(deleteProperty(target, key)));
+            const bool deleted = deleteProperty(target, key);
+            if (!deleted && chunk_->isStrict()) throwRefusedDelete(propertyKeyName(key));
+            push(Value::boolean(deleted));
             break;
         }
 
@@ -2201,7 +2324,14 @@ void VM::dispatch(Opcode op) {
             }
             Object* rest = collectable(new Object());
             rest->setPrototype(intrinsic(Intrinsic::Object));
-            if (source.isObject()) {
+            if (source.isString()) {
+                std::unordered_set<std::string> excluded;
+                for (const auto& key : keys) excluded.insert(propertyKeyName(key));
+                auto* text = static_cast<String*>(source.asObject());
+                for (uint32_t i = 0; i < text->length(); i++) {
+                    if (!excluded.count(std::to_string(i))) initProperty(rest, Value::number(i), text->charAt(i));
+                }
+            } else if (source.isObject()) {
                 std::unordered_set<std::string> excluded;
                 for (const auto& key : keys) excluded.insert(propertyKeyName(key));
                 if (source.asObject()->isAnyProxy()) {
@@ -2212,11 +2342,11 @@ void VM::dispatch(Opcode op) {
                 for (const auto& name : source.asObject()->keys()) {
                     if (excluded.count(name)) continue;
                     Value key = Value::string(collectable(new String(name)));
-                    setElement(Value::object(rest), key, getElement(source, key));
+                    initProperty(rest, key, getElement(source, key));
                 }
                 for (uint32_t id : source.asObject()->enumerableSymbolKeys()) {
                     if (excluded.count(symbolPropertyKey(id))) continue;
-                    setElement(Value::object(rest), Value::symbol(id), getElement(source, Value::symbol(id)));
+                    initProperty(rest, Value::symbol(id), getElement(source, Value::symbol(id)));
                 }
             }
             push(Value::object(rest));
@@ -2258,6 +2388,11 @@ void VM::dispatch(Opcode op) {
             }
 
             const std::string name = propertyKeyName(key);
+            // A computed one: a written `static prototype` is an early error
+            if (name == "prototype" && home == target.asObject() && home->isFunction() &&
+                static_cast<Function*>(home)->isClassConstructor()) {
+                throw JSError("TypeError", "Classes may not have a static property named 'prototype'");
+            }
             PropertyAttribute attributes = PropertyAttribute::Configurable;
             if (flags & BC::MEMBER_ENUMERABLE) attributes = attributes | PropertyAttribute::Enumerable;
             PropertyDescriptor desc;
@@ -2297,7 +2432,7 @@ void VM::dispatch(Opcode op) {
             // A class constructor's home object is its prototype
             Object* home = method->homeObject();
             if (!home) home = ensurePrototypeObject(method);
-            Object* base = home ? home->prototype() : nullptr;
+            Object* base = home ? prototypeOf(home) : nullptr;   // (Function.prototype for a class's statics)
             push(base ? Value::object(base) : Value::null());
             break;
         }
@@ -2309,7 +2444,7 @@ void VM::dispatch(Opcode op) {
             Value key = pop();
             Value base = pop();
             Value thisValue = pop();
-            superSet(thisValue, base, key, value);
+            if (!superSet(thisValue, base, key, value) && chunk_->isStrict()) throwRefusedWrite(thisValue, propertyKeyName(key));
             push(value);
             break;
         }
@@ -2331,7 +2466,7 @@ void VM::dispatch(Opcode op) {
             if (source.isString()) {
                 auto* str = static_cast<String*>(source.asObject());
                 for (uint32_t i = 0; i < str->length(); i++) {
-                    setElement(target, Value::number(i), str->charAt(i));
+                    initProperty(target.asObject(), Value::number(i), str->charAt(i));
                 }
             } else if (source.isObject() && source.asObject()->isAnyProxy()) {
                 Ops::copyOwnProperties(target.asObject(), source, {});
@@ -2339,10 +2474,10 @@ void VM::dispatch(Opcode op) {
                 Object* from = source.asObject();
                 for (const auto& name : from->keys()) {
                     Value key = Value::string(collectable(new String(name)));
-                    setElement(target, key, getElement(source, key));
+                    initProperty(target.asObject(), key, getElement(source, key));
                 }
                 for (uint32_t id : from->enumerableSymbolKeys()) {
-                    setElement(target, Value::symbol(id), getElement(source, Value::symbol(id)));
+                    initProperty(target.asObject(), Value::symbol(id), getElement(source, Value::symbol(id)));
                 }
             }
             break;
@@ -2442,7 +2577,9 @@ void VM::dispatch(Opcode op) {
         case Opcode::OP_DELETE_PROPERTY: {
             const std::string& name = constantString(readShort());
             Value target = pop();
-            push(Value::boolean(deleteProperty(target, Value::string(collectable(new String(name))))));
+            const bool deleted = deleteProperty(target, Value::string(collectable(new String(name))));
+            if (!deleted && chunk_->isStrict()) throwRefusedDelete(name);
+            push(Value::boolean(deleted));
             break;
         }
 
@@ -2853,7 +2990,7 @@ static bool makesItsOwnObject(const Function* constructor) {
         "Array", "ArrayBuffer", "AggregateError", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date",
         "Error", "EvalError", "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array", "Int16Array", "Int32Array",
         "Int8Array", "Map", "Number", "Object", "Promise", "RangeError", "ReferenceError", "RegExp", "Set",
-        "SharedArrayBuffer", "String", "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
+        "SharedArrayBuffer", "String", "SuppressedError", "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array",
         "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet"};
     return names.count(constructor->name()) != 0;
 }
@@ -3318,7 +3455,8 @@ Object* VM::prototypeOf(Object* object) {
     if (object->prototype()) return object->prototype();
     if (object->hasNullPrototype()) return nullptr;
     // Arrays and functions inherit from their built-in prototype without storing a link
-    if (object->isArray()) return intrinsic(Intrinsic::Array);
+    // (an arguments object is kept as an array and inherits from Object.prototype)
+    if (object->isArray()) return intrinsic(object->isArguments() ? Intrinsic::Object : Intrinsic::Array);
     if (object->isFunction()) return intrinsic(Intrinsic::Function);
     return nullptr;
 }
@@ -3391,6 +3529,18 @@ void VM::reportLimitStack() const {
     if (enabled) std::fprintf(stderr, "[JS limit] stopped at:\n%s\n", captureStackTrace().c_str());
 }
 
+Value VM::callerOf(const Function* fn) const {
+    auto functionAt = [this](size_t i) {
+        return i < nativeDepth_ ? nativeStack_[i].function : heapStack_[i - nativeDepth_].function;
+    };
+    for (size_t i = callDepth(); i-- > 0;) {
+        if (functionAt(i) != fn) continue;
+        Function* caller = i > 0 ? functionAt(i - 1) : nullptr;
+        return caller && isPlainSloppyFunction(caller) ? Value::object(caller) : Value::null();
+    }
+    return Value::null();
+}
+
 std::string VM::captureStackTrace() const {
     std::string trace;
     for (const SourcePosition& pos : callStack()) {
@@ -3437,12 +3587,23 @@ Object* VM::ensurePrototypeObject(Function* fn) {
     proto->defineProperty("constructor", ctorDesc);
     PropertyDescriptor protoDesc;
     protoDesc.value = Value::object(proto);
-    protoDesc.attributes = PropertyAttribute::Writable;
+    // (a class's is read-only: 15.7.14 step 14.d)
+    protoDesc.attributes = fn->isClassConstructor() ? PropertyAttribute::None : PropertyAttribute::Writable;
     fn->defineProperty("prototype", protoDesc);
     return proto;
 }
 
 void Object::storeLazyNameAndLength() const {
+    if (arguments_ && !nameAndLengthStored_) {
+        const std::string iteratorKey = symbolPropertyKey(WellKnownSymbols::Iterator);
+        const auto own = describeOwnProperty(iteratorKey);
+        nameAndLengthStored_ = true;
+        auto* self = const_cast<Object*>(this);
+        if (!own || self->properties_.find(iteratorKey)) return;
+        self->properties_.add(iteratorKey, static_cast<uint8_t>(own->attributes), own->value);
+        self->gcWrite(own->value);
+        return;
+    }
     if (!isFunction() || nameAndLengthStored_ || callableProxy_) return;
     nameAndLengthStored_ = true;
     auto* fn = static_cast<Function*>(const_cast<Object*>(this));
@@ -3527,6 +3688,11 @@ Value VM::getProperty(const Value& target, const std::string& name, const Value&
         Object* builtin = unstoredPrototype(obj);
         if (builtin && readProperty(builtin, receiver, name, value)) return value;
         if (isPrivateKey(name)) throwPrivateBrandError(name);
+        if (obj->isArguments()) {
+            // Its own Symbol.iterator, which is not stored for each call
+            const auto own = obj->describeOwnProperty(name);
+            return own ? own->value : Value::undefined();
+        }
         if (obj == globalObject_ && namedGlobals_ && namedGlobals_(name, value)) return value;
         if (obj->namedProperty(name, value)) return value;
         return Value::undefined();
@@ -3563,22 +3729,57 @@ Object* VM::unstoredPrototype(Object* object) {
         end = next;
     }
     if (end->hasNullPrototype()) return nullptr;
-    return end->isArray() ? intrinsic(Intrinsic::Array) : end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
+    if (end->isArray()) return intrinsic(end->isArguments() ? Intrinsic::Object : Intrinsic::Array);
+    return end->isFunction() ? intrinsic(Intrinsic::Function) : nullptr;
 }
 
 // lookupProperty() for a write: what the unstored prototype has counts too
 // (the setter of __proto__), except for a name the object itself answers for.
 // Stores a function's name and length, which may be about to change.
 bool VM::lookupInherited(Object* object, const std::string& name, Value& value, const PropertyDescriptor*& accessor,
-                         Object** proxy) {
+                         Object** proxy, bool* readOnly) {
     if (object->isFunction() && isFunctionPart(name)) {
         if (name == "prototype") object->storeLazyPrototype();
         else object->storeLazyNameAndLength();
     }
-    if (object->lookupProperty(name, value, accessor, proxy)) return true;
+    if (object->lookupProperty(name, value, accessor, proxy, readOnly)) return true;
     if (*proxy || (object->isArray() && name == "length")) return false;
     Object* builtin = unstoredPrototype(object);
-    return builtin && builtin->lookupProperty(name, value, accessor, proxy);
+    return builtin && builtin->lookupProperty(name, value, accessor, proxy, readOnly);
+}
+
+// A property key as a message shows it: a private name as #x, a symbol by its
+// description
+static std::string shownKey(const std::string& name) {
+    if (isPrivateKey(name)) return "#" + name.substr(name.find(':', 10) + 1);
+    if (name.compare(0, 9, "@@symbol:") != 0) return name;
+    const auto description = symbolDescription(static_cast<uint32_t>(std::strtoul(name.c_str() + 9, nullptr, 10)));
+    return "Symbol(" + description.value_or("") + ")";
+}
+
+// What strict code gets for a write that sloppy code drops (ECMA-262 6.2.5.6
+// PutValue step 5.d): out of line, only a failed write comes here
+[[noreturn, gnu::noinline, gnu::cold]] void VM::throwRefusedWrite(const Value& target, const std::string& name) {
+    const std::string shown = shownKey(name);
+    if (!target.isObject() || target.isString() || target.isBigInt()) {
+        throw JSError("TypeError", "Cannot create property '" + shown + "' on " + describeForError(target));
+    }
+    Value existing;
+    const PropertyDescriptor* accessor = nullptr;
+    Object* proxy = nullptr;
+    const std::string kind = describeForError(target);
+    if (lookupInherited(target.asObject(), name, existing, accessor, &proxy, nullptr)) {
+        if (accessor) throw JSError("TypeError", "Cannot set property " + shown + " of " + kind + " which has only a getter");
+        throw JSError("TypeError", "Cannot assign to read only property '" + shown + "' of " + kind);
+    }
+    if (proxy || target.asObject()->isAnyProxy()) {
+        throw JSError("TypeError", "'set' on proxy: trap returned falsish for property '" + shown + "'");
+    }
+    throw JSError("TypeError", "Cannot add property " + shown + ", object is not extensible");
+}
+
+[[noreturn, gnu::noinline, gnu::cold]] void VM::throwRefusedDelete(const std::string& name) {
+    throw JSError("TypeError", "Cannot delete property '" + shownKey(name) + "'");
 }
 
 // Reads `name` from `holder` and its prototype chain as `receiver`: a getter
@@ -3663,25 +3864,105 @@ Value VM::getElement(const Value& target, const Value& key) {
         }
     }
     if (isNoTypedElement(target, key)) return Value::undefined();
+    if (key.isObject() && isNullish(target)) {   // before the key's toString runs (13.3.3)
+        throw JSError("TypeError", "Cannot read properties of " + describeForError(target));
+    }
     return getProperty(target, propertyKeyName(key));
+}
+
+[[gnu::noinline]] Value VM::toPropertyKey(const Value& key) {
+    if (key.isString() || key.isNumber() || key.isSymbol()) return key;
+    const Value primitive = key.isObject() ? toPrimitive(key, true) : key;
+    if (primitive.isString() || primitive.isNumber() || primitive.isSymbol()) return primitive;
+    return Value::string(collectable(new String(primitive.toString())));
+}
+
+// [base, x] -> [base, key, base, key], for obj[x] op= y and obj[x]++: the key
+// is made once, after the check that base can have properties (13.15.2, 6.2.5.5)
+[[gnu::noinline]] void VM::readReference() {
+    const Value base = peek(1);
+    Value key = peek(0);
+    if (!key.isString() && !key.isNumber() && !key.isSymbol()) {
+        if (base.isUndefined() || base.isNull()) {
+            throw JSError("TypeError", "Cannot read properties of " + describeForError(base));
+        }
+        key = toPropertyKey(key);
+        pop();
+        push(key);
+    }
+    push(base);
+    push(key);
+}
+
+[[gnu::noinline]] void VM::superElement(bool keep) {
+    const Value key = toPropertyKey(peek(0));
+    pop();
+    push(key);
+    const Value value = getProperty(peek(1), propertyKeyName(key), peek(2));
+    if (!keep) for (int i = 0; i < 3; i++) pop();
+    push(value);
+}
+
+[[gnu::noinline]] void VM::superUpdate(uint8_t flags) {
+    superElement(true);                                  // [this, base, key, value]
+    Value old = pop();
+    if (old.isObject() && !old.isBigInt()) old = toPrimitive(old, false);
+    if (!old.isBigInt()) old = Value::number(old.toNumber());
+    push(old);
+    const bool down = flags & Zepra::Bytecode::SUPER_DECREMENT;
+    Value now;
+    if (old.isBigInt()) {
+        const Value one = Value::bigint(collectable(new BigIntObject(int64_t(1))));
+        now = down ? Value::subtract(old, one) : Value::add(old, one);
+    } else {
+        now = Value::number(old.asNumber() + (down ? -1.0 : 1.0));
+    }
+    push(now);                                           // [this, base, key, old, new]
+    if (!superSet(peek(4), peek(3), peek(2), now) && chunk_->isStrict()) throwRefusedWrite(peek(4), propertyKeyName(peek(2)));
+    const Value result = flags & Zepra::Bytecode::SUPER_PREFIX ? now : old;
+    for (int i = 0; i < 5; i++) pop();
+    push(result);
+}
+
+// eval(...) by that name (ECMA-262 13.3.6.1, 19.2.1.1 PerformEval with direct
+// = true): with %eval%, the code runs in this frame's scope, as a function
+// that captured the variables around the call
+[[gnu::noinline]] void VM::directEval(size_t scope, uint8_t argCount) {
+    std::vector<Value> args = argCount == 255 ? arrayElements(pop()) : takeArguments(argCount);
+    const Value callee = pop();
+    Function* target = functionOrThrow(callee, describeCallee(callee));
+    if (!target->isIntrinsicEval()) {
+        invoke(target, Value::undefined(), std::move(args));
+        return;
+    }
+    if (args.empty() || !args[0].isString()) {
+        push(args.empty() ? Value::undefined() : args[0]);
+        return;
+    }
+    std::vector<Zepra::Bytecode::Upvalue> captures;
+    Function* fn = GlobalObject::compileDirectEval(args[0].toString(), constantString(scope), captures);
+    push(Value::object(fn));   // rooted while it captures
+    collectable(fn);
+    const size_t slotBase = currentFrame().slotBase;
+    for (const auto& capture : captures) {
+        Function* running = currentFrame().function;
+        fn->addUpvalue(capture.isLocal ? captureUpvalue(&stack_[slotBase + capture.index])
+                                       : running ? running->upvalue(capture.index) : nullptr);
+    }
+    pop();
+    enterFrame(fn, Value::undefined(), {}, nullptr, ip_);
 }
 
 // obj.name = value: a setter on the object or its prototype chain takes the
 // assignment; assigning to a primitive's property does nothing.
 // super[key] = value: OrdinarySet on the home object's prototype with this
 // as the receiver (a setter there runs on this; otherwise this gets the property)
-[[gnu::noinline]] void VM::superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value) {
-    std::string name = propertyKeyName(key);
-    Value existing;
-    const PropertyDescriptor* accessor = nullptr;
-    if (base.isObject() && base.asObject()->objectType() != ObjectType::Proxy &&
-        base.asObject()->lookupProperty(name, existing, accessor) && accessor) {
-        if (accessor->setter.isObject() && accessor->setter.asObject()->isFunction()) {
-            executeCallback(static_cast<Function*>(accessor->setter.asObject()), thisValue, {value});
-        }
-        return;
+[[gnu::noinline]] bool VM::superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value) {
+    const std::string name = propertyKeyName(key);
+    if (!base.isObject()) {
+        throw JSError("TypeError", "Cannot set properties of " + describeForError(base) + " (setting '" + shownKey(name) + "')");
     }
-    setElement(thisValue, Value::string(collectable(new String(name))), value);
+    return setMember(base.asObject(), name, value, thisValue);
 }
 
 // OrdinarySet(target, name, value, receiver): what is found on `target` decides
@@ -3777,53 +4058,57 @@ void VM::setPrivateMember(Object* object, const Value& receiver, const std::stri
                                " to an object whose class did not declare it");
 }
 
-void VM::setProperty(const Value& target, const std::string& name, const Value& value) {
+// False when the write is refused (a read-only property, an accessor without a
+// setter, a non-extensible object, a primitive), which strict code reports
+bool VM::setProperty(const Value& target, const std::string& name, const Value& value) {
     if (!target.isObject() || target.isBigInt()) {
         if (target.isNull() || target.isUndefined()) {
             throw std::runtime_error("Cannot set properties of " + describeForError(target) +
                                      " (setting '" + name + "')");
         }
-        if (isPrivateKey(name)) setPrivateMember(nullptr, target, name, value);
-        return;
+        if (isPrivateKey(name)) {
+            setPrivateMember(nullptr, target, name, value);
+            return true;
+        }
+        // A setter that the primitive's prototype has still runs on it
+        Object* prototype = primitivePrototype(target);
+        return prototype && setMember(prototype, name, value, target);
     }
     Object* obj = target.asObject();
     if (isPrivateKey(name)) {
         setPrivateMember(obj, target, name, value);
-        return;
+        return true;
     }
     if (!obj->isAnyProxy()) {
         Value existing;
         const PropertyDescriptor* accessor = nullptr;
         Object* proxy = nullptr;
-        const bool found = lookupInherited(obj, name, existing, accessor, &proxy);
-        if (proxy && !isPrivateKey(name) && !(obj->isArray() && name == "length")) {
-            Proxy::setThrough(proxy, name, value, target);
-            return;
+        bool readOnly = false;
+        const bool found = lookupInherited(obj, name, existing, accessor, &proxy, &readOnly);
+        if (proxy && !(obj->isArray() && name == "length")) {
+            return Proxy::setThrough(proxy, name, value, target);
         }
         if (found && accessor) {
-            if (accessor->setter.isObject() && accessor->setter.asObject()->isFunction()) {
-                executeCallback(static_cast<Function*>(accessor->setter.asObject()), target, {value});
-            }
-            return;
+            if (!accessor->setter.isObject() || !accessor->setter.asObject()->isFunction()) return false;
+            executeCallback(static_cast<Function*>(accessor->setter.asObject()), target, {value});
+            return true;
         }
+        // Read-only, here or on a prototype (OrdinarySet, 10.1.9.2 step 2.a)
+        if (readOnly) return false;
         if (obj->isArray() && name == "length") {
             const double length = value.toNumber();
             if (!(length >= 0) || length > 4294967295.0 || length != std::floor(length)) {
                 throw ThrownException(makeError("RangeError", "Invalid array length"));
             }
-            // Growing by more than this would allocate the elements; the
-            // dense storage cannot hold a sparse length
-            if (length > static_cast<double>(obj->length()) + (1u << 20)) {
-                throw ThrownException(makeError("RangeError", "Array length too large"));
-            }
+            if (obj->isLengthReadOnly()) return false;
             obj->setLength(static_cast<size_t>(length));
-            return;
+            return obj->length() == static_cast<size_t>(length);
         }
     }
-    obj->set(name, value);
+    return obj->set(name, value);
 }
 
-void VM::setElement(const Value& target, const Value& key, const Value& value) {
+bool VM::setElement(const Value& target, const Value& key, const Value& value) {
     uint32_t index;
     if (target.isObject() && target.asObject()->objectType() != ObjectType::Proxy &&
         toArrayIndex(key, index)) {
@@ -3835,32 +4120,29 @@ void VM::setElement(const Value& target, const Value& key, const Value& value) {
             const std::string name = std::to_string(index);
             obj->lookupProperty(name, existing, accessor, &proxy);
             if (proxy) {
-                Proxy::setThrough(proxy, name, value, target);
-                return;
+                return Proxy::setThrough(proxy, name, value, target);
             }
         }
         if (Object::specialIndicesInUse() && !obj->hasElement(index) &&
             obj->objectType() != ObjectType::TypedArray && mayHoldNamedIndex(obj)) {
             // A setter or a read-only property on the chain decides
-            setMember(obj, std::to_string(index), value, target);
-            return;
+            return setMember(obj, std::to_string(index), value, target);
         }
         if (obj->isArguments()) {
             // A mapped element: its parameter takes the value too (10.4.4.4)
             if (Value* parameter = mappedParameter(static_cast<Array*>(obj), index)) *parameter = value;
         }
-        obj->set(index, value);
-        return;
+        return obj->set(index, value);
     }
-    if (isNoTypedElement(target, key)) return;
-    setProperty(target, propertyKeyName(key), value);
+    if (isNoTypedElement(target, key)) return true;
+    return setProperty(target, propertyKeyName(key), value);
 }
 
 bool VM::deleteProperty(const Value& target, const Value& key) {
     if (target.isNull() || target.isUndefined()) {
         throw std::runtime_error("Cannot convert " + describeForError(target) + " to object");
     }
-    if (!target.isObject()) return true;
+    if (!target.isObject() && !target.isString()) return true;
     uint32_t index;
     if (toArrayIndex(key, index)) {
         return target.asObject()->deleteProperty(index);
@@ -3968,8 +4250,9 @@ bool VM::iteratorStep(const Value& iterator, Value& value) {
                 break;
             }
             Object* source = state->source_.asObject();
-            // An array-like may say it is endless, and reading it calls nothing
-            if (!source->isArray() && state->position_ % LIMIT_CHECK_INTERVAL == LIMIT_CHECK_INTERVAL - 1) {
+            // An array-like may say it is endless, and a sparse array nearly
+            // is; reading them calls nothing
+            if ((!source->isArray() || source->hasKeyedIndices()) && state->position_ % LIMIT_CHECK_INTERVAL == LIMIT_CHECK_INTERVAL - 1) {
                 checkExecutionLimit();
             }
             const double length = source->isArray()

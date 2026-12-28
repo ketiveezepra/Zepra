@@ -940,19 +940,32 @@ void defineGetter(Object* target, const std::string& key, Runtime::Function* get
 
 // RegExp.$1 ... $9, lastMatch ($&), lastParen ($+), leftContext ($`),
 // rightContext ($'), input ($_): the legacy static properties every browser
-// has. They read the realm's last match; only input can be set.
+// has. They read the realm's last match; only input can be set. As the legacy
+// RegExp features proposal asks, %RegExp% itself is the only receiver.
 void defineLegacyStatics(Object* constructor, RegExpPrototype* realm) {
     const auto define = [constructor, realm](std::initializer_list<const char*> names, std::function<Value()> read, bool settable) {
         for (const char* name : names) {
+            const auto checkReceiver = [constructor, name](const FunctionCallInfo& info) {
+                const Value self = info.thisValue();
+                if (!self.isObject() || self.asObject() != constructor) {
+                    throwType(std::string("RegExp.") + name + " called on incompatible receiver");
+                }
+            };
             PropertyDescriptor desc;
             desc.accessor = true;
             desc.getter = Value::object(Runtime::retaining(
-                standardFunction(std::string("get ") + name, [read](const FunctionCallInfo&) -> Value { return read(); }, 0), realm));
-            desc.setter = Value::object(Runtime::retaining(
-                standardFunction(std::string("set ") + name, [realm, settable](const FunctionCallInfo& info) -> Value {
-                    if (settable) realm->setInputProperty(toStringValue(runningVM(), info.argument(0)));
-                    return Value::undefined();
-                }, 1), realm));
+                standardFunction(std::string("get ") + name, [read, checkReceiver](const FunctionCallInfo& info) -> Value {
+                    checkReceiver(info);
+                    return read();
+                }, 0), realm));
+            if (settable) {
+                desc.setter = Value::object(Runtime::retaining(
+                    standardFunction(std::string("set ") + name, [realm, checkReceiver](const FunctionCallInfo& info) -> Value {
+                        checkReceiver(info);
+                        realm->setInputProperty(toStringValue(runningVM(), info.argument(0)));
+                        return Value::undefined();
+                    }, 1), realm));
+            }
             desc.attributes = PropertyAttribute::Configurable;
             constructor->defineProperty(name, desc);
         }

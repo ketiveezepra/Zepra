@@ -16,6 +16,7 @@
 #include "scripting/custom_elements.hpp"
 #include "scripting/mutation_observer.hpp"
 #include "scripting/page_url.hpp"
+#include "css/css_value_text.hpp"
 #include "css/computed_style_values.hpp"
 #include "css/css_engine.hpp"
 #include "css/css_style_declaration.hpp"
@@ -492,11 +493,6 @@ bool looksLikeCssProperty(const std::string& key) {
     return true;
 }
 
-std::unique_ptr<CSSStyleDeclaration> parseInlineStyle(const DOMElement& element) {
-    CSSParser parser;
-    return parser.parseInlineStyle(element.getAttribute("style"));
-}
-
 // Whether two declaration blocks differ only in paint-only properties
 // (opacity and the transform properties): such a change repaints the
 // element without restyling or laying out the page
@@ -514,28 +510,21 @@ bool differsInPaintOnly(const CSSStyleDeclaration& before, const CSSStyleDeclara
     return true;
 }
 
-// Writes the style attribute from `decl`. `before` is the declaration block
-// the attribute held: when only paint-only properties changed (and the
-// attribute stays, so [style] selectors match as they did) the page is not
-// restyled.
-void writeInlineStyle(DOMElement& element, const CSSStyleDeclaration& decl,
-                      const CSSStyleDeclaration* before = nullptr) {
-    std::string text = decl.cssText();
-    while (!text.empty() && text.back() == ' ') text.pop_back();
-    if (text.empty()) {
-        element.removeAttribute("style");
-    } else if (text != element.getAttribute("style")) {
-        if (before && (element.hasAttribute("style") || !styleAttributeSelectorsInUse()) &&
-            differsInPaintOnly(*before, decl))
-            element.setStyleAttributePaintOnly(text);
-        else
-            element.setAttribute("style", text);
-    }
-}
-
 // ----------------------------------------------------------------------------
 // element.style: reads and writes the style attribute
 // ----------------------------------------------------------------------------
+
+/// "0", "12", ...: an array index (no sign, no leading zeros)
+bool arrayIndex(const std::string& key, uint32_t& index) {
+    if (key.empty() || key.size() > 9 || (key.size() > 1 && key[0] == '0')) return false;
+    uint32_t n = 0;
+    for (char c : key) {
+        if (c < '0' || c > '9') return false;
+        n = n * 10 + static_cast<uint32_t>(c - '0');
+    }
+    index = n;
+    return true;
+}
 
 class StyleObject final : public Object {
 public:
@@ -548,22 +537,60 @@ public:
 
     DOMElement* element() const { return asElement(owner_->node); }
 
+    /// The declarations of the style attribute, taken apart again only when
+    /// something else wrote the attribute
+    const InlineStyleBlock& block() const {
+        DOMElement* el = element();
+        std::string text = el ? el->getAttribute("style") : std::string();
+        if (text != blockText_) {
+            block_ = InlineStyleBlock(text, inQuirks(el));
+            blockText_ = std::move(text);
+        }
+        return block_;
+    }
+
+    /// Declares the property and writes the attribute. An invalid value
+    /// changes nothing; "" removes the declaration (CSSOM 1 §6.6.1).
+    void setProperty(const std::string& name, const std::string& value, bool important) {
+        if (value.find_first_not_of(" \t\r\n\f") == std::string::npos) {
+            // (a custom property may be white space)
+            if (value.empty() || name.compare(0, 2, "--") != 0) { removeProperty(name); return; }
+        }
+        // (without an attribute there was nothing to take apart)
+        if (!block().length()) block_ = InlineStyleBlock("", inQuirks(element()));
+        if (block_.set(name, value, important)) write(name);
+    }
+
+    std::string removeProperty(const std::string& name) {
+        const size_t before = block().length();
+        std::string old = block_.remove(name);
+        if (block_.length() != before) write(name);
+        return old;
+    }
+
+    void setText(const std::string& text) {
+        DOMElement* el = element();
+        if (!el) return;
+        block_ = InlineStyleBlock(text, inQuirks(el));
+        blockText_ = block_.text();
+        el->setAttribute("style", std::string(blockText_));
+    }
+
     Value get(const std::string& key) const override {
         Value m = methods_->get(key);
         if (!m.isUndefined()) return m;
-        DOMElement* el = element();
-        if (key == "cssText") return str(el ? el->getAttribute("style") : "");
-        if (key == "length") return Value::number(el ? static_cast<double>(parseInlineStyle(*el)->length()) : 0);
+        if (key == "cssText") return str(block().text());
+        if (key == "length") return Value::number(static_cast<double>(block().length()));
         if (key == "parentRule") return Value::null();
-        if (!looksLikeCssProperty(key)) return Object::get(key);
-        return str(el ? parseInlineStyle(*el)->getPropertyValue(cssPropertyName(key)) : "");
+        uint32_t index;
+        if (arrayIndex(key, index)) return get(index);
+        if (!isStyleProperty(key)) return Object::get(key);
+        return str(block().value(cssPropertyName(key)));
     }
 
     Value get(uint32_t index) const override {
-        DOMElement* el = element();
-        if (!el) return Value::undefined();
-        auto decl = parseInlineStyle(*el);
-        return index < decl->length() ? str(decl->item(index)) : Value::undefined();
+        const InlineStyleBlock& b = block();
+        return index < b.length() ? str(b.at(index).name) : Value::undefined();
     }
 
     // style.x = v and delete style.x are [CEReactions] (CSSOM): the
@@ -578,7 +605,10 @@ public:
     }
 
     bool has(const std::string& key) const override {
-        return methods_->has(key) || looksLikeCssProperty(key) || Object::has(key);
+        uint32_t index;
+        if (arrayIndex(key, index)) return index < block().length();
+        return methods_->has(key) || key == "cssText" || key == "length" || key == "parentRule" ||
+               isStyleProperty(key) || Object::has(key);
     }
 
     bool deleteProperty(const std::string& key) override {
@@ -589,37 +619,50 @@ public:
     }
 
 private:
+    static bool inQuirks(DOMElement* el) {
+        return el && el->ownerDocument() && el->ownerDocument()->quirksMode();
+    }
+
+    /// A property by its camelCase or CSS name. Custom properties are only
+    /// reached by setProperty(); any other name is an ordinary property.
+    static bool isStyleProperty(const std::string& key) {
+        return looksLikeCssProperty(key) && key.compare(0, 2, "--") != 0 && isKnownCssProperty(cssPropertyName(key));
+    }
+
     bool setStyle(const std::string& key, Value value) {
-        DOMElement* el = element();
-        if (!el) return true;
         if (key == "cssText") {
-            std::string text = value.isNullOrUndefined() ? "" : value.toString();
-            if (text.empty()) el->removeAttribute("style");
-            else el->setAttribute("style", text);
+            setText(value.isNull() ? "" : value.toString());
             return true;
         }
-        if (!looksLikeCssProperty(key)) return Object::set(key, value);
-        auto decl = parseInlineStyle(*el);
-        std::string name = cssPropertyName(key);
-        std::unique_ptr<CSSStyleDeclaration> before;
-        if (isPaintOnlyProperty(name)) before = parseInlineStyle(*el);
-        std::string text = value.isNull() ? "" : value.toString();
-        if (text.empty()) decl->removeProperty(name);
-        else decl->setProperty(name, text, "");
-        writeInlineStyle(*el, *decl, before.get());
+        if (!isStyleProperty(key)) return Object::set(key, value);
+        if (!element()) return true;
+        setProperty(cssPropertyName(key), value.isNull() ? "" : value.toString(), false);
         return true;
     }
 
     bool deleteStyle(const std::string& key) {
-        if (DOMElement* el = element(); el && looksLikeCssProperty(key)) {
-            auto decl = parseInlineStyle(*el);
-            decl->removeProperty(cssPropertyName(key));
-            writeInlineStyle(*el, *decl);
-            return true;
-        }
+        // An attribute of the interface: deleting it does nothing
+        if (isStyleProperty(key)) return true;
         return Object::deleteProperty(key);
     }
 
+    /// Writes the attribute after a change of `changed`. A paint-only
+    /// property (opacity, the transforms) repaints the element without
+    /// restyling the page, as long as [style] selectors match as they did.
+    void write(const std::string& changed) {
+        DOMElement* el = element();
+        std::string text = block_.text();
+        if (text == blockText_) return;
+        blockText_ = text;
+        if (isPaintOnlyProperty(changed) && !text.empty() &&
+            (el->hasAttribute("style") || !styleAttributeSelectorsInUse()))
+            el->setStyleAttributePaintOnly(text);
+        else
+            el->setAttribute("style", text);
+    }
+
+    mutable InlineStyleBlock block_;
+    mutable std::string blockText_;   // the attribute's text block_ was made of
     NodeWrapper* owner_;
     Object* methods_;
 
@@ -643,23 +686,13 @@ StyleObject* thisStyle(const FunctionCallInfo& info, const char* name) {
 // getComputedStyle(): an element's resolved style, read-only and live
 // ----------------------------------------------------------------------------
 
-/// "0", "12", ...: an array index (no sign, no leading zeros)
-bool arrayIndex(const std::string& key, uint32_t& index) {
-    if (key.empty() || key.size() > 9 || (key.size() > 1 && key[0] == '0')) return false;
-    uint32_t n = 0;
-    for (char c : key) {
-        if (c < '0' || c > '9') return false;
-        n = n * 10 + static_cast<uint32_t>(c - '0');
-    }
-    index = n;
-    return true;
-}
-
 /// A property getComputedStyle() can answer (by camelCase or CSS name)
 bool isComputedProperty(const std::string& key) {
     static const std::unordered_set<std::string> names(computedStylePropertyNames().begin(),
                                                        computedStylePropertyNames().end());
-    return looksLikeCssProperty(key) && names.count(cssPropertyName(key)) > 0;
+    if (!looksLikeCssProperty(key)) return false;
+    const std::string name = cssPropertyName(key);
+    return names.count(name) > 0 || isComputedShorthand(name) || names.count(computedLonghandName(name, false)) > 0;
 }
 
 [[noreturn]] void throwComputedReadOnly(VM* vm, const std::string& what, const std::string& property) {
@@ -683,17 +716,37 @@ public:
 
     /// Read again on every access, so the object follows style changes.
     /// An argument that names no pseudo-element reads as empty.
-    std::vector<std::pair<std::string, std::string>> values() const {
+    std::vector<std::pair<std::string, std::string>> values(bool everything = true) const {
         DOMElement* el = asElement(owner_->node);
         if (!el || pseudo_ == kInvalidPseudo) return {};
-        auto values = bindings_->computedValues(el, pseudo_);
+        auto values = bindings_->computedValues(el, pseudo_, everything);
         if (pseudo_.empty()) bindings_->resolveUsedSizes(el, values);
         return values;
     }
 
     std::string value(const std::string& property) const {
-        for (const auto& [name, v] : values()) {
-            if (name == property) return v;
+        // Most scripts ask for one of the common properties
+        for (bool everything : {false, true}) {
+            const auto all = values(everything);
+            if (all.empty()) return "";
+            auto find = [&](const std::string& wanted) -> const std::string* {
+                for (const auto& [name, v] : all) if (name == wanted) return &v;
+                return nullptr;
+            };
+            auto resolved = [&](const std::string& wanted) -> std::string {
+                const std::string* v = find(wanted);
+                std::string used;
+                if (v && pseudo_.empty() && (wanted == "top" || wanted == "right" || wanted == "bottom" || wanted == "left") &&
+                    bindings_->usedInset(asElement(owner_->node), wanted, all, used))
+                    return used;
+                return v ? *v : std::string();
+            };
+            if (find(property)) return resolved(property);
+            if (property.compare(0, 2, "--") == 0) return "";
+            if (!everything) continue;
+            if (isComputedShorthand(property)) return computedShorthand(property, resolved);
+            const std::string* direction = find("direction");
+            return resolved(computedLonghandName(property, direction && *direction == "rtl"));
         }
         return "";
     }
@@ -1895,43 +1948,27 @@ void DOMBindings::installElement() {
     // element.style
     Object* styleMethods = keep(new Object());
     method(styleMethods, "getPropertyValue", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "getPropertyValue");
-        DOMElement* el = s->element();
-        return str(el ? parseInlineStyle(*el)->getPropertyValue(cssPropertyName(argString(info, 0))) : "");
+        return str(thisStyle(info, "getPropertyValue")->block().value(cssPropertyName(argString(info, 0))));
     });
     method(styleMethods, "getPropertyPriority", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "getPropertyPriority");
-        DOMElement* el = s->element();
-        return str(el ? parseInlineStyle(*el)->getPropertyPriority(cssPropertyName(argString(info, 0))) : "");
+        return str(thisStyle(info, "getPropertyPriority")->block().priority(cssPropertyName(argString(info, 0))));
     });
     method(styleMethods, "setProperty", 2, [](const FunctionCallInfo& info) -> Value {
         StyleObject* s = thisStyle(info, "setProperty");
-        DOMElement* el = s->element();
-        if (!el) return Value::undefined();
-        auto decl = parseInlineStyle(*el);
-        std::string name = cssPropertyName(argString(info, 0));
-        std::string value = info.argument(1).isNullOrUndefined() ? "" : info.argument(1).toString();
-        std::unique_ptr<CSSStyleDeclaration> before;
-        if (isPaintOnlyProperty(name)) before = parseInlineStyle(*el);
-        if (value.empty()) decl->removeProperty(name);
-        else decl->setProperty(name, value, lower(info.argument(2).isUndefined() ? "" : argString(info, 2)));
-        writeInlineStyle(*el, *decl, before.get());
+        const std::string name = cssPropertyName(argString(info, 0));
+        const std::string value = info.argument(1).isNull() ? "" : info.argument(1).toString();
+        const std::string priority = info.argument(2).isNullOrUndefined() ? "" : lower(argString(info, 2));
+        if (!s->element() || (!priority.empty() && priority != "important")) return Value::undefined();
+        s->setProperty(name, value, !priority.empty());
         return Value::undefined();
     });
     method(styleMethods, "removeProperty", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "removeProperty");
-        DOMElement* el = s->element();
-        if (!el) return str("");
-        auto decl = parseInlineStyle(*el);
-        std::string old = decl->removeProperty(cssPropertyName(argString(info, 0)));
-        writeInlineStyle(*el, *decl);
-        return str(old);
+        return str(thisStyle(info, "removeProperty")->removeProperty(cssPropertyName(argString(info, 0))));
     });
     method(styleMethods, "item", 1, [](const FunctionCallInfo& info) -> Value {
-        StyleObject* s = thisStyle(info, "item");
-        DOMElement* el = s->element();
-        if (!el) return str("");
-        return str(parseInlineStyle(*el)->item(static_cast<size_t>(info.argument(0).toNumber())));
+        const InlineStyleBlock& b = thisStyle(info, "item")->block();
+        const double index = info.argument(0).toNumber();
+        return str(index >= 0 && index < static_cast<double>(b.length()) ? b.at(static_cast<size_t>(index)).name : "");
     });
     method(styleMethods, "toString", 0, [](const FunctionCallInfo&) -> Value { return str("[object CSSStyleDeclaration]"); });
     accessor(h, "style", on<DOMElement>("style", [this, styleMethods](DOMElement&, const Info& info) {
@@ -2778,7 +2815,21 @@ void DOMBindings::installDocumentInterface() {
         return wrap(d.documentElement());
     }));
     accessor(p, "head", on<DOMDocument>("head", [this](DOMDocument& d, const Info&) { return wrap(d.head()); }));
-    accessor(p, "body", on<DOMDocument>("body", [this](DOMDocument& d, const Info&) { return wrap(d.body()); }));
+    accessor(p, "body", on<DOMDocument>("body", [this](DOMDocument& d, const Info&) { return wrap(d.body()); }),
+        on<DOMDocument>("body", [this](DOMDocument& d, const Info& info) {
+            // The new <body> takes the place of the current one (HTML §3.1.4)
+            DOMElement* element = info.argument(0).isObject() ? asElement(nodeOf(info.argument(0).asObject())) : nullptr;
+            if (!element || !(isTag(element, "body") || isTag(element, "frameset"))) {
+                throwDOMException("HierarchyRequestError", "Failed to set the 'body' property on 'Document': The new body element is of a type other than 'body' or 'frameset'.");
+            }
+            DOMElement* current = d.body();
+            if (current == element) return Value::undefined();
+            DOMNode* parent = current ? current->parentNode() : d.documentElement();
+            if (!parent) throwDOMException("HierarchyRequestError", "Failed to set the 'body' property on 'Document': No document element exists.");
+            insert(parent, element, current, "body");
+            if (current && current->parentNode() == parent) wrapperOf(current)->owned = parent->removeChild(current);
+            return Value::undefined();
+        }));
     accessor(p, "scrollingElement", on<DOMDocument>("scrollingElement", [this](DOMDocument& d, const Info&) {
         return wrap(d.documentElement());
     }));
@@ -2823,6 +2874,9 @@ void DOMBindings::installDocumentInterface() {
     }));
     accessor(p, "location", on<DOMDocument>("location", [this](DOMDocument&, const Info&) {
         return vm_->getMember(Value::object(global_), "location");
+    }), on<DOMDocument>("location", [this](DOMDocument&, const Info& info) {   // [PutForwards=href]
+        vm_->setMember(Value::object(global_), "location", info.argument(0));
+        return Value::undefined();
     }));
     accessor(p, "compatMode", on<DOMDocument>("compatMode", [](DOMDocument& d, const Info&) {
         return str(d.quirksMode() ? "BackCompat" : "CSS1Compat");
@@ -3109,6 +3163,18 @@ void DOMBindings::installForms() {
     }));
     accessor(select, "length", on<DOMElement>("length", [](DOMElement& e, const Info&) {
         return Value::number(static_cast<double>(selectOptions(&e).size()));
+    }), on<DOMElement>("length", [this](DOMElement& e, const Info& info) {
+        // Fewer: the last options go. More: empty options are added
+        const double wanted = info.argument(0).toNumber();
+        std::vector<DOMElement*> options = selectOptions(&e);
+        if (!(wanted >= 0) || (wanted > static_cast<double>(options.size()) && wanted > 100000)) return Value::undefined();
+        const size_t count = static_cast<size_t>(wanted);
+        for (; options.size() > count; options.pop_back()) {
+            DOMElement* last = options.back();
+            if (DOMNode* parent = last->parentNode()) wrapperOf(last)->owned = parent->removeChild(last);
+        }
+        for (size_t i = options.size(); i < count && document_; ++i) e.appendChild(document_->createElement("option"));
+        return Value::undefined();
     }));
     accessor(select, "type", on<DOMElement>("type", [](DOMElement& e, const Info&) {
         return str(isSingleSelect(&e) ? "select-one" : "select-multiple");
@@ -3255,11 +3321,25 @@ void DOMBindings::installForms() {
             for (const auto& [name, part] : parts) {
                 std::string property = name;
                 BuiltinFn setter = nullptr;
-                if (property == "pathname" || property == "search" || property == "hash") {
+                if (property != "origin") {
                     setter = on<DOMElement>(name, [parsed, property](DOMElement& e, const Info& info) {
                         PageUrl url = parsed(e);
                         if (!url.valid) return Value::undefined();
                         std::string v = info.argument(0).toString();
+                        if (property == "protocol") {
+                            const std::string scheme = v.substr(0, v.find(':'));
+                            PageUrl changed = PageUrl::parse(scheme + ":" + url.href().substr(url.protocol.size()));
+                            if (scheme.empty() || !changed.valid) return Value::undefined();
+                            url = changed;
+                        }
+                        if (property == "host" || property == "hostname" || property == "port") {
+                            PageUrl changed = PageUrl::parse(url.protocol + "//" + (property == "port" ? url.hostname + ":" + v : v));
+                            if (!changed.valid || !url.hierarchical) return Value::undefined();
+                            if (property != "port") url.hostname = changed.hostname;
+                            if (property == "port" || (property == "host" && !changed.port.empty())) url.port = changed.port;
+                        }
+                        if (property == "username") url.username = v;
+                        if (property == "password") url.password = v;
                         if (!v.empty() && v[0] == (property == "search" ? '?' : '#')) v.erase(0, 1);
                         if (property == "pathname") url.pathname = v.empty() || v[0] != '/' ? "/" + v : v;
                         if (property == "search") { url.query = v; url.hasQuery = !v.empty(); }
@@ -4020,14 +4100,14 @@ void DOMBindings::resolveUsedSizes(DOMElement* element,
             for (const char* side : kBoxSides) {
                 std::string* v = find(side);
                 if (v && !v->empty() && v->back() == '%')
-                    *v = formatComputedNumber((float)(std::strtod(v->c_str(), nullptr) / 100 * around)) + "px";
+                    *v = computedNumberText((float)(std::strtod(v->c_str(), nullptr) / 100 * around)) + "px";
             }
             if (spare && ps->display == DisplayValue::Block) {
                 const ElementGeometry own = geometry_->elementGeometry(element, false);
                 if (own.hasBox && !own.inlineBox) {
                     // (px() of an auto margin is 0)
                     const double free = std::max(0.0, around - own.boxWidth - px("margin-left") - px("margin-right"));
-                    const std::string share = formatComputedNumber((float)(autoLeft && autoRight ? free / 2 : free)) + "px";
+                    const std::string share = computedNumberText((float)(autoLeft && autoRight ? free / 2 : free)) + "px";
                     if (autoLeft) *left = share;
                     if (autoRight) *right = share;
                 }
@@ -4054,23 +4134,87 @@ void DOMBindings::resolveUsedSizes(DOMElement* element,
         ZepraBrowser::parseTransformOrigin(*origin, (float)g.boxWidth, (float)g.boxHeight, (float)px("font-size"), x, y);
         const size_t depth = origin->find(' ', origin->find(' ') + 1);
         const std::string z = origin->find(' ') != std::string::npos && depth != std::string::npos ? origin->substr(depth) : "";
-        *origin = formatComputedNumber(x) + "px " + formatComputedNumber(y) + "px" + (z == " 0px" || z == " 0" ? "" : z);
+        *origin = computedNumberText(x) + "px " + computedNumberText(y) + "px" + (z == " 0px" || z == " 0" ? "" : z);
     }
-    *width = formatComputedNumber((float)std::max(0.0, w)) + "px";
-    *height = formatComputedNumber((float)std::max(0.0, h)) + "px";
+    *width = computedNumberText((float)std::max(0.0, w)) + "px";
+    *height = computedNumberText((float)std::max(0.0, h)) + "px";
+}
+
+// top, right, bottom and left are used values on a positioned element with a
+// box (CSSOM 1 §9): how far the margin box is from the containing block's
+// padding box, or how far a relatively positioned box is moved. False leaves
+// the computed value (static and sticky boxes, no box).
+bool DOMBindings::usedInset(DOMElement* element, const std::string& side,
+                            const std::vector<std::pair<std::string, std::string>>& values, std::string& out) const {
+    if (!geometry_ || !element) return false;
+    auto value = [&](const std::string& name) -> std::string {
+        for (const auto& [n, v] : values) if (n == name) return v;
+        return "";
+    };
+    auto px = [](const std::string& v) { return std::strtod(v.c_str(), nullptr); };
+    const std::string position = value("position"), own = value(side);
+    const bool given = own != "auto" && !own.empty() && own.back() != '%';
+    const bool vertical = side == "top" || side == "bottom";
+    if (position == "relative") {
+        if (given) return false;
+        const std::string opposite = value(side == "top" ? "bottom" : side == "bottom" ? "top" : side == "left" ? "right" : "left");
+        if (own == "auto" && opposite.size() > 2 && opposite.compare(opposite.size() - 2, 2, "px") == 0) {
+            out = computedNumberText(static_cast<float>(0 - px(opposite))) + "px";
+            return true;
+        }
+        if (own == "auto" && opposite == "auto") { out = "0px"; return true; }
+        return false;
+    }
+    if (given || (position != "absolute" && position != "fixed")) return false;
+    const ElementGeometry g = geometry_->elementGeometry(element, false);
+    if (!g.hasBox || g.rects.empty()) return false;
+    // (all in viewport coordinates, before transforms)
+    auto place = [](const ElementGeometry& e) { return e.layoutRects.empty() ? e.rects[0] : e.layoutRects[0]; };
+    const GeometryRect box = place(g);
+    double left = 0, top = 0, right = geometry_->viewportWidth(), bottom = geometry_->viewportHeight();
+    if (position == "absolute") {
+        left = -geometry_->scrollX();
+        top = -geometry_->scrollY();
+        right += left;
+        bottom += top;
+        for (DOMElement* up = flatTreeParentElement(element); up; up = flatTreeParentElement(up)) {
+            const ElementGeometry u = geometry_->elementGeometry(up, false);
+            if (!u.hasBox || u.rects.empty() || (u.position == 0 && u.layoutRects.empty())) continue;
+            if (u.position == 0) {
+                // (a transform of its own makes it the containing block)
+                const CSSComputedStyle* style = computedStyleSource_ ? computedStyleSource_(up) : nullptr;
+                if (!style || style->transform.empty() || style->transform == "none") continue;
+            }
+            const GeometryRect r = place(u);
+            left = r.x + u.borderLeft - u.scrollLeft;
+            top = r.y + u.borderTop - u.scrollTop;
+            right = left + r.width - u.borderLeft - u.borderRight;
+            bottom = top + r.height - u.borderTop - u.borderBottom;
+            break;
+        }
+    }
+    if (own.size() > 1 && own.back() == '%') {
+        out = computedNumberText(static_cast<float>(px(own) / 100 * (vertical ? bottom - top : right - left))) + "px";
+        return true;
+    }
+    const double margin = px(value("margin-" + side));
+    const double distance = side == "left" ? box.x - margin - left : side == "top" ? box.y - margin - top
+                          : side == "right" ? right - (box.x + box.width + margin) : bottom - (box.y + box.height + margin);
+    out = computedNumberText(static_cast<float>(distance)) + "px";
+    return true;
 }
 
 std::vector<std::pair<std::string, std::string>> DOMBindings::computedValues(DOMElement* element,
-                                                                         const std::string& pseudo) const {
+                                                                         const std::string& pseudo, bool everything) const {
     if (!element || !isConnectedTo(element, document_)) return {};
     if (!pseudo.empty()) {
         const CSSComputedStyle* style = pseudoStyleSource_ ? pseudoStyleSource_(element, pseudo) : nullptr;
-        return style ? computedStyleProperties(*style) : std::vector<std::pair<std::string, std::string>>{};
+        return style ? computedStyleProperties(*style, everything) : std::vector<std::pair<std::string, std::string>>{};
     }
     if (!computedStyleSource_) return {};
     const CSSComputedStyle* style = computedStyleSource_(element);
     if (!style) return {};
-    auto values = computedStyleProperties(*style);
+    auto values = computedStyleProperties(*style, everything);
     // A transform's percentages are of the element's border box: resolve
     // them against its laid-out size (no box: none apply)
     // (copied first: laying the page out may restyle it, freeing `style`)

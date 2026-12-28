@@ -9,6 +9,8 @@
 #include "runtime/objects/string_utf16.hpp"
 #include "runtime/objects/proxy.hpp"
 #include "runtime/objects/function.hpp"
+#include "runtime/objects/well_known_symbols.hpp"
+#include "runtime/execution/vm.hpp"
 #include "builtins/array.hpp"
 #include <algorithm>
 #include <bit>
@@ -160,8 +162,9 @@ bool Object::addElement(uint32_t index, Value value) {
     // Outside an array a dense undefined means "no property", so such a
     // value is kept by name; so are indices far beyond the end
     const bool byName = (value.isUndefined() && !array) || (index >= size && index - size > kMaxDenseGap);
-    if (index >= size && lengthReadOnly_) return false;
+    if (lengthReadOnly_ && index >= length()) return false;
     if (byName) {
+        if (array && index >= size) array->sparseLength_ = std::max(array->length(), size_t(index) + 1);
         if (present) elements_[index] = Value::undefined();
         // One that was there keeps its attributes (those of a sealed object)
         properties_.add(std::to_string(index), present ? static_cast<uint8_t>(elementAttributes()) : kDefaultAttributes, value);
@@ -171,6 +174,9 @@ bool Object::addElement(uint32_t index, Value value) {
     }
     if (index >= size) {
         elements_.resize(static_cast<size_t>(index) + 1, Value::undefined());
+        // Reached by the storage, which may shrink again: pop() must not leave
+        // a length() past its end
+        if (array && array->sparseLength_ <= elements_.size()) array->sparseLength_ = 0;
         if (hasKeyedIndices_) adoptKeyedIndices(size);
         if (array && index > size) array->markHoles(size, index);
     }
@@ -207,7 +213,7 @@ void Object::adoptKeyedIndices(size_t from) {
         if (index == SIZE_MAX) return;
         if (index < from || index >= size || !adopt(index, slot)) remaining = true;
     });
-    hasKeyedIndices_ = remaining;
+    hasKeyedIndices_ = remaining || (isArray() && length() > size);
 }
 
 bool Object::hasElement(size_t index) const {
@@ -253,6 +259,7 @@ bool Object::deleteProperty(const std::string& key) {
     } else if (isStringPart(this, key)) {
         return false;
     }
+    if (arguments_) storeLazyNameAndLength();   // its Symbol.iterator can be deleted
     if (!elements_.empty()) {
         const size_t index = canonicalIndexOf(key);
         if (hasElement(index)) return Object::deleteProperty(static_cast<uint32_t>(index));
@@ -317,7 +324,7 @@ bool Object::defineIndexProperty(size_t index, const std::string& key, const Pro
     const bool dense = !own && hasElement(index);
     auto* array = isArray() ? dynamic_cast<Array*>(this) : nullptr;
     if (!own && !dense) {
-        if (!extensible_ || (index >= elements_.size() && lengthReadOnly_)) return false;
+        if (!extensible_ || (lengthReadOnly_ && index >= length())) return false;
     }
     if (arguments_ && array) {
         // [[DefineOwnProperty]] of a mapped arguments object (ECMA-262
@@ -341,8 +348,9 @@ bool Object::defineIndexProperty(size_t index, const std::string& key, const Pro
     if (dense) {
         elements_[index] = Value::undefined();
         if (array) array->markHoles(index, index + 1);
-    } else if (array && index >= elements_.size() && index - elements_.size() <= kMaxDenseGap) {
-        array->setLength(index + 1);
+    } else if (array && index >= array->length()) {
+        if (index - elements_.size() <= kMaxDenseGap) array->setLength(index + 1);
+        else array->sparseLength_ = index + 1;
     }
     const uint8_t attributes = static_cast<uint8_t>(desc.attributes);
     if (!own) own = &properties_.add(key, attributes, desc.value);
@@ -395,7 +403,7 @@ bool Object::ownPropertiesLocked(bool frozen) const {
 }
 
 bool Object::lookupProperty(const std::string& key, Value& value,
-                            const PropertyDescriptor*& accessor, Object** proxy) const {
+                            const PropertyDescriptor*& accessor, Object** proxy, bool* readOnly) const {
     const size_t index = canonicalIndexOf(key);
     for (const Object* o = this; o; o = o->prototype_) {
         if (o->isAnyProxy() && o != this) {
@@ -404,17 +412,22 @@ bool Object::lookupProperty(const std::string& key, Value& value,
         }
         if (const auto* own = o->properties_.find(key)) {
             accessor = own->accessor();
-            if (!accessor) value = own->value();
+            if (!accessor) {
+                value = own->value();
+                if (readOnly) *readOnly = (own->attributes() & static_cast<uint8_t>(PropertyAttribute::Writable)) == 0;
+            }
             return true;
         }
         if (index < o->elements_.size() && o->hasElement(index)) {
             value = o->elements_[index];
             accessor = nullptr;
+            if (readOnly) *readOnly = o->elementsFrozen_;
             return true;
         }
         if (isStringPart(o, key)) {
             value = stringPart(o, key);
             accessor = nullptr;
+            if (readOnly) *readOnly = true;
             return true;
         }
     }
@@ -447,6 +460,20 @@ std::optional<PropertyDescriptor> Object::describeOwnProperty(const std::string&
     if (isArray() && key == "length") {
         desc.value = Value::number(static_cast<double>(length()));
         desc.attributes = lengthReadOnly_ ? PropertyAttribute::None : PropertyAttribute::Writable;
+        // An arguments object's length is an ordinary property (10.4.4.6)
+        if (arguments_) desc.attributes = desc.attributes | PropertyAttribute::Configurable;
+        return desc;
+    }
+    if (arguments_) {
+        // Symbol.iterator is the original Array.prototype.values (10.4.4.6
+        // step 7). It is answered here and not stored: most calls that use
+        // `arguments` never ask for it. storeLazyNameAndLength() stores it
+        // before it can change; from then on it is found above, or deleted.
+        static const std::string iteratorKey = symbolPropertyKey(WellKnownSymbols::Iterator);
+        VM* vm = !nameAndLengthStored_ && key == iteratorKey ? VM::current() : nullptr;
+        if (!vm) return std::nullopt;
+        desc.value = vm->intrinsic(VM::Intrinsic::Array)->internalSlot("values");
+        desc.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
         return desc;
     }
     if (objectType_ == ObjectType::TypedArray && index < length()) {
@@ -524,6 +551,7 @@ std::vector<uint32_t> Object::ownSymbolKeys() const {
         if (const Proxy* proxy = Proxy::from(const_cast<Object*>(this))) return proxy->symbolKeys(false);
         return symbols;
     }
+    if (arguments_) storeLazyNameAndLength();   // its own Symbol.iterator
     static const std::string prefix = "@@symbol:";
     for (const std::string& key : orderedNamedKeys()) {
         if (key.compare(0, prefix.size(), prefix) != 0) continue;
@@ -864,7 +892,27 @@ std::string String::substringUnits(size_t from, size_t to) const {
     if (to > size) to = size;
     if (from >= to) return std::string();
     if (isAscii()) return value().substr(from, to - from);
-    return Utf16::fromUtf16(utf16().data() + from, to - from);
+    // A long part near an end of the text is copied as bytes: finding where it
+    // starts and stops costs less than converting it back from UTF-16. A part
+    // that splits a surrogate pair has no byte range.
+    const std::u16string& units = utf16();
+    const auto splitsPair = [&](size_t at) {
+        return at > 0 && at < size && Utf16::isTrailSurrogate(units[at]) && Utf16::isLeadSurrogate(units[at - 1]);
+    };
+    if (from + (size - to) < to - from && !splitsPair(from) && !splitsPair(to)) {
+        const std::string& text = value();
+        const size_t begin = Utf16::byteOffsetOfUnit(text, from);
+        size_t end = text.size();
+        for (size_t left = size - to; left > 0 && end > begin;) {
+            // One character backwards: 4 bytes are two units, fewer are one
+            size_t start = end - 1;
+            while (start > begin && (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) --start;
+            left -= std::min<size_t>(left, end - start == 4 ? 2 : 1);
+            end = start;
+        }
+        return text.substr(begin, end - begin);
+    }
+    return Utf16::fromUtf16(units.data() + from, to - from);
 }
 
 Value String::charAt(size_t index) const {
@@ -890,7 +938,17 @@ String* String::concat(const String* other) const {
 
 String* String::substring(size_t start, size_t end) const {
     if (start > end) std::swap(start, end);
-    return collectable(new String(substringUnits(start, end)));
+    auto* part = collectable(new String(substringUnits(start, end)));
+    // Lexers cut a text down piece by piece (src = src.substring(n)) and read
+    // each rest by index: it takes over its UTF-16 form instead of decoding it
+    constexpr size_t kWorthKeeping = 128;
+    if (!isAscii() && part->byteLength() > kWorthKeeping && !part->isAscii()) {
+        const std::u16string& units = utf16();
+        end = std::min(end, units.size());
+        part->utf16_ = std::make_unique<std::u16string>(units, start, end - start);
+        part->gcAddOwned(sizeof(std::u16string) + heapBytes(*part->utf16_));
+    }
+    return part;
 }
 
 String* String::toLowerCase() const {
@@ -1021,6 +1079,10 @@ void Array::HoleMarks::eraseSlots(size_t at, size_t count) {
 }
 
 void Array::push(Value value) {
+    if (sparseLength_ > elements_.size()) {
+        if (sparseLength_ < 0xFFFFFFFFu) Object::set(static_cast<uint32_t>(sparseLength_), value);
+        return;
+    }
     elements_.push_back(value);
     if (holes_ && value.isUndefined()) fillHole(elements_.size() - 1);
     gcWrite(value);
@@ -1060,6 +1122,9 @@ Value Array::at(size_t index) const {
             if (const auto* own = properties_.find(std::to_string(index))) return own->value();
         }
         return elements_[index];
+    }
+    if (index < sparseLength_) {
+        if (const auto* own = properties_.find(std::to_string(index))) return own->value();
     }
     return Value::undefined();
 }
@@ -1131,7 +1196,7 @@ void Array::fill(Value value, size_t start, size_t end) {
 
 void Array::set(size_t index, Value value) {
     if (index >= elements_.size()) {
-        if (index - elements_.size() > kMaxDenseGap) {
+        if (hasKeyedIndices_ || index - elements_.size() > kMaxDenseGap) {
             Object::set(std::to_string(index), value);
             return;
         }
@@ -1147,12 +1212,15 @@ void Array::set(size_t index, Value value) {
 // ArraySetLength steps 15-19: a read-only length stays, and shortening stops
 // at an element that cannot be deleted (length() then says how far it got)
 void Array::setLength(size_t len) {
-    const size_t old = elements_.size();
+    // Up to here empty slots are stored, as the elements to come will be;
+    // past it only the length is kept (new Array(4294967295))
+    constexpr size_t kMaxDenseGrowth = size_t(1) << 25;
+    const size_t old = length();
     if (lengthReadOnly_ || len == old) return;
     if (len < old && elementsSealed_) {
-        size_t last = old;
+        size_t last = std::min(old, elements_.size());
         while (last > len && !hasElement(last - 1)) --last;
-        len = last;
+        len = std::max(len, last);
     }
     if (len < old && hasKeyedIndices_) {
         std::vector<std::pair<size_t, std::string>> beyond;
@@ -1172,9 +1240,16 @@ void Array::setLength(size_t len) {
             beyond.pop_back();
         }
     }
+    const size_t stored = elements_.size();
+    if (len > stored && (old > stored || len - stored > kMaxDenseGrowth)) {
+        sparseLength_ = len;
+        hasKeyedIndices_ = true;
+        return;
+    }
+    sparseLength_ = 0;
     elements_.resize(len, Value::undefined());
-    if (holes_ && len < old) holes_->truncate(len);
-    if (len > old) markHoles(old, len);  // a.length = n adds empty slots
+    if (holes_ && len < stored) holes_->truncate(len);
+    if (len > stored) markHoles(stored, len);  // a.length = n adds empty slots
 }
 
 // =============================================================================

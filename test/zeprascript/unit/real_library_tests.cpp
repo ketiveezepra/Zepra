@@ -192,3 +192,199 @@ TEST_F(RealLibraries, WebAssemblyErrorConstructors) {
                   " new WebAssembly.RuntimeError('x') instanceof WebAssembly.CompileError].join();"),
               "true,true,CompileError,m,CompileError: m,object,true,false");
 }
+
+// ECMA-262 10.4.4.6: an arguments object inherits from Object.prototype, with
+// a Symbol.iterator of its own ("is it an array?" by instanceof must be no)
+TEST_F(RealLibraries, ArgumentsAreNotAnArray) {
+    EXPECT_EQ(run("r = (function () { return [arguments instanceof Array, typeof arguments.map, 'map' in arguments,"
+                  " Object.getPrototypeOf(arguments) === Object.prototype, String(arguments)].join() })(1, 2);"),
+              "false,undefined,false,true,[object Arguments]");
+    EXPECT_EQ(run("r = (function () { var n = 0; for (var x of arguments) n += x;"
+                  " return [n, [...arguments].length, Array.from(arguments).length, Symbol.iterator in arguments,"
+                  " arguments[Symbol.iterator] === Array.prototype.values, [].slice.call(arguments, 1).join('-'),"
+                  " Math.max.apply(null, arguments), typeof arguments.nothing].join() })(1, 2, 3);"),
+              "6,3,3,true,true,2-3,3,undefined");
+}
+
+// A far index or a large length makes a sparse array, not a RangeError
+TEST_F(RealLibraries, SparseArrays) {
+    EXPECT_EQ(run("var a = []; a[5000000000 - 1e9 - 1] = 'x'; r = [a.length, a[3999999999], a[5], Object.keys(a).join()].join('|');"),
+              "4000000000|x||3999999999");
+    EXPECT_EQ(run("var a = new Array(4294967295); r = a.length; a[2] = 'b'; r += '|' + a.length + '|' + a.indexOf('b');"
+                  " a.length = 3; r += '|' + a.length + '|' + a.join();"),
+              "4294967295|4294967295|2|3|,,b");
+    EXPECT_EQ(run("var a = [1, 2]; a.length = 4294967295; a.length = 2; a.push(3); r = a.join() + a.length;"), "1,2,33");
+    EXPECT_EQ(run("var n = 0; for (var v of [4294967296, -1, 1.5]) { try { new Array(v) } catch (e) { n += e instanceof RangeError } } r = n;"), "3");
+}
+
+// Once the storage has reached the far index, the array can shrink again
+TEST_F(RealLibraries, SparseArraysThatFillUp) {
+    EXPECT_EQ(run("var a = []; a[66000] = 1; for (var i = 0; i < 66000; i++) a[i] = i; a[66001] = 2;"
+                  " r = [a.length, a.pop(), a.pop(), a.length, a[66000], a.at(-1), a.indexOf(1, 5)].join();"),
+              "66002,2,1,66000,,65999,-1");
+}
+
+// What copies or prints a sparse array does not walk its empty slots
+TEST_F(RealLibraries, SparseArrayCopies) {
+    EXPECT_EQ(run("var a = [1]; a[4000000000] = 'x'; var b = a.slice(); r = [b.length, b[0], b[4000000000], 5 in b].join();"),
+              "4000000001,1,x,false");
+    EXPECT_EQ(run("var a = [1]; a[4000000000] = 'x'; a.length = 4000000005; var b = a.concat([7, 8]);"
+                  " r = [b.length, b[0], b[4000000000], b[4000000005], b[4000000006]].join();"),
+              "4000000007,1,x,7,8");
+    EXPECT_EQ(run("var a = [1]; a[4000000000] = {k: 2}; a.name = 'n'; var b = structuredClone(a);"
+                  " r = [b.length, b[0], b[4000000000].k, b[4000000000] === a[4000000000], b.name].join();"),
+              "4000000001,1,2,false,n");
+    EXPECT_EQ(run("var a = []; a[4000000000] = 1; try { JSON.stringify(a); r = 'no' } catch (e) { r = e.name }"), "RangeError");
+}
+
+// ECMA-262 10.4.4.6: an own property, though it is not stored for each call
+TEST_F(RealLibraries, ArgumentsIteratorIsAnOwnProperty) {
+    EXPECT_EQ(run("r = (function () { var k = Symbol.iterator, has = Object.prototype.hasOwnProperty;"
+                  " return [has.call(arguments, k), Object.getOwnPropertySymbols(arguments).length, delete arguments[k],"
+                  " has.call(arguments, k), typeof arguments[k]].join() })(1);"),
+              "true,1,true,false,undefined");
+    EXPECT_EQ(run("r = (function () { arguments[Symbol.iterator] = function* () { yield 7 }; return [...arguments].join() })(1);"), "7");
+}
+
+// ECMA-262 7.2.12: strings are ordered by their UTF-16 code units
+TEST_F(RealLibraries, StringOrderIsByCodeUnits) {
+    EXPECT_EQ(run("r = ['\\u{1F600}' < '\\uFB01', '\\u{1F600}' < '\\uDC00', '\\u{1F600}' < '\\uD800', '\\uD83D' < '\\u{1F600}',"
+                  " '\\u4e00' < '\\u{1F600}', 'a' < '\\u{1F600}'].join();"),
+              "true,true,false,true,true,true");
+}
+
+TEST_F(RealLibraries, UnicodeNormalization) {
+    EXPECT_EQ(run("r = ['e\\u0301'.normalize() === '\\u00e9', '\\u00e9'.normalize('NFD').length, '\\ufb01'.normalize('NFKC'),"
+                  " '\\uac00'.normalize('NFD').length, '\\u1100\\u1161'.normalize('NFC') === '\\uac00',"
+                  " '\\u1e9b\\u0323'.normalize('NFKD') === 's\\u0323\\u0307'].join();"),
+              "true,2,fi,2,true,true");
+    EXPECT_EQ(run("r = '\\u00c5ngstr\\u00f6m'.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '');"), "Angstrom");
+    EXPECT_EQ(run("try { 'a'.normalize('nfc'); r = 'no' } catch (e) { r = e.name }"), "RangeError");
+}
+
+TEST_F(RealLibraries, UnicodeCaseMapping) {
+    EXPECT_EQ(run("r = ['stra\\u00dfe'.toUpperCase(), '\\ufb00'.toUpperCase(), '\\u0130'.toLowerCase().length,"
+                  " '\\u039f\\u03a3 \\u03a3'.toLowerCase() === '\\u03bf\\u03c2 \\u03c3',"
+                  " '\\ud801\\udc00'.toLowerCase() === '\\ud801\\udc28', 'i'.toLocaleUpperCase('tr') === '\\u0130',"
+                  " 'I'.toLocaleLowerCase('tr') === '\\u0131', 'I'.toLocaleLowerCase('en')].join();"),
+              "STRASSE,FF,2,true,true,true,true,i");
+    // SpecialCasing.txt: the dot of a Turkish I goes, a Lithuanian i keeps its own
+    EXPECT_EQ(run("r = ['I\\u0323\\u0307'.toLocaleLowerCase('tr') === 'i\\u0323', 'I\\u0300\\u0307'.toLocaleLowerCase('tr') === '\\u0131\\u0300\\u0307',"
+                  " 'I\\u0300'.toLocaleLowerCase('lt') === 'i\\u0307\\u0300', '\\u00cc'.toLocaleLowerCase('lt') === 'i\\u0307\\u0300',"
+                  " 'i\\u0307\\u0300'.toLocaleUpperCase('lt') === 'I\\u0300', 'IX'.toLocaleLowerCase('lt')].join();"),
+              "true,true,true,true,true,ix");
+}
+
+TEST_F(RealLibraries, LocaleCompareOptions) {
+    EXPECT_EQ(run("r = ['a10'.localeCompare('a2', undefined, {numeric: true}), 'a10'.localeCompare('a2'),"
+                  " 'a'.localeCompare('A', undefined, {sensitivity: 'base'}), 'o\\u0308'.localeCompare('\\u00f6'),"
+                  " '_'.localeCompare('1')].join();"),
+              "1,-1,0,0,-1");
+}
+
+// ECMA-262 B.2.2: the String.prototype HTML methods
+TEST_F(RealLibraries, StringHtmlMethods) {
+    EXPECT_EQ(run("r = 'x'.anchor('a\"b') + 'x'.bold() + 'x'.link('u') + 'x'.sub() + 'x'.strike();"),
+              "<a name=\"a&quot;b\">x</a><b>x</b><a href=\"u\">x</a><sub>x</sub><strike>x</strike>");
+}
+
+// Parts of non-ASCII text are counted in UTF-16 code units
+TEST_F(RealLibraries, PartsOfNonAsciiText) {
+    EXPECT_EQ(run("var s = '\\u00e9' + 'ab\\u20ac\\ud83d\\ude00c'.repeat(60); var u = s.slice(1);"
+                  " r = [s.length, u.length, u.charCodeAt(3).toString(16), u.slice(4).charCodeAt(0).toString(16),"
+                  " u.substring(0, 4).charCodeAt(3).toString(16), (u.slice(0, 4) + u.slice(4)) === u, s.slice(-1),"
+                  " s.slice(0, -1).length].join();"),
+              "361,360,d83d,de00,d83d,true,c,360");
+    EXPECT_EQ(run("var t = '\\u00fc1;'.repeat(200), n = 0; while (t) { var m = /^[^;]+;/.exec(t)[0]; t = t.substring(m.length); n++ } r = n;"),
+              "200");
+}
+
+// A queue and an LRU cache delete the oldest key again and again
+TEST_F(RealLibraries, MapAndSetAsQueues) {
+    EXPECT_EQ(run("var m = new Map(), s = new Set(), sum = 0; for (var i = 0; i < 500; i++) {"
+                  " m.set(i, i); s.add(i); if (m.size > 10) { var k = m.keys().next().value; sum += k; m.delete(k);"
+                  " s.delete(s.values().next().value) } }"
+                  " r = [sum, m.size, s.size, [...m.keys()][0], [...s][0]].join();"),
+              "119805,10,10,490,490");
+    // A walk in progress goes on over deleted, cleared and new entries
+    EXPECT_EQ(run("var m = new Map([[1, 1], [2, 2], [3, 3]]); r = ''; for (var [k] of m) { r += k; if (k === 1) { m.delete(1); m.delete(2) }"
+                  " if (k === 3) { m.clear(); m.set(4, 4) } }"),
+              "134");
+}
+
+TEST_F(RealLibraries, ObjectWithoutPrototypeHasNoText) {
+    EXPECT_EQ(run("r = ''; for (var f of [String, Number, function (o) { return o + '' }, function (o) { return `${o}` }]) {"
+                  " try { f(Object.create(null)); r += 'no,' } catch (e) { r += e.name + ',' } }"),
+              "TypeError,TypeError,TypeError,TypeError,");
+}
+
+TEST_F(RealLibraries, JsonRawTextAndSource) {
+    EXPECT_EQ(run("r = JSON.stringify({a: JSON.rawJSON('12345678901234567890'), b: [JSON.rawJSON('\"x\"')]});"),
+              "{\"a\":12345678901234567890,\"b\":[\"x\"]}");
+    EXPECT_EQ(run("var w = JSON.rawJSON('1'); r = [JSON.isRawJSON(w), JSON.isRawJSON({rawJSON: '1'}), Object.isFrozen(w),"
+                  " Object.getPrototypeOf(w), w.rawJSON].join();"),
+              "true,false,true,,1");
+    EXPECT_EQ(run("r = ''; for (var t of ['', ' 1', '{}', '[]', 'x']) { try { JSON.rawJSON(t); r += 'no' } catch (e) { r += e.name[0] } }"), "SSSSS");
+    EXPECT_EQ(run("r = []; JSON.parse('{\"n\": 9007199254740993, \"l\": [1.0, \"s\"], \"n\": 2e1}', function (k, v, c) {"
+                  " r.push(k + ':' + c.source); return v }); r = r.join('|');"),
+              "n:2e1|0:1.0|1:\"s\"|l:undefined|:undefined");
+    // A value the reviver replaced has no source
+    EXPECT_EQ(run("r = ''; JSON.parse('[1, 2]', function (k, v, c) { if (k === '0') this[1] = 3; r += k + '=' + c.source + ';'; return v });"),
+              "0=1;1=undefined;=undefined;");
+}
+
+TEST_F(RealLibraries, DateYearsOfTheCentury) {
+    EXPECT_EQ(run("var d = new Date(2020, 5, 15); d.setYear(99); r = d.getFullYear() + '/' + d.getMonth(); d.setYear(2001);"
+                  " r += '/' + d.getFullYear() + '/' + isNaN(d.setYear('x')) + '/' + (Date.prototype.toGMTString === Date.prototype.toUTCString);"),
+              "1999/5/2001/true/true");
+}
+
+TEST_F(RealLibraries, SymbolDescriptions) {
+    EXPECT_EQ(run("r = [Symbol('').description === '', Symbol().description === undefined, String(Symbol('')), String(Symbol())].join();"),
+              "true,true,Symbol(),Symbol()");
+    EXPECT_EQ(run("r = ''; for (var f of [Symbol, Symbol.for, escape, unescape]) { try { f(Symbol('a')); r += 'no,' } catch (e) { r += e.name + ',' } }"),
+              "TypeError,TypeError,TypeError,TypeError,");
+}
+
+// run() drains the promise jobs, so r may be set from one
+TEST_F(RealLibraries, KeyedPromiseCombinators) {
+    EXPECT_EQ(run("Promise.allKeyed({b: Promise.resolve(1), a: 2}).then(function (v) {"
+                  " r = JSON.stringify(v) + Object.getPrototypeOf(v) });"),
+              "{\"b\":1,\"a\":2}null");
+    EXPECT_EQ(run("Promise.allSettledKeyed({x: Promise.reject(3), y: 4}).then(function (v) { r = JSON.stringify(v) });"),
+              "{\"x\":{\"status\":\"rejected\",\"reason\":3},\"y\":{\"status\":\"fulfilled\",\"value\":4}}");
+    EXPECT_EQ(run("Promise.allKeyed(1).catch(function (e) { r = e.name });"), "TypeError");
+    EXPECT_EQ(run("var p = Promise.resolve(1); r = Promise.try(function () { return p }) === p;"), "true");
+}
+
+TEST_F(RealLibraries, DisposableStack) {
+    EXPECT_EQ(run("r = ''; var s = new DisposableStack(); s.use({[Symbol.dispose]() { r += 'use,' }});"
+                  " s.adopt('v', function (v) { r += v + ',' }); s.defer(function () { r += 'defer,' });"
+                  " var t = s.move(); r += s.disposed + ',' + t.disposed + ','; t.dispose(); t.dispose(); r += t.disposed;"),
+              "true,false,defer,v,use,true");
+    EXPECT_EQ(run("var s = new DisposableStack(); s.defer(function () { throw 1 }); s.defer(function () { throw 2 });"
+                  " try { s.dispose() } catch (e) { r = [e instanceof SuppressedError, e.error, e.suppressed].join() }"),
+              "true,1,2");
+    EXPECT_EQ(run("r = ''; for (var f of [function () { DisposableStack() }, function () { new DisposableStack().use({}) },"
+                  " function () { var s = new DisposableStack(); s.dispose(); s.defer(function () {}) }]) {"
+                  " try { f(); r += 'no,' } catch (e) { r += e.name + ',' } }"),
+              "TypeError,TypeError,ReferenceError,");
+}
+
+TEST_F(RealLibraries, AsyncDisposableStack) {
+    EXPECT_EQ(run("var log = []; var s = new AsyncDisposableStack();"
+                  " s.use({[Symbol.asyncDispose]() { return Promise.resolve().then(function () { log.push('async') }) }});"
+                  " s.use({[Symbol.dispose]() { log.push('sync') }}); s.use(null);"
+                  " s.defer(function () { log.push('defer'); return Promise.reject('bad') });"
+                  " s.disposeAsync().then(function () { r = 'no' }, function (e) { r = log.join() + ',' + e + ',' + s.disposed });"),
+              "defer,sync,async,bad,true");
+    EXPECT_EQ(run("AsyncDisposableStack.prototype.disposeAsync.call({}).catch(function (e) { r = e.name });"), "TypeError");
+}
+
+// The legacy statics answer for %RegExp% alone, and only input has a setter
+TEST_F(RealLibraries, RegExpLegacyStaticsReceiver) {
+    EXPECT_EQ(run("class Sub extends RegExp {} var g = Object.getOwnPropertyDescriptor(RegExp, '$1'); r = [g.set,"
+                  " typeof Object.getOwnPropertyDescriptor(RegExp, 'input').set];"
+                  " try { Sub.$1; r.push('no') } catch (e) { r.push(e.name) } r = r.join();"),
+              ",function,TypeError");
+}

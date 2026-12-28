@@ -433,7 +433,7 @@ public:
     bool inheritsIndices(Object* object);
     Object* unstoredPrototype(Object* object);
     bool lookupInherited(Object* object, const std::string& name, Value& value, const PropertyDescriptor*& accessor,
-                         Object** proxy);
+                         Object** proxy, bool* readOnly = nullptr);
     Object* primitivePrototypeOf(const Value& value) { return primitivePrototype(value); }
 
     /**
@@ -495,6 +495,10 @@ public:
      * innermost first. Error objects store it as `stack`.
      */
     std::string captureStackTrace() const;
+    /// fn.caller: the function whose code made the running call of `fn`, or
+    /// null (it is not running, or a script or a strict function called it).
+    /// A builtin in between, such as forEach, is not seen.
+    Value callerOf(const Function* fn) const;
     void reportLimitStack() const;
 
     /**
@@ -587,6 +591,13 @@ private:
                     Object* newTarget, size_t returnAddress);
     void pushArguments(Function* fn, const std::vector<Value>& args);
     std::vector<Value> takeArguments(size_t count);
+    /// OP_DIRECT_EVAL; `scope` is its constant
+    void directEval(size_t scope, uint8_t argCount);
+    /// ToPropertyKey: a string, number or symbol
+    Value toPropertyKey(const Value& key);
+    void readReference();                  // OP_DUP2_REFERENCE
+    void superElement(bool keep);          // OP_SUPER_ELEMENT
+    void superUpdate(uint8_t flags);       // OP_SUPER_UPDATE
     std::vector<Value> arrayElements(const Value& array);
     Function* functionOrThrow(const Value& callee, const std::string& what);
     Value runCompiled(Function* fn, Value thisValue, const std::vector<Value>& args, Object* newTarget,
@@ -619,10 +630,12 @@ private:
     // A getter found on target runs with receiver as `this` (super.x)
     Value getProperty(const Value& target, const std::string& name, const Value& receiver);
     Value getElement(const Value& target, const Value& key);
-    void superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
-    void setProperty(const Value& target, const std::string& name, const Value& value);
+    bool superSet(const Value& thisValue, const Value& base, const Value& key, const Value& value);
+    [[noreturn]] void throwRefusedWrite(const Value& target, const std::string& name);
+    [[noreturn]] void throwRefusedDelete(const std::string& name);
+    bool setProperty(const Value& target, const std::string& name, const Value& value);
     void setPrivateMember(Object* object, const Value& receiver, const std::string& name, const Value& value);
-    void setElement(const Value& target, const Value& key, const Value& value);
+    bool setElement(const Value& target, const Value& key, const Value& value);
     bool deleteProperty(const Value& target, const Value& key);
     bool mayHoldNamedIndex(Object* object);
     void initProperty(Object* object, const Value& key, const Value& value);
@@ -639,6 +652,9 @@ private:
     Value toPrimitive(const Value& value, bool preferString);
     Value toPrimitiveWithHint(const Value& value, const char* hint);
     void toPrimitiveOperands(Value& a, Value& b);
+    void toNumericOperands(Value& a, Value& b);
+    void toComparable(Value& a, Value& b);
+    [[noreturn]] static void throwSymbolOperand(bool string);
 
     // Exceptions
     void throwValue(Value exception);
@@ -731,7 +747,9 @@ private:
 
     // Global variable access for the interpreter (runs accessors)
     bool lookupGlobal(const std::string& name, Value& out);
-    void assignGlobal(const std::string& name, const Value& value);
+    /// False when a property of the global object refused the value. Strict
+    /// code gets a ReferenceError for a name that exists nowhere
+    bool assignGlobal(const std::string& name, const Value& value, bool strict);
 
     // let/const/class declared at the top level of a script: globals every
     // script sees, but not properties of the global object (ECMA-262's

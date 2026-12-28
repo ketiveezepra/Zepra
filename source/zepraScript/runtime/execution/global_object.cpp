@@ -28,6 +28,7 @@
 #include "builtins/boolean.hpp"
 #include "builtins/symbol.hpp"
 #include "builtins/builtin_helpers.hpp"
+#include "builtins/disposable_stack.hpp"
 #include "builtins/error.hpp"
 #include "builtins/global_functions.hpp"
 #include "builtins/structured_clone.hpp"
@@ -264,10 +265,8 @@ void GlobalObject::initializeBooleanConstructor() {
     set("Boolean", Value::object(booleanConstructor_));
 }
 
-// Compiles and runs `source` as a global script; its completion value is
-// the result. Errors become catchable SyntaxError / thrown values.
-Value GlobalObject::evaluateSourceText(const std::string& source, const char* what, const std::string& name,
-                                       bool evalCode) {
+// Whether this context may compile `source` now
+static VM* admitSourceText(const std::string& source, const char* what) {
     VM* vm = VM::current();
     if (!vm) throw JSError("EvalError", std::string(what) + " called outside a running script");
     if (!vm->codeGenerationFromStringsAllowed()) {
@@ -281,6 +280,32 @@ Value GlobalObject::evaluateSourceText(const std::string& source, const char* wh
             out << source;
         }
     }
+    return vm;
+}
+
+Function* GlobalObject::compileDirectEval(const std::string& source, const std::string& scopeText,
+                                          std::vector<Bytecode::Upvalue>& captures) {
+    admitSourceText(source, "eval");
+    const Bytecode::DirectEvalScope scope(scopeText);
+    auto sourceCode = Frontend::SourceCode::fromString(source, "<eval>");
+    Frontend::Parser parser(sourceCode.get(), Frontend::Parser::Goal::Eval);
+    parser.enterDirectEval(scope.site, scope.strict);
+    auto program = parser.parseProgram();
+    if (parser.hasErrors()) throw JSError("SyntaxError", parser.errors().front());
+    Frontend::SyntaxChecker checker;
+    if (!checker.check(program.get())) throw JSError("SyntaxError", checker.errors().front());
+    Bytecode::BytecodeGenerator generator;
+    generator.setSource("<eval>", 1);
+    Function* fn = generator.compileDirectEval(program.get(), scope, captures);
+    if (!fn) throw JSError("SyntaxError", generator.hasErrors() ? generator.errors().front() : "Invalid source");
+    return fn;
+}
+
+// Compiles and runs `source` as a global script; its completion value is
+// the result. Errors become catchable SyntaxError / thrown values.
+Value GlobalObject::evaluateSourceText(const std::string& source, const char* what, const std::string& name,
+                                       bool evalCode) {
+    VM* vm = admitSourceText(source, what);
     auto sourceCode = Frontend::SourceCode::fromString(source, name);
     // Function's own `new.target` stands in the function around it
     Frontend::Parser parser(sourceCode.get(), Frontend::Parser::Goal::Eval);
@@ -357,13 +382,15 @@ void GlobalObject::initializeFunctionConstructor() {
         return functionFromStrings(info, "async function*", "AsyncGeneratorFunction");
     });
 
-    // Global eval. Calls run as indirect eval (global scope): a direct
-    // eval's access to the caller's local variables is not supported.
-    Builtins::defineHidden(this, "eval", Value::object(new Function("eval", [](const FunctionCallInfo& info) -> Value {
+    // %eval%, as an indirect eval (global scope). A call written `eval(...)`
+    // does not come here: VM::directEval
+    auto* evalFunction = new Function("eval", [](const FunctionCallInfo& info) -> Value {
         const Value code = info.argument(0);
         if (!code.isString()) return code;
         return evaluateSourceText(code.toString(), "eval", "<eval>", true);
-    }, 1)));
+    }, 1);
+    evalFunction->setIntrinsicEval();
+    Builtins::defineHidden(this, "eval", Value::object(evalFunction));
 }
 
 void GlobalObject::initializeErrorConstructors() {
@@ -386,6 +413,13 @@ void GlobalObject::initializeErrorConstructors() {
     subtype("EvalError");
     set("AggregateError", Value::object(
         Builtins::ErrorBuiltin::createAggregateErrorConstructor(new Object(), errorConstructor_)));
+    // Explicit Resource Management: the error of a failed release, and the stacks
+    Function* suppressed = Builtins::ErrorBuiltin::createSuppressedErrorConstructor(new Object(), errorConstructor_);
+    Builtins::defineHidden(this, "SuppressedError", Value::object(suppressed));
+    for (const bool async : {false, true}) {
+        Builtins::defineHidden(this, async ? "AsyncDisposableStack" : "DisposableStack",
+                               Value::object(Builtins::createDisposableStackConstructor(async, suppressed)));
+    }
 }
 
 void GlobalObject::initializeMath() {
