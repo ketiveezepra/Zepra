@@ -617,6 +617,64 @@ TEST(ScrollContainers, WhichBoxesScroll) {
     EXPECT_FALSE(ZepraBrowser::clipsContent(clip));
 }
 
+// Transformed content counts where it appears (CSS Overflow 3 §2.2): a rule
+// centred with top: 50% and translateY(-50%) does not make its menu scroll
+TEST(ScrollContainers, TransformedContentCountsWhereItAppears) {
+    LayoutBox menu;
+    menu.width = 100;
+    menu.height = 42;
+    LayoutBox rule;
+    rule.type = ZepraBrowser::LayoutType::Block;
+    rule.positionType = 2;
+    rule.y = 21;
+    rule.width = 1;
+    rule.height = 30;
+    LayoutBox inner = rule;
+    inner.y = 0;
+    inner.height = 40;
+    rule.children.push_back(inner);
+    menu.children.push_back(rule);
+    float w = 0, h = 0;
+    ZepraBrowser::scrollableSize(menu, w, h);
+    EXPECT_FLOAT_EQ(h, 61);
+    menu.children.back().transform = "translateY(-50%)";   // 15 up, and so is what is in it
+    ZepraBrowser::scrollableSize(menu, w, h);
+    EXPECT_FLOAT_EQ(h, 46);
+    menu.children.back().children.clear();
+    ZepraBrowser::scrollableSize(menu, w, h);
+    EXPECT_FLOAT_EQ(h, 42);
+    menu.children.back().transform = "translate(120px, 40px)";
+    ZepraBrowser::scrollableSize(menu, w, h);
+    EXPECT_FLOAT_EQ(w, 121);
+    EXPECT_FLOAT_EQ(h, 91);
+}
+
+// The end padding follows the content as laid out: a child nudged inside it
+// by a transform makes nothing to scroll
+TEST(ScrollContainers, NudgedContentStaysInsideThePadding) {
+    LayoutBox panel;
+    panel.width = 140;
+    panel.height = 140;
+    panel.paddingRight = panel.paddingBottom = 20;
+    LayoutBox content;
+    content.type = ZepraBrowser::LayoutType::Block;
+    content.x = content.y = 20;
+    content.width = content.height = 100;
+    panel.children.push_back(content);
+    auto size = [&](const char* transform) {
+        panel.children.back().transform = transform;
+        float w = 0, h = 0;
+        ZepraBrowser::scrollableSize(panel, w, h);
+        return std::make_pair(w, h);
+    };
+    EXPECT_EQ(size(""), std::make_pair(140.0f, 140.0f));
+    EXPECT_EQ(size("translate(4px, 4px)"), std::make_pair(140.0f, 140.0f));
+    EXPECT_EQ(size("translate(0, 50px)"), std::make_pair(140.0f, 170.0f));
+    // Moved back, it still takes its place
+    panel.height = 60;
+    EXPECT_EQ(size("translateY(-90px)"), std::make_pair(140.0f, 140.0f));
+}
+
 TEST(ScrollContainers, RangeAndClamping) {
     ScrollPage page;
     const LayoutBox& list = page.box("list");

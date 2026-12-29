@@ -249,11 +249,8 @@ font, tt, nobr, bdi, bdo, data, output, ruby, rt {
     display: inline;
 }
 
-a {
-    color: #0066cc;
-}
-
 a:any-link {
+    color: #0066cc;
     text-decoration: underline;
 }
 
@@ -350,10 +347,16 @@ form {
     display: block;
 }
 
+/* They have a font of their own, not the page's (as in other engines) */
 input, textarea, select, button {
     display: inline-block;
     text-indent: 0;
+    font-family: sans-serif;
     font-size: 14px;
+    font-weight: normal;
+    font-style: normal;
+    letter-spacing: normal;
+    word-spacing: normal;
     color: #333;
 }
 
@@ -372,10 +375,12 @@ input[type="checkbox"], input[type="radio"] {
 }
 
 select {
+    border: 1px solid #8a8f98;
     background-color: #fff;
 }
 
 textarea {
+    font-family: monospace;
     border: 1px solid #ccc;
     padding: 4px;
     background-color: #fff;
@@ -442,7 +447,18 @@ summary {
     cursor: pointer;
 }
 
-/* What a closed one holds is not shown, whatever its own display is. Rules of
+/* The first one has the triangle. (HTML also gives it counter-increment:
+   list-item 0: the box builder leaves it out of a list's numbers.) */
+details > summary:first-of-type {
+    display: list-item;
+    list-style: disclosure-closed inside;
+}
+details[open] > summary:first-of-type {
+    list-style-type: disclosure-open;
+}
+
+/* What a closed one holds is not shown, whatever its own display is (its bare
+   text gets no boxes: buildLayoutFromDOM). Rules of
    this sheet about the place among siblings need a part in the style pass
    (StyleResolver::selectorFeatures), which has one for these. */
 details:not([open]) > :not(summary), details:not([open]) > summary ~ summary {

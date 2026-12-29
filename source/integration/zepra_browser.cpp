@@ -76,6 +76,7 @@
 #include "browser/dom.hpp"
 #include "css/css_engine.hpp"
 #include "css/css_animations.hpp"
+#include "css/css_value_text.hpp"
 #include "rendering/web_font_loader.hpp"
 #include "core/inflate.hpp"
 #include "core/brotli.hpp"
@@ -183,7 +184,6 @@ extern "C" {
 using ZepraBrowser::cssColorToRGB;
 using ZepraBrowser::polyfillCSSShorthands;
 using ZepraBrowser::extractStylesFromRawHTML;
-using ZepraBrowser::extractBodyInlineStyle;
 using ZepraBrowser::stripOuterTags;
 
 // ===========================================================================
@@ -765,6 +765,7 @@ static LayoutBox* addChild(LayoutBox* parent) {
     parent->children.back().domElement = g_layoutOwner;
     // Inherited; an element's own style replaces it (applyBoxStyle)
     parent->children.back().pointerEventsNone = parent->pointerEventsNone;
+    parent->children.back().visibilityHidden = parent->visibilityHidden;
     return &parent->children.back();  // Pointer stays valid with std::list
 }
 
@@ -2757,14 +2758,9 @@ void parseWithWebCore(const std::string& html) {
         scan(document);
     }
 
-    // The raw-HTML fallbacks: <style> text when the parser kept no <style>
-    // element, the body's inline style when it lost it
+    // The raw-HTML fallback: <style> text when the parser kept no <style> element
     std::vector<std::string> extraSheets;
     if (!hasStyleElement) extraSheets = extractStylesFromRawHTML(html);
-    std::string bodyStyle = extractBodyInlineStyle(html);
-    if (!bodyStyle.empty() && !(document->body() && document->body()->hasAttribute("style"))) {
-        extraSheets.push_back(bodyStyle);
-    }
     // What the packs that are on hide and restyle on this site
     if (std::string packCss = packRules()->styleFor(load.url); !packCss.empty()) extraSheets.push_back(std::move(packCss));
 
@@ -3586,6 +3582,7 @@ static LayoutBox* wrapInAnonymousBox(LayoutBox* parent, std::list<LayoutBox>::it
     box.anonymous = true;
     box.domElement = parent->domElement;
     box.pointerEventsNone = parent->pointerEventsNone;
+    box.visibilityHidden = parent->visibilityHidden;
     box.fontSize = parent->fontSize;
     box.lineHeight = parent->lineHeight;
     box.color = parent->color;
@@ -3836,6 +3833,17 @@ static void applyPlacement(LayoutBox* box, const CSSComputedStyle& style) {
     }
 }
 
+// The font a box's text is measured and painted in, but for its size
+static void setFont(LayoutBox* box, const CSSComputedStyle& style) {
+    box->fontWeight = static_cast<int>(style.fontWeight);
+    box->fontAxes = style.fontAxes;
+    box->fontFamily = style.fontFamily;
+    box->bold = box->fontWeight >= 600;
+    box->italic = style.fontStyle == FontStyle::Italic;
+    box->letterSpacing = style.letterSpacing;
+    box->wordSpacing = style.wordSpacing;
+}
+
 // Everything a box takes from its element's (or pseudo-element's) computed
 // style, whatever the kind of element: an <img>, a ::before and a <div> are
 // sized, positioned, floated and painted by the same properties
@@ -3845,11 +3853,7 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     box->lineHeight = style.usedLineHeight();
     box->color = cssColorToRGB(style.color);
     box->colorAlpha = style.color.a;
-    box->fontWeight = static_cast<int>(style.fontWeight);
-    box->fontAxes = style.fontAxes;
-    box->fontFamily = style.fontFamily;
-    box->bold = (box->fontWeight >= 600);
-    box->italic = (style.fontStyle == FontStyle::Italic);
+    setFont(box, style);
     setTextEffects(box, style);
     
     if (!style.backgroundColor.isTransparent()) {
@@ -3927,6 +3931,12 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     // element's box is a scroll container (see layout_engine.h)
     box->overflowX = overflowKind(style.overflowX);
     box->overflowY = overflowKind(style.overflowY);
+    box->hideScrollbarX = box->hideScrollbarY = style.scrollbarWidth == "none";
+    if (ZepraBrowser::isScrollContainer(*box) && box->domElement && g_cssEngine && g_cssEngine->getComputedStyle(box->domElement) == &style) {
+        const auto hidden = g_cssEngine->hiddenScrollbars(box->domElement);
+        box->hideScrollbarX = hidden.horizontal;
+        box->hideScrollbarY = hidden.vertical;
+    }
     box->visibilityHidden = (style.visibility == Visibility::Hidden);
     box->boxSizing = (style.boxSizing == Zepra::WebCore::BoxSizing::BorderBox) ? 1 : 0;
     
@@ -4053,8 +4063,6 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
     }
     box->alignChildren = style.legacyAlign;
 
-    box->letterSpacing = style.letterSpacing;
-    box->wordSpacing = style.wordSpacing;
     box->rtl = style.rtl;
     box->bidiIsolate = style.bidiIsolate;
     // What else holds absolutely positioned descendants (Filter Effects 1
@@ -4069,6 +4077,28 @@ static void applyBoxStyle(LayoutBox* box, const CSSComputedStyle& style) {
                              (!style.perspective.empty() && style.perspective != "none") || box->preserve3d ||
                              named(style.contain, {"layout", "paint", "strict", "content"}) ||
                              named(style.willChange, {"transform", "filter", "perspective"});
+    // What else starts a stacking context (Compositing 1 §3.2, Filter Effects
+    // 2 §2, CSS Containment 2 §3, CSS Will Change 1 §3), by whole words
+    auto lists = [](const std::string& list, std::initializer_list<std::string_view> names) {
+        for (size_t end = 0, start; (start = list.find_first_not_of(" ,\t\r\n", end)) != std::string::npos;) {
+            end = std::min(list.find_first_of(" ,\t\r\n", start), list.size());
+            std::string word = list.substr(start, end - start);
+            for (char& c : word) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (std::find(names.begin(), names.end(), word) != names.end()) return true;
+        }
+        return false;
+    };
+    // (containment does not apply to a box that stays inline)
+    const bool plainInline = style.display == DisplayValue::Inline && style.cssFloat == 0 &&
+                             style.position != PositionValue::Absolute && style.position != PositionValue::Fixed;
+    box->isolates = lists(style.isolation, {"isolate"}) ||
+                    (!style.backdropFilter.empty() && style.backdropFilter != "none") ||
+                    (!plainInline && lists(style.contain, {"layout", "paint", "strict", "content"})) ||
+                    lists(style.willChange, {"transform", "-webkit-transform", "transform-style", "translate", "rotate", "scale",
+                                             "perspective", "-webkit-perspective", "opacity", "-webkit-opacity", "filter",
+                                             "-webkit-filter", "backdrop-filter", "-webkit-backdrop-filter", "clip-path",
+                                             "-webkit-clip-path", "mask", "-webkit-mask", "mask-image", "-webkit-mask-image",
+                                             "mix-blend-mode", "isolation", "contain", "z-index", "position"});
 }
 
 // Blockification (CSS Display 3 §2.7): flex and grid items, floats and
@@ -4132,21 +4162,6 @@ static void placeInFlow(LayoutBox* box, const CSSComputedStyle& style, const Lay
 // Empty when the value generates no box: none, normal, or nothing usable.
 static std::optional<std::string> generatedContentText(const std::string& value, DOMElement* element) {
     if (value.empty() || value == "none" || value == "normal") return std::nullopt;
-    auto appendUtf8 = [](std::string& out, unsigned long cp) {
-        if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
-        if (cp < 0x80) out += static_cast<char>(cp);
-        else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
-        else if (cp < 0x10000) {
-            out += static_cast<char>(0xE0 | (cp >> 12));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        } else {
-            out += static_cast<char>(0xF0 | (cp >> 18));
-            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        }
-    };
     std::string out;
     bool generates = false;
     for (size_t i = 0; i < value.size(); i++) {
@@ -4154,24 +4169,9 @@ static std::optional<std::string> generatedContentText(const std::string& value,
         if (c == '"' || c == '\'') {
             const char quote = c;
             generates = true;
-            for (i++; i < value.size() && value[i] != quote; i++) {
-                if (value[i] != '\\' || i + 1 >= value.size()) { out += value[i]; continue; }
-                i++;
-                if (std::isxdigit(static_cast<unsigned char>(value[i]))) {
-                    unsigned long cp = 0;
-                    int digits = 0;
-                    while (i < value.size() && digits < 6 && std::isxdigit(static_cast<unsigned char>(value[i]))) {
-                        char h = value[i];
-                        cp = cp * 16 + (std::isdigit(static_cast<unsigned char>(h)) ? h - '0' : (std::tolower(h) - 'a' + 10));
-                        i++;
-                        digits++;
-                    }
-                    // One white space after a hex escape belongs to it
-                    if (!(i < value.size() && (value[i] == ' ' || value[i] == '\t' || value[i] == '\n'))) i--;
-                    appendUtf8(out, cp);
-                } else if (value[i] != '\n') {
-                    out += value[i];
-                }
+            for (i++; i < value.size() && value[i] != quote;) {
+                if (value[i] == '\\' && i + 1 < value.size()) Zepra::WebCore::appendCssEscape(value, i, out);
+                else out += value[i++];
             }
         } else if (value.compare(i, 5, "attr(") == 0) {
             size_t close = value.find(')', i);
@@ -4203,6 +4203,7 @@ static void addTextRun(LayoutBox* box, DOMElement* element, const std::string& t
     *run = LayoutBox();
     run->domElement = element;
     run->pointerEventsNone = box->pointerEventsNone;
+    run->visibilityHidden = box->visibilityHidden;
     run->type = LayoutType::Inline;
     run->text = text;
     run->fontSize = box->fontSize;
@@ -4263,7 +4264,9 @@ static void addGeneratedContentBox(DOMElement* element, LayoutBox* parentBox, co
         case DisplayValue::InlineBlock:
             break;
         case DisplayValue::Inline:
-            makeInlineBox(box);
+            // (a blockified one keeps its sizes, margins and transform)
+            if (isBlockified(*ps, *parentBox)) box->type = LayoutType::Block;
+            else makeInlineBox(box);
             break;
         default:
             box->type = LayoutType::Block;
@@ -4306,7 +4309,9 @@ static std::optional<int> integerAttribute(DOMElement* element, const char* name
     return static_cast<int>(std::clamp(number, -2147483647L, 2147483647L));
 }
 
-// The items a reversed list counts down from: its own, not a nested list's
+// The items a reversed list counts down from: its own, not a nested list's.
+// (The summary of a <details> is a list item only for its triangle: HTML
+// Rendering has counter-increment: list-item 0 for it.)
 static int countListItems(DOMElement* list) {
     int count = 0;
     for (DOMNode* node : Zepra::WebCore::flatTreeChildren(list)) {
@@ -4316,7 +4321,7 @@ static int countListItems(DOMElement* list) {
 #undef None
         if (!style || style->display == DisplayValue::None) continue;
 #pragma pop_macro("None")
-        if (style->display == DisplayValue::ListItem) count++;
+        if (style->display == DisplayValue::ListItem && !Zepra::WebCore::isDetailsSummary(child)) count++;
         if (!isListElement(child)) count += countListItems(child);
     }
     return count;
@@ -4351,7 +4356,8 @@ static int listItemOrdinal(DOMElement* item) {
 // content (list-style-position: inside)
 static void addListMarker(DOMElement* item, LayoutBox* itemBox, const CSSComputedStyle& style) {
     using ZepraBrowser::MarkerSymbol;
-    const int ordinal = listItemOrdinal(item);   // an item without a marker counts as well
+    // (an item without a marker counts as well)
+    const int ordinal = Zepra::WebCore::isDetailsSummary(item) ? 0 : listItemOrdinal(item);
     const CSSComputedStyle* own = g_cssEngine->usesMarkerSelectors() ? g_cssEngine->getPseudoElementStyle(item, "marker")
                                                                      : nullptr;
     const CSSComputedStyle& ms = own ? *own : style;
@@ -4472,6 +4478,14 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                                flatChildren.end());
         }
     }
+    // A closed <details> shows its first <summary> alone: the rest, text
+    // included, is in a slot that is not rendered (HTML Rendering §15.5.4)
+    if (tag == "details" && !element->hasAttribute("open")) {
+        flatChildren.erase(std::remove_if(flatChildren.begin(), flatChildren.end(), [](DOMNode* n) {
+            auto* e = dynamic_cast<DOMElement*>(n);
+            return !e || !Zepra::WebCore::isDetailsSummary(e);
+        }), flatChildren.end());
+    }
     for (size_t i = 0; i < flatChildren.size(); i++) {
         DOMNode* child = flatChildren[i];
         // Text boxes belong to this element; element children own their boxes
@@ -4543,6 +4557,8 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
             
             // Apply ALL CSS styles from computed style
             if (style) {
+                // (of its element, which may be display: contents)
+                box->visibilityHidden = style->visibility == Visibility::Hidden;
                 // Typography
                 box->fontSize = style->fontSize;
                 box->lineHeight = style->usedLineHeight();
@@ -4775,6 +4791,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                         // Typography — always from CSS
                         inputBox->color = cssColorToRGB(style->color);
                         inputBox->fontSize = style->fontSize > 0 ? style->fontSize : 14;
+                        setFont(inputBox, *style);
                         
                         // White comes from the UA sheet; a page's `transparent` stays
                         inputBox->hasBgColor = !style->backgroundColor.isTransparent();
@@ -4920,34 +4937,56 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 // Looks like the browser's own control unless the page styles it
                 const CSSComputedStyle* style = g_cssEngine->getComputedStyle(childElement);
                 selBox->fontSize = style && style->fontSize > 0 ? style->fontSize : 14;
+                if (style) setFont(selBox, *style);   // (the options are measured in it)
                 selBox->color = style ? cssColorToRGB(style->color) : 0x1D2330;
                 // White comes from the UA sheet; a page's `transparent` stays
                 selBox->hasBgColor = !style || !style->backgroundColor.isTransparent();
                 selBox->bgColor = style && selBox->hasBgColor ? cssColorToRGB(style->backgroundColor) : 0xFFFFFF;
                 if (style && selBox->hasBgColor) selBox->bgAlpha = style->backgroundColor.a;
-                selBox->paddingTop = style && style->paddingTop.value > 0 ? style->paddingTop.value : 3;
-                selBox->paddingBottom = style && style->paddingBottom.value > 0 ? style->paddingBottom.value : 3;
-                selBox->paddingLeft = style && style->paddingLeft.value > 0 ? style->paddingLeft.value : 6;
-                // Room on the right for the arrow
-                selBox->paddingRight = (style && style->paddingRight.value > 0 ? style->paddingRight.value : 6) + 16;
-                if (style && (style->borderTopLeftRadius > 0 || style->borderTopLeftRadiusPercent > 0 || style->appearance == "none"))
+                // Without its native look (CSS UI 4 §7.2) it has the page's
+                // paddings alone, and no arrow
+                selBox->selectArrow = !style || style->appearance != "none";
+                if (selBox->selectArrow) {
+                    selBox->paddingTop = style && style->paddingTop.value > 0 ? style->paddingTop.value : 3;
+                    selBox->paddingBottom = style && style->paddingBottom.value > 0 ? style->paddingBottom.value : 3;
+                    selBox->paddingLeft = style && style->paddingLeft.value > 0 ? style->paddingLeft.value : 6;
+                    // Room on the right for the arrow
+                    selBox->paddingRight = (style && style->paddingRight.value > 0 ? style->paddingRight.value : 6) + 16;
+                } else {
+                    selBox->paddingTop = style->paddingTop.value;
+                    selBox->paddingBottom = style->paddingBottom.value;
+                    selBox->paddingLeft = style->paddingLeft.value;
+                    selBox->paddingRight = style->paddingRight.value;
+                }
+                if (style && (style->borderTopLeftRadius > 0 || style->borderTopLeftRadiusPercent > 0 || !selBox->selectArrow))
                     setCornerRadii(selBox, *style);
                 else selBox->borderRadius = 3;
-                float border = style && style->borderTopWidth > 0 ? style->borderTopWidth : 1;
-                selBox->borderTop = selBox->borderRight = selBox->borderBottom = selBox->borderLeft = border;
-                selBox->borderColor = style && style->borderTopWidth > 0 ? cssColorToRGB(style->borderTopColor) : 0x8A8F98;
+                if (style) {
+                    // (the UA sheet has the usual border)
+                    selBox->borderTop = style->borderTopWidth;
+                    selBox->borderRight = style->borderRightWidth;
+                    selBox->borderBottom = style->borderBottomWidth;
+                    selBox->borderLeft = style->borderLeftWidth;
+                    setBorderPaint(selBox, *style);
+                } else {
+                    selBox->borderTop = selBox->borderRight = selBox->borderBottom = selBox->borderLeft = 1;
+                    selBox->borderColor = 0x8A8F98;
+                }
                 // As wide as its longest option, as tall as a line
                 float widest = 0;
                 for (DOMElement* option : Zepra::WebCore::selectOptions(childElement)) {
                     widest = std::max(widest, pageTextWidth(Zepra::WebCore::optionLabel(option), selBox->fontSize, selBox));
                 }
                 widest = std::max(widest, pageTextWidth(displayText, selBox->fontSize, selBox));
-                selBox->width = widest + selBox->paddingLeft + selBox->paddingRight + 2 * border;
+                // (never 0, which the layout takes for "not set")
+                selBox->width = std::max(1.0f, widest + selBox->paddingLeft + selBox->paddingRight + selBox->borderLeft +
+                                                   selBox->borderRight);
                 if (style && !style->width.isAuto() && style->width.value > 0 &&
                     style->width.unit == Zepra::WebCore::CSSLength::Unit::Px) {
                     selBox->width = style->width.value;
                 }
-                selBox->height = selBox->fontSize + 4 + selBox->paddingTop + selBox->paddingBottom + 2 * border;
+                selBox->height = selBox->fontSize + 4 + selBox->paddingTop + selBox->paddingBottom + selBox->borderTop +
+                                 selBox->borderBottom;
                 selBox->isSelect = true;
                 applyControlStyle(selBox, childElement);
                 continue;
@@ -4968,6 +5007,7 @@ void buildLayoutFromDOM(DOMElement* element, LayoutBox* parentBox, bool inLink,
                 const CSSComputedStyle* style = g_cssEngine->getComputedStyle(childElement);
                 if (style) {
                     taBox->fontSize = style->fontSize;
+                    setFont(taBox, *style);
                     taBox->color = cssColorToRGB(style->color);
                     taBox->hasBgColor = !style->backgroundColor.isTransparent();
                     if (taBox->hasBgColor) {
@@ -6502,8 +6542,12 @@ static constexpr float kPageScrollbarWidth = 15;
 static bool pageHidesScrollbar() {
 #ifdef USE_WEBCORE
     DOMElement* root = g_document ? g_document->documentElement() : nullptr;
-    const auto* style = root && g_cssEngine ? g_cssEngine->getComputedStyle(root) : nullptr;
-    return style && style->scrollbarWidth == "none";
+    if (!root || !g_cssEngine) return false;
+    if (g_cssEngine->hiddenScrollbars(root).vertical) return true;
+    // (browsers also take ::-webkit-scrollbar from <body>, but not scrollbar-width)
+    DOMElement* body = g_document->body();
+    const auto* style = body ? g_cssEngine->getComputedStyle(body) : nullptr;
+    return style && style->scrollbarWidth != "none" && g_cssEngine->hiddenScrollbars(body).vertical;
 #else
     return false;
 #endif

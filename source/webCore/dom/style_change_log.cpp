@@ -83,6 +83,7 @@ void noteStyleChange(const DOMNode* context, StyleChange change) {
 }
 
 void noteChildInserted(DOMNode* parent, DOMNode* child) {
+    noteCollectionChange();
     StyleChange c;
     c.kind = StyleChange::Kind::ChildInserted;
     c.parent = parent;
@@ -91,6 +92,7 @@ void noteChildInserted(DOMNode* parent, DOMNode* child) {
 }
 
 void noteChildRemoved(DOMNode* parent, DOMNode* child) {
+    noteCollectionChange();
     StyleChange c;
     c.kind = StyleChange::Kind::ChildRemoved;
     c.parent = parent;
@@ -99,6 +101,7 @@ void noteChildRemoved(DOMNode* parent, DOMNode* child) {
 }
 
 void noteAttributeChange(DOMElement* element, const std::string& name, const std::string& oldValue) {
+    if (name == "class" || name == "id" || name == "name" || name == "form" || name == "type") noteCollectionChange();
     StyleChange c;
     c.kind = StyleChange::Kind::Attribute;
     c.node = element;

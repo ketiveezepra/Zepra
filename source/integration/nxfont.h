@@ -124,13 +124,9 @@ private:
             spaceAdvance_ = face_->glyph->linearHoriAdvance / 65536.0f + (syntheticBold_ ? emboldenPx() : 0);
         }
         
-        // Pre-cache ASCII characters
-        for (unsigned char c = 32; c < 127; c++) {
-            cacheGlyph(c);
-        }
-        
-        std::cout << "[NxFont] Loaded: " << path << " @ " << size << "px (" 
-                  << glyphs_.size() << " glyphs)\n";
+        // Glyphs are rendered when text first needs them: a texture for each
+        // is a lot of memory at a large size
+        std::cout << "[NxFont] Loaded: " << path << " @ " << size << "px\n";
         return true;
     }
 
@@ -399,6 +395,8 @@ public:
         return ascent + descent > 0;
     }
     int getSize() const { return size_; }
+    /// How many glyphs have been rendered so far
+    size_t renderedGlyphs() const { return glyphs_.size() + shapedGlyphs_.size() + strokeGlyphs_.size(); }
 
 private:
     /// Calls f(glyph, left, top, width, height) for each glyph with ink, its
@@ -1155,6 +1153,7 @@ public:
         uint64_t generation = Zepra::Fonts::FontManager::instance().webFontGeneration();
         if (generation != webFontGeneration_) {
             styled_.clear();
+            faces_.clear();
             webFontGeneration_ = generation;
         }
         std::string key = families + '\x1f' + std::to_string(weight) + (italic ? "i" : "n") + std::to_string(size);
@@ -1170,22 +1169,28 @@ public:
         // No family of the list is installed: the font of the initial
         // font-family (sans-serif, html's in the UA style sheet)
         if (!reg) reg = registry.match("sans-serif", weight, italic);
-        std::unique_ptr<Font> font;
+        std::shared_ptr<Font> font;
         if (reg) {
             const NXRender::FontVariations variations =
                 Zepra::Fonts::fontVariationsFor(*reg, weight, italic, axes, static_cast<float>(size));
             auto embolden = [&](const NXRender::FontAxisInfo& face) { return Zepra::Fonts::needsSyntheticBold(*reg, weight, face); };
-            font = std::make_unique<Font>();
-            bool ok = reg->data ? font->loadMemory(reg->data, reg->displayName, size, variations, italic && !reg->italic, embolden)
-                                : font->load(reg->path, size, variations, italic && !reg->italic, embolden);
-            if (!ok) font.reset();
+            const bool slant = italic && !reg->italic;
+            // All that load() below is given. (Whether it emboldens depends on
+            // the axes of the file too, which are the same for the same file.)
+            std::string face = reg->data ? "data:" + std::to_string(reinterpret_cast<uintptr_t>(reg->data.get())) : reg->path;
+            face += '\x1f' + std::to_string(size) + (reg->isWebFont() ? "w" : "f") + (embolden({}) ? "b" : "n") + (slant ? "i" : "n");
+            for (const NXRender::FontVariation& v : variations) face += '\x1f' + std::to_string(v.tag) + '=' + std::to_string(v.value);
+            font = sharedFace(face, [&](Font& f) {
+                return reg->data ? f.loadMemory(reg->data, reg->displayName, size, variations, slant, embolden)
+                                 : f.load(reg->path, size, variations, slant, embolden);
+            });
         }
         if (!font && (bold || italic)) {
             // The system font, emboldened or slanted
             Font* system = getSystemFont(size);
             if (system && !system->path().empty()) {
-                font = std::make_unique<Font>();
-                if (!font->load(system->path(), size, bold, italic)) font.reset();
+                font = sharedFace(system->path() + '\x1f' + std::to_string(size) + "s" + (bold ? "b" : "n") + (italic ? "i" : "n"),
+                                  [&](Font& f) { return f.load(system->path(), size, bold, italic); });
             }
         }
         Font* result = styled_.put(key, std::move(font));  // null: use the system font
@@ -1210,14 +1215,38 @@ public:
     void markFonts() { fonts_.mark(); styled_.mark(); }
     size_t dropUnusedFonts() {
         fonts_.find("default");  // defaultFont_ points at it
-        return fonts_.dropUnused() + styled_.dropUnused();
+        const size_t dropped = fonts_.dropUnused() + styled_.dropUnused();
+        std::erase_if(faces_, [](const auto& face) { return face.second.expired(); });
+        return dropped;
+    }
+
+    /// How many fonts getFontFor() has loaded and still keeps
+    size_t styledFaces() const {
+        return static_cast<size_t>(std::count_if(faces_.begin(), faces_.end(), [](const auto& face) { return !face.second.expired(); }));
     }
     
 private:
     FontManager() = default;
+
+    /// The font of one face in one size and look: the one some other
+    /// font-family list already uses, else a new one from `load`. Null when
+    /// it cannot be loaded.
+    template <typename Load>
+    std::shared_ptr<Font> sharedFace(const std::string& key, Load load) {
+        if (auto it = faces_.find(key); it != faces_.end())
+            if (auto font = it->second.lock()) return font;
+        auto font = std::make_shared<Font>();
+        if (!load(*font)) return nullptr;
+        faces_[key] = font;
+        return font;
+    }
+
     ZepraBrowser::StampedCache<Font> fonts_;
     Font* defaultFont_ = nullptr;
-    ZepraBrowser::StampedCache<Font> styled_;  // getFontFor()
+    ZepraBrowser::StampedCache<Font> styled_;  // getFontFor(): by what the CSS asks for
+    // The same fonts by the face that was found. styled_ owns them; a web
+    // font's bytes stay as long as its font, so their address names them
+    std::unordered_map<std::string, std::weak_ptr<Font>> faces_;
     uint64_t webFontGeneration_ = 0;
 };
 

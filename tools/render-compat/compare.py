@@ -86,12 +86,15 @@ def run_chrome(chrome, url, shot):
 
 
 def origin(img):
-    """The page's top-left corner: the first pixel of the 6x6 magenta marker."""
+    """The page's top-left corner, from the bottom right corner of the 6x6 magenta marker:
+    the window rounds the page's own corner, which cuts the marker's top left away."""
     px = img.load()
     for y in range(min(img.height, 400)):
         for x in range(min(img.width, 400)):
-            if px[x, y] == (255, 0, 255) and px[x + 4, y + 4] == (255, 0, 255):
-                return x, y
+            if px[x, y] == (255, 0, 255):
+                while px[x + 1, y] == (255, 0, 255): x += 1
+                while px[x, y + 1] == (255, 0, 255): y += 1
+                return x - 5, y - 5
     return None
 
 

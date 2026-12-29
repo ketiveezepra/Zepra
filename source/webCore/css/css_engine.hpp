@@ -288,6 +288,10 @@ bool cssAnimationsDriven();
 /**
  * @brief Style resolver - computes final styles
  */
+struct HiddenScrollbars {
+    bool horizontal = false, vertical = false;
+};
+
 class StyleResolver {
 public:
     StyleResolver();
@@ -328,6 +332,11 @@ public:
     /// ::before/::after without a `content` compute it as "none".
     /// nullptr for a name that is not one of these.
     const CSSComputedStyle* getPseudoElementStyle(DOMElement* element, const std::string& pseudo);
+
+    /// Which scrollbars of an element the page hides: with scrollbar-width:
+    /// none, or, where that is auto, with a ::-webkit-scrollbar that is
+    /// display: none or has no width (the vertical one) or height
+    HiddenScrollbars hiddenScrollbars(DOMElement* element);
 
     /// Invalidate cached styles
     void invalidateElement(DOMElement* element);
@@ -622,6 +631,7 @@ public:
     const CSSComputedStyle* getComputedStyle(DOMElement* element);
 
     /// Computed style of an element's pseudo-element (see StyleResolver)
+    HiddenScrollbars hiddenScrollbars(DOMElement* element) { return resolver_.hiddenScrollbars(element); }
     const CSSComputedStyle* getPseudoElementStyle(DOMElement* element, const std::string& pseudo) {
         return resolver_.getPseudoElementStyle(element, pseudo);
     }

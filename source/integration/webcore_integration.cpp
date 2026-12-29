@@ -154,7 +154,7 @@ private:
             "h2 { font-size: 24px; font-weight: bold; margin: 12px 0; }\n"
             "h3 { font-size: 18px; font-weight: bold; margin: 10px 0; }\n"
             "p { margin: 8px 0; line-height: 1.5; }\n"
-            "a { color: #0066cc; text-decoration: underline; }\n"
+            "a:any-link { color: #0066cc; text-decoration: underline; }\n"
             "strong, b { font-weight: bold; }\n"
             "em, i { font-style: italic; }\n"
             "code { font-family: monospace; background: #f0f0f0; padding: 2px 4px; }\n"

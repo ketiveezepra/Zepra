@@ -357,6 +357,21 @@ TEST(SvgSize, ScaledUniformlyAndCentred) {
     EXPECT_EQ(img.at(10, 17).a, 0);
 }
 
+// Without preserveAspectRatio the viewBox keeps its ratio, centred (xMidYMid meet)
+TEST(SvgSize, ViewBoxOfAnotherRatioIsNotStretched) {
+    const std::string rest = "><rect width='32' height='16' fill='#f00'/></svg>";
+    const std::string svg = "<svg width='32' height='32' viewBox='0 0 32 16'";
+    Image img = raster(svg + rest, 32, 32);
+    EXPECT_EQ(img.at(16, 4).a, 0);
+    expectColor(img.at(16, 16), 255, 0, 0);
+    EXPECT_EQ(img.at(16, 28).a, 0);
+    // What the document asks for is kept
+    expectColor(raster(svg + " preserveAspectRatio='none'" + rest, 32, 32).at(16, 2), 255, 0, 0);
+    Image top = raster(svg + " preserveAspectRatio='xMidYMin meet'" + rest, 32, 32);
+    expectColor(top.at(16, 2), 255, 0, 0);
+    EXPECT_EQ(top.at(16, 20).a, 0);
+}
+
 // -- The browser's own icons ----------------------------------------------------
 
 namespace {

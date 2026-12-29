@@ -224,6 +224,21 @@ TEST_F(StyleSharingTest, GeneratedContentIsSharedBetweenLikeElementsOnly) {
     EXPECT_EQ(css->getPseudoElementStyle(el("a"), "no-such-pseudo"), nullptr);
 }
 
+// Pages hide scrollbars with scrollbar-width: none or ::-webkit-scrollbar;
+// the second counts only where scrollbar-width is auto
+TEST_F(StyleSharingTest, HiddenScrollbars) {
+    load("#none::-webkit-scrollbar{display:none} #thin::-webkit-scrollbar{width:0} #flat::-webkit-scrollbar{height:0px}"
+         "#wide::-webkit-scrollbar{width:6px} #thumb::-webkit-scrollbar-thumb{width:0}"
+         "#std{scrollbar-width:none} #both{scrollbar-width:thin} #both::-webkit-scrollbar{display:none}",
+         "<i id=none></i><i id=thin></i><i id=flat></i><i id=wide></i><i id=thumb></i><i id=std></i><i id=both></i><i id=no></i>");
+    std::string got;
+    for (const char* id : {"none", "thin", "flat", "wide", "thumb", "std", "both", "no"}) {
+        const HiddenScrollbars hidden = css->hiddenScrollbars(el(id));
+        got += std::string(hidden.horizontal ? "x" : "-") + (hidden.vertical ? "y " : "- ");
+    }
+    EXPECT_EQ(got, "xy -y x- -- -- xy -- -- ");
+}
+
 // ---------------------------------------------------------------------------
 // Custom properties
 // ---------------------------------------------------------------------------

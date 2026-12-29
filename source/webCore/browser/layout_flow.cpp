@@ -22,24 +22,33 @@ bool outOfFlow(const LayoutBox& box) { return box.positionType == 2 || box.posit
 
 bool isLength(const LayoutLength& l) { return l.isSet() && !l.isAuto(); }
 
-// Height that keeps a box's own margins apart: none at all
-bool hasNoHeight(const LayoutBox& box) {
+// Whether percentage heights in a box have a definite height to be of, given
+// whether its own have (as layoutBlock decides it)
+bool definiteInside(const LayoutBox& box, bool definite) {
+    if (isLength(box.cssHeight)) return definite || !box.cssHeight.isPercent();
+    return box.anonymous && definite;
+}
+
+// Height that keeps a box's own margins apart: none at all. A percentage
+// min-height counts when it is of a definite height (CSS 2.1 §10.7)
+bool hasNoHeight(const LayoutBox& box, bool definite) {
     if (box.borderTop > 0 || box.borderBottom > 0 || box.paddingTop > 0 || box.paddingBottom > 0) return false;
     if (isLength(box.cssHeight) && !box.cssHeight.isPercent() && box.cssHeight.value != 0) return false;
-    if (isLength(box.cssMinHeight) && box.cssMinHeight.value != 0) return false;
+    if (isLength(box.cssMinHeight) && box.cssMinHeight.value != 0 && (definite || !box.cssMinHeight.isPercent())) return false;
     return box.aspectRatio <= 0;
 }
 
 // Whether a block has nothing of any height, so its top and bottom margins
-// meet (CSS 2.1 §8.3.1)
-bool marginsMeet(const LayoutBox& box) {
-    if (box.type != LayoutType::Block || startsFormattingContext(box) || !hasNoHeight(box) || box.isInput ||
+// meet (CSS 2.1 §8.3.1). `definite`: its percentage heights are of a
+// definite height
+bool marginsMeet(const LayoutBox& box, bool definite) {
+    if (box.type != LayoutType::Block || startsFormattingContext(box) || !hasNoHeight(box, definite) || box.isInput ||
         !box.text.empty() || box.marker)
         return false;
     for (const LayoutBox& child : box.children) {
         if (child.type == LayoutType::None || outOfFlow(child) || child.floatType) continue;
         if (!isBlockLevel(child.type) || child.inlineLevel || child.clearType) return false;
-        if (!marginsMeet(child)) return false;
+        if (!marginsMeet(child, definiteInside(box, definite))) return false;
     }
     return true;
 }
@@ -110,18 +119,19 @@ bool collapsesThroughBottom(const LayoutBox& box) {
            box.aspectRatio <= 0;
 }
 
-CollapsedMargin collapsedTopMargin(const LayoutBox& box) {
+CollapsedMargin collapsedTopMargin(const LayoutBox& box, bool definite) {
     CollapsedMargin m;
     const LayoutBox* at = &box;
     m.add(at->marginTopAuto ? 0 : at->marginTop);
     while (at && collapsesThroughTop(*at)) {
         const LayoutBox* next = nullptr;
+        definite = definiteInside(*at, definite);
         for (const LayoutBox& child : at->children) {
             if (child.type == LayoutType::None || outOfFlow(child) || child.floatType) continue;
             if (!isBlockLevel(child.type) || child.inlineLevel || child.clearType) break;
-            if (marginsMeet(child)) {
+            if (marginsMeet(child, definite)) {
                 // An empty block: its margins and its children's all meet
-                m.add(collapsedTopMargin(child));
+                m.add(collapsedTopMargin(child, definite));
                 m.add(child.marginBottomAuto ? 0 : child.marginBottom);
                 continue;
             }
@@ -198,7 +208,7 @@ FlowResult layoutFlow(LayoutBox& box, float contentWidth, float contentX, float 
         }
 
         // A block
-        const CollapsedMargin above = collapsedTopMargin(child);
+        const CollapsedMargin above = collapsedTopMargin(child, percentHeightsAreDefinite());
         pending.add(above);
         if (child.clearType && !floats.empty()) {
             float below = floats.clearBottom(child.clearType) - originY;
@@ -269,7 +279,7 @@ FlowResult layoutFlow(LayoutBox& box, float contentWidth, float contentX, float 
         }
 
         const float marginBelow = child.marginBottomAuto ? 0 : child.marginBottom;
-        if (!ownContext && inner.empty && child.height <= 0 && marginsMeet(child)) {
+        if (!ownContext && inner.empty && child.height <= 0 && marginsMeet(child, percentHeightsAreDefinite())) {
             // Nothing in it: the margins above and below it are one
             pending.add(inner.after);
             pending.add(marginBelow);

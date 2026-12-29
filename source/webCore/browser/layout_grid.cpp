@@ -816,20 +816,47 @@ float itemWidth(const LayoutBox& c, float areaWidth, int justify) {
 }
 
 // Lays an item out at the width of its area; its height is its content's,
-// or its own when that needs no area
+// or its own when that needs no area (nor do its limits)
 void layoutItem(LayoutBox& c, float areaWidth, int justify) {
     if (c.isImage) {
         imageSize(c, areaWidth, c.width, c.height);
         return;
     }
-    const LayoutLength height = c.cssHeight;
-    if (height.isPercent()) c.cssHeight = LayoutLength::none();
-    layoutBoxAtWidth(c, itemWidth(c, areaWidth, justify));
+    const LayoutLength height = c.cssHeight, minHeight = c.cssMinHeight, maxHeight = c.cssMaxHeight;
+    const float width = itemWidth(c, areaWidth, justify);
+    for (LayoutLength* length : {&c.cssHeight, &c.cssMinHeight, &c.cssMaxHeight})
+        if (length->isPercent()) *length = LayoutLength::none();
+    layoutBoxAtWidth(c, width);
     c.cssHeight = height;
+    c.cssMinHeight = minHeight;
+    c.cssMaxHeight = maxHeight;
 }
 
-// Gives an item its height in an area `areaHeight` high
-void fitItemHeight(LayoutBox& c, float areaHeight, int align) {
+// An item that keeps its own height, within limits that are percentages of
+// its area's height: laid out again when they change it
+void limitItemHeight(LayoutBox& c, float areaWidth, float areaHeight) {
+    const LayoutLength minHeight = c.cssMinHeight, maxHeight = c.cssMaxHeight;
+    if (!minHeight.isPercent() && !maxHeight.isPercent()) return;
+    float height = c.height, limit;
+    if (usedHeight(c, maxHeight, areaHeight, limit)) height = std::min(height, limit);
+    if (usedHeight(c, minHeight, areaHeight, limit)) height = std::max(height, limit);
+    if (std::fabs(height - c.height) < 0.01f) return;
+    for (LayoutLength* length : {&c.cssMinHeight, &c.cssMaxHeight})
+        if (length->isPercent()) *length = LayoutLength::px(std::max(0.0f, length->resolve(areaHeight, c.fontSize, 0, 0)));
+    if (c.isImage) {
+        imageSize(c, areaWidth, c.width, c.height);
+    } else {
+        // (not as it was laid out without them, nor kept as if it were)
+        c.laidPass = 0;
+        layoutBoxAtWidth(c, c.width);
+        c.laidPass = 0;
+    }
+    c.cssMinHeight = minHeight;
+    c.cssMaxHeight = maxHeight;
+}
+
+// Gives an item its height in its area
+void fitItemHeight(LayoutBox& c, float areaWidth, float areaHeight, int align) {
     const Margins m(c);
     float height = c.height, limit;
     if (c.cssHeight.isPercent()) {
@@ -841,6 +868,7 @@ void fitItemHeight(LayoutBox& c, float areaHeight, int align) {
         // (a box with a ratio keeps it: normal is start for those, §6.2)
         height = areaHeight - m.top - m.bottom;
     } else {
+        limitItemHeight(c, areaWidth, areaHeight);
         return;
     }
     if (usedHeight(c, c.cssMaxHeight, areaHeight, limit)) height = std::min(height, limit);
@@ -996,7 +1024,7 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
         const float aw = areaWidths[k];
         const int align = alignOf(c, box.alignItems), justify = justifyOf(c, box.justifyItems);
         Margins m(c);
-        fitItemHeight(c, ah, align);
+        fitItemHeight(c, aw, ah, align);
 
         const float y = placeInArea(ah - c.height - m.top - m.bottom, c.marginTopAuto, c.marginBottomAuto, align, m.top,
                                     m.bottom);
@@ -1023,8 +1051,9 @@ float layoutGrid(LayoutBox& box, float contentWidth, float contentX, float conte
     // is their containing block, each auto edge being the container's
     // padding edge (§9.1), when the container is the one that holds them.
     // They take no part in placement or track sizing, and a line the grid
-    // does not have is auto. Without insets they stay at the start of that
-    // area, or of the content box (§9.2)
+    // does not have is auto. Without insets they are aligned in that area,
+    // or in the content box (§9.2), once their size is known
+    // (gridStaticPosition); what is noted here is its start
     const bool holds = isAbsoluteContainer(box);
     const float nan = std::numeric_limits<float>::quiet_NaN();
     auto areaEdges = [&](const LayoutBox& c, bool rowsAxis, float& start, float& end) {

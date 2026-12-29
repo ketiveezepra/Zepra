@@ -87,7 +87,7 @@ void WebCoreTab::parseHTML(const std::string& html) {
         "h1 { font-size: 32px; font-weight: bold; margin: 16px 0; }\\n"
         "h2 { font-size: 24px; font-weight: bold; margin: 12px 0; }\\n"
         "p { margin: 8px 0; line-height: 1.5; }\\n"
-        "a { color: #0066cc; text-decoration: underline; }\\n",
+        "a:any-link { color: #0066cc; text-decoration: underline; }\\n",
         StyleOrigin::UserAgent
     );
     

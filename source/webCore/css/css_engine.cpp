@@ -978,16 +978,18 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
     if (!document || (!shadowRootsExist() && !resolver_.hasShadowStyleSheets())) return;
     std::vector<std::pair<const DOMShadowRoot*, std::vector<std::shared_ptr<CSSStyleSheet>>>> scopes;
     std::unordered_set<std::string> used;
-    auto addSheet = [&](const std::string& css, std::vector<std::shared_ptr<CSSStyleSheet>>& sheets) {
+    auto sheetOf = [&](const std::string& css) {
         auto& sheet = shadowSheetCache_[css];
         if (!sheet) {
             noteStyleAttributeSelectors(css);
             parser_.setQuirks(document->quirksMode());
             sheet = parser_.parse(css);
         }
-        if (sheet) sheets.push_back(sheet);
         used.insert(css);
+        return sheet;
     };
+    // Adopted sheets by their shared text: it is hashed once, not per root
+    std::unordered_map<const std::string*, std::shared_ptr<CSSStyleSheet>> adopted;
     // The <style> elements of one shadow tree, in tree order (not those of
     // shadow trees nested in it, nor of template contents)
     std::function<void(const DOMNode*, std::vector<std::shared_ptr<CSSStyleSheet>>&)> collectStyles =
@@ -996,7 +998,7 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
                 if (child->nodeType() != NodeType::Element) continue;
                 auto* el = static_cast<const DOMElement*>(child.get());
                 if (el->tagName() == "style") {
-                    addSheet(el->textContent(), sheets);
+                    if (auto sheet = sheetOf(el->textContent())) sheets.push_back(std::move(sheet));
                     continue;
                 }
                 collectStyles(el, sheets);
@@ -1009,7 +1011,11 @@ void CSSEngine::syncShadowStyles(DOMDocument* document) {
             if (const DOMShadowRoot* shadow = el->shadowRoot()) {
                 std::vector<std::shared_ptr<CSSStyleSheet>> sheets;
                 collectStyles(shadow, sheets);
-                for (const std::string& css : shadow->adoptedStyles()) addSheet(css, sheets);
+                for (const auto& css : shadow->adoptedStyles()) {
+                    auto [it, first] = adopted.try_emplace(css.get());
+                    if (first) it->second = sheetOf(*css);
+                    if (it->second) sheets.push_back(it->second);
+                }
                 if (!sheets.empty()) scopes.push_back({shadow, std::move(sheets)});
                 findTrees(shadow);
             }

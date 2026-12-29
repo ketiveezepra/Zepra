@@ -2680,8 +2680,8 @@ void BytecodeGenerator::emitCallTargetError(const Frontend::Expression* call) {
 
 void BytecodeGenerator::emitPattern(const Frontend::Expression* pattern, BindingKind kind) {
     if (bindsToLocals(kind)) {
-        // The new bindings become locals above the source, so the source
-        // stays in a hidden slot until the scope ends
+        // New bindings become locals above the source, so the source stays in
+        // a hidden slot until the scope ends
         int sourceSlot = addTemporary("pattern");
         // `{a = b, b}`: names used before they are bound need their slots
         // now (a statement's declaration has made them already)
@@ -2692,6 +2692,12 @@ void BytecodeGenerator::emitPattern(const Frontend::Expression* pattern, Binding
             if (bindingMayUse(pattern, unbound)) for (const auto& name : names) reserveLexicalSlot(name);
         }
         emitPatternElements(pattern, kind, sourceSlot);
+        // With slots made ahead there is nothing above it, and it goes now: a
+        // switch clause may leave no slot that the other clauses do not have
+        if (static_cast<int>(current_->locals.size()) - 1 == sourceSlot) {
+            emit(Opcode::OP_POP);
+            current_->popLocal();
+        }
         return;
     }
     emitPatternElements(pattern, kind, -1);

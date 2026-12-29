@@ -34,6 +34,23 @@ TEST(StampedCache, DropsWhatWasNotUsedSinceTheMark) {
     EXPECT_NE(cache.find("loaded meanwhile"), nullptr);
 }
 
+TEST(StampedCache, ASharedValueLivesAsLongAsAKeyUsesIt) {
+    StampedCache<Counted> cache;
+    auto shared = std::make_shared<Counted>();
+    Counted* value = shared.get();
+    cache.put("a", shared);
+    cache.put("b", std::move(shared));
+    cache.mark();
+    ASSERT_NE(cache.find("b"), nullptr);
+    EXPECT_EQ(cache.dropUnused(), 1u);
+    EXPECT_EQ(Counted::alive, 1);
+    ASSERT_NE(cache.find("b"), nullptr);
+    EXPECT_EQ(cache.find("b")->get(), value);
+    cache.mark();
+    EXPECT_EQ(cache.dropUnused(), 1u);
+    EXPECT_EQ(Counted::alive, 0);
+}
+
 TEST(StampedCache, KeepsEverythingWithoutAMark) {
     StampedCache<Counted> cache;
     cache.put("a", std::make_unique<Counted>());

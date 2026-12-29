@@ -1056,6 +1056,14 @@ static std::string singleDisplayKeyword(const std::string& value) {
     return inlineOutside ? "inline-" + inside : inside;
 }
 
+// all: unset: each property by itself, from the parent when it inherits
+static void unsetAll(CSSComputedStyle& to, const CSSComputedStyle& parent, const CSSComputedStyle& initial) {
+    const bool rtl = to.rtl, isolate = to.bidiIsolate;
+    for (const auto& [name, copy] : propertyFields()) copy(to, isInheritedProperty(name) ? parent : initial);
+    to.rtl = rtl;
+    to.bidiIsolate = isolate;
+}
+
 // Sets a property's computed values to another style's
 static void copyProperty(CSSComputedStyle& to, const CSSComputedStyle& from, const std::string& property) {
     // "all" is everything but direction, unicode-bidi and custom properties (§3.2)
@@ -1586,7 +1594,7 @@ const StyleResolver::SharedStyle& StyleResolver::styleOf(DOMElement* element) {
 
 const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element, const std::string& pseudo) {
     static const char* const kPseudoElements[] = {
-        "before", "after", "marker", "first-line", "first-letter", "placeholder", "selection",
+        "before", "after", "marker", "first-line", "first-letter", "placeholder", "selection", "-webkit-scrollbar",
     };
     if (!element) return nullptr;
     unsigned which = 0;
@@ -1712,6 +1720,20 @@ const CSSComputedStyle* StyleResolver::getPseudoElementStyle(DOMElement* element
     auto style = std::make_shared<const CSSComputedStyle>(std::move(computed));
     addSharedStyle(std::move(key), hash, style);
     return cache(std::move(style));
+}
+
+HiddenScrollbars StyleResolver::hiddenScrollbars(DOMElement* element) {
+    const CSSComputedStyle* style = element ? getComputedStyle(element) : nullptr;
+    if (!style) return {};
+    if (style->scrollbarWidth != "auto") {
+        const bool none = style->scrollbarWidth == "none";
+        return {none, none};
+    }
+    const CSSComputedStyle* bar = getPseudoElementStyle(element, "-webkit-scrollbar");
+    if (!bar) return {};
+    const bool none = bar->display == DisplayValue::None;
+    auto zero = [](const CSSLength& size) { return size.unit == CSSLength::Unit::Px && size.value <= 0; };
+    return {none || zero(bar->height), none || zero(bar->width)};
 }
 
 std::vector<MatchedRule> StyleResolver::matchedRules(DOMElement* element) {
@@ -2126,6 +2148,10 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
                 startAtMediumBorders(initial);
                 return initial;
             }();
+            if (property == "all" && keyword == "unset" && parentStyle) {
+                unsetAll(style, *parentStyle, kInitial);
+                return;
+            }
             const bool fromParent = parentStyle && (keyword == "inherit" || (keyword == "unset" && isInheritedProperty(property)));
             copyProperty(style, fromParent ? *parentStyle : kInitial, property);
             return;
@@ -3033,7 +3059,8 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
             if (valid && (!numbers.empty() || !basis.empty())) {
                 style.flexGrow = numbers.empty() ? 1.0f : numbers[0];
                 style.flexShrink = numbers.size() > 1 ? numbers[1] : 1.0f;
-                if (basis.empty()) style.flexBasis = CSSLength::px(0);
+                // (an omitted basis is 0%, not 0px: `content` in a column of auto height)
+                if (basis.empty()) style.flexBasis = CSSLength::percent(0);
                 else if (basis == "auto" || basis == "content") style.flexBasis = CSSLength::auto_();
                 else style.flexBasis = parseLength(basis);
             }

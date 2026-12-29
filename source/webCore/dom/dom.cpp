@@ -150,6 +150,9 @@ DOMNode* DOMNode::nextSibling() const {
 static uint64_t s_domMutationVersion = 0;
 uint64_t domMutationVersion() { return s_domMutationVersion; }
 void noteDomMutation() { ++s_domMutationVersion; }
+static uint64_t s_domCollectionVersion = 0;
+uint64_t domCollectionVersion() { return s_domCollectionVersion; }
+void noteCollectionChange() { ++s_domCollectionVersion; }
 
 // The ids and names given so far, by hash: it only ever fills up
 static std::bitset<1 << 16> s_elementNames;
@@ -629,6 +632,7 @@ std::string DOMElement::textContent() const {
 
 void DOMElement::setTextContent(const std::string& text) {
     children_.clear();
+    noteCollectionChange();
     noteSubtreeStyleChange(this);
     if (!text.empty()) {
         appendChild(std::make_unique<DOMText>(text));

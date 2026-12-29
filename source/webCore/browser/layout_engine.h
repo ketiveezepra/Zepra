@@ -350,6 +350,8 @@ struct LayoutBox {
     /// overflow is not visible clips its content to its padding box, and
     /// is a scroll container unless it is `clip` (see isScrollContainer).
     int overflowX = 0, overflowY = 0;
+    /// It scrolls, but shows no scroll thumb (scrollbar-width: none, ::-webkit-scrollbar)
+    bool hideScrollbarX = false, hideScrollbarY = false;
     
     // CSS Positioning: 0=static, 1=relative, 2=absolute, 3=fixed, 4=sticky
     int positionType = 0;
@@ -360,6 +362,9 @@ struct LayoutBox {
     /// Absolute descendants are placed in this box though it is not
     /// positioned itself (filter, contain, will-change: transform)
     bool absoluteContainer = false;
+    /// Starts a stacking context for a reason no other field tells:
+    /// isolation, contain, will-change or backdrop-filter
+    bool isolates = false;
     /// Where an out-of-flow box would be in the flow, from its parent's
     /// border box: its place when it has no insets (the static position)
     float staticX = 0, staticY = 0;
@@ -497,6 +502,7 @@ struct LayoutBox {
     // Input properties
     bool isInput = false;
     bool isSelect = false;      // a drop-down <select>: its label and an arrow
+    bool selectArrow = true;    // (no arrow with appearance: none)
     std::string inputType;
     std::string placeholder;
     
@@ -717,7 +723,8 @@ void setFocusedTextField(const Zepra::WebCore::DOMElement* field, bool caretVisi
 /// for placing the caret with a click; the box must have been painted
 size_t textFieldOffsetAt(const LayoutBox& box, float x, float y);
 
-/// The URL inside the first url(...) of a CSS value ("" when there is none)
+/// The URL inside the first url(...) of a CSS value, its escapes decoded
+/// ("" when there is none)
 std::string cssUrl(const std::string& value);
 
 struct GradientBackground;
@@ -776,6 +783,9 @@ void setCanvasPaintCallback(
 /// against: the <html> element's definite height, or -1 when html's height
 /// is auto (the body's percentage then behaves as auto, CSS 2.1 §10.5)
 void setRootPercentageBase(float height);
+/// Whether the percentage heights of the boxes being laid out have a
+/// definite containing block height to be of
+bool percentHeightsAreDefinite();
 void setLayoutViewport(float width, float height, float rootOffsetX = 0, float rootOffsetY = 0,
                        float scrollbarWidth = 0);
 float layoutViewportWidth();
@@ -828,6 +838,28 @@ void gridIntrinsicWidths(const LayoutBox& box, float& minWidth, float& maxWidth)
 /// at (gridX, gridY) in the same coordinates
 void gridAbsoluteArea(const LayoutBox& child, float gridX, float gridY, float& x, float& y, float& width,
                       float& height);
+
+// Percentage heights (min and max too) as lengths of a containing block
+// `base` high while a box is sized. Without a definite one (-1) the height
+// is auto and the limits are none (CSS 2.1 §10.5, §10.7)
+struct PercentHeightsScope {
+    LayoutBox& box;
+    const LayoutLength height, minHeight, maxHeight;
+    PercentHeightsScope(LayoutBox& b, float base) : box(b), height(b.cssHeight), minHeight(b.cssMinHeight), maxHeight(b.cssMaxHeight) {
+        for (LayoutLength* length : {&box.cssHeight, &box.cssMinHeight, &box.cssMaxHeight}) {
+            if (!length->isPercent()) continue;
+            *length = base >= 0 ? LayoutLength::px(std::max(0.0f, length->resolve(base, box.fontSize, 0, 0)))
+                    : length == &box.cssHeight ? LayoutLength::autoVal() : LayoutLength::none();
+        }
+    }
+    ~PercentHeightsScope() {
+        box.cssHeight = height;
+        box.cssMinHeight = minHeight;
+        box.cssMaxHeight = maxHeight;
+    }
+    PercentHeightsScope(const PercentHeightsScope&) = delete;
+    PercentHeightsScope& operator=(const PercentHeightsScope&) = delete;
+};
 
 /**
  * @brief Lay out a Flex container's items (CSS Flexbox 1) in its content

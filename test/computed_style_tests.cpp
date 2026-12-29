@@ -1068,8 +1068,15 @@ TEST(Restyle, ChildrenOfAPageWithoutPositionSelectors) {
     page.pass();
     EXPECT_TRUE(shown("s0"));
     EXPECT_FALSE(shown("s2"));
+    auto marker = [&](const char* id) {
+        const CSSComputedStyle* style = page.css->getComputedStyle(page.doc->getElementById(id));
+        return style->display == DisplayValue::ListItem ? style->listStyleType : "";
+    };
+    EXPECT_EQ(marker("s0"), "disclosure-closed");
     details->setAttribute("open", "");
     page.pass();
+    EXPECT_EQ(marker("s0"), "disclosure-open");
+    EXPECT_EQ(marker("s2"), "");
     EXPECT_TRUE(shown("s2"));
     EXPECT_TRUE(shown("t"));
     EXPECT_FALSE(page.css->lastPassFull());

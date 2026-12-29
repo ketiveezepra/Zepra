@@ -626,6 +626,15 @@ std::string prepare(const std::string& svg, const Options& options) {
     sizeOf(expanded, w, h);
     expanded.setAttr("width", fmt(w));
     expanded.setAttr("height", fmt(h));
+    // Without the attribute nanosvg stretches; the initial value is xMidYMid meet (SVG 2).
+    // It looks for "yMid" where the attribute has "YMid", so it is given both spellings.
+    if (hasViewBox) {
+        const std::string* given = expanded.attr("preserveAspectRatio");
+        std::string ratio = given ? *given : "xMidYMid meet";
+        for (const char* align : {"YMin", "YMid", "YMax"})
+            if (ratio.find(align) != std::string::npos) { ratio += std::string(" y") + (align + 1); break; }
+        expanded.setAttr("preserveAspectRatio", ratio);
+    }
 
     std::string out;
     serialize(expanded, out);

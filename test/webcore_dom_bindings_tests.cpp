@@ -2132,6 +2132,34 @@ TEST(Modules, DynamicImportDoesNotBlockAndFetchesInParallel) {
     EXPECT_EQ(page.eval("log.join()"), "sync,b,a,again:a");
 }
 
+// A sheet that many components adopt is kept once, not once per shadow root
+TEST(ConstructableStyleSheets, ShadowRootsShareTheTextOfASheet) {
+    Page page("<html><body><div id=a></div><div id=b></div></body></html>");
+    page.eval("var s = new CSSStyleSheet(), own = new CSSStyleSheet();"
+              "s.replaceSync('p { margin: 0 }'); own.replaceSync('i { margin: 0 }');"
+              "var a = document.getElementById('a').attachShadow({ mode: 'open' });"
+              "var b = document.getElementById('b').attachShadow({ mode: 'open' });"
+              "a.adoptedStyleSheets = [s]; b.adoptedStyleSheets = [own, s];");
+    const DOMShadowRoot* a = page.byId("a")->shadowRoot();
+    const DOMShadowRoot* b = page.byId("b")->shadowRoot();
+    ASSERT_TRUE(a && b);
+    ASSERT_EQ(a->adoptedStyles().size(), 1u);
+    ASSERT_EQ(b->adoptedStyles().size(), 2u);
+    EXPECT_EQ(a->adoptedStyles()[0], b->adoptedStyles()[1]);   // the same string, not an equal one
+    EXPECT_EQ(*b->adoptedStyles()[0], "i { margin: 0 }");
+
+    // An edit gives every root the new text and lets the old one go
+    const std::weak_ptr<const std::string> old = a->adoptedStyles()[0];
+    page.eval("s.replaceSync('p { margin: 1px }')");
+    EXPECT_EQ(*a->adoptedStyles()[0], "p { margin: 1px }");
+    EXPECT_EQ(a->adoptedStyles()[0], b->adoptedStyles()[1]);
+    EXPECT_TRUE(old.expired());
+    // A text that was let go can come back
+    page.eval("s.replaceSync('p { margin: 0 }')");
+    EXPECT_EQ(*b->adoptedStyles()[1], "p { margin: 0 }");
+    EXPECT_EQ(a->adoptedStyles()[0], b->adoptedStyles()[1]);
+}
+
 TEST(ConstructableStyleSheets, ReplaceInsertAndAdopt) {
     Page page("<html><head></head><body><div id=host></div></body></html>");
     EXPECT_EQ(page.eval(R"JS(
@@ -2155,13 +2183,14 @@ TEST(ConstructableStyleSheets, ReplaceInsertAndAdopt) {
         out.push('replace' in CSSStyleSheet.prototype, s instanceof CSSStyleSheet);
         out.join('|'))JS"),
               "2|a|4|i { color: green; }|2|STYLE|true|p { margin: 0 }|1|0,1|0|true|true");
-    // The style engine reads the root's own copy, which follows the sheet
+    // The style engine reads the text the root keeps, which follows the sheet
     const DOMShadowRoot* root = page.byId("host")->shadowRoot();
     ASSERT_NE(root, nullptr);
-    EXPECT_EQ(root->adoptedStyles(), std::vector<std::string>{"p { margin: 0 }"});
+    ASSERT_EQ(root->adoptedStyles().size(), 1u);
+    EXPECT_EQ(*root->adoptedStyles()[0], "p { margin: 0 }");
     page.eval("root.innerHTML = '<p>x</p>'; s.insertRule('b { color: red }', 1)");
     ASSERT_EQ(root->adoptedStyles().size(), 1u);
-    EXPECT_NE(root->adoptedStyles()[0].find("b { color: red }"), std::string::npos);
+    EXPECT_NE(root->adoptedStyles()[0]->find("b { color: red }"), std::string::npos);
     page.eval("root.adoptedStyleSheets = []");
     EXPECT_TRUE(root->adoptedStyles().empty());
     EXPECT_EQ(page.eval(R"JS(
@@ -2762,6 +2791,8 @@ void installCollect(Page& page) {
 TEST(DomWrapperGC, UnreachableWrappersAndTheirTreesAreFreed) {
     if (!CellHeap::current().freeingEnabled()) GTEST_SKIP();
     Page page(kPage);
+    // (so no automatic collection comes before the one counted below)
+    CellHeap::current().collect(CellHeap::Kind::Major);
     // Made and dropped, removed from the document and dropped, and one kept
     page.eval("for (var i = 0; i < 500; i++) {"
               "  var d = document.createElement('div'); d.innerHTML = '<span>' + i + '</span>'; d.x = i;"
@@ -3296,6 +3327,68 @@ TEST(Forms, ControlsByIndexAndName) {
               "e|true|2|2|y|undefined|undefined|true|s|2|login|true|4");
 }
 
+// childNodes, children and getElementsBy...() follow the page: Bing moves the
+// nodes of a reply with `while (nodes.length) to.appendChild(nodes[0])`,
+// which never ended on a list that kept its nodes
+TEST(LiveLists, FollowThePage) {
+    Page page("<html><body><div id=to></div></body></html>");
+    EXPECT_EQ(page.eval("var box = document.createElement('div'), to = document.getElementById('to');"
+                        "box.innerHTML = '<i class=k></i>text<b class=k></b>';"
+                        "var nodes = box.childNodes, kids = box.children, k = document.getElementsByClassName('k'), turns = 0;"
+                        "while (nodes.length && turns++ < 10) to.appendChild(nodes[0]);"
+                        "[turns, nodes.length, kids.length, nodes[0], k.length, to.childNodes.length].join()"),
+              "3,0,0,,2,3");
+    EXPECT_EQ(page.eval("var b = document.getElementsByTagName('B'), n = document.getElementsByName('x'), seen = [b.length, n.length];"
+                        "to.insertAdjacentHTML('beforeend', '<b name=x></b>'); seen.push(b.length, n.length);"
+                        "to.lastChild.removeAttribute('name'); b[0].className = ''; seen.push(n.length, k.length);"
+                        "to.textContent = ''; seen.push(b.length, to.children.length); seen.join()"),
+              "1,0,2,1,0,1,0,0");
+}
+
+TEST(LiveLists, AreNodeListsAndCollections) {
+    Page page("<html><body><p id=p>a<i id=x></i><b name=y></b></p></body></html>");
+    EXPECT_EQ(page.eval("var p = document.getElementById('p'), n = p.childNodes, c = p.children;"
+                        "[n === p.childNodes, c === p.children, n instanceof NodeList, n instanceof HTMLCollection,"
+                        " c instanceof HTMLCollection, c instanceof NodeList, Array.isArray(n), String(n), String(c)].join()"),
+              "true,true,true,false,true,false,false,[object NodeList],[object HTMLCollection]");
+    EXPECT_EQ(page.eval("var out = []; n.forEach(function (x, i) { out.push(i + x.nodeName); });"
+                        "for (var e of c) out.push(e.tagName); for (var i in c) if (c.hasOwnProperty(i)) out.push(i);"
+                        "[out.join(), [...n].length, Array.from(c).length, Array.prototype.slice.call(n, 1).length,"
+                        " Array.prototype.map.call(c, function (e) { return e.tagName; }).join('+'), Object.keys(n).join(''),"
+                        " 2 in n, 3 in n, c.hasOwnProperty(2), typeof c.forEach].join('|')"),
+              "0#text,1I,2B,I,B,0,1|3|2|2|I+B|012|true|false|false|undefined");
+    EXPECT_EQ(page.eval("[c.x.tagName, c.y.tagName, c.namedItem('y').tagName, c.item(0).id, c.item(9), typeof c.z, n.x].join()"),
+              "I,B,B,x,,undefined,");
+    EXPECT_EQ(page.eval("var q = document.querySelectorAll('i'); p.innerHTML = ''; [q.length, q instanceof NodeList, c.length].join()"),
+              "1,true,0");
+    EXPECT_EQ(page.eval("[document.createElement('form').elements instanceof HTMLFormControlsCollection,"
+                        " document.createElement('form').elements instanceof HTMLCollection, [] instanceof NodeList].join()"),
+              "true,true,false");
+}
+
+// The names a collection answers to are its own properties, not enumerable
+TEST(LiveLists, NamesAreOwnProperties) {
+    Page page("<html><body><form id=f><input name=email><input name=email><input name=length id=q></form></body></html>");
+    EXPECT_EQ(page.eval("var e = document.getElementById('f').elements, d = Object.getOwnPropertyDescriptor(e, 'q'), k = [];"
+                        "for (var i in e) if (e.hasOwnProperty(i)) k.push(i);"
+                        "['email' in e, 'phone' in e, e.hasOwnProperty('email'), e.hasOwnProperty('phone'), e.hasOwnProperty('length'),"
+                        " d.value.tagName, d.enumerable, d.configurable, Object.getOwnPropertyNames(e).join('+'), k.join('+'), e.length].join()"),
+              "true,false,true,false,false,INPUT,false,true,0+1+2+email+q,0+1+2,3");
+    EXPECT_EQ(page.eval("var n = document.getElementById('f').childNodes; ['q' in n, Object.getOwnPropertyNames(n).join('+')].join()"),
+              "false,0+1+2");
+}
+
+// select.options changes its select
+TEST(LiveLists, OptionsOfASelect) {
+    Page page("<html><body><select id=s><option>a<option>b<option>c</select></body></html>");
+    EXPECT_EQ(page.eval("var s = document.getElementById('s'), o = s.options, r = [];"
+                        "var show = function () { r.push(Array.from(o, function (x) { return x.text; }).join('') + s.length); };"
+                        "o[o.length] = new Option('d'); show(); o[0] = new Option('A'); show(); o[1] = null; show();"
+                        "o.add(new Option('e')); o.remove(0); show(); o.selectedIndex = 1; r.push(s.selectedIndex);"
+                        "o.length = 0; show(); r.join()"),
+              "abcd4,Abcd4,Acd3,cde3,1,0");
+}
+
 // A control's name hides nothing every object has
 TEST(Forms, ElementsKeepTheirObjectMembers) {
     Page page("<html><body><form id=f><input name=constructor><input name=length><input name=filter id=filter></form></body></html>");
@@ -3515,6 +3608,39 @@ TEST(DomBindings, UserTimingKeepsMarksAndMeasures) {
               "5,4,6,true,true,a+b,1");
     EXPECT_EQ(page.eval("var e1; try { performance.measure('z', 'nope'); } catch (e) { e1 = e.name; }"
                         "performance.clearMarks('a'); e1 + performance.getEntriesByType('mark').length"), "SyntaxError1");
+}
+
+// Empty options count as none; an end mark is refused only beside a member
+TEST(DomBindings, MeasureTakesEmptyOptions) {
+    Page page(kPage);
+    page.eval("performance.mark('b', {startTime: 9});"
+              "function m() { try { var e = performance.measure.apply(performance, ['a'].concat([].slice.call(arguments)));"
+              " return e.startTime + '+' + (e.duration === 9 ? 9 : 'now'); } catch (e) { return e.name; } }");
+    EXPECT_EQ(page.eval("[m({}, 'b'), m({x: 1}, 'b'), m({start: undefined}, 'b'), m(function () {}, 'b'), m(null, 'b'), m(undefined, 'b')].join()"),
+              "0+9,0+9,0+9,0+9,0+9,0+9");
+    EXPECT_EQ(page.eval("[m({x: 1}), m({}), m({end: 'b'})].join()"), "0+now,0+now,0+9");
+    EXPECT_EQ(page.eval("[m({start: 0}, 'b'), m({detail: 1}), m({duration: 1}), m({start: 0, end: 'b', duration: 1})].join()"),
+              "TypeError,TypeError,TypeError,TypeError");
+}
+
+TEST(DomBindings, NavigatorPluginsAndMimeTypesAreEmptyLists) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("var p = navigator.plugins, t = navigator.mimeTypes;"
+                        "[String(p), String(t), p.length, t.length, p.item(0), t.namedItem('x'), p.refresh(), [...p].length,"
+                        " p === navigator.plugins, t instanceof MimeTypeArray, 'plugins' in Navigator.prototype].join('|')"),
+              "[object PluginArray]|[object MimeTypeArray]|0|0||||0|true|true|true");
+    EXPECT_EQ(page.eval("[function () { p.item(); }, function () { new PluginArray(); }, function () { new Plugin(); }, function () { new MimeType(); }]"
+                        ".map(function (f) { try { f(); return 'ok'; } catch (e) { return e.name; } }).join()"),
+              "TypeError,TypeError,TypeError,TypeError");
+}
+
+// The body's style comes from the parser alone: a later <body> tag adds its
+// attributes, and one inside an attribute is only text
+TEST(DomBindings, ALateBodyTagKeepsItsStyle) {
+    Page late("<p>text</p><body style='color: red'>");
+    EXPECT_EQ(late.eval("document.body.getAttribute('style')"), "color: red");
+    Page text("<iframe srcdoc=\"<body style='color: red'>\"></iframe>");
+    EXPECT_EQ(text.eval("document.body.hasAttribute('style')"), "false");
 }
 
 // document.documentElement.innerHTML always leaves a head and a body

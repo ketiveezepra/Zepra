@@ -589,8 +589,9 @@ TEST(Cascade, FlexShorthand) {
         if (unit != CSSLength::Unit::Auto) EXPECT_FLOAT_EQ(s->flexBasis.value, basis) << id;
     };
     check("a", 0, 1, CSSLength::Unit::Px, 732);
-    check("b", 1, 1, CSSLength::Unit::Px, 0);
-    check("c", 2, 3, CSSLength::Unit::Px, 0);
+    // (an omitted basis is 0%, as in browsers)
+    check("b", 1, 1, CSSLength::Unit::Percent, 0);
+    check("c", 2, 3, CSSLength::Unit::Percent, 0);
     check("d", 1, 1, CSSLength::Unit::Px, 300);
     check("e", 0, 0, CSSLength::Unit::Auto, 0);
     check("f", 1, 1, CSSLength::Unit::Px, 0);
@@ -818,12 +819,81 @@ LayoutBox makeFlex(int direction, int alignItems) {
     return flex;
 }
 
+// border-box sizes never go below the padding and borders (CSS Sizing 3
+// §3.3): the pointers drawn with the borders of a 0 x 0 box
+TEST(BoxSizing, BorderBoxKeepsItsPaddingAndBorders) {
+    LayoutBox root;
+    LayoutBox& pointer = addBox(root, LayoutType::Block);
+    pointer.boxSizing = 1;
+    pointer.cssWidth = pointer.cssHeight = LayoutLength::px(0);
+    pointer.borderLeft = pointer.borderRight = pointer.borderBottom = 5;
+    LayoutBox& button = addBox(root, LayoutType::Block);
+    button.boxSizing = 1;
+    button.cssHeight = LayoutLength::px(50);
+    button.cssMaxHeight = LayoutLength::px(4);
+    button.paddingTop = button.paddingBottom = 10;
+    ZepraBrowser::layoutBlock(root, 800, 0);
+    EXPECT_FLOAT_EQ(child(root, 0)->width, 10);
+    EXPECT_FLOAT_EQ(child(root, 0)->height, 5);
+    EXPECT_FLOAT_EQ(child(root, 1)->y, 5);
+    EXPECT_FLOAT_EQ(child(root, 1)->height, 20);
+}
+
 LayoutBox& addImage(LayoutBox& parent, float naturalW, float naturalH) {
     LayoutBox& img = addBox(parent, LayoutType::InlineBlock);
     img.isImage = true;
     img.naturalWidth = naturalW;
     img.naturalHeight = naturalH;
     return img;
+}
+
+// A percentage height in a flex container is of its height, for a picture as
+// for any item, and its aspect-ratio does not override it
+TEST(FlexPercentHeights, PictureTakesTheContainersHeight) {
+    for (int direction : {0, 1}) {
+        LayoutBox flex = makeFlex(direction, 0);
+        flex.cssHeight = LayoutLength::px(187);
+        LayoutBox& img = addImage(flex, 300, 400);
+        img.cssWidth = img.cssHeight = LayoutLength::pct(100);
+        img.aspectRatio = 0.75f;
+        ZepraBrowser::layoutBlock(flex, 276, 0);
+        EXPECT_FLOAT_EQ(child(flex, 0)->width, 276) << direction;
+        EXPECT_FLOAT_EQ(child(flex, 0)->height, 187) << direction;
+        // Its width follows from that height when it is auto
+        LayoutBox row = makeFlex(direction, 2);
+        row.cssHeight = LayoutLength::px(80);
+        addImage(row, 300, 400).cssHeight = LayoutLength::pct(50);
+        ZepraBrowser::layoutBlock(row, 276, 0);
+        EXPECT_FLOAT_EQ(child(row, 0)->height, 40) << direction;
+        EXPECT_FLOAT_EQ(child(row, 0)->width, 30) << direction;
+        // Of an auto height it is auto
+        LayoutBox open = makeFlex(direction, 2);
+        addImage(open, 30, 40).cssHeight = LayoutLength::pct(100);
+        ZepraBrowser::layoutBlock(open, 276, 0);
+        EXPECT_FLOAT_EQ(child(open, 0)->height, 40) << direction;
+    }
+}
+
+// height: 100% of an auto height is auto: what is inside keeps the height of
+// its content instead of sharing a height out
+TEST(FlexPercentHeights, OfAnAutoHeightIsNotDefinite) {
+    LayoutBox outer = makeFlex(1, 0);
+    LayoutBox& full = addBox(outer, LayoutType::Flex);
+    full.flexDirection = 1;
+    full.boxSizing = 1;
+    full.cssHeight = LayoutLength::pct(100);
+    for (float h : {187.0f, 44.0f}) {
+        LayoutBox& part = addBox(full, LayoutType::Block);
+        part.flexGrow = 1;
+        part.flexBasis = LayoutLength::pct(0);
+        part.cssMinHeight = LayoutLength::px(0);
+        addBox(part, LayoutType::Block).cssHeight = LayoutLength::px(h);
+    }
+    ZepraBrowser::layoutBlock(outer, 276, 0);
+    LayoutBox& laid = *child(outer, 0);
+    EXPECT_FLOAT_EQ(laid.height, 231);
+    EXPECT_FLOAT_EQ(child(laid, 0)->height, 187);
+    EXPECT_FLOAT_EQ(child(laid, 1)->height, 44);
 }
 
 // height: 100% on an image or canvas that stands in a line (CSS 2.1 §10.5)
@@ -901,6 +971,30 @@ TEST(FlexLayout, IndefiniteColumnLeavesNoFreeSpace) {
     EXPECT_FLOAT_EQ(grow.y, 30);
     EXPECT_LT(grow.height, 40) << "keeps its content height";
     EXPECT_LT(flex.height, 80);
+}
+
+// CSS Flexbox §7.2.3: a percentage basis is of the container's height, and
+// `content` when that is auto, whatever the item's own height
+TEST(FlexLayout, PercentageBasisInAColumn) {
+    LayoutBox flex = makeFlex(1, 0);
+    LayoutBox& item = addBox(flex, LayoutType::Block);
+    item.flexGrow = 1;
+    item.flexBasis = LayoutLength::pct(0);
+    item.cssHeight = LayoutLength::px(187);
+    addBox(item, LayoutType::Block).cssHeight = LayoutLength::px(300);
+    LayoutBox& clipped = addBox(flex, LayoutType::Block);   // min-height: 0
+    clipped.flexGrow = 1;
+    clipped.flexBasis = LayoutLength::pct(0);
+    clipped.cssMinHeight = LayoutLength::px(0);
+    addBox(clipped, LayoutType::Block).cssHeight = LayoutLength::px(40);
+    ZepraBrowser::layoutBlock(flex, 200, 0);
+    EXPECT_FLOAT_EQ(item.height, 300);
+    EXPECT_FLOAT_EQ(clipped.height, 40);
+    EXPECT_FLOAT_EQ(flex.height, 340);
+    flex.cssHeight = LayoutLength::px(800);
+    ZepraBrowser::layoutBlock(flex, 200, 0);
+    EXPECT_FLOAT_EQ(item.height, 400);
+    EXPECT_FLOAT_EQ(clipped.height, 400);
 }
 
 TEST(FlexLayout, FlexedColumnItemIsDefiniteForItsChildren) {
@@ -1775,6 +1869,35 @@ TEST(Cascade, BackgroundShorthandSplitsItsParts) {
     EXPECT_EQ(ZepraBrowser::cssUrl(a->backgroundImage), "img/x.svg");
 }
 
+// CSS Syntax 3 §4.3.5-4.3.7: the token ends at its own quote or parenthesis,
+// not at an escaped one, and the escapes are decoded
+TEST(CssUrl, EscapesAreDecoded) {
+    using ZepraBrowser::cssUrl;
+    EXPECT_EQ(cssUrl(R"(url("data:image/svg+xml;utf8,<svg fill=\"red\" d='a(1)'/>") no-repeat)"),
+              R"(data:image/svg+xml;utf8,<svg fill="red" d='a(1)'/>)");
+    EXPECT_EQ(cssUrl(R"(url('it\'s.png'))"), "it's.png");
+    EXPECT_EQ(cssUrl(R"(url( a\)b\20 c.png ))"), "a)b c.png");
+    EXPECT_EQ(cssUrl(R"(url("\0000e9t\e9 .png"))"), "\xC3\xA9t\xC3\xA9.png");
+    EXPECT_EQ(cssUrl("url(\"a\\\nb.png\")"), "ab.png");
+    EXPECT_EQ(cssUrl(R"(url(\#clip))"), "#clip");
+    EXPECT_EQ(cssUrl("url('x.png'"), "x.png");
+    EXPECT_EQ(cssUrl(R"(url("a.png\")"), "");
+    EXPECT_EQ(cssUrl("none"), "");
+}
+
+// The style pass keeps the escapes as written, so the picture's own quotes
+// are still told from the ones around it
+TEST(CssUrl, EscapedQuotesInASheet) {
+    StyledDoc d("<!doctype html><div id=a></div>",
+                R"(#a { mask-image: url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\"/>");)"
+                R"( list-style-image: url("a\"b.png"); clip-path: url("#a\62 ") })");
+    const CSSComputedStyle* a = d.style("a");
+    EXPECT_EQ(ZepraBrowser::cssUrl(a->maskImage), R"(data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg"/>)");
+    EXPECT_EQ(ZepraBrowser::cssUrl(a->listStyleImage), "a\"b.png");
+    ASSERT_TRUE(a->effects);
+    EXPECT_EQ(ZepraBrowser::cssUrl(a->effects->clipPath), "#ab");
+}
+
 struct Tile {
     float x, y, w, h;
 };
@@ -2052,6 +2175,30 @@ TEST(Overflow, ScrollerClipsToItsPaddingBoxAndPaintsScrolled) {
     EXPECT_TRUE(p.links.empty());
 }
 
+// scrollbar-width: none (CSS Scrollbars 1 §3): it still scrolls
+TEST(Overflow, HiddenScrollbarPaintsNoThumb) {
+    Scroller s(ZepraBrowser::kOverflowAuto);
+    s.box->hideScrollbarY = true;
+    ZepraBrowser::scrollContainerTo(*s.box, 0, 30);
+    ClippedPaint p = paintClipped(s.root);
+    EXPECT_EQ(findRect(p.rects, 6, -1), nullptr);
+    const Tile* bg = findRect(p.rects, 96, 100);
+    ASSERT_NE(bg, nullptr);
+    EXPECT_FLOAT_EQ(bg->y, 10 + 2 - 30);
+}
+
+// The arrow is the native look's: appearance: none has none
+TEST(SelectPainting, ArrowOnlyWithTheNativeLook) {
+    LayoutBox select;
+    select.type = LayoutType::InlineBlock;
+    select.isSelect = true;
+    select.width = 100;
+    select.height = 30;
+    EXPECT_NE(findRect(paintClipped(select).rects, 8, 1), nullptr);
+    select.selectArrow = false;
+    EXPECT_EQ(findRect(paintClipped(select).rects, 8, 1), nullptr);
+}
+
 TEST(Overflow, PartlyVisibleLinkIsClickableOnlyInsideTheScrollport) {
     Scroller s(ZepraBrowser::kOverflowAuto);
     ZepraBrowser::scrollContainerTo(*s.box, 0, 10);
@@ -2254,6 +2401,38 @@ TEST(ZIndex, FlexItemsUseZIndexWithoutPositioning) {
     coloured(flex, 0x2, 10);
     ZepraBrowser::layoutBlock(flex, 1280, 0);
     EXPECT_EQ(colors(paintRects(flex)), (std::vector<uint32_t>{0x2, 0x1}));
+}
+
+// isolation: isolate, will-change and the like start a stacking context, and
+// what starts one paints at z-index 0, over the content in flow
+TEST(ZIndex, AnIsolatedBoxHoldsItsLayers) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox& card = coloured(root, 0x1, 50);
+    LayoutBox& button = coloured(card, 0x2, 20);
+    LayoutBox& circle = coloured(button, 0x3, 10, 2);
+    circle.zIndex = -1;
+    circle.zIndexAuto = false;
+    coloured(root, 0x4, 10);
+    ZepraBrowser::layoutBlock(root, 1280, 0);
+    EXPECT_EQ(colors(paintRects(root)), (std::vector<uint32_t>{0x3, 0x1, 0x2, 0x4}));
+    button.isolates = true;
+    EXPECT_EQ(colors(paintRects(root)), (std::vector<uint32_t>{0x1, 0x4, 0x2, 0x3}));
+    EXPECT_FALSE(ZepraBrowser::isAbsoluteContainer(button));
+}
+
+TEST(HitTesting, ATranslucentBoxIsOverTheContentInFlow) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox& veil = coloured(root, 0x1, 40);
+    LayoutBox& next = coloured(root, 0x2, 40);
+    next.marginTop = -20;
+    ZepraBrowser::layoutBlock(root, 1280, 0);
+    paintRects(root);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 30), &next);
+    veil.opacity = 0.5f;
+    paintRects(root);
+    EXPECT_EQ(ZepraBrowser::boxAtPoint(root, 50, 30), &veil);
 }
 
 TEST(StickyPosition, SticksUntilItsParentEnds) {
@@ -2508,6 +2687,34 @@ TEST(GridLayout, PercentageHeightIsOfTheArea) {
     ZepraBrowser::layoutBlock(grid, 100, 0);
     EXPECT_FLOAT_EQ(item.y, 80);
     EXPECT_FLOAT_EQ(item.height, 20);
+}
+
+// An item that is not stretched has its percentage limits of its area (§6.2)
+TEST(GridLayout, PercentageHeightLimitsAreOfTheArea) {
+    auto heightOf = [](float content, LayoutLength minimum, LayoutLength maximum) {
+        LayoutBox grid = makeGrid("100px", "36px minmax(0, 1fr)");
+        grid.cssHeight = LayoutLength::px(300);
+        addItem(grid);
+        LayoutBox& item = addItem(grid);
+        item.alignSelf = 1;
+        item.overflowY = ZepraBrowser::kOverflowAuto;
+        item.cssMinHeight = minimum;
+        item.cssMaxHeight = maximum;
+        addItem(item, content);
+        ZepraBrowser::layoutBlock(grid, 100, 0);
+        return item.height;
+    };
+    EXPECT_FLOAT_EQ(heightOf(50, LayoutLength::px(0), LayoutLength::pct(100)), 50);
+    EXPECT_FLOAT_EQ(heightOf(400, LayoutLength::px(0), LayoutLength::pct(100)), 264);
+    EXPECT_FLOAT_EQ(heightOf(50, LayoutLength::pct(50), LayoutLength::none()), 132);
+
+    // A picture keeps its ratio
+    LayoutBox grid = makeGrid("400px", "200px");
+    LayoutBox& image = addImage(grid, 400, 800);
+    image.cssMaxHeight = LayoutLength::pct(100);
+    ZepraBrowser::layoutBlock(grid, 400, 0);
+    EXPECT_FLOAT_EQ(image.height, 200);
+    EXPECT_FLOAT_EQ(image.width, 100);
 }
 
 TEST(GridLayout, MinHeightGivesFlexibleRowsTheirSpace) {
@@ -3366,10 +3573,11 @@ TEST(PaintOpacity, TextTakesTheProductOfItsAncestorsOpacity) {
     ZepraBrowser::paintBox(root, 0, 0, 10000, 0);
     ZepraBrowser::setLayoutCallbacks(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     ASSERT_EQ(g_textOpacity.size(), 2u);
-    EXPECT_EQ(g_textOpacity[0].first, "quarter");
-    EXPECT_FLOAT_EQ(g_textOpacity[0].second, 0.25f);
-    EXPECT_EQ(g_textOpacity[1].first, "full");
-    EXPECT_FLOAT_EQ(g_textOpacity[1].second, 1.0f);
+    // A translucent box paints at the z-index 0 level, after the content in flow (CSS Color 4, 3.2)
+    EXPECT_EQ(g_textOpacity[0].first, "full");
+    EXPECT_FLOAT_EQ(g_textOpacity[0].second, 1.0f);
+    EXPECT_EQ(g_textOpacity[1].first, "quarter");
+    EXPECT_FLOAT_EQ(g_textOpacity[1].second, 0.25f);
 }
 
 // ---------------------------------------------------------------------------
@@ -3748,6 +3956,87 @@ TEST(PercentHeight, ResolvesThroughAnInlineBox) {
     inner.cssHeight = ZepraBrowser::LayoutLength::pct(100);
     ZepraBrowser::layoutBlock(root, 400, 0);
     EXPECT_FLOAT_EQ(inner.height, 100);
+}
+
+// CSS 2.1 §10.7: min-height and max-height in percent are of the containing
+// block's height when that is definite; else they are 0 and none
+TEST(PercentHeight, MinimumAndMaximum) {
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    block.cssHeight = LayoutLength::px(200);
+    auto add = [](LayoutBox& parent, LayoutLength minimum, LayoutLength maximum, float content) -> LayoutBox& {
+        LayoutBox& box = addBox(parent, LayoutType::Block);
+        box.cssMinHeight = minimum;
+        box.cssMaxHeight = maximum;
+        addBox(box, LayoutType::Block).cssHeight = LayoutLength::px(content);
+        return box;
+    };
+    const LayoutLength none = LayoutLength::none();
+    LayoutBox& fits = add(block, none, LayoutLength::pct(100), 50);
+    LayoutBox& cut = add(block, none, LayoutLength::pct(50), 300);
+    LayoutBox& grown = add(block, LayoutLength::pct(50), none, 30);
+    LayoutBox& open = addBox(block, LayoutType::Block);   // height: auto
+    LayoutBox& free = add(open, LayoutLength::pct(50), LayoutLength::pct(10), 70);
+    ZepraBrowser::layoutBlock(block, 400, 0);
+    EXPECT_FLOAT_EQ(fits.height, 50);
+    EXPECT_FLOAT_EQ(cut.height, 100);
+    EXPECT_FLOAT_EQ(grown.height, 100);
+    EXPECT_FLOAT_EQ(free.height, 70);
+    EXPECT_TRUE(cut.cssMaxHeight.isPercent()) << "kept for the next pass";
+    EXPECT_TRUE(grown.cssMinHeight.isPercent());
+
+    // Of the containing block, not the parent, for an absolute box
+    LayoutBox page;
+    page.type = LayoutType::Block;
+    page.positionType = 1;
+    page.cssHeight = LayoutLength::px(200);
+    LayoutBox& around = addBox(page, LayoutType::Block);
+    LayoutBox& popup = add(around, none, LayoutLength::pct(50), 40);
+    LayoutBox& tall = add(around, none, LayoutLength::pct(50), 300);
+    popup.positionType = tall.positionType = 2;
+    ZepraBrowser::layoutBlock(page, 400, 0);
+    EXPECT_FLOAT_EQ(popup.height, 40);
+    EXPECT_FLOAT_EQ(tall.height, 100);
+}
+
+// A column as tall as its container at least, with its footer at the bottom
+TEST(PercentHeight, MinimumOfAFlexColumn) {
+    LayoutBox block;
+    block.type = LayoutType::Block;
+    block.cssHeight = LayoutLength::px(300);
+    block.children.push_back(makeFlex(1, 0));
+    LayoutBox& column = block.children.back();
+    column.cssMinHeight = LayoutLength::pct(100);
+    addBox(column, LayoutType::Block).cssHeight = LayoutLength::px(20);
+    LayoutBox& foot = addBox(column, LayoutType::Block);
+    foot.cssHeight = LayoutLength::px(10);
+    foot.marginTopAuto = true;
+    ZepraBrowser::layoutBlock(block, 200, 0);
+    EXPECT_FLOAT_EQ(column.height, 300);
+    EXPECT_FLOAT_EQ(foot.y, 290);
+}
+
+// One that is of no definite height keeps no margins apart
+TEST(PercentHeight, AnIndefiniteMinimumLetsMarginsCollapse) {
+    LayoutBox root;
+    root.type = LayoutType::Block;
+    LayoutBox& first = addBox(root, LayoutType::Block);
+    first.cssMinHeight = LayoutLength::pct(50);
+    LayoutBox& inner = addBox(first, LayoutType::Block);
+    inner.cssHeight = LayoutLength::px(10);
+    inner.marginBottom = 20;
+    LayoutBox& second = addBox(root, LayoutType::Block);
+    second.cssHeight = LayoutLength::px(10);
+    second.marginTop = 5;
+    LayoutBox& empty = addBox(root, LayoutType::Block);
+    empty.cssMinHeight = LayoutLength::pct(50);
+    empty.marginTop = empty.marginBottom = 10;
+    LayoutBox& last = addBox(root, LayoutType::Block);
+    last.cssHeight = LayoutLength::px(10);
+    ZepraBrowser::layoutBlock(root, 400, 0);
+    EXPECT_FLOAT_EQ(first.height, 10);
+    EXPECT_FLOAT_EQ(second.y, 30);
+    EXPECT_FLOAT_EQ(last.y, 50);
 }
 
 TEST(PercentBoxModel, PaddingAndMarginResolveAgainstContainingWidth) {
@@ -4654,6 +4943,46 @@ TEST(GridLayout, AbsolutelyPositionedChildIsPlacedInItsGridArea) {
     EXPECT_FLOAT_EQ(corner.y, 135 - 10);
 }
 
+// §9.2: without insets it is where it would be as the only item
+TEST(GridLayout, AbsolutelyPositionedChildIsAligned) {
+    LayoutBox grid = makeGrid("100px 100px", "60px");
+    grid.positionType = 1;
+    grid.alignItems = 3;    // center
+    grid.justifyItems = 2;  // end
+    auto add = [&]() -> LayoutBox& {
+        LayoutBox& box = addBox(grid, LayoutType::Block);
+        box.positionType = 2;
+        box.cssWidth = LayoutLength::px(20);
+        box.cssHeight = LayoutLength::px(10);
+        return box;
+    };
+    LayoutBox& logo = add();     // left: 10px
+    logo.cssLeft = LayoutLength::px(10);
+    LayoutBox& corner = add();
+    corner.alignSelf = 2;
+    corner.marginBottom = 4;
+    LayoutBox& start = add();
+    start.alignSelf = start.justifySelf = 1;
+    LayoutBox& placed = add();   // in the first column
+    placed.gridColumnStart = "1";
+    placed.gridColumnEnd = "2";
+    LayoutBox& tall = add();     // it overflows both ways
+    tall.cssHeight = LayoutLength::px(100);
+    ZepraBrowser::layoutBlock(grid, 200, 0);
+    EXPECT_FLOAT_EQ(logo.x, 10);
+    EXPECT_FLOAT_EQ(logo.y, 25);
+    EXPECT_FLOAT_EQ(corner.x, 180);
+    EXPECT_FLOAT_EQ(corner.y, 46);
+    EXPECT_FLOAT_EQ(start.x, 0);
+    EXPECT_FLOAT_EQ(start.y, 0);
+    EXPECT_FLOAT_EQ(placed.x, 80);
+    EXPECT_FLOAT_EQ(tall.y, -20);
+    grid.rtl = true;
+    ZepraBrowser::layoutBlock(grid, 200, 0);
+    EXPECT_FLOAT_EQ(corner.x, 0);
+    EXPECT_FLOAT_EQ(start.x, 180);
+}
+
 TEST(GridLayout, AreaRowsOfDifferentLengthsAreIgnored) {
     // The second row has one cell and the first two: the value is invalid,
     // so it makes no explicit columns and the items stack in one implicit
@@ -4720,6 +5049,80 @@ TEST(BlockLayout, AlignContentPlacesTheContentOfATallBox) {
     EXPECT_FLOAT_EQ(childAt(3, 24), 8);
     EXPECT_FLOAT_EQ(childAt(2, 24), 16);
     EXPECT_FLOAT_EQ(childAt(3, 60), 0);   // no free space: at the start
+}
+
+// CSS 2.1 §10.3.9: the shrink-to-fit width of a box without content is that
+// of its padding and border
+TEST(InlineLayout, EmptyInlineBlockKeepsItsEdges) {
+    LayoutBox block;
+    LayoutBox& mark = addBox(block, LayoutType::InlineBlock);
+    mark.borderRight = 4;
+    mark.paddingLeft = 3;
+    mark.cssHeight = ZepraBrowser::LayoutLength::px(20);
+    ZepraBrowser::layoutBlock(block, 200, 0);
+    EXPECT_FLOAT_EQ(mark.width, 7);
+    // An item that a flex container has laid out, measured again
+    LayoutBox item;
+    item.type = LayoutType::FlexItem;
+    item.paddingLeft = item.paddingRight = 5;
+    float minW, maxW;
+    ZepraBrowser::intrinsicWidths(item, minW, maxW);
+    EXPECT_FLOAT_EQ(minW, 10);
+    EXPECT_FLOAT_EQ(maxW, 10);
+}
+
+// Form controls do not take the page's font, unless the page says so
+TEST(UAStylesheet, ControlsHaveTheirOwnFont) {
+    StyledDoc d("<!doctype html><body><input id=i><select id=s></select><button id=b>x</button><textarea id=t></textarea>"
+                "<input id=own class=own>",
+                "body { font: italic bold 20px Georgia; letter-spacing: 3px; word-spacing: 2px } .own { font: inherit }");
+    for (const char* id : {"i", "s", "b", "t"}) {
+        const CSSComputedStyle* style = d.style(id);
+        EXPECT_EQ(style->fontFamily, id[0] == 't' ? "monospace" : "sans-serif") << id;
+        EXPECT_EQ(static_cast<int>(style->fontWeight), 400) << id;
+        EXPECT_EQ(style->fontStyle, FontStyle::Normal) << id;
+        EXPECT_FLOAT_EQ(style->letterSpacing, 0) << id;
+        EXPECT_FLOAT_EQ(style->wordSpacing, 0) << id;
+    }
+    EXPECT_EQ(d.style("own")->fontFamily, "Georgia");
+    EXPECT_EQ(static_cast<int>(d.style("own")->fontWeight), 700);
+}
+
+// The usual border of a <select> is the sheet's, so a page can take it away
+TEST(UAStylesheet, SelectHasABorder) {
+    StyledDoc d("<!doctype html><select id=a></select><select id=b class=b></select>", ".b { border: 0 }");
+    EXPECT_FLOAT_EQ(d.style("a")->borderTopWidth, 1);
+    EXPECT_FLOAT_EQ(d.style("a")->borderLeftWidth, 1);
+    EXPECT_FLOAT_EQ(d.style("b")->borderTopWidth, 0);
+}
+
+// HTML Rendering §15.5.4: the first <summary> of a <details> is a list item
+// whose marker is the triangle; pages take it away as any marker
+TEST(UAStylesheet, SummaryHasADisclosureTriangle) {
+    StyledDoc d("<!doctype html><details id=c><summary id=closed>a</summary></details>"
+                "<details open><summary id=open>a</summary><summary id=second>b</summary></details>"
+                "<details><summary id=none class=none>a</summary></details>"
+                "<details><summary id=flex class=flex>a</summary></details><summary id=alone>a</summary>",
+                ".none { list-style: none } .flex { display: flex }");
+    EXPECT_EQ(d.style("closed")->display, DisplayValue::ListItem);
+    EXPECT_EQ(d.style("closed")->listStyleType, "disclosure-closed");
+    EXPECT_TRUE(d.style("closed")->listStyleInside);
+    EXPECT_EQ(d.style("open")->display, DisplayValue::ListItem);
+    EXPECT_EQ(d.style("open")->listStyleType, "disclosure-open");
+    EXPECT_TRUE(d.style("open")->listStyleInside);
+    EXPECT_EQ(d.style("second")->display, DisplayValue::Block);
+    EXPECT_EQ(d.style("alone")->display, DisplayValue::Block);
+    EXPECT_EQ(d.style("none")->listStyleType, "none");
+    EXPECT_EQ(d.style("flex")->display, DisplayValue::Flex);
+}
+
+// HTML Rendering §15.3.4: the link colour is a link's
+TEST(UAStylesheet, AnAnchorWithoutHrefIsNoLink) {
+    StyledDoc d("<!doctype html><div id=p><a id=plain>a</a><a id=link href=x>b</a><a id=own class=own href=x>c</a></div>",
+                "#p { color: rgb(1, 2, 3) } .own { color: inherit }");
+    EXPECT_EQ(d.style("plain")->color.b, 3);
+    EXPECT_EQ(d.style("link")->color.b, 0xcc);
+    EXPECT_EQ(d.style("own")->color.b, 3);
 }
 
 TEST(UAStylesheet, ButtonsAreBorderBoxes) {

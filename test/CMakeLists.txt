@@ -633,6 +633,13 @@ if(TARGET webcore)
         target_link_libraries(stamped_cache_tests pthread)
     endif()
     add_test(NAME StampedCacheTests COMMAND stamped_cache_tests)
+    # The fonts of page text: one per face, size and look, however they are asked for
+    if(USE_NXRENDER AND UNIX)
+        add_executable(page_fonts_tests page_fonts_tests.cpp)
+        target_include_directories(page_fonts_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration ${ZEPRA_TEXT_INCLUDE_DIRS})
+        target_link_libraries(page_fonts_tests webcore ${ZEPRA_TEXT_LINK_LIBRARIES} GTest::gtest GTest::gtest_main pthread)
+        add_test(NAME PageFontsTests COMMAND page_fonts_tests)
+    endif()
     # The DevTools Network panel: filter terms, Headers, Response lines, Timings, text bodies kept
     add_executable(devtools_network_tests devtools_network_tests.cpp
                    ${PROJECT_SOURCE_DIR}/source/integration/devtools/network_details.cpp)
