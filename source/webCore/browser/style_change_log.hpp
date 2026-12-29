@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,10 @@ struct StyleChange {
     DOMNode* parent = nullptr;
     std::string name;
     std::string oldValue;
+    /// ChildRemoved: the :has() arguments the removed nodes may have been
+    /// matching, while `described` (else it could be any of them)
+    std::vector<std::string> hasArguments;
+    bool described = false;
 };
 
 struct StyleChangeLog {
@@ -60,6 +65,10 @@ void trackStyleChanges(const DOMDocument* document, bool on);
 /// The changes recorded for `document` since the last call (a document
 /// nobody follows has none: `full` is set)
 StyleChangeLog takeStyleChanges(const DOMDocument* document);
+/// Asked about each node as it leaves `document`'s tree, when it can still be
+/// looked at: adds the :has() arguments it (or a descendant) may match
+using RemovedNodeDescriber = std::function<void(DOMNode* node, std::vector<std::string>& hasArguments)>;
+void setRemovedNodeDescriber(const DOMDocument* document, RemovedNodeDescriber describer);
 /// Whether takeStyleChanges() would give something for a followed `document`
 bool styleChangesPending(const DOMDocument* document);
 /// Records a change in the log of `context`'s document (bumping

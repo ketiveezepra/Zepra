@@ -89,7 +89,8 @@ class Display:
         for n in range(140, 200):
             if os.path.exists(f"/tmp/.X{n}-lock") or os.path.exists(f"/tmp/.X11-unix/X{n}"):
                 continue
-            self.proc = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+            # -noreset: else it starts anew, and refuses who connects then, each time its last window closes
+            self.proc = subprocess.Popen(["Xvfb", f":{n}", "-noreset", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(50):
                 if os.path.exists(f"/tmp/.X11-unix/X{n}"):

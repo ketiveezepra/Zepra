@@ -451,7 +451,7 @@ bool ScriptContext::advanceParsing(std::chrono::steady_clock::time_point deadlin
         parsePhase_ = ParsePhase::Done;
         if (domBindings_) domBindings_->pageParsed();
         fireDOMContentLoaded();
-        runReadyScripts();
+        runReadyScripts(deadline);   // (the others at the next processTimers())
         fireLoadEvent();
     }
     return true;
@@ -591,11 +591,12 @@ void ScriptContext::runDeferredScripts() {
     advanceDeferredScripts(true, {});
 }
 
-void ScriptContext::runReadyScripts() {
-    if (scriptsHeld()) return;
-    if (runningReadyScripts_ || !vm_) return;
+bool ScriptContext::runReadyScripts(TaskTurn& turn) {
+    if (scriptsHeld()) return true;
+    if (runningReadyScripts_ || !vm_) return true;
     Entry entry(*this);
     runningReadyScripts_ = true;
+    bool all = true;
     for (;;) {
         collectArrivedScripts();
         std::shared_ptr<PendingScript> next;
@@ -604,18 +605,22 @@ void ScriptContext::runReadyScripts() {
         auto it = std::find_if(asyncScripts_.begin(), asyncScripts_.end(),
                                [](const std::shared_ptr<PendingScript>& s) { return s->ready; });
         if (it != asyncScripts_.end()) {
+            if (turn.over()) { all = false; break; }
             next = *it;
             asyncScripts_.erase(it);
         } else if (!orderedScripts_.empty() && orderedScripts_.front()->ready) {
+            if (turn.over()) { all = false; break; }
             // async = false scripts: the first, once it is here
             next = orderedScripts_.front();
             orderedScripts_.erase(orderedScripts_.begin());
         }
         if (!next) break;
+        turn.ran = true;
         runTask([&] { executeScriptElement(*next); }, "script");
     }
     runningReadyScripts_ = false;
     fireDelayedLoadEvent();
+    return all;
 }
 
 void ScriptContext::fireElementEvent(DOMElement* element, const std::string& type) {

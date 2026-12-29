@@ -832,7 +832,7 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
     endforeach()
     # Where the real browser puts boxes that only it builds
-    foreach(page form_controls)
+    foreach(page form_controls style_reads)
         add_test(NAME BrowserLayout.${page}
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/${page}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserLayout.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)

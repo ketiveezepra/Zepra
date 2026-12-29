@@ -445,7 +445,7 @@ static const std::unordered_set<std::string> INHERITED_PROPERTIES = {
     // Lists
     "list-style", "list-style-image", "list-style-position", "list-style-type",
     // Other
-    "visibility", "cursor", "pointer-events", "border-spacing", "border-collapse", "quotes", "orphans", "widows",
+    "visibility", "cursor", "pointer-events", "border-spacing", "border-collapse", "caption-side", "quotes", "orphans", "widows",
     // SVG painting
     "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
     "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule",
@@ -847,7 +847,7 @@ static const std::unordered_map<std::string, CopyFields>& propertyFields() {
         F("text-indent", &S::textIndent), F("tab-size", &S::tabSize), F("-moz-tab-size", &S::tabSize),
         F("-webkit-line-clamp", &S::lineClamp), F("-webkit-box-orient", &S::webkitBoxVertical),
         F("vertical-align", &S::verticalAlign), F("border-spacing", &S::borderSpacingH, &S::borderSpacingV),
-        F("border-collapse", &S::borderCollapse), F("table-layout", &S::tableLayoutFixed),
+        F("border-collapse", &S::borderCollapse), F("caption-side", &S::captionAtBottom), F("table-layout", &S::tableLayoutFixed),
         F("background", &S::backgroundColor, &S::backgroundCurrentColor, &S::backgroundImage, &S::backgroundPosition, &S::backgroundSize,
           &S::backgroundRepeat, &S::backgroundClipText, &S::backgroundClip, &S::backgroundOrigin),
         F("background-color", &S::backgroundColor, &S::backgroundCurrentColor), F("background-image", &S::backgroundImage),
@@ -2664,6 +2664,9 @@ void StyleResolver::applyProperty(CSSComputedStyle& style,
         }
     }
     else if (property == "border-collapse") { style.borderCollapse = (value == "collapse"); }
+    else if (property == "caption-side") {
+        if (value == "top" || value == "bottom") style.captionAtBottom = value == "bottom";
+    }
     else if (property == "table-layout") { style.tableLayoutFixed = (value == "fixed"); }
     else if (property == "line-height") {
         // A number inherits as a number (scaling with each element's font

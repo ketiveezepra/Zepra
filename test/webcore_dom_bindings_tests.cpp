@@ -117,6 +117,28 @@ TEST(DomBindings, TimersPassTheirExtraArguments) {
     EXPECT_EQ(page.eval("seen.join()"), "0,xyundefined3,21");
 }
 
+// At its deadline a turn stops between two tasks, after one at least
+TEST(DomBindings, TasksStopAtTheDeadlineAndGoOn) {
+    Page page(kPage);
+    page.eval("var seen = []; for (var i = 0; i < 4; i++) setTimeout(function (n) { seen.push(n); }, 0, i);"
+              "setInterval(function () { seen.push('i'); }, 0); 0");
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    const auto passed = std::chrono::steady_clock::now();
+    page.script->processTimers(passed);
+    EXPECT_EQ(page.eval("seen.join()"), "0");
+    EXPECT_TRUE(page.script->tasksWait());
+    EXPECT_TRUE(page.script->wantsFrame());
+    // Each later turn goes on where that one stopped, in the timers' order
+    for (int i = 0; i < 40 && page.eval("seen.length > 4") != "true"; ++i) page.script->processTimers(passed);
+    EXPECT_EQ(page.eval("seen.slice(0, 5).join()"), "0,1,2,3,i");
+    // Without one everything that is due runs
+    page.eval("for (var i = 0; i < 9; i++) setTimeout(function () { seen.push('x'); }, 0); 0");
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("seen.filter(function (s) { return s === 'x'; }).length"), "9");
+    EXPECT_FALSE(page.script->tasksWait());
+}
+
 // One Chrome-compatible User-Agent ending in Zepra's name (beta plan Step 2.1)
 TEST(DomBindings, NavigatorIdentity) {
     Page page(kPage);
@@ -583,6 +605,21 @@ struct FakeNetwork {
     }
 };
 }  // namespace
+
+// No kind of task keeps the others waiting: answers that keep coming do not
+// stop the timers
+TEST(FetchBindings, KindsOfTasksTakeTurns) {
+    Page page(kPage);
+    FakeNetwork net;
+    net.install(*page.script);
+    page.eval("var log = []; for (var i = 0; i < 6; i++) fetch('/' + i).then(function () { log.push('f'); });"
+              "setTimeout(function () { log.push('t'); }, 0); 0");
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    for (size_t i = 0; i < 6; ++i) net.answer(i, 200, "{}");
+    const auto passed = std::chrono::steady_clock::now();
+    for (int i = 0; i < 40 && page.eval("log.length < 7") == "true"; ++i) page.script->processTimers(passed);
+    EXPECT_EQ(page.eval("log.length + ' ' + (log.indexOf('t') < 6)"), "7 true");
+}
 
 TEST(FetchBindings, FetchResolvesWithJsonOnTheTimerPump) {
     Page page(kPage);
@@ -1859,6 +1896,44 @@ TEST(FetchBindings, WaitingForAnImageLeavesFetchesAlone) {
     EXPECT_EQ(page.eval("document.getElementById('late').naturalWidth"), "1");
     for (int i = 0; i < 3; ++i) page.script->processTimers();
     EXPECT_EQ(page.eval("got"), "text");
+}
+
+// A picture that does not come soon is one still loading: the script that asks
+// goes on, and the load event follows
+TEST(FetchBindings, AnImageStillOnItsWayDoesNotHoldTheScript) {
+    StreamPage page("<html><body><img id=slow src='/slow.png'></body></html>");
+    FakeNetwork net;
+    net.install(*page.script);
+    ASSERT_TRUE(page.advance());
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(page.eval("var log = [], s = document.getElementById('slow');"
+                        "s.addEventListener('load', function () { log.push(s.naturalWidth + 'x' + s.naturalHeight); });"
+                        "[s.complete, s.naturalWidth].join()"), "false,0");
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(1500));
+    ASSERT_EQ(net.requests.size(), 1u);
+    net.answer(0, 200, std::string("\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x04\0\0\0\x03", 24), "image/png");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("log.join() + ' ' + s.complete"), "4x3 true");
+}
+
+// What the page shows already is there for scripts, before its file came again
+TEST(FetchBindings, APaintedImageIsThereAtOnce) {
+    StreamPage page("<html><body><img id=shown src='/shown.png'></body></html>");
+    FakeNetwork net;
+    net.install(*page.script);
+    page.script->setPaintedImageSize([](const std::string& url, int& width, int& height) {
+        width = 40;
+        height = 30;
+        return url == "https://example.test/shown.png";
+    });
+    ASSERT_TRUE(page.advance());
+    EXPECT_EQ(page.eval("var log = [], s = document.getElementById('shown');"
+                        "s.onload = s.onerror = function (e) { log.push(e.type); };"
+                        "[s.complete, s.naturalWidth, s.naturalHeight].join()"), "true,40,30");
+    ASSERT_EQ(net.requests.size(), 1u);
+    net.answer(0, 500, "", "text/plain");
+    page.script->processTimers();
+    EXPECT_EQ(page.eval("[s.complete, s.naturalWidth, log.length].join()"), "true,40,0");
 }
 
 TEST(IncrementalParser, ScriptsSeeOnlyTheNodesBeforeThem) {

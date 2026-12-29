@@ -804,65 +804,84 @@ void ScriptContext::clearInterval(int id) {
     clearTimeout(id);
 }
 
-void ScriptContext::processTimers() {
+void ScriptContext::processTimers(TaskDeadline deadline) { runTasks(true, deadline); }
+
+void ScriptContext::backgroundTick(bool runTimers, TaskDeadline deadline) { runTasks(runTimers, deadline); }
+
+void ScriptContext::runTasks(bool timers, TaskDeadline deadline) {
     if (scriptsHeld()) return;
     Entry entry(*this);
-    processNetworkResponses();
-    pumpEventSources(eventSourceHost_.get());
-    pumpWebSockets(webSocketRealm_.get());
-    pumpPlatformApis(platformRealm_.get());
-    pumpIndexedDb(indexedDbHost_.get());
-    settleDynamicImports();
-    // Scripts whose source arrived run before the timers that came due
-    runReadyScripts();
+    TaskTurn turn{deadline};
+    tasksWait_ = false;
+    const int first = std::exchange(nextTaskSource_, 0);
+    for (int i = 0; i < TaskSourceCount; ++i) {
+        const int source = (first + i) % TaskSourceCount;
+        if (!timers && source == TimerTasks) continue;
+        // (whether this kind has any is only known by looking)
+        const bool late = turn.over();
+        if (late || !runTaskSource(source, turn)) {
+            if (discarded_) return;
+            tasksWait_ = true;
+            nextTaskSource_ = late ? source : (source + 1) % TaskSourceCount;
+            break;
+        }
+        if (discarded_) return;
+    }
+    if (mediaRegistry_) mediaRegistry_->pump();
+}
+
+bool ScriptContext::runTaskSource(int source, TaskTurn& turn) {
+    switch (source) {
+        case NetworkTasks: return processNetworkResponses(turn);
+        case StreamTasks:
+            pumpEventSources(eventSourceHost_.get());
+            pumpWebSockets(webSocketRealm_.get());
+            pumpPlatformApis(platformRealm_.get());
+            pumpIndexedDb(indexedDbHost_.get());
+            return true;
+        case ImportTasks: return settleDynamicImports(turn);
+        case ScriptTasks: return runReadyScripts(turn);
+        case TimerTasks: return runDueTimers(turn);
+        default:
+            // (with a limit of its own; what is left asks for a frame itself)
+            if (!messageTasks_.empty()) turn.ran = true;
+            runMessageTasks();
+            return true;
+    }
+}
+
+bool ScriptContext::runDueTimers(TaskTurn& turn) {
     double now = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    
+
     // Collect due timers first: callbacks may add or clear timers, which
     // would invalidate an iterator into timers_
     // (HTML 8.6, "run steps after a timeout": the one that expires first
     // runs first, and of two that expire together the one set first)
-    std::vector<std::pair<double, int>> dueAt;
+    std::vector<std::pair<double, int>> due;
     for (const auto& t : timers_) {
-        if (now >= t.scheduledTime) dueAt.push_back({t.scheduledTime, t.id});
+        if (now >= t.scheduledTime) due.push_back({t.scheduledTime, t.id});
     }
-    std::stable_sort(dueAt.begin(), dueAt.end(),
+    std::stable_sort(due.begin(), due.end(),
                      [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first < b.first; });
-    std::vector<int> due;
-    for (const auto& entry : dueAt) due.push_back(entry.second);
-    for (int id : due) {
+    for (const auto& [when, dueId] : due) {
+        const int id = dueId;
         auto it = std::find_if(timers_.begin(), timers_.end(),
             [id](const TimerCallback& t) { return t.id == id; });
         if (it == timers_.end()) continue;  // cleared by an earlier callback
+        // (it stays due, before the ones that expire later)
+        if (turn.over()) return false;
         std::function<void()> callback = it->callback;
         if (it->repeating) {
             it->scheduledTime = now + std::max(it->delay, 1);
         } else {
             timers_.erase(it);
         }
+        turn.ran = true;
         if (callback) callback();
+        if (discarded_) return true;
     }
-    if (discarded_) return;
-    runMessageTasks();
-    if (mediaRegistry_ && !discarded_) mediaRegistry_->pump();
-}
-
-void ScriptContext::backgroundTick(bool runTimers) {
-    if (scriptsHeld()) return;
-    if (runTimers) {
-        processTimers();
-        return;
-    }
-    Entry entry(*this);
-    processNetworkResponses();
-    pumpEventSources(eventSourceHost_.get());
-    pumpWebSockets(webSocketRealm_.get());
-    pumpPlatformApis(platformRealm_.get());
-    pumpIndexedDb(indexedDbHost_.get());
-    settleDynamicImports();
-    if (discarded_) return;
-    runMessageTasks();
-    if (mediaRegistry_ && !discarded_) mediaRegistry_->pump();
+    return true;
 }
 
 bool ScriptContext::visible() const { return !domBindings_ || !domBindings_->pageHidden(); }
@@ -1147,7 +1166,10 @@ void ScriptContext::setupGlobals() {
         domBindings_->setImageLoader([this](Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url) {
             startImageLoad(wrapper, request, url);
         });
-        domBindings_->setImageWaiter([this](Zepra::Runtime::Object* wrapper) { return awaitImage(wrapper); });
+        domBindings_->setImageWaiter([this](Zepra::Runtime::Object* wrapper, bool painted) { return awaitImage(wrapper, painted); });
+        domBindings_->setPaintedImageSize([this](const std::string& url, int& width, int& height) {
+            return paintedImageSize_ && paintedImageSize_(url, width, height);
+        });
         // window is the global object: `var x` at script level is window.x,
         // and window.x = 1 makes a bare x readable (UMD bundles, jQuery's $,
         // dataLayer, ...)

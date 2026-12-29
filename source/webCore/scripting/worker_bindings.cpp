@@ -1286,7 +1286,7 @@ private:
     void runTask(WorkerInstance& w, const std::function<void()>& task);
     void reportError(WorkerInstance& w, const Value& thrown, const std::string& text);
     void finishTask(WorkerInstance& w);
-    void runTimers(WorkerInstance& w);
+    void runTimers(WorkerInstance& w, std::chrono::steady_clock::time_point deadline);
     void runPostedTasks(WorkerInstance& w, std::chrono::steady_clock::time_point deadline);
     void deliverNetwork(WorkerInstance& w);
     void deliverInbox(WorkerInstance& w, std::chrono::steady_clock::time_point deadline);
@@ -1477,7 +1477,7 @@ void WorkerHost::pump() {
         }
         if (w.state == WorkerInstance::State::Running && !w.terminated) {
             deliverNetwork(w);
-            if (!w.closing && !w.terminated) runTimers(w);
+            if (!w.closing && !w.terminated) runTimers(w, deadline);
             if (!w.closing && !w.terminated) runPostedTasks(w, deadline);
             if (!w.closing && !w.terminated) deliverInbox(w, deadline);
         }
@@ -2075,7 +2075,7 @@ void WorkerHost::reportError(WorkerInstance& w, const Value& thrown, const std::
     w.outbox.push_back(std::move(item));
 }
 
-void WorkerHost::runTimers(WorkerInstance& w) {
+void WorkerHost::runTimers(WorkerInstance& w, std::chrono::steady_clock::time_point deadline) {
     if (w.timers.empty()) return;
     const double now = nowMs();
     std::vector<int> due;
@@ -2116,6 +2116,7 @@ void WorkerHost::runTimers(WorkerInstance& w) {
                 if (result.status == ExecutionResult::Status::Exception) throw ThrownException(result.value);
             }
         });
+        if (std::chrono::steady_clock::now() > deadline) break;   // the rest stays due
     }
 }
 

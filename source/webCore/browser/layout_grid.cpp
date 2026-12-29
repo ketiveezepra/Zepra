@@ -812,6 +812,7 @@ float itemWidth(const LayoutBox& c, float areaWidth, int justify) {
     }
     if (usedWidth(c, c.cssMaxWidth, areaWidth, limit)) width = std::min(width, limit);
     if (usedWidth(c, c.cssMinWidth, areaWidth, limit)) width = std::max(width, limit);
+    if (c.type == LayoutType::Table) width = std::max(width, tableMinWidth(c));
     return std::max(width, edgesH(c));
 }
 
@@ -861,6 +862,7 @@ void fitItemHeight(LayoutBox& c, float areaWidth, float areaHeight, int align) {
     float height = c.height, limit;
     if (c.cssHeight.isPercent()) {
         usedHeight(c, c.cssHeight, areaHeight, height);
+        height += c.captionTop + c.captionBottom;  // (a table's height is its grid's)
         if (c.isImage && !definite(c.cssWidth) && !c.noNaturalRatio && c.naturalWidth > 0 && c.naturalHeight > 0)
             c.width = (height - edgesV(c)) * c.naturalWidth / c.naturalHeight + edgesH(c);
     } else if (align == 0 && !definite(c.cssHeight) && !c.marginTopAuto && !c.marginBottomAuto && !c.isImage &&
@@ -876,7 +878,7 @@ void fitItemHeight(LayoutBox& c, float areaWidth, float areaHeight, int align) {
     height = std::max(height, edgesV(c));
     // It is definite for the item's content: lay that out again where it shows
     if (!c.isImage && std::fabs(height - c.height) > 0.5f && usesDefiniteHeight(c)) layoutBoxAtSize(c, c.width, height);
-    c.height = height;
+    setUsedHeight(c, height);
 }
 
 // Auto margins take the free space of the area, else the alignment does

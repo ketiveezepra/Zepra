@@ -122,7 +122,8 @@ void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, flo
         if (!setHeight) {
             height = -1;
             // An auto height between two insets fills the space between them
-            if (hasTop && hasBottom && !control && !(box.aspectRatio > 0 && given(box.cssWidth)) &&
+            // (a table is as high as its content: CSS Positioned Layout 3 §4.4)
+            if (box.type != LayoutType::Table && hasTop && hasBottom && !control && !(box.aspectRatio > 0 && given(box.cssWidth)) &&
                 !box.cssHeight.isKeyword())
                 height = std::max(edgesV, cb.height - top - bottom - marginsV);
         }
@@ -158,12 +159,17 @@ void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, flo
         if (cssMinHeight.isPercent()) box.cssMinHeight = LayoutLength::none();
         if (cssMaxHeight.isPercent()) box.cssMaxHeight = LayoutLength::none();
         layoutBoxAtSize(box, width, height);
+        // (its height is its grid's, the captions come on top)
+        if (height >= 0 && box.type == LayoutType::Table)
+            setUsedHeight(box, height + box.captionTop + box.captionBottom);
         box.cssMinHeight = cssMinHeight;
         box.cssMaxHeight = cssMaxHeight;
         if (height < 0) {
-            float h = clampHeight(box.height);
+            // (of a table, the limits are the grid's too)
+            const float captions = box.captionTop + box.captionBottom;
+            float h = clampHeight(box.height - captions) + captions;
             if (std::fabs(h - box.height) > 0.01f) layoutBoxAtSize(box, width, h);
-            box.height = h;
+            setUsedHeight(box, h);
         }
     }
 

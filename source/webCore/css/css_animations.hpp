@@ -25,7 +25,9 @@
 
 #include <deque>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -165,16 +167,22 @@ private:
     struct ElementState {
         std::string animationKey;              // the animation-* values last seen
         std::vector<Animation> animations;
-        std::map<std::string, std::string> baseValues;  // transitioned properties' last values
+        /// The computed style at the last update, and the same without the
+        /// animated values (the same object when there were none)
+        std::shared_ptr<const CSSComputedStyle> style, baseStyle;
+        /// The values of baseStyle; empty when they were not needed yet
+        std::map<std::string, std::string> baseValues;
         std::vector<Transition> transitions;
         std::map<std::string, std::string> applied;     // what cssAnimationStyle() holds
         bool seen = false;
     };
 
-    void updateElement(DOMElement* element, const CSSComputedStyle& style, const CSSComputedStyle* parentStyle,
-                       StyleResolver& resolver, double nowMs);
-    /// `variables`: the element's custom properties, for var() in the keyframes
-    std::vector<Keyframe> keyframesFor(const std::string& name, const std::map<std::string, std::string>& base,
+    void updateElement(DOMElement* element, const std::shared_ptr<const CSSComputedStyle>& shared,
+                       const CSSComputedStyle* parentStyle, StyleResolver& resolver, double nowMs);
+    /// `base` gives the element's own values, asked for only when a keyframe
+    /// needs one; `variables`: its custom properties, for var() in the keyframes
+    std::vector<Keyframe> keyframesFor(const std::string& name,
+                                       const std::function<const std::map<std::string, std::string>&()>& base,
                                        const std::map<std::string, std::string>* variables,
                                        StyleResolver& resolver) const;
     void sample(DOMElement* element, ElementState& state, double nowMs);

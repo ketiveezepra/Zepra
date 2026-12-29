@@ -154,6 +154,7 @@ public:
         for (FT_Face face : fallbacks_) FT_Done_Face(face);
         fallbacks_.clear();
         fallbackPaths_.clear();
+        measured_.clear();
         fontconfigTried_.clear();
         fallbacksLoaded_ = false;
         if (emojiFace_) { FT_Done_Face(emojiFace_); emojiFace_ = nullptr; }
@@ -365,11 +366,8 @@ public:
 
     // Measure text width, with the same spacing as drawText
     float measureText(const std::string& text, float letterSpacing = 0, float wordSpacing = 0) {
-        float width = 0;
-        eachGlyph(text, [&](const Glyph* glyph) {
-            width += glyph ? glyph->advance + letterSpacing : spaceAdvance() + letterSpacing + wordSpacing;
-        });
-        return width;
+        const TextMeasure m = measure(text);
+        return m.advance + (m.glyphs + m.spaces) * letterSpacing + m.spaces * wordSpacing;
     }
     
     int getLineHeight() const { return (int)(size_ * 1.2f); }
@@ -399,6 +397,31 @@ public:
     size_t renderedGlyphs() const { return glyphs_.size() + shapedGlyphs_.size() + strokeGlyphs_.size(); }
 
 private:
+    /// A text without letter and word spacing: how wide, and what takes some
+    struct TextMeasure {
+        float advance = 0;
+        int glyphs = 0, spaces = 0;
+    };
+    /// Kept by text: a page measures the same words at each layout, and
+    /// shaping them takes most of its time
+    TextMeasure measure(const std::string& text) {
+        constexpr size_t kLongest = 64, kMost = 4096;
+        const bool keep = text.size() <= kLongest;
+        if (keep) {
+            if (auto it = measured_.find(text); it != measured_.end()) return it->second;
+        }
+        TextMeasure m;
+        eachGlyph(text, [&](const Glyph* glyph) {
+            m.advance += glyph ? glyph->advance : spaceAdvance();
+            ++(glyph ? m.glyphs : m.spaces);
+        });
+        if (keep) {
+            if (measured_.size() >= kMost) measured_.clear();
+            measured_.emplace(text, m);
+        }
+        return m;
+    }
+
     /// Calls f(glyph, left, top, width, height) for each glyph with ink, its
     /// place in whole px from the text's start on the baseline (as drawText
     /// puts it)
@@ -1059,6 +1082,7 @@ private:
         FT_Done_Glyph(ftGlyph);
         return &glyph;
     }
+    std::unordered_map<std::string, TextMeasure> measured_;
     std::vector<FT_Face> fallbacks_;
     std::unordered_set<std::string> fallbackPaths_;  // "path#index" already open
     std::unordered_set<uint32_t> fontconfigTried_;   // characters fontconfig was asked for

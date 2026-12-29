@@ -164,6 +164,18 @@ TEST(PresentationalHints, TableAndCellAttributes) {
     EXPECT_FLOAT_EQ(c->borderTopWidth, 1.0f);      // table border=1
 }
 
+TEST(PresentationalHints, CaptionAlignBottomIsCaptionSide) {
+    StyledDoc d("<!doctype html><table id=t><caption id=a align=bottom>x</caption><caption id=b align=right>y</caption>"
+                "</table><table id=u><caption id=c>z</caption><caption id=e align=top>w</caption></table>",
+                "#u { caption-side: bottom; caption-side: left } #u { caption-side: left }");
+    EXPECT_FALSE(d.style("e")->captionAtBottom);  // wins over what it inherits
+    EXPECT_TRUE(d.style("a")->captionAtBottom);
+    EXPECT_FALSE(d.style("b")->captionAtBottom);
+    EXPECT_EQ(d.style("b")->textAlign, TextAlign::Right);
+    EXPECT_FALSE(d.style("t")->captionAtBottom);
+    EXPECT_TRUE(d.style("c")->captionAtBottom);  // inherited; "left" is not a value
+}
+
 TEST(PresentationalHints, AuthorRulesWinOverHints) {
     StyledDoc d("<!doctype html><table><tr><td id=c bgcolor=red>x</td></tr></table>",
                 "td { background-color: #0000ff; }");
@@ -722,6 +734,144 @@ TEST(TableLayout, AutoWidthShrinksToContent) {
     EXPECT_FLOAT_EQ(child(row, 1)->x, 2 + 32 + 2 - 2);  // relative to the row, which starts at the first column
 }
 
+// A table with a 5px border around one 100 x 30 cell, and a caption
+LayoutBox makeCaptioned(const std::string& text, bool bottom) {
+    LayoutBox table = makeTable(0);
+    table.borderTop = table.borderRight = table.borderBottom = table.borderLeft = 5;
+    LayoutBox& cap = addBox(table, LayoutType::TableCaption);
+    cap.captionAtBottom = bottom;
+    if (!text.empty()) addBox(cap, LayoutType::Inline).text = text;
+    LayoutBox& cell = addBox(addBox(table, LayoutType::TableRow), LayoutType::TableCell);
+    LayoutBox& block = addBox(cell, LayoutType::Block);
+    block.cssWidth = ZepraBrowser::LayoutLength::px(100);
+    block.cssHeight = ZepraBrowser::LayoutLength::px(30);
+    return table;
+}
+
+// The numbers in these are Chrome's
+TEST(TableLayout, CaptionsAreOutsideTheBorder) {
+    for (bool bottom : {false, true}) {
+        LayoutBox table = makeCaptioned("", bottom);
+        LayoutBox& cap = *child(table, 0);
+        cap.cssHeight = ZepraBrowser::LayoutLength::px(20);
+        ZepraBrowser::layoutBlock(table, 400, 0);
+        EXPECT_FLOAT_EQ(table.width, 110);
+        EXPECT_FLOAT_EQ(table.height, 60);
+        EXPECT_FLOAT_EQ(cap.x, 0);
+        EXPECT_FLOAT_EQ(cap.y, bottom ? 40 : 0);
+        EXPECT_FLOAT_EQ(cap.width, 110);
+        EXPECT_FLOAT_EQ(cap.height, 20);
+        EXPECT_FLOAT_EQ(child(table, 1)->y, bottom ? 5 : 25);
+        EXPECT_FLOAT_EQ(table.captionTop, bottom ? 0 : 20);
+        EXPECT_FLOAT_EQ(table.captionBottom, bottom ? 20 : 0);
+        EXPECT_EQ(cap.type, LayoutType::TableCaption);
+    }
+}
+
+TEST(TableLayout, CaptionWrapsToTheTableButKeepsItsLongestWord) {
+    LayoutBox wraps = makeCaptioned("some long words that wrap here inside", true);
+    ZepraBrowser::layoutBlock(wraps, 400, 0);
+    EXPECT_FLOAT_EQ(wraps.width, 110);
+    EXPECT_GT(child(wraps, 0)->height, 40);
+
+    const std::string word(25, 'x');  // 200px
+    LayoutBox wide = makeCaptioned(word, false);
+    ZepraBrowser::layoutBlock(wide, 400, 0);
+    EXPECT_FLOAT_EQ(wide.width, 200);
+
+    LayoutBox given = makeCaptioned(word, false);  // also wider than a given width
+    given.cssWidth = ZepraBrowser::LayoutLength::px(120);
+    given.tableLayoutFixed = true;
+    ZepraBrowser::layoutBlock(given, 400, 0);
+    EXPECT_FLOAT_EQ(given.width, 200);
+}
+
+TEST(TableLayout, CaptionsKeepTheirPlaceInATableSizedByItsContainer) {
+    using ZepraBrowser::LayoutLength;
+    auto captioned = [](float height) {
+        LayoutBox table = makeCaptioned("", true);
+        child(table, 0)->cssHeight = LayoutLength::px(20);
+        if (height > 0) table.cssHeight = LayoutLength::px(height);
+        return table;
+    };
+    // Stretched in a row, and grown in a column
+    for (bool column : {false, true}) {
+        LayoutBox flex;
+        flex.type = LayoutType::Flex;
+        flex.flexDirection = column ? 1 : 0;
+        flex.cssHeight = LayoutLength::px(150);
+        flex.children.push_back(captioned(0));
+        LayoutBox& table = flex.children.back();
+        if (column) table.flexGrow = 1;
+        ZepraBrowser::layoutBlock(flex, 400, 0);
+        EXPECT_FLOAT_EQ(table.height, 150) << column;
+        EXPECT_FLOAT_EQ(child(table, 0)->y, 130) << column;
+    }
+    // A height is the grid's; one from the container is the whole table's
+    LayoutBox column;
+    column.type = LayoutType::Flex;
+    column.flexDirection = 1;
+    column.children.push_back(captioned(80));
+    ZepraBrowser::layoutBlock(column, 400, 0);
+    EXPECT_FLOAT_EQ(column.children.back().height, 100);
+    EXPECT_FLOAT_EQ(child(column.children.back(), 0)->y, 80);
+    // No lower than its content
+    LayoutBox low = captioned(0);
+    ZepraBrowser::layoutBoxAtSize(low, 110, 30);
+    EXPECT_FLOAT_EQ(low.height, 60);
+    EXPECT_FLOAT_EQ(child(low, 0)->y, 40);
+    // The caption's longest word holds a float open past its width
+    LayoutBox given = makeCaptioned(std::string(25, 'x'), false);
+    given.cssWidth = LayoutLength::px(120);
+    ZepraBrowser::layoutAtomicInline(given, 400);
+    EXPECT_FLOAT_EQ(given.width, 200);
+}
+
+TEST(TableLayout, NegativeCaptionMarginsAndRightToLeft) {
+    using ZepraBrowser::LayoutLength;
+    LayoutBox hidden = makeCaptioned("", false);
+    LayoutBox& cap = *child(hidden, 0);
+    cap.cssWidth = cap.cssHeight = LayoutLength::px(1);
+    cap.marginTop = cap.marginRight = cap.marginBottom = cap.marginLeft = -1;
+    ZepraBrowser::layoutBlock(hidden, 400, 0);
+    EXPECT_FLOAT_EQ(hidden.height, 39);
+    EXPECT_FLOAT_EQ(child(hidden, 1)->y, 4);
+
+    LayoutBox rtl = makeCaptioned("", false);
+    rtl.rtl = true;
+    child(rtl, 0)->cssWidth = LayoutLength::px(50);
+    child(rtl, 0)->cssHeight = LayoutLength::px(20);
+    ZepraBrowser::layoutBlock(rtl, 400, 0);
+    EXPECT_FLOAT_EQ(child(rtl, 0)->x, 60);
+
+    LayoutBox percent = makeCaptioned("ab", false);
+    child(percent, 0)->cssMargin[1] = child(percent, 0)->cssMargin[3] = LayoutLength::pct(10);
+    ZepraBrowser::layoutBlock(percent, 1000, 0);
+    EXPECT_FLOAT_EQ(percent.width, 110);
+    EXPECT_FLOAT_EQ(child(percent, 0)->x, 11);
+}
+
+TEST(TableLayout, CaptionMarginsWidthAndTheTablesHeight) {
+    LayoutBox table = makeCaptioned("", false);
+    LayoutBox& cap = *child(table, 0);
+    cap.cssHeight = ZepraBrowser::LayoutLength::px(20);
+    cap.marginTop = 3; cap.marginRight = 7; cap.marginBottom = 9; cap.marginLeft = 7;
+    ZepraBrowser::layoutBlock(table, 400, 0);
+    EXPECT_FLOAT_EQ(cap.x, 7);
+    EXPECT_FLOAT_EQ(cap.y, 3);
+    EXPECT_FLOAT_EQ(cap.width, 96);
+    EXPECT_FLOAT_EQ(child(table, 1)->y, 37);
+    EXPECT_FLOAT_EQ(table.height, 72);
+
+    LayoutBox high = makeCaptioned("", false);
+    child(high, 0)->cssHeight = ZepraBrowser::LayoutLength::px(20);
+    child(high, 0)->cssWidth = ZepraBrowser::LayoutLength::px(50);
+    high.cssHeight = ZepraBrowser::LayoutLength::px(80);  // the grid's: the caption comes on top
+    ZepraBrowser::layoutBlock(high, 400, 0);
+    EXPECT_FLOAT_EQ(child(high, 0)->width, 50);
+    EXPECT_FLOAT_EQ(high.height, 100);
+}
+
 TEST(TableLayout, ColumnsAlignAcrossRows) {
     LayoutBox table = makeTable(0);
     LayoutBox& r1 = addBox(table, LayoutType::TableRow);
@@ -1267,6 +1417,30 @@ std::vector<GradientPiece> paintGradientBox(const std::string& css, float w, flo
 
 struct FilledRect { float x, y, w, h; uint32_t color; };
 std::vector<FilledRect> g_filled;
+
+TEST(TablePaint, CaptionIsOutsideTheBackgroundAndBorder) {
+    g_filled.clear();
+    ZepraBrowser::setLayoutCallbacks(
+        [](float x, float y, float w, float h, uint32_t c) { g_filled.push_back({x, y, w, h, c}); },
+        [](float, float, float, float, uint32_t, float) {}, nullptr, nullptr, nullptr, nullptr);
+    LayoutBox table = makeCaptioned("", false);
+    LayoutBox& top = *child(table, 0);
+    top.cssHeight = ZepraBrowser::LayoutLength::px(20);
+    LayoutBox& under = addBox(table, LayoutType::TableCaption);
+    under.captionAtBottom = true;
+    under.cssHeight = ZepraBrowser::LayoutLength::px(10);
+    table.hasBgColor = true;
+    table.bgColor = 0xFFFF00;
+    ZepraBrowser::layoutBlock(table, 400, 0);
+    ZepraBrowser::paintBox(table, 0, 0, 10000, 0);
+    ZepraBrowser::setLayoutCallbacks(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    EXPECT_FLOAT_EQ(under.y, 60);
+    EXPECT_FLOAT_EQ(table.height, 70);  // whole again after painting
+    ASSERT_FALSE(g_filled.empty());
+    EXPECT_FLOAT_EQ(g_filled[0].y, 20);
+    EXPECT_FLOAT_EQ(g_filled[0].h, 40);
+    EXPECT_EQ(g_filled[0].color, 0xFFFF00u);
+}
 
 TEST(PaintCulling, ContentPastAViewportHighRootPaintsWhenScrolledTo) {
     // html, body { height: 100% }: body (the root box) is 680px tall, its

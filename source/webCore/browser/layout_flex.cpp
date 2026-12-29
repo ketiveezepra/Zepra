@@ -138,6 +138,7 @@ bool boxBaseline(const LayoutBox& box, float& baseline) {
     }
     for (const LayoutBox& child : box.children) {
         if (child.type == LayoutType::None || child.positionType == 2 || child.positionType == 3 || child.floatType) continue;
+        if (child.type == LayoutType::TableCaption) continue;  // a table's is its first row's (CSS Tables 3 §3.7)
         if (boxBaseline(child, baseline)) {
             baseline += child.y;
             return true;
@@ -212,6 +213,7 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
             float limit;
             if (usedWidth(child, child.cssMaxWidth, innerWidth, limit)) w = std::min(w, limit);
             if (usedWidth(child, child.cssMinWidth, innerWidth, limit)) w = std::max(w, limit);
+            if (child.type == LayoutType::Table) w = std::max(w, tableMinWidth(child));
             return w;
         };
 
@@ -283,6 +285,9 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
             float content = child.isImage ? it.base : boxContentHeight(child, w);
             bool hasHeight = definite(child.cssHeight) && (!child.cssHeight.isPercent() || height >= 0);
             float specified = child.isImage ? it.base : hasHeight ? borderBox(child.cssHeight, std::max(0.0f, height), false) : -1;
+            // A table's height is its grid's, the captions come on top
+            if (specified >= 0 && child.type == LayoutType::Table)
+                specified = std::max(content, specified + child.captionTop + child.captionBottom);
             bool hasBasis = definite(child.flexBasis) && (!child.flexBasis.isPercent() || height >= 0);
             it.base = hasBasis ? borderBox(child.flexBasis, std::max(0.0f, height), false)
                     // (a percentage of an auto height is `content`, §7.2.3)
@@ -294,6 +299,7 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
                 it.minMain = borderBox(child.cssMinHeight, std::max(0.0f, height), false);
             else if (!clips && !(child.isImage && child.naturalRatioOnly && !definite(child.cssHeight)))
                 it.minMain = std::min(specified >= 0 ? std::min(specified, content) : content, it.maxMain);
+            if (child.type == LayoutType::Table) it.minMain = std::max(it.minMain, content);  // never lower than its rows
             it.minMain = std::max(it.minMain, eV);
         }
         it.hypothetical = std::max(it.minMain, std::min(it.base, it.maxMain));
@@ -430,13 +436,15 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
                 // (§9.8): lay it out again where that shows
                 if (stretch && std::fabs(h - it.cross) > 0.5f && !child.isImage && usesDefiniteHeight(child))
                     layoutBoxAtSize(child, it.main, h);
-                it.cross = child.height = h;
+                setUsedHeight(child, h);
+                it.cross = child.height;
                 child.width = it.main;
             } else {
                 if (stretch) {
                     float w = line.cross - it.marginCrossStart - it.marginCrossEnd, v;
                     if (usedWidth(child, child.cssMaxWidth, innerWidth, v)) w = std::min(w, v);
                     if (usedWidth(child, child.cssMinWidth, innerWidth, v)) w = std::max(w, v);
+                    if (child.type == LayoutType::Table) w = std::max(w, tableMinWidth(child));
                     it.cross = std::max(w, edgesH(child));
                 }
                 if (child.isImage) {
@@ -451,7 +459,7 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
                     layoutBoxAtSize(child, it.cross, tall && usesDefiniteHeight(child) ? it.main : -1);
                 }
                 child.width = it.cross;
-                child.height = it.main;
+                setUsedHeight(child, it.main);
             }
 
             float crossFree = line.cross - it.outerCross();

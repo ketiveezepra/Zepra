@@ -446,23 +446,21 @@ void ScriptContext::installModuleLoader() {
     vm_->setGlobal(" import()", Value::object(dynamicImport));
 }
 
-void ScriptContext::settleDynamicImports() {
-    if (scriptsHeld()) return;
-    if (pendingDynamicImports_.empty() || !vm_) return;
-    // The ones whose source arrived (or whose module another import loaded)
-    std::vector<PendingDynamicImport> ready;
-    for (auto it = pendingDynamicImports_.begin(); it != pendingDynamicImports_.end();) {
-        auto fetch = modulePrefetch_.find(it->url);
-        bool arrived = modules_.count(it->url) || fetch == modulePrefetch_.end() ||
-                       fetch->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-        if (arrived) {
-            ready.push_back(*it);
-            it = pendingDynamicImports_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (const PendingDynamicImport& pending : ready) {
+bool ScriptContext::settleDynamicImports(TaskTurn& turn) {
+    if (scriptsHeld() || !vm_) return true;
+    // The ones whose source arrived (or whose module another import loaded);
+    // those that these ask for wait for the next turn
+    for (size_t count = pendingDynamicImports_.size(); count > 0; --count) {
+        auto it = std::find_if(pendingDynamicImports_.begin(), pendingDynamicImports_.end(), [this](const PendingDynamicImport& p) {
+            auto fetch = modulePrefetch_.find(p.url);
+            return modules_.count(p.url) || fetch == modulePrefetch_.end() ||
+                   fetch->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        });
+        if (it == pendingDynamicImports_.end()) return true;
+        if (turn.over()) return false;
+        const PendingDynamicImport pending = *it;
+        pendingDynamicImports_.erase(it);
+        turn.ran = true;
         auto* promise = static_cast<Promise*>(pending.promise);
         runTask([&] {
             Value ns, thrown;
@@ -470,8 +468,10 @@ void ScriptContext::settleDynamicImports() {
             if (ok) settleWithModule(promise, pending.url, ns);
             else promise->reject(thrown);
         }, "dynamic import");
+        if (discarded_) return true;
         moduleStore_->deleteProperty("pending " + std::to_string(pending.id));
     }
+    return true;
 }
 
 }  // namespace Zepra::WebCore

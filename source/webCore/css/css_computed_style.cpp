@@ -209,6 +209,7 @@ CSSComputedStyle CSSComputedStyle::inherit(const CSSComputedStyle& parent) {
     style.borderSpacingH = parent.borderSpacingH;
     style.borderSpacingV = parent.borderSpacingV;
     style.borderCollapse = parent.borderCollapse;
+    style.captionAtBottom = parent.captionAtBottom;
     style.hasTextFillColor = parent.hasTextFillColor;
     style.textFillColor = parent.textFillColor;
     style.textStrokeWidth = parent.textStrokeWidth;

@@ -12,6 +12,8 @@
  *      min, specified and max widths of the columns) or fixed (§17.5.2.1)
  *   4. lay each cell out at its column width, then row heights and rowspans
  *   5. place rows and cells, then vertical-align inside each cell
+ * The box is the table wrapper: captions are above and below the grid,
+ * outside its border (captionTop / captionBottom).
  * Structure follows the NXRender TableLayout (nxrender-cpp/layout), adapted
  * to LayoutBox and to the spec's auto-width and span rules.
  */
@@ -284,7 +286,7 @@ void fixedColumnWidths(const TableGrid& g, Columns& cols, float space, float spa
     }
 }
 
-// Lays a cell (or caption) out as a block exactly `width` wide and returns
+// Lays a cell out as a block exactly `width` wide and returns
 // its natural border-box height. The box's own CSS sizes don't apply here:
 // the table algorithm already chose its width, and its height is a minimum.
 float layoutAtWidth(LayoutBox& box, float width) {
@@ -312,6 +314,39 @@ float layoutAtWidth(LayoutBox& box, float width) {
     return box.height;
 }
 
+// The narrowest a caption lets its table be (CSS Tables 3 §4.1, CAPMIN): its
+// longest word, not its whole text, which wraps to the table's width
+float captionMinWidth(const TableGrid& g) {
+    float width = 0;
+    for (const LayoutBox* cap : g.captions) {
+        float cmin, cmax;
+        intrinsicWidths(*cap, cmin, cmax);
+        // (a percentage or auto margin is nothing yet: CSS Sizing 3 §5.2.1)
+        if (!cap->marginLeftAuto && !cap->cssMargin[3].isPercent()) cmin += cap->marginLeft;
+        if (!cap->marginRightAuto && !cap->cssMargin[1].isPercent()) cmin += cap->marginRight;
+        width = std::max(width, cmin);
+    }
+    return width;
+}
+
+// Lays the captions of one side out one under the other from `y`, outside
+// the table's border and as wide as it (CSS 2.1 §17.4), and returns the
+// height they take (below 0 with negative margins, which pull the grid up)
+float layoutCaptions(const TableGrid& g, bool bottom, bool rtl, float width, float y) {
+    float used = 0;
+    for (LayoutBox* cap : g.captions) {
+        if (cap->captionAtBottom != bottom) continue;
+        resolveBoxModelLengths(*cap, width);
+        cap->type = LayoutType::Block;
+        cap->height = 0;
+        layoutBlock(*cap, width, y + used);
+        cap->type = LayoutType::TableCaption;
+        if (rtl && !cap->marginLeftAuto && !cap->marginRightAuto) cap->x = width - cap->width - cap->marginRight;
+        used += cap->marginTop + cap->height + cap->marginBottom;
+    }
+    return used;
+}
+
 void tableIntrinsicWidths(const LayoutBox& table, float& minW, float& maxW) {
     // The grid holds pointers into the table but only reads them here
     LayoutBox& t = const_cast<LayoutBox&>(table);
@@ -325,15 +360,33 @@ void tableIntrinsicWidths(const LayoutBox& table, float& minW, float& maxW) {
         minW += cols.minW[c];
         maxW += cols.maxW[c];
     }
-    for (LayoutBox* cap : g.captions) {
-        float cmin, cmax;
-        intrinsicWidths(*cap, cmin, cmax);
-        minW = std::max(minW, cmin + horizontalEdges(t));
-        maxW = std::max(maxW, cmax + horizontalEdges(t));
-    }
+    minW = std::max(minW, captionMinWidth(g));
+    maxW = std::max(maxW, minW);
 }
 
 } // namespace
+
+float tableMinWidth(const LayoutBox& table) {
+    LayoutBox& t = const_cast<LayoutBox&>(table);  // only read, as above
+    TableGrid g;
+    buildGrid(t, g);
+    float width = horizontalEdges(t) + (g.cols > 0 ? (g.cols + 1) * t.borderSpacingH : 0);
+    if (!(t.tableLayoutFixed && hasLength(t.cssWidth))) {  // fixed layout ignores cell content
+        Columns cols;
+        measureCells(g, cols, t.borderSpacingH);
+        for (float w : cols.minW) width += w;
+    }
+    return std::max(width, captionMinWidth(g));
+}
+
+void setUsedHeight(LayoutBox& box, float height) {
+    if (box.type == LayoutType::Table) {
+        height = std::max(height, box.tableContentHeight);
+        for (LayoutBox& child : box.children)
+            if (child.type == LayoutType::TableCaption && child.captionAtBottom) child.y += height - box.height;
+    }
+    box.height = height;
+}
 
 void invalidateIntrinsicWidths() {
     s_intrinsicEpoch++;
@@ -498,7 +551,12 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
         }
     }
     float maxLimit = fixedBorderBoxWidth(box, box.cssMaxWidth);
-    if (maxLimit >= 0) { maxW = std::min(maxW, maxLimit); minW = std::min(minW, maxLimit); }
+    if (maxLimit >= 0) {
+        maxW = std::min(maxW, maxLimit);
+        // (a table never goes below its columns and captions)
+        if (box.type == LayoutType::Table) maxW = std::max(maxW, minW);
+        else minW = std::min(minW, maxLimit);
+    }
     float minLimit = fixedBorderBoxWidth(box, box.cssMinWidth);
     if (minLimit >= 0) { maxW = std::max(maxW, minLimit); minW = std::max(minW, minLimit); }
 
@@ -556,6 +614,7 @@ void layoutTable(LayoutBox& table, float containingWidth, float startY) {
         for (int c = 0; c < n; c++) sumMin += cols.minW[c];
         tableMin = sumMin + spacingTotal + edges;
     }
+    tableMin = std::max(tableMin, captionMinWidth(g));
 
     // Used width (§17.5.2): a specified width, else shrink-to-fit
     float available = containingWidth - table.marginLeft - table.marginRight;
@@ -601,15 +660,8 @@ void layoutTable(LayoutBox& table, float containingWidth, float startY) {
     float rowLeft = table.borderLeft + table.paddingLeft + spacingH;
     float rowWidth = n > 0 ? colX[n] - spacingH - rowLeft : 0;
 
-    // Captions sit above the grid, as wide as the table's content box
-    float y = table.borderTop + table.paddingTop;
-    for (LayoutBox* cap : g.captions) {
-        float h = layoutAtWidth(*cap, std::max(0.0f, used - edges));
-        cap->x = table.borderLeft + table.paddingLeft;
-        cap->y = y;
-        cap->height = h;
-        y += h;
-    }
+    table.captionTop = layoutCaptions(g, false, table.rtl, used, 0);
+    float y = table.captionTop + table.borderTop + table.paddingTop;
 
     // Cells at their final widths; their heights size the rows
     auto cellWidth = [&](const GridCell& cell) {
@@ -693,11 +745,15 @@ void layoutTable(LayoutBox& table, float containingWidth, float startY) {
         }
     }
 
-    float height = y + table.paddingBottom + table.borderBottom;
+    // The height property is the grid's; the captions come on top of it
+    float height = y + table.paddingBottom + table.borderBottom - table.captionTop;
     float specH = hasLength(table.cssHeight) && !table.cssHeight.isPercent()
                       ? table.cssHeight.resolve(0, table.fontSize, vpW, vpH) : -1;
     if (specH >= 0 && table.boxSizing == 0) specH += verticalEdges(table);
-    table.height = std::max(height, specH);
+    const float gridBottom = table.captionTop + std::max(height, specH);
+    table.captionBottom = layoutCaptions(g, true, table.rtl, used, gridBottom);
+    table.height = gridBottom + table.captionBottom;
+    table.tableContentHeight = table.captionTop + height + table.captionBottom;
 }
 
 } // namespace ZepraBrowser

@@ -527,6 +527,7 @@ public:
     float borderSpacingH = 0;   // inherited
     float borderSpacingV = 0;   // inherited
     bool borderCollapse = false; // inherited
+    bool captionAtBottom = false; // caption-side, inherited
     bool tableLayoutFixed = false;
 
     // =========================================================================

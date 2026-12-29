@@ -300,7 +300,7 @@ void MediaRegistry::pump() {
         std::vector<std::string> events = item->media->tick();
         for (const auto& ev : events) {
             if (items_.find(key) == items_.end()) break;   // a listener removed it
-            if (ev == "resize") noteDomMutation();          // a video's intrinsic size changed: lay out again
+            if (ev == "resize") noteSubtreeStyleChange(item->element);   // a video's intrinsic size changed: lay out again
             dispatch(item->element, ev);
         }
     }

@@ -1329,7 +1329,7 @@ bool isKnownCssProperty(const std::string& name) {
         "border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source",
         "border-image-width", "border-inline", "border-inline-color", "border-inline-end", "border-inline-start",
         "border-inline-style", "border-inline-width", "box-decoration-break", "break-after", "break-before",
-        "break-inside", "caption-side", "caret-color", "clip-rule", "color-interpolation",
+        "break-inside", "caret-color", "clip-rule", "color-interpolation",
         "color-interpolation-filters", "color-rendering", "column-count", "column-fill", "column-rule",
         "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns",
         "contain-intrinsic-block-size", "contain-intrinsic-height", "contain-intrinsic-inline-size",

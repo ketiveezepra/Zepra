@@ -180,6 +180,15 @@ bool LazyImageLoader::findCached(const std::string& url, int tabId, float boxW, 
     return true;
 }
 
+bool LazyImageLoader::naturalSize(const std::string& url, int& width, int& height) {
+    std::lock_guard<std::mutex> lock(cacheMutex_);
+    const ImageCacheEntry* entry = cache_.peek(url);
+    if (!entry || entry->width <= 0 || entry->height <= 0) return false;
+    width = entry->width;
+    height = entry->height;
+    return true;
+}
+
 void LazyImageLoader::rememberFailure(const std::string& url, const std::string& text, uint32_t color) {
     if (url.empty()) return;
     std::lock_guard<std::mutex> lock(cacheMutex_);

@@ -446,6 +446,12 @@ struct LayoutBox {
     float borderSpacingH = 0;    // Table: horizontal / vertical border-spacing
     float borderSpacingV = 0;
     bool tableLayoutFixed = false;
+    bool captionAtBottom = false; // TableCaption: caption-side: bottom
+    // Table: the height its captions take above and below. The box is the
+    // table wrapper; its background and border are the grid's, between them
+    float captionTop = 0;
+    float captionBottom = 0;
+    float tableContentHeight = 0;  // what its rows and captions need at least
     int rowGroupKind = 0;        // TableRowGroup: 0=body, 1=header, 2=footer
     int colSpan = 1;             // TableCell
     int rowSpan = 1;             // TableCell: 0 = to the end of the row group
@@ -900,6 +906,13 @@ bool usedWidth(const LayoutBox& box, const LayoutLength& length, float containin
 /// The same for a height; a percentage needs a definite containing height
 /// (not below 0)
 bool usedHeight(const LayoutBox& box, const LayoutLength& length, float containingHeight, float& height);
+
+/// The narrowest a table gets whatever its width says: its columns, and the
+/// longest word of its captions (CSS 2.1 §17.5.2)
+float tableMinWidth(const LayoutBox& table);
+/// Gives a box that is laid out the border-box height its container has for
+/// it. A table is no lower than its content, and its bottom captions move
+void setUsedHeight(LayoutBox& box, float height);
 
 /// Lays a float or an inline-level box that is placed as a whole
 /// (inline-block, inline-flex, a control, an image) out at its used width

@@ -463,6 +463,7 @@ void addRest(const CSSComputedStyle& s, Add& add) {
     add("border-collapse", s.borderCollapse ? "collapse" : "separate");
     const std::string h = computedNumberText(s.borderSpacingH) + "px", v = computedNumberText(s.borderSpacingV) + "px";
     add("border-spacing", h == v ? h : h + " " + v);
+    add("caption-side", s.captionAtBottom ? "bottom" : "top");
     add("table-layout", s.tableLayoutFixed ? "fixed" : "auto");
     add("word-spacing", computedNumberText(s.wordSpacing) + "px");
     add("-webkit-text-fill-color", colorStr(s.hasTextFillColor ? s.textFillColor : s.color));
@@ -488,7 +489,7 @@ void addRest(const CSSComputedStyle& s, Add& add) {
     static const std::pair<const char*, const char*> kInitial[] = {
         {"accent-color", "auto"}, {"animation-composition", "replace"}, {"background-blend-mode", "normal"},
         {"border-image-source", "none"}, {"break-after", "auto"}, {"break-before", "auto"}, {"break-inside", "auto"},
-        {"caption-side", "top"}, {"column-count", "auto"}, {"column-width", "auto"}, {"column-span", "none"},
+        {"column-count", "auto"}, {"column-width", "auto"}, {"column-span", "none"},
         {"content-visibility", "visible"}, {"counter-increment", "none"}, {"counter-reset", "none"},
         {"empty-cells", "show"}, {"font-feature-settings", "normal"}, {"font-kerning", "auto"},
         {"font-variant-ligatures", "normal"}, {"font-variant-numeric", "normal"},

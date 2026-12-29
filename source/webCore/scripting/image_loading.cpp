@@ -218,15 +218,16 @@ void ScriptContext::startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t req
     fetchForPage(fetch, finish);
 }
 
-bool ScriptContext::awaitImage(Zepra::Runtime::Object* wrapper) {
+bool ScriptContext::awaitImage(Zepra::Runtime::Object* wrapper, bool painted) {
     auto load = imageLoads_.find(wrapper);
     if (load == imageLoads_.end()) return true;
     const int id = load->second;
+    int& left = painted ? paintedImageWaitMs_ : imageWaitMs_;
     FetchResponse response;
     const auto asked = std::chrono::steady_clock::now();
-    const bool here = waitForFetch(id, true, response, imageWaitMs_);
+    const bool here = waitForFetch(id, true, response, left);
     const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked).count();
-    imageWaitMs_ = std::max(0, imageWaitMs_ - static_cast<int>(waited));
+    left = std::max(0, left - static_cast<int>(waited));
     if (!here) return false;
     auto it = pageFetches_.find(id);
     if (it == pageFetches_.end()) return true;

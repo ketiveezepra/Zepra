@@ -9,6 +9,8 @@
 #include "browser/style_change_log.hpp"
 #include "browser/dom.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <unordered_map>
 
 namespace Zepra::WebCore {
@@ -25,13 +27,38 @@ std::unordered_map<const DOMDocument*, StyleChangeLog>& logs() {
     return all;
 }
 
+std::unordered_map<const DOMDocument*, RemovedNodeDescriber>& describers() {
+    static std::unordered_map<const DOMDocument*, RemovedNodeDescriber> all;
+    return all;
+}
+
+const DOMDocument* documentOf(const DOMNode* node) {
+    return node->nodeType() == NodeType::Document ? static_cast<const DOMDocument*>(node) : node->ownerDocument();
+}
+
 StyleChangeLog* logOf(const DOMNode* node) {
     auto& all = logs();
     if (!node || all.empty()) return nullptr;
-    const DOMDocument* doc = node->nodeType() == NodeType::Document ? static_cast<const DOMDocument*>(node)
-                                                                     : node->ownerDocument();
-    auto it = all.find(doc);
+    auto it = all.find(documentOf(node));
     return it != all.end() ? &it->second : nullptr;
+}
+
+bool sameTag(const std::string& tag, const char* name) {
+    const std::string other(name);
+    return tag.size() == other.size() &&
+           std::equal(tag.begin(), tag.end(), other.begin(), [](unsigned char a, char b) { return std::tolower(a) == b; });
+}
+
+/// The <select> an option or <optgroup> in `parent` belongs to, else null
+DOMElement* selectAround(DOMNode* parent, const DOMNode* child) {
+    if (!child || child->nodeType() != NodeType::Element) return nullptr;
+    const std::string& tag = static_cast<const DOMElement*>(child)->tagName();
+    if (!sameTag(tag, "option") && !sameTag(tag, "optgroup")) return nullptr;
+    for (int up = 0; parent && up < 2 && parent->nodeType() == NodeType::Element; up++, parent = parent->parentNode()) {
+        auto* e = static_cast<DOMElement*>(parent);
+        if (sameTag(e->tagName(), "select")) return e;
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -43,6 +70,7 @@ uint64_t describedStyleChangeCount() { return s_describedChanges; }
 
 void trackStyleChanges(const DOMDocument* document, bool on) {
     if (!document) return;
+    describers().erase(document);
     if (on) {
         StyleChangeLog& log = logs()[document];
         log.changes.clear();
@@ -61,6 +89,10 @@ StyleChangeLog takeStyleChanges(const DOMDocument* document) {
     }
     std::swap(out, it->second);
     return out;
+}
+
+void setRemovedNodeDescriber(const DOMDocument* document, RemovedNodeDescriber describer) {
+    describers()[document] = std::move(describer);
 }
 
 bool styleChangesPending(const DOMDocument* document) {
@@ -89,6 +121,13 @@ void noteChildInserted(DOMNode* parent, DOMNode* child) {
     c.parent = parent;
     c.node = child;
     noteStyleChange(parent, std::move(c));
+    // Another option may be the chosen (:checked) one now; one more at the
+    // end that does not say so changes nothing (a select being parsed)
+    if (DOMElement* select = selectAround(parent, child);
+        select && (parent->lastChild() != child || !sameTag(static_cast<DOMElement*>(child)->tagName(), "option") ||
+                   static_cast<DOMElement*>(child)->hasAttribute("selected"))) {
+        noteSubtreeStyleChange(select);
+    }
 }
 
 void noteChildRemoved(DOMNode* parent, DOMNode* child) {
@@ -97,7 +136,15 @@ void noteChildRemoved(DOMNode* parent, DOMNode* child) {
     c.kind = StyleChange::Kind::ChildRemoved;
     c.parent = parent;
     c.node = child;
+    if (const StyleChangeLog* log = logOf(parent); child && log && !log->full) {
+        auto it = describers().find(documentOf(parent));
+        if (it != describers().end()) {
+            it->second(child, c.hasArguments);
+            c.described = true;
+        }
+    }
     noteStyleChange(parent, std::move(c));
+    if (DOMElement* select = selectAround(parent, child)) noteSubtreeStyleChange(select);
 }
 
 void noteAttributeChange(DOMElement* element, const std::string& name, const std::string& oldValue) {
@@ -109,6 +156,10 @@ void noteAttributeChange(DOMElement* element, const std::string& name, const std
     // Only class and id changes are compared token by token
     if (name == "class" || name == "id") c.oldValue = oldValue;
     noteStyleChange(element, std::move(c));
+    // The select's other options may lose :checked
+    if (name == "selected") {
+        if (DOMElement* select = selectAround(element->parentNode(), element)) noteSubtreeStyleChange(select);
+    }
 }
 
 void noteStateChange(DOMElement* element, const std::string& pseudoClass) {

@@ -123,6 +123,9 @@ public:
     /// call (one was painted, so its next frame needs a repaint); resets
     bool takeAnimationPainted() { bool painted = animationPainted_; animationPainted_ = false; return painted; }
 
+    /// The natural size of the image of `url` when it is here; false when not
+    bool naturalSize(const std::string& url, int& width, int& height);
+
     /// URLs waiting for a thread, being fetched or being decoded
     bool hasPending() const { return pendingCount_ > 0; }
     int pendingCount() const { return pendingCount_; }
