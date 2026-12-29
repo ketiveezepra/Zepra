@@ -3605,6 +3605,7 @@ static void applyTableDisplay(LayoutBox* box, DOMElement* element, const std::st
         }
         case DisplayValue::TableCaption:
             box->type = LayoutType::TableCaption;
+            box->captionAtBottom = style->captionAtBottom;
             break;
         default:
             break;

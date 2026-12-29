@@ -129,6 +129,12 @@ TEST(ComputedStyle, CamelCaseAndCssNames) {
                         " typeof cs.noSuchThing].join('|')"), "||undefined");
 }
 
+TEST(ComputedStyle, CaptionSideIsInherited) {
+    Page page("<!doctype html><div style='caption-side: bottom'><b id=b></b></div><i id=i></i>");
+    EXPECT_EQ(page.eval("getComputedStyle(document.getElementById('b')).captionSide"), "bottom");
+    EXPECT_EQ(page.eval("getComputedStyle(document.getElementById('i')).captionSide"), "top");
+}
+
 TEST(ComputedStyle, LengthAndItemListTheResolvedProperties) {
     Page page(kPage);
     DOMElement* box = page.doc->getElementById("box");

@@ -319,7 +319,11 @@ std::string presentationalHintStyle(const DOMElement* el) {
         if (readAttr(el, "align", v)) addCellOrDivAlign(w, v);
         if (readAttr(el, "valign", v)) addVAlign(w, v);
     } else if (tag == "caption") {
-        if (readAttr(el, "align", v)) addTextAlign(w, v);
+        if (readAttr(el, "align", v)) {
+            addTextAlign(w, v);
+            const std::string side = toLower(trim(v));
+            if (side == "top" || side == "bottom") w.add("caption-side", side);
+        }
     } else if (tag == "div") {
         if (readAttr(el, "align", v)) addCellOrDivAlign(w, v);
     } else if (tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" ||

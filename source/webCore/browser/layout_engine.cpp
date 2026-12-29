@@ -907,7 +907,7 @@ void layoutBoxAtSize(LayoutBox& item, float width, float height) {
         item.marginTop = item.specMarginTop; item.marginRight = item.specMarginRight;
         item.marginBottom = item.specMarginBottom; item.marginLeft = item.specMarginLeft;
         item.width = width;
-        item.height = item.laidHeight;
+        setUsedHeight(item, item.laidHeight);
         return;
     }
     resetLayoutState(item);
@@ -937,7 +937,7 @@ void layoutBoxAtSize(LayoutBox& item, float width, float height) {
     item.marginLeftAuto = mla; item.marginRightAuto = mra;
     item.boxSizing = sizing;
     item.width = width;
-    if (height >= 0) item.height = height;
+    if (height >= 0) setUsedHeight(item, height);
     item.laidPass = s_layoutPass;
     item.laidWidth = width;
     item.laidGivenHeight = height;
@@ -1004,6 +1004,7 @@ bool usedWidth(const LayoutBox& box, const LayoutLength& length, float containin
     if (length.isAuto()) return false;
     float v = length.resolve(containingWidth, box.fontSize, layoutViewportWidth(), layoutViewportHeight());
     width = std::max(edges, box.boxSizing == 1 ? v : v + edges);
+    if (box.type == LayoutType::Table) width = std::max(width, tableMinWidth(box));
     return true;
 }
 
@@ -2994,7 +2995,8 @@ namespace {
 
 struct ClipTextBackground {
     const LayoutBox* box = nullptr;
-    float x = 0, y = 0;            // its border box on screen
+    float x = 0, y = 0;            // its border box on screen (a table: its grid)
+    float height = 0;
     bool sampled = false;
     int pw = 0, ph = 0;
     std::vector<uint8_t> pixels;   // its gradient, coarsely (straight RGBA)
@@ -3010,7 +3012,8 @@ struct ClipTextScope {
         if (!box.bgClipText) return;
         background.box = &box;
         background.x = x;
-        background.y = y;
+        background.y = y + box.captionTop;
+        background.height = box.height - box.captionTop - box.captionBottom;
         previous = s_clipText;
         s_clipText = &background;
         active = true;
@@ -3023,6 +3026,8 @@ struct ClipTextScope {
 // The clip-text background's colour at a screen point; false where it has none
 bool clipTextColor(ClipTextBackground& bg, float x, float y, uint32_t& color) {
     const LayoutBox& box = *bg.box;
+    // A table's captions are outside its background
+    if ((box.captionTop != 0 && y < bg.y) || (box.captionBottom != 0 && y > bg.y + bg.height)) return false;
     if (isGradientBackground(box.backgroundImage)) {
         if (!bg.sampled) {
             bg.sampled = true;
@@ -3032,18 +3037,18 @@ bool clipTextColor(ClipTextBackground& bg, float x, float y, uint32_t& color) {
             g.position = box.bgPosition;
             g.repeat = box.bgRepeat;
             g.width = box.width;
-            g.height = box.height;
+            g.height = bg.height;
             g.borderTop = box.borderTop;
             g.borderRight = box.borderRight;
             g.borderBottom = box.borderBottom;
             g.borderLeft = box.borderLeft;
             bg.pw = std::clamp((int)std::lround(box.width / 2), 1, 512);
-            bg.ph = std::clamp((int)std::lround(box.height / 2), 1, 64);
+            bg.ph = std::clamp((int)std::lround(bg.height / 2), 1, 64);
             if (!rasterizeGradientBackground(g, bg.pw, bg.ph, bg.pixels)) bg.pixels.clear();
         }
         if (!bg.pixels.empty()) {
             int i = std::clamp((int)((x - bg.x) / box.width * bg.pw), 0, bg.pw - 1);
-            int j = std::clamp((int)((y - bg.y) / box.height * bg.ph), 0, bg.ph - 1);
+            int j = std::clamp((int)((y - bg.y) / bg.height * bg.ph), 0, bg.ph - 1);
             const uint8_t* p = &bg.pixels[((size_t)j * bg.pw + i) * 4];
             if (p[3] >= 128) {
                 color = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
@@ -4039,6 +4044,17 @@ static bool paintFiltered(const LayoutBox& box, float offsetX, float offsetY, fl
     return true;
 }
 
+// Gives a table the height of its grid while its background and border are
+// painted: the captions are outside them (CSS 2.1 §17.4)
+struct GridHeightScope {
+    LayoutBox& box;
+    const float height;
+    explicit GridHeightScope(const LayoutBox& b) : box(const_cast<LayoutBox&>(b)), height(b.height) {
+        box.height = std::max(0.0f, height - box.captionTop - box.captionBottom);
+    }
+    ~GridHeightScope() { box.height = height; }
+};
+
 static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
                          float viewportHeight, float scrollY) {
     // Budget: limit total painted boxes per frame to prevent UI hang on complex pages
@@ -4128,7 +4144,11 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
 
     // Percentages, and radii that would overlap (Tailwind's rounded-full is
     // 3.4e38px): the used ones
-    resolveCornerRadii(box);
+    {
+        GridHeightScope grid(box);
+        resolveCornerRadii(box);
+    }
+    const float gridY = screenY + box.captionTop;
 
     // Skip if off-screen (culling), where the box appears. Not the root: its
     // content is the page the viewport scrolls over, and it runs past the
@@ -4158,23 +4178,27 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         // The bitmaps of a border are drawn on whole pixels: the background
         // under them is then laid on the same ones, else it would show
         // outside the border by a part of a pixel
-        const float left = std::round(screenX), top = std::round(screenY);
-        if (s_gfx_raster && s_paintScale <= 1.01f && (left != screenX || top != screenY || std::round(box.width) != box.width || std::round(box.height) != box.height) &&
+        GridHeightScope grid(box);
+        const float left = std::round(screenX), top = std::round(gridY);
+        if (s_gfx_raster && s_paintScale <= 1.01f && (left != screenX || top != gridY || std::round(box.width) != box.width || std::round(box.height) != box.height) &&
             box.borderRadius > 0 && box.borderTop + box.borderRight + box.borderBottom + box.borderLeft > 0) {
             LayoutBox& b = const_cast<LayoutBox&>(box);  // restored below
             const float width = b.width, height = b.height;
             b.width = std::round(screenX + width) - left;
-            b.height = std::round(screenY + height) - top;
+            b.height = std::round(gridY + height) - top;
             if (b.width > 0 && b.height > 0) paintBackground(box, left, top);
             b.width = width;
             b.height = height;
         } else {
-            paintBackground(box, screenX, screenY);
+            paintBackground(box, screenX, gridY);
         }
     }
     // Text inside a background-clip: text box shows its background
     ClipTextScope clipText(box, screenX, screenY);
-    if (!box.fragmented) paintBorder(box, screenX, screenY);
+    if (!box.fragmented) {
+        GridHeightScope grid(box);
+        paintBorder(box, screenX, gridY);
+    }
 
     // Draw a canvas bitmap (stretched to the content box, as CSS sizes it)
     if (box.isCanvas) {

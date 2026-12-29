@@ -409,6 +409,7 @@ bool cssValueValid(const std::string& property, const std::string& rawValue, boo
     if (name == "font-stretch" || name == "font-width" || name == "font-optical-sizing" || name == "font-variation-settings")
         return isFontAxesValue(name, trim(rawValue));
     if (name == "visibility") return v == "visible" || v == "hidden" || v == "collapse";
+    if (name == "caption-side") return v == "top" || v == "bottom";
     if (name == "float") return v == "left" || v == "right" || v == "none" || v == "inline-start" || v == "inline-end";
     if (name == "box-sizing") return v == "border-box" || v == "content-box";
     if (name == "flex-direction") return v == "row" || v == "row-reverse" || v == "column" || v == "column-reverse";
