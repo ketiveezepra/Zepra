@@ -324,6 +324,9 @@ public:
 
     /// Get computed style (cached)
     const CSSComputedStyle* getComputedStyle(DOMElement* element);
+    /// The same as the cache holds it: a style is never changed once cached,
+    /// so one that is held tells by its address whether the style is another
+    const std::shared_ptr<const CSSComputedStyle>& getSharedComputedStyle(DOMElement* element) { return styleOf(element); }
 
     /// The computed style of one of an element's pseudo-elements ("before",
     /// "after", "marker", "first-line", "first-letter", "placeholder",

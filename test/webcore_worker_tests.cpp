@@ -14,6 +14,7 @@
 #include "heap/heap.hpp"
 #include "scripting/script_context.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <memory>
@@ -253,6 +254,28 @@ TEST(Workers, TimersPassTheirExtraArguments) {
     page.eval("var got = []; var w = new Worker('timers.js'); w.onmessage = function (e) { got.push(e.data); }; 0");
     ASSERT_TRUE(page.pumpUntil("got.length === 2"));
     EXPECT_EQ(page.eval("got.sort().join()"), "21,xy2");
+}
+
+// Many timers due at once share the pump's time limit: the page gets turns
+// between them
+TEST(Workers, TimersDueTogetherDoNotHoldThePage) {
+    Page page;
+    page.files["/app/busy.js"] =
+        "for (var i = 0; i < 20; i++) setTimeout(function (n) {"
+        "  var end = performance.now() + 4; while (performance.now() < end); postMessage(n);"
+        "}, 0, i);";
+    page.eval("var got = [], w = new Worker('busy.js'); w.onmessage = function (e) { got.push(e.data); }; 0");
+    int most = 0, before = 0;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (before < 20 && std::chrono::steady_clock::now() < end) {
+        page.script->processTimers();
+        const int now = std::stoi(page.eval("got.length"));
+        most = std::max(most, now - before);
+        before = now;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_EQ(page.eval("got.join()"), "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19");
+    EXPECT_LT(most, 10);
 }
 
 TEST(Workers, CloseDropsLaterWork) {

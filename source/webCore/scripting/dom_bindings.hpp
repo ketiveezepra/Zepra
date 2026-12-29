@@ -86,8 +86,12 @@ public:
     }
     /// Waits (not for long) until a load just started has been answered;
     /// false when it was not
-    using ImageWaiter = std::function<bool(Zepra::Runtime::Object* wrapper)>;
+    /// `painted`: the page shows the picture, only its pixels are missing here
+    using ImageWaiter = std::function<bool(Zepra::Runtime::Object* wrapper, bool painted)>;
     void setImageWaiter(ImageWaiter waiter) { imageWaiter_ = std::move(waiter); }
+    /// The natural size of a picture the page shows already, by URL
+    using PaintedImageSize = std::function<bool(const std::string& url, int& width, int& height)>;
+    void setPaintedImageSize(PaintedImageSize source) { paintedImageSize_ = std::move(source); }
     /// The page's HTML is all there: its images are the ones window's load
     /// event stands for
     void pageParsed();
@@ -172,10 +176,12 @@ public:
     /// The values getComputedStyle(element[, pseudo]) reads, by CSS property
     /// name; empty for an element outside the document or without a style.
     /// `pseudo` is a pseudo-element name without colons ("before"), empty
-    /// for the element itself.
+    /// for the element itself. Without `used` the page is not laid out for
+    /// it: a transform's percentages are not resolved.
     std::vector<std::pair<std::string, std::string>> computedValues(DOMElement* element,
                                                                     const std::string& pseudo = "",
-                                                                    bool everything = false) const;
+                                                                    bool everything = false,
+                                                                    bool used = true) const;
     /// The used value of top, right, bottom or left (`values`: the other
     /// computed values); false where the computed one stands
     bool usedInset(DOMElement* element, const std::string& side,
@@ -591,6 +597,7 @@ private:
     CSSAnimationController* cssAnimations_ = nullptr;
     std::function<double()> cssAnimationsClock_;
     ImageWaiter imageWaiter_;
+    PaintedImageSize paintedImageSize_;
     std::string documentUrl() const;
     /// Runs `work` with this page's interactionState() in place. False when
     /// the page may not run: `work` did not either

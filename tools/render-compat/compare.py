@@ -33,7 +33,7 @@ def start_xvfb():
     for n in range(121, 160):
         if os.path.exists(f"/tmp/.X{n}-lock"):
             continue
-        p = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", "1900x1080x24", "-nolisten", "tcp"],
+        p = subprocess.Popen(["Xvfb", f":{n}", "-noreset", "-screen", "0", "1900x1080x24", "-nolisten", "tcp"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             if os.path.exists(f"/tmp/.X11-unix/X{n}"):

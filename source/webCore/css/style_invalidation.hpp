@@ -12,14 +12,16 @@
  *  - SelectorFeatures: every class, id, attribute name and pseudo-class
  *    some selector mentions, by where it sits in the selector: in the
  *    subject (rightmost) compound, in a compound left of a descendant or
- *    child combinator, left of a sibling combinator, or inside :has().
+ *    child combinator, or left of a sibling combinator.
  *    A class change on an element restyles nothing when no selector names
  *    that class, the element's subtree when one names it as subject or
  *    ancestor (styles inherit, so the subtree goes with it), the subtrees
- *    of its parent's children for a sibling position, everything for
- *    :has(). Insertions and removals restyle the inserted subtree, and the
- *    parent's children only when structural pseudo-classes or sibling
- *    combinators are in use.
+ *    of its parent's children for a sibling position. Insertions and
+ *    removals restyle the inserted subtree, and the parent's children only
+ *    when structural pseudo-classes or sibling combinators are in use.
+ *  - HasFeatures: every :has() argument in use, the names it mentions and
+ *    how far from a change the elements are whose :has() it can flip. Those
+ *    are matched again, and restyled when the answer is another one.
  *  - SubjectKeys: for a style sheet added or removed, one key per selector
  *    that every element it matches must have (its id, a class, an
  *    attribute or its tag). Elements without any key keep their styles,
@@ -29,14 +31,18 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Zepra::WebCore {
 
 class DOMElement;
+class HasFeatures;   // style_invalidation.cpp
+struct ComplexSelector;
 
 /// The keys of the subjects of some selectors (see the file comment)
 class SubjectKeys {
@@ -48,6 +54,8 @@ public:
     bool mayMatch(const DOMElement* element) const;
     bool empty() const { return classes_.empty() && ids_.empty() && tags_.empty() && attributes_.empty(); }
     void merge(const SubjectKeys& other);
+    /// Adds one key: a class ('.'), id ('#'), attribute ('[') or tag ('t')
+    void add(char kind, const std::string& name);
 
 private:
     std::unordered_set<std::string> classes_, ids_, tags_, attributes_;
@@ -60,7 +68,6 @@ public:
         Subject  = 1 << 0,   ///< the compound the rule styles
         Ancestor = 1 << 1,   ///< left of ' ' or '>'
         Sibling  = 1 << 2,   ///< left of '+' or '~'
-        Has      = 1 << 3,   ///< inside :has()
     };
 
     /// Adds the features of a selector list ("a.b > c, d:hover")
@@ -78,15 +85,8 @@ public:
     bool structural() const { return structural_; }
     /// '+' or '~' are in use
     bool siblingCombinators() const { return siblingCombinators_; }
-    /// :has() is in use
-    bool hasSelector() const { return has_; }
-    /// The keys of the compounds :has() is in (the elements it can style)
-    const SubjectKeys& hasSubjects() const { return hasSubjects_; }
-    /// A :has() compound without a key (any element may be styled by it)
-    bool hasSubjectUniversal() const { return hasSubjectUniversal_; }
-    /// Whether an element inserted or removed could change a :has() match:
-    /// it has a tag, class, id or attribute some :has() argument names
-    bool mayAffectHas(const DOMElement* element) const;
+    /// The :has() arguments in use; null without any
+    const std::shared_ptr<HasFeatures>& has() const { return has_; }
     /// A selector the scanner could not take apart: every attribute or
     /// state change then restyles the element's parent's subtree
     bool opaque() const { return opaque_; }
@@ -98,15 +98,17 @@ private:
     }
     void addComplex(const std::string& selector, uint8_t context);
     void addCompound(const std::string& compound, uint8_t position);
+    /// The :has() of a parsed selector. `outer`: the keys of the compound
+    /// whose :is() or :not() the selector is in, when that is one; `below`:
+    /// that compound has another one on its left
+    void addHas(const ComplexSelector& selector, uint8_t context,
+                const std::vector<std::pair<char, std::string>>& outer, bool below = false);
 
     std::unordered_map<std::string, uint8_t> classes_, ids_, attributes_, pseudoClasses_;
-    SubjectKeys hasSubjects_;
-    std::unordered_set<std::string> hasTags_;
-    bool hasSubjectUniversal_ = false;
-    bool hasArgumentUniversal_ = false;
+    std::shared_ptr<HasFeatures> has_;
     bool structural_ = false;
     bool siblingCombinators_ = false;
-    bool has_ = false;
+    bool sawHas_ = false;   ///< the scanner met a :has()
     bool opaque_ = false;
 };
 

@@ -446,7 +446,7 @@ DOMShadowRoot* DOMElement::attachShadow(bool open) {
     s_shadowRootsExist = true;
     shadowRoot_ = std::make_unique<DOMShadowRoot>(this, open);
     shadowRoot_->setOwnerDocument(document_);
-    noteDomMutation();
+    noteSubtreeStyleChange(this);
     return shadowRoot_.get();
 }
 
@@ -631,6 +631,8 @@ std::string DOMElement::textContent() const {
 }
 
 void DOMElement::setTextContent(const std::string& text) {
+    for (const auto& child : children_)
+        if (child->nodeType() == NodeType::Element) noteChildRemoved(this, child.get());
     children_.clear();
     noteCollectionChange();
     noteSubtreeStyleChange(this);

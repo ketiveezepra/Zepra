@@ -757,6 +757,33 @@ bool isComputedProperty(const std::string& key) {
                   "and therefore the '" + property + "' property is read-only.");
 }
 
+/// A checkbox or radio button was checked or unchecked, which unchecks the
+/// others of a radio button's group: those restyle too
+void noteCheckedChange(DOMElement* control) {
+    noteStateChange(control, "checked");
+    if (lower(control->getAttribute("type")) != "radio") return;
+    for (DOMElement* other : radioGroup(control)) {
+        if (other != control) noteStateChange(other, "checked");
+    }
+}
+
+/// Whether the resolved value of a property can be a used one, which takes a
+/// layout of the page (CSSOM 1 §9): sizes, margins, padding, insets, grid
+/// tracks and what has percentages of the box; flow-relative names and
+/// shorthands too
+bool resolvesToUsedValue(const std::string& property) {
+    static const std::unordered_set<std::string> kNames = {
+        "width", "height", "inline-size", "block-size", "top", "right", "bottom", "left",
+        "transform-origin", "perspective-origin", "grid-template-columns", "grid-template-rows",
+        "grid-template", "grid",
+    };
+    if (kNames.count(property)) return true;
+    for (const char* start : {"margin", "padding", "inset"}) {
+        if (property.rfind(start, 0) == 0) return true;
+    }
+    return false;
+}
+
 class ComputedStyleObject final : public Object {
 public:
     /// `pseudo`: the pseudo-element ("before"), empty for the element, or
@@ -773,19 +800,25 @@ public:
 
     /// Read again on every access, so the object follows style changes.
     /// An argument that names no pseudo-element reads as empty.
-    std::vector<std::pair<std::string, std::string>> values(bool everything = true) const {
+    /// `used`: which values may lay the page out; the others stay as computed.
+    enum class Used { None, Transform, All };
+    std::vector<std::pair<std::string, std::string>> values(bool everything = true, Used used = Used::All) const {
         DOMElement* el = asElement(owner_->node);
         if (!el || pseudo_ == kInvalidPseudo) return {};
-        auto values = bindings_->computedValues(el, pseudo_, everything);
-        if (pseudo_.empty()) bindings_->resolveUsedSizes(el, values);
+        auto values = bindings_->computedValues(el, pseudo_, everything, used != Used::None);
+        if (used == Used::All && pseudo_.empty()) bindings_->resolveUsedSizes(el, values);
         bindings_->resolveUrls(values);
         return values;
     }
 
     std::string value(const std::string& property) const {
-        // Most scripts ask for one of the common properties
+        // Most scripts ask for one of the common properties, and for one that
+        // needs no layout
+        // (a transform only when it has percentages: computedValues() sees to it)
+        const Used used = property == "transform" ? Used::Transform
+                        : resolvesToUsedValue(property) ? Used::All : Used::None;
         for (bool everything : {false, true}) {
-            const auto all = values(everything);
+            const auto all = values(everything, used);
             if (all.empty()) return "";
             auto find = [&](const std::string& wanted) -> const std::string* {
                 for (const auto& [name, v] : all) if (name == wanted) return &v;
@@ -2161,8 +2194,7 @@ void DOMBindings::installElement() {
     BuiltinFn checkedSet = on<DOMElement>("checked", [](DOMElement& e, const Info& info) {
             setFormControlChecked(&e, info.argument(0).toBoolean());
             // A radio button unchecks the others of its group: those restyle too
-            if (lower(e.getAttribute("type")) == "radio") noteDomMutation();
-            else noteStateChange(&e, "checked");
+            noteCheckedChange(&e);
             return Value::undefined();
         });
 
@@ -3620,7 +3652,9 @@ void DOMBindings::installForms() {
         }),
         on<DOMElement>("selected", [this](DOMElement& e, const Info& info) {
             setOptionSelected(&e, info.argument(0).toBoolean());
-            noteDomMutation();
+            // The select's other options may lose :checked
+            if (DOMElement* owner = optionOwner(&e)) noteSubtreeStyleChange(owner);
+            else noteStateChange(&e, "checked");
             return Value::undefined();
         }));
     accessor(option, "defaultSelected",
@@ -4722,7 +4756,8 @@ bool DOMBindings::usedInset(DOMElement* element, const std::string& side,
 }
 
 std::vector<std::pair<std::string, std::string>> DOMBindings::computedValues(DOMElement* element,
-                                                                         const std::string& pseudo, bool everything) const {
+                                                                         const std::string& pseudo, bool everything,
+                                                                         bool used) const {
     if (!element || !isConnectedTo(element, document_)) return {};
     if (!pseudo.empty()) {
         const CSSComputedStyle* style = pseudoStyleSource_ ? pseudoStyleSource_(element, pseudo) : nullptr;
@@ -4735,7 +4770,7 @@ std::vector<std::pair<std::string, std::string>> DOMBindings::computedValues(DOM
     // A transform's percentages are of the element's border box: resolve
     // them against its laid-out size (no box: none apply)
     // (copied first: laying the page out may restyle it, freeing `style`)
-    if (style->transform.find('%') != std::string::npos && geometry_) {
+    if (used && style->transform.find('%') != std::string::npos && geometry_) {
         const std::string transform = style->transform;
         const float fontSize = style->fontSize;
         ElementGeometry g = geometry_->elementGeometry(element, false);
@@ -5569,7 +5604,7 @@ void DOMBindings::scriptAttributeChanged(DOMElement* element, const std::string&
 NodeWrapper* DOMBindings::withImage(DOMElement* element) {
     NodeWrapper* w = wrapperOf(element);
     const auto waitFor = [this, w] {
-        if (imageWaiter_ && !imageWaiter_(w)) w->imageQuiet = false;
+        if (imageWaiter_ && !imageWaiter_(w, false)) w->imageQuiet = false;
     };
     if (w->imageState == NodeWrapper::ImageState::Loading && w->imageQuiet) waitFor();
     if (w->imageState != NodeWrapper::ImageState::None || !imageLoader_) return w;
@@ -5588,7 +5623,7 @@ NodeWrapper* DOMBindings::withImage(DOMElement* element) {
         if (e && !lazy(*e) && !selectImageSource(e).empty()) images.push_back(e);
     }
     for (DOMElement* e : images) loadImage(e, true);
-    waitFor();
+    if (w->imageState == NodeWrapper::ImageState::Loading) waitFor();
     return w;
 }
 
@@ -5629,6 +5664,13 @@ void DOMBindings::loadImage(DOMElement* element, bool quiet) {
     w->imageState = NodeWrapper::ImageState::Loading;
     if (imageLoader_) {
         imageLoader_(w, w->imageRequest, url);
+        // The page shows it already: its file comes for the pixels alone
+        int width = 0, height = 0;
+        if (quiet && paintedImageSize_ && paintedImageSize_(url, width, height)) {
+            w->imageState = NodeWrapper::ImageState::Loaded;
+            w->naturalWidth = width;
+            w->naturalHeight = height;
+        }
     } else {
         w->imageState = NodeWrapper::ImageState::Broken;
     }
@@ -5637,6 +5679,7 @@ void DOMBindings::loadImage(DOMElement* element, bool quiet) {
 void DOMBindings::imageLoaded(Object* wrapper, uint64_t request, bool ok, int width, int height, const std::string& file) {
     auto* w = wrapper ? dynamic_cast<NodeWrapper*>(wrapper) : nullptr;
     if (!w || !w->node || w->imageRequest != request) return;
+    if (!ok && w->imageQuiet && w->imageState == NodeWrapper::ImageState::Loaded) return;   // (shown all the same)
     w->imageState = ok ? NodeWrapper::ImageState::Loaded : NodeWrapper::ImageState::Broken;
     w->naturalWidth = ok ? width : 0;
     w->naturalHeight = ok ? height : 0;
@@ -5650,6 +5693,10 @@ bool DOMBindings::imagePixels(Object* wrapper, std::shared_ptr<const ImagePixels
     auto* element = w ? asElement(w->node) : nullptr;
     if (!element || lower(element->tagName()) != "img") return false;
     withImage(element);
+    if (w->imageQuiet && w->imageState == NodeWrapper::ImageState::Loaded && w->imageFile.empty() && !w->imagePixels &&
+        imageWaiter_) {
+        imageWaiter_(w, true);
+    }
     if (!w->imageFile.empty()) {
         w->imagePixels = decodeImage(w->imageFile);
         w->imageFile = std::string();
@@ -5959,7 +6006,7 @@ bool DOMBindings::pickOption(DOMElement* select, long index) {
     if (isSingleSelect(select)) setSelectedIndex(select, index);
     else setOptionSelected(options[index], !optionSelected(options[index]));
     select->setUserEdited();
-    noteDomMutation();
+    noteSubtreeStyleChange(select);
     fireEvent(select, "input", true, false);
     fireEvent(select, "change", true, false);
     return true;
@@ -6142,7 +6189,10 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY, Clic
     if (radio) {
         for (DOMElement* r : radioGroup(activator)) if (r != activator && formControlChecked(r)) previousRadio = r;
     }
-    if (checkable) setFormControlChecked(activator, radio ? true : !wasChecked);
+    if (checkable) {
+        setFormControlChecked(activator, radio ? true : !wasChecked);
+        noteCheckedChange(activator);   // (now: a listener may take it out of its group)
+    }
 
     MouseEventInit init;
     init.detail = 1;
@@ -6153,12 +6203,13 @@ bool DOMBindings::click(DOMElement* target, double clientX, double clientY, Clic
         if (!notCanceled) {
             setFormControlChecked(activator, wasChecked);
             if (previousRadio) setFormControlChecked(previousRadio, true);
+            noteCheckedChange(activator);
         } else if (formControlChecked(activator) != wasChecked) {
             activator->setUserEdited();
             fireEvent(activator, "input", true, false);
             fireEvent(activator, "change", true, false);
         }
-        noteDomMutation();
+        noteStateChange(activator, "value");   // edited by the user: :user-valid, :user-invalid
         return notCanceled;
     }
     if (!notCanceled) return false;
@@ -6409,7 +6460,14 @@ bool DOMBindings::resetForm(DOMElement* form) {
     if (DOMElement* focused = focusedElement(); focused && formOwner(focused) == form) {
         valueAtFocus_ = formControlValue(focused);
     }
-    noteDomMutation();
+    for (DOMElement* control : formControls(form)) {
+        if (lower(control->tagName()) == "select") {
+            noteSubtreeStyleChange(control);
+        } else {
+            noteStateChange(control, "value");
+            noteStateChange(control, "checked");
+        }
+    }
     return true;
 }
 

@@ -91,6 +91,8 @@ void noteCharacterDataChange(DOMNode* node, const std::string& oldValue);
 /// (style_change_log.hpp), bumping domMutationVersion()
 void noteTextStyleChange(DOMNode* node);
 void noteElementStateChange(DOMElement* element, const char* pseudoClass);
+/// The styles of the element and its subtree may change
+void noteSubtreeStyleChange(DOMElement* element);
 class RenderNode;
 
 /// Whether an element matches a CSS selector list, as the style cascade matches it
@@ -340,7 +342,7 @@ public:
         if (css == animationStyle_) return;
         animationStyle_ = css;
         if (paintOnly) notePaintOnlyChange(this);
-        else noteDomMutation();
+        else noteSubtreeStyleChange(this);
     }
     /// The declarations the element's running CSS animations and CSS
     /// transitions apply now (CSSAnimationController), as CSS text: in the
@@ -350,7 +352,7 @@ public:
         if (css == cssAnimationStyle_) return;
         cssAnimationStyle_ = css;
         if (paintOnly) notePaintOnlyChange(this);
-        else noteDomMutation();
+        else noteSubtreeStyleChange(this);
     }
     /// Sets the style attribute like setAttribute("style", value), for a
     /// change the caller found to touch paint-only properties only: the

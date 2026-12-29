@@ -11,9 +11,11 @@
 #include <gtest/gtest.h>
 
 #include "browser/dom.hpp"
+#include "dom/form_controls.hpp"
 #include "browser/style_change_log.hpp"
 #include "css/computed_style_values.hpp"
 #include "css/css_engine.hpp"
+#include "css/media_query.hpp"
 #include "css/ua_stylesheet.h"
 #include "html/html_parser.hpp"
 #include "scripting/script_context.hpp"
@@ -634,6 +636,171 @@ TEST(CssAnimations, TransitionsStartFromTheOldValue) {
     setCssAnimationsDriven(false);
 }
 
+namespace {
+
+const char* kFollowPage = R"(<!DOCTYPE html><html><head><style>
+#o { transition: opacity 1s linear; opacity: 1; width: 10px }
+#o.wide { width: 20px }
+#o.on { opacity: 0 }
+#z { transition: opacity 0s linear; opacity: 1 }
+#z.half { opacity: 0.5 }
+#z.on { opacity: 0; transition-duration: 1s }
+#l { transition: all 1s linear; opacity: 1 }
+#l.on { opacity: 0 }
+#w { transition: width 1s linear; width: 50vw }
+#e { transition: width 1s linear; width: 2em; font-size: 10px }
+#e.on { font-size: 20px }
+@keyframes fade { 50% { opacity: 0.5 } }
+#f { animation: fade 2s linear infinite }
+</style></head><body>
+<div id="o">o</div><div id="z">z</div><div id="l">l</div><div id="w">w</div><div id="e">e</div><div id="f">f</div>
+</body></html>)";
+
+/// Restyles the page and lets the controller follow it, as a relayout does
+void follow(Page& page, CSSAnimationController& controller, double nowMs) {
+    page.css->computeStyles();
+    controller.update(page.doc.get(), page.css->resolver(), nowMs);
+    controller.tick(nowMs);
+}
+
+}  // namespace
+
+// Updates that change nothing, or other properties, neither start nor
+// disturb a transition; the next change still starts from the old value
+TEST(CssAnimations, UpdatesWithoutAChangeLeaveTransitionsAlone) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kFollowPage);
+        DOMElement* o = page.doc->getElementById("o");
+        DOMElement* l = page.doc->getElementById("l");
+        CSSAnimationController controller;
+        follow(page, controller, 0);
+        follow(page, controller, 100);
+        page.eval("document.getElementById('o').className = 'wide'");
+        follow(page, controller, 200);
+        EXPECT_EQ(o->cssAnimationStyle(), "");
+        page.eval("document.getElementById('o').className = 'wide on'; document.getElementById('l').className = 'on'");
+        page.css->computeStyles();
+        controller.update(page.doc.get(), page.css->resolver(), 1000);
+        // Once more before its first frame
+        controller.update(page.doc.get(), page.css->resolver(), 1000);
+        controller.tick(1250);
+        EXPECT_EQ(o->cssAnimationStyle(), "opacity: 0.75;");
+        EXPECT_EQ(l->cssAnimationStyle(), "opacity: 0.75;");
+        follow(page, controller, 1500);
+        EXPECT_EQ(o->cssAnimationStyle(), "opacity: 0.5;");
+        EXPECT_EQ(l->cssAnimationStyle(), "opacity: 0.5;");
+        controller.tick(2100);
+        follow(page, controller, 2200);
+        follow(page, controller, 2300);
+        EXPECT_EQ(o->cssAnimationStyle(), "");
+        EXPECT_EQ(l->cssAnimationStyle(), "");
+        std::vector<std::string> events;
+        for (const auto& e : controller.takeEvents())
+            if (e.target == o) events.push_back(e.type + ":" + e.name);
+        EXPECT_EQ(events, (std::vector<std::string>{"transitionrun:opacity", "transitionstart:opacity",
+                                                    "transitionend:opacity"}));
+    }
+    setCssAnimationsDriven(false);
+}
+
+// Changes while transitions take no time start none, and are the old value
+// of the change that does
+TEST(CssAnimations, TransitionsWithoutADurationKeepTheOldValue) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kFollowPage);
+        DOMElement* z = page.doc->getElementById("z");
+        CSSAnimationController controller;
+        follow(page, controller, 0);
+        page.eval("document.getElementById('z').className = 'half'");
+        follow(page, controller, 500);
+        EXPECT_EQ(z->cssAnimationStyle(), "");
+        page.eval("document.getElementById('z').className = 'on'");
+        follow(page, controller, 1000);
+        controller.tick(1500);
+        EXPECT_EQ(z->cssAnimationStyle(), "opacity: 0.25;");
+    }
+    setCssAnimationsDriven(false);
+}
+
+// An element that comes back from display: none has no old value
+TEST(CssAnimations, NoTransitionOutOfDisplayNone) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kFollowPage);
+        DOMElement* o = page.doc->getElementById("o");
+        CSSAnimationController controller;
+        follow(page, controller, 0);
+        page.eval("document.getElementById('o').style.display = 'none'");
+        follow(page, controller, 100);
+        page.eval("document.getElementById('o').style.display = ''; document.getElementById('o').className = 'on'");
+        follow(page, controller, 200);
+        controller.tick(700);
+        EXPECT_EQ(o->cssAnimationStyle(), "");
+        page.eval("document.getElementById('o').className = ''");
+        follow(page, controller, 1000);
+        controller.tick(1500);
+        EXPECT_EQ(o->cssAnimationStyle(), "opacity: 0.5;");
+    }
+    setCssAnimationsDriven(false);
+}
+
+// The old value of a length in vw is that of the viewport it was seen in
+TEST(CssAnimations, ViewportLengthsTransitionWhenTheViewportChanges) {
+    setCssAnimationsDriven(true);
+    const MediaEnvironment before = mediaEnvironment();
+    MediaEnvironment env = before;
+    env.width = 1000;
+    setMediaEnvironment(env);
+    {
+        Page page(kFollowPage);
+        DOMElement* w = page.doc->getElementById("w");
+        CSSAnimationController controller;
+        follow(page, controller, 0);
+        env.width = 800;
+        setMediaEnvironment(env);
+        follow(page, controller, 1000);
+        controller.tick(1500);
+        EXPECT_EQ(w->cssAnimationStyle(), "width: 450px;");
+    }
+    setMediaEnvironment(before);
+    setCssAnimationsDriven(false);
+}
+
+// A length in em changes with the font size, though it is declared the same
+TEST(CssAnimations, FontRelativeLengthsTransitionWithTheFontSize) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kFollowPage);
+        DOMElement* e = page.doc->getElementById("e");
+        CSSAnimationController controller;
+        follow(page, controller, 0);
+        page.eval("document.getElementById('e').className = 'on'");
+        follow(page, controller, 1000);
+        controller.tick(1500);
+        EXPECT_EQ(e->cssAnimationStyle(), "width: 30px;");
+    }
+    setCssAnimationsDriven(false);
+}
+
+// A new @keyframes rule changes a running animation whose element keeps its style
+TEST(CssAnimations, ReplacedKeyframesReachARunningAnimation) {
+    setCssAnimationsDriven(true);
+    {
+        Page page(kFollowPage);
+        DOMElement* f = page.doc->getElementById("f");
+        CSSAnimationController controller;
+        follow(page, controller, 0);
+        controller.tick(500);
+        EXPECT_EQ(f->cssAnimationStyle(), "opacity: 0.75;");
+        page.css->addStyleSheet("@keyframes fade { 50% { opacity: 0 } }", StyleOrigin::Author);
+        follow(page, controller, 500);
+        EXPECT_EQ(f->cssAnimationStyle(), "opacity: 0.5;");
+    }
+    setCssAnimationsDriven(false);
+}
+
 // What getAnimations() gives for the engine's own animations, and what its
 // objects do to them
 TEST(CssAnimations, ScriptsReadAndControlThem) {
@@ -1149,6 +1316,266 @@ TEST(Restyle, RandomChangesMatchAFullRestyle) {
         ASSERT_EQ(incremental, full) << "after step " << step;
     }
     EXPECT_GT(page.css->styleStats().targetedPasses, 200u);
+}
+
+namespace {
+
+const char* kHasBody = R"(</style></head><body>
+<div id="w" class="card"><p id="a">a</p><p id="b">b<span id="deep">d</span></p><p id="c">c</p></div>
+<div id="v"><section id="s"><i id="i">i</i><input id="cb" type="checkbox"></section><b id="e"></b></div>
+<p id="last">l</p>
+</body></html>)";
+
+/// A page with one rule for `selector`; a pass may only be full when the
+/// root element's own style becomes another one
+struct HasPage : RestylePage {
+    std::string selector;
+    explicit HasPage(const std::string& s)
+        : RestylePage(("<!DOCTYPE html><html><head><style>" + s + " { color: rgb(50, 0, 0); font-size: 23px }" + kHasBody).c_str()),
+          selector(s) {}
+    int root() { return (int)css->getComputedStyle(doc->documentElement())->color.r; }
+    void check(const std::string& change) {
+        const int before = root();
+        const std::string targeted = pass();
+        const bool full = css->lastPassFull();
+        const std::string why = css->lastPassReason();
+        ASSERT_EQ(targeted, reference()) << selector << " after " << change;
+        EXPECT_TRUE(!full || root() != before) << selector << " after " << change << ": " << why;
+    }
+    DOMElement* get(const std::string& id) { return doc->getElementById(id); }
+};
+
+const char* kHasSelectors[] = {
+    ":has(> .x)", "*:has(.x)", "p:not(:has(.x))", ":not(:has(.x))", ":is(.card, #v):has(.x)", ":is(div, p) > :has(.x)",
+    ":has(:checked)", ".card:has(> :not(.a))", ":has(> :not(.a))", ":has(+ .x)", ":has(~ .x)", ".card:has(.x) + div",
+    ".card:not(:has(.x)) ~ p", ":has(> .a + .x)", ":has(.a ~ .x)", ":has(> .x:last-child)", ":has(> b:empty)",
+    "section:has(:is(.card .x))", ":has(:is(#v .x))", "#v:has([data-k]) i", ":is(:has(> .x)) span", ":has(+ p:nth-child(2))",
+    ".card:has(.a .x)", ":has(> :lang(fr))", "div:has(:hover)",
+};
+
+}  // namespace
+
+// :has() without a name on it or in it: only what may match otherwise restyles
+TEST(Restyle, HasWithoutAKeyIsTargeted) {
+    for (const char* selector : kHasSelectors) {
+        HasPage page(selector);
+        page.get("w")->setAttribute("class", "card other");
+        page.check("a class nothing names");
+        page.get("a")->setAttribute("class", "a");
+        page.check("class a");
+        page.get("b")->setAttribute("class", "x");
+        page.check("class x");
+        page.get("deep")->setAttribute("class", "x");
+        page.check("a second x inside");
+        page.get("b")->removeAttribute("class");
+        page.check("x removed");
+        auto made = page.doc->createElement("p");
+        made->setAttribute("id", "n");
+        page.get("w")->insertBefore(std::move(made), page.get("b"));
+        page.check("a plain element inserted");
+        page.get("i")->setAttribute("class", "x");
+        page.check("x elsewhere");
+        page.get("v")->removeChild(page.get("s"));
+        page.check("its parent removed");
+        page.get("w")->removeChild(page.get("n"));
+        page.check("the plain element removed");
+        page.get("b")->setTextContent("");
+        page.check("the text replaced");
+        page.get("e")->setTextContent("now");
+        page.check("text added");
+        page.get("v")->setAttribute("lang", "fr");
+        page.check("a language");
+        page.get("v")->setAttribute("data-k", "");
+        page.get("e")->setAttribute("data-k", "");
+        page.check("an attribute");
+    }
+}
+
+// The same change with nothing to flip drops nothing
+TEST(Restyle, HasThatStaysAsItWasDropsNothing) {
+    HasPage page(":has(.x)");
+    page.get("deep")->setAttribute("class", "x");
+    page.check("the first x");
+    page.get("a")->setAttribute("class", "x");
+    page.check("the second");
+    page.get("c")->setAttribute("class", "x");
+    page.pass();
+    EXPECT_FALSE(page.css->lastPassFull());
+    EXPECT_EQ(page.css->lastPassDropped(), 0u);
+    // Ordinary elements that come and go match no :checked
+    HasPage checked(":has(:checked)");
+    auto made = checked.doc->createElement("p");
+    made->setAttribute("id", "n");
+    checked.get("w")->appendChild(std::move(made));
+    checked.pass();
+    EXPECT_FALSE(checked.css->lastPassFull());
+    checked.get("w")->removeChild(checked.get("n"));
+    checked.pass();
+    EXPECT_FALSE(checked.css->lastPassFull());
+    EXPECT_EQ(checked.css->lastPassDropped(), 0u);
+}
+
+TEST(Restyle, HasFollowsStates) {
+    struct Reset {
+        Reset() { interactionState() = {}; }
+        ~Reset() { interactionState() = {}; }
+    } reset;
+    for (const char* selector : {":has(:checked)", "section:has(> :checked) i", ":not(:has(:hover))", ":has(> :hover)",
+                                 "#v:has(input:checked) + p"}) {
+        HasPage page(selector);
+        for (bool on : {true, false, true}) {
+            page.get("cb")->setDirtyChecked(on);
+            noteStateChange(page.get("cb"), "checked");
+            page.check(on ? "checked" : "unchecked");
+        }
+        for (const char* id : {"i", "deep", "last"}) {
+            DOMElement* from = interactionState().hovered;
+            interactionState().hovered = page.get(id);
+            noteInteractionChange(page.doc.get(), from, page.get(id), "hover");
+            page.check(std::string("hovering ") + id);
+        }
+        interactionState() = {};
+    }
+}
+
+// A change that reaches down from the anchor itself: the rule's subject is
+// next to it, not in it
+TEST(Restyle, HasReachesTheSiblingsOfTheChangedElement) {
+    HasPage language("#v:has(:lang(fr)) + p");
+    language.get("v")->setAttribute("lang", "fr");
+    language.check("a language");
+    EXPECT_EQ(language.red("last"), 50);
+    language.get("v")->removeAttribute("lang");
+    language.check("no language");
+    EXPECT_NE(language.red("last"), 50);
+    // A required checkbox is :invalid until it is checked
+    HasPage invalid("#v:has(:invalid) + p");
+    invalid.get("cb")->setAttribute("required", "");
+    invalid.check("required");
+    EXPECT_EQ(invalid.red("last"), 50);
+    invalid.get("cb")->setDirtyChecked(true);
+    noteStateChange(invalid.get("cb"), "checked");
+    invalid.check("checked");
+    EXPECT_NE(invalid.red("last"), 50);
+}
+
+// Choosing an option unchecks another one, and makes its select and the form
+// and fieldset around it valid
+TEST(Restyle, OptionsAndValidityReachTheirSelectAndForm) {
+    const char* selectors[] = {":has(> option:checked)", "option:checked", "form:invalid #out", "fieldset:valid ~ p",
+                               "select:invalid + label", "select:valid ~ label", ":has(select:invalid)"};
+    for (const char* selector : selectors) {
+        RestylePage page((std::string("<!DOCTYPE html><html><head><style>") + selector + R"( { color: rgb(50, 0, 0) }</style></head><body>
+<form id="f"><fieldset id="g"><select id="s" required><optgroup id="o1"><option id="none" value="">-</option></optgroup>
+<optgroup id="o2"><option id="one" value="1">1</option></optgroup></select><label id="l">l</label>
+<input id="cb" type="checkbox"></fieldset><p id="out">out</p></form></body></html>)").c_str());
+        auto check = [&](const char* change) {
+            const std::string targeted = page.pass();
+            EXPECT_EQ(targeted, page.reference()) << selector << " after " << change;
+        };
+        auto get = [&](const char* id) { return page.doc->getElementById(id); };
+        get("one")->setAttribute("selected", "");
+        check("the attribute");
+        get("one")->removeAttribute("selected");
+        check("no attribute");
+        auto made = page.doc->createElement("option");
+        made->setAttribute("value", "2");
+        made->setAttribute("id", "two");
+        get("o1")->insertBefore(std::move(made), get("none"));
+        check("a first option");
+        get("o1")->removeChild(get("two"));
+        check("without it");
+        setSelectedIndex(get("s"), 1);
+        noteSubtreeStyleChange(get("s"));
+        check("a choice");
+        get("cb")->setAttribute("required", "");
+        check("a required box");
+        get("cb")->setDirtyChecked(true);
+        noteStateChange(get("cb"), "checked");
+        check("a checked box");
+    }
+}
+
+// Several changes in one pass: also to elements that then move or go
+TEST(Restyle, RandomChangesUnderHasMatchAFullRestyle) {
+    const char* ids[] = {"w", "a", "b", "c", "deep", "v", "s", "i", "e", "last"};
+    const char* classes[] = {"x", "a", "card", "a x", ""};
+    unsigned seed = 4321;
+    auto next = [&](unsigned n) { seed = seed * 1103515245u + 12345u; return (seed >> 16) % n; };
+    for (const char* selector : kHasSelectors) {
+        HasPage page(selector);
+        int created = 0;
+        for (int step = 0; step < 60; step++) {
+            for (unsigned changes = 1 + next(4); changes > 0; changes--) {
+                DOMElement* e = page.get(ids[next(10)]);
+                DOMElement* to = page.get(ids[next(10)]);
+                if (!e || !to) continue;
+                switch (next(5)) {
+                    case 0: case 1: e->setAttribute("class", classes[next(5)]); break;
+                    case 2: {
+                        auto child = page.doc->createElement(next(2) ? "b" : "p");
+                        child->setAttribute("class", classes[next(5)]);
+                        child->setAttribute("id", "n" + std::to_string(created++));
+                        e->insertBefore(std::move(child), e->firstChild());
+                        break;
+                    }
+                    case 3:
+                        if (created > 0)
+                            if (DOMElement* n = page.get("n" + std::to_string(next(created))); n && !n->contains(to))
+                                to->appendChild(n->parentNode()->removeChild(n));
+                        break;
+                    case 4:
+                        if (!e->contains(to)) to->appendChild(e->parentNode()->removeChild(e));
+                        break;
+                }
+            }
+            page.check("step " + std::to_string(step));
+            if (HasFatalFailure()) return;
+        }
+    }
+}
+
+// Changes made by the engine itself say which element they are about
+TEST(Restyle, AnimationsShadowRootsAndContainersAreDescribed) {
+    RestylePage page("<body><style>.box { container-type: inline-size } p { color: rgb(1, 0, 0) }"
+                     "@container (min-width: 400px) { p { color: rgb(2, 0, 0) } }</style>"
+                     "<div id=k class=box><p id=in>x</p></div><p id=out>y</p><div id=h><i>z</i></div></body>");
+    page.doc->getElementById("out")->setAnimationStyle("color: rgb(11, 0, 0)");
+    page.pass();
+    EXPECT_FALSE(page.css->lastPassFull());
+    EXPECT_EQ(page.css->lastPassDropped(), 1u);
+    EXPECT_EQ(page.red("out"), 11);
+    page.doc->getElementById("h")->attachShadow(true);
+    page.pass();
+    EXPECT_FALSE(page.css->lastPassFull());
+    EXPECT_EQ(page.css->lastPassDropped(), 2u);
+    clearContainers();
+    for (double width : {500.0, 300.0}) {
+        beginContainerReport();
+        reportContainer(page.doc->getElementById("k"), "inline-size", "", width, 50);
+        EXPECT_TRUE(endContainerReport());
+        page.pass();
+        EXPECT_FALSE(page.css->lastPassFull());
+        EXPECT_EQ(page.css->lastPassDropped(), 2u);
+        EXPECT_EQ(page.red("in"), width > 400 ? 2 : 1);
+    }
+    // Reports in a row stop restyling; the next one that does makes up for it
+    for (double width : {500.0, 300.0, 500.0}) {
+        beginContainerReport();
+        reportContainer(page.doc->getElementById("k"), "inline-size", "", width, 50);
+        endContainerReport();
+        page.pass();
+    }
+    for (double other : {0.0, 10.0}) {
+        beginContainerReport();
+        reportContainer(page.doc->getElementById("k"), "inline-size", "", 500, 50);
+        if (other > 0) reportContainer(page.doc->getElementById("h"), "inline-size", "", other, 50);
+        endContainerReport();
+        page.pass();
+    }
+    EXPECT_EQ(page.red("in"), 2);
+    EXPECT_EQ(page.snapshot(), page.reference());
+    clearContainers();
 }
 
 // ---------------------------------------------------------------------------

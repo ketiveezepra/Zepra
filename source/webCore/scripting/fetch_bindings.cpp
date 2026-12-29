@@ -872,9 +872,9 @@ int ScriptContext::pendingFetchCount() const {
     return fetchInbox_->inFlight + (int)fetchInbox_->done.size();
 }
 
-void ScriptContext::processNetworkResponses() {
-    if (scriptsHeld()) return;
-    if (!fetchInbox_ || !vm_) return;
+bool ScriptContext::processNetworkResponses(TaskTurn& turn) {
+    if (scriptsHeld()) return true;
+    if (!fetchInbox_ || !vm_) return true;
     // One at a time: the script one runs may wait for another (waitForFetch)
     size_t count = 0;
     {
@@ -882,13 +882,15 @@ void ScriptContext::processNetworkResponses() {
         count = fetchInbox_->done.size();
     }
     for (; count > 0; count--) {
+        if (turn.over()) return false;
         FetchInbox::Done d;
         {
             std::lock_guard<std::mutex> lock(fetchInbox_->mutex);
-            if (fetchInbox_->done.empty()) return;
+            if (fetchInbox_->done.empty()) return true;
             d = std::move(fetchInbox_->done.front());
             fetchInbox_->done.erase(fetchInbox_->done.begin());
         }
+        turn.ran = true;
         if (d.page) {
             auto it = pageFetches_.find(d.id);
             if (it == pageFetches_.end()) continue;
@@ -900,7 +902,9 @@ void ScriptContext::processNetworkResponses() {
         } else {
             settleFetch(d.id, d.response);
         }
+        if (discarded_) return true;
     }
+    return true;
 }
 
 // ============================================================================

@@ -7,6 +7,7 @@
 
 #include "css/media_query.hpp"
 #include "browser/dom.hpp"
+#include "browser/style_change_log.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -960,6 +961,7 @@ struct ContainerInfo {
 std::unordered_map<const DOMElement*, ContainerInfo> s_containers, s_reporting;
 bool s_containerQueriesUsed = false;
 int s_containerChanges = 0;  // reports in a row that changed the sizes
+bool s_containersSkipped = false;  // some of them restyled nothing
 
 /// Replaces a whole word (letters, digits, '-') in `text`
 std::string replaceWord(const std::string& text, const std::string& word, const std::string& with) {
@@ -1090,10 +1092,30 @@ bool endContainerReport() {
     // after a few restyles in a row keep what the last one gave
     if (++s_containerChanges > 4) {
         s_containers.swap(s_reporting);
+        s_containersSkipped = true;
         return false;
     }
     s_containers.swap(s_reporting);
-    noteDomMutation();
+    // After a skipped report the styles may be of older sizes than those compared
+    if (s_containers.empty() || std::exchange(s_containersSkipped, false)) {
+        noteDomMutation();
+        return true;
+    }
+    // What is inside the containers that changed, came or went restyles
+    const DOMElement* any = s_containers.begin()->first;
+    auto changed = [any](const DOMElement* container) {
+        // (one that went may be destroyed: only its address is recorded)
+        StyleChange c;
+        c.kind = StyleChange::Kind::Subtree;
+        c.node = const_cast<DOMElement*>(container);
+        noteStyleChange(any, std::move(c));
+    };
+    for (const auto& [element, info] : s_containers) {
+        auto before = s_reporting.find(element);
+        if (before == s_reporting.end() || !(before->second == info)) changed(element);
+    }
+    for (const auto& [element, info] : s_reporting)
+        if (!s_containers.count(element)) changed(element);
     return true;
 }
 
@@ -1101,12 +1123,14 @@ void clearContainers() {
     s_containers.clear();
     s_reporting.clear();
     s_containerChanges = 0;
+    s_containersSkipped = false;
 }
 
 struct PageMediaState::State {
     MediaEnvironment env;
     std::unordered_map<const DOMElement*, ContainerInfo> containers, reporting;
     int containerChanges = 0;
+    bool containersSkipped = false;
 };
 
 PageMediaState::PageMediaState() : state_(std::make_unique<State>()) { state_->env = s_env; }
@@ -1117,6 +1141,7 @@ void PageMediaState::swap() {
     state_->containers.swap(s_containers);
     state_->reporting.swap(s_reporting);
     std::swap(state_->containerChanges, s_containerChanges);
+    std::swap(state_->containersSkipped, s_containersSkipped);
 }
 
 MediaQueryList::~MediaQueryList() = default;

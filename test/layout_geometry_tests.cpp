@@ -982,6 +982,31 @@ TEST(ComputedStyleUsedSize, WidthAndHeightComeFromTheBox) {
     EXPECT_EQ(size("hidden"), "50% auto");
 }
 
+// Only a value that can be a used one takes a layout of the page
+TEST(ComputedStyleUsedSize, OtherValuesNeedNoLayout) {
+    Page page;
+    CSSEngine css;
+    css.initialize(page.doc.get());
+    css.addStyleSheet(ZepraUAStylesheet::getStylesheet(), StyleOrigin::UserAgent);
+    css.addStyleSheet("#box { color: red; margin: 10%; transform: scale(2) } #frame { transform: translate(50%) }",
+                      StyleOrigin::Author);
+    css.computeStyles();
+    page.script->setComputedStyleSource([&](DOMElement* element) { return css.getComputedStyle(element); });
+    auto queries = [&](const std::string& id, const std::string& property) {
+        const int before = page.geometry.queries;
+        page.eval("getComputedStyle(document.getElementById('" + id + "')).getPropertyValue('" + property + "')");
+        return page.geometry.queries - before;
+    };
+    for (const char* property : {"display", "color", "visibility", "opacity", "font-size", "line-height", "position",
+                                 "overflow", "z-index", "min-width", "border-top-width", "transform", "--x", "font"})
+        EXPECT_EQ(queries("box", property), 0) << property;
+    for (const char* property : {"width", "height", "margin-top", "margin", "margin-inline-start", "padding-left",
+                                 "inline-size", "transform-origin"})
+        EXPECT_GT(queries("box", property), 0) << property;
+    EXPECT_GT(queries("frame", "transform"), 0) << "its percentages are of the box";
+    EXPECT_EQ(page.eval("getComputedStyle(document.getElementById('box')).display"), "block");
+}
+
 // The tracks of a grid container are the laid-out ones (CSS Grid 1 §7.2.5)
 TEST(ComputedStyleUsedSize, GridTracks) {
     Page page;

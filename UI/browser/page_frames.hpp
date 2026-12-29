@@ -2047,6 +2047,9 @@ static bool innerFrameWaits(const FramePage& frame, double now) {
     });
 }
 
+/// When the script tasks of the frames, all together, have had their time
+static std::chrono::steady_clock::time_point g_framesTurnEnd;
+
 /// Timers, events and animations of one frame, then of those in it. One that
 /// is not painted (hidden, scrolled away) goes without animation frames; its
 /// timers run as they come due, in a hidden window once a second.
@@ -2057,13 +2060,17 @@ static void stepFrame(FramePage& frame, double now) {
     if (!due && !g_lookForResults && !g_pageLoads.count(frame.id) && !innerFrameWaits(frame, now)) return;
     PageScope page(frame.id);
     if (!page) return;
-    if (std::exchange(frame.woken, false)) frame.recheckDelay = 0;
-    const bool timers = due || windowVisible;
+    const bool woken = std::exchange(frame.woken, false);
+    if (woken) frame.recheckDelay = 0;
+    // (a frame that only goes on with its tasks in a hidden window leaves the timers for their time)
+    const bool timers = shown || windowVisible || frame.loading || woken || now >= frame.timersAt;
     pumpPageLoad();
     if (g_scriptContext) {
         g_scriptContext->setVisible(windowVisible);
-        g_scriptContext->backgroundTick(timers);
-        if (!timers) g_scriptContext->runReadyScripts();
+        {
+            ScriptTurn turn(g_framesTurnEnd);
+            g_scriptContext->backgroundTick(timers, turn.deadline);
+        }
         if (timers) frame.timersAt = now + (windowVisible ? kTimersMs : kHiddenWindowTimersMs);
         if (shown && !frame.dead) {
             if (frame.scrollY != frame.reportedScrollY) {
@@ -2086,7 +2093,10 @@ static void stepFrame(FramePage& frame, double now) {
     }
     if (frame.dead) return;
     if (g_layoutRoot && g_document) settleFrame();
-    if (!shown && g_scriptContext && g_scriptContext->wantsFrame()) {
+    if (!shown && g_scriptContext && g_scriptContext->tasksWait()) {
+        frame.recheckDelay = 0;   // out of time, with tasks to run: at the next frame
+        frame.recheckAt = now;
+    } else if (!shown && g_scriptContext && g_scriptContext->wantsFrame()) {
         frame.recheckDelay = std::clamp(frame.recheckDelay * 2, windowVisible ? kTimersMs : kHiddenWindowTimersMs, 1000.0);
         frame.recheckAt = now + frame.recheckDelay;
     } else {
@@ -2159,6 +2169,7 @@ static void stepFrames(bool imagesCame) {
     runFollowedLinks();
     takeFrameLoads();
     if (imagesCame) for (auto& [id, frame] : g_frames) frame->slot.layoutPending = true;
+    g_framesTurnEnd = ScriptTurn::endFromNow();
     if (g_document) stepChildFrames(steadyMs());
     if (tabHasFrames(g_activeTabId) && g_layoutRoot) {
         layoutPageIfNeeded();

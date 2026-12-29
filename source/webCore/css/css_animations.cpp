@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include <unordered_map>
 
 namespace Zepra::WebCore {
 
@@ -601,6 +602,91 @@ bool transitionable(const std::string& name, const std::string& a, const std::st
     return !shapeOf(a).numbers.empty() && !shapeOf(b).numbers.empty();
 }
 
+// The properties whose values are lengths of the style
+const std::unordered_map<std::string, CSSLength CSSComputedStyle::*>& lengthMembers() {
+    using S = CSSComputedStyle;
+    static const std::unordered_map<std::string, CSSLength S::*> map = {
+        {"width", &S::width}, {"height", &S::height},
+        {"min-width", &S::minWidth}, {"min-height", &S::minHeight},
+        {"max-width", &S::maxWidth}, {"max-height", &S::maxHeight},
+        {"margin-top", &S::marginTop}, {"margin-right", &S::marginRight},
+        {"margin-bottom", &S::marginBottom}, {"margin-left", &S::marginLeft},
+        {"padding-top", &S::paddingTop}, {"padding-right", &S::paddingRight},
+        {"padding-bottom", &S::paddingBottom}, {"padding-left", &S::paddingLeft},
+        {"top", &S::top}, {"right", &S::right}, {"bottom", &S::bottom}, {"left", &S::left},
+        {"row-gap", &S::rowGap}, {"column-gap", &S::columnGap}, {"flex-basis", &S::flexBasis},
+    };
+    return map;
+}
+
+// Whether valuesOf() may resolve a viewport unit: the values are then those
+// of the viewport at the time. (Any v in a text counts, as in 10vw.)
+bool followsViewport(const CSSComputedStyle& s) {
+    for (const auto& [name, member] : lengthMembers()) {
+        const CSSLength::Unit unit = (s.*member).unit;
+        if (unit == CSSLength::Unit::Vw || unit == CSSLength::Unit::Vh || unit == CSSLength::Unit::Vmin ||
+            unit == CSSLength::Unit::Vmax) return true;
+    }
+    for (const std::string* text : {&s.boxShadow, &s.filter, &s.backdropFilter, &s.backgroundPosition, &s.maskPosition,
+                                    &s.perspective}) {
+        if (text->find_first_of("vV") != std::string::npos) return true;
+    }
+    return false;
+}
+
+// Whether two styles are sure to have the same value of a property, without
+// writing it out; false for the properties not looked at. Not for styles
+// that follow the viewport.
+bool sameValue(const std::string& name, const CSSComputedStyle& a, const CSSComputedStyle& b) {
+    const auto same = [](const CSSColor& x, const CSSColor& y) { return x.toRGBA() == y.toRGBA(); };
+    if (name == "opacity") return a.opacity == b.opacity;
+    if (name == "transform") return a.transform == b.transform;
+    if (name == "visibility") return a.visibility == b.visibility;
+    if (name == "color") return same(a.color, b.color);
+    if (name == "background-color") return same(a.backgroundColor, b.backgroundColor);
+    if (name == "border-top-color") return same(a.borderTopColor, b.borderTopColor);
+    if (name == "border-right-color") return same(a.borderRightColor, b.borderRightColor);
+    if (name == "border-bottom-color") return same(a.borderBottomColor, b.borderBottomColor);
+    if (name == "border-left-color") return same(a.borderLeftColor, b.borderLeftColor);
+    // The others may be of the font size (em) or the colour (currentcolor)
+    if (a.fontSize != b.fontSize) return false;
+    if (auto it = lengthMembers().find(name); it != lengthMembers().end()) {
+        const CSSLength &x = a.*(it->second), &y = b.*(it->second);
+        return x.value == y.value && x.unit == y.unit && x.pxOffset == y.pxOffset && x.math == y.math;
+    }
+    if (!same(a.color, b.color)) return false;
+    if (name == "box-shadow") return a.boxShadow == b.boxShadow;
+    if (name == "filter") return a.filter == b.filter;
+    if (name == "backdrop-filter") return a.backdropFilter == b.backdropFilter;
+    if (name == "fill") return a.fill == b.fill;
+    return false;
+}
+
+// What transition-property names, by the index of the entry: the last one
+// that names a property counts (CSS Transitions 1 §2.1)
+struct TransitionedProperties {
+    std::map<std::string, size_t> named;
+    size_t count = 0;   // entries of the list
+    int all = -1;       // the last `all`
+
+    explicit TransitionedProperties(const CSSComputedStyle& style) {
+        if (style.transitionProperty.empty() || lower(trim(style.transitionProperty)) == "none") return;
+        const std::vector<std::string> list = commaList(style.transitionProperty);
+        count = list.size();
+        for (size_t i = 0; i < count; i++) {
+            const std::string p = standardPropertyName(lower(list[i]));
+            if (p == "all") all = (int)i;
+            else if (longhandsOf(p).empty()) named[p] = i;
+            else for (const std::string& l : longhandsOf(p)) named[l] = i;
+        }
+    }
+    /// -1: not transitioned
+    int indexOf(const std::string& name) const {
+        auto it = named.find(name);
+        return it == named.end() ? all : std::max(all, (int)it->second);
+    }
+};
+
 }  // namespace
 
 void CSSAnimationController::clear() {
@@ -649,8 +735,8 @@ static std::string computedShadow(const std::string& value, const std::map<std::
 }
 
 std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesFor(
-    const std::string& name, const std::map<std::string, std::string>& base, const CustomPropertyMap* variables,
-    StyleResolver& resolver) const {
+    const std::string& name, const std::function<const std::map<std::string, std::string>&()>& base,
+    const CustomPropertyMap* variables, StyleResolver& resolver) const {
     std::vector<Keyframe> frames;
     const CSSKeyframesRule* rule = resolver.keyframesRule(name);
     CSSRuleList* list = rule ? rule->cssRules() : nullptr;
@@ -684,7 +770,7 @@ std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesF
                 // Shadows interpolate as computed: colours (currentcolor is
                 // the element's) and lengths (em) resolved
                 if (prop == "box-shadow") {
-                    const std::string resolved = computedShadow(value, base);
+                    const std::string resolved = computedShadow(value, base());
                     if (!resolved.empty()) value = resolved;
                 }
                 it->values[prop] = value;
@@ -700,27 +786,37 @@ std::vector<CSSAnimationController::Keyframe> CSSAnimationController::keyframesF
         if (it == frames.end()) it = frames.insert(edge == 0 ? frames.begin() : frames.end(), Keyframe{edge, {}, ""});
         for (const std::string& prop : properties) {
             if (it->values.count(prop)) continue;
-            auto b = base.find(prop);
-            it->values[prop] = b != base.end() ? b->second : "";
+            auto b = base().find(prop);
+            it->values[prop] = b != base().end() ? b->second : "";
         }
     }
     return frames;
 }
 
-void CSSAnimationController::updateElement(DOMElement* element, const CSSComputedStyle& style,
+void CSSAnimationController::updateElement(DOMElement* element, const std::shared_ptr<const CSSComputedStyle>& shared,
                                            const CSSComputedStyle* parentStyle, StyleResolver& resolver,
                                            double nowMs) {
+    const CSSComputedStyle& style = *shared;
     bool animates = !style.animationName.empty() && lower(trim(style.animationName)) != "none";
     bool transitions = !style.transitionProperty.empty() && lower(trim(style.transitionProperty)) != "none";
     auto found = states_.find(element);
     if (!animates && !transitions && found == states_.end()) return;
-    ElementState& state = states_[element];
+    ElementState& state = found != states_.end() ? found->second : states_[element];
     state.seen = true;
+    const bool animated = !element->cssAnimationStyle().empty();
+    // The style is the one of the last update: no value changed and the same
+    // properties are transitioned. (Keyframes can change without the style.)
+    if (state.style == shared && !animates && state.animations.empty() && !animated) return;
 
-    // The values the element has without its animations and transitions
-    CSSComputedStyle baseStyle = element->cssAnimationStyle().empty() ? style
-                                                                     : resolver.computeBaseStyle(element, parentStyle);
-    std::map<std::string, std::string> base = valuesOf(baseStyle);
+    // The values the element has without its animations and transitions,
+    // written out only when something needs them
+    const std::shared_ptr<const CSSComputedStyle> baseStyle =
+        animated ? std::make_shared<const CSSComputedStyle>(resolver.computeBaseStyle(element, parentStyle)) : shared;
+    std::map<std::string, std::string> values;
+    const auto base = [&]() -> const std::map<std::string, std::string>& {
+        if (values.empty()) values = valuesOf(*baseStyle);
+        return values;
+    };
 
     // --- Animations: one per animation-name entry; one with the same name
     // at the same place keeps running, with its new timing
@@ -760,7 +856,7 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
                 if (!paused && a.paused) a.startMs += nowMs - a.pausedAtMs;  // resumes where it stopped
                 a.paused = a.stylePaused = paused;
             }
-            a.keyframes = keyframesFor(name, base, baseStyle.customProperties.get(), resolver);
+            a.keyframes = keyframesFor(name, base, baseStyle->customProperties.get(), resolver);
             next.push_back(std::move(a));
         }
         // An animation that is no longer named, before its end: animationcancel
@@ -779,26 +875,21 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
 
     // --- Transitions: a transitioned property whose value changed since
     // the last style change starts from where it is now (CSS Transitions 1 §3)
-    std::set<std::string> watched;
-    std::map<std::string, size_t> indexOf;
-    auto properties = transitions ? commaList(style.transitionProperty) : std::vector<std::string>{};
+    const TransitionedProperties properties(style);
     auto tDurations = commaList(style.transitionDuration), tDelays = commaList(style.transitionDelay);
     auto tEasings = commaList(style.transitionTimingFunction);
-    for (size_t i = 0; i < properties.size(); i++) {
-        std::string p = standardPropertyName(lower(properties[i]));
-        if (p == "all") {
-            for (const auto& [name, value] : base) {
-                watched.insert(name);
-                indexOf[name] = i;
-            }
-        } else if (!longhandsOf(p).empty()) {
-            for (const std::string& l : longhandsOf(p)) {
-                watched.insert(l);
-                indexOf[l] = i;
-            }
-        } else {
-            watched.insert(p);
-            indexOf[p] = i;
+    const auto durationOf = [&](size_t i) { return std::max(0.0, cssTimeMs(at(tDurations, i, "0s"))); };
+    const auto delayOf = [&](size_t i) { return cssTimeMs(at(tDelays, i, "0s")); };
+    const bool viewport = properties.count > 0 && followsViewport(*baseStyle);
+    // Whether a transition may start or be interrupted
+    bool compare = properties.count > 0 && state.baseStyle;
+    if (compare && state.transitions.empty()) {
+        compare = false;
+        for (size_t i = 0; i < properties.count && !compare; i++) compare = durationOf(i) + delayOf(i) > 0;
+        if (compare && properties.all < 0 && !viewport) {
+            compare = std::any_of(properties.named.begin(), properties.named.end(), [&](const auto& entry) {
+                return !sameValue(entry.first, *state.baseStyle, *baseStyle);
+            });
         }
     }
     // Transitions of properties no longer transitioned are cancelled (§3):
@@ -807,48 +898,58 @@ void CSSAnimationController::updateElement(DOMElement* element, const CSSCompute
         events_.push_back({element, "transitioncancel", t.property,
                            std::max(0.0, std::min(t.currentMs(nowMs) - t.delayMs, t.durationMs)) / 1000.0});
     };
+    const auto dropped = [&](const Transition& t) {
+        if (properties.named.count(t.property)) return false;
+        return properties.all < 0 || !base().count(t.property);
+    };
     for (const Transition& t : state.transitions) {
-        if (!watched.count(t.property)) cancelled(t);
+        if (dropped(t)) cancelled(t);
     }
-    state.transitions.erase(std::remove_if(state.transitions.begin(), state.transitions.end(),
-                                           [&](const Transition& t) { return !watched.count(t.property); }),
-                            state.transitions.end());
-    std::map<std::string, std::string> nextBase;
-    for (const std::string& name : watched) {
-        auto now = base.find(name);
-        if (now == base.end()) continue;
-        nextBase[name] = now->second;
-        auto before = state.baseValues.find(name);
-        if (before == state.baseValues.end() || before->second == now->second) continue;
-        size_t i = indexOf[name];
-        double duration = std::max(0.0, cssTimeMs(at(tDurations, i, "0s")));
-        double delay = cssTimeMs(at(tDelays, i, "0s"));
-        auto running = std::find_if(state.transitions.begin(), state.transitions.end(),
-                                    [&](const Transition& t) { return t.property == name; });
-        std::string from = before->second;
-        if (running != state.transitions.end()) {
-            if (running->to == now->second) continue;
-            // From the running transition's current value
-            auto applied = state.applied.find(name);
-            if (applied != state.applied.end()) from = applied->second;
-            // The one it interrupts is cancelled
-            cancelled(*running);
-            state.transitions.erase(running);
+    std::erase_if(state.transitions, dropped);
+    if (compare) {
+        // (only what was transitioned at the last update has an old value)
+        const TransitionedProperties earlier(*state.style);
+        if (state.baseValues.empty()) state.baseValues = valuesOf(*state.baseStyle);
+        for (const auto& [name, value] : base()) {
+            const int i = properties.indexOf(name);
+            if (i < 0 || earlier.indexOf(name) < 0) continue;
+            auto before = state.baseValues.find(name);
+            if (before == state.baseValues.end() || before->second == value) continue;
+            double duration = durationOf(i);
+            double delay = delayOf(i);
+            auto running = std::find_if(state.transitions.begin(), state.transitions.end(),
+                                        [&, &name = name](const Transition& t) { return t.property == name; });
+            std::string from = before->second;
+            if (running != state.transitions.end()) {
+                if (running->to == value) continue;
+                // From the running transition's current value
+                auto applied = state.applied.find(name);
+                if (applied != state.applied.end()) from = applied->second;
+                // The one it interrupts is cancelled
+                cancelled(*running);
+                state.transitions.erase(running);
+            }
+            if (duration + delay <= 0 || !transitionable(name, from, value)) continue;
+            Transition t;
+            t.id = ++lastId_;
+            t.property = name;
+            t.from = from;
+            t.to = value;
+            t.easing = at(tEasings, i, "ease");
+            t.startMs = nowMs;
+            t.durationMs = duration;
+            t.delayMs = delay;
+            state.transitions.push_back(t);
+            events_.push_back({element, "transitionrun", name, 0});
         }
-        if (duration + delay <= 0 || !transitionable(name, from, now->second)) continue;
-        Transition t;
-        t.id = ++lastId_;
-        t.property = name;
-        t.from = from;
-        t.to = now->second;
-        t.easing = at(tEasings, i, "ease");
-        t.startMs = nowMs;
-        t.durationMs = duration;
-        t.delayMs = delay;
-        state.transitions.push_back(t);
-        events_.push_back({element, "transitionrun", name, 0});
     }
-    state.baseValues = std::move(nextBase);
+    // Values once written out are kept for the next change; those of this
+    // viewport cannot be written out later
+    if (viewport) base();
+    if (properties.count == 0) values.clear();
+    state.baseValues = std::move(values);
+    state.style = shared;
+    state.baseStyle = baseStyle;
 }
 
 bool CSSAnimationController::update(DOMDocument* document, StyleResolver& resolver, double nowMs) {
@@ -870,9 +971,10 @@ bool CSSAnimationController::update(DOMDocument* document, StyleResolver& resolv
         const CSSComputedStyle* style = item.parentStyle;
         if (item.node->nodeType() == NodeType::Element) {
             auto* element = static_cast<DOMElement*>(item.node);
-            style = resolver.getComputedStyle(element);
+            const auto& shared = resolver.getSharedComputedStyle(element);
+            style = shared.get();
             if (!style || style->display == DisplayValue::None) continue;
-            updateElement(element, *style, item.parentStyle, resolver, nowMs);
+            updateElement(element, shared, item.parentStyle, resolver, nowMs);
             // (updateElement may compute other styles: the pointer stays
             // valid, cached styles are not dropped while computing)
             if (DOMShadowRoot* root = element->shadowRoot()) stack.push_back({root, style});
@@ -903,11 +1005,11 @@ bool CSSAnimationController::updateElements(DOMDocument* document, const std::ve
     if (!document || document != document_) return active();
     for (DOMElement* element : elements) {
         if (!element || !connectedTo(element, document)) continue;
-        const CSSComputedStyle* style = resolver.getComputedStyle(element);
+        const auto& style = resolver.getSharedComputedStyle(element);
         if (!style || style->display == DisplayValue::None) continue;
         const DOMElement* parent = parentElementOf(element);
         const CSSComputedStyle* parentStyle = parent ? resolver.getComputedStyle(const_cast<DOMElement*>(parent)) : nullptr;
-        updateElement(element, *style, parentStyle, resolver, nowMs);
+        updateElement(element, style, parentStyle, resolver, nowMs);
     }
     return active();
 }

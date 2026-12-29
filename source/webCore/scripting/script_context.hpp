@@ -241,6 +241,15 @@ using WindowControlHandler = std::function<bool(int handle, WindowControl contro
 /// activated (sticky=true): navigator.userActivation
 using ActivationQuery = std::function<bool(bool sticky)>;
 
+using TaskDeadline = std::chrono::steady_clock::time_point;
+
+/// The time a page's tasks may take together before the window paints again
+struct TaskTurn {
+    TaskDeadline deadline = TaskDeadline::max();
+    bool ran = false;   // a task ran: there is always time for the first
+    bool over() const { return ran && std::chrono::steady_clock::now() >= deadline; }
+};
+
 class ScriptContext {
 public:
     ScriptContext();
@@ -360,7 +369,10 @@ public:
     /// Runs the async and script-inserted scripts whose source arrived, each
     /// as a task (processTimers() calls this). Fires the window's load event
     /// once the last script it was waiting for ran.
-    void runReadyScripts();
+    void runReadyScripts(TaskDeadline deadline = TaskDeadline::max()) {
+        TaskTurn turn{deadline, true};
+        if (!runReadyScripts(turn)) tasksWait_ = true;
+    }
     /// Scripts prepared but not run yet (defer, async, script-inserted)
     size_t pendingScriptCount() const;
     /// Fires a simple event (no bubbling, not cancelable) at an element, as
@@ -385,11 +397,17 @@ public:
     int setInterval(std::function<void()> callback, int interval);
     void clearTimeout(int id);
     void clearInterval(int id);
-    void processTimers();
+    /// Runs the tasks that wait (HTML 8.1.7 "event loops"): network results,
+    /// scripts that arrived, due timers, posted messages, media events. At
+    /// `deadline` it stops between two tasks, after one at least, so that the
+    /// window can paint and take input; wantsFrame() is then true and the
+    /// next call goes on. Each kind of task keeps its order, and the kinds
+    /// take turns.
+    void processTimers(TaskDeadline deadline = TaskDeadline::max());
     /// A background tab's turn (its page is put in front for the call):
     /// network results, posted tasks and media events, and the timers too
     /// when `runTimers` (the browser lets them run once a second)
-    void backgroundTick(bool runTimers);
+    void backgroundTick(bool runTimers, TaskDeadline deadline = TaskDeadline::max());
     /// The tab is shown (true) or hidden: document.hidden and
     /// visibilityState follow, and `visibilitychange` fires when it changed
     void setVisible(bool visible);
@@ -410,8 +428,10 @@ public:
     /// which the earliest timer comes due; +infinity when there is none
     double nextTimerDeadlineMs() const;
     /// Work queued for the next frame: requestAnimationFrame callbacks or
-    /// message tasks that did not fit in the last one
-    bool wantsFrame() const { return !animationFrameQueue_.empty() || !messageTasks_.empty(); }
+    /// tasks that did not fit in the last one
+    bool wantsFrame() const { return !animationFrameQueue_.empty() || !messageTasks_.empty() || tasksWait_; }
+    /// The last processTimers() or backgroundTick() stopped at its deadline
+    bool tasksWait() const { return tasksWait_; }
 
     // ====== fetch / XMLHttpRequest ======
 
@@ -419,7 +439,12 @@ public:
     void setFetchHandler(FetchHandler handler) { fetchHandler_ = std::move(handler); }
     /// Settles the fetch()/XHR requests whose responses have arrived
     /// (processTimers() calls this; tests call it directly)
-    void processNetworkResponses();
+    void processNetworkResponses() { TaskTurn turn; processNetworkResponses(turn); }
+    /// The natural size of a picture the page shows already, by URL (false:
+    /// not here yet): scripts that ask for it need not wait for the file
+    void setPaintedImageSize(std::function<bool(const std::string& url, int& width, int& height)> source) {
+        paintedImageSize_ = std::move(source);
+    }
     /// Requests handed to the handler whose response has not been settled yet
     int pendingFetchCount() const;
     /// EventSource and navigator.sendBeacon (eventsource_bindings.hpp)
@@ -889,7 +914,7 @@ private:
     struct PendingDynamicImport { int id; std::string url; Zepra::Runtime::Object* promise; };
     std::vector<PendingDynamicImport> pendingDynamicImports_;
     int nextDynamicImport_ = 1;
-    void settleDynamicImports();
+    bool settleDynamicImports(TaskTurn& turn);
     std::string resolveModuleSpecifier(const std::string& specifier, const std::string& referrer);
     void prefetchModule(const std::string& url);
     ScriptFetchResult fetchModuleSource(const std::string& url);
@@ -902,6 +927,16 @@ private:
     int nextInlineModule_ = 1;
     void runMessageTasks();
     void deliverObservations();
+    /// Kinds of tasks, in the order a turn takes them
+    enum TaskSource { NetworkTasks, StreamTasks, ImportTasks, ScriptTasks, TimerTasks, MessageTasks, TaskSourceCount };
+    void runTasks(bool timers, TaskDeadline deadline);
+    /// These return false when they stopped at the deadline with tasks left
+    bool runTaskSource(int source, TaskTurn& turn);
+    bool processNetworkResponses(TaskTurn& turn);
+    bool runReadyScripts(TaskTurn& turn);
+    bool runDueTimers(TaskTurn& turn);
+    int nextTaskSource_ = 0;   // where the next turn starts: after the kind that ran out of time
+    bool tasksWait_ = false;
     double timeOriginMs_ = 0;   // performance.now() origin
     void callStoredCallback(const std::string& key, bool passTimestamp, double timestampMs);
     void removeStoredCallback(const std::string& key);
@@ -1071,11 +1106,14 @@ private:
     /// Loads an <img> a script set src on, for DOMBindings::imageLoaded
     void startImageLoad(Zepra::Runtime::Object* wrapper, uint64_t request, const std::string& url);
     /// DOMBindings::ImageWaiter: `wrapper`'s load, answered now when it comes soon
-    bool awaitImage(Zepra::Runtime::Object* wrapper);
+    /// (`painted`: the page shows it, and its pixels are asked for)
+    bool awaitImage(Zepra::Runtime::Object* wrapper, bool painted);
+    std::function<bool(const std::string&, int&, int&)> paintedImageSize_;
     /// The latest load of each <img>, by fetch
     std::unordered_map<Zepra::Runtime::Object*, int> imageLoads_;
     bool answeringImage_ = false;   // awaitImage() runs a load's end inside the script that asked
-    int imageWaitMs_ = 2000;        // what awaitImage() may still wait on this page
+    int imageWaitMs_ = 100;         // what awaitImage() may still wait on this page: enough for the cache, not for a network
+    int paintedImageWaitMs_ = 2000; // the same for the pixels of pictures the page shows
 
     // Drag and drop (drag_drop.cpp): the press that may start a drag, then the drag
     std::shared_ptr<DragState> drag_;

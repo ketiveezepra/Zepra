@@ -2037,11 +2037,21 @@ static void restyleDocument() {
     g_cssEngine->computeStyles();
 }
 
-// Restyles and rebuilds the box tree, once. CSS animations and transitions
-// follow the new styles; when that changes values other than opacity and
-// transforms (a transition just started, an animation's first frame), the
-// styles are computed once more before the boxes are built, so no frame
-// shows the unanimated style.
+// Restyles; CSS animations and transitions follow the new styles. When that
+// changes values other than opacity and transforms (a transition just
+// started, an animation's first frame), the styles are computed once more, so
+// that nothing shows the unanimated style. Whether it did
+static bool restyleWithAnimations(double now) {
+    restyleDocument();
+    const uint64_t styledVersion = Zepra::WebCore::domMutationVersion();
+    g_animations->update(g_document.get(), g_cssEngine->resolver(), now);
+    g_animations->tick(now);
+    if (Zepra::WebCore::domMutationVersion() == styledVersion) return false;
+    restyleDocument();
+    return true;
+}
+
+// Restyles and rebuilds the box tree, once
 static void rebuildLayoutTree() {
     if (!g_document || !g_cssEngine) return;
     OwnChanges animated;
@@ -2049,12 +2059,7 @@ static void rebuildLayoutTree() {
     ZepraBrowser::g_lazyImageLoader.layoutTreeReplaced(g_activeTabId);
     // (a page load restyles before the frame's time is taken)
     const double now = std::max(g_frameTimeMs, steadyMs());
-    restyleDocument();
-    const uint64_t styledVersion = Zepra::WebCore::domMutationVersion();
-    g_animations->update(g_document.get(), g_cssEngine->resolver(), now);
-    g_animations->tick(now);
-    const bool animatedLayout = Zepra::WebCore::domMutationVersion() != styledVersion;
-    if (animatedLayout) restyleDocument();
+    const bool animatedLayout = restyleWithAnimations(now);
     buildLayoutBoxes();
     if (animatedLayout) g_animations->update(g_document.get(), g_cssEngine->resolver(), now);
 }
@@ -2621,6 +2626,32 @@ static void fireLinkEvents() {
 static void commitPageLoad(int tabId, PageLoad& load);
 static void holdPagesOfTab(int tabId);   // page_frames.hpp
 
+// How long the script tasks of a page (and those of its frames) may take in
+// this frame: about as long as the rest of the last frame did. A page that
+// takes long to restyle, lay out and paint then splits its time evenly
+// between scripts and drawing, and one that does not answers input quickly.
+static double g_lastFrameMs = 0;    // render() as a whole
+static double g_scriptTurnMs = 0;   // of that, in ScriptTurns
+struct ScriptTurn {
+    using Clock = std::chrono::steady_clock;
+    static constexpr double kLeastMs = 8, kMostMs = 100, kHiddenMs = 125;
+    static double lengthMs;   // this frame's, set as it begins
+    const Clock::time_point start = Clock::now();
+    const Clock::time_point deadline;
+    ScriptTurn() : ScriptTurn(endFromNow()) {}
+    explicit ScriptTurn(Clock::time_point end) : deadline(end) {}   // one that others take part in
+    ScriptTurn(const ScriptTurn&) = delete;
+    ~ScriptTurn() { g_scriptTurnMs += std::chrono::duration<double, std::milli>(Clock::now() - start).count(); }
+
+    static Clock::time_point endFromNow() { return Clock::now() + std::chrono::microseconds(static_cast<int64_t>(lengthMs * 1000)); }
+    static void frameBegins() {
+        // (a hidden window has four frames a second and paints none: half the time is the scripts')
+        lengthMs = NXRender::windowVisible() ? std::clamp(g_lastFrameMs - g_scriptTurnMs, kLeastMs, kMostMs) : kHiddenMs;
+        g_scriptTurnMs = 0;
+    }
+};
+double ScriptTurn::lengthMs = ScriptTurn::kLeastMs;
+
 // Moves the active tab's load on: commits it once its sheets are in, then
 // runs its parser scripts a slice at a time
 static void pumpPageLoad() {
@@ -2879,6 +2910,31 @@ static void commitPageLoad(int tabId, PageLoad& load) {
     startPageScripts(tabId, load);
 }
 
+// Brings the styles of the page in place up to date for a script that reads
+// them, without building or laying out boxes. Transitions and animations
+// follow, as at a frame: a style that a script reads is the one its next
+// change starts from (CSS Transitions 1 §3). `styledVersion`: the DOM the
+// styles were last computed for here.
+static void updatePageStyles(uint64_t& styledVersion) {
+    using Zepra::WebCore::domMutationVersion;
+    if (domMutationVersion() == g_layoutDomVersion) {
+        if (g_layoutRoot) applyPaintOnlyChanges();
+    } else if (domMutationVersion() == styledVersion) {
+        // (the boxes are built anew anyway: nothing to apply to them)
+        if (const std::vector<DOMElement*> changed = takePagePaintOnlyChanges(); !changed.empty()) {
+            OwnChanges animated;
+            const double now = std::max(g_frameTimeMs, steadyMs());
+            g_animations->updateElements(g_document.get(), changed, g_cssEngine->resolver(), now);
+            g_animations->tick(now);
+        }
+    }
+    if (domMutationVersion() == g_layoutDomVersion || domMutationVersion() == styledVersion) return;
+    OwnChanges animated;
+    const double now = std::max(g_frameTimeMs, steadyMs());
+    if (restyleWithAnimations(now)) g_animations->update(g_document.get(), g_cssEngine->resolver(), now);
+    styledVersion = domMutationVersion();
+}
+
 // The page's window: its ScriptContext with everything the browser answers
 // for it, and its parser scripts started. `pageId` is the tab's id, or a frame's.
 static void startPageScripts(int pageId, PageLoad& load) {
@@ -2915,36 +2971,21 @@ static void startPageScripts(int pageId, PageLoad& load) {
     // getComputedStyle(): this page's styles, recomputed (not relaid out)
     // when scripts changed the DOM since they were computed
     CSSEngine* pageCss = g_cssEngine.get();
-    g_scriptContext->setComputedStyleSource(
-        [pageCss, scopeId, scopeDocument,
-         styledVersion = g_layoutDomVersion](DOMElement* element) mutable -> const CSSComputedStyle* {
-            PageScope page(scopeId, scopeDocument);
-            if (!page) return pageCss->getComputedStyle(element);
-            uint64_t version = Zepra::WebCore::domMutationVersion();
-            if (version != g_layoutDomVersion && version != styledVersion) {
-                if (pageCss == g_cssEngine.get()) {
-                    syncPageStyleSheets();
-                    pageCss->syncShadowStyles(g_document.get());
-                }
-                pageCss->computeStyles();
-                styledVersion = version;
-            }
-            return pageCss->getComputedStyle(element);
-        });
+    const auto styledVersion = std::make_shared<uint64_t>(g_layoutDomVersion);
+    const auto upToDate = [pageCss, scopeId, scopeDocument, styledVersion] {
+        PageScope page(scopeId, scopeDocument);
+        if (page && pageCss == g_cssEngine.get() && g_document) updatePageStyles(*styledVersion);
+    };
+    g_scriptContext->setPaintedImageSize([](const std::string& url, int& width, int& height) {
+        return ZepraBrowser::g_lazyImageLoader.naturalSize(url, width, height);
+    });
+    g_scriptContext->setComputedStyleSource([pageCss, upToDate](DOMElement* element) -> const CSSComputedStyle* {
+        upToDate();
+        return pageCss->getComputedStyle(element);
+    });
     g_scriptContext->setPseudoElementStyleSource(
-        [pageCss, scopeId, scopeDocument, styledVersion = g_layoutDomVersion](
-            DOMElement* element, const std::string& pseudo) mutable -> const CSSComputedStyle* {
-            PageScope page(scopeId, scopeDocument);
-            if (!page) return pageCss->getPseudoElementStyle(element, pseudo);
-            uint64_t version = Zepra::WebCore::domMutationVersion();
-            if (version != g_layoutDomVersion && version != styledVersion) {
-                if (pageCss == g_cssEngine.get()) {
-                    syncPageStyleSheets();
-                    pageCss->syncShadowStyles(g_document.get());
-                }
-                pageCss->computeStyles();
-                styledVersion = version;
-            }
+        [pageCss, upToDate](DOMElement* element, const std::string& pseudo) -> const CSSComputedStyle* {
+            upToDate();
             return pageCss->getPseudoElementStyle(element, pseudo);
         });
 
@@ -7468,7 +7509,10 @@ void render() {
     // === SCRIPT TIMERS AND ANIMATION FRAMES ===
     g_frameTimeMs = steadyMs();
     if (g_scriptContext && !pageScriptPaused()) {
-        g_scriptContext->processTimers();
+        {
+            ScriptTurn turn;
+            g_scriptContext->processTimers(turn.deadline);
+        }
         if (g_traceLoadPending && g_scriptContext->pendingScriptCount() == 0) {
             g_traceLoadPending = false;
             ZepraBrowser::LoadTrace::mark("load");
@@ -7948,7 +7992,10 @@ static void renderFrame() {
         NXRender::requestQuit();
         return;
     }
+    ScriptTurn::frameBegins();
+    const double start = steadyMs();
     render();
+    g_lastFrameMs = steadyMs() - start;
     scheduleNextFrame();
 }
 
