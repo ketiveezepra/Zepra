@@ -155,38 +155,6 @@ static size_t findCaseInsensitive(const std::string& str, const std::string& sub
     return it - str.begin();
 }
 
-std::string extractBodyInlineStyle(const std::string& html) {
-    size_t bodyPos = findCaseInsensitive(html, "<body");
-    if (bodyPos == std::string::npos) return "";
-    
-    size_t closePos = html.find(">", bodyPos);
-    if (closePos == std::string::npos) return "";
-    
-    // Extract tag content
-    std::string tagContent = html.substr(bodyPos, closePos - bodyPos);
-    
-    // Find style attribute (case insensitive key)
-    size_t stylePos = findCaseInsensitive(tagContent, "style=");
-    if (stylePos != std::string::npos) {
-        size_t quoteStart = stylePos + 6;
-        while (quoteStart < tagContent.length() && isspace(tagContent[quoteStart])) quoteStart++;
-        
-        if (quoteStart < tagContent.length()) {
-            char quote = tagContent[quoteStart];
-            if (quote == '"' || quote == '\'') {
-                 size_t endQuote = tagContent.find(quote, quoteStart + 1);
-                 if (endQuote != std::string::npos) {
-                     return "body { " + tagContent.substr(quoteStart + 1, endQuote - (quoteStart + 1)) + " }";
-                 }
-            }
-        }
-    }
-    
-    // bgcolor and the other legacy attributes are presentational hints
-    // (css/presentational_hints.cpp)
-    return "";
-}
-
 std::string stripOuterTags(const std::string& html) {
     std::string clean = html;
     

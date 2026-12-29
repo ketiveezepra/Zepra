@@ -252,6 +252,9 @@ public:
         (void)out; (void)enumerableOnly;
         return false;
     }
+    /// The host computes its elements (a live NodeList): get(index) below
+    /// length() are own read-only properties
+    virtual bool hasComputedElements() const { return false; }
     /// The host's named properties (form.email): asked when neither the
     /// object nor its prototype chain has `name`
     virtual bool namedProperty(const std::string& name, Value& out) const {

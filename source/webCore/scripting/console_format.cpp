@@ -325,6 +325,7 @@ private:
 
     Kind kindOf(const Object* o) {
         if (DOMBindings::nodeOf(o)) return Kind::Node;
+        if (DOMBindings::liveListName(o)) return Kind::Array;
         if (dynamic_cast<const Zepra::Builtins::DateObject*>(o)) return Kind::Date;   // an Ordinary object
         switch (o->objectType()) {
             case ObjectType::Array: return Kind::Array;
@@ -410,7 +411,9 @@ private:
             items += nested(o->get((uint32_t)i));
         }
         flushHoles();
-        p.text = n == 0 ? "Array []" : "Array(" + std::to_string(n) + ") [ " + items + " ]";
+        const char* list = DOMBindings::liveListName(o);
+        const std::string name = list ? list : "Array";
+        p.text = n == 0 ? name + " []" : name + "(" + std::to_string(n) + ") [ " + items + " ]";
         if (!materialize) return;
         for (size_t i = 0; i < n; i++) {
             if (i == opt_.maxChildren) {

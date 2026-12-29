@@ -66,6 +66,22 @@ void flexStaticPosition(const LayoutBox& parent, const LayoutBox& box, float& x,
     y = parent.borderTop + parent.paddingTop + (column ? mainAt : crossAt);
 }
 
+// That of a grid container's child is where it would be as the only item in
+// the content box (CSS Grid 1 §9.2), or in the grid area it was given
+void gridStaticPosition(const LayoutBox& parent, const LayoutBox& box, float& x, float& y) {
+    auto edge = [&](float area, float content) { return box.gridAreaSet && !std::isnan(area) ? area : content; };
+    const float contentX = parent.borderLeft + parent.paddingLeft, contentY = parent.borderTop + parent.paddingTop;
+    x = edge(box.gridAreaLeft, contentX);
+    y = edge(box.gridAreaTop, contentY);
+    const float freeX = edge(box.gridAreaRight, contentX + parent.contentWidth()) - x - box.width - box.marginLeft - box.marginRight;
+    const float freeY = edge(box.gridAreaBottom, contentY + parent.contentHeight()) - y - box.height - box.marginTop - box.marginBottom;
+    // 2 is end, 3 center; stretch and the others are start
+    auto share = [](int kind) { return kind == 2 ? 1.0f : kind == 3 ? 0.5f : 0.0f; };
+    const float inlineShare = share(box.justifySelf >= 0 ? box.justifySelf : parent.justifyItems);
+    x += freeX * (parent.rtl ? 1 - inlineShare : inlineShare);
+    y += freeY * share(box.alignSelf >= 0 ? box.alignSelf : parent.alignItems);
+}
+
 void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, float parentY, const ContainingBlock& cb) {
     const float vpW = layoutViewportWidth(), vpH = layoutViewportHeight();
     auto inset = [&](const LayoutLength& l, float against, float& out) {
@@ -136,7 +152,14 @@ void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, flo
             return std::max(h, minHeight);
         };
         if (height >= 0) height = clampHeight(height);
+        // Its limits in percent are of the containing block's height, which
+        // the layout of its content does not know: they are applied below
+        const LayoutLength cssMinHeight = box.cssMinHeight, cssMaxHeight = box.cssMaxHeight;
+        if (cssMinHeight.isPercent()) box.cssMinHeight = LayoutLength::none();
+        if (cssMaxHeight.isPercent()) box.cssMaxHeight = LayoutLength::none();
         layoutBoxAtSize(box, width, height);
+        box.cssMinHeight = cssMinHeight;
+        box.cssMaxHeight = cssMaxHeight;
         if (height < 0) {
             float h = clampHeight(box.height);
             if (std::fabs(h - box.height) > 0.01f) layoutBoxAtSize(box, width, h);
@@ -145,9 +168,11 @@ void layoutOutOfFlow(LayoutBox& box, const LayoutBox& parent, float parentX, flo
     }
 
     float atX = staticX, atY = staticY;
-    if ((parent.specType == LayoutType::Flex) && (!hasLeft && !hasRight || !hasTop && !hasBottom)) {
+    if ((parent.specType == LayoutType::Flex || parent.specType == LayoutType::Grid) &&
+        (!hasLeft && !hasRight || !hasTop && !hasBottom)) {
         float fx, fy;
-        flexStaticPosition(parent, box, fx, fy);
+        if (parent.specType == LayoutType::Flex) flexStaticPosition(parent, box, fx, fy);
+        else gridStaticPosition(parent, box, fx, fy);
         atX = parentX + fx - cb.x;
         atY = parentY + fy - cb.y;
     }

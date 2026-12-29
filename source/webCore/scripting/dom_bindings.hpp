@@ -245,6 +245,10 @@ public:
     Zepra::Runtime::Value wrap(DOMNode* node);
     /// The node behind a wrapper object; null for any other object (or a destroyed node)
     static DOMNode* nodeOf(const Zepra::Runtime::Object* object);
+    /// "NodeList" or "HTMLCollection" for a live list, else null
+    static const char* liveListName(const Zepra::Runtime::Object* object);
+    /// collection.name of a live list: the element with that id or name
+    bool liveListItem(const Zepra::Runtime::Object* list, const std::string& name, Zepra::Runtime::Value& out);
 
     /// Fires a plain event at a node, or at the window when `target` is
     /// null; false when a listener canceled it
@@ -412,6 +416,12 @@ private:
     /// Popovers with a queued toggle event, and the oldState it reports
     /// (HTML "popover toggle task tracker": later changes coalesce into it)
     std::unordered_map<DOMElement*, std::string> pendingPopoverToggles_;
+    /// The one string for an adopted sheet's text, shared by the shadow roots
+    /// that adopt it (a page may give the same sheet to every component)
+    std::shared_ptr<const std::string> sharedSheetText(const std::string& css);
+    /// Those strings by hash, while a root keeps them
+    std::unordered_map<size_t, std::weak_ptr<const std::string>> sheetTexts_;
+    size_t sheetTextsLimit_ = 64;   ///< entries before the dead ones are cleared out
     CanvasRegistry* canvases_ = nullptr;
     ComputedStyleSource computedStyleSource_;
     PseudoElementStyleSource pseudoStyleSource_;
@@ -453,6 +463,10 @@ private:
     /// SVG element interfaces (SVGSVGElement, SVGPathElement, ...) by tag
     std::unordered_map<std::string, std::pair<std::string, Zepra::Runtime::Object*>> svgInterfaces_;
     Zepra::Runtime::Object* tokenListProto_ = nullptr;
+    Zepra::Runtime::Object* nodeListProto_ = nullptr;
+    Zepra::Runtime::Object* collectionProto_ = nullptr;
+    Zepra::Runtime::Object* formControlsProto_ = nullptr;
+    Zepra::Runtime::Object* optionsProto_ = nullptr;
     Zepra::Runtime::Object* eventProto_ = nullptr;
     Zepra::Runtime::Object* mouseEventProto_ = nullptr;
     Zepra::Runtime::Object* dragEventProto_ = nullptr;
@@ -615,8 +629,11 @@ private:
     /// What a name shared by `found` (not empty) stands for: the control
     /// itself, or the list of several with the checked button's `value`
     Zepra::Runtime::Value controlsValue(const std::vector<DOMElement*>& found);
-    /// elementList() whose elements are also there by id and by name
-    Zepra::Runtime::Value namedElementList(const std::vector<DOMElement*>& elements);
+    /// The elements `find` gives for `owner` now, each time the list is
+    /// asked (a live HTMLCollection)
+    Zepra::Runtime::Value liveCollection(DOMNode* owner, std::function<std::vector<DOMElement*>(DOMNode&)> find,
+                                         Zepra::Runtime::Object* proto = nullptr);
+    void installLiveLists();
     [[noreturn]] void throwDOMException(const std::string& name, const std::string& message);
 
     // Events

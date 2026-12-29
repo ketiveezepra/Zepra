@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <deque>
 #include <vector>
 
 namespace ZepraBrowser {
@@ -173,6 +174,12 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
     else if (box.aspectRatio > 0 && box.height > boxEdgesV) height = box.height - boxEdgesV;
     if (height >= 0) height = std::max(minHeight, std::min(height, maxHeight));
 
+    // Pictures are sized here, not by layoutBlock: their percentage heights
+    // are of the container's height, or auto when it has none
+    std::deque<PercentHeightsScope> pictureHeights;
+    for (LayoutBox& child : box.children)
+        if (child.isImage && child.positionType != 2 && child.positionType != 3) pictureHeights.emplace_back(child, height);
+
     // --- Items and their hypothetical main sizes (§9.2) ---
     std::vector<FlexItem> items;
     for (LayoutBox& child : box.children) {
@@ -277,7 +284,9 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
             bool hasHeight = definite(child.cssHeight) && (!child.cssHeight.isPercent() || height >= 0);
             float specified = child.isImage ? it.base : hasHeight ? borderBox(child.cssHeight, std::max(0.0f, height), false) : -1;
             bool hasBasis = definite(child.flexBasis) && (!child.flexBasis.isPercent() || height >= 0);
-            it.base = hasBasis ? borderBox(child.flexBasis, std::max(0.0f, height), false) : specified >= 0 ? specified : content;
+            it.base = hasBasis ? borderBox(child.flexBasis, std::max(0.0f, height), false)
+                    // (a percentage of an auto height is `content`, §7.2.3)
+                    : definite(child.flexBasis) || specified < 0 ? content : specified;
 
             if (definite(child.cssMaxHeight) && (!child.cssMaxHeight.isPercent() || height >= 0))
                 it.maxMain = borderBox(child.cssMaxHeight, std::max(0.0f, height), false);
@@ -436,8 +445,9 @@ float layoutFlex(LayoutBox& box, float innerWidth, float contentX, float content
                 } else {
                     bool flexed = std::fabs(it.main - boxContentHeight(child, it.cross)) > 0.5f;
                     // A flexed height is definite inside (§9.8); so is one
-                    // that was definite to start with
-                    bool tall = flexed || definite(child.cssHeight) || height >= 0;
+                    // that was definite to start with (a percentage of an
+                    // auto height is auto)
+                    bool tall = flexed || height >= 0 || (definite(child.cssHeight) && !child.cssHeight.isPercent());
                     layoutBoxAtSize(child, it.cross, tall && usesDefiniteHeight(child) ? it.main : -1);
                 }
                 child.width = it.cross;

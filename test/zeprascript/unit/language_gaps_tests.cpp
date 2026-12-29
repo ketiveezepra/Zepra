@@ -202,6 +202,23 @@ TEST_F(LanguageGaps, FinallyRunsOnReturnBreakContinue) {
               "1,,2,5|f,g0,g1,g2,k");
 }
 
+// Each clause can be entered without the ones before it: a pattern in one
+// leaves nothing on the stack that the others, or the code after, count on
+TEST_F(LanguageGaps, PatternsInSwitchClauses) {
+    const std::string f =
+        "function f(k, o) { let keep = 'k'; switch (k) {"
+        " case 0: let { a, ...rest } = o; keep += a + rest.z; break;"
+        " case 1: const [b, , c = 7, ...d] = [1, 2]; keep += b + c + d.length; break;"
+        " case 2: let {} = o; const [] = []; break;"
+        " case 3: let { p: { q }, s: [t] } = { p: { q: 3 }, s: [4] }; keep += q * t;"
+        " case 4: let { g } = { g: 5 }; keep += (() => g)(); break;"
+        " default: let last = 9; keep += last; }"
+        " let after = '!'; return keep + after }";
+    EXPECT_EQ(run(f + " r = [0, 1, 2, 3, 4, 5].map(k => f(k, { a: 1, z: 2 })).join()"), "k3!,k8!,k!,k125!,k5!,k9!");
+    EXPECT_EQ(run("function* g(k) { let keep = 'k'; switch (k) { case 0: const [a, b = 2] = [1]; yield a + b; break;"
+                  " case 1: let [c] = [5]; yield c } yield keep } r = [...g(0), ...g(1), ...g(2)].join()"), "3,k,5,k,k");
+}
+
 TEST_F(LanguageGaps, ArrayHoles) {
     EXPECT_EQ(run("var n=0; var a=Array(3).concat('x').map(function(v){ n++; return v+'!' }); r=n+':'+a.length+':'+a[3]+':'+[undefined].map(function(){return 1})[0];"),
               "1:4:x!:1");

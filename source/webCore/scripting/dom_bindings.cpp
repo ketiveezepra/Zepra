@@ -127,6 +127,8 @@ public:
     Object* style = nullptr;          // made on first use, then the same object
     Object* classList = nullptr;
     std::map<std::string, Object*> tokenLists;  // relList, sandbox: by attribute
+    Object* childNodes = nullptr;     // live lists, the same objects each time
+    Object* children = nullptr;
     Object* dataset = nullptr;
     /// on* attribute source and the function compiled from it
     std::unordered_map<std::string, std::pair<std::string, Value>> inlineHandlers;
@@ -162,6 +164,8 @@ public:
         EventTargetObject::trace(tracer);
         tracer.cell(style);
         tracer.cell(classList);
+        tracer.cell(childNodes);
+        tracer.cell(children);
         for (const auto& [_, list] : tokenLists) tracer.cell(list);
         tracer.cell(dataset);
         tracer.cells(kept);
@@ -977,6 +981,96 @@ public:
     const char* attribute;  // a string literal
 };
 
+// ----------------------------------------------------------------------------
+// Live NodeLists and HTMLCollections (DOM §4.2.10): what `owner` has now,
+// whenever they are asked (childNodes, children, getElementsByTagName(),
+// form.elements, select.options). Lists that never change afterwards
+// (querySelectorAll) are arrays, see nodeList() and elementList().
+// ----------------------------------------------------------------------------
+
+class LiveList final : public Object {
+public:
+    using Find = std::function<std::vector<DOMElement*>(DOMNode&)>;
+    using Store = std::function<void(uint32_t, Value)>;
+
+    /// Without `find`, the child nodes of the owner
+    LiveList(NodeWrapper* owner, Find find) : owner(owner), find(std::move(find)) {}
+
+    size_t length() const override {
+        if (!owner->node) return 0;
+        return find ? elements().size() : owner->node->childNodes().size();
+    }
+    DOMNode* at(size_t index) const {
+        if (index >= length()) return nullptr;
+        return find ? found_[index] : owner->node->childNodes()[index].get();
+    }
+    /// The elements of a collection, in tree order
+    const std::vector<DOMElement*>& elements() const {
+        if (!owner->node) {
+            found_.clear();
+        } else if (foundAt_ != domCollectionVersion()) {
+            found_ = find(*owner->node);
+            foundAt_ = domCollectionVersion();
+        }
+        return found_;
+    }
+
+    using Object::get;
+    using Object::has;
+    using Object::set;
+    Value get(uint32_t index) const override {
+        DOMNode* n = owner->bindings ? at(index) : nullptr;
+        return n ? owner->bindings->wrap(n) : Value::undefined();
+    }
+    bool has(uint32_t index) const override { return index < length(); }
+    bool hasComputedElements() const override { return true; }
+    /// Only select.options takes elements; the others ignore a write
+    bool set(uint32_t index, Value value) override {
+        if (store) store(index, value);
+        return static_cast<bool>(store);
+    }
+    bool exoticOwnKeys(std::vector<std::string>& out, bool enumerableOnly) const override {
+        for (size_t i = 0, n = length(); i < n; i++) out.push_back(std::to_string(i));
+        for (std::string& key : ordinaryOwnKeys(enumerableOnly)) out.push_back(std::move(key));
+        if (enumerableOnly || !find) return true;
+        // Then the names it answers to, which are not enumerable
+        std::unordered_set<std::string> listed(out.begin(), out.end());
+        const std::vector<DOMElement*> all = elements();
+        for (DOMElement* e : all) {
+            for (const char* attribute : {"id", "name"}) {
+                const std::string name = e->attributeRef(attribute);
+                Value item;
+                if (name.empty() || (prototype() && prototype()->has(name)) || !namedProperty(name, item)) continue;
+                if (listed.insert(name).second) out.push_back(name);
+            }
+        }
+        return true;
+    }
+    /// collection.name: the element with that id or name
+    bool namedProperty(const std::string& name, Value& out) const override;
+
+    void trace(Zepra::Runtime::Tracer& tracer) const override {
+        Object::trace(tracer);
+        tracer.cell(owner);  // a collectable wrapper
+    }
+
+    NodeWrapper* owner;
+    Find find;
+    Store store;
+    bool formControls = false;   // form.elements: a name several controls share gives them all
+
+private:
+    mutable std::vector<DOMElement*> found_;
+    mutable uint64_t foundAt_ = ~uint64_t(0);
+};
+
+LiveList* thisLiveList(const FunctionCallInfo& info, const char* name) {
+    Value t = info.thisValue();
+    auto* l = t.isObject() ? dynamic_cast<LiveList*>(t.asObject()) : nullptr;
+    if (!l) illegalInvocation(name);
+    return l;
+}
+
 TokenListObject* thisTokenList(const FunctionCallInfo& info, const char* name) {
     Value t = info.thisValue();
     auto* l = t.isObject() ? dynamic_cast<TokenListObject*>(t.asObject()) : nullptr;
@@ -1167,7 +1261,7 @@ void DOMBindings::traceRoots(Tracer& tracer) const {
     for (const Object* proto : {eventTargetProto_, nodeProto_, elementProto_, htmlElementProto_,
                                 characterDataProto_, textProto_, commentProto_, documentProto_,
                                 htmlDocumentProto_, fragmentProto_, shadowRootProto_, svgElementProto_,
-                                tokenListProto_, eventProto_, uiEventProto_, mouseEventProto_, dragEventProto_,
+                                tokenListProto_, nodeListProto_, collectionProto_, formControlsProto_, optionsProto_, eventProto_, uiEventProto_, mouseEventProto_, dragEventProto_,
                                 pointerEventProto_, wheelEventProto_, touchEventProto_,
                                 styleDeclarationProto_, domRectProto_, matrixProto_, pointProto_, keyboardEventProto_, inputEventProto_,
                                 focusEventProto_, submitEventProto_, messageEventProto_, errorEventProto_,
@@ -1419,9 +1513,13 @@ void DOMBindings::installNode() {
         return wrap(asElement(n.parentNode()));
     }));
     accessor(p, "childNodes", on<DOMNode>("childNodes", [this](DOMNode& n, const Info&) {
-        std::vector<DOMNode*> nodes;
-        for (const auto& c : n.childNodes()) nodes.push_back(c.get());
-        return nodeList(nodes);
+        NodeWrapper* w = wrapperOf(&n);
+        if (!w->childNodes) {
+            w->childNodes = Zepra::Runtime::collectable(new LiveList(w, nullptr));
+            w->gcWrite(w->childNodes);
+            w->childNodes->setPrototype(nodeListProto_);
+        }
+        return Value::object(w->childNodes);
     }));
     accessor(p, "firstChild", on<DOMNode>("firstChild", [this](DOMNode& n, const Info&) { return wrap(n.firstChild()); }));
     accessor(p, "lastChild", on<DOMNode>("lastChild", [this](DOMNode& n, const Info&) { return wrap(n.lastChild()); }));
@@ -1508,7 +1606,12 @@ void DOMBindings::installNode() {
     // ParentNode members, shared by elements, documents and fragments
     auto parentNodeMembers = [this](Object* proto) {
         accessor(proto, "children", on<DOMNode>("children", [this](DOMNode& n, const Info&) {
-            return elementList(elementChildren(n));
+            NodeWrapper* w = wrapperOf(&n);
+            if (!w->children) {
+                w->children = liveCollection(&n, [](DOMNode& of) { return elementChildren(of); }).asObject();
+                w->gcWrite(w->children);
+            }
+            return Value::object(w->children);
         }));
         accessor(proto, "childElementCount", on<DOMNode>("childElementCount", [](DOMNode& n, const Info&) {
             return Value::number(static_cast<double>(elementChildren(n).size()));
@@ -1532,12 +1635,16 @@ void DOMBindings::installNode() {
             return elementList(found);
         }));
         method(proto, "getElementsByTagName", 1, on<DOMNode>("getElementsByTagName", [this](DOMNode& n, const Info& info) {
-            std::vector<DOMElement*> found;
-            collectByTag(n, lower(argString(info, 0)), found);
-            return elementList(found);
+            return liveCollection(&n, [tag = lower(argString(info, 0))](DOMNode& of) {
+                std::vector<DOMElement*> found;
+                collectByTag(of, tag, found);
+                return found;
+            });
         }));
         method(proto, "getElementsByClassName", 1, on<DOMNode>("getElementsByClassName", [this](DOMNode& n, const Info& info) {
-            return elementList(descendantsWithClasses(&n, argString(info, 0)));
+            return liveCollection(&n, [names = argString(info, 0)](DOMNode& of) {
+                return descendantsWithClasses(&of, names);
+            });
         }));
         method(proto, "append", 0, on<DOMNode>("append", [this](DOMNode& n, const Info& info) {
             insertNodes(&n, info, nullptr, "append");
@@ -2305,6 +2412,8 @@ void DOMBindings::installElement() {
         accessor(proto, "defaultValue", defaultValueGet, defaultValueSet);
     }
     for (Object* proto : protosOf({"HTMLInputElement"})) accessor(proto, "checked", checkedGet, checkedSet);
+
+    installLiveLists();
 
     // DOMTokenList
     tokenListProto_ = makeInterface("DOMTokenList", nullptr);
@@ -3332,11 +3441,12 @@ void DOMBindings::installDocumentInterface() {
             return Value::undefined();
         }));
     method(p, "getElementsByName", 1, on<DOMDocument>("getElementsByName", [this](DOMDocument& d, const Info& info) {
-        std::string name = argString(info, 0);
-        std::vector<DOMElement*> all, found;
-        collectByTag(d, "*", all);
-        for (DOMElement* e : all) if (e->getAttribute("name") == name) found.push_back(e);
-        return elementList(found);
+        return liveCollection(&d, [name = argString(info, 0)](DOMNode& of) {
+            std::vector<DOMElement*> found;
+            collectByTag(of, "*", found);
+            std::erase_if(found, [&](DOMElement* e) { return e->getAttribute("name") != name; });
+            return found;
+        }, nodeListProto_);
     }));
 }
 
@@ -3380,7 +3490,10 @@ void DOMBindings::installForms() {
     }));
     // checkValidity/reportValidity: the platform shims' constraint validation
     accessor(form, "elements", on<DOMElement>("elements", [this](DOMElement& f, const Info&) {
-        return namedElementList(formControls(&f));
+        Value list = liveCollection(&f, [](DOMNode& of) { return formControls(static_cast<DOMElement*>(&of)); },
+                                    formControlsProto_);
+        static_cast<LiveList*>(list.asObject())->formControls = true;
+        return list;
     }));
     accessor(form, "length", on<DOMElement>("length", [](DOMElement& f, const Info&) {
         return Value::number(static_cast<double>(formControls(&f).size()));
@@ -3409,7 +3522,30 @@ void DOMBindings::installForms() {
             return Value::undefined();
         }));
     accessor(select, "options", on<DOMElement>("options", [this](DOMElement& e, const Info&) {
-        return elementList(selectOptions(&e));
+        Value list = liveCollection(&e, [](DOMNode& of) { return selectOptions(static_cast<DOMElement*>(&of)); },
+                                    optionsProto_);
+        // options[i] = option replaces or adds one, options[i] = null
+        // removes it (HTML 2.6.4.3)
+        auto* options = static_cast<LiveList*>(list.asObject());
+        options->store = [this, options](uint32_t index, Value value) {
+            auto* select = asElement(options->owner->node);
+            if (!select) return;
+            const std::vector<DOMElement*> now = selectOptions(select);
+            DOMElement* old = index < now.size() ? now[index] : nullptr;
+            if (value.isNullOrUndefined()) {
+                if (old) wrapperOf(old)->owned = old->parentNode()->removeChild(old);
+                return;
+            }
+            DOMNode* added = value.isObject() ? nodeOf(value.asObject()) : nullptr;
+            if (!asElement(added) || lower(asElement(added)->tagName()) != "option") {
+                throw JSError("TypeError", "Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.");
+            }
+            if (added == old || index > now.size() + 100000) return;
+            for (size_t n = now.size(); n < index; n++) select->appendChild(document_->createElement("option"));
+            insert(old ? old->parentNode() : select, added, old, "add");
+            if (old && old->parentNode()) wrapperOf(old)->owned = old->parentNode()->removeChild(old);
+        };
+        return list;
     }));
     accessor(select, "length", on<DOMElement>("length", [](DOMElement& e, const Info&) {
         return Value::number(static_cast<double>(selectOptions(&e).size()));
@@ -4664,15 +4800,15 @@ void DOMBindings::installShadowDOM() {
         }));
     // adoptedStyleSheets (script_context.cpp) hands the sheets' text over
     method(p, "__zepraSetAdoptedStyles", 1, on<DOMShadowRoot>("adoptedStyleSheets", [this](DOMShadowRoot& r, const Info& info) {
-        std::vector<std::string> styles;
+        DOMShadowRoot::AdoptedStyles styles;
         if (info.argument(0).isObject()) {
             Object* list = info.argument(0).asObject();
             const size_t count = std::min<size_t>(list->length(), 1 << 16);   // (a page may call this with any object)
             for (uint32_t i = 0; i < count; i++) {
-                if (const Value css = list->get(i); css.isString()) styles.push_back(css.toString());
+                if (const Value css = list->get(i); css.isString()) styles.push_back(sharedSheetText(css.asString()->value()));
             }
         }
-        if (styles == r.adoptedStyles()) return Value::undefined();
+        if (styles == r.adoptedStyles()) return Value::undefined();   // (equal texts are one string)
         r.setAdoptedStyles(std::move(styles));
         noteSubtreeStyleChange(r.host());
         return Value::undefined();
@@ -5629,6 +5765,20 @@ Value DOMBindings::nodeList(const std::vector<DOMNode*>& nodes) {
     return Value::object(list);
 }
 
+std::shared_ptr<const std::string> DOMBindings::sharedSheetText(const std::string& css) {
+    const size_t hash = std::hash<std::string>{}(css);
+    if (auto it = sheetTexts_.find(hash); it != sheetTexts_.end()) {
+        if (auto text = it->second.lock(); text && *text == css) return text;
+    }
+    if (sheetTexts_.size() >= sheetTextsLimit_) {
+        std::erase_if(sheetTexts_, [](const auto& entry) { return entry.second.expired(); });
+        sheetTextsLimit_ = std::max<size_t>(64, sheetTexts_.size() * 2);
+    }
+    auto text = std::make_shared<const std::string>(css);
+    sheetTexts_[hash] = text;
+    return text;
+}
+
 bool DOMBindings::namedGlobal(const std::string& name, Value& out) {
     // Child frames come before elements (HTML 7.2.2.3)
     // (frame names are among the names mayNameAnElement() knows)
@@ -5672,6 +5822,90 @@ Value DOMBindings::elementList(const std::vector<DOMElement*>& elements) {
     return Value::object(list);
 }
 
+Value DOMBindings::liveCollection(DOMNode* owner, std::function<std::vector<DOMElement*>(DOMNode&)> find, Object* proto) {
+    auto* list = Zepra::Runtime::collectable(new LiveList(wrapperOf(owner), std::move(find)));
+    list->setPrototype(proto ? proto : collectionProto_);
+    return Value::object(list);
+}
+
+const char* DOMBindings::liveListName(const Object* object) {
+    auto* list = dynamic_cast<const LiveList*>(object);
+    if (!list) return nullptr;
+    return list->prototype() == (list->owner->bindings ? list->owner->bindings->nodeListProto_ : nullptr) ? "NodeList" : "HTMLCollection";
+}
+
+bool LiveList::namedProperty(const std::string& name, Value& out) const {
+    return owner->bindings && owner->bindings->liveListItem(this, name, out);
+}
+
+bool DOMBindings::liveListItem(const Object* object, const std::string& name, Value& out) {
+    const auto* list = static_cast<const LiveList*>(object);
+    if (!list->find || name.empty() || list->prototype() == nodeListProto_ || !mayNameAnElement(name)) return false;
+    if (list->formControls) {
+        DOMElement* form = asElement(list->owner->node);
+        return form && namedControl(form, name, out);
+    }
+    for (DOMElement* e : list->elements()) {
+        if (e->attributeRef("id") != name && e->attributeRef("name") != name) continue;
+        out = wrap(e);
+        return true;
+    }
+    return false;
+}
+
+void DOMBindings::installLiveLists() {
+    nodeListProto_ = makeInterface("NodeList", nullptr);
+    collectionProto_ = makeInterface("HTMLCollection", nullptr);
+    formControlsProto_ = makeInterface("HTMLFormControlsCollection", collectionProto_);
+    optionsProto_ = makeInterface("HTMLOptionsCollection", collectionProto_);
+    const std::string tag = Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::ToStringTag);
+    const std::string iterator = Zepra::Runtime::symbolPropertyKey(Zepra::Runtime::WellKnownSymbols::Iterator);
+    defineHidden(nodeListProto_, tag, str("NodeList"));
+    defineHidden(collectionProto_, tag, str("HTMLCollection"));
+    defineHidden(formControlsProto_, tag, str("HTMLFormControlsCollection"));
+    defineHidden(optionsProto_, tag, str("HTMLOptionsCollection"));
+    // The iteration methods are the ones of arrays (Web IDL 3.7.9)
+    const Value array = Value::object(vm_->intrinsic(VM::Intrinsic::Array));
+    for (const char* name : {"forEach", "entries", "keys", "values"}) defineHidden(nodeListProto_, name, vm_->getMember(array, name));
+    for (Object* proto : {nodeListProto_, collectionProto_}) {
+        defineHidden(proto, iterator, vm_->getMember(array, "values"));
+        accessor(proto, "length", [](const FunctionCallInfo& info) -> Value {
+            return Value::number(static_cast<double>(thisLiveList(info, "length")->length()));
+        });
+        defineHidden(proto, "item", Value::object(listItemFn_));
+    }
+    defineHidden(collectionProto_, "namedItem", Value::object(listNamedItemFn_));
+
+    // form.elements.namedItem("r"): the radio buttons of that name together
+    method(formControlsProto_, "namedItem", 1, [](const FunctionCallInfo& info) -> Value {
+        Value out;
+        return thisLiveList(info, "namedItem")->namedProperty(argString(info, 0), out) ? out : Value::null();
+    });
+
+    // select.options also changes the select: length, selectedIndex, add()
+    // and remove() are the select's own
+    auto selectOf = [](const FunctionCallInfo& info, const char* name) { return Value::object(thisLiveList(info, name)->owner); };
+    for (const char* name : {"length", "selectedIndex"}) {
+        accessor(optionsProto_, name, [this, selectOf, name](const FunctionCallInfo& info) -> Value {
+            return vm_->getMember(selectOf(info, name), name);
+        }, [this, selectOf, name](const FunctionCallInfo& info) -> Value {
+            vm_->setMember(selectOf(info, name), name, info.argument(0));
+            return Value::undefined();
+        });
+    }
+    for (const char* name : {"add", "remove"}) {
+        method(optionsProto_, name, 1, [this, selectOf, name](const FunctionCallInfo& info) -> Value {
+            const Value select = selectOf(info, name);
+            const Value fn = vm_->getMember(select, name);
+            std::vector<Value> args;
+            for (size_t i = 0; i < info.argumentCount(); i++) args.push_back(info.argument(i));
+            // (without an index, select.remove() would remove the select)
+            if (args.empty()) args.push_back(Value::number(-1));
+            return vm_->call(static_cast<Function*>(fn.asObject()), select, args);
+        });
+    }
+}
+
 Value NodeWrapper::get(uint32_t index) const {
     if (DOMElement* el = bindings ? asElement(node) : nullptr) {
         const bool form = el->tagName() == "form";
@@ -5711,28 +5945,6 @@ Value DOMBindings::controlsValue(const std::vector<DOMElement*>& found) {
     }
     defineHidden(out.asObject(), "value", str(checked));
     return out;
-}
-
-Value DOMBindings::namedElementList(const std::vector<DOMElement*>& elements) {
-    Value list = elementList(elements);
-    GCRoot<Object> rootedList(list.asObject());
-    // (what every object has is not hidden by a control's name)
-    static const std::unordered_set<std::string> kKept = {
-        "", "length", "item", "namedItem", "constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty",
-        "isPrototypeOf", "propertyIsEnumerable", "__proto__"};
-    std::vector<std::string> names;   // in tree order
-    std::unordered_map<std::string, std::vector<DOMElement*>> named;
-    for (DOMElement* element : elements) {
-        for (const char* attribute : {"id", "name"}) {
-            const std::string name = element->getAttribute(attribute);
-            if (kKept.count(name) || std::isdigit(static_cast<unsigned char>(name[0]))) continue;
-            std::vector<DOMElement*>& same = named[name];
-            if (same.empty()) names.push_back(name);
-            if (same.empty() || same.back() != element) same.push_back(element);
-        }
-    }
-    for (const std::string& name : names) defineHidden(list.asObject(), name, controlsValue(named[name]));
-    return list;
 }
 
 void DOMBindings::throwDOMException(const std::string& name, const std::string& message) {

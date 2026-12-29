@@ -25,6 +25,11 @@ class DOMElement;
 /// renderer compares it to know when the layout must be rebuilt.
 uint64_t domMutationVersion();
 void noteDomMutation();
+/// Incremented when a live collection (getElementsByTagName(), form.elements)
+/// may have other elements than before: nodes came or went, or an attribute
+/// that puts an element into one changed. Style changes leave it alone.
+uint64_t domCollectionVersion();
+void noteCollectionChange();
 
 class DOMElement;
 /// Paint-only changes: an element's style changed in properties that need
@@ -492,14 +497,16 @@ public:
     std::unique_ptr<DOMNode> cloneNode(bool deep) const override { return DOMDocumentFragment::cloneNode(deep); }
 
     /// The text of each sheet in root.adoptedStyleSheets: they apply after
-    /// the tree's own <style> elements (CSSOM 1 §6.2)
-    const std::vector<std::string>& adoptedStyles() const { return adoptedStyles_; }
-    void setAdoptedStyles(std::vector<std::string> styles) { adoptedStyles_ = std::move(styles); }
+    /// the tree's own <style> elements (CSSOM 1 §6.2). Roots that adopt the
+    /// same sheet share its text.
+    using AdoptedStyles = std::vector<std::shared_ptr<const std::string>>;
+    const AdoptedStyles& adoptedStyles() const { return adoptedStyles_; }
+    void setAdoptedStyles(AdoptedStyles styles) { adoptedStyles_ = std::move(styles); }
 
 private:
     DOMElement* host_;
     bool open_;
-    std::vector<std::string> adoptedStyles_;
+    AdoptedStyles adoptedStyles_;
 };
 
 // ----------------------------------------------------------------------------

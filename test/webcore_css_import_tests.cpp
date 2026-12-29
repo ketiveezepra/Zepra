@@ -275,5 +275,8 @@ TEST_F(CSSImportTest, RelativeUrlsAreOfTheSheet) {
     EXPECT_EQ(image("b"), "url(\"https://site.test/css/x.png\")");
     EXPECT_EQ(image("c"), "url(data:image/png;base64,AA==), url(\"https://site.test/css/deep/y%20z.png\")");
     EXPECT_EQ(withAbsoluteUrls("'url(x.png)' url(y.png)", "https://site.test/a.css"), "'url(x.png)' url(\"https://site.test/y.png\")");
+    // An escaped quote does not end a URL
+    EXPECT_EQ(withAbsoluteUrls(R"x(url("data:a,\")url(x.png)"), url("\79.png"))x", "https://site.test/a.css"),
+              R"x(url("data:a,\")url(x.png)"), url("https://site.test/y.png"))x");
     EXPECT_EQ(image("d"), "url(../x.png)");   // the document's: resolved when it is loaded
 }

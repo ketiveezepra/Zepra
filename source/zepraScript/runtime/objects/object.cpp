@@ -480,9 +480,20 @@ std::optional<PropertyDescriptor> Object::describeOwnProperty(const std::string&
         desc.value = get(static_cast<uint32_t>(index));
         return desc;
     }
+    if (hasComputedElements() && index < length()) {
+        desc.value = get(static_cast<uint32_t>(index));
+        desc.attributes = PropertyAttribute::Enumerable | PropertyAttribute::Configurable;
+        return desc;
+    }
     if (isStringPart(this, key)) {
         desc.value = stringPart(this, key);
         desc.attributes = key == "length" ? PropertyAttribute::None : PropertyAttribute::Enumerable;
+        return desc;
+    }
+    // collection.name, unless the interface has a member of that name (Web
+    // IDL 3.9.7, named property visibility)
+    if (hasComputedElements() && !(prototype_ && prototype_->has(key)) && namedProperty(key, desc.value)) {
+        desc.attributes = PropertyAttribute::Configurable;
         return desc;
     }
     return std::nullopt;

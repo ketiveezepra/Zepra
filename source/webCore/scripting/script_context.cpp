@@ -2720,28 +2720,19 @@ const char* const kPlatformShims = R"JS(
   })();
 
   // ---- NodeList and HTMLCollection ----
-  // DOM lists are arrays with item() (HTMLCollections also namedItem());
-  // these constructors make `x instanceof NodeList` true for them and give
-  // polyfills (`NodeList.prototype.forEach || ...`) the methods they look for
-  [['NodeList', function (x) { return typeof x.item === 'function'; }],
-   ['HTMLCollection', function (x) { return typeof x.namedItem === 'function'; }],
-   ['HTMLFormControlsCollection', function (x) { return typeof x.namedItem === 'function'; }],
-   ['RadioNodeList', function () { return false; }]].forEach(function (entry) {
-    var name = entry[0], test = entry[1];
-    if (has(name)) return;
-    var C = function () { throw new TypeError('Illegal constructor'); };
-    Object.defineProperty(C, 'name', { value: name });
-    var P = C.prototype;
-    ['forEach', 'entries', 'keys', 'values'].forEach(function (m) {
-      Object.defineProperty(P, m, { value: Array.prototype[m], writable: true, configurable: true });
-    });
-    Object.defineProperty(P, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
-    Object.defineProperty(P, 'item', { value: function (i) { return this[i] === undefined ? null : this[i]; }, writable: true, configurable: true });
-    Object.defineProperty(P, Symbol.toStringTag, { value: name, configurable: true });
+  // Live lists are objects of these interfaces; the ones that never change
+  // (querySelectorAll) are arrays with item(), which `instanceof` takes too
+  if (!has('RadioNodeList')) {
+    var RNL = function RadioNodeList() { throw new TypeError('Illegal constructor'); };
+    RNL.prototype = Object.create(NodeList.prototype, { constructor: { value: RNL, writable: true, configurable: true } });
+    def('RadioNodeList', RNL);
+  }
+  [[NodeList, 'item'], [HTMLCollection, 'namedItem']].forEach(function (entry) {
+    var C = entry[0], P = C.prototype, method = entry[1];
     Object.defineProperty(C, Symbol.hasInstance, { value: function (x) {
-      return Array.isArray(x) && test(x) || (x != null && typeof x === 'object' && P.isPrototypeOf(x));
+      if (this !== C) return x != null && typeof x === 'object' && this.prototype.isPrototypeOf(x);
+      return Array.isArray(x) && typeof x[method] === 'function' || (x != null && typeof x === 'object' && P.isPrototypeOf(x));
     } });
-    def(name, C);
   });
 
   // ---- ECMAScript built-ins the engine lacks (defined only when missing) ----

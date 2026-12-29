@@ -60,6 +60,37 @@ const char* windowInterfacesScript() {
     }
   }
 
+  // No PDF viewer, so no plugins and no types: two empty lists (HTML, PDF viewing support)
+  if (nav && !('plugins' in nav)) {
+    var emptyList = function (name, lookups) {
+      var C = { [name]: function () { throw new TypeError('Illegal constructor'); } }[name];
+      getter(C.prototype, 'length', function () { return 0; });
+      lookups.forEach(function (m) {
+        method(C.prototype, m, { [m](key) {
+          if (!arguments.length) throw new TypeError("Failed to execute '" + m + "' on '" + name + "': 1 argument required, but only 0 present.");
+          return null;
+        } }[m]);
+      });
+      method(C.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+      if (!has(name)) def(name, C);
+      return C;
+    };
+    var PluginArray = emptyList('PluginArray', ['item', 'namedItem']);
+    method(PluginArray.prototype, 'refresh', function refresh() {});
+    var MimeTypeArray = emptyList('MimeTypeArray', ['item', 'namedItem']);
+    emptyList('Plugin', ['item', 'namedItem']);
+    if (!has('MimeType')) {
+      var MimeType = function MimeType() { throw new TypeError('Illegal constructor'); };
+      Object.defineProperty(MimeType.prototype, Symbol.toStringTag, { value: 'MimeType', configurable: true });
+      def('MimeType', MimeType);
+    }
+    var plugins = Object.create(PluginArray.prototype), mimeTypes = Object.create(MimeTypeArray.prototype);
+    var navProto = has('Navigator') ? Navigator.prototype : nav;
+    getter(navProto, 'plugins', function () { return plugins; });
+    getter(navProto, 'mimeTypes', function () { return mimeTypes; });
+  }
+
   // ---- window ----
   // What a page may ask of a window it did not open is ignored (HTML §7.2.2)
   ['focus', 'blur', 'close', 'stop', 'print', 'moveTo', 'moveBy', 'resizeTo', 'resizeBy'].forEach(function (name) {
@@ -212,9 +243,11 @@ const char* windowInterfacesScript() {
       },
       measure: function measure(name, start, end) {
         if (!arguments.length) throw new TypeError("Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.");
-        var o = start !== null && typeof start === 'object' ? start : null, from, to;
+        var o = start !== null && (typeof start === 'object' || typeof start === 'function') ? start : null, from, to;
+        // Options without any of the members count as none given
+        if (o && !['start', 'end', 'duration', 'detail'].some(function (k) { return o[k] !== undefined; })) start = o = null;
         if (o && end !== undefined) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.");
-        if (o && o.start === undefined && o.end === undefined && Object.keys(o).length) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, at least one of its 'start' or 'end' properties must be present.");
+        if (o && o.start === undefined && o.end === undefined) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, at least one of its 'start' or 'end' properties must be present.");
         if (o && o.start !== undefined && o.end !== undefined && o.duration !== undefined) throw new TypeError("Failed to execute 'measure' on 'Performance': If a non-empty PerformanceMeasureOptions object was passed, it must not have all of its 'start', 'duration', and 'end' properties defined");
         if (o) {
           to = o.end !== undefined ? timeOf(o.end) : o.start !== undefined && o.duration !== undefined ? timeOf(o.start) + +o.duration : perf.now();

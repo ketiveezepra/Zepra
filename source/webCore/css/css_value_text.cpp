@@ -90,6 +90,25 @@ public:
 
     bool parse(Nodes& out) { return list(out, '\0', 0) && i_ == s_.size(); }
 
+    static void appendUtf8(std::string& out, unsigned code) {
+        if (code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) code = 0xFFFD;
+        if (code < 0x80) {
+            out += static_cast<char>(code);
+        } else if (code < 0x800) {
+            out += static_cast<char>(0xC0 | (code >> 6));
+            out += static_cast<char>(0x80 | (code & 0x3F));
+        } else if (code < 0x10000) {
+            out += static_cast<char>(0xE0 | (code >> 12));
+            out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (code & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (code >> 18));
+            out += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (code & 0x3F));
+        }
+    }
+
 private:
     const std::string& s_;
     size_t i_ = 0;
@@ -158,38 +177,12 @@ private:
         const char quote = s_[i_++];
         while (i_ < s_.size() && s_[i_] != quote) {
             if (s_[i_] != '\\') { out += s_[i_++]; continue; }
-            i_++;
-            if (i_ >= s_.size()) return false;
-            if (s_[i_] == '\n') { i_++; continue; }
-            if (!std::isxdigit(static_cast<unsigned char>(s_[i_]))) { out += s_[i_++]; continue; }
-            unsigned code = 0;
-            for (int digits = 0; digits < 6 && std::isxdigit(static_cast<unsigned char>(at(i_))); digits++, i_++)
-                code = code * 16 + static_cast<unsigned>(std::strtoul(std::string(1, s_[i_]).c_str(), nullptr, 16));
-            if (isSpace(at(i_))) i_++;
-            appendUtf8(out, code);
+            if (i_ + 1 >= s_.size()) return false;
+            appendCssEscape(s_, i_, out);
         }
         if (i_ >= s_.size()) return false;
         i_++;
         return true;
-    }
-
-    static void appendUtf8(std::string& out, unsigned code) {
-        if (code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) code = 0xFFFD;
-        if (code < 0x80) {
-            out += static_cast<char>(code);
-        } else if (code < 0x800) {
-            out += static_cast<char>(0xC0 | (code >> 6));
-            out += static_cast<char>(0x80 | (code & 0x3F));
-        } else if (code < 0x10000) {
-            out += static_cast<char>(0xE0 | (code >> 12));
-            out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (code & 0x3F));
-        } else {
-            out += static_cast<char>(0xF0 | (code >> 18));
-            out += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
-            out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (code & 0x3F));
-        }
     }
 
     bool identLike(Node& n, int depth) {
@@ -1447,6 +1440,19 @@ void InlineStyleBlock::put(const std::string& name, const std::string& value, bo
     entries_.push_back({name, value, important});
 }
 
+void appendCssEscape(const std::string& s, size_t& i, std::string& out) {
+    i++;
+    if (i >= s.size()) return;
+    if (s[i] == '\n') { i++; return; }
+    if (!std::isxdigit(static_cast<unsigned char>(s[i]))) { out += s[i++]; return; }
+    unsigned code = 0;
+    for (int digits = 0; digits < 6 && i < s.size() && std::isxdigit(static_cast<unsigned char>(s[i])); digits++, i++)
+        code = code * 16 + static_cast<unsigned>(std::strtoul(std::string(1, s[i]).c_str(), nullptr, 16));
+    // One white space after a hex escape belongs to it
+    if (i < s.size() && isSpace(s[i])) i++;
+    ValueParser::appendUtf8(out, code);
+}
+
 std::string withAbsoluteUrls(const std::string& value, const std::string& base) {
     size_t at = value.find("url(");
     if (at == std::string::npos || base.empty()) return value;
@@ -1471,12 +1477,12 @@ std::string withAbsoluteUrls(const std::string& value, const std::string& base) 
         size_t end = start;
         std::string url;
         if (value.compare(start, 5, "data:") == 0) {
-            end = value.find(quote ? quote : ')', start);
-            if (end == std::string::npos) break;
+            while (end < value.size() && value[end] != (quote ? quote : ')')) end += value[end] == '\\' ? 2 : 1;
+            if (end >= value.size()) break;
         } else {
-            for (; end < value.size() && value[end] != (quote ? quote : ')'); end++) {
-                if (value[end] == '\\' && end + 1 < value.size()) end++;
-                url += value[end];
+            while (end < value.size() && value[end] != (quote ? quote : ')')) {
+                if (value[end] == '\\') appendCssEscape(value, end, url);
+                else url += value[end++];
             }
             while (!quote && !url.empty() && std::isspace(static_cast<unsigned char>(url.back()))) url.pop_back();
         }

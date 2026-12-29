@@ -14,6 +14,7 @@
 #include <sstream>
 
 #include "../css/css_computed_style.hpp"
+#include "../css/css_value_text.hpp"
 #include "../dom/form_controls.hpp"
 #include "gradient_raster.h"
 #include "border_raster.h"
@@ -514,16 +515,35 @@ bool insideClip(float& x, float& y, float& w, float& h) {
     return true;
 }
 
+struct Extent {
+    float right = 0, bottom = 0;
+    void add(float x, float y) {
+        right = std::max(right, x);
+        bottom = std::max(bottom, y);
+    }
+};
+
 // Bottom-right corner of the furthest border box in `box`'s content,
 // relative to `box`'s border-box origin. A clipping box counts with its own
-// size: its content is scrolled inside it.
-void contentExtent(const LayoutBox& box, float x, float y, float& right, float& bottom) {
+// size: its content is scrolled inside it. Transformed boxes count where
+// they appear (CSS Overflow 3 §2.2): `outer` is the transforms around `box`.
+// `laidOut` is where the content was placed: a scroller's end padding comes
+// after that, not after where a transform moves it.
+void contentExtent(const LayoutBox& box, float x, float y, Extent& seen, Extent& laidOut, const Affine* outer = nullptr) {
     for (const LayoutBox& child : box.children) {
         if (child.type == LayoutType::None || child.positionType == 3) continue;  // fixed: viewport's
-        float cx = x + child.x, cy = y + child.y;
-        right = std::max(right, cx + child.width);
-        bottom = std::max(bottom, cy + child.height);
-        if (!clipsContent(child)) contentExtent(child, cx, cy, right, bottom);
+        const float cx = x + child.x, cy = y + child.y;
+        const Affine* around = outer;
+        Affine own;
+        if (!child.transform.empty() && boxTransform(child, cx, cy, own)) {
+            if (outer) own = *outer * own;
+            around = &own;
+        }
+        float left = cx, top = cy, w = child.width, h = child.height;
+        if (around) around->mapRect(left, top, w, h);
+        seen.add(left + w, top + h);
+        if (!outer && (!around || child.positionType != 2)) laidOut.add(cx + child.width, cy + child.height);
+        if (!clipsContent(child)) contentExtent(child, cx, cy, seen, laidOut, around);
     }
 }
 
@@ -633,17 +653,17 @@ void scrollableSize(const LayoutBox& box, float& width, float& height) {
     float padX = box.borderLeft, padY = box.borderTop;
     float padW = std::max(0.0f, box.width - box.borderLeft - box.borderRight);
     float padH = std::max(0.0f, box.height - box.borderTop - box.borderBottom);
-    float right = padX, bottom = padY;
-    contentExtent(box, 0, 0, right, bottom);
-    width = std::max(padW, right - padX + (right > padX ? box.paddingRight : 0));
-    height = std::max(padH, bottom - padY + (bottom > padY ? box.paddingBottom : 0));
+    Extent seen{padX, padY}, laidOut{padX, padY};
+    contentExtent(box, 0, 0, seen, laidOut);
+    width = std::max({padW, seen.right - padX, laidOut.right - padX + (laidOut.right > padX ? box.paddingRight : 0)});
+    height = std::max({padH, seen.bottom - padY, laidOut.bottom - padY + (laidOut.bottom > padY ? box.paddingBottom : 0)});
 }
 
 float pageContentHeight(const LayoutBox& root) {
-    float right = 0, bottom = 0;
-    contentExtent(root, 0, 0, right, bottom);
+    Extent seen, laidOut;
+    contentExtent(root, 0, 0, seen, laidOut);
     // The root box is body's: the page starts above its margin and ends below it
-    return root.y + std::max(root.height + std::max(0.0f, root.marginBottom), bottom);
+    return root.y + std::max(root.height + std::max(0.0f, root.marginBottom), seen.bottom);
 }
 
 ScrollOffset maxScrollOffset(const LayoutBox& box) {
@@ -702,21 +722,23 @@ const LayoutBox* userScrollContainerAt(const LayoutBox& root, float x, float y, 
 }
 
 std::string cssUrl(const std::string& value) {
-    size_t start = value.find("url(");
-    if (start == std::string::npos) return "";
-    start += 4;
-    size_t quoted = value.find_first_not_of(" \t\n\r", start);
-    size_t end = std::string::npos;
-    if (quoted != std::string::npos && (value[quoted] == '"' || value[quoted] == '\'')) {
-        // A quoted URL ends at its quote: a data: SVG may hold ')'
-        const size_t close = value.find(value[quoted], quoted + 1);
-        if (close != std::string::npos) end = value.find(')', close);
+    size_t i = value.find("url(");
+    if (i == std::string::npos) return "";
+    i = value.find_first_not_of(" \t\n\r\f", i + 4);
+    if (i == std::string::npos) return "";
+    // A quoted URL ends at its own quote: a data: SVG may hold ')', and the
+    // same quote escaped (CSS Syntax 3 §4.3.5, §4.3.6)
+    const bool quoted = value[i] == '"' || value[i] == '\'';
+    const char end = quoted ? value[i++] : ')';
+    std::string url;
+    while (i < value.size() && value[i] != end) {
+        if (value[i] == '\\') Zepra::WebCore::appendCssEscape(value, i, url);
+        else url += value[i++];
     }
-    if (end == std::string::npos) end = value.find(')', start);
-    if (end == std::string::npos) return "";
-    std::string url = value.substr(start, end - start);
-    size_t a = url.find_first_not_of(" \t\n\r\"'");
-    size_t b = url.find_last_not_of(" \t\n\r\"'");
+    if (i >= value.size()) return "";
+    // (a URL has no white space around it)
+    const size_t a = url.find_first_not_of(" \t\n\r\f");
+    const size_t b = url.find_last_not_of(" \t\n\r\f");
     return a == std::string::npos ? "" : url.substr(a, b - a + 1);
 }
 
@@ -993,29 +1015,6 @@ bool usedHeight(const LayoutBox& box, const LayoutLength& length, float containi
     return true;
 }
 
-namespace {
-// Percentage heights (min and max too) as lengths of a containing block
-// `base` high while a box is sized; without a definite one they stay
-struct PercentHeightsScope {
-    LayoutBox& box;
-    const LayoutLength height, minHeight, maxHeight;
-    PercentHeightsScope(LayoutBox& b, float base) : box(b), height(b.cssHeight), minHeight(b.cssMinHeight), maxHeight(b.cssMaxHeight) {
-        if (base < 0) return;
-        for (LayoutLength* length : {&box.cssHeight, &box.cssMinHeight, &box.cssMaxHeight}) {
-            if (length->isSet() && length->isPercent())
-                *length = LayoutLength::px(std::max(0.0f, length->resolve(base, box.fontSize, 0, 0)));
-        }
-    }
-    ~PercentHeightsScope() {
-        box.cssHeight = height;
-        box.cssMinHeight = minHeight;
-        box.cssMaxHeight = maxHeight;
-    }
-    PercentHeightsScope(const PercentHeightsScope&) = delete;
-    PercentHeightsScope& operator=(const PercentHeightsScope&) = delete;
-};
-}  // namespace
-
 void layoutAtomicInline(LayoutBox& box, float containingWidth) {
     const PercentHeightsScope heights(box, s_percentHeightBase);
     if (box.isImage) {
@@ -1203,6 +1202,7 @@ bool isBlockLevel(LayoutType type) {
 static float s_rootPercentageBase = -1;
 
 void setRootPercentageBase(float height) { s_rootPercentageBase = height; }
+bool percentHeightsAreDefinite() { return s_percentHeightBase >= 0; }
 
 namespace {
 struct PercentHeightBaseScope {
@@ -1335,18 +1335,10 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     for (auto& child : box.children) child.laidPass = 0;
     box.firstBaseline = box.lastBaseline = -1;
 
-    // A percentage height becomes a length against a definite containing
-    // block height, or auto without one; restored when this layout ends, as
-    // the box may be laid out again in another context
-    struct HeightRestore {
-        LayoutBox& b; LayoutLength saved;
-        ~HeightRestore() { b.cssHeight = saved; }
-    } heightRestore{box, box.cssHeight};
-    if (box.cssHeight.isPercent()) {
-        float base = s_depth == 1 ? s_rootPercentageBase : s_percentHeightBase;
-        box.cssHeight = base >= 0 ? LayoutLength::px(std::max(0.0f, box.cssHeight.resolve(base, box.fontSize, 0, 0)))
-                                  : LayoutLength::autoVal();
-    }
+    // Percentage heights become lengths against a definite containing block
+    // height, or auto (none for the limits) without one; restored when this
+    // layout ends, as the box may be laid out again in another context
+    const PercentHeightsScope ownHeights(box, s_depth == 1 ? s_rootPercentageBase : s_percentHeightBase);
     // What this box's children's percentages resolve against: its content
     // height when that is specified
     float childBase = -1;
@@ -1374,10 +1366,7 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     }
 
     if (box.isImage) {
-        {
-            const PercentHeightsScope heights(box, percentBase.saved);
-            imageSize(box, containingWidth, box.width, box.height);
-        }
+        imageSize(box, containingWidth, box.width, box.height);
         const float free = std::max(0.0f, containingWidth - box.width - box.marginLeft - box.marginRight);
         if (box.marginLeftAuto && box.marginRightAuto) box.marginLeft = box.marginRight = free / 2;
         else if (box.marginLeftAuto) box.marginLeft = free;
@@ -1411,8 +1400,10 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     if (box.cssHeight.isSet() && !box.cssHeight.isAuto()) {
         box.height = box.cssHeight.resolve(0, box.fontSize, vpW, vpH);
         if (box.boxSizing == 0) {
-            box.height += box.paddingTop + box.paddingBottom + box.borderTop + box.borderBottom;
+            box.height += edgesH;
         }
+        // (border-box: never less than its padding and borders, CSS Sizing 3 §3.3)
+        box.height = std::max(box.height, edgesH);
     }
     
     // Apply max, then min width constraints (min wins, CSS 2.1 §10.4)
@@ -1505,7 +1496,8 @@ void layoutBlock(LayoutBox& box, float containingWidth, float startY) {
     }
     if (box.cssMaxHeight.isSet() && !box.cssMaxHeight.isAuto()) {
         float maxH = box.cssMaxHeight.resolve(0, box.fontSize, vpW, vpH);
-        if (box.boxSizing == 0) maxH += box.paddingTop + box.paddingBottom + box.borderTop + box.borderBottom;
+        if (box.boxSizing == 0) maxH += edgesH;
+        maxH = std::max(maxH, edgesH);
         if (box.height > maxH) box.height = maxH;
     }
     
@@ -2466,13 +2458,6 @@ void collectFixed(const LayoutBox& box, std::vector<const LayoutBox*>& out) {
     }
 }
 
-// Painted by its stacking context, not in tree order: positioned boxes, and
-// flex items with a z-index (CSS Flexbox §4.3)
-bool isLayered(const LayoutBox& child, const LayoutBox& parent) {
-    bool item = parent.type == LayoutType::Flex || parent.type == LayoutType::Grid;
-    return child.positionType != 0 || (item && !child.zIndexAuto) || !child.transform.empty() || child.preserve3d;
-}
-
 // Starts a stacking context: its layered descendants paint inside it
 // (CSS 2.1 §9.9.1; fixed, sticky and opacity from CSS Positioned Layout 3
 // and CSS Color 4)
@@ -2485,7 +2470,14 @@ bool startsContext(const LayoutBox& box, bool flexItem) {
     if (!box.clipPath.empty()) return true;      // CSS Masking 1 §5.1
     if (box.perspective > 0) return true;        // CSS Transforms 2 §4
     if (box.blendMode != 0) return true;         // Compositing 1 §3.1
+    if (box.isolates) return true;
     return box.opacity < 0.999f;
+}
+
+// Painted by its stacking context, not in tree order: positioned boxes, and
+// those that start a context of their own, at z-index 0 when they have none
+bool isLayered(const LayoutBox& child, const LayoutBox& parent) {
+    return child.positionType != 0 || startsContext(child, parent.type == LayoutType::Flex || parent.type == LayoutType::Grid);
 }
 
 int layerZ(const LayoutBox& box) { return box.zIndexAuto ? 0 : box.zIndex; }
@@ -4243,7 +4235,7 @@ static void paintBoxImpl(const LayoutBox& box, float offsetX, float offsetY,
         if (s_pop_clip) s_pop_clip();
         // The arrow: a small chevron in the padding on the right
         float ax = screenX + box.width - box.borderRight - 13, ay = midY - 2;
-        if (s_gfx_rect) {
+        if (s_gfx_rect && box.selectArrow) {
             for (int row = 0; row < 4; row++) s_gfx_rect(ax + row, ay + row, 8.0f - 2 * row, 1.0f, box.color);
         }
     } else if ((!box.text.empty() || !box.placeholder.empty()) && 
@@ -4350,13 +4342,13 @@ static void paintChildren(const LayoutBox& box, float screenX, float screenY, fl
     if (!s_gfx_rect) return;
     ScrollOffset max = maxScrollOffset(box);
     const float thick = 6, inset = 2, minThumb = 16;
-    if (userScrollableY(box) && max.y > 0.5f && padH > minThumb + 2 * inset) {
+    if (!box.hideScrollbarY && userScrollableY(box) && max.y > 0.5f && padH > minThumb + 2 * inset) {
         float track = padH - 2 * inset;
         float thumb = std::max(minThumb, track * padH / (padH + max.y));
         float y = padY + inset + (track - thumb) * (offset.y / max.y);
         s_gfx_rect(padX + padW - thick - inset, y, thick, thumb, 0x9AA0A6);
     }
-    if (userScrollableX(box) && max.x > 0.5f && padW > minThumb + 2 * inset) {
+    if (!box.hideScrollbarX && userScrollableX(box) && max.x > 0.5f && padW > minThumb + 2 * inset) {
         float track = padW - 2 * inset;
         float thumb = std::max(minThumb, track * padW / (padW + max.x));
         float x = padX + inset + (track - thumb) * (offset.x / max.x);

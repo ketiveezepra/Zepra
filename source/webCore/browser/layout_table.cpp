@@ -421,7 +421,7 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
             textW = std::max(textW, textRunWidth(box, i, end, 0));
             i = end + 1;
         }
-        // Inline-level leaves are exactly as wide as their text in layoutBlock;
+        // Leaves on a line are exactly as wide as their text in layoutBlock;
         // a run that can wrap is at least as wide as its widest word
         float wordW = textW;
         if (!box.noWrap && box.text.find_first_of(" \t") != std::string::npos) {
@@ -433,7 +433,9 @@ void intrinsicWidths(const LayoutBox& box, float& minW, float& maxW) {
                 i = end + 1;
             }
         }
-        float e = isBlockLevel(box.type) ? edges : 0;
+        // (an inline's edges are added on its line; any other box, an empty
+        // inline-block too, holds its own: CSS 2.1 §10.3.9)
+        float e = box.type == LayoutType::Inline || box.type == LayoutType::Text ? 0 : edges;
         minW = wordW + e;
         maxW = textW + e;
     } else if (box.type == LayoutType::Grid) {

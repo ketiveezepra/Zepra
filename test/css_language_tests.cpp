@@ -276,6 +276,24 @@ TEST(Values, CssWideKeywordsCoverEveryProperty) {
     EXPECT_EQ(d.style("i")->display, DisplayValue::Inline);
 }
 
+// CSS Cascade 5 §3.2: `all` sets each property by itself
+TEST(Values, AllUnsetInheritsWhatInherits) {
+    StyledDoc d("<div id=p><b id=u>x</b><b id=i>x</b><b id=v>x</b></div>",
+                "#p { font: 14px/30px Georgia; color: rgb(255, 0, 0); padding-left: 7px }"
+                "b { padding-left: 5px; font-weight: 700 }"
+                "#u { all: unset; padding-right: 3px } #i { all: initial } #v { all: var(--none) }");
+    for (const char* id : {"u", "v"}) {
+        EXPECT_FLOAT_EQ(d.style(id)->fontSize, 14) << id;
+        EXPECT_EQ(d.style(id)->fontFamily, "Georgia") << id;
+        EXPECT_EQ(static_cast<int>(d.style(id)->fontWeight), 400) << id;
+        EXPECT_EQ(d.red(id), 255) << id;
+        EXPECT_FLOAT_EQ(d.style(id)->paddingLeft.value, 0) << id;
+    }
+    EXPECT_FLOAT_EQ(d.style("u")->paddingRight.value, 3);
+    EXPECT_FLOAT_EQ(d.style("i")->fontSize, 16);
+    EXPECT_EQ(d.red("i"), 0);
+}
+
 TEST(Values, InvalidDeclarationsAreDropped) {
     StyledDoc d("<div id=a></div>",
                 "#a { width: 50px; width: 10 px; color: rgb(255,0,0); color: notacolor;"

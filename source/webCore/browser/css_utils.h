@@ -42,7 +42,6 @@ std::string polyfillCSSShorthands(const std::string& css);
  */
 std::vector<std::string> extractStylesFromRawHTML(const std::string& html);
 
-std::string extractBodyInlineStyle(const std::string& html);
 std::string stripOuterTags(const std::string& html);
 
 } // namespace ZepraBrowser

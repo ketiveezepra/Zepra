@@ -78,8 +78,9 @@ struct FlowResult {
 bool startsFormattingContext(const LayoutBox& box);
 
 /// The margin above a block: its own and those of first children that
-/// collapse through its top edge
-CollapsedMargin collapsedTopMargin(const LayoutBox& box);
+/// collapse through its top edge. `definite`: its percentage heights are of
+/// a definite height
+CollapsedMargin collapsedTopMargin(const LayoutBox& box, bool definite);
 /// Whether a first child's top margin goes through the box's top edge, and a
 /// last child's bottom margin through its bottom edge
 bool collapsesThroughTop(const LayoutBox& box);

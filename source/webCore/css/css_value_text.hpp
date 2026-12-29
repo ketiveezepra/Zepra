@@ -31,6 +31,11 @@ std::string serializeCssColor(const CSSColor& color);
 /// env() stays as written.
 std::string serializeCssValue(const std::string& property, const std::string& value);
 
+/// Adds what the escape at s[i] (a backslash) stands for to `out` and moves i
+/// past it: one to six hex digits and a white space are a code point, a line
+/// break is nothing, any other character is itself (CSS Syntax 3 §4.3.7)
+void appendCssEscape(const std::string& s, size_t& i, std::string& out);
+
 /// `value` with the relative URLs of its url() functions resolved against
 /// `base` (a stylesheet's URL, or the document's): url("https://...").
 /// Fragments ("#id"), data: URLs and what does not resolve stay as written.
