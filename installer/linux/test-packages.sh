@@ -150,8 +150,8 @@ quit() {   # ask the window to close, as its close button does, and expect a cle
 start first-start
 sleep 5
 shot first-start
-grep -q "Loading SVG icons from: .*/opt/.*/resources" "$LOG" || fail "resources are not read from the package"
-! grep -E 'SVG: .*\(not found\)|Resources directory not found|No system fonts' "$LOG" || fail "resources or fonts are missing"
+grep -q "Loading (async): file://.*/opt/.*/resources/whatsnew/index.html" "$LOG" || fail "resources are not read from the package"
+! grep -E '\[Icons\] missing icon|Resources directory not found|No system fonts' "$LOG" || fail "resources or fonts are missing"
 quit first-start
 ok "first start: icons and fonts found, window closes cleanly"
 
