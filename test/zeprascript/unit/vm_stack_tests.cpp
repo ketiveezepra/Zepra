@@ -21,6 +21,10 @@
 #include <stdexcept>
 #include <string>
 
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
 using namespace Zepra::Runtime;
 
 namespace {
@@ -54,6 +58,25 @@ constexpr size_t kIdleBytes = ValueStack::kInitialSoftLimit * sizeof(Value) + 40
 } // namespace
 
 // --- The stack type itself ---------------------------------------------------
+
+#if defined(__linux__)
+// Pages that were read and never written show the system's zero page: they
+// take no memory (GitHub's release runner showed 2 MB of them)
+TEST(ReservedMemoryPages, OnlyWrittenPagesAreResident) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ReservedMemory memory(1024 * page);
+    volatile char* const bytes = static_cast<char*>(memory.data());
+    EXPECT_EQ(memory.residentBytes(), 0u);
+    int sum = 0;
+    for (size_t i = 512; i < 1024; ++i) sum += bytes[i * page];
+    EXPECT_EQ(sum, 0);
+    EXPECT_EQ(memory.residentBytes(), 0u);
+    for (size_t i = 0; i < 100; ++i) bytes[i * page] = 1;
+    EXPECT_EQ(memory.residentBytes(), 100 * page);
+    memory.release(16 * page, 1024 * page);
+    EXPECT_EQ(memory.residentBytes(), 16 * page);
+}
+#endif
 
 TEST(ValueStackMemory, PagesComeWithUseAndGoBack) {
     ValueStack stack(1 << 19);   // 4 MB of address space
