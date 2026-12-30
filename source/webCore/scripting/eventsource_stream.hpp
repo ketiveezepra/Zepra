@@ -94,6 +94,12 @@ struct EventStreamPolicy {
     /// blocked schemes). Asked for the first URL and for each redirect.
     /// Without one, only an http: stream of an https: page is refused.
     std::function<bool(const std::string& pageUrl, const std::string& url)> mayLoad;
+    /// The Cookie header for `url`, and what takes that answer's Set-Cookie
+    /// values; `credentials` is the request's mode. The browser knows whose the
+    /// stream is. Without them it goes without cookies. Called on its thread.
+    std::function<std::string(const std::string& url, const std::string& credentials)> cookiesFor;
+    std::function<void(const std::string& url, const std::string& credentials,
+                       const std::vector<std::string>& setCookies)> storeCookies;
     /// User-Agent header; empty sends none
     std::string userAgent;
 };

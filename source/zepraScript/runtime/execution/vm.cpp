@@ -174,7 +174,10 @@ private:
     RealmEntry entry(this, *home);
     Value result, thrown;
     // An error the engine detects is one of the function's own realm
-    if (!catchAsValue(home, [&] { result = body(*home); }, thrown)) throw ThrownException(thrown);
+    if (!catchAsValue(home, [&] { result = body(*home); }, thrown)) {
+        noteThrow(thrown, home->wasThrownMuted(thrown));
+        throw ThrownException(thrown);
+    }
     return result;
 }
 
@@ -189,13 +192,21 @@ void VM::inRealm(uint32_t realm, const std::function<void(VM&)>& body) {
     body(*home);
 }
 
+Value dataPropertyOf(const Value& value, const std::string& key) {
+    if (!value.isObject() || value.isBigInt()) return Value::undefined();
+    for (const Object* object = value.asObject(); object; object = object->prototype()) {
+        if (object->isAnyProxy()) return Value::undefined();   // its traps are the page's too
+        if (const auto own = object->describeOwnProperty(key)) return own->isDataDescriptor() ? own->value : Value::undefined();
+    }
+    return Value::undefined();
+}
+
 ThrownException::ThrownException(Value value)
     : std::runtime_error([&value] {
           // "Name: message" for error objects, the value itself otherwise
           if (value.isObject()) {
-              Object* obj = value.asObject();
-              Value name = obj->get("name");
-              Value message = obj->get("message");
+              Value name = dataPropertyOf(value, "name");
+              Value message = dataPropertyOf(value, "message");
               if (name.isString() || message.isString()) {
                   std::string text;
                   if (name.isString()) {
@@ -203,7 +214,7 @@ ThrownException::ThrownException(Value value)
                   } else {
                       // An error class that sets no `name`, as test262's own
                       // Test262Error does, is still known by what made it
-                      Value constructor = obj->get("constructor");
+                      Value constructor = dataPropertyOf(value, "constructor");
                       if (constructor.isObject() && constructor.asObject()->isFunction()) {
                           const std::string& made =
                               static_cast<Function*>(constructor.asObject())->name();
@@ -219,7 +230,14 @@ ThrownException::ThrownException(Value value)
           }
           return value.toString();
       }())
-    , value_(value) {}
+    , value_(value) {
+    if (const VM* vm = VM::current()) muted_ = vm->wasThrownMuted(value);
+}
+
+ThrownException::ThrownException(Value value, bool muted) : ThrownException(value) {
+    muted_ = muted;
+    fromScript_ = true;
+}
 
 namespace {
 
@@ -590,6 +608,7 @@ ExecutionResult VM::execute(const Bytecode::BytecodeChunk* chunk) {
         result.status = ExecutionResult::Status::Exception;
         result.value = e.value();
         result.error = std::string("Uncaught ") + e.what();
+        result.muted = e.muted();
         unwindTo(savedDepth, savedStack, savedHandlers);
     } catch (const std::exception& e) {
         result.status = ExecutionResult::Status::Error;
@@ -661,6 +680,7 @@ void VM::run() {
     // A resumed generator or async function continues by throwing
     if (pendingResumeThrow_) {
         pendingResumeThrow_ = false;
+        noteScriptThrow(pendingResumeValue_);
         throwValue(pendingResumeValue_);
     }
 
@@ -694,15 +714,22 @@ void VM::run() {
         } catch (const SecurityError&) {
             throw;  // Execution limits end the script; page code cannot catch them
         } catch (const ThrownException& e) {
-            throwValue(e.value());  // From a builtin or callback: catchable here
+            // From a builtin or callback: catchable here
+            if (e.muted() || e.fromScript()) noteThrow(e.value(), e.muted());
+            else noteScriptThrow(e.value());
+            throwValue(e.value());
         } catch (const JSError& e) {
-            throwValue(makeError(e.type(), e.what()));
+            const Value error = makeError(e.type(), e.what());
+            noteScriptThrow(error);
+            throwValue(error);
         } catch (const std::runtime_error& e) {
             // Errors the engine detects become catchable JavaScript errors
             const std::string message = e.what();
             const bool tooDeep = message.find("tack overflow") != std::string::npos ||
                                  message.find("call stack") != std::string::npos;
-            throwValue(makeError(tooDeep ? "RangeError" : "TypeError", message));
+            const Value error = makeError(tooDeep ? "RangeError" : "TypeError", message);
+            noteScriptThrow(error);
+            throwValue(error);
         }
     }
 }
@@ -727,6 +754,43 @@ void VM::safepoint() {
     if (resourceMonitor_) resourceMonitor_->excludeTime(std::chrono::steady_clock::now() - paused);
 }
 
+namespace {
+
+bool isOwnScript(const Bytecode::BytecodeChunk* chunk) {
+    return chunk && chunk->sourceName().compare(0, 7, "<zepra-") == 0;   // no URL starts so
+}
+
+} // namespace
+
+bool VM::runsMutedScript() const {
+    size_t depth = callDepth();
+    if (depth == 0) return jobOfMutedScript_;
+    const Bytecode::BytecodeChunk* chunk = chunk_;
+    while (isOwnScript(chunk) && depth > 0) {
+        --depth;
+        chunk = (depth < nativeDepth_ ? nativeStack_[depth] : heapStack_[depth - nativeDepth_]).savedChunk;
+    }
+    return chunk && chunk->mutedErrors();
+}
+
+bool VM::wasThrownMuted(const Value& value) const {
+    if (!hasMutedThrow_) return false;
+    if (value.isNumber() && mutedThrow_.isNumber() && std::isnan(value.toNumber())) return std::isnan(mutedThrow_.toNumber());
+    return mutedThrow_.strictEquals(value);
+}
+
+void VM::noteThrow(const Value& value, bool muted) {
+    if (!muted && !hasMutedThrow_) return;
+    hasMutedThrow_ = muted;
+    mutedThrow_ = muted ? value : Value::undefined();
+}
+
+// The script that runs now throws `value`. One of the browser's own passes
+// on what it caught (a callback's error, through a `finally`)
+void VM::noteScriptThrow(const Value& value) {
+    noteThrow(value, runsMutedScript() || (hasMutedThrow_ && isOwnScript(chunk_) && wasThrownMuted(value)));
+}
+
 void VM::throwValue(Value exception) {
     // Handlers left by frames that are gone (generator suspension, unwound
     // callbacks) cannot catch anything
@@ -737,10 +801,15 @@ void VM::throwValue(Value exception) {
     // Only a handler installed by this run() can catch here: one from an
     // outer run() is on the far side of native code, which must unwind first
     if (exceptionHandlers_.empty() || exceptionHandlers_.back().runDepth != runDepth_) {
-        throw ThrownException(exception);
+        throw ThrownException(exception, wasThrownMuted(exception));
     }
     ExceptionHandler handler = exceptionHandlers_.back();
     exceptionHandlers_.pop_back();
+    // A script has it now; what it does with it is its own doing, but for a
+    // `finally`, which passes it on (OP_RETHROW). One of the browser's
+    // scripts that catches it goes on to report it
+    const bool muted = wasThrownMuted(exception);
+    if (hasMutedThrow_ && !isOwnScript(handler.chunk)) noteThrow(Value::undefined(), false);
 
     // ZEPRA_JS_CAUGHT=1 (debugging): every exception a script catches, with
     // its stack, on stderr. Bundles that wrap each module in try/catch
@@ -762,6 +831,7 @@ void VM::throwValue(Value exception) {
     ip_ = handler.catchAddress;
     exceptionValue_ = exception;
     hasException_ = true;
+    caughtMuted_ = muted;   // (closing iterators above may have thrown and caught others)
 }
 
 // ToPrimitive: an object's valueOf()/toString() result, in hint order. An
@@ -2154,7 +2224,10 @@ void VM::dispatch(Opcode op) {
         }
 
         // Exceptions
-        case Opcode::OP_THROW: {
+        case Opcode::OP_THROW:
+        case Opcode::OP_RETHROW: {
+            const bool rethrown = op == Opcode::OP_RETHROW;
+            const bool muted = rethrown && pop().toBoolean();
             // Pop the exception value
             exceptionValue_ = pop();
             hasException_ = true;
@@ -2164,8 +2237,8 @@ void VM::dispatch(Opcode op) {
             if (exceptionValue_.isObject() && exceptionValue_.asObject()->objectType() == ObjectType::Error) {
                 Object* errObj = exceptionValue_.asObject();
                 if (!errObj->getOwnPropertyDescriptor("stack")) {
-                    Value nameVal = errObj->get("name");
-                    Value msgVal = errObj->get("message");
+                    Value nameVal = dataPropertyOf(exceptionValue_, "name");
+                    Value msgVal = dataPropertyOf(exceptionValue_, "message");
                     std::string header = nameVal.isString() ? nameVal.toString() : "Error";
                     if (msgVal.isString() && !msgVal.toString().empty()) header += ": " + msgVal.toString();
                     PropertyDescriptor stack;
@@ -2175,6 +2248,8 @@ void VM::dispatch(Opcode op) {
                 }
             }
 
+            if (rethrown) noteThrow(exceptionValue_, muted);
+            else noteScriptThrow(exceptionValue_);
             throwValue(exceptionValue_);
             break;
         }
@@ -2203,6 +2278,10 @@ void VM::dispatch(Opcode op) {
             push(exceptionValue_);
             hasException_ = false;
             exceptionValue_ = Value::undefined();
+            break;
+
+        case Opcode::OP_CAUGHT_MUTED:
+            push(Value::boolean(caughtMuted_));
             break;
             
         case Opcode::OP_FINALLY:
@@ -4951,7 +5030,7 @@ void VM::asyncStep(AsyncFunctionState* state, const Value& value, bool isThrow) 
     Value thrown;
     if (!catchAsValue(this, [&] { result = resumeGenerator(&state->frame, value, state->args, isThrow ? Resume::Throw : Resume::Next); }, thrown)) {
         state->finish();
-        promise->reject(thrown);
+        promise->rejectThrown(thrown);
         return;
     }
     if (state->frame.isCompleted) {
@@ -5070,7 +5149,7 @@ void VM::asyncGeneratorAwait(Builtins::AsyncGeneratorObject* generator, const Va
 void VM::asyncGeneratorAnswer(Builtins::AsyncGeneratorObject* generator, bool rejects, const Value& value, bool done) {
     Promise* promise = generator->requests.front().promise;
     // Off the queue only once settled: until then the queue keeps it alive
-    if (rejects) promise->reject(value);
+    if (rejects) promise->rejectThrown(value);
     else promise->resolve(iteratorResult(value, done));
     generator->requests.pop_front();
 }
@@ -5183,7 +5262,7 @@ Value VM::asyncFromSyncStep(const Value& target, Resume kind, const std::vector<
         done = getProperty(result, "done").toBoolean();
         value = getProperty(result, "value");
     }, thrown);
-    if (!ok) promise->reject(thrown);
+    if (!ok) promise->rejectThrown(thrown);
     if (!ok || answered) return Value::object(promise);
 
     // A value that rejects ends the loop, so the sync iterator is closed
@@ -5252,6 +5331,7 @@ void VM::traceRoots(Tracer& tracer) const {
     tracer.cell(domException_);
     for (const auto& [_, upvalue] : openUpvalues_) tracer.cell(upvalue);
     tracer.value(exceptionValue_);
+    tracer.value(mutedThrow_);
     tracer.value(yieldedValue_);
     tracer.value(pendingResumeValue_);
     if (currentGenerator_) currentGenerator_->trace(tracer);
@@ -5373,6 +5453,7 @@ struct VM::Checkpoint {
             std::function<void()> job = std::move(vm.jobs_.front().run);
             vm.jobs_.pop_front();
             currentVM_ = &vm;
+            vm.noteThrow(Value::undefined(), false);
             if (++ran % LIMIT_CHECK_JOBS == 0 && vm.resourceMonitor_ && !vm.resourceMonitor_->checkLimits()) {
                 vm.terminationRequested_ = true;
                 std::fprintf(stderr, "[JS limit] stopped after %zu microtasks in one drain\n", ran);
@@ -5383,6 +5464,7 @@ struct VM::Checkpoint {
             } catch (const SecurityError&) {
                 if (!continueAfterStop(vm)) throw;
             } catch (const ThrownException& e) {
+                vm.noteThrow(e.value(), e.muted());
                 vm.reportError(std::string("Uncaught ") + e.what(), e.value());
             } catch (const JSError& e) {
                 vm.reportError("Uncaught " + e.type() + ": " + e.what());
@@ -5428,7 +5510,9 @@ struct VM::Checkpoint {
             currentVM_ = vm;
             for (Promise* promise : promises) {
                 if (promise->isHandled()) continue;
-                if (vm->rejectionHandler_ && vm->rejectionHandler_(promise)) continue;
+                // One of a script with muted errors fires no event (HTML
+                // 8.1.6.3, HostPromiseRejectionTracker step 2)
+                if (!promise->isMuted() && vm->rejectionHandler_ && vm->rejectionHandler_(promise)) continue;
                 vm->reportError(std::string("Uncaught (in promise) ") + ThrownException(promise->result()).what(),
                                 promise->result());
             }

@@ -99,7 +99,8 @@ static void initFavicons() {
             HttpRequestOptions options;
             options.kind = Zepra::WebCore::ResourceKind::Image;
             options.tabId = tabId;
-            options.initiator = pageUrl;
+            options.requester = ZepraBrowser::Broker::Requester::User;   // the browser's, for its tab strip...
+            options.initiator = options.pageUrl = pageUrl;                // ...by the page's rules and cookies
             options.headers.push_back({"Accept", "image/png,image/svg+xml,image/x-icon,image/*;q=0.8,*/*;q=0.5"});
             HttpResponse resp = httpRequest(url, options);
             r.ok = resp.success && !resp.blocked && resp.statusCode >= 200 && resp.statusCode < 300;

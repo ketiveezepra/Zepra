@@ -396,6 +396,9 @@ bool isStorable(const std::string& method, const Headers& requestHeaders, int st
 
 std::string cacheKey(const std::string& url) { return url.substr(0, url.find('#')); }
 
+// (a partition is made of sites: neither a line break nor a '#' is in it)
+std::string cacheKey(const std::string& partition, const std::string& url) { return partition + '\n' + cacheKey(url); }
+
 int64_t nowSeconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
         .count();
@@ -407,10 +410,19 @@ int64_t nowSeconds() {
 
 Store::Store(Config config) : config_(std::move(config)) {}
 
+// The URL of a key, without the part of the cache
+static std::string urlOfKey(const std::string& key) { return key.substr(key.find('\n') + 1); }
+
+// A file is named after its URL and then its whole key: those of one URL in
+// all parts of the cache begin the same (invalidateUrl)
+static std::string diskNamePrefix(const std::string& url) {
+    char name[17];
+    std::snprintf(name, sizeof(name), "%016llx", (unsigned long long)fnv1a(url));
+    return name;
+}
+
 std::string Store::diskPath(const std::string& key) const {
-    char name[32];
-    std::snprintf(name, sizeof(name), "%016llx.zc", (unsigned long long)fnv1a(key));
-    return config_.diskDir + "/" + name;
+    return config_.diskDir + "/" + diskNamePrefix(urlOfKey(key)) + diskNamePrefix(key) + ".zc";
 }
 
 void Store::eraseMemoryLocked(const std::string& key) {
@@ -471,6 +483,10 @@ void Store::ensureDiskIndexLocked() {
             continue;
         }
         if (path.extension() != ".zc" || !it->is_regular_file(fileEc)) continue;
+        if (name.size() != 35) {
+            fs::remove(path, fileEc);   // named as before: nothing looks for it any more
+            continue;
+        }
         const uintmax_t size = it->file_size(fileEc);
         if (fileEc) continue;
         const auto written = it->last_write_time(fileEc);
@@ -496,12 +512,14 @@ void Store::evictDiskLocked() {
 void Store::removeDiskLocked(const std::string& key) {
     if (config_.diskDir.empty()) return;
     ensureDiskIndexLocked();
-    const std::string path = diskPath(key);
-    const std::string name = fs::path(path).filename().string();
+    removeDiskFileLocked(fs::path(diskPath(key)).filename().string());
+}
+
+void Store::removeDiskFileLocked(const std::string& name) {
     auto it = disk_.find(name);
     if (it == disk_.end()) return;
     std::error_code ec;
-    fs::remove(path, ec);
+    fs::remove(config_.diskDir + "/" + name, ec);
     diskBytes_ -= it->second.bytes;
     disk_.erase(it);
 }
@@ -672,6 +690,20 @@ void Store::invalidate(const std::string& url) {
     std::lock_guard<std::mutex> lock(mutex_);
     eraseMemoryLocked(key);
     removeDiskLocked(key);
+}
+
+void Store::invalidateUrl(const std::string& url) {
+    const std::string wanted = cacheKey(url);
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> gone;
+    for (const auto& [key, entry] : memory_) if (urlOfKey(key) == wanted) gone.push_back(key);
+    for (const std::string& key : gone) eraseMemoryLocked(key);
+    if (config_.diskDir.empty()) return;
+    ensureDiskIndexLocked();
+    gone.clear();
+    const std::string prefix = diskNamePrefix(wanted);
+    for (const auto& [name, entry] : disk_) if (name.compare(0, prefix.size(), prefix) == 0) gone.push_back(name);
+    for (const std::string& name : gone) removeDiskFileLocked(name);
 }
 
 void Store::clear() {

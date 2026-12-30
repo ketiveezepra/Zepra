@@ -36,11 +36,13 @@ std::string textOf(const Value& value) {
     return primitive.toString();
 }
 
+// (without running script: a getter of the page's on Error.prototype would be
+// handed the errors of another site's scripts as they are made)
 std::string stackHeader(const Value& error) {
-    const Value name = member(error, "name");
-    const Value message = member(error, "message");
-    std::string header = name.isUndefined() ? "Error" : name.toString();
-    const std::string text = message.isUndefined() ? "" : message.toString();
+    const Value name = Runtime::dataPropertyOf(error, "name");
+    const Value message = Runtime::dataPropertyOf(error, "message");
+    std::string header = name.isUndefined() || Runtime::Ops::isObject(name) ? "Error" : name.toString();
+    const std::string text = message.isUndefined() || Runtime::Ops::isObject(message) ? "" : message.toString();
     if (header.empty()) return text;
     return text.empty() ? header : header + ": " + text;
 }

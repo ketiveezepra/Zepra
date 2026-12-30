@@ -841,6 +841,28 @@ TEST(FetchBindings, ImageElementAttributes) {
               "anonymouslazy<img crossorigin=\"x\" loading=\"LAZY\" sizes=\"1px\" srcset=\"/a.png 1x\">");
 }
 
+// The browser's reason may say where another site's redirect went: it is for
+// the console, the page's scripts get what the page may know
+TEST(FetchBindings, WhyARequestWasRefusedIsForTheConsole) {
+    Page page(kPage);
+    page.script->setFetchHandler([](const FetchRequest&, FetchDone done) {
+        FetchResponse response;
+        response.error = "No response";
+        response.refusal = "Not allowed: https://b.test/user-alice";
+        done(std::move(response));
+    });
+    page.eval("var told = []; fetch('/f').catch(function (e) { told.push(e.message, e.stack); });"
+              "var x = new XMLHttpRequest(); x.open('GET', '/x');"
+              "x.onerror = function () { told.push(x.status, x.statusText, x.responseText, x.responseURL, 'xhr'); }; x.send();"
+              "var s = new XMLHttpRequest(); s.open('GET', '/s', false); try { s.send(); } catch (e) { told.push(e.message); }"
+              "told.push(s.status, s.statusText, s.responseText, s.responseURL, 'sync');");
+    page.script->processTimers();
+    page.script->processTimers();
+    EXPECT_EQ(page.console, std::vector<std::string>(3, "error: Request refused: Not allowed: https://b.test/user-alice"));
+    EXPECT_EQ(page.eval("/No response/.test(told) + ' ' + /xhr/.test(told) + ' ' + /sync/.test(told) + ' ' + /alice/.test(told)"),
+              "true true true false");
+}
+
 TEST(FetchBindings, WithoutAHandlerFetchRejects) {
     Page page(kPage);
     page.eval("fetch('/x').catch(function(e) { console.log('no net: ' + e.message); });");
@@ -2115,6 +2137,36 @@ TEST(Modules, ImportsExportsAndLiveBindings) {
     EXPECT_EQ(page.eval("result"), "hi,1,2,true,true,s,no,false,string,true");
     // Each module is fetched once, its dependencies as soon as it is compiled
     EXPECT_EQ(net.fetched.size(), 3u);
+}
+
+// Modules and what they import are asked for with CORS, classic scripts not;
+// a module's imports go with credentials when it did
+TEST(Modules, HaveAFetcherOfTheirOwn) {
+    Page page("<html><head></head><body></body></html>");
+    page.script->setPageUrl("https://example.test/");
+    ModuleFiles classic, ordinary, credentialed;
+    classic.files["/classic.js"] = "import('./lazy.js');";
+    ordinary.files["/a.js"] = "import './b.js';";
+    ordinary.files["/b.js"] = ordinary.files["/lazy.js"] = "";
+    credentialed.files["/c.js"] = "import './d.js'; import('./e.js');";
+    credentialed.files["/d.js"] = credentialed.files["/e.js"] = "";
+    page.script->setScriptFetcher(classic.fetcher());
+    page.script->setModuleFetchers(ordinary.fetcher(), credentialed.fetcher());
+    page.eval(R"JS(
+        function add(src, type, crossorigin) {
+            var s = document.createElement('script');
+            s.type = type; s.src = src;
+            if (crossorigin) s.setAttribute('crossorigin', crossorigin);
+            document.head.appendChild(s);
+        }
+        add('classic.js', ''); add('a.js', 'module'); add('c.js', 'module', 'use-credentials');
+        0)JS");
+    for (int i = 0; i < 5; i++) page.script->processTimers();
+    const std::string at = "https://example.test/";
+    auto sorted = [](std::vector<std::string> urls) { std::sort(urls.begin(), urls.end()); return urls; };
+    EXPECT_EQ(sorted(classic.fetched), (std::vector<std::string>{at + "classic.js"}));
+    EXPECT_EQ(sorted(ordinary.fetched), (std::vector<std::string>{at + "a.js", at + "b.js", at + "lazy.js"}));
+    EXPECT_EQ(sorted(credentialed.fetched), (std::vector<std::string>{at + "c.js", at + "d.js", at + "e.js"}));
 }
 
 TEST(Modules, CyclesSeeHoistedFunctions) {

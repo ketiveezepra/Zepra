@@ -285,7 +285,7 @@ static VM* admitSourceText(const std::string& source, const char* what) {
 
 Function* GlobalObject::compileDirectEval(const std::string& source, const std::string& scopeText,
                                           std::vector<Bytecode::Upvalue>& captures) {
-    admitSourceText(source, "eval");
+    VM* vm = admitSourceText(source, "eval");
     const Bytecode::DirectEvalScope scope(scopeText);
     auto sourceCode = Frontend::SourceCode::fromString(source, "<eval>");
     Frontend::Parser parser(sourceCode.get(), Frontend::Parser::Goal::Eval);
@@ -295,7 +295,7 @@ Function* GlobalObject::compileDirectEval(const std::string& source, const std::
     Frontend::SyntaxChecker checker;
     if (!checker.check(program.get())) throw JSError("SyntaxError", checker.errors().front());
     Bytecode::BytecodeGenerator generator;
-    generator.setSource("<eval>", 1);
+    generator.setSource("<eval>", 1, vm->runsMutedScript());
     Function* fn = generator.compileDirectEval(program.get(), scope, captures);
     if (!fn) throw JSError("SyntaxError", generator.hasErrors() ? generator.errors().front() : "Invalid source");
     return fn;
@@ -314,7 +314,7 @@ Value GlobalObject::evaluateSourceText(const std::string& source, const char* wh
     Frontend::SyntaxChecker checker;
     if (!checker.check(program.get())) throw JSError("SyntaxError", checker.errors().front());
     Bytecode::BytecodeGenerator generator;
-    generator.setSource(name, 1);  // stacks show <eval> / <anonymous>, not <script>
+    generator.setSource(name, 1, vm->runsMutedScript());  // stacks show <eval> / <anonymous>, not <script>
     generator.setEvalCode(evalCode);
     auto chunk = generator.compile(program.get());
     if (generator.hasErrors() || !chunk) {
@@ -327,7 +327,7 @@ Value GlobalObject::evaluateSourceText(const std::string& source, const char* wh
     // eval/new Function source compiled since page load.
     ExecutionResult result = vm->execute(chunk.get());
     chunk.reset();
-    if (result.status == ExecutionResult::Status::Exception) throw ThrownException(result.value);
+    if (result.status == ExecutionResult::Status::Exception) throw ThrownException(result.value, result.muted);
     if (result.status == ExecutionResult::Status::Error) throw std::runtime_error(result.error);
     return result.value;
 }

@@ -69,6 +69,7 @@ struct PendingScript {
     std::string url;                 // the script's URL (the page's, inline)
     std::string source;
     std::string error;
+    bool mutedErrors = false;        // ScriptFetchResult::mutedErrors
     uint32_t firstLine = 1;
     std::chrono::steady_clock::time_point prepared = std::chrono::steady_clock::now();
 };
@@ -477,7 +478,16 @@ void ScriptContext::startScriptFetch(const std::shared_ptr<PendingScript>& scrip
         done(std::move(result));
         return;
     }
-    scriptFetcher_(script->url, std::move(done));
+    const bool withCredentials = script->element->getAttribute("crossorigin") == "use-credentials";
+    if (!script->module) {
+        // crossorigin: asked for with CORS, as a module always is. Its site
+        // has to agree, and the page may then read its errors
+        const ScriptFetcher& cors = withCredentials ? credentialedModuleFetcher_ : moduleFetcher_;
+        const ScriptFetcher& fetcher = cors && script->element->hasAttribute("crossorigin") ? cors : scriptFetcher_;
+        return fetcher(script->url, std::move(done));
+    }
+    if (withCredentials) credentialedModules_.insert(script->url);
+    moduleFetcherFor(script->url)(script->url, std::move(done));
 }
 
 void ScriptContext::collectArrivedScripts() {
@@ -498,6 +508,7 @@ void ScriptContext::collectArrivedScripts() {
         script->failed = !result.ok;
         script->source = std::move(result.body);
         script->error = std::move(result.error);
+        script->mutedErrors = result.mutedErrors;
     }
 }
 
@@ -570,7 +581,7 @@ void ScriptContext::executeScriptElement(PendingScript& script) {
     ScriptResult result = script.module
         ? evaluateModuleScript(script.source, script.external ? script.url : std::string(),
                                script.external ? 1 : script.firstLine)
-        : evaluate(script.source, script.url, script.external ? 1 : script.firstLine);
+        : evaluate(script.source, script.url, script.external ? 1 : script.firstLine, script.mutedErrors);
     if (script.external) ignoreDestructiveWrites_--;
     if (parser && parser == parser_.get() && !parser->done()) {
         if (hadInsertionPoint) parser->restoreInsertionPoint(oldInsertionPoint + (parser->inputSize() - inputBefore));

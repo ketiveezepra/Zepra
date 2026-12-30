@@ -88,6 +88,10 @@ bool isStorable(const std::string& method, const Headers& requestHeaders, int st
 
 /// The cache key of a URL: the URL without its fragment
 std::string cacheKey(const std::string& url);
+/// The key of a URL in a part of the cache (FrameRecord::cachePartition): a
+/// Store takes it wherever it takes a URL. Answers in one part are never
+/// found from another.
+std::string cacheKey(const std::string& partition, const std::string& url);
 
 class Store {
 public:
@@ -127,6 +131,9 @@ public:
     /// An unsafe request (POST, PUT, DELETE, PATCH) succeeded: what was
     /// stored for its URL is out of date (RFC 9111 §4.4)
     void invalidate(const std::string& url);
+    /// The same in every part of the cache: `url` is a plain URL here. What a
+    /// POST changed is out of date for whoever asks for it next.
+    void invalidateUrl(const std::string& url);
     void clear();
 
     /// Drops the answers in memory that the disk has too: the next request
@@ -161,6 +168,7 @@ private:
     std::shared_ptr<const StoredResponse> readDisk(const std::string& key);
     bool writeDisk(const std::string& key, const StoredResponse& response);
     void removeDiskLocked(const std::string& key);
+    void removeDiskFileLocked(const std::string& name);
 
     const Config config_;
     mutable std::mutex mutex_;

@@ -174,6 +174,26 @@ TEST(HttpCacheStore, FreshHitWithoutRequest) {
     EXPECT_EQ(store.lookup("https://a.test/y.css", {}, kNow + 30).result, Store::Result::Miss);
 }
 
+// One site's page never finds what another site's stored, in memory or on disk
+TEST(HttpCacheStore, PartsOfTheCacheAreSeparate) {
+    TempDir dir;
+    Store::Config config = memoryOnly();
+    config.diskDir = dir.path();
+    const std::string url = "https://a.test/me.js", own = "https://a.test https://a.test", evil = "https://evil.test https://evil.test";
+    {
+        Store store(config);
+        store.store(cacheKey(own, url), {}, response({{"Cache-Control", "max-age=600"}}, "alice"));
+        store.store(cacheKey(evil, url), {}, response({{"Cache-Control", "max-age=600"}}, "nobody"));
+        EXPECT_EQ(store.lookup(cacheKey(own, url + "#x"), {}, kNow).response.body, "alice");
+        EXPECT_EQ(store.lookup(cacheKey(evil, url), {}, kNow).response.body, "nobody");
+        EXPECT_EQ(store.lookup(url, {}, kNow).result, Store::Result::Miss);
+        store.invalidate(cacheKey(evil, url));
+    }
+    Store reopened(config);
+    EXPECT_EQ(reopened.lookup(cacheKey(own, url), {}, kNow).response.body, "alice");
+    EXPECT_EQ(reopened.lookup(cacheKey(evil, url), {}, kNow).result, Store::Result::Miss);
+}
+
 TEST(HttpCacheStore, NoStoreIsNotKeptAndDropsTheOldEntry) {
     Store store(memoryOnly());
     store.store("https://a.test/x", {}, response({{"Cache-Control", "max-age=60"}}));
@@ -261,6 +281,50 @@ TEST(HttpCacheStore, InvalidateAfterUnsafeRequest) {
     store.store("https://a.test/item", {}, response({{"Cache-Control", "max-age=60"}}));
     store.invalidate("https://a.test/item");
     EXPECT_EQ(store.lookup("https://a.test/item", {}, kNow).result, Store::Result::Miss);
+}
+
+// Whoever asks next, from any part of the cache: what the POST changed is out of date for all
+TEST(HttpCacheStore, InvalidateInEveryPart) {
+    TempDir dir;
+    Store::Config config;
+    config.diskDir = dir.path();
+    const std::string url = "https://a.test/item?x=1";
+    const std::vector<std::string> keys{url, cacheKey("https://a.test", url), cacheKey("https://b.test https://a.test", url)};
+    const std::string other = cacheKey("https://a.test", "https://a.test/item");
+    const auto fill = [&](Store& store) {
+        for (const std::string& key : keys) store.store(key, {}, response({{"Cache-Control", "max-age=600"}}));
+        store.store(other, {}, response({{"Cache-Control", "max-age=600"}}));
+        ASSERT_EQ(store.diskEntries(), 4u);
+    };
+    const auto expectGone = [&](Store& store) {
+        store.invalidateUrl(url + "#part");
+        for (const std::string& key : keys) EXPECT_EQ(store.lookup(key, {}, kNow).result, Store::Result::Miss) << key;
+        EXPECT_EQ(store.lookup(other, {}, kNow).result, Store::Result::Fresh);
+        EXPECT_EQ(store.diskEntries(), 1u);
+    };
+    {
+        Store store(config);
+        fill(store);
+        expectGone(store);
+        fill(store);
+    }
+    Store reopened(config);   // on the disk only
+    EXPECT_EQ(reopened.memoryEntries(), 0u);
+    expectGone(reopened);
+}
+
+// An older browser's files are named by the key alone: they could not be found by their URL
+TEST(HttpCacheDisk, FilesNamedAnotherWayAreRemoved) {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path());
+    const std::string old = dir.path() + "/0123456789abcdef.zc";
+    std::ofstream(old) << "ZEPRA-HTTP-CACHE-1\n";
+    Store::Config config;
+    config.diskDir = dir.path();
+    Store store(config);
+    store.lookup("https://a.test/", {}, kNow);   // (the folder is read when it is first needed)
+    EXPECT_EQ(store.diskEntries(), 0u);
+    EXPECT_FALSE(std::filesystem::exists(old));
 }
 
 TEST(HttpCacheStore, MemoryLruEvictsTheLeastRecentlyUsed) {

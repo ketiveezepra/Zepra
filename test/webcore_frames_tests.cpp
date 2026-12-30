@@ -14,6 +14,8 @@
 #include "browser/dom.hpp"
 #include "css/css_engine.hpp"
 #include "html/html_parser.hpp"
+#include "networking/cookie_manager.hpp"
+#include "scripting/dom_bindings.hpp"
 #include "scripting/eventsource_bindings.hpp"
 #include "scripting/frame_host.hpp"
 #include "scripting/script_context.hpp"
@@ -183,9 +185,6 @@ public:
     void runIn(FrameId id, const std::function<void()>& work) override { if (alive(id)) place(id, work); }
     void wake(FrameId) override { ++woken; }
     std::string originUrlOf(FrameId id) override { return alive(id) ? frames_.at(id).originUrl : ""; }
-    std::string cookieInitiatorOf(FrameId, const std::string& url) override {
-        return foreignPagesAround ? "about:srcdoc" : url;
-    }
     bool initialLoadFired(FrameId id) override { return firesInitialLoads && alive(id); }
 
 private:
@@ -243,6 +242,23 @@ private:
         f.script->setFrame(this, f.id, f.sandbox);
         f.script->initialize(f.document.get());
         f.script->setPageUrl(f.url);
+        // The browser's part of document.cookie, by the document's record
+        const auto contextOf = [this](const std::string& url) {
+            Zepra::Networking::CookieContext context;
+            context.initiator = foreignPagesAround ? "about:srcdoc" : url;
+            context.script = true;
+            return context;
+        };
+        ScriptContext* script = f.script.get();
+        script->domBindings()->setCookieAccess(
+            [script, contextOf] {
+                const std::string& url = script->originUrl();
+                return Zepra::Networking::getCookieManager().getCookiesForUrl(url, contextOf(url));
+            },
+            [script, contextOf](const std::string& cookie) {
+                const std::string& url = script->originUrl();
+                Zepra::Networking::getCookieManager().setCookie(cookie, url, contextOf(url));
+            });
         if (!f.script->scriptingDisabled()) {
             // The name of what `f` throws; "!" for one that is no DOMException of this realm
             f.script->evaluate("function nameOf(f) { try { f(); return 'none'; } catch (e) {"
@@ -1096,15 +1112,14 @@ TEST(FrameCookies, APageAroundOfAnotherSiteTakesTheSameSiteOnes) {
     tree.eval(page, "document.cookie = 'strict=; max-age=0'; document.cookie = 'any=; max-age=0; SameSite=None; Secure';");
 }
 
-TEST_F(Frames, AnEventStreamSaysWhoseCookiesItGets) {
+TEST_F(Frames, AnEventStreamSaysWhoseItIs) {
     std::vector<FetchRequest> sent;
     setEventStreamHandler(tree.script(cross), [&sent](const FetchRequest& request, EventStreamCallbacks) { sent.push_back(request); });
-    tree.foreignPagesAround = true;
     tree.eval(cross, "var stream = new EventSource('/events');");
     tree.pump();
     ASSERT_EQ(sent.size(), 1u);
     EXPECT_EQ(sent[0].initiator, "https://b.test/ad");
-    EXPECT_EQ(sent[0].cookieInitiator, "about:srcdoc");
+    EXPECT_EQ(sent[0].pageUrl, "https://b.test/ad");
     tree.eval(cross, "stream.close();");
 }
 

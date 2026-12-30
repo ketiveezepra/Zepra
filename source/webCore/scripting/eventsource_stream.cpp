@@ -8,7 +8,6 @@
 #include "scripting/eventsource_stream.hpp"
 #include "scripting/page_url.hpp"
 
-#include "cookie_manager.hpp"
 #include "dns_resolver.hpp"
 #include "hsts_store.hpp"
 #include "ssl_context.hpp"
@@ -204,7 +203,6 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
     };
 
     const std::string pageUrl = request.initiator;
-    const std::string cookieInitiator = request.cookieInitiator.empty() ? pageUrl : request.cookieInitiator;
     const PageUrl page = PageUrl::parse(pageUrl);
     const std::string pageOrigin = page.valid ? page.origin() : std::string("null");
     // What the page may load does not change with an opaque origin
@@ -297,10 +295,8 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
         // asks for no preflight.
         if (!cacheControl) head += "Cache-Control: no-cache\r\n";
         if (cors) head += "Origin: " + requestOrigin + "\r\n";
-        if (withCredentials) {
-            Zepra::Networking::CookieContext context;
-            context.initiator = cookieInitiator;
-            const std::string cookies = Zepra::Networking::getCookieManager().getCookiesForUrl(url, context);
+        if (withCredentials && policy.cookiesFor) {
+            const std::string cookies = policy.cookiesFor(url, request.credentials);
             if (!cookies.empty()) head += "Cookie: " + cookies + "\r\n";
         }
         head += "\r\n";
@@ -329,12 +325,9 @@ void runStream(const FetchRequest& request, const EventStreamCallbacks& callback
                 Zepra::Networking::getHstsStore().noteHeader(host, value, static_cast<int64_t>(std::time(nullptr)));
             }
         }
-        if (withCredentials) {
-            Zepra::Networking::CookieContext context;
-            context.initiator = cookieInitiator;
-            for (const std::string& value : decoder.headerValues("set-cookie")) {
-                Zepra::Networking::getCookieManager().setCookie(value, url, context);
-            }
+        if (withCredentials && policy.storeCookies) {
+            const std::vector<std::string> setCookies = decoder.headerValues("set-cookie");
+            if (!setCookies.empty()) policy.storeCookies(url, request.credentials, setCookies);
         }
 
         if (isRedirect(decoder.status())) {

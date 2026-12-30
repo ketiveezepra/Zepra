@@ -35,8 +35,12 @@ class WorkerHost;
 
 /// What the workers need from their page's ScriptContext that is not public
 struct WorkerHostHooks {
-    /// The page's script fetcher (worker scripts, importScripts, modules)
+    /// The page's script fetcher (importScripts)
     std::function<ScriptFetcher()> scriptFetcher;
+    /// The one for the script a worker is made from
+    std::function<ScriptFetcher()> workerScriptFetcher;
+    /// The one for what workers import
+    std::function<ScriptFetcher()> moduleFetcher;
     /// The page's fetch handler (fetch() and XMLHttpRequest in workers)
     std::function<FetchHandler()> fetchHandler;
     /// Runs page script work as a task (run limits, errors reported, microtasks after)

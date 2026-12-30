@@ -321,11 +321,12 @@ Object* PromiseBuiltin::createPromisePrototype() {
         }, 1));
         auto* catchFinally = Runtime::collectable(new Function("", [constructor, onFinally](const FunctionCallInfo& inner) -> Value {
             VM& vm = runningVM();
+            const Value reason = inner.argument(0);
+            const bool muted = vm.wasThrownMuted(reason);
             Value result = callValue(&vm, onFinally, Value::undefined(), {});
             Value promise = promiseResolve(vm, constructor, result);
-            const Value reason = inner.argument(0);
-            auto* thrower = Runtime::collectable(new Function("", [reason](const FunctionCallInfo&) -> Value {
-                throw ThrownException(reason);
+            auto* thrower = Runtime::collectable(new Function("", [reason, muted](const FunctionCallInfo&) -> Value {
+                throw ThrownException(reason, muted);
             }, 0));
             thrower->setMethod();
             thrower->retain(reason);
@@ -358,13 +359,15 @@ Function* PromiseBuiltin::createPromiseConstructor(Object* prototype, Function* 
         VM& vm = runningVM();
         auto* promise = Runtime::collectable(new Promise());
         promise->setPrototype(self.asObject()->prototype());
-        auto functions = promise->createResolvingFunctions();
+        auto resolved = std::make_shared<bool>(false);
+        auto functions = promise->createResolvingFunctions(resolved);
         Value thrown;
         if (!catchAsValue(&vm, [&] {
                 callValue(&vm, executor, Value::undefined(),
                           {Value::object(functions.first), Value::object(functions.second)});
-            }, thrown)) {
-            callValue(&vm, Value::object(functions.second), Value::undefined(), {thrown});
+            }, thrown) && !*resolved) {
+            *resolved = true;
+            promise->rejectThrown(thrown);   // who threw it counts, not who called `new Promise`
         }
         return Value::object(promise);
     }, 1), prototype);

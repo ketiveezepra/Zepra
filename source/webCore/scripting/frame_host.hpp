@@ -95,12 +95,6 @@ public:
     /// 2.4.1, "fallback base URL"); empty: originUrlOf()
     virtual std::string fallbackBaseOf(FrameId) { return {}; }
 
-    /// The URL that stands for the frame's page when SameSite cookies are
-    /// judged (RFC 6265bis 5.2, "site for cookies"), where `url` is the one its
-    /// origin comes from. With a page of another site around the frame it is
-    /// one that is of no site. document.cookie and EventSource ask.
-    virtual std::string cookieInitiatorOf(FrameId, const std::string& url) { return url; }
-
     /// The frame was just inserted and shows its initial about:blank for good:
     /// `load` is due at its element before the insertion returns (HTML 4.8.5,
     /// "process the iframe attributes" with initialInsertion). True: the browser

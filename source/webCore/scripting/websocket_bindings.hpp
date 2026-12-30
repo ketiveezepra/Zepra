@@ -44,10 +44,9 @@ struct WebSocketPolicy {
     /// https: page may not open a ws: connection, except to this machine
     /// (W3C Mixed Content).
     std::function<bool(const std::string& pageUrl, const std::string& url)> mayConnect;
-    /// The Cookie header for the opening handshake to `url`. Default: NXNet's
-    /// cookie jar, asked as for a request of the page at `pageUrl`.
+    /// The Cookie header for the opening handshake to `url`. Default: none.
     std::function<std::string(const std::string& url, const std::string& pageUrl)> cookiesFor;
-    /// Takes the handshake response's Set-Cookie values. Default: the same jar.
+    /// Takes the handshake response's Set-Cookie values. Default: they are dropped.
     std::function<void(const std::string& url, const std::string& pageUrl, const std::vector<std::string>& setCookies)>
         storeCookies;
     /// User-Agent header. Default: the browser's.

@@ -198,13 +198,19 @@ static bool inMemoryModule(const std::string& url) {
     return url.rfind("blob:", 0) == 0 || url.rfind("data:", 0) == 0;
 }
 
-void ScriptContext::prefetchModule(const std::string& url) {
+const ScriptFetcher& ScriptContext::moduleFetcherFor(const std::string& url) const {
+    const ScriptFetcher& fetcher = credentialedModules_.count(url) ? credentialedModuleFetcher_ : moduleFetcher_;
+    return fetcher ? fetcher : scriptFetcher_;
+}
+
+void ScriptContext::prefetchModule(const std::string& url, const std::string& referrer) {
     if (inMemoryModule(url)) return;
     if (modules_.count(url) || modulePrefetch_.count(url) || !scriptFetcher_) return;
+    if (credentialedModules_.count(referrer)) credentialedModules_.insert(url);
     auto promise = std::make_shared<std::promise<ScriptFetchResult>>();
     modulePrefetch_[url] = promise->get_future().share();
     std::cout << "[JS] Fetching module: " << url << std::endl;
-    scriptFetcher_(url, [promise](ScriptFetchResult result) {
+    moduleFetcherFor(url)(url, [promise](ScriptFetchResult result) {
         try {
             promise->set_value(std::move(result));
         } catch (const std::future_error&) {
@@ -213,7 +219,7 @@ void ScriptContext::prefetchModule(const std::string& url) {
     });
 }
 
-ScriptFetchResult ScriptContext::fetchModuleSource(const std::string& url) {
+ScriptFetchResult ScriptContext::fetchModuleSource(const std::string& url, const std::string& referrer) {
     ScriptFetchResult result;
     if (inMemoryModule(url)) {
         std::string mediaType;
@@ -221,7 +227,7 @@ ScriptFetchResult ScriptContext::fetchModuleSource(const std::string& url) {
         if (!result.ok) result.error = "no such blob, or malformed data";
         return result;
     }
-    prefetchModule(url);
+    prefetchModule(url, referrer);
     auto it = modulePrefetch_.find(url);
     if (it == modulePrefetch_.end()) {
         result.error = "no network for scripts";
@@ -246,7 +252,7 @@ Value ScriptContext::importModule(const std::string& specifier, const std::strin
         }
         return Value::object(it->second->ns);   // evaluated, or evaluating (a cycle)
     }
-    ScriptFetchResult fetched = fetchModuleSource(url);
+    ScriptFetchResult fetched = fetchModuleSource(url, referrer);
     if (!fetched.ok) {
         std::cerr << "[JS] Failed to load module: " << url
                   << (fetched.error.empty() ? "" : " (" + fetched.error + ")") << std::endl;
@@ -287,7 +293,7 @@ Value ScriptContext::loadModule(const std::string& key, const std::string& baseU
     // The dependencies' fetches start together, before any of them is needed
     for (const auto& specifier : requestedModules(ast.get())) {
         try {
-            prefetchModule(resolveModuleSpecifier(specifier, baseUrl));
+            prefetchModule(resolveModuleSpecifier(specifier, baseUrl), baseUrl);
         } catch (const JSError&) {
             // reported when the import itself resolves it
         }
@@ -367,11 +373,11 @@ Value ScriptContext::loadModule(const std::string& key, const std::string& baseU
             if (moduleStore_) moduleStore_->set("error " + key, reason);
             std::string text = reason.toString();
             if (reason.isObject() && !reason.isBigInt()) {
-                Value message = reason.asObject()->get("message");
-                Value name = reason.asObject()->get("name");
+                Value message = Zepra::Runtime::dataPropertyOf(reason, "message");
+                Value name = Zepra::Runtime::dataPropertyOf(reason, "name");
                 if (message.isString()) text = (name.isString() ? name.toString() + ": " : std::string()) + message.toString();
             }
-            reportThrown(text + " (in module " + key + ")", reason);
+            reportThrown(text + " (in module " + key + ")", reason, vm_->wasThrownMuted(reason));
         });
     }
     return Value::object(ns);
@@ -432,7 +438,7 @@ void ScriptContext::installModuleLoader() {
             settleWithModule(settled, url, ns);
             return Value::object(settled);
         }
-        prefetchModule(url);
+        prefetchModule(url, referrer);
         auto* promise = new Promise();
         if (!moduleStore_) {
             moduleStore_ = new Object();

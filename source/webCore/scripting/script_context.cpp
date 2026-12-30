@@ -348,7 +348,7 @@ ScriptContext::ScriptContext() : vm_(nullptr), vmReady_(false) {
         // Uncaught errors from microtasks and unhandled promise rejections
         // reach the page console
         vm_->setErrorReporter([this](const std::string& message, const Zepra::Runtime::Value& thrown) {
-            reportThrown(message, thrown);
+            reportThrown(message, thrown, vm_->wasThrownMuted(thrown));
         });
         std::cout << "[ScriptContext] Per-tab VM initialized" << std::endl;
     } catch (const std::exception& e) {
@@ -410,10 +410,11 @@ static ScriptResult sandboxedResult() {
     return result;
 }
 
-ScriptResult ScriptContext::evaluate(const std::string& code, const std::string& filename, uint32_t firstLine) {
+ScriptResult ScriptContext::evaluate(const std::string& code, const std::string& filename, uint32_t firstLine,
+                                     bool mutedErrors) {
     if (scriptsHeld()) return heldResult();
     if (scriptingDisabled() && !settingUp_) return sandboxedResult();
-    return run(code, filename, nullptr, nullptr, firstLine);
+    return run(code, filename, nullptr, nullptr, firstLine, mutedErrors);
 }
 
 ScriptResult ScriptContext::evaluateModuleScript(const std::string& code, const std::string& url, uint32_t firstLine) {
@@ -434,10 +435,11 @@ ScriptResult ScriptContext::evaluateModuleScript(const std::string& code, const 
     std::string base = url.empty() ? baseUrl() : url;
     auto t0 = std::chrono::steady_clock::now();
     Zepra::Runtime::Value thrown;
-    bool ok;
+    bool ok, muted;
     {
         ScriptRunGuard guard(vm_);
         ok = Zepra::Runtime::catchAsValue(vm_, [&] { loadModule(key, base, code, firstLine); }, thrown);
+        muted = !ok && vm_->wasThrownMuted(thrown);
     }
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     std::cout << "[JS] module " << key << " (" << code.size() << "B, with its imports) total:" << us << "µs" << std::endl;
@@ -448,13 +450,13 @@ ScriptResult ScriptContext::evaluateModuleScript(const std::string& code, const 
         // "TypeError: message" for an error object, its text otherwise
         result.error = thrown.toString();
         if (thrown.isObject() && !thrown.isBigInt()) {
-            Zepra::Runtime::Value name = thrown.asObject()->get("name");
-            Zepra::Runtime::Value message = thrown.asObject()->get("message");
+            Zepra::Runtime::Value name = Zepra::Runtime::dataPropertyOf(thrown, "name");
+            Zepra::Runtime::Value message = Zepra::Runtime::dataPropertyOf(thrown, "message");
             if (message.isString()) {
                 result.error = (name.isString() ? name.toString() + ": " : std::string()) + message.toString();
             }
         }
-        reportThrown(result.error, thrown);
+        reportThrown(result.error, thrown, muted);
     }
     return result;
 }
@@ -521,29 +523,31 @@ void ScriptContext::reportError(const std::string& text, const std::string& file
     emitConsole(std::move(m));
 }
 
-bool ScriptContext::pageHandlesError(const Zepra::Runtime::Value& thrown) {
+bool ScriptContext::pageHandlesError(const Zepra::Runtime::Value& thrown, bool muted) {
     if (held_ || !domBindings_ || !vm_) return false;
+    if (muted) return domBindings_->fireErrorEvent("Script error.", Zepra::Runtime::Value::null(), "", 0);
     std::string file;
     uint32_t line = 0;
     if (thrown.isObject()) {
-        Zepra::Runtime::Value stack = thrown.asObject()->get("stack");
+        Zepra::Runtime::Value stack = Zepra::Runtime::dataPropertyOf(thrown, "stack");
         if (stack.isString()) firstStackFrame(stack.toString(), file, line);
     }
     return domBindings_->fireErrorEvent(std::string("Uncaught ") + Zepra::Runtime::ThrownException(thrown).what(),
                                         thrown, file, line);
 }
 
-void ScriptContext::reportThrown(const std::string& text, const Zepra::Runtime::Value& thrown) {
+void ScriptContext::reportThrown(const std::string& text, const Zepra::Runtime::Value& thrown, bool muted) {
     if (held_) return;
     // An uncaught exception is the page's to handle first (HTML 8.1.4.6,
     // "report an exception"). A rejection nobody handled went through
     // unhandledrejection instead.
-    if (!thrown.isUndefined() && text.rfind("Uncaught (in promise)", 0) != 0 && pageHandlesError(thrown)) return;
+    if (!thrown.isUndefined() && text.rfind("Uncaught (in promise)", 0) != 0 &&
+        pageHandlesError(thrown, muted)) return;
     // An Error carries the stack of where it was made: its first frame is the link
     std::string file;
     uint32_t line = 0;
     if (thrown.isObject()) {
-        Zepra::Runtime::Value stack = thrown.asObject()->get("stack");
+        Zepra::Runtime::Value stack = Zepra::Runtime::dataPropertyOf(thrown, "stack");
         if (stack.isString()) {
             firstStackFrame(stack.toString(), file, line);
             // ZEPRA_JS_STACKS=1: uncaught errors' stacks on stderr (the
@@ -593,11 +597,11 @@ std::vector<std::string> ScriptContext::sourceNames() const {
 }
 
 ScriptResult ScriptContext::run(const std::string& code, const std::string& filename, Zepra::Runtime::Value* value,
-                                Zepra::Runtime::Value* thrown, uint32_t firstLine) {
+                                Zepra::Runtime::Value* thrown, uint32_t firstLine, bool mutedErrors) {
     Entry entry(*this);
     if (!isInPlace()) {
         ScriptResult placed = heldResult();
-        inPlace([&] { placed = run(code, filename, value, thrown, firstLine); });
+        inPlace([&] { placed = run(code, filename, value, thrown, firstLine, mutedErrors); });
         return placed;
     }
     const std::string name = filename.empty() ? "<script>" : filename;
@@ -690,7 +694,7 @@ ScriptResult ScriptContext::run(const std::string& code, const std::string& file
         }
         
         Zepra::Bytecode::BytecodeGenerator generator;
-        generator.setSource(name, firstLine);
+        generator.setSource(name, firstLine, mutedErrors);
         auto chunk = generator.compile(ast.get());
         
         if (generator.hasErrors() || !chunk) {
@@ -730,7 +734,7 @@ ScriptResult ScriptContext::run(const std::string& code, const std::string& file
             result.error = execResult.error;
             bool exception = execResult.status == Zepra::Runtime::ExecutionResult::Status::Exception;
             if (thrown && exception) *thrown = execResult.value;
-            reportThrown(execResult.error, exception ? execResult.value : Zepra::Runtime::Value::undefined());
+            reportThrown(execResult.error, exception ? execResult.value : Zepra::Runtime::Value::undefined(), execResult.muted);
         }
     } catch (const std::exception& e) {
         result.success = false;
@@ -979,7 +983,7 @@ void ScriptContext::runTask(const std::function<void()>& task, const char* what)
     try {
         task();
     } catch (const Zepra::Runtime::ThrownException& e) {
-        reportThrown(std::string("Uncaught exception in ") + what + ": " + e.what(), e.value());
+        reportThrown(std::string("Uncaught exception in ") + what + ": " + e.what(), e.value(), e.muted());
     } catch (const std::exception& e) {
         if (!held_) emitConsole("error", std::string("Uncaught exception in ") + what + ": " + e.what());
         if (vm_->isTerminationRequested() && !vm_->stoppedByRunLimit()) {
@@ -1141,12 +1145,23 @@ void ScriptContext::setPseudoElementStyleSource(
 
 void ScriptContext::setupGlobals() {
     if (vm_) {
+        // What a callback threw, from the browser's own scripts, which caught
+        // it: reported as if nobody had. A second argument: a script asks for
+        // it itself (reportError), and it counts as thrown by that script
+        using Zepra::Runtime::Value;
+        vm_->setGlobal("__zepraReportThrown", Value::object(Zepra::Runtime::createNativeFunction("__zepraReportThrown",
+            [this](Zepra::Runtime::Context*, const std::vector<Value>& args) -> Value {
+                const Value thrown = args.empty() ? Value::undefined() : args[0];
+                const bool muted = vm_->wasThrownMuted(thrown) || (args.size() > 1 && vm_->runsMutedScript());
+                reportThrown(std::string("Uncaught ") + Zepra::Runtime::ThrownException(thrown).what(), thrown, muted);
+                return Value::undefined();
+            }, 1)));
         // The window object and the DOM interfaces (EventTarget, Node, Event, ...)
         domBindings_ = std::make_unique<DOMBindings>(vm_, [this](const std::string& message) {
             emitConsole("error", message);
         });
-        domBindings_->setUncaughtHandler([this](const std::string&, const Zepra::Runtime::Value& thrown) {
-            return pageHandlesError(thrown);
+        domBindings_->setUncaughtHandler([this](const std::string&, const Zepra::Runtime::Value& thrown, bool muted) {
+            return pageHandlesError(thrown, muted);
         });
         // A rejected promise nobody handled: unhandledrejection at the window
         // first; the console reports it unless a listener canceled that
@@ -1286,7 +1301,7 @@ void ScriptContext::setupWindowGlobals() {
             };
         } else {
             const std::string code = args[0].toString();
-            run = [this, code] { evaluate(code, "<timer>"); };
+            run = [this, code, muted = vm_->runsMutedScript()] { evaluate(code, "<timer>", 1, muted); };
         }
         return Value::number(scheduleTimer(id, std::move(run), delay, repeating));
     };
@@ -1602,6 +1617,8 @@ void ScriptContext::setupWindowGlobals() {
 
     // new Worker(url) (worker_bindings.cpp)
     workerHost_ = installWorkers(*this, {[this] { return scriptFetcher_; },
+                                         [this] { return workerScriptFetcher_ ? workerScriptFetcher_ : scriptFetcher_; },
+                                         [this] { return moduleFetcher_ ? moduleFetcher_ : scriptFetcher_; },
                                          [this]() -> FetchHandler {
                                              // A worker's requests are its page's
                                              if (!fetchHandler_) return {};
@@ -1643,7 +1660,9 @@ var IntersectionObserver, IntersectionObserverEntry, ResizeObserver, ResizeObser
   // ---- observers ----
   var observers = [];
   var now = function () { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); };
-  var report = function (e) { setTimeout(function () { throw e; }, 0); };
+  // Straight to the browser: the page may replace reportError, and the error
+  // may be one it is not to read (VM::wasThrownMuted)
+  var report = __zepraReportThrown;
   var register = function (o) { if (observers.indexOf(o) < 0) observers.push(o); };
   var unregister = function (o) { var i = observers.indexOf(o); if (i >= 0) observers.splice(i, 1); };
   var rect = function (x, y, w, h) {
@@ -2459,7 +2478,7 @@ const char* const kPlatformShims = R"JS(
     var reportThrown = __zepraReportThrown;
     def('reportError', function reportError(e) {
       if (!arguments.length) throw new TypeError("Failed to execute 'reportError' on 'Window': 1 argument required, but only 0 present.");
-      reportThrown(e);
+      reportThrown(e, true);
     });
   }
   if (typeof escape === 'undefined') {
@@ -3820,13 +3839,6 @@ void ScriptContext::installWebTaskApis(Zepra::Runtime::Object* windowObj) {
             return Value::undefined();
         }, 1);
     vm_->setGlobal("__zepraPostTask", Value::object(postTask));
-    // reportError(): as if the value had been thrown and nobody caught it
-    vm_->setGlobal("__zepraReportThrown", Value::object(createNativeFunction("__zepraReportThrown",
-        [this](Context*, const std::vector<Value>& args) -> Value {
-            const Value thrown = args.empty() ? Value::undefined() : args[0];
-            reportThrown(std::string("Uncaught ") + ThrownException(thrown).what(), thrown);
-            return Value::undefined();
-        }, 1)));
     vm_->setGlobal("__zepraDeliverObservations", Value::undefined());
     // __zepraDefineGlobal(name, value): a global binding and window property
     auto* defineGlobal = createNativeFunction("__zepraDefineGlobal",

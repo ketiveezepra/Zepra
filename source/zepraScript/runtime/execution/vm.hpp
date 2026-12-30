@@ -77,6 +77,7 @@ struct ExecutionResult {
     Status status = Status::Success;
     Value value;
     std::string error;
+    bool muted = false;   ///< an exception of a script whose errors are muted (VM::wasThrownMuted)
 };
 
 /**
@@ -108,6 +109,11 @@ struct ExceptionHandler {
     size_t runDepth = 0;        // run() nesting level that installed it
 };
 
+/// The value of `value`'s property `key`, its own or inherited, when it can be
+/// had without running script; else undefined. For what is said about an
+/// error: a getter of the page's would be handed an error it may not read.
+Value dataPropertyOf(const Value& value, const std::string& key);
+
 /**
  * @brief A JavaScript exception crossing native code
  *
@@ -117,10 +123,20 @@ struct ExceptionHandler {
  */
 class ThrownException : public std::runtime_error {
 public:
+    /// By native code. The same value still on its way out of a script keeps
+    /// what is known about it
     explicit ThrownException(Value value);
+    ThrownException(Value value, bool muted);
     const Value& value() const { return value_; }
+    /// A script whose errors are muted threw it: see VM::wasThrownMuted
+    bool muted() const { return muted_; }
+    /// A script threw it, so muted() is settled; else the script that called
+    /// the native code decides
+    bool fromScript() const { return fromScript_; }
 private:
     Value value_;
+    bool muted_ = false;
+    bool fromScript_ = false;
 };
 
 /**
@@ -291,6 +307,19 @@ public:
     /// the host dealt with it (a page's unhandledrejection listener canceled
     /// the event). The handler may run script.
     void setRejectionHandler(std::function<bool(Promise*)> handler) { rejectionHandler_ = std::move(handler); }
+
+    /// HTML's "muted errors" (BytecodeChunk::mutedErrors). An error is the
+    /// other site's when its script threw it, wherever it is reported: in
+    /// that script's own run or later, from a callback. The page's handlers
+    /// get "Script error." for it; a page script that catches it has it, as
+    /// everywhere. True while `value`, just caught by the host, is such one.
+    bool wasThrownMuted(const Value& value) const;
+    /// The innermost script that runs now has muted errors. The browser's
+    /// own scripts ("<zepra-...>") are passed over: who called them counts
+    bool runsMutedScript() const;
+    /// Records who threw `value` for wasThrownMuted, until the next throw,
+    /// a page's catch or the next job
+    void noteThrow(const Value& value, bool muted);
     void reportError(const std::string& message, const Value& thrown = Value::undefined());
 
     /// HostPromiseRejectionTracker: a promise was rejected unhandled, or got its first handler
@@ -781,6 +810,7 @@ private:
 
     // Exceptions
     void throwValue(Value exception);
+    void noteScriptThrow(const Value& value);
     Value makeError(const std::string& type, const std::string& message);
     void unwindTo(size_t callDepth, size_t stackSize, size_t handlerCount);
     
@@ -915,6 +945,11 @@ private:
     // Exception handling
     std::vector<ExceptionHandler> exceptionHandlers_;
     Value exceptionValue_;
+    Value mutedThrow_;             // see noteThrow
+    bool hasMutedThrow_ = false;
+    bool caughtMuted_ = false;      // who threw what a handler just caught has muted errors
+    bool jobOfMutedScript_ = false; // a job without a script of its own, queued by one with muted errors
+    friend class Promise;
     bool codeGenerationFromStrings_ = true;
     bool wideOperand_ = false;  // set by OP_WIDE for the next instruction's index
     std::vector<std::unique_ptr<Bytecode::BytecodeChunk>> retainedChunks_;

@@ -66,6 +66,9 @@ public:
     PromiseState state() const { return state_; }
     Value result() const { return result_; }
     bool isHandled() const { return isHandled_; }
+    /// Rejected by a script whose errors are muted, or with what one threw
+    /// (VM::wasThrownMuted): its reason is not for unhandledrejection
+    bool isMuted() const { return muted_; }
 
     /**
      * @brief The promise's own resolve function: the first call to resolve()
@@ -73,12 +76,19 @@ public:
      */
     void resolve(const Value& value);
     void reject(const Value& reason);
+    /// reject() with what the promise's own code threw, just caught: who
+    /// threw it counts, not the script that happened to call
+    void rejectThrown(const Value& reason);
 
     /**
      * @brief A fresh pair of resolving functions sharing one "already
      * resolved" record (CreateResolvingFunctions), for executors and thenables.
      */
-    std::pair<Function*, Function*> createResolvingFunctions();
+    std::pair<Function*, Function*> createResolvingFunctions() {
+        return createResolvingFunctions(std::make_shared<bool>(false));
+    }
+    /// `resolved` becomes true with the first call of either
+    std::pair<Function*, Function*> createResolvingFunctions(std::shared_ptr<bool> resolved);
 
     /**
      * @brief PerformPromiseThen with script handlers: a callable handler runs
@@ -122,6 +132,7 @@ private:
         std::function<void(const Value&)> nativeRejected;
         std::vector<const GCCell*> nativeRetained;  // cells the native continuations captured
         bool isNative = false;
+        bool ofMutedScript = false;   // the script that asked for it has muted errors
 
         void trace(Tracer& tracer) const {
             tracer.value(onFulfilled);
@@ -137,6 +148,7 @@ private:
 
     void resolveUnchecked(const Value& resolution);
     void settle(PromiseState state, const Value& value);
+    void settle(PromiseState state, const Value& value, bool muted);
     void enqueueReaction(const Reaction& reaction);
     void enqueue(std::function<void()> job, std::vector<const GCCell*> retained);
 
@@ -145,6 +157,7 @@ private:
     std::vector<Reaction> reactions_;
     bool alreadyResolved_ = false;  // record used by resolve()/reject()
     bool isHandled_ = false;
+    bool muted_ = false;
     uint32_t realm_ = 0;   // VM::realm() of the VM it was made in
 
 public:

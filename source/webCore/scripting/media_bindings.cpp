@@ -445,8 +445,10 @@ bool MediaRegistry::takeStashed(const std::string& url, std::string& body, std::
 }
 
 void ScriptContext::fetchMedia(const std::string& url, std::function<void(nxmedia::FetchResult)> done) {
+    // The page of a media file has its bytes already; any other page asks for them
+    const auto file = [](const std::string& of) { return of.substr(0, of.find('#')); };
     std::string stashed, stashedType;
-    if (MediaRegistry::takeStashed(url, stashed, stashedType)) {
+    if (file(url) == file(originUrl()) && MediaRegistry::takeStashed(url, stashed, stashedType)) {
         nxmedia::FetchResult r;
         r.ok = true;
         r.status = 200;
@@ -472,7 +474,7 @@ void ScriptContext::fetchMedia(const std::string& url, std::function<void(nxmedi
     fetchHandler_(req, [done = std::move(done)](FetchResponse resp) {
         nxmedia::FetchResult r;
         r.status = resp.status;
-        r.url = resp.url;
+        r.url = resp.url;   // (currentSrc: of another origin the URL asked for, not where a redirect went)
         r.error = resp.error;
         r.ok = resp.error.empty() && (resp.status == 0 || (resp.status >= 200 && resp.status < 300));
         for (const auto& [k, v] : resp.headers) {

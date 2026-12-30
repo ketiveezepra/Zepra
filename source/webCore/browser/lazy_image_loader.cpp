@@ -5,7 +5,6 @@
  * @brief Deferred image loading (see lazy_image_loader.h)
  */
 
-#include "browser/user_agent.hpp"
 #include "lazy_image_loader.h"
 #include "data_url.hpp"
 #include "layout_engine.h"
@@ -17,14 +16,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <limits>
-// HTTP client for an embedder that installs no fetcher
-#include "http_client.hpp"
-#include "network_recorder.hpp"
-#include "network_recorder_http.hpp"
+#include "network_recorder.hpp"   // cacheDisabled()
 
 // Image decoding (stb_image is compiled into the browser; declared here)
 extern "C" {
@@ -121,9 +115,9 @@ bool LazyImageLoader::waiterAlive(const Waiter& waiter) {
            waiter.treeGeneration == treeGenerations_[waiter.tabId];
 }
 
-bool LazyImageLoader::anyWaiterAlive(const std::string& url) {
+bool LazyImageLoader::anyWaiterAlive(const std::string& key) {
     std::lock_guard<std::mutex> lock(waitingMutex_);
-    auto it = waiting_.find(url);
+    auto it = waiting_.find(key);
     if (it == waiting_.end()) return false;
     for (const Waiter& waiter : it->second.waiters) {
         if (waiterAlive(waiter)) return true;
@@ -160,44 +154,48 @@ void LazyImageLoader::cancelAll() {
 // Requests (main thread)
 // ---------------------------------------------------------------------------
 
-bool LazyImageLoader::findCached(const std::string& url, int tabId, float boxW, float boxH, ImageCacheEntry& out,
-                                 bool& refetch) {
+bool LazyImageLoader::findCached(const ImageRequest& request, int tabId, float boxW, float boxH,
+                                 ImageCacheEntry& out, Refetch& refetch) {
     std::lock_guard<std::mutex> lock(cacheMutex_);
-    ImageCacheEntry* entry = cache_.use(url, tabId);
+    ImageCacheEntry* entry = cache_.use(request.cacheKey(), tabId);
     if (!entry) return false;
     // An animated GIF's frames can't be replaced in place; it stays cached
     const uint64_t epoch = loadEpoch_.load();
-    refetch = Zepra::WebCore::cacheDisabled() && entry->loadEpoch != epoch && !entry->animated;
-    if (refetch) entry->loadEpoch = epoch;   // later layouts of this load use it as is
+    refetch = Refetch::No;
+    if (Zepra::WebCore::cacheDisabled() && entry->loadEpoch != epoch && !entry->animated) {
+        refetch = Refetch::Refresh;
+        entry->loadEpoch = epoch;   // later layouts of this load use it as is
+    }
     // Decoded smaller for another box than this one needs: decode it again
     // (the HTTP cache has the bytes); the small copy shows meanwhile
-    if (!refetch && entry->textureId && !entry->animated && entry->textureWidth < entry->width) {
+    if (refetch == Refetch::No && entry->textureId && !entry->animated && !entry->noLargerCopy &&
+        entry->textureWidth < entry->width) {
         int needW = entry->width, needH = entry->height;
         downscaleTarget(entry->width, entry->height, boxW, boxH, needW, needH);
-        refetch = needW > entry->textureWidth + 1;
+        if (needW > entry->textureWidth + 1) refetch = Refetch::Larger;
     }
     out = *entry;
     return true;
 }
 
-bool LazyImageLoader::naturalSize(const std::string& url, int& width, int& height) {
+bool LazyImageLoader::naturalSize(const std::string& url, const ImageRequester& by, int& width, int& height) {
     std::lock_guard<std::mutex> lock(cacheMutex_);
-    const ImageCacheEntry* entry = cache_.peek(url);
+    const ImageCacheEntry* entry = cache_.peek(ImageRequest{url, by}.cacheKey());
     if (!entry || entry->width <= 0 || entry->height <= 0) return false;
     width = entry->width;
     height = entry->height;
     return true;
 }
 
-void LazyImageLoader::rememberFailure(const std::string& url, const std::string& text, uint32_t color) {
-    if (url.empty()) return;
+void LazyImageLoader::rememberFailure(const ImageRequest& request, const std::string& text, uint32_t color) {
+    if (request.url.empty()) return;
     std::lock_guard<std::mutex> lock(cacheMutex_);
-    failed_[url] = FailedImage{text, color, loadEpoch_.load()};
+    failed_[request.key()] = FailedImage{text, color, loadEpoch_.load()};
 }
 
-bool LazyImageLoader::findFailed(const std::string& url, FailedImage& out) {
+bool LazyImageLoader::findFailed(const ImageRequest& request, FailedImage& out) {
     std::lock_guard<std::mutex> lock(cacheMutex_);
-    auto it = failed_.find(url);
+    auto it = failed_.find(request.key());
     if (it == failed_.end()) return false;
     // A new page load tries again (the server may have it now)
     if (it->second.loadEpoch != loadEpoch_.load()) {
@@ -208,11 +206,10 @@ bool LazyImageLoader::findFailed(const std::string& url, FailedImage& out) {
     return true;
 }
 
-void LazyImageLoader::enqueue(LayoutBox* box, const std::string& url, int priority, int tabId,
-                              const std::string& pageUrl, bool background, bool mask, float boxW, float boxH) {
+void LazyImageLoader::enqueue(LayoutBox* box, ImageRequest request, int priority, int tabId, bool background,
+                              bool mask, float boxW, float boxH, Refetch refetch) {
     Waiter waiter;
     waiter.box = box;
-    waiter.pageUrl = pageUrl;
     waiter.background = background;
     waiter.mask = mask;
     waiter.tabId = tabId;
@@ -222,7 +219,7 @@ void LazyImageLoader::enqueue(LayoutBox* box, const std::string& url, int priori
     bool push = false;
     {
         std::lock_guard<std::mutex> lock(waitingMutex_);
-        Waiting& waiting = waiting_[url];
+        Waiting& waiting = waiting_[request.key()];
         // A page that rebuilds its boxes often leaves dead waiters behind
         if (waiting.waiters.size() >= 16) {
             waiting.waiters.erase(std::remove_if(waiting.waiters.begin(), waiting.waiters.end(),
@@ -236,6 +233,8 @@ void LazyImageLoader::enqueue(LayoutBox* box, const std::string& url, int priori
             waiting.boxW = std::max(waiting.boxW, boxW);
             waiting.boxH = std::max(waiting.boxH, boxH);
         }
+        waiting.refresh = waiting.refresh || refetch == Refetch::Refresh;
+        waiting.larger = waiting.larger || refetch == Refetch::Larger;
         if (!waiting.queued) {
             waiting.queued = true;
             push = true;
@@ -245,10 +244,9 @@ void LazyImageLoader::enqueue(LayoutBox* box, const std::string& url, int priori
     {
         std::lock_guard<std::mutex> lock(pendingMutex_);
         PendingImage pending;
-        pending.url = url;
+        pending.request = std::move(request);
         pending.priority = priority;
         pending.tabId = tabId;
-        pending.pageUrl = pageUrl;
         pending.sequence = nextSequence_++;
         pendingQueue_.push(std::move(pending));
         pendingCount_++;
@@ -256,54 +254,62 @@ void LazyImageLoader::enqueue(LayoutBox* box, const std::string& url, int priori
     pendingReady_.notify_one();
 }
 
-void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, int tabId, const std::string& pageUrl) {
+void LazyImageLoader::queueBackground(LayoutBox* box, const std::string& url, int tabId, const ImageRequester& by) {
     if (!box || url.empty()) return;
+    const ImageRequest request{url, by};
     ImageCacheEntry cached;
-    bool refetch = false;
-    if (findCached(url, tabId, 0, 0, cached, refetch)) {
+    Refetch refetch = Refetch::No;
+    if (findCached(request, tabId, 0, 0, cached, refetch)) {
         applyImage(box, true, cached.textureId, cached.svgData, cached.width, cached.height);
-        if (!refetch) return;
+        if (refetch == Refetch::No) return;
     }
-    if (FailedImage failed; findFailed(url, failed)) return;   // a background shows nothing
-    enqueue(box, url, 0, tabId, pageUrl, true, false, 0, 0);
+    if (FailedImage failed; findFailed(request, failed)) return;   // a background shows nothing
+    enqueue(box, request, 0, tabId, true, false, 0, 0, refetch);
 }
 
-void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabId, const std::string& pageUrl) {
+void LazyImageLoader::queueMask(LayoutBox* box, const std::string& url, int tabId, const ImageRequester& by) {
     if (!box || url.empty()) return;
+    const ImageRequest request{url, by};
     ImageCacheEntry cached;
-    bool refetch = false;
-    if (findCached(url, tabId, 0, 0, cached, refetch)) {
+    Refetch refetch = Refetch::No;
+    if (findCached(request, tabId, 0, 0, cached, refetch)) {
         applyImage(box, true, cached.textureId, cached.svgData, cached.width, cached.height, true);
-        if (!refetch) return;
+        if (refetch == Refetch::No) return;
     }
-    if (FailedImage failed; findFailed(url, failed)) return;   // the box paints unmasked
-    enqueue(box, url, 0, tabId, pageUrl, true, true, 0, 0);
+    if (FailedImage failed; findFailed(request, failed)) return;   // the box paints unmasked
+    enqueue(box, request, 0, tabId, true, true, 0, 0, refetch);
 }
 
 void LazyImageLoader::queueImage(LayoutBox* box, const std::string& url, int priority, int tabId,
-                                 const std::string& pageUrl, float boxW, float boxH) {
+                                 const ImageRequester& by, float boxW, float boxH) {
     if (!box || url.empty()) return;
+    const ImageRequest request{url, by};
     ImageCacheEntry cached;
-    bool refetch = false;
-    if (findCached(url, tabId, boxW, boxH, cached, refetch)) {
+    Refetch refetch = Refetch::No;
+    if (findCached(request, tabId, boxW, boxH, cached, refetch)) {
         applyImage(box, false, cached.textureId, cached.svgData, cached.width, cached.height);
         invalidateIntrinsicWidths();
-        if (!refetch) return;
-        enqueue(box, url, priority, tabId, pageUrl, false, false, boxW, boxH);
+        if (refetch == Refetch::No) return;
+        if (refetch == Refetch::Refresh && (boxW > 0 || boxH > 0)) {
+            // Its texture may be another box's too, a larger one: not smaller than it was
+            boxW = std::max(boxW, cached.textureWidth / 2.0f);
+            boxH = std::max(boxH, cached.textureHeight / 2.0f);
+        }
+        enqueue(box, request, priority, tabId, false, false, boxW, boxH, refetch);
         return;
     }
-    if (FailedImage failed; findFailed(url, failed)) {
+    if (FailedImage failed; findFailed(request, failed)) {
         invalidateIntrinsicWidths();  // table columns measured the placeholder
         box->text = failed.text;
         return;
     }
-    enqueue(box, url, priority, tabId, pageUrl, false, false, boxW, boxH);
+    enqueue(box, request, priority, tabId, false, false, boxW, boxH);
     box->text = "[IMG: Loading...]";
 }
 
 void LazyImageLoader::queueImageWithViewport(LayoutBox* box, const std::string& url, bool inViewport, int tabId,
-                                             const std::string& pageUrl) {
-    queueImage(box, url, inViewport ? 100 : 0, tabId, pageUrl);
+                                             const ImageRequester& by) {
+    queueImage(box, url, inViewport ? 100 : 0, tabId, by);
 }
 
 // ---------------------------------------------------------------------------
@@ -321,18 +327,54 @@ int LazyImageLoader::pollCompleted() {
         // The boxes waiting for it; the ones replaced since are skipped, but
         // the image still goes into the cache (the new layout asks for it)
         std::vector<Waiter> waiters;
+        bool refresh = false, larger = false;
         {
             std::lock_guard<std::mutex> lock(waitingMutex_);
-            auto it = waiting_.find(raw.url);
+            auto it = waiting_.find(raw.request.key());
             if (it != waiting_.end()) {
+                refresh = it->second.refresh;
+                larger = it->second.larger;
                 for (const Waiter& waiter : it->second.waiters) {
                     if (waiterAlive(waiter)) waiters.push_back(waiter);
                 }
                 waiting_.erase(it);
             }
         }
-        if (!raw.errorText.empty()) {
-            rememberFailure(raw.url, raw.errorText, raw.errorColor);
+        ImageCacheEntry previous;
+        bool hadPrevious = false;
+        {
+            std::lock_guard<std::mutex> lock(cacheMutex_);
+            if (ImageCacheEntry* found = cache_.peek(raw.request.cacheKey())) {
+                previous = *found;
+                hadPrevious = true;
+            }
+        }
+        const bool failed = !raw.errorText.empty();
+        const bool stillBefore = hadPrevious && previous.textureId && !previous.animated;
+        const bool stillNow = !failed && !raw.svg && raw.delaysMs.size() <= 1;
+        // What is cached is on screen somewhere: only a refresh replaces it, or
+        // a larger copy of the same picture. Another document's own load of it
+        // that arrives now does not; its boxes take the cached one.
+        const bool replaces = !failed && !(hadPrevious && previous.animated) &&
+                              (!hadPrevious || refresh ||
+                               (stillBefore && stillNow && raw.textureWidth > previous.textureWidth &&
+                                (larger || (raw.width == previous.width && raw.height == previous.height))));
+        if (hadPrevious && !replaces && (!failed || refresh || larger)) {
+            {
+                std::lock_guard<std::mutex> lock(cacheMutex_);
+                for (const Waiter& waiter : waiters) cache_.use(raw.request.cacheKey(), waiter.tabId);
+                if (ImageCacheEntry* kept = cache_.peek(raw.request.cacheKey()); kept && larger) kept->noLargerCopy = true;
+            }
+            for (const Waiter& waiter : waiters) {
+                if (!waiter.background && !waiter.mask) invalidateIntrinsicWidths();
+                applyImage(waiter.box, waiter.background, previous.textureId, previous.svgData, previous.width,
+                           previous.height, waiter.mask);
+                boxesChanged++;
+            }
+            continue;
+        }
+        if (failed) {
+            rememberFailure(raw.request, raw.errorText, raw.errorColor);
             for (const Waiter& waiter : waiters) {
                 if (waiter.background || waiter.mask) continue;
                 invalidateIntrinsicWidths();  // table columns measured the placeholder
@@ -342,15 +384,6 @@ int LazyImageLoader::pollCompleted() {
             continue;
         }
 
-        ImageCacheEntry previous;
-        bool hadPrevious = false;
-        {
-            std::lock_guard<std::mutex> lock(cacheMutex_);
-            if (ImageCacheEntry* found = cache_.peek(raw.url)) {
-                previous = *found;
-                hadPrevious = true;
-            }
-        }
         ImageCacheEntry entry;
         entry.loadEpoch = loadEpoch_.load();
         entry.width = raw.width;
@@ -362,9 +395,8 @@ int LazyImageLoader::pollCompleted() {
             entry.svgData.assign(raw.pixels.begin(), raw.pixels.end());
             if (svgRewriter_) entry.svgData = svgRewriter_(entry.svgData);
             entry.bytes = entry.svgData.size();
-        } else if (hadPrevious && previous.textureId && !previous.animated && raw.delaysMs.size() <= 1 &&
-                   textureUpdater_ && !raw.pixels.empty()) {
-            // Fetched again: the same texture gets the new pixels
+        } else if (stillBefore && stillNow && textureUpdater_ && !raw.pixels.empty()) {
+            // The same texture gets the new pixels
             textureUpdater_(previous.textureId, raw.textureWidth, raw.textureHeight, raw.pixels.data());
             entry.textureId = previous.textureId;
             entry.textures = {previous.textureId};
@@ -396,7 +428,7 @@ int LazyImageLoader::pollCompleted() {
             }
             entry.bytes = ImageTextureCache::textureBytes(raw.textureWidth, raw.textureHeight, entry.textures.size());
             if (!entry.textureId) {
-                rememberFailure(raw.url, "[IMG: GPU Error]", 0xFF0000);
+                rememberFailure(raw.request, "[IMG: GPU Error]", 0xFF0000);
                 for (const Waiter& waiter : waiters) {
                     if (waiter.background || waiter.mask) continue;
                     waiter.box->text = "[IMG: GPU Error]";
@@ -408,16 +440,20 @@ int LazyImageLoader::pollCompleted() {
             continue;
         }
 
-        std::vector<uint32_t> dropped;
         {
             std::lock_guard<std::mutex> lock(cacheMutex_);
-            dropped = cache_.put(raw.url, entry, waiters.empty() ? -1 : waiters.front().tabId);
-            for (const Waiter& waiter : waiters) cache_.use(raw.url, waiter.tabId);
-        }
-        if (hadPrevious && previous.animated && previous.textureId != entry.textureId)
-            animations_.erase(previous.textureId);
-        if (textureDestroyer_) {
-            for (uint32_t texture : dropped) textureDestroyer_(texture);
+            const std::vector<uint32_t> dropped =
+                cache_.put(raw.request.cacheKey(), entry, waiters.empty() ? -1 : waiters.front().tabId);
+            for (const Waiter& waiter : waiters) cache_.use(raw.request.cacheKey(), waiter.tabId);
+            // A texture that could not take the new picture stays until no box
+            // shows it (trimTextures) or its pages are gone (dropUnused). No
+            // URL finds it: this is not an image's key.
+            if (!dropped.empty()) {
+                const std::string name = "replaced " + std::to_string(++replaced_);
+                const bool unowned = previous.owners.empty();
+                cache_.put(name, std::move(previous), -1);
+                cache_.peek(name)->orphaned = unowned;
+            }
         }
 
         for (const Waiter& waiter : waiters) {
@@ -526,7 +562,7 @@ void LazyImageLoader::workerThread() {
                     int retryTab = -1;
                     {
                         std::lock_guard<std::mutex> lock(waitingMutex_);
-                        auto it = waiting_.find(job.url);
+                        auto it = waiting_.find(job.request.key());
                         if (it != waiting_.end()) {
                             for (const Waiter& waiter : it->second.waiters) {
                                 if (again || !waiterAlive(waiter)) continue;
@@ -539,7 +575,7 @@ void LazyImageLoader::workerThread() {
                     if (again) {
                         std::lock_guard<std::mutex> lock(pendingMutex_);
                         PendingImage retry;
-                        retry.url = job.url;
+                        retry.request = job.request;
                         retry.tabId = retryTab;
                         retry.sequence = nextSequence_++;
                         pendingQueue_.push(std::move(retry));
@@ -548,18 +584,18 @@ void LazyImageLoader::workerThread() {
                         pendingCount_--;
                     }
                 } else if (!job.fetch.error.empty()) {
-                    finishError(job.url, job.fetch.error, "[IMG: Load Failed]", 0xFF6600);
+                    finishError(job.request, job.fetch.error, "[IMG: Load Failed]", 0xFF6600);
                 } else if (job.fetch.status < 200 || job.fetch.status >= 300) {
-                    finishError(job.url, "HTTP " + std::to_string(job.fetch.status), "[IMG: Load Failed]", 0xFF6600);
+                    finishError(job.request, "HTTP " + std::to_string(job.fetch.status), "[IMG: Load Failed]", 0xFF6600);
                 } else {
-                    decode(job.url, reinterpret_cast<const uint8_t*>(job.fetch.body.data()), job.fetch.body.size(),
+                    decode(job.request, reinterpret_cast<const uint8_t*>(job.fetch.body.data()), job.fetch.body.size(),
                            job.fetch.contentType);
                 }
             } else if (hasPending) {
                 loadPending(pending);
             }
         } catch (const std::exception& e) {
-            finishError(hasJob ? job.url : pending.url, e.what(), "[IMG: Error]", 0xFF0000);
+            finishError(hasJob ? job.request : pending.request, e.what(), "[IMG: Error]", 0xFF0000);
         }
     }
 }
@@ -574,11 +610,11 @@ void LazyImageLoader::finishRaw(RawImage raw) {
     if (auto notify = resultNotifier_.load()) notify();
 }
 
-void LazyImageLoader::finishError(const std::string& url, const std::string& error, const char* text,
+void LazyImageLoader::finishError(const ImageRequest& request, const std::string& error, const char* text,
                                   uint32_t color) {
-    std::cerr << "[LazyImageLoader] " << error << ": " << url.substr(0, 120) << std::endl;
+    std::cerr << "[LazyImageLoader] " << error << ": " << request.url.substr(0, 120) << std::endl;
     RawImage raw;
-    raw.url = url;
+    raw.request = request;
     raw.errorText = text;
     raw.errorColor = color;
     finishRaw(std::move(raw));
@@ -587,7 +623,6 @@ void LazyImageLoader::finishError(const std::string& url, const std::string& err
 namespace {
 
 using Zepra::WebCore::decodeDataUrl;
-using Zepra::WebCore::percentDecode;
 
 // The format from the first bytes; "" when they say nothing
 std::string sniffFormat(const std::vector<uint8_t>& data) {
@@ -646,7 +681,7 @@ void LazyImageLoader::loadPending(const PendingImage& pending) {
     // Nobody waits for it any more (navigated away, tab closed): skip it
     {
         std::lock_guard<std::mutex> lock(waitingMutex_);
-        auto it = waiting_.find(pending.url);
+        auto it = waiting_.find(pending.request.key());
         bool wanted = false;
         if (it != waiting_.end()) {
             for (const Waiter& waiter : it->second.waiters) wanted = wanted || waiterAlive(waiter);
@@ -657,108 +692,44 @@ void LazyImageLoader::loadPending(const PendingImage& pending) {
             return;
         }
     }
-    const std::string& url = pending.url;
-    if (url.compare(0, 5, "data:") != 0) fetchCount_++;
-    if (url.compare(0, 5, "data:") == 0) {
+    const ImageRequest& request = pending.request;
+    if (request.isData()) {
         std::vector<uint8_t> data;
         std::string contentType;
-        if (!decodeDataUrl(url, data, contentType)) {
-            finishError(url, "Bad data: URL", "[IMG: Decode Failed]", 0xFF0000);
+        if (!decodeDataUrl(request.url, data, contentType)) {
+            finishError(request, "Bad data: URL", "[IMG: Decode Failed]", 0xFF0000);
             return;
         }
-        decode(url, data.data(), data.size(), contentType);
+        decode(request, data.data(), data.size(), contentType);
         return;
     }
-    if (url.compare(0, 7, "file://") == 0) {
-        // The scheme gate: a web page's <img src="file:///..."> reads nothing
-        if (!localFileCheck_ || !localFileCheck_(url, pending.tabId)) {
-            finishError(url, "Not allowed to load local resource", "[IMG: Blocked]", 0xFF6600);
-            return;
-        }
-        std::string filePath = percentDecode(url.substr(7));
-        std::ifstream file(filePath, std::ios::binary);
-        if (!file.is_open()) {
-            finishError(url, "File not found", "[IMG: Not Found]", 0xFF6600);
-            return;
-        }
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        decode(url, data.data(), data.size(), "");
+    fetchCount_++;
+    if (!fetcher_) {
+        finishError(request, "No fetcher for images", "[IMG: Load Failed]", 0xFF6600);
         return;
     }
-    if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0) {
-        finishError(url, "Unsupported image URL", "[IMG: Load Failed]", 0xFF6600);
-        return;
-    }
-    if (fetcher_) {
-        // The browser fetches it (fetch pool, HTTP cache, Network panel); the
-        // bytes come back to a decoder thread
-        fetcher_(url, pending.tabId, pending.pageUrl, pending.priority >= 100, [this, url] { return anyWaiterAlive(url); },
-                 [this, url](ImageFetch fetch) {
-                     {
-                         std::lock_guard<std::mutex> lock(pendingMutex_);
-                         if (!running_) return;
-                         decodeQueue_.push_back({url, std::move(fetch)});
-                     }
-                     pendingReady_.notify_one();
-                 });
-        return;
-    }
-    // No fetcher: fetch here, certificates verified like page loads
-    Zepra::Networking::HttpClientConfig config;
-    config.connectTimeoutMs = 10000;
-    config.readTimeoutMs = 30000;
-    config.followRedirects = true;
-    config.maxRedirects = 10;
-    config.verifySsl = true;
-    // The page's cookies (a bot check's pass among them) go with it
-    config.useCookies = true;
-    config.cookieContext.initiator = pending.pageUrl;
-    config.userAgent = Zepra::Networking::kUserAgent;
-    Zepra::Networking::HttpClient client(config);
-    Zepra::Networking::HttpRequest request(Zepra::Networking::HttpMethod::GET, url);
-    request.setHeader("Accept", Zepra::Networking::kImageAccept);
-    if (Zepra::WebCore::cacheDisabled()) {
-        request.setHeader("Cache-Control", "no-cache");
-        request.setHeader("Pragma", "no-cache");
-    }
-    Zepra::WebCore::NetworkRecorder* recorder = Zepra::WebCore::networkRecorder();
-    uint64_t recordId = 0;
-    if (recorder) {
-        Zepra::WebCore::ResourceRequestInfo info;
-        info.tabId = pending.tabId;
-        info.url = url;
-        info.kind = Zepra::WebCore::ResourceKind::Image;
-        recordId = recorder->willSendRequest(info);
-    }
-    auto response = client.send(request);
-    if (recorder && recordId) {
-        Zepra::WebCore::ResourceResponseInfo info;
-        info.status = response.statusCode();
-        info.statusText = response.statusMessage();
-        info.mimeType = response.header("Content-Type");
-        info.bodySize = response.body().size();
-        info.transferredBytes = response.bytesReceived();
-        info.error = response.error();
-        Zepra::WebCore::fillResponseDetails(info, response);
-        recorder->didFinishRequest(recordId, info);
-    }
-    if (!response.isSuccess()) {
-        finishError(url, response.error().empty() ? "HTTP " + std::to_string(response.statusCode()) : response.error(),
-                    "[IMG: Load Failed]", 0xFF6600);
-        return;
-    }
-    const auto& body = response.body();
-    decode(url, body.data(), body.size(), response.header("Content-Type"));
+    // The browser fetches it (its rules, fetch pool, HTTP cache, Network
+    // panel); the bytes come back to a decoder thread
+    fetcher_(request.url, pending.tabId, request.by.document, pending.priority >= 100,
+             [this, key = request.key()] { return anyWaiterAlive(key); },
+             [this, request](ImageFetch fetch) {
+                 {
+                     std::lock_guard<std::mutex> lock(pendingMutex_);
+                     if (!running_) return;
+                     decodeQueue_.push_back({request, std::move(fetch)});
+                 }
+                 pendingReady_.notify_one();
+             });
 }
 
-void LazyImageLoader::decode(const std::string& url, const uint8_t* bytes, size_t size,
+void LazyImageLoader::decode(const ImageRequest& request, const uint8_t* bytes, size_t size,
                              const std::string& contentType) {
     if (!bytes || size == 0) {
-        finishError(url, "Empty response", "[IMG: Load Failed]", 0xFF6600);
+        finishError(request, "Empty response", "[IMG: Load Failed]", 0xFF6600);
         return;
     }
     if (size > (size_t)std::numeric_limits<int>::max()) {
-        finishError(url, "Image too large", "[IMG: Decode Failed]", 0xFF0000);
+        finishError(request, "Image too large", "[IMG: Decode Failed]", 0xFF0000);
         return;
     }
     const std::vector<uint8_t> head(bytes, bytes + std::min<size_t>(size, 4096));
@@ -766,15 +737,15 @@ void LazyImageLoader::decode(const std::string& url, const uint8_t* bytes, size_
     // Content-Type / data: media type, then the URL's extension
     std::string format = sniffFormat(head);
     if (format.empty()) format = formatFromType(contentType);
-    if (format.empty()) format = formatFromExtension(url);
+    if (format.empty()) format = formatFromExtension(request.url);
 
     RawImage raw;
-    raw.url = url;
+    raw.request = request;
     if (format == "svg") {
         std::string svg(reinterpret_cast<const char*>(bytes), size);
         float svgW = 0, svgH = 0;
         if (!SvgRaster::intrinsicSize(svg, svgW, svgH)) {
-            finishError(url, "Not an SVG document", "[IMG: Decode Failed]", 0xFF0000);
+            finishError(request, "Not an SVG document", "[IMG: Decode Failed]", 0xFF0000);
             return;
         }
         raw.svg = true;
@@ -785,7 +756,7 @@ void LazyImageLoader::decode(const std::string& url, const uint8_t* bytes, size_
         return;
     }
     if (format.empty()) {
-        finishError(url, "Unknown image format (" + (contentType.empty() ? std::string("no type") : contentType) + ")",
+        finishError(request, "Unknown image format (" + (contentType.empty() ? std::string("no type") : contentType) + ")",
                     "[IMG: Unknown]", 0xFF6600);
         return;
     }
@@ -799,7 +770,7 @@ void LazyImageLoader::decode(const std::string& url, const uint8_t* bytes, size_
         NXRender::WebPDecoder decoder;
         NXRender::DecodedImage image = decoder.decode(bytes, size);
         if (!image.valid()) {
-            finishError(url, "WebP decode failed", "[IMG: Decode Failed]", 0xFF0000);
+            finishError(request, "WebP decode failed", "[IMG: Decode Failed]", 0xFF0000);
             return;
         }
         w = image.width;
@@ -828,7 +799,7 @@ void LazyImageLoader::decode(const std::string& url, const uint8_t* bytes, size_
         int* delays = nullptr;
         unsigned char* pixels = stbi_load_gif_from_memory(bytes, (int)size, &delays, &w, &h, &frames, &channels, 4);
         if (!pixels) {
-            finishError(url, stbi_failure_reason(), "[IMG: Decode Failed]", 0xFF0000);
+            finishError(request, stbi_failure_reason(), "[IMG: Decode Failed]", 0xFF0000);
             return;
         }
         // Keep at most 64 MB of frames; a longer animation stops early
@@ -848,7 +819,7 @@ void LazyImageLoader::decode(const std::string& url, const uint8_t* bytes, size_
         int channels;
         unsigned char* pixels = stbi_load_from_memory(bytes, (int)size, &w, &h, &channels, 4);
         if (!pixels) {
-            finishError(url, stbi_failure_reason(), "[IMG: Decode Failed]", 0xFF0000);
+            finishError(request, stbi_failure_reason(), "[IMG: Decode Failed]", 0xFF0000);
             return;
         }
         rgba.assign(pixels, pixels + (size_t)w * h * 4);
@@ -866,7 +837,7 @@ void LazyImageLoader::decode(const std::string& url, const uint8_t* bytes, size_
         bool fullSize = true;
         {
             std::lock_guard<std::mutex> lock(waitingMutex_);
-            auto it = waiting_.find(url);
+            auto it = waiting_.find(request.key());
             if (it != waiting_.end()) {
                 fullSize = it->second.fullSize;
                 boxW = it->second.boxW;
