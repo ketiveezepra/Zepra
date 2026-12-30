@@ -195,8 +195,8 @@ public:
     // Function info
     const std::string& name() const { return code_->name; }
     size_t arity() const { return code_->arity; }
-    bool isNative() const { return code_->native != nullptr || code_->builtin != nullptr; }
-    bool isBuiltin() const { return code_->builtin != nullptr; }
+    bool isNative() const { return code_->host && (code_->host->native || code_->host->builtin); }
+    bool isBuiltin() const { return code_->host && code_->host->builtin; }
     bool isBound() const { return objectType_ == ObjectType::BoundFunction; }
     bool isArrow() const { return code_->isArrow; }
     bool isAsync() const { return code_->isAsync; }
@@ -230,14 +230,9 @@ public:
     // Closure access
     Environment* closure() const { return rare_ ? rare_->environment : nullptr; }
     
-    // AST access (for interpreted execution)
-    const Frontend::FunctionDecl* functionDecl() const { return code_->functionDecl; }
-    const Frontend::FunctionExpr* functionExpr() const { return code_->functionExpr; }
-    const Frontend::ArrowFunctionExpr* arrowExpr() const { return code_->arrowExpr; }
-    
-    // Native function access
-    const NativeFn& nativeFunction() const { return code_->native; }
-    const BuiltinFn& builtinFunction() const { return code_->builtin; }
+    // Native function access: empty for a script's function
+    const NativeFn& nativeFunction() const { return host().native; }
+    const BuiltinFn& builtinFunction() const { return host().builtin; }
     
     // Bytecode access (for compiled functions)
     const Bytecode::BytecodeChunk* bytecodeChunk() const { return code_->chunk.get(); }
@@ -329,12 +324,6 @@ public:
         return c.sourceScript->substr(c.sourceStart, c.sourceEnd - c.sourceStart);
     }
 
-    // Source metadata for debugging
-    const std::string& sourceFile() const { return code_->sourceFile; }
-    uint32_t sourceLine() const { return code_->sourceLine; }
-    void setSourceFile(const std::string& file) { own().sourceFile = file; }
-    void setSourceLine(uint32_t line) { own().sourceLine = line; }
-    
     // Closure environment access for debugger
     Environment* getClosureEnvironment() const { return rare_ ? rare_->environment : nullptr; }
 
@@ -358,8 +347,15 @@ private:
         FlushLink(const FlushLink&) {}
         FlushLink& operator=(const FlushLink&) { return *this; }
     };
+    /// The C++ code of a native function
+    struct Host {
+        NativeFn native;
+        BuiltinFn builtin;
+    };
     /// What the closures of one compiled function have in common, or a native
-    /// function's code: made once, held by each of them
+    /// function's code: made once, held by each of them. A page has hundreds
+    /// of thousands (BBC News: about 300,000), so what few of them need is
+    /// not in it.
     struct Code {
         std::string name;
         size_t arity = 0;
@@ -373,16 +369,10 @@ private:
         FrameLayout layout;
         std::shared_ptr<const Bytecode::BytecodeChunk> chunk;   // compiled functions
         std::shared_ptr<const Bytecode::LazyFunction> lazy;     // until the first call compiles it
-        NativeFn native;
-        BuiltinFn builtin;
+        std::shared_ptr<const Host> host;                       // native functions
         // Its text, and where it is, for toString and the debugger
         std::shared_ptr<const std::string> sourceScript;   // shared by the script's functions
         uint32_t sourceStart = 0, sourceEnd = 0;
-        std::string sourceFile;
-        uint32_t sourceLine = 0;
-        const Frontend::FunctionDecl* functionDecl = nullptr;
-        const Frontend::FunctionExpr* functionExpr = nullptr;
-        const Frontend::ArrowFunctionExpr* arrowExpr = nullptr;
         // Bytecode flushing: major collections since its last call
         mutable uint8_t idleMajors = 0;
         bool flushedBefore = false;
@@ -414,6 +404,10 @@ private:
     Rare& ownRare() {
         if (!rare_) rare_ = std::make_unique<Rare>();
         return *rare_;
+    }
+    const Host& host() const {
+        static const Host none;
+        return code_->host ? *code_->host : none;
     }
     const Rare& rare() const {
         static const Rare none;

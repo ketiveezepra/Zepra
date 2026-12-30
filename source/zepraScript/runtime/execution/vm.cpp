@@ -5507,7 +5507,7 @@ std::string VM::getFrameFunctionName(size_t frameIdx) const {
 
 std::string VM::getFrameSourceFile(size_t frameIdx) const {
     auto* f = VM_getFrame(this, frameIdx, nativeStack_, nativeDepth_, heapStack_, heapDepth_);
-    if (f && f->function) return f->function->sourceFile();
+    if (f && f->function) return {};   // functions do not keep their file's name
     return "<unknown>";
 }
 
