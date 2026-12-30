@@ -287,6 +287,12 @@ TEST(SecurityAddressBar, FixupUserInput) {
     EXPECT_EQ(fixupUserInput("example.com/a?b", home), "https://example.com/a?b");
     EXPECT_EQ(fixupUserInput("localhost:8080/x", home), "http://localhost:8080/x");
     EXPECT_EQ(fixupUserInput("localhost", home), "http://localhost");
+    // A backslash ends the host, so what follows it cannot name another one
+    EXPECT_EQ(fixupUserInput("http://bank.example\\@evil.example/x", home), "http://bank.example/@evil.example/x");
+    EXPECT_EQ(fixupUserInput("bank.example\\@evil.example/x", home), "https://bank.example/@evil.example/x");
+    EXPECT_EQ(fixupUserInput("https://bank.example/?a=\\b", home), "https://bank.example/?a=\\b");
+    EXPECT_FALSE(hasUserinfo("http://bank.example\\@evil.example/x"));
+    EXPECT_EQ(withoutUserinfo("http://bank.example\\@evil.example/x"), "http://bank.example\\@evil.example/x");
     EXPECT_EQ(fixupUserInput("192.168.1.1", home), "http://192.168.1.1");
     EXPECT_EQ(fixupUserInput("myhost:3000", home), "http://myhost:3000");
     EXPECT_EQ(fixupUserInput("https://a.test/a b", home), "https://a.test/a%20b");

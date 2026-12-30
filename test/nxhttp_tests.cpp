@@ -516,6 +516,22 @@ TEST(HttpRequestUrl, UnsendableRequestsAreRejected) {
     EXPECT_FALSE(badName.validate(error));
 }
 
+// The cookie store and the connection must never read two hosts from one URL
+TEST(HttpRequestUrl, AHostReadTwoWaysIsRejected) {
+    using Zepra::Networking::HttpMethod;
+    using Zepra::Networking::HttpRequest;
+    std::string error;
+    for (const char* bad : {"https://bank.example\\@evil.example/x", "https://bank.example\\.evil.example/",
+                            "http://bank.example:x.evil.example:80/", "http://bank.example:80:80/",
+                            "http://::1/", "http://[bank.example]/", "http://[localhost]:80/"}) {
+        EXPECT_FALSE(HttpRequest(HttpMethod::GET, bad).validate(error)) << bad;
+    }
+    for (const char* good : {"http://user:pw@example.com:8080/", "https://EXAMPLE.com./a", "http://[::1]:8080/p",
+                             "https://example.com/a\\b", "https://example.com/?u=https://other.example\\@x"}) {
+        EXPECT_TRUE(HttpRequest(HttpMethod::GET, good).validate(error)) << good << ": " << error;
+    }
+}
+
 TEST(HttpRequestUrl, HeaderNamesAreCaseInsensitive) {
     Zepra::Networking::HttpRequest r("http://example.com/");
     r.setHeader("content-type", "text/plain");
