@@ -15,7 +15,6 @@ allowed).
 
 import contextlib
 import json
-import os
 import shutil
 import ssl
 import subprocess
