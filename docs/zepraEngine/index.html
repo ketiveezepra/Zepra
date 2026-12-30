@@ -84,7 +84,7 @@
                 <h1 class="text-6xl md:text-7xl font-extrabold mb-6">
                     <span class="gradient-text">zepraEngine Subsystem</span>
                 </h1>
-                <p class="text-xl text-gray-400 max-w-2xl mx-auto mb-10">The high-level Browser Window and UI Integration layer. Manages tabs, multi-process navigation, history, and user sessions.</p>
+                <p class="text-xl text-gray-400 max-w-2xl mx-auto mb-10">The high-level Browser Window and UI Integration layer. Manages tabs, navigation, history, and user sessions.</p>
             </header>
 
             <!-- Features -->
@@ -99,7 +99,7 @@
                     <div class="glass rounded-2xl p-6 card-hover group">
                         <i data-lucide="files" class="w-8 h-8 text-blue-400 mb-4 group-hover:scale-110 transition-transform"></i>
                         <h3 class="text-lg font-semibold mb-2">Tab Manager</h3>
-                        <p class="text-gray-400 text-sm">Handles creation, destruction, suspension, and IPC communication for isolated WebContents instances.</p>
+                        <p class="text-gray-400 text-sm">Handles creation, destruction, and suspension of tabs. All tabs share the browser's single process today.</p>
                     </div>
                     <div class="glass rounded-2xl p-6 card-hover group">
                         <i data-lucide="compass" class="w-8 h-8 text-indigo-400 mb-4 group-hover:scale-110 transition-transform"></i>
@@ -127,27 +127,28 @@
             <!-- Architecture -->
             <section id="architecture" class="mb-24 animate-section">
                 <div class="flex items-center gap-4 mb-8">
-                    <h2 class="text-3xl font-bold">Process Orchestration</h2>
+                    <h2 class="text-3xl font-bold">Process Orchestration (Planned)</h2>
                     <div class="h-px bg-white/10 flex-1"></div>
                 </div>
+                <p class="text-gray-400 mb-8">Today every page runs in the browser's single process. There is no operating system sandbox and sites are not isolated from each other in separate processes. The diagram shows the planned design.</p>
                 <div class="glass rounded-2xl p-8 glow">
                     <pre class="text-xs md:text-sm font-mono text-gray-400 overflow-x-auto leading-relaxed">
 <span class="text-gray-600">┌────────────────────────────────────────────────────────┐</span>
-<span class="text-gray-600">│</span>                    <span class="text-accent">zepraEngine (Main Process)</span>          <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>                    <span class="text-accent">zepraEngine (Browser Process)</span>       <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>                            <span class="text-gray-600">│</span>                           <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-gray-600">┌───────────────┐</span>         <span class="text-gray-600">│</span>         <span class="text-gray-600">┌───────────────┐</span> <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-gray-600">│</span> <span class="text-blue-400">Browser GUI</span>   <span class="text-gray-600">│</span><span class="text-gray-400">─────────┼─────────</span><span class="text-gray-600">│</span> <span class="text-indigo-400">Navigation</span>    <span class="text-gray-600">│</span> <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-gray-600">└───────────────┘</span>         <span class="text-gray-600">│</span>         <span class="text-gray-600">└───────────────┘</span> <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>                            <span class="text-gray-600">│</span>                           <span class="text-gray-600">│</span>
-<span class="text-gray-600">│</span>                    <span class="text-fuchsia-400">IPC Router & Hub</span>                    <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>                    <span class="text-fuchsia-400">IPC Router (planned)</span>                <span class="text-gray-600">│</span>
 <span class="text-gray-600">└────────────────────────────┬───────────────────────────┘</span>
                              <span class="text-gray-600">│</span>
-       <span class="text-emerald-400">Multi-Process Comm (Pipes/Shared Memory)</span>
+       <span class="text-emerald-400">Planned: Sockets/Shared Memory</span>
 <span class="text-gray-600">┌────────────────────────────▼───────────────────────────┐</span>
 <span class="text-gray-600">│</span> <span class="text-gray-600">┌─────────────┐</span>    <span class="text-gray-600">┌─────────────┐</span>    <span class="text-gray-600">┌─────────────┐</span>  <span class="text-gray-600">│</span>
-<span class="text-gray-600">│</span> <span class="text-gray-600">│</span> <span class="text-rose-400">Render PID 1</span><span class="text-gray-600">│</span>    <span class="text-gray-600">│</span> <span class="text-rose-400">Render PID 2</span><span class="text-gray-600">│</span>    <span class="text-gray-600">│</span> <span class="text-rose-400">GPU Process</span> <span class="text-gray-600">│</span>  <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span> <span class="text-gray-600">│</span> <span class="text-rose-400">Page Proc 1 </span><span class="text-gray-600">│</span>    <span class="text-gray-600">│</span> <span class="text-rose-400">Page Proc 2 </span><span class="text-gray-600">│</span>    <span class="text-gray-600">│</span> <span class="text-rose-400">Page Proc 3</span> <span class="text-gray-600">│</span>  <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span> <span class="text-gray-600">└─────────────┘</span>    <span class="text-gray-600">└─────────────┘</span>    <span class="text-gray-600">└─────────────┘</span>  <span class="text-gray-600">│</span>
-<span class="text-gray-600">│</span>               <span class="text-gray-500">Site-Isolated WebContents</span>                <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>               <span class="text-gray-500">Planned: one per tab and site</span>            <span class="text-gray-600">│</span>
 <span class="text-gray-600">└────────────────────────────────────────────────────────┘</span>
                     </pre>
                 </div>

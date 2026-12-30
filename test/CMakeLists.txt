@@ -953,3 +953,35 @@ if(NOT WIN32)
     target_link_libraries(cookie_store_hsts_test pthread)
 endif()
 add_test(NAME CookieStoreHstsTests COMMAND cookie_store_hsts_test)
+
+# Site isolation (Linux): the messages, channels and launcher between the
+# browser and a page process. Both programs start themselves again as the child.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(ZEPRA_IPC_SOURCES
+        ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc/message.cpp
+        ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc/channel.cpp
+        ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc/rpc.cpp
+        ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc/shared_memory.cpp
+        ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc/process_launcher.cpp)
+    add_executable(ipc_tests ipc_tests.cpp ${ZEPRA_IPC_SOURCES})
+    target_include_directories(ipc_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc)
+    target_link_libraries(ipc_tests GTest::gtest pthread)
+    add_test(NAME IpcTests COMMAND ipc_tests)
+    set_tests_properties(IpcTests PROPERTIES TIMEOUT 300)
+
+    # The page process sandbox: every refused operation is tried in a real child
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+        add_executable(page_process_sandbox_tests page_process_sandbox_tests.cpp ${ZEPRA_IPC_SOURCES}
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/page_process_sandbox.cpp
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/syscall_filter.cpp
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/landlock.cpp)
+        target_include_directories(page_process_sandbox_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc
+                                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox)
+        # UBSan's vptr check makes a pipe to test addresses; the sandbox refuses
+        # that and the sanitizer then ends the child
+        target_compile_options(page_process_sandbox_tests PRIVATE -fno-sanitize=vptr)
+        target_link_libraries(page_process_sandbox_tests GTest::gtest pthread)
+        add_test(NAME PageProcessSandboxTests COMMAND page_process_sandbox_tests)
+        set_tests_properties(PageProcessSandboxTests PROPERTIES TIMEOUT 300)
+    endif()
+endif()

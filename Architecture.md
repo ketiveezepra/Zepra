@@ -34,7 +34,7 @@
          │         Platform Layer             │
          │  • OS Integration                  │
          │  • GPU Acceleration                │
-         │  • Process Sandboxing              │
+         │  • Process Sandboxing (planned)    │
          └────────────────────────────────────┘
 ```
 
@@ -271,7 +271,7 @@ zeprabrowser/
 │   │           ├── event_loop.cpp
 │   │           └── system_info.cpp
 │   │
-│   ├── sandbox/                             # ← NEW: Process Sandboxing
+│   ├── sandbox/                             # ← Process Sandboxing (planned; stub today)
 │   │   ├── CMakeLists.txt
 │   │   │
 │   │   ├── include/
@@ -562,8 +562,8 @@ zeprabrowser/
 │          Platform Layer                │
 │  • OS Integration                      │
 │  • GPU Acceleration (WebGPU)           │
-│  • Process Sandboxing                  │
-│  • IPC (Inter-Process Communication)   │
+│  • Process Sandboxing (planned)        │
+│  • IPC between processes (planned)     │
 └────────────────────────────────────────┘
 ```
 
@@ -595,27 +595,40 @@ Compositing → GPU Layers
 Screen Display
 ```
 
-### 3. Multi-Process Architecture
+### 3. Process Model
+
+Today every page runs in the browser's single process. There is no operating system sandbox and sites are not isolated from each other in separate processes.
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│                   Browser Process                        │
-│  • Main UI                                              │
-│  • Tab Management                                       │
-│  • Network Service                                      │
-│  • Storage Service                                      │
-└───┬─────────────────┬─────────────────┬────────────────┘
-    │                 │                 │
-    │ IPC             │ IPC             │ IPC
-    │                 │                 │
-┌───▼──────────┐  ┌───▼──────────┐  ┌──▼──────────────┐
-│  Renderer    │  │  Renderer    │  │  GPU Process    │
-│  Process 1   │  │  Process 2   │  │                 │
-│  (Tab 1)     │  │  (Tab 2)     │  │  • Compositing  │
-│              │  │              │  │  • Rendering    │
-│  • WebCore   │  │  • WebCore   │  │  • 3D Graphics  │
-│  • JS Engine │  │  • JS Engine │  │                 │
-└──────────────┘  └──────────────┘  └─────────────────┘
+│               Browser Process (the only one)            │
+│  • Main UI and Tab Management                           │
+│  • Network, Cookies and Storage                         │
+│  • WebCore and JS Engine for every tab and site         │
+│  • Compositing and 3D Graphics                          │
+└─────────────────────────────────────────────────────────┘
+```
+
+Process isolation is planned: one sandboxed page process per tab and site, with the network, cookies, storage and the window kept in the browser process.
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                Browser Process (planned)                │
+│  • Main UI and Tab Management                           │
+│  • Network, Cookies and Storage                         │
+│  • Compositing                                          │
+└───┬──────────────────┬──────────────────┬───────────────┘
+    │                  │                  │
+    │ IPC              │ IPC              │ IPC
+    │                  │                  │
+┌───▼───────────┐  ┌───▼───────────┐  ┌───▼───────────┐
+│  Page Process │  │  Page Process │  │  Page Process │
+│  (Tab 1,      │  │  (Tab 1,      │  │  (Tab 2,      │
+│   site A)     │  │   site B)     │  │   site A)     │
+│               │  │               │  │               │
+│  • WebCore    │  │  • WebCore    │  │  • WebCore    │
+│  • JS Engine  │  │  • JS Engine  │  │  • JS Engine  │
+└───────────────┘  └───────────────┘  └───────────────┘
 ```
 
 ## 🔗 Integration Points
@@ -700,7 +713,7 @@ add_subdirectory(source/zepraEngine)      # Browser Window/UI
 add_subdirectory(source/networking)       # Network Stack
 add_subdirectory(source/storage)          # Storage System
 add_subdirectory(source/platform)         # Platform Layer
-add_subdirectory(source/sandbox)          # Sandboxing
+add_subdirectory(source/sandbox)          # Sandboxing (planned; stub today)
 add_subdirectory(source/extensions)       # Extensions
 add_subdirectory(source/media)            # Media Support
 add_subdirectory(source/devtools)         # DevTools
@@ -727,7 +740,7 @@ target_link_libraries(ZepraBrowser
         networking            # HTTP/WebSocket
         storage               # LocalStorage/IndexedDB
         platform              # OS Integration
-        sandbox               # Security
+        sandbox               # Sandboxing (planned; stub today)
         extensions            # Extension System
         media                 # Audio/Video
         devtools              # Developer Tools

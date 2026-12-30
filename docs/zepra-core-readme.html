@@ -170,7 +170,7 @@
 <ul>
 <li><strong>Built-in Ad Blocking</strong>: Automatic ad and tracker blocking</li>
 <li><strong>HTTPS Enforcement</strong>: Secure connections by default</li>
-<li><strong>Sandbox Mode</strong>: Isolated browsing for enhanced security</li>
+<li><strong>Process Sandbox</strong>: Planned. Every page runs in the browser's single process today</li>
 <li><strong>Privacy Controls</strong>: Granular privacy settings</li>
 <li><strong>Content Filtering</strong>: Safe browsing with customizable filters</li>
 </ul>
@@ -323,6 +323,7 @@ mingw32-make
     }
 }
 </code></pre>
+<p><code>enableSandbox</code> has no effect yet: the browser has no process sandbox today. One is planned.</p>
 <h3><strong>Environment Variables</strong></h3>
 <ul>
 <li><code>ZEPRA_CONFIG_PATH</code>: Configuration directory</li>
@@ -418,7 +419,7 @@ zepra
 <li><strong>Ad Blocking</strong>: Automatic ad and tracker blocking</li>
 <li><strong>HTTPS Enforcement</strong>: Secure connections by default</li>
 <li><strong>Content Filtering</strong>: Safe browsing with customizable filters</li>
-<li><strong>Sandbox Mode</strong>: Isolated browsing for enhanced security</li>
+<li><strong>Process Sandbox</strong>: Planned. Every page runs in the browser's single process today</li>
 <li><strong>Privacy Controls</strong>: Granular privacy settings</li>
 </ul>
 <h3><strong>Authentication Security</strong></h3>

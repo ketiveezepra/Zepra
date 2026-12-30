@@ -108,8 +108,8 @@
                     </div>
                     <div class="glass rounded-2xl p-6 card-hover group">
                         <i data-lucide="radio" class="w-8 h-8 text-indigo-400 mb-4 group-hover:scale-110 transition-transform"></i>
-                        <h3 class="text-lg font-semibold mb-2">IPC Messaging</h3>
-                        <p class="text-gray-400 text-sm">Exposes `chrome.runtime.sendMessage` and `chrome.tabs.sendMessage` over native IPC channels.</p>
+                        <h3 class="text-lg font-semibold mb-2">Extension Messaging</h3>
+                        <p class="text-gray-400 text-sm">Exposes `chrome.runtime.sendMessage` and `chrome.tabs.sendMessage` as messages inside the browser's single process.</p>
                     </div>
                     <div class="glass rounded-2xl p-6 card-hover group">
                         <i data-lucide="mouse-pointer-click" class="w-8 h-8 text-emerald-400 mb-4 group-hover:scale-110 transition-transform"></i>
@@ -142,7 +142,7 @@
 <span class="text-gray-600">│</span>      <span class="text-gray-500">Normal V8 Realm</span>            <span class="text-gray-500">Isolated V8 Realm</span>      <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>                                         <span class="text-gray-600">│</span>              <span class="text-gray-600">│</span>
 <span class="text-gray-600">└─────────────────────────────────────────│──────────────┘</span>
-                                          <span class="text-gray-600">▼</span> <span class="text-amber-400">IPC Messaging</span>
+                                          <span class="text-gray-600">▼</span> <span class="text-amber-400">Messaging</span>
 <span class="text-gray-600">┌─────────────────────────────────────────▼──────────────┐</span>
 <span class="text-gray-600">│</span>  <span class="text-gray-600">┌──────────────────────────────────────────────┐</span>      <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-gray-600">│</span>              <span class="text-fuchsia-400">Background Worker</span>               <span class="text-gray-600">│</span>      <span class="text-gray-600">│</span>
@@ -152,7 +152,7 @@
 <span class="text-gray-600">│</span>  <span class="text-gray-600">┌─────────▼────────┐</span>         <span class="text-gray-600">┌────────▼────────┐</span>      <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-gray-600">│</span>   <span class="text-emerald-400">Toolbar Popup</span>  <span class="text-gray-600">│</span>         <span class="text-gray-600">│</span> <span class="text-blue-400">Native APIs</span>     <span class="text-gray-600">│</span>      <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-gray-600">└──────────────────┘</span>         <span class="text-gray-600">└─────────────────┘</span>      <span class="text-gray-600">│</span>
-<span class="text-gray-600">│</span>                 <span class="text-gray-500">Extension Process</span>                      <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>                 <span class="text-gray-500">Same browser process</span>                   <span class="text-gray-600">│</span>
 <span class="text-gray-600">└────────────────────────────────────────────────────────┘</span>
                     </pre>
                 </div>
