@@ -210,6 +210,11 @@ ReservedMemory::ReservedMemory(size_t bytes) : size_(bytes) {
     // written, and not counted against the commit limit before
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) throw std::bad_alloc();
+#if defined(MADV_NOHUGEPAGE)
+    // Where the system uses huge pages for everything, the first write would take
+    // 2 MB, and release() would leave the part above the used range behind
+    madvise(p, bytes, MADV_NOHUGEPAGE);
+#endif
     data_ = p;
 }
 
