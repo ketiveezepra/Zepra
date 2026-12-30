@@ -116,7 +116,7 @@ Parts split(const std::string& url) {
     }
     p.hierarchical = true;
     size_t start = colon + 3;
-    size_t end = url.find_first_of("/?#", start);
+    size_t end = url.find_first_of("/?#\\", start);
     if (end == std::string::npos) end = url.size();
     std::string authority = url.substr(start, end - start);
     size_t at = authority.rfind('@');
@@ -589,6 +589,13 @@ void applyInitiatorHeaders(HeaderList& headers, const std::string& method, const
 std::string fixupUserInput(const std::string& input, const std::string& homeDir) {
     std::string text = trimSpaces(input);
     if (text.empty()) return "";
+    // "\\" is a "/" in a web address, up to the query (URL Standard): what follows it is
+    // never the host, so "http://bank.example\\@evil.example/" stays on bank.example
+    const std::string typedScheme = schemeOf(text);
+    if (text[0] != '\\' && (typedScheme.empty() || typedScheme == "http" || typedScheme == "https")) {
+        const size_t pathEnd = std::min(text.find_first_of("?#"), text.size());
+        std::replace(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(pathEnd), '\\', '/');
+    }
     bool hasSpace = std::any_of(text.begin(), text.end(), [](char c) { return c == ' ' || c == '\t'; });
 
     // Local paths
@@ -669,13 +676,13 @@ std::string fixupUserInput(const std::string& input, const std::string& homeDir)
 bool hasUserinfo(const std::string& url) {
     Parts p = split(url);
     return p.hierarchical && url.find('@') != std::string::npos &&
-           url.find('@', url.find("://") + 3) < url.find_first_of("/?#", url.find("://") + 3);
+           url.find('@', url.find("://") + 3) < url.find_first_of("/?#\\", url.find("://") + 3);
 }
 
 std::string withoutUserinfo(const std::string& url) {
     if (!hasUserinfo(url)) return url;
     size_t start = url.find("://") + 3;
-    size_t end = url.find_first_of("/?#", start);
+    size_t end = url.find_first_of("/?#\\", start);
     size_t at = url.rfind('@', end == std::string::npos ? std::string::npos : end - 1);
     return url.substr(0, start) + url.substr(at + 1);
 }
