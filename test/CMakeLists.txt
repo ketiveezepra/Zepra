@@ -945,7 +945,7 @@ add_executable(net_broker_tests net_broker_tests.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/cookie_broker.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
 target_include_directories(net_broker_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
-target_link_libraries(net_broker_tests networking zepra_os GTest::gtest GTest::gtest_main)
+target_link_libraries(net_broker_tests networking GTest::gtest GTest::gtest_main)
 if(NOT WIN32)
     target_link_libraries(net_broker_tests pthread)
 endif()

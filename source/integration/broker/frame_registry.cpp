@@ -8,7 +8,8 @@
 #include "broker/frame_registry.hpp"
 
 #include "site.hpp"
-#include "zepra/os/random.h"
+
+#include <openssl/rand.h>
 
 #include <algorithm>
 #include <iostream>
@@ -161,8 +162,9 @@ FrameToken FrameRegistry::commit(FrameRecord record) {
     std::lock_guard<std::mutex> lock(mutex_);
     uint64_t value = 0;
     do {
-        // (without secure random numbers a token could be guessed: none is given)
-        if (!zepra::os::randomBytes(&value, sizeof(value))) return {};
+        // (without secure random numbers a token could be guessed: none is
+        // given. OpenSSL's, as zepra::os is not on Windows and macOS yet.)
+        if (RAND_bytes(reinterpret_cast<unsigned char*>(&value), sizeof(value)) != 1) return {};
     } while (value == 0 || issued_.count(value) != 0);
     issued_.insert(value);
     record.documentSeq = nextSeq_++;
