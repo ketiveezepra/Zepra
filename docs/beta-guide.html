@@ -221,7 +221,7 @@
         <div class="card-grid">
             <div class="card">
                 <h4>Its own engine</h4>
-                <p>ZepraScript runs JavaScript and WebAssembly; webCore and NXRender lay out and draw the page. Nothing comes from Chromium, Firefox or WebKit.</p>
+                <p>ZepraScript runs JavaScript; webCore and NXRender lay out and draw the page. Nothing comes from Chromium, Firefox or WebKit.</p>
             </div>
             <div class="card">
                 <h4>Tabs that give memory back</h4>
@@ -268,9 +268,9 @@
         <table>
             <tr><th>Component</th><th>Needed</th></tr>
             <tr><td>System</td><td>Linux, x86-64: Ubuntu 24.04, Debian 13 or newer</td></tr>
-            <tr><td>Memory</td><td>4 GB. Ten sites open at once use about 1.2 GB</td></tr>
+            <tr><td>Memory</td><td>4 GB. Ten sites open at once use 1 to 2.2 GB</td></tr>
             <tr><td>Graphics</td><td>OpenGL 2.0</td></tr>
-            <tr><td>Video</td><td>FFmpeg for H.264, HEVC and AAC (the .deb recommends it)</td></tr>
+            <tr><td>Video</td><td>FFmpeg for H.264, HEVC, AV1, VP8, VP9, AAC and Opus (the .deb recommends it)</td></tr>
         </table>
     </div>
 
@@ -290,9 +290,9 @@
     <!-- Known limits -->
     <div class="section">
         <h2>Known limits</h2>
-        <p>Google Search, Amazon, Stack Overflow, DuckDuckGo and IRCTC turn away browsers they do not know.
-            X stays blank. YouTube videos stop after about a minute, because YouTube sends Zepra no more video.</p>
-        <p>Closing Zepra signs you out of every site.</p>
+        <p>Google Search, Stack Overflow and DuckDuckGo turn away browsers they do not know, and Amazon and Wikipedia sometimes do.
+            YouTube videos stopped after about a minute when we last checked, because YouTube sent Zepra no more video.</p>
+        <p>WebAssembly does not work yet. Signing in to Google, Microsoft and X accounts has not been tested.</p>
         <p>The release notes have the full list.</p>
     </div>
 
