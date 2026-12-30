@@ -398,7 +398,7 @@ public:
         std::string name;
         Value value;
         std::string originalScope;  // File/function where it was defined
-        uint32_t originalLine;
+        uint32_t originalLine = 0;
     };
     
     /**
@@ -421,8 +421,6 @@ public:
             CapturedVar cv;
             cv.name = name;
             cv.value = closureEnv->getBinding(name);
-            cv.originalScope = fn->sourceFile();
-            cv.originalLine = fn->sourceLine();
             result.push_back(cv);
         }
 

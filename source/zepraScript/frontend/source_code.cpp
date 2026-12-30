@@ -9,8 +9,47 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <functional>
+#include <mutex>
+#include <unordered_map>
 
 namespace Zepra::Frontend {
+
+namespace {
+
+/// The texts in use, by hash. Holds none of them: each goes with the last
+/// script or function that has it. Workers compile on their own threads.
+class SharedTexts {
+public:
+    std::shared_ptr<const std::string> share(std::string&& text) {
+        const size_t hash = std::hash<std::string>{}(text);
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto [first, last] = texts_.equal_range(hash);
+        for (auto it = first; it != last; ++it) {
+            if (auto live = it->second.lock(); live && *live == text) return live;
+        }
+        if (texts_.size() >= sweepAt_) {
+            std::erase_if(texts_, [](const auto& entry) { return entry.second.expired(); });
+            sweepAt_ = std::max<size_t>(kSweepFrom, texts_.size() * 2);
+        }
+        auto made = std::make_shared<const std::string>(std::move(text));
+        texts_.emplace(hash, made);
+        return made;
+    }
+
+private:
+    static constexpr size_t kSweepFrom = 256;
+    std::mutex mutex_;
+    std::unordered_multimap<size_t, std::weak_ptr<const std::string>> texts_;
+    size_t sweepAt_ = kSweepFrom;
+};
+
+SharedTexts& sharedTexts() {
+    static auto* texts = new SharedTexts;   // never destroyed: a worker may outlive static storage
+    return *texts;
+}
+
+} // namespace
 
 SourceCode::SourceCode(std::shared_ptr<const std::string> content, std::string filename)
     : content_(std::move(content))
@@ -22,8 +61,9 @@ SourceCode::SourceCode(std::shared_ptr<const std::string> content, std::string f
 
 std::unique_ptr<SourceCode> SourceCode::fromString(std::string source,
                                                     std::string filename) {
-    return std::unique_ptr<SourceCode>(
-        new SourceCode(std::make_shared<const std::string>(std::move(source)), std::move(filename)));
+    auto text = source.size() >= kSharedBytes ? sharedTexts().share(std::move(source))
+                                              : std::make_shared<const std::string>(std::move(source));
+    return std::unique_ptr<SourceCode>(new SourceCode(std::move(text), std::move(filename)));
 }
 
 std::unique_ptr<SourceCode> SourceCode::fromShared(std::shared_ptr<const std::string> source,

@@ -27,7 +27,6 @@ uint32_t Function::realmOfNewFunctions() { return VM::realmOfNewFunctions(); }
 Function::Function(const Frontend::FunctionDecl* decl, Environment* closure)
     : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
     if (closure) ownRare().environment = closure;
-    code_->functionDecl = decl;
     if (decl) {
         code_->name = decl->name();
         code_->arity = decl->params().size();
@@ -38,7 +37,6 @@ Function::Function(const Frontend::FunctionDecl* decl, Environment* closure)
 Function::Function(const Frontend::FunctionExpr* expr, Environment* closure)
     : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
     if (closure) ownRare().environment = closure;
-    code_->functionExpr = expr;
     if (expr) {
         code_->name = expr->name();
         code_->arity = expr->params().size();
@@ -49,7 +47,6 @@ Function::Function(const Frontend::FunctionExpr* expr, Environment* closure)
 Function::Function(const Frontend::ArrowFunctionExpr* arrow, Environment* closure)
     : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
     if (closure) ownRare().environment = closure;
-    code_->arrowExpr = arrow;
     code_->isArrow = true;
     if (arrow) code_->arity = arrow->params().size();
 }
@@ -58,14 +55,14 @@ Function::Function(std::string name, NativeFn native, size_t arity)
     : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
     code_->name = std::move(name);
     code_->arity = arity;
-    code_->native = std::move(native);
+    code_->host = std::make_shared<const Host>(Host{std::move(native), {}});
 }
 
 Function::Function(std::string name, BuiltinFn builtin, size_t arity)
     : Object(ObjectType::Function), code_(std::make_shared<Code>()) {
     code_->name = std::move(name);
     code_->arity = arity;
-    code_->builtin = std::move(builtin);
+    code_->host = std::make_shared<const Host>(Host{{}, std::move(builtin)});
 }
 
 Function::Function(Function* target, Value boundThis, std::vector<Value> boundArgs)
@@ -231,14 +228,14 @@ Value Function::call(Context* ctx, Value thisValue, const std::vector<Value>& ar
     if (vm && realm_ && realm_ != vm->realm()) return vm->executeCallback(this, thisValue, args);
 
     // Handle builtin functions (with FunctionCallInfo)
-    if (code_->builtin) {
+    if (isBuiltin()) {
         FunctionCallInfo info(ctx, thisValue, args);
-        return code_->builtin(info);
+        return code_->host->builtin(info);
     }
     
     // Handle native functions (simple signature)
-    if (code_->native) {
-        return code_->native(ctx, args);
+    if (isNative()) {
+        return code_->host->native(ctx, args);
     }
     
     // Bytecode functions run on the VM executing the caller, with the same

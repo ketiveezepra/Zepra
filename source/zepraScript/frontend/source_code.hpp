@@ -20,7 +20,12 @@ class SourceCode {
 public:
     /**
      * @brief Create from string content
+     *
+     * Text of kSharedBytes or more that a live script already has is shared
+     * with it: every frame of a page runs the engine's own scripts, and often
+     * the same advert or widget library, and functions keep their script's text.
      */
+    static constexpr size_t kSharedBytes = 1024;
     static std::unique_ptr<SourceCode> fromString(std::string source,
                                                    std::string filename = "<eval>");
     
