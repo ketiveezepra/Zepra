@@ -10,6 +10,7 @@
 
 #include "config.hpp"
 #include "memory/reserved_memory.hpp"
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -19,6 +20,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <sys/mman.h>
 #if ZEPRA_PLATFORM_POSIX
 #include <unistd.h>
@@ -231,15 +233,25 @@ void ReservedMemory::release(size_t from, size_t to) {
 }
 
 size_t ReservedMemory::residentBytes() const {
+    // Not mincore(): it also counts the pages that were only read, which all
+    // show the system's one zero page and take no memory. The page map marks
+    // what is this process's own, in memory or swapped out.
+    constexpr uint64_t kOwn = uint64_t(1) << 56, kSwapped = uint64_t(1) << 62;
     const size_t page = systemPageSize();
-    const size_t pages = (size_ + page - 1) / page;
-    unsigned char* seen = static_cast<unsigned char*>(std::malloc(pages));
-    if (!seen) return 0;
-    size_t resident = 0;
-    if (mincore(data_, size_, seen) == 0) {
-        for (size_t i = 0; i < pages; ++i) resident += (seen[i] & 1) ? page : 0;
+    std::vector<uint64_t> entries((size_ + page - 1) / page);
+    const int map = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (map < 0) return 0;
+    char* const to = reinterpret_cast<char*>(entries.data());
+    const size_t bytes = entries.size() * sizeof(uint64_t);
+    const off_t from = static_cast<off_t>(reinterpret_cast<uintptr_t>(data_) / page * sizeof(uint64_t));
+    for (size_t done = 0; done < bytes;) {
+        const ssize_t got = pread(map, to + done, bytes - done, from + static_cast<off_t>(done));
+        if (got <= 0) break;
+        done += static_cast<size_t>(got);
     }
-    std::free(seen);
+    close(map);
+    size_t resident = 0;
+    for (const uint64_t entry : entries) resident += (entry & (kOwn | kSwapped)) ? page : 0;
     return resident;
 }
 

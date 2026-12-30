@@ -18,15 +18,10 @@
 #include "runtime/execution/reserved_stack.hpp"
 #include "runtime/execution/vm.hpp"
 
-#include <cstdint>
-#include <cstdio>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
 #if defined(__linux__)
-#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -60,49 +55,28 @@ protected:
 // What stays resident between tasks: the initial part and a page of slack
 constexpr size_t kIdleBytes = ValueStack::kInitialSoftLimit * sizeof(Value) + 4096;
 
-#if defined(__linux__)
-// For a failure on a machine out of reach: the mappings of the value stack's
-// size, which of their pages /proc/self/pagemap has, and how the kernel sees them
-std::string stackMappings() {
-    std::ostringstream out;
-    for (const char* path : {"/proc/version", "/sys/kernel/mm/transparent_hugepage/enabled"}) {
-        std::string line;
-        std::getline(std::ifstream(path) >> std::ws, line);
-        out << line << "\n";
-    }
-    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    std::ifstream maps("/proc/self/smaps");
-    const int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);   // read in whole entries only
-    std::string line;
-    bool shown = false;
-    while (std::getline(maps, line)) {
-        unsigned long from = 0, to = 0;
-        if (std::sscanf(line.c_str(), "%lx-%lx ", &from, &to) == 2 && line.find(':') > line.find(' ')) {
-            shown = to - from >= (4u << 20) && to - from <= (16u << 20) && line.find("rw-p") != std::string::npos &&
-                    line.find('/') == std::string::npos;
-            if (!shown) continue;
-            out << line << "\n  present, from+pages:";
-            size_t run = 0;
-            for (unsigned long at = from; at <= to; at += page) {
-                uint64_t entry = 0;
-                if (at < to && pread(pagemap, &entry, sizeof entry, static_cast<off_t>(at / page * sizeof entry)) != sizeof entry) entry = 0;
-                if (entry >> 62) { ++run; continue; }   // present or swapped
-                if (run) out << " " << (at - from) / page - run << "+" << run;
-                run = 0;
-            }
-            out << "\n";
-        } else if (shown && (line.rfind("Rss", 0) == 0 || line.rfind("AnonHuge", 0) == 0 || line.rfind("VmFlags", 0) == 0)) {
-            out << "  " << line << "\n";
-        }
-    }
-    if (pagemap >= 0) close(pagemap);
-    return out.str();
-}
-#endif
-
 } // namespace
 
 // --- The stack type itself ---------------------------------------------------
+
+#if defined(__linux__)
+// Pages that were read and never written show the system's zero page: they
+// take no memory (GitHub's release runner showed 2 MB of them)
+TEST(ReservedMemoryPages, OnlyWrittenPagesAreResident) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ReservedMemory memory(1024 * page);
+    volatile char* const bytes = static_cast<char*>(memory.data());
+    EXPECT_EQ(memory.residentBytes(), 0u);
+    int sum = 0;
+    for (size_t i = 512; i < 1024; ++i) sum += bytes[i * page];
+    EXPECT_EQ(sum, 0);
+    EXPECT_EQ(memory.residentBytes(), 0u);
+    for (size_t i = 0; i < 100; ++i) bytes[i * page] = 1;
+    EXPECT_EQ(memory.residentBytes(), 100 * page);
+    memory.release(16 * page, 1024 * page);
+    EXPECT_EQ(memory.residentBytes(), 16 * page);
+}
+#endif
 
 TEST(ValueStackMemory, PagesComeWithUseAndGoBack) {
     ValueStack stack(1 << 19);   // 4 MB of address space
@@ -268,7 +242,7 @@ TEST_F(VMStack, AsyncBodiesRunDeepAfterAnAwait) {
         "work('q', 50000).then(function (t) { out.push('then ' + t); r = out.join(' | '); });"),
         "p30000/30001 | q50000/50001 | xp | done p30000 | xq | done q50000 | then p | then q");
 #if defined(__linux__)
-    EXPECT_LE(vm_.stackResidentBytes(), kIdleBytes) << "jobs that went deep give their pages back too\n" << stackMappings();
+    EXPECT_LE(vm_.stackResidentBytes(), kIdleBytes) << "jobs that went deep give their pages back too";
 #endif
 }
 
