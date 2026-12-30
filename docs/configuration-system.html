@@ -267,7 +267,7 @@ update_desktop_database          # Update system database
 </code></pre>
 <h2>Security Features</h2>
 <h3>Sandbox Integration</h3>
-<p>Both configuration types integrate with the sandbox system:</p>
+<p>Planned: the browser has no process sandbox today, so these settings are not enforced. Both configuration types will integrate with the sandbox system:</p>
 <pre><code class="language-cpp">// NCF - System-wide sandbox settings
 [sandbox]
 default_level = &quot;strict&quot;
@@ -313,7 +313,7 @@ cmake --build . --target config_test
 <h2>Integration with Platform Infrastructure</h2>
 <p>The configuration system integrates with:</p>
 <ul>
-<li><strong>SandboxManager</strong> - Security and resource management</li>
+<li><strong>SandboxManager</strong> - Security and resource management (planned; stub today)</li>
 <li><strong>PlatformInfrastructure</strong> - App store, video, cloud platforms</li>
 <li><strong>KetiveeSearch</strong> - Search engine configuration</li>
 <li><strong>WebKit Engine</strong> - Browser engine settings</li>

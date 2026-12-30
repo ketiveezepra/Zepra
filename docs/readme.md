@@ -11,7 +11,7 @@ The best way to navigate this documentation is by opening the [`index.html`](ind
 - **[ZepraScript Engine Documentation](zeprascript/index.html)**
   High-performance JS runtime with multi-tier JIT, Temporal API, and full WASM 2.0 support.
 - **[System Architecture](Architecture.html)**
-  Multi-process IPC layout, capability sandboxing, site-isolation, frame routing, and process definitions.
+  Component layout, page loading pipeline, and process model. Every page runs in one process today; process isolation is planned.
 - **[NXRender Pipeline](NXRENDER/ARCHITECTURE.html)**
   Hardware-accelerated rendering pipeline for NeolyxOS with GPU compositing and damage tracking.
 - **[Developer Tools & Admin](ADVANCED_DEVELOPER_TOOLS.html)**

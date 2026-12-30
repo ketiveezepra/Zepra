@@ -179,7 +179,7 @@
          │         Platform Layer             │
          │  • OS Integration                  │
          │  • GPU Acceleration                │
-         │  • Process Sandboxing              │
+         │  • Process Sandboxing (planned)    │
          └────────────────────────────────────┘
 </code></pre>
 <h2>📁 Integrated Project Structure</h2>
@@ -209,7 +209,7 @@
 │   ├── nxxml/                                 # XML/DOM parsing
 │   ├── platform/                              # Cross-platform abstractions
 │   ├── privacy/                               # Privacy & tracking protection
-│   ├── sandbox/                               # IPC sandboxing model
+│   ├── sandbox/                               # Process sandboxing (planned; stub today)
 │   ├── storage/                               # LocalStorage, IndexedDB, Cache
 │   ├── webCore/                               # Core layout and rendering
 │   ├── webGpu/                                # WebGL & WebGPU implementation
@@ -256,8 +256,8 @@
 │          Platform Layer                │
 │  • OS Integration                      │
 │  • GPU Acceleration (WebGPU)           │
-│  • Process Sandboxing                  │
-│  • IPC (Inter-Process Communication)   │
+│  • Process Sandboxing (planned)        │
+│  • IPC between processes (planned)     │
 └────────────────────────────────────────┘
 </code></pre>
 <h3>2. Page Loading Pipeline</h3>
@@ -285,25 +285,34 @@ Compositing → GPU Layers
       ↓
 Screen Display
 </code></pre>
-<h3>3. Multi-Process Architecture</h3>
+<h3>3. Process Model</h3>
+<p>Today every page runs in the browser's single process. There is no operating system sandbox and sites are not isolated from each other in separate processes.</p>
 <pre><code>┌─────────────────────────────────────────────────────────┐
-│                   Browser Process                        │
-│  • Main UI                                              │
-│  • Tab Management                                       │
-│  • Network Service                                      │
-│  • Storage Service                                      │
-└───┬─────────────────┬─────────────────┬────────────────┘
-    │                 │                 │
-    │ IPC             │ IPC             │ IPC
-    │                 │                 │
-┌───▼──────────┐  ┌───▼──────────┐  ┌──▼──────────────┐
-│  Renderer    │  │  Renderer    │  │  GPU Process    │
-│  Process 1   │  │  Process 2   │  │                 │
-│  (Tab 1)     │  │  (Tab 2)     │  │  • Compositing  │
-│              │  │              │  │  • Rendering    │
-│  • WebCore   │  │  • WebCore   │  │  • 3D Graphics  │
-│  • JS Engine │  │  • JS Engine │  │                 │
-└──────────────┘  └──────────────┘  └─────────────────┘
+│               Browser Process (the only one)            │
+│  • Main UI and Tab Management                           │
+│  • Network, Cookies and Storage                         │
+│  • WebCore and JS Engine for every tab and site         │
+│  • Compositing and 3D Graphics                          │
+└─────────────────────────────────────────────────────────┘
+</code></pre>
+<p>Process isolation is planned: one sandboxed page process per tab and site, with the network, cookies, storage and the window kept in the browser process.</p>
+<pre><code>┌─────────────────────────────────────────────────────────┐
+│                Browser Process (planned)                │
+│  • Main UI and Tab Management                           │
+│  • Network, Cookies and Storage                         │
+│  • Compositing                                          │
+└───┬──────────────────┬──────────────────┬───────────────┘
+    │                  │                  │
+    │ IPC              │ IPC              │ IPC
+    │                  │                  │
+┌───▼───────────┐  ┌───▼───────────┐  ┌───▼───────────┐
+│  Page Process │  │  Page Process │  │  Page Process │
+│  (Tab 1,      │  │  (Tab 1,      │  │  (Tab 2,      │
+│   site A)     │  │   site B)     │  │   site A)     │
+│               │  │               │  │               │
+│  • WebCore    │  │  • WebCore    │  │  • WebCore    │
+│  • JS Engine  │  │  • JS Engine  │  │  • JS Engine  │
+└───────────────┘  └───────────────┘  └───────────────┘
 </code></pre>
 <h2>🔗 Integration Points</h2>
 <h3>ZebraScript ↔ WebCore Integration</h3>
@@ -378,7 +387,7 @@ add_subdirectory(source/zepraEngine)      # Browser Window/UI
 add_subdirectory(source/networking)       # Network Stack
 add_subdirectory(source/storage)          # Storage System
 add_subdirectory(source/platform)         # Platform Layer
-add_subdirectory(source/sandbox)          # Sandboxing
+add_subdirectory(source/sandbox)          # Sandboxing (planned; stub today)
 add_subdirectory(source/extensions)       # Extensions
 add_subdirectory(source/media)            # Media Support
 add_subdirectory(source/devtools)         # DevTools
@@ -405,7 +414,7 @@ target_link_libraries(ZepraBrowser
         networking            # HTTP/WebSocket
         storage               # LocalStorage/IndexedDB
         platform              # OS Integration
-        sandbox               # Security
+        sandbox               # Sandboxing (planned; stub today)
         extensions            # Extension System
         media                 # Audio/Video
         devtools              # Developer Tools

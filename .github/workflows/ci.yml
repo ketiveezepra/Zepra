@@ -196,7 +196,7 @@ jobs:
         run: >
           cmake --build build --parallel $(nproc) -- -k 0
           nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests
-          security_policy_test cookie_store_hsts_test
+          security_policy_test cookie_store_hsts_test ipc_tests page_process_sandbox_tests
           webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests
           webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests
           webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests
@@ -216,7 +216,7 @@ jobs:
           set -e
           cd build/bin
           for t in nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests \
-                   security_policy_test cookie_store_hsts_test \
+                   security_policy_test cookie_store_hsts_test ipc_tests page_process_sandbox_tests \
                    webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests \
                    webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests \
                    webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests \

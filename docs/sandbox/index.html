@@ -70,8 +70,8 @@
             <div class="mb-6">
                 <span class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 px-3">This Page</span>
                 <div class="mt-2 space-y-1">
-                    <a href="#defense" class="nav-link flex items-center gap-3 px-3 py-2 text-sm text-gray-400 hover:text-white rounded-lg hover:bg-white/5 transition-all border-l-2 border-transparent pl-6">Defense Mechanisms</a>
-                    <a href="#ipc" class="nav-link flex items-center gap-3 px-3 py-2 text-sm text-gray-400 hover:text-white rounded-lg hover:bg-white/5 transition-all border-l-2 border-transparent pl-6">IPC Bridging</a>
+                    <a href="#defense" class="nav-link flex items-center gap-3 px-3 py-2 text-sm text-gray-400 hover:text-white rounded-lg hover:bg-white/5 transition-all border-l-2 border-transparent pl-6">Planned Defenses</a>
+                    <a href="#ipc" class="nav-link flex items-center gap-3 px-3 py-2 text-sm text-gray-400 hover:text-white rounded-lg hover:bg-white/5 transition-all border-l-2 border-transparent pl-6">Planned IPC</a>
                 </div>
             </div>
         </nav>
@@ -84,40 +84,41 @@
                 <h1 class="text-6xl md:text-7xl font-extrabold mb-6">
                     <span class="gradient-text">Sandbox Subsystem</span>
                 </h1>
-                <p class="text-xl text-gray-400 max-w-2xl mx-auto mb-10">Process isolation, privilege restriction mechanisms, and secure IPC tunnels enforced by the native OS kernel.</p>
+                <p class="text-xl text-gray-400 max-w-2xl mx-auto mb-10">Planned, not built yet. Today every page runs in the browser's single process. There is no operating system sandbox and sites are not isolated from each other in separate processes.</p>
             </header>
 
             <!-- Defenses -->
             <section id="defense" class="mb-24 animate-section">
-                <h2 class="text-3xl font-bold text-center mb-8">Defense Mechanisms</h2>
+                <h2 class="text-3xl font-bold text-center mb-8">Planned Defenses</h2>
+                <p class="text-gray-400 text-center max-w-2xl mx-auto mb-8">None of these protections exist today. A flaw in the engine can expose everything the browser can reach, including other sites' data.</p>
                 <div class="grid md:grid-cols-2 gap-8">
                     <div class="glass rounded-2xl p-8 card-hover">
                         <div class="w-14 h-14 rounded-xl bg-gradient-to-br from-red-500/20 to-orange-500/20 flex items-center justify-center mb-6">
-                            <i data-lucide="user-minus" class="w-7 h-7 text-red-500"></i>
+                            <i data-lucide="layers" class="w-7 h-7 text-red-500"></i>
                         </div>
-                        <h3 class="text-xl font-semibold mb-2">Unprivileged Accounts</h3>
-                        <p class="text-gray-400 text-sm">Renderer and GPU processes are spawned under restricted alternate user IDs, entirely stripping them of administrative `root` or `sudo` capabilities at the POSIX layer.</p>
+                        <h3 class="text-xl font-semibold mb-2">Page Processes</h3>
+                        <p class="text-gray-400 text-sm">Planned: each tab and site gets its own process, so different sites never share one. The network, cookies, storage and the window stay in the browser process.</p>
                     </div>
                     <div class="glass rounded-2xl p-8 card-hover">
                         <div class="w-14 h-14 rounded-xl bg-gradient-to-br from-orange-500/20 to-yellow-500/20 flex items-center justify-center mb-6">
                             <i data-lucide="lock" class="w-7 h-7 text-orange-500"></i>
                         </div>
-                        <h3 class="text-xl font-semibold mb-2">Chroot / Namespace Jails</h3>
-                        <p class="text-gray-400 text-sm">Mount, PID, Network, and IPC namespaces are decoupled. The renderer believes it is running in an empty filesystem with no visibility into true OS mounts or hardware abstractions.</p>
+                        <h3 class="text-xl font-semibold mb-2">File System Access</h3>
+                        <p class="text-gray-400 text-sm">Planned: a page process will use Landlock to give up access to files, and will ask the browser process for what it needs.</p>
                     </div>
                     <div class="glass rounded-2xl p-8 card-hover">
                         <div class="w-14 h-14 rounded-xl bg-gradient-to-br from-amber-500/20 to-emerald-500/20 flex items-center justify-center mb-6">
                             <i data-lucide="shield-alert" class="w-7 h-7 text-amber-500"></i>
                         </div>
-                        <h3 class="text-xl font-semibold mb-2">Seccomp-BPF Filtering</h3>
-                        <p class="text-gray-400 text-sm">Strict system call whitelisting. A compromised renderer process cannot invoke dangerous syscalls (like `execve` or `ptrace`). The kernel will terminate the process instantly upon violation.</p>
+                        <h3 class="text-xl font-semibold mb-2">Seccomp-BPF Filtering (Planned)</h3>
+                        <p class="text-gray-400 text-sm">Planned: a page process will be limited to an allow-list of system calls, without calls such as `execve` or `ptrace`.</p>
                     </div>
                     <div class="glass rounded-2xl p-8 card-hover">
                         <div class="w-14 h-14 rounded-xl bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 flex items-center justify-center mb-6">
                             <i data-lucide="file-off" class="w-7 h-7 text-emerald-500"></i>
                         </div>
-                        <h3 class="text-xl font-semibold mb-2">Capabilities Dropping</h3>
-                        <p class="text-gray-400 text-sm">POSIX capabilities like `CAP_SYS_ADMIN` and `CAP_NET_RAW` are completely dropped from child threads, removing access to raw sockets or administrative commands.</p>
+                        <h3 class="text-xl font-semibold mb-2">No New Privileges</h3>
+                        <p class="text-gray-400 text-sm">Planned: a page process will set `no_new_privs`, so it can never gain more rights than it started with, and will not be able to open its own network connections.</p>
                     </div>
                 </div>
             </section>
@@ -125,22 +126,23 @@
             <!-- IPC -->
             <section id="ipc" class="mb-24 animate-section">
                 <div class="flex items-center gap-4 mb-8">
-                    <h2 class="text-3xl font-bold">Secure IPC Bridging</h2>
+                    <h2 class="text-3xl font-bold">Planned IPC Design</h2>
                     <div class="h-px bg-white/10 flex-1"></div>
                 </div>
+                <p class="text-gray-400 mb-8">This diagram shows the planned design. Today web content, the engine and the browser run in one process, with no IPC between them.</p>
                 <div class="glass rounded-2xl p-8 glow">
                     <pre class="text-xs md:text-sm font-mono text-gray-400 overflow-x-auto leading-relaxed">
-<span class="text-rose-400">Compromised Web Content (RCE in V8/WebCore)</span>
+<span class="text-rose-400">Compromised Web Content (RCE in ZepraScript/WebCore)</span>
          <span class="text-gray-600">│</span>
          <span class="text-gray-600">▼</span>
 <span class="text-gray-600">┌────────────────────────────────────────────────────────┐</span>
-<span class="text-gray-600">│</span>                  <span class="text-accent">Renderer Process</span>                      <span class="text-gray-600">│</span>
-<span class="text-gray-600">│</span>  <span class="text-gray-500">[Namespace Jail] [Seccomp-BPF] [Dropped Caps]</span>         <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>                  <span class="text-accent">Page Process (planned)</span>                <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>  <span class="text-gray-500">Planned: [Landlock] [Seccomp-BPF] [No New Privs]</span>      <span class="text-gray-600">│</span>
 <span class="text-gray-600">└───────────────────────────┬────────────────────────────┘</span>
                             <span class="text-gray-600">│</span>
 <span class="text-gray-600">┌───────────────────────────▼────────────────────────────┐</span>
-<span class="text-gray-600">│</span>                    <span class="text-amber-400">IPC Broker</span>                          <span class="text-gray-600">│</span>
-<span class="text-gray-600">│</span>  <span class="text-gray-500">Validates all requests:</span>                               <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>                    <span class="text-amber-400">IPC Broker (planned)</span>                <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span>  <span class="text-gray-500">Will validate all requests:</span>                           <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-emerald-400">1. Does this origin have camera permissions?</span>          <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-emerald-400">2. Is this network request allowed by CSP/CORS?</span>       <span class="text-gray-600">│</span>
 <span class="text-gray-600">│</span>  <span class="text-red-400">3. Reject arbitrary file read (`/etc/passwd`)!</span>        <span class="text-gray-600">│</span>
@@ -148,7 +150,7 @@
                             <span class="text-gray-600">│</span>
 <span class="text-gray-600">┌───────────────────────────▼────────────────────────────┐</span>
 <span class="text-gray-600">│</span>            <span class="text-cyan-400">Browser Process (Privileged)</span>                <span class="text-gray-600">│</span>
-<span class="text-gray-600">│</span> <span class="text-gray-500">Executes safe requests via Native OS API</span>               <span class="text-gray-600">│</span>
+<span class="text-gray-600">│</span> <span class="text-gray-500">Will run allowed requests via Native OS API</span>            <span class="text-gray-600">│</span>
 <span class="text-gray-600">└────────────────────────────────────────────────────────┘</span>
                     </pre>
                 </div>
