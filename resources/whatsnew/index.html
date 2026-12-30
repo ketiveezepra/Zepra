@@ -2,47 +2,98 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>What's new in Zepra</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="page">
-  <div class="hero">
-    <p class="eyebrow">Zepra 0.1.0 beta</p>
-    <h1>What's new in Zepra</h1>
-    <p class="lead">This page opens once after you install or update the browser. You can open it again any time from Help.</p>
-  </div>
+<main class="page">
+  <header class="hero">
+    <div class="words">
+      <p class="eyebrow">Zepra 0.1.0 beta</p>
+      <h1>What's new in Zepra</h1>
+      <p class="lead">Nine cats will show you around. This page opens once after you install or update; Help brings it back any time.</p>
+      <p class="actions"><button class="button" id="music" type="button" aria-pressed="false">Play music</button><button class="button quiet" id="cats" type="button">Pause cats</button><a class="link" href="zepra://start">Start browsing</a></p>
+      <audio id="tune" src="cat-nap.ogg" loop preload="none"></audio>
+    </div>
+<svg class="scene dj" viewBox="0 0 280 190" role="img" aria-label="A cat with headphones">
+<g transform="translate(176 166)"><g class="tail"><path d="M0 0 Q30 4 28 -24 Q27 -38 38 -44"/></g></g><g transform="translate(150 100)"><path class="fur" d="M-18 0 Q-36 30 -32 62 Q-30 72 -16 72 L18 72 Q33 72 33 58 Q34 28 18 0 Z"/><path d="M-9 71 L-9 46 M9 71 L9 46"/></g><g transform="translate(150 82)"><g class="head nod"><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><g class=""><g class="blink"><ellipse class="ink" cx="-13" cy="-3" rx="3.6" ry="4.8"/><ellipse class="ink" cx="13" cy="-3" rx="3.6" ry="4.8"/></g></g><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/><path class="phones" d="M-31 -6 Q-34 -46 0 -46 Q34 -46 31 -6"/><rect class="c1" x="-40" y="-12" width="13" height="24" rx="6"/><rect class="c1" x="27" y="-12" width="13" height="24" rx="6"/></g></g><g transform="translate(74 96)"><g class="note n1"><path class="ink" d="M0 0 a6 4.6 0 1 0 0.1 0 Z"/><path d="M6 4 L6 -18 Q14 -16 16 -8"/></g></g><g transform="translate(226 84)"><g class="note n2"><path class="ink" d="M0 0 a6 4.6 0 1 0 0.1 0 Z"/><path d="M6 4 L6 -18 Q14 -16 16 -8"/></g></g><g transform="translate(58 62)"><g class="note n3"><path class="ink" d="M0 0 a6 4.6 0 1 0 0.1 0 Z"/><path d="M6 4 L6 -18 Q14 -16 16 -8"/></g></g><g transform="translate(0 0)"><g class="fly"><g transform="translate(60 44)"><g class="wing"><path class="c2" d="M0 0 Q-22 -22 -20 -2 Q-18 12 0 4 Z M0 0 Q22 -22 20 -2 Q18 12 0 4 Z"/></g><path d="M0 -6 L0 8"/></g></g></g><path class="thin" d="M20 172 L260 172"/>
+</svg>
+  </header>
 
-  <div class="card highlight">
-    <h2>Fast downloads</h2>
-    <p>Zepra can fetch a big file over several connections at once, the way download accelerators do. You don't need another app or an extension. It's off by default, so downloads use one connection like any other browser.</p>
-    <p class="actions">
-      <a class="button" href="zepra://settings/fast-downloads/on">Turn on fast downloads</a>
-      <a class="link" href="zepra://settings">Open settings</a>
-    </p>
-  </div>
+  <section class="card">
+<svg class="scene fast" viewBox="0 0 280 190" role="img" aria-label="A cat watches parcels drop into a box">
+<path class="thin" d="M20 172 L260 172"/><g transform="translate(62 0)"><g class="fall f1"><rect class="c1" x="-15" y="-12" width="30" height="24" rx="4"/><path d="M0 -12 L0 12"/></g></g><g transform="translate(98 0)"><g class="fall f2"><rect class="c2" x="-15" y="-12" width="30" height="24" rx="4"/><path d="M0 -12 L0 12"/></g></g><g transform="translate(80 0)"><g class="fall f3"><rect class="c3" x="-15" y="-12" width="30" height="24" rx="4"/><path d="M0 -12 L0 12"/></g></g><path class="box" d="M36 128 L124 128 L118 172 L42 172 Z"/><path d="M80 138 L80 158 M71 150 L80 159 L89 150"/><g transform="translate(222 166)"><g class="tail"><path d="M0 0 Q30 4 28 -24 Q27 -38 38 -44"/></g></g><g transform="translate(200 100)"><path class="fur" d="M-18 0 Q-36 30 -32 62 Q-30 72 -16 72 L18 72 Q33 72 33 58 Q34 28 18 0 Z"/><path d="M-9 71 L-9 46 M9 71 L9 46"/></g><g transform="translate(200 82)"><g class="head follow"><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><g class="look-down"><g class="blink"><ellipse class="ink" cx="-13" cy="-3" rx="3.6" ry="4.8"/><ellipse class="ink" cx="13" cy="-3" rx="3.6" ry="4.8"/></g></g><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/></g></g>
+</svg>
+    <div class="words">
+      <h2>Fast downloads</h2>
+      <p>Zepra can fetch a big file over several connections at once, the way download accelerators do. It is off by default, so downloads use one connection like any other browser.</p>
+      <p class="actions"><a class="button" href="zepra://settings/fast-downloads/on">Turn on fast downloads</a><a class="link" href="zepra://settings">Open settings</a></p>
+    </div>
+  </section>
 
-  <div class="card">
-    <h2>Choose your search engine</h2>
-    <p>Search from the address bar with Bing, Google, DuckDuckGo, Brave, Startpage, Ecosia, Yahoo, Qwant or Wikipedia. Change it in Settings.</p>
-  </div>
+  <section class="card flip">
+<svg class="scene video" viewBox="0 0 280 190" role="img" aria-label="A cat reaches for a small floating video window">
+<path class="thin" d="M20 172 L260 172"/><g transform="translate(162 166)"><g class="tail"><path d="M0 0 Q30 4 28 -24 Q27 -38 38 -44"/></g></g><g transform="translate(140 100)"><path class="fur" d="M-18 0 Q-36 30 -32 62 Q-30 72 -16 72 L18 72 Q33 72 33 58 Q34 28 18 0 Z"/><path d="M-9 71 L-9 46 M9 71 L9 46"/></g><g transform="translate(140 82)"><g class="head "><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><g class="look-video"><g class="blink"><ellipse class="ink" cx="-13" cy="-3" rx="3.6" ry="4.8"/><ellipse class="ink" cx="13" cy="-3" rx="3.6" ry="4.8"/></g></g><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/></g></g><g transform="translate(0 0)"><g class="float"><rect class="c3" x="16" y="18" width="66" height="42" rx="8"/><path class="play" d="M42 29 L42 49 L58 39 Z"/></g></g>
+</svg>
+    <div class="words">
+      <h2>Videos that follow you</h2>
+      <p>Pop a video out into a small window that stays above your other apps. Point at the video and choose the pop-out button, or press Ctrl+Shift+].</p>
+    </div>
+  </section>
 
-  <div class="card">
-    <h2>Bookmarks and history</h2>
-    <p>Click the star in the address bar to bookmark a page. Your bookmarks sit in the bar under the address bar. History keeps the pages you visit, and you can search it from the sidebar.</p>
-  </div>
+  <section class="card">
+<svg class="scene search" viewBox="0 0 280 190" role="img" aria-label="A cat looks through a magnifying glass">
+<path class="line l1" d="M30 40 L112 40"/><path class="line l2" d="M30 62 L140 62"/><path class="line l3" d="M30 84 L92 84"/><g transform="translate(232 166)"><g class="tail"><path d="M0 0 Q30 4 28 -24 Q27 -38 38 -44"/></g></g><g transform="translate(210 100)"><path class="fur" d="M-18 0 Q-36 30 -32 62 Q-30 72 -16 72 L18 72 Q33 72 33 58 Q34 28 18 0 Z"/><path d="M-9 71 L-9 46 M9 71 L9 46"/></g><g transform="translate(210 82)"><g class="head "><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><g class="look-side"><g class="blink"><ellipse class="ink" cx="-13" cy="-3" rx="3.6" ry="4.8"/><ellipse class="ink" cx="13" cy="-3" rx="3.6" ry="4.8"/></g></g><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/></g></g><g transform="translate(0 0)"><g class="lens"><path class="handle" d="M118 88 L160 128"/><circle class="glass" cx="96" cy="64" r="30"/><path class="shine" d="M78 58 Q82 46 94 44"/></g></g><path class="thin" d="M20 172 L260 172"/>
+</svg>
+    <div class="words">
+      <h2>Your search engine</h2>
+      <p>Search from the address bar with Bing, Google, DuckDuckGo, Brave, Startpage, Ecosia, Yahoo, Qwant or Wikipedia. Change it in Settings.</p>
+    </div>
+  </section>
 
-  <div class="card">
-    <h2>Downloads</h2>
-    <p>Downloads show live progress. You can cancel one, open a finished file or show its folder from the downloads panel in the sidebar.</p>
-  </div>
+  <section class="card flip">
+<svg class="scene nap" viewBox="0 0 280 190" role="img" aria-label="A row of tabs: one cat awake, one asleep">
+<path class="tabs" d="M20 172 L20 66 Q20 56 30 56 L122 56 Q132 56 132 66 L132 172 Z"/><path class="tabs dim" d="M148 172 L148 66 Q148 56 158 56 L250 56 Q260 56 260 66 L260 172 Z"/><g transform="translate(76 130)"><g class="head "><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><g class=""><g class="blink"><ellipse class="ink" cx="-13" cy="-3" rx="3.6" ry="4.8"/><ellipse class="ink" cx="13" cy="-3" rx="3.6" ry="4.8"/></g></g><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/></g></g><g transform="translate(204 134)"><g class="head doze"><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><path d="M-18 -3 Q-13 2 -8 -3 M8 -3 Q13 2 18 -3"/><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/></g></g><g transform="translate(232 84)"><g class="zed z1"><path d="M0 0 L10 0 L0 11 L10 11"/></g></g><g transform="translate(232 84)"><g class="zed z2"><path d="M0 0 L10 0 L0 11 L10 11"/></g></g><path class="thin" d="M8 172 L272 172"/>
+</svg>
+    <div class="words">
+      <h2>Tabs that take a nap</h2>
+      <p>Tabs you have not used for a while are unloaded, and load again when you come back. A tab with text you typed stays awake.</p>
+    </div>
+  </section>
 
-  <div class="card">
-    <h2>Updates</h2>
-    <p>On NeolyxOS the App Store keeps Zepra up to date. On other systems Zepra checks for updates, downloads them, checks them and installs them when you restart. You can turn this off in Settings.</p>
-  </div>
+  <section class="card">
+<svg class="scene books" viewBox="0 0 280 190" role="img" aria-label="A cat sleeps on a pile of books under a star">
+<rect class="c1" x="62" y="152" width="164" height="20" rx="4"/><rect class="c2" x="76" y="133" width="142" height="19" rx="4"/><path class="thin" d="M84 152 L84 172 M96 133 L96 152"/><g transform="translate(206 126)"><g class="tail slow"><path d="M0 0 Q26 4 28 28 Q29 40 40 42"/></g></g><g transform="translate(0 0)"><g class="breathe"><path class="fur" d="M92 133 Q90 88 142 86 L170 86 Q214 90 212 133 Z"/></g></g><g transform="translate(102 104)"><g class="head doze"><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><path d="M-18 -3 Q-13 2 -8 -3 M8 -3 Q13 2 18 -3"/><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/></g></g><g transform="translate(136 66)"><g class="zed z1"><path d="M0 0 L12 0 L0 13 L12 13"/></g></g><g transform="translate(136 66)"><g class="zed z2"><path d="M0 0 L12 0 L0 13 L12 13"/></g></g><g transform="translate(232 48)"><g class="star"><path class="gold" d="M0 -20 L6 -7 L20 -6 L9 4 L13 18 L0 10 L-13 18 L-9 4 L-20 -6 L-6 -7 Z"/></g></g><path class="thin" d="M20 172 L260 172"/>
+</svg>
+    <div class="words">
+      <h2>Bookmarks and history</h2>
+      <p>Click the star in the address bar to keep a page. Your bookmarks sit in the bar below it, and you can search your history from the sidebar.</p>
+    </div>
+  </section>
 
-  <p class="footer"><a class="link" href="zepra://start">Start browsing</a></p>
-</div>
+  <section class="card flip">
+<svg class="scene yarn" viewBox="0 0 280 190" role="img" aria-label="A cat rolls a ball of yarn along a line">
+<path class="track" d="M24 171 L176 171"/><path class="fill" d="M24 171 L176 171"/><g transform="translate(44 150)"><g class="roll"><g class="spin"><circle class="c1" r="20"/><path class="thin" d="M-14 -13 Q4 -4 13 14 M-19 -2 Q-4 4 2 19 M0 -20 Q12 -8 19 4"/></g></g></g><g transform="translate(236 166)"><g class="tail"><path d="M0 0 Q30 4 28 -24 Q27 -38 38 -44"/></g></g><g transform="translate(214 100)"><path class="fur" d="M-18 0 Q-36 30 -32 62 Q-30 72 -16 72 L18 72 Q33 72 33 58 Q34 28 18 0 Z"/><path d="M-9 71 L-9 46 M9 71 L9 46"/></g><g transform="translate(214 82)"><g class="head "><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><g class="look-side"><g class="blink"><ellipse class="ink" cx="-13" cy="-3" rx="3.6" ry="4.8"/><ellipse class="ink" cx="13" cy="-3" rx="3.6" ry="4.8"/></g></g><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/></g></g><g transform="translate(196 132)"><g class="paw"><path class="fur" d="M8 -8 Q-8 -6 -22 6 Q-28 13 -20 17 Q-12 19 4 8 Z"/></g></g><path class="thin" d="M180 172 L260 172"/>
+</svg>
+    <div class="words">
+      <h2>Downloads you can watch</h2>
+      <p>Downloads show live progress. Cancel one, open a finished file or show its folder from the downloads panel in the sidebar.</p>
+    </div>
+  </section>
+
+  <section class="card">
+<svg class="scene gift" viewBox="0 0 280 190" role="img" aria-label="A cat pops up out of a parcel">
+<g transform="translate(140 104)"><g class="pop"><path class="fur" d="M-30 -6 L-27 -37 L-10 -25 Q0 -28 10 -25 L27 -37 L30 -6 Q35 23 0 24 Q-35 23 -30 -6 Z"/><path class="pink" d="M-24 -28 L-15 -22 L-24 -14 Z M24 -28 L15 -22 L24 -14 Z"/><g class=""><g class="blink"><ellipse class="ink" cx="-13" cy="-3" rx="3.6" ry="4.8"/><ellipse class="ink" cx="13" cy="-3" rx="3.6" ry="4.8"/></g></g><path class="nose" d="M-4 4 L4 4 L0 8 Z"/><path d="M0 8 Q-1 14 -8 12 M0 8 Q1 14 8 12"/><path class="thin" d="M-20 6 L-41 2 M-20 10 L-40 13 M20 6 L41 2 M20 10 L40 13"/><path class="fur" d="M-34 27 Q-36 14 -27 14 Q-18 14 -18 27 M18 27 Q18 14 27 14 Q36 14 34 27"/></g></g><rect class="c1" x="86" y="122" width="108" height="50" rx="4"/><path d="M140 122 L140 172"/><g transform="translate(140 120)"><g class="lid"><rect class="c2" x="-62" y="-16" width="124" height="18" rx="4"/><path d="M0 -16 Q-22 -38 -26 -22 Q-26 -14 0 -16 Q22 -38 26 -22 Q26 -14 0 -16"/></g></g><path class="thin" d="M20 172 L260 172"/>
+</svg>
+    <div class="words">
+      <h2>Updates</h2>
+      <p>On NeolyxOS the App Store keeps Zepra up to date. On other systems Zepra checks for updates, downloads them and installs them when you restart. You can turn this off in Settings.</p>
+    </div>
+  </section>
+
+  <p class="footer"><a class="button" href="zepra://start">Start browsing</a></p>
+</main>
+<script src="page.js"></script>
 </body>
 </html>
