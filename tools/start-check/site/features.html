@@ -75,6 +75,17 @@ const tell = (answer) => {
   found["WebP picture"] = answer;
   fetch("/told/features?" + Object.entries(found).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&"));
 };
-if (webp.complete) tell(webp.naturalWidth ? "yes" : "no");
-else { webp.onload = () => tell("yes"); webp.onerror = () => tell("no"); }
+// Its size is known without decoding it: look at a pixel (yellow in the middle)
+const look = () => {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 90;
+    const pen = canvas.getContext("2d");
+    pen.drawImage(webp, 0, 0, 90, 90);
+    const [r, g, b, a] = pen.getImageData(45, 45, 1, 1).data;
+    tell((r > 230 && g > 220 && b > 120 && b < 190 && a === 255 ? "yes" : "no") + ": " + [r, g, b, a]);
+  } catch (e) { tell("error: " + e.message); }
+};
+if (webp.complete) look();
+else { webp.onload = look; webp.onerror = () => tell("no: did not load"); }
 </script></body></html>

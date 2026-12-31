@@ -13,24 +13,35 @@ cmake_minimum_required(VERSION 3.21)
 get_filename_component(FOLDER "${PROGRAM}" DIRECTORY)
 get_filename_component(PREFIX "${TOOLCHAIN}" DIRECTORY)
 
-set(CMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM "windows+pe")
-set(CMAKE_GET_RUNTIME_DEPENDENCIES_TOOL "objdump")
-set(CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND "${OBJDUMP}")
-file(GET_RUNTIME_DEPENDENCIES
-    EXECUTABLES "${PROGRAM}"
-    DIRECTORIES "${TOOLCHAIN}"
-    RESOLVED_DEPENDENCIES_VAR NEEDED
-    UNRESOLVED_DEPENDENCIES_VAR MISSING
-    PRE_EXCLUDE_REGEXES "^api-ms-" "^ext-ms-"
-    POST_EXCLUDE_REGEXES "[Ss][Yy][Ss][Tt][Ee][Mm]32"
-)
-foreach(DLL IN LISTS NEEDED)
-    get_filename_component(NAME "${DLL}" NAME)
-    # One already beside the program is found there first: take the toolchain's, which may be newer
-    if(EXISTS "${TOOLCHAIN}/${NAME}")
-        file(COPY_FILE "${TOOLCHAIN}/${NAME}" "${FOLDER}/${NAME}" ONLY_IF_DIFFERENT)
+# (file(GET_RUNTIME_DEPENDENCIES) looks beside the program and in System32 before the
+# toolchain: it would read last build's copies, and leave out a DLL this machine happens to have)
+set(TODO "${PROGRAM}")
+set(SEEN "")
+set(MISSING "")
+while(TODO)
+    list(POP_FRONT TODO FILE)
+    execute_process(COMMAND "${OBJDUMP}" -p "${FILE}" OUTPUT_VARIABLE TEXT RESULT_VARIABLE STATUS)
+    if(NOT STATUS EQUAL 0)
+        message(FATAL_ERROR "${OBJDUMP} could not read ${FILE}")
     endif()
-endforeach()
+    string(REGEX MATCHALL "DLL Name: [^\r\n]+" LINES "${TEXT}")
+    foreach(LINE IN LISTS LINES)
+        string(REPLACE "DLL Name: " "" NAME "${LINE}")
+        string(STRIP "${NAME}" NAME)
+        string(TOLOWER "${NAME}" KEY)
+        # Parts of Windows; opengl32 is the graphics driver's, also where MSYS2 has Mesa's
+        if(KEY IN_LIST SEEN OR KEY MATCHES "^(api|ext)-ms-" OR KEY STREQUAL "opengl32.dll")
+            continue()
+        endif()
+        list(APPEND SEEN "${KEY}")
+        if(EXISTS "${TOOLCHAIN}/${NAME}")
+            file(COPY_FILE "${TOOLCHAIN}/${NAME}" "${FOLDER}/${NAME}" ONLY_IF_DIFFERENT)
+            list(APPEND TODO "${TOOLCHAIN}/${NAME}")
+        elseif(NOT EXISTS "$ENV{SystemRoot}/System32/${NAME}")
+            list(APPEND MISSING "${NAME}")
+        endif()
+    endforeach()
+endwhile()
 if(MISSING)
     message(WARNING "The program will not start without these DLLs, which were not found: ${MISSING}")
 endif()

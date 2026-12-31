@@ -67,6 +67,7 @@
 #endif
 
 #if defined(__APPLE__)
+#include <openssl/x509.h>
 #include <unistd.h>
 #endif
 
@@ -103,8 +104,10 @@ static void tuneAllocator() {
 // authorities as a file too; OpenSSL reads the one this variable names.
 static void useSystemCertificates() {
 #if defined(__APPLE__)
+    // (with Homebrew there, its list stays: it also has the authorities added to this Mac)
+    if (std::getenv(X509_get_default_cert_file_env()) || access(X509_get_default_cert_file(), R_OK) == 0) return;
     const char* const file = "/etc/ssl/cert.pem";
-    if (!std::getenv("SSL_CERT_FILE") && access(file, R_OK) == 0) setenv("SSL_CERT_FILE", file, 1);
+    if (access(file, R_OK) == 0) setenv(X509_get_default_cert_file_env(), file, 1);
 #endif
 }
 
