@@ -1372,6 +1372,44 @@ TEST(HistoryHosted, AStateOutlivesItsDocument) {
                          " history.scrollRestoration, pops].join()"), "2,5,true,manual,0");
 }
 
+TEST(HistoryHosted, AStateOverTheLimitMakesNoEntry) {
+    HostedPage page("https://app.test/");
+    page.eval("var tried = function (method, state) {"
+              "  try { history[method](state, '', '/big'); return 'ok'; } catch (e) { return e.name + ' ' + (e instanceof DOMException); } };"
+              "history.replaceState('kept', '');");
+    page.told();
+    // 16 MiB with the few bytes around the text
+    EXPECT_EQ(page.eval("[tried('pushState', 'x'.repeat(16777216)), tried('replaceState', 'x'.repeat(16777216)),"
+                        " tried('pushState', { b: new ArrayBuffer(16777216) }), location.pathname, history.state].join()"),
+              "DataCloneError true,DataCloneError true,DataCloneError true,/,kept");
+    EXPECT_EQ(page.told(), "");
+    EXPECT_EQ(page.eval("tried('pushState', 'x'.repeat(16777216 - 14)) + history.state.length"), "ok16777202");
+    EXPECT_EQ(page.entries.back().state->size(), size_t(16) << 20);
+    // One whose digits alone would take minutes to write
+    EXPECT_EQ(page.eval("tried('pushState', 1n << 20000000n)"), "DataCloneError true");
+    // Without a browser around it too
+    LocationPage alone("https://app.test/");
+    EXPECT_EQ(alone.eval("var name = 'ok'; try { history.pushState('x'.repeat(16777216), ''); } catch (e) { name = e.name; }"
+                         " name + history.length"), "DataCloneError1");
+}
+
+TEST(HistoryHosted, AStateThatCannotBeReadIsNull) {
+    HostedPage page("https://app.test/");
+    page.eval("var seen = []; window.onpopstate = function (e) { seen.push(e.state + ' ' + history.state); };"
+              "history.pushState({ list: [1, 2] }, '', '/one'); history.replaceState(5, '', '/two');");
+    HistoryRecord record = page.entries.at(1);
+    const std::string good = *record.state;
+    for (const std::string& bytes : {std::string(), std::string("no state"), good.substr(0, good.size() - 1), good + "x"}) {
+        record.state = std::make_shared<const std::string>(bytes);
+        page.script->showHistoryRecord(record);
+        page.script->startFromHistoryRecord(record);
+        EXPECT_EQ(page.eval("seen.pop() + ' ' + history.state"), "null null null");
+    }
+    record.state = std::make_shared<const std::string>(good);
+    page.script->showHistoryRecord(record);
+    EXPECT_EQ(page.eval("seen.pop()"), "5 5");
+}
+
 TEST(HistoryHosted, FragmentsPushOnlyOnceThePageIsLoaded) {
     HostedPage page("https://app.test/doc");
     page.eval("location.hash = 'early'");

@@ -132,7 +132,7 @@ void ScriptContext::ensureHistoryEntry() {
 }
 
 void ScriptContext::commitHistoryEntry(const std::string& url, const Value& state,
-                                       const std::shared_ptr<const void>& serialized, bool push) {
+                                       const std::shared_ptr<const std::string>& serialized, bool push) {
     if (historyHost_) {
         historyHost_.commit({url, serialized, manualScroll_}, push);
         if (historyObject_) historyObject_->set("state", state);
@@ -209,8 +209,8 @@ void ScriptContext::showHistoryEntry(const std::string& newUrl, const Value& sta
 Value ScriptContext::stateOf(const HistoryRecord& record) {
     if (!record.state || !vm_) return Value::null();
     try {
-        return deserializeInRealm(vm_, record.state);
-    } catch (const std::exception&) {   // HTML 7.4.6.2: one that cannot be made here is null
+        return deserializeBytes(vm_, record.state, kHistoryStateLimits);
+    } catch (const std::exception&) {   // HTML 7.4.6.2: one that cannot be read or made here is null
         return Value::null();
     }
 }
@@ -354,18 +354,12 @@ void ScriptContext::setupLocationAndHistory(Object* windowObj) {
         // The state is a structured clone (HTML 7.4.4 step 5): changing the
         // object later changes no entry, and a function in it throws
         Value state = args.empty() ? Value::null() : args[0];
-        std::shared_ptr<const void> serialized;   // what outlives the document, for the browser
-        if (historyHost_) {
-            if (!state.isNull()) {
-                serialized = serializeForRealms(vm_, state, std::string("Failed to execute '") +
-                                                                (push ? "pushState" : "replaceState") + "' on 'History': ");
-            }
-            if (state.isObject()) state = deserializeInRealm(vm_, serialized);
-        } else if (state.isObject()) {
-            Value clone = vm_->getGlobal("structuredClone");
-            if (clone.isObject() && clone.asObject()->isFunction()) {
-                state = vm_->call(static_cast<Function*>(clone.asObject()), Value::undefined(), {state});
-            }
+        std::shared_ptr<const std::string> serialized;   // what outlives the document, for the browser
+        if (!state.isNull()) {
+            const std::string what = std::string("Failed to execute '") + (push ? "pushState" : "replaceState") + "' on 'History': ";
+            const ClonedRecord record = serializeForRealms(vm_, state, what, {}, &kHistoryStateLimits);
+            serialized = encodeForBrowser(vm_, *record, what, kHistoryStateLimits);
+            if (state.isObject()) state = deserializeInRealm(vm_, record);
         }
         // Held while the URL's resolution runs the page's toString()
         GCRoot<Object> rootedState(state.isObject() ? state.asObject() : nullptr);

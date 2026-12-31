@@ -507,6 +507,13 @@ public:
 
     size_t length() const override { return std::max(elements_.size(), sparseLength_); }
     void setLength(size_t len) override;
+
+    // For a copy made from a description (structured clone), whose numbers may
+    // be a lie: neither stores the empty slots that come before.
+    /// A longer length alone
+    void growSparse(size_t len);
+    /// An element at `index`, by name when that is not next to the stored ones
+    void setSparse(uint32_t index, Value value);
     
     // Direct element access
     const std::vector<Value>& elements() const { return elements_; }

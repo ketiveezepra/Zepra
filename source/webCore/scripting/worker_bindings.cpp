@@ -19,6 +19,7 @@
  */
 
 #include "scripting/worker_bindings.hpp"
+#include "scripting/clone_codec.hpp"
 #include "scripting/main_thread_wake.hpp"
 #include "scripting/console_format.hpp"
 #include "scripting/message_ports.hpp"
@@ -40,8 +41,11 @@
 #include "bytecode/bytecode_generator.hpp"
 #include "frontend/ast.hpp"
 #include "frontend/parser.hpp"
+#include "frontend/regexp_syntax.hpp"
 #include "frontend/source_code.hpp"
+#include "heap/heap.hpp"
 #include "runtime/async/promise.hpp"
+#include "runtime/builtins_api/bigint_object.hpp"
 #include "runtime/execution/Sandbox.h"
 #include "runtime/execution/context.hpp"
 #include "runtime/execution/global_object.hpp"
@@ -54,6 +58,7 @@
 #include <algorithm>
 #include <thread>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -135,43 +140,16 @@ private:
 // into a realm-free record, StructuredDeserialize in the receiver's
 // ============================================================================
 
-struct SNode {
-    enum class Kind : uint8_t {
-        Undefined, Null, Boolean, Number, String, BigInt, Object, Array, Date, RegExp, Map, Set,
-        ArrayBuffer, TypedArray, DataView, Error, Blob, NumberBox, BooleanBox, StringBox,
-        Transferred   // the transfer list's object number `length`
-    };
-    Kind kind = Kind::Undefined;
-    double number = 0;
-    bool boolean = false;
-    std::string text;    // string, BigInt digits, regexp source, error name, blob text
-    std::string text2;   // regexp flags, error message, blob type
-    std::string text3;   // error stack, file name
-    std::vector<std::pair<std::string, uint32_t>> props;   // named properties
-    std::vector<uint32_t> items;                           // elements, entries, a view's buffer
-    std::shared_ptr<std::vector<uint8_t>> bytes;           // ArrayBuffer contents
-    uint8_t subtype = 0;                                   // TypedArrayType
-    size_t offset = 0, length = 0;
-    bool isFile = false;
-};
-
-/// In an Array node's items: no element here (a hole), instead of a node index
-constexpr uint32_t kHoleItem = UINT32_MAX;
-
-/// A serialized value: nodes[0] is the root; nodes refer to each other by index
-struct Serialized {
-    std::vector<SNode> nodes;
-};
-
 struct DataCloneFailure {
     std::string what;
 };
+constexpr const char* kTooLarge = "Data cloned is too large.";
 
 class Serializer {
 public:
-    explicit Serializer(VM* vm) : vm_(vm) {}
-    /// Objects moved, not copied: the receiver puts its own in their place
-    Serializer(VM* vm, const std::vector<Object*>& transferred) : vm_(vm) {
+    /// `transferred`: objects moved, not copied; the receiver puts its own in
+    /// their place. With `limits`, a value over them fails before it is copied.
+    Serializer(VM* vm, const std::vector<Object*>& transferred, const CloneLimits* limits) : vm_(vm), limits_(limits) {
         for (size_t i = 0; i < transferred.size(); ++i) transferred_.emplace(transferred[i], i);
     }
 
@@ -181,7 +159,22 @@ public:
     }
 
 private:
+    /// Counts bytes the record will have encoded, before they are copied. Never
+    /// too many: encodeClone() decides, this only spares the memory.
+    void charge(uint64_t bytes) {
+        if (!limits_) return;
+        charged_ += bytes;
+        if (charged_ > limits_->maxBytes) throw DataCloneFailure{kTooLarge};
+    }
+    void chargeBigInt(const BigInt& value) {
+        if (!limits_) return;
+        const uint64_t digits = static_cast<uint64_t>(value.bitLength()) * 30102 / 100000;   // log10(2)
+        bigIntWork_ += digits * digits;
+        if (bigIntWork_ > kMaxBigIntWork) throw DataCloneFailure{kTooLarge};
+    }
     uint32_t add(SNode node) {
+        if (limits_ && out_.nodes.size() >= limits_->maxNodes) throw DataCloneFailure{kTooLarge};
+        charge(1);
         out_.nodes.push_back(std::move(node));
         return static_cast<uint32_t>(out_.nodes.size() - 1);
     }
@@ -192,14 +185,41 @@ private:
         memory_[source] = index;
         return index;
     }
+    void addItem(uint32_t node, uint32_t item) {
+        charge(4);
+        out_.nodes[node].items.push_back(item);
+    }
+    void addProperties(uint32_t node, Object* source, const std::vector<std::string>& keys, int depth) {
+        if (limits_) {
+            props_ += keys.size();
+            if (props_ > limits_->maxNodes) throw DataCloneFailure{kTooLarge};
+        }
+        for (const std::string& key : keys) {
+            charge(8 + key.size());
+            const uint32_t item = write(read(source, key), depth + 1);
+            out_.nodes[node].props.emplace_back(key, item);
+        }
+    }
     Value read(Object* object, const std::string& key) { return vm_->getMember(Value::object(object), key); }
 
-    static bool isIndex(const std::string& key) {
-        if (key.empty() || key.size() > 10) return false;
-        for (char c : key) {
-            if (c < '0' || c > '9') return false;
+    /// A view must lie inside the bytes that are, or will be, in the record
+    /// (HTML, StructuredSerializeInternal). It may not: the buffer was detached or made
+    /// smaller, maybe by a getter that ran meanwhile.
+    void checkInside(const B::ArrayBufferObject* buffer, size_t offset, size_t byteLength) const {
+        size_t available = buffer->byteLength();
+        if (auto seen = memory_.find(const_cast<B::ArrayBufferObject*>(buffer)); seen != memory_.end()) {
+            const SNode& n = out_.nodes[seen->second];
+            if (n.kind == SNode::Kind::ArrayBuffer) available = n.bytes->size();
         }
-        return true;
+        if (offset > available || byteLength > available - offset) {
+            throw DataCloneFailure{"An ArrayBuffer view that is out of bounds could not be cloned."};
+        }
+    }
+
+    /// File.lastModified as a File can have it (`new File` takes any number)
+    static uint64_t fileTime(double time) {
+        if (!(time > 0) || std::isinf(time)) return 0;
+        return time >= static_cast<double>(kMaxLastModified) ? kMaxLastModified : static_cast<uint64_t>(time);
     }
 
     std::string constructorName(Object* object) {
@@ -231,15 +251,27 @@ private:
     }
 
     uint32_t write(const Value& value, int depth) {
-        if (depth > 512) throw JSError("RangeError", "Maximum call stack size exceeded");
+        if (depth > static_cast<int>(kMaxCloneDepth)) throw JSError("RangeError", "Maximum call stack size exceeded");
         SNode node;
         if (value.isUndefined()) return add(node);
         if (value.isNull()) { node.kind = SNode::Kind::Null; return add(node); }
         if (value.isBoolean()) { node.kind = SNode::Kind::Boolean; node.boolean = value.asBoolean(); return add(node); }
         if (value.isNumber()) { node.kind = SNode::Kind::Number; node.number = value.asNumber(); return add(node); }
-        if (value.isString()) { node.kind = SNode::Kind::String; node.text = value.toString(); return add(node); }
+        if (value.isString()) {
+            const std::string& text = value.asString()->value();
+            charge(4 + text.size());
+            node.kind = SNode::Kind::String;
+            node.text = text;
+            return add(std::move(node));
+        }
         if (value.isSymbol()) throw DataCloneFailure{"Symbol() could not be cloned."};
-        if (value.isBigInt()) { node.kind = SNode::Kind::BigInt; node.text = value.toString(); return add(node); }
+        if (value.isBigInt()) {
+            chargeBigInt(value.asBigInt()->value());
+            node.kind = SNode::Kind::BigInt;
+            node.text = value.toString();
+            charge(4 + node.text.size());
+            return add(std::move(node));
+        }
         if (!value.isObject()) return add(node);
 
         Object* source = value.asObject();
@@ -270,6 +302,7 @@ private:
             return i;
         }
         if (auto* box = dynamic_cast<String*>(source)) {
+            charge(4 + box->value().size());
             uint32_t i = reserve(SNode::Kind::StringBox, source);
             out_.nodes[i].text = box->value();
             return i;
@@ -286,11 +319,13 @@ private:
             return i;
         }
         if (auto* buffer = dynamic_cast<B::ArrayBufferObject*>(source)) {
+            charge(4 + uint64_t(buffer->byteLength()));
             uint32_t i = reserve(SNode::Kind::ArrayBuffer, source);
             out_.nodes[i].bytes = std::make_shared<std::vector<uint8_t>>(buffer->data(), buffer->data() + buffer->byteLength());
             return i;
         }
         if (auto* view = dynamic_cast<B::TypedArrayObject*>(source)) {
+            checkInside(view->buffer(), view->byteOffset(), view->byteLength());
             uint32_t i = reserve(SNode::Kind::TypedArray, source);
             uint32_t buffer = write(Value::object(view->buffer()), depth + 1);
             SNode& n = out_.nodes[i];
@@ -301,6 +336,7 @@ private:
             return i;
         }
         if (auto* view = dynamic_cast<B::DataViewObject*>(source)) {
+            checkInside(view->buffer(), view->byteOffset(), view->byteLength());
             uint32_t i = reserve(SNode::Kind::DataView, source);
             uint32_t buffer = write(Value::object(view->buffer()), depth + 1);
             SNode& n = out_.nodes[i];
@@ -317,30 +353,35 @@ private:
             n.text = name.isUndefined() ? "Error" : name.toString();
             n.text2 = message.isUndefined() ? "" : message.toString();
             if (stack.isString()) n.text3 = stack.toString();
+            charge(uint64_t(n.text.size()) + n.text2.size() + n.text3.size());
             return i;
         }
         if (source->isArray()) {
             uint32_t i = reserve(SNode::Kind::Array, source);
             const size_t length = source->length();
             auto* dense = dynamic_cast<Array*>(source);
-            // A sparse array (a[4e9] = 1) goes as its length and its keys
-            const bool sparse = dense && length > dense->elements().size();
+            // A sparse array (a[4e9] = 1) goes as its length and its keys. So
+            // does one with elements kept by name: accessors, which look like
+            // holes among the others.
+            const bool sparse = dense && (length > dense->elements().size() || dense->hasKeyedIndices());
             if (sparse) out_.nodes[i].length = length;
             for (size_t k = 0; !sparse && k < length; ++k) {
                 // A hole is not an own property, so it is not copied: the
-                // clone has a hole there too
-                if (dense && dense->isHole(k)) {
-                    out_.nodes[i].items.push_back(kHoleItem);
+                // clone has a hole there too. (A getter may have shortened the array)
+                if (dense && (k >= dense->elements().size() || dense->isHole(k))) {
+                    addItem(i, kHoleItem);
                     continue;
                 }
-                uint32_t item = write(source->get(static_cast<uint32_t>(k)), depth + 1);
-                out_.nodes[i].items.push_back(item);
+                addItem(i, write(source->get(static_cast<uint32_t>(k)), depth + 1));
             }
-            for (const std::string& key : source->keys()) {
-                if (!sparse && isIndex(key)) continue;
-                uint32_t item = write(read(source, key), depth + 1);
-                out_.nodes[i].props.emplace_back(key, item);
+            std::vector<std::string> keys = source->keys();
+            // The elements were written as the items
+            if (!sparse) {
+                keys.erase(std::remove_if(keys.begin(), keys.end(), [](const std::string& key) {
+                    return arrayIndexOf(key) != UINT32_MAX;
+                }), keys.end());
             }
+            addProperties(i, source, keys, depth);
             return i;
         }
         if (auto* map = dynamic_cast<B::MapObject*>(source)) {
@@ -348,16 +389,15 @@ private:
             for (const auto& entry : map->entries()) {
                 uint32_t k = write(entry.first, depth + 1);
                 uint32_t v = write(entry.second, depth + 1);
-                out_.nodes[i].items.push_back(k);
-                out_.nodes[i].items.push_back(v);
+                addItem(i, k);
+                addItem(i, v);
             }
             return i;
         }
         if (auto* set = dynamic_cast<B::SetObject*>(source)) {
             uint32_t i = reserve(SNode::Kind::Set, source);
             for (const Value& element : set->values()) {
-                uint32_t v = write(element, depth + 1);
-                out_.nodes[i].items.push_back(v);
+                addItem(i, write(element, depth + 1));
             }
             return i;
         }
@@ -367,6 +407,7 @@ private:
             if (readBlobBytes(source, blobBytes)) {
                 std::string ctor = constructorName(source);
                 if (ctor == "Blob" || ctor == "File") {
+                    charge(4 + uint64_t(blobBytes.size()));
                     uint32_t i = reserve(SNode::Kind::Blob, source);
                     SNode& n = out_.nodes[i];
                     n.text = std::move(blobBytes);
@@ -374,16 +415,13 @@ private:
                     n.isFile = ctor == "File";
                     if (n.isFile) {
                         n.text3 = source->get("name").toString();
-                        n.offset = static_cast<size_t>(std::max(0.0, source->get("lastModified").toNumber()));
+                        n.offset = fileTime(source->get("lastModified").toNumber());
                     }
                     return i;
                 }
             }
             uint32_t i = reserve(SNode::Kind::Object, source);
-            for (const std::string& key : source->keys()) {
-                uint32_t item = write(read(source, key), depth + 1);
-                out_.nodes[i].props.emplace_back(key, item);
-            }
+            addProperties(i, source, source->keys(), depth);
             return i;
         }
         throw DataCloneFailure{"#<" + (constructorName(source).empty() ? std::string("Object") : constructorName(source)) +
@@ -391,17 +429,25 @@ private:
     }
 
     VM* vm_;
+    const CloneLimits* limits_;
+    uint64_t charged_ = 0, bigIntWork_ = 0;
+    size_t props_ = 0;
     Serialized out_;
     std::unordered_map<Object*, uint32_t> memory_;
     std::unordered_map<Object*, size_t> transferred_;
 };
 
+static_assert(kCloneElementTypes == B::kTypedArrayTypeCount);
+
+/// Makes the value again. What comes as bytes was checked by decodeClone();
+/// this trusts no record either, so that one mistake there is not enough: a
+/// wrong one gives an undefined or an exception, never a wild read.
 class Deserializer {
 public:
     Deserializer(VM* vm, const Serialized& data, std::vector<Value> received = {})
         : vm_(vm), data_(data), received_(std::move(received)), built_(data.nodes.size()), done_(data.nodes.size(), 0) {}
 
-    Value run() { return data_.nodes.empty() ? Value::undefined() : read(0); }
+    Value run() { return data_.nodes.empty() ? Value::undefined() : read(0, 0); }
 
 private:
     Value remember(uint32_t index, Object* object) {
@@ -410,21 +456,32 @@ private:
         return built_[index];
     }
 
-    Value read(uint32_t index) {
+    /// The buffer of a view with `n.length` elements of `size` bytes, or null when the view is not inside it
+    B::ArrayBufferObject* bufferOf(const SNode& n, size_t size, size_t depth) {
+        const Value value = n.items.empty() ? Value::undefined() : read(n.items[0], depth + 1);
+        auto* buffer = value.isObject() ? dynamic_cast<B::ArrayBufferObject*>(value.asObject()) : nullptr;
+        if (!buffer || n.offset % size != 0 || n.offset > buffer->byteLength()) return nullptr;
+        return n.length <= (buffer->byteLength() - n.offset) / size ? buffer : nullptr;
+    }
+
+    Value read(uint32_t index, size_t depth) {
+        if (index >= data_.nodes.size()) throw JSError("RangeError", "The message is not readable");
         if (done_[index]) return built_[index];
+        if (depth > kMaxCloneDepth) throw JSError("RangeError", "Maximum call stack size exceeded");
         const SNode& n = data_.nodes[index];
         using K = SNode::Kind;
         switch (n.kind) {
         case K::Undefined: return Value::undefined();
-        case K::Transferred: return n.length < received_.size() ? received_[n.length] : Value::undefined();
+        case K::Transferred: return n.length < received_.size() ? received_[static_cast<size_t>(n.length)] : Value::undefined();
         case K::Null: return Value::null();
         case K::Boolean: return Value::boolean(n.boolean);
         case K::Number: return Value::number(n.number);
         case K::String: return str(n.text);
         case K::BigInt: {
-            Value ctor = vm_->getGlobal("BigInt");
-            if (!isFunction(ctor)) return Value::number(std::strtod(n.text.c_str(), nullptr));
-            return callValue(vm_, ctor, Value::undefined(), {str(n.text)});
+            // (not the global BigInt, which the page may have replaced)
+            BigInt big;
+            if (!BigInt::parse(n.text, big)) throw JSError("SyntaxError", "The message is not readable");
+            return Value::bigint(collectable(new BigIntObject(std::move(big))));
         }
         case K::NumberBox: {
             auto* box = new B::NumberObject(n.number);
@@ -447,6 +504,9 @@ private:
             return remember(index, date);
         }
         case K::RegExp: {
+            // The engine compiles only what the syntax check accepts
+            const std::string invalid = Frontend::regExpSyntaxError(n.text, n.text2);
+            if (!invalid.empty()) throw JSError("SyntaxError", invalid);
             auto* regexp = new B::RegExpObject(n.text, n.text2);
             regexp->setPrototype(realmPrototype(vm_, "RegExp"));
             return remember(index, regexp);
@@ -458,21 +518,18 @@ private:
             return remember(index, buffer);
         }
         case K::TypedArray: {
-            Value bufferValue = read(n.items.at(0));
-            auto* buffer = dynamic_cast<B::ArrayBufferObject*>(bufferValue.asObject());
-            auto type = static_cast<B::TypedArrayType>(n.subtype);
-            size_t length = n.length;
-            size_t per = B::bytesPerElement(type);
-            if (!buffer || n.offset + length * per > buffer->byteLength()) return Value::undefined();
-            auto* view = new B::TypedArrayObject(buffer, type, n.offset, length);
+            if (n.subtype >= B::kTypedArrayTypeCount) return Value::undefined();
+            const auto type = static_cast<B::TypedArrayType>(n.subtype);
+            auto* buffer = bufferOf(n, B::bytesPerElement(type), depth);
+            if (!buffer) return Value::undefined();
+            auto* view = new B::TypedArrayObject(buffer, type, static_cast<size_t>(n.offset), static_cast<size_t>(n.length));
             view->setPrototype(realmPrototype(vm_, B::typedArrayName(type)));
             return remember(index, view);
         }
         case K::DataView: {
-            Value bufferValue = read(n.items.at(0));
-            auto* buffer = dynamic_cast<B::ArrayBufferObject*>(bufferValue.asObject());
-            if (!buffer || n.offset + n.length > buffer->byteLength()) return Value::undefined();
-            auto* view = new B::DataViewObject(buffer, n.offset, n.length);
+            auto* buffer = bufferOf(n, 1, depth);
+            if (!buffer) return Value::undefined();
+            auto* view = new B::DataViewObject(buffer, static_cast<size_t>(n.offset), static_cast<size_t>(n.length));
             view->setPrototype(realmPrototype(vm_, "DataView"));
             return remember(index, view);
         }
@@ -514,43 +571,53 @@ private:
         case K::Array: {
             auto* array = new Array();
             remember(index, array);
-            if (n.length) array->setLength(n.length);   // a sparse one: its elements are among the props
+            // A sparse one: its elements are among the props. Neither its length
+            // nor their places take storage, whatever the numbers say.
+            if (n.length) array->growSparse(static_cast<size_t>(std::min<uint64_t>(n.length, UINT32_MAX)));
             for (size_t k = 0; k < n.items.size(); ++k) {
                 if (n.items[k] == kHoleItem) {
                     array->push(Value::undefined());
                     array->markHoles(k, k + 1);
                 } else {
-                    array->push(read(n.items[k]));
+                    array->push(read(n.items[k], depth + 1));
                 }
             }
-            for (const auto& [key, item] : n.props) static_cast<Object*>(array)->set(key, read(item));
+            for (const auto& [key, item] : n.props) {
+                const Value value = read(item, depth + 1);
+                if (const uint32_t at = arrayIndexOf(key); at != UINT32_MAX) array->setSparse(at, value);
+                else static_cast<Object*>(array)->set(key, value);
+            }
             return built_[index];
         }
         case K::Map: {
             auto* map = new B::MapObject();
             map->setPrototype(realmPrototype(vm_, "Map"));
             remember(index, map);
-            for (size_t i = 0; i + 1 < n.items.size(); i += 2) map->set(read(n.items[i]), read(n.items[i + 1]));
+            for (size_t i = 0; i + 1 < n.items.size(); i += 2) {
+                const Value key = read(n.items[i], depth + 1);   // before the value: that is their order
+                map->set(key, read(n.items[i + 1], depth + 1));
+            }
             return built_[index];
         }
         case K::Set: {
             auto* set = new B::SetObject();
             set->setPrototype(realmPrototype(vm_, "Set"));
             remember(index, set);
-            for (uint32_t item : n.items) set->add(read(item));
+            for (uint32_t item : n.items) set->add(read(item, depth + 1));
             return built_[index];
         }
         case K::Object: {
             auto* object = new Object();
             object->setPrototype(vm_->intrinsic(VM::Intrinsic::Object));
             remember(index, object);
-            for (const auto& [key, item] : n.props) object->set(key, read(item));
+            for (const auto& [key, item] : n.props) object->set(key, read(item, depth + 1));
             return built_[index];
         }
         }
         return Value::undefined();
     }
 
+    CellHeap::Hold hold_;   // built_ is no root, and making an error runs script
     VM* vm_;
     const Serialized& data_;
     const std::vector<Value> received_;
@@ -2456,18 +2523,36 @@ Value WorkerHost::loadModule(WorkerInstance& w, const std::string& url, const st
 }
 
 // Structured clone for the other bindings (platform_apis_realm.hpp)
-ClonedMessage serializeForRealms(VM* vm, const Value& value, const std::string& what,
-                                 const std::vector<Object*>& transferred) {
+ClonedRecord serializeForRealms(VM* vm, const Value& value, const std::string& what,
+                                const std::vector<Object*>& transferred, const CloneLimits* limits) {
     try {
-        return std::make_shared<const Serialized>(Serializer(vm, transferred).run(value));
+        return std::make_shared<const Serialized>(Serializer(vm, transferred, limits).run(value));
     } catch (const DataCloneFailure& failure) {
         throwDomException(vm, "DataCloneError", what + failure.what);
     }
 }
 
-Value deserializeInRealm(VM* vm, const ClonedMessage& message, const std::vector<Value>& received) {
-    if (!message) return Value::undefined();
-    return Deserializer(vm, *std::static_pointer_cast<const Serialized>(message), received).run();
+Value deserializeInRealm(VM* vm, const ClonedRecord& record, const std::vector<Value>& received) {
+    if (!record) return Value::undefined();
+    return Deserializer(vm, *record, received).run();
+}
+
+ClonedMessage encodeForBrowser(VM* vm, const Serialized& record, const std::string& what, const CloneLimits& limits) {
+    EncodedClone made = encodeClone(record, limits);
+    if (made.outcome != EncodedClone::Outcome::Ok) {
+        throwDomException(vm, "DataCloneError", what + (made.outcome == EncodedClone::Outcome::TooLarge
+                                                            ? kTooLarge
+                                                            : "The value could not be cloned."));
+    }
+    return std::make_shared<const std::string>(std::move(made.bytes));
+}
+
+Value deserializeBytes(VM* vm, const ClonedMessage& bytes, const CloneLimits& limits) {
+    Serialized record;
+    if (!bytes || !decodeClone(*bytes, record, limits)) {
+        throwDomException(vm, "DataCloneError", "The object could not be deserialized.");
+    }
+    return Deserializer(vm, record).run();
 }
 
 std::shared_ptr<WorkerHost> installWorkers(ScriptContext& page, WorkerHostHooks hooks) {

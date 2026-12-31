@@ -1267,6 +1267,24 @@ void Array::setLength(size_t len) {
     if (len > stored) markHoles(stored, len);  // a.length = n adds empty slots
 }
 
+void Array::growSparse(size_t len) {
+    if (lengthReadOnly_ || len <= length()) return;
+    sparseLength_ = len;
+    hasKeyedIndices_ = true;
+}
+
+void Array::setSparse(uint32_t index, Value value) {
+    const std::string key = std::to_string(index);
+    if (index <= elements_.size() || !extensible_ || lengthReadOnly_ || properties_.find(key)) {
+        Object::set(index, value);
+        return;
+    }
+    growSparse(size_t(index) + 1);
+    hasKeyedIndices_ = true;
+    properties_.add(key, kDefaultAttributes, value);
+    gcWrite(value);
+}
+
 // =============================================================================
 // Error (ES2022 with cause support)
 // =============================================================================

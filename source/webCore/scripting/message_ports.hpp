@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "scripting/clone_record.hpp"
 #include "scripting/platform_apis_hub.hpp"
 #include "heap/heap.hpp"
 #include "runtime/objects/function.hpp"
@@ -58,9 +59,11 @@ struct SentPorts {
     std::vector<PortRef> refs;
 };
 
-/// A message on its way: the serialized data and the ports sent along
+/// A message on its way: the serialized data and the ports sent along. Both
+/// ends are in this process, so the data stays a record: as bytes, a large
+/// ArrayBuffer would be copied twice more.
 struct PortMessage {
-    ClonedMessage data;
+    ClonedRecord data;
     std::shared_ptr<SentPorts> ports;   // null without any
 };
 

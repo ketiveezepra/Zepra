@@ -514,6 +514,67 @@ TEST_F(PlatformApis, MessagesWaitWhileThePagesScriptsAreHeld) {
     EXPECT_EQ(b.eval("got.join()"), "one,two,three");
 }
 
+TEST_F(PlatformApis, BroadcastChannelMessageOverTheLimitThrows) {
+    Page a, b;
+    b.eval("var got = []; var ch = new BroadcastChannel('n'); ch.onmessage = function (e) { got.push(e.data); };");
+    // 256 MiB with the few bytes around it
+    EXPECT_EQ(a.eval("var ch = new BroadcastChannel('n'), name = 'ok';"
+                     "try { ch.postMessage(new ArrayBuffer(268435456 - 13)); } catch (e) { name = e.name + (e instanceof DOMException); } name"),
+              "DataCloneErrortrue");
+    // One whose digits alone would take minutes to write
+    EXPECT_EQ(a.eval("name = 'ok'; try { ch.postMessage(1n << 20000000n); } catch (e) { name = e.name; } name"), "DataCloneError");
+    // A file larger than a history state may be
+    a.eval("var most = new Uint8Array(70 << 20); most[most.length - 1] = 9; ch.postMessage(new Blob([most])); ch.postMessage('after');");
+    ASSERT_TRUE(pumpUntil({&a, &b}, b, "got.length === 2"));
+    EXPECT_EQ(b.eval("[got[0].size, got[1]].join()"), "73400320,after");
+}
+
+// What waits for a page that does not run is bounded: a message too many comes
+// as a messageerror, in its place
+TEST_F(PlatformApis, BroadcastChannelMessagesThatWaitAreBounded) {
+    Page page;
+    page.eval("var got = []; var ch = new BroadcastChannel('n'); ch.onmessage = function (e) { got.push(e.data); };"
+              "ch.onmessageerror = function (e) { got.push(e.type); };");
+    FakeClient other;
+    PlatformHub& hub = PlatformHub::instance();
+    const std::string origin = "https://example.test";
+    const uint64_t channel = hub.openChannel(other.id, origin, "n");
+    // One text many times over, which is counted each time it waits
+    const auto text = [](uint32_t size) {
+        std::string bytes("ZCLN\x01\x01\0\0\0\x04", 10);
+        for (int i = 0; i < 4; ++i) bytes += static_cast<char>(static_cast<unsigned char>(size >> (8 * i)));
+        return std::make_shared<const std::string>(bytes + std::string(size, 'x'));
+    };
+    const auto quarter = text((128u << 20) - 14), one = text(1);
+    page.eval("ch.onmessage = function (e) { got.push(e.data.length); };");
+    for (int i = 0; i < 4; ++i) hub.postToChannel(other.id, channel, quarter, origin);   // 512 MiB
+    hub.postToChannel(other.id, channel, one, origin);
+    ASSERT_TRUE(pumpUntil({&page}, page, "got.length === 5"));
+    EXPECT_EQ(page.eval("got.join()"), "134217714,134217714,134217714,134217714,messageerror");
+    hub.postToChannel(other.id, channel, one, origin);
+    ASSERT_TRUE(pumpUntil({&page}, page, "got.length === 6"));
+    EXPECT_EQ(page.eval("got.pop()"), "1");
+}
+
+TEST_F(PlatformApis, BroadcastChannelMessageThatCannotBeReadIsAMessageError) {
+    Page page;
+    page.eval("var got = []; var ch = new BroadcastChannel('n');"
+              "ch.onmessage = function (e) { got.push('message ' + e.data); };"
+              "ch.onmessageerror = function (e) { got.push(e.type + ' ' + e.data + ' ' + e.origin); };");
+    // Another process of the origin, taken over
+    FakeClient other;
+    PlatformHub& hub = PlatformHub::instance();
+    const std::string origin = "https://example.test";
+    const uint64_t channel = hub.openChannel(other.id, origin, "n");
+    ASSERT_TRUE(hub.postToChannel(other.id, channel, std::make_shared<const std::string>("no message"), origin));
+    ASSERT_TRUE(hub.postToChannel(other.id, channel, nullptr, origin));
+    const std::string yes("ZCLN\x01\x01\0\0\0\x02\x01", 11);   // true
+    ASSERT_TRUE(hub.postToChannel(other.id, channel, std::make_shared<const std::string>(yes), origin));
+    ASSERT_TRUE(pumpUntil({&page}, page, "got.length === 3"));
+    EXPECT_EQ(page.eval("got.join('; ')"),
+              "messageerror null https://example.test; messageerror null https://example.test; message true");
+}
+
 TEST_F(PlatformApis, BroadcastChannelSurvivesThePeerPageGoingAway) {
     Page a;
     {

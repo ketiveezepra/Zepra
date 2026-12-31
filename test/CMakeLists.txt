@@ -345,6 +345,21 @@ if(TARGET webcore)
     set_tests_properties(WebCorePlatformApisTestsGCCheck PROPERTIES
         ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
 
+    # Structured-serialized values as bytes: every kind, what the reader refuses, hostile input
+    add_executable(clone_codec_tests clone_codec_tests.cpp)
+    target_link_libraries(clone_codec_tests webcore GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(clone_codec_tests pthread)
+    endif()
+    add_test(NAME CloneCodecTests COMMAND clone_codec_tests)
+    # (the fuzzers make too many tasks for a collection at each)
+    add_test(NAME CloneCodecTestsGCVerify COMMAND clone_codec_tests --gtest_filter=-CloneCodecFuzz.*)
+    set_tests_properties(CloneCodecTestsGCVerify PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_VERIFY=1;ZEPRA_GC_STRESS=1")
+    add_test(NAME CloneCodecTestsGCCheck COMMAND clone_codec_tests --gtest_filter=-CloneCodecFuzz.*)
+    set_tests_properties(CloneCodecTestsGCCheck PROPERTIES
+        ENVIRONMENT "ZEPRA_GC_CHECK=1;ZEPRA_GC_STRESS=1")
+
     # Server-sent events and beacons: the event-stream parser, EventSource, navigator.sendBeacon
     add_executable(webcore_eventsource_tests webcore_eventsource_tests.cpp)
     target_link_libraries(webcore_eventsource_tests webcore GTest::gtest GTest::gtest_main)

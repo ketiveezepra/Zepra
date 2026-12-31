@@ -30,8 +30,10 @@
 
 namespace Zepra::WebCore {
 
-/// A structured-serialized value, tied to no realm (worker_bindings.cpp makes and reads it)
-using ClonedMessage = std::shared_ptr<const void>;
+/// A structured-serialized value as bytes (clone_codec.hpp), which every
+/// receiver checks for itself. Not a ClonedRecord on purpose: what goes
+/// through the browser must be able to leave the process.
+using ClonedMessage = std::shared_ptr<const std::string>;
 
 /// What became of a lock request
 enum class LockAnswer {
