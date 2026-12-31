@@ -196,7 +196,7 @@ class Run:
         env = dict(os.environ)
         # Nothing of the machine's build tools: only what every computer with this system has
         env["PATH"] = r"C:\Windows\System32;C:\Windows" if WINDOWS else "/usr/bin:/bin:/usr/sbin:/sbin"
-        env.update(ZEPRA_CAPTURE=str(self.bmp), ZEPRA_CAPTURE_MS=str(capture_ms), ZEPRA_LOG="all")
+        env.update(ZEPRA_CAPTURE=str(self.bmp), ZEPRA_CAPTURE_MS=str(capture_ms), ZEPRA_LOG="all", ZEPRA_JS_STACKS="1")
         # A profile of its own (the first start uses the real place)
         if name != "first-start":
             env["ZEPRA_PROFILE_DIR"] = str(options.out / "profiles" / name)
@@ -384,6 +384,10 @@ class Checks:
             if self.shown(run):
                 refused = next((l for l in run.text().splitlines() if "ertificate" in l and ("not " in l or "rror" in l or "fail" in l)), "")
                 self.expect(f"{name}: its certificate is accepted", not refused, refused[:200])
+                for line in dict.fromkeys(l for l in run.text().splitlines() if "[JS stack]" in l):
+                    self.note(f"{name}: script error", "info", line[:300])
+                for line in dict.fromkeys(l for l in run.text().splitlines() if "decode failed" in l):
+                    self.note(f"{name}: picture not shown", "info", line[:200])
         finally:
             run.stop()
 
