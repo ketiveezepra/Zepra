@@ -16,6 +16,7 @@
 #include "cookie_manager.hpp"
 #include "fetch_pool.hpp"
 #include "input/events.h"
+#include "nxmedia/decoder.h"
 #include "page_ends.hpp"
 #include "page_messages.hpp"
 #include "process_launcher.hpp"
@@ -574,9 +575,11 @@ TEST_F(PageProcessChildTest, WhatThePageMayTryDoesNotEndIt) {
         script += "all.push(['" + std::string(tries[i]) + "',()=>" + tries[i + 1] + "]);";
     open(std::string(kHead) + "<p>Tries</p>" + script + "</script>");
     EXPECT_TRUE(until([&] { return console.find("all done\n") != std::string::npos; }, 60s)) << trouble();
-    for (const char* line : {"socket: closed", "events: error", "channel: silent", "confirm: false", "open: null", "wasm: ran", "large: 200000000", "webm: ended",
+    for (const char* line : {"socket: closed", "events: error", "channel: silent", "confirm: false", "open: null", "wasm: ran", "large: 200000000",
                              "zones: 01:00:00,19:00:00,09:00:00", "workers: 2,4,6,8,10,12"})
         EXPECT_NE(console.find(std::string(line) + "\n"), std::string::npos) << line;
+    const std::string video = nxmedia::avcodecAvailable() ? "webm: ended\n" : "webm: error\n";
+    EXPECT_NE(console.find(video), std::string::npos) << video << console;
     EXPECT_EQ(page->failure(), PageFailure::None);
     expectLocked();
 }
@@ -690,6 +693,7 @@ TEST_F(PageProcessChildTest, ADocumentThatIsAPdf) {
 }
 
 TEST_F(PageProcessChildTest, AVideoInThePage) {
+    if (!nxmedia::avcodecAvailable()) GTEST_SKIP() << "FFmpeg's libavcodec is not installed";
     const std::string video = fileText(fs::path(ZEPRA_TEST_FOLDER) / "media/video_h264.mp4");
     ASSERT_FALSE(video.empty());
     serve("/v.mp4", "video/mp4", video);
