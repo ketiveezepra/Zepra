@@ -84,7 +84,7 @@ class Server:
                     except TimeoutError:
                         return
                     except OSError:
-                        pass
+                        pass   # (a reset closes it as well)
                     outer.closed.append(time.time())
                     self.close_connection = True
                 elif self.path == "/announced":
