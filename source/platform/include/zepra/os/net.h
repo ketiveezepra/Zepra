@@ -31,7 +31,7 @@ constexpr Socket kNoSocket = -1;
 /// timeoutMs < 0: the system's own limit. kNoSocket on failure, with a
 /// reason in *error when error is not null.
 Socket tcpConnect(const Ipv4& addr, uint16_t port, int timeoutMs, std::string* error);
-/// Bytes sent, or < 0 on error
+/// Bytes sent; < 0 on error, -2 when s does not block (setBlocking) and nothing could be taken now
 long send(Socket s, const void* data, size_t size);
 /// Bytes read; 0 when the peer closed; -1 error; -2 nothing to read yet
 long recv(Socket s, void* data, size_t size);
@@ -72,6 +72,9 @@ bool tcpConnectEnd(Socket s);
 /// blocks, so the read limit matters to code that reads the descriptor
 /// itself (TLS). NeolyxOS has none to set.
 void setTimeouts(Socket s, int readMs, int writeMs);
+/// Whether send(), and code that uses the descriptor itself (TLS), waits when
+/// the socket is not ready. After tcpConnectEnd() it does. NeolyxOS: always.
+void setBlocking(Socket s, bool on);
 /// Ends both directions; close() still has to follow
 void shutdown(Socket s);
 

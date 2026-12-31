@@ -61,6 +61,9 @@
 #include <nxgfx/text.h>
 #include <platform/display_info.h>
 #include "nxrender_cpp.h"
+#if defined(__linux__)
+#include "platform/linux_offscreen_platform.h"
+#endif
 #include "nxfont.h"
 #include "reox_nxrender_bridge.h"
 #include "../nxrender-cpp/nxpdf/nx_pdf.h"
@@ -86,7 +89,7 @@
 #include "html/responsive_image.hpp"
 #include "scripting/script_context.hpp"
 #include "scripting/main_thread_wake.hpp"
-#include "scripting/eventsource_stream.hpp"
+#include "scripting/eventsource_bindings.hpp"
 #include "scripting/websocket_bindings.hpp"
 #include "scripting/canvas_bindings.hpp"
 #include "scripting/media_bindings.hpp"
@@ -133,8 +136,10 @@
 #include "security_policy.hpp"
 #include "frame_policy.hpp"
 #include "broker/cookie_broker.hpp"
+#include "broker/document_broker.hpp"
 #include "broker/frame_registry.hpp"
 #include "broker/net_broker.hpp"
+#include "broker/stream_broker.hpp"
 #include "joint_history.hpp"
 #include "scripting/frame_host.hpp"
 #include "hsts_store.hpp"
@@ -351,7 +356,8 @@ static Theme g_theme;
 // monitors live in this registry behind a mutex rather than in the Tab
 // (g_tabs reallocates), and a thread holds a shared_ptr while it records.
 static std::mutex g_tabMonitorsMutex;
-static std::unordered_map<int, std::shared_ptr<zepra::NetworkMonitor>> g_tabMonitors;
+// (never destroyed: such a thread may still be there while the browser exits)
+static auto& g_tabMonitors = *new std::unordered_map<int, std::shared_ptr<zepra::NetworkMonitor>>();
 
 static std::shared_ptr<zepra::NetworkMonitor> monitorForTab(int tabId) {
     std::lock_guard<std::mutex> lock(g_tabMonitorsMutex);
@@ -447,7 +453,11 @@ struct Tab {
 
     // Unloading in the background (unloadIdleTabs)
     double leftAtMs = 0;         // when the tab was last the active one (steadyMs)
-    bool fromPost = false;       // the page answers a form: its URL alone is another page
+    bool fromPost = false;       // the page answers the user's form: its URL alone is another page
+    bool userActed = false;      // the user clicked or typed in the page, or in one that led to it (see noteWhoActs)
+    bool nextFromPost = false, nextUserActed = false;   // the same of the page on its way
+    std::string loadedFrom;      // the address the page came from (history.replaceState changes the one shown)
+    bool keptNoted = false;      // the log says why the tab keeps its page
     bool pageTookTyping = false; // the page handled typed keys itself (an editor of its own)
     /// What an unloaded page gets back when its URL is loaded again
     struct Unloaded {
@@ -505,8 +515,10 @@ static ZepraBrowser::UserData::Settings g_settings;
 
 // The rules of the Zepra packs that are on (packs_ui.hpp publishes them).
 // Network threads read them, so they are replaced whole, never changed.
+// (never destroyed: request and stream threads ask while the browser exits)
 static std::mutex g_packRulesMutex;
-static std::shared_ptr<const ZepraBrowser::Packs::RuleSet> g_packRules = std::make_shared<ZepraBrowser::Packs::RuleSet>();
+static auto& g_packRules =
+    *new std::shared_ptr<const ZepraBrowser::Packs::RuleSet>(std::make_shared<ZepraBrowser::Packs::RuleSet>());
 static std::shared_ptr<const ZepraBrowser::Packs::RuleSet> packRules() {
     std::lock_guard<std::mutex> lock(g_packRulesMutex);
     return g_packRules;
@@ -620,6 +632,7 @@ static struct PendingSubmission {
     NavigationPost post;
     std::string initiator;   // the page the form is on
     bool replace = false;    // no new history entry
+    bool byFrame = false;    // the form is in a frame of the tab
 } g_pendingSubmission;
 // The new tabs asked for in that task: each opens, whatever the page itself does
 static std::vector<PendingSubmission> g_pendingNewTabs;
@@ -742,6 +755,7 @@ struct PageLoadResult {
     bool replayed = false;  // a parked background-tab page, shown now (history already has it)
     ZepraBrowser::FramePolicy::ContentPolicies policies;   // what its headers say about frames
     std::string referrer;   // its document.referrer
+    Zepra::WebCore::NavigationTiming timing;   // when its load's steps happened
 };
 static std::vector<PageLoadResult> g_loadResults;
 
@@ -906,18 +920,13 @@ struct HttpRequestOptions {
     std::string initiator;   // the page that asks: decides which cookies go with it
     std::string pageUrl;     // the URL of the page the load rules go by (its origin may be opaque); empty: the initiator, else tabId's
     bool useCookies = true;  // false: a cross-origin fetch() without credentials:'include'
-    bool frame = false;      // a Document for a frame: the page that asks may be refused it
-    std::string referrerPolicy;   // a frame's; empty: strict-origin-when-cross-origin
+    bool frame = false;      // a Document for a frame (the document broker's)
     // What the broker settled already (page_broker.hpp)
     std::string cookieInitiator;     // the site for cookies; empty: from `initiator` and the pages around tabId
     std::optional<std::string> cachePartition;   // the part of the HTTP cache to use, "" for none of it
     bool headersComplete = false;    // Origin and Referer are among `headers`, or not to be sent
     bool followRedirects = true;     // false: the answer that redirects is the answer
     bool dropStored = false;         // a POST was redirected here: what is stored for the URL is out of date
-    bool insideSecurePage = false;   // the page that asks, or one around it, came over https
-    /// The caller's rule for each redirect (fetch/XHR: CORS), after the
-    /// browser's own (scheme gate, mixed content); false stops it
-    std::function<bool(Zepra::Networking::RedirectHop&)> onRedirect;
 };
 
 /// Whose request it is, as NXNet's cookie jar takes it: there an empty
@@ -1015,7 +1024,8 @@ private:
     std::unordered_map<uint64_t, InFlight> inFlight_;
     uint64_t nextHandle_ = 1;
 };
-static TabNetworkRecorder g_tabNetworkRecorder;
+// (never destroyed: the threads of requests and streams may use it while the browser exits)
+static TabNetworkRecorder& g_tabNetworkRecorder = *new TabNetworkRecorder();
 
 static Zepra::Networking::HttpMethod httpMethodFromString(const std::string& method) {
     using M = Zepra::Networking::HttpMethod;
@@ -1115,39 +1125,11 @@ static ZepraBrowser::Security::RequestKind securityKind(Zepra::WebCore::Resource
     }
 }
 
-// The Referer of a request to `url` from the page `initiator` (Referrer
-// Policy §8.3); an empty or unknown policy is the default one
-static std::string referrerUnder(const std::string& policy, const std::string& initiator, const std::string& url) {
-    namespace Sec = ZepraBrowser::Security;
-    if (policy == "no-referrer" || !Sec::isHttpScheme(initiator)) return {};
-    const bool same = Sec::sameOrigin(initiator, url);
-    const bool downgrade = Sec::schemeOf(initiator) == "https" && Sec::schemeOf(url) != "https";
-    const std::string whole = Sec::withoutUserinfo(Sec::withoutFragment(initiator));
-    const std::string origin = Sec::originOf(initiator).serialize() + "/";
-    if (policy == "unsafe-url") return whole;
-    if (policy == "origin") return origin;
-    if (policy == "origin-when-cross-origin") return same ? whole : origin;
-    if (policy == "same-origin") return same ? whole : std::string();
-    if (policy == "strict-origin") return downgrade ? std::string() : origin;
-    if (policy == "no-referrer-when-downgrade") return downgrade ? std::string() : whole;
-    return Sec::referrerFor(initiator, url);
-}
-
-// The Referer a frame's referrerpolicy attribute asks for, in place of the
-// one the default policy gave
-static void applyReferrerPolicy(ZepraBrowser::Security::HeaderList& headers, const std::string& policy,
-                                const std::string& initiator, const std::string& url) {
-    if (policy.empty() || policy == "strict-origin-when-cross-origin") return;
-    std::erase_if(headers, [](const auto& header) { return strcasecmp(header.first.c_str(), "Referer") == 0; });
-    const std::string referrer = referrerUnder(policy, initiator, url);
-    if (!referrer.empty()) headers.emplace_back("Referer", referrer);
-}
-
 // document.referrer of the page an answer is: the Referer it was asked for
-// with, as the policy leaves it for the URL a redirect ended at
-static std::string documentReferrer(const HttpResponse& response, const std::string& policy = {}) {
+// with, as the default policy leaves it for the URL a redirect ended at
+static std::string documentReferrer(const HttpResponse& response) {
     if (response.referrer.empty() || response.finalUrl.empty()) return response.referrer;
-    return referrerUnder(policy, response.referrer, response.finalUrl);
+    return ZepraBrowser::Security::referrerFor(response.referrer, response.finalUrl);
 }
 
 /// The file: URL of the file that the path leads to once every symbolic link
@@ -1200,7 +1182,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
             if (!Sec::pageMayLoad(pageUrl, url, requestKind)) {
                 blockedReason = "Not allowed to load local resource: " + url;
             } else {
-                switch (Sec::mixedContentCheck(options.insideSecurePage ? "https:" : pageUrl, url, requestKind)) {
+                switch (Sec::mixedContentCheck(pageUrl, url, requestKind)) {
                     case Sec::MixedContent::Block:
                         blockedReason = "Mixed content: the secure page asked for an insecure resource, " + url;
                         Sec::noteMixedContent(pageTab);
@@ -1350,7 +1332,6 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         Sec::applyInitiatorHeaders(headers, options.method,
                                    topLevel || !options.initiator.empty() ? options.initiator : pageUrl, url, requestKind);
     }
-    if (options.frame) applyReferrerPolicy(headers, options.referrerPolicy, options.initiator, url);
     if (options.kind == Zepra::WebCore::ResourceKind::Document) {
         for (const auto& [name, value] : headers) if (strcasecmp(name.c_str(), "Referer") == 0) response.referrer = value;
     }
@@ -1370,12 +1351,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
     std::string partition;
     if (options.cachePartition) partition = *options.cachePartition;
     else if (topLevel) partition = ZepraBrowser::Broker::documentCachePartition(url);
-    else if (options.frame) {   // (not for one with another site around it)
-        if (cookiesFor.empty() || Zepra::Networking::isSameSite(cookiesFor, url))
-            partition = ZepraBrowser::Broker::documentCachePartition(url);
-    } else if (cookiesFor != Sec::kOpaqueInitiator) {
-        partition = ZepraBrowser::Broker::documentCachePartition(cookiesFor);
-    }
+    else if (cookiesFor != Sec::kOpaqueInitiator) partition = ZepraBrowser::Broker::documentCachePartition(cookiesFor);
     const auto cacheKey = [&partition](const std::string& of) { return HC::cacheKey(partition, of); };
     const bool cacheable = httpUrl && !partition.empty() && options.method == "GET" && options.body.empty() && options.useCookies &&
                            options.kind != Zepra::WebCore::ResourceKind::Media &&
@@ -1421,15 +1397,14 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
         config.maxRedirects = 10;
         // Each hop is a new request of the page's: the scheme gate and the
         // mixed-content rule apply to where it goes, not only to the first URL
-        config.onRedirect = [pageUrl, requestKind, pageTab, logNet, insideSecurePage = options.insideSecurePage,
-                             callerRule = options.onRedirect](Zepra::Networking::RedirectHop& hop) {
+        config.onRedirect = [pageUrl, requestKind, pageTab, logNet](Zepra::Networking::RedirectHop& hop) {
             if (!pageUrl.empty()) {
                 if (!Sec::pageMayLoad(pageUrl, hop.toUrl, requestKind)) {
                     hop.blockReason = "Not allowed to load local resource: " + hop.toUrl;
                     std::cerr << "[Security] blocked a redirect to " << hop.toUrl << std::endl;
                     return false;
                 }
-                switch (Sec::mixedContentCheck(insideSecurePage ? "https:" : pageUrl, hop.toUrl, requestKind)) {
+                switch (Sec::mixedContentCheck(pageUrl, hop.toUrl, requestKind)) {
                     case Sec::MixedContent::Block:
                         hop.blockReason = "Mixed content: the secure page's request was redirected to an insecure "
                                           "resource, " + hop.toUrl;
@@ -1450,7 +1425,7 @@ HttpResponse httpRequest(const std::string& requestedUrl, const HttpRequestOptio
                 }
             }
             if (logNet) std::cout << "[Browser] " << hop.status << " -> " << hop.toUrl << std::endl;
-            return !callerRule || callerRule(hop);
+            return true;
         };
         config.verifySsl = true;  // reject untrusted or mismatched certificates
         config.userAgent = Zepra::Networking::kUserAgent;
@@ -1589,6 +1564,13 @@ static ZepraBrowser::FetchPool& fetchPool() {
 // long-polling requests of open pages never hold a navigation back
 static ZepraBrowser::FetchPool& navigationPool() {
     static ZepraBrowser::FetchPool* pool = new ZepraBrowser::FetchPool(4, 4);
+    return *pool;
+}
+
+// The documents of frames: a page with slow ones, or ones that are redirected
+// again and again, must not keep any tab from going elsewhere
+static ZepraBrowser::FetchPool& framePool() {
+    static ZepraBrowser::FetchPool* pool = new ZepraBrowser::FetchPool(8, 4);
     return *pool;
 }
 
@@ -2464,6 +2446,7 @@ struct PageLoad {
     /// preload scanner's view), for its sheets and scripts
     std::unique_ptr<DOMDocument> lookahead;
     bool scriptsStarted = false;             // advanceParsing ran once
+    bool fromPost = false, userActed = false;   // a tab's page: what Tab will say of it
 };
 static std::unordered_map<int, PageLoad> g_pageLoads;
 static bool nextPageWaits(int tabId) {
@@ -2719,6 +2702,8 @@ struct ScriptTurn {
 };
 double ScriptTurn::lengthMs = ScriptTurn::kLeastMs;
 
+static void frameLoadedWithoutScripts();   // page_frames.hpp
+
 // Moves the active tab's load on: commits it once its sheets are in, then
 // runs its parser scripts a slice at a time
 static void pumpPageLoad() {
@@ -2737,6 +2722,7 @@ static void pumpPageLoad() {
     }
     if (!g_scriptContext) {
         g_pageLoads.erase(it);
+        frameLoadedWithoutScripts();
         return;
     }
     // A slice of script work, then the frame goes on (a single script can
@@ -2777,6 +2763,10 @@ void parseWithWebCore(const std::string& html) {
     load.pageId = g_nextPageId++;
     load.url = g_currentUrl;
     load.html = std::make_shared<const std::string>(html);
+    if (const Tab* tab = g_frame ? nullptr : activeTab()) {
+        load.fromPost = tab->nextFromPost;
+        load.userActed = tab->nextUserActed;
+    }
 
     // The document's own parser runs up to its first script now; scripts
     // then run as it reaches them (ScriptContext::advanceParsing), each
@@ -2893,7 +2883,7 @@ void parseWithWebCore(const std::string& html) {
 // Of page_frames.hpp: what a commit in a frame, or in a tab with frames, does besides
 static void dropPagesOfTab(int tabId, std::unique_ptr<DOMDocument>& document, std::unique_ptr<CSSEngine>& css,
                            std::unique_ptr<LayoutBox>& boxes, std::unique_ptr<ScriptContext>& scripts);
-static bool frameWaitsForScripts();
+static bool frameWaitsForScripts(bool parsed);
 static void connectFrameScripts();
 static bool frameHasOpaqueOrigin();
 static bool frameForbidsForms();
@@ -2976,8 +2966,8 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         }
     }
     
-    // The blank page a frame starts with gets a window only when a script asks for it
-    if (g_frame && frameWaitsForScripts()) {
+    // A frame's page without scripts gets a window only when something needs it
+    if (g_frame && frameWaitsForScripts(!load.parser)) {
         load.phase = PageLoad::Phase::Scripts;
         return;
     }
@@ -3116,41 +3106,9 @@ static void startPageScripts(int pageId, PageLoad& load) {
         [token] { return cookieBroker().readForScript(token); },
         [token](const std::string& cookie) { cookieBroker().writeFromScript(token, cookie); });
 
-    // EventSource and WebSocket have connections and threads of their own
-    // (scripting/eventsource_stream.cpp, websocket_bindings.cpp). Where they
-    // may go and with which cookies is asked here, by the document's token.
-    // An http: stream or ws: socket of an https: page is mixed content, as for fetch().
-    const auto mayConnect = [token](const std::string&, const std::string& url) {
-        namespace Sec = ZepraBrowser::Security;
-        const std::optional<Broker::FrameRecord> record = frameRegistry().lookup(token);
-        return record && Sec::pageMayLoad(record->rulesUrl(), url, Sec::RequestKind::Fetch) &&
-               record->mixedContent(url, Sec::RequestKind::Fetch) == Sec::MixedContent::Allow;
-    };
-    {
-        Zepra::WebCore::EventStreamPolicy streams;
-        streams.mayLoad = mayConnect;
-        streams.cookiesFor = [token](const std::string& url, const std::string& credentials) {
-            return cookieBroker().headerForHandshake(token, url, credentials);
-        };
-        streams.storeCookies = [token](const std::string& url, const std::string& credentials,
-                                       const std::vector<std::string>& setCookies) {
-            cookieBroker().storeFromHandshake(token, url, credentials, setCookies);
-        };
-        streams.userAgent = Zepra::Networking::kUserAgent;
-        Zepra::WebCore::setEventStreamHandler(*g_scriptContext, Zepra::WebCore::networkEventStreamHandler(std::move(streams)));
-    }
-    {
-        Zepra::WebCore::WebSocketPolicy sockets;
-        sockets.mayConnect = mayConnect;
-        sockets.cookiesFor = [token](const std::string& url, const std::string&) {
-            return cookieBroker().headerForHandshake(token, url, "include");
-        };
-        sockets.storeCookies = [token](const std::string& url, const std::string&,
-                                       const std::vector<std::string>& setCookies) {
-            cookieBroker().storeFromHandshake(token, url, "include", setCookies);
-        };
-        Zepra::WebCore::setWebSocketPolicy(*g_scriptContext, std::move(sockets));
-    }
+    // EventSource and WebSocket, the page's and its workers'
+    Zepra::WebCore::setEventStreamHost(*g_scriptContext, streamBroker().streamsOf(token));
+    Zepra::WebCore::setWebSocketHost(*g_scriptContext, streamBroker().socketsOf(token));
 
     // Form submissions no listener canceled navigate this tab (or open a new
     // one for target=_blank) once the script task that made them is over
@@ -3254,6 +3212,10 @@ static void startPageScripts(int pageId, PageLoad& load) {
     for (Tab& tab : g_tabs) {
         if (tab.id != pageId) continue;
         tab.pageTookTyping = false;
+        tab.loadedFrom = load.url;
+        tab.keptNoted = false;
+        tab.fromPost = load.fromPost;
+        tab.userActed = load.userActed;
         tab.scrollTo = tab.scrollFrom = 0;
         if (tab.unloaded && tab.unloaded->url == load.url) {
             if (auto* area = g_scriptContext->sessionStorageArea();
@@ -5330,6 +5292,8 @@ void clear(uint32_t c) {
 // ZEPRA_CAPTURE_MS milliseconds (default 8000, counted from process start) is
 // written to that file. It reads the GL frame itself, so it works when the
 // screen is off or covered.
+// ZEPRA_OFFSCREEN=1 (Linux) is its companion: the browser draws without a
+// window or a display, in software. See platform/linux_offscreen_platform.h.
 static const auto g_captureClockStart = std::chrono::steady_clock::now();
 static void captureFrameIfRequested() {
     static const char* path = std::getenv("ZEPRA_CAPTURE");
@@ -5417,6 +5381,27 @@ static size_t g_svgTextureBytes = 0;
 static uint64_t g_svgUseClock = 0;
 static constexpr size_t kSvgCacheBytes = 48u << 20;
 
+static auto dropSvgTexture(std::unordered_map<std::string, SvgTexture>::iterator it) {
+    if (it->second.id) g_nxGpu.destroyTexture(it->second.id);
+    g_svgTextureBytes -= it->second.bytes;
+    return g_svgTextures.erase(it);
+}
+
+static void keepSvgBudget() {
+    while (g_svgTextureBytes > kSvgCacheBytes && !g_svgTextures.empty()) {
+        auto oldest = g_svgTextures.begin();
+        for (auto e = g_svgTextures.begin(); e != g_svgTextures.end(); ++e)
+            if (e->second.lastUse < oldest->second.lastUse) oldest = e;
+        dropSvgTexture(oldest);
+    }
+}
+
+/// Drops what was last drawn at or before `clock` (g_svgUseClock then)
+static void dropSvgTexturesUnusedSince(uint64_t clock) {
+    for (auto it = g_svgTextures.begin(); it != g_svgTextures.end();)
+        it = it->second.lastUse <= clock ? dropSvgTexture(it) : std::next(it);
+}
+
 // `cssWidth`, `cssHeight`: the box in CSS px for a page's SVG (an inline
 // <svg> without a viewBox draws its user units as these px); 0 otherwise
 void svgImage(const std::string& key, const std::string& svgText, float x, float y, float w, float h,
@@ -5444,14 +5429,7 @@ void svgImage(const std::string& key, const std::string& svgText, float x, float
             tex.bytes = rgba.size();
         }
         g_svgTextureBytes += tex.bytes;
-        while (g_svgTextureBytes > kSvgCacheBytes && !g_svgTextures.empty()) {
-            auto oldest = g_svgTextures.begin();
-            for (auto e = g_svgTextures.begin(); e != g_svgTextures.end(); ++e)
-                if (e->second.lastUse < oldest->second.lastUse) oldest = e;
-            if (oldest->second.id) g_nxGpu.destroyTexture(oldest->second.id);
-            g_svgTextureBytes -= oldest->second.bytes;
-            g_svgTextures.erase(oldest);
-        }
+        keepSvgBudget();
         it = g_svgTextures.emplace(cacheKey, tex).first;
     }
     it->second.lastUse = ++g_svgUseClock;
@@ -5484,6 +5462,7 @@ void svgMaskImage(const std::string& key, const std::string& svgText, float x, f
             tex.bytes = rgba.size();
         }
         g_svgTextureBytes += tex.bytes;
+        keepSvgBudget();
         it = g_svgTextures.emplace(cacheKey, tex).first;
     }
     it->second.lastUse = ++g_svgUseClock;
@@ -5507,14 +5486,7 @@ static void cachedRaster(const std::string& cacheKey, int pw, int ph, const NXRe
             tex.bytes = rgba.size();
         }
         g_svgTextureBytes += tex.bytes;
-        while (g_svgTextureBytes > kSvgCacheBytes && !g_svgTextures.empty()) {
-            auto oldest = g_svgTextures.begin();
-            for (auto e = g_svgTextures.begin(); e != g_svgTextures.end(); ++e)
-                if (e->second.lastUse < oldest->second.lastUse) oldest = e;
-            if (oldest->second.id) g_nxGpu.destroyTexture(oldest->second.id);
-            g_svgTextureBytes -= oldest->second.bytes;
-            g_svgTextures.erase(oldest);
-        }
+        keepSvgBudget();
         it = g_svgTextures.emplace(cacheKey, tex).first;
     }
     it->second.lastUse = ++g_svgUseClock;
@@ -6709,6 +6681,16 @@ private:
     const LayoutBox* indexedRoot_ = nullptr;
     uint64_t indexedPass_ = 0;
 
+public:
+    /// Drops the index of the page measured last, which may be closed; the
+    /// next question builds it again
+    void forget() {
+        index_ = {};
+        indexedRoot_ = nullptr;
+        indexedPass_ = 0;
+    }
+
+private:
     void reindex() {
         if (indexedRoot_ != g_layoutRoot.get() || indexedPass_ != g_layoutPass) {
             index_.build(currentPage());
@@ -6745,10 +6727,11 @@ private:
     }
 };
 
-static Zepra::WebCore::PageGeometry* pageGeometry() {
+static BrowserPageGeometry& tabGeometry() {
     static BrowserPageGeometry geometry;
-    return &geometry;
+    return geometry;
 }
+static Zepra::WebCore::PageGeometry* pageGeometry() { return &tabGeometry(); }
 
 // A script that read geometry after changing the DOM left a box tree that
 // was never painted: give it screen positions so hit-testing works before
@@ -6928,6 +6911,7 @@ static double g_trimmedAt = 0;
 static void trimHeap() {
     static const bool log = std::getenv("ZEPRA_GC_LOG") && std::atoi(std::getenv("ZEPRA_GC_LOG")) != 0;
     const double started = steadyMs();
+    Zepra::Runtime::CellHeap::current().releaseSpareMemory();
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
@@ -7043,17 +7027,23 @@ static void freeClosedPages() {
     auto& heap = Zepra::Runtime::CellHeap::current();
     auto& fonts = nxfont::FontManager::instance();
     static double collectAt = 0, tidyAt = 0;
+    static uint64_t svgClockAtClose = 0;
     if (tidyAt != 0 && g_frameTimeMs >= tidyAt) {
         tidyAt = 0;
         fonts.dropUnusedFonts();
         ZepraBrowser::g_lazyImageLoader.dropUnused();
+        gfx::dropSvgTexturesUnusedSince(svgClockAtClose);   // (drawn again when another page needs one)
         Zepra::WebCore::MediaQueryList::dropExpired();
+        tabGeometry().forget();
         ZepraBrowser::HttpCache::shared().releaseMemoryCopies();   // the disk still has them
         trimHeap();
     }
     static bool collecting = false;   // the wait is over: its slices run every frame
     if (heap.hasClosedRealm() && !collecting) {
-        if (collectAt == 0) collectAt = g_frameTimeMs + kQuietMs;
+        if (collectAt == 0) {
+            collectAt = g_frameTimeMs + kQuietMs;
+            svgClockAtClose = gfx::g_svgUseClock;
+        }
         if (g_frameTimeMs < collectAt) return;
         collectAt = 0;
         collecting = true;
@@ -7125,7 +7115,8 @@ static void unloadIdleTabs() {
         state.idleMs = now - tab.leftAtMs;
         if (state.idleMs < options.pressureIdleMs) continue;
         state.loading = tab.isLoading;
-        state.fromPost = tab.fromPost;
+        state.fromPost = tab.fromPost || tab.nextFromPost;
+        if (const auto load = g_pageLoads.find(tab.id); load != g_pageLoads.end() && load->second.fromPost) state.fromPost = true;
         state.unsavedInput = tab.pageTookTyping || Zepra::WebCore::hasUnsavedInput(tab.document.get());
         state.openWebSocket = tab.scriptContext && Zepra::WebCore::openWebSocketCount(*tab.scriptContext) > 0;
         if (framesHoldState(tab.id, state.openWebSocket)) state.unsavedInput = true;
@@ -7137,6 +7128,8 @@ static void unloadIdleTabs() {
             }
             if (g_mediaControls.pipIn(media)) state.playingMedia = true;   // paused in its window
         }
+        if (const char* why = TU::keptBecause(state); why && state.idleMs >= options.idleLimitMs && !std::exchange(tab.keptNoted, true))
+            std::cout << "[Tab] Keeping the page of tab " << tab.id << ": " << why << std::endl;
         states.push_back(state);
     }
     if (states.empty()) return;
@@ -7335,6 +7328,7 @@ void render() {
 
             // Apply loaded content to globals
             g_pageFrames[g_activeTabId].nextPolicies = std::move(result.policies);
+            g_pageFrames[g_activeTabId].nextTiming = result.timing;
             g_pageFrames[g_activeTabId].nextReferrer = result.error.empty() ? std::move(result.referrer) : std::string();
             g_currentUrl = loadedUrl;
             g_displayUrl = getDisplayUrl(loadedUrl);
@@ -7545,6 +7539,8 @@ void render() {
         const NavigationPost* post = submission.isPost ? &submission.post : nullptr;
         if (submission.tabId == g_activeTabId) {
             g_navigationReplaces = submission.replace;
+            // (what the tab's own page knows of the user says nothing about a frame's form)
+            if (Tab* tab = activeTab(); tab && submission.byFrame) tab->userActed = true;
             navigateFromPage(submission.url, submission.initiator, post);
             g_navigationReplaces = false;
         }
@@ -8068,6 +8064,7 @@ static Tab pendingTab(const ZepraBrowser::UserData::SessionPage& page) {
     tab.isStart = false;
     tab.pendingLoad = true;
     tab.pendingUrl = page.url;
+    tab.userActed = true;   // (how the user first came to that page is not known any more)
     tab.leftAtMs = steadyMs();
     Tab::Unloaded unloaded;
     unloaded.url = page.url;
@@ -8202,6 +8199,7 @@ void onSelectTab(int tabId) {
         g_isLoading = true;   // until the next frame commits it
         g_asyncLoadPending = true;
         parked->replayed = true;
+        if (parked->timing.responseEnd > 0) parked->timing.shift(steadyMs() - parked->timing.responseEnd);
         parked->navigationId = tab.navigationId;
         {
             std::lock_guard<std::mutex> lock(g_loadMutex);
@@ -8339,13 +8337,39 @@ static uint64_t beginTabNavigation(Tab& tab) {
 
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker);
 
+/// The Navigation Timing of a document asked for at `asked`, fetched from
+/// `started` on and answered by now
+static Zepra::WebCore::NavigationTiming timingOfDocument(double asked, double started, bool reload, const HttpResponse& resp) {
+    Zepra::WebCore::NavigationTiming t;
+    const auto& wire = resp.details.timings;
+    const double ended = steadyMs();
+    t.navigationStart = asked;
+    t.reload = reload;
+    t.status = resp.statusCode;
+    t.transferSize = resp.details.transferredBytes;
+    t.bodySize = resp.data.size();
+    t.responseEnd = ended;
+    const auto step = [&](double from, double ms) { return std::min(ended, from + std::max(0.0, ms)); };
+    // Steps that needed no work (a kept-alive connection) take no time where they would have been
+    t.fetchStart = step(started, wire.known ? wire.redirect : 0);
+    t.domainLookupStart = t.fetchStart;
+    t.domainLookupEnd = step(t.domainLookupStart, wire.dns);
+    t.connectStart = t.domainLookupEnd;
+    t.connectEnd = step(step(t.connectStart, wire.connect), wire.tls);
+    if (wire.tls >= 0) t.secureConnectionStart = step(t.connectStart, wire.connect);
+    t.requestStart = t.connectEnd;
+    t.responseStart = wire.known ? step(step(t.requestStart, wire.send), wire.wait) : ended;
+    return t;
+}
+
 // Fetches the document of a navigation on the navigation pool; the result
 // goes to g_loadResults for tab `tabId` (the frame loop shows or parks it)
 static void startDocumentFetch(const std::string& url, int tabId, std::optional<NavigationPost> postData,
                                const std::string& initiator, uint64_t navigationId,
                                std::shared_ptr<std::atomic<bool>> cancelled, bool revalidateDocument) {
     navigationPool().post(ZepraBrowser::FetchPool::hostOf(url), ZepraBrowser::FetchPool::Priority::High,
-                          [url, tabId, postData, initiator, navigationId, cancelled, revalidateDocument]() {
+                          [url, tabId, postData, initiator, navigationId, cancelled, revalidateDocument,
+                           asked = steadyMs(), reload = g_reloadKeepsScroll || g_reloadBypassesCache]() {
         // Stopped, or another navigation started, before it began
         if (cancelled && cancelled->load()) return;
         HttpResponse resp;
@@ -8361,7 +8385,9 @@ static void startDocumentFetch(const std::string& url, int tabId, std::optional<
             options.headers.emplace_back("Content-Type", postData->contentType);
         } else if (revalidateDocument) {
         }
+        const double started = steadyMs();
         resp = httpRequest(url, options);
+        const auto timing = timingOfDocument(asked, started, reload, resp);
         
         // Prepare data
         std::string pendingTitle;
@@ -8406,6 +8432,7 @@ static void startDocumentFetch(const std::string& url, int tabId, std::optional<
             result.error = std::move(pendingError);
             result.policies = ZepraBrowser::FramePolicy::policiesOf(resp.headers);
             result.referrer = documentReferrer(resp);
+            result.timing = timing;
             {
                 using NK = Zepra::Networking::NetErrorKind;
                 using EK = ZepraBrowser::Security::ErrorKind;
@@ -8475,10 +8502,31 @@ static std::string buildStartPage(std::string html) {
 
 // Loads `url` in the active tab. `initiator` is the page that asked (empty:
 // the user): it sends the Referer/Origin and decides the SameSite cookies.
+/// Notes for unloadIdleTabs() whether the page of a navigation that starts now
+/// is the answer to something the user did. The page takes it along when it
+/// comes (PageLoad): the load may be stopped, or turn out to be a download.
+static void noteWhoActs(Tab& tab, const std::string& url, const NavigationPost* post, const std::string& initiator) {
+    using ZepraBrowser::Security::withoutFragment;
+    if (!initiator.empty()) {
+        tab.nextUserActed = !g_document || tab.userActed || tab.pageTookTyping || ZepraBrowser::UA::hasBeenActive(tab.id) ||
+                            Zepra::WebCore::hasUnsavedInput(g_document.get());
+    } else if (g_sessionHistoryNavigation) {
+        tab.nextUserActed = true;   // (how the user first came to that page is not known any more)
+    } else if (!g_document) {
+        tab.nextUserActed = tab.userActed;   // an unloaded or reopened tab comes back
+    } else {
+        tab.nextUserActed = false;   // the user asks for an address: from there on
+    }
+    const std::string to = withoutFragment(url);
+    const bool toOwnAddress = to == withoutFragment(g_currentUrl) || to == withoutFragment(tab.loadedFrom);
+    tab.nextFromPost = post && ZepraBrowser::TabUnload::answersUser({tab.nextUserActed || !g_document, toOwnAddress});
+}
+
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker) {
     if (auto page = g_pageFrames.find(g_activeTabId); page != g_pageFrames.end()) {
         page->second.nextPolicies.clear();
         page->second.nextReferrer.clear();
+        page->second.nextTiming = {};
     }
     if (scriptPausedIn(g_activeTabId)) {
         std::optional<NavigationPost> posted;
@@ -8569,6 +8617,7 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     
     if (isInternal) {
         if (Tab* t = activeTab()) {
+            noteWhoActs(*t, url, post, initiator);
             noteNavigation(*t, url);
             beginTabNavigation(*t);   // a load still under way in the tab is dropped
             t->showingErrorPage = false;
@@ -8615,6 +8664,7 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
         uint64_t navigationId = 0;
         std::shared_ptr<std::atomic<bool>> cancelled;
         if (Tab* t = activeTab()) {
+            noteWhoActs(*t, url, post, initiator);
             noteNavigation(*t, url);
             navigationId = beginTabNavigation(*t);
             cancelled = t->loadCancel;
@@ -8636,7 +8686,6 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
                 tab.url = url;
                 tab.isStart = false;
                 tab.isLoading = true;
-                tab.fromPost = post != nullptr;
                 tab.title = "Loading...";
             }
         }
@@ -8672,6 +8721,7 @@ int openBackgroundTab(const std::string& rawUrl, const std::string& initiator, i
     tab.id = g_nextTabId++;
     tab.isStart = false;
     tab.leftAtMs = steadyMs();
+    tab.userActed = tab.nextUserActed = !initiator.empty();   // (what the user did in the page that opened it counts)
     const bool web = scheme == "http" || scheme == "https";
     if (web && ZepraBrowser::Downloads::hasDownloadExtension(url) && !ZepraBrowser::Media::isPlayableMedia(url, "")) {
         startDownload(url);   // a file: no tab to show it in
@@ -9875,6 +9925,10 @@ static bool validate_startup_resources() {
 }
 
 int zepra_main(int argc, char** argv) { // Clean Main - callable from main.cpp
+#if defined(__linux__)
+    // The ZEPRA_OFFSCREEN test hook, before anything here starts a thread
+    if (!NXRender::prepareOffscreenPlatform()) return 1;
+#endif
     // zepra_browser [--recovery] [URL | file path]
     const ZepraBrowser::Recovery::CommandLine commandLine = ZepraBrowser::Recovery::parseCommandLine(argc, argv);
     if (commandLine.recovery) {

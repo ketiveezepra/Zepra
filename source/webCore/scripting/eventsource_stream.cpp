@@ -2,26 +2,22 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file eventsource_stream.cpp
- * @brief The network side of EventSource. See eventsource_stream.hpp
+ * @brief The wire under EventSource. See eventsource_stream.hpp
  */
 
 #include "scripting/eventsource_stream.hpp"
+#include "scripting/live_wire.hpp"
 #include "scripting/page_url.hpp"
 
 #include "dns_resolver.hpp"
 #include "hsts_store.hpp"
-#include "ssl_context.hpp"
 
 #include "zepra/os/net.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <memory>
-#include <mutex>
-#include <system_error>
-#include <thread>
 
 namespace Zepra::WebCore {
 
@@ -32,14 +28,9 @@ namespace os = ::zepra::os;
 using Clock = std::chrono::steady_clock;
 
 constexpr int kConnectTimeoutMs = 30000;
-constexpr int kReadTimeoutMs = 5000;      // a read blocked inside a TLS record gives up, and is tried again
 constexpr int kWriteTimeoutMs = 30000;
-constexpr int kAbortPollMs = 250;         // how often a quiet stream looks whether the page still wants it
-constexpr int kMaxRedirects = 20;         // Fetch, HTTP-redirect fetch
+constexpr int kAbortPollMs = 250;         // how often a quiet stream looks whether it is still wanted
 constexpr size_t kMaxHeadBytes = 256 * 1024;
-constexpr int kMaxStreams = 256;          // streams (threads) at a time, all pages together
-
-std::atomic<int> g_liveStreams{0};
 
 std::string lower(std::string text) {
     for (char& c : text) {
@@ -67,67 +58,6 @@ bool hasToken(const std::string& value, const std::string& token) {
     }
     return false;
 }
-
-/// The socket, plain or under TLS. Every system call is in zepra::os
-/// (zepra/os/net.h).
-struct Wire {
-    os::Socket socket = os::kNoSocket;
-    std::unique_ptr<Zepra::Networking::SSLContext::SSLSocket> tls;
-
-    ~Wire() { shut(); }
-
-    /// Bytes read; 0 when nothing came within `waitMs`; -1 when the peer closed or the read failed
-    int read(char* buffer, size_t size, int waitMs) {
-        // Decrypted bytes wait where waitSocket() cannot see them
-        if (!(tls && tls->pending() > 0)) {
-            const int ready = os::waitSocket(socket, false, nullptr, waitMs);
-            if (ready < 0) return -1;
-            if (ready == 0) return 0;
-        }
-        if (tls) {
-            const auto started = Clock::now();
-            const int n = tls->read(buffer, size);
-            if (n > 0) return n;
-            if (n < 0) return -1;
-            // 0 is either the end of the stream or a read that timed out
-            // inside a TLS record; only the second takes the read timeout
-            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
-            return waited >= kReadTimeoutMs * 4 / 5 ? 0 : -1;
-        }
-        // Never blocks: -2 is a socket that had nothing after all
-        const long n = os::recv(socket, buffer, size);
-        if (n > 0) return static_cast<int>(n);
-        return n == -2 ? 0 : -1;
-    }
-
-    bool writeAll(const char* data, size_t size) {
-        size_t sent = 0;
-        while (sent < size) {
-            if (tls) {
-                const int n = tls->write(data + sent, std::min<size_t>(size - sent, 16 * 1024));
-                if (n <= 0) return false;
-                sent += static_cast<size_t>(n);
-                continue;
-            }
-            const long n = os::send(socket, data + sent, size - sent);
-            if (n <= 0) return false;
-            sent += static_cast<size_t>(n);
-        }
-        return true;
-    }
-
-    void shut() {
-        if (tls) {
-            tls->close();
-            tls.reset();
-        }
-        if (socket >= 0) {
-            os::shutdown(socket);
-            os::close(socket);
-            socket = os::kNoSocket;
-        }
-    }
-};
 
 /// A connected socket to `address`, or os::kNoSocket. `cancelled` saying so stops the attempt.
 os::Socket connectAddress(const std::string& address, int port, Clock::time_point deadline,
@@ -186,207 +116,177 @@ bool isHeaderSafeHost(const std::string& host) {
     return !host.empty();
 }
 
-bool isRedirect(int status) {
-    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+class NetworkEventStreamWire final : public EventStreamWire {
+public:
+    explicit NetworkEventStreamWire(std::function<bool()> cancelled) : cancelled_(std::move(cancelled)) {
+        os::netStartup();
+    }
+
+    Answer get(const Request& request) override;
+    Read read(std::string& body) override;
+
+private:
+    bool connect(const PageUrl& target, std::string& error);
+    bool waitForPeer(bool forWrite, Clock::time_point deadline) const;
+    int readSome(char* buffer, size_t size);
+
+    std::function<bool()> cancelled_;
+    LiveWire wire_;
+    HttpStreamDecoder decoder_;
+    std::string early_;   // body bytes that arrived with the head
+};
+
+/// Until the server takes or sends more; false once the stream is not wanted or the time is over
+bool NetworkEventStreamWire::waitForPeer(bool forWrite, Clock::time_point deadline) const {
+    while (!cancelled_()) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0) return false;
+        const int ready = os::waitSocket(wire_.socket, forWrite, nullptr, static_cast<int>(std::min<long long>(left, kAbortPollMs)));
+        if (ready != 0) return ready > 0;
+    }
+    return false;
 }
 
-/// One stream from request to end; runs on the stream's own thread
-void runStream(const FetchRequest& request, const EventStreamCallbacks& callbacks, const EventStreamPolicy& policy) {
-    const std::shared_ptr<std::atomic<bool>> aborted = request.aborted;
-    const auto cancelled = [&aborted] { return aborted && aborted->load(); };
-    // No response arrived: the one report there is
-    const auto fail = [&](const std::string& why) {
-        if (cancelled() || !callbacks.opened) return;
-        FetchResponse none;
-        none.error = why;
-        callbacks.opened(std::move(none));
+/// Bytes read; 0 when nothing came for a while; -1 when the server closed or the read failed
+int NetworkEventStreamWire::readSome(char* buffer, size_t size) {
+    if (!wire_.hasBuffered()) {
+        const int ready = os::waitSocket(wire_.socket, wire_.readNeedsWrite, nullptr, kAbortPollMs);
+        if (ready <= 0) return ready;
+    }
+    return wire_.read(buffer, size);
+}
+
+bool NetworkEventStreamWire::connect(const PageUrl& target, std::string& error) {
+    const int port = portOf(target);
+    if (port <= 0 || !isHeaderSafeHost(target.hostname)) {
+        error = "Invalid host or port in the URL";
+        return false;
+    }
+    std::string host = target.hostname;
+    if (host.size() > 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    std::vector<std::string> addresses;
+    if (os::isIpLiteral(host)) {
+        addresses.push_back(host);
+    } else {
+        const Zepra::Networking::DnsResult found = Zepra::Networking::getDnsResolver().resolve(host);
+        if (found.success) addresses = found.addresses;
+    }
+    if (addresses.empty()) {
+        error = "Could not resolve " + host;
+        return false;
+    }
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kConnectTimeoutMs);
+    for (const std::string& address : addresses) {
+        if (cancelled_()) break;
+        if (const os::Socket made = connectAddress(address, port, deadline, cancelled_); made >= 0) {
+            wire_.take(made);
+            break;
+        }
+    }
+    if (wire_.socket < 0) {
+        error = "Could not connect to " + target.host();
+        return false;
+    }
+    if (target.protocol == "https:" &&
+        !wire_.startTls(host, port, [&](bool forWrite) { return waitForPeer(forWrite, deadline); })) {
+        error = "TLS handshake with " + target.host() + " failed";
+        return false;
+    }
+    return true;
+}
+
+EventStreamWire::Answer NetworkEventStreamWire::get(const Request& request) {
+    wire_.shut();
+    decoder_ = HttpStreamDecoder();
+    early_.clear();
+    Answer answer;
+    const auto failed = [&](const std::string& why) {
+        wire_.shut();
+        answer = Answer();
+        answer.error = cancelled_() ? std::string("Not wanted any more") : why;
+        return answer;
     };
 
-    const std::string pageUrl = request.initiator;
-    const PageUrl page = PageUrl::parse(pageUrl);
-    const std::string pageOrigin = page.valid ? page.origin() : std::string("null");
-    // What the page may load does not change with an opaque origin
-    const std::string rulesUrl = request.pageUrl.empty() ? pageUrl : request.pageUrl;
-    const PageUrl rulesPage = PageUrl::parse(rulesUrl);
+    const PageUrl target = PageUrl::parse(request.url);
+    if (!target.valid || (target.protocol != "http:" && target.protocol != "https:") || target.hostname.empty())
+        return failed("Not an HTTP(S) URL");
+    std::string why;
+    if (!connect(target, why)) return failed(why);
 
-    std::string url = request.url;
-    // Fetch's tainted origin flag: a redirect left an origin that was not
-    // the page's own. The request's origin is "null" from then on.
-    bool tainted = false;
-    Wire wire;
-    HttpStreamDecoder decoder;
-    std::string body;   // body bytes that arrived with the head
-    std::string requestOrigin;
-
-    for (int hop = 0;; hop++) {
-        if (cancelled()) return;
-        if (hop > kMaxRedirects) return fail("Too many redirects");
-        // A host that asked for https gets https
-        if (url.compare(0, 5, "http:") == 0) {
-            url = Zepra::Networking::getHstsStore().upgradeUrl(url, static_cast<int64_t>(std::time(nullptr)));
-        }
-        const PageUrl target = PageUrl::parse(url);
-        if (!target.valid || (target.protocol != "http:" && target.protocol != "https:") || target.hostname.empty()) {
-            return fail("Not an HTTP(S) URL: " + url);
-        }
-        const int port = portOf(target);
-        if (port <= 0) return fail("Invalid port in " + url);
-        if (!isHeaderSafeHost(target.hostname)) return fail("Invalid host in " + url);
-        const bool allowed = policy.mayLoad ? policy.mayLoad(rulesUrl, url)
-                                            : !(rulesPage.valid && rulesPage.protocol == "https:" && target.protocol == "http:");
-        if (!allowed) return fail("Not allowed to load " + url);
-
-        const bool crossOrigin = target.origin() != pageOrigin || pageOrigin == "null";
-        if (crossOrigin && request.mode == "same-origin") return fail("Mode 'same-origin' does not allow " + url);
-        // Once the request has left the page's origin the response is judged by CORS
-        const bool cors = crossOrigin || tainted;
-        const bool withCredentials = request.credentials == "include" || (!cors && request.credentials != "omit");
-        requestOrigin = tainted ? std::string("null") : pageOrigin;
-
-        // ---- Connect ----
-        std::string host = target.hostname;
-        if (host.size() > 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
-        std::vector<std::string> addresses;
-        if (os::isIpLiteral(host)) {
-            addresses.push_back(host);
-        } else {
-            const Zepra::Networking::DnsResult found = Zepra::Networking::getDnsResolver().resolve(host);
-            if (found.success) addresses = found.addresses;
-        }
-        if (cancelled()) return;
-        if (addresses.empty()) return fail("Could not resolve " + host);
-        const auto deadline = Clock::now() + std::chrono::milliseconds(kConnectTimeoutMs);
-        wire.shut();
-        for (const std::string& address : addresses) {
-            wire.socket = connectAddress(address, port, deadline, cancelled);
-            if (wire.socket >= 0 || cancelled()) break;
-        }
-        if (cancelled()) return;
-        if (wire.socket < 0) return fail("Could not connect to " + target.host());
-        os::setTimeouts(wire.socket, kConnectTimeoutMs, kWriteTimeoutMs);
-        if (target.protocol == "https:") {
-            // NXNet takes the descriptor as an int; zepra::os keeps its sockets in that range
-            wire.tls = Zepra::Networking::getSSLContext().createSocket(static_cast<int>(wire.socket));
-            if (!wire.tls || !wire.tls->connect(host, host + ":" + std::to_string(port))) {
-                return fail("TLS handshake with " + target.host() + " failed");
-            }
-        }
-        os::setTimeouts(wire.socket, kReadTimeoutMs, kWriteTimeoutMs);
-
-        // ---- Request ----
-        std::string resource = target.pathname.empty() ? std::string("/") : target.pathname;
-        if (target.hasQuery) resource += "?" + target.query;
-        std::string head = "GET " + encodeTarget(resource) + " HTTP/1.1\r\nHost: " + target.host() + "\r\n";
-        if (!policy.userAgent.empty()) head += "User-Agent: " + policy.userAgent + "\r\n";
-        bool cacheControl = false;
-        for (const auto& [name, value] : request.headers) {
-            // These are the browser's to set; a line break would start another header
-            const std::string key = lower(name);
-            if (key == "cache-control") cacheControl = true;
-            if (key == "host" || key == "cookie" || key == "origin" || key == "connection" ||
-                key == "accept-encoding" || key == "content-length" || key == "transfer-encoding") continue;
-            if (name.find_first_of("\r\n:") != std::string::npos || value.find_first_of("\r\n") != std::string::npos) continue;
-            head += name + ": " + value + "\r\n";
-        }
-        // The body is passed on as it comes, so it must not be compressed
-        head += "Accept-Encoding: identity\r\n";
-        // The request's cache mode is no-store: no cache on the way may answer
-        // it (Fetch, HTTP-network-or-cache fetch). Added here, below CORS, it
-        // asks for no preflight.
-        if (!cacheControl) head += "Cache-Control: no-cache\r\n";
-        if (cors) head += "Origin: " + requestOrigin + "\r\n";
-        if (withCredentials && policy.cookiesFor) {
-            const std::string cookies = policy.cookiesFor(url, request.credentials);
-            if (!cookies.empty()) head += "Cookie: " + cookies + "\r\n";
-        }
-        head += "\r\n";
-        if (!wire.writeAll(head.data(), head.size())) return fail("Could not send the request to " + target.host());
-
-        // ---- Response head ----
-        decoder = HttpStreamDecoder();
-        body.clear();
-        char buffer[16 * 1024];
-        const auto headDeadline = Clock::now() + std::chrono::milliseconds(kConnectTimeoutMs * 2);
-        while (decoder.state() == HttpStreamDecoder::State::Head) {
-            if (cancelled()) return;
-            if (Clock::now() > headDeadline) return fail("No response from " + target.host());
-            const int n = wire.read(buffer, sizeof(buffer), kAbortPollMs);
-            if (n == 0) continue;
-            if (n < 0) {
-                decoder.connectionClosed();
-                break;
-            }
-            decoder.feed(buffer, static_cast<size_t>(n), body);
-        }
-        if (decoder.state() == HttpStreamDecoder::State::Failed) return fail("No valid response from " + target.host());
-
-        if (target.protocol == "https:") {
-            for (const std::string& value : decoder.headerValues("strict-transport-security")) {
-                Zepra::Networking::getHstsStore().noteHeader(host, value, static_cast<int64_t>(std::time(nullptr)));
-            }
-        }
-        if (withCredentials && policy.storeCookies) {
-            const std::vector<std::string> setCookies = decoder.headerValues("set-cookie");
-            if (!setCookies.empty()) policy.storeCookies(url, request.credentials, setCookies);
-        }
-
-        if (isRedirect(decoder.status())) {
-            const std::vector<std::string> location = decoder.headerValues("location");
-            if (!location.empty()) {
-                const PageUrl next = PageUrl::resolve(url, location.front());
-                if (!next.valid) return fail("Redirect to an invalid URL from " + url);
-                const bool nextCrossOrigin = next.origin() != pageOrigin || pageOrigin == "null";
-                if (nextCrossOrigin && (!next.username.empty() || !next.password.empty())) {
-                    return fail("Redirect to a URL with credentials from " + url);
-                }
-                if (crossOrigin && next.origin() != target.origin()) tainted = true;
-                url = next.withoutFragment();
-                continue;
-            }
-        }
-
-        if (cors) {
-            if (!eventStreamCorsAllows(decoder.headerValues("access-control-allow-origin"),
-                                       decoder.headerValues("access-control-allow-credentials"),
-                                       requestOrigin, request.credentials == "include")) {
-                return fail("CORS: " + url + " does not allow " + requestOrigin);
-            }
-        }
-        for (const std::string& value : decoder.headerValues("content-encoding")) {
-            if (!value.empty() && lower(trim(value)) != "identity") return fail("Compressed response from " + url);
-        }
-        break;
+    // ---- Request ----
+    std::string resource = target.pathname.empty() ? std::string("/") : target.pathname;
+    if (target.hasQuery) resource += "?" + target.query;
+    std::string head = "GET " + encodeTarget(resource) + " HTTP/1.1\r\nHost: " + target.host() + "\r\n";
+    const auto add = [&head](const std::string& name, const std::string& value) {
+        // A line break would start another header
+        if (value.empty() || name.find_first_of("\r\n:") != std::string::npos ||
+            value.find_first_of(std::string("\r\n\0", 3)) != std::string::npos) return;
+        head += name + ": " + value + "\r\n";
+    };
+    add("User-Agent", request.userAgent);
+    for (const auto& [name, value] : request.headers) {
+        const std::string key = lower(name);
+        if (key == "host" || key == "cookie" || key == "connection" || key == "accept-encoding" ||
+            key == "content-length" || key == "transfer-encoding") continue;
+        add(name, value);
     }
+    // The body is passed on as it comes, so it must not be compressed
+    add("Accept-Encoding", "identity");
+    add("Cookie", request.cookies);
+    head += "\r\n";
+    const auto writeDeadline = Clock::now() + std::chrono::milliseconds(kWriteTimeoutMs);
+    if (!wire_.writeAll(head.data(), head.size(), [&](bool forWrite) { return waitForPeer(forWrite, writeDeadline); }))
+        return failed("Could not send the request to " + target.host());
 
-    // ---- Announce, then pass the body on ----
-    if (cancelled()) return;
-    FetchResponse response;
-    response.status = decoder.status();
-    response.statusText = decoder.statusText();
-    response.url = url;
-    response.headers = decoder.headers();
-    if (callbacks.opened) callbacks.opened(std::move(response));
-    // Only a 200 response's body is an event stream; any other is dropped with the connection
-    if (decoder.status() == 200) {
-        char buffer[16 * 1024];
-        for (;;) {
-            if (cancelled()) return;
-            if (!body.empty() && callbacks.data) callbacks.data(std::move(body));
-            body.clear();
-            if (decoder.state() != HttpStreamDecoder::State::Body) break;
-            const int n = wire.read(buffer, sizeof(buffer), kAbortPollMs);
-            if (n == 0) continue;
-            if (n < 0) {
-                decoder.connectionClosed();
-                break;
-            }
-            decoder.feed(buffer, static_cast<size_t>(n), body);
+    // ---- Response head ----
+    char buffer[16 * 1024];
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kConnectTimeoutMs * 2);
+    while (decoder_.state() == HttpStreamDecoder::State::Head) {
+        if (cancelled_() || Clock::now() > deadline) return failed("No response from " + target.host());
+        const int n = readSome(buffer, sizeof(buffer));
+        if (n == 0) continue;
+        if (n < 0) {
+            decoder_.connectionClosed();
+            break;
+        }
+        decoder_.feed(buffer, static_cast<size_t>(n), early_);
+    }
+    if (decoder_.state() == HttpStreamDecoder::State::Failed) return failed("No valid response from " + target.host());
+
+    if (target.protocol == "https:") {
+        for (const std::string& value : decoder_.headerValues("strict-transport-security")) {
+            Zepra::Networking::getHstsStore().noteHeader(target.hostname, value, static_cast<int64_t>(std::time(nullptr)));
         }
     }
-    wire.shut();
-    if (cancelled() || !callbacks.closed) return;
-    callbacks.closed(decoder.state() == HttpStreamDecoder::State::Failed ? std::string("The response was cut off")
-                                                                         : std::string());
+    if (decoder_.status() == 200) {
+        for (const std::string& value : decoder_.headerValues("content-encoding")) {
+            if (!value.empty() && lower(trim(value)) != "identity") return failed("Compressed response from " + target.host());
+        }
+    }
+    answer.status = decoder_.status();
+    answer.statusText = decoder_.statusText();
+    answer.headers = decoder_.headers();
+    return answer;
+}
+
+EventStreamWire::Read NetworkEventStreamWire::read(std::string& body) {
+    if (cancelled_()) return Read::Broken;
+    if (!early_.empty()) {
+        body += early_;
+        early_.clear();
+        return Read::Data;
+    }
+    if (decoder_.state() == HttpStreamDecoder::State::Body) {
+        char buffer[16 * 1024];
+        const int n = readSome(buffer, sizeof(buffer));
+        if (n == 0) return Read::Nothing;
+        const size_t before = body.size();
+        if (n < 0) decoder_.connectionClosed();
+        else decoder_.feed(buffer, static_cast<size_t>(n), body);
+        if (body.size() > before) return Read::Data;
+        if (decoder_.state() == HttpStreamDecoder::State::Body) return Read::Nothing;
+    }
+    return decoder_.state() == HttpStreamDecoder::State::Done ? Read::Ended : Read::Broken;
 }
 
 } // namespace
@@ -595,55 +495,8 @@ void HttpStreamDecoder::connectionClosed() {
     }
 }
 
-// ---------------------------------------------------------------------------
-
-bool eventStreamCorsAllows(const std::vector<std::string>& allowOrigin,
-                           const std::vector<std::string>& allowCredentials,
-                           const std::string& requestOrigin, bool withCredentials) {
-    // Several values never match one origin
-    if (allowOrigin.size() != 1) return false;
-    const std::string& origin = allowOrigin.front();
-    if (!withCredentials && origin == "*") return true;
-    if (origin != requestOrigin) return false;
-    if (!withCredentials) return true;
-    return allowCredentials.size() == 1 && allowCredentials.front() == "true";
-}
-
-EventStreamHandler networkEventStreamHandler(EventStreamPolicy policy) {
-    return [policy = std::move(policy)](const FetchRequest& request, EventStreamCallbacks callbacks) {
-        os::netStartup();
-        // No response: the page tries again after its reconnection time
-        const auto refuse = [&callbacks](const char* why) {
-            if (!callbacks.opened) return;
-            FetchResponse none;
-            none.error = why;
-            callbacks.opened(std::move(none));
-        };
-        if (g_liveStreams.fetch_add(1) >= kMaxStreams) {
-            g_liveStreams.fetch_sub(1);
-            return refuse("Too many event streams are open");
-        }
-        // The thread ends with the stream: when the server closes it, the
-        // connection breaks, or `request.aborted` is set
-        try {
-            std::thread([request, callbacks, policy] {
-                try {
-                    runStream(request, callbacks, policy);
-                } catch (...) {
-                    // Out of memory or a failure below: the stream is over
-                    const bool wanted = !(request.aborted && request.aborted->load());
-                    try {
-                        if (wanted && callbacks.closed) callbacks.closed("The event stream failed");
-                    } catch (...) {
-                    }
-                }
-                g_liveStreams.fetch_sub(1);
-            }).detach();
-        } catch (const std::system_error&) {
-            g_liveStreams.fetch_sub(1);
-            refuse("Could not start a thread for the event stream");
-        }
-    };
+std::unique_ptr<EventStreamWire> networkEventStreamWire(std::function<bool()> cancelled) {
+    return std::make_unique<NetworkEventStreamWire>(std::move(cancelled));
 }
 
 } // namespace Zepra::WebCore

@@ -1326,7 +1326,87 @@ onload = function () { postMessage('go', '*'); c.port2.postMessage('go'); };</sc
     compare("unpainted", got, {"window": True, "port": True}, log)
 
 
-CASES = {"basics": basics, "ports": ports, "unpainted": unpainted, "cross": cross, "sandbox": sandbox, "policies": policies, "cookies": cookies, "dynamic": dynamic,
+def scriptless(display, browser):
+    """A frame's page without scripts gets a window only once something needs it, and nobody can tell"""
+    started = "DOMContentLoaded fired"
+
+    def left_alone():
+        return {
+            "/": page("""<script>
+var loads = {}, said = [];
+function loaded(e) { loads[e.id] = (loads[e.id] || 0) + 1; }
+onmessage = function (e) { said.push(e.data); };
+onload = function () { var early = JSON.stringify(loads);
+  setTimeout(function () { R.early = JSON.parse(early); R.loads = loads; R.said = said; R.count = length; done(); }, 600); };</script>
+<iframe id=a src="/plain" onload="loaded(this)"></iframe><iframe id=b src="OTHER/styled" onload="loaded(this)"></iframe>
+<iframe id=c srcdoc="<p>x" onload="loaded(this)"></iframe><iframe id=d src="OTHER/handler" onload="loaded(this)"></iframe>"""),
+            "/plain": bare("<p>text"),
+            "/styled": bare("<link rel=stylesheet href=/sheet><p>text"),
+            "/sheet": ([("Content-Type", "text/css")], "p { color: red }"),
+            "/handler": bare("""<body onload="parent.postMessage('handler ran', '*')">"""),
+        }
+    got, server, log = run(display, browser, left_alone)
+    once = {"a": 1, "b": 1, "c": 1, "d": 1}
+    compare("scriptless", got, {"early": once, "loads": once, "said": ["handler ran"], "count": 4}, log)
+    # The page's own and the one with a handler
+    checks.equal("scriptless: pages that got a window", log.count(started), 2)
+
+    def reached():
+        return {
+            "/": page("""<script>
+var loads = 0;
+onload = function () {
+  var f = document.getElementById('f'), w = f.contentWindow, d = f.contentDocument;
+  R.document = [d.readyState, d.getElementById('t').textContent, d.URL === location.origin + '/plain', w.document === d, w.frameElement === f];
+  R.style = w.getComputedStyle(d.getElementById('t')).color;
+  w.addEventListener('load', function () { R.late = true; });
+  w.eval('var made = 1'); R.eval = w.made;
+  d.getElementById('t').onclick = function () { R.clicked = true; }; d.getElementById('t').click();
+  setTimeout(function () { R.loads = loads; done(); }, 400);
+};</script><iframe id=f src="/plain" onload="loads++"></iframe>"""),
+            "/plain": bare("<style>p { color: rgb(1, 2, 3) }</style><p id=t>text"),
+        }
+    got, server, log = run(display, browser, reached)
+    compare("scriptless, reached", got, {
+        "document": ["complete", "text", True, True, True], "style": "rgb(1, 2, 3)", "eval": 1, "clicked": True, "loads": 1,
+        "late": "(nothing)",
+    }, log)
+
+    if not has_input("scriptless"):
+        return
+
+    def typed():
+        return {
+            "/": page("""<iframe id=f src="OTHER/form"></iframe><script>
+onload = function () { setTimeout(function () { fetch('/hit?ready'); }, 500); };</script>"""),
+            "/form": bare("<form action=/sent><input name=q><input type=checkbox name=c></form>"),
+            "/sent": bare("""<script>parent.postMessage(location.search, '*')</script>"""),
+        }
+    state = {"screen": None}
+
+    def step(server):
+        if state["screen"] or "ready" not in hits(server):
+            return
+        state["screen"] = Screen(display.name)
+        keys = state["screen"].keys
+        keys.focus_browser()
+        time.sleep(0.3)
+        for combo in ["Tab", "a", "Tab", "space", "shift+Tab", "Return"]:
+            keys.combo(combo)
+            time.sleep(0.2)
+
+    def listening():
+        routes = typed()
+        base, text = routes["/"]
+        routes["/"] = base, text.replace("onload =", "onmessage = function (e) { R.sent = e.data; done(); };\nonload =")
+        return routes
+    got, server, log = run(display, browser, listening, step=step)
+    if state["screen"]:
+        state["screen"].close()
+    compare("scriptless, typed in", got, {"sent": "?q=a&c=on"}, log)
+
+
+CASES = {"basics": basics, "scriptless": scriptless, "ports": ports, "unpainted": unpainted, "cross": cross, "sandbox": sandbox, "policies": policies, "cookies": cookies, "dynamic": dynamic,
          "navigation": navigation, "history": history, "leaving": leaving, "focus": focus, "made": made, "viewport": viewport, "scrollbar": scrollbar, "storage": storage, "painting": painting,
          "tabbing": tabbing, "windowfocus": windowfocus, "downloads": downloads}
 

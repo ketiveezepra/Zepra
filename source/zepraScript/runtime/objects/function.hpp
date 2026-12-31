@@ -263,6 +263,8 @@ public:
     void noteFrame() const { code_->idleMajors = 0; }
     /// The record is kept with a compiled body, so that it can be flushed
     bool isFlushable() const { return code_->chunk != nullptr && code_->lazy != nullptr; }
+    /// Its body is never flushed: for code that every page runs
+    void keepCompiled() { if (code_->chunk) own().lazy.reset(); }
     /// Its body was flushed at least once
     bool wasFlushed() const { return code_->flushedBefore; }
 

@@ -56,6 +56,7 @@
 #include "runtime/objects/value.hpp"
 
 #include <algorithm>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -859,7 +860,7 @@ const char* const kPageWorkerScript = R"JS(
 // performance, fetch's classes and XMLHttpRequest
 const char* const kWorkerScopeScript = R"JS(
 (function (self) {
-  var hooks = self[' worker'], info = hooks.info;
+  var hooks = __zepraWorker, info = hooks.info;
   var hidden = function (target, name, value) {
     Object.defineProperty(target, name, { value: value, writable: true, configurable: true });
   };
@@ -1310,7 +1311,7 @@ struct WorkerInstance {
     std::unique_ptr<VM> vm;
     std::unique_ptr<Context> context;
     Object* scope = nullptr;    // self
-    Object* hooks = nullptr;    // self[' worker']: callbacks, timers, the script hooks
+    Object* hooks = nullptr;    // __zepraWorker: callbacks, timers, the script hooks
     double timeOrigin = 0;
 
     std::deque<PortMessage> inbox;  // from the page
@@ -1771,10 +1772,14 @@ Object* WorkerHost::workerInfo(WorkerInstance& w) {
         if (value.isString()) navigator->set(name, str(value.toString()));
         else if (value.isNumber() || value.isBoolean()) navigator->set(name, value);
     }
-    if (!navigator->get("hardwareConcurrency").isNumber()) navigator->set("hardwareConcurrency", Value::number(4));
+    if (!navigator->get("hardwareConcurrency").isNumber()) navigator->set("hardwareConcurrency", Value::number(std::max(1u, std::thread::hardware_concurrency())));
     if (!navigator->get("onLine").isBoolean()) navigator->set("onLine", Value::boolean(true));
     auto* languages = new Array();
-    Value pageLanguages = pageNavigator.isObject() ? pageNavigator.asObject()->get("languages") : Value::undefined();
+    Value pageLanguages;
+    if (pageNavigator.isObject()) {
+        Value thrown;
+        catchAsValue(pageVm_, [&] { pageLanguages = pageVm_->getMember(pageNavigator, "languages"); }, thrown);
+    }
     if (pageLanguages.isObject() && pageLanguages.asObject()->isArray()) {
         for (size_t i = 0; i < pageLanguages.asObject()->length(); ++i) {
             languages->push(str(pageLanguages.asObject()->get(static_cast<uint32_t>(i)).toString()));
@@ -1796,7 +1801,7 @@ void WorkerHost::installNatives(WorkerInstance& w) {
 
     w.hooks = new Object();
     w.hooks->setPrototype(vm->intrinsic(VM::Intrinsic::Object));
-    vm->setGlobal(" worker", Value::object(w.hooks));
+    vm->setGlobal("__zepraWorker", Value::object(w.hooks));
     w.hooks->set("info", Value::object(workerInfo(w)));
 
     global("__zepraDefineGlobal", 2, [vm](Context*, const std::vector<Value>& args) -> Value {

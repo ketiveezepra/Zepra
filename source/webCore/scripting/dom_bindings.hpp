@@ -216,6 +216,8 @@ public:
     void setCookieCheck(std::function<bool()> check) { cookieCheck_ = std::move(check); }
     /// document.referrer
     void setReferrer(const std::string& referrer) { referrer_ = referrer; }
+    /// Where event.timeStamp counts from: the page's time origin, in steady-clock milliseconds
+    void setTimeOrigin(double ms) { timeOriginMs_ = ms; }
 
     /// What the page's frames give its scripts (frame_bindings.cpp)
     struct FrameHooks {
@@ -447,6 +449,7 @@ private:
     std::function<std::string()> readCookies_;
     std::function<void(const std::string&)> writeCookie_;
     std::function<bool()> cookieCheck_;
+    double timeOriginMs_ = 0;
     std::string referrer_;
     FrameHooks frameHooks_;
     /// The focused control's value when it got focus (or last committed);

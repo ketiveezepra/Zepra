@@ -30,6 +30,7 @@ Clipboard& Clipboard::instance() {
 
 bool Clipboard::init(void* display, unsigned long window) {
 #ifdef __linux__
+    if (!display) return false;   // no window (offscreen)
     display_ = display;
     window_ = window;
 

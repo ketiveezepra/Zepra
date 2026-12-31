@@ -427,6 +427,9 @@ void ScriptContext::documentClose() {
 void ScriptContext::setDocumentReadiness(const std::string& state) {
     if (!domBindings_ || domBindings_->readyState() == state) return;
     domBindings_->setReadyState(state);
+    const double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (state == "interactive" && timing_.domInteractive == 0) timing_.domInteractive = now;
+    else if (state == "complete" && timing_.domComplete == 0) timing_.domComplete = now;
     if (vm_ && document_) {
         runTask([this] { domBindings_->fireEvent(document_, "readystatechange", false, false); },
                 "readystatechange listener");

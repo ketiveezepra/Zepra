@@ -9,6 +9,7 @@
 #include "input/events.h"
 #include "nxrender_cpp.h"
 #include "floating_layout.h"
+#include "linux_offscreen_platform.h"
 
 #include <cstdio>
 #include <X11/Xlib.h>
@@ -962,6 +963,7 @@ private:
 
 // Factory
 Platform* createPlatform() {
+    if (offscreenScreen().asked) return createOffscreenPlatform();   // a test hook
     return new LinuxX11Platform();
 }
 

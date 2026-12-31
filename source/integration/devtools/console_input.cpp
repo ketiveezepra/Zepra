@@ -260,7 +260,7 @@ std::vector<std::string> rankCompletions(const std::vector<std::string>& names, 
     const std::string lp = lower(prefix);
     const bool internal = prefix.rfind("__", 0) == 0;
     for (const std::string& n : names) {
-        if (!internal && n.rfind("__", 0) == 0) continue;   // engine internals (__pageUrl__)
+        if (!internal && n.rfind("__", 0) == 0) continue;   // names a page keeps to itself
         if (n.rfind(prefix, 0) == 0) exact.push_back(n);
         else if (lower(n).rfind(lp, 0) == 0) folded.push_back(n);
     }

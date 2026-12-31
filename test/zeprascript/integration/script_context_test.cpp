@@ -362,7 +362,7 @@ TEST_F(ScriptContextTest, ObserverDeliveryIsATaskBoundary) {
         "  frames++; var tmp = [];"
         "  for (var i = 0; i < 2000; i++) tmp.push({i: i, s: 'x' + i});"
         "  kept.n += tmp.length;"
-        "};", "<test>");
+        "};", "<zepra-test>");
     ASSERT_TRUE(setup.success) << setup.error;
     const size_t collectionsBefore = heap.collections();
     const size_t freedBefore = heap.freedCells();

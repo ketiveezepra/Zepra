@@ -4,10 +4,11 @@
  * @file websocket_bindings.hpp
  * @brief The WebSocket interface (WHATWG WebSockets) for pages and workers
  *
- * Each WebSocket object has a connection on a thread of its own
- * (websocket_connection.hpp). The connection's thread only queues what
- * happened; the open, message, error and close events are fired on the
- * page's thread, each as a task, from pumpWebSockets()
+ * The connections are the browser's: a WebSocket object has the number of
+ * one, and says what it wants through the page's WebSocketHost
+ * (page_connections.hpp). Without a host every connection fails. The open,
+ * message, error and close events are fired on the page's thread, each as a
+ * task, from pumpWebSockets()
  * (ScriptContext::processTimers calls it). A worker's sockets are pumped
  * with its page's.
  *
@@ -17,13 +18,13 @@
 
 #pragma once
 
+#include "scripting/page_connections.hpp"
 #include "scripting/script_context.hpp"
 
 #include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 namespace Zepra::Runtime {
 class VM;
@@ -33,31 +34,11 @@ namespace Zepra::WebCore {
 
 class WebSocketRealm;
 
-/**
- * @brief What the browser decides for a page's WebSocket connections. A
- * member left empty keeps the default named with it. All are called on the
- * page's thread.
- */
-struct WebSocketPolicy {
-    /// Whether the page at `pageUrl` may connect to `url` (ws: or wss:). A
-    /// refused connection fails like one the network refused. Default: an
-    /// https: page may not open a ws: connection, except to this machine
-    /// (W3C Mixed Content).
-    std::function<bool(const std::string& pageUrl, const std::string& url)> mayConnect;
-    /// The Cookie header for the opening handshake to `url`. Default: none.
-    std::function<std::string(const std::string& url, const std::string& pageUrl)> cookiesFor;
-    /// Takes the handshake response's Set-Cookie values. Default: they are dropped.
-    std::function<void(const std::string& url, const std::string& pageUrl, const std::vector<std::string>& setCookies)>
-        storeCookies;
-    /// User-Agent header. Default: the browser's.
-    std::string userAgent;
-};
-
 /// What the bindings need from their page's ScriptContext that is not public
 struct WebSocketHooks {
     /// Runs page script work as a task (run limits, errors reported, microtasks after)
     std::function<void(const std::function<void()>&, const char*)> runPageTask;
-    /// Writes to the page's console (level, text): why a connection failed
+    /// Writes to the page's console (level, text)
     std::function<void(const std::string&, const std::string&)> console;
 };
 
@@ -82,8 +63,8 @@ std::shared_ptr<WebSocketRealm> installWorkerWebSockets(Zepra::Runtime::VM* vm, 
 /// The script that defines WebSocket and CloseEvent on the natives
 const std::string& webSocketScript();
 
-/// The rules for the page's connections, and its workers', from now on
-void setWebSocketPolicy(ScriptContext& page, WebSocketPolicy policy);
+/// Where the connections of the page and of its workers come from, from now on
+void setWebSocketHost(ScriptContext& page, WebSocketHost host);
 
 /// Fires the events of what happened since the last call, in the page's
 /// realm and in its workers'; the page's thread only. Null does nothing.

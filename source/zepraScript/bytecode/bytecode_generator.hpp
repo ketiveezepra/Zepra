@@ -127,10 +127,18 @@ private:
     bool strict_ = false;
     bool mutedErrors_ = false;
 
-    // Constant de-duplication
-    std::unordered_map<std::string, size_t> stringConstants_;
-    std::unordered_map<uint64_t, size_t> numberConstants_;
-    std::vector<size_t> simpleConstants_;  // true, false, null, undefined
+    // Constant de-duplication, while compiling: a page holds tens of
+    // thousands of finished chunks
+    struct ConstantIndex {
+        std::unordered_map<std::string, size_t> strings;
+        std::unordered_map<uint64_t, size_t> numbers;
+        std::vector<size_t> simple;  // true, false, null, undefined
+    };
+    std::unique_ptr<ConstantIndex> index_;
+    ConstantIndex& index() {
+        if (!index_) index_ = std::make_unique<ConstantIndex>();
+        return *index_;
+    }
 };
 
 /**
@@ -447,6 +455,9 @@ public:
      */
     const std::vector<std::string>& errors() const { return errors_; }
     bool hasErrors() const { return !errors_.empty(); }
+    /// Whether the compiled script may run in several realms: none of its
+    /// constants is an object that scripts see (a tagged template's strings)
+    bool sharable() const { return sharable_; }
 
     /**
      * @brief Names the source every chunk of the next compile comes from, and
@@ -787,6 +798,7 @@ private:
 
     CompilerState* current_ = nullptr;
     std::vector<std::string> errors_;
+    bool sharable_ = true;
     uint32_t currentLine_ = 0;
     // The optional chain being compiled: its ?. links' nil jumps and how
     // many values each leaves on the stack (null outside a chain)

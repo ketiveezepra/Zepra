@@ -361,8 +361,9 @@ Socket tcpConnect(const Ipv4& addr, uint16_t port, int timeoutMs, std::string* e
 long send(Socket s, const void* data, size_t size) {
 #if ZEPRA_OS_WINDOWS
     // A write to a socket the peer closed fails and no more: no SIGPIPE here
-    return ::send(native(s), static_cast<const char*>(data), static_cast<int>(size < kMaxTransfer ? size : kMaxTransfer),
-                  0);
+    const int n = ::send(native(s), static_cast<const char*>(data),
+                         static_cast<int>(size < kMaxTransfer ? size : kMaxTransfer), 0);
+    return n < 0 && lastError() == WSAEWOULDBLOCK ? -2 : n;
 #else
     for (;;) {
 #ifdef MSG_NOSIGNAL
@@ -370,8 +371,9 @@ long send(Socket s, const void* data, size_t size) {
 #else
         const ssize_t n = ::send(native(s), data, size, 0);   // SO_NOSIGPIPE is set on the socket
 #endif
-        if (n < 0 && errno == EINTR) continue;
-        return n;
+        if (n >= 0) return n;
+        if (errno == EINTR) continue;
+        return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : -1;
     }
 #endif
 }
@@ -491,6 +493,10 @@ void setTimeouts(Socket s, int readMs, int writeMs) {
     tv.tv_usec = (writeMs % 1000) * 1000;
     ::setsockopt(native(s), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
+}
+
+void setBlocking(Socket s, bool on) {
+    if (s >= 0) setNonBlocking(native(s), !on);
 }
 
 void shutdown(Socket s) {

@@ -3763,6 +3763,137 @@ TEST(DomBindings, WindowMembersScriptsReadAndWrite) {
     EXPECT_EQ(page.eval("new ClipboardEvent('copy').clipboardData"), "null");
 }
 
+// What the browser's own scripts and native code hand each other is not the page's to call
+TEST(WindowInterfaces, BrowserInternalsAreOutOfAPagesReach) {
+    Page page(kPage);
+    page.script->setPageUrl("https://example.com/");
+    const std::string internals =
+        "['__zepraDefineGlobal', '__zepraReportThrown', '__zepraPostTask', '__zepraSendBeacon', '__zepraWorkerCreate',"
+        " '__zepraWebSocketOpen', '__zepraPlatform', '__zepraIdbBackend', '__zepraMedia', '__zepraPageUrl', '__zepraDocument',"
+        " '__zepraBlobRegistry', '__zepraPendingCallbacks__', '__zepraDeliverObservations', 'Generator']";
+    EXPECT_EQ(page.eval("Object.getOwnPropertyNames(window).filter(function (k) { return /zepra|__|^ /i.test(k); }).join()"), "");
+    EXPECT_EQ(page.eval(internals + ".filter(function (k) { return k in window || eval('typeof ' + k) !== 'undefined' ||"
+                        " Function('return typeof ' + k)() !== 'undefined'; }).join()"), "");
+    EXPECT_EQ(page.eval("[' modules', ' import()', ' workers', ' webSockets', ' eventSources'].filter(function (k) { return k in window; }).join()"), "");
+    EXPECT_EQ(page.eval("[document.implementation.__zepraParseHTML, ShadowRoot.prototype.__zepraSetAdoptedStyles].join()"), ",");
+    // A page's variables of those names are its own, and change nothing of the browser's
+    EXPECT_EQ(page.eval("var __zepraPageUrl = 'https://evil.test/', __zepraBlobRegistry = {}, said = '';"
+                        "window.__zepraResponseBody = window.__zepraReportThrown = function () { said = 'mine'; };"
+                        "var body = new Response('hi').body;"
+                        "[__zepraPageUrl, document.URL, body instanceof ReadableStream, said,"
+                        " URL.createObjectURL(new Blob(['x'])).slice(0, 5)].join()"),
+              "https://evil.test/,https://example.com/,true,,blob:");
+    // What used them still works
+    EXPECT_EQ(page.eval("var made = new DOMParser().parseFromString('<p id=q>hey</p>', 'text/html');"
+                        "var host = document.createElement('div'), root = host.attachShadow({ mode: 'open' }), sheet = new CSSStyleSheet();"
+                        "sheet.replaceSync('p { color: red }'); root.adoptedStyleSheets = [sheet]; root.adoptedStyleSheets.push(new CSSStyleSheet());"
+                        "[made.getElementById('q').textContent, root.adoptedStyleSheets.length, root.childNodes.length].join()"),
+              "hey,2,0");
+}
+
+// core-js, lodash and Zone.js ask whether a function is the browser's by its text
+TEST(WindowInterfaces, BuiltInFunctionsWrittenInScriptReadAsNativeCode) {
+    Page page(kPage);
+    EXPECT_EQ(page.eval("[performance.mark, URL, fetch, navigator.sendBeacon, Element.prototype.animate, PerformanceObserver,"
+                        " Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get].filter(function (f) {"
+                        "  return !/\\{\\s*\\[native code\\]\\s*\\}\\s*$/.test(Function.prototype.toString.call(f)); }).length"), "0");
+    EXPECT_EQ(page.eval("String(function own(a) { return a; })"), "function own(a) { return a; }");
+}
+
+// Navigation Timing: times count from the navigation, not from when the page's scripts were made
+TEST(DomBindings, PageTimesCountFromTheNavigation) {
+    const auto steady = [] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    HTMLParser parser;
+    auto doc = parser.parse(kPage);
+    ScriptContext script;
+    NavigationTiming timing;
+    timing.navigationStart = steady() - 1000;
+    timing.fetchStart = timing.domainLookupStart = timing.domainLookupEnd = timing.connectStart = timing.navigationStart + 10;
+    timing.connectEnd = timing.requestStart = timing.navigationStart + 40;
+    timing.responseStart = timing.navigationStart + 300;
+    timing.responseEnd = timing.navigationStart + 400;
+    timing.reload = true;
+    timing.status = 200;
+    timing.bodySize = 1234;
+    script.setNavigationTiming(timing);
+    script.initialize(doc.get());
+    script.setPageUrl("https://example.com/a?utm=x#top");
+    const auto eval = [&](const std::string& code) {
+        ScriptResult r = script.evaluate(code, "test.js");
+        return r.success ? r.value : r.error;
+    };
+    // The entry keeps the address that was loaded; observers get it once the load is over
+    EXPECT_EQ(eval("history.replaceState(null, '', '/a'); var seen = [];"
+                   "new PerformanceObserver(function (l) { l.getEntries().forEach(function (e) { seen.push('typed:' + (e.duration > 0)); }); })"
+                   ".observe({ type: 'navigation', buffered: true });"
+                   "new PerformanceObserver(function (l) { l.getEntries().forEach(function (e) { seen.push('types:' + (e.duration > 0)); }); })"
+                   ".observe({ entryTypes: ['navigation'] });"
+                   "document.URL + ' ' + performance.getEntriesByType('navigation')[0].name"),
+              "https://example.com/a https://example.com/a?utm=x");
+    // A step that has not happened is no time to measure from
+    EXPECT_EQ(eval("try { performance.measure('m', 'navigationStart', 'loadEventEnd'); 'measured' } catch (e) { e.name }"), "InvalidAccessError");
+    EXPECT_EQ(eval("Math.round(performance.measure('m', 'navigationStart', 'responseEnd').duration / 10)"), "40");
+    for (int i = 0; i < 5; ++i) script.processTimers();
+    EXPECT_EQ(eval("seen.join()"), "");
+    EXPECT_EQ(eval("var t = performance.timing, n = performance.getEntriesByType('navigation')[0], now = performance.now();"
+                   "[now >= 1000 && now < 60000, Math.abs(performance.timeOrigin + now - Date.now()) < 50,"
+                   " t.navigationStart === Math.floor(performance.timeOrigin), Math.round(n.responseStart), Math.round(n.responseEnd),"
+                   " Math.abs(t.responseStart - t.navigationStart - 300) <= 1, t.domInteractive, t.loadEventEnd, t.secureConnectionStart,"
+                   " n.type, performance.navigation.type, n.responseStatus, n.decodedBodySize, n.duration].join()"),
+              "true,true,true,300,400,true,0,0,0,reload,1,200,1234,0");
+    script.fireDOMContentLoaded();
+    script.fireLoadEvent();
+    EXPECT_EQ(eval("[n.domLoading === undefined, n.domInteractive >= 1000, n.domContentLoadedEventStart >= n.domInteractive,"
+                   " n.domComplete >= n.domContentLoadedEventEnd, n.loadEventEnd >= n.loadEventStart, n.duration === n.loadEventEnd,"
+                   " t.loadEventEnd >= t.domComplete, n instanceof PerformanceNavigationTiming, String(t), 'loadTimes' in performance,"
+                   " typeof JSON.parse(JSON.stringify(performance)).timing.navigationStart].join()"),
+              "true,true,true,true,true,true,true,true,[object PerformanceTiming],false,number");
+    for (int i = 0; i < 50 && eval("seen.length") != "2"; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        script.processTimers();
+    }
+    EXPECT_EQ(eval("seen.join()"), "typed:true,types:true");
+    // Writing the document anew is no new load
+    EXPECT_EQ(eval("var was = [t.domInteractive, t.domComplete, t.loadEventEnd].join(); document.open(); document.write('<p>x'); document.close(); was"
+                   " === [t.domInteractive, t.domComplete, t.loadEventEnd].join()"), "true");
+    // An event's time is on the same clock
+    EXPECT_EQ(eval("var before = performance.now(), at = new Event('x').timeStamp; at >= before && at <= performance.now()"), "true");
+    // Marks may be set at a time of the load
+    EXPECT_EQ(eval("performance.mark('r', { startTime: t.responseStart - t.navigationStart }).startTime >= 299"), "true");
+}
+
+// A tab opened in the background and shown later has not been loading all that time
+TEST(DomBindings, APageShownLaterKeepsItsLoadsLength) {
+    NavigationTiming timing;
+    timing.navigationStart = 1000;
+    timing.requestStart = 1100;
+    timing.responseEnd = 1300;
+    timing.shift(600000);
+    EXPECT_EQ(timing.navigationStart, 601000);
+    EXPECT_EQ(timing.requestStart, 601100);
+    EXPECT_EQ(timing.responseEnd, 601300);
+    EXPECT_EQ(timing.secureConnectionStart, 0);   // did not happen, and still has not
+}
+
+// WebIDL: members are the interface's; the object itself has none
+TEST(WindowInterfaces, NavigatorPerformanceAndCryptoMembersAreOnThePrototype) {
+    Page page(kPage);
+    page.script->setPageUrl("https://example.com/");
+    EXPECT_EQ(page.eval("[Object.getOwnPropertyNames(navigator).join(), Object.getOwnPropertyNames(performance).join(),"
+                        " Object.getOwnPropertyNames(crypto).join()].join('|')"), "||");
+    EXPECT_EQ(page.eval("var d = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent'), e;"
+                        "try { Navigator.prototype.userAgent; } catch (x) { e = x.name; }"
+                        "[typeof d.get, d.set, d.enumerable, e, d.get.call(navigator) === navigator.userAgent, d.get.name,"
+                        " Object.prototype.toString.call(navigator), String(crypto), String(screen), String(new XMLHttpRequest)].join('|')"),
+              "function||true|TypeError|true|get userAgent|[object Navigator]|[object Crypto]|[object Screen]|[object XMLHttpRequest]");
+    EXPECT_EQ(page.eval("[navigator.hardwareConcurrency >= 1, navigator.languages.join('+'), typeof navigator.sendBeacon, typeof navigator.locks,"
+                        " navigator.onLine, crypto.getRandomValues(new Uint8Array(4)).length, crypto.randomUUID().length, typeof crypto.subtle,"
+                        " performance.now() > 0].join()"),
+              "true,en-US+en,function,object,true,4,36,object,true");
+}
+
 TEST(DomBindings, UserTimingKeepsMarksAndMeasures) {
     Page page(kPage);
     EXPECT_EQ(page.eval("performance.mark('a', {startTime: 5, detail: 1}); performance.mark('b', {startTime: 9});"

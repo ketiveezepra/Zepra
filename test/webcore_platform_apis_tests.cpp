@@ -915,13 +915,15 @@ TEST_F(PlatformApis, ClipboardNativesRefuseWithoutActivation) {
                                                 [&](std::string& text) { text = system; return true; },
                                                 [](const std::string&) { return true; }});
     Page page;
-    // The natives are reachable from page script: they check for themselves
-    EXPECT_EQ(page.eval("typeof __zepraPlatform === 'object' ? __zepraPlatform.clipboardRead() + ':' + __zepraPlatform.clipboardWrite('x') : '1:1'"),
+    // A page cannot reach the natives, and they check for themselves
+    EXPECT_EQ(page.eval("typeof __zepraPlatform"), "undefined");
+    EXPECT_EQ(page.script->evaluate("__zepraPlatform.clipboardRead() + ':' + __zepraPlatform.clipboardWrite('x')", "<zepra-test>").value,
               "1:1");
     EXPECT_EQ(system, "secret");
     Page insecure("http://example.test/index.html");
     insecure.active = true;
-    EXPECT_EQ(insecure.eval("typeof __zepraPlatform === 'object' ? __zepraPlatform.clipboardRead() + ':' + __zepraPlatform.clipboardWrite('x') : '1:1'"),
+    EXPECT_EQ(insecure.eval("typeof __zepraPlatform"), "undefined");
+    EXPECT_EQ(insecure.script->evaluate("__zepraPlatform.clipboardRead() + ':' + __zepraPlatform.clipboardWrite('x')", "<zepra-test>").value,
               "1:1");
     EXPECT_EQ(system, "secret");
 }

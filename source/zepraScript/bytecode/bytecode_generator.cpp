@@ -52,9 +52,7 @@ void BytecodeChunk::writeShort(uint16_t value, uint32_t line) {
 }
 
 void BytecodeChunk::finish() {
-    std::unordered_map<std::string, size_t>().swap(stringConstants_);
-    std::unordered_map<uint64_t, size_t>().swap(numberConstants_);
-    std::vector<size_t>().swap(simpleConstants_);
+    index_.reset();
     code_.shrink_to_fit();
     constants_.shrink_to_fit();
     lineRuns_.shrink_to_fit();
@@ -87,20 +85,20 @@ size_t BytecodeChunk::addConstant(Runtime::Value value) {
         double d = value.asNumber();
         uint64_t bits;
         std::memcpy(&bits, &d, sizeof bits);
-        auto it = numberConstants_.find(bits);
-        if (it != numberConstants_.end()) return it->second;
+        auto it = index().numbers.find(bits);
+        if (it != index().numbers.end()) return it->second;
         constants_.push_back(value);
-        numberConstants_.emplace(bits, constants_.size() - 1);
+        index().numbers.emplace(bits, constants_.size() - 1);
         return constants_.size() - 1;
     }
     if (value.isBoolean() || value.isNull() || value.isUndefined()) {
-        for (size_t index : simpleConstants_) {
+        for (size_t index : index().simple) {
             const auto& existing = constants_[index];
             if (existing.type() != value.type()) continue;
             if (!value.isBoolean() || existing.asBoolean() == value.asBoolean()) return index;
         }
         constants_.push_back(value);
-        simpleConstants_.push_back(constants_.size() - 1);
+        index().simple.push_back(constants_.size() - 1);
         return constants_.size() - 1;
     }
     constants_.push_back(value);
@@ -108,18 +106,19 @@ size_t BytecodeChunk::addConstant(Runtime::Value value) {
 }
 
 bool BytecodeChunk::findStringConstant(const std::string& text, size_t& index) const {
-    auto it = stringConstants_.find(text);
-    if (it == stringConstants_.end()) return false;
+    if (!index_) return false;
+    auto it = index_->strings.find(text);
+    if (it == index_->strings.end()) return false;
     index = it->second;
     return true;
 }
 
 size_t BytecodeChunk::stringConstant(const std::string& text, Runtime::Value existing) {
-    auto it = stringConstants_.find(text);
-    if (it != stringConstants_.end()) return it->second;
+    auto it = index().strings.find(text);
+    if (it != index().strings.end()) return it->second;
     constants_.push_back(existing.isString() ? existing
                                              : Runtime::Value::string(new Runtime::String(text)));
-    stringConstants_.emplace(text, constants_.size() - 1);
+    index().strings.emplace(text, constants_.size() - 1);
     return constants_.size() - 1;
 }
 
@@ -2212,7 +2211,10 @@ void BytecodeGenerator::compileFunction(const FunctionSource& source, Runtime::F
     lazyRoot_ = nullptr;
     // Its first bytes take the line of the code it is in
     const uint32_t entryLine = currentLine_, entryColumn = currentColumn_;
-    if (source.text && source.text->valid()) fn->setSourceText(source.text->script, source.text->start, source.text->end);
+    // The engine's and the browser's own scripts make built-in functions, which
+    // have no source text to show (ECMA-262 §20.2.3.5: NativeFunction)
+    const bool builtIn = sourceName_ && sourceName_->compare(0, 7, "<zepra-") == 0;   // no URL starts so
+    if (!builtIn && source.text && source.text->valid()) fn->setSourceText(source.text->script, source.text->start, source.text->end);
     if (source.skipped) {
         // The lazy compile of the function around it jumped over its source
         std::shared_ptr<const LazyFunction> record;
@@ -3107,6 +3109,7 @@ void BytecodeGenerator::compileExpression(const Frontend::Expression* expr) {
             compileTemplateLiteral(static_cast<const Frontend::TemplateLiteralExpr*>(expr));
             break;
         case Frontend::NodeType::TaggedTemplateExpression: {
+            sharable_ = false;
             // One strings array per template site, made here and kept in the
             // constant pool, so a tag sees the same array on every call
             // (lit-html and friends cache on it)

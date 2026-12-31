@@ -170,6 +170,21 @@ else()
 endif()
 add_test(NAME NxRenderTests COMMAND nxrender_tests)
 
+# Drawing without a window (Linux): the offscreen context, the lookup of GL
+# functions with it, and the ZEPRA_OFFSCREEN test hook. ENABLE_EXPORTS: the
+# program counts the graphics cards that Mesa's libraries open.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(offscreen_fake_egl MODULE offscreen_fake_egl.cpp)
+    add_executable(offscreen_gl_tests offscreen_gl_tests.cpp)
+    set_target_properties(offscreen_gl_tests PROPERTIES ENABLE_EXPORTS ON)
+    add_dependencies(offscreen_gl_tests offscreen_fake_egl)
+    target_compile_definitions(offscreen_gl_tests PRIVATE OFFSCREEN_FAKE_EGL="$<TARGET_FILE:offscreen_fake_egl>")
+    target_include_directories(offscreen_gl_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/nxrender-cpp)
+    target_link_libraries(offscreen_gl_tests nxrender GTest::gtest Freetype::Freetype z GL X11 pthread ${CMAKE_DL_LIBS})
+    add_test(NAME OffscreenGlTests COMMAND offscreen_gl_tests)
+    set_tests_properties(OffscreenGlTests PROPERTIES TIMEOUT 300)
+endif()
+
 # The text field of the sign-in dialogs: editing keys, selection, copy and paste
 add_executable(auth_ui_tests auth_ui_tests.cpp
                ${PROJECT_SOURCE_DIR}/UI/settings/auth_ui.cpp
@@ -841,7 +856,7 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
         set_tests_properties(BrowserCrash.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endforeach()
     # Web security rules in the real browser against local servers (also needs python3)
-    foreach(rule cookies redirect_host broker broker_pages broker_answers)
+    foreach(rule cookies redirect_host broker broker_pages broker_answers streams frame_documents)
         add_test(NAME BrowserSecurity.${rule}
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/securitytest/${rule}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserSecurity.${rule} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
@@ -852,6 +867,10 @@ if(TARGET zepra_browser AND UNIX AND NOT APPLE)
                  COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/${page}_test.py $<TARGET_FILE:zepra_browser>)
         set_tests_properties(BrowserLayout.${page} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 RESOURCE_LOCK xvfb_harness)
     endforeach()
+    # Which pages that came from a form a background tab may drop
+    add_test(NAME BrowserLayout.tab_unload
+             COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/tab_unload_test.py $<TARGET_FILE:zepra_browser>)
+    set_tests_properties(BrowserLayout.tab_unload PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 200 RESOURCE_LOCK xvfb_harness)
     # <iframe> and <frame>: loading, origins, sandbox, cookies, painting and input
     add_test(NAME BrowserLayout.frames
              COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/layouttest/frames_test.py $<TARGET_FILE:zepra_browser>)
@@ -952,12 +971,14 @@ endif()
 add_test(NAME FramePolicyTests COMMAND frame_policy_test)
 
 # The documents' tokens, and what a page may ask for and have through the
-# network and cookie broker
-add_executable(net_broker_tests net_broker_tests.cpp
+# network, document and cookie broker
+add_executable(net_broker_tests net_broker_tests.cpp document_broker_tests.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/frame_registry.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/net_broker.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/broker/document_broker.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/response_filter.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/broker/cookie_broker.cpp
+               ${PROJECT_SOURCE_DIR}/source/integration/frame_policy.cpp
                ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
 target_include_directories(net_broker_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
 target_link_libraries(net_broker_tests networking GTest::gtest GTest::gtest_main)
@@ -965,6 +986,24 @@ if(NOT WIN32)
     target_link_libraries(net_broker_tests pthread)
 endif()
 add_test(NAME NetBrokerTests COMMAND net_broker_tests)
+
+# The connections of WebSocket and EventSource: whose they are, what they may
+# reach, and that they end with their document; also under a real page
+if(TARGET webcore)
+    add_executable(stream_broker_tests stream_broker_tests.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/frame_registry.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/net_broker.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/response_filter.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/cookie_broker.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/broker/stream_broker.cpp
+                   ${PROJECT_SOURCE_DIR}/source/integration/security_policy.cpp)
+    target_include_directories(stream_broker_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/integration)
+    target_link_libraries(stream_broker_tests webcore networking GTest::gtest GTest::gtest_main)
+    if(NOT WIN32)
+        target_link_libraries(stream_broker_tests pthread)
+    endif()
+    add_test(NAME StreamBrokerTests COMMAND stream_broker_tests)
+endif()
 
 # Another site's answers that were asked for without CORS: ORB, nosniff, CORP
 add_executable(response_filter_tests response_filter_tests.cpp
@@ -1024,5 +1063,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(page_process_sandbox_tests GTest::gtest pthread)
         add_test(NAME PageProcessSandboxTests COMMAND page_process_sandbox_tests)
         set_tests_properties(PageProcessSandboxTests PROPERTIES TIMEOUT 300)
+
+        # Painting inside that sandbox, with the frames in shared memory
+        add_executable(offscreen_sandbox_tests offscreen_sandbox_tests.cpp ${ZEPRA_IPC_SOURCES}
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/page_process_sandbox.cpp
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/syscall_filter.cpp
+                       ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox/landlock.cpp)
+        target_include_directories(offscreen_sandbox_tests PRIVATE ${PROJECT_SOURCE_DIR}/source/nxrender-cpp
+                                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/ipc
+                                   ${PROJECT_SOURCE_DIR}/source/platform/src/os/linux/page_sandbox)
+        target_compile_options(offscreen_sandbox_tests PRIVATE -fno-sanitize=vptr)   # as above
+        target_link_libraries(offscreen_sandbox_tests nxrender GTest::gtest Freetype::Freetype z GL X11 pthread ${CMAKE_DL_LIBS})
+        add_test(NAME OffscreenSandboxTests COMMAND offscreen_sandbox_tests)
+        set_tests_properties(OffscreenSandboxTests PROPERTIES TIMEOUT 300)
     endif()
 endif()

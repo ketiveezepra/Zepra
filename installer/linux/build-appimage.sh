@@ -24,6 +24,8 @@ RUNTIME_SHA=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 # Libraries taken from the user's system: glibc, the C++ runtime, and those tied to
 # its graphics driver, X server or fonts. From the AppImage project's list:
 # https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist
+# The browser does not link to libEGL: it loads the system's when it draws without a
+# window, and starts without it (test-packages.sh checks that).
 SYSTEM_LIBS=" ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libresolv.so.2
  libstdc++.so.6 libgcc_s.so.1 libGL.so.1 libGLX.so.0 libGLdispatch.so.0 libOpenGL.so.0 libEGL.so.1
  libX11.so.6 libxcb.so.1 libfontconfig.so.1 libfreetype.so.6 libharfbuzz.so.0 libexpat.so.1 libz.so.1 "

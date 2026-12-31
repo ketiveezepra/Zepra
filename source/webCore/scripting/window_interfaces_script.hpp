@@ -13,6 +13,10 @@ namespace Zepra::WebCore {
 
 /// JavaScript source, run once per page after the other platform scripts
 const char* windowInterfacesScript();
+
+/// Puts the members of navigator, performance and crypto on their interfaces'
+/// prototypes. For after the last script that adds to them.
+const char* interfaceMembersScript();
 /// JavaScript source: XPathEvaluator, XPathResult and document.evaluate()
 /// (DOM Level 3 XPath, over XPath 1.0)
 const char* xpathScript();

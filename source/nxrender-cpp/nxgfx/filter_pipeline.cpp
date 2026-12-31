@@ -11,11 +11,7 @@
 #include <iostream>
 
 #include "nxgfx/gl_includes.h"
-#ifdef __linux__
-#include <GL/glx.h>
-#elif _WIN32
-#include <windows.h>
-#endif
+#include "nxgfx/gl_lookup.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -42,18 +38,7 @@ static void loadFilterGLFunctions() {
     if (s_filterGLLoaded) return;
     s_filterGLLoaded = true;
 
-#if defined(__linux__)
-    #define FLOAD(name) nxf_##name = reinterpret_cast<decltype(nxf_##name)>( \
-        glXGetProcAddress(reinterpret_cast<const GLubyte*>(#name)))
-#elif defined(_WIN32)
-    #define FLOAD(name) nxf_##name = reinterpret_cast<decltype(nxf_##name)>( \
-        wglGetProcAddress(#name))
-#elif defined(__APPLE__)
-    #define FLOAD(name) nxf_##name = reinterpret_cast<decltype(nxf_##name)>( \
-        nxAppleGetProcAddress(#name))
-#else
-    #define FLOAD(name) (void)0
-#endif
+    #define FLOAD(name) nxf_##name = reinterpret_cast<decltype(nxf_##name)>(glFunction(#name))
     FLOAD(glGenFramebuffers);
     FLOAD(glBindFramebuffer);
     FLOAD(glFramebufferTexture2D);

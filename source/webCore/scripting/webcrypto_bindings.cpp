@@ -774,7 +774,7 @@ const char* webCryptoScript() {
 (function () {
   'use strict';
   var N = typeof __zepraWebCrypto === 'object' ? __zepraWebCrypto : null;
-  try { globalThis.__zepraWebCrypto = undefined; delete globalThis.__zepraWebCrypto; } catch (e) {}
+  __zepraWebCrypto = undefined;
   if (!N || typeof crypto !== 'object' || !crypto) return;
 
   var P = Promise;

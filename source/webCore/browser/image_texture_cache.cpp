@@ -53,6 +53,11 @@ std::vector<uint32_t> ImageTextureCache::put(const std::string& url, ImageCacheE
     return dropped;
 }
 
+void ImageTextureCache::nobodyWaits(const std::string& url) {
+    auto it = entries_.find(url);
+    if (it != entries_.end() && it->second.owners.empty()) it->second.orphaned = true;
+}
+
 void ImageTextureCache::releaseTab(int tabId) {
     for (auto& [url, entry] : entries_) {
         auto owner = std::find(entry.owners.begin(), entry.owners.end(), tabId);

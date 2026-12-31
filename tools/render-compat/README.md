@@ -11,10 +11,12 @@ tools/render-compat/compare.py --only paint        # one page of cases (cases/pa
 tools/render-compat/compare.py --case grid-areas   # cases whose name contains this
 tools/render-compat/compare.py --out DIR           # report.md and the failure images go in DIR
 tools/render-compat/compare.py --update-baseline   # after a full run: record what matches now
+tools/render-compat/compare.py --offscreen         # Zepra's window with Zepra without one
 ```
 
 It needs a built `build_ninja/bin/zepra_browser` (or `--bin PATH`), `google-chrome` or
-`chromium` (or `--chrome PATH`), `Xvfb` and Python's Pillow.
+`chromium` (or `--chrome PATH`), `Xvfb` and Python's Pillow. `--offscreen` needs no Chrome, but
+Mesa's EGL (Ubuntu: `libegl1`, `libegl-mesa0`, `libgl1-mesa-dri`).
 
 ## What it compares
 
@@ -33,6 +35,20 @@ It needs a built `build_ninja/bin/zepra_browser` (or `--bin PATH`), `google-chro
 For every failing case, `NAME.png` shows Zepra | Chrome | the differing pixels, and `report.md`
 lists what was off: `#2 [x, y, w, h] want [x, y, w, h]` names the second marked element.
 
+## The window and offscreen painting
+
+`--offscreen` loads each page in Zepra twice, in its window under Xvfb and with no window or display
+(`ZEPRA_OFFSCREEN`, a test hook: see `source/nxrender-cpp/platform/linux_offscreen_platform.h`), and
+compares the two. It shows that a page painted offscreen looks like one in the window.
+
+- **The tolerance is zero.** Both sides draw with the same software renderer (Mesa's llvmpipe) and the
+  same kind of OpenGL context, so not even rounding differs: all cases were equal to the last pixel
+  when this mode was made. The whole frame counts, the browser's own interface included, and the reported
+  geometry too.
+- It has no baseline: any difference makes it exit with status 1. `PAGE-window.png`,
+  `PAGE-offscreen.png` and `PAGE-difference.png` then show the frames.
+- It says nothing about a window drawn by a graphics card, which rounds in its own way.
+
 ## The baseline
 
 `baseline.txt` lists the cases that match Chrome. A run exits with status 1 when one of them stops
@@ -42,7 +58,9 @@ change with the fix.
 ## Adding a case
 
 Add a `<div class="case" data-case="name">` to the page for its area (`css-parsing`, `flex-grid`,
-`layout`, `paint`, `patterns`, `text`). Mark each element whose box matters with `data-m`. Add
+`layout`, `tables`, `paint`, `effects`, `webgl`, `large`, `patterns`, `text`). Mark each element whose box matters with `data-m`. Add
 `data-cs="prop,prop"` to also report computed values. Keep each case inside its 340 × 180 px cell
 and use fonts both browsers have (`base.css` sets the defaults). A case that only checks paint
-needs no `data-m`.
+needs no `data-m`. The cases of
+`large.html` lie 20,000 px down a long page. What a case draws must be finished at the load event and
+never change after it, or `--offscreen` compares two different moments.

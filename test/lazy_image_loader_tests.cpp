@@ -239,6 +239,27 @@ TEST_F(LazyImageLoaderTest, ImagesGoWithTheLastPageThatUsesThem) {
     EXPECT_TRUE(pollUntil([&] { return again.textureId != 0; }));
 }
 
+TEST_F(LazyImageLoaderTest, AnImageThatArrivesAfterItsPageIsGoneGoesToo) {
+    std::vector<uint32_t> destroyed;
+    loader_.setTextureDestroyer([&](uint32_t t) { destroyed.push_back(t); });
+    const std::string late = writeBmp(dir_ / "late.bmp");
+    loader_.start(2);
+    {
+        LayoutBox box;
+        loader_.queueImage(&box, late, 0, 1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (loader_.fetchCount() == 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_EQ(loader_.fetchCount(), 1u);   // on its way: it cannot be called back
+        loader_.cancelTab(1);
+        loader_.releaseTab(1);
+    }
+    ASSERT_TRUE(pollUntil([&] { return loader_.textureBytes() > 0; }));
+    EXPECT_EQ(loader_.dropUnused(), 1u);
+    EXPECT_EQ(destroyed.size(), 1u);
+    EXPECT_EQ(loader_.textureBytes(), 0u);
+}
+
 TEST_F(LazyImageLoaderTest, WithoutAFetcherNothingIsRead) {
     const std::string url = writeBmp(dir_ / "e.bmp");
     loader_.setFetcher(nullptr);

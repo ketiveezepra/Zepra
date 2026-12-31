@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>effects</title>
+<link rel="stylesheet" href="base.css">
+<style>
+.stripes { background: repeating-linear-gradient(90deg, #cc3333 0 15px, #ffee88 15px 30px, #3366cc 30px 45px); }
+.box { width: 60px; height: 60px; float: left; margin: 8px; }
+</style>
+<div class="origin"></div>
+<div class="case" data-case="backdrop-blur"><div class="stripes" style="width:300px;height:150px;position:relative"><div data-m style="position:absolute;left:40px;top:30px;width:180px;height:80px;backdrop-filter:blur(6px);background:rgba(255,255,255,.3)"></div></div></div>
+<div class="case" data-case="backdrop-colours"><div class="stripes" style="width:300px;height:150px;position:relative"><div style="position:absolute;left:20px;top:20px;width:80px;height:100px;backdrop-filter:grayscale(1)"></div><div style="position:absolute;left:110px;top:20px;width:80px;height:100px;backdrop-filter:invert(1);border-radius:30px"></div><div style="position:absolute;left:200px;top:20px;width:80px;height:100px;backdrop-filter:brightness(.5)"></div></div></div>
+<div class="case" data-case="filter-blur"><div class="b" style="width:100px;height:80px;margin:30px;filter:blur(5px)"></div></div>
+<div class="case" data-case="filter-list"><div class="r box" style="filter:hue-rotate(90deg)"></div><div class="g box" style="filter:saturate(3)"></div><div class="b box" style="filter:contrast(.5) sepia(.6)"></div><div class="b box" style="filter:invert(1) opacity(.5)"></div></div>
+<div class="case" data-case="filter-drop-shadow"><div style="width:0;height:0;margin:20px;border:40px solid transparent;border-bottom-color:#33aa55;filter:drop-shadow(8px 8px 3px rgba(0,0,0,.6))"></div></div>
+<div class="case" data-case="filter-on-group"><div style="filter:blur(2px) brightness(1.2);width:200px;height:120px;margin:15px"><div class="r" style="width:120px;height:60px"></div><div class="b" style="width:160px;height:40px;opacity:.6"></div></div></div>
+<div class="case" data-case="blend-modes"><style>.bm{position:absolute;width:44px;height:110px;top:20px;background:#3399ff}</style><div style="position:relative;width:330px;height:150px;background:linear-gradient(#ffcc00,#883300);isolation:isolate"><div class="bm" style="left:8px;mix-blend-mode:screen"></div><div class="bm" style="left:62px;mix-blend-mode:overlay"></div><div class="bm" style="left:116px;mix-blend-mode:darken"></div><div class="bm" style="left:170px;mix-blend-mode:difference"></div><div class="bm" style="left:224px;mix-blend-mode:color-dodge"></div><div class="bm" style="left:278px;mix-blend-mode:luminosity"></div></div></div>
+<div class="case" data-case="nested-opacity"><div style="opacity:.7;width:260px;height:140px;background:#000;padding:10px"><div style="opacity:.5;width:200px;height:100px;background:#ff0"><div class="b" style="width:100px;height:60px;opacity:.8"></div></div></div></div>
+<div class="case" data-case="nested-round-clips"><div style="width:240px;height:150px;border-radius:75px;overflow:hidden;background:#ddd"><div style="width:200px;height:120px;margin:15px 20px;border-radius:0 60px 0 60px;overflow:hidden;background:#33aa55"><div class="stripes" style="width:240px;height:80px"></div></div></div></div>
+<div class="case" data-case="clip-path-group"><div style="width:220px;height:150px;clip-path:polygon(50% 0,100% 40%,80% 100%,20% 100%,0 40%)"><div class="stripes" style="width:220px;height:150px"><div class="g" style="width:100px;height:100px;clip-path:circle(45px)"></div></div></div></div>
+<div class="case" data-case="clip-in-rotation"><div style="width:140px;height:90px;margin:40px 60px;transform:rotate(25deg);overflow:hidden;border-radius:16px;background:#ddd"><div class="stripes" style="width:200px;height:60px"></div></div></div>
+<div class="case" data-case="perspective"><div style="perspective:300px;width:300px;height:170px"><div class="stripes" data-m style="width:180px;height:120px;margin:0 60px;transform:translateY(20px) rotateY(45deg)"></div></div></div>
+<div class="case" data-case="gradient-kinds"><div class="box" style="background:conic-gradient(red,yellow,lime,blue,red)"></div><div class="box" style="background:repeating-radial-gradient(circle,#000 0 5px,#fff 5px 10px)"></div><div class="box" style="background:linear-gradient(45deg,rgba(255,0,0,.8),rgba(0,0,255,0))"></div><div class="box" style="background:radial-gradient(ellipse at top left,#0ff,#f0f 60%,#000)"></div></div>
+<div class="case" data-case="images-scaled"><img data-m style="width:96px;height:96px;margin:8px;float:left;image-rendering:pixelated" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAIElEQVR4nG3JoQ0AMAzAMFfa/y+npHDIwEKovCFhzu8srbcP/YAcRaYAAAAASUVORK5CYII="><img data-m style="width:180px;height:120px;margin:8px;float:left" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 90 60'%3E%3Crect width='90' height='60' fill='%23def'/%3E%3Ccircle cx='30' cy='30' r='22' fill='%23c33' fill-opacity='.7'/%3E%3Cpath d='M40 50L60 8L82 50Z' fill='%2336c' stroke='%23000' stroke-width='3'/%3E%3C/svg%3E"></div>
+<div class="case" data-case="canvas-shapes"><canvas data-m width="320" height="170"></canvas></div>
+<div class="case" data-case="canvas-composite"><canvas data-m width="320" height="170"></canvas></div>
+<script>
+(function () {
+  var c = document.querySelector('[data-case="canvas-shapes"] canvas').getContext('2d');
+  var g = c.createLinearGradient(0, 0, 100, 100); g.addColorStop(0, '#f80'); g.addColorStop(1, '#08f');
+  c.fillStyle = g; c.fillRect(10, 10, 100, 100);
+  c.save(); c.shadowColor = 'rgba(0,0,0,.6)'; c.shadowBlur = 8; c.shadowOffsetX = 5; c.shadowOffsetY = 5;
+  c.fillStyle = '#fff'; c.beginPath(); c.arc(170, 60, 40, 0, Math.PI * 2); c.fill(); c.restore();
+  c.save(); c.beginPath(); c.moveTo(230, 10); c.lineTo(310, 10); c.lineTo(270, 110); c.closePath(); c.clip();
+  for (var i = 0; i < 10; i++) { c.fillStyle = i % 2 ? '#393' : '#fd0'; c.fillRect(225, 10 + i * 10, 90, 10); } c.restore();
+  c.lineWidth = 7; c.lineCap = 'round'; c.setLineDash([12, 14]); c.strokeStyle = '#939';
+  c.beginPath(); c.moveTo(20, 145); c.bezierCurveTo(100, 90, 180, 200, 300, 135); c.stroke();
+  c = document.querySelector('[data-case="canvas-composite"] canvas').getContext('2d');
+  ['source-atop', 'destination-over', 'xor', 'lighter'].forEach(function (mode, i) {
+    var layer = document.createElement('canvas'); layer.width = layer.height = 75;
+    var l = layer.getContext('2d');
+    l.fillStyle = '#c33'; l.fillRect(5, 5, 45, 45); l.globalCompositeOperation = mode;
+    l.fillStyle = '#36c'; l.globalAlpha = 0.8; l.fillRect(25, 25, 45, 45);
+    c.drawImage(layer, i * 80, 5);
+    var pixels = l.getImageData(0, 0, 75, 75);
+    for (var k = 0; k < pixels.data.length; k += 4) pixels.data[k] = 255 - pixels.data[k];
+    c.putImageData(pixels, i * 80, 90);
+  });
+})();
+</script>
+<script src="harness.js"></script>

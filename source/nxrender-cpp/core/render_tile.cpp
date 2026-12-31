@@ -4,12 +4,7 @@
 #include "render_tile.h"
 #include "nxgfx/context.h"
 #include "nxgfx/gl_includes.h"
-
-#ifdef __linux__
-#include <GL/glx.h>
-#elif _WIN32
-#include <windows.h>
-#endif
+#include "nxgfx/gl_lookup.h"
 
 namespace NXRender {
 
@@ -32,18 +27,7 @@ static void loadRTGLFunctions() {
     if (s_rtGLLoaded) return;
     s_rtGLLoaded = true;
 
-#if defined(__linux__)
-    #define RTLOAD(name) rt_##name = reinterpret_cast<decltype(rt_##name)>( \
-        glXGetProcAddress(reinterpret_cast<const GLubyte*>(#name)))
-#elif defined(_WIN32)
-    #define RTLOAD(name) rt_##name = reinterpret_cast<decltype(rt_##name)>( \
-        wglGetProcAddress(#name))
-#elif defined(__APPLE__)
-    #define RTLOAD(name) rt_##name = reinterpret_cast<decltype(rt_##name)>( \
-        nxAppleGetProcAddress(#name))
-#else
-    #define RTLOAD(name) (void)0
-#endif
+    #define RTLOAD(name) rt_##name = reinterpret_cast<decltype(rt_##name)>(glFunction(#name))
     RTLOAD(glGenFramebuffers);
     RTLOAD(glBindFramebuffer);
     RTLOAD(glFramebufferTexture2D);

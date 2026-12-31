@@ -410,7 +410,9 @@ void PlatformRealm::exposeSecureMembers() {
     Value navigator = vm_->getGlobal("navigator");
     if (!navigator.isObject()) return;
     exposed_ = isSecure ? 1 : 0;
+    // Members are the interface's (interfaceMembersScript); a worker's are its navigator's own
     Object* nav = navigator.asObject();
+    if (!worker_ && nav->prototype() && nav->prototype() != vm_->intrinsic(VM::Intrinsic::Object)) nav = nav->prototype();
     std::weak_ptr<PlatformRealm> weak = weak_from_this();
     for (const char* name : {"locks", "storage", "clipboard"}) {
         if (worker_ && std::strcmp(name, "clipboard") == 0) continue;   // a page's only

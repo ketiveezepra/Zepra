@@ -59,6 +59,10 @@ public:
     /// textures of the old entry that the new one does not keep
     std::vector<uint32_t> put(const std::string& url, ImageCacheEntry entry, int tabId);
 
+    /// The picture came when no box waited for it any more: unless a page asks
+    /// for it after all, it goes with the orphaned ones
+    void nobodyWaits(const std::string& url);
+
     /// `tabId` closed: it owns nothing any more; entries it alone used are orphaned
     void releaseTab(int tabId);
 

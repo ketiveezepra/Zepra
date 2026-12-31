@@ -256,15 +256,16 @@ const char* const kEventSourceScript = R"JS(
 
 /// What the network threads left for the page's thread
 struct StreamInbox {
-    /// Head, Data and End come from the network; Event is one parsed event
-    /// of a Data item, waiting for its own task
-    enum class Kind { Head, Data, End, Event };
+    /// News: the stream host has something for the source, which becomes Open,
+    /// Data, End and Refused. Head, Data and End are what the fetch handler
+    /// answered. Event is one parsed event, waiting for its own task.
+    enum class Kind { News, Open, Head, Data, End, Refused, Event };
     struct Item {
         int source = 0;
         int attempt = 0;
         Kind kind = Kind::End;
         FetchResponse head;     // Head
-        std::string bytes;      // Data
+        std::string bytes;      // Data; Open: the origin that answered
         EventStreamParser::Event event;   // Event
     };
     std::mutex mutex;
@@ -303,13 +304,15 @@ public:
     ~EventSourceHost() {
         // The page is going: no stream is wanted any more
         for (auto& entry : sources_) {
-            if (entry.second.aborted) entry.second.aborted->store(true);
+            letGo(entry.second);
         }
     }
 
     void install();
     void pump();
-    void setStreamHandler(EventStreamHandler handler) { streamHandler_ = std::move(handler); }
+    void setStreamHost(EventStreamHost host) {
+        streamHost_ = host.open ? std::make_shared<EventStreamHost>(std::move(host)) : nullptr;
+    }
     size_t openCount() const { return sources_.size(); }
 
 private:
@@ -320,7 +323,9 @@ private:
         bool withCredentials = false;
         State state = State::Connecting;
         int attempt = 0;                 // the request whose results count; 0: none
-        std::shared_ptr<std::atomic<bool>> aborted;   // that request's
+        std::shared_ptr<EventStreamHost> host;        // where its stream is
+        uint64_t stream = 0;             // the host's number for it; 0: none
+        std::shared_ptr<std::atomic<bool>> aborted;   // the request's, without a host
         std::unique_ptr<EventStreamParser> parser;    // while open
         std::string origin;              // of the stream's final URL, while open
         std::string lastEventId;         // last event ID string
@@ -337,7 +342,14 @@ private:
         auto it = sources_.find(id);
         return it == sources_.end() ? nullptr : &it->second;
     }
+    /// Nobody wants the source's request any more
+    static void letGo(Source& s) {
+        if (s.stream) s.host->giveUp(s.stream);
+        s.stream = 0;
+        if (s.aborted) s.aborted->store(true);
+    }
     void connect(int id);
+    void announce(int id, const std::string& origin);
     void reestablish(int id);
     void fail(int id);
     void remove(int id);
@@ -346,7 +358,7 @@ private:
 
     ScriptContext& page_;
     EventSourceHooks hooks_;
-    EventStreamHandler streamHandler_;
+    std::shared_ptr<EventStreamHost> streamHost_;   // null: the fetch handler answers
     VM* vm_ = nullptr;
     std::shared_ptr<StreamInbox> inbox_ = std::make_shared<StreamInbox>();
     std::map<int, Source> sources_;
@@ -419,7 +431,7 @@ void EventSourceHost::close(int id) {
 void EventSourceHost::remove(int id) {
     Source* s = find(id);
     if (!s) return;
-    if (s->aborted) s->aborted->store(true);
+    letGo(*s);
     if (s->timer) page_.clearTimeout(s->timer);
     sources_.erase(id);
     Value store = vm_->getGlobal(kStoreName);
@@ -434,9 +446,35 @@ void EventSourceHost::connect(int id) {
     s->attempt = attempt;
     s->state = State::Connecting;
     s->parser.reset();
-    s->aborted = std::make_shared<std::atomic<bool>>(false);
 
     const PageUrl target = PageUrl::parse(s->url);
+    std::weak_ptr<StreamInbox> inbox = inbox_;
+    // Both may answer inside the call; that only fills the inbox
+    if (streamHost_) {
+        StreamRequest wanted;
+        wanted.url = target.withoutFragment();
+        wanted.withCredentials = s->withCredentials;
+        wanted.lastEventId = s->lastEventId;
+        s->host = streamHost_;
+        s->stream = streamHost_->open(wanted, [inbox, id, attempt] {
+            std::shared_ptr<StreamInbox> box = inbox.lock();
+            if (!box) return;   // the page is gone
+            StreamInbox::Item item;
+            item.source = id;
+            item.attempt = attempt;
+            item.kind = StreamInbox::Kind::News;
+            box->push(std::move(item));
+        });
+        if (!s->stream) {   // the page has no network any more: no other attempt
+            StreamInbox::Item item;
+            item.source = id;
+            item.attempt = attempt;
+            item.kind = StreamInbox::Kind::Refused;
+            inbox_->push(std::move(item));
+        }
+        return;
+    }
+    s->aborted = std::make_shared<std::atomic<bool>>(false);
     const PageUrl pageUrl = PageUrl::parse(page_.initiatorUrl());
     FetchRequest request;
     request.method = "GET";
@@ -455,7 +493,6 @@ void EventSourceHost::connect(int id) {
     request.pageUrl = page_.originUrl();
     request.aborted = s->aborted;
 
-    std::weak_ptr<StreamInbox> inbox = inbox_;
     auto push = [inbox, id, attempt](StreamInbox::Kind kind, FetchResponse head, std::string bytes) {
         std::shared_ptr<StreamInbox> box = inbox.lock();
         if (!box) return;   // the page is gone
@@ -467,22 +504,6 @@ void EventSourceHost::connect(int id) {
         item.bytes = std::move(bytes);
         box->push(std::move(item));
     };
-    // The handlers may answer inside the call, and may run script-free code
-    // only: nothing below touches the source again
-    if (streamHandler_) {
-        EventStreamCallbacks callbacks;
-        callbacks.opened = [push](FetchResponse head) {
-            head.body.clear();
-            push(StreamInbox::Kind::Head, std::move(head), std::string());
-        };
-        callbacks.data = [push](std::string bytes) {
-            push(StreamInbox::Kind::Data, FetchResponse(), std::move(bytes));
-        };
-        callbacks.closed = [push](std::string) { push(StreamInbox::Kind::End, FetchResponse(), std::string()); };
-        EventStreamHandler handler = streamHandler_;
-        handler(request, std::move(callbacks));
-        return;
-    }
     FetchHandler handler = hooks_.fetchHandler ? hooks_.fetchHandler() : FetchHandler();
     if (!handler) {
         FetchResponse none;
@@ -530,17 +551,41 @@ void EventSourceHost::pump() {
     pumping_ = false;
 }
 
-// `next` is what the pump handles after this item: a Data item puts its events at its front
+// `next` is what the pump handles after this item: News and Data items put what they hold at its front
 void EventSourceHost::handle(StreamInbox::Item& item, std::deque<StreamInbox::Item>& next) {
     const int id = item.source;
     Source* s = find(id);
     if (!s || s->attempt != item.attempt) return;   // closed, or of an attempt given up
     switch (item.kind) {
+        case StreamInbox::Kind::News: {
+            if (!s->stream) return;
+            std::vector<StreamNews> news = s->host->take(s->stream);
+            for (auto it = news.rbegin(); it != news.rend(); ++it) {
+                using Kind = StreamInbox::Kind;
+                StreamInbox::Item one;
+                one.source = id;
+                one.attempt = item.attempt;
+                switch (it->kind) {
+                    case StreamNews::Kind::Open: one.kind = Kind::Open; one.bytes = std::move(it->origin); break;
+                    case StreamNews::Kind::Data: one.kind = Kind::Data; one.bytes = std::move(it->bytes); break;
+                    case StreamNews::Kind::Ended: one.kind = Kind::End; break;
+                    case StreamNews::Kind::Refused: one.kind = Kind::Refused; break;
+                }
+                next.push_front(std::move(one));
+            }
+            return;
+        }
+        case StreamInbox::Kind::Open:
+            announce(id, item.bytes);
+            return;
+        case StreamInbox::Kind::Refused:
+            fail(id);
+            return;
         case StreamInbox::Kind::Head: {
             if (s->state != State::Connecting) return;
             if (!item.head.error.empty()) {
                 // A network error. Without any network another attempt is futile.
-                const bool network = streamHandler_ || (hooks_.fetchHandler && hooks_.fetchHandler());
+                const bool network = hooks_.fetchHandler && hooks_.fetchHandler();
                 if (network) reestablish(id);
                 else fail(id);
                 return;
@@ -549,13 +594,8 @@ void EventSourceHost::handle(StreamInbox::Item& item, std::deque<StreamInbox::It
                 fail(id);
                 return;
             }
-            // Announce the connection
-            s->state = State::Open;
-            s->failures = 0;
-            s->parser = std::make_unique<EventStreamParser>(s->lastEventId);
             const PageUrl finalUrl = PageUrl::parse(item.head.url.empty() ? s->url : item.head.url);
-            s->origin = finalUrl.valid ? finalUrl.origin() : PageUrl::parse(s->url).origin();
-            deliver(id, {str("open")});
+            announce(id, finalUrl.valid ? finalUrl.origin() : PageUrl::parse(s->url).origin());
             return;
         }
         case StreamInbox::Kind::Data: {
@@ -589,6 +629,17 @@ void EventSourceHost::handle(StreamInbox::Item& item, std::deque<StreamInbox::It
     }
 }
 
+// HTML "announce the connection"
+void EventSourceHost::announce(int id, const std::string& origin) {
+    Source* s = find(id);
+    if (!s || s->state != State::Connecting) return;
+    s->state = State::Open;
+    s->failures = 0;
+    s->parser = std::make_unique<EventStreamParser>(s->lastEventId);
+    s->origin = origin;
+    deliver(id, {str("open")});
+}
+
 // HTML "reestablish the connection": an error event now, the next request
 // after the reconnection time
 void EventSourceHost::reestablish(int id) {
@@ -598,7 +649,7 @@ void EventSourceHost::reestablish(int id) {
     s->state = State::Connecting;
     s->parser.reset();
     s->attempt = 0;
-    if (s->aborted) s->aborted->store(true);
+    letGo(*s);
     s->failures = wasOpen ? 0 : s->failures + 1;
     deliver(id, {str("error"), Value::boolean(true)});
     s = find(id);
@@ -625,7 +676,7 @@ void EventSourceHost::fail(int id) {
     Source* s = find(id);
     if (!s) return;
     s->attempt = 0;
-    if (s->aborted) s->aborted->store(true);
+    letGo(*s);
     deliver(id, {str("error"), Value::boolean(false)});
     remove(id);
 }
@@ -687,8 +738,8 @@ std::shared_ptr<EventSourceHost> installEventSource(ScriptContext& page, EventSo
     return host;
 }
 
-void setEventStreamHandler(ScriptContext& page, EventStreamHandler handler) {
-    if (EventSourceHost* host = page.eventSourceHost()) host->setStreamHandler(std::move(handler));
+void setEventStreamHost(ScriptContext& page, EventStreamHost streams) {
+    if (EventSourceHost* host = page.eventSourceHost()) host->setStreamHost(std::move(streams));
 }
 
 void pumpEventSources(EventSourceHost* host) {

@@ -34,7 +34,8 @@ jobs:
             libx11-dev libxrandr-dev libgl-dev libglu1-mesa-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev libwebp-dev \
             libssl-dev libcurl4-openssl-dev zlib1g-dev \
-            libsdl2-dev libjson-c-dev
+            libsdl2-dev libjson-c-dev \
+            libegl1 libegl-mesa0 libgl1-mesa-dri xvfb fonts-dejavu-core
 
       - name: Configure
         run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DUSE_NXRENDER=ON
@@ -45,6 +46,11 @@ jobs:
 
       - name: NXRender tests
         run: ctest --test-dir build/test -R "NxRenderTests|NxPdfTest" --output-on-failure
+
+      # Drawing without a window: Mesa's EGL and llvmpipe, and Xvfb for one test
+      # (installed above; with CI set the tests fail where these are missing)
+      - name: Offscreen drawing tests
+        run: ctest --test-dir build/test -R "OffscreenGlTests|OffscreenSandboxTests" --output-on-failure
 
       # Plays through the null device: no sound hardware on the runner
       - name: NXAudio tests
@@ -182,7 +188,8 @@ jobs:
             libx11-dev libxrandr-dev libgl-dev libglu1-mesa-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev libwebp-dev \
             libssl-dev libcurl4-openssl-dev zlib1g-dev \
-            libsdl2-dev libjson-c-dev
+            libsdl2-dev libjson-c-dev \
+            libegl1 libegl-mesa0 libgl1-mesa-dri xvfb fonts-dejavu-core
 
       - name: Configure
         run: >
@@ -196,7 +203,7 @@ jobs:
         run: >
           cmake --build build --parallel $(nproc) -- -k 0
           nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests
-          security_policy_test net_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests
+          security_policy_test net_broker_tests stream_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests
           webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests
           webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests
           webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests
@@ -216,7 +223,7 @@ jobs:
           set -e
           cd build/bin
           for t in nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests \
-                   security_policy_test net_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests \
+                   security_policy_test net_broker_tests stream_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests \
                    webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests \
                    webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests \
                    webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests \

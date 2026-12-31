@@ -2,28 +2,21 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file eventsource_stream.hpp
- * @brief The network side of EventSource: a GET whose response body is
- *        handed on while it arrives
+ * @brief The wire under EventSource: a GET over HTTP/1.1 whose response body
+ *        is handed on while it arrives
  *
- * networkEventStreamHandler() gives the EventStreamHandler a browser
- * installs with setEventStreamHandler(). Each request runs on a thread of
- * its own: it resolves the host, connects (TLS for https), sends the
- * request over HTTP/1.1, follows redirects, applies the CORS check to a
- * response of another origin and then reports the body piece by piece
- * until the server ends it or the page gives the request up.
- *
- * Cookies come from and go to NXNet's cookie jar under the same rules as a
- * fetch(): always within the page's origin, to another origin only with
- * credentials 'include'.
+ * It resolves the host, connects (TLS for https), sends the request and reads
+ * the response's head, then the body piece by piece. It decides nothing:
+ * what may be asked for, with which cookies and Origin, redirects and CORS
+ * are the browser's (source/integration/broker).
  */
 
 #pragma once
 
-#include "scripting/eventsource_bindings.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -75,36 +68,42 @@ private:
     std::string line_;             // a chunk-size or trailer line being read
 };
 
-/**
- * @brief Fetch's CORS check for a response of another origin: its
- * Access-Control-Allow-Origin must be `*` (not with credentials) or the
- * request's origin, and with credentials Access-Control-Allow-Credentials
- * must be `true`.
- * @param allowOrigin every Access-Control-Allow-Origin value of the response
- * @param allowCredentials every Access-Control-Allow-Credentials value
- * @param requestOrigin the Origin header the request carried
- */
-bool eventStreamCorsAllows(const std::vector<std::string>& allowOrigin,
-                           const std::vector<std::string>& allowCredentials,
-                           const std::string& requestOrigin, bool withCredentials);
+/// One connection at a time, used by one thread. An interface, so that a test can have its own.
+class EventStreamWire {
+public:
+    struct Request {
+        std::string url;         ///< http(s), without fragment
+        /// Host, Connection, Accept-Encoding and the body's framing are the
+        /// wire's own, and Cookie is `cookies`: dropped here
+        std::vector<std::pair<std::string, std::string>> headers;
+        std::string cookies;     ///< Cookie header; empty sends none
+        std::string userAgent;   ///< User-Agent header; empty sends none
+    };
+    /// The head of the response, with all its headers
+    struct Answer {
+        int status = 0;          ///< 0: no response
+        std::string statusText;
+        std::vector<std::pair<std::string, std::string>> headers;
+        std::string error;       ///< why there is none
+    };
+    enum class Read {
+        Data,      ///< some of the body
+        Nothing,   ///< nothing came for a while
+        Ended,     ///< the body is complete
+        Broken     ///< the connection or the body's framing broke
+    };
 
-/// What the browser decides for the stream's requests
-struct EventStreamPolicy {
-    /// Whether the page at `pageUrl` may load `url` at all (mixed content,
-    /// blocked schemes). Asked for the first URL and for each redirect.
-    /// Without one, only an http: stream of an https: page is refused.
-    std::function<bool(const std::string& pageUrl, const std::string& url)> mayLoad;
-    /// The Cookie header for `url`, and what takes that answer's Set-Cookie
-    /// values; `credentials` is the request's mode. The browser knows whose the
-    /// stream is. Without them it goes without cookies. Called on its thread.
-    std::function<std::string(const std::string& url, const std::string& credentials)> cookiesFor;
-    std::function<void(const std::string& url, const std::string& credentials,
-                       const std::vector<std::string>& setCookies)> storeCookies;
-    /// User-Agent header; empty sends none
-    std::string userAgent;
+    virtual ~EventStreamWire() = default;
+
+    /// Asks for `request` on a new connection; the one before is closed. No
+    /// redirect is followed.
+    virtual Answer get(const Request& request) = 0;
+    /// The next piece of the last answer's body, appended to `body`
+    virtual Read read(std::string& body) = 0;
 };
 
-/// The handler described at the top of this file
-EventStreamHandler networkEventStreamHandler(EventStreamPolicy policy = EventStreamPolicy());
+/// The one that uses the network. `cancelled` is asked often: once it says so,
+/// what the wire is at ends with an error.
+std::unique_ptr<EventStreamWire> networkEventStreamWire(std::function<bool()> cancelled);
 
 } // namespace Zepra::WebCore

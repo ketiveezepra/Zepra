@@ -5,21 +5,17 @@
  * @brief The WebSocket interface. See websocket_bindings.hpp
  *
  * The interface itself is script (kWebSocketScript) on four native hooks.
- * A realm keeps, per WebSocket that is not closed, its connection; the
+ * A realm keeps, per WebSocket that is not closed, its connection's number; the
  * script objects are kept alive by a hidden global (' webSockets', by id)
  * for as long, since a WebSocket that can still fire events must not be
  * collected (WebSockets "Garbage collection").
  */
 
 #include "scripting/websocket_bindings.hpp"
-#include "scripting/websocket_connection.hpp"
 #include "scripting/main_thread_wake.hpp"
 #include "scripting/page_url.hpp"
 #include "scripting/request_body.hpp"
-
-#include "browser/user_agent.hpp"
-
-#include "hsts_store.hpp"
+#include "scripting/utf8.hpp"
 
 #include "runtime/async/promise.hpp"
 #include "runtime/execution/js_error.hpp"
@@ -28,10 +24,7 @@
 #include "runtime/objects/object.hpp"
 #include "runtime/objects/value.hpp"
 
-#include "zepra/os/net.h"
-
 #include <algorithm>
-#include <ctime>
 #include <deque>
 #include <iostream>
 #include <map>
@@ -68,7 +61,7 @@ std::string lower(std::string s) {
 /// `text` as well-formed UTF-8: what is not (a lone surrogate of a script
 /// string) becomes U+FFFD, as converting to a USVString does
 std::string wellFormedUtf8(std::string text) {
-    if (WebSocketConnection::isValidUtf8(text)) return text;
+    if (isValidUtf8(text)) return text;
     std::string out;
     out.reserve(text.size());
     size_t i = 0;
@@ -76,7 +69,7 @@ std::string wellFormedUtf8(std::string text) {
         const unsigned char c = static_cast<unsigned char>(text[i]);
         size_t length = c < 0x80 ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3
                       : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
-        if (length > 0 && i + length <= text.size() && WebSocketConnection::isValidUtf8(text.substr(i, length))) {
+        if (length > 0 && i + length <= text.size() && isValidUtf8(text.substr(i, length))) {
             out.append(text, i, length);
             i += length;
             continue;
@@ -99,44 +92,6 @@ bool isProtocolToken(const std::string& protocol) {
         if (std::string("()<>@,;:\\\"/[]?={}").find(static_cast<char>(c)) != std::string::npos) return false;
     }
     return true;
-}
-
-/// Whether `hostname` (as in a PageUrl) is this machine: such an address is
-/// potentially trustworthy whatever the scheme (Secure Contexts section 3.1)
-bool isLoopbackHost(const std::string& hostname) {
-    if (hostname == "localhost" || hostname == "[::1]") return true;
-    const std::string suffix = ".localhost";
-    if (hostname.size() > suffix.size() &&
-        hostname.compare(hostname.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        return true;
-    }
-    ::zepra::os::Ipv4 address;
-    return ::zepra::os::parseIpv4(hostname, address) && address.b[0] == 127;
-}
-
-/// The default of WebSocketPolicy::mayConnect
-bool mixedContentAllows(const std::string& pageUrl, const std::string& url) {
-    const PageUrl page = PageUrl::parse(pageUrl);
-    if (!page.valid || page.protocol != "https:") return true;
-    const PageUrl target = PageUrl::parse(url);
-    if (!target.valid || target.protocol != "ws:") return true;
-    return isLoopbackHost(target.hostname);
-}
-
-/// The http(s): URL whose cookies and HSTS state a ws(s): URL shares
-std::string httpTwin(const std::string& url) {
-    if (url.compare(0, 4, "wss:") == 0) return "https:" + url.substr(4);
-    if (url.compare(0, 3, "ws:") == 0) return "http:" + url.substr(3);
-    return url;
-}
-
-/// A ws: URL of a host that asked for secure connections only becomes wss: (HSTS)
-std::string upgradeIfKnownSecure(const std::string& url) {
-    if (url.compare(0, 3, "ws:") != 0) return url;
-    const std::string upgraded =
-        Zepra::Networking::getHstsStore().upgradeUrl(httpTwin(url), static_cast<int64_t>(std::time(nullptr)));
-    if (upgraded.compare(0, 6, "https:") == 0) return "wss:" + upgraded.substr(6);
-    return url;
 }
 
 // WebSocket and CloseEvent on the native hooks
@@ -414,9 +369,9 @@ public:
           console_(std::move(console)) {}
 
     ~WebSocketRealm() {
-        // The realm is going: its connections are told 1001 and report nothing more
-        for (auto& entry : sockets_) {
-            if (entry.second.connection) entry.second.connection->abandon();
+        // The realm is going: nobody wants its connections any more
+        for (auto& [id, socket] : sockets_) {
+            if (socket.connection) socket.host->giveUp(socket.connection);
         }
     }
 
@@ -424,26 +379,29 @@ public:
     WebSocketRealm& operator=(const WebSocketRealm&) = delete;
 
     void install();
-    /// A worker's realm: it follows its page's policy and is pumped with it
+    /// A worker's realm: its connections are its page's, and it is pumped with it
     void attachTo(const std::shared_ptr<WebSocketRealm>& parent) {
         parent_ = parent;
         if (parent) parent->workers_.push_back(weak_from_this());
     }
-    void setPolicy(WebSocketPolicy policy) { policy_ = std::move(policy); }
+    void setHost(WebSocketHost host) {
+        host_ = host.open ? std::make_shared<WebSocketHost>(std::move(host)) : nullptr;
+    }
     void pump();
     size_t openCount() const;
 
 private:
     /// A WebSocket that is not closed
     struct Socket {
-        std::shared_ptr<WebSocketConnection> connection;   // null: never started (refused)
-        std::string url;       // the connection's (wss: when a ws: URL was upgraded)
-        std::string origin;    // of the WebSocket's url: the origin of its message events
+        std::shared_ptr<WebSocketHost> host;   // the connection is there
+        uint64_t connection = 0;   // the host's number for it; 0: none
+        std::string origin;        // of the WebSocket's url: the origin of its message events
+        size_t buffered = 0;       // bytes given to send() that the network has not taken
     };
     /// What a connection reported, waiting for its task
     struct Pending {
         int id = 0;
-        WebSocketEvent event;
+        SocketNews news;
     };
 
     Value open(const std::vector<Value>& args);
@@ -454,10 +412,6 @@ private:
     Socket* find(int id) {
         auto it = sockets_.find(id);
         return it == sockets_.end() ? nullptr : &it->second;
-    }
-    WebSocketPolicy policy() const {
-        if (auto parent = parent_.lock()) return parent->policy_;
-        return policy_;
     }
     void log(const std::string& level, const std::string& text) const {
         if (console_) {
@@ -475,7 +429,7 @@ private:
     std::function<std::string()> baseUrl_;
     TaskRunner runTask_;
     Console console_;
-    WebSocketPolicy policy_;
+    std::shared_ptr<WebSocketHost> host_;   // null: no connections
     std::weak_ptr<WebSocketRealm> parent_;                  // a worker's: its page's realm
     std::vector<std::weak_ptr<WebSocketRealm>> workers_;    // a page's: its workers' realms
     std::shared_ptr<ReadyList> ready_ = std::make_shared<ReadyList>();
@@ -519,7 +473,6 @@ Value WebSocketRealm::open(const std::vector<Value>& args) {
     if (args.size() < 4 || !args[0].isObject() || !args[1].isObject()) return Value::undefined();
     const std::string failure = "Failed to construct 'WebSocket': ";
     const std::string given = args[2].toString();
-    const std::string pageUrl = page_.initiatorUrl();
     PageUrl url = PageUrl::resolve(baseUrl_ ? baseUrl_() : page_.baseUrl(), given);
     if (!url.valid) throwDomException(vm_, "SyntaxError", failure + "The URL '" + given + "' is invalid.");
     if (url.protocol == "http:") url.protocol = "ws:";
@@ -556,39 +509,15 @@ Value WebSocketRealm::open(const std::vector<Value>& args) {
     Socket socket;
     socket.origin = url.origin();
     const std::string href = url.href();
-    socket.url = upgradeIfKnownSecure(href);
     Object* state = args[1].asObject();
     state->set("id", Value::number(id));
     state->set("url", str(href));
     Value store = vm_->getGlobal(kStoreName);
     if (store.isObject()) store.asObject()->set("s" + std::to_string(id), args[0]);
 
-    const WebSocketPolicy rules = policy();
-    // (what the page may connect to does not change with an opaque origin)
-    const std::string& rulesUrl = page_.originUrl();
-    const bool allowed = rules.mayConnect ? rules.mayConnect(rulesUrl, socket.url) : mixedContentAllows(rulesUrl, socket.url);
-    if (!allowed) {
-        // Refused connections fail like those the network refused, after the constructor returned
-        Pending refused;
-        refused.id = id;
-        refused.event.kind = WebSocketEvent::Kind::Closed;
-        refused.event.failed = true;
-        refused.event.error = "the page may not connect to it (an insecure connection from a secure page)";
-        queue_.push_back(std::move(refused));
-        sockets_[id] = std::move(socket);
-        wakeMainThread();
-        return Value::undefined();
-    }
-
-    WebSocketRequest request;
-    request.url = socket.url;
-    request.protocols = std::move(protocols);
-    request.origin = PageUrl::parse(pageUrl).origin();
-    request.userAgent = rules.userAgent.empty() ? std::string(Zepra::Networking::kUserAgent) : rules.userAgent;
-    if (rules.cookiesFor) request.cookies = rules.cookiesFor(socket.url, pageUrl);
-    // Called on the connection's thread: it only notes which socket has news
+    // Called on any thread: it only notes which socket has news
     std::weak_ptr<ReadyList> ready = ready_;
-    socket.connection = WebSocketConnection::start(std::move(request), [ready, id] {
+    auto news = [ready, id] {
         std::shared_ptr<ReadyList> list = ready.lock();
         if (!list) return;   // the realm is gone
         {
@@ -596,7 +525,18 @@ Value WebSocketRealm::open(const std::vector<Value>& args) {
             if (list->ids.empty() || list->ids.back() != id) list->ids.push_back(id);
         }
         wakeMainThread();
-    });
+    };
+    const std::shared_ptr<WebSocketRealm> parent = parent_.lock();
+    socket.host = parent ? parent->host_ : host_;
+    if (socket.host) socket.connection = socket.host->open(href, protocols, std::move(news));
+    if (!socket.connection) {
+        // Fails like one the network refused, after the constructor returned
+        log("error", "WebSocket connection to '" + href + "' failed");
+        SocketNews refused;
+        refused.failed = true;
+        queue_.push_back({id, std::move(refused)});
+        wakeMainThread();
+    }
     sockets_[id] = std::move(socket);
     return Value::undefined();
 }
@@ -616,7 +556,10 @@ Value WebSocketRealm::send(const std::vector<Value>& args) {
     const double size = static_cast<double>(bytes.size());
     if (args[3].toBoolean()) {
         Socket* socket = find(static_cast<int>(args[0].toNumber()));
-        if (socket && socket->connection) socket->connection->send(std::move(bytes), binary);
+        if (socket && socket->connection) {
+            socket->buffered += bytes.size();
+            socket->host->send(socket->connection, std::move(bytes), binary);
+        }
     }
     return Value::number(size);
 }
@@ -635,15 +578,14 @@ Value WebSocketRealm::close(const std::vector<Value>& args) {
     Socket* socket = find(static_cast<int>(args[0].toNumber()));
     const bool connecting = args.size() > 4 && args[4].toBoolean();
     if (socket && socket->connection) {
-        socket->connection->close(static_cast<int>(args[1].toNumber()), reason, connecting);
+        socket->host->close(socket->connection, static_cast<int>(args[1].toNumber()), reason, connecting);
     }
     return Value::undefined();
 }
 
 Value WebSocketRealm::buffered(const std::vector<Value>& args) {
     Socket* socket = args.empty() ? nullptr : find(static_cast<int>(args[0].toNumber()));
-    if (!socket || !socket->connection) return Value::number(0);
-    return Value::number(static_cast<double>(socket->connection->bufferedAmount()));
+    return Value::number(socket ? static_cast<double>(socket->buffered) : 0);
 }
 
 size_t WebSocketRealm::openCount() const {
@@ -673,21 +615,17 @@ void WebSocketRealm::pump() {
 
 // Each event a connection reported is one task, in the order they happened
 void WebSocketRealm::drain() {
-    if (draining_ || !runTask_) return;
-    std::vector<int> news;
+    // (what is not taken makes its connection wait)
+    if (draining_ || !runTask_ || page_.scriptsHeld()) return;
+    std::vector<int> ready;
     {
         std::lock_guard<std::mutex> lock(ready_->mutex);
-        news.swap(ready_->ids);
+        ready.swap(ready_->ids);
     }
-    for (int id : news) {
+    for (int id : ready) {
         Socket* socket = find(id);
         if (!socket || !socket->connection) continue;
-        for (WebSocketEvent& event : socket->connection->takeEvents()) {
-            Pending item;
-            item.id = id;
-            item.event = std::move(event);
-            queue_.push_back(std::move(item));
-        }
+        for (SocketNews& news : socket->host->take(socket->connection)) queue_.push_back({id, std::move(news)});
     }
     if (queue_.empty()) return;
 
@@ -717,26 +655,22 @@ void WebSocketRealm::handle(Pending& item, const TaskRunner& run) {
     const int id = item.id;
     Socket* socket = find(id);
     if (!socket) return;
-    WebSocketEvent& event = item.event;
+    SocketNews& event = item.news;
     switch (event.kind) {
-        case WebSocketEvent::Kind::Open: {
-            if (!event.setCookies.empty()) {
-                const WebSocketPolicy rules = policy();
-                if (rules.storeCookies) rules.storeCookies(socket->url, page_.initiatorUrl(), event.setCookies);
-            }
+        case SocketNews::Kind::Open: {
             deliver(run, id, [&event] {
-                return std::vector<Value>{str("open"), str(event.protocol), str(event.extensions)};
+                return std::vector<Value>{str("open"), str(event.protocol), str(std::string())};
             });
             return;
         }
-        case WebSocketEvent::Kind::Text: {
+        case SocketNews::Kind::Text: {
             const std::string origin = socket->origin;
             deliver(run, id, [&event, &origin] {
                 return std::vector<Value>{str("message"), str(event.data), Value::boolean(false), str(origin)};
             });
             return;
         }
-        case WebSocketEvent::Kind::Binary: {
+        case SocketNews::Kind::Binary: {
             const std::string origin = socket->origin;
             VM* vm = vm_;
             deliver(run, id, [&event, &origin, vm] {
@@ -745,17 +679,19 @@ void WebSocketRealm::handle(Pending& item, const TaskRunner& run) {
             });
             return;
         }
-        case WebSocketEvent::Kind::Closing: {
+        case SocketNews::Kind::Written: {
+            socket->buffered -= std::min(socket->buffered, event.bytes);
+            return;
+        }
+        case SocketNews::Kind::Closing: {
             deliver(run, id, [] { return std::vector<Value>{str("closing")}; });
             return;
         }
-        case WebSocketEvent::Kind::Closed: {
+        case SocketNews::Kind::Closed: {
             // The connection is over. Natives find no socket from here on;
             // the script object stays reachable until its close event was fired.
-            const double unsent = socket->connection ? static_cast<double>(socket->connection->bufferedAmount()) : 0;
-            const std::string url = socket->url;
+            const double unsent = static_cast<double>(socket->buffered);
             sockets_.erase(id);
-            if (event.failed) log("error", "WebSocket connection to '" + url + "' failed: " + event.error);
             std::weak_ptr<WebSocketRealm> alive = weak_from_this();
             VM* vm = vm_;
             deliver(run, id, [&event, unsent] {
@@ -815,8 +751,8 @@ const std::string& webSocketScript() {
     return script;
 }
 
-void setWebSocketPolicy(ScriptContext& page, WebSocketPolicy policy) {
-    if (WebSocketRealm* realm = page.webSocketRealm()) realm->setPolicy(std::move(policy));
+void setWebSocketHost(ScriptContext& page, WebSocketHost host) {
+    if (WebSocketRealm* realm = page.webSocketRealm()) realm->setHost(std::move(host));
 }
 
 void pumpWebSockets(WebSocketRealm* realm) {

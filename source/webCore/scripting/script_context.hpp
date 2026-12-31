@@ -25,6 +25,7 @@
 namespace nxmedia { struct FetchResult; }
 
 // Forward declarations for ZepraScript internals
+namespace Zepra::Bytecode { class BytecodeChunk; }
 namespace Zepra::Runtime { 
     class VM; 
     class Context; // Internal context
@@ -252,11 +253,38 @@ struct TaskTurn {
     bool over() const { return ran && std::chrono::steady_clock::now() >= deadline; }
 };
 
+/// When the steps of a page's load happened (Navigation Timing), in
+/// milliseconds of the steady clock; 0: it did not, or nobody measured it.
+/// performance.now(), performance.timing and event.timeStamp count from
+/// `navigationStart`.
+struct NavigationTiming {
+    double navigationStart = 0, fetchStart = 0, domainLookupStart = 0, domainLookupEnd = 0, connectStart = 0,
+           connectEnd = 0, secureConnectionStart = 0, requestStart = 0, responseStart = 0, responseEnd = 0;
+    double domLoading = 0, domInteractive = 0, domContentLoadedEventStart = 0, domContentLoadedEventEnd = 0,
+           domComplete = 0, loadEventStart = 0, loadEventEnd = 0;
+    bool reload = false;
+    int status = 0;
+    size_t transferSize = 0, bodySize = 0;
+
+    /// The same load, `ms` later: a page fetched for a background tab starts
+    /// when its tab is shown, not when it was fetched
+    void shift(double ms) {
+        for (double* at : {&navigationStart, &fetchStart, &domainLookupStart, &domainLookupEnd, &connectStart, &connectEnd,
+                           &secureConnectionStart, &requestStart, &responseStart, &responseEnd}) {
+            if (*at > 0) *at += ms;
+        }
+    }
+};
+
 class ScriptContext {
 public:
     ScriptContext();
     ~ScriptContext();
     
+    /// The load that brought this page, before initialize(). Without it the
+    /// page's time starts when the context is made.
+    void setNavigationTiming(const NavigationTiming& timing);
+
     // Initialize with DOM
     void initialize(DOMDocument* document);
     
@@ -474,7 +502,7 @@ public:
     
     // Global variables
     void setGlobal(const std::string& name, const std::string& value);
-    /// The page's URL: sets __pageUrl__ and picks the origin whose
+    /// The page's URL: sets __zepraPageUrl and picks the origin whose
     /// localStorage the page sees (web_storage.hpp)
     void setPageUrl(const std::string& url);
     
@@ -521,6 +549,9 @@ public:
     /// Every handler set here is dropped, the browser's objects may go.
     void frameDiscarded();
     bool discarded() const { return discarded_; }
+    /// How many of its own scripts Zepra compiled on this thread; the pages
+    /// after the first use what it compiled
+    static size_t ownScriptsCompiled();
     /// Another frame may hold objects of this page, or this page some of
     /// another's: the context must live as long as the whole tab's page
     bool sharedWithOtherFrames() const { return shared_; }
@@ -843,6 +874,9 @@ private:
     /// value, `thrown` (optional) the exception that ended it
     ScriptResult run(const std::string& code, const std::string& filename, Zepra::Runtime::Value* value,
                      Zepra::Runtime::Value* thrown = nullptr, uint32_t firstLine = 1, bool mutedErrors = false);
+    std::shared_ptr<const Zepra::Bytecode::BytecodeChunk> compileScript(const std::string& code, const std::string& name,
+                                                                        uint32_t firstLine, bool mutedErrors, bool own,
+                                                                        ScriptResult& result);
     /// Reports a script's error to the console, at the position the engine gives
     void reportError(const std::string& text, const std::string& file, uint32_t line, uint32_t column = 0);
     /// Reports an uncaught value: an Error links to the first frame of its stack
@@ -954,6 +988,8 @@ private:
     int nextTaskSource_ = 0;   // where the next turn starts: after the kind that ran out of time
     bool tasksWait_ = false;
     double timeOriginMs_ = 0;   // performance.now() origin
+    NavigationTiming timing_;
+    std::string loadedUrl_;     // the address the page was loaded from
     void callStoredCallback(const std::string& key, bool passTimestamp, double timestampMs);
     void removeStoredCallback(const std::string& key);
     

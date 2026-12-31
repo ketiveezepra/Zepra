@@ -7,10 +7,12 @@ plain requests, and the test checks what the servers saw. 127.0.0.1 and
 localhost are different sites, so one server is enough for cross-site tests.
 """
 
+import contextlib
 import http.server
 import os
 import shutil
 import signal
+import ssl
 import struct
 import subprocess
 import sys
@@ -146,22 +148,20 @@ HELPERS = """
 
 class Display:
     def __enter__(self):
-        for n in range(140, 200):
-            if os.path.exists(f"/tmp/.X{n}-lock") or os.path.exists(f"/tmp/.X11-unix/X{n}"):
-                continue
-            # -noreset: else it starts anew, and refuses who connects then, each time its last window closes
-            self.proc = subprocess.Popen(["Xvfb", f":{n}", "-noreset", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for _ in range(50):
-                if os.path.exists(f"/tmp/.X11-unix/X{n}"):
-                    time.sleep(0.5)
-                    self.name = f":{n}"
-                    return self
-                if self.proc.poll() is not None:
-                    break
-                time.sleep(0.1)
+        # Xvfb picks the number: two tests that start at once each get their own.
+        # -noreset: else it starts anew, and refuses who connects then, each time its last window closes
+        read, write = os.pipe()
+        self.proc = subprocess.Popen(["Xvfb", "-displayfd", str(write), "-noreset", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+                                     pass_fds=(write,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.close(write)
+        with os.fdopen(read) as told:   # (one line once it takes connections, nothing when it could not start)
+            number = told.readline().strip()
+        if not number:
             self.proc.kill()
-        sys.exit("could not start Xvfb")
+            self.proc.wait()
+            sys.exit("could not start Xvfb")
+        self.name = f":{number}"
+        return self
 
     def __exit__(self, *exc):
         self.proc.terminate()
@@ -193,6 +193,32 @@ def browse(browser, display, url, finished, timeout=45, env=None, inside=()):
             return log.read().decode(errors="replace")
     finally:
         shutil.rmtree(profile, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def own_names():
+    """(the command to run the browser with, a TLS context) for a browser that trusts https://a.test and finds a.test, b.test
+    and c.test here; None where that cannot be"""
+    folder = tempfile.mkdtemp(prefix="zepra-tls-")
+    try:
+        made = shutil.which("openssl") and subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=a.test",
+             "-addext", "subjectAltName=DNS:a.test", "-keyout", folder + "/key.pem", "-out", folder + "/cert.pem"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        with open(folder + "/hosts", "w") as hosts:
+            hosts.write("127.0.0.1 localhost a.test b.test c.test\n")
+        # Mounts that only the browser started here sees
+        roots = "/etc/ssl/certs/ca-certificates.crt"
+        inside = ["unshare", "--map-root-user", "--mount", "sh", "-c",
+                  f'mount --bind "$0/cert.pem" {roots} && mount --bind "$0/hosts" /etc/hosts && exec "$@"', folder]
+        if not made or subprocess.run(inside + ["true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            yield None
+            return
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(folder + "/cert.pem", folder + "/key.pem")
+        yield inside, tls
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 class Checks:
