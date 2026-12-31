@@ -37,6 +37,10 @@ constexpr MessageRule kRules[] = {
     {MessageType::PostedMessage, "PostedMessage", kBrowser, kEvents, kFull, false},
     {MessageType::Find, "Find", kBrowser, kEvents, kText, false},
     {MessageType::Unload, "Unload", kBrowser, kEvents, kSmall, false},
+    {MessageType::FrameDone, "FrameDone", kBrowser, kEvents, kSmall, false},
+    {MessageType::Environment, "Environment", kBrowser, kEvents, kSmall, false},
+    {MessageType::ShowEntry, "ShowEntry", kBrowser, kEvents, kFull, false},
+    {MessageType::EditCommand, "EditCommand", kBrowser, kEvents, kText, false},
 
     {MessageType::Ready, "Ready", kPage, kEvents, kSmall, false},
     {MessageType::FrameReady, "FrameReady", kPage, kEvents, kSmall, false},
@@ -56,6 +60,10 @@ constexpr MessageRule kRules[] = {
     {MessageType::HistoryUpdate, "HistoryUpdate", kPage, kEvents, kFull, false},
     {MessageType::StorageWrite, "StorageWrite", kPage, kEvents, kFull, false},
     {MessageType::AudioRequest, "AudioRequest", kPage, kEvents, kFull, false},
+    {MessageType::HistoryTraverse, "HistoryTraverse", kPage, kEvents, kSmall, false},
+    {MessageType::CopyText, "CopyText", kPage, kEvents, kSmall, false},
+    {MessageType::LoadState, "LoadState", kPage, kEvents, kSmall, false},
+    {MessageType::DocumentGone, "DocumentGone", kPage, kEvents, kSmall, false},
 
     {MessageType::Fetch, "Fetch", kPage, kRpc, kFull, false},
     {MessageType::FetchCancel, "FetchCancel", kPage, kRpc, kSmall, false},
@@ -70,6 +78,12 @@ constexpr MessageRule kRules[] = {
     {MessageType::WebSocketOpen, "WebSocketOpen", kPage, kRpc, kText, false},
     {MessageType::EventSourceOpen, "EventSourceOpen", kPage, kRpc, kText, false},
     {MessageType::LockRequest, "LockRequest", kPage, kRpc, kText, false},
+    {MessageType::BodyRead, "BodyRead", kPage, kRpc, kSmall, false},
+    {MessageType::UploadChunk, "UploadChunk", kPage, kRpc, kFull, false},
+    {MessageType::FrameDocument, "FrameDocument", kPage, kRpc, kFull, false},
+    {MessageType::LocalDocument, "LocalDocument", kPage, kRpc, kSmall, false},
+    {MessageType::StorageOp, "StorageOp", kPage, kRpc, kFull, false},
+    {MessageType::DocumentPolicies, "DocumentPolicies", kPage, kRpc, kFull, false},
 
     {MessageType::Reply, "Reply", kBrowser, kRpc, kFull, false},
 };
@@ -113,6 +127,7 @@ TypeSet acceptedTypes(Side receiver, Pipe pipe, LockKind lock) {
     if (receiver == Side::Browser && lock == LockKind::Opaque) {
         refuse(MessageType::StorageSnapshot);
         refuse(MessageType::StorageWrite);
+        refuse(MessageType::StorageOp);
         refuse(MessageType::IdbOp);
         refuse(MessageType::LockRequest);
     }

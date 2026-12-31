@@ -30,8 +30,10 @@ namespace NXRender {
 static std::unique_ptr<GpuContext> g_gpu;
 static std::unique_ptr<Compositor> g_compositor;
 static std::unique_ptr<Platform> g_platform;
+static std::unique_ptr<Platform> g_nextPlatform;   // from usePlatform()
 
 static EventCallback g_eventHandler;
+static std::function<void()> g_loopCallback;
 static std::function<void()> g_renderCallback;
 static std::function<void()> g_afterFrameCallback;
 static ResizeCallback g_resizeCallback;
@@ -122,9 +124,9 @@ static double steadyNowMs() {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-// The descriptor wake() writes to so a sleeping loop returns: created once and
-// never closed, so threads still running at exit can write to it safely
-static int wakeDescriptor() {
+// Created once and never closed, so threads still running at exit can write to
+// it safely
+int wakeDescriptor() {
 #if defined(__linux__)
     static const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     return fd;
@@ -145,6 +147,10 @@ void scheduleFrameIn(double ms) {
 
 void wake() {
     g_frameWanted.store(true, std::memory_order_release);
+    wakeLoop();
+}
+
+void wakeLoop() {
 #if defined(__linux__)
     int fd = wakeDescriptor();
     if (fd >= 0) {
@@ -211,6 +217,8 @@ bool init(int width, int height) {
     return initWithOptions(opts);
 }
 
+void usePlatform(std::unique_ptr<Platform> platform) { g_nextPlatform = std::move(platform); }
+
 bool initWithOptions(const InitOptions& requested) {
     if (g_initialized) {
         shutdown();
@@ -230,7 +238,7 @@ bool initWithOptions(const InitOptions& requested) {
     g_quitRequested = false;
 
     // Platform window
-    g_platform.reset(createPlatform());
+    g_platform = g_nextPlatform ? std::move(g_nextPlatform) : std::unique_ptr<Platform>(createPlatform());
     if (!g_platform || !g_platform->init(options.width, options.height, options.title)) {
         g_platform.reset();
         return false;
@@ -284,6 +292,7 @@ void shutdown() {
     g_quitRequested = false;
 
     g_eventHandler = nullptr;
+    g_loopCallback = nullptr;
     g_renderCallback = nullptr;
     g_afterFrameCallback = nullptr;
     g_resizeCallback = nullptr;
@@ -359,6 +368,8 @@ void setEventHandler(EventCallback handler) {
     g_eventHandler = std::move(handler);
 }
 
+void setLoopCallback(std::function<void()> callback) { g_loopCallback = std::move(callback); }
+
 void setAfterFrameCallback(RenderCallback callback) { g_afterFrameCallback = std::move(callback); }
 
 void setRenderCallback(std::function<void()> callback) {
@@ -415,13 +426,15 @@ void runWhile(const std::function<bool()>& keepRunning) {
     // Frames are paced to at most 60 a second (vsync is off, so swapBuffers
     // returns at once), 4 a second while the window is hidden. Where the
     // platform can wait for events, the loop then sleeps until a frame is
-    // wanted (input, requestFrame, wake) or due (scheduleFrameIn).
+    // wanted (input, requestFrame, wake) or due (scheduleFrameIn). wakeLoop()
+    // ends a sleep, also the one between two frames, without a frame.
     constexpr double kVisibleBudgetMs = 1000.0 / 60.0;
     constexpr double kHiddenBudgetMs = 250.0;
     const bool canWait = idleWaitSupported();
     double lastFrameMs = -1e18;
     while (g_running && !g_quitRequested && (!keepRunning || keepRunning())) {
         processEvents();
+        if (g_loopCallback) g_loopCallback();
         if (!g_running || g_quitRequested || (keepRunning && !keepRunning())) break;
         double now = steadyNowMs();
         bool due = !canWait || g_frameWanted.load(std::memory_order_acquire) || now >= g_frameDeadlineMs;

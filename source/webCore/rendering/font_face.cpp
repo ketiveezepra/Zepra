@@ -9,6 +9,9 @@
  */
 
 #include "rendering/font_face.hpp"
+#ifdef ZEPRA_HAS_FREETYPE
+#include "nxgfx/text/font_files.h"
+#endif
 #include <cstring>
 #include <stdexcept>
 
@@ -128,7 +131,7 @@ bool FontFace::load(const std::string& path, int faceIndex) {
         if (!lib.initialize()) return false;
     }
 
-    FT_Error err = FT_New_Face(lib.ftLibrary(), path.c_str(), faceIndex, &ftFace_);
+    FT_Error err = NXRender::newFontFace(lib.ftLibrary(), path, faceIndex, &ftFace_);
     if (err || !ftFace_) {
         ftFace_ = nullptr;
         return false;

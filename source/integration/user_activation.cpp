@@ -44,6 +44,11 @@ void notifyActivation(int tabId) {
     t.sticky = true;
 }
 
+void renewActivation(int tabId) {
+    const auto it = tabs().find(tabId);
+    if (it != tabs().end() && !it->second.consumed) it->second.lastMs = nowMs();
+}
+
 bool hasTransientActivation(int tabId) {
     auto it = tabs().find(tabId);
     if (it == tabs().end() || it->second.consumed) return false;

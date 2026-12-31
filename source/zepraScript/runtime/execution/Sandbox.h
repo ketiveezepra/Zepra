@@ -138,6 +138,9 @@ struct SecurityPolicy {
  */
 /// Resident memory of this process in bytes (0 if unavailable)
 size_t processResidentBytes();
+/// Linux: /proc/self/statm, open for reading, for a process that cannot open
+/// files later on. It stays open. Before other threads run scripts.
+void setResidentMemoryFile(int descriptor);
 
 class ResourceMonitor {
 public:

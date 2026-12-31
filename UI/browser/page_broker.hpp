@@ -12,6 +12,10 @@
  * the broker looks up (source/integration/broker). httpRequest() is the
  * transport under it, and the browser's own way to the network for a tab's
  * document and what the user starts.
+ *
+ * In a page process the brokers are the browser's: the page asks for the same
+ * things by the numbers of its documents (page_seams.hpp). The registry here
+ * then only holds what this process knows of them itself.
  */
 
 #pragma once
@@ -46,6 +50,8 @@ std::string normalizeUrl(const std::string& input);
 static int parentOfFrame();      // 0: the page in place is a tab's
 /// What the document about to be parsed in place says about its frames
 static ZepraBrowser::FramePolicy::ContentPolicies nextDocumentPolicies();
+/// In a page process: the browser's number for that document
+static uint32_t nextDocumentNumber();
 
 static void dropPrefetches(FrameToken token);
 static void logToTab(int tabId, const std::string& level, const std::string& message);   // page_dialogs.hpp
@@ -55,6 +61,7 @@ static void forgetDocument(FrameToken token) {
     if (!token) return;
     frameRegistry().revoke(token);
     dropPrefetches(token);
+    if (inPageProcess()) ToBrowser::gone(token);
 }
 
 /// Registers the document about to be parsed for the page in place, whose
@@ -83,7 +90,9 @@ static FrameToken registerDocument() {
         // (the page around is in place as long as its frames are)
         if (const auto around = frameRegistry().lookup(outer->second.shown)) record.setAround(*around);
     }
-    return tokens.coming = frameRegistry().commit(std::move(record));
+    tokens.coming = frameRegistry().commit(std::move(record));
+    if (inPageProcess()) ToBrowser::registered(tokens.coming, nextDocumentNumber());
+    return tokens.coming;
 }
 
 /// The registered document takes the place of the one shown
@@ -209,6 +218,7 @@ static Broker::TransportResponse brokerTransport(const Broker::TransportRequest&
 }
 
 static const Broker::NetBroker& netBroker() {
+    if (inPageProcess()) ToBrowser::notHere("NetBroker");
     static const auto* broker = new Broker::NetBroker(frameRegistry(), &brokerTransport);
     return *broker;
 }
@@ -235,9 +245,10 @@ static void recordRefused(int pageId, const std::string& method, const std::stri
 }
 
 /// A page's request, start to finish. `reason`: why it was refused, for the
-/// browser's console and not for the page.
+/// browser's console and not for the page. `keepalive`: it goes on after the page was left.
 static Broker::PageResponse brokerFetch(FrameToken token, const Broker::PageRequest& request, int pageId,
-                                        std::string* reason = nullptr) {
+                                        std::string* reason = nullptr, bool keepalive = false) {
+    if (inPageProcess()) return ToBrowser::fetch(token, request, keepalive);
     t_exchangeRecorded = false;
     Broker::PageResponse response = netBroker().fetch(token, request, reason);
     if (!response.error.empty() && !t_exchangeRecorded && frameRegistry().lookup(token))
@@ -256,8 +267,26 @@ static Broker::DocumentAnswer brokerDocument(const std::optional<Broker::FrameRe
     return answer;
 }
 
+/// The same in a page process, which only gets documents of its own origin.
+/// `opaque`: the document's sandbox gives it an origin of its own
+static ToBrowser::FrameAnswer remoteDocument(const std::optional<Broker::FrameRecord>& asker, FrameToken askerToken,
+                                             FrameToken around, const Broker::DocumentRequest& request, bool opaque,
+                                             const std::function<bool()>& wanted) {
+    if (ZepraBrowser::Security::schemeOf(request.url) == "data") {   // the browser does not see it
+        ToBrowser::FrameAnswer refused;
+        refused.document.url = request.url;
+        refused.document.error = documentBroker().refusal(asker, around, request.url);
+        if (!refused.document.error.empty()) {
+            refused.document.reason = "Refused to load a data: URL in a frame. " + refused.document.error;
+            return refused;
+        }
+    }
+    return ToBrowser::frameDocument(ToBrowser::numberOf(around), ToBrowser::numberOf(askerToken), request, opaque, wanted);
+}
+
 /// The connections of WebSocket and EventSource. forgetDocument() ends those of its document.
 static Broker::StreamBroker& streamBroker() {
+    if (inPageProcess()) ToBrowser::notHere("StreamBroker");
     static auto* broker = [] {
         Broker::StreamWiring wiring;
         wiring.blocked = [](const std::string& pageUrl, const std::string& url) {
@@ -291,16 +320,19 @@ static Broker::StreamBroker& streamBroker() {
 // What pages store and share (UI thread)
 
 static Broker::StorageBroker& storageBroker() {
+    if (inPageProcess()) ToBrowser::notHere("StorageBroker");
     static auto* broker = new Broker::StorageBroker(frameRegistry());
     return *broker;
 }
 
 static Broker::IdbBroker& idbBroker() {
+    if (inPageProcess()) ToBrowser::notHere("IdbBroker");
     static auto* broker = new Broker::IdbBroker(frameRegistry());
     return *broker;
 }
 
 static Broker::PlatformBroker& platformBroker() {
+    if (inPageProcess()) ToBrowser::notHere("PlatformBroker");
     static auto* broker = [] {
         Broker::PlatformWiring wiring;
         // (a page's activation is that of the document it shows, not of the
@@ -318,6 +350,10 @@ static Broker::PlatformBroker& platformBroker() {
 
 /// What the document `token` names keeps and shares with others
 static Zepra::WebCore::PageServices servicesOf(FrameToken token) {
+    if (inPageProcess()) {
+        const std::optional<Broker::FrameRecord> record = frameRegistry().lookup(token);
+        return ToBrowser::servicesOf(token, record && !Broker::storageKeyOf(*record).empty());
+    }
     return {storageBroker().hostOf(token), idbBroker().hostOf(token),
             [token](Zepra::WebCore::PlatformClient& client, bool worker) {
                 return platformBroker().hostFor(token, client, worker);

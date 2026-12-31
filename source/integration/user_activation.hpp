@@ -30,6 +30,8 @@ double nowMs();
 /// A trusted mousedown, keydown (not a bare modifier or Escape) or pointerup
 /// on the tab's page
 void notifyActivation(int tabId);
+/// The release of a press: its activation lasts from now on, unless it was used
+void renewActivation(int tabId);
 /// Activated within the last kTransientMs and not consumed since
 bool hasTransientActivation(int tabId);
 /// The page was activated at some point since it was shown

@@ -157,7 +157,9 @@ static void renderFindBar() {
 
     // The count sits right of the field, before the three buttons
     std::string count;
-    if (!g_findQuery.empty()) {
+    if (frontPageIsElsewhere()) {
+        count = "Not available for this page yet";
+    } else if (!g_findQuery.empty()) {
         count = g_findMatches.empty() ? "No matches"
                                       : std::to_string(g_findCurrent + 1) + " of " + std::to_string(g_findMatches.size());
     }

@@ -28,6 +28,10 @@
 #include <utility>
 #include <vector>
 
+namespace ZepraBrowser {
+class PageMemory;   // page_memory.hpp
+}
+
 namespace ZepraBrowser::Broker {
 
 /// What may wait for a document that does not look (a tab behind, a page whose
@@ -52,7 +56,10 @@ public:
     /// The document's host. From now on it is told what others change, also
     /// when it never uses its storage. It may outlive the broker and the
     /// document: then its use() is Denied. An unknown token's always is.
-    std::shared_ptr<Zepra::WebCore::WebStorageHost> hostOf(FrameToken token);
+    /// `memory`, for a document in a page process: counts what others are
+    /// still to be told of its changes; without room they are not told. And no
+    /// more than waitingChanges ever wait for it: the oldest is then lost.
+    std::shared_ptr<Zepra::WebCore::WebStorageHost> hostOf(FrameToken token, std::shared_ptr<PageMemory> memory = nullptr);
 
     // ---- For the browser itself ----
 

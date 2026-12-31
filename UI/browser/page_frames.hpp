@@ -189,6 +189,7 @@ struct AskingPage {
     bool mayDownload = true;
     /// Who it is for the broker: the browser's own record of it, taken when it asked
     std::optional<Broker::FrameRecord> record;
+    FrameToken token;                      ///< ... and which document that was
 };
 
 /// What a blob: URL named when a navigation to it was asked for (it may be
@@ -316,6 +317,7 @@ struct PageFrames {
     FramePolicy::ContentPolicies nextPolicies;   ///< of the answer the tab is about to show
     std::string nextReferrer;                    ///< document.referrer of that page
     Zepra::WebCore::NavigationTiming nextTiming;   ///< when that page's load's steps happened
+    uint32_t nextNumber = 0;                     ///< in a page process: see nextDocumentNumber()
     const LayoutBox* placedRoot = nullptr;       ///< the layout its frames were last sized by
     uint64_t placedPass = 0;
 };
@@ -493,9 +495,23 @@ static std::string makerReferrer(const std::string& initiator, const std::string
 
 static AskingPage askingPage(int pageId) {
     const FramePage* frame = framePage(pageId);
+    const FrameToken token = tokenOfPage(pageId);
     return {pageId, urlOfPage(pageId), initiatorOf(pageId), originKeyOf(pageId), policiesOfPage(pageId),
             ZepraBrowser::UA::hasTransientActivation(pageId), !frame || !frame->limits.downloads,
-            frameRegistry().lookup(tokenOfPage(pageId))};
+            frameRegistry().lookup(token), token};
+}
+
+/// In a page process: the browser's number for the document that `initiator`
+/// (see initiatorOf) stands for
+static uint32_t numberOfInitiator(const std::string& initiator) {
+    const int tabId = frontTabId();
+    if (initiator != initiatorOf(tabId)) {
+        for (const auto& [id, frame] : g_frames) {
+            if (frame->dead || initiatorOf(id) != initiator) continue;
+            if (const uint32_t number = ToBrowser::numberOf(tokenOfPage(id))) return number;
+        }
+    }
+    return ToBrowser::numberOf(tokenOfPage(tabId));
 }
 
 static std::vector<int> childFramesOf(int pageId) {
@@ -850,13 +866,20 @@ static void syncFrames(int pageId) {
     if (document && Zepra::WebCore::mayHaveFrameElements(document)) findFrameElements(document, elements, policies);
     else if (document) findHeadPolicies(*document, policies);
     // A policy holds for as long as the document does, also when its element goes
+    std::vector<std::string> news;
     for (std::string& text : policies) {
         if (std::find(page.metaTexts.begin(), page.metaTexts.end(), text) != page.metaTexts.end()) continue;
         FramePolicy::ContentPolicies found;
         FramePolicy::addMetaPolicy(found, text);
         frameRegistry().addFramePolicies(tokenOfPage(pageId), found);
         page.metaPolicies.insert(page.metaPolicies.end(), found.begin(), found.end());
+        if (inPageProcess()) news.push_back(text);
         page.metaTexts.push_back(std::move(text));
+    }
+    // (the browser has to know them before it is asked for a frame's document)
+    if (!news.empty() && !ToBrowser::policies(tokenOfPage(pageId), news)) {
+        for (const std::string& text : news) std::erase(page.metaTexts, text);
+        elements.clear();
     }
     if (elements.empty() && g_frames.empty()) return;
     std::vector<FramePage*> gone;
@@ -941,6 +964,13 @@ static int parentOfFrame() { return g_frame ? g_frame->parent : 0; }
 static FramePolicy::ContentPolicies nextDocumentPolicies() {
     const PageFrames& page = g_pageFrames[g_activeTabId];
     return g_frame ? page.policies : page.nextPolicies;
+}
+static uint32_t nextDocumentNumber() {
+    if (!g_frame) return 1;   // (kTabDocument)
+    if (const uint32_t given = std::exchange(g_pageFrames[g_activeTabId].nextNumber, 0)) return given;
+    // The blank page a frame starts with
+    const uint32_t around = ToBrowser::numberOf(tokenOfPage(g_frame->parent));
+    return ToBrowser::localDocument(around, around, frameHasOpaqueOrigin());
 }
 /// The document in place is a frame's whose origin is not that of its address
 /// (sandboxed, or made by a page that is). A file has none others could name anyway.
@@ -1280,6 +1310,9 @@ struct FrameLoadResult {
     FrameSandbox sandbox;
     FramePolicy::SandboxLimits limits;
     Broker::DocumentAnswer answer;
+    // In a page process
+    uint32_t number = 0;       ///< the browser's for the document, which is given back when it is not shown
+    bool otherOrigin = false;  ///< there is no document: it is of another origin
 };
 static std::mutex g_frameLoadMutex;
 // (never destroyed: a loading thread may still be there while the browser exits)
@@ -1297,6 +1330,9 @@ struct FrameDocument {
     FramePolicy::SandboxLimits limits;
     FramePolicy::ContentPolicies policies;
     bool error = false;      ///< the browser's own page: no entry in the session history
+    // In a page process
+    uint32_t number = 0;     ///< the browser's for it; 0: it is one that this process made, for...
+    FrameToken maker;        ///< ...this document (none: the one around the frame)
 };
 
 /// The origin that the states of a document's history entries belong to: equal
@@ -1318,16 +1354,32 @@ static void applyPolicySandbox(FrameDocument& document) {
     }
 }
 
+/// In a page process: the number of a document that is about to be shown. One
+/// that was not asked for is made in the name of another, which must not be gone yet.
+static uint32_t numberFor(const FramePage& frame, const FrameDocument& shown) {
+    if (shown.number) return shown.number;
+    const uint32_t around = ToBrowser::numberOf(tokenOfPage(frame.parent));
+    const uint32_t maker = shown.error ? around : shown.maker ? ToBrowser::numberOf(shown.maker) : around;
+    const bool opaque = shown.error || shown.sandbox.opaqueOrigin || !ZepraBrowser::Security::isHttpScheme(shown.base);
+    if (const uint32_t number = ToBrowser::localDocument(around, maker, opaque)) return number;
+    return ToBrowser::localDocument(around, around, true);
+}
+
 /// Shows a document in the frame. Its old page is gone from here on.
 static void showDocument(FramePage& frame, FrameDocument shown) {
     PageScope page(frame.id);
-    if (!page) return;
+    if (!page) {
+        ToBrowser::dropNumber(shown.number);
+        return;
+    }
+    if (inPageProcess()) shown.number = numberFor(frame, shown);
     // (while the old page is there: the entry it had keeps how far it was scrolled)
     bool scrollsBack = false;
     if (shown.error) leaveForErrorPage(frame);
     else scrollsBack = enterFrameDocument(frame, shown.url, historyOriginOf(shown));
     retireFrameDocument();
     g_pageFrames[frame.id].policies = std::move(shown.policies);
+    g_pageFrames[frame.id].nextNumber = shown.number;
     frame.sandbox = shown.sandbox;
     frame.limits = shown.limits;
     frame.originKey = shown.sandbox.opaqueOrigin ? originKeyFor({}) : std::move(shown.originKey);
@@ -1339,7 +1391,8 @@ static void showDocument(FramePage& frame, FrameDocument shown) {
     frame.scrollTarget = scrollsBack ? std::string() : ZepraBrowser::Security::fragmentOf(frame.documentUrl);
     g_currentUrl = shown.base;
     ZepraBrowser::Security::setTabPage(frame.id, shown.base);
-    parseWithWebCore(shown.html);
+    parseWithWebCore(shown.html, shown.error ? DocumentSource::ErrorPage : frame.blank ? DocumentSource::BrowserPage
+                                                                           : documentSourceOf(shown.base));
     // (nothing fires in a blank page without a window)
     if (frame.blank && !g_scriptContext) frame.loadEventDue = true;
 }
@@ -1359,6 +1412,25 @@ static void showFrameError(FramePage& frame, const std::string& url, const std::
     showDocument(frame, std::move(error));
 }
 
+/// What is in the frame is of another origin, whose documents this process
+/// does not get (a page process, or the browser when it has those). `url` is what the page asked for.
+static void showOtherOrigin(FramePage& frame, const std::string& url) {
+    using ZepraBrowser::SessionStore::htmlEscape;
+    FrameDocument other;
+    other.html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Content from another site</title></head>"
+                 "<body style=\"margin:0;padding:16px;background:#f7f5f8;color:#4a4350;font:13px sans-serif\">"
+                 "<b>Content from another site</b><p style=\"margin:8px 0;word-break:break-all\">"
+                 "<a target=\"_blank\" href=\"" + htmlEscape(url) + "\">" + htmlEscape(url.substr(0, 300)) +
+                 "</a></p><p style=\"margin:0\">It is not shown here. The link opens it in a new tab.</p></body></html>";
+    other.url = other.base = url;
+    other.originKey = originKeyFor({});
+    other.sandbox = sandboxFor(frame);
+    other.sandbox.opaqueOrigin = true;
+    other.limits = limitsFor(frame);
+    other.error = true;
+    showDocument(frame, std::move(other));
+}
+
 static std::string base64Of(const std::string& data) {
     static const char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -1376,6 +1448,21 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
     namespace Sec = ZepraBrowser::Security;
     Broker::DocumentAnswer& answer = result.answer;
     const std::string url = answer.url;
+    if (result.otherOrigin) {
+        showOtherOrigin(frame, url);
+        return;
+    }
+    // Before any viewer looks at it
+    if (isolating() && answer.error.empty() &&
+        documentSourceOf(Sec::schemeOf(url) == "blob" ? result.asking.url : url) == DocumentSource::Site) {
+        showOtherOrigin(frame, url);
+        return;
+    }
+    // (nothing below but the last line shows the document that came)
+    struct Number {
+        uint32_t& given;
+        ~Number() { if (given) ToBrowser::dropNumber(given); }
+    } number{result.number};
     if (!answer.reason.empty()) logToTab(frame.tab, "error", answer.reason);
     if (!answer.error.empty()) {
         showFrameError(frame, url, answer.error);
@@ -1414,6 +1501,7 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
         shown.base = result.asking.url;
         shown.originKey = result.asking.originKey;
         shown.policies = result.asking.policies;
+        shown.maker = result.asking.token;
     } else {
         shown.originKey = originKeyFor(url);
         shown.policies = std::move(answer.policies);
@@ -1442,11 +1530,16 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
     } else {
         shown.html = std::move(answer.body);
     }
+    shown.number = std::exchange(result.number, 0);
     showDocument(frame, std::move(shown));
 }
 
 /// Asks the broker for the document: who may show it, and what of it, is decided there
 static void fetchFrameDocument(FramePage& frame, const FrameNavigation& to) {
+    if (isolating() && ZepraBrowser::Security::isHttpScheme(to.url)) {   // (in a file: page)
+        showOtherOrigin(frame, to.url);
+        return;
+    }
     frame.loadCancel = std::make_shared<std::atomic<bool>>(false);
     Broker::DocumentRequest request;
     request.url = to.url;
@@ -1467,8 +1560,17 @@ static void fetchFrameDocument(FramePage& frame, const FrameNavigation& to) {
         result.asking = asking;
         result.sandbox = sandbox;
         result.limits = limits;
-        result.answer = brokerDocument(asking.record, around, frameId, request, [&] { return !cancelled->load(); });
-        if (cancelled->load()) return;
+        if (inPageProcess()) {
+            ToBrowser::FrameAnswer got = remoteDocument(asking.record, asking.token, around, request, sandbox.opaqueOrigin,
+                                                        [&] { return !cancelled->load(); });
+            result.answer = std::move(got.document);
+            result.number = got.number;
+            result.otherOrigin = got.otherOrigin;
+        } else {
+            result.answer = brokerDocument(asking.record, around, frameId, request, [&] { return !cancelled->load(); });
+        }
+        // (a number is given back on the main thread: see takeFrameLoads)
+        if (cancelled->load() && !result.number) return;
         {
             std::lock_guard<std::mutex> lock(g_frameLoadMutex);
             g_frameLoadResults.push_back(std::move(result));
@@ -1500,7 +1602,10 @@ static void startFrameLoad(FramePage& frame) {
         return;
     }
     if (scheme == "mailto" || scheme == "tel") {
-        if (ZepraBrowser::UA::hasTransientActivation(to.asking.id)) g_externalLinkPrompt = to.url;
+        if (!ZepraBrowser::UA::hasTransientActivation(to.asking.id)) return;
+        if (inPageProcess())
+            ToBrowser::navigate(ToBrowser::numberOf(to.asking.token), ToBrowser::Where::OtherApp, to.url, nullptr, false);
+        else g_externalLinkPrompt = to.url;
         return;
     }
     if (scheme == "javascript") {
@@ -1529,6 +1634,7 @@ static void startFrameLoad(FramePage& frame) {
         shown.sandbox = frame.sandbox;
         shown.limits = frame.limits;
         shown.policies = policiesOfPage(frame.id);
+        shown.maker = tokenOfPage(frame.id);
         if (frame.loadCancel) frame.loadCancel->store(true);
         frame.loadCancel.reset();
         ++frame.navigationId;
@@ -1559,6 +1665,7 @@ static void startFrameLoad(FramePage& frame) {
         shown.sandbox = sandboxFor(frame);
         shown.limits = limitsFor(frame);
         shown.policies = to.asking.policies;
+        shown.maker = to.asking.token;
         applyPolicySandbox(shown);
         showDocument(frame, std::move(shown));
         return;
@@ -1688,9 +1795,12 @@ static void takeFrameLoads() {
     }
     for (FrameLoadResult& result : results) {
         FramePage* frame = framePage(result.frameId);
-        if (!frame || frame->navigationId != result.navigationId) continue;
         // (a newer navigation, which starts now, ends this one)
-        if (frame->next && !frame->lazyWaiting && replacesLoad(*frame, *frame->next)) continue;
+        if (!frame || frame->navigationId != result.navigationId ||
+            (frame->next && !frame->lazyWaiting && replacesLoad(*frame, *frame->next))) {
+            if (result.number) ToBrowser::dropNumber(result.number);
+            continue;
+        }
         if (frame->tab != g_activeTabId || scriptPausedIn(frame->tab)) later.push_back(std::move(result));
         else {
             frame->loadCancel.reset();
@@ -1787,7 +1897,7 @@ public:
             return g_scriptContext.get();
         }
         if (!g_document) {
-            parseWithWebCore(kBlankPage);
+            parseWithWebCore(kBlankPage, DocumentSource::BrowserPage);
         } else {
             PageLoad& load = g_pageLoads[pageId];
             if (!load.html) load.html = std::make_shared<const std::string>(frame->blank ? kBlankPage : "");

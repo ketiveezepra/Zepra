@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "joint_history.hpp"
+#include "runtime/execution/js_error.hpp"
 
 using Zepra::WebCore::HistoryRecord;
 
@@ -303,6 +304,7 @@ static int historyLength(int pageId) {
     syncFramesOfTab(tabId);
     const Tab* tab = tabById(tabId);
     if (!tab) return 1;
+    if (inPageProcess()) return ToBrowser::historyLength() + (int)tab->joint.size();
     return (int)(tab->backStack.size() + 1 + tab->joint.size() + tab->forwardStack.size());
 }
 
@@ -320,6 +322,34 @@ static void navigationAccepted(Tab& tab) {
     std::erase_if(g_historyTraversals, [&](const HistoryTraversal& step) { return step.tab == tab.id && step.source; });
 }
 
+/// In a page process: the page's own entries, as those of all pages of the
+/// tab, are the browser's. Only the steps of its frames are kept here, and
+/// those before a new entry of the page are not gone back to.
+/// Throws for an entry that the browser would not take: neither side has it.
+static void commitToBrowser(int tabId, const HistoryRecord& record, bool push) {
+    Tab* tab = tabById(tabId);
+    if (!tab) return;
+    const float leftAt = scrollOfTab(*tab);
+    if (const std::string refused = ToBrowser::entryChanged(record, push, leftAt); !refused.empty()) {
+        // The page has the new address already
+        const std::string before = tab->history.current().record.url;
+        if (PageScope page(tabId); page && g_scriptContext && before != record.url) {
+            g_scriptContext->setPageUrl(before);
+            g_currentUrl = before;
+            documentUrlChanged();
+            noteShownUrl(*tab, before);
+        }
+        throw Zepra::Runtime::JSError("SecurityError", "This entry cannot be put into the history: " + refused);
+    }
+    if (push) {
+        scrollNoFurther(*tab, tabId);
+        ToBrowser::setHistoryLength(historyLength(tabId) + 1);
+        tab->joint.clear();
+    }
+    tab->history.current().record = record;
+    tab->history.current().id = newEntryId();
+}
+
 /// Gives the scripts of the page in place their history (its URL is set)
 static void connectPageHistory() {
     const int id = g_activeTabId;
@@ -335,7 +365,8 @@ static void connectPageHistory() {
     }
     Zepra::WebCore::HistoryHost host;
     host.commit = [id, documentId](const HistoryRecord& record, bool push) {
-        commitHistoryRecord(id, documentId, record, push);
+        if (inPageProcess() && tabOfPage(id) == id) commitToBrowser(id, record, push);
+        else commitHistoryRecord(id, documentId, record, push);
     };
     host.length = [id] { return historyLength(id); };
     host.traverse = [id, documentId](int delta) {
@@ -352,7 +383,9 @@ static void connectPageHistory() {
     host.scrollRestoration = [id](bool manual) {
         const FramePage* frame = framePage(id);
         if (frame && !showsItsEntry(*frame)) return;
-        if (PageEntries* history = entriesOfPage(id)) history->current().record.manualScroll = manual;
+        PageEntries* history = entriesOfPage(id);
+        if (!history || std::exchange(history->current().record.manualScroll, manual) == manual) return;
+        if (inPageProcess() && !frame && tabOfPage(id) == id) ToBrowser::entryChanged(history->current().record, false, 0);
     };
     g_scriptContext->setHistoryHost(std::move(host));
     if (g_frame && showsItsEntry(*g_frame)) {
@@ -408,6 +441,10 @@ static bool moveFrameHistory(FramePage& frame, size_t target, size_t behind) {
 
 /// Tells a page whose document stays of its current entry
 static void showCurrentEntry(int pageId, uint64_t entryId) {
+    if (Tab* tab = tabById(pageId); tab && tab->remote) {
+        if (tab->history.current().id == entryId) showRemoteEntry(*tab, tab->history.current());
+        return;
+    }
     PageScope page(pageId);
     const PageEntries* history = page ? entriesOfPage(pageId) : nullptr;
     if (!history || history->current().id != entryId) return;   // a listener of another page went on
@@ -458,13 +495,17 @@ static void traverseHistory(const HistoryTraversal& by) {
         if (!mayTraverse(by, by.tab)) return;
         const long long steps = (long long)under + by.delta;
         if (steps == 0 || (steps < 0) != (under < 0)) stopLoading();
-        else if (std::abs(steps) <= 1000000 && (!by.source || ZepraBrowser::UA::allowScriptNavigation(by.tab)))
+        else if (std::abs(steps) <= 1000000 && (!by.source || scriptMayLeavePage(*tab, by.gesture)))
             goToOtherPage((int)steps);
         return;
     }
     int past = 0;   // steps through the pages before or after this one
     if (!tab->joint.canGo(by.delta)) {
         past = by.delta < 0 ? by.delta + (int)tab->joint.behind() : by.delta - (int)tab->joint.ahead();
+        if (inPageProcess()) {
+            if (mayTraverse(by, by.tab)) ToBrowser::traverse(past);
+            return;
+        }
         const auto& pages = past < 0 ? tab->backStack : tab->forwardStack;
         if (pages.size() < (size_t)std::abs(past)) return;   // too far: nothing happens
     }
@@ -488,7 +529,7 @@ static void traverseHistory(const HistoryTraversal& by) {
         logToTab(by.tab, "error", "A sandboxed frame may not move the history of the pages around it");
         return;
     }
-    if (by.source && loads && !ZepraBrowser::UA::allowScriptNavigation(by.tab)) return;   // a loop
+    if (by.source && loads && !scriptMayLeavePage(*tab, by.gesture)) return;   // a loop
     if (past != 0) {
         goToOtherPage(past);
         return;

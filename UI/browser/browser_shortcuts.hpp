@@ -22,6 +22,8 @@ static std::string* browserTypedBuffer() {
 /// Ctrl+C / Ctrl+X outside the address bar: a page field's selection, the
 /// browser-typed field, or the page's selected text
 static bool copyFromFocus(bool cut) {
+    if (!g_devTools.textInputFocused() &&
+        remoteEdit(cut ? Zepra::PageProcess::EditKind::Cut : Zepra::PageProcess::EditKind::Copy)) return true;
     std::string copied;
     PageScope page(focusedPageId());
     if (!page) return true;
@@ -58,6 +60,7 @@ static void pasteIntoFocused(const std::string& pasted) {
         g_devTools.insertText(pasted);
         return;
     }
+    if (remoteEdit(Zepra::PageProcess::EditKind::Paste, pasted)) return;
     PageScope page(focusedPageId());
     if (!page) return;
     std::string oneLine = pasted;
@@ -78,6 +81,7 @@ static void selectAllInFocus() {
         g_addressField.selectAll();
         return;
     }
+    if (!g_devTools.textInputFocused() && remoteEdit(Zepra::PageProcess::EditKind::SelectAll)) return;
     PageScope page(focusedPageId());
     if (!page) return;
     DOMElement* field = g_devTools.textInputFocused() ? nullptr : pageFocusedElement();

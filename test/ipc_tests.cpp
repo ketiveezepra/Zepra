@@ -316,18 +316,47 @@ TEST(IpcMessage, Utf8) {
         EXPECT_FALSE(isValidUtf8(bad)) << bad;
 }
 
+// Browser and page may come from different builds for a moment; numbers never move
+TEST(IpcMessage, NumbersAreTheWireFormat) {
+    const auto number = [](MessageType type) { return static_cast<int>(type); };
+    EXPECT_EQ(number(MessageType::Unload), 15);
+    EXPECT_EQ(number(MessageType::FrameDone), 16);
+    EXPECT_EQ(number(MessageType::EditCommand), 19);
+    EXPECT_EQ(number(MessageType::AudioRequest), 57);
+    EXPECT_EQ(number(MessageType::HistoryTraverse), 58);
+    EXPECT_EQ(number(MessageType::DocumentGone), 61);
+    EXPECT_EQ(number(MessageType::LockRequest), 92);
+    EXPECT_EQ(number(MessageType::BodyRead), 93);
+    EXPECT_EQ(number(MessageType::DocumentPolicies), 98);
+    EXPECT_EQ(number(MessageType::Reply), 110);
+}
+
 TEST(IpcMessage, LocksDecideWhatAPageMayAsk) {
     const auto may = [](LockKind lock, Pipe pipe, MessageType type) {
         return acceptedTypes(Side::Browser, pipe, lock).test(static_cast<size_t>(type));
     };
     for (MessageType type : {MessageType::CookieGet, MessageType::CookieSet, MessageType::StorageSnapshot,
-                             MessageType::IdbOp, MessageType::LockRequest}) {
+                             MessageType::IdbOp, MessageType::LockRequest, MessageType::StorageOp}) {
         EXPECT_TRUE(may(LockKind::Web, Pipe::Rpc, type));
         EXPECT_FALSE(may(LockKind::Opaque, Pipe::Rpc, type));
         EXPECT_FALSE(may(LockKind::Web, Pipe::Events, type));
     }
     for (MessageType type : {MessageType::CookieGet, MessageType::CookieSet})
         EXPECT_FALSE(may(LockKind::File, Pipe::Rpc, type));
+    EXPECT_TRUE(may(LockKind::File, Pipe::Rpc, MessageType::StorageOp));
+    for (LockKind lock : {LockKind::Web, LockKind::Opaque, LockKind::File}) {
+        for (MessageType type : {MessageType::BodyRead, MessageType::UploadChunk, MessageType::FrameDocument,
+                                 MessageType::LocalDocument, MessageType::DocumentPolicies})
+            EXPECT_TRUE(may(lock, Pipe::Rpc, type) && !may(lock, Pipe::Events, type));
+        for (MessageType type : {MessageType::HistoryTraverse, MessageType::CopyText, MessageType::LoadState,
+                                 MessageType::DocumentGone})
+            EXPECT_TRUE(may(lock, Pipe::Events, type) && !may(lock, Pipe::Rpc, type));
+        for (MessageType type : {MessageType::FrameDone, MessageType::Environment, MessageType::ShowEntry,
+                                 MessageType::EditCommand}) {
+            EXPECT_TRUE(acceptedTypes(Side::Page, Pipe::Events, lock).test(static_cast<size_t>(type)));
+            EXPECT_FALSE(may(lock, Pipe::Events, type));
+        }
+    }
     EXPECT_FALSE(may(LockKind::Opaque, Pipe::Events, MessageType::StorageWrite));
     EXPECT_TRUE(may(LockKind::Opaque, Pipe::Rpc, MessageType::Fetch));
     // No type goes both ways, and nothing a page sends may carry a descriptor

@@ -19,6 +19,11 @@ static std::string zoomSiteOf(const std::string& url) {
 
 // The view the next frame paints with
 static void updatePageView() {
+    if (inPageProcess()) {   // the page is all there is
+        g_pageView.zoom = ToBrowser::zoom();
+        g_pageView.x = g_pageView.y = 0;
+        return;
+    }
     g_pageView.zoom = g_siteZoom.get(zoomSiteOf(g_currentUrl)) / 100.0f;
     g_pageView.x = getSidebarOffset();
     g_pageView.y = pageTop();

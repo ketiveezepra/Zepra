@@ -10,6 +10,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <cstdint>
 
@@ -46,6 +47,8 @@
 #include "input/keyboard.h"
 
 namespace NXRender {
+
+class Platform;   // platform/platform.h
 
 // =========================================================================
 // Init Options
@@ -89,6 +92,13 @@ bool init(int width, int height);
  * @brief Initialize NXRender with full options
  */
 bool initWithOptions(const InitOptions& options);
+
+/**
+ * @brief The next initWithOptions() uses this platform instead of making the
+ *        system's own (main thread; for a process without a window). It is used
+ *        once, also when that initialization fails.
+ */
+void usePlatform(std::unique_ptr<Platform> platform);
 
 /**
  * @brief Whether the framework is initialized and running
@@ -152,6 +162,14 @@ void setRenderCallback(RenderCallback callback);
 /// since changing the drawable before that can lose the frame
 void setAfterFrameCallback(RenderCallback callback);
 void setResizeCallback(ResizeCallback callback);
+/**
+ * @brief Called on the main thread in every round of run() and runWhile(),
+ *        nested ones too, right after the events and whether or not a frame
+ *        follows: for work of other threads that must not wait for the next
+ *        frame. Such a thread queues the work, then calls wakeLoop(). The
+ *        callback must not block, and must not replace itself.
+ */
+void setLoopCallback(std::function<void()> callback);
 
 // =========================================================================
 // Frame Control
@@ -202,6 +220,22 @@ void scheduleFrameIn(double ms);
  *        (a download, decode or script result is ready for the main thread)
  */
 void wake();
+
+/**
+ * @brief Another round of the loop from any thread, without asking for a
+ *        frame: events and the loop callback run at once, even between two
+ *        frames. Where idleWaitSupported() is false it does nothing, and the
+ *        next round comes with the next frame.
+ */
+void wakeLoop();
+
+/**
+ * @brief The descriptor wake() and wakeLoop() write to, made by the first call
+ *        of any of the three (any thread); -1 where there is none. Only for
+ *        listing it before a sandbox that refuses unknown descriptors: the
+ *        loop alone reads it, and it is never closed.
+ */
+int wakeDescriptor();
 
 /**
  * @brief Whether the window can be seen (false while minimised or fully

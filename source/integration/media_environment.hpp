@@ -31,6 +31,20 @@ struct LayoutBox;
 void updatePageMediaEnvironment(double viewportWidth, double viewportHeight, double devicePixelRatio,
                                 double screenWidth, double screenHeight, bool scripting = true);
 
+/// The desktop's own settings, without the environment variables above.
+/// `contrast` is a MediaEnvironment::Contrast.
+struct DesktopSettings {
+    bool dark = false;
+    bool reducedMotion = false;
+    int contrast = 0;
+};
+/// What the desktop says now; starts following it if nothing did yet
+DesktopSettings desktopSettings();
+/// For a page process: takes the settings from the browser instead of asking
+/// the desktop. Call it before the first updatePageMediaEnvironment(), then
+/// again for each change; the next update brings it to the page.
+void setDesktopPreferences(bool dark, bool reducedMotion, int contrast);
+
 /// After a layout: reports the page's size containers (container-type size
 /// or inline-size) and their content boxes to container queries. When their
 /// sizes changed since the last report the DOM version is bumped, so the next

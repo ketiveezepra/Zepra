@@ -30,6 +30,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace ZepraBrowser::Broker {
 
@@ -40,6 +41,9 @@ struct DocumentRequest {
     std::string body;             ///< a POST's
     std::string contentType;      ///< of the body
     std::string referrerPolicy;   ///< the element's; empty: the default one
+    /// Go no further than to a redirect out of the first address's origin:
+    /// the answer then has `leftOrigin` and says nothing else
+    bool sameOriginOnly = false;
 };
 
 /// With an `error` there is no document: only `url`, `error` and `reason` are set
@@ -48,10 +52,12 @@ struct DocumentAnswer {
     std::string url;                         ///< after redirects, with the fragment
     std::string contentType, disposition;    ///< Content-Type and Content-Disposition
     FramePolicy::ContentPolicies policies;   ///< its Content-Security-Policy, as far as it is about frames
+    std::vector<std::string> policyHeaders;  ///< the values those are from
     std::string referrer;                    ///< document.referrer
     std::string body;
     std::string error;    ///< for the user, in place of the document
     std::string reason;   ///< for the console of the tab, when the browser refused it
+    bool leftOrigin = false;   ///< see DocumentRequest::sameOriginOnly; there is an `error` too
 };
 
 class DocumentBroker {

@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -314,6 +315,33 @@ bool parseOffsetZone(const std::string& name, int& seconds) {
     return true;
 }
 
+// The names canonicalTimeZone() found so far: a page that formats many dates asks for the same zone each time
+struct ZoneNames {
+    std::mutex mutex;
+    std::map<std::string, std::string> known;   // as asked for -> as the tz database writes it
+    bool preloaded = false;                     // `known` has every zone, in capitals
+    std::vector<std::string> listed;            // timeZoneNames(), when preloaded
+};
+
+ZoneNames& zoneNames() {
+    static ZoneNames names;
+    return names;
+}
+
+// Whether a file of this name in the tz database can be a zone; `upper` is the name in capitals
+bool mayNameZone(const std::string& name, const std::string& upper) {
+    for (char c : name) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDigitChar(c) || c == '_' || c == '+' ||
+                        c == '-' || c == '/';
+        if (!ok) return false;
+    }
+    if (name.front() == '/' || name.back() == '/' || name.find("//") != std::string::npos) return false;
+    if (upper.compare(0, 6, "POSIX/") == 0 || upper.compare(0, 6, "RIGHT/") == 0) return false;
+    // Files of the tz database directory that are not zones
+    if (upper == "LOCALTIME" || upper == "POSIXRULES" || upper == "FACTORY") return false;
+    return true;
+}
+
 std::string twoDigits(int value) {
     std::string s = std::to_string(value);
     return s.size() < 2 ? "0" + s : s;
@@ -335,25 +363,17 @@ bool canonicalTimeZone(const std::string& name, std::string& canonical) {
         canonical = "UTC";
         return true;
     }
-    for (char c : name) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDigitChar(c) || c == '_' || c == '+' ||
-                        c == '-' || c == '/';
-        if (!ok) return false;
-    }
-    if (name.front() == '/' || name.back() == '/' || name.find("//") != std::string::npos) return false;
-    if (upper.compare(0, 6, "POSIX/") == 0 || upper.compare(0, 6, "RIGHT/") == 0) return false;
-    // Files of the tz database directory that are not zones
-    if (upper == "LOCALTIME" || upper == "POSIXRULES" || upper == "FACTORY") return false;
-    // The names found so far: a page that formats many dates asks for the same zone each time
-    static std::mutex knownMutex;
-    static std::map<std::string, std::string> known;
+    if (!mayNameZone(name, upper)) return false;
+    ZoneNames& names = zoneNames();
     {
-        std::lock_guard<std::mutex> lock(knownMutex);
-        const auto found = known.find(name);
-        if (found != known.end()) {
+        std::lock_guard<std::mutex> lock(names.mutex);
+        auto found = names.known.find(name);
+        if (found == names.known.end() && names.preloaded) found = names.known.find(upper);
+        if (found != names.known.end()) {
             canonical = found->second;
             return true;
         }
+        if (names.preloaded) return false;
     }
     // Each path component in the case the directory has it
     std::string directory = kZoneDirectory;
@@ -379,8 +399,8 @@ bool canonicalTimeZone(const std::string& name, std::string& canonical) {
     if (!zoneData(result)) return false;
     canonical = result;
     {
-        std::lock_guard<std::mutex> lock(knownMutex);
-        if (known.size() < 4096) known[name] = result;
+        std::lock_guard<std::mutex> lock(names.mutex);
+        if (names.known.size() < 4096) names.known[name] = result;
     }
     return true;
 }
@@ -461,6 +481,11 @@ std::string hostTimeZone() {
 }
 
 std::vector<std::string> timeZoneNames() {
+    {
+        ZoneNames& kept = zoneNames();
+        std::lock_guard<std::mutex> lock(kept.mutex);
+        if (kept.preloaded) return kept.listed;
+    }
     std::vector<std::string> names = {"UTC"};
     // tzdata.zi lists every zone on a line "Z <name> ..."
     std::string text;
@@ -496,6 +521,35 @@ std::vector<std::string> timeZoneNames() {
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
+}
+
+void preloadTimeZones() {
+    hostTimeZone();
+    std::vector<std::string> listed = timeZoneNames();
+    std::vector<std::string> found;
+    const std::function<void(const std::string&)> visit = [&](const std::string& prefix) {
+        std::vector<std::string> directories;
+        zepra::os::listDir(std::string(kZoneDirectory) + "/" + prefix, [&](const zepra::os::DirEntry& entry) {
+            if (entry.isDir) directories.push_back(entry.name);
+            else found.push_back(prefix + entry.name);
+        });
+        for (const std::string& name : directories) {
+            // (copies of the database, which are not names of zones)
+            if (name[0] == '.' || (prefix.empty() && (name == "posix" || name == "right"))) continue;
+            visit(prefix + name + "/");
+        }
+    };
+    visit("");
+    std::map<std::string, std::string> known;
+    for (const std::string& name : found) {
+        const std::string upper = upperAscii(name);
+        if (mayNameZone(name, upper) && zoneData(name)) known[upper] = name;
+    }
+    ZoneNames& names = zoneNames();
+    std::lock_guard<std::mutex> lock(names.mutex);
+    names.known.merge(known);
+    names.listed = std::move(listed);
+    names.preloaded = true;
 }
 
 // ---- locale data ------------------------------------------------------------------------------

@@ -8,6 +8,7 @@
 #include "broker/storage_broker.hpp"
 
 #include "broker/storage_key.hpp"
+#include "page_memory.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -28,39 +29,81 @@ using Text = std::shared_ptr<const std::string>;
 
 namespace {
 
+/// `text` for as long as somebody holds it, counted meanwhile. False: there is no room.
+bool keep(const std::shared_ptr<PageMemory>& memory, const std::string& text, Text& out) {
+    struct Counted {
+        HeldBytes held;
+        std::string text;
+    };
+    if (!memory) {
+        out = std::make_shared<const std::string>(text);
+        return true;
+    }
+    auto counted = std::make_shared<Counted>(Counted{HeldBytes(memory), {}});
+    if (!counted->held.resize(sizeof(Counted) + text.size())) return false;
+    counted->text = text;
+    out = Text(counted, &counted->text);
+    return true;
+}
+
+/// As StorageChange. Every document that waits for it shares the texts.
+struct Change {
+    StorageKind kind = StorageKind::Local;
+    bool cleared = false;
+    Text key, oldValue, newValue, url;   // null: none
+};
+
 /// The changes a document has not taken yet, oldest first
 class Waiting {
 public:
     bool empty() const { return changes_.empty(); }
 
-    void add(StorageChange change, const StorageLimits& limits) {
+    /// `strict`: no more than limits.waitingChanges in any case
+    void add(Change change, const StorageLimits& limits, bool strict) {
         if (!merging_ && (changes_.size() >= limits.waitingChanges || bytes_ + sizeOf(change) > limits.waitingBytes)) {
             merging_ = true;
-            std::list<StorageChange> all = std::exchange(changes_, {});
+            std::list<Change> all = std::exchange(changes_, {});
             bytes_ = 0;
-            for (StorageChange& one : all) merge(std::move(one));
+            for (Change& one : all) merge(std::move(one));
         }
         if (merging_) merge(std::move(change));
         else append(std::move(change));
+        while (strict && changes_.size() > limits.waitingChanges) {
+            const Change& oldest = changes_.front();
+            if (oldest.key) items_.erase({oldest.kind, oldest.key});
+            drop(changes_.begin());
+        }
     }
 
     std::vector<StorageChange> take() {
-        std::vector<StorageChange> out(std::make_move_iterator(changes_.begin()), std::make_move_iterator(changes_.end()));
+        std::vector<StorageChange> out;
+        out.reserve(changes_.size());
+        const auto text = [](const Text& from) { return from ? *from : std::string(); };
+        for (Change& change : changes_) {
+            StorageChange& one = out.emplace_back();
+            one.kind = change.kind;
+            one.cleared = change.cleared;
+            one.key = text(change.key);
+            one.oldValue = std::move(change.oldValue);
+            one.newValue = std::move(change.newValue);
+            one.url = text(change.url);
+        }
         *this = {};
         return out;
     }
 
 private:
-    using Place = std::list<StorageChange>::iterator;
+    using Place = std::list<Change>::iterator;
 
-    static size_t sizeOf(const StorageChange& change) {
-        return change.key.size() + change.url.size() + (change.oldValue ? change.oldValue->size() : 0) +
-               (change.newValue ? change.newValue->size() : 0);
+    static size_t sizeOf(const Change& change) {
+        size_t bytes = 0;
+        for (const Text* text : {&change.key, &change.oldValue, &change.newValue, &change.url}) bytes += *text ? (*text)->size() : 0;
+        return bytes;
     }
 
     static bool same(const Text& a, const Text& b) { return a == b || (a && b && *a == *b); }
 
-    Place append(StorageChange change) {
+    Place append(Change change) {
         bytes_ += sizeOf(change);
         return changes_.insert(changes_.end(), std::move(change));
     }
@@ -73,15 +116,15 @@ private:
     /// One change per item, from what it was at first to what it is now. The
     /// items of an area are limited, so what waits is too: without the
     /// addresses, which a page makes as long as it likes.
-    void merge(StorageChange change) {
-        std::string().swap(change.url);   // (clear() would keep its memory)
+    void merge(Change change) {
+        change.url.reset();
         if (change.cleared) {
             for (Place at = changes_.begin(); at != changes_.end();) at = at->kind == change.kind ? drop(at) : std::next(at);
             std::erase_if(items_, [&](const auto& item) { return item.first.first == change.kind; });
             append(std::move(change));
             return;
         }
-        const std::pair<StorageKind, std::string> item{change.kind, change.key};
+        const Item item{change.kind, change.key};
         if (const auto before = items_.find(item); before != items_.end()) {
             change.oldValue = before->second->oldValue;
             drop(before->second);
@@ -91,15 +134,23 @@ private:
         items_.emplace(item, append(std::move(change)));
     }
 
-    std::list<StorageChange> changes_;
+    using Item = std::pair<StorageKind, Text>;
+    struct ByName {
+        bool operator()(const Item& a, const Item& b) const {
+            return a.first != b.first ? a.first < b.first : *a.second < *b.second;
+        }
+    };
+
+    std::list<Change> changes_;
     size_t bytes_ = 0;
     bool merging_ = false;   // over a limit since the last take()
-    std::map<std::pair<StorageKind, std::string>, Place> items_;   // while merging
+    std::map<Item, Place, ByName> items_;   // while merging
 };
 
 struct Document {
     std::string key;   // "": no data others could share
     int tabId = -1;
+    std::shared_ptr<PageMemory> memory;   // of its process, when it is in one of its own
     Waiting waiting;
     std::function<void()> news;
     const void* newsOwner = nullptr;   // the host that set it
@@ -138,13 +189,14 @@ struct StorageBroker::State {
         return document && !document->key.empty() ? document : nullptr;
     }
 
-    void add(FrameToken token) {
+    void add(FrameToken token, std::shared_ptr<PageMemory> memory) {
         if (!token || documents.count(token.value())) return;
         const std::optional<FrameRecord> record = frames.lookup(token);
         if (!record) return;
         Document document;
         document.key = storageKeyOf(*record);
         document.tabId = record->tabId;
+        document.memory = std::move(memory);
         if (!document.key.empty()) tokensOfKey[document.key].push_back(token.value());
         documents.emplace(token.value(), std::move(document));
     }
@@ -180,12 +232,12 @@ struct StorageBroker::State {
         return out;
     }
 
-    void tell(const std::vector<uint64_t>& receivers, const StorageChange& change) {
+    void tell(const std::vector<uint64_t>& receivers, const Change& change) {
         for (const uint64_t token : receivers) {
             Document* document = find(FrameToken::fromValue(token));
             if (!document) continue;
             const bool first = document->waiting.empty();
-            document->waiting.add(change, limits);
+            document->waiting.add(change, limits, document->memory != nullptr);
             // (a copy: what it calls may end the document)
             const std::function<void()> news = first && !document->waiting.empty() ? document->news : nullptr;
             if (news) news();
@@ -206,8 +258,8 @@ struct StorageBroker::State {
         const std::string* before = read(*document, kind).find(key);
         if (before && *before == value) return true;
         const std::vector<uint64_t> receivers = others(document->key, kind, document->tabId, quiet);
-        StorageChange change;
-        if (before && !receivers.empty()) change.oldValue = std::make_shared<const std::string>(*before);
+        Change change;
+        bool told = !receivers.empty() && (!before || keep(document->memory, *before, change.oldValue));
         if (kind == StorageKind::Local) {
             if (!local.areaOf(document->key).setItem(key, value)) return false;
         } else {
@@ -217,11 +269,10 @@ struct StorageBroker::State {
             if (!tab.areas[document->key].setItem(key, value)) return false;
             tab.bytes = tab.bytes + grows - shrinks;
         }
-        if (receivers.empty()) return true;
+        told = told && keep(document->memory, key, change.key) && keep(document->memory, value, change.newValue) &&
+               keep(document->memory, urlOf(token), change.url);
+        if (!told) return true;
         change.kind = kind;
-        change.key = key;
-        change.newValue = std::make_shared<const std::string>(value);
-        change.url = urlOf(token);
         tell(receivers, change);
         return true;
     }
@@ -231,8 +282,9 @@ struct StorageBroker::State {
         const std::string* before = document ? read(*document, kind).find(key) : nullptr;
         if (!before) return;
         const std::vector<uint64_t> receivers = others(document->key, kind, document->tabId, quiet);
-        StorageChange change;
-        if (!receivers.empty()) change.oldValue = std::make_shared<const std::string>(*before);
+        Change change;
+        const bool told = !receivers.empty() && keep(document->memory, *before, change.oldValue) &&
+                          keep(document->memory, key, change.key) && keep(document->memory, urlOf(token), change.url);
         if (kind == StorageKind::Local) {
             local.areaOf(document->key).removeItem(key);
         } else {
@@ -240,15 +292,14 @@ struct StorageBroker::State {
             tab.bytes -= key.size() + before->size();
             tab.areas[document->key].removeItem(key);
         }
-        if (receivers.empty()) return;
+        if (!told) return;
         change.kind = kind;
-        change.key = key;
-        change.url = urlOf(token);
         tell(receivers, change);
     }
 
     /// Empties an area. Nobody is told of one that was empty.
-    void clear(const std::string& key, StorageKind kind, int tabId, FrameToken quiet, const std::string& url) {
+    void clear(const std::string& key, StorageKind kind, int tabId, FrameToken quiet, const std::string& url,
+               const std::shared_ptr<PageMemory>& memory = nullptr) {
         if (kind == StorageKind::Local) {
             const bool had = local.areaOf(key).length() > 0;
             local.clear(key);
@@ -261,15 +312,15 @@ struct StorageBroker::State {
             tab->second.bytes -= area->second.usedBytes();
             area->second.clear();
         }
-        StorageChange change;
+        Change change;
         change.kind = kind;
         change.cleared = true;
-        change.url = url;
-        tell(others(key, kind, tabId, quiet), change);
+        if (keep(memory, url, change.url)) tell(others(key, kind, tabId, quiet), change);
     }
 
     void clear(FrameToken token, StorageKind kind, FrameToken quiet) {
-        if (const Document* document = sharing(token)) clear(std::string(document->key), kind, document->tabId, quiet, urlOf(token));
+        if (const Document* document = sharing(token))
+            clear(std::string(document->key), kind, document->tabId, quiet, urlOf(token), std::shared_ptr(document->memory));
     }
 };
 
@@ -349,8 +400,8 @@ StorageBroker::StorageBroker(FrameRegistry& frames, StorageLimits limits)
 
 StorageBroker::~StorageBroker() { frames_.dropListener(listener_); }
 
-std::shared_ptr<Web::WebStorageHost> StorageBroker::hostOf(FrameToken token) {
-    state_->add(token);
+std::shared_ptr<Web::WebStorageHost> StorageBroker::hostOf(FrameToken token, std::shared_ptr<PageMemory> memory) {
+    state_->add(token, std::move(memory));
     return std::make_shared<Host>(state_, token);
 }
 

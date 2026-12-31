@@ -7,6 +7,7 @@
 #include "canvas_context.h"
 #include "canvas_raster.h"
 #include "nxgfx/font_variations_freetype.h"
+#include "nxgfx/text/font_files.h"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
@@ -354,7 +355,7 @@ private:
         auto it = variedFaces_.find(key);
         if (it != variedFaces_.end()) return it->second;
         FT_Face face = nullptr;
-        if (FT_New_Face(library_, path.c_str(), 0, &face) != 0) return plain;
+        if (newFontFace(library_, path, 0, &face) != 0) return plain;
         setFontVariations(library_, face, own);
         return variedFaces_[key] = face;
     }
@@ -364,7 +365,7 @@ private:
         if (it != byPath_.end()) return it->second;
         if (!library()) return nullptr;
         FT_Face face = nullptr;
-        if (FT_New_Face(library_, path.c_str(), 0, &face) != 0) face = nullptr;
+        if (newFontFace(library_, path, 0, &face) != 0) face = nullptr;
         if (face && !FT_IS_SCALABLE(face)) {
             FT_Done_Face(face);
             face = nullptr;
