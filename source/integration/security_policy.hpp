@@ -134,6 +134,10 @@ HeaderList responseHeadersForScript(const HeaderList& headers, bool crossOrigin)
 /// cross-origin, nothing on an https to http downgrade or from a non-http page
 std::string referrerFor(const std::string& initiatorUrl, const std::string& targetUrl);
 
+/// The same under a Referrer Policy ("no-referrer", "origin", ...; section
+/// 8.3); an empty or unknown policy is the default one of referrerFor()
+std::string referrerUnder(const std::string& policy, const std::string& initiatorUrl, const std::string& targetUrl);
+
 /// Adds Referer and, for non-GET/HEAD requests and cross-origin fetch/XHR,
 /// Origin to `headers` (unless already there)
 void applyInitiatorHeaders(HeaderList& headers, const std::string& method, const std::string& initiatorUrl,

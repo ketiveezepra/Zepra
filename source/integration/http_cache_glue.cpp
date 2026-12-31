@@ -751,7 +751,7 @@ Store* g_shared = nullptr;   // never destroyed: network threads may use it at e
 Store::Config g_sharedConfig;
 
 std::mutex g_bypassMutex;
-std::unordered_set<int> g_bypassTabs;
+auto& g_bypassTabs = *new std::unordered_set<int>();   // never destroyed, likewise
 }  // namespace
 
 void configure(const Store::Config& config) {

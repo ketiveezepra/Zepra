@@ -6,24 +6,23 @@
  *
  * One thread per connection. It sleeps in zepra::os::waitSocket() on the
  * socket and on a wake-up channel; send(), close() and abandon() wake the
- * channel so the thread picks their work up. Socket writes are blocking with
- * a timeout, so a peer that stops reading cannot hold the thread for ever.
+ * channel so the thread picks their work up. It waits nowhere else (but for
+ * DNS), so once it is abandoned no server can hold it.
  *
  * Every system call is in zepra::os (zepra/os/net.h): sockets, the wait and
  * the wake-up channel differ between Linux, macOS, Windows and NeolyxOS.
  */
 
 #include "scripting/websocket_connection.hpp"
+#include "scripting/live_wire.hpp"
 #include "scripting/page_url.hpp"
+#include "scripting/utf8.hpp"
 
 #include "dns_resolver.hpp"
-#include "ssl_context.hpp"
 
 #include "zepra/os/net.h"
-#include "zepra/os/os.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -40,7 +39,6 @@ using Clock = std::chrono::steady_clock;
 
 constexpr size_t kMaxHandshakeBytes = 64 * 1024;
 constexpr uint64_t kMaxMessageBytes = uint64_t(128) * 1024 * 1024;
-constexpr int kReadTimeoutMs = 5000;     // a blocked read gives up, and is tried again
 constexpr int kWriteTimeoutMs = 30000;   // a peer that takes nothing for this long is gone
 constexpr int kLingerMs = 1000;          // after the closing handshake, for the server to close TCP
 
@@ -197,69 +195,6 @@ bool isHeaderValue(const std::string& value) {
     return value.find_first_of(std::string("\r\n\0", 3)) == std::string::npos;
 }
 
-/// The socket, plain or under TLS
-struct Wire {
-    os::Socket socket = os::kNoSocket;
-    std::unique_ptr<Zepra::Networking::SSLContext::SSLSocket> tls;
-
-    ~Wire() { shut(); }
-
-    /// Decrypted bytes that waitSocket() cannot see
-    bool hasBuffered() const { return tls && tls->pending() > 0; }
-
-    /// Bytes read; 0 when nothing came this time; -1 when the peer closed or the read failed
-    int read(char* buffer, size_t size) {
-        if (tls) {
-            const auto started = Clock::now();
-#if ZEPRA_OS_WINDOWS
-            // NXNet's TLS read tells an end of stream from a failure by errno,
-            // which Winsock never sets: a value some earlier call left there
-            // must not count
-            errno = 0;
-#endif
-            const int n = tls->read(buffer, size);
-            if (n > 0) return n;
-            if (n < 0) return -1;
-            // 0 is either the end of the stream or a read that timed out
-            // inside a TLS record; only the second takes the read timeout
-            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
-            return waited >= kReadTimeoutMs * 4 / 5 ? 0 : -1;
-        }
-        // Never blocks: the thread waited for the socket before it came here
-        const long n = os::recv(socket, buffer, size);
-        if (n > 0) return static_cast<int>(n);
-        return n == -2 ? 0 : -1;
-    }
-
-    bool writeAll(const char* data, size_t size) {
-        size_t sent = 0;
-        while (sent < size) {
-            if (tls) {
-                const int n = tls->write(data + sent, std::min<size_t>(size - sent, 16 * 1024));
-                if (n <= 0) return false;
-                sent += static_cast<size_t>(n);
-                continue;
-            }
-            const long n = os::send(socket, data + sent, size - sent);
-            if (n <= 0) return false;
-            sent += static_cast<size_t>(n);
-        }
-        return true;
-    }
-
-    void shut() {
-        if (tls) {
-            tls->close();
-            tls.reset();
-        }
-        if (socket >= 0) {
-            os::shutdown(socket);
-            os::close(socket);
-            socket = os::kNoSocket;
-        }
-    }
-};
-
 /// A connected socket to `address`, or os::kNoSocket. `wake` being woken and
 /// `cancelled` saying so stops the attempt.
 os::Socket connectAddress(const std::string& address, int port, Clock::time_point deadline, os::WakeChannel& wake,
@@ -350,40 +285,7 @@ std::string WebSocketConnection::acceptFor(const std::string& key) {
     return base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
 }
 
-bool WebSocketConnection::isValidUtf8(const std::string& text) {
-    const auto* p = reinterpret_cast<const uint8_t*>(text.data());
-    const size_t n = text.size();
-    size_t i = 0;
-    while (i < n) {
-        const uint8_t c = p[i];
-        if (c < 0x80) {
-            ++i;
-            continue;
-        }
-        size_t extra = 0;
-        uint8_t lowest = 0x80, highest = 0xBF;   // bounds of the first continuation byte
-        if (c >= 0xC2 && c <= 0xDF) {
-            extra = 1;
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            extra = 2;
-            if (c == 0xE0) lowest = 0xA0;         // no overlong forms
-            if (c == 0xED) highest = 0x9F;        // no surrogates
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            extra = 3;
-            if (c == 0xF0) lowest = 0x90;
-            if (c == 0xF4) highest = 0x8F;        // nothing above U+10FFFF
-        } else {
-            return false;
-        }
-        if (i + extra >= n) return false;
-        if (p[i + 1] < lowest || p[i + 1] > highest) return false;
-        for (size_t k = 2; k <= extra; ++k) {
-            if (p[i + k] < 0x80 || p[i + k] > 0xBF) return false;
-        }
-        i += extra + 1;
-    }
-    return true;
-}
+bool WebSocketConnection::isValidUtf8(const std::string& text) { return Zepra::WebCore::isValidUtf8(text); }
 
 bool WebSocketConnection::isValidCloseCode(int code) {
     if (code >= 3000 && code <= 4999) return true;
@@ -401,7 +303,16 @@ std::shared_ptr<WebSocketConnection> WebSocketConnection::start(WebSocketRequest
     // Without a wake-up channel (a member; the system may refuse one) the
     // thread still looks for the owner's work, once a second
     os::netStartup();
-    std::thread([connection] { connection->run(); }).detach();
+    std::thread([connection] {
+        try {
+            connection->run();
+        } catch (...) {   // out of memory, most likely: this connection is over, not the browser
+            WebSocketEvent closed;
+            closed.failed = true;
+            closed.error = "the connection failed";
+            connection->emit(std::move(closed));
+        }
+    }).detach();
     return connection;
 }
 
@@ -442,15 +353,29 @@ void WebSocketConnection::abandon() {
 
 std::vector<WebSocketEvent> WebSocketConnection::takeEvents() {
     std::vector<WebSocketEvent> taken;
-    std::lock_guard<std::mutex> lock(mutex_);
-    taken.swap(events_);
+    bool goOn = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        taken.swap(events_);
+        unread_ = 0;
+        std::swap(goOn, waiting_);
+    }
+    if (goOn) wake();
     return taken;
+}
+
+/// Whether the owner has enough to take first; takeEvents() then wakes the thread
+bool WebSocketConnection::mustWait() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    waiting_ = unread_ > kMaxUnreadBytes;
+    return waiting_;
 }
 
 void WebSocketConnection::emit(WebSocketEvent event) {
     if (abandoned_.load()) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        unread_ += event.data.size() + sizeof(WebSocketEvent);
         events_.push_back(std::move(event));
     }
     if (notify_) notify_();
@@ -461,7 +386,8 @@ void WebSocketConnection::emit(WebSocketEvent event) {
 // ============================================================================
 
 void WebSocketConnection::run() {
-    Wire wire;
+    LiveWire wire;
+    bool woken = false;   // while something was written: the owner's work is still to be picked up
     WebSocketEvent closed;
     closed.kind = WebSocketEvent::Kind::Closed;
     closed.code = 1006;
@@ -483,6 +409,18 @@ void WebSocketConnection::run() {
         if (abandoned_.load()) return true;
         std::lock_guard<std::mutex> lock(mutex_);
         return closeRequested_;
+    };
+    // Until the peer takes more, or `deadline`; not once the connection is `unwanted`
+    auto waitForPeer = [&](bool forWrite, Clock::time_point deadline, const std::function<bool()>& unwanted) {
+        while (!unwanted()) {
+            const int wait = msUntil(deadline);
+            if (wait <= 0) return false;
+            const int ready = os::waitSocket(wire.socket, forWrite, &wake_, wake_.valid() ? wait : std::min(wait, 1000));
+            if (ready < 0) return false;
+            if (ready & os::kWaitWoken) woken = true;
+            if (ready & (os::kWaitReadable | os::kWaitWritable)) return true;
+        }
+        return false;
     };
     const char* const kCancelled = "closed before the connection was established";
 
@@ -510,7 +448,8 @@ void WebSocketConnection::run() {
         return finish();
     }
     for (const std::string& address : addresses) {
-        wire.socket = connectAddress(address, target.port, connectDeadline, wake_, cancelled);
+        if (const os::Socket made = connectAddress(address, target.port, connectDeadline, wake_, cancelled); made >= 0)
+            wire.take(made);
         if (wire.socket >= 0 || cancelled() || msUntil(connectDeadline) <= 0) break;
     }
     if (wire.socket < 0) {
@@ -519,14 +458,10 @@ void WebSocketConnection::run() {
     }
 
     // ---- TLS ----
-    os::setTimeouts(wire.socket, std::max(msUntil(connectDeadline), 1000), kWriteTimeoutMs);
-    if (target.secure) {
-        // NXNet takes the descriptor as an int; zepra::os keeps its sockets in that range
-        wire.tls = Zepra::Networking::getSSLContext().createSocket(static_cast<int>(wire.socket));
-        if (!wire.tls || !wire.tls->connect(target.host, target.host + ":" + std::to_string(target.port))) {
-            failed("TLS handshake with " + target.hostHeader + " failed");
-            return finish();
-        }
+    const LiveWire::Wait untilConnected = [&](bool forWrite) { return waitForPeer(forWrite, connectDeadline, cancelled); };
+    if (target.secure && !wire.startTls(target.host, target.port, untilConnected)) {
+        failed(cancelled() ? kCancelled : "TLS handshake with " + target.hostHeader + " failed");
+        return finish();
     }
 
     // ---- Opening handshake (RFC 6455 section 4.1) ----
@@ -550,7 +485,7 @@ void WebSocketConnection::run() {
         handshake += "Sec-WebSocket-Protocol: " + list + "\r\n";
     }
     handshake += "\r\n";
-    if (!wire.writeAll(handshake.data(), handshake.size())) {
+    if (!wire.writeAll(handshake.data(), handshake.size(), untilConnected)) {
         failed("could not send the opening handshake");
         return finish();
     }
@@ -569,12 +504,12 @@ void WebSocketConnection::run() {
                 failed("the opening handshake timed out");
                 return finish();
             }
-            const int ready = os::waitSocket(wire.socket, false, &wake_, wait);
+            const int ready = os::waitSocket(wire.socket, wire.readNeedsWrite, &wake_, wait);
             if (ready < 0) {
                 failed("the connection broke during the opening handshake");
                 return finish();
             }
-            if (!(ready & os::kWaitReadable)) continue;
+            if (!(ready & (os::kWaitReadable | os::kWaitWritable))) continue;
         }
         const int n = wire.read(chunk.data(), chunk.size());
         if (n < 0) {
@@ -628,7 +563,6 @@ void WebSocketConnection::run() {
     }
     auto range = response.headers.equal_range("set-cookie");
     for (auto it = range.first; it != range.second; ++it) opened.setCookies.push_back(it->second);
-    os::setTimeouts(wire.socket, kReadTimeoutMs, kWriteTimeoutMs);
     emit(std::move(opened));
 
     // ---- Open: frames in both directions ----
@@ -643,7 +577,10 @@ void WebSocketConnection::run() {
 
     auto sendFrame = [&](uint8_t opcode, const std::string& payload) {
         const std::string frame = encodeFrame(opcode, payload);
-        return wire.writeAll(frame.data(), frame.size());
+        return wire.writeAll(frame.data(), frame.size(), [&](bool forWrite) {
+            return waitForPeer(forWrite, Clock::now() + std::chrono::milliseconds(kWriteTimeoutMs),
+                               [this] { return abandoned_.load(); });
+        });
     };
     auto sendClose = [&](int code, const std::string& reason) {
         std::string payload;
@@ -665,6 +602,11 @@ void WebSocketConnection::run() {
         inMessage = false;
         if (messageOpcode == kOpText && !isValidUtf8(message)) {
             failWith(1007, "a text message is not valid UTF-8");
+            return;
+        }
+        // The owner closed it and may take nothing more; the peer's Close is still to be read
+        if (closeSent && mustWait()) {
+            message.clear();
             return;
         }
         WebSocketEvent event;
@@ -775,7 +717,9 @@ void WebSocketConnection::run() {
     takeFrames();
 
     while (!done) {
+        woken = false;
         if (abandoned_.load()) {
+            // (sent only if the peer takes it at once)
             if (!closeSent) sendClose(1001, "");
             break;
         }
@@ -800,7 +744,9 @@ void WebSocketConnection::run() {
             failed(kCancelled);
             break;
         }
+        bool written = false;
         for (Outgoing& frame : toSend) {
+            if (abandoned_.load()) break;   // nobody is there whose words these are
             if (closeSent) break;   // nothing follows a Close frame; the bytes stay counted
             const bool sent = sendFrame(frame.opcode, frame.payload);
             if (!sent) {
@@ -809,8 +755,11 @@ void WebSocketConnection::run() {
                 break;
             }
             if (frame.counted) buffered_.fetch_sub(frame.payload.size());
+            written = written || frame.counted;
         }
         if (done) break;
+        if (abandoned_.load()) continue;
+        if (written && notify_) notify_();
         if (wantClose) {
             if (!sendClose(wantCode, wantReason)) break;   // gone already: closed without a Close frame
             closeDeadline = Clock::now() + std::chrono::milliseconds(request_.closeTimeoutMs);
@@ -825,10 +774,16 @@ void WebSocketConnection::run() {
             wait = msUntil(closeDeadline);
             if (wait <= 0) break;   // the peer never answered: not a clean close
         }
+        if (woken) continue;
+        if (!closeSent && mustWait()) {
+            // (without a wake-up channel the thread looks again soon)
+            if (os::waitSocket(os::kNoSocket, false, &wake_, wake_.valid() ? -1 : 50) < 0) break;
+            continue;
+        }
         if (!wire.hasBuffered()) {
-            const int ready = os::waitSocket(wire.socket, false, &wake_, wait);
+            const int ready = os::waitSocket(wire.socket, wire.readNeedsWrite, &wake_, wait);
             if (ready < 0) break;
-            if (!(ready & os::kWaitReadable)) continue;
+            if (!(ready & (os::kWaitReadable | os::kWaitWritable))) continue;
         }
         const int n = wire.read(chunk.data(), chunk.size());
         if (n < 0) break;           // TCP closed; `closed` says whether a Close frame came first

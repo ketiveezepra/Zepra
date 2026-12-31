@@ -466,25 +466,24 @@ static void askToDownload(DownloadRequest request) {
 }
 
 /// A file that came for a frame: saved when the user clicked, else asked about first
-static void saveFrameDownload(int tabId, const std::string& url, const std::string& pageUrl, HttpResponse& response,
-                              const std::string& disposition, bool gesture) {
+static void saveFrameDownload(int tabId, const std::string& pageUrl, Broker::DocumentAnswer& file, bool gesture) {
     if (!siteAllowsDownloads(pageUrl)) {
         showNotice("Download blocked: " + siteOfUrl(pageUrl) + " may not download files");
         return;
     }
     if (gesture) {
-        g_downloads.saveResponse(url, response.contentType, disposition, std::move(response.data));
+        g_downloads.saveResponse(file.url, file.contentType, file.disposition, std::move(file.body));
         openPanel(SidebarPanel::Downloads);
         return;
     }
     DownloadRequest request;
     request.tabId = tabId;
-    request.url = url;
+    request.url = file.url;
     request.pageUrl = pageUrl;
     request.haveBody = true;
-    request.mimeType = response.contentType;
-    request.contentDisposition = disposition;
-    request.body = std::make_shared<std::string>(std::move(response.data));
+    request.mimeType = file.contentType;
+    request.contentDisposition = file.disposition;
+    request.body = std::make_shared<std::string>(std::move(file.body));
     askToDownload(std::move(request));
 }
 

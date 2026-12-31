@@ -19,8 +19,8 @@
  * process later. Today the broker and the page share one: this is a single
  * place for the rules, not yet a wall.
  *
- * Not for what loads a document (a tab's or frame's navigation) or for
- * anything the user starts: those stay the browser's own.
+ * Not for what loads a document: a frame's has document_broker.hpp, a tab's
+ * and anything the user starts stay the browser's own.
  */
 
 #pragma once
@@ -70,6 +70,15 @@ struct PageResponse {
     std::string error;
 };
 
+/// What became of an event stream's request
+struct StreamAnswer {
+    /// NoAnswer: a network error, or an answer the page may not have (it cannot
+    /// tell which). NoStream: one that is no event stream.
+    enum class Outcome { NoAnswer, NoStream, Open };
+    Outcome outcome = Outcome::NoAnswer;
+    std::string origin;   ///< Open: of the URL that answered
+};
+
 /// One exchange the browser makes for the broker. It never leaves the browser.
 struct TransportRequest {
     /// http(s), data:, or a file: URL the document may show
@@ -82,7 +91,10 @@ struct TransportRequest {
     std::string pageUrl;         ///< the page the load rules (and packs) go by
     std::string initiator;       ///< whose request it is; differs from cookieInitiator with another site around the page
     bool sendCookies = false;    ///< send and store cookies
-    std::string cookieInitiator; ///< the site for cookies, never empty
+    std::string cookieInitiator; ///< the site for cookies; empty only with forUser
+    /// A frame of one of the browser's own pages, which act for the user: then
+    /// `initiator` is empty, and only then
+    bool forUser = false;
     std::string cachePartition;  ///< the part of the HTTP cache to use; empty: none of it
     bool preflight = false;      ///< a CORS preflight: not for the cache
     bool dropStored = false;     ///< a POST or the like led here: what the cache has for the URL is out of date
@@ -113,8 +125,17 @@ public:
     /// browser's own console and never for the page: why it was refused.
     PageResponse fetch(FrameToken token, const PageRequest& request, std::string* reason = nullptr) const;
 
+    /// Asks for an EventSource's stream, by the rules of a CORS fetch() but
+    /// for the preflight. `transport` returns once a head came and keeps the
+    /// connection of the last one: when the outcome is Open that is the stream,
+    /// otherwise nobody may read on. Blocks, as fetch() does.
+    StreamAnswer openEventStream(FrameToken token, const std::string& url, bool withCredentials,
+                                 const std::string& lastEventId, const Transport& transport,
+                                 std::string* reason = nullptr) const;
+
 private:
-    PageResponse perform(const FrameRecord& record, const PageRequest& asked, std::string& reason) const;
+    PageResponse perform(const FrameRecord& record, const PageRequest& asked, const Transport& transport,
+                         bool eventStream, std::string& reason) const;
     bool preflightPasses(const FrameRecord& record, const PageRequest& request, const std::string& url,
                          const std::string& requestOrigin, bool include) const;
 

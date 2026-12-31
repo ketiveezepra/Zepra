@@ -273,8 +273,10 @@ if(USE_NXRENDER)
         source/integration/frame_policy.cpp
         source/integration/broker/frame_registry.cpp
         source/integration/broker/net_broker.cpp
+        source/integration/broker/document_broker.cpp
         source/integration/broker/response_filter.cpp
         source/integration/broker/cookie_broker.cpp
+        source/integration/broker/stream_broker.cpp
         source/integration/joint_history.cpp
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp
@@ -405,8 +407,10 @@ else()
         source/integration/frame_policy.cpp
         source/integration/broker/frame_registry.cpp
         source/integration/broker/net_broker.cpp
+        source/integration/broker/document_broker.cpp
         source/integration/broker/response_filter.cpp
         source/integration/broker/cookie_broker.cpp
+        source/integration/broker/stream_broker.cpp
         source/integration/joint_history.cpp
         source/integration/page_styles.cpp
         source/integration/media_environment.cpp

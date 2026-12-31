@@ -49,8 +49,7 @@ static bool jsDialogModalRunning();                                             
 static bool saveLinkedFile(int pageId, int tabId, const std::string& url, const std::string& name, bool byScript);
 static void syncWindowFocus();                                                             // keyboard_focus.hpp
 static void logToTab(int tabId, const std::string& level, const std::string& message);
-static void saveFrameDownload(int tabId, const std::string& url, const std::string& pageUrl, HttpResponse& response,
-                              const std::string& disposition, bool gesture);
+static void saveFrameDownload(int tabId, const std::string& pageUrl, Broker::DocumentAnswer& file, bool gesture);
 static Tab* tabById(int tabId);
 static DOMElement* findElementAt(LayoutBox* box, float x, float y);
 static bool scrollToFragment(const std::string& fragment);
@@ -183,11 +182,13 @@ static PageSlot& tabSlot() {
 struct AskingPage {
     int id = 0;
     std::string url;                       ///< the URL its origin comes from
-    std::string initiator;                 ///< what its requests name: see pageInitiator()
+    std::string initiator;                 ///< whose referrer and downloads they are: see pageInitiator()
     std::string originKey;
     FramePolicy::ContentPolicies policies;
     bool gesture = false;                  ///< the user had just clicked or typed in it
     bool mayDownload = true;
+    /// Who it is for the broker: the browser's own record of it, taken when it asked
+    std::optional<Broker::FrameRecord> record;
 };
 
 /// What a blob: URL named when a navigation to it was asked for (it may be
@@ -314,6 +315,7 @@ struct PageFrames {
     std::vector<std::string> metaTexts;          ///< the <meta> policies in metaPolicies
     FramePolicy::ContentPolicies nextPolicies;   ///< of the answer the tab is about to show
     std::string nextReferrer;                    ///< document.referrer of that page
+    Zepra::WebCore::NavigationTiming nextTiming;   ///< when that page's load's steps happened
     const LayoutBox* placedRoot = nullptr;       ///< the layout its frames were last sized by
     uint64_t placedPass = 0;
 };
@@ -336,8 +338,9 @@ static std::vector<std::unique_ptr<RetiredPage>> g_retiredPages;
 // Security::kOpaqueInitiator), also for the fetch threads. The pages around a
 // frame stay the same as long as it lives.
 static std::mutex g_frameTabsMutex;
-static std::unordered_map<int, int> g_frameTabs;
-static std::unordered_map<int, std::vector<std::string>> g_pagesAround;
+// (neither map is destroyed: a fetch thread may still be there while the browser exits)
+static auto& g_frameTabs = *new std::unordered_map<int, int>();
+static auto& g_pagesAround = *new std::unordered_map<int, std::vector<std::string>>();
 
 static int tabOfPage(int pageId) {
     std::lock_guard<std::mutex> lock(g_frameTabsMutex);
@@ -485,13 +488,14 @@ static std::string initiatorOf(int pageId) {
 /// document.referrer of a page without an address that `initiator` made: its
 /// URL, as the referrer policy leaves it for its own origin
 static std::string makerReferrer(const std::string& initiator, const std::string& policy = {}) {
-    return referrerUnder(policy, initiator, initiator);
+    return ZepraBrowser::Security::referrerUnder(policy, initiator, initiator);
 }
 
 static AskingPage askingPage(int pageId) {
     const FramePage* frame = framePage(pageId);
     return {pageId, urlOfPage(pageId), initiatorOf(pageId), originKeyOf(pageId), policiesOfPage(pageId),
-            ZepraBrowser::UA::hasTransientActivation(pageId), !frame || !frame->limits.downloads};
+            ZepraBrowser::UA::hasTransientActivation(pageId), !frame || !frame->limits.downloads,
+            frameRegistry().lookup(tokenOfPage(pageId))};
 }
 
 static std::vector<int> childFramesOf(int pageId) {
@@ -848,7 +852,10 @@ static void syncFrames(int pageId) {
     // A policy holds for as long as the document does, also when its element goes
     for (std::string& text : policies) {
         if (std::find(page.metaTexts.begin(), page.metaTexts.end(), text) != page.metaTexts.end()) continue;
-        FramePolicy::addMetaPolicy(page.metaPolicies, text);
+        FramePolicy::ContentPolicies found;
+        FramePolicy::addMetaPolicy(found, text);
+        frameRegistry().addFramePolicies(tokenOfPage(pageId), found);
+        page.metaPolicies.insert(page.metaPolicies.end(), found.begin(), found.end());
         page.metaTexts.push_back(std::move(text));
     }
     if (elements.empty() && g_frames.empty()) return;
@@ -902,6 +909,10 @@ static bool showsErrorPage() {
     return tab && tab->showingErrorPage;
 }
 static int parentOfFrame() { return g_frame ? g_frame->parent : 0; }
+static FramePolicy::ContentPolicies nextDocumentPolicies() {
+    const PageFrames& page = g_pageFrames[g_activeTabId];
+    return g_frame ? page.policies : page.nextPolicies;
+}
 static bool frameHasOpaqueOrigin() { return g_frame && g_frame->sandbox.opaqueOrigin; }
 /// A page the frame in place opens would have to keep its sandbox: a tab cannot
 /// have one, so it opens none
@@ -933,6 +944,7 @@ static void connectFrameScripts() {
         PageFrames& page = g_pageFrames[id];
         FramePolicy::ContentPolicies policies = std::move(page.nextPolicies);
         referrer = std::move(page.nextReferrer);
+        g_scriptContext->setNavigationTiming(std::exchange(page.nextTiming, {}));
         page = {};
         page.policies = std::move(policies);
         page.originKey = originKeyFor(g_currentUrl);
@@ -1243,15 +1255,14 @@ static const char* const kBlankPage = "<html><head></head><body></body></html>";
 struct FrameLoadResult {
     int frameId = 0;
     uint64_t navigationId = 0;
-    std::string url;
     AskingPage asking;
-    std::string referrer;
     FrameSandbox sandbox;
     FramePolicy::SandboxLimits limits;
-    HttpResponse response;
+    Broker::DocumentAnswer answer;
 };
 static std::mutex g_frameLoadMutex;
-static std::vector<FrameLoadResult> g_frameLoadResults;
+// (never destroyed: a loading thread may still be there while the browser exits)
+static auto& g_frameLoadResults = *new std::vector<FrameLoadResult>();
 
 /// The document of a frame, and what comes with it
 struct FrameDocument {
@@ -1332,40 +1343,24 @@ static std::string base64Of(const std::string& data) {
 /// A frame's document came, or an error did
 static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
     namespace Sec = ZepraBrowser::Security;
-    HttpResponse& response = result.response;
-    std::string url = response.finalUrl.empty() ? result.url : response.finalUrl;
-    const size_t fragment = result.url.find('#');
-    if (fragment != std::string::npos && url.find('#') == std::string::npos) url += result.url.substr(fragment);
-    if (!response.success && (response.statusCode <= 0 || !response.error.empty())) {
-        showFrameError(frame, url, response.error.empty() ? std::string("The page could not be loaded") : response.error);
+    Broker::DocumentAnswer& answer = result.answer;
+    const std::string url = answer.url;
+    if (!answer.reason.empty()) logToTab(frame.tab, "error", answer.reason);
+    if (!answer.error.empty()) {
+        showFrameError(frame, url, answer.error);
         return;
     }
-    if (response.statusCode == 204 || response.statusCode == 205) {   // the page stays
+    if (answer.status == 204 || answer.status == 205) {   // the page stays
         frameStoppedLoading(frame);
         return;
     }
-    std::vector<std::string> ancestors;
-    for (int around = frame.parent; around;) {
-        ancestors.push_back(serializedOriginOf(around));
-        const FramePage* page = framePage(around);
-        around = page ? page->parent : 0;
-    }
-    if (!FramePolicy::mayBeFramed(response.headers, url, ancestors)) {
-        logToTab(frame.tab, "error", "Refused to show " + url + " in a frame: the site does not allow it");
-        showFrameError(frame, url, "This site does not allow other pages to show it.");
-        return;
-    }
-    std::string disposition;
-    for (const auto& [name, value] : response.headers) {
-        if (strcasecmp(name.c_str(), "Content-Disposition") == 0) disposition = value;
-    }
-    std::string type = response.contentType.substr(0, response.contentType.find(';'));
+    std::string type = answer.contentType.substr(0, answer.contentType.find(';'));
     while (!type.empty() && type.back() == ' ') type.pop_back();
     std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-    const bool attachment = strncasecmp(disposition.c_str(), "attachment", 10) == 0;
+    const bool attachment = strncasecmp(answer.disposition.c_str(), "attachment", 10) == 0;
     bool video = false;
-    const bool media = !attachment && ZepraBrowser::Media::isPlayableMedia(url, response.contentType, &video);
-    if (!media && ZepraBrowser::Downloads::isDownloadResponse(response.contentType, disposition)) {
+    const bool media = !attachment && ZepraBrowser::Media::isPlayableMedia(url, answer.contentType, &video);
+    if (!media && ZepraBrowser::Downloads::isDownloadResponse(answer.contentType, answer.disposition)) {
         frameStoppedLoading(frame);
         if (result.limits.downloads || !result.asking.mayDownload) {
             logToTab(frame.tab, "error", "A sandboxed frame may not download " + url);
@@ -1374,13 +1369,13 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
         // The click counts in the page that asked, not anywhere in the tab
         const bool gesture = result.asking.gesture || ZepraBrowser::UA::hasTransientActivation(result.asking.id) ||
                              ZepraBrowser::UA::hasTransientActivation(frame.id);
-        saveFrameDownload(frame.tab, url, urlOfPage(frame.parent), response, disposition, gesture);
+        saveFrameDownload(frame.tab, urlOfPage(frame.parent), answer, gesture);
         return;
     }
 
     FrameDocument shown;
     shown.url = shown.base = url;
-    shown.referrer = std::move(result.referrer);
+    shown.referrer = std::move(answer.referrer);
     shown.sandbox = result.sandbox;
     shown.limits = result.limits;
     const bool blob = Sec::schemeOf(url) == "blob";
@@ -1390,7 +1385,7 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
         shown.policies = result.asking.policies;
     } else {
         shown.originKey = originKeyFor(url);
-        shown.policies = FramePolicy::policiesOf(response.headers);
+        shown.policies = std::move(answer.policies);
         for (const FramePolicy::ContentPolicy& policy : shown.policies) {
             if (!policy.sandbox) continue;
             shown.sandbox = Zepra::WebCore::parseFrameSandbox(*policy.sandbox, shown.sandbox);
@@ -1402,70 +1397,50 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
     static const std::vector<std::string> textTypes{"text/plain", "text/css", "text/javascript", "application/javascript",
                                                     "application/json", "text/csv", "text/markdown"};
     if (media) {
-        Zepra::WebCore::MediaRegistry::stashResource(url, response.data, response.contentType);
+        Zepra::WebCore::MediaRegistry::stashResource(url, answer.body, answer.contentType);
         shown.html = ZepraBrowser::Media::viewerPage(url, video, name);
     } else if (type.compare(0, 6, "image/") == 0) {
         // (the image loader has no blob: URLs)
-        const std::string source = blob ? "data:" + type + ";base64," + base64Of(response.data) : url;
+        const std::string source = blob ? "data:" + type + ";base64," + base64Of(answer.body) : url;
         shown.html = "<!doctype html><html><body style=\"margin:0\"><img src=\"" + htmlEscape(source) + "\"></body></html>";
     } else if (type == "application/pdf") {
-        auto pdf = nxrender::pdf::Document::OpenFromMemory(response.data);
+        auto pdf = nxrender::pdf::Document::OpenFromMemory(answer.body);
         const int pages = pdf ? pdf->GetPageCount() : 0;
         shown.html = pages > 0 ? ZepraBrowser::UI::getPdfViewerHTML(htmlEscape(name), pages,
                                                                     [&pdf](int page) { return pdf->ExtractText(page); })
                                : std::string("<html><body>This PDF document could not be read.</body></html>");
     } else if (std::find(textTypes.begin(), textTypes.end(), type) != textTypes.end()) {
         shown.html = "<!doctype html><html><body><pre style=\"white-space:pre-wrap;word-wrap:break-word\">" +
-                     htmlEscape(response.data) + "</pre></body></html>";
+                     htmlEscape(answer.body) + "</pre></body></html>";
     } else {
-        shown.html = std::move(response.data);
+        shown.html = std::move(answer.body);
     }
     showDocument(frame, std::move(shown));
 }
 
-static void fetchFrameDocument(FramePage& frame, const FrameNavigation& to, const std::string& url) {
-    namespace Sec = ZepraBrowser::Security;
+/// Asks the broker for the document: who may show it, and what of it, is decided there
+static void fetchFrameDocument(FramePage& frame, const FrameNavigation& to) {
     frame.loadCancel = std::make_shared<std::atomic<bool>>(false);
-    HttpRequestOptions options;
-    options.kind = Zepra::WebCore::ResourceKind::Document;
-    options.frame = true;
-    options.tabId = frame.id;
-    // (a frame of one of the browser's own pages names no initiator)
-    options.requester = Sec::schemeOf(to.asking.url) == "zepra" ? ZepraBrowser::Broker::Requester::BrowserPage
-                                                                : ZepraBrowser::Broker::Requester::Site;
-    options.initiator = to.asking.initiator;
-    options.pageUrl = to.asking.url;
-    // (the page around may be a data: or sandboxed one that is itself in a secure page)
-    options.insideSecurePage = pageIsInsideSecurePage(frame.parent);
-    options.referrerPolicy = to.referrerPolicy;
+    Broker::DocumentRequest request;
+    request.url = to.url;
+    request.referrerPolicy = to.referrerPolicy;
     if (to.post) {
-        options.method = "POST";
-        options.body = to.post->body;
-        options.headers.emplace_back("Content-Type", to.post->contentType);
+        request.method = "POST";
+        request.body = to.post->body;
+        request.contentType = to.post->contentType;
     }
-    // Each hop passes the checks of the page around again
-    options.onRedirect = [policies = policiesOfPage(frame.parent),
-                          around = urlOfPage(frame.parent)](Zepra::Networking::RedirectHop& hop) {
-        if (Sec::pageMayLoad(around, hop.toUrl, Sec::RequestKind::Frame) &&
-            FramePolicy::mayFrame(policies, around, hop.toUrl, true))
-            return true;
-        hop.blockReason = "The page around the frame may not show " + hop.toUrl;
-        return false;
-    };
-    navigationPool().post(ZepraBrowser::FetchPool::hostOf(url), ZepraBrowser::FetchPool::Priority::High,
-                          [url, options = std::move(options), cancelled = frame.loadCancel, frameId = frame.id,
-                           navigationId = frame.navigationId, asking = to.asking, sandbox = sandboxFor(frame),
-                           limits = limitsFor(frame)] {
+    framePool().post(ZepraBrowser::FetchPool::hostOf(to.url), ZepraBrowser::FetchPool::Priority::High,
+                          [request = std::move(request), cancelled = frame.loadCancel, frameId = frame.id,
+                           around = tokenOfPage(frame.parent), navigationId = frame.navigationId, asking = to.asking,
+                           sandbox = sandboxFor(frame), limits = limitsFor(frame)] {
         if (cancelled->load()) return;
         FrameLoadResult result;
         result.frameId = frameId;
         result.navigationId = navigationId;
-        result.url = url;
         result.asking = asking;
         result.sandbox = sandbox;
         result.limits = limits;
-        result.response = httpRequest(url, options);
-        result.referrer = documentReferrer(result.response, options.referrerPolicy);
+        result.answer = brokerDocument(asking.record, around, frameId, request, [&] { return !cancelled->load(); });
         if (cancelled->load()) return;
         {
             std::lock_guard<std::mutex> lock(g_frameLoadMutex);
@@ -1560,7 +1535,6 @@ static void startFrameLoad(FramePage& frame) {
         showDocument(frame, std::move(shown));
         return;
     }
-    const std::string around = urlOfPage(frame.parent);
     // A page inside itself would go on forever
     for (int page = frame.parent; page;) {
         const FramePage* ancestor = framePage(page);
@@ -1572,37 +1546,29 @@ static void startFrameLoad(FramePage& frame) {
         }
         page = ancestor ? ancestor->parent : 0;
     }
-    const char* refused = nullptr;
-    if (!Sec::pageMayLoad(around, to.url, Sec::RequestKind::Frame) ||
-        !Sec::pageMayLoad(to.asking.url, to.url, Sec::RequestKind::Frame))
-        refused = "The page may not show this address.";
-    else if (Sec::mixedContentCheck(pageIsInsideSecurePage(frame.parent) ? "https:" : around, to.url,
-                                    Sec::RequestKind::Frame) == Sec::MixedContent::Block)
-        refused = "A secure page may not show an insecure one.";
-    else if (!FramePolicy::mayFrame(policiesOfPage(frame.parent), around, to.url))
-        refused = "The page's Content Security Policy does not allow it.";
-    if (refused) {
-        logToTab(frame.tab, "error", "Refused to load " + to.url + " in a frame. " + refused);
-        showFrameError(frame, to.url, refused);
+    if (scheme != "blob") {
+        fetchFrameDocument(frame, to);
         return;
     }
-    if (scheme == "blob") {
-        FrameLoadResult result;
-        result.url = to.url;
-        result.referrer = makerReferrer(to.asking.initiator, to.referrerPolicy);
-        result.asking = std::move(to.asking);
-        result.sandbox = sandboxFor(frame);
-        result.limits = limitsFor(frame);
-        result.response.success = to.blob != nullptr;
-        result.response.statusCode = to.blob ? 200 : 0;
-        if (to.blob) {
-            result.response.data = to.blob->data;
-            result.response.contentType = to.blob->type;
-        }
-        showFrameResponse(frame, result);
-        return;
+    // Nothing is sent for a Blob: what it held was read when it was asked for
+    FrameLoadResult result;
+    Broker::DocumentAnswer& answer = result.answer;
+    answer.url = to.url;
+    answer.error = documentBroker().refusal(to.asking.record, tokenOfPage(frame.parent), to.url);
+    if (!answer.error.empty()) {
+        answer.reason = "Refused to load " + to.url + " in a frame. " + answer.error;
+    } else if (!to.blob) {
+        answer.error = "The page could not be loaded";
+    } else {
+        answer.status = 200;
+        answer.contentType = to.blob->type;
+        answer.body = to.blob->data;
+        answer.referrer = makerReferrer(to.asking.initiator, to.referrerPolicy);
     }
-    fetchFrameDocument(frame, to, normalizeUrl(to.url));
+    result.asking = std::move(to.asking);
+    result.sandbox = sandboxFor(frame);
+    result.limits = limitsFor(frame);
+    showFrameResponse(frame, result);
 }
 
 /// The blank page a frame starts with is what its element asks for: it gets

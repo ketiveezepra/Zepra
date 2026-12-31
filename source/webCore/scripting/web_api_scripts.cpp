@@ -204,7 +204,7 @@ const char* webApiScripts() {
   // Response.body (Fetch, Body mixin): one stream per response. The body
   // counts as used from the first read, not from looking at .body
   var bodies = new WeakMap();
-  Object.defineProperty(g, '__zepraResponseBody', { configurable: true, value: function (res) {
+  __zepraResponseBody = function (res) {
     if (bodies.has(res)) return bodies.get(res);
     var bytes = null, at = 0, stream = null, s = res.status;
     if (s !== 204 && s !== 205 && s !== 304 && res.type !== 'error') {
@@ -225,10 +225,10 @@ const char* webApiScripts() {
     }
     bodies.set(res, stream);
     return stream;
-  } });
+  };
   if (typeof g.Response === 'function' && !('body' in g.Response.prototype)) {
     Object.defineProperty(g.Response.prototype, 'body', { configurable: true, enumerable: true,
-      get: function () { return this === g.Response.prototype ? undefined : g.__zepraResponseBody(this); } });
+      get: function () { return this === g.Response.prototype ? undefined : __zepraResponseBody(this); } });
   }
 
   // URLSearchParams and URL (WHATWG URL, the parts pages use): the native
@@ -525,8 +525,8 @@ const char* webApiScripts() {
     }
     g.URL = URLImpl;
     g.URLSearchParams = USP;
-    g.__zepraScriptURL = URLImpl;
-    g.__zepraScriptUSP = USP;
+    __zepraScriptURL = URLImpl;
+    __zepraScriptUSP = USP;
   })();
 
   // WritableStream and TransformStream (Streams Standard, default
@@ -717,7 +717,7 @@ const char* webApiScripts() {
       return url;
     };
     g.URL.revokeObjectURL = function (url) { delete blobRegistry[String(url)]; };
-    g.__zepraBlobRegistry = blobRegistry;
+    __zepraBlobRegistry = blobRegistry;
     if (typeof g.fetch === 'function' && typeof g.Response === 'function') {
       var nativeFetch = g.fetch;
       g.fetch = function (input, init) {
@@ -733,8 +733,8 @@ const char* webApiScripts() {
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 // The engine's own globals are separate from window's properties
-__zepraDefineGlobal('URL', globalThis.__zepraScriptURL);
-__zepraDefineGlobal('URLSearchParams', globalThis.__zepraScriptUSP);
+__zepraDefineGlobal('URL', __zepraScriptURL);
+__zepraDefineGlobal('URLSearchParams', __zepraScriptUSP);
 ['WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream',
  'TransformStreamDefaultController', 'TextEncoderStream', 'TextDecoderStream', 'fetch'].forEach(function (name) {
   if (globalThis[name]) __zepraDefineGlobal(name, globalThis[name]);
