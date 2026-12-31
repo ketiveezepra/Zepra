@@ -178,7 +178,9 @@ static ZepraBrowser::RemoteDocument documentFor(const Tab& tab, PageLoadResult& 
 /// The document of the tab in front goes to a page process
 static void commit(Tab& tab, PageLoadResult& result) {
     std::unique_ptr<RemotePage> page = tab.coming ? std::move(tab.coming) : g_host->start(tab.id);
+    const PageSandbox sandbox = nextTabSandbox();
     dropPageHere(tab.id);
+    tabDocumentCommitted(tab.id, sandbox);   // (new tabs, forms and downloads are looked at here again)
     startPage(tab, result.url);
     tell(*page, result.url);
     const size_t bytes = result.content.size();
@@ -223,6 +225,8 @@ static void act(Tab& tab, ZepraBrowser::PageNavigation& to) {
     if (tab.id != g_activeTabId || to.initiator.empty()) return;
     NavigationPost post{std::move(to.body), to.contentType};
     const int tabId = tab.id;
+    if (to.post && sandboxOf(tabId).flags.forms) return;
+    if ((to.where == Where::NewTab || to.where == Where::BackgroundTab) && frameMayNotOpenTabs(tabId, to.url)) return;
     switch (to.where) {
         case Where::Here:
             // (a form in a frame: what it brings is not the page's own address again, see render())
@@ -239,7 +243,7 @@ static void act(Tab& tab, ZepraBrowser::PageNavigation& to) {
 }
 
 static void act(Tab& tab, const ZepraBrowser::PagePopupBlocked& popup) {
-    if (tab.id != g_activeTabId) return;
+    if (tab.id != g_activeTabId || frameMayNotOpenTabs(tab.id, popup.url)) return;
     const std::string initiator = initiatorOf(tab);
     if (!initiator.empty() && sitePopupsAllowed(shownUrl(tab)) && g_host->mayStartPage(tab.id))
         openNewTab(popup.url, nullptr, initiator);

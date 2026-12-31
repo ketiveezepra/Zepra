@@ -315,6 +315,7 @@ struct PageFrames {
     FramePolicy::ContentPolicies policies, metaPolicies;
     std::vector<std::string> metaTexts;          ///< the <meta> policies in metaPolicies
     FramePolicy::ContentPolicies nextPolicies;   ///< of the answer the tab is about to show
+    PageSandbox sandbox;                         ///< of the document a tab shows (a frame has its own)
     std::string nextReferrer;                    ///< document.referrer of that page
     Zepra::WebCore::NavigationTiming nextTiming;   ///< when that page's load's steps happened
     uint32_t nextNumber = 0;                     ///< in a page process: see nextDocumentNumber()
@@ -479,10 +480,15 @@ static FramePolicy::ContentPolicies policiesOfPage(int pageId) {
     return all;
 }
 
+static PageSandbox sandboxOf(int pageId) {
+    if (const FramePage* frame = framePage(pageId)) return {frame->sandbox, frame->limits};
+    auto it = g_pageFrames.find(pageId);
+    return it == g_pageFrames.end() ? PageSandbox{} : it->second.sandbox;
+}
+
 /// pageInitiator() of a page that need not be in place
 static std::string initiatorOf(int pageId) {
-    const FramePage* frame = framePage(pageId);
-    if (frame && frame->sandbox.opaqueOrigin) return ZepraBrowser::Security::kOpaqueInitiator;
+    if (sandboxOf(pageId).flags.opaqueOrigin) return ZepraBrowser::Security::kOpaqueInitiator;
     const std::string url = urlOfPage(pageId);
     return ZepraBrowser::Security::schemeOf(url) == "zepra" ? std::string() : url;
 }
@@ -494,10 +500,9 @@ static std::string makerReferrer(const std::string& initiator, const std::string
 }
 
 static AskingPage askingPage(int pageId) {
-    const FramePage* frame = framePage(pageId);
     const FrameToken token = tokenOfPage(pageId);
     return {pageId, urlOfPage(pageId), initiatorOf(pageId), originKeyOf(pageId), policiesOfPage(pageId),
-            ZepraBrowser::UA::hasTransientActivation(pageId), !frame || !frame->limits.downloads,
+            ZepraBrowser::UA::hasTransientActivation(pageId), !sandboxOf(pageId).limits.downloads,
             frameRegistry().lookup(token), token};
 }
 
@@ -744,15 +749,13 @@ static void sweepFrames(bool closing = false) {
 
 /// The sandbox a document loaded into the frame gets from its element and the page around
 static FrameSandbox sandboxFor(const FramePage& frame) {
-    FrameSandbox around;
-    if (const FramePage* parent = framePage(frame.parent)) around = parent->sandbox;
+    const FrameSandbox around = sandboxOf(frame.parent).flags;
     if (!frame.element || !frame.element->hasAttribute("sandbox")) return around;
     return Zepra::WebCore::parseFrameSandbox(frame.element->getAttribute("sandbox"), around);
 }
 
 static FramePolicy::SandboxLimits limitsFor(const FramePage& frame) {
-    FramePolicy::SandboxLimits around;
-    if (const FramePage* parent = framePage(frame.parent)) around = parent->limits;
+    const FramePolicy::SandboxLimits around = sandboxOf(frame.parent).limits;
     if (!frame.element || !frame.element->hasAttribute("sandbox")) return around;
     return FramePolicy::sandboxLimits(frame.element->getAttribute("sandbox"), around);
 }
@@ -972,19 +975,38 @@ static uint32_t nextDocumentNumber() {
     const uint32_t around = ToBrowser::numberOf(tokenOfPage(g_frame->parent));
     return ToBrowser::localDocument(around, around, frameHasOpaqueOrigin());
 }
-/// The document in place is a frame's whose origin is not that of its address
-/// (sandboxed, or made by a page that is). A file has none others could name anyway.
+/// The origin of the document in place, a tab's or a frame's, is not that of its
+/// address (sandboxed, or made by a page that is). A file has none others could name anyway.
 static bool frameHasOpaqueOrigin() {
-    return g_frame && (g_frame->sandbox.opaqueOrigin || (ZepraBrowser::Security::isHttpScheme(g_currentUrl) &&
-                                                         g_frame->originKey.compare(0, 7, "opaque:") == 0));
+    return sandboxOf(g_activeTabId).flags.opaqueOrigin ||
+           (g_frame && ZepraBrowser::Security::isHttpScheme(g_currentUrl) && g_frame->originKey.compare(0, 7, "opaque:") == 0);
 }
-/// A page the frame in place opens would have to keep its sandbox: a tab cannot
-/// have one, so it opens none
-static bool frameMayNotOpenTabs(const FramePage* frame) {
-    return frame && (frame->sandbox.popups || frame->limits.popupsKeepIt);
+/// Whether the sandbox of a page, a tab's or a frame's, keeps it from opening
+/// `url` in a new tab. Without allow-popups-to-escape-sandbox the new page would
+/// have to keep the sandbox: a tab has only that of its own answer, so none opens.
+static bool frameMayNotOpenTabs(int pageId, const std::string& url) {
+    const PageSandbox sandbox = sandboxOf(pageId);
+    if (!sandbox.flags.popups && !sandbox.limits.popupsKeepIt) return false;
+    logToTab(tabOfPage(pageId), "error", "A sandboxed page may not open a new tab for " + url);
+    return true;
 }
-static bool frameForbidsScripts() { return g_frame && g_frame->sandbox.scripts; }
-static bool frameForbidsForms() { return g_frame && g_frame->sandbox.forms; }
+static bool frameForbidsScripts() { return sandboxOf(g_activeTabId).flags.scripts; }
+static bool frameForbidsForms() { return sandboxOf(g_activeTabId).flags.forms; }
+
+/// Each policy's `sandbox` holds for a document as a frame's attribute does
+static void applyPolicySandbox(const FramePolicy::ContentPolicies& policies, FrameSandbox& flags, FramePolicy::SandboxLimits& limits) {
+    for (const FramePolicy::ContentPolicy& policy : policies) {
+        if (!policy.sandbox) continue;
+        flags = Zepra::WebCore::parseFrameSandbox(*policy.sandbox, flags);
+        limits = FramePolicy::sandboxLimits(*policy.sandbox, limits);
+    }
+}
+static PageSandbox nextTabSandbox() {
+    PageSandbox sandbox;
+    if (!showsErrorPage()) applyPolicySandbox(g_pageFrames[g_activeTabId].nextPolicies, sandbox.flags, sandbox.limits);
+    return sandbox;
+}
+static void tabDocumentCommitted(int tabId, const PageSandbox& sandbox) { g_pageFrames[tabId].sandbox = sandbox; }
 static std::string frameDocumentUrl() { return g_frame ? g_frame->documentUrl : g_currentUrl; }
 static Zepra::WebCore::PageGeometry* geometryOfPage() {
     return g_frame && g_frame->geometry ? g_frame->geometry.get() : pageGeometry();
@@ -1005,11 +1027,13 @@ static void connectFrameScripts() {
         FramePolicy::ContentPolicies policies = std::move(page.nextPolicies);
         referrer = std::move(page.nextReferrer);
         g_scriptContext->setNavigationTiming(std::exchange(page.nextTiming, {}));
+        const PageSandbox sandbox = page.sandbox;
         page = {};
         page.policies = std::move(policies);
-        page.originKey = originKeyFor(g_currentUrl);
+        page.sandbox = sandbox;
+        page.originKey = originKeyFor(sandbox.flags.opaqueOrigin ? std::string() : g_currentUrl);
     }
-    g_scriptContext->setFrame(&frameHost(), (FrameId)id, g_frame ? g_frame->sandbox : FrameSandbox{});
+    g_scriptContext->setFrame(&frameHost(), (FrameId)id, sandboxOf(id).flags);
     g_scriptContext->setReferrer(referrer);
     g_scriptContext->setChildFramesLoading([id] { return childFramesLoading(id); });
     if (!g_frame) return;
@@ -1151,10 +1175,7 @@ static void submitToFrame(int pageId, const std::string& url, const std::string&
     }
     const FramePage* frame = framePage(pageId);
     if (!frame || ZepraBrowser::Security::schemeOf(url) == "javascript") return;
-    if (frameMayNotOpenTabs(frame)) {
-        logToTab(frame->tab, "error", "A sandboxed frame may not open a new tab for " + url);
-        return;
-    }
+    if (frameMayNotOpenTabs(pageId, url)) return;
     const std::string initiator = initiatorOf(pageId);
     if (!mayOpenPopup(frame->tab, initiator, pageId)) {
         notePopupBlocked(frame->tab, post ? std::string() : url);
@@ -1178,12 +1199,13 @@ static void followScriptedLink(int pageId, int tabId, const std::string& href, c
     }
     const bool newTab = strcasecmp(target.c_str(), "_blank") == 0;
     if (newTab && Sec::schemeOf(url) == "javascript") return;
+    if (newTab && frameMayNotOpenTabs(pageId, url)) return;
     if (newTab && !mayOpenPopup(tabId, g_currentUrl)) {
         notePopupBlocked(tabId, url);
         return;
     }
     if (!newTab && !ZepraBrowser::UA::allowScriptNavigation(tabId)) return;
-    submitLater({url, newTab, tabId, false, {}, pageInitiator()});
+    submitLater({url, newTab, tabId, false, {}, navigationInitiator(url)});
     NXRender::requestFrame();
 }
 
@@ -1286,8 +1308,8 @@ static void runFollowedLinks() {
             requestNavigation(link.source, target, link.url, nullptr);
         } else if (frame && ZepraBrowser::Security::schemeOf(link.url) == "javascript") {
             continue;   // (there is no page in a new tab that it could be for)
-        } else if (frameMayNotOpenTabs(frame)) {
-            logToTab(tabId, "error", "A sandboxed frame may not open a new tab for " + link.url);
+        } else if (frameMayNotOpenTabs(link.source, link.url)) {
+            continue;
         } else if (link.where == FollowedLink::BackgroundTab) {
             openBackgroundTab(link.url, link.initiator, tabId);
         } else {
@@ -1344,14 +1366,9 @@ static std::string historyOriginOf(const FrameDocument& document) {
     return document.sandbox.opaqueOrigin ? "sandboxed " + origin : origin;
 }
 
-/// A policy's `sandbox` holds for a document as its frame's attribute does
 /// (also for a document that has the policies of the page that made it)
 static void applyPolicySandbox(FrameDocument& document) {
-    for (const FramePolicy::ContentPolicy& policy : document.policies) {
-        if (!policy.sandbox) continue;
-        document.sandbox = Zepra::WebCore::parseFrameSandbox(*policy.sandbox, document.sandbox);
-        document.limits = FramePolicy::sandboxLimits(*policy.sandbox, document.limits);
-    }
+    applyPolicySandbox(document.policies, document.sandbox, document.limits);
 }
 
 /// In a page process: the number of a document that is about to be shown. One

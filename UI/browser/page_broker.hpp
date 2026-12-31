@@ -65,8 +65,8 @@ static void forgetDocument(FrameToken token) {
 }
 
 /// Registers the document about to be parsed for the page in place, whose
-/// address is g_currentUrl
-static FrameToken registerDocument() {
+/// address is g_currentUrl. `opaqueOrigin`: it is not of that address's origin
+static FrameToken registerDocument(bool opaqueOrigin) {
     PageTokens& tokens = g_pageTokens[g_activeTabId];
     forgetDocument(tokens.coming);
     dropPrefetches(tokens.shown);   // (the page before is over, though still painted)
@@ -74,7 +74,7 @@ static FrameToken registerDocument() {
     // answer, and not of the browser when the address is one of its own
     const bool error = showsErrorPage();
     Broker::FrameRecord record = Broker::FrameRecord::forDocument(
-        g_activeTabId, tabOfPage(g_activeTabId), error ? "about:blank" : g_currentUrl, error || frameHasOpaqueOrigin(),
+        g_activeTabId, tabOfPage(g_activeTabId), error ? "about:blank" : g_currentUrl, error || opaqueOrigin,
         cookieInitiator(g_activeTabId, g_currentUrl));
     // A page opened from the disk shows the pictures, styles and scripts next to it
     record.localFolder = Broker::FrameRecord::folderOf(record.documentUrl);
