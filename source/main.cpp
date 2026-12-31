@@ -66,6 +66,10 @@
 #include <malloc.h>
 #endif
 
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
+
 #ifdef _WIN32
 #include <winsock2.h>
 #pragma comment(lib, "ws2_32.lib")
@@ -94,8 +98,19 @@ static void tuneAllocator() {
 #endif
 }
 
+// OpenSSL looks for trusted certificates in the folder it was built with, which
+// is Homebrew's and missing on most Macs. macOS keeps its own list of trusted
+// authorities as a file too; OpenSSL reads the one this variable names.
+static void useSystemCertificates() {
+#if defined(__APPLE__)
+    const char* const file = "/etc/ssl/cert.pem";
+    if (!std::getenv("SSL_CERT_FILE") && access(file, R_OK) == 0) setenv("SSL_CERT_FILE", file, 1);
+#endif
+}
+
 int main(int argc, char* argv[]) {
     tuneAllocator();
+    useSystemCertificates();
 #ifdef ZEPRA_PAGE_PROCESS
     // One page, for the browser that started this process
     if (argc > 1 && std::string(argv[1]) == "--page-process") zepra_page_main();

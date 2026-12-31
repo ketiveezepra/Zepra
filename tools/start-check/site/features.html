@@ -35,7 +35,7 @@
   <div class="card"><b>SVG</b><br><svg width="150" height="90" viewBox="0 0 150 90"><circle cx="45" cy="45" r="38" fill="#ffca28"/><path d="M90 80 L120 15 L148 80 Z" fill="#26a69a"/></svg></div>
   <div class="card"><b>Canvas</b><br><canvas id="flat" width="150" height="90"></canvas></div>
   <div class="card"><b>WebGL</b><br><canvas id="solid" width="150" height="90"></canvas></div>
-  <div class="card"><b>Picture</b><br><img id="picture" width="90" height="90" alt="A picture"></div>
+  <div class="card"><b>Picture</b><br><img id="picture" width="70" height="70" alt="A picture"> <img id="webp" src="picture.webp" width="70" height="70" alt="A WebP picture"></div>
 </div>
 <script>
 const found = { webgl: "no", webgl2: "no" };
@@ -68,5 +68,13 @@ attempt("window", () => innerWidth + "x" + innerHeight + " at " + devicePixelRat
 attempt("H.264 video", () => document.createElement("video").canPlayType('video/mp4; codecs="avc1.42E01E"') || "no");
 attempt("MP3 sound", () => new Audio().canPlayType("audio/mpeg") || "no");
 attempt("storage", () => { localStorage.setItem("a", "1"); return localStorage.getItem("a") === "1" ? "yes" : "no"; });
-fetch("/told/features?" + Object.entries(found).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&"));
+attempt("time zone", () => new Intl.DateTimeFormat("en-GB", { dateStyle: "long", timeStyle: "short", timeZone: "Asia/Kolkata" }).format(new Date(Date.UTC(2026, 11, 31, 18, 30))));
+attempt("this computer's time zone", () => Intl.DateTimeFormat().resolvedOptions().timeZone + ", " + new Date().getTimezoneOffset());
+const webp = document.getElementById("webp");
+const tell = (answer) => {
+  found["WebP picture"] = answer;
+  fetch("/told/features?" + Object.entries(found).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&"));
+};
+if (webp.complete) tell(webp.naturalWidth ? "yes" : "no");
+else { webp.onload = () => tell("yes"); webp.onerror = () => tell("no"); }
 </script></body></html>

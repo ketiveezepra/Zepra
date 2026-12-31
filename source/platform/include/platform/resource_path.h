@@ -15,10 +15,8 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
-#if defined(__APPLE__)
-#  include <mach-o/dyld.h>
-#  include <cstdint>
-#endif
+
+#include "platform/executable_path.h"
 
 #ifndef ZEPRA_SOURCE_RESOURCES
 #  define ZEPRA_SOURCE_RESOURCES "resources"
@@ -41,24 +39,7 @@ inline std::string resourceDirectoryFor(const std::filesystem::path& exe, const 
 }
 
 inline const std::string& resourceDirectory() {
-    static const std::string dir = [] {
-        std::filesystem::path exe;
-#if defined(__linux__)
-        std::error_code ec;
-        exe = std::filesystem::read_symlink("/proc/self/exe", ec);   // follows /usr/bin/zepra-browser
-#elif defined(__APPLE__)
-        uint32_t size = 0;
-        _NSGetExecutablePath(nullptr, &size);   // asks for the size
-        std::string path(size, '\0');
-        if (size > 0 && _NSGetExecutablePath(&path[0], &size) == 0) {
-            path.resize(std::char_traits<char>::length(path.c_str()));
-            std::error_code ec;
-            exe = std::filesystem::weakly_canonical(path, ec);   // symlinks into the app bundle resolved
-            if (ec) exe = path;
-        }
-#endif
-        return resourceDirectoryFor(exe, ZEPRA_SOURCE_RESOURCES);
-    }();
+    static const std::string dir = resourceDirectoryFor(executablePath(), ZEPRA_SOURCE_RESOURCES);
     return dir;
 }
 

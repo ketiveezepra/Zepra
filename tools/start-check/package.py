@@ -61,25 +61,18 @@ def windows(build: Path, out: Path):
     app = out / "ZepraBrowser"
     app.mkdir(parents=True)
     shutil.copy2(build / "bin" / "zepra_browser.exe", app)
-    # What the program names, and what those DLLs name in turn. The list in CMakeLists.txt
-    # has file names with versions in them, which MSYS2's updates leave behind
-    toolchain = Path(os.environ.get("ZEPRA_DLL_DIR", r"C:\msys64\ucrt64\bin"))
+    # The build puts the DLLs and the time zones beside the program (cmake/windows_runtime.cmake)
+    for dll in (build / "bin").glob("*.dll"):
+        shutil.copy2(dll, app)
+    shutil.copytree(build / "bin" / "zoneinfo", app / "zoneinfo")
+    beside = {p.name.lower() for p in app.glob("*.dll")}
     system = Path(os.environ["SystemRoot"]) / "System32"
-    todo, copied, beside = [app / "zepra_browser.exe"], [], {p.name.lower() for p in (build / "bin").glob("*.dll")}
-    while todo:
-        for name in dlls_named_in(todo.pop()):
-            if (app / name).exists() or name.lower().startswith("api-ms-win-"):
-                continue
-            if (toolchain / name).is_file() and not name.lower() == "opengl32.dll":
-                shutil.copy2(toolchain / name, app)
-                copied.append(name)
-                todo.append(app / name)
-            elif not (system / name).is_file():
-                raise SystemExit(f"error: {name} is needed and was not found")
+    for file in [app / "zepra_browser.exe", *app.glob("*.dll")]:
+        for name in dlls_named_in(file):
+            if not (name.lower() in beside or name.lower().startswith("api-ms-win-") or (system / name).is_file()):
+                raise SystemExit(f"error: {file.name} needs {name}, which the build did not put beside it")
     copy_data(app / "resources", app / "legal")
-    print("DLLs:", ", ".join(sorted(copied)))
-    if missed := sorted(n for n in copied if n.lower() not in beside):
-        print("::warning::The build does not put these DLLs beside the program (CMakeLists.txt):", ", ".join(missed))
+    print("DLLs:", ", ".join(sorted(beside)))
     shutil.make_archive(str(out / "ZepraBrowser-test-win64"), "zip", out, "ZepraBrowser")
 
 

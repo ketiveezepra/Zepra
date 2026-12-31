@@ -280,6 +280,7 @@ jobs:
             gcc:p cmake:p ninja:p pkgconf:p
             freetype:p harfbuzz:p
             openssl:p curl:p zlib:p
+            libwebp:p tzdata:p
 
       - name: Configure
         run: cmake -G Ninja -B build -DCMAKE_BUILD_TYPE=Release -DUSE_NXRENDER=ON

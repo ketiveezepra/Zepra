@@ -22,6 +22,12 @@
 
 #include "zepra/os/fs.h"
 
+#ifdef _WIN32
+#include <windows.h>
+
+#include "platform/executable_path.h"
+#endif
+
 namespace Zepra::IntlCore {
 
 namespace {
@@ -68,7 +74,42 @@ int weekdayOfDays(long long days) { return static_cast<int>(((days % 7) + 11) % 
 
 // ---- the tz database -----------------------------------------------------------------------
 
-const char* const kZoneDirectory = "/usr/share/zoneinfo";
+// Windows has no tz database: the browser brings one, in zoneinfo/ beside the program
+const std::string& zoneDirectory() {
+#ifdef _WIN32
+    static const std::string directory =
+        (Zepra::Platform::executablePath().parent_path() / "zoneinfo").generic_string();
+#else
+    static const std::string directory = "/usr/share/zoneinfo";
+#endif
+    return directory;
+}
+
+#ifdef _WIN32
+// The tz name of the zone chosen in Windows' settings ("India Standard Time" is
+// Asia/Calcutta). The table is in the ICU that Windows 10 1903 and later have.
+std::string windowsTimeZone() {
+    DYNAMIC_TIME_ZONE_INFORMATION chosen{};
+    if (GetDynamicTimeZoneInformation(&chosen) == TIME_ZONE_ID_INVALID || !chosen.TimeZoneKeyName[0]) return "";
+    HMODULE icu = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!icu) return "";
+    using Lookup = int32_t(__cdecl*)(const wchar_t* windowsId, int32_t length, const char* region, wchar_t* id,
+                                     int32_t capacity, int* status);
+    const auto lookup =
+        reinterpret_cast<Lookup>(reinterpret_cast<void*>(GetProcAddress(icu, "ucal_getTimeZoneIDForWindowsID")));
+    std::string name;
+    if (lookup) {
+        wchar_t id[128] = {};
+        int status = 0;   // U_ZERO_ERROR; above it are errors
+        const int32_t length = lookup(chosen.TimeZoneKeyName, -1, nullptr, id, 128, &status);
+        if (status <= 0 && length > 0 && length < 128) {
+            for (int32_t i = 0; i < length; ++i) name += static_cast<char>(id[i]);   // ASCII
+        }
+    }
+    FreeLibrary(icu);
+    return name;
+}
+#endif
 
 struct ZoneType {
     int offset = 0;
@@ -285,7 +326,7 @@ std::shared_ptr<const ZoneData> zoneData(const std::string& zone) {
     if (found != cache.end()) return found->second;
     std::shared_ptr<ZoneData> data;
     std::string bytes;
-    if (readFile(std::string(kZoneDirectory) + "/" + zone, bytes)) {
+    if (readFile(zoneDirectory() + "/" + zone, bytes)) {
         data = std::make_shared<ZoneData>();
         if (!parseTzif(bytes, *data)) data.reset();
     }
@@ -376,7 +417,7 @@ bool canonicalTimeZone(const std::string& name, std::string& canonical) {
         if (names.preloaded) return false;
     }
     // Each path component in the case the directory has it
-    std::string directory = kZoneDirectory;
+    std::string directory = zoneDirectory();
     std::string result;
     size_t start = 0;
     while (start <= name.size()) {
@@ -447,6 +488,9 @@ std::string hostTimeZone() {
             name = tz;
             if (!name.empty() && name[0] == ':') name.erase(0, 1);
         }
+#ifdef _WIN32
+        if (name.empty()) name = windowsTimeZone();
+#endif
         if (name.empty()) {
             std::string link;
             if (zepra::os::readLink("/etc/localtime", link)) {
@@ -466,7 +510,7 @@ std::string hostTimeZone() {
             if (readFile("/etc/localtime", local) && !local.empty()) {
                 for (const std::string& candidate : timeZoneNames()) {
                     std::string bytes;
-                    if (candidate != "UTC" && readFile(std::string(kZoneDirectory) + "/" + candidate, bytes) &&
+                    if (candidate != "UTC" && readFile(zoneDirectory() + "/" + candidate, bytes) &&
                         bytes == local) {
                         name = candidate;
                         break;
@@ -492,7 +536,7 @@ std::vector<std::string> timeZoneNames() {
     std::string line;
     size_t at = 0;
     bool any = false;
-    readFile(std::string(kZoneDirectory) + "/tzdata.zi", text);
+    readFile(zoneDirectory() + "/tzdata.zi", text);
     while (nextLine(text, at, line)) {
         if (line.size() > 2 && line[0] == 'Z' && line[1] == ' ') {
             names.push_back(line.substr(2, line.find(' ', 2) - 2));
@@ -502,7 +546,7 @@ std::vector<std::string> timeZoneNames() {
     if (!any) {
         // zone1970.tab: country codes, coordinates, zone name, comment
         at = 0;
-        readFile(std::string(kZoneDirectory) + "/zone1970.tab", text);
+        readFile(zoneDirectory() + "/zone1970.tab", text);
         while (nextLine(text, at, line)) {
             if (line.empty() || line[0] == '#') continue;
             const size_t first = line.find('\t');
@@ -529,7 +573,7 @@ void preloadTimeZones() {
     std::vector<std::string> found;
     const std::function<void(const std::string&)> visit = [&](const std::string& prefix) {
         std::vector<std::string> directories;
-        zepra::os::listDir(std::string(kZoneDirectory) + "/" + prefix, [&](const zepra::os::DirEntry& entry) {
+        zepra::os::listDir(zoneDirectory() + "/" + prefix, [&](const zepra::os::DirEntry& entry) {
             if (entry.isDir) directories.push_back(entry.name);
             else found.push_back(prefix + entry.name);
         });

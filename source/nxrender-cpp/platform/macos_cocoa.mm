@@ -266,6 +266,13 @@ public:
             };
             NSOpenGLPixelFormat* format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
             if (!format) {
+                // No graphics hardware for OpenGL, as in many virtual machines: Apple's
+                // software renderer. Slow, but a window
+                attrs[sizeof(attrs) / sizeof(attrs[0]) - 2] = 0;   // without NSOpenGLPFAAccelerated
+                format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+                if (format) std::cout << "[Platform] No accelerated OpenGL: drawing in software" << std::endl;
+            }
+            if (!format) {
                 std::cerr << "[Platform] No suitable NSOpenGL pixel format" << std::endl;
                 return false;
             }

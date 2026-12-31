@@ -350,8 +350,12 @@ class Checks:
         try:
             found = self.site.wait("/told/features", 60, run)
             if self.expect("features: the page's script finishes", found is not None, "" if found else run.ended()):
+                must = {"webgl": "yes", "storage": "yes", "WebP picture": "yes", "time zone": "1 January 2027 at 00:00"}
                 for name, value in found.items():
-                    self.note(f"features: {name}", "info", value)
+                    if name in must:
+                        self.expect(f"features: {name}", value.startswith(must[name]), value)
+                    else:
+                        self.note(f"features: {name}", "info", value)
             if not run.ended() and self.shown(run):
                 self.finish(run)
         finally:
