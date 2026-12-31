@@ -257,10 +257,24 @@ static void logToTab(int tabId, const std::string& level, const std::string& mes
     }
 }
 
+/// While one of these lives, pages are being left: alert(), confirm() and
+/// prompt() return at once (HTML's termination nesting level)
+struct LeavingPages {
+    static inline int count = 0;
+    LeavingPages() { ++count; }
+    ~LeavingPages() { --count; }
+    LeavingPages(const LeavingPages&) = delete;
+    LeavingPages& operator=(const LeavingPages&) = delete;
+};
+
 static JD::Answer askUser(JD::Kind kind, int tabId, const std::string& pageUrl, Zepra::WebCore::DialogHistory* history,
                           const std::string& message, const std::string& defaultValue = {}) {
     if (!tabInFront(tabId)) {
         logToTab(tabId, "warning", "A dialog from this tab was dismissed: the tab is in the background");
+        return {};
+    }
+    if (LeavingPages::count && kind != JD::Kind::LeavePage) {
+        logToTab(tabId, "warning", "A dialog from this page was dismissed: the page is being left");
         return {};
     }
     JD::Request request;
@@ -423,7 +437,10 @@ static bool confirmLeavingPage() {
     Tab* tab = activeTab();
     if (!tab || !ZepraBrowser::UA::hasBeenActive(tab->id)) return true;
     NoScriptPause noPause;   // the caller is halfway through leaving the page
-    if (!g_scriptContext->beforeUnloadWantsConfirm()) return true;
+    {
+        LeavingPages leaving;
+        if (!g_scriptContext->beforeUnloadWantsConfirm()) return true;
+    }
     if (!g_scriptContext) return true;   // a handler cannot take the page away, but be sure
     return askUser(JD::Kind::LeavePage, tab->id, g_currentUrl, nullptr, {}).accepted;
 }

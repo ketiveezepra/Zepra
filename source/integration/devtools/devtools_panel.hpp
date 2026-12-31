@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "broker/frame_registry.hpp"
 #include "console_input.hpp"
 #include "debugger_view.hpp"
 #include "input/events.h"
@@ -39,6 +40,7 @@ class CSSEngine;
 class ScriptContext;
 }
 namespace ZepraBrowser { struct LayoutBox; }
+namespace ZepraBrowser::Broker { class StorageBroker; }
 namespace zepra { class NetworkMonitor; }
 
 namespace ZepraBrowser::DevTools {
@@ -62,6 +64,9 @@ struct Page {
     Zepra::WebCore::ScriptContext* script = nullptr;
     std::vector<Zepra::WebCore::ConsoleMessage>* consoleLog = nullptr;   ///< Tab::consoleLog (the panel expands and clears it)
     zepra::NetworkMonitor* network = nullptr;
+    Broker::StorageBroker* storage = nullptr;   ///< has what the document `token` names stored
+    Broker::FrameToken token;
+    std::string storageKey;                            ///< of that document; "" when it shares its data with no other
     uint64_t domVersion = 0;                           ///< Zepra::WebCore::domMutationVersion()
 };
 

@@ -270,13 +270,13 @@ StreamBroker::StreamBroker(FrameRegistry& frames, CookieBroker& cookies, const N
           if (!wiring.streamWire) wiring.streamWire = &Web::networkEventStreamWire;
           return std::move(wiring);
       }()), state_(std::make_shared<State>()) {
-    frames_.onRevoked([weak = std::weak_ptr<State>(state_)](FrameToken token) {
+    listener_ = frames_.onRevoked([weak = std::weak_ptr<State>(state_)](FrameToken token) {
         if (const std::shared_ptr<State> state = weak.lock()) state->drop(token);
     });
 }
 
 StreamBroker::~StreamBroker() {
-    frames_.onRevoked(nullptr);
+    frames_.dropListener(listener_);
     std::unique_lock<std::mutex> lock(state_->mutex);
     while (!state_->documents.empty()) {
         const FrameToken token = FrameToken::fromValue(state_->documents.begin()->first);

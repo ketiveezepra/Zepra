@@ -150,7 +150,7 @@ jobs:
       # Locks and CompressionStream; each also under GC stress. Grid layout and
       # the rule that keeps a tab with an open socket loaded
       - name: Web API tests
-        run: ctest --test-dir build/test -R "WebCoreWebSocketTests|WebCoreEventSourceTests|WebCoreWebCryptoTests|WebCoreIndexedDbTests|WebCorePlatformApisTests|WebCoreLayoutTests|TabUnloadTests" --output-on-failure --timeout 900
+        run: ctest --test-dir build/test -R "WebCoreWebSocketTests|WebCoreEventSourceTests|WebCoreWebCryptoTests|WebCoreIndexedDbTests|WebCorePlatformApisTests|WebCoreLayoutTests|StorageBrokerTests|WebCoreFramesTests|TabUnloadTests" --output-on-failure --timeout 900
 
       # The script engine's typed arrays, RegExp and Intl
       - name: Script built-in tests
@@ -203,8 +203,8 @@ jobs:
         run: >
           cmake --build build --parallel $(nproc) -- -k 0
           nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests
-          security_policy_test net_broker_tests stream_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests
-          webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests
+          security_policy_test net_broker_tests stream_broker_tests storage_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests
+          webcore_dom_bindings_tests webcore_frames_tests webcore_worker_tests webcore_layout_tests webcore_user_input_tests
           webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests
           webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests
           devtools_style_rules_tests devtools_network_tests devtools_console_input_tests
@@ -223,8 +223,8 @@ jobs:
           set -e
           cd build/bin
           for t in nxhttp_tests nxhttp_security_test nxcrypto_tests parser_robustness_tests webcore_font_face_rule_tests \
-                   security_policy_test net_broker_tests stream_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests \
-                   webcore_dom_bindings_tests webcore_layout_tests webcore_user_input_tests \
+                   security_policy_test net_broker_tests stream_broker_tests storage_broker_tests response_filter_tests cookie_store_hsts_test ipc_tests page_process_sandbox_tests offscreen_gl_tests offscreen_sandbox_tests \
+                   webcore_dom_bindings_tests webcore_frames_tests webcore_worker_tests webcore_layout_tests webcore_user_input_tests \
                    webcore_forced_pseudo_tests webcore_console_format_tests computed_style_tests webcore_web_font_decoder_tests webcore_web_font_loader_tests webcore_brotli_tests \
                    webcore_media_query_tests webcore_custom_property_tests layout_geometry_tests svg_raster_tests zepra_engine_tests \
                    devtools_style_rules_tests devtools_network_tests devtools_console_input_tests \

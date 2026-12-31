@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -59,6 +60,9 @@ struct FrameRecord {
     /// against. For about:blank and srcdoc the one they inherit from the page around.
     std::string documentUrl;
     Security::Origin origin;    ///< opaque for a sandboxed frame, data:, a file, an error page
+    /// Sandboxed without allow-same-origin, or an error page. (`origin` does not
+    /// say it of a local file and a browser page, whose own is lost with it.)
+    bool opaqueOrigin = false;
     /// The site for cookies: the page's URL, or Security::kOpaqueInitiator
     /// when a page of another site is around it
     std::string cookieInitiator;
@@ -166,8 +170,9 @@ public:
     void revoke(FrameToken token);
 
     /// Called with every token that was revoked, once it is refused, on the
-    /// thread that revoked it. One listener; set it before the first document.
-    void onRevoked(std::function<void(FrameToken)> listener);
+    /// thread that revoked it. Returns the listener's number for dropListener().
+    uint64_t onRevoked(std::function<void(FrameToken)> listener);
+    void dropListener(uint64_t listener);
 
     /// A copy of the document's record, or nothing for an unknown or revoked token
     std::optional<FrameRecord> lookup(FrameToken token) const;
@@ -177,7 +182,8 @@ private:
     std::unordered_map<uint64_t, FrameRecord> records_;
     std::unordered_set<uint64_t> issued_;   // every token ever handed out
     uint64_t nextSeq_ = 1;
-    std::function<void(FrameToken)> revoked_;
+    std::map<uint64_t, std::function<void(FrameToken)>> listeners_;   // in the order they came
+    uint64_t nextListener_ = 1;
 };
 
 } // namespace ZepraBrowser::Broker

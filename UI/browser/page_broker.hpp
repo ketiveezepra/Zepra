@@ -7,10 +7,11 @@
  * Included into zepra_browser.cpp. Whatever a page loads or asks for goes
  * through brokerFetch() with the token of its document, its cookies through
  * cookieBroker(), the connections of its WebSocket and EventSource objects
- * through streamBroker() and the documents of its frames through
- * brokerDocument(): who the document is, the broker looks up
- * (source/integration/broker). httpRequest() is the transport under it, and
- * the browser's own way to the network for a tab's document and what the user starts.
+ * through streamBroker(), what it stores and shares through servicesOf() and
+ * the documents of its frames through brokerDocument(): who the document is,
+ * the broker looks up (source/integration/broker). httpRequest() is the
+ * transport under it, and the browser's own way to the network for a tab's
+ * document and what the user starts.
  */
 
 #pragma once
@@ -285,6 +286,42 @@ static Broker::StreamBroker& streamBroker() {
         return new Broker::StreamBroker(frameRegistry(), cookieBroker(), netBroker(), std::move(wiring));
     }();
     return *broker;
+}
+
+// What pages store and share (UI thread)
+
+static Broker::StorageBroker& storageBroker() {
+    static auto* broker = new Broker::StorageBroker(frameRegistry());
+    return *broker;
+}
+
+static Broker::IdbBroker& idbBroker() {
+    static auto* broker = new Broker::IdbBroker(frameRegistry());
+    return *broker;
+}
+
+static Broker::PlatformBroker& platformBroker() {
+    static auto* broker = [] {
+        Broker::PlatformWiring wiring;
+        // (a page's activation is that of the document it shows, not of the
+        // one before or the next)
+        wiring.userActed = [](const Broker::FrameRecord& record, FrameToken token) {
+            return tokenOfPage(record.pageId) == token && ZepraBrowser::UA::hasTransientActivation(record.pageId);
+        };
+        wiring.storageUsage = [](const std::string& storageKey) {
+            return static_cast<uint64_t>(storageBroker().localUsage(storageKey).second);
+        };
+        return new Broker::PlatformBroker(frameRegistry(), std::move(wiring));
+    }();
+    return *broker;
+}
+
+/// What the document `token` names keeps and shares with others
+static Zepra::WebCore::PageServices servicesOf(FrameToken token) {
+    return {storageBroker().hostOf(token), idbBroker().hostOf(token),
+            [token](Zepra::WebCore::PlatformClient& client, bool worker) {
+                return platformBroker().hostFor(token, client, worker);
+            }};
 }
 
 /// What an element or style sheet of a page loads: with cookies, and from

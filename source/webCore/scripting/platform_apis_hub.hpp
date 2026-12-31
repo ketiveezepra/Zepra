@@ -2,30 +2,31 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file platform_apis_hub.hpp
- * @brief What the pages and workers of the process share for BroadcastChannel
- *        and Web Locks, and the browser's answers for navigator.onLine,
- *        navigator.clipboard and navigator.storage.estimate()
+ * @brief What pages and workers share for BroadcastChannel and Web Locks,
+ *        the text clipboard, and navigator.onLine
  *
  * The hub holds no script value. A realm (a page or a worker) registers as a
  * PlatformClient; the hub tells it about a channel message or a lock answer
  * by calling it, and the client queues that for a task of its own event
  * loop: nothing is ever delivered inside the call that caused it.
  *
- * Channels and locks are partitioned by storage key, which is the origin
- * ("scheme://host[:port]"); a page with an opaque origin has a key of its
- * own, so it only reaches itself and its workers.
+ * Channels and locks are partitioned by storage key. The hub believes the key
+ * and origin it is given: only the browser (broker/platform_broker.hpp) calls
+ * it, never a page.
  *
  * Used from the main thread only (every script realm runs there).
  */
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Zepra::WebCore {
@@ -89,20 +90,25 @@ struct StorageEstimate {
 
 class PlatformHub {
 public:
-    /// The process's hub (never destroyed: realms may outlive static destruction order)
-    static PlatformHub& instance();
+    PlatformHub() = default;
+    PlatformHub(const PlatformHub&) = delete;
+    PlatformHub& operator=(const PlatformHub&) = delete;
 
-    /// Registers a realm; the id names it in every other call
-    uint64_t addClient(PlatformClient* client);
+    /// Registers a realm; the id names it in every other call. `name` is what
+    /// pages see of it (LockInfo::clientId).
+    uint64_t addClient(PlatformClient* client, std::string name);
     /// The realm is gone: its channels close, its locks are released and its
     /// requests dropped, which may grant other realms' requests
-    void removeClient(uint64_t client);
-    /// LockInfo.clientId of a client
-    static std::string clientName(uint64_t client);
+    void removeClient(uint64_t client) { removeClients({client}); }
+    /// Several at once: none of them gets what another one held
+    void removeClients(const std::vector<uint64_t>& clients);
 
     // ---- BroadcastChannel (HTML §9.6) ----
+    /// The numbers of channels and lock requests are each client's own: they
+    /// tell it nothing about the others. 0 for an unknown client.
     uint64_t openChannel(uint64_t client, const std::string& key, const std::string& name);
     void closeChannel(uint64_t client, uint64_t channel);
+    size_t openChannels(uint64_t client) const;
     /// Hands `message` to every other open channel with the sender's key and
     /// name, oldest channel first. False when `channel` is not an open
     /// channel of `client`.
@@ -115,6 +121,8 @@ public:
                          bool ifAvailable, bool steal);
     /// Releases a held lock or withdraws a waiting request of `client`
     void releaseLock(uint64_t client, uint64_t request);
+    /// The locks a client holds and waits for
+    size_t locksOf(uint64_t client) const;
     LockSnapshot queryLocks(const std::string& key) const;
 
     // ---- navigator.onLine ----
@@ -131,53 +139,58 @@ public:
     /// The clipboard's text for a page of storage key `key` and origin `origin`
     ClipboardRead readClipboard(const std::string& key, const std::string& origin, std::string& text);
 
-    // ---- navigator.storage.estimate() ----
-    /// Replaces the default answer (the origin's localStorage bytes against its quota)
-    void setStorageEstimator(std::function<StorageEstimate(const std::string& origin)> estimator) {
-        storageEstimator_ = std::move(estimator);
-    }
-    StorageEstimate storageEstimate(const std::string& origin) const;
-
-    /// Forgets channels, locks and the browser's hooks; clients stay registered (tests)
-    void resetForTesting();
-
 private:
-    PlatformHub() = default;
+    /// The channels, or the locks, of one name of a storage key
+    using Place = std::pair<std::string, std::string>;   // storage key, name
 
-    struct Channel {
-        uint64_t id = 0;
+    struct ChannelRef {
         uint64_t client = 0;
-        std::string key;
-        std::string name;
+        uint64_t id = 0;
     };
+    using Channels = std::map<Place, std::vector<ChannelRef>>;   // oldest first; no empty entry
+
     struct LockRecord {
-        uint64_t id = 0;
         uint64_t client = 0;
-        std::string name;
+        uint64_t id = 0;
         bool shared = false;
+        uint64_t order = 0;   // when it was asked for, or granted: a query lists them by it
     };
-    /// The locks of one storage key
-    struct LockSet {
-        std::vector<LockRecord> held;    // oldest first
-        std::vector<LockRecord> queue;   // waiting requests, in the order they are served
+    struct LockQueue {
+        std::vector<LockRecord> held;      // several only when all are shared
+        std::deque<LockRecord> waiting;    // in the order they are served
+    };
+    using Locks = std::map<Place, LockQueue>;   // no empty entry
+
+    struct Client {
+        PlatformClient* realm = nullptr;
+        std::string name;
+        uint64_t nextId = 1;
+        std::map<uint64_t, Channels::iterator> channels;
+        std::map<uint64_t, Locks::iterator> locks;
+    };
+    struct Answer {
+        uint64_t client = 0;
+        uint64_t request = 0;
+        LockAnswer answer = LockAnswer::Granted;
     };
 
-    PlatformClient* clientOf(uint64_t id) const;
-    static bool grantable(const LockSet& set, const LockRecord& request, size_t queuedBefore);
-    /// Grants every waiting request that can be granted now
-    void processQueue(const std::string& key);
+    Client* clientOf(uint64_t id);
+    const Client* clientOf(uint64_t id) const;
+    /// Grants what can be granted now at `place`; an entry with nothing left goes
+    void grantNext(Locks::iterator place, std::vector<Answer>& answers);
+    void send(const std::vector<Answer>& answers);
 
-    std::unordered_map<uint64_t, PlatformClient*> clients_;
-    std::vector<Channel> channels_;            // open channels, oldest first
-    std::map<std::string, LockSet> locks_;     // by storage key
-    uint64_t nextId_ = 1;
+    std::map<uint64_t, Client> clients_;   // in the order they came
+    Channels channels_;
+    Locks locks_;
+    uint64_t nextClient_ = 1;
+    uint64_t nextOrder_ = 1;
     bool online_ = true;
     ClipboardAccess clipboard_;
     // The last text a page wrote, and that page's storage key
     bool clipboardWritten_ = false;
     std::string clipboardKey_;
     std::string clipboardText_;
-    std::function<StorageEstimate(const std::string&)> storageEstimator_;
 };
 
 /// Whether a page at `url` is a secure context (Secure Contexts §3.1, for a

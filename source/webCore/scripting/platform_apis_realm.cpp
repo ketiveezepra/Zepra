@@ -11,6 +11,7 @@
 #include "scripting/platform_apis_realm.hpp"
 #include "scripting/main_thread_wake.hpp"
 #include "scripting/message_ports.hpp"
+#include "scripting/page_services.hpp"
 #include "scripting/page_url.hpp"
 #include "scripting/platform_apis_compression.hpp"
 #include "scripting/web_storage.hpp"
@@ -146,13 +147,11 @@ public:
     using TaskRunner = std::function<void(const std::function<void()>&, const char*)>;
 
     PlatformRealm(VM* vm, ScriptContext& page, bool worker, TaskRunner runTask, std::function<bool()> activation)
-        : vm_(vm), page_(page), worker_(worker), runTask_(std::move(runTask)), activation_(std::move(activation)) {
-        client_ = PlatformHub::instance().addClient(this);
-    }
+        : vm_(vm), page_(page), worker_(worker), runTask_(std::move(runTask)), activation_(std::move(activation)) {}
 
     ~PlatformRealm() override {
         // Channels close and locks are released; nothing of this realm is called after
-        PlatformHub::instance().removeClient(client_);
+        host_.reset();
         if (!worker_) {
             auto& realms = pageRealms();
             auto it = realms.find(&page_);
@@ -164,10 +163,24 @@ public:
     PlatformRealm& operator=(const PlatformRealm&) = delete;
 
     void install();
-    /// A worker's realm: it shares its page's storage key and is pumped with it
+    /// A worker's realm is pumped with its page's
     void attachTo(const std::shared_ptr<PlatformRealm>& parent) {
-        parent_ = parent;
         if (parent) parent->workers_.push_back(weak_from_this());
+    }
+    /// The browser's end of the realm, made when first asked for; null when
+    /// the page has no services. From then on the realm hears of onlineChanged.
+    PlatformHost* host() {
+        if (!host_) {
+            if (const auto& make = page_.services().platform) host_ = make(*this, worker_);
+        }
+        return host_.get();
+    }
+    void servicesChanged() {
+        host_.reset();
+        host();
+        for (const auto& entry : workers_) {
+            if (const auto worker = entry.lock()) worker->servicesChanged();
+        }
     }
     void pump();
     /// navigator.locks, .storage and .clipboard exist in secure contexts
@@ -176,18 +189,15 @@ public:
 
     // PlatformClient: other realms' script may be running, so these only queue
     void channelMessage(uint64_t channel, const ClonedMessage& message, const std::string& origin) override {
-        size_t waiting = 0, bytes = message ? message->size() : 0;
-        for (const Pending& item : queue_) {
-            waiting += item.kind == Pending::Kind::Message ? 1 : 0;
-            bytes += item.message ? item.message->size() : 0;
-        }
-        if (waiting >= kMaxWaitingMessages) return;
+        if (waitingMessages_ >= kMaxWaitingMessages) return;
         Pending item;
         item.kind = Pending::Kind::Message;
         item.id = channel;
         // One that is too much is let go, and arrives as a messageerror event
-        if (bytes <= kMaxWaitingBytes) item.message = message;
+        if (message && message->size() <= kMaxWaitingBytes - waitingBytes_) item.message = message;
         item.origin = origin;
+        ++waitingMessages_;
+        waitingBytes_ += item.message ? item.message->size() : 0;
         enqueue(std::move(item));
     }
     void lockAnswer(uint64_t request, LockAnswer answer) override {
@@ -221,33 +231,23 @@ private:
     void drain();
     void deliver(const Pending& item);
 
-    /// The origin as a MessageEvent gives it ("null" when opaque)
-    std::string origin() const { return page_.originText(); }
-    /// The origin storage is kept under; empty for a page without one
-    std::string storageOrigin() const { return page_.storageOrigin(); }
-    bool opaque() const { return storageOrigin().empty(); }
+    /// Whether the page has an origin that storage is kept under
+    bool opaque() const { return page_.opaqueOrigin() || storageOriginOf(page_.originUrl()).empty(); }
     bool secure() const { return isSecureContextUrl(page_.originUrl()); }
-    /// The storage key of channels and locks. A page with an opaque origin
-    /// gets a key no other page has; its workers share it.
-    std::string key() const {
-        if (auto parent = parent_.lock()) return parent->key();
-        const std::string origin = storageOrigin();
-        return origin.empty() ? "opaque:" + std::to_string(client_) : origin;
-    }
-    bool mayLock() const { return secure() && !opaque(); }
-    bool mayUseClipboard() const { return !worker_ && secure() && activation_ && activation_(); }
+    bool mayLock() { return secure() && !opaque() && host(); }
 
     VM* vm_;
     ScriptContext& page_;      // a worker's realm: the page that owns the worker
     bool worker_;
     TaskRunner runTask_;
     std::function<bool()> activation_;
-    uint64_t client_ = 0;
     std::deque<Pending> queue_;
+    size_t waitingMessages_ = 0;   // channel messages not delivered yet
+    size_t waitingBytes_ = 0;      // ... and what they hold
     bool draining_ = false;
     int exposed_ = -1;         // whether navigator has the secure-context members; -1 before the first look
-    std::weak_ptr<PlatformRealm> parent_;
     std::vector<std::weak_ptr<PlatformRealm>> workers_;
+    std::unique_ptr<PlatformHost> host_;
 };
 
 void PlatformRealm::install() {
@@ -265,47 +265,52 @@ void PlatformRealm::install() {
             return body(*realm, args);
         });
     };
-    PlatformHub* hub = &PlatformHub::instance();
-
-    method("origin", 0, [](PlatformRealm& r, const std::vector<Value>&) { return str(r.origin()); });
     method("secure", 0, [](PlatformRealm& r, const std::vector<Value>&) { return Value::boolean(r.secure()); });
     method("hasStorageKey", 0, [](PlatformRealm& r, const std::vector<Value>&) { return Value::boolean(!r.opaque()); });
-    method("online", 0, [hub](PlatformRealm&, const std::vector<Value>&) { return Value::boolean(hub->online()); });
+    method("online", 0, [](PlatformRealm& r, const std::vector<Value>&) {
+        const PlatformHost* host = r.host();
+        return Value::boolean(!host || host->online());
+    });
 
     // ---- BroadcastChannel ----
-    method("channelOpen", 1, [hub](PlatformRealm& r, const std::vector<Value>& args) {
-        return Value::number(static_cast<double>(hub->openChannel(r.client_, r.key(), argText(args, 0))));
+    // The channel's id, 0 for one that reaches nobody: there is no host, or it has too many
+    method("channelOpen", 1, [](PlatformRealm& r, const std::vector<Value>& args) {
+        PlatformHost* host = r.host();
+        return Value::number(host ? static_cast<double>(host->openChannel(argText(args, 0))) : 0);
     });
-    method("channelClose", 1, [hub](PlatformRealm& r, const std::vector<Value>& args) {
-        hub->closeChannel(r.client_, argId(args, 0));
+    method("channelClose", 1, [](PlatformRealm& r, const std::vector<Value>& args) {
+        const uint64_t id = argId(args, 0);
+        if (PlatformHost* host = id ? r.host() : nullptr) host->closeChannel(id);
         return Value::undefined();
     });
-    method("channelPost", 2, [hub](PlatformRealm& r, const std::vector<Value>& args) {
+    method("channelPost", 2, [](PlatformRealm& r, const std::vector<Value>& args) {
         const char* what = "Failed to execute 'postMessage' on 'BroadcastChannel': ";
+        // (what cannot be sent throws, also when nobody would get it)
         const ClonedRecord record = serializeForRealms(r.vm_, args.size() > 1 ? args[1] : Value::undefined(), what,
                                                        {}, &kChannelMessageLimits);
-        hub->postToChannel(r.client_, argId(args, 0), encodeForBrowser(r.vm_, *record, what, kChannelMessageLimits),
-                           r.origin());
+        const ClonedMessage message = encodeForBrowser(r.vm_, *record, what, kChannelMessageLimits);
+        const uint64_t id = argId(args, 0);
+        if (PlatformHost* host = id ? r.host() : nullptr) host->postToChannel(id, message);
         return Value::undefined();
     });
 
     // ---- Web Locks ----
     // lockRequest(name, shared, ifAvailable, steal): the request's id, 0 when the page may not use locks
-    method("lockRequest", 4, [hub](PlatformRealm& r, const std::vector<Value>& args) {
+    method("lockRequest", 4, [](PlatformRealm& r, const std::vector<Value>& args) {
         if (!r.mayLock()) return Value::number(0);
-        const uint64_t id = hub->requestLock(r.client_, r.key(), argText(args, 0), argFlag(args, 1), argFlag(args, 2),
-                                            argFlag(args, 3));
+        const std::string name = argText(args, 0);
+        const uint64_t id = r.host()->requestLock(name, argFlag(args, 1), argFlag(args, 2), argFlag(args, 3));
         return Value::number(static_cast<double>(id));
     });
-    method("lockRelease", 1, [hub](PlatformRealm& r, const std::vector<Value>& args) {
-        hub->releaseLock(r.client_, argId(args, 0));
+    method("lockRelease", 1, [](PlatformRealm& r, const std::vector<Value>& args) {
+        if (PlatformHost* host = r.host()) host->releaseLock(argId(args, 0));
         return Value::undefined();
     });
     method("mayLock", 0, [](PlatformRealm& r, const std::vector<Value>&) { return Value::boolean(r.mayLock()); });
     // The snapshot of LockManager.query() as JSON
-    method("lockQuery", 0, [hub](PlatformRealm& r, const std::vector<Value>&) {
+    method("lockQuery", 0, [](PlatformRealm& r, const std::vector<Value>&) {
         LockSnapshot snapshot;
-        if (r.mayLock()) snapshot = hub->queryLocks(r.key());
+        if (r.mayLock()) snapshot = r.host()->queryLocks();
         return str("{\"held\":" + lockListJson(snapshot.held) + ",\"pending\":" + lockListJson(snapshot.pending) + "}");
     });
 
@@ -364,39 +369,43 @@ void PlatformRealm::install() {
     });
 
     // ---- navigator.clipboard ----
-    // Both answer 1 when the page may not use the clipboard now (a worker,
-    // not a secure context, no user activation, or text that is not the
-    // page's to read) and 2 when there is no clipboard to use.
-    method("clipboardWrite", 1, [hub](PlatformRealm& r, const std::vector<Value>& args) {
-        if (!r.mayUseClipboard()) return Value::number(1);
-        return Value::number(hub->writeClipboard(r.key(), args.empty() ? std::string() : args[0].toString()) ? 0 : 2);
+    // Both answer 1 when the browser says no (a worker, not a secure context,
+    // no user activation, or text that is not the page's to read) and 2 when
+    // there is no clipboard to use.
+    method("clipboardWrite", 1, [](PlatformRealm& r, const std::vector<Value>& args) {
+        const std::string text = args.empty() ? std::string() : args[0].toString();
+        PlatformHost* host = r.host();
+        const ClipboardRead answer = host ? host->writeClipboard(text) : ClipboardRead::Unavailable;
+        return Value::number(answer == ClipboardRead::Ok ? 0 : answer == ClipboardRead::Denied ? 1 : 2);
     });
     // The clipboard's text, else 1 or 2 as above
-    method("clipboardRead", 0, [hub](PlatformRealm& r, const std::vector<Value>&) {
-        if (!r.mayUseClipboard()) return Value::number(1);
+    method("clipboardRead", 0, [](PlatformRealm& r, const std::vector<Value>&) {
         std::string text;
-        switch (hub->readClipboard(r.key(), r.origin(), text)) {
-            case ClipboardRead::Ok: return str(text);
-            case ClipboardRead::Denied: return Value::number(1);
-            case ClipboardRead::Unavailable: break;
-        }
-        return Value::number(2);
+        PlatformHost* host = r.host();
+        const ClipboardRead answer = host ? host->readClipboard(text) : ClipboardRead::Unavailable;
+        if (answer == ClipboardRead::Ok) return str(text);
+        return Value::number(answer == ClipboardRead::Denied ? 1 : 2);
     });
-    method("clipboardReadAsks", 0, [hub](PlatformRealm& r, const std::vector<Value>&) {
-        return Value::boolean(!r.worker_ && r.secure() && static_cast<bool>(hub->clipboard().allowRead));
+    method("clipboardReadAsks", 0, [](PlatformRealm& r, const std::vector<Value>&) {
+        const PlatformHost* host = r.host();
+        return Value::boolean(host && host->clipboardReadAsks());
     });
     method("activation", 0, [](PlatformRealm& r, const std::vector<Value>&) {
         return Value::boolean(!r.worker_ && r.activation_ && r.activation_());
     });
 
     // ---- navigator.storage ----
-    method("storageUsage", 0, [hub](PlatformRealm& r, const std::vector<Value>&) {
-        if (r.opaque()) return Value::number(0);
-        return Value::number(static_cast<double>(hub->storageEstimate(r.storageOrigin()).usage));
+    // Without a host nothing is kept, under the usual quota
+    const auto estimate = [](PlatformRealm& r) {
+        if (r.opaque()) return StorageEstimate{};
+        PlatformHost* host = r.host();
+        return host ? host->storageEstimate() : StorageEstimate{0, StorageArea::kDefaultQuota};
+    };
+    method("storageUsage", 0, [estimate](PlatformRealm& r, const std::vector<Value>&) {
+        return Value::number(static_cast<double>(estimate(r).usage));
     });
-    method("storageQuota", 0, [hub](PlatformRealm& r, const std::vector<Value>&) {
-        if (r.opaque()) return Value::number(0);
-        return Value::number(static_cast<double>(hub->storageEstimate(r.storageOrigin()).quota));
+    method("storageQuota", 0, [estimate](PlatformRealm& r, const std::vector<Value>&) {
+        return Value::number(static_cast<double>(estimate(r).quota));
     });
 
     exposeSecureMembers();
@@ -473,6 +482,10 @@ void PlatformRealm::drain() {
         if (page_.scriptsHeld()) break;
         const Pending item = std::move(batch.front());
         batch.pop_front();
+        if (item.kind == Pending::Kind::Message) {
+            --waitingMessages_;
+            waitingBytes_ -= item.message ? item.message->size() : 0;
+        }
         const char* what = item.kind == Pending::Kind::Message ? "BroadcastChannel message"
                          : item.kind == Pending::Kind::Lock ? "lock request"
                                                             : "online state change";
@@ -541,6 +554,8 @@ std::shared_ptr<PlatformRealm> installWorkerPlatformApis(Zepra::Runtime::VM* vm,
     auto& realms = pageRealms();
     auto parent = realms.find(&page);
     realm->attachTo(parent == realms.end() ? nullptr : parent->second.lock());
+    // (it may listen for `offline` and ask for nothing)
+    realm->host();
     return realm;
 }
 
@@ -549,7 +564,14 @@ void pumpPlatformApis(PlatformRealm* realm) {
 }
 
 void platformPageUrlChanged(PlatformRealm* realm) {
-    if (realm) realm->exposeSecureMembers();
+    if (!realm) return;
+    realm->exposeSecureMembers();
+    // (it may listen for `offline` and ask for nothing)
+    realm->host();
+}
+
+void platformServicesChanged(PlatformRealm* realm) {
+    if (realm) realm->servicesChanged();
 }
 
 } // namespace Zepra::WebCore

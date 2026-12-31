@@ -2,13 +2,13 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file storage_panel.cpp
- * @brief DevTools "Storage": the page's localStorage (its origin's area, the
- *        one kept on disk), its sessionStorage and the cookies its host is
+ * @brief DevTools "Storage": the page's localStorage (that of its storage
+ *        key, kept on disk), its sessionStorage and the cookies its host is
  *        sent, as tables. A filter box narrows the rows; a double-click on a
  *        name or value edits it, "+" adds an item, the row's x (or Delete)
- *        removes it, "Clear all" empties the section. Changes go straight to
- *        the page's storage areas and to NXNet's cookie jar, so the page's
- *        scripts and its next requests see them. The rows are read again on
+ *        removes it, "Clear all" empties the section. Changes go through
+ *        the storage broker, so that open pages get their storage events, and
+ *        straight to NXNet's cookie jar. The rows are read again on
  *        every draw, so the tab follows what the page writes.
  */
 
@@ -16,8 +16,8 @@
 #include "panel_internal.hpp"
 #include "storage_view.hpp"
 
+#include "broker/storage_broker.hpp"
 #include "networking/cookie_manager.hpp"
-#include "scripting/script_context.hpp"
 #include "scripting/web_storage.hpp"
 
 #include <algorithm>
@@ -27,21 +27,22 @@ namespace ZepraBrowser::DevTools {
 using Zepra::Networking::Cookie;
 using Zepra::Networking::getCookieManager;
 using Zepra::WebCore::StorageArea;
+using Zepra::WebCore::StorageKind;
 
 namespace {
 
 std::string storageId(const StorageEntry& e) { return e.name + '\x1f' + e.domain + '\x1f' + e.path; }
 
-StorageArea* areaOf(StorageSection section, const Page& page) {
-    if (!page.script) return nullptr;
-    if (section == StorageSection::Local) return page.script->localStorageArea();
-    if (section == StorageSection::Session) return page.script->sessionStorageArea();
-    return nullptr;
+StorageKind kindOf(StorageSection section) {
+    return section == StorageSection::Session ? StorageKind::Session : StorageKind::Local;
 }
 
-std::string hostOf(const Page& page) {
-    return page.script ? hostOfOrigin(page.script->storageOrigin()) : "";
+/// Null for cookies, and for a page whose storage is its own: the browser does not have it
+const StorageArea* areaOf(StorageSection section, const Page& page) {
+    return page.storage && section != StorageSection::Cookies ? page.storage->inspect(page.token, kindOf(section)) : nullptr;
 }
+
+std::string hostOf(const Page& page) { return hostOfOrigin(page.storageKey); }
 
 std::vector<StorageEntry> entriesOf(StorageSection section, const Page& page) {
     if (section == StorageSection::Cookies) {
@@ -61,7 +62,7 @@ bool findCookie(const StorageEntry& e, Cookie& out) {
 
 void removeEntry(StorageSection section, const Page& page, const StorageEntry& e) {
     if (section == StorageSection::Cookies) getCookieManager().deleteCookie(e.domain, e.name, e.path);
-    else if (StorageArea* area = areaOf(section, page)) area->removeItem(e.name);
+    else if (page.storage) page.storage->inspectorRemove(page.token, kindOf(section), e.name);
 }
 
 void setEntry(StorageSection section, const Page& page, const StorageEntry& old, const std::string& name,
@@ -76,10 +77,9 @@ void setEntry(StorageSection section, const Page& page, const StorageEntry& old,
         getCookieManager().setCookie(c);
         return;
     }
-    StorageArea* area = areaOf(section, page);
-    if (!area) return;
-    if (name != old.name) area->removeItem(old.name);
-    area->setItem(name, value);   // over the quota: left as it was
+    if (!page.storage) return;
+    if (name != old.name) page.storage->inspectorRemove(page.token, kindOf(section), old.name);
+    page.storage->inspectorSet(page.token, kindOf(section), name, value);   // over the quota: left as it was
 }
 
 const char* sectionTitle(StorageSection s) {
@@ -122,11 +122,11 @@ void DevToolsPanel::commitStorageField(const Page& page) {
             break;
         case FieldKind::StorageNew:
             // A new item: its name first, then its value
-            if (StorageArea* area = areaOf(storageSection_, page); area && !text.empty()) {
-                if (!area->getItem(text)) area->setItem(text, "");
+            if (const StorageArea* area = areaOf(storageSection_, page); area && !text.empty()) {
                 StorageEntry added;
                 added.name = text;
-                added.value = area->getItem(text).value_or("");
+                if (const std::string* value = area->find(text)) added.value = *value;
+                else setEntry(storageSection_, page, added, text, "");
                 beginStorageEdit(FieldKind::StorageValue, added);
             }
             break;
@@ -143,7 +143,6 @@ void DevToolsPanel::drawStorage(const Painter& p, const Page& page, const Rect& 
     storageSections_.clear();
     p.rect(area.x, area.y, listW, area.h, kBgAlt, 255);
     p.rect(area.x + listW, area.y, 1, area.h, kBorder, 255);
-    const std::string origin = page.script ? page.script->storageOrigin() : "";
     const std::string host = hostOf(page);
     float y = area.y + 4;
     for (StorageSection s : {StorageSection::Local, StorageSection::Session, StorageSection::Cookies}) {
@@ -152,8 +151,8 @@ void DevToolsPanel::drawStorage(const Painter& p, const Page& page, const Rect& 
         else if (r.contains(mouseX, mouseY)) p.rect(r.x, r.y, r.w, r.h, kHover, 255);
         p.text(sectionTitle(s), r.x + 12, r.y + 16, kText, kFont);
         std::string sub = s == StorageSection::Cookies ? (host.empty() ? "(no host)" : host)
-                        : s == StorageSection::Local ? (origin.empty() ? "(not kept: opaque origin)" : origin)
-                                                     : "this tab's page";
+                        : s == StorageSection::Local ? (page.storageKey.empty() ? "(private to this page)" : page.storageKey)
+                                                     : page.storageKey.empty() ? "(private to this page)" : "this tab";
         p.text(fitText(p, sub, kSmallFont, listW - 24), r.x + 12, r.y + 31, kMuted, kSmallFont);
         storageSections_.push_back({r, s});
         y += 40;
@@ -182,7 +181,7 @@ void DevToolsPanel::drawStorage(const Painter& p, const Page& page, const Rect& 
         p.text(label, r.x + 8, r.y + 13, enabled ? kText : kMuted, kSmallFont);
         bx += r.w + 6;
     };
-    StorageArea* storageArea = areaOf(storageSection_, page);
+    const StorageArea* storageArea = areaOf(storageSection_, page);
     if (!cookies) button(storageAddButton_, "+ Add item", storageArea != nullptr);
     else storageAddButton_ = {};
     button(storageClearButton_, "Clear all", true);
@@ -224,6 +223,7 @@ void DevToolsPanel::drawStorage(const Painter& p, const Page& page, const Rect& 
                         : cookies && host.empty() ? "This page has no host, so it has no cookies."
                         : !all.empty() ? "No row matches the filter."
                         : cookies ? "No cookies for " + host + "."
+                        : !storageArea ? "This page has no origin others share, so what it stores is its own and goes with it."
                                   : std::string("No items in ") + sectionTitle(storageSection_) + ".";
         p.text(why, storageTable_.x + 12, storageTable_.y + 22, kMuted, kFont);
     }
@@ -328,9 +328,11 @@ void DevToolsPanel::onStorageClick(float x, float y, const Page& page) {
         return;
     }
     if (storageClearButton_.contains(x, y)) {
-        if (StorageArea* area = areaOf(storageSection_, page)) area->clear();
-        else if (storageSection_ == StorageSection::Cookies)
+        if (storageSection_ == StorageSection::Cookies) {
             for (const auto& e : entriesOf(storageSection_, page)) removeEntry(storageSection_, page, e);
+        } else if (page.storage) {
+            page.storage->inspectorClear(page.token, kindOf(storageSection_));
+        }
         storageSelected_.clear();
         return;
     }

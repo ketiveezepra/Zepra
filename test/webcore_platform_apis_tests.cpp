@@ -17,8 +17,11 @@
 #include "scripting/platform_apis_hub.hpp"
 #include "scripting/script_context.hpp"
 
+#include "page_services_for_tests.hpp"
+
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -38,11 +41,13 @@ namespace {
 // ---------------------------------------------------------------------------
 
 struct FakeClient : PlatformClient {
+    PlatformHub& hub;
     uint64_t id = 0;
     std::vector<std::string> log;
+    std::function<void()> onAnswer;   // runs inside lockAnswer
 
-    FakeClient() { id = PlatformHub::instance().addClient(this); }
-    ~FakeClient() override { PlatformHub::instance().removeClient(id); }
+    explicit FakeClient(PlatformHub& on, const std::string& name = "someone") : hub(on), id(on.addClient(this, name)) {}
+    ~FakeClient() override { hub.removeClient(id); }
 
     void channelMessage(uint64_t channel, const ClonedMessage&, const std::string& origin) override {
         log.push_back("message " + std::to_string(channel) + " from " + origin);
@@ -50,6 +55,7 @@ struct FakeClient : PlatformClient {
     void lockAnswer(uint64_t request, LockAnswer answer) override {
         const char* name = answer == LockAnswer::Granted ? "granted" : answer == LockAnswer::NotAvailable ? "unavailable" : "stolen";
         log.push_back(std::string(name) + " " + std::to_string(request));
+        if (onAnswer) onAnswer();
     }
     void onlineChanged(bool online) override { log.push_back(online ? "online" : "offline"); }
 
@@ -62,14 +68,12 @@ struct FakeClient : PlatformClient {
 
 class Hub : public ::testing::Test {
 protected:
-    void SetUp() override { PlatformHub::instance().resetForTesting(); }
-    void TearDown() override { PlatformHub::instance().resetForTesting(); }
-    PlatformHub& hub = PlatformHub::instance();
+    PlatformHub hub;
     const std::string key = "https://example.test";
 };
 
 TEST_F(Hub, ChannelMessageReachesEveryOtherChannelOfTheNameAndKey) {
-    FakeClient a, b, other;
+    FakeClient a{hub}, b{hub}, other{hub};
     const uint64_t sender = hub.openChannel(a.id, key, "news");
     const uint64_t sameClient = hub.openChannel(a.id, key, "news");
     const uint64_t peer = hub.openChannel(b.id, key, "news");
@@ -83,7 +87,8 @@ TEST_F(Hub, ChannelMessageReachesEveryOtherChannelOfTheNameAndKey) {
 }
 
 TEST_F(Hub, ClosedOrForeignChannelCannotPostAndGetsNothing) {
-    FakeClient a, b;
+    FakeClient a{hub}, b{hub};
+    hub.openChannel(a.id, key, "another");   // (so that the next one's number is none of b's)
     const uint64_t first = hub.openChannel(a.id, key, "n");
     const uint64_t second = hub.openChannel(b.id, key, "n");
     EXPECT_FALSE(hub.postToChannel(b.id, first, nullptr, key));   // not b's channel
@@ -95,7 +100,7 @@ TEST_F(Hub, ClosedOrForeignChannelCannotPostAndGetsNothing) {
 }
 
 TEST_F(Hub, ExclusiveLocksAreGrantedInRequestOrder) {
-    FakeClient a, b;
+    FakeClient a{hub, "A"}, b{hub, "B"};
     const uint64_t first = hub.requestLock(a.id, key, "res", false, false, false);
     const uint64_t second = hub.requestLock(b.id, key, "res", false, false, false);
     const uint64_t third = hub.requestLock(a.id, key, "res", false, false, false);
@@ -107,8 +112,8 @@ TEST_F(Hub, ExclusiveLocksAreGrantedInRequestOrder) {
     ASSERT_EQ(snapshot.pending.size(), 2u);
     EXPECT_EQ(snapshot.held[0].name, "res");
     EXPECT_FALSE(snapshot.held[0].shared);
-    EXPECT_EQ(snapshot.held[0].clientId, PlatformHub::clientName(a.id));
-    EXPECT_EQ(snapshot.pending[0].clientId, PlatformHub::clientName(b.id));
+    EXPECT_EQ(snapshot.held[0].clientId, "A");
+    EXPECT_EQ(snapshot.pending[0].clientId, "B");
 
     hub.releaseLock(a.id, first);
     EXPECT_EQ(b.joined(), "granted " + std::to_string(second));
@@ -119,7 +124,7 @@ TEST_F(Hub, ExclusiveLocksAreGrantedInRequestOrder) {
 }
 
 TEST_F(Hub, SharedLocksAreHeldTogetherButNotPastAWaitingExclusive) {
-    FakeClient a, b, c;
+    FakeClient a{hub}, b{hub}, c{hub};
     const uint64_t s1 = hub.requestLock(a.id, key, "res", true, false, false);
     const uint64_t s2 = hub.requestLock(b.id, key, "res", true, false, false);
     const uint64_t x = hub.requestLock(c.id, key, "res", false, false, false);
@@ -137,7 +142,7 @@ TEST_F(Hub, SharedLocksAreHeldTogetherButNotPastAWaitingExclusive) {
 }
 
 TEST_F(Hub, LocksOfOtherNamesAndKeysDoNotWait) {
-    FakeClient a, b;
+    FakeClient a{hub}, b{hub};
     hub.requestLock(a.id, key, "one", false, false, false);
     const uint64_t otherName = hub.requestLock(b.id, key, "two", false, false, false);
     const uint64_t otherKey = hub.requestLock(b.id, "https://other.test", "one", false, false, false);
@@ -145,7 +150,7 @@ TEST_F(Hub, LocksOfOtherNamesAndKeysDoNotWait) {
 }
 
 TEST_F(Hub, IfAvailableAnswersAtOnce) {
-    FakeClient a, b;
+    FakeClient a{hub}, b{hub};
     const uint64_t held = hub.requestLock(a.id, key, "res", false, false, false);
     const uint64_t refused = hub.requestLock(b.id, key, "res", false, true, false);
     EXPECT_EQ(b.joined(), "unavailable " + std::to_string(refused));
@@ -156,13 +161,14 @@ TEST_F(Hub, IfAvailableAnswersAtOnce) {
 }
 
 TEST_F(Hub, StealBreaksHeldLocksAndGoesAheadOfTheQueue) {
-    FakeClient a, b, c;
+    FakeClient a{hub}, b{hub}, c{hub};
     const uint64_t held = hub.requestLock(a.id, key, "res", false, false, false);
     const uint64_t waiting = hub.requestLock(b.id, key, "res", false, false, false);
     const uint64_t thief = hub.requestLock(c.id, key, "res", false, false, true);
     EXPECT_EQ(a.joined(), "granted " + std::to_string(held) + "; stolen " + std::to_string(held));
     EXPECT_EQ(c.joined(), "granted " + std::to_string(thief));
     EXPECT_TRUE(b.log.empty());
+    EXPECT_EQ(hub.locksOf(a.id), 0u);
     hub.releaseLock(a.id, held);   // releasing a broken lock changes nothing
     EXPECT_TRUE(b.log.empty());
     hub.releaseLock(c.id, thief);
@@ -170,10 +176,10 @@ TEST_F(Hub, StealBreaksHeldLocksAndGoesAheadOfTheQueue) {
 }
 
 TEST_F(Hub, AClientThatGoesAwayReleasesItsLocksAndRequests) {
-    FakeClient waiter;
+    FakeClient waiter{hub};
     uint64_t second = 0;
     {
-        FakeClient holder;
+        FakeClient holder{hub};
         hub.requestLock(holder.id, key, "res", false, false, false);
         hub.requestLock(holder.id, key, "res", false, false, false);
         second = hub.requestLock(waiter.id, key, "res", false, false, false);
@@ -185,7 +191,7 @@ TEST_F(Hub, AClientThatGoesAwayReleasesItsLocksAndRequests) {
 }
 
 TEST_F(Hub, WithdrawingAWaitingRequestLetsTheNextOneThrough) {
-    FakeClient a, b, c;
+    FakeClient a{hub}, b{hub}, c{hub};
     const uint64_t held = hub.requestLock(a.id, key, "res", true, false, false);
     const uint64_t exclusive = hub.requestLock(b.id, key, "res", false, false, false);
     const uint64_t shared = hub.requestLock(c.id, key, "res", true, false, false);
@@ -197,7 +203,7 @@ TEST_F(Hub, WithdrawingAWaitingRequestLetsTheNextOneThrough) {
 }
 
 TEST_F(Hub, OnlineChangeReachesEveryClientOnce) {
-    FakeClient a;
+    FakeClient a{hub};
     EXPECT_TRUE(hub.online());
     hub.setOnline(true);
     EXPECT_TRUE(a.log.empty());
@@ -233,6 +239,60 @@ TEST_F(Hub, ClipboardReadFollowsTheBrowsersAnswerAndNeedsAClipboard) {
     EXPECT_EQ(hub.readClipboard("k", "https://trusted.test", text), ClipboardRead::Ok);
     EXPECT_EQ(text, "anything");
     EXPECT_EQ(hub.readClipboard("k", "https://example.test", text), ClipboardRead::Denied);
+}
+
+TEST_F(Hub, NumbersAreEachClientsOwn) {
+    FakeClient busy{hub}, quiet{hub};
+    for (int i = 0; i < 5; ++i) hub.openChannel(busy.id, key, "n");
+    hub.requestLock(busy.id, key, "res", true, false, false);
+    EXPECT_EQ(hub.openChannel(quiet.id, "https://other.test", "n"), 1u);
+    EXPECT_EQ(hub.requestLock(quiet.id, "https://other.test", "res", true, false, false), 2u);
+    // The same number at another client names nothing of it
+    hub.closeChannel(quiet.id, 2);
+    hub.releaseLock(quiet.id, 6);
+    EXPECT_EQ(hub.openChannels(busy.id), 5u);
+    EXPECT_EQ(hub.locksOf(busy.id), 1u);
+}
+
+TEST_F(Hub, AQueryListsTheLocksOfAllNamesInTheOrderTheyCame) {
+    FakeClient a{hub}, b{hub};
+    for (const char* name : {"z", "a", "m"}) hub.requestLock(a.id, key, name, false, false, false);
+    for (const char* name : {"m", "z", "a"}) hub.requestLock(b.id, key, name, false, false, false);
+    hub.requestLock(b.id, key + "0", "elsewhere", false, false, false);
+    const auto names = [](const std::vector<LockInfo>& locks) {
+        std::string out;
+        for (const LockInfo& lock : locks) out += lock.name;
+        return out;
+    };
+    const LockSnapshot snapshot = hub.queryLocks(key);
+    EXPECT_EQ(names(snapshot.held), "zam");
+    EXPECT_EQ(names(snapshot.pending), "mza");
+}
+
+TEST_F(Hub, ClientsThatGoTogetherGetNothingFromEachOther) {
+    FakeClient page{hub}, worker{hub}, other{hub};
+    hub.requestLock(page.id, key, "res", false, false, false);
+    hub.requestLock(worker.id, key, "res", false, false, false);
+    const uint64_t waiting = hub.requestLock(other.id, key, "res", false, false, false);
+    hub.removeClients({page.id, worker.id});
+    EXPECT_TRUE(worker.log.empty());
+    EXPECT_EQ(other.joined(), "granted " + std::to_string(waiting));
+}
+
+TEST_F(Hub, AClientMayGoInsideAnAnswer) {
+    FakeClient holder{hub}, second{hub};
+    auto first = std::make_unique<FakeClient>(hub);
+    auto third = std::make_unique<FakeClient>(hub);
+    const uint64_t held = hub.requestLock(holder.id, key, "res", false, false, false);
+    hub.requestLock(first->id, key, "res", true, false, false);
+    const uint64_t shared = hub.requestLock(second.id, key, "res", true, false, false);
+    hub.requestLock(third->id, key, "res", true, false, false);
+    // All three are granted at once; the first answer ends the third, the second one the first
+    first->onAnswer = [&] { third.reset(); };
+    second.onAnswer = [&] { first.reset(); };
+    hub.releaseLock(holder.id, held);
+    EXPECT_EQ(second.joined(), "granted " + std::to_string(shared));
+    EXPECT_EQ(hub.queryLocks(key).held.size(), 1u);
 }
 
 TEST(SecureContext, SchemesAndLoopbackHosts) {
@@ -366,20 +426,25 @@ TEST(StreamCodecTest, InvalidTruncatedAndTrailingInputFail) {
 // From script
 // ---------------------------------------------------------------------------
 
+/// The browser of the test that runs
+std::unique_ptr<ZepraBrowser::Broker::TestBrowser> g_browser;
+
 struct Page {
     std::unique_ptr<DOMDocument> doc;
     std::unique_ptr<ScriptContext> script;
     std::vector<std::string> console;
     std::map<std::string, std::string> files;   // path -> worker script body
-    bool active = false;                        // transient user activation
+    ZepraBrowser::Broker::FrameToken token;
+    bool active = false;                        // transient user activation, as the page is told
 
-    explicit Page(const std::string& url = "https://example.test/app/index.html") {
+    explicit Page(const std::string& url = "https://example.test/app/index.html", bool withServices = true) {
         HTMLParser parser;
         doc = parser.parse("<html><head></head><body></body></html>");
         script = std::make_unique<ScriptContext>();
         script->setConsoleHandler([this](const std::string& level, const std::string& message) {
             console.push_back(level + ": " + message);
         });
+        if (withServices) token = g_browser->commit(*script, url);
         script->initialize(doc.get());
         script->setPageUrl(url);
         script->setActivationQuery([this](bool) { return active; });
@@ -392,6 +457,12 @@ struct Page {
             else result.error = "HTTP 404";
             done(std::move(result));
         });
+    }
+
+    /// The user clicks in the page
+    void activate() {
+        active = true;
+        g_browser->acted[token.value()] = true;
     }
 
     std::string eval(const std::string& code) {
@@ -425,10 +496,23 @@ void pumpFor(const std::vector<Page*>& pages, int ms) {
     }
 }
 
+/// Another document without a page: what its process may send is up to the test
+struct Peer : PlatformClient {
+    std::unique_ptr<PlatformHost> host;
+
+    explicit Peer(const std::string& url) {
+        const auto token = g_browser->frames.commit(ZepraBrowser::Broker::FrameRecord::forDocument(1, 1, url, false, url));
+        host = g_browser->platform.hostFor(token, *this, false);
+    }
+    void channelMessage(uint64_t, const ClonedMessage&, const std::string&) override {}
+    void lockAnswer(uint64_t, LockAnswer) override {}
+    void onlineChanged(bool) override {}
+};
+
 class PlatformApis : public ::testing::Test {
 protected:
-    void SetUp() override { PlatformHub::instance().resetForTesting(); }
-    void TearDown() override { PlatformHub::instance().resetForTesting(); }
+    void SetUp() override { g_browser = std::make_unique<ZepraBrowser::Broker::TestBrowser>(); }
+    void TearDown() override { g_browser.reset(); }
 };
 
 // Settles `expression` (a promise) into the global `name`: "ok:<value>" or "<error name>"
@@ -567,10 +651,8 @@ TEST_F(PlatformApis, BroadcastChannelMessagesThatWaitAreBounded) {
     Page page;
     page.eval("var got = []; var ch = new BroadcastChannel('n'); ch.onmessage = function (e) { got.push(e.data); };"
               "ch.onmessageerror = function (e) { got.push(e.type); };");
-    FakeClient other;
-    PlatformHub& hub = PlatformHub::instance();
-    const std::string origin = "https://example.test";
-    const uint64_t channel = hub.openChannel(other.id, origin, "n");
+    Peer other("https://example.test/other.html");
+    const uint64_t channel = other.host->openChannel("n");
     // One text many times over, which is counted each time it waits
     const auto text = [](uint32_t size) {
         std::string bytes("ZCLN\x01\x01\0\0\0\x04", 10);
@@ -579,11 +661,11 @@ TEST_F(PlatformApis, BroadcastChannelMessagesThatWaitAreBounded) {
     };
     const auto quarter = text((128u << 20) - 14), one = text(1);
     page.eval("ch.onmessage = function (e) { got.push(e.data.length); };");
-    for (int i = 0; i < 4; ++i) hub.postToChannel(other.id, channel, quarter, origin);   // 512 MiB
-    hub.postToChannel(other.id, channel, one, origin);
+    for (int i = 0; i < 4; ++i) other.host->postToChannel(channel, quarter);   // 512 MiB
+    other.host->postToChannel(channel, one);
     ASSERT_TRUE(pumpUntil({&page}, page, "got.length === 5"));
     EXPECT_EQ(page.eval("got.join()"), "134217714,134217714,134217714,134217714,messageerror");
-    hub.postToChannel(other.id, channel, one, origin);
+    other.host->postToChannel(channel, one);
     ASSERT_TRUE(pumpUntil({&page}, page, "got.length === 6"));
     EXPECT_EQ(page.eval("got.pop()"), "1");
 }
@@ -594,14 +676,12 @@ TEST_F(PlatformApis, BroadcastChannelMessageThatCannotBeReadIsAMessageError) {
               "ch.onmessage = function (e) { got.push('message ' + e.data); };"
               "ch.onmessageerror = function (e) { got.push(e.type + ' ' + e.data + ' ' + e.origin); };");
     // Another process of the origin, taken over
-    FakeClient other;
-    PlatformHub& hub = PlatformHub::instance();
-    const std::string origin = "https://example.test";
-    const uint64_t channel = hub.openChannel(other.id, origin, "n");
-    ASSERT_TRUE(hub.postToChannel(other.id, channel, std::make_shared<const std::string>("no message"), origin));
-    ASSERT_TRUE(hub.postToChannel(other.id, channel, nullptr, origin));
+    Peer other("https://example.test/other.html");
+    const uint64_t channel = other.host->openChannel("n");
+    other.host->postToChannel(channel, std::make_shared<const std::string>("no message"));
+    other.host->postToChannel(channel, nullptr);
     const std::string yes("ZCLN\x01\x01\0\0\0\x02\x01", 11);   // true
-    ASSERT_TRUE(hub.postToChannel(other.id, channel, std::make_shared<const std::string>(yes), origin));
+    other.host->postToChannel(channel, std::make_shared<const std::string>(yes));
     ASSERT_TRUE(pumpUntil({&page}, page, "got.length === 3"));
     EXPECT_EQ(page.eval("got.join('; ')"),
               "messageerror null https://example.test; messageerror null https://example.test; message true");
@@ -888,8 +968,8 @@ TEST_F(PlatformApis, CompressionStreamRejectsWhatTheStandardRejects) {
 
 TEST_F(PlatformApis, ClipboardNeedsUserActivationAndWritesTheSystemClipboard) {
     std::string system = "the user's own copy";
-    PlatformHub::instance().setClipboardAccess({[&](const std::string& text) { system = text; return true; },
-                                                [&](std::string& text) { text = system; return true; }, nullptr});
+    g_browser->platform.setClipboardAccess({[&](const std::string& text) { system = text; return true; },
+                                            [&](std::string& text) { text = system; return true; }, nullptr});
     Page page;
     EXPECT_EQ(page.eval("[navigator.clipboard instanceof Clipboard, navigator.clipboard instanceof EventTarget, "
                         "typeof ClipboardItem, ClipboardItem.supports('text/plain'), ClipboardItem.supports('image/png')].join()"),
@@ -902,7 +982,7 @@ TEST_F(PlatformApis, ClipboardNeedsUserActivationAndWritesTheSystemClipboard) {
     EXPECT_EQ(page.eval("r0"), "NotAllowedError");
     EXPECT_EQ(system, "the user's own copy");
 
-    page.active = true;
+    page.activate();
     // What the page did not write is not its to read
     page.eval(settle("r1", "navigator.clipboard.readText()"));
     ASSERT_TRUE(pumpUntil({&page}, page, "r1 !== undefined"));
@@ -935,7 +1015,7 @@ TEST_F(PlatformApis, ClipboardNeedsUserActivationAndWritesTheSystemClipboard) {
 
     // Another origin cannot read what this one wrote
     Page other("https://other.test/index.html");
-    other.active = true;
+    other.activate();
     other.eval(settle("r", "navigator.clipboard.readText()"));
     ASSERT_TRUE(pumpUntil({&other}, other, "r !== undefined"));
     EXPECT_EQ(other.eval("r"), "NotAllowedError");
@@ -943,17 +1023,18 @@ TEST_F(PlatformApis, ClipboardNeedsUserActivationAndWritesTheSystemClipboard) {
 
 TEST_F(PlatformApis, ClipboardNativesRefuseWithoutActivation) {
     std::string system = "secret";
-    PlatformHub::instance().setClipboardAccess({[&](const std::string& text) { system = text; return true; },
-                                                [&](std::string& text) { text = system; return true; },
-                                                [](const std::string&) { return true; }});
+    g_browser->platform.setClipboardAccess({[&](const std::string& text) { system = text; return true; },
+                                            [&](std::string& text) { text = system; return true; },
+                                            [](const std::string&) { return true; }});
     Page page;
-    // A page cannot reach the natives, and they check for themselves
+    // A page cannot reach the natives, and the browser decides, whatever the page believes
+    page.active = true;
     EXPECT_EQ(page.eval("typeof __zepraPlatform"), "undefined");
     EXPECT_EQ(page.script->evaluate("__zepraPlatform.clipboardRead() + ':' + __zepraPlatform.clipboardWrite('x')", "<zepra-test>").value,
               "1:1");
     EXPECT_EQ(system, "secret");
     Page insecure("http://example.test/index.html");
-    insecure.active = true;
+    insecure.activate();
     EXPECT_EQ(insecure.eval("typeof __zepraPlatform"), "undefined");
     EXPECT_EQ(insecure.script->evaluate("__zepraPlatform.clipboardRead() + ':' + __zepraPlatform.clipboardWrite('x')", "<zepra-test>").value,
               "1:1");
@@ -970,15 +1051,12 @@ TEST_F(PlatformApis, StorageEstimateAndPersistence) {
               "number,true,5242880,true,true");
     EXPECT_EQ(page.eval("persisted + ',' + persist"), "ok:false,ok:false");
 
-    PlatformHub::instance().setStorageEstimator([](const std::string& origin) {
-        StorageEstimate e;
-        e.usage = origin == "https://example.test" ? 1234 : 1;
-        e.quota = 99999;
-        return e;
-    });
+    g_browser->storage.hostOf(page.token)->set(StorageKind::Local, "key", "value");
+    Page other("https://other.test/index.html");
+    g_browser->storage.hostOf(other.token)->set(StorageKind::Local, "key", "another value");
     page.eval("est = undefined; navigator.storage.estimate().then(function (e) { est = e; });");
     ASSERT_TRUE(pumpUntil({&page}, page, "est !== undefined"));
-    EXPECT_EQ(page.eval("est.usage + ':' + est.quota"), "1234:99999");
+    EXPECT_EQ(page.eval("est.usage + ':' + est.quota"), "8:5242880");
 }
 
 TEST_F(PlatformApis, PermissionsQueryAnswersWhatTheBrowserWouldDo) {
@@ -1007,12 +1085,79 @@ TEST_F(PlatformApis, OnLineFollowsTheBrowserAndFiresEvents) {
     page.eval("var events = []; window.addEventListener('offline', function (e) { events.push(e.type + ':' + navigator.onLine); });"
               "window.ononline = function (e) { events.push(e.type + ':' + navigator.onLine); };");
     EXPECT_EQ(page.eval("String(navigator.onLine)"), "true");
-    PlatformHub::instance().setOnline(false);
+    g_browser->platform.setOnline(false);
     EXPECT_EQ(page.eval("String(navigator.onLine) + events.length"), "false0");
     ASSERT_TRUE(pumpUntil({&page}, page, "events.length === 1"));
-    PlatformHub::instance().setOnline(true);
+    g_browser->platform.setOnline(true);
     ASSERT_TRUE(pumpUntil({&page}, page, "events.length === 2"));
     EXPECT_EQ(page.eval("events.join()"), "offline:false,online:true");
+}
+
+TEST_F(PlatformApis, APageThatOnlyListensIsToldThatTheBrowserIsOffline) {
+    // (starting a worker reads navigator.onLine, so one page has none)
+    Page quiet, page;
+    quiet.eval("var events = []; window.addEventListener('offline', function (e) { events.push(e.type); });");
+    page.files["/app/w.js"] = "self.addEventListener('offline', function (e) { postMessage(e.type); }); postMessage('ready');";
+    page.eval("var events = [], fromWorker = []; window.addEventListener('offline', function (e) { events.push(e.type); });"
+              "var w = new Worker('w.js'); w.onmessage = function (e) { fromWorker.push(e.data); };");
+    ASSERT_TRUE(pumpUntil({&page}, page, "fromWorker.length === 1"));
+    g_browser->platform.setOnline(false);
+    ASSERT_TRUE(pumpUntil({&page}, page, "events.length === 1 && fromWorker.length === 2"));
+    ASSERT_TRUE(pumpUntil({&quiet}, quiet, "events.length === 1"));
+    // One that comes later reads the state, and gets no event for what was before it
+    Page late;
+    late.eval("var events = []; window.addEventListener('offline', function (e) { events.push(e.type); });"
+              "window.addEventListener('online', function (e) { events.push(e.type); });");
+    EXPECT_EQ(late.eval("String(navigator.onLine)"), "false");
+    pumpFor({&late}, 20);
+    g_browser->platform.setOnline(true);
+    ASSERT_TRUE(pumpUntil({&late}, late, "events.length === 1"));
+    EXPECT_EQ(late.eval("events.join()"), "online");
+}
+
+// Services that come after the page has its address: the first use finds them
+TEST_F(PlatformApis, ServicesMayComeAfterTheAddress) {
+    const std::string url = "https://example.test/app/index.html";
+    Page page(url, false), other;
+    g_browser->commit(*page.script, url);
+    other.eval("var got = []; var ch = new BroadcastChannel('n'); ch.onmessage = function (e) { got.push(e.data); };");
+    page.eval("new BroadcastChannel('n').postMessage('here'); var held; navigator.locks.request('res', function () { held = true; });");
+    ASSERT_TRUE(pumpUntil({&page, &other}, other, "got.length === 1"));
+    ASSERT_TRUE(pumpUntil({&page}, page, "held === true"));
+}
+
+TEST_F(PlatformApis, APageWithoutServicesKeepsToItself) {
+    Page page("https://example.test/app/index.html", false), other;
+    other.eval("var got = []; var ch = new BroadcastChannel('n'); ch.onmessage = function (e) { got.push(e.data); };");
+    page.eval("var got = []; var one = new BroadcastChannel('n'), two = new BroadcastChannel('n');"
+              "one.onmessage = two.onmessage = function (e) { got.push(e.data); }; one.postMessage('x'); two.close(); one.postMessage('y');"
+              "var thrown = ''; try { one.postMessage(function () {}); } catch (e) { thrown = e.name; }");
+    page.eval(settle("lock", "navigator.locks.request('res', function () {})"));
+    page.eval(settle("query", "navigator.locks.query()"));
+    page.eval(settle("copy", "navigator.clipboard.writeText('x')"));
+    page.eval(settle("estimate", "navigator.storage.estimate().then(function (e) { return e.usage + '/' + e.quota; })"));
+    ASSERT_TRUE(pumpUntil({&page, &other}, page, "[lock, query, copy, estimate].indexOf(undefined) < 0"));
+    EXPECT_EQ(page.eval("[thrown, lock, query, copy, estimate, navigator.onLine, got.length].join()"),
+              "DataCloneError,SecurityError,SecurityError,NotAllowedError,ok:0/5242880,true,0");
+    EXPECT_EQ(other.eval("got.length"), "0");
+}
+
+// The browser closes what a document had when it shows another one, whether
+// its page is still there or not
+TEST_F(PlatformApis, ADocumentThatIsGoneSharesNothing) {
+    Page page, other;
+    page.eval("var ch = new BroadcastChannel('n'), held = false; navigator.locks.request('res', function () { held = true; return new Promise(function () {}); });");
+    ASSERT_TRUE(pumpUntil({&page}, page, "held"));
+    other.eval("var got = [], mine = false; var ch = new BroadcastChannel('n'); ch.onmessage = function (e) { got.push(e.data); };"
+               "navigator.locks.request('res', function () { mine = true; });");
+    g_browser->frames.revoke(page.token);
+    ASSERT_TRUE(pumpUntil({&page, &other}, other, "mine"));
+    page.eval("ch.postMessage('from the past'); new BroadcastChannel('n').postMessage('again');");
+    page.eval(settle("lock", "navigator.locks.request('res', function () {})"));
+    ASSERT_TRUE(pumpUntil({&page, &other}, page, "lock !== undefined"));
+    EXPECT_EQ(page.eval("lock"), "SecurityError");
+    pumpFor({&page, &other}, 20);
+    EXPECT_EQ(other.eval("got.length"), "0");
 }
 
 TEST_F(PlatformApis, StructuredCloneCopiesBinaryDataAndTransfersBuffers) {

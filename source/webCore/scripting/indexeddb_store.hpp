@@ -13,11 +13,12 @@
  * run together, whichever pages they belong to), undoes an aborted
  * transaction and keeps the databases on disk.
  *
- * The origins of the process are shared by every page (idbOriginFor), like
- * localStorage areas. With a directory set (setIndexedDbDirectory) an origin
- * is read from its file on first use and written back by flushIndexedDb()
- * after a transaction that changed it committed. Without one (unit tests)
- * it stays in memory.
+ * IdbOrigins holds the origins that pages share. With a directory an origin
+ * is read from its file on first use and written back by flush() after a
+ * transaction that changed it committed. Without one it stays in memory.
+ *
+ * What a page asks for goes through runIdbCall() (indexeddb_calls.hpp), which
+ * checks it; the calls here trust their numbers and sizes.
  *
  * Used from the main thread only.
  */
@@ -34,6 +35,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -73,6 +75,7 @@ struct IdbFound {
 /// A versionchange event waiting for a connection (newVersion < 0: the database is being deleted)
 struct IdbNotice {
     uint64_t connection = 0;
+    bool closed = false;    ///< instead: the browser closed the connection (clearAll)
     double oldVersion = 0;
     double newVersion = 0;
 };
@@ -88,6 +91,27 @@ struct IdbIndexInfo {
     bool multiEntry = false;
 };
 
+/// A part of what getAll() finds
+struct IdbPage {
+    std::vector<std::string> items;
+    bool more = false;          ///< there are records after these
+    std::string lastKey;        ///< of the last item: the index key, or the store key
+    std::string lastPrimary;    ///< its store key
+};
+
+/// What an origin and each of its clients may hold
+struct IdbLimits {
+    size_t bytes = 512u * 1024u * 1024u;        ///< of keys and values
+    size_t indexBytes = 512u * 1024u * 1024u;   ///< of what the indexes hold, with the names and key paths of everything
+    size_t undoBytes = 512u * 1024u * 1024u;    ///< of what unfinished transactions replaced
+    size_t connections = 4096;                  ///< per client, like the next three
+    size_t tickets = 4096;
+    size_t transactions = 65536;
+    size_t scopeBytes = 64u * 1024u * 1024u;    ///< of the store names its transactions list
+    size_t stores = 1024;                       ///< per database
+    size_t indexes = 256;                       ///< per store
+};
+
 /**
  * @brief The databases of one origin.
  *
@@ -98,10 +122,9 @@ struct IdbIndexInfo {
  */
 class IdbOrigin {
 public:
-    /// Bytes of keys and values an origin may hold
-    static constexpr size_t kDefaultQuota = 512u * 1024u * 1024u;
-
-    /// `path`: the origin's file, read now when it exists; empty keeps it in memory
+    /// `path`: the origin's file, read now when it exists; empty keeps it in
+    /// memory. A file that does not parse is renamed to "<path>.bad"; one that
+    /// cannot be read stays as it is, and nothing is saved.
     explicit IdbOrigin(std::string path = {});
     ~IdbOrigin();
     IdbOrigin(const IdbOrigin&) = delete;
@@ -109,7 +132,8 @@ public:
 
     // ---- clients ----
     /// `wake` is called (on the main thread, from inside another client's
-    /// call) when something this client may wait for changed
+    /// call) when something this client may wait for changed. It may remove
+    /// clients, but calls nothing else here.
     uint64_t addClient(std::function<void()> wake);
     void removeClient(uint64_t client);
 
@@ -118,24 +142,36 @@ public:
     std::vector<std::pair<std::string, double>> databases() const;
     /// 0 when there is no such database
     double version(const std::string& name) const;
-    /// A place in the queue of open and delete requests of `name`
+    /// A place in the queue of open and delete requests of `name` (0: too many)
     uint64_t enqueue(uint64_t client, const std::string& name);
     bool isFront(uint64_t ticket) const;
+    bool ownsTicket(uint64_t client, uint64_t ticket) const;
+    /// Whether it is this client's turn to open or delete `name`
+    bool holdsFront(uint64_t client, const std::string& name) const;
     void dequeue(uint64_t client, uint64_t ticket);
-    /// A connection to `name`, which is made (version 0, no stores) when missing
+    /// A connection to `name`, which is made (version 0, no stores) when missing (0: too many)
     uint64_t connect(uint64_t client, const std::string& name);
     /// Open connections to `name` other than `connection`
     size_t otherConnections(const std::string& name, uint64_t connection) const;
-    /// Queues a versionchange event for every other connection that is not closing
+    /// Queues a versionchange event for every other connection that is not
+    /// closing, in place of one that still waits there
     size_t notify(uint64_t client, const std::string& name, uint64_t connection, double oldVersion, double newVersion);
     std::vector<IdbNotice> takeNotices(uint64_t client);
-    /// Versionchange events of `name` not taken yet
+    /// The events of what takeNotices() gave have run
+    void noticesDone(uint64_t client);
+    /// Versionchange events of `name` that have not run yet, taken or not
     size_t pendingNotices(const std::string& name) const;
     bool ownsConnection(uint64_t client, uint64_t connection) const;
+    /// The database of a connection, "" for an unknown one
+    std::string databaseOf(uint64_t connection) const;
     void setClosing(uint64_t client, uint64_t connection);
     void close(uint64_t client, uint64_t connection);
     /// False while a connection to it is open
     bool deleteDatabase(uint64_t client, const std::string& name);
+    /// Deletes every database, in memory and on disk: the user clears the
+    /// site's data. Connections close and their clients get a notice of it,
+    /// transactions end undone, places in the open queues stay.
+    void clearAll();
 
     // ---- schema, as a connection sees it ----
     std::optional<std::vector<std::string>> storeNames(uint64_t connection) const;
@@ -144,16 +180,21 @@ public:
     std::optional<IdbIndexInfo> indexInfo(uint64_t connection, const std::string& store, const std::string& index) const;
 
     // ---- transactions ----
+    /// 0: not the client's connection, or too many
     uint64_t begin(uint64_t client, uint64_t connection, IdbMode mode, const std::vector<std::string>& scope);
     /// Whether the transaction may run: no transaction made before it that
     /// is still live shares a store with it, unless both only read. Once
     /// true it stays true.
     bool canStart(uint64_t client, uint64_t transaction);
-    void commit(uint64_t client, uint64_t transaction);
+    bool isStarted(uint64_t client, uint64_t transaction) const;
+    /// Whether a transaction of the database is live
+    bool hasTransactions(const std::string& name) const;
+    /// False: there is no such transaction (any more)
+    bool commit(uint64_t client, uint64_t transaction);
     /// Undoes everything the transaction did
     void abort(uint64_t client, uint64_t transaction);
 
-    // ---- a versionchange transaction changes the schema ----
+    // ---- a versionchange transaction changes the schema (false also at a limit) ----
     bool setVersion(uint64_t client, uint64_t transaction, double version);
     bool createStore(uint64_t client, uint64_t transaction, const std::string& name, const std::string& keyPath, bool autoIncrement);
     bool deleteStore(uint64_t client, uint64_t transaction, const std::string& name);
@@ -184,6 +225,11 @@ public:
     /// Values, or with `keys` the store keys, of the records in `range` in order; `count` 0 is no limit
     std::optional<std::vector<std::string>> getAll(uint64_t client, uint64_t transaction, const std::string& store,
                                                    const std::string& index, const IdbRange& range, size_t count, bool keys) const;
+    /// The same from past `positionKey`/`positionPrimary` (empty: from the
+    /// start) on, until the items take `budget` bytes. At least one is given.
+    std::optional<IdbPage> getSome(uint64_t client, uint64_t transaction, const std::string& store, const std::string& index,
+                                   const IdbRange& range, const std::string& positionKey, const std::string& positionPrimary,
+                                   size_t count, bool keys, size_t budget) const;
     size_t count(uint64_t client, uint64_t transaction, const std::string& store, const std::string& index, const IdbRange& range) const;
     bool remove(uint64_t client, uint64_t transaction, const std::string& store, const IdbRange& range);
     bool clear(uint64_t client, uint64_t transaction, const std::string& store);
@@ -192,8 +238,16 @@ public:
     void setGenerator(uint64_t client, uint64_t transaction, const std::string& store, double next);
 
     // ---- keeping ----
+    /// Bytes of keys and values
     size_t usedBytes() const { return bytes_; }
-    void setQuota(size_t quota) { quota_ = quota; }
+    /// Of what the indexes hold, with the names and key paths of everything
+    size_t indexBytes() const { return indexBytes_; }
+    /// Of what unfinished transactions can put back
+    size_t undoBytes() const { return undoBytes_; }
+    void setQuota(size_t quota) { limits_.bytes = quota; }
+    void setLimits(const IdbLimits& limits) { limits_ = limits; }
+    /// Nobody uses it and there is nothing in it
+    bool isEmpty() const { return databases_.empty() && clients_.empty(); }
     bool dirty() const { return dirty_; }
     bool hasClients() const { return !clients_.empty(); }
     /// Whether a live transaction has changed something: the databases then
@@ -203,7 +257,9 @@ public:
     void abortUncommitted();
     /// Writes the origin's file (temporary file, then rename); false when it could not
     bool save();
-    std::chrono::steady_clock::time_point lastSave() const { return lastSave_; }
+    /// Whether changes may be written now: not soon after the last time, later
+    /// the longer that took, and later still when it failed. `force`: at once.
+    bool saveDue(bool force) const;
 
     /// The databases as bytes and back (false: not this format, nothing changed)
     std::string serialize() const;
@@ -229,6 +285,7 @@ private:
         std::map<std::string, Index> indexes;  // by name
 
         Index* indexById(uint64_t id);
+        void rebuildIndexes();
     };
     struct Data {
         double version = 0;
@@ -243,14 +300,10 @@ private:
         std::string database;
         bool closing = false;
     };
+    // What a readwrite transaction found in a store, for all it changed there
     struct Undo {
-        enum class Kind { Record, Generator, Clear } kind = Kind::Record;
-        std::string store;
-        std::string key;
-        bool had = false;
-        Record old;
-        double generator = 0;
-        std::map<std::string, Record> records;
+        std::map<std::string, std::optional<Record>> records;  // null: there was no such record
+        std::optional<double> generator;
     };
     struct Transaction {
         uint64_t client = 0;
@@ -260,7 +313,9 @@ private:
         std::set<std::string> scope;
         bool started = false;
         bool changed = false;
-        std::vector<Undo> undo;          // what a readwrite transaction did, oldest first
+        size_t scopeBytes = 0;
+        std::map<std::string, Undo> undo;  // by store
+        size_t undoBytes = 0;
         std::unique_ptr<Data> snapshot;  // the database as a versionchange transaction found it
     };
     struct Ticket {
@@ -271,6 +326,14 @@ private:
         uint64_t client = 0;
         std::string database;
         IdbNotice notice;
+        bool taken = false;
+    };
+    struct Client {
+        std::function<void()> wake;
+        size_t connections = 0;
+        size_t tickets = 0;
+        size_t transactions = 0;
+        size_t scopeBytes = 0;
     };
 
     Transaction* live(uint64_t client, uint64_t transaction);
@@ -280,12 +343,24 @@ private:
     const Store* storeOf(const Transaction& tx, const std::string& name) const;
     const Store* storeOfConnection(uint64_t connection, const std::string& name) const;
     void insertRecord(Store& store, const std::string& key, Record record);
-    void removeRecord(Store& store, const std::string& key);
-    void rebuildIndexes(Store& store);
+    /// The record as it was (key must be there)
+    Record takeRecord(Store& store, const std::string& key);
+    void removeRecord(Transaction& tx, const std::string& storeName, Store& store, const std::string& key);
     void rollBack(Transaction& tx);
-    void finish(uint64_t client, uint64_t transaction, bool commits);
+    // (these three wake nobody)
+    bool finish(uint64_t client, uint64_t transaction, bool commits);
+    void drop(uint64_t client, uint64_t connection);
+    void leave(uint64_t client, uint64_t ticket);
+    bool roomForNames(size_t bytes) const;
     void dropIfUnused(const std::string& name);
     void recount();
+    /// What is counted for a database: its records, and its names, schema and index entries
+    struct Bytes {
+        size_t values = 0, inIndexes = 0;
+    };
+    static Bytes bytesOf(const std::string& name, const Data& data);
+    /// What a record that is kept for undoing counts, index keys included
+    static size_t undoBytesOf(const std::string& key, const Record& record);
     void wakeOthers(uint64_t client);
     void wake(uint64_t client);
 
@@ -295,27 +370,59 @@ private:
     std::map<uint64_t, Transaction> transactions_;  // by id, which is the order they were made in
     std::map<uint64_t, Ticket> tickets_;
     std::vector<Notice> notices_;
-    std::map<uint64_t, std::function<void()>> clients_;
+    std::map<uint64_t, Client> clients_;
     uint64_t nextId_ = 1;
     size_t bytes_ = 0;
-    size_t quota_ = kDefaultQuota;
+    size_t indexBytes_ = 0;
+    size_t undoBytes_ = 0;
+    IdbLimits limits_;
     bool dirty_ = false;
-    std::chrono::steady_clock::time_point lastSave_{};
+    bool keepsFile_ = false;   // the file is there and cannot be read: it is not replaced
+    int failedSaves_ = 0;
+    std::chrono::steady_clock::time_point nextSave_{};
 };
 
-/// Where indexedDB is kept ("" keeps it in memory only, the default)
-void setIndexedDbDirectory(const std::string& directory);
-/// The process-wide databases of `origin` (storageOriginOf() of a page; read
-/// from disk on first use). An empty origin gets databases of its own that
-/// nobody else sees and that are never written.
-std::shared_ptr<IdbOrigin> idbOriginFor(const std::string& origin);
-/// Writes the changed origins to disk. Unless `force`, an origin is written
-/// at most once a second however often it changes, and not while one of its
-/// transactions is part-way through its changes. On exit pass true: such
-/// transactions are undone first, so the file holds committed data only. An
-/// origin no page uses any more leaves memory once it is written.
-void flushIndexedDb(bool force = false);
-/// Forgets every origin in memory (tests); does not touch the disk
-void resetIndexedDbForTesting();
+/// The origins that pages share, by storage key. With a directory each is a
+/// file there, read when the origin is first used.
+/// How long an origin is not written again after a save that took `took`:
+/// every page waits meanwhile, so it takes a tenth of the time at most
+std::chrono::steady_clock::duration idbPauseAfterSave(std::chrono::steady_clock::duration took);
+
+class IdbOrigins {
+public:
+    IdbOrigins() = default;
+    IdbOrigins(const IdbOrigins&) = delete;
+    IdbOrigins& operator=(const IdbOrigins&) = delete;
+
+    /// Where they are kept ("" in memory only, the default). What is in memory
+    /// is written to the old directory first and then forgotten.
+    void setDirectory(const std::string& directory);
+    /// The databases of `key`. An empty key gets databases of its own that
+    /// nobody else sees and that are never written.
+    std::shared_ptr<IdbOrigin> origin(const std::string& key);
+    /// Writes the changed origins, each when IdbOrigin::saveDue() says so and
+    /// not while one of its transactions is part-way through its changes.
+    /// `force` (on exit): all now, and such transactions are undone first, so
+    /// that the files hold committed data only. An origin no page uses any
+    /// more leaves memory once it is written.
+    void flush(bool force = false);
+    /// Bytes of keys and values, read from disk when need be
+    size_t usage(const std::string& key);
+    /// Whether it has databases, also without a record
+    bool hasDatabases(const std::string& key);
+    /// IdbOrigin::clearAll(), also for one that is not in memory
+    void clear(const std::string& key);
+    /// How many are in memory
+    size_t loaded() const { return origins_.size(); }
+
+private:
+    /// The databases of `key` when it has some in memory or on disk, else null
+    std::shared_ptr<IdbOrigin> existing(const std::string& key);
+    /// The file of a key, "" without a directory
+    std::string pathOf(const std::string& key) const;
+
+    std::string directory_;
+    std::unordered_map<std::string, std::shared_ptr<IdbOrigin>> origins_;
+};
 
 } // namespace Zepra::WebCore

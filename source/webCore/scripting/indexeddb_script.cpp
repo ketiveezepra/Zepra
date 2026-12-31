@@ -24,6 +24,8 @@
  *    order, across the pages of the origin. A version change sends
  *    versionchange to the other connections, blocked to the request while
  *    one stays open, and then runs the upgrade transaction.
+ *  - a connection the browser closed (the user cleared the site's data):
+ *    its transactions abort and the database gets a close event
  *
  * Not done: Blob and File values (a DataCloneError), getAllRecords().
  */
@@ -50,6 +52,8 @@ R"JS((function (global) {
 
   // ---- small helpers ----
   var domError = function (name, message) { return new DOMError(message, name); };
+  // The backend refused a name that is too long, or one thing too many
+  var overLimit = function (where) { return domError('QuotaExceededError', where + 'A limit for this origin was reached.'); };
   var failed = function (iface, member, why) { return "Failed to execute '" + member + "' on '" + iface + "': " + why; };
   // Straight to the browser: the page may replace reportError, and the error
   // may be one it is not to read (VM::wasThrownMuted)
@@ -772,9 +776,13 @@ R"JS(    for (i = parents.length - 1; i >= 0 && !stopped; i--) invoke(parents[i]
     for (var i = 0; i < again.length; i++) schedule(again[i]);
   };
   var commitNow = function (ts) {
-    ts.state = 'finished';
     if (ts.mode === 'versionchange') ts.lastNames = B.storeNames(ts.dbs.conn) || [];
-    B.txCommit(ts.id);
+    if (!B.txCommit(ts.id)) {
+      // The browser closed the connection, and nothing was kept
+      abortTransaction(ts, domError('AbortError', 'The connection was closed.'));
+      return;
+    }
+    ts.state = 'finished';
     transactionEnded(ts);
     if (ts.dbs.upgrade === ts) ts.dbs.upgrade = null;
     dispatch(ts.obj, makeEvent('complete', false, false), [ts.dbs.obj]);
@@ -868,13 +876,38 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
     return ts;
   };
 
-  // Versionchange events another page (or this one) asked for
+  // The browser closed the connection (the user cleared the site's data):
+  // what was going on over it fails
+  var connectionLost = function (dbs) {
+    var wasOpen = !dbs.closePending, live = dbs.live.slice(), i;
+    dbs.closePending = true;
+    for (i = 0; i < live.length; i++) abortTransaction(live[i], domError('AbortError', 'The connection was closed.'));
+    finishClose(dbs);
+    var opening = jobs.slice();
+    for (i = 0; i < opening.length; i++) {
+      if (opening[i].dbs !== dbs || opening[i].phase >= 4) continue;
+      opening[i].phase = 4;
+      endJob(opening[i]);
+      failRequest(opening[i].req, domError('AbortError', 'The connection was closed.'));
+    }
+    if (wasOpen) dispatch(dbs.obj, makeEvent('close', false, false), []);
+  };
+  // What happened to this page's connections: versionchange events another
+  // page (or this one) asked for, and connections the browser closed. Who
+  // asked waits until all of them have run.
   var deliverNotices = function () {
     var notices = B.notices();
-    for (var i = 0; notices && i + 2 < notices.length; i += 3) {
-      var dbs = connections[notices[i]];
-      if (!dbs || dbs.closePending) continue;
-      dispatch(dbs.obj, versionEvent('versionchange', notices[i + 1], notices[i + 2] < 0 ? null : notices[i + 2]), []);
+    if (!notices || notices.length === 0) return;
+    try {
+      for (var i = 0; i + 3 < notices.length; i += 4) {
+        var dbs = connections[notices[i]];
+        if (!dbs) continue;
+        if (notices[i + 1]) { connectionLost(dbs); continue; }
+        if (dbs.closePending) continue;
+        dispatch(dbs.obj, versionEvent('versionchange', notices[i + 2], notices[i + 3] < 0 ? null : notices[i + 3]), []);
+      }
+    } finally {
+      B.noticesDone();
     }
   };
   var endJob = function (job) {
@@ -890,13 +923,21 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
     dispatch(req, makeEvent('error', true, true), []);
   };
   var startUpgrade = function (job) {
-    var dbs = job.dbs, rs = job.req.__idb;
-    var ts = newTransaction(dbs, B.txBegin(dbs.conn, 2, []), 'versionchange', [], 'default');
+    var dbs = job.dbs, rs = job.req.__idb, id = B.txBegin(dbs.conn, 2, []);
+    if (!id) {
+      var error = B.storeNames(dbs.conn) ? overLimit('') : domError('AbortError', 'The connection was closed.');
+      dbs.closePending = true;
+      finishClose(dbs);
+      endJob(job);
+      failRequest(job.req, error);
+      return;
+    }
+    var ts = newTransaction(dbs, id, 'versionchange', [], 'default');
     B.txCanStart(ts.id);
     ts.started = true;
     ts.state = 'inactive';
     ts.oldVersion = job.oldVersion;
-    B.setVersion(ts.id, job.version);
+    var versionSet = B.setVersion(ts.id, job.version);
     dbs.version = job.version;
     dbs.upgrade = ts;
     rs.done = true;
@@ -917,6 +958,7 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
       endJob(job);
       dispatch(job.req, makeEvent('success', false, false), []);
     };
+    if (!versionSet) { abortTransaction(ts, overLimit('')); return; }
     ts.state = 'active';
     var threw = dispatch(job.req, versionEvent('upgradeneeded', job.oldVersion, job.version), []);
     if (ts.state === 'finished') return;
@@ -942,7 +984,13 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
           failRequest(job.req, domError('VersionError', 'The requested version (' + job.version + ') is less than the existing version (' + job.oldVersion + ').'));
           return true;
         }
-        var dbs = targetState({ kind: 'db', name: name, conn: B.connect(name), version: job.oldVersion, closePending: false,
+        var opened = B.connect(name);
+        if (!opened) {
+          endJob(job);
+          failRequest(job.req, overLimit(''));
+          return true;
+        }
+        var dbs = targetState({ kind: 'db', name: name, conn: opened, version: job.oldVersion, closePending: false,
                                 closed: false, live: [], upgrade: null });
         make(IDBDatabase.prototype, dbs);
         connections[dbs.conn] = dbs;
@@ -971,11 +1019,12 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
     }
     if (job.phase === 3) {
       job.phase = 4;
+      // Before the next request has its turn: it is to find the database gone
+      if (job.remove) B.deleteDb(name);
       endJob(job);
       rs.done = true;
       rs.error = null;
       if (job.remove) {
-        B.deleteDb(name);
         rs.result = undefined;
         dispatch(job.req, versionEvent('success', job.oldVersion, null), []);
       } else {
@@ -1015,8 +1064,12 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
 
   // ---- IDBFactory ----
   var startJob = function (name, version, remove) {
-    var req = newRequest(IDBOpenDBRequest.prototype, null, null);
-    jobs.push({ req: req, name: name, version: version, remove: remove, ticket: B.enqueue(name), phase: 0, dbs: null, oldVersion: 0 });
+    var req = newRequest(IDBOpenDBRequest.prototype, null, null), ticket = B.enqueue(name);
+    if (!ticket) {
+      postTask(function () { failRequest(req, overLimit('')); });
+      return req;
+    }
+    jobs.push({ req: req, name: name, version: version, remove: remove, ticket: ticket, phase: 0, dbs: null, oldVersion: 0 });
     postWake();
     return req;
   };
@@ -1087,7 +1140,7 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
     if (autoIncrement && (keyPath === '' || isArray(keyPath))) {
       throw domError('InvalidAccessError', where + 'The autoIncrement option was set but the keyPath option was empty or an array.');
     }
-    B.storeCreate(ts.id, name, JSON.stringify(keyPath), autoIncrement);
+    if (!B.storeCreate(ts.id, name, JSON.stringify(keyPath), autoIncrement)) throw overLimit(where);
     return storeHandle(ts, name).obj;
   });
   method(IDBDatabase.prototype, 'deleteObjectStore', function (name) {
@@ -1121,7 +1174,8 @@ R"JS(  var newTransaction = function (dbs, id, mode, scope, durability) {
       scope.push(String(storeNames));
     }
 )JS",
-R"JS(    var existing = B.storeNames(s.conn) || [];
+R"JS(    var existing = B.storeNames(s.conn);
+    if (!existing) throw domError('InvalidStateError', where + 'The database connection is closed.');
     for (i = 0; i < scope.length; i++) {
       if (existing.indexOf(scope[i]) < 0) throw domError('NotFoundError', where + 'One of the specified object stores was not found.');
     }
@@ -1135,7 +1189,9 @@ R"JS(    var existing = B.storeNames(s.conn) || [];
       throw new TypeError(where + "The provided value '" + durability + "' is not a valid enum value of type IDBTransactionDurability.");
     }
     scope.sort();
-    var ts = newTransaction(s, B.txBegin(s.conn, mode === 'readwrite' ? 1 : 0, scope), mode, scope, durability);
+    var id = B.txBegin(s.conn, mode === 'readwrite' ? 1 : 0, scope);
+    if (!id) throw overLimit(where);
+    var ts = newTransaction(s, id, mode, scope, durability);
     schedule(ts);
     return ts.obj;
   });
@@ -1448,7 +1504,7 @@ R"JS(  getter(IDBCursor.prototype, 'source', function () { return cursorState(th
     if ((B.storeNames(ts.dbs.conn) || []).indexOf(value) >= 0) {
       throw domError('ConstraintError', where + 'An object store with the specified name already exists.');
     }
-    B.storeRename(ts.id, ss.name, value);
+    if (!B.storeRename(ts.id, ss.name, value)) throw overLimit(where);
     delete ts.stores[ss.name];
     ss.name = value;
     ts.stores[value] = ss;
@@ -1565,7 +1621,7 @@ R"JS(    if (ts.mode !== 'versionchange') throw domError('InvalidStateError', wh
     if (isArray(path) && multiEntry) {
       throw domError('InvalidAccessError', where + 'The keyPath argument was an array and the multiEntry option is true.');
     }
-    B.indexCreate(ts.id, ss.name, name, JSON.stringify(path), unique, multiEntry);
+    if (!B.indexCreate(ts.id, ss.name, name, JSON.stringify(path), unique, multiEntry)) throw overLimit(where);
     var xs = indexHandle(ss, name);
     // The records the store already holds enter the index in the
     // transaction's turn; a clash with `unique` aborts the transaction
@@ -1578,7 +1634,9 @@ R"JS(    if (ts.mode !== 'versionchange') throw domError('InvalidStateError', wh
         position = found[0];
         var keys = indexKeysOf(deserialize(found[2]), xs);
         for (var i = 0; i < keys.length; i++) {
-          if (B.indexAdd(ts.id, ss.name, xs.name, keys[i], position) !== 0) {
+          var code = B.indexAdd(ts.id, ss.name, xs.name, keys[i], position);
+          if (code === 3) throw overLimit(where);
+          if (code !== 0) {
             throw domError('ConstraintError', "Unable to add key to index '" + xs.name + "': at least one key does not satisfy the uniqueness requirements.");
           }
         }
@@ -1617,7 +1675,7 @@ R"JS(    if (ts.mode !== 'versionchange') throw domError('InvalidStateError', wh
     if ((B.indexNames(ts.dbs.conn, ss.name) || []).indexOf(value) >= 0) {
       throw domError('ConstraintError', where + 'An index with the specified name already exists.');
     }
-    B.indexRename(ts.id, ss.name, xs.name, value);
+    if (!B.indexRename(ts.id, ss.name, xs.name, value)) throw overLimit(where);
     delete ss.indexes[xs.name];
     xs.name = value;
     ss.indexes[value] = xs;

@@ -2,13 +2,14 @@
 // Licensed under KPL-2.0. See LICENSE file for details.
 /**
  * @file indexeddb_bindings.cpp
- * @brief The natives behind indexedDB (__zepraIdbBackend) and the page's
- *        place among the clients of its origin's databases.
+ * @brief The natives behind indexedDB (__zepraIdbBackend): each packs its
+ *        arguments into an IdbCall and unpacks the answer.
  */
 
 #include "scripting/indexeddb_bindings.hpp"
+#include "scripting/dom_bindings.hpp"
+#include "scripting/indexeddb_calls.hpp"
 #include "scripting/indexeddb_script.hpp"
-#include "scripting/indexeddb_store.hpp"
 #include "scripting/main_thread_wake.hpp"
 #include "runtime/execution/vm.hpp"
 #include "runtime/objects/function.hpp"
@@ -18,7 +19,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -113,40 +116,91 @@ double keyNumber(const std::string& text) {
     return value;
 }
 
+/// Whether a call only gives up or lets go of something: the page of a
+/// document that is gone may do that, and it does nothing
+bool onlyLetsGo(IdbOp op) {
+    switch (op) {
+        case IdbOp::Dequeue:
+        case IdbOp::TakeNotices:
+        case IdbOp::NoticesDone:
+        case IdbOp::SetClosing:
+        case IdbOp::Close:
+        case IdbOp::Abort:
+        case IdbOp::StoreNames:   // (db.close() asks for them last)
+            return true;
+        default:
+            return false;
+    }
+}
+
 }  // namespace
 
 class IndexedDbHost : public std::enable_shared_from_this<IndexedDbHost> {
 public:
-    IndexedDbHost(VM* vm, IndexedDbPageHooks hooks)
-        : vm_(vm), hooks_(std::move(hooks)), woken_(std::make_shared<bool>(false)) {}
+    IndexedDbHost(ScriptContext& page, IndexedDbPageHooks hooks)
+        : page_(page), vm_(page.vm()), hooks_(std::move(hooks)), woken_(std::make_shared<bool>(false)) {}
 
-    ~IndexedDbHost() {
-        // Connections close and unfinished transactions are undone; no script runs
-        if (origin_) origin_->removeClient(client_);
-    }
+    ~IndexedDbHost() { letGo(); }
 
     void install();
     void pump();
 
 private:
-    /// The databases of the page's origin; the page becomes a client on first use
-    IdbOrigin& origin() {
-        if (!origin_) {
-            origin_ = idbOriginFor(hooks_.origin ? hooks_.origin() : std::string());
-            // The flag outlives the host inside the store's copy of the callback
-            client_ = origin_->addClient([woken = woken_] {
-                *woken = true;
-                wakeMainThread();
-            });
-        }
-        return *origin_;
+    /// Connections close and unfinished transactions are undone; no script runs
+    void letGo() {
+        if (host_) host_->setWake(nullptr);
+        if (own_) own_->removeClient(ownClient_);
+        host_.reset();
+        own_.reset();
     }
 
+    /// Runs a call on the databases of the page's origin. Throws a
+    /// SecurityError when the document may not have any or is gone.
+    IdbAnswer call(const IdbCall& call) {
+        if (given_ != page_.services().indexedDb) letGo();   // (the page has other services now)
+        if (!host_ && !own_) open();
+        if (own_) return runIdbCall(*own_, ownClient_, call);
+        if (host_->use() != StorageUse::Kept) {
+            if (onlyLetsGo(call.op)) return {};
+            refuse();
+        }
+        return host_->call(call);
+    }
+
+    /// Finds out at first use where the databases are
+    void open() {
+        if (hooks_.origin) hooks_.origin();   // (for what it throws)
+        // The flag outlives the host inside the copies of the callback
+        auto wake = [woken = woken_] {
+            *woken = true;
+            wakeMainThread();
+        };
+        const std::shared_ptr<IdbHost> host = page_.services().indexedDb;
+        given_ = host;
+        const StorageUse use = host ? host->use() : StorageUse::Private;
+        if (use == StorageUse::Denied) refuse();
+        if (use == StorageUse::Kept) {
+            host_ = host;
+            host_->setWake(std::move(wake));
+        } else {
+            own_ = std::make_unique<IdbOrigin>();
+            ownClient_ = own_->addClient(std::move(wake));
+        }
+    }
+
+    [[noreturn]] void refuse() {
+        page_.domBindings()->raise("SecurityError", "Access to indexedDB is denied for this document.");
+    }
+
+    ScriptContext& page_;
     VM* vm_;
     IndexedDbPageHooks hooks_;
-    std::shared_ptr<IdbOrigin> origin_;
-    uint64_t client_ = 0;
+    std::shared_ptr<IdbHost> given_;    // what the page's services had when it was looked up (may be null)
+    std::shared_ptr<IdbHost> host_;     // that one, when it keeps the databases, or
+    std::unique_ptr<IdbOrigin> own_;    // databases that nobody shares and that are not kept
+    uint64_t ownClient_ = 0;
     std::shared_ptr<bool> woken_;
+    bool noticesOut_ = false;           // the script took notices and has not said that their events ran
 };
 
 void IndexedDbHost::install() {
@@ -154,205 +208,274 @@ void IndexedDbHost::install() {
     backend->setPrototype(vm_->intrinsic(VM::Intrinsic::Object));
     vm_->setGlobal(kGlobalName, Value::object(backend));
 
-    std::weak_ptr<IndexedDbHost> weak = weak_from_this();
     using Args = const std::vector<Value>&;
-    using Body = std::function<Value(IdbOrigin&, uint64_t, Args)>;
-    // Every native works on the page's origin as the page's client; after
-    // the host is gone (the page is closing) it does nothing
-    auto method = [&](const char* name, size_t arity, Body body) {
+    auto define = [backend](const char* name, size_t arity, std::function<Value(Context*, Args)> body) {
         PropertyDescriptor desc;
-        desc.value = Value::object(createNativeFunction(name,
-            [weak, body = std::move(body)](Context*, const std::vector<Value>& args) -> Value {
-                auto host = weak.lock();
-                if (!host) return Value::undefined();
-                IdbOrigin& origin = host->origin();
-                return body(origin, host->client_, args);
-            }, arity));
+        desc.value = Value::object(createNativeFunction(name, std::move(body), arity));
         desc.attributes = PropertyAttribute::Writable | PropertyAttribute::Configurable;
         backend->defineProperty(name, desc);
     };
 
-    // ---- keys ----
-    method("numKey", 1, [](IdbOrigin&, uint64_t, Args a) { return str(numberKey(argNumber(a, 0))); });
-    method("keyNum", 1, [](IdbOrigin&, uint64_t, Args a) { return number(keyNumber(argText(a, 0))); });
+    // ---- keys: these need no databases ----
+    define("numKey", 1, [](Context*, Args a) { return str(numberKey(argNumber(a, 0))); });
+    define("keyNum", 1, [](Context*, Args a) { return number(keyNumber(argText(a, 0))); });
+
+    std::weak_ptr<IndexedDbHost> weak = weak_from_this();
+    using Pack = std::function<void(IdbCall&, Args)>;
+    using Unpack = std::function<Value(IdbAnswer&)>;
+    // After the host is gone (the page is closing) a native does nothing
+    auto method = [&](const char* name, size_t arity, IdbOp op, Pack pack, Unpack unpack) {
+        define(name, arity, [weak, op, pack = std::move(pack), unpack = std::move(unpack)](Context*, Args args) -> Value {
+            auto host = weak.lock();
+            if (!host) return Value::undefined();
+            IdbCall call;
+            call.op = op;
+            pack(call, args);
+            IdbAnswer answer = host->call(call);
+            return unpack(answer);
+        });
+    };
+
+    // ---- what several of them take and give ----
+    const Pack nothing = [](IdbCall&, Args) {};
+    const Pack name = [](IdbCall& c, Args a) { c.name = argText(a, 0); };
+    const Pack id = [](IdbCall& c, Args a) { c.id = argId(a, 0); };
+    const Pack idStore = [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+    };
+    const Pack idStoreIndex = [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.index = argText(a, 2);
+    };
+    const Unpack undefined = [](IdbAnswer&) { return Value::undefined(); };
+    const Unpack ok = [](IdbAnswer& r) { return Value::boolean(r.ok); };
+    const Unpack count = [](IdbAnswer& r) { return number(r.number); };
+    const Unpack newId = [](IdbAnswer& r) { return number(static_cast<double>(r.id)); };
+    const Unpack texts = [](IdbAnswer& r) { return r.ok ? listOf(r.texts) : Value::undefined(); };
+    const Unpack put = [](IdbAnswer& r) { return number(static_cast<double>(r.put)); };
 
     // ---- databases, connections, the open queue ----
     // list(): name, version, name, version, ...
-    method("list", 0, [](IdbOrigin& o, uint64_t, Args) {
+    method("list", 0, IdbOp::Databases, nothing, [](IdbAnswer& r) {
         auto* array = new Array();
-        for (const auto& [name, version] : o.databases()) {
-            array->push(str(name));
-            array->push(number(version));
+        for (size_t i = 0; i < r.texts.size() && i < r.numbers.size(); ++i) {
+            array->push(str(r.texts[i]));
+            array->push(number(r.numbers[i]));
         }
         return Value::object(array);
     });
-    method("dbVersion", 1, [](IdbOrigin& o, uint64_t, Args a) { return number(o.version(argText(a, 0))); });
-    method("enqueue", 1, [](IdbOrigin& o, uint64_t c, Args a) { return number(static_cast<double>(o.enqueue(c, argText(a, 0)))); });
-    method("isFront", 1, [](IdbOrigin& o, uint64_t, Args a) { return Value::boolean(o.isFront(argId(a, 0))); });
-    method("dequeue", 1, [](IdbOrigin& o, uint64_t c, Args a) {
-        o.dequeue(c, argId(a, 0));
-        return Value::undefined();
-    });
-    method("connect", 1, [](IdbOrigin& o, uint64_t c, Args a) { return number(static_cast<double>(o.connect(c, argText(a, 0)))); });
-    method("others", 2, [](IdbOrigin& o, uint64_t, Args a) {
-        return number(static_cast<double>(o.otherConnections(argText(a, 0), argId(a, 1))));
-    });
-    // notify(name, connection, oldVersion, newVersion): newVersion < 0 for a deletion
-    method("notify", 4, [](IdbOrigin& o, uint64_t c, Args a) {
-        return number(static_cast<double>(o.notify(c, argText(a, 0), argId(a, 1), argNumber(a, 2), argNumber(a, 3))));
-    });
-    // notices(): connection, oldVersion, newVersion, ... for this page's connections
-    method("notices", 0, [](IdbOrigin& o, uint64_t c, Args) {
+    method("dbVersion", 1, IdbOp::Version, name, count);
+    method("enqueue", 1, IdbOp::Enqueue, name, newId);
+    method("isFront", 1, IdbOp::IsFront, id, ok);
+    method("dequeue", 1, IdbOp::Dequeue, id, undefined);
+    method("connect", 1, IdbOp::Connect, name, newId);
+    method("others", 2, IdbOp::OtherConnections, [](IdbCall& c, Args a) {
+        c.name = argText(a, 0);
+        c.id = argId(a, 1);
+    }, count);
+    // notify(name, connection, oldVersion, newVersion): newVersion -1 for a deletion
+    method("notify", 4, IdbOp::Notify, [](IdbCall& c, Args a) {
+        c.name = argText(a, 0);
+        c.id = argId(a, 1);
+        c.oldVersion = argNumber(a, 2);
+        c.number = argNumber(a, 3);
+    }, count);
+    // notices(): connection, whether the browser closed it, oldVersion, newVersion, ... for this page's
+    // connections. noticesDone() once their events have run.
+    method("notices", 0, IdbOp::TakeNotices, nothing, [weak](IdbAnswer& r) {
+        if (auto host = weak.lock(); host && !r.notices.empty()) host->noticesOut_ = true;
         auto* array = new Array();
-        for (const IdbNotice& notice : o.takeNotices(c)) {
+        for (const IdbNotice& notice : r.notices) {
             array->push(number(static_cast<double>(notice.connection)));
+            array->push(Value::boolean(notice.closed));
             array->push(number(notice.oldVersion));
             array->push(number(notice.newVersion));
         }
         return Value::object(array);
     });
-    method("pendingNotices", 1, [](IdbOrigin& o, uint64_t, Args a) {
-        return number(static_cast<double>(o.pendingNotices(argText(a, 0))));
-    });
-    method("closing", 1, [](IdbOrigin& o, uint64_t c, Args a) {
-        o.setClosing(c, argId(a, 0));
+    method("noticesDone", 0, IdbOp::NoticesDone, nothing, [weak](IdbAnswer&) {
+        if (auto host = weak.lock()) host->noticesOut_ = false;
         return Value::undefined();
     });
-    method("close", 1, [](IdbOrigin& o, uint64_t c, Args a) {
-        o.close(c, argId(a, 0));
-        return Value::undefined();
-    });
-    method("deleteDb", 1, [](IdbOrigin& o, uint64_t c, Args a) { return Value::boolean(o.deleteDatabase(c, argText(a, 0))); });
+    method("pendingNotices", 1, IdbOp::PendingNotices, name, count);
+    method("closing", 1, IdbOp::SetClosing, id, undefined);
+    method("close", 1, IdbOp::Close, id, undefined);
+    method("deleteDb", 1, IdbOp::DeleteDatabase, name, ok);
 
     // ---- schema, as a connection sees it (undefined: no such connection, store or index) ----
-    auto owns = [](IdbOrigin& o, uint64_t c, uint64_t connection) {
-        // A page reads only through its own connections
-        return o.ownsConnection(c, connection);
-    };
-    method("storeNames", 1, [owns](IdbOrigin& o, uint64_t c, Args a) {
-        const uint64_t connection = argId(a, 0);
-        auto names = owns(o, c, connection) ? o.storeNames(connection) : std::nullopt;
-        return names ? listOf(*names) : Value::undefined();
-    });
+    method("storeNames", 1, IdbOp::StoreNames, id, texts);
     // storeInfo(connection, store): [key path, autoIncrement]
-    method("storeInfo", 2, [owns](IdbOrigin& o, uint64_t c, Args a) {
-        const uint64_t connection = argId(a, 0);
-        auto info = owns(o, c, connection) ? o.storeInfo(connection, argText(a, 1)) : std::nullopt;
-        if (!info) return Value::undefined();
+    method("storeInfo", 2, IdbOp::StoreInfo, idStore, [](IdbAnswer& r) {
+        if (!r.ok) return Value::undefined();
         auto* array = new Array();
-        array->push(str(info->keyPath));
-        array->push(Value::boolean(info->autoIncrement));
+        array->push(str(r.keyPath));
+        array->push(Value::boolean(r.autoIncrement));
         return Value::object(array);
     });
-    method("indexNames", 2, [owns](IdbOrigin& o, uint64_t c, Args a) {
-        const uint64_t connection = argId(a, 0);
-        auto names = owns(o, c, connection) ? o.indexNames(connection, argText(a, 1)) : std::nullopt;
-        return names ? listOf(*names) : Value::undefined();
-    });
+    method("indexNames", 2, IdbOp::IndexNames, idStore, texts);
     // indexInfo(connection, store, index): [key path, unique, multiEntry]
-    method("indexInfo", 3, [owns](IdbOrigin& o, uint64_t c, Args a) {
-        const uint64_t connection = argId(a, 0);
-        auto info = owns(o, c, connection) ? o.indexInfo(connection, argText(a, 1), argText(a, 2)) : std::nullopt;
-        if (!info) return Value::undefined();
+    method("indexInfo", 3, IdbOp::IndexInfo, idStoreIndex, [](IdbAnswer& r) {
+        if (!r.ok) return Value::undefined();
         auto* array = new Array();
-        array->push(str(info->keyPath));
-        array->push(Value::boolean(info->unique));
-        array->push(Value::boolean(info->multiEntry));
+        array->push(str(r.keyPath));
+        array->push(Value::boolean(r.unique));
+        array->push(Value::boolean(r.multiEntry));
         return Value::object(array);
     });
 
     // ---- transactions ----
     // txBegin(connection, mode, [store names]): mode 0 readonly, 1 readwrite, 2 versionchange
-    method("txBegin", 3, [](IdbOrigin& o, uint64_t c, Args a) {
+    method("txBegin", 3, IdbOp::Begin, [](IdbCall& c, Args a) {
         const double mode = argNumber(a, 1);
-        const IdbMode as = mode == 2 ? IdbMode::VersionChange : mode == 1 ? IdbMode::ReadWrite : IdbMode::ReadOnly;
-        return number(static_cast<double>(o.begin(c, argId(a, 0), as, argList(a, 2))));
-    });
-    method("txCanStart", 1, [](IdbOrigin& o, uint64_t c, Args a) { return Value::boolean(o.canStart(c, argId(a, 0))); });
-    method("txCommit", 1, [](IdbOrigin& o, uint64_t c, Args a) {
-        o.commit(c, argId(a, 0));
-        return Value::undefined();
-    });
-    method("txAbort", 1, [](IdbOrigin& o, uint64_t c, Args a) {
-        o.abort(c, argId(a, 0));
-        return Value::undefined();
-    });
+        c.id = argId(a, 0);
+        c.mode = mode == 2 ? 2 : mode == 1 ? 1 : 0;
+        c.scope = argList(a, 2);
+    }, newId);
+    method("txCanStart", 1, IdbOp::CanStart, id, ok);
+    // txCommit(transaction): false when it ended without the page (the browser closed its connection)
+    method("txCommit", 1, IdbOp::Commit, id, ok);
+    method("txAbort", 1, IdbOp::Abort, id, undefined);
 
-    // ---- schema changes of a versionchange transaction ----
-    method("setVersion", 2, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.setVersion(c, argId(a, 0), std::floor(argNumber(a, 1))));
-    });
-    method("storeCreate", 4, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.createStore(c, argId(a, 0), argText(a, 1), argText(a, 2), argFlag(a, 3)));
-    });
-    method("storeDelete", 2, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.deleteStore(c, argId(a, 0), argText(a, 1)));
-    });
-    method("storeRename", 3, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.renameStore(c, argId(a, 0), argText(a, 1), argText(a, 2)));
-    });
-    method("indexCreate", 6, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.createIndex(c, argId(a, 0), argText(a, 1), argText(a, 2), argText(a, 3), argFlag(a, 4), argFlag(a, 5)));
-    });
-    method("indexDelete", 3, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.deleteIndex(c, argId(a, 0), argText(a, 1), argText(a, 2)));
-    });
-    method("indexRename", 4, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.renameIndex(c, argId(a, 0), argText(a, 1), argText(a, 2), argText(a, 3)));
-    });
-    // indexAdd(transaction, store, index, index key, store key): 0 added, 2 not unique, 4 failed
-    method("indexAdd", 5, [](IdbOrigin& o, uint64_t c, Args a) {
-        return number(static_cast<double>(o.addIndexKey(c, argId(a, 0), argText(a, 1), argText(a, 2), argText(a, 3), argText(a, 4))));
-    });
+    // ---- schema changes of a versionchange transaction (false: refused, over a limit) ----
+    method("setVersion", 2, IdbOp::SetVersion, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.number = std::floor(argNumber(a, 1));
+    }, ok);
+    method("storeCreate", 4, IdbOp::CreateStore, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.keyPath = argText(a, 2);
+        c.autoIncrement = argFlag(a, 3);
+    }, ok);
+    method("storeDelete", 2, IdbOp::DeleteStore, idStore, ok);
+    method("storeRename", 3, IdbOp::RenameStore, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.newName = argText(a, 2);
+    }, ok);
+    method("indexCreate", 6, IdbOp::CreateIndex, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.index = argText(a, 2);
+        c.keyPath = argText(a, 3);
+        c.unique = argFlag(a, 4);
+        c.multiEntry = argFlag(a, 5);
+    }, ok);
+    method("indexDelete", 3, IdbOp::DeleteIndex, idStoreIndex, ok);
+    method("indexRename", 4, IdbOp::RenameIndex, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.index = argText(a, 2);
+        c.newName = argText(a, 3);
+    }, ok);
+    // indexAdd(transaction, store, index, index key, store key): an IdbPut number
+    method("indexAdd", 5, IdbOp::AddIndexKey, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.index = argText(a, 2);
+        c.key = argText(a, 3);
+        c.primaryKey = argText(a, 4);
+    }, put);
 
     // ---- records ----
     // put(transaction, store, key, value, noOverwrite, [index name, index key, ...]): an IdbPut number
-    method("put", 6, [](IdbOrigin& o, uint64_t c, Args a) {
-        const std::vector<std::string> flat = argList(a, 5);
-        std::vector<std::pair<std::string, std::string>> indexKeys;
-        indexKeys.reserve(flat.size() / 2);
-        for (size_t i = 0; i + 1 < flat.size(); i += 2) indexKeys.emplace_back(flat[i], flat[i + 1]);
-        return number(static_cast<double>(o.put(c, argId(a, 0), argText(a, 1), argText(a, 2), argText(a, 3), argFlag(a, 4), indexKeys)));
-    });
+    method("put", 6, IdbOp::Put, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.key = argText(a, 2);
+        c.value = argText(a, 3);
+        c.noOverwrite = argFlag(a, 4);
+        std::vector<std::string> flat = argList(a, 5);
+        c.indexKeys.reserve(flat.size() / 2);
+        for (size_t i = 0; i + 1 < flat.size(); i += 2) c.indexKeys.emplace_back(std::move(flat[i]), std::move(flat[i + 1]));
+    }, put);
     // seek(transaction, store, index, lower, lowerOpen, upper, upperOpen, direction, position key,
     //      position store key, target key, target store key, wantValue): [key, store key, value] or undefined
-    method("seek", 13, [](IdbOrigin& o, uint64_t c, Args a) {
+    method("seek", 13, IdbOp::Seek, [](IdbCall& c, Args a) {
         const double d = argNumber(a, 7);
-        const IdbDirection direction = d == 1 ? IdbDirection::NextUnique : d == 2 ? IdbDirection::Prev
-                                     : d == 3 ? IdbDirection::PrevUnique : IdbDirection::Next;
-        auto found = o.seek(c, argId(a, 0), argText(a, 1), argText(a, 2), argRange(a, 3), direction, argText(a, 8), argText(a, 9),
-                            argText(a, 10), argText(a, 11), argFlag(a, 12));
-        if (!found) return Value::undefined();
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.index = argText(a, 2);
+        c.range = argRange(a, 3);
+        c.direction = d == 1 ? 1 : d == 2 ? 2 : d == 3 ? 3 : 0;
+        c.positionKey = argText(a, 8);
+        c.positionPrimary = argText(a, 9);
+        c.targetKey = argText(a, 10);
+        c.targetPrimary = argText(a, 11);
+        c.wantValue = argFlag(a, 12);
+    }, [](IdbAnswer& r) {
+        if (!r.ok) return Value::undefined();
         auto* array = new Array();
-        array->push(str(found->key));
-        array->push(str(found->primaryKey));
-        array->push(str(found->value));
+        array->push(str(r.found.key));
+        array->push(str(r.found.primaryKey));
+        array->push(str(r.found.value));
         return Value::object(array);
     });
     // getAll(transaction, store, index, lower, lowerOpen, upper, upperOpen, count, keys)
-    method("getAll", 9, [](IdbOrigin& o, uint64_t c, Args a) {
+    define("getAll", 9, [weak](Context*, Args a) -> Value {
+        auto host = weak.lock();
+        if (!host) return Value::undefined();
         const double limit = argNumber(a, 7);
-        const size_t count = limit >= 1 && limit <= 4294967295.0 ? static_cast<size_t>(limit) : 0;
-        auto all = o.getAll(c, argId(a, 0), argText(a, 1), argText(a, 2), argRange(a, 3), count, argFlag(a, 8));
-        return all ? listOf(*all) : Value::undefined();
+        IdbCall call;
+        call.op = IdbOp::GetAll;
+        call.id = argId(a, 0);
+        call.store = argText(a, 1);
+        call.index = argText(a, 2);
+        call.range = argRange(a, 3);
+        call.count = limit >= 1 && limit <= 4294967295.0 ? static_cast<size_t>(limit) : 0;
+        call.wantKeys = argFlag(a, 8);
+        std::vector<std::string> all;
+        for (;;) {   // (many bytes come in several answers)
+            IdbAnswer part = host->call(call);
+            if (!part.ok) return Value::undefined();
+            const size_t got = part.texts.size();
+            if (all.empty()) all = std::move(part.texts);
+            else all.insert(all.end(), std::make_move_iterator(part.texts.begin()), std::make_move_iterator(part.texts.end()));
+            if (!part.more || got == 0) break;
+            if (call.count != 0) {
+                if (got >= call.count) break;
+                call.count -= got;
+            }
+            call.positionKey = std::move(part.positionKey);
+            call.positionPrimary = std::move(part.positionPrimary);
+        }
+        return listOf(all);
     });
-    method("count", 7, [](IdbOrigin& o, uint64_t c, Args a) {
-        return number(static_cast<double>(o.count(c, argId(a, 0), argText(a, 1), argText(a, 2), argRange(a, 3))));
-    });
-    method("del", 6, [](IdbOrigin& o, uint64_t c, Args a) {
-        return Value::boolean(o.remove(c, argId(a, 0), argText(a, 1), argRange(a, 2)));
-    });
-    method("clear", 2, [](IdbOrigin& o, uint64_t c, Args a) { return Value::boolean(o.clear(c, argId(a, 0), argText(a, 1))); });
-    method("genGet", 2, [](IdbOrigin& o, uint64_t c, Args a) { return number(o.generator(c, argId(a, 0), argText(a, 1))); });
-    method("genSet", 3, [](IdbOrigin& o, uint64_t c, Args a) {
-        o.setGenerator(c, argId(a, 0), argText(a, 1), std::floor(argNumber(a, 2)));
-        return Value::undefined();
-    });
+    method("count", 7, IdbOp::Count, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.index = argText(a, 2);
+        c.range = argRange(a, 3);
+    }, count);
+    method("del", 6, IdbOp::Delete, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.range = argRange(a, 2);
+    }, ok);
+    method("clear", 2, IdbOp::Clear, idStore, ok);
+    method("genGet", 2, IdbOp::Generator, idStore, count);
+    method("genSet", 3, IdbOp::SetGenerator, [](IdbCall& c, Args a) {
+        c.id = argId(a, 0);
+        c.store = argText(a, 1);
+        c.number = std::floor(argNumber(a, 2));
+    }, undefined);
 }
 
 void IndexedDbHost::pump() {
+    // The events of the notices ran in a task that is over. One that was
+    // stopped half-way never said so, and other pages would wait forever.
+    if (std::exchange(noticesOut_, false)) {
+        IdbCall done;
+        done.op = IdbOp::NoticesDone;
+        if (own_) runIdbCall(*own_, ownClient_, done);
+        else if (host_) host_->call(done);
+    }
     if (!*woken_ || !hooks_.runTask) return;
     *woken_ = false;
+    // A document that is gone waits for nothing
+    if (host_ && host_->use() != StorageUse::Kept) return;
     Value backend = vm_->getGlobal(kGlobalName);
     if (!backend.isObject()) return;
     Value wake = backend.asObject()->get("wake");
@@ -366,7 +489,7 @@ void IndexedDbHost::pump() {
 std::shared_ptr<IndexedDbHost> installIndexedDb(ScriptContext& page, IndexedDbPageHooks hooks) {
     VM* vm = page.vm();
     if (!vm) return nullptr;
-    auto host = std::make_shared<IndexedDbHost>(vm, std::move(hooks));
+    auto host = std::make_shared<IndexedDbHost>(page, std::move(hooks));
     host->install();
     ScriptResult result = page.evaluate(indexedDbScript(), "<zepra-indexeddb>");
     if (!result.success) std::cerr << "[IndexedDB] page bindings failed to install: " << result.error << std::endl;

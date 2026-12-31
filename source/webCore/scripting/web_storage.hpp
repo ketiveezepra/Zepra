@@ -5,18 +5,18 @@
  * @brief The data behind localStorage and sessionStorage: a storage area per
  *        origin with string keys and values in insertion order and a quota.
  *
- * localStorage areas are shared by every page of an origin in the process
- * and, once a directory is set (setLocalStorageDirectory), kept on disk: an
- * area is read the first time a page of its origin uses it and written back
- * by flushLocalStorage(), which the browser calls as it runs and on exit.
- * Without a directory (unit tests) they stay in memory.
+ * The browser's broker owns the localStorage areas (LocalStorageStore) and
+ * says whose each of them is: page code gets at them only through its
+ * WebStorageHost (page_services.hpp).
  *
  * Used from the main thread only.
  */
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,10 +30,15 @@ public:
     /// Browsers allow about 5 MB per origin (counted here in UTF-8 bytes of
     /// keys and values)
     static constexpr size_t kDefaultQuota = 5 * 1024 * 1024;
+    /// More items than this are refused as over the quota: a million short
+    /// ones would take many times their bytes. What a file holds is all read.
+    static constexpr size_t kMaxItems = 100000;
 
     explicit StorageArea(size_t quota = kDefaultQuota) : quota_(quota) {}
 
     std::optional<std::string> getItem(const std::string& key) const;
+    /// The value itself, until the next change; null: no such item
+    const std::string* find(const std::string& key) const;
     /// False (nothing changes) when the new value would go over the quota
     bool setItem(const std::string& key, const std::string& value);
     void removeItem(const std::string& key);
@@ -51,6 +56,8 @@ public:
     static std::optional<StorageArea> deserialize(const std::string& bytes, size_t quota = kDefaultQuota);
 
 private:
+    bool put(const std::string& key, const std::string& value, size_t maxItems);
+
     std::vector<std::string> order_;
     std::unordered_map<std::string, std::string> values_;
     size_t used_ = 0;
@@ -63,15 +70,36 @@ private:
 /// (about:blank, data:), whose pages get a storage that is not kept
 std::string storageOriginOf(const std::string& url);
 
-/// Where localStorage is kept ("" keeps it in memory only, the default)
-void setLocalStorageDirectory(const std::string& directory);
-/// The process-wide localStorage area of `origin` (loaded from disk on first
-/// use); null for an empty origin
-StorageArea* localStorageFor(const std::string& origin);
-/// Writes the changed areas to disk. Unless `force`, an area is written at
-/// most once a second however often it changes; on exit pass true.
-void flushLocalStorage(bool force = false);
-/// Forgets every area in memory (tests); does not touch the disk
-void resetLocalStorageForTesting();
+/// The localStorage areas by storage key. With a directory each is a file
+/// there, read when the area is first used; without one they are in memory only.
+class LocalStorageStore {
+public:
+    /// Writes what changed to the old directory first
+    void setDirectory(const std::string& directory);
+    /// Good until the next flush() or setDirectory()
+    StorageArea& areaOf(const std::string& key);
+    /// Empties the area. Its file goes too when it could not be read.
+    void clear(const std::string& key);
+    /// Writes the changed areas: each at most once a second, and one that
+    /// could not be written after a longer and longer pause, unless `force`.
+    /// Then those on disk that nobody uses (`inUse`) leave memory.
+    void flush(bool force, const std::function<bool(const std::string& key)>& inUse);
+    /// How many areas are in memory
+    size_t loaded() const { return areas_.size(); }
+
+private:
+    struct Entry {
+        StorageArea area;
+        /// Its file is there and cannot be read: it is not replaced by what is here
+        bool keepsFile = false;
+        std::chrono::steady_clock::time_point lastTry{};
+        int failures = 0;
+    };
+    void load(const std::string& key, Entry& entry) const;
+    bool write(const std::string& key, Entry& entry) const;
+
+    std::string directory_;
+    std::unordered_map<std::string, Entry> areas_;
+};
 
 } // namespace Zepra::WebCore

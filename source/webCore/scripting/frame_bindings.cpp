@@ -740,11 +740,10 @@ std::string ScriptContext::originText() const {
     return frames_ ? frames_->origin() : PageUrl::parse(pageUrl_).origin();
 }
 
-// about:blank and about:srcdoc have the origin, and with it the storage, of
-// the page that made them, and resolve addresses against that page's base URL
+// about:blank and about:srcdoc have the origin of the page that made them, and
+// resolve addresses against that page's base URL
 void ScriptContext::updateOrigin() {
     const bool hadFallback = !fallbackBase_.empty();
-    const std::string before = storageOrigin_;
     fallbackBase_.clear();
     originUrl_.clear();
     opaqueOrigin_ = frames_ && frames_->sandbox().opaqueOrigin;
@@ -757,38 +756,16 @@ void ScriptContext::updateOrigin() {
             std::string base;
             frames_->inheritedUrls(originUrl_, base);
         }
-        // Storage only when it is that of the origin the browser gave the
-        // frame (a local file has some without an origin others could name)
+        // An origin only when it is the one the browser gave the
+        // frame (a local file has storage without an origin others could name)
         const std::string own = PageUrl::parse(frames_->origin()).origin();
         if (PageUrl::parse(originUrl()).origin() != own || (own == "null" && storageOriginOf(originUrl()).empty())) {
             opaqueOrigin_ = true;
         }
     }
     if (frames_) frames_->noteOrigin();
-    storageOrigin_ = opaqueOrigin_ ? std::string() : storageOriginOf(originUrl());
-    if (sessionShared_ && storageOrigin_ != before) {
-        sessionStorage_ = std::make_shared<StorageArea>();
-        sessionShared_ = false;
-    }
     // (document.baseURI reads it)
     if (vm_ && (hadFallback || !fallbackBase_.empty())) setGlobal("__zepraBaseUrl", fallbackBase_);
-    if (sessionSource_ && !storageOrigin_.empty()) {
-        if (std::shared_ptr<StorageArea> area = sessionSource_(storageOrigin_)) {
-            sessionStorage_ = std::move(area);
-            sessionShared_ = true;
-            return;
-        }
-    }
-    // The frames of one origin in a tab share its sessionStorage
-    if (!frames_ || storageOrigin_.empty() || !frames_->nested()) return;
-    FrameHost& host = frames_->host();
-    for (FrameId f = host.parentOf(frames_->frame()); f; f = host.parentOf(f)) {
-        ScriptContext* around = host.contextOf(f);
-        if (!around || around == this || around->storageOrigin_ != storageOrigin_ || !around->sessionStorage_) continue;
-        sessionStorage_ = around->sessionStorage_;
-        sessionShared_ = true;
-        break;
-    }
 }
 
 void ScriptContext::inPlace(const std::function<void()>& work) {
@@ -902,6 +879,7 @@ void ScriptContext::frameDiscarded() {
     timers_.clear();
     animationFrameQueue_.clear();
     messageTasks_.clear();
+    storageChanges_.clear();
     domContentLoadedListeners_.clear();
     loadListeners_.clear();
     childFramesLoading_ = nullptr;
