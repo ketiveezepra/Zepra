@@ -295,6 +295,7 @@ if(USE_NXRENDER)
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
+        source/integration/response_body.cpp
         # release-1 modules
         source/integration/zepra_log.cpp
         source/integration/frame_scheduler.cpp
@@ -433,6 +434,7 @@ else()
         source/integration/page_selection.cpp
         source/integration/page_find.cpp
         source/integration/site_info.cpp
+        source/integration/response_body.cpp
         # release-1 modules
         source/integration/zepra_log.cpp
         source/integration/frame_scheduler.cpp

@@ -160,6 +160,36 @@ TEST_F(DocumentBrokerTest, WhatTheBrowserSendsAndGivesBack) {
     expectShown(got, "<p>x");
 }
 
+TEST_F(DocumentBrokerTest, ATooLargeAnswerSaysWhatItIs) {
+    TransportResponse large = answer("", {{"Content-Type", "application/zip"}, {"Content-Disposition", "attachment"}});
+    large.error = "too large";
+    large.tooLarge = true;
+    answers["https://a.test/file"] = large;
+    DocumentAnswer got = load(tab(), "https://a.test/file");
+    EXPECT_TRUE(got.tooLarge);
+    EXPECT_EQ(got.error, "too large");
+    EXPECT_EQ(got.contentType, "application/zip");
+    EXPECT_EQ(got.disposition, "attachment");
+    EXPECT_EQ(got.body, "");
+
+    // What a form sent is not asked for a second time
+    got = post(tab(), "https://a.test/file");
+    EXPECT_FALSE(got.tooLarge);
+    expectNothingIn(got);
+
+    // The rules for frames come first
+    large.headers.emplace_back("X-Frame-Options", "DENY");
+    answers["https://b.test/file"] = large;
+    got = load(tab(), "https://b.test/file");
+    EXPECT_FALSE(got.tooLarge);
+    expectNothingIn(got);
+
+    large.status = 302;
+    large.headers = {{"Location", "https://a.test/doc"}};
+    answers["https://a.test/go"] = large;
+    expectNothingIn(load(tab(), "https://a.test/go"));
+}
+
 TEST_F(DocumentBrokerTest, NobodyAsksOrNobodyIsAround) {
     answers["https://a.test/doc"] = answer("x");
     const FrameToken page = tab();

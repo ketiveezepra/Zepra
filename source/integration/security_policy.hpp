@@ -175,7 +175,7 @@ enum SecurityState : int { NoState = 0, Secure = 1, Mixed = 2, Insecure = 3, Cer
 /// Mixed with it, Insecure for http, NoState for the browser's own and local pages
 int securityStateFor(const std::string& url, bool hadMixedContent);
 
-enum class ErrorKind { Dns, Connect, Timeout, Tls, Certificate, Offline, Blocked, Other };
+enum class ErrorKind { Dns, Connect, Timeout, Tls, Certificate, Offline, Blocked, TooLarge, Other };
 
 /// "zepra://error/retry" and "zepra://error/back": the error page's buttons
 extern const char* const kErrorRetryUrl;

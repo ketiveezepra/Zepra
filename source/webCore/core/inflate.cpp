@@ -182,9 +182,9 @@ struct Inflater {
     BitReader& in;
     std::vector<uint8_t>& out;
     size_t start;
-    size_t maxOut;
+    OutputGrowth growth;
 
-    bool room(size_t n) const { return out.size() - start <= maxOut && n <= maxOut - (out.size() - start); }
+    bool room(size_t n) { return growth.room(n); }
 
     InflateStatus stored() {
         size_t pos = in.alignAndRelease();
@@ -366,9 +366,9 @@ uint32_t crc32(const uint8_t* data, size_t size, uint32_t start) {
 }
 
 InflateStatus inflateRaw(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
-                         size_t maxOut, size_t* consumed) {
+                         size_t maxOut, size_t* consumed, const MayGrow& mayGrow) {
     BitReader in(data, size);
-    Inflater inflater{in, out, out.size(), maxOut};
+    Inflater inflater{in, out, out.size(), OutputGrowth(out, maxOut, mayGrow)};
     inflater.data = data;
     inflater.size = size;
     InflateStatus status = inflater.run();
@@ -377,7 +377,7 @@ InflateStatus inflateRaw(const uint8_t* data, size_t size, std::vector<uint8_t>&
 }
 
 InflateStatus inflateZlib(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
-                          size_t maxOut, size_t* consumed) {
+                          size_t maxOut, size_t* consumed, const MayGrow& mayGrow) {
     if (size < 2) return InflateStatus::Truncated;
     uint8_t cmf = data[0], flg = data[1];
     if ((cmf & 0x0F) != 8 || (cmf >> 4) > 7) return InflateStatus::BadData;
@@ -386,7 +386,7 @@ InflateStatus inflateZlib(const uint8_t* data, size_t size, std::vector<uint8_t>
 
     size_t start = out.size();
     size_t used = 0;
-    InflateStatus status = inflateRaw(data + 2, size - 2, out, maxOut, &used);
+    InflateStatus status = inflateRaw(data + 2, size - 2, out, maxOut, &used, mayGrow);
     if (status != InflateStatus::Ok) return status;
     size_t end = 2 + used;
     if (size - end < 4) return InflateStatus::Truncated;
@@ -397,7 +397,7 @@ InflateStatus inflateZlib(const uint8_t* data, size_t size, std::vector<uint8_t>
 }
 
 InflateStatus inflateGzip(const uint8_t* data, size_t size, std::vector<uint8_t>& out,
-                          size_t maxOut) {
+                          size_t maxOut, const MayGrow& mayGrow) {
     size_t pos = 0;
     size_t total = 0;
     bool first = true;
@@ -431,7 +431,7 @@ InflateStatus inflateGzip(const uint8_t* data, size_t size, std::vector<uint8_t>
 
         size_t start = out.size();
         size_t used = 0;
-        InflateStatus status = inflateRaw(data + pos, size - pos, out, maxOut - total, &used);
+        InflateStatus status = inflateRaw(data + pos, size - pos, out, maxOut - total, &used, mayGrow);
         if (status != InflateStatus::Ok) return status;
         pos += used;
         if (size - pos < 8) return InflateStatus::Truncated;

@@ -408,6 +408,7 @@ TEST(SecurityErrorPage, EscapesAndButtons) {
 }
 
 TEST(SecurityErrorPage, CertificateHasNoWayPast) {
+    EXPECT_NE(buildErrorPageHtml(ErrorKind::TooLarge, "https://a.test/", "").find("too large"), std::string::npos);
     std::string html = buildErrorPageHtml(ErrorKind::Certificate, "https://expired.test/", "certificate has expired");
     EXPECT_NE(html.find("not private"), std::string::npos);
     EXPECT_EQ(html.find("Proceed"), std::string::npos);

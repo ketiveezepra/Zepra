@@ -1481,7 +1481,7 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
         ~Number() { if (given) ToBrowser::dropNumber(given); }
     } number{result.number};
     if (!answer.reason.empty()) logToTab(frame.tab, "error", answer.reason);
-    if (!answer.error.empty()) {
+    if (!answer.error.empty() && !answer.tooLarge) {
         showFrameError(frame, url, answer.error);
         return;
     }
@@ -1505,6 +1505,10 @@ static void showFrameResponse(FramePage& frame, FrameLoadResult& result) {
         const bool gesture = result.asking.gesture || ZepraBrowser::UA::hasTransientActivation(result.asking.id) ||
                              ZepraBrowser::UA::hasTransientActivation(frame.id);
         saveFrameDownload(frame.tab, urlOfPage(frame.parent), answer, gesture);
+        return;
+    }
+    if (answer.tooLarge) {
+        showFrameError(frame, url, answer.error);
         return;
     }
 

@@ -806,6 +806,11 @@ std::string buildErrorPageHtml(ErrorKind kind, const std::string& url, const std
             explanation = "Zepra blocked this page from opening.";
             advice = "Pages on the web cannot open local files or the browser's own pages.";
             break;
+        case ErrorKind::TooLarge:
+            title = heading = "This page is too large";
+            explanation = "<b>" + h + "</b> sent more than Zepra can show in a page.";
+            advice = "If it is a file, download it instead: right-click its link and choose Download Linked File.";
+            break;
         case ErrorKind::Other:
             title = heading = "This page isn't working";
             explanation = "<b>" + h + "</b> could not be loaded.";

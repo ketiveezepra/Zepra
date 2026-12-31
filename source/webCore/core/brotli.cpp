@@ -251,13 +251,13 @@ struct Decoder {
     size_t size;
     std::vector<uint8_t>& out;
     size_t start;
-    size_t maxOut;
+    OutputGrowth growth;
 
-    Decoder(const uint8_t* d, size_t n, std::vector<uint8_t>& o, size_t limit)
-        : in(d, n), data(d), size(n), out(o), start(o.size()), maxOut(limit) {}
+    Decoder(const uint8_t* d, size_t n, std::vector<uint8_t>& o, size_t limit, const MayGrow& mayGrow)
+        : in(d, n), data(d), size(n), out(o), start(o.size()), growth(o, limit, mayGrow) {}
 
     size_t produced() const { return out.size() - start; }
-    bool room(size_t n) const { return n <= maxOut - produced(); }
+    bool room(size_t n) { return growth.room(n); }
 
     // §3.4, §3.5
     BrotliStatus readPrefixCode(int alphabetSize, PrefixCode& code) {
@@ -641,8 +641,9 @@ const char* brotliStatusName(BrotliStatus status) {
     return "unknown";
 }
 
-BrotliStatus brotliDecode(const uint8_t* data, size_t size, std::vector<uint8_t>& out, size_t maxOut) {
-    Decoder decoder(data, size, out, maxOut);
+BrotliStatus brotliDecode(const uint8_t* data, size_t size, std::vector<uint8_t>& out, size_t maxOut,
+                          const MayGrow& mayGrow) {
+    Decoder decoder(data, size, out, maxOut, mayGrow);
     return decoder.run();
 }
 
