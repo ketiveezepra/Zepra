@@ -345,7 +345,7 @@ static void connectPageHistory() {
         const auto waiting = std::count_if(g_historyTraversals.begin(), g_historyTraversals.end(),
                                            [tabId](const HistoryTraversal& step) { return step.tab == tabId; });
         if (waiting >= kMostWaiting || (frame && frame->documentId != documentId)) return;
-        g_historyTraversals.push_back({tabId, delta, id, frame ? frame->sandbox : FrameSandbox{},
+        g_historyTraversals.push_back({tabId, delta, id, sandboxOf(id).flags,
                                        ZepraBrowser::UA::hasTransientActivation(id)});
         NXRender::requestFrame();
     };

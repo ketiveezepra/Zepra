@@ -371,6 +371,11 @@ static void runQueuedWindowWork() {
 
 static bool hasQueuedWindowWork() { return g_openedWindows.hasPending() || !g_windowActions.empty(); }
 
+/// Who asks when a page, a tab's at `pageUrl` or a frame's, opens a window
+static std::string openerInitiator(int pageId, const std::string& pageUrl) {
+    return framePage(pageId) || sandboxOf(pageId).flags.opaqueOrigin ? initiatorOf(pageId) : pageUrl;
+}
+
 /// window.open, WindowProxy and navigator.userActivation for a page (the
 /// tab's, or the frame `pageId` in it), and its dialogs
 static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId, const std::string& pageUrl, int pageId) {
@@ -397,16 +402,13 @@ static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId
             logToTab(tabId, "error", "Not allowed to open " + request.url);
             return 0;
         }
-        if (frameMayNotOpenTabs(framePage(pageId))) {
-            logToTab(tabId, "error", "A sandboxed frame may not open a new tab for " + request.url);
-            return 0;
-        }
+        if (frameMayNotOpenTabs(pageId, request.url)) return 0;
         if (!mayOpenPopup(tabId, pageUrl, pageId)) {
             notePopupBlocked(tabId, request.url.empty() ? std::string(ZepraBrowser::UI::kStartPageUrl) : request.url);
             return 0;
         }
         const int handle = g_openedWindows.reserve(tabId);
-        g_openedWindows.queue({handle, tabId, request.url, framePage(pageId) ? initiatorOf(pageId) : pageUrl, request.noOpener});
+        g_openedWindows.queue({handle, tabId, request.url, openerInitiator(pageId, pageUrl), request.noOpener});
         return handle;
     });
     scripts.setWindowControlHandler([tabId, pageUrl, pageId](int handle, WindowControl control, const std::string& url) -> bool {
@@ -423,7 +425,7 @@ static void installPageDialogs(Zepra::WebCore::ScriptContext& scripts, int tabId
             case WindowControl::Navigate:
                 if (!ZepraBrowser::Security::pageMayLoad(pageUrl, url, ZepraBrowser::Security::RequestKind::Navigation)) return false;
                 if (target == 0) return g_openedWindows.retarget(handle, url);
-                if (target > 0) g_windowActions.push_back({WindowAction::Navigate, target, url, framePage(pageId) ? initiatorOf(pageId) : pageUrl});
+                if (target > 0) g_windowActions.push_back({WindowAction::Navigate, target, url, openerInitiator(pageId, pageUrl)});
                 return target > 0;
         }
         return false;
@@ -516,7 +518,7 @@ static bool saveLinkedFile(int pageId, int tabId, const std::string& url, const 
     // with its Content-Disposition
     if (!inMemory && !((scheme == "http" || scheme == "https") && Sec::sameOrigin(asking.initiator, url))) return false;
     if (!asking.mayDownload) {
-        logToTab(tabId, "error", "A sandboxed frame may not download " + url.substr(0, 200));
+        logToTab(tabId, "error", "A sandboxed page may not download " + url.substr(0, 200));
         return true;
     }
     const std::string pageUrl = urlOfPage(tabId);
@@ -622,21 +624,22 @@ static void renderPageBars() {
     float y = pageTop();
     if (size_t blocked = g_popupBlocker.count(tabId)) {
         const std::string page = ZepraBrowser::Security::tabPage(tabId);
+        const std::string asker = openerInitiator(tabId, page);
         const std::string site = siteOfUrl(page);
         std::vector<std::string> urls = g_popupBlocker.blocked(tabId);
         std::string message = "Pop-up blocked: " + (urls.empty() ? std::string() : urls.back());
         if (blocked > 1) message = std::to_string(blocked) + " pop-ups blocked, the last: " + urls.back();
         std::vector<std::pair<std::string, std::function<void()>>> buttons;
         if (!site.empty()) {
-            buttons.push_back({"Always allow on " + site, [tabId, site, page]() {
+            buttons.push_back({"Always allow on " + site, [tabId, site, asker]() {
                 g_sitePermissions.set(site, UD::SitePermission::Popups, UD::PermissionSetting::Allow);
                 g_sitePermissions.save();
-                if (auto url = g_popupBlocker.takeLatest(tabId)) openNewTab(*url, nullptr, page);
+                if (auto url = g_popupBlocker.takeLatest(tabId)) openNewTab(*url, nullptr, asker);
                 g_popupBlocker.clearTab(tabId);
             }});
         }
-        buttons.push_back({"Open", [tabId, page]() {
-            if (auto url = g_popupBlocker.takeLatest(tabId)) openNewTab(*url, nullptr, page);
+        buttons.push_back({"Open", [tabId, asker]() {
+            if (auto url = g_popupBlocker.takeLatest(tabId)) openNewTab(*url, nullptr, asker);
         }});
         y += drawPageBar(y, message, buttons, [tabId]() { g_popupBlocker.clearTab(tabId); });
     }
