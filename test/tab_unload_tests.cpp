@@ -42,6 +42,14 @@ TEST(TabUnload, ProtectedTabsStayUnderAnyCondition) {
     EXPECT_TRUE(choose({unloaded}, kLow, {}).empty());
 }
 
+// A site's check of the browser posts back to the address the user asked for; a payment's steps do not
+TEST(TabUnload, OnlyAFormSentBackToItsOwnUntouchedPageIsNotTheUsers) {
+    EXPECT_FALSE(answersUser({false, true}));
+    EXPECT_TRUE(answersUser({true, true}));     // filled in, or reached by a click on "Pay"
+    EXPECT_TRUE(answersUser({false, false}));   // on to another address
+    EXPECT_TRUE(answersUser({}));               // nothing known: kept
+}
+
 TEST(TabUnload, PressureTakesTheLongestIdleOneAtATime) {
     EXPECT_EQ(choose({tab(1, 2), tab(2, 5), tab(3, 3)}, kLow, {}), std::vector<int>{2});
     EXPECT_TRUE(choose({tab(1, 2), tab(2, 5)}, kPlenty, {}).empty());

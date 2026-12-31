@@ -486,6 +486,8 @@ static void keepOwnEntries(Tab& tab);
 /// It does not come: the page shown stays (its address is Tab::url again)
 static void navigationDropped(Tab& tab) {
     tab.pendingMove = {};
+    tab.nextFromPost = tab.fromPost;
+    tab.nextUserActed = tab.userActed;
     if (tab.unloaded && tab.unloaded->url != tab.url) tab.unloaded.reset();   // where to scroll in that one
 }
 

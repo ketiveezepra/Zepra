@@ -207,6 +207,7 @@ static void duplicateTab(int id) {
     int copy = openBackgroundTab(url, "", id);
     if (!copy) return;
     if (int j = tabIndexOf(copy); j >= 0) {
+        g_tabs[j].userActed = g_tabs[j].nextUserActed = true;   // as the page it is a copy of may have
         copySessionStorage(id, copy);
         g_tabs[j].backStack = std::move(around.back);
         g_tabs[j].forwardStack = std::move(around.forward);

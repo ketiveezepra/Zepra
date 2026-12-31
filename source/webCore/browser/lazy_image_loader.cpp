@@ -445,6 +445,7 @@ int LazyImageLoader::pollCompleted() {
             const std::vector<uint32_t> dropped =
                 cache_.put(raw.request.cacheKey(), entry, waiters.empty() ? -1 : waiters.front().tabId);
             for (const Waiter& waiter : waiters) cache_.use(raw.request.cacheKey(), waiter.tabId);
+            if (waiters.empty()) cache_.nobodyWaits(raw.request.cacheKey());
             // A texture that could not take the new picture stays until no box
             // shows it (trimTextures) or its pages are gone (dropUnused). No
             // URL finds it: this is not an image's key.

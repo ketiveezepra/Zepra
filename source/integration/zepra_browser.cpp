@@ -447,7 +447,11 @@ struct Tab {
 
     // Unloading in the background (unloadIdleTabs)
     double leftAtMs = 0;         // when the tab was last the active one (steadyMs)
-    bool fromPost = false;       // the page answers a form: its URL alone is another page
+    bool fromPost = false;       // the page answers the user's form: its URL alone is another page
+    bool userActed = false;      // the user clicked or typed in the page, or in one that led to it (see noteWhoActs)
+    bool nextFromPost = false, nextUserActed = false;   // the same of the page on its way
+    std::string loadedFrom;      // the address the page came from (history.replaceState changes the one shown)
+    bool keptNoted = false;      // the log says why the tab keeps its page
     bool pageTookTyping = false; // the page handled typed keys itself (an editor of its own)
     /// What an unloaded page gets back when its URL is loaded again
     struct Unloaded {
@@ -620,6 +624,7 @@ static struct PendingSubmission {
     NavigationPost post;
     std::string initiator;   // the page the form is on
     bool replace = false;    // no new history entry
+    bool byFrame = false;    // the form is in a frame of the tab
 } g_pendingSubmission;
 // The new tabs asked for in that task: each opens, whatever the page itself does
 static std::vector<PendingSubmission> g_pendingNewTabs;
@@ -2465,6 +2470,7 @@ struct PageLoad {
     /// preload scanner's view), for its sheets and scripts
     std::unique_ptr<DOMDocument> lookahead;
     bool scriptsStarted = false;             // advanceParsing ran once
+    bool fromPost = false, userActed = false;   // a tab's page: what Tab will say of it
 };
 static std::unordered_map<int, PageLoad> g_pageLoads;
 static bool nextPageWaits(int tabId) {
@@ -2720,6 +2726,8 @@ struct ScriptTurn {
 };
 double ScriptTurn::lengthMs = ScriptTurn::kLeastMs;
 
+static void frameLoadedWithoutScripts();   // page_frames.hpp
+
 // Moves the active tab's load on: commits it once its sheets are in, then
 // runs its parser scripts a slice at a time
 static void pumpPageLoad() {
@@ -2738,6 +2746,7 @@ static void pumpPageLoad() {
     }
     if (!g_scriptContext) {
         g_pageLoads.erase(it);
+        frameLoadedWithoutScripts();
         return;
     }
     // A slice of script work, then the frame goes on (a single script can
@@ -2778,6 +2787,10 @@ void parseWithWebCore(const std::string& html) {
     load.pageId = g_nextPageId++;
     load.url = g_currentUrl;
     load.html = std::make_shared<const std::string>(html);
+    if (const Tab* tab = g_frame ? nullptr : activeTab()) {
+        load.fromPost = tab->nextFromPost;
+        load.userActed = tab->nextUserActed;
+    }
 
     // The document's own parser runs up to its first script now; scripts
     // then run as it reaches them (ScriptContext::advanceParsing), each
@@ -2894,7 +2907,7 @@ void parseWithWebCore(const std::string& html) {
 // Of page_frames.hpp: what a commit in a frame, or in a tab with frames, does besides
 static void dropPagesOfTab(int tabId, std::unique_ptr<DOMDocument>& document, std::unique_ptr<CSSEngine>& css,
                            std::unique_ptr<LayoutBox>& boxes, std::unique_ptr<ScriptContext>& scripts);
-static bool frameWaitsForScripts();
+static bool frameWaitsForScripts(bool parsed);
 static void connectFrameScripts();
 static bool frameHasOpaqueOrigin();
 static bool frameForbidsForms();
@@ -2977,8 +2990,8 @@ static void commitPageLoad(int tabId, PageLoad& load) {
         }
     }
     
-    // The blank page a frame starts with gets a window only when a script asks for it
-    if (g_frame && frameWaitsForScripts()) {
+    // A frame's page without scripts gets a window only when something needs it
+    if (g_frame && frameWaitsForScripts(!load.parser)) {
         load.phase = PageLoad::Phase::Scripts;
         return;
     }
@@ -3255,6 +3268,10 @@ static void startPageScripts(int pageId, PageLoad& load) {
     for (Tab& tab : g_tabs) {
         if (tab.id != pageId) continue;
         tab.pageTookTyping = false;
+        tab.loadedFrom = load.url;
+        tab.keptNoted = false;
+        tab.fromPost = load.fromPost;
+        tab.userActed = load.userActed;
         tab.scrollTo = tab.scrollFrom = 0;
         if (tab.unloaded && tab.unloaded->url == load.url) {
             if (auto* area = g_scriptContext->sessionStorageArea();
@@ -5418,6 +5435,27 @@ static size_t g_svgTextureBytes = 0;
 static uint64_t g_svgUseClock = 0;
 static constexpr size_t kSvgCacheBytes = 48u << 20;
 
+static auto dropSvgTexture(std::unordered_map<std::string, SvgTexture>::iterator it) {
+    if (it->second.id) g_nxGpu.destroyTexture(it->second.id);
+    g_svgTextureBytes -= it->second.bytes;
+    return g_svgTextures.erase(it);
+}
+
+static void keepSvgBudget() {
+    while (g_svgTextureBytes > kSvgCacheBytes && !g_svgTextures.empty()) {
+        auto oldest = g_svgTextures.begin();
+        for (auto e = g_svgTextures.begin(); e != g_svgTextures.end(); ++e)
+            if (e->second.lastUse < oldest->second.lastUse) oldest = e;
+        dropSvgTexture(oldest);
+    }
+}
+
+/// Drops what was last drawn at or before `clock` (g_svgUseClock then)
+static void dropSvgTexturesUnusedSince(uint64_t clock) {
+    for (auto it = g_svgTextures.begin(); it != g_svgTextures.end();)
+        it = it->second.lastUse <= clock ? dropSvgTexture(it) : std::next(it);
+}
+
 // `cssWidth`, `cssHeight`: the box in CSS px for a page's SVG (an inline
 // <svg> without a viewBox draws its user units as these px); 0 otherwise
 void svgImage(const std::string& key, const std::string& svgText, float x, float y, float w, float h,
@@ -5445,14 +5483,7 @@ void svgImage(const std::string& key, const std::string& svgText, float x, float
             tex.bytes = rgba.size();
         }
         g_svgTextureBytes += tex.bytes;
-        while (g_svgTextureBytes > kSvgCacheBytes && !g_svgTextures.empty()) {
-            auto oldest = g_svgTextures.begin();
-            for (auto e = g_svgTextures.begin(); e != g_svgTextures.end(); ++e)
-                if (e->second.lastUse < oldest->second.lastUse) oldest = e;
-            if (oldest->second.id) g_nxGpu.destroyTexture(oldest->second.id);
-            g_svgTextureBytes -= oldest->second.bytes;
-            g_svgTextures.erase(oldest);
-        }
+        keepSvgBudget();
         it = g_svgTextures.emplace(cacheKey, tex).first;
     }
     it->second.lastUse = ++g_svgUseClock;
@@ -5485,6 +5516,7 @@ void svgMaskImage(const std::string& key, const std::string& svgText, float x, f
             tex.bytes = rgba.size();
         }
         g_svgTextureBytes += tex.bytes;
+        keepSvgBudget();
         it = g_svgTextures.emplace(cacheKey, tex).first;
     }
     it->second.lastUse = ++g_svgUseClock;
@@ -5508,14 +5540,7 @@ static void cachedRaster(const std::string& cacheKey, int pw, int ph, const NXRe
             tex.bytes = rgba.size();
         }
         g_svgTextureBytes += tex.bytes;
-        while (g_svgTextureBytes > kSvgCacheBytes && !g_svgTextures.empty()) {
-            auto oldest = g_svgTextures.begin();
-            for (auto e = g_svgTextures.begin(); e != g_svgTextures.end(); ++e)
-                if (e->second.lastUse < oldest->second.lastUse) oldest = e;
-            if (oldest->second.id) g_nxGpu.destroyTexture(oldest->second.id);
-            g_svgTextureBytes -= oldest->second.bytes;
-            g_svgTextures.erase(oldest);
-        }
+        keepSvgBudget();
         it = g_svgTextures.emplace(cacheKey, tex).first;
     }
     it->second.lastUse = ++g_svgUseClock;
@@ -7044,17 +7069,22 @@ static void freeClosedPages() {
     auto& heap = Zepra::Runtime::CellHeap::current();
     auto& fonts = nxfont::FontManager::instance();
     static double collectAt = 0, tidyAt = 0;
+    static uint64_t svgClockAtClose = 0;
     if (tidyAt != 0 && g_frameTimeMs >= tidyAt) {
         tidyAt = 0;
         fonts.dropUnusedFonts();
         ZepraBrowser::g_lazyImageLoader.dropUnused();
+        gfx::dropSvgTexturesUnusedSince(svgClockAtClose);   // (drawn again when another page needs one)
         Zepra::WebCore::MediaQueryList::dropExpired();
         ZepraBrowser::HttpCache::shared().releaseMemoryCopies();   // the disk still has them
         trimHeap();
     }
     static bool collecting = false;   // the wait is over: its slices run every frame
     if (heap.hasClosedRealm() && !collecting) {
-        if (collectAt == 0) collectAt = g_frameTimeMs + kQuietMs;
+        if (collectAt == 0) {
+            collectAt = g_frameTimeMs + kQuietMs;
+            svgClockAtClose = gfx::g_svgUseClock;
+        }
         if (g_frameTimeMs < collectAt) return;
         collectAt = 0;
         collecting = true;
@@ -7126,7 +7156,8 @@ static void unloadIdleTabs() {
         state.idleMs = now - tab.leftAtMs;
         if (state.idleMs < options.pressureIdleMs) continue;
         state.loading = tab.isLoading;
-        state.fromPost = tab.fromPost;
+        state.fromPost = tab.fromPost || tab.nextFromPost;
+        if (const auto load = g_pageLoads.find(tab.id); load != g_pageLoads.end() && load->second.fromPost) state.fromPost = true;
         state.unsavedInput = tab.pageTookTyping || Zepra::WebCore::hasUnsavedInput(tab.document.get());
         state.openWebSocket = tab.scriptContext && Zepra::WebCore::openWebSocketCount(*tab.scriptContext) > 0;
         if (framesHoldState(tab.id, state.openWebSocket)) state.unsavedInput = true;
@@ -7138,6 +7169,8 @@ static void unloadIdleTabs() {
             }
             if (g_mediaControls.pipIn(media)) state.playingMedia = true;   // paused in its window
         }
+        if (const char* why = TU::keptBecause(state); why && state.idleMs >= options.idleLimitMs && !std::exchange(tab.keptNoted, true))
+            std::cout << "[Tab] Keeping the page of tab " << tab.id << ": " << why << std::endl;
         states.push_back(state);
     }
     if (states.empty()) return;
@@ -7547,6 +7580,8 @@ void render() {
         const NavigationPost* post = submission.isPost ? &submission.post : nullptr;
         if (submission.tabId == g_activeTabId) {
             g_navigationReplaces = submission.replace;
+            // (what the tab's own page knows of the user says nothing about a frame's form)
+            if (Tab* tab = activeTab(); tab && submission.byFrame) tab->userActed = true;
             navigateFromPage(submission.url, submission.initiator, post);
             g_navigationReplaces = false;
         }
@@ -8070,6 +8105,7 @@ static Tab pendingTab(const ZepraBrowser::UserData::SessionPage& page) {
     tab.isStart = false;
     tab.pendingLoad = true;
     tab.pendingUrl = page.url;
+    tab.userActed = true;   // (how the user first came to that page is not known any more)
     tab.leftAtMs = steadyMs();
     Tab::Unloaded unloaded;
     unloaded.url = page.url;
@@ -8507,6 +8543,26 @@ static std::string buildStartPage(std::string html) {
 
 // Loads `url` in the active tab. `initiator` is the page that asked (empty:
 // the user): it sends the Referer/Origin and decides the SameSite cookies.
+/// Notes for unloadIdleTabs() whether the page of a navigation that starts now
+/// is the answer to something the user did. The page takes it along when it
+/// comes (PageLoad): the load may be stopped, or turn out to be a download.
+static void noteWhoActs(Tab& tab, const std::string& url, const NavigationPost* post, const std::string& initiator) {
+    using ZepraBrowser::Security::withoutFragment;
+    if (!initiator.empty()) {
+        tab.nextUserActed = !g_document || tab.userActed || tab.pageTookTyping || ZepraBrowser::UA::hasBeenActive(tab.id) ||
+                            Zepra::WebCore::hasUnsavedInput(g_document.get());
+    } else if (g_sessionHistoryNavigation) {
+        tab.nextUserActed = true;   // (how the user first came to that page is not known any more)
+    } else if (!g_document) {
+        tab.nextUserActed = tab.userActed;   // an unloaded or reopened tab comes back
+    } else {
+        tab.nextUserActed = false;   // the user asks for an address: from there on
+    }
+    const std::string to = withoutFragment(url);
+    const bool toOwnAddress = to == withoutFragment(g_currentUrl) || to == withoutFragment(tab.loadedFrom);
+    tab.nextFromPost = post && ZepraBrowser::TabUnload::answersUser({tab.nextUserActed || !g_document, toOwnAddress});
+}
+
 static void navigateTab(std::string url, const NavigationPost* post, const std::string& asker) {
     if (auto page = g_pageFrames.find(g_activeTabId); page != g_pageFrames.end()) {
         page->second.nextPolicies.clear();
@@ -8602,6 +8658,7 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
     
     if (isInternal) {
         if (Tab* t = activeTab()) {
+            noteWhoActs(*t, url, post, initiator);
             noteNavigation(*t, url);
             beginTabNavigation(*t);   // a load still under way in the tab is dropped
             t->showingErrorPage = false;
@@ -8648,6 +8705,7 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
         uint64_t navigationId = 0;
         std::shared_ptr<std::atomic<bool>> cancelled;
         if (Tab* t = activeTab()) {
+            noteWhoActs(*t, url, post, initiator);
             noteNavigation(*t, url);
             navigationId = beginTabNavigation(*t);
             cancelled = t->loadCancel;
@@ -8669,7 +8727,6 @@ static void navigateTab(std::string url, const NavigationPost* post, const std::
                 tab.url = url;
                 tab.isStart = false;
                 tab.isLoading = true;
-                tab.fromPost = post != nullptr;
                 tab.title = "Loading...";
             }
         }
@@ -8705,6 +8762,7 @@ int openBackgroundTab(const std::string& rawUrl, const std::string& initiator, i
     tab.id = g_nextTabId++;
     tab.isStart = false;
     tab.leftAtMs = steadyMs();
+    tab.userActed = tab.nextUserActed = !initiator.empty();   // (what the user did in the page that opened it counts)
     const bool web = scheme == "http" || scheme == "https";
     if (web && ZepraBrowser::Downloads::hasDownloadExtension(url) && !ZepraBrowser::Media::isPlayableMedia(url, "")) {
         startDownload(url);   // a file: no tab to show it in
